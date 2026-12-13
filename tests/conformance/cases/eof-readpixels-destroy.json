@@ -1,0 +1,5 @@
+{
+  "probe": "eof-readpixels",
+  "case": "destroy",
+  "fps": 50
+}

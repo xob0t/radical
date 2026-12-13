@@ -146,6 +146,10 @@ protected:
 // `data`. Null for codecs we don't decode; *error says why.
 std::unique_ptr<Decoder> make_decoder(const Fsb5Sound& sound, std::shared_ptr<Bytes> data, std::string* error);
 
+// Interleaved little-endian 16-bit samples in `data` (in memory), each worth `scale`: ClipAudio's decoded-once samples.
+std::unique_ptr<Decoder> make_pcm16_decoder(int channels, int rate, int64_t frames, std::shared_ptr<Bytes> data,
+                                            float scale);
+
 // True for the codecs make_decoder handles.
 bool can_decode(Codec c);
 
@@ -158,6 +162,9 @@ struct VorbisHeaders {
     float quality = 0;
 };
 std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc);
+
+// Tests: override RADICAL_AUDIO_VORBIS_SHARED (-1 = follow env, 0 = per decoder, 1 = shared).
+void set_vorbis_shared_for_tests(int mode);
 
 uint32_t crc32(const uint8_t* data, size_t size);
 

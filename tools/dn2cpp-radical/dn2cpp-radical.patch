@@ -4231,10 +4231,66 @@ index fe708b4..0b4c665 100644
      /// <see cref="CoreIntrinsics"/> (see <see cref="Compilation.IsBoundedMethod"/>):
      /// each (declaring type full name, method name) pair names a method whose
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
-index a3a3c39..5566c43 100644
+index a3a3c39..9d0b7d8 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.Arithmetic.cs
-@@ -195,7 +195,7 @@ internal sealed partial class MethodCompiler
+@@ -149,10 +149,55 @@ internal sealed partial class MethodCompiler
+     }
+ 
+ 
++    /// <summary>Handles reference null comparisons where one operand is KnownNull
++    /// and the other is either statically NonNull (e.g. an elided non-nullable value
++    /// box) or an elided Nullable&lt;T&gt; box carrying its hasValue field.</summary>
++    private static bool TryNullCompare(StackEntry a, StackEntry b, string op, bool unsigned,
++        out bool? constResult, out string? condExpr)
++    {
++        constResult = null;
++        condExpr = null;
++        bool isEq = op == "==";
++        bool isNe = op == "!=";
++        bool isCgtUn = op == ">" && unsigned;
++        if (!isEq && !isNe && !isCgtUn)
++            return false;
++
++        if (b.KnownNull && a.NonNull)
++        {
++            constResult = !isEq;
++            return true;
++        }
++        if (a.KnownNull && b.NonNull && !isCgtUn)
++        {
++            constResult = !isEq;
++            return true;
++        }
++        if (b.KnownNull && a.ElidedNullableHasValue is { } hvA)
++        {
++            condExpr = isEq ? $"({hvA}) == 0" : $"({hvA}) != 0";
++            return true;
++        }
++        if (a.KnownNull && b.ElidedNullableHasValue is { } hvB && !isCgtUn)
++        {
++            condExpr = isEq ? $"({hvB}) == 0" : $"({hvB}) != 0";
++            return true;
++        }
++        return false;
++    }
++
+     private void Compare(string op, bool unsigned)
+     {
+         var b = Pop();
+         var a = Pop();
++        if (TryNullCompare(a, b, op, unsigned, out var constResult, out var condExpr))
++        {
++            if (constResult is bool c)
++                PushI4Const(c ? 1 : 0);
++            else
++                Push(StackKind.I4, "int32_t", $"({condExpr}) ? 1 : 0");
++            return;
++        }
+         NfiCompareFixup(ref a, ref b);
+         Push(StackKind.I4, "int32_t", $"({CompareCond(a, b, op, unsigned)}) ? 1 : 0");
+     }
+@@ -195,7 +240,7 @@ internal sealed partial class MethodCompiler
      /// floats as unordered-or; otherwise the comparison is ordered. Equality
      /// keeps the ordinary IEEE NaN behavior.</item>
      /// </list></summary>
@@ -4243,7 +4299,7 @@ index a3a3c39..5566c43 100644
      {
          if (a.Kind == StackKind.Ref || b.Kind == StackKind.Ref)
          {
-@@ -920,11 +920,11 @@ internal sealed partial class MethodCompiler
+@@ -920,11 +965,11 @@ internal sealed partial class MethodCompiler
              ArrRep.Ref => $"{arrT}->data[{i}] = (Dn2CppObject*)({vt})",
              _ => $"*({st}*)({arrT}->data + (size_t){i} * {arrT}->elemSize) = ({st})({vt})",
          };
@@ -4258,7 +4314,7 @@ index a3a3c39..5566c43 100644
      }
  
      // ---- element ordering: Array.Sort / Array.BinarySearch / MemoryExtensions.Sort ----
-@@ -1577,9 +1577,9 @@ internal sealed partial class MethodCompiler
+@@ -1577,9 +1622,9 @@ internal sealed partial class MethodCompiler
                  string sp = SpanPtr(Pop(), spanCt);
                  string vt = NewTemp(elemCt);
                  Emit($"{vt} = {Cast(value, elemCt)};");
@@ -4269,7 +4325,7 @@ index a3a3c39..5566c43 100644
                  return true;
              }
              case "CopyTo":
-@@ -1627,12 +1627,12 @@ internal sealed partial class MethodCompiler
+@@ -1627,12 +1672,12 @@ internal sealed partial class MethodCompiler
                  };
                  string bt = NewTemp(elemSt + "*");
                  // Compute the base (the N path bounds-checks index 0) only when non-empty.
@@ -4284,7 +4340,7 @@ index a3a3c39..5566c43 100644
                  _stack.Add(arr);
                  return true;
              }
-@@ -1890,13 +1890,19 @@ internal sealed partial class MethodCompiler
+@@ -1890,13 +1935,19 @@ internal sealed partial class MethodCompiler
                  string ct = CppTypes.Of(element);
                  string st = CppTypes.StorageOf(element);
                  string addr = ElemAddr(arr, idx);
@@ -4306,7 +4362,7 @@ index a3a3c39..5566c43 100644
                  break;
              }
          }
-@@ -2086,8 +2092,8 @@ internal sealed partial class MethodCompiler
+@@ -2086,8 +2137,8 @@ internal sealed partial class MethodCompiler
          var val = Pop();
          var p = Pop();
          string slot = RefSlotCppType(p);
@@ -4316,7 +4372,7 @@ index a3a3c39..5566c43 100644
      }
  
      /// <summary>The canonical <c>f_method</c> spelling of one delegate position: a
-@@ -2385,8 +2391,8 @@ internal sealed partial class MethodCompiler
+@@ -2385,14 +2436,28 @@ internal sealed partial class MethodCompiler
                      Emit($"dn2cpp_volatile_write_r8((double*)({p}), (double)({v}));"); return;
              }
          }
@@ -4326,7 +4382,27 @@ index a3a3c39..5566c43 100644
      }
  
      private void CondBranch(Instruction insn, string op, bool unsigned)
-@@ -2404,7 +2410,61 @@ internal sealed partial class MethodCompiler
+     {
+         var b = Pop();
+         var a = Pop();
++        if (TryNullCompare(a, b, op, unsigned, out var constResult, out var condExpr))
++        {
++            if (constResult is bool taken)
++            {
++                if (taken)
++                {
++                    BranchTo((int)insn.Operand, emitGoto: true);
++                    _unreachable = true;
++                }
++                return;
++            }
++            BranchTo((int)insn.Operand, emitGoto: true, condExpr);
++            return;
++        }
+         NfiCompareFixup(ref a, ref b);
+         BranchTo((int)insn.Operand, emitGoto: true, CompareCond(a, b, op, unsigned));
+     }
+@@ -2404,7 +2469,61 @@ internal sealed partial class MethodCompiler
          _ => "uint32_t",
      };
  
@@ -4389,7 +4465,7 @@ index a3a3c39..5566c43 100644
      {
          if (a.Kind == StackKind.Struct || b.Kind == StackKind.Struct)
              throw new NotSupportedException("Arithmetic on struct stack entries is not supported");
-@@ -2417,7 +2477,7 @@ internal sealed partial class MethodCompiler
+@@ -2417,7 +2536,7 @@ internal sealed partial class MethodCompiler
          if (a.Kind == StackKind.Ptr || b.Kind == StackKind.Ptr)
              return (StackKind.I8, "uintptr_t");
          if (a.Kind == StackKind.R8 || b.Kind == StackKind.R8)
@@ -5070,10 +5146,39 @@ index c0b1eed..26fbd85 100644
          }
          else if (name == "Address")
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-index cc6bff3..ab5038e 100644
+index cc6bff3..7cf43cc 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-@@ -516,8 +516,12 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -31,13 +31,17 @@ namespace Dn2Cpp;
+ // come straight from <c>ConfigureAwait</c>); only a runtime-async
+ // <c>AsyncHelpers.Await</c> directly consuming the awaitable reads it, to shape the
+ // site at compile time.
++// <c>ElidedNullableHasValue</c> is set when a <c>box</c> of a <c>Nullable&lt;T&gt;</c>
++// was elided because its sole consumer is a null check (brtrue/brfalse or a compare
++// against ldnull): it holds the C++ expression for the copied nullable's
++// <c>hasValue</c> field (truthy iff boxing would have returned non-null).
+ /// <summary>One evaluation-stack slot. <c>Expr</c> is the C++ text that reads it —
+ /// almost always a single-assignment temp, since <see cref="MethodCompiler.Push"/>
+ /// materializes one for every push, so the ORIGIN of a value is not recoverable
+ /// from its text and any consumer that needs the origin must carry it here.
+ /// <c>ArgSlot</c> is that for <c>ldarga</c>: the IL argument number whose address
+ /// this entry holds.</summary>
+-internal sealed record StackEntry(string Expr, StackKind Kind, string CppType, TypeDesc? TypeToken = null, TypeDesc? StaticType = null, int? BlobLen = null, string? StrLiteral = null, bool NonNull = false, bool SlotAddr = false, bool KnownNull = false, int? ArgSlot = null, MethodInfo? DelegateMethod = null, bool DelegateVirtual = false, string? DelegateTag = null, bool DelegateAddressReady = false, bool SpilledSingle = false, int? AwaitOptions = null)
++internal sealed record StackEntry(string Expr, StackKind Kind, string CppType, TypeDesc? TypeToken = null, TypeDesc? StaticType = null, int? BlobLen = null, string? StrLiteral = null, bool NonNull = false, bool SlotAddr = false, bool KnownNull = false, int? ArgSlot = null, MethodInfo? DelegateMethod = null, bool DelegateVirtual = false, string? DelegateTag = null, bool DelegateAddressReady = false, bool SpilledSingle = false, int? AwaitOptions = null, string? ElidedNullableHasValue = null)
+ {
+     // The IL F kind is shared; a join may store a known binary32 value in the common double slot.
+     public bool IsSinglePrecision => Kind == StackKind.R8 && (CppType == "float" || SpilledSingle);
+@@ -102,6 +106,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+     /// the local's tag, so these carry <see cref="UntrackedDelegateTag"/> instead of one.</summary>
+     private readonly HashSet<int> _addressTakenLocals = new();
+     private const string UntrackedDelegateTag = "-1";
++    private const string ElidedBoxExpr = "/*elided-box*/";
++    private List<Instruction>? _insns;
++    private int _insnIndex = -1;
+ 
+     private List<StackEntry> _stack = new();
+     private List<(string Name, string CppType, StackKind Kind, TypeDesc? Type)> _args = new();
+@@ -516,8 +523,12 @@ internal sealed partial class MethodCompiler : IEvalStack
          _backend = backend;
          _intrinsics = backend?.CallIntrinsics;
          _nullReceiverDictionaryChecks = nullReceiverDictionaryChecks;
@@ -5086,7 +5191,21 @@ index cc6bff3..ab5038e 100644
      /// <summary>Marks <paramref name="cls"/> and its base chain as referenced so
      /// their type-infos are emitted. Used by call intrinsics that materialize a
      /// managed instance of a type which may not otherwise appear in a reachable
-@@ -1533,8 +1537,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -906,9 +917,12 @@ internal sealed partial class MethodCompiler : IEvalStack
+                         or CallableBinding.SealedRuntimeTypeIdentity), virtFtn));
+             }
+ 
++        _insns = insns;
+         int insnBodyEnd = _body.Length;
+-        foreach (var insn in insns)
++        for (int insnIdx = 0; insnIdx < insns.Count; insnIdx++)
+         {
++            _insnIndex = insnIdx;
++            var insn = insns[insnIdx];
+             // 1. Close catch blocks ending here (innermost first).
+             if (_catchGroupEndsAt.TryGetValue(insn.Offset, out var closingGroups))
+                 foreach (var g in closingGroups)
+@@ -1533,8 +1547,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string result = NewTemp("Dn2CppType*");
                  Emit($"{result} = dn2cpp_type_is_generic_type_definition(dn2cpp_type_require({owner})) ? {owner} : dn2cpp_type_get_generic_type_definition({owner});");
                  // Match stfld: publish only after lookup succeeds, then mark the actual cache object.
@@ -5096,7 +5215,38 @@ index cc6bff3..ab5038e 100644
                  Push(StackKind.Ref, "Dn2CppType*", result);
                  return true;
              }, "managed generic-definition cache helper");
-@@ -3265,6 +3269,27 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -2370,6 +2384,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+         for (int i = 0; i < _stack.Count; i++)
+         {
+             var e = _stack[i];
++            if (e.Expr == ElidedBoxExpr)
++                throw new InvalidOperationException($"{_method.DeclaringClass.FullName}.{_method.Name}: elided box escaped to BranchTo");
+             // Native integers preserve their width without splitting the join
+             // by signedness; the consuming opcode decides how to interpret the bits.
+             bool nativeInteger = e.Kind == StackKind.I8 && e.IsNativeWidth;
+@@ -2966,7 +2982,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+                     _unreachable = true;
+                     break;
+                 }
+-                string cond = a.Kind is StackKind.Ref or StackKind.Ptr ? $"{a.Expr} != nullptr" : $"{a.Expr} != 0";
++                string cond = a.ElidedNullableHasValue is { } hvT
++                    ? $"({hvT}) != 0"
++                    : a.Kind is StackKind.Ref or StackKind.Ptr ? $"{a.Expr} != nullptr" : $"{a.Expr} != 0";
+                 BranchTo((int)insn.Operand, emitGoto: true, cond);
+                 break;
+             }
+@@ -2990,7 +3008,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+                 // and do not record the target as reachable from here.
+                 if (a.NonNull)
+                     break;
+-                string cond = a.Kind is StackKind.Ref or StackKind.Ptr ? $"{a.Expr} == nullptr" : $"{a.Expr} == 0";
++                string cond = a.ElidedNullableHasValue is { } hvF
++                    ? $"({hvF}) == 0"
++                    : a.Kind is StackKind.Ref or StackKind.Ptr ? $"{a.Expr} == nullptr" : $"{a.Expr} == 0";
+                 BranchTo((int)insn.Operand, emitGoto: true, cond);
+                 break;
+             }
+@@ -3265,6 +3285,27 @@ internal sealed partial class MethodCompiler : IEvalStack
                      Push(StackKind.Ref, ect, ExceptionFieldLValue(fld, exObj));
                      break;
                  }
@@ -5124,7 +5274,7 @@ index cc6bff3..ab5038e 100644
                  NoteFieldOwnerLayout(cls);
                  var obj = Pop();
                  // A shared-layout member is declared with the owner's erased
-@@ -3296,12 +3321,19 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3296,12 +3337,19 @@ internal sealed partial class MethodCompiler : IEvalStack
              {
                  var (cls, fld) = ResolveField(insn.Token, op);
                  if (TryTaskSchedulerIdStorage(fld, op)) break;
@@ -5145,7 +5295,7 @@ index cc6bff3..ab5038e 100644
                      break;
                  }
                  NoteFieldOwnerLayout(cls);
-@@ -3318,6 +3350,15 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3318,6 +3366,15 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // Store with the member's declared spelling — the owner's erased
                  // type when the declaring class shares its struct layout.
                  string storeType = LayoutFieldType(cls, fld);
@@ -5161,7 +5311,7 @@ index cc6bff3..ab5038e 100644
                  if (TryVectorStorageFieldStore(cls, fld, obj, val))
                  {
                      if (obj.Kind == StackKind.Struct) break;
-@@ -3333,13 +3374,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3333,13 +3390,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  }
                  else
                      Emit($"{FieldAccess(cls, fld, obj)} = {Cast(val, storeType)};");
@@ -5175,7 +5325,7 @@ index cc6bff3..ab5038e 100644
                  break;
              }
              case ILOpCode.Ldflda:
-@@ -3502,9 +3536,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3502,9 +3552,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                  EnsureCctorBefore(fld.DeclaringClass);
                  _c.NoteForceEmit(fld.DeclaringClass);
                  var staticValue = Pop();
@@ -5186,7 +5336,7 @@ index cc6bff3..ab5038e 100644
                  break;
              }
  
-@@ -3560,6 +3594,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3560,6 +3610,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string mt = CppTypes.StorageOf(t);
                  var val = Pop();
                  var p = Pop();
@@ -5195,7 +5345,7 @@ index cc6bff3..ab5038e 100644
                  if (_c.ContainsVectorStorage(t))
                  {
                      string value = NewTemp(mt);
-@@ -3569,8 +3605,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3569,8 +3621,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  else Emit(mt == ct
                      ? $"*(({ct}*)({p.Expr})) = {Cast(val, ct)};"
                      : $"*(({mt}*)({p.Expr})) = ({mt})({Cast(val, ct)});");
@@ -5204,7 +5354,7 @@ index cc6bff3..ab5038e 100644
                  break;
              }
  
-@@ -3619,8 +3653,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3619,8 +3669,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  var size = Pop();
                  var src = Pop();
                  var dest = Pop();
@@ -5214,7 +5364,7 @@ index cc6bff3..ab5038e 100644
                  break;
              }
              case ILOpCode.Initblk:
-@@ -3681,6 +3715,10 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3681,6 +3731,10 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // non-sub-word type, so other sizes are unchanged.
                  var szt = ResolveTypeToken(insn.Token);
                  TaintIfCanonAnyValue(szt, "sizeof");
@@ -5225,6 +5375,142 @@ index cc6bff3..ab5038e 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
+@@ -3939,6 +3993,16 @@ internal sealed partial class MethodCompiler : IEvalStack
+                 TaintIfCanonAnyValue(target, "box");
+                 if (CppTypes.KindOf(target) == StackKind.Ref)
+                     break; // boxing a reference type is a no-op
++                var boxElision = ClassifyElidableBox();
++                if (boxElision == BoxElisionKind.Pop)
++                {
++                    var discarded = Pop();
++                    if (!IsSimpleIdentifier(discarded.Expr))
++                        Emit($"(void)({discarded.Expr});");
++                    PushEntry(new StackEntry(ElidedBoxExpr, StackKind.Ref, "Dn2CppObject*",
++                        StaticType: target));
++                    break;
++                }
+                 // Nullable<T>: the CLR's `box` yields the boxed *underlying* value when
+                 // HasValue, else a null reference — so GetType / `is T` / null-compare
+                 // on the result match real.NET (a plain struct box would wrongly report
+@@ -3946,13 +4010,19 @@ internal sealed partial class MethodCompiler : IEvalStack
+                 // hasValue/value fields directly.
+                 if (NullableLayout(target) is (var uT, var hvF, var valF))
+                 {
+-                    string uti = TypeArg0TypeInfoExpr(uT, insn.Token)
+-                        ?? throw new NotSupportedException($"box of {target} is not supported yet");
+-                    string uct = CppTypes.Of(uT);
+                     string nct = CppTypes.Of(target);
+                     var nval = Pop();
+                     string ntmp = NewTemp(nct);
+                     Emit($"{ntmp} = {Cast(nval, nct)};");
++                    if (boxElision == BoxElisionKind.NullCheck)
++                    {
++                        PushEntry(new StackEntry(ElidedBoxExpr, StackKind.Ref, "Dn2CppObject*",
++                            ElidedNullableHasValue: $"{ntmp}.{hvF}"));
++                        break;
++                    }
++                    string uti = TypeArg0TypeInfoExpr(uT, insn.Token)
++                        ?? throw new NotSupportedException($"box of {target} is not supported yet");
++                    string uct = CppTypes.Of(uT);
+                     // Copy the value member into an Of-width temp and box THAT: the
+                     // Nullable layout's `value` field is at its real storage width
+                     // (1 byte for Nullable<byte>), so boxing &field with sizeof(Of)
+@@ -3966,6 +4036,15 @@ internal sealed partial class MethodCompiler : IEvalStack
+                     _c.AddConservativeArraySearchType(uT);
+                     break;
+                 }
++                if (boxElision == BoxElisionKind.NullCheck)
++                {
++                    var discarded = Pop();
++                    if (!IsSimpleIdentifier(discarded.Expr))
++                        Emit($"(void)({discarded.Expr});");
++                    PushEntry(new StackEntry(ElidedBoxExpr, StackKind.Ref, "Dn2CppObject*",
++                        StaticType: target, NonNull: true));
++                    break;
++                }
+                 string ti = TypeInfoExpr(target, insn.Token)
+                     ?? throw new NotSupportedException($"box of {target} is not supported yet");
+                 string ct = CppTypes.Of(target);
+@@ -4537,6 +4616,79 @@ internal sealed partial class MethodCompiler : IEvalStack
+     /// instruction receives a barrier only when that exact stack entry remains
+     /// afterwards. Arguments consumed by this instruction are gone, while a newly
+     /// pushed return value is a different entry, so neither is extended.</para></summary>
++    private enum BoxElisionKind
++    {
++        None,
++        Pop,
++        NullCheck,
++    }
++
++    /// <summary>True if control flow, exception-region structure, or BranchLiveness
++    /// changes at <paramref name="offset"/> — meaning a lookahead peephole from an
++    /// earlier instruction must not cross into it.</summary>
++    private bool IsBoxLookaheadBoundary(int offset) =>
++        _labels.Contains(offset)
++        || _tryOpensAt.ContainsKey(offset)
++        || _catchDispatchAt.ContainsKey(offset)
++        || _filterBlockAt.ContainsKey(offset)
++        || _clauseLabelAt.ContainsKey(offset)
++        || _finallyHandlerStarts.ContainsKey(offset)
++        || _faultHandlerStarts.ContainsKey(offset)
++        || _catchGroupEndsAt.ContainsKey(offset)
++        || (_liveness is not null
++            && (!_liveness.LiveAt(offset)
++                || _liveness.VerdictAt(offset) is not null
++                || _liveness.ElidedAt(offset)));
++
++    /// <summary>Index of the next non-nop instruction after <paramref name="index"/>
++    /// reachable by straight-line fallthrough with no labels, EH boundaries, or
++    /// BranchLiveness interventions; -1 if none.</summary>
++    private int NextStraightLineInsn(int index)
++    {
++        if (_insns is null)
++            return -1;
++        for (int k = index + 1; k < _insns.Count; k++)
++        {
++            var next = _insns[k];
++            if (IsBoxLookaheadBoundary(next.Offset))
++                return -1;
++            if (next.OpCode != ILOpCode.Nop)
++                return k;
++        }
++        return -1;
++    }
++
++    /// <summary>Checks whether the current <c>box</c> instruction's result is consumed
++    /// solely by a <c>pop</c> or a null test (<c>brtrue</c>/<c>brfalse</c>,
++    /// <c>ldnull; ceq/cgt.un/beq/bne.un</c>, or <c>ceq/beq/bne.un</c> against a
++    /// <c>KnownNull</c> already below the boxed value on the stack). When true, no
++    /// heap allocation (<c>dn2cpp_box</c>) is needed: a non-nullable value type is
++    /// always non-null and a <c>Nullable&lt;T&gt;</c> is non-null iff its
++    /// <c>hasValue</c> field is true.</summary>
++    private BoxElisionKind ClassifyElidableBox()
++    {
++        int next1 = NextStraightLineInsn(_insnIndex);
++        if (next1 < 0)
++            return BoxElisionKind.None;
++        var op1 = _insns![next1].OpCode;
++        if (op1 == ILOpCode.Pop)
++            return BoxElisionKind.Pop;
++        if (op1 is ILOpCode.Brtrue or ILOpCode.Brtrue_s or ILOpCode.Brfalse or ILOpCode.Brfalse_s)
++            return BoxElisionKind.NullCheck;
++        if (op1 == ILOpCode.Ldnull)
++        {
++            int next2 = NextStraightLineInsn(next1);
++            if (next2 >= 0 && _insns[next2].OpCode is ILOpCode.Ceq or ILOpCode.Cgt_un
++                or ILOpCode.Beq or ILOpCode.Beq_s or ILOpCode.Bne_un or ILOpCode.Bne_un_s)
++                return BoxElisionKind.NullCheck;
++            return BoxElisionKind.None;
++        }
++        if (op1 is ILOpCode.Ceq or ILOpCode.Beq or ILOpCode.Beq_s or ILOpCode.Bne_un or ILOpCode.Bne_un_s
++            && _stack.Count >= 2 && _stack[^2].KnownNull)
++            return BoxElisionKind.NullCheck;
++        return BoxElisionKind.None;
++    }
++
+     private void TranslateWithPendingReferenceBarriers(Instruction insn)
+     {
+         if (insn.OpCode is not (ILOpCode.Call or ILOpCode.Callvirt or ILOpCode.Calli
 diff --git a/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs b/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs
 index 7c1de4a..fba7a4c 100644
 --- a/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs

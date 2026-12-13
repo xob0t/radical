@@ -479,32 +479,77 @@ Every FMOD sound in Rubinite is Vorbis kept compressed in memory, and each voice
 - **The mixer's time grows too:** `au_mix_ms` 2.3 → 5.2 → 6.7 ms a frame.
 - **What decoding costs the main thread is small.** The main thread ran 96% of the wall time, about its share of work, so the audio threads, though at a higher priority (143 and 151 against the main thread's 159), don't take its core. A diagnostic build whose Vorbis decoders returned silence without decoding (`RADICAL_AUDIO_DIAG_NO_DECODE=1`, on the branch below) shows what is left, the shared caches and memory: in the three-worm stage, main-thread work 21.9–22.2 → 20.8–21.0 ms a frame and 44.0–44.6 → 46.3–46.8 fps. That is the most audio could give this stage, before anything else is done.
 
-### Tried, measured, not kept: decoding a short clip once
+### Decoding a short clip once
 
-A compressed in-memory clip up to 1.5 s was decoded in full on the mixer's loader thread at its second play, into float samples kept with the clip. The budget was 4 MiB over all clips (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`), and nothing was evicted. Later plays of the clip read those samples through a PCM decoder, which the mixer fills itself, as it does for Decompress On Load clips.
-- **Checks.** A unit test showed the same floats as the Vorbis decoder's, from any start. On PC, a WAV of the whole bench matched the uncached run up to the point where two uncached runs also part.
-- **The code** is on the branch `audio/decode-once-experiment`; `main` reads neither variable.
-- **On PC** it held the first 25–28 clips played twice in 3.2–4.0 MiB, among them the most-replayed, and cut the frame-driven mix of the three-worm stage from 1.10 to 0.89 ms.
+Each voice of a compressed clip runs its own Vorbis decoder, and on the console one stereo 48 kHz voice takes 4.5% of
+a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that plays again is decoded once and kept
+(`ClipAudio::decode_once`, `runtime/audio/clip.h`).
 
-**Console.** One VPK (radical `571e2b1`, port `93801f4`, bench #7's GXP cache, 1,116 of 1,116), A = `RADICAL_AUDIO_DECODE_CACHE=0`, B = the default, D = A with `RADICAL_AUDIO_DIAG_NO_DECODE=1`; A B B A D D, unprofiled. The three-worm stage:
+- **What.** A compressed clip (Vorbis or IMA ADPCM) whose bytes are all in memory, up to 3 s
+  (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in full on the mixer's loader thread at its second play, into 16-bit
+  samples with full scale at 2.0 (6 dB of headroom, so a decoder's overshoot isn't clipped; each sample within half a
+  step, 3e-5, of the decoder's float). Later voices of the clip read those samples; the mixer fills them itself, as it
+  does PCM clips. Frame-driven runs (a WAV, a deterministic null mixer) decode at the Play, so their output differs
+  from main's by that rounding after a clip's second play; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
+- **In pieces.** The loader decodes 4096 frames at a time (about 4 ms on the console; a 3 s stereo clip is about 0.14 s
+  in all) and looks at its queues between pieces: a play's read and a full-cache upgrade go first.
+- **Memory.** The budget is 6 MiB (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts every buffer of samples that
+  lives, also one a clip has let go while a voice still reads it. A decode that finds no room lets go of the clips no
+  voice played for 2 s, least recent first; when the C heap is below its reserve (16 MiB), every clip not played in
+  the last second is let go (checked twice a second). A clip let go is decoded again if it plays again.
+- **Locks.** The samples and decoded-clips registry are guarded by `platform::Mutex` (`core/mutex.h`, 4 bytes and zero
+  kernel objects on the Vita), and the loader reads a fully cached clip's bytes without the clip's `data_mutex_`. An
+  earlier version ran before #591 replaced `std::mutex` with `platform::Mutex`, and took `data_mutex_` on both sides;
+  on the console 4 of 6 cached runs ended in `std::terminate` with `std::system_error` 22 (EINVAL) from that lock on
+  `radical_audio_mem`, found with the game host's throw-site log (below). vitasdk's `std::mutex` has no destructor, so
+  every mutex locked once and then destroyed leaked its kernel semaphore (made at the first lock, unchecked), exhausting
+  kernel semaphores across scene changes. That led to #591 (`platform::Mutex` and `core/kernel_objects_vita.cpp`). On PC
+  under AddressSanitizer, a stress test of the cache (24 sources, 6 clips played, stopped and dropped in real time)
+  found nothing.
+- **Rings.** A compressed clip in memory is decoded 1 s ahead (`RADICAL_AUDIO_MEMORY_BUFFER_MS`), not the 3 s a file's
+  stream needs: what a voice cut off early had decoded ahead was 16% of all decoding in PlagueRoot's bench.
+- **Shared setups.** A Vorbis setup header's codebooks are unpacked and their decode tables built once and shared by
+  every decoder of it (`RADICAL_AUDIO_VORBIS_SHARED=0`: per decoder). A voice's decoder is made in 1.1 ms instead of
+  9–12.
 
-| | A | B | D (diagnostic) |
-|---|---|---|---|
-| fps | 44.59, 44.02 | 43.90, — | 46.84, 46.29 |
-| Dropped a minute | 919, 954 | 961, — | 783, 817 |
-| Main-thread work a frame, mean (ms) | 21.90, 22.17 | 22.25, — | 20.78, 20.98 |
-| `au_mix_ms` a frame | 6.39, 6.72 | 7.83, — | 7.00, 6.72 |
+**What it measured** (console, `RubFightBench` phase mode, `RADICAL_FIXED_DT=50`, one VPK, A = `RADICAL_AUDIO_DECODE_CACHE=0`
+with 3 s rings, B = 6 MiB with 3 s clips; the first version, with the lock). The decoder thread's share of a core over a
+phase, from `RADICAL_THREAD_CPU_EVERY=50`'s lines:
 
-**Why it isn't kept.**
-- **The main thread gained nothing.** Fewer voices decode on the worker, but the cached ones are filled on the output thread, whose mix time grew.
-- **The first B run crashed.** About 70 frames after its first decodes it ended in `std::terminate` with an uncaught `std::system_error`, on a thread other than the main one. It didn't happen on PC (three real-time runs) or in the other B run, and the backtrace stops in `__terminate`.
+| Phase | A | B |
+|---|---|---|
+| PlagueRoot, three worms (p3) | 99.7%, 99.9% (14,623 underruns in a run) | (crashed) |
+| Ghost, final phase (p2) | 75.2%, 59.6% | 51.0% |
+| Guardian2, stage two (p2) | 75.7% | 14.1% |
+| Guardian2, stage three (p3) | 82.2% | 43.0% |
+
+The workers decoded 990–1,420 s of audio a run against 1,770–2,140 s, and 35–46 clips filled the 6 MiB. The frame rate
+and the main thread's work didn't move beyond the runs' spread.
+
+**What didn't help.** On the console (a bench of every Vorbis sound of five Rubinite banks, 191 s of audio, 444 MHz):
+libvorbis 4.55% of a core per voice, Tremor (Xiph's integer decoder) 4.41%, libvorbis built with `-ffast-math` (NEON)
+4.54%; the VFP already flushes subnormals (FPSCR `0x23000010`). Tremor matched libvorbis to 85–97 dB. The hardware
+decoder (`sceAudiodec`) takes at most 8 MP3 or AAC streams, or 16 ATRAC9 channels, and there is no ATRAC9 encoder the
+port could use. The code is on the branch `audio/vorbis-decode-experiments`.
+
+**What's left: the long loops.** PlagueRoot's worms play loops of 10–30 s (`Move_SwimStroke`, `Move_GroundScrape`,
+`Attack_PoisonRelease`) and two 20 s beds; they are over the cache's longest clip and are most of what is still
+decoded. FMOD plays as many: the events have no instance limit, or 1 (which the port's shim keeps). They aren't a short
+pattern repeated (the best match of each with itself shifted is 0.04–0.20), so they can't be cut short without changing
+them.
+
+**The throw-site log.** The game host wraps libstdc++'s `std::__throw_system_error` (`hosts/vita/game_main.cpp`,
+`--wrap` in `game.cmake`): a failed `std::mutex`, `std::thread` or `std::condition_variable` call logs its error, the
+thread's name and the stack where it was thrown, which `std::terminate`'s backtrace can't reach. An uncaught
+exception's own text is logged too.
 
 ### What's left
 
 - **No single per-worm cost is big enough.** Three worms add about 6 ms to the main thread, over two dozen counters. The largest ones (sprite and particle draws, the boss bars, the animators) are the work Unity does too, and "Where a sprite's CPU time goes" and "What a draw submission costs" above found little left in a single draw.
 - **Moving work off the main thread** (the multicore plan: a render thread, then particle and animation jobs) is what the three-worm stage needs. Particle jobs were tried on a worker next to the main thread and gave nothing on the console: "Tried, measured, not kept: particle and Animator jobs" below.
 - **The port's FMOD shim:** about 0.7 ms a frame of its growth is on the main thread.
-- **Audio decoding:** a cheaper decoder could take some of the 1.1 ms bound above, at most.
+- **Audio decoding:** a cheaper decoder could take some of the 1.1 ms bound above, at most. Decoding short clips once
+  frees part of the decoder thread's core ("Decoding a short clip once" above).
 
 ### Tried, measured, not kept: particle and Animator jobs
 

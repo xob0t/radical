@@ -388,6 +388,20 @@ void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
     ++version_;
 }
 
+void PropertySheet::set_value(int32_t id, const PropValue& value) {
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() != value.type()) ++layout_version_;
+        v = value;
+        ++version_;
+        return;
+    }
+    props_.emplace(props_.begin() + ptrdiff_t(idx), id, value);
+    ++version_;
+    ++layout_version_;
+}
+
 bool PropertySheet::erase(int32_t id) {
     const size_t idx = lower_bound_index(id);
     if (idx < props_.size() && props_[idx].first == id) {

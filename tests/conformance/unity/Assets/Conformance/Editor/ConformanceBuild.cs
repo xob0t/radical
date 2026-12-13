@@ -69,6 +69,10 @@ namespace RadicalConformance
             PlayerSettings.defaultScreenHeight = 180;
             PlayerSettings.usePlayerLog = true;
             PlayerSettings.colorSpace = ColorSpace.Gamma;
+            // Direct3D 11 only, the API Radical's PC backend stands for (the system-info probe records its answers).
+            PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.StandaloneWindows64, false);
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneWindows64,
+                new[] { UnityEngine.Rendering.GraphicsDeviceType.Direct3D11 });
             // Unity's audio off in the player: the probes are silent anyway (Runner also mutes the listener).
             Object audio = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/AudioManager.asset")[0];
             var so = new SerializedObject(audio);

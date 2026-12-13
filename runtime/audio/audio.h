@@ -25,6 +25,12 @@
 //                                always logged)
 //   RADICAL_AUDIO_REVERB=full|off  bus reverbs (Radical.Audio.AddBusReverb) on, or off (their dry level only, no
 //                                tail). Default: full; off on the PS Vita
+//   RADICAL_AUDIO_DECODE_CACHE=<MiB>  the decode-once budget: a short compressed clip played again is decoded once,
+//                                on the loader, and kept as 16-bit samples (ClipAudio::decode_once). Default 6; 0 off
+//   RADICAL_AUDIO_DECODE_SECONDS=<s>  the longest clip decoded once (default 3)
+//   RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms>  how far ahead a compressed clip in memory is decoded (real time: 1000; at
+//                                least 250); a file's streams keep 3 s
+//   RADICAL_AUDIO_VORBIS_SHARED=0  each Vorbis decoder builds its own setup's codebook tables (decoder.cpp)
 //
 // The output opens lazily, on the first audio call. If the device can't open, the engine
 // falls back to null, so dspTime keeps running and the game goes on.

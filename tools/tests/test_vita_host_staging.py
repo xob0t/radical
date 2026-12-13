@@ -11,6 +11,7 @@ reads the local config; without them every script refuses before ssh.
 """
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -40,11 +41,10 @@ def tearDownModule():
     _VITA_HOST_ENV.stop()
 
 
-def _bash():
-    bash = shutil.which("bash")
-    if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
-        bash = r"C:\Program Files\Git\bin\bash.exe"
-    return bash
+_fb_spec = importlib.util.spec_from_file_location("radical_find_bash", REPO / "tools" / "find_bash.py")
+_find_bash_mod = importlib.util.module_from_spec(_fb_spec)
+_fb_spec.loader.exec_module(_find_bash_mod)
+_bash = _find_bash_mod.find_bash
 
 
 def _probe_vpk(path, title_id=b"RDCL00010"):
