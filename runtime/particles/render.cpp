@@ -222,6 +222,9 @@ struct MeshTemplate {
     uint64_t revision = 0;
     bool ok = false;
     bool has_z = false;
+    float max_abs_x = 0.0f;
+    float max_abs_y = 0.0f;
+    float max_abs_z = 0.0f;
     std::vector<Vector3> pos;
     std::vector<Vector2> uv;
     std::vector<uint16_t> indices;
@@ -269,8 +272,12 @@ const MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     if (m->has_channel(4) && m->read_channel(4, gfx::AttribFormat::Float32, 2, uv_bytes) &&
         uv_bytes.size() == size_t(nv) * sizeof(Vector2))
         std::memcpy(t.uv.data(), uv_bytes.data(), uv_bytes.size());
-    for (const Vector3& p : t.pos)
+    for (const Vector3& p : t.pos) {
         if (p.z != 0.0f) t.has_z = true;
+        t.max_abs_x = std::max(t.max_abs_x, std::fabs(p.x));
+        t.max_abs_y = std::max(t.max_abs_y, std::fabs(p.y));
+        t.max_abs_z = std::max(t.max_abs_z, std::fabs(p.z));
+    }
     if (topo == 2) {  // quads: two triangles each
         for (size_t q = 0; q + 3 < idx.size(); q += 4) {
             const uint32_t a = idx[q], b = idx[q + 1], c2 = idx[q + 2], d = idx[q + 3];
@@ -444,6 +451,112 @@ CameraBasis camera_basis(const Camera* cam) {
     }
     return b;
 }
+
+int g_particle_frustum_cull_override = -1;
+ParticleCullStats g_cull_stats;
+
+bool particle_frustum_cull_enabled() {
+    if (g_particle_frustum_cull_override >= 0) return g_particle_frustum_cull_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        const bool global_cull = env_switch("RADICAL_FRUSTUM_CULL", true);
+        const bool particle_cull = env_switch("RADICAL_PARTICLE_FRUSTUM_CULL", true);
+        on = (global_cull && particle_cull) ? 1 : 0;
+        if (!particle_cull) RLOG("particles", "per-particle frustum culling off (RADICAL_PARTICLE_FRUSTUM_CULL=0)");
+    }
+    return on != 0;
+}
+
+// Camera clip frustum in world space for conservative per-particle bounding-sphere culling.
+struct ParticleFrustum {
+    struct Plane {
+        float a = 0, b = 0, c = 0, d = 0;
+        bool operator==(const Plane& o) const { return a == o.a && b == o.b && c == o.c && d == o.d; }
+    };
+    Plane planes[6];
+    float min_x = 0, max_x = 0;
+    float min_y = 0, max_y = 0;
+    float min_z = 0, max_z = 0;
+    bool valid = false;
+    bool ortho_axis_aligned = false;
+
+    static ParticleFrustum from_camera(const Camera* cam) {
+        ParticleFrustum f;
+        if (!cam || !particle_frustum_cull_enabled()) return f;
+        const render::Matrix4 vp = render::camera_projection(cam) * render::camera_world_to_camera(cam);
+        const float r0[4] = {vp.at(0, 0), vp.at(0, 1), vp.at(0, 2), vp.at(0, 3)};
+        const float r1[4] = {vp.at(1, 0), vp.at(1, 1), vp.at(1, 2), vp.at(1, 3)};
+        const float r2[4] = {vp.at(2, 0), vp.at(2, 1), vp.at(2, 2), vp.at(2, 3)};
+        const float r3[4] = {vp.at(3, 0), vp.at(3, 1), vp.at(3, 2), vp.at(3, 3)};
+        auto make_plane = [](float a, float b, float c, float d, bool& ok) -> Plane {
+            const float len2 = a * a + b * b + c * c;
+            if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) || !std::isfinite(d) ||
+                !std::isfinite(len2) || !(len2 > 0.0f)) {
+                ok = false;
+                return {};
+            }
+            const float inv = 1.0f / std::sqrt(len2);
+            if (!std::isfinite(inv)) {
+                ok = false;
+                return {};
+            }
+            return {a * inv, b * inv, c * inv, d * inv};
+        };
+        bool ok = true;
+        f.planes[0] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3], ok);
+        f.planes[1] = make_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3], ok);
+        f.planes[2] = make_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3], ok);
+        f.planes[3] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3], ok);
+        f.planes[4] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3], ok);
+        f.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3], ok);
+        if (!ok) return ParticleFrustum{};
+        f.valid = true;
+        if (r3[0] == 0.0f && r3[1] == 0.0f && r3[2] == 0.0f && r3[3] == 1.0f && r0[1] == 0.0f && r0[2] == 0.0f &&
+            r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f && r0[0] != 0.0f && r1[1] != 0.0f &&
+            r2[2] != 0.0f) {
+            const float x0 = (-1.0f - r0[3]) / r0[0], x1 = (1.0f - r0[3]) / r0[0];
+            const float y0 = (-1.0f - r1[3]) / r1[1], y1 = (1.0f - r1[3]) / r1[1];
+            const float z0 = (-1.0f - r2[3]) / r2[2], z1 = (1.0f - r2[3]) / r2[2];
+            if (std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1) &&
+                std::isfinite(z0) && std::isfinite(z1)) {
+                f.ortho_axis_aligned = true;
+                f.min_x = std::min(x0, x1);
+                f.max_x = std::max(x0, x1);
+                f.min_y = std::min(y0, y1);
+                f.max_y = std::max(y0, y1);
+                f.min_z = std::min(z0, z1);
+                f.max_z = std::max(z0, z1);
+            }
+        }
+        return f;
+    }
+
+    bool intersects_sphere(const Vector3& wp, float rad) const {
+        if (!valid) return true;
+        if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) || !std::isfinite(rad)) return true;
+        if (ortho_axis_aligned) {
+            return (wp.x + rad >= min_x) && (wp.x - rad <= max_x) && (wp.y + rad >= min_y) &&
+                   (wp.y - rad <= max_y) && (wp.z + rad >= min_z) && (wp.z - rad <= max_z);
+        }
+        for (int i = 0; i < 6; ++i) {
+            const Plane& p = planes[i];
+            if (p.a * wp.x + p.b * wp.y + p.c * wp.z + p.d + rad < 0.0f) return false;
+        }
+        return true;
+    }
+
+    bool operator==(const ParticleFrustum& o) const {
+        if (valid != o.valid || ortho_axis_aligned != o.ortho_axis_aligned) return false;
+        if (!valid) return true;
+        if (ortho_axis_aligned) {
+            return min_x == o.min_x && max_x == o.max_x && min_y == o.min_y && max_y == o.max_y &&
+                   min_z == o.min_z && max_z == o.max_z;
+        }
+        for (int i = 0; i < 6; ++i)
+            if (!(planes[i] == o.planes[i])) return false;
+        return true;
+    }
+};
 
 }  // namespace
 
@@ -739,35 +852,13 @@ struct OrthoSizeBounds {
 template <typename VertT>
 const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
                                         const CameraBasis& cam, size_t max_count, ScratchBuf<VertT>& out_verts,
-                                        const MeshTemplate* mt = nullptr, OrthoSizeBounds* out_ortho_bounds = nullptr) {
+                                        const MeshTemplate* mt = nullptr, OrthoSizeBounds* out_ortho_bounds = nullptr,
+                                        const ParticleFrustum* frustum = nullptr, bool* out_culled_any = nullptr) {
     constexpr bool kPackedColor = std::is_same_v<VertT, ParticleVert24>;
     const SystemConfig& c = ps->cfg();
     const size_t n = std::min<size_t>(ps->particles.size(), max_count);
     const bool sorted = (r->sort_mode != 0 && n > 1);
-    if (sorted) {
-        g_keys.set_size_uninit(n);
-        const Particle* const parts = ps->particles.data();
-        switch (r->sort_mode) {
-            case 1:  // Distance: far first (-dist^2 has exact same order as -length without sqrt)
-                for (size_t i = 0; i < n; i++) {
-                    const Vector3 d = f.to_world(parts[i].position) - cam.pos;
-                    g_keys[i] = {-(d.x * d.x + d.y * d.y + d.z * d.z), uint32_t(i)};
-                }
-                break;
-            case 2:  // OldestInFront: oldest last
-                for (size_t i = 0; i < n; i++) g_keys[i] = {parts[i].start_lifetime - parts[i].lifetime, uint32_t(i)};
-                break;
-            case 3:  // YoungestInFront: youngest last
-                for (size_t i = 0; i < n; i++) g_keys[i] = {parts[i].lifetime - parts[i].start_lifetime, uint32_t(i)};
-                break;
-            default:  // Depth: far first
-                for (size_t i = 0; i < n; i++)
-                    g_keys[i] = {-dot(f.to_world(parts[i].position) - cam.pos, cam.forward), uint32_t(i)};
-                break;
-        }
-        // The index breaks ties, so std::sort is stable here without std::stable_sort's buffer.
-        std::sort(g_keys.data(), g_keys.data() + n);
-    }
+    const bool cull = (frustum != nullptr && frustum->valid);
 
     // Texture sheet.
     const TextureSheetModule& ts = c.texture_sheet.get();
@@ -806,7 +897,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const ColorBySpeedModule& col_speed = c.color_by_speed.get();
     const SizeModule& size_mod = c.size.get();
     const SizeBySpeedModule& size_speed = c.size_by_speed.get();
-    const float abs_scx = std::fabs(f.scale.x), abs_scy = std::fabs(f.scale.y);
+    const float abs_scx = std::fabs(f.scale.x), abs_scy = std::fabs(f.scale.y), abs_scz = std::fabs(f.scale.z);
 
     const bool col_mod_const = col_mod.enabled && col_mod.gradient.mode == kColor;
     const bool col_mod_grad = col_mod.enabled && col_mod.gradient.mode == kGradient;
@@ -821,8 +912,10 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const bool size_speed_x_rand = size_speed.enabled && size_speed.x.needs_random();
     const bool size_speed_y_rand = size_speed.enabled && size_speed.separate_axes && size_speed.y.needs_random();
 
-    const bool need_wvel = (r->render_mode == 1);
-    const bool need_speed = col_speed.enabled || size_speed.enabled || (sheet && frames > 1 && ts.time_mode == 1);
+    const bool stretched = (r->render_mode == 1);
+    const bool need_wvel = stretched;
+    const bool need_speed = col_speed.enabled || size_speed.enabled || (cull && stretched) ||
+                            (sheet && frames > 1 && ts.time_mode == 1);
     const bool need_t =
         (col_mod.enabled && (col_mod.gradient.mode == kGradient || col_mod.gradient.mode == kTwoGradients)) ||
         (size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()))) ||
@@ -836,12 +929,158 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const bool ortho_has_hi = cam.ortho && ortho_vh > 0.0f && r->max_particle_size > 0.0f;
     const bool ortho_has_lo = cam.ortho && ortho_vh > 0.0f && r->min_particle_size > 0.0f;
 
+    // Conservative per-particle bounding radius factors covering pivot, sprite-sheet pivots,
+    // stretched velocity/length scale, rotation, and mesh vertex extents.
+    float pivot_reach_x = std::fabs(r->pivot.x);
+    float pivot_reach_y = std::fabs(r->pivot.y);
+    if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
+        pivot_reach_x = std::max(pivot_reach_x, std::max(std::fabs(r->pivot.x - (ts.cache_min_px - 0.5f)),
+                                                         std::fabs(r->pivot.x - (ts.cache_max_px - 0.5f))));
+        pivot_reach_y = std::max(pivot_reach_y, std::max(std::fabs(r->pivot.y - (ts.cache_min_py - 0.5f)),
+                                                         std::fabs(r->pivot.y - (ts.cache_max_py - 0.5f))));
+    }
+    const float cull_reach_x = (mt ? mt->max_abs_x : 0.5f) + pivot_reach_x;
+    const float cull_reach_y = (mt ? mt->max_abs_y : 0.5f) + pivot_reach_y;
+    const float abs_len_scale = std::fabs(r->length_scale);
+    const float abs_vel_scale = std::fabs(r->velocity_scale);
+
+    auto cull_radius = [&](const Particle& p, float sx, float sy, float speed) -> float {
+        const float asx = std::fabs(sx);
+        const float asy = std::fabs(sy);
+        if (stretched) {
+            const float hx = 0.5f * (asx * abs_len_scale + speed * abs_vel_scale);
+            const float hy = 0.5f * asy;
+            return (hx + hy) * 1.001f;
+        }
+        if (mt) {
+            const float hx = asx * cull_reach_x;
+            const float hy = asy * cull_reach_y;
+            const float hz = mt->has_z ? (c.main.size3d ? std::fabs(p.start_size.z) * abs_scz : asx) * mt->max_abs_z
+                                       : 0.0f;
+            return (hx + hy + hz) * 1.001f;
+        }
+        return (asx * cull_reach_x + asy * cull_reach_y) * 1.001f;
+    };
+
+    bool culled_any = false;
+    uint64_t cull_tested = 0;
+    uint64_t cull_culled = 0;
+    size_t loop_count = n;
+    const Particle* const particles = ps->particles.data();
+
+    if (sorted) {
+        g_keys.set_size_uninit(n);
+        size_t kept = 0;
+        const bool sort_need_t = cull && size_mod.enabled &&
+                                 (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()));
+        const bool sort_need_speed = cull && (size_speed.enabled || stretched);
+        for (size_t i = 0; i < n; i++) {
+            const Particle& p = particles[i];
+            const Vector3 wp = f.to_world(p.position);
+            if (cull) {
+                const float pt = (sort_need_t && p.start_lifetime > 0.0f)
+                                     ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f)
+                                     : 0.0f;
+                const uint32_t ps_seed = p.seed;
+                float speed = 0.0f;
+                if (sort_need_speed) speed = length(f.vector_to_world(p.velocity + p.animated_velocity));
+                float sx = p.start_size.x, sy = c.main.size3d ? p.start_size.y : p.start_size.x;
+                if (size_mod.enabled) {
+                    const float mx = size_mod.x.eval(pt, size_mod_x_rand ? rand01(ps_seed, kSaltSizeX) : 0.0f);
+                    sx *= mx;
+                    sy *= size_mod.separate_axes
+                              ? size_mod.y.eval(pt, size_mod_y_rand ? rand01(ps_seed, kSaltSizeY) : 0.0f)
+                              : mx;
+                }
+                if (size_speed.enabled) {
+                    const float fr = speed_fraction(speed, size_speed.range);
+                    const float mx =
+                        size_speed.x.eval(fr, size_speed_x_rand ? rand01(ps_seed, kSaltSizeSpeedX) : 0.0f);
+                    sx *= mx;
+                    sy *= size_speed.separate_axes
+                              ? size_speed.y.eval(fr, size_speed_y_rand ? rand01(ps_seed, kSaltSizeSpeedY) : 0.0f)
+                              : mx;
+                }
+                sx *= abs_scx;
+                sy *= abs_scy;
+                if (!(sx > 0.0f) && !(sy > 0.0f)) continue;
+                if (has_minmax) {
+                    if (cam.ortho) {
+                        const float m = std::max(sx, sy);
+                        if (m > 0.0f) {
+                            if (ortho_has_hi && m > ortho_hi) {
+                                const float inv = ortho_hi / m;
+                                sx *= inv;
+                                sy *= inv;
+                            } else if (ortho_has_lo && m < ortho_lo) {
+                                const float inv = ortho_lo / m;
+                                sx *= inv;
+                                sy *= inv;
+                            }
+                        }
+                    } else {
+                        const float vh = 2.0f * std::max(0.0f, dot(wp - cam.pos, cam.forward)) * cam.tan_half_fov;
+                        if (vh > 0.0f) {
+                            const float hi = r->max_particle_size * vh;
+                            const float lo = r->min_particle_size * vh;
+                            const float m = std::max(sx, sy);
+                            if (r->max_particle_size > 0.0f && m > hi && m > 0.0f) {
+                                const float inv = hi / m;
+                                sx *= inv;
+                                sy *= inv;
+                            } else if (m < lo && m > 0.0f) {
+                                const float inv = lo / m;
+                                sx *= inv;
+                                sy *= inv;
+                            }
+                        }
+                    }
+                }
+                ++cull_tested;
+                if (!frustum->intersects_sphere(wp, cull_radius(p, sx, sy, speed))) {
+                    ++cull_culled;
+                    culled_any = true;
+                    continue;
+                }
+            }
+            float key = 0.0f;
+            switch (r->sort_mode) {
+                case 1: {  // Distance: far first (-dist^2 has exact same order as -length without sqrt)
+                    const Vector3 d = wp - cam.pos;
+                    key = -(d.x * d.x + d.y * d.y + d.z * d.z);
+                    break;
+                }
+                case 2:  // OldestInFront: oldest last
+                    key = p.start_lifetime - p.lifetime;
+                    break;
+                case 3:  // YoungestInFront: youngest last
+                    key = p.lifetime - p.start_lifetime;
+                    break;
+                default:  // Depth: far first
+                    key = -dot(wp - cam.pos, cam.forward);
+                    break;
+            }
+            g_keys[kept++] = {key, uint32_t(i)};
+        }
+        // The index breaks ties, so std::sort is stable here without std::stable_sort's buffer.
+        if (kept > 1) std::sort(g_keys.data(), g_keys.data() + kept);
+        loop_count = kept;
+        if (loop_count == 0) {
+            if (cull_tested) {
+                g_cull_stats.tested += cull_tested;
+                g_cull_stats.culled += cull_culled;
+            }
+            if (out_culled_any) *out_culled_any = culled_any;
+            if (out_ortho_bounds) *out_ortho_bounds = OrthoSizeBounds{};
+            return first_sprite;
+        }
+    }
+
     const bool flip_x_on = r->flip.x > 0.0f;
     const bool flip_y_on = r->flip.y > 0.0f;
     const bool sheet_flip_u = sheet && ts.flip_u > 0.0f;
     const bool sheet_flip_v = sheet && ts.flip_v > 0.0f;
     const bool any_flip = flip_x_on || flip_y_on || sheet_flip_u || sheet_flip_v;
-    const bool stretched = (r->render_mode == 1);
     const bool per_particle_facing = (!stretched && r->render_mode == 0 && r->render_alignment == 3 && !cam.ortho);
 
     // Hoist billboard basis when invariant across particles in the system.
@@ -878,14 +1117,14 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
 
     const size_t base_verts = out_verts.size();
     const size_t verts_per = mt ? mt->nv() : 4;
-    out_verts.set_size_uninit(base_verts + n * verts_per);
+    out_verts.set_size_uninit(base_verts + loop_count * verts_per);
     VertT* dst = out_verts.data() + base_verts;
 
     float min_raw_size = std::numeric_limits<float>::infinity();
     float max_raw_size = 0.0f;
     bool clamped_any = false;
-    const Particle* const particles = ps->particles.data();
-    for (size_t k = 0; k < n; k++) {
+    const bool cull_in_loop = cull && !sorted;
+    for (size_t k = 0; k < loop_count; k++) {
         const Particle& p = particles[sorted ? g_keys[k].second : uint32_t(k)];
         const float t = need_t ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f) : 0.0f;
         const uint32_t s = p.seed;
@@ -952,6 +1191,14 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                         sy *= inv;
                     }
                 }
+            }
+        }
+        if (cull_in_loop) {
+            ++cull_tested;
+            if (!frustum->intersects_sphere(wp, cull_radius(p, sx, sy, speed))) {
+                ++cull_culled;
+                culled_any = true;
+                continue;
             }
         }
 
@@ -1167,6 +1414,11 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         dst[3] = {c_p_ax - ay, out_col, {u1, v0}};
         dst += 4;
     }
+    if (cull_tested) {
+        g_cull_stats.tested += cull_tested;
+        g_cull_stats.culled += cull_culled;
+    }
+    if (out_culled_any) *out_culled_any = culled_any;
     if (out_ortho_bounds) {
         out_ortho_bounds->clamped_any = clamped_any;
         out_ortho_bounds->min_raw_size = min_raw_size;
@@ -1410,6 +1662,8 @@ struct CachedRendererGeom {
     CameraBasis cam;
     uint8_t cam_deps = 0;
     OrthoSizeBounds ortho_bounds;
+    bool culled_any = false;
+    ParticleFrustum frustum;
 
     gfx::Buffer* vb = nullptr;
     uint32_t vb_off = 0;
@@ -1423,7 +1677,12 @@ struct CachedRendererGeom {
     render::Texture* override_tex = nullptr;
 };
 
-bool same_camera_for_entry(const CachedRendererGeom& e, const CameraBasis& cam) {
+bool same_camera_for_entry(const CachedRendererGeom& e, const CameraBasis& cam, const ParticleFrustum& frustum) {
+    // If the cached vertex span dropped off-screen particles for the producing camera, another camera can
+    // reuse it only when its clip frustum is identical (otherwise particles visible in the second camera
+    // would be missing). When no particle was culled, all particles are present and frustum differences
+    // remain safely reusable across cameras.
+    if (e.culled_any && !(e.frustum == frustum)) return false;
     const uint8_t d = e.cam_deps;
     if ((d & kCamOrthoFlag) && e.cam.ortho != cam.ortho) return false;
     if ((d & kCamRight) && !same_v3(e.cam.right, cam.right)) return false;
@@ -1503,7 +1762,7 @@ inline uint64_t current_sprite_sheet_ver(const ParticleSystem* ps) {
 
 const CachedRendererGeom* lookup_valid_entry(const ParticleSystemRenderer* r, const ParticleSystem* ps,
                                              const Frame& f, const MeshTemplate* mt, const CameraBasis& cam,
-                                             bool packed_color, bool is_mesh) {
+                                             const ParticleFrustum& frustum, bool packed_color, bool is_mesh) {
     const CachedRendererGeom* e = g_geom_cache.find(r);
     if (!e) return nullptr;
     if (e->ps != ps || e->ps_id != ps->instance_id || e->config_ptr != ps->config.get() ||
@@ -1516,16 +1775,16 @@ const CachedRendererGeom* lookup_valid_entry(const ParticleSystemRenderer* r, co
     if (e->sprite_sheet_ver != current_sprite_sheet_ver(ps)) return nullptr;
     if (!renderer_matches_props(r, mt, e->rprops)) return nullptr;
     if (!frame_matches_key(r, f, e->frame)) return nullptr;
-    if (!same_camera_for_entry(*e, cam)) return nullptr;
+    if (!same_camera_for_entry(*e, cam, frustum)) return nullptr;
     return e;
 }
 
 void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, const ParticleSystem* ps,
                       const Frame& f, const MeshTemplate* mt, const CameraBasis& cam, uint8_t cam_deps,
-                      const OrthoSizeBounds& ortho_bounds, uint64_t sprite_sheet_ver, gfx::Buffer* vb,
-                      uint32_t vb_off, uint32_t draw_count, uint32_t mesh_drawn, gfx::Buffer* ib,
-                      uint32_t ib_first_index, uint64_t ib_epoch, bool packed_color, bool is_mesh,
-                      render::Texture* override_tex) {
+                      const OrthoSizeBounds& ortho_bounds, bool culled_any, const ParticleFrustum& frustum,
+                      uint64_t sprite_sheet_ver, gfx::Buffer* vb, uint32_t vb_off, uint32_t draw_count,
+                      uint32_t mesh_drawn, gfx::Buffer* ib, uint32_t ib_first_index, uint64_t ib_epoch,
+                      bool packed_color, bool is_mesh, render::Texture* override_tex) {
     e.ps = ps;
     e.ps_id = ps->instance_id;
     e.config_ptr = ps->config.get();
@@ -1538,6 +1797,8 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
     e.cam = cam;
     e.cam_deps = cam_deps;
     e.ortho_bounds = ortho_bounds;
+    e.culled_any = culled_any;
+    e.frustum = frustum;
     e.vb = vb;
     e.vb_off = vb_off;
     e.draw_count = draw_count;
@@ -1554,7 +1815,8 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
 // first ones in draw order; a mesh of 4 vertices reaches 16,383, as quads do).
 template <typename VertT>
 void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
-                              const Frame& f, const CameraBasis& cam, const MeshTemplate& mt, ScratchBuf<VertT>& verts) {
+                              const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
+                              const MeshTemplate& mt, ScratchBuf<VertT>& verts) {
     constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
     const size_t nv = mt.nv();
     const size_t max_particles = std::min<size_t>(kMaxBatchQuads * 4 / nv, ps->particles.size());
@@ -1564,7 +1826,7 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
     gfx::Device* dev = render::device();
     if (use_cache && dev) {
         g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
-        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, &mt, cam, kPacked, true)) {
+        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, &mt, cam, frustum, kPacked, true)) {
             ++g_mc_stats.hits;
             if (hit->draw_count > 0) {
                 g_mc_stats.mesh_particles_saved += hit->mesh_drawn;
@@ -1577,7 +1839,9 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
     }
 
     verts.clear();
-    const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, max_particles, verts, &mt);
+    bool culled_any = false;
+    const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, max_particles, verts, &mt, nullptr,
+                                                           frustum.valid ? &frustum : nullptr, &culled_any);
     const size_t drawn = verts.size() / nv;
     render::Texture* override_tex =
         (first_sprite && first_sprite->texture && !first_sprite->texture->is_destroyed()) ? first_sprite->texture
@@ -1587,8 +1851,8 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
             g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
             if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
                 fill_cache_entry(*slot, r, ps, f, &mt, cam, compute_cam_deps(r, max_particles, true, cam.ortho),
-                                 OrthoSizeBounds{}, current_sprite_sheet_ver(ps), nullptr, 0, 0, 0, nullptr, 0, 0,
-                                 kPacked, true, override_tex);
+                                 OrthoSizeBounds{}, culled_any, frustum, current_sprite_sheet_ver(ps), nullptr, 0, 0, 0,
+                                 nullptr, 0, 0, kPacked, true, override_tex);
             }
         }
         return;
@@ -1613,7 +1877,7 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
         g_geom_cache.sync(dev, post_vb_epoch);
         if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
             fill_cache_entry(*slot, r, ps, f, &mt, cam, compute_cam_deps(r, max_particles, true, cam.ortho),
-                             OrthoSizeBounds{}, current_sprite_sheet_ver(ps), vb, vb_off,
+                             OrthoSizeBounds{}, culled_any, frustum, current_sprite_sheet_ver(ps), vb, vb_off,
                              uint32_t(g_mesh_indices.size()), uint32_t(drawn), ib, first_index, post_ib_epoch, kPacked,
                              true, override_tex);
         }
@@ -1621,16 +1885,16 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
 }
 
 void draw_mesh_particles(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
-                         const Frame& f, const CameraBasis& cam, bool use_u8) {
+                         const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum, bool use_u8) {
     const MeshTemplate* mt = mesh_template(r);
     if (!mt) return;  // no mesh, or one that can't be drawn (logged once): Unity draws nothing without a mesh
-    if (use_u8) draw_mesh_particles_impl(r, ps, mat, f, cam, *mt, g_verts24);
-    else draw_mesh_particles_impl(r, ps, mat, f, cam, *mt, g_verts);
+    if (use_u8) draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, g_verts24);
+    else draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, g_verts);
 }
 
 template <typename VertT>
 void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t count, const ParticleBatchKey& k0,
-                              const CameraBasis& cam, ScratchBuf<VertT>& verts) {
+                              const CameraBasis& cam, const ParticleFrustum& frustum, ScratchBuf<VertT>& verts) {
     constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
     constexpr uint32_t kStride = uint32_t(sizeof(VertT));
     const bool use_cache = multicam_cache_enabled();
@@ -1643,6 +1907,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
         RenderFrameKey fkey;
         uint8_t cam_deps;
         OrthoSizeBounds ortho_bounds;
+        bool culled_any;
         uint64_t sprite_sheet_ver;
         uint32_t rel_quad_off;
         uint32_t quads;
@@ -1683,6 +1948,8 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                             slot->cam = cam;
                             slot->cam_deps = pe.cam_deps;
                             slot->ortho_bounds = pe.ortho_bounds;
+                            slot->culled_any = pe.culled_any;
+                            slot->frustum = frustum;
                             slot->vb = vb;
                             slot->vb_off = vb_off + pe.rel_quad_off * 4u * kStride;
                             slot->draw_count = pe.quads;
@@ -1714,6 +1981,8 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                     slot->cam = cam;
                     slot->cam_deps = pe.cam_deps;
                     slot->ortho_bounds = pe.ortho_bounds;
+                    slot->culled_any = pe.culled_any;
+                    slot->frustum = frustum;
                     slot->vb = nullptr;
                     slot->vb_off = 0;
                     slot->draw_count = 0;
@@ -1744,7 +2013,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
             continue;
         }
         if (use_cache) {
-            if (const CachedRendererGeom* first_hit = lookup_valid_entry(r, ps, f, nullptr, cam, kPacked, false)) {
+            if (const CachedRendererGeom* first_hit = lookup_valid_entry(r, ps, f, nullptr, cam, frustum, kPacked, false)) {
                 gfx::Buffer* run_vb = first_hit->draw_count > 0 ? first_hit->vb : nullptr;
                 uint32_t run_vb_off = first_hit->draw_count > 0 ? first_hit->vb_off : 0u;
                 uint32_t run_quads = first_hit->draw_count;
@@ -1762,7 +2031,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                         ++j;
                         continue;
                     }
-                    const CachedRendererGeom* hj = lookup_valid_entry(rj, psj, fj, nullptr, cam, kPacked, false);
+                    const CachedRendererGeom* hj = lookup_valid_entry(rj, psj, fj, nullptr, cam, frustum, kPacked, false);
                     if (!hj) break;
                     if (hj->draw_count > 0) {
                         if (!run_vb) {
@@ -1816,7 +2085,9 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
         if (verts.size() / 4 + n > kMaxBatchQuads && !verts.empty()) flush_pending();
         const uint32_t rel_quad_off = uint32_t(verts.size() / 4);
         OrthoSizeBounds ob;
-        const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, n, verts, nullptr, use_cache ? &ob : nullptr);
+        bool culled_any = false;
+        const render::Sprite* first_sprite = append_quads_impl(r, ps, f, cam, n, verts, nullptr, use_cache ? &ob : nullptr,
+                                                               frustum.valid ? &frustum : nullptr, &culled_any);
         const uint32_t added_quads = uint32_t(verts.size() / 4) - rel_quad_off;
         if (use_cache) {
             ++g_mc_stats.misses;
@@ -1830,6 +2101,7 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
             fill_frame_key(r, f, pe.fkey);
             pe.cam_deps = compute_cam_deps(r, n, false, cam.ortho);
             pe.ortho_bounds = ob;
+            pe.culled_any = culled_any;
             pe.sprite_sheet_ver = current_sprite_sheet_ver(ps);
             pe.rel_quad_off = rel_quad_off;
             pe.quads = added_quads;
@@ -1844,6 +2116,10 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
 
 MulticamCacheStats multicam_cache_stats() { return g_mc_stats; }
 void reset_multicam_cache_stats() { g_mc_stats = MulticamCacheStats{}; }
+
+ParticleCullStats particle_cull_stats() { return g_cull_stats; }
+void reset_particle_cull_stats() { g_cull_stats = ParticleCullStats{}; }
+void set_particle_frustum_cull_for_test(int mode) { g_particle_frustum_cull_override = mode; }
 
 ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r) {
     ParticleBatchKey k;
@@ -1879,10 +2155,12 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     if (!render::material_has_drawable_pass(mat, true)) return;
     Frame f;
     if (!make_render_frame(ps, r->render_alignment, f)) return;
-    const CameraBasis cam = camera_basis(render::current_camera());
+    const Camera* cur_cam = render::current_camera();
+    const CameraBasis cam = camera_basis(cur_cam);
+    const ParticleFrustum frustum = ParticleFrustum::from_camera(cur_cam);
     const bool use_u8 = system_uses_unorm8_color(ps->cfg());
     if (r->render_mode == 4) {
-        draw_mesh_particles(r, ps, mat, f, cam, use_u8);
+        draw_mesh_particles(r, ps, mat, f, cam, frustum, use_u8);
         return;
     }
 
@@ -1890,7 +2168,7 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     gfx::Device* dev = render::device();
     if (use_cache && dev) {
         g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
-        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, nullptr, cam, use_u8, false)) {
+        if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, nullptr, cam, frustum, use_u8, false)) {
             ++g_mc_stats.hits;
             if (hit->draw_count > 0) {
                 gfx::Buffer* ib = nullptr;
@@ -1909,15 +2187,18 @@ void draw_renderer(const ParticleSystemRenderer* r) {
 
     const size_t n = std::min<size_t>(ps->particles.size(), kMaxBatchQuads);
     OrthoSizeBounds ob;
+    bool culled_any = false;
     const render::Sprite* first_sprite = nullptr;
     size_t quads = 0;
     if (use_u8) {
         g_verts24.clear();
-        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts24, nullptr, use_cache ? &ob : nullptr);
+        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts24, nullptr, use_cache ? &ob : nullptr,
+                                         frustum.valid ? &frustum : nullptr, &culled_any);
         quads = g_verts24.size() / 4;
     } else {
         g_verts.clear();
-        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts, nullptr, use_cache ? &ob : nullptr);
+        first_sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, g_verts, nullptr, use_cache ? &ob : nullptr,
+                                         frustum.valid ? &frustum : nullptr, &culled_any);
         quads = g_verts.size() / 4;
     }
     render::Texture* override_tex =
@@ -1928,8 +2209,8 @@ void draw_renderer(const ParticleSystemRenderer* r) {
             g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
             if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
                 fill_cache_entry(*slot, r, ps, f, nullptr, cam, compute_cam_deps(r, n, false, cam.ortho), ob,
-                                 current_sprite_sheet_ver(ps), nullptr, 0, 0, 0, nullptr, 0, 0, use_u8, false,
-                                 override_tex);
+                                 culled_any, frustum, current_sprite_sheet_ver(ps), nullptr, 0, 0, 0, nullptr, 0, 0,
+                                 use_u8, false, override_tex);
             }
         }
         return;
@@ -1952,9 +2233,9 @@ void draw_renderer(const ParticleSystemRenderer* r) {
         const uint64_t post_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
         g_geom_cache.sync(dev, post_vb_epoch);
         if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
-            fill_cache_entry(*slot, r, ps, f, nullptr, cam, compute_cam_deps(r, n, false, cam.ortho), ob,
-                             current_sprite_sheet_ver(ps), vb, vb_off, uint32_t(quads), 0, nullptr, 0, 0, use_u8, false,
-                             override_tex);
+            fill_cache_entry(*slot, r, ps, f, nullptr, cam, compute_cam_deps(r, n, false, cam.ortho), ob, culled_any,
+                             frustum, current_sprite_sheet_ver(ps), vb, vb_off, uint32_t(quads), 0, nullptr, 0, 0,
+                             use_u8, false, override_tex);
         }
     }
 }
@@ -1971,7 +2252,9 @@ void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count
         for (size_t i = 0; i < count; i++) draw_renderer(list[i]);
         return;
     }
-    const CameraBasis cam = camera_basis(render::current_camera());
+    const Camera* cur_cam = render::current_camera();
+    const CameraBasis cam = camera_basis(cur_cam);
+    const ParticleFrustum frustum = ParticleFrustum::from_camera(cur_cam);
     bool all_u8 = true;
     for (size_t i = 0; i < count; i++) {
         const ParticleSystem* ps = system_of(list[i]);
@@ -1980,8 +2263,8 @@ void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count
             break;
         }
     }
-    if (all_u8) draw_renderer_batch_impl(list, count, k0, cam, g_verts24);
-    else draw_renderer_batch_impl(list, count, k0, cam, g_verts);
+    if (all_u8) draw_renderer_batch_impl(list, count, k0, cam, frustum, g_verts24);
+    else draw_renderer_batch_impl(list, count, k0, cam, frustum, g_verts);
 }
 
 bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out) {
