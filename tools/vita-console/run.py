@@ -2461,7 +2461,8 @@ def main(argv=None):
     g.add_argument("--frames", type=int)
     g.add_argument("--env", action="append", default=[])
     g.add_argument("--arg", action="append", default=[],
-                   help="append one command-line argument to Environment.GetCommandLineArgs via run.txt")
+                   help="append one command-line argument to Environment.GetCommandLineArgs via run.txt "
+                        "(use --arg=-flag for values starting with '-')")
     g.add_argument("--input")
     g.add_argument("--calls", help="a RADICAL_TEST_CALLS file, put beside run.txt (needs a --vita-test-controls VPK; "
                    "saves go to the harness's sandbox)")
@@ -2494,7 +2495,8 @@ def main(argv=None):
     ab.add_argument("--env-a", action="append", default=[], help="env override for state A")
     ab.add_argument("--env-b", action="append", default=[], help="env override for state B")
     ab.add_argument("--arg", action="append", default=[],
-                    help="append one command-line argument to Environment.GetCommandLineArgs via run.txt")
+                    help="append one command-line argument to Environment.GetCommandLineArgs via run.txt "
+                         "(use --arg=-flag for values starting with '-')")
     ab.add_argument("--label-a", default="A")
     ab.add_argument("--label-b", default="B")
     ab.add_argument("--input")

@@ -353,6 +353,10 @@ radical::platform::Mutex g_mutex_mu;
 std::unordered_set<intptr_t> g_mutex_handles;
 intptr_t g_next_mutex_handle = 1;
 
+inline bool in_mutex_handle_range(intptr_t h) {
+    return h >= kMutexHandleBase && h < kDirHandleBase;
+}
+
 intptr_t alloc_mutex_handle() {
     std::lock_guard<radical::platform::Mutex> lk(g_mutex_mu);
     intptr_t h = kMutexHandleBase + (g_next_mutex_handle++);
@@ -656,10 +660,14 @@ struct WinFileStandardInfo {
 inline intptr_t fd_to_handle(int fd) { return (fd < 0) ? static_cast<intptr_t>(-1) : static_cast<intptr_t>(fd + 1); }
 inline int handle_to_fd(intptr_t h) { return (h <= 0) ? -1 : static_cast<int>(h - 1); }
 
-// The fd behind a file handle, or -1 (and the Win32 error set) for an invalid or directory handle.
+// The fd behind a file handle, or -1 (and the Win32 error set) for an invalid, mutex, or directory handle.
 int file_fd(intptr_t h) {
     if (is_dir_handle(h)) {
         set_win_err(kErrInvalidFunction);
+        return -1;
+    }
+    if (in_mutex_handle_range(h)) {
+        set_win_err(kErrInvalidHandle);
         return -1;
     }
     int fd = handle_to_fd(h);
@@ -678,7 +686,13 @@ uint32_t finish_iosb(void* io_status_block, uint32_t status, intptr_t informatio
 
 }  // namespace
 
+#ifdef RADICAL_WIN32_SHIM_HOST_TEST
+// Host unit tests compile this TU on Windows alongside kernel32; wrap the shims in a C++ namespace
+// instead of extern "C" so they can be called directly without colliding with kernel32.dll symbols.
+namespace radical_vita_shim_host_test {
+#else
 extern "C" {
+#endif
 
 int32_t GetLastError() { return static_cast<int32_t>(g_last_error); }
 
@@ -970,8 +984,11 @@ int32_t CloseHandle(intptr_t handle) {
         set_win_err(kErrSuccess);
         return 1;
     }
-    if (is_mutex_handle(handle)) {
-        close_mutex_handle(handle);
+    if (in_mutex_handle_range(handle)) {
+        if (!close_mutex_handle(handle)) {
+            set_win_err(kErrInvalidHandle);
+            return 0;
+        }
         set_win_err(kErrSuccess);
         return 1;
     }
@@ -1127,7 +1144,7 @@ int32_t DeleteFileW(void* file_name) {
 
 int32_t GetFileType(intptr_t handle) {
     // Win32 reports FILE_TYPE_DISK for directory handles too.
-    if (!is_dir_handle(handle) && handle_to_fd(handle) < 0) {
+    if (in_mutex_handle_range(handle) || (!is_dir_handle(handle) && handle_to_fd(handle) < 0)) {
         set_win_err(kErrInvalidHandle);
         return 0;
     }
@@ -1141,7 +1158,8 @@ int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* 
         return 0;
     }
     if (info_class != 1 /* FileStandardInfo */) {
-        set_win_err(is_dir_handle(handle) || handle_to_fd(handle) >= 0 ? kErrNotSupported : kErrInvalidHandle);
+        const bool valid_file_or_dir = !in_mutex_handle_range(handle) && (is_dir_handle(handle) || handle_to_fd(handle) >= 0);
+        set_win_err(valid_file_or_dir ? kErrNotSupported : kErrInvalidHandle);
         return 0;
     }
     if (buf_size < sizeof(WinFileStandardInfo)) {
@@ -1221,7 +1239,8 @@ int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* in
 
 int32_t NtQueryInformationFile(intptr_t handle, void* io_status, void* file_info, uint32_t length,
                                uint32_t info_class) {
-    if (!is_dir_handle(handle) && handle_to_fd(handle) < 0) return static_cast<int32_t>(kStatusInvalidHandle);
+    if (in_mutex_handle_range(handle) || (!is_dir_handle(handle) && handle_to_fd(handle) < 0))
+        return static_cast<int32_t>(kStatusInvalidHandle);
     if (io_status) std::memset(io_status, 0, sizeof(WinIoStatusBlock));
     if (info_class == 16 /* FileModeInformation */ && file_info && length >= 4) {
         *static_cast<uint32_t*>(file_info) = 0x20u;  // FILE_SYNCHRONOUS_IO_NONALERT
@@ -1829,6 +1848,8 @@ void* GetCommandLineW() {
     return const_cast<uint16_t*>(kDefaultCmdLine);
 }
 
+// Non-waitable mutex stub: returns a distinct handle accepted by ReleaseMutex/CloseHandle, without
+// cross-process or WaitFor* synchronization.
 intptr_t CreateMutexExW(intptr_t mutex_attrs, void* name, uint32_t flags, uint32_t desired_access) {
     (void)mutex_attrs;
     (void)name;
@@ -1857,7 +1878,7 @@ uint32_t ExpandEnvironmentStringsW(void* src, void* dst, uint32_t dst_size) {
     while (s[len] != 0) ++len;
     const uint32_t needed = len + 1;
     if (dst && dst_size >= needed) {
-        std::memcpy(dst, s, static_cast<size_t>(needed) * sizeof(uint16_t));
+        std::memmove(dst, s, static_cast<size_t>(needed) * sizeof(uint16_t));
     } else if (dst && dst_size > 0) {
         static_cast<uint16_t*>(dst)[0] = 0;
     }
@@ -2113,4 +2134,8 @@ void radical_vita_stat_cache_commit_kind(uint64_t expected_gen, const char* path
     stat_cache_commit_kind(expected_gen, path, static_cast<CachedPathKind>(kind));
 }
 
+#ifdef RADICAL_WIN32_SHIM_HOST_TEST
+}  // namespace radical_vita_shim_host_test
+#else
 }  // extern "C"
+#endif

@@ -547,6 +547,12 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_library(radical_win32_shim_host_check OBJECT runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp)
   target_include_directories(radical_win32_shim_host_check PRIVATE runtime/dn2cpp)
   target_compile_options(radical_win32_shim_host_check PRIVATE -Wall -Wextra -Wno-unused-function)
+  radical_add_test(win32_vita_shim
+    SOURCES tests/dn2cpp/win32_vita_shim_test.cpp runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp
+    LIBS radical_native_thread)
+  target_compile_definitions(radical_win32_vita_shim_test PRIVATE RADICAL_WIN32_SHIM_HOST_TEST)
+  target_include_directories(radical_win32_vita_shim_test PRIVATE runtime/dn2cpp)
+  target_compile_options(radical_win32_vita_shim_test PRIVATE -Wno-unused-function)
   radical_add_test(log SOURCES tests/core/log_test.cpp runtime/core/log.cpp LIBS radical_native_thread BUILD_DIR)
   radical_add_test(profile_frame
     SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp

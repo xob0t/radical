@@ -215,17 +215,37 @@ std::string trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+bool read_full_line(std::FILE* f, std::string& out) {
+    out.clear();
+    char buf[1024];
+    bool any = false;
+    while (std::fgets(buf, sizeof buf, f)) {
+        any = true;
+        out.append(buf);
+        if (!out.empty() && out.back() == '\n') break;
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return any;
+}
+
 // "key value" lines into the config; returns false if the file isn't there. Errors go to the emulator's log, since
 // the log file can't be opened before the config names its folder.
 bool read_config(const char* path, Config& c, bool is_run_txt = false) {
     std::FILE* f = std::fopen(path, "r");
     if (!f) return false;
-    char line[1024];
-    while (std::fgets(line, sizeof line, f)) {
-        std::string l = trim(line);
-        if (l.empty() || l[0] == '#') continue;
-        size_t sp = l.find_first_of(" \t");
-        std::string key = l.substr(0, sp), value = sp == std::string::npos ? std::string() : trim(l.substr(sp));
+    std::string raw_line;
+    while (read_full_line(f, raw_line)) {
+        size_t start = raw_line.find_first_not_of(" \t");
+        if (start == std::string::npos || raw_line[start] == '#') continue;
+        size_t sp = raw_line.find_first_of(" \t", start);
+        std::string key = raw_line.substr(start, sp == std::string::npos ? std::string::npos : sp - start);
+        if (is_run_txt && key == "arg") {
+            // Preserve leading, interior, and trailing spaces inside the argument value: run.txt writes
+            // literally "arg <value>\n", so strip only the single separator after "arg".
+            c.args.push_back(sp == std::string::npos ? std::string() : raw_line.substr(sp + 1));
+            continue;
+        }
+        std::string value = sp == std::string::npos ? std::string() : trim(raw_line.substr(sp));
         if (key == "title_id") c.title_id = value;
         else if (key == "title") c.title = value;
         else if (key == "short_title") c.short_title = value;
@@ -247,7 +267,6 @@ bool read_config(const char* path, Config& c, bool is_run_txt = false) {
         else if (key == "frames") c.frames = std::atoi(value.c_str());
         else if (is_run_txt && key == "clear_saves") c.clear_saves = value == "1";
         else if (is_run_txt && key == "save_root") c.save_root = value;
-        else if (is_run_txt && key == "arg") c.args.push_back(value);
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
     }

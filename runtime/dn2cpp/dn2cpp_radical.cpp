@@ -2,6 +2,7 @@
 // Exports every symbol in runtime/scripting/il2cpp_api.h (RADICAL_IL2CPP_FUNCTIONS)
 // backed by dn2cpp's runtime, Boehm GC, and RadicalBackend metadata tables.
 #include "dn2cpp_radical.h"
+#include "win32_shim_logic.h"
 #include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
 
 #include <algorithm>
@@ -1128,35 +1129,7 @@ RADICAL_DN2CPP_EXPORT void il2cpp_set_commandline_arguments(int argc, const char
     (void)basedir;
     // Build a Windows CommandLineToArgvW-compatible UTF-16 command line so Environment.GetCommandLineArgs()
     // returns the host-configured arguments on targets without an OS command line (PS Vita).
-    std::string joined;
-    for (int i = 0; i < argc; ++i) {
-        if (i > 0) joined.push_back(' ');
-        const char* s = (argv && argv[i]) ? argv[i] : "";
-        const bool need_quotes = (*s == '\0') || (std::strpbrk(s, " \t\n\v\"") != nullptr);
-        if (!need_quotes) {
-            joined.append(s);
-            continue;
-        }
-        joined.push_back('"');
-        size_t backslashes = 0;
-        for (const char* p = s; *p; ++p) {
-            if (*p == '\\') {
-                ++backslashes;
-            } else if (*p == '"') {
-                joined.append(backslashes * 2 + 1, '\\');
-                joined.push_back('"');
-                backslashes = 0;
-            } else {
-                if (backslashes) {
-                    joined.append(backslashes, '\\');
-                    backslashes = 0;
-                }
-                joined.push_back(*p);
-            }
-        }
-        if (backslashes) joined.append(backslashes * 2, '\\');
-        joined.push_back('"');
-    }
+    const std::string joined = radical::win32shim::format_windows_command_line(argc, argv);
     std::vector<char16_t> u16 = utf8_to_utf16(joined.c_str(), joined.size());
     g_command_line_u16.clear();
     g_command_line_u16.reserve(u16.size() + 1);

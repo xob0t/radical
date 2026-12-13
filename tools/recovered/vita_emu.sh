@@ -185,6 +185,9 @@ for e in "${ENVS[@]}"; do
   case "$e" in RADICAL_RUN_ID=*|RADICAL_INPUT_SCRIPT=*|RADICAL_TEST_CALLS=*)
     echo "--env ${e%%=*} is this script's (see --input and --calls)" >&2; exit 2 ;; esac
 done
+for a in "${GAME_ARGS[@]}"; do
+  [[ "$a" != *$'\n'* && "$a" != *$'\r'* ]] || { echo "--arg cannot contain newlines" >&2; exit 2; }
+done
 if [ -z "$PROBES" ] && [ -z "$NO_SYSTEM_LANGUAGE" ]; then
   case "${SYSTEM_LANGUAGE,,}" in
     ""|none|system|off) SYSTEM_LANGUAGE="" ;;
@@ -331,7 +334,6 @@ if [ -z "$PROBES" ]; then
     RUNCFG+="env $e"$'\n'
   done
   for a in "${GAME_ARGS[@]}"; do
-    [[ "$a" != *$'\n'* && "$a" != *$'\r'* ]] || { echo "--arg cannot contain newlines" >&2; exit 2; }
     RUNCFG+="arg $a"$'\n'
   done
   [ -z "$INPUT" ] || RUNCFG+="env RADICAL_INPUT_SCRIPT=ux0:data/radical-game/$TITLE/input.txt"$'\n'

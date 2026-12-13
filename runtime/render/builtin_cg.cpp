@@ -463,9 +463,13 @@ uniform float4 _ScreenParams;
 uniform float4 unity_SHAr;
 uniform float4 unity_SHAg;
 uniform float4 unity_SHAb;
+#endif
+#ifdef HAS_unity_SHBr
 uniform float4 unity_SHBr;
 uniform float4 unity_SHBg;
 uniform float4 unity_SHBb;
+#endif
+#ifdef HAS_unity_SHC
 uniform float4 unity_SHC;
 #endif
 #if defined(VERTEXLIGHT_ON) && defined(HAS_unity_4LightPosX0)
@@ -544,13 +548,22 @@ void main(float3 position : POSITION,
     o_world_pos = w.xyz;
 #else
     float3 indirect = float3(0.0, 0.0, 0.0);
-#ifdef HAS_unity_SHAr
+#if defined(HAS_unity_SHAr) || defined(HAS_unity_SHBr) || defined(HAS_unity_SHC)
+    float3 sh_sum = float3(0.0, 0.0, 0.0);
+#if defined(HAS_unity_SHAr) || defined(HAS_unity_SHBr)
     float4 n4 = float4(wn, 1.0);
-    float3 x1 = float3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
+#endif
+#ifdef HAS_unity_SHAr
+    sh_sum += float3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
+#endif
+#ifdef HAS_unity_SHBr
     float4 vB = n4.xyzz * n4.yzzx;
-    float3 x2 = float3(dot(unity_SHBr, vB), dot(unity_SHBg, vB), dot(unity_SHBb, vB));
-    float3 x3 = unity_SHC.rgb * (wn.x * wn.x - wn.y * wn.y);
-    float3 sh_lin = max(x1 + x2 + x3, float3(0.0, 0.0, 0.0));
+    sh_sum += float3(dot(unity_SHBr, vB), dot(unity_SHBg, vB), dot(unity_SHBb, vB));
+#endif
+#ifdef HAS_unity_SHC
+    sh_sum += unity_SHC.rgb * (wn.x * wn.x - wn.y * wn.y);
+#endif
+    float3 sh_lin = max(sh_sum, float3(1e-6, 1e-6, 1e-6));
     indirect += max(1.055 * pow(sh_lin, float3(0.416666667, 0.416666667, 0.416666667)) - 0.055, float3(0.0, 0.0, 0.0));
 #endif
 #if defined(VERTEXLIGHT_ON) && defined(HAS_unity_4LightPosX0)
@@ -637,7 +650,7 @@ half4 main(float2 uv : TEXCOORD0,
     half3 albedo = c.rgb;
     half alpha = c.a;
 #endif
-    half3 wn = (half3)normalize(world_normal);
+    half3 wn = (half3)(world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12)));
 #ifndef RADICAL_DIFFUSE_ADD
     half ndotl = max(half(0.0), dot(wn, (half3)_WorldSpaceLightPos0.xyz));
     half3 lit = albedo * ((half3)_LightColor0.rgb * ndotl + indirect);
@@ -647,7 +660,8 @@ half4 main(float2 uv : TEXCOORD0,
     float3 to_light = _WorldSpaceLightPos0.xyz - world_pos;
     half3 ldir = (half3)(to_light * rsqrt(max(dot(to_light, to_light), 1e-12)));
 #else
-    half3 ldir = (half3)normalize(_WorldSpaceLightPos0.xyz);
+    half3 ldir = (half3)(_WorldSpaceLightPos0.xyz *
+                         rsqrt(max(dot(_WorldSpaceLightPos0.xyz, _WorldSpaceLightPos0.xyz), 1e-12)));
 #endif
 #if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
     float4 lc = RADICAL_WORLD_TO_LIGHT[0] * world_pos.x +
@@ -1006,6 +1020,9 @@ uniform float4 _Time;
 // The vertex program of all four TMP SDF shaders. RADICAL_TMP_TEXTURED (TextMeshPro/Distance Field and its SSD
 // variant) adds the face and outline textures' UV.
 const char* kTmpVertexBody = R"(
+#if defined(HAS_glstate_matrix_mvp) && defined(HAS_unity_ObjectToWorld)
+uniform float4 unity_ObjectToWorld[4];
+#endif
 #ifdef HAS_unity_WorldToObject
 uniform float4 unity_WorldToObject[4];
 #endif
@@ -1020,7 +1037,7 @@ uniform float3 _WorldSpaceCameraPos;
 float pixels_per_unit(float4 clip_pos, float3 vert, float3 normal, float glyph_scale) {
     float2 pixel = clip_pixel_size(clip_pos) / float2(_ScaleX, _ScaleY);
     float ppu = abs(glyph_scale) * _GradientScale * (1.0 + _Sharpness) / length(pixel);
-#if defined(HAS_glstate_matrix_projection) && defined(HAS_unity_WorldToObject) && defined(HAS__WorldSpaceCameraPos) && !defined(HAS_glstate_matrix_mvp)
+#if defined(HAS_glstate_matrix_projection) && defined(HAS_unity_WorldToObject) && defined(HAS__WorldSpaceCameraPos) && (!defined(HAS_glstate_matrix_mvp) || defined(HAS_unity_ObjectToWorld))
     if (glstate_matrix_projection[3].w == 0.0) {
         float3 world_normal = float3(dot(normal, unity_WorldToObject[0].xyz), dot(normal, unity_WorldToObject[1].xyz),
                                      dot(normal, unity_WorldToObject[2].xyz));
