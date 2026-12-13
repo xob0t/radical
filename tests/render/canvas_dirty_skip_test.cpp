@@ -281,22 +281,27 @@ int main() {
     expect(st.xform_gen_skips == 1, "static frame skips transform scan via global transform_change_generation");
     expect(st.rect_drive_fast_skips == 3, "static frame fast-skips all 3 prepare_canvases root RT drives");
 
-    // 3. Unrelated world Transform moves: global transform_gen ticks, yet HUD hits cache via per-node transform_version!
+    // 3. Unrelated world Transform moves: global transform_gen ticks, yet HUD skips the entire
+    //    cached transform array in O(1) via scoped Canvas::transform_gen (0 per-node checks)!
     enemy_t->set_local_position({42.0f, 3.0f, 0.0f});
     reset_canvas_cache_stats_for_test();
     draw_once();
     st = canvas_cache_stats_for_test();
     expect(st.hits == 1 && st.misses == 0, "unrelated enemy move keeps HUD cache valid");
-    expect(st.xform_version_skips >= 1, "HUD child transform skipped via transform_version compare");
+    expect(st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+           "unrelated enemy move skips HUD transform array walk in O(1)");
     expect(st.rect_drive_fast_skips == 3, "HUD root RT fast-skipped across all 3 passes despite enemy move");
 
-    // 4. Camera moves on Screen Space - Camera canvas: root RT moves with camera, yet CanvasDrawCache STILL HITS!
+    // 4. Camera moves on Screen Space - Camera canvas: root RT moves with camera, yet CanvasDrawCache STILL HITS
+    //    and skips walking child transforms in O(1) because root_rt is not in cache.transforms!
     cam_t->set_local_position({25.0f, 7.0f, -10.0f});
     reset_canvas_cache_stats_for_test();
     draw_once();
     st = canvas_cache_stats_for_test();
     expect(dev.draw_calls == 1 && dev.total_indices == 6, "camera move replays cached draw");
     expect(st.hits == 1 && st.misses == 0, "camera move on ScreenSpaceCamera canvas does NOT rebuild cache");
+    expect(st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+           "camera move on ScreenSpaceCamera canvas skips child transform walk in O(1)");
     expect(std::fabs(root_rt->position().x - 25.0f) < 1e-3f && std::fabs(root_rt->position().y - 7.0f) < 1e-3f,
            "ScreenSpaceCamera root RectTransform followed moved camera");
     expect(std::fabs(read_f32(dev.last_vs_cb, 12 * 4) - 25.0f) < 1e-3f,
@@ -362,21 +367,37 @@ int main() {
     expect(dev.total_indices == 6, "CanvasRenderer::clear returns to NoData");
 
     // 10. Animator Transform write (mark_transform_changed_from_animator) and RectTransform write update vertices!
-    draw_once();  // ensure valid cache
+    // Drain any miss-streak cooldown left by steps 5-9 so the cache is genuinely warm before testing in-place updates.
+    for (int i = 0; i < 6; ++i) {
+        reset_canvas_cache_stats_for_test();
+        draw_once();
+        if (canvas_cache_stats_for_test().hits > 0) break;
+    }
+    expect(canvas_cache_stats_for_test().hits == 1, "cache is warm before Animator/RectTransform write checks");
     const float vx_before = read_f32(dev.last_vb_bytes, 0);
     drawn.rt->anchored_position.x = 123.0f;
     drawn.rt->mark_transform_changed();
+    reset_canvas_cache_stats_for_test();
     draw_once();
+    st = canvas_cache_stats_for_test();
     const float vx_after_rt = read_f32(dev.last_vb_bytes, 0);
-    expect(std::fabs((vx_after_rt - vx_before) - 123.0f) < 1e-2f,
-           "RectTransform anchored_position write updates rendered vertices");
+    expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs((vx_after_rt - vx_before) - 123.0f) < 1e-2f,
+           "RectTransform anchored_position write wakes transform validation and updates rendered vertices");
 
     drawn.rt->local_scale = {2.0f, 2.0f, 1.0f};
     drawn.rt->mark_transform_changed_from_animator();
+    reset_canvas_cache_stats_for_test();
     draw_once();
+    st = canvas_cache_stats_for_test();
     const float vx_after_anim = read_f32(dev.last_vb_bytes, 0);
-    expect(std::fabs(vx_after_anim - vx_after_rt) > 1.0f,
-           "Animator mark_transform_changed_from_animator updates rendered vertices");
+    expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(vx_after_anim - vx_after_rt) > 1.0f,
+           "Animator mark_transform_changed_from_animator wakes transform validation and updates vertices");
+    enemy_t->set_local_position({99.0f, 1.0f, 0.0f});
+    reset_canvas_cache_stats_for_test();
+    draw_once();
+    st = canvas_cache_stats_for_test();
+    expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+           "following frame after Animator write returns to O(1) transform skip on unrelated world move");
 
     // 11. CanvasRenderer color mutation, mesh mutation, material swap, and SetActive invalidation.
     drawn.cr->color = {0.25f, 0.5f, 0.75f, 1.0f};
@@ -412,7 +433,289 @@ int main() {
     draw_once();
     expect(dev.draw_calls == 1 && dev.total_indices == 6, "SetActive(true) invalidates empty cache and restores draw");
 
-    // 13. RADICAL_CANVAS_CACHE=0 disables caching cleanly while drawing identically.
+    // 13. Scoped transform invalidation: sibling move, multi-canvas isolation, nested canvases,
+    //     reparenting, destroy, WorldSpace ancestor movement, and same-frame repeated rendering.
+    {
+        auto draw_canvas_only = [&](Canvas* cv, bool overlay) {
+            dev.draw_calls = 0;
+            dev.total_indices = 0;
+            set_render_matrices(Matrix4::identity(), Matrix4::ortho(-100, 100, -100, 100, -100, 100),
+                                Matrix4::identity());
+            draw_canvas_tree(cv, overlay, 0xffffffffu);
+        };
+
+        Material* mat3 = make_ui_material(dev);
+        // 13a. Sibling move in same canvas wakes transform walk (unchanged sibling still uses xform_version_skips),
+        //      while an independent second canvas stays on O(1) xform_gen_skips.
+        auto* cv1_go = new GameObject();
+        auto* cv1_rt = new RectTransform();
+        cv1_go->add_component(cv1_rt, false);
+        auto* cv1 = new Canvas();
+        cv1->render_mode = 0;
+        cv1_go->add_component(cv1, false);
+        UiNode c1_a = make_ui_node(cv1_rt, "C1_A", quad, mat1);
+        UiNode c1_b = make_ui_node(cv1_rt, "C1_B", quad, mat2);
+        (void)c1_a;
+
+        auto* cv2_go = new GameObject();
+        auto* cv2_rt = new RectTransform();
+        cv2_go->add_component(cv2_rt, false);
+        auto* cv2 = new Canvas();
+        cv2->render_mode = 0;
+        cv2_go->add_component(cv2, false);
+        UiNode c2_a = make_ui_node(cv2_rt, "C2_A", quad, mat1);
+        UiNode c2_b = make_ui_node(cv2_rt, "C2_B", quad, mat3);
+        (void)c2_a;
+
+        draw_canvas_only(cv1, true);
+        draw_canvas_only(cv2, true);
+
+        const float c1_b_vx0 = read_f32(dev.last_vb_bytes, 0);
+        (void)c1_b_vx0;
+        // Move only c1_b inside cv1: cv1 validates transforms (c1_a hits xform_version_skips), cv2 skips in O(1).
+        c1_b.rt->anchored_position.x = 77.0f;
+        c1_b.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        const float c1_b_vx1 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && st.xform_version_skips == 1,
+               "sibling move inside canvas wakes transform loop and skips unchanged sibling by version");
+        expect(std::fabs(c1_b_vx1 - 67.0f) < 1e-2f, "moved sibling renders updated vertex position");
+
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv2, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "transform change in canvas 1 does not force transform walk in unrelated canvas 2");
+
+        // 13b. Same-frame repeated rendering: 1st draw updates, 2nd draw skips in O(1), mid-frame move wakes 3rd draw.
+        c2_b.rt->anchored_position.x = 33.0f;
+        c2_b.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv2, true);
+        st = canvas_cache_stats_for_test();
+        const float c2_pass1 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(c2_pass1 - 23.0f) < 1e-2f,
+               "same-frame pass 1 after move updates vertices");
+
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv2, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "same-frame pass 2 without changes skips transform walk in O(1)");
+
+        c2_b.rt->anchored_position.x = 55.0f;
+        c2_b.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv2, true);
+        st = canvas_cache_stats_for_test();
+        const float c2_pass3 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(c2_pass3 - 45.0f) < 1e-2f,
+               "same-frame pass 3 after second move updates vertices again");
+
+        // 13c. Nested canvas (override_sorting=false and override_sorting=true) + same-frame override_sorting toggle.
+        auto* parent_go = new GameObject();
+        auto* parent_rt = new RectTransform();
+        parent_go->add_component(parent_rt, false);
+        auto* parent_cv = new Canvas();
+        parent_cv->render_mode = 0;
+        parent_go->add_component(parent_cv, false);
+        UiNode root_sib = make_ui_node(parent_rt, "RootSib", quad, mat1);
+
+        auto* holder_go = new GameObject();
+        auto* holder_rt = new RectTransform();
+        holder_go->add_component(holder_rt, false);
+        holder_rt->set_parent(parent_rt, false);
+
+        auto* sub_go = new GameObject();
+        auto* sub_rt = new RectTransform();
+        sub_go->add_component(sub_rt, false);
+        auto* sub_cv = new Canvas();
+        sub_cv->render_mode = 0;
+        sub_cv->override_sorting = false;
+        sub_go->add_component(sub_cv, false);
+        sub_rt->set_parent(holder_rt, false);
+        UiNode sub_child = make_ui_node(sub_rt, "SubChild", quad, mat2);
+
+        draw_canvas_only(parent_cv, true);
+        // Move sub_child while override_sorting=false.
+        sub_child.rt->anchored_position.x = 40.0f;
+        sub_child.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(read_f32(dev.last_vb_bytes, 0) - 30.0f) < 1e-2f,
+               "nested non-overrideSorting child move updates parent canvas vertices");
+
+        // Same-frame toggle override_sorting false->true->false around sub_child move must still update parent canvas!
+        sub_cv->override_sorting = true;
+        sub_child.rt->anchored_position.x = 60.0f;
+        sub_child.rt->mark_transform_changed();
+        sub_cv->override_sorting = false;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(read_f32(dev.last_vb_bytes, 0) - 50.0f) < 1e-2f,
+               "same-frame overrideSorting toggle cannot hide nested child move from parent canvas");
+
+        // Now enable override_sorting=true on sub_cv so sub_cv owns its own draw_cache.
+        sub_cv->override_sorting = true;
+        draw_canvas_only(parent_cv, true);
+        draw_canvas_only(sub_cv, true);
+
+        // Moving RootSib in parent_cv must NOT force sub_cv to walk its transforms.
+        root_sib.rt->anchored_position.x = 15.0f;
+        root_sib.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(sub_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "moving sibling in parent canvas does not wake overrideSorting nested canvas transform walk");
+
+        // Moving sub_child updates sub_cv vertices.
+        sub_child.rt->anchored_position.x = 80.0f;
+        sub_child.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(sub_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(read_f32(dev.last_vb_bytes, 0) - 70.0f) < 1e-2f,
+               "child move under overrideSorting nested canvas updates its vertices");
+
+        // Moving ancestor holder_rt above sub_cv updates sub_cv via start_to_canvas invalidation.
+        holder_rt->anchored_position.x = 20.0f;
+        holder_rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(sub_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && std::fabs(read_f32(dev.last_vb_bytes, 0) - 90.0f) < 1e-2f,
+               "moving ancestor above overrideSorting nested canvas invalidates start_to_canvas and updates vertices");
+
+        // 13d. Reparenting UI -> other Canvas, UI -> world (clears watch bit), world -> UI, and retire.
+        c2_b.rt->set_parent(cv1_rt, false);
+        draw_canvas_only(cv1, true);
+        draw_canvas_only(cv2, true);
+        c2_b.rt->anchored_position.x = 12.0f;
+        c2_b.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv2, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "moving node after reparenting out of canvas 2 does not wake canvas 2");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(read_f32(dev.last_vb_bytes, 0) - 2.0f) < 1e-2f,
+               "moving reparented node wakes new owning canvas 1 and updates vertices");
+
+        // Detach c2_b to world space: watch bit clears lazily and moving it in world does not wake cv1.
+        c2_b.rt->set_parent(nullptr, false);
+        draw_canvas_only(cv1, true);
+        expect(!c2_b.rt->ui_transform_watched, "detaching watched UI transform to world clears ui_transform_watched");
+        c2_b.rt->set_local_position({300.0f, 0.0f, 0.0f});
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "moving former UI node in world space keeps canvas 1 on O(1) skip");
+
+        // Re-attach c2_b to cv1: cache rebuilds and re-watches c2_b.
+        c2_b.rt->set_parent(cv1_rt, false);
+        draw_canvas_only(cv1, true);
+        expect(c2_b.rt->ui_transform_watched, "re-attaching node to canvas restores ui_transform_watched on build");
+        c2_b.rt->anchored_position.x = 44.0f;
+        c2_b.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(read_f32(dev.last_vb_bytes, 0) - 34.0f) < 1e-2f,
+               "re-attached UI node updates vertices on subsequent move");
+
+        // Retire watched UI node: invalidates cv1 via structure_gen and subsequent world move still O(1)-skips.
+        retire_object(c2_b.go);
+        retire_object(c2_b.rt);
+        retire_object(c2_b.cr);
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && dev.total_indices == 12,
+               "retiring watched UI node invalidates canvas cache and stops drawing it");
+        enemy_t->set_local_position({123.0f, 4.0f, 0.0f});
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(cv1, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "after retiring child, unrelated world move still O(1)-skips remaining transforms");
+
+        // 13e. WorldSpace canvas under a moving world ancestor updates canvas_to_world while skipping child walk.
+        auto* world_parent_go = new GameObject();
+        auto* world_parent_t = new Transform();
+        world_parent_go->add_component(world_parent_t, false);
+        auto* wcv_go = new GameObject();
+        auto* wcv_rt = new RectTransform();
+        wcv_go->add_component(wcv_rt, false);
+        auto* wcv = new Canvas();
+        wcv->render_mode = 2;  // WorldSpace
+        wcv_go->add_component(wcv, false);
+        wcv_rt->set_parent(world_parent_t, false);
+        UiNode wchild = make_ui_node(wcv_rt, "WorldUiChild", quad, mat1);
+        (void)wchild;
+
+        draw_canvas_only(wcv, false);
+        world_parent_t->set_local_position({50.0f, -12.0f, 0.0f});
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(wcv, false);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "moving ancestor above WorldSpace canvas skips child transform walk in O(1)");
+        expect(std::fabs(read_f32(dev.last_vs_cb, 12 * 4) - 50.0f) < 1e-3f &&
+                   std::fabs(read_f32(dev.last_vs_cb, 13 * 4) - (-12.0f)) < 1e-3f,
+               "WorldSpace canvas replay receives updated canvas_to_world from moved ancestor");
+
+        // 13f. Conservative fallback (notify_ui_transform_changed(nullptr)) forces a transform scan once,
+        //      then returns to O(1) skips on subsequent frames.
+        notify_ui_transform_changed(nullptr);
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(wcv, false);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && st.xform_version_skips >= 1,
+               "conservative global UI transform fallback forces transform validation scan");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(wcv, false);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "following frame after conservative fallback returns to O(1) transform skip");
+
+        // 13g. render_overlay_canvases() multi-canvas path: world move skips all overlays in O(1);
+        //      moving a child in cv1 wakes only cv1 while cv2 still skips its transform array.
+        parent_go->set_active_self(false);
+        cv1->sorting_order = 0;
+        cv2->sorting_order = 1;
+        render_overlay_canvases();
+        enemy_t->set_local_position({210.0f, 5.0f, 0.0f});
+        reset_canvas_cache_stats_for_test();
+        render_overlay_canvases();
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 2 && st.xform_gen_skips == 2 && st.xform_version_skips == 0,
+               "render_overlay_canvases skips all unchanged overlay transform arrays on unrelated world move");
+
+        c1_b.rt->anchored_position.x = 88.0f;
+        c1_b.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        render_overlay_canvases();
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 2 && st.xform_gen_skips == 1 && st.xform_version_skips == 1,
+               "render_overlay_canvases wakes only mutated cv1 while cv2 keeps O(1) transform skip");
+
+        retire_object(cv1);
+        retire_object(cv2);
+        retire_object(parent_cv);
+        retire_object(sub_cv);
+        retire_object(wcv);
+        flush_graveyard();
+    }
+
+    // 14. RADICAL_CANVAS_CACHE=0 disables caching cleanly while drawing identically.
     set_canvas_cache_for_test(0);
     reset_canvas_cache_stats_for_test();
     draw_once();

@@ -264,6 +264,10 @@ public:
     // True when more than one Animator (or a Timeline) has bound a skippable slot to this object,
     // so even an Animator's own write bumps the domain epoch to prevent cross-Animator stale skips.
     bool anim_shared : 1;
+    // True while this Transform is watched by a CanvasDrawCache::transforms array; checked by
+    // mark_transform_changed*() so unrelated world Transform writes skip UI transform notifications.
+    // Cleared lazily if notified while detached from any live Canvas ancestor.
+    bool ui_transform_watched : 1;
 
     bool is_destroyed() const { return destroyed; }
     bool is_component() const;
@@ -341,6 +345,13 @@ uint64_t bump_physics_transform_change_generation() noexcept;
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
+// Scoped transform invalidation for uGUI CanvasDrawCache::transforms: notifies the owning Canvas(es)
+// when a watched UI Transform changes, or bumps a global UI transform generation as a conservative
+// fallback when the owning Canvas cannot be determined. Unrelated world Transform writes bypass this.
+using UiTransformHook = bool (*)(Transform* t);
+void set_ui_transform_hook(UiTransformHook hook);
+uint64_t ui_transform_change_generation() noexcept;
+void notify_ui_transform_changed(Transform* t) noexcept;
 
 inline bool is_physics2d_component(ClassID id) noexcept {
     switch (id) {
@@ -381,11 +392,13 @@ public:
         transform_version = bump_transform_change_generation();
         if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) bump_physics_transform_change_generation();
+        if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
     }
     void mark_transform_changed_from_animator() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) bump_physics_transform_change_generation();
+        if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
     }
     void adjust_physics_subtree_count(int32_t delta) noexcept;
     void attach_parent_direct(Transform* new_parent) noexcept;

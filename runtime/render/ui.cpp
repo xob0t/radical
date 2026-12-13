@@ -382,6 +382,32 @@ bool on_ui_structure_changed_for_go(const GameObject* go) {
     return true;
 }
 
+bool on_ui_transform_changed(Transform* t) {
+    if (!t || t->is_destroyed()) return false;
+    bool found = false;
+    int depth = 0;
+    for (Transform* cur = t->parent; cur; cur = cur->parent) {
+        if (cur->is_destroyed() || ++depth > 256) return false;
+        const GameObject* go = cur->game_object;
+        if (!go) continue;
+        if (go->is_destroyed()) return false;
+        if (!go->has_activity_observer(GameObject::kObserverCanvas)) continue;
+        for (Component* c : go->components) {
+            if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas) {
+                static_cast<Canvas*>(c)->transform_gen++;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        // No live Canvas ancestor: `t` cannot belong to any valid CanvasDrawCache::transforms
+        // (reparenting, unlinking, or retiring any observed UI ancestor already bumped structure_gen).
+        // Clear the watch bit so objects detached into world space stop entering this hook.
+        t->ui_transform_watched = false;
+    }
+    return true;
+}
+
 void on_canvas_activity_changed(GameObject* go) {
     if (!go || !go->has_activity_observer(GameObject::kObserverCanvas)) return;
     for (Component* c : go->components) {
@@ -399,6 +425,7 @@ void ensure_canvas_hooks() {
         add_game_object_activity_hook(on_canvas_activity_changed);
         add_component_attach_hook(on_canvas_attached_or_unlinked);
         set_ui_structure_hook(on_ui_structure_changed_for_go);
+        set_ui_transform_hook(on_ui_transform_changed);
         for (Object* o : objects_of_class_raw(ClassID::Canvas)) {
             if (o) sync_canvas_enable_order(static_cast<Canvas*>(o));
         }
@@ -874,7 +901,8 @@ struct CanvasDrawCache {
     uint64_t structure_gen = 0;
     uint64_t root_structure_gen = 0;
     uint64_t global_kw_gen = 0;
-    uint64_t transform_gen = 0;
+    uint64_t ui_transform_gen = 0;
+    uint64_t canvas_transform_gen = 0;
     uint64_t tex_state_gen = 0;
     bool batching_on = true;
     bool is_overlay = false;
@@ -2178,10 +2206,12 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
     bool mutated = false;
     std::vector<const CanvasRenderer*> mutated_geom_crs;
 
-    const uint64_t cur_tgen = transform_change_generation();
+    const uint64_t cur_ui_tgen = ui_transform_change_generation();
+    const uint64_t cur_canvas_tgen = cache.owner ? cache.owner->transform_gen : 0;
     const size_t xform_n = cache.transforms.size();
     if (xform_n > 0) {
-        if (cache.transform_gen == cur_tgen) {
+        if (cache.owner && cache.ui_transform_gen == cur_ui_tgen &&
+            cache.canvas_transform_gen == cur_canvas_tgen) {
             g_canvas_cache_stats.xform_gen_skips++;
         } else {
             uint32_t dirty_until = 0;
@@ -2443,7 +2473,8 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         }
     }
 
-    cache.transform_gen = cur_tgen;
+    cache.ui_transform_gen = cur_ui_tgen;
+    cache.canvas_transform_gen = cur_canvas_tgen;
     cache.tex_state_gen = cur_tex_gen;
     if (mutated) {
         cache.build_serial = ++g_canvas_build_serial;
@@ -4190,7 +4221,8 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
                     build_cache->structure_gen = ui_structure_generation();
                     build_cache->root_structure_gen = root->structure_gen;
                     build_cache->global_kw_gen = global_keywords_generation();
-                    build_cache->transform_gen = transform_change_generation();
+                    build_cache->ui_transform_gen = ui_transform_change_generation();
+                    build_cache->canvas_transform_gen = canvas->transform_gen;
                     build_cache->tex_state_gen = texture_state_generation();
                     build_cache->batching_on = draw_batching_enabled();
                     build_cache->is_overlay = is_overlay;
@@ -4232,6 +4264,9 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
             if (track_miss) build_cache->miss_streak++;
             optimize_canvas_draws(*build_cache);
             link_updatable_draws(*build_cache);
+            for (const auto& wt : build_cache->transforms) {
+                if (wt.t && !wt.t->is_destroyed()) wt.t->ui_transform_watched = true;
+            }
             build_cache->build_serial = ++g_canvas_build_serial;
             build_cache->valid = true;
             build_cache->stable_frames = 1;

@@ -44,6 +44,10 @@ public:
     // Per-root-canvas structural generation for CanvasDrawCache invalidation so hierarchy/active edits
     // inside one canvas do not invalidate unrelated canvases.
     uint64_t structure_gen = 0;
+    // Per-canvas transform generation bumped when a watched Transform under this Canvas changes,
+    // allowing unchanged canvases to skip walking CanvasDrawCache::transforms when unrelated world
+    // objects or other canvases move.
+    uint64_t transform_gen = 1;
     // Slot index in ActiveCanvasTable (-1 when not indexed).
     int32_t active_slot = -1;
     // Slot index in the active draw-cache registry (-1 when no draw_cache is allocated).
