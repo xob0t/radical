@@ -3768,7 +3768,7 @@ int main() {
     }
 
     // 30. Unchanged-write skipping (RADICAL_ANIM_SKIP_UNCHANGED): whole-Animator O(1) skip on held frames,
-    //     per-slot skip on advancing frames, immediate restoration after external writes across all 7 domains,
+    //     per-slot skip on advancing frames, immediate restoration after external writes across all 8 domains,
     //     unshared isolation, multi-Animator conflict safety, non-skippable pass-through, retire invalidation,
     //     write_defaults=false interleaving, and A/B parity with RADICAL_ANIM_SKIP_UNCHANGED=0.
     {
@@ -3844,7 +3844,10 @@ int main() {
             anim::Binding b_c2d = prop_binding("sub", int32_t(ClassID::BoxCollider2D), "m_Size.x");
             b_c2d.first_curve = 16;
 
-            d_held->bindings = {b_act, b_pos, b_rot, b_scl, b_ben, b_ren, b_col, b_cg, b_spr, b_c2d};
+            anim::Binding b_flip = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_FlipX");
+            b_flip.first_curve = 17;
+
+            d_held->bindings = {b_act, b_pos, b_rot, b_scl, b_ben, b_ren, b_col, b_cg, b_spr, b_c2d, b_flip};
             d_held->constants = {
                 1.0f,                    // Active = true
                 5.0f,  6.0f, 7.0f,       // Position
@@ -3856,6 +3859,7 @@ int main() {
                 0.6f,                    // CanvasGroup.alpha
                 0.0f,                    // pptr index 0 -> sp_a
                 3.5f,                    // BoxCollider2D.size.x
+                1.0f,                    // SpriteRenderer.flip_x = true (RenderProp)
             };
             d_held->pptrs.resize(1);
             d_held->pptr_ids = {sp_a->instance_id};
@@ -3929,17 +3933,17 @@ int main() {
 
         // 30a. Held single-clip frame takes whole-Animator O(1) skip (0 slot_written).
         anim::set_skip_unchanged_for_test(1);
-        anim::update_one(a30, 0.2f);  // clamps at t=0.1, writes all 10 slots cleanly
+        anim::update_one(a30, 0.2f);  // clamps at t=0.1, writes all 11 slots cleanly
         anim::update_one(a30, 0.2f);  // settles same_single_pose
         anim::reset_skip_write_stats();
         anim::update_one(a30, 0.05f);
         {
             const anim::SkipWriteStats st = anim::skip_write_stats();
-            expect(st.whole_skipped_animators == 1 && st.whole_skipped_slots == 10 && st.slot_written == 0,
-                   "skip30a: held single-clip frame skips all 10 skippable slots in O(1)");
+            expect(st.whole_skipped_animators == 1 && st.whole_skipped_slots == 11 && st.slot_written == 0,
+                   "skip30a: held single-clip frame skips all 11 skippable slots in O(1)");
         }
 
-        // 30b. External write to EACH of the 7 domains immediately restores the animated value on next tick.
+        // 30b. External write to EACH of the 8 domains immediately restores the animated value on next tick.
         player::set_active(sub30, false);
         anim::update_one(a30, 0.05f);
         expect(sub30->active_self() == true, "skip30b: external SetActive restored immediately");
@@ -3987,6 +3991,11 @@ int main() {
         anim::update_one(a30, 0.05f);
         expect(near(box30->size.x, 3.5f), "skip30b: external Collider2D property restored immediately");
 
+        sr30->flip_x = false;
+        note_anim_target_write(sr30, AnimWriteDomain::RenderProp);
+        anim::update_one(a30, 0.05f);
+        expect(sr30->flip_x == true, "skip30b: external RenderProp property restored immediately");
+
         // 30c. Mutating UN-ANIMATED sibling objects does NOT invalidate skipping on a30.
         auto* uninit_go = make_go("unanimated-sibling", nullptr);
         auto* uninit_sr = new render::SpriteRenderer();
@@ -4009,15 +4018,15 @@ int main() {
         //      animated slots (Active, color.a) and unanimated WriteDefaults slots (Rotation, Scale,
         //      BehaviourEnabled, RendererEnabled, CanvasGroup.alpha, Sprite, Collider2D) are skipped!
         anim::play(a30, int32_t(h("Moving")), 0, 0.0f, false);
-        anim::update_one(a30, 0.1f);  // first frame of Moving (sets up clean baseline for all 10 slots)
-        anim::update_one(a30, 0.1f);  // second frame: Position moves, all other 9 slots unchanged
+        anim::update_one(a30, 0.1f);  // first frame of Moving (sets up clean baseline for all 11 slots)
+        anim::update_one(a30, 0.1f);  // second frame: Position moves, all other 10 slots unchanged
         anim::reset_skip_write_stats();
         anim::update_one(a30, 0.1f);
         {
             const anim::SkipWriteStats st = anim::skip_write_stats();
-            expect(st.whole_skipped_animators == 0 && st.slot_skipped == 9 && st.slot_written == 1 &&
+            expect(st.whole_skipped_animators == 0 && st.slot_skipped == 10 && st.slot_written == 1 &&
                        near(sub30->transform()->local_position.x, 3.0f),
-                   "skip30d: advancing clip writes only changing Position slot and skips 9 unchanged/WD slots");
+                   "skip30d: advancing clip writes only changing Position slot and skips 10 unchanged/WD slots");
         }
 
         // 30e. Unshared isolation: another Animator mutating its OWN Transform does NOT invalidate a30.

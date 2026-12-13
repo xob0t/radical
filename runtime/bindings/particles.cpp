@@ -747,7 +747,6 @@ PSR_PROP(shadowBias, float, "System.Single", shadow_bias)
 PSR_PROP(sortingFudge, float, "System.Single", sorting_fudge)
 PSR_PROP(minParticleSize, float, "System.Single", min_particle_size)
 PSR_PROP(maxParticleSize, float, "System.Single", max_particle_size)
-PSR_PROP(maskInteraction, int32_t, "UnityEngine.SpriteMaskInteraction", mask_interaction)
 PSR_PROP(enableGPUInstancing, bool, "System.Boolean", enable_gpu_instancing)
 PSR_PROP(allowRoll, bool, "System.Boolean", allow_roll)
 PSR_PROP(freeformStretching, bool, "System.Boolean", freeform_stretching)
@@ -755,6 +754,22 @@ PSR_PROP(rotateWithStretchDirection, bool, "System.Boolean", rotate_with_stretch
 PSR_PROP(applyActiveColorSpace, bool, "System.Boolean", apply_active_color_space)
 
 #undef PSR_PROP
+
+RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,
+              psr_get_maskInteraction, (intptr_t self)) {
+    auto* r = object_cast<ParticleSystemRenderer>(self);
+    return r ? r->mask_interaction : 0;
+}
+RADICAL_ICALL(
+    "UnityEngine.ParticleSystemRenderer::set_maskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)",
+    void, psr_set_maskInteraction, (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<ParticleSystemRenderer>(self)) {
+        if (r->mask_interaction != v) {
+            r->mask_interaction = v;
+            note_anim_target_write(r, AnimWriteDomain::RenderProp);
+        }
+    }
+}
 
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_pivot_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               psr_get_pivot, (intptr_t self, Vector3* out)) {

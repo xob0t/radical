@@ -1150,8 +1150,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             }
         }
         const bool all_skippable_clean =
-            skip_on && rt->written_valid && rt->written_retire_epoch == cur_retire_ep &&
-            clean_domains == rt->skippable_domain_mask;
+            skip_on && rt->written_valid && rt->skippable_domain_mask != 0 &&
+            rt->written_retire_epoch == cur_retire_ep && clean_domains == rt->skippable_domain_mask;
         const bool whole_skip =
             same_single_pose && all_skippable_clean && !rt->has_script_non_skippable &&
             rt->written_out_stamp == out_stamp && rt->written_base_wd == base_wd;

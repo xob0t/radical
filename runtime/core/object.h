@@ -308,7 +308,7 @@ protected:
 // anim_shared object changes from an Animator write).
 enum class AnimWriteDomain : uint8_t {
     Active = 0,            // GameObject::active_self
-    Transform = 1,         // plain Transform local_position / local_rotation / local_scale (not RectTransform)
+    Transform = 1,         // Transform local_position / local_rotation / local_scale (excluding RectTransform Position)
     BehaviourEnabled = 2,  // Behaviour::enabled
     RendererEnabled = 3,   // render::Renderer::enabled
     FloatField = 4,        // Kind::FloatField built-in float members (SpriteRenderer color/size, CanvasGroup alpha, ...)
