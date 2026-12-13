@@ -66,7 +66,8 @@ When `RADICAL_WINDOW=hidden` on Linux (the default for headless builds; `normal`
   ```bash
   VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
     RADICAL_WINDOW=hidden RADICAL_AUDIO=null \
-    xvfb-run -a ./build/radical --game ... --frames 300
+    xvfb-run -a ./build-linux/radical --game "<game folder>" \
+      --game-assembly "<work>/recovered-build/linux-x64-dn2cpp/GameAssembly.so" --frames 300
   ```
   Radical keeps zero build-time SDL2 dependency. If no GPU device can be created, Radical logs an error and exits non-zero when `RADICAL_RENDER_SHOT` is set.
 - Call `D3D11CreateDevice` directly with no `IDXGISwapChain`; the game renders into an offscreen back buffer (next item), not into a window.
@@ -109,7 +110,7 @@ If DXVK-native proves impractical (e.g., header/COM ABI friction or lavapipe dri
 - Run the packaged build with the Linux `radical`. The host reads `radical-manifest.txt` beside the library, checks its SHA-256, and takes no `--il2cpp-data` for a `dn2cpp` build:
   ```bash
   RADICAL_WINDOW=hidden RADICAL_AUDIO=null ./build-linux/radical --game "<game folder>" \
-    --game-assembly <work>/recovered-build/linux-x64-dn2cpp/GameAssembly.so --frames 300
+    --game-assembly "<work>/recovered-build/linux-x64-dn2cpp/GameAssembly.so" --frames 300
   ```
   Add `VK_ICD_FILENAMES=...` and `xvfb-run -a` as in [section 2](#headless-offscreen-path-no-visible-window) for a DXVK-native build.
 - `runtime/dn2cpp/dn2cpp_radical.h` already sets `RADICAL_DN2CPP_EXPORT` to `__attribute__((visibility("default")))` and `Il2CppNativeChar` to `char` on non-Windows targets, and `dn2cpp_radical.cpp` handles LP64 `dn2cpp_pinvoke_set_resolver` wrapping, POSIX `dlsym`, and deterministic RNG wrapping (`RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG`).

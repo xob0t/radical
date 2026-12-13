@@ -1,4 +1,6 @@
-# A game's code from recovered IL, on PC
+# Recovered IL on Windows with Unity's IL2CPP backend
+
+This guide covers `--backend il2cpp`. For dn2cpp on Windows, Linux and Vita, see [the AOT runtime](aot-runtime.md). For games that ship Mono assemblies, see [the direct Mono path](game-pack.md).
 
 The Vita can't run a game's shipped x64 `GameAssembly.dll`. For an IL2CPP game, the Vita build must compile the game's code from IL that Rewind recovers from that binary. The plan's verification step (`docs/plan.md`, "Managed code") builds the same recovered IL for Windows, runs it under Radical with the user's own game data, and compares it with the shipped binary on the same input. Recovery bugs then show up on PC.
 
@@ -53,7 +55,6 @@ Running it uses the host options in `hosts/common/host_common.cpp` (shared by `h
 python -I tools/recovered/build.py --pack <pack> [--work <dir>]                 # all stages
 RADICAL_WINDOW=hidden RADICAL_AUDIO=null RADICAL_FIXED_DT=1 build/radical.exe --game "<game folder>" --frames 600 \
     --game-assembly <work>/recovered-build/x64/GameAssembly.dll --il2cpp-data <work>/recovered-build/x64/Data/il2cpp_data
-python -I tools/recovered/compare.py run --game "<game folder>" --name title --frames 600 --shots 60,300,599
 python -I -m unittest discover -s tools/recovered/tests      # the checks, on synthetic inputs
 ```
 
@@ -104,7 +105,7 @@ How the gate decides:
   Anything that can't be normalized prints as `<unsupported:why>`. Other managed objects print only their class.
 
   The counting thunk passes its register save area to the C side, so the trace reads the Win64 argument registers and stack slots. `RADICAL_ICALL_TRACE_FRAMES=a-b` limits the trace to a range of frames. `RADICAL_ICALL_TRACE_MODE=hash` writes one line per frame with the number of calls and a hash, for long runs.
-- **`tools/recovered/compare.py run|diff`.** It runs both builds hidden, silent and deterministic, on the same input script. Its verdict is identical (exit 0), diverged (exit 1) or inconclusive (exit 3). It reports equality only when all of these hold:
+- **`tools/recovered/compare.py run|diff`.** The `run` command starts the shipped binary as well as the recovered Windows IL2CPP build. It expects `Data/il2cpp_data` in the recovered package. Do not use it for a shipped Steam binary that can relaunch Steam. Use a store-stubbed port build and the [gate](gate.md) for unattended checks. For compatible games it runs both builds hidden, silent and deterministic, on the same input script. Its verdict is identical (exit 0), diverged (exit 1) or inconclusive (exit 3). It reports equality only when all of these hold:
   - both children exited 0 from an explicit positive `--frames`;
   - both traces exist and hold at least one frame;
   - every screenshot asked for is there;
