@@ -45,8 +45,18 @@ namespace {
 
 // --- shared pieces -------------------------------------------------------------------------------------------------
 
-// The object transform, as Unity's UnityObjectToClipPos compiles.
+// The object transform: glstate_matrix_mvp for Unity 5.3-origin shaders that bind it directly, else
+// unity_ObjectToWorld and unity_MatrixVP as Unity 6's UnityObjectToClipPos compiles.
 const char* kObjectToClip = R"(
+#ifdef HAS_glstate_matrix_mvp
+uniform float4 glstate_matrix_mvp[4];
+float4 object_to_clip(float3 p) {
+    float4 c = glstate_matrix_mvp[0] * p.x;
+    c = glstate_matrix_mvp[1] * p.y + c;
+    c = glstate_matrix_mvp[2] * p.z + c;
+    return c + glstate_matrix_mvp[3];
+}
+#else
 uniform float4 unity_ObjectToWorld[4];
 uniform float4 unity_MatrixVP[4];
 float4 object_to_clip(float3 p) {
@@ -60,6 +70,7 @@ float4 object_to_clip(float3 p) {
     c = unity_MatrixVP[3] * w.w + c;
     return c;
 }
+#endif
 )";
 
 // The size of a screen pixel in clip space over w, per axis, as UI/Default (UI-Default.shader) computes it:
@@ -304,6 +315,16 @@ half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
 }
 )";
 
+// Particles/Additive (Soft): texture times vertex colour, premultiplied by its own alpha (Blend One OneMinusSrcColor).
+const char* kParticleAdditiveSoftFragment = R"(
+uniform sampler2D _MainTex;
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, texcoord) * color;
+    c.rgb *= c.a;
+    return c;
+}
+)";
+
 // --- Sprites/Default -----------------------------------------------------------------------------------------------
 
 // The vertex colour times _Color and _RendererColor, the position flipped by _Flip, snapped to pixels with
@@ -390,6 +411,269 @@ half4 main(float2 texcoord : TEXCOORD0) : COLOR {
 #endif
     clip(t.a - (half)_Cutoff);
     return (half4)_Color;
+}
+)";
+
+// --- Sprites/Diffuse and Legacy Shaders/Diffuse (ForwardBase pass 0, ForwardAdd pass 1) ----------------------------
+//
+// Written from the behaviour of Unity's built-in Sprites-Diffuse.shader and Normal-Diffuse.shader (MIT):
+// - Pass 0 (ForwardBase): main directional light (_WorldSpaceLightPos0, _LightColor0), spherical harmonics ambient
+//   (unity_SHAr..C, evaluated in linear space and converted to gamma), and optional 4 vertex point lights
+//   (VERTEXLIGHT_ON: unity_4LightPos*, unity_4LightAtten0, unity_LightColor).
+// - Pass 1 (ForwardAdd): one additive per-pixel light (POINT, SPOT, POINT_COOKIE, DIRECTIONAL_COOKIE, DIRECTIONAL)
+//   with unity_WorldToLight / _LightMatrix0 and _LightTexture0 / _LightTextureB0.
+// RADICAL_DIFFUSE_SPRITE enables sprite colour/flip/PIXELSNAP_ON/ETC1_EXTERNAL_ALPHA, fixed (0, 0, -1) object normal,
+// and premultiplied albedo; without it (Legacy Shaders/Diffuse) the mesh normal and straight albedo with fragment
+// _Color are used. RADICAL_DIFFUSE_ADD selects ForwardAdd (pass 1) instead of ForwardBase (pass 0).
+const char* kDiffuseVertex = R"(
+uniform float4 unity_ObjectToWorld[4];
+#ifdef HAS_glstate_matrix_mvp
+uniform float4 glstate_matrix_mvp[4];
+#else
+uniform float4 unity_MatrixVP[4];
+#endif
+#ifdef HAS_unity_WorldToObject
+uniform float4 unity_WorldToObject[4];
+#endif
+#ifdef HAS__MainTex_ST
+uniform float4 _MainTex_ST;
+#endif
+#ifdef RADICAL_DIFFUSE_SPRITE
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__RendererColor
+uniform float4 _RendererColor;
+#else
+#define _RendererColor float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__Flip
+uniform float2 _Flip;
+#else
+#define _Flip float2(1.0, 1.0)
+#endif
+#if defined(PIXELSNAP_ON) && defined(HAS__ScreenParams)
+uniform float4 _ScreenParams;
+#endif
+#endif
+#ifndef RADICAL_DIFFUSE_ADD
+#ifdef HAS_unity_SHAr
+uniform float4 unity_SHAr;
+uniform float4 unity_SHAg;
+uniform float4 unity_SHAb;
+uniform float4 unity_SHBr;
+uniform float4 unity_SHBg;
+uniform float4 unity_SHBb;
+uniform float4 unity_SHC;
+#endif
+#if defined(VERTEXLIGHT_ON) && defined(HAS_unity_4LightPosX0)
+uniform float4 unity_4LightPosX0;
+uniform float4 unity_4LightPosY0;
+uniform float4 unity_4LightPosZ0;
+uniform float4 unity_4LightAtten0;
+uniform float4 unity_LightColor[4];
+#endif
+#endif
+
+void main(float3 position : POSITION,
+#ifndef RADICAL_DIFFUSE_SPRITE
+          float3 normal : NORMAL,
+#else
+          float4 color : COLOR,
+#endif
+          float2 texcoord : TEXCOORD0,
+          out float4 o_position : POSITION,
+          out float2 o_uv : TEXCOORD0,
+#ifdef RADICAL_DIFFUSE_SPRITE
+          out float4 o_color : COLOR0,
+#endif
+          out float3 o_world_normal : TEXCOORD1,
+#ifdef RADICAL_DIFFUSE_ADD
+          out float3 o_world_pos : TEXCOORD2
+#else
+          out float3 o_indirect : TEXCOORD2
+#endif
+          ) {
+#ifdef RADICAL_DIFFUSE_SPRITE
+    float3 p = float3(position.xy * _Flip, position.z);
+    float3 obj_n = float3(0.0, 0.0, -1.0);
+#else
+    float3 p = position;
+    float3 obj_n = normal;
+#endif
+    float4 w = unity_ObjectToWorld[0] * p.x;
+    w = unity_ObjectToWorld[1] * p.y + w;
+    w = unity_ObjectToWorld[2] * p.z + w;
+    w = w + unity_ObjectToWorld[3];
+#ifdef HAS_glstate_matrix_mvp
+    float4 c = glstate_matrix_mvp[0] * p.x;
+    c = glstate_matrix_mvp[1] * p.y + c;
+    c = glstate_matrix_mvp[2] * p.z + c;
+    c = c + glstate_matrix_mvp[3];
+#else
+    float4 c = unity_MatrixVP[0] * w.x;
+    c = unity_MatrixVP[1] * w.y + c;
+    c = unity_MatrixVP[2] * w.z + c;
+    c = unity_MatrixVP[3] * w.w + c;
+#endif
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(PIXELSNAP_ON) && defined(HAS__ScreenParams)
+    float2 half_size = _ScreenParams.xy * 0.5;
+    c.xy = round(c.xy / c.w * half_size) / half_size * c.w;
+#endif
+    o_position = c;
+#ifdef HAS__MainTex_ST
+    o_uv = texcoord * _MainTex_ST.xy + _MainTex_ST.zw;
+#else
+    o_uv = texcoord;
+#endif
+#ifdef RADICAL_DIFFUSE_SPRITE
+    o_color = color * _Color * _RendererColor;
+#endif
+#ifdef HAS_unity_WorldToObject
+    float3 wn = float3(dot(obj_n, unity_WorldToObject[0].xyz),
+                       dot(obj_n, unity_WorldToObject[1].xyz),
+                       dot(obj_n, unity_WorldToObject[2].xyz));
+    wn *= rsqrt(max(dot(wn, wn), 1e-12));
+#else
+    float3 wn = obj_n;
+#endif
+    o_world_normal = wn;
+#ifdef RADICAL_DIFFUSE_ADD
+    o_world_pos = w.xyz;
+#else
+    float3 indirect = float3(0.0, 0.0, 0.0);
+#ifdef HAS_unity_SHAr
+    float4 n4 = float4(wn, 1.0);
+    float3 x1 = float3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
+    float4 vB = n4.xyzz * n4.yzzx;
+    float3 x2 = float3(dot(unity_SHBr, vB), dot(unity_SHBg, vB), dot(unity_SHBb, vB));
+    float3 x3 = unity_SHC.rgb * (wn.x * wn.x - wn.y * wn.y);
+    float3 sh_lin = max(x1 + x2 + x3, float3(0.0, 0.0, 0.0));
+    indirect += max(1.055 * pow(sh_lin, float3(0.416666667, 0.416666667, 0.416666667)) - 0.055, float3(0.0, 0.0, 0.0));
+#endif
+#if defined(VERTEXLIGHT_ON) && defined(HAS_unity_4LightPosX0)
+    float4 toX = unity_4LightPosX0 - w.x;
+    float4 toY = unity_4LightPosY0 - w.y;
+    float4 toZ = unity_4LightPosZ0 - w.z;
+    float4 lenSq = max(toX * toX + toY * toY + toZ * toZ, 1e-6);
+    float4 ndl = max(0.0, toX * wn.x + toY * wn.y + toZ * wn.z) * rsqrt(lenSq);
+    float4 diff = ndl / (1.0 + lenSq * unity_4LightAtten0);
+    indirect += unity_LightColor[0].rgb * diff.x + unity_LightColor[1].rgb * diff.y +
+                unity_LightColor[2].rgb * diff.z + unity_LightColor[3].rgb * diff.w;
+#endif
+    o_indirect = indirect;
+#endif
+}
+)";
+
+const char* kDiffuseFragment = R"(
+uniform sampler2D _MainTex;
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(ETC1_EXTERNAL_ALPHA)
+uniform sampler2D _AlphaTex;
+#ifdef HAS__EnableExternalAlpha
+uniform float _EnableExternalAlpha;
+#else
+#define _EnableExternalAlpha 0.0
+#endif
+#endif
+#ifndef RADICAL_DIFFUSE_SPRITE
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#endif
+#ifdef HAS__WorldSpaceLightPos0
+uniform float4 _WorldSpaceLightPos0;
+#else
+#define _WorldSpaceLightPos0 float4(0.0, 0.0, 1.0, 0.0)
+#endif
+#ifdef HAS__LightColor0
+uniform float4 _LightColor0;
+#else
+#define _LightColor0 float4(0.0, 0.0, 0.0, 1.0)
+#endif
+#ifdef RADICAL_DIFFUSE_ADD
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+#ifdef HAS__LightMatrix0
+uniform float4 _LightMatrix0[4];
+#define RADICAL_WORLD_TO_LIGHT _LightMatrix0
+#else
+uniform float4 unity_WorldToLight[4];
+#define RADICAL_WORLD_TO_LIGHT unity_WorldToLight
+#endif
+#endif
+#if defined(SPOT) || defined(POINT) || defined(DIRECTIONAL_COOKIE)
+uniform sampler2D _LightTexture0;
+#endif
+#if defined(SPOT) || defined(POINT_COOKIE)
+uniform sampler2D _LightTextureB0;
+#endif
+#endif
+
+half4 main(float2 uv : TEXCOORD0,
+#ifdef RADICAL_DIFFUSE_SPRITE
+           half4 color : COLOR0,
+#endif
+           float3 world_normal : TEXCOORD1,
+#ifdef RADICAL_DIFFUSE_ADD
+           float3 world_pos : TEXCOORD2
+#else
+           half3 indirect : TEXCOORD2
+#endif
+           ) : COLOR {
+    half4 t = (half4)tex2D(_MainTex, uv);
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(ETC1_EXTERNAL_ALPHA)
+    t.a = lerp(t.a, (half)tex2D(_AlphaTex, uv).r, (half)_EnableExternalAlpha);
+#endif
+#ifdef RADICAL_DIFFUSE_SPRITE
+    half4 c = t * color;
+    half3 albedo = c.rgb * c.a;
+    half alpha = c.a;
+#else
+    half4 c = t * (half4)_Color;
+    half3 albedo = c.rgb;
+    half alpha = c.a;
+#endif
+    half3 wn = (half3)normalize(world_normal);
+#ifndef RADICAL_DIFFUSE_ADD
+    half ndotl = max(half(0.0), dot(wn, (half3)_WorldSpaceLightPos0.xyz));
+    half3 lit = albedo * ((half3)_LightColor0.rgb * ndotl + indirect);
+    return half4(lit, alpha);
+#else
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+    float3 to_light = _WorldSpaceLightPos0.xyz - world_pos;
+    half3 ldir = (half3)(to_light * rsqrt(max(dot(to_light, to_light), 1e-12)));
+#else
+    half3 ldir = (half3)normalize(_WorldSpaceLightPos0.xyz);
+#endif
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+    float4 lc = RADICAL_WORLD_TO_LIGHT[0] * world_pos.x +
+                RADICAL_WORLD_TO_LIGHT[1] * world_pos.y +
+                RADICAL_WORLD_TO_LIGHT[2] * world_pos.z +
+                RADICAL_WORLD_TO_LIGHT[3];
+#endif
+#if defined(SPOT)
+    float d2 = dot(lc.xyz, lc.xyz);
+    half cookie = (lc.z > 0.0) ? (half)tex2D(_LightTexture0, lc.xy / lc.w + 0.5).a : half(0.0);
+    half atten = cookie * (half)tex2D(_LightTextureB0, float2(d2, d2)).a;
+#elif defined(POINT)
+    float d2 = dot(lc.xyz, lc.xyz);
+    half atten = (half)tex2D(_LightTexture0, float2(d2, d2)).a;
+#elif defined(POINT_COOKIE)
+    float d2 = dot(lc.xyz, lc.xyz);
+    half atten = (half)tex2D(_LightTextureB0, float2(d2, d2)).a;
+#elif defined(DIRECTIONAL_COOKIE)
+    half atten = (half)tex2D(_LightTexture0, lc.xy).a;
+#else
+    half atten = half(1.0);
+#endif
+    half ndotl = max(half(0.0), dot(wn, ldir));
+    half3 lit = albedo * (half3)_LightColor0.rgb * (ndotl * atten);
+    return half4(lit, alpha);
+#endif
 }
 )";
 
@@ -736,7 +1020,7 @@ uniform float3 _WorldSpaceCameraPos;
 float pixels_per_unit(float4 clip_pos, float3 vert, float3 normal, float glyph_scale) {
     float2 pixel = clip_pixel_size(clip_pos) / float2(_ScaleX, _ScaleY);
     float ppu = abs(glyph_scale) * _GradientScale * (1.0 + _Sharpness) / length(pixel);
-#if defined(HAS_glstate_matrix_projection) && defined(HAS_unity_WorldToObject) && defined(HAS__WorldSpaceCameraPos)
+#if defined(HAS_glstate_matrix_projection) && defined(HAS_unity_WorldToObject) && defined(HAS__WorldSpaceCameraPos) && !defined(HAS_glstate_matrix_mvp)
     if (glstate_matrix_projection[3].w == 0.0) {
         float3 world_normal = float3(dot(normal, unity_WorldToObject[0].xyz), dot(normal, unity_WorldToObject[1].xyz),
                                      dot(normal, unity_WorldToObject[2].xyz));
@@ -983,13 +1267,17 @@ std::string cat(std::initializer_list<const char*> parts) {
 const std::string kSsd = "\n#define RADICAL_TMP_SSD 1\n";
 const std::string kTextured = "\n#define RADICAL_TMP_TEXTURED 1\n";
 
-CgProgram builtin(const char* shader, std::string vertex, std::string fragment) {
+CgProgram builtin(const char* shader, std::string vertex, std::string fragment, int pass = 0) {
     CgProgram p;
     p.shader = shader;
+    p.pass = pass;
     p.vertex = std::move(vertex);
     p.fragment = std::move(fragment);
     return p;
 }
+
+const std::string kDiffuseSprite = "\n#define RADICAL_DIFFUSE_SPRITE 1\n";
+const std::string kDiffuseAdd = "\n#define RADICAL_DIFFUSE_ADD 1\n";
 
 }  // namespace
 
@@ -1002,6 +1290,11 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         const std::string sprite_vs = cat({kObjectToClip, kSpriteVertexBody});
         v.push_back(builtin("Sprites/Default", sprite_vs, kSpriteFragment));
         v.push_back(builtin("Sprites/Mask", sprite_vs, kSpriteMaskFragment));
+        v.push_back(builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseVertex, kDiffuseSprite + kDiffuseFragment, 0));
+        v.push_back(builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseAdd + kDiffuseVertex,
+                            kDiffuseSprite + kDiffuseAdd + kDiffuseFragment, 1));
+        v.push_back(builtin("Legacy Shaders/Diffuse", kDiffuseVertex, kDiffuseFragment, 0));
+        v.push_back(builtin("Legacy Shaders/Diffuse", kDiffuseAdd + kDiffuseVertex, kDiffuseAdd + kDiffuseFragment, 1));
 
         const std::string ui_vs = cat({kObjectToClip, kPixelSize, kUiVertexBody});
         v.push_back(builtin("UI/Default", ui_vs, kUiFragment));
@@ -1023,6 +1316,7 @@ const std::vector<CgProgram>& builtin_cg_programs() {
             const std::string p = prefix;
             v.push_back(builtin((p + "Particles/Alpha Blended").c_str(), particle_tinted_vs, kParticleAlphaFragment));
             v.push_back(builtin((p + "Particles/Additive").c_str(), untinted_vs, kParticleAdditiveFragment));
+            v.push_back(builtin((p + "Particles/Additive (Soft)").c_str(), untinted_vs, kParticleAdditiveSoftFragment));
             v.push_back(builtin((p + "Particles/Alpha Blended Premultiply").c_str(), untinted_vs, kParticlePremultiplyFragment));
         }
 

@@ -271,12 +271,15 @@ int main() {
         }
     }
     for (const char* want : {"Hidden/BlitCopy", "Hidden/Internal-Colored", "Hidden/PostProcessing/Uber",
-                             "Sprites/Default", "UI/Default",
+                             "Sprites/Default", "Sprites/Diffuse", "Legacy Shaders/Diffuse", "UI/Default",
                              "TextMeshPro/Distance Field", "TextMeshPro/Mobile/Distance Field",
                              "TextMeshPro/Distance Field SSD", "TextMeshPro/Mobile/Distance Field SSD",
                              "Legacy Shaders/Particles/Alpha Blended", "Legacy Shaders/Particles/Additive",
-                             "Particles/Alpha Blended", "Particles/Additive"})
+                             "Legacy Shaders/Particles/Additive (Soft)",
+                             "Particles/Alpha Blended", "Particles/Additive", "Particles/Additive (Soft)"})
         expect(names.count(std::string(want) + "\t0") == 1, std::string("built in: ") + want);
+    for (const char* want_add : {"Sprites/Diffuse", "Legacy Shaders/Diffuse"})
+        expect(names.count(std::string(want_add) + "\t1") == 1, std::string("built in pass 1: ") + want_add);
 
     // Hidden/PostProcessing/Uber restricts allowed_keywords to lightweight Vita variants (VIGNETTE, FINALPASS).
     {
