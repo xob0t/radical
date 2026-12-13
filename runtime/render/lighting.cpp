@@ -726,7 +726,8 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
         bottom = std::min(bottom, y);
         top = std::max(top, y);
     }
-    if (left >= right || bottom >= top) return false;
+    // Reject disjoint bounds before the rounding pad can turn a viewport edge into a visible strip.
+    if (left >= right || bottom >= top || left >= 1 || right <= -1 || bottom >= 1 || top <= -1) return false;
     const float w = viewport.width * 0.5f, h = viewport.height * 0.5f;
     const int x0 = std::max(0, int(std::floor((1 + left) * w)) - kScissorPadPx);
     const int y0 = std::max(0, int(std::floor((1 - top) * h)) - kScissorPadPx);

@@ -3046,6 +3046,31 @@ OnePassLightMode resolve_lit_onepass(Material::LitPasses& l, const Material* mat
     return l.onepass_mode;
 }
 
+// Each pass may use different registers. GXM resolves _MainTex by name, while the draw plan sets
+// its texture and sampler by property. Both must refer exclusively to the sprite's own binding.
+bool sprite_spot_main_sampler(const ProgramVariant& ps) {
+    const gfx::ProgramLayout::TextureSlot* main = nullptr;
+    for (const auto& t : ps.layout.textures) {
+        if (t.name != "_MainTex") continue;
+        if (main) return false;
+        main = &t;
+    }
+    // GXM has 16 slots per stage. An implicit sampler could retain state from another draw.
+    if (!main || main->slot < 0 || main->slot >= 16 || main->sampler_slot < 0 || main->sampler_slot >= 16)
+        return false;
+    bool bound = false;
+    for (const auto& t : ps.textures) {
+        if (t.slot != main->slot && t.sampler_slot != main->sampler_slot) continue;
+        if (bound || t.slot != main->slot || t.sampler_slot != main->sampler_slot ||
+            t.prop != builtins().main_tex || t.dim != 2)
+            return false;
+        bound = true;
+    }
+    for (const auto& s : ps.samplers)
+        if (s.slot == main->sampler_slot) return false;
+    return bound;
+}
+
 // A Cg program registered by a port can replace either stage pair, even for a built-in shader name.
 // Check the actual selected variants, including defines derived from their constant layouts.
 bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material::PassCache& add) {
@@ -3061,10 +3086,11 @@ bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material
         const auto& vs = *pc->vs;
         const auto& ps = *pc->ps;
         const auto* cg = pick_cg_pair_program(vs.cg, ps.cg, vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
-        if (!cg || cg->game || !cg->sprite_spot_scissor || pc->programs.ps->blend_override ||
-            keyword(vs, "PIXELSNAP_ON") || keyword(ps, "ETC1_EXTERNAL_ALPHA") ||
-            std::none_of(ps.layout.textures.begin(), ps.layout.textures.end(),
-                         [](const auto& tex) { return tex.name == "_MainTex"; }) ||
+        const int pass = pc == &base ? 0 : 1;
+        if (!cg || cg->game || !cg->sprite_spot_scissor || cg->pass != pass || pc->single_pass_index != pass ||
+            vs.key.pass != pass || ps.key.pass != pass || cg->shader != vs.key.shader || cg->shader != ps.key.shader ||
+            pc->programs.ps->blend_override || keyword(vs, "PIXELSNAP_ON") || keyword(ps, "ETC1_EXTERNAL_ALPHA") ||
+            !sprite_spot_main_sampler(ps) ||
             !has(vs, "unity_ObjectToWorld") || (!has(vs, "glstate_matrix_mvp") && !has(vs, "unity_MatrixVP")))
             return false;
     }

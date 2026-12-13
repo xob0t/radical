@@ -603,6 +603,16 @@ int main() {
         auto rejected = [&](const Matrix4& w, const Matrix4& p) {
             return !sprite_spot_plane(sr, w, gpu_projection(p, false), v, 960, 544, plane);
         };
+        // A two-pixel strip on a tall target would pass the area threshold with padding alone.
+        auto visible = [&](float x, float y) {
+            Matrix4 w = world;
+            w.m[12] = x;
+            w.m[13] = y;
+            return sprite_spot_plane(sr, w, gpu_projection(proj, false), {0, 0, 16384, 16384}, 16384, 16384, plane);
+        };
+        expect(!visible(23, 0) && !visible(-23, 0) && !visible(0, 12) && !visible(0, -12),
+               "sprite plane: wholly offscreen before padding");
+        expect(!visible(22, 0) && visible(21.9f, 0), "sprite plane: touching vs crossing the viewport edge");
         Matrix4 invalid = world;
         invalid.m[0] = std::numeric_limits<float>::quiet_NaN();
         Matrix4 oblique = proj;
@@ -954,8 +964,14 @@ int main() {
             v->layout.constants.push_back({"unity_MatrixVP"});
         }
         vs.layout.constants.push_back({"unity_WorldToLight"});
-        passes[0].ps.variants[0].layout.textures.push_back({"_MainTex"});
-        ps.layout.textures.push_back({"_MainTex"});
+        auto& base_vs = passes[0].vs.variants[0];
+        auto& base_ps = passes[0].ps.variants[0];
+        base_ps.layout.textures.push_back({"_MainTex", 0, 0});
+        // The spot pass can use a different sampler register for the same sprite texture.
+        ps.textures.push_back({property_id("_MainTex"), "_MainTex", 0, 2});
+        ps.textures.push_back({property_id("_LightTexture0"), "_LightTexture0", 1, 0});
+        ps.layout.textures.push_back({"_MainTex", 0, 2});
+        ps.layout.textures.push_back({"_LightTexture0", 1, 0});
         t0->local_scale = {8, 5, 1};
         t0->mark_transform_changed();
         LightTarget target{sr0};
@@ -1013,6 +1029,34 @@ int main() {
         vs.layout.constants.push_back({"_MainTex_ST"});
         expect(original(), "sprite spot: different UV transforms");
         vs.layout.constants.pop_back();
+        const auto* sd0 = base_ps.cg;
+        const auto* sd1 = ps.cg;
+        base_vs.cg = base_ps.cg = sd1;
+        expect(original(), "sprite spot: base cannot run the add program");
+        base_vs.cg = base_ps.cg = sd0;
+        vs.cg = ps.cg = sd0;
+        expect(original(), "sprite spot: add cannot run the base program");
+        vs.cg = ps.cg = sd1;
+        ps.key.pass = 0;
+        expect(original(), "sprite spot: mismatched stage pass");
+        ps.key.pass = 1;
+        base_ps.samplers.push_back({0, 0});
+        expect(original(), "sprite spot: base inline sampler overrides sprite");
+        base_ps.samplers.clear();
+        ps.textures[0].sampler_slot = ps.layout.textures[0].sampler_slot = -1;
+        expect(original(), "sprite spot: missing explicit sampler");
+        ps.textures[0].sampler_slot = ps.layout.textures[0].sampler_slot = 2;
+        ps.textures[1].sampler_slot = ps.layout.textures[1].sampler_slot = 2;
+        expect(original(), "sprite spot: light aliases sprite sampler");
+        ps.textures[1].sampler_slot = ps.layout.textures[1].sampler_slot = 0;
+        ps.textures[1].slot = ps.layout.textures[1].slot = 0;
+        expect(original(), "sprite spot: light aliases sprite texture");
+        ps.textures[1].slot = ps.layout.textures[1].slot = 1;
+        ps.layout.textures[0].sampler_slot = 1;
+        expect(original(), "sprite spot: reflection disagrees with draw plan");
+        ps.layout.textures[0].sampler_slot = 2;
+        run();
+        expect(dev.draw_calls == 3 && dev.states[2].scissor, "sprite spot: independent sampler registers");
         CgProgram port;
         port.shader = vs.key.shader;
         port.pass = 1;
