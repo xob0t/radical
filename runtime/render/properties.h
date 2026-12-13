@@ -110,6 +110,7 @@ public:
     void set_texture(int32_t id, Texture* t);
     void set_texture_st(int32_t id, const float st[4]);
     void set_array(int32_t id, const float* values, size_t floats);
+    void set_value(int32_t id, const PropValue& value);
     bool erase(int32_t id);
     void clear() {
         if (!props_.empty()) {

@@ -1,0 +1,33 @@
+BEGIN system-info missing
+cap supportsComputeShaders=1
+cap supportsGeometryShaders=1
+cap supportsTessellationShaders=1
+cap supports3DTextures=1
+cap supports3DRenderTextures=1
+cap supports2DArrayTextures=1
+cap supportsCubemapArrayTextures=1
+cap maxTexture3DSize=2048
+cap maxTextureArraySlices=2048
+cap supportsInstancing=1
+cap supportsShadows=1
+cap supportsRawShadowDepthSampling=1
+cap supportsMotionVectors=1
+cap supportedRenderTargetCount=8
+cap supportsSeparatedRenderTargetsBlend=1
+cap supportedRandomWriteTargetCount=8
+cap copyTextureSupport=31
+cap supportsMultisampledTextures=1
+cap supportsMultisampleAutoResolve=0
+cap supportsAsyncGPUReadback=1
+cap supportsGraphicsFence=1
+cap supportsAsyncCompute=0
+cap supportsMultisampledBackBuffer=0
+rtf format=Shadowmap supported=1 blend=0
+rtf format=ARGB64 supported=1 blend=1
+rtf format=ARGBInt supported=1 blend=0
+rtf format=RGInt supported=1 blend=0
+rtf format=RInt supported=1 blend=0
+rtf format=RG32 supported=1 blend=1
+rtf format=RGBAUShort supported=1 blend=0
+rtf format=R16 supported=1 blend=1
+END
