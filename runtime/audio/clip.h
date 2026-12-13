@@ -140,7 +140,7 @@ public:
     static constexpr double kDecodeRepeatWindowSeconds = 15.0;
     static constexpr double kDecodeHeatHalfLifeSeconds = 12.0;
     static constexpr double kDecodeAdmissionBackoffSeconds = 0.5;
-    // The clip was played (the mixer, at each voice): updates recency and exponentially decayed play heat.
+    // The clip was played (main thread, via the mixer at each voice): updates recency and exponentially decayed play heat.
     void note_play() const;
     double decode_heat() const;
     struct DecodeCacheFigures {
@@ -226,7 +226,8 @@ private:
     static uint64_t evict_decoded_internal(int64_t need_bytes, double idle_seconds, double max_victim_heat,
                                            bool* declined = nullptr);
     bool publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) const;
-    DropResult drop_decoded() const;
+    bool decoded_evictable() const;
+    DropResult drop_decoded(bool skip_if_pinned = false) const;
     void decode_heap_short() const;
     static std::shared_ptr<ClipAudio> make();  // a new clip that knows its own weak_ptr
     // Fills sound_ and data_ from the bank; false and *error on failure.

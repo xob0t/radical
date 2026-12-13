@@ -1968,6 +1968,46 @@ void test_decode_once_admission_and_eviction_policy() {
                   "policy partial: neither hot nor cold clip is partially evicted");
         }
         ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    }
+
+    // 5. Voice-pinned clips: an active voice holding a DecodedBytes buffer (e.g. a looping <= 3 s clip)
+    //    must be skipped by bounded admission eviction so it neither counts toward reclaimable bytes
+    //    nor triggers partial eviction of unpinned neighbors.
+    {
+        ClipAudio::set_decode_cache(clip_bytes * 2, 3.0);
+        auto pinned = make_clip("policy-pinned", kFrames);
+        auto cold = make_clip("policy-pinned-cold", kFrames);
+        auto big = make_clip("policy-pinned-big", kFrames * 2);
+        auto small = make_clip("policy-pinned-small", kFrames);
+        check(pinned && cold && big && small && pinned->decode_once() && cold->decode_once(),
+              "policy pinned: setup clips decode");
+        if (pinned && cold && big && small) {
+            pinned->count_play();
+            pinned->note_play();
+            cold->count_play();
+            cold->note_play();
+            pinned->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+            cold->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+            auto voice = pinned->open(0);
+            check(voice != nullptr, "policy pinned: active voice opens decoded buffer");
+            for (int i = 0; i < 3; i++) {
+                big->count_play();
+                big->note_play();
+                small->count_play();
+                small->note_play();
+            }
+            const uint32_t ev_before = ClipAudio::decode_cache_figures().evicted;
+            check(big->claim_decode() && !big->decode_once() && !big->decoded(),
+                  "policy pinned: 2x newcomer declined because pinned clip cannot reclaim bytes");
+            check(pinned->decoded() && cold->decoded() && ClipAudio::decode_cache_figures().evicted == ev_before,
+                  "policy pinned: neither pinned nor cold clip is partially evicted");
+            check(small->claim_decode() && small->decode_once() && small->decoded(),
+                  "policy pinned: 1x newcomer skips pinned clip and evicts unpinned cold clip");
+            check(pinned->decoded() && !cold->decoded(),
+                  "policy pinned: pinned clip remains cached while unpinned cold clip is evicted");
+            voice.reset();
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
         check(ClipAudio::decode_cache_figures().used_bytes == base_used, "policy tests: all decoded bytes reclaimed");
         ClipAudio::set_decode_cache(0, 3.0);
     }

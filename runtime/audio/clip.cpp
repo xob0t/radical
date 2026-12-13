@@ -509,13 +509,19 @@ bool ClipAudio::publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) cons
     return true;
 }
 
-ClipAudio::DropResult ClipAudio::drop_decoded() const {
+bool ClipAudio::decoded_evictable() const {
+    std::lock_guard<platform::Mutex> lock(decoded_lock_);
+    return decoded_ != nullptr && decoded_.use_count() == 1;
+}
+
+ClipAudio::DropResult ClipAudio::drop_decoded(bool skip_if_pinned) const {
     DropResult res;
     std::shared_ptr<Bytes> gone;
     uint64_t bytes = 0;
     {
         std::lock_guard<platform::Mutex> lock(decoded_lock_);
         if (!decoded_) return res;
+        if (skip_if_pinned && decoded_.use_count() > 1) return res;
         bytes = decoded_->size();
         decoded_ready_.store(false, std::memory_order_release);
         gone = std::move(decoded_);
@@ -608,6 +614,7 @@ uint64_t ClipAudio::evict_decoded_internal(int64_t need_bytes, double idle_secon
             for (const auto& e : held) {
                 if (e.heat > max_victim_heat) break;
                 if (now - e.clip->last_play_.load(std::memory_order_relaxed) < idle_seconds) continue;
+                if (!e.clip->decoded_evictable()) continue;
                 eligible_bytes += e.bytes;
                 if (eligible_bytes >= uint64_t(need_bytes)) break;
             }
@@ -620,7 +627,7 @@ uint64_t ClipAudio::evict_decoded_internal(int64_t need_bytes, double idle_secon
             if (need_bytes <= 0) break;
             if (max_victim_heat >= 0.0 && e.heat > max_victim_heat) break;
             if (now - e.clip->last_play_.load(std::memory_order_relaxed) < idle_seconds) continue;
-            const DropResult r = e.clip->drop_decoded();
+            const DropResult r = e.clip->drop_decoded(/*skip_if_pinned=*/max_victim_heat >= 0.0);
             if (r.dropped) {
                 if (r.freed_bytes > 0)
                     need_bytes -= int64_t(std::min<uint64_t>(r.freed_bytes, uint64_t(INT64_MAX)));
