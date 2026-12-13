@@ -263,7 +263,7 @@ public:
     ~DecodeJob() {
         if (!published_) {
             g_decode_used.fetch_sub(int64_t(bytes_));  // the samples never made it: their charge goes
-            if (!clip_->decoded()) clip_->release_decode_claim();
+            if (!over_ && !clip_->decoded()) clip_->release_decode_claim();
         }
     }
     DecodeJob(const DecodeJob&) = delete;
@@ -503,7 +503,13 @@ uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
     if (need_bytes <= 0) return 0;
     // The decoded clips, least recently played first; those played within `idle_seconds` stay.
     // Never destroy a shared_ptr<ClipAudio> while holding g_decoded_lock, and never throw std::bad_alloc.
-    std::vector<std::shared_ptr<const ClipAudio>> held;
+    // Snapshot last_play_ once before sorting: main thread mutates last_play_ concurrently in note_play(),
+    // and std::sort requires a stable strict weak ordering.
+    struct EvictEntry {
+        std::shared_ptr<const ClipAudio> clip;
+        double last_play = 0.0;
+    };
+    std::vector<EvictEntry> held;
     bool oom = false;
     {
         std::lock_guard<platform::Mutex> lock(g_decoded_lock);
@@ -526,7 +532,8 @@ uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
                     } else {
                         c->in_decoded_list_ = false;
                     }
-                    held.push_back(std::move(c));  // noexcept: capacity >= v.size()
+                    const double lp = c->last_play_.load(std::memory_order_relaxed);
+                    held.push_back({std::move(c), lp});  // noexcept: capacity >= v.size()
                 }
             }
             v.resize(w);
@@ -536,15 +543,14 @@ uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
     uint64_t evicted = 0;
     if (!oom) {
         held.erase(std::remove_if(held.begin(), held.end(),
-                                  [](const std::shared_ptr<const ClipAudio>& c) { return !c->decoded(); }),
+                                  [](const EvictEntry& e) { return !e.clip->decoded(); }),
                    held.end());
-        std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) {
-            return a->last_play_.load(std::memory_order_relaxed) < b->last_play_.load(std::memory_order_relaxed);
-        });
-        for (const auto& c : held) {
+        std::sort(held.begin(), held.end(),
+                  [](const EvictEntry& a, const EvictEntry& b) { return a.last_play < b.last_play; });
+        for (const auto& e : held) {
             if (need_bytes <= 0) break;
-            if (now - c->last_play_.load(std::memory_order_relaxed) < idle_seconds) continue;
-            const DropResult r = c->drop_decoded();
+            if (now - e.clip->last_play_.load(std::memory_order_relaxed) < idle_seconds) continue;
+            const DropResult r = e.clip->drop_decoded();
             if (r.dropped) {
                 if (r.freed_bytes > 0)
                     need_bytes -= int64_t(std::min<uint64_t>(r.freed_bytes, uint64_t(INT64_MAX)));
