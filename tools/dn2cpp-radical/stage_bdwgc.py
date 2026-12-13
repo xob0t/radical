@@ -5,6 +5,7 @@ Extracts the pinned upstream base commit from the dn2cpp git checkout and applie
 third_party/bdwgc-upstream hunks of this tree's tools/dn2cpp-radical/dn2cpp-radical.patch into a
 build-dir staging folder. This makes gc_verify completely independent of whether work/dn2cpp
 currently has this branch's patch, main's patch, or no patch applied, without mutating work/dn2cpp.
+Standalone source copies without Git metadata may be unpatched or already patched.
 """
 import argparse
 import io
@@ -83,15 +84,18 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="radical-stage-bdwgc-") as tmp:
         tmp_path = Path(tmp)
-        extracted_from_git = False
-
-        # Prefer clean archive from pinned base commit so working-tree state of work/dn2cpp never leaks.
-        chk = subprocess.run(
-            ["git", "-C", str(args.dn2cpp), "rev-parse", "--verify", f"{args.base}^{{commit}}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if chk.returncode == 0:
+        # A worktree has a .git file. A standalone copy may be inside Radical's own checkout.
+        from_git = (args.dn2cpp / ".git").exists()
+        if from_git:
+            chk = subprocess.run(
+                ["git", "-C", str(args.dn2cpp), "rev-parse", "--verify", f"{args.base}^{{commit}}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if chk.returncode != 0:
+                sys.stderr.write(f"stage_bdwgc: cannot resolve pinned commit {args.base} in {args.dn2cpp}. "
+                                 "Fetch the pinned dn2cpp history and retry.\n")
+                return 1
             arch = subprocess.run(
                 ["git", "-C", str(args.dn2cpp), "archive", "--format=tar", args.base, PREFIX.rstrip("/")],
                 stdout=subprocess.PIPE,
@@ -100,7 +104,6 @@ def main() -> int:
             )
             with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
                 tf.extractall(tmp_path)
-            extracted_from_git = True
         else:
             src_bdwgc = args.dn2cpp / "third_party" / "bdwgc-upstream"
             if not (src_bdwgc / "extra" / "gc.c").is_file():
@@ -112,10 +115,13 @@ def main() -> int:
             patch_file = tmp_path / "bdwgc.patch"
             patch_file.write_bytes(bdwgc_patch)
             need_apply = True
-            if not extracted_from_git:
+            # In a temporary folder under a checkout, git apply otherwise skips paths outside its prefix.
+            apply_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(tmp_path.parent))
+            if not from_git:
                 rev = subprocess.run(
                     ["git", "apply", "--check", "--reverse", str(patch_file)],
                     cwd=tmp_path,
+                    env=apply_env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -125,6 +131,7 @@ def main() -> int:
                 res = subprocess.run(
                     ["git", "apply", "--whitespace=nowarn", str(patch_file)],
                     cwd=tmp_path,
+                    env=apply_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
