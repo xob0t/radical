@@ -36,6 +36,9 @@ constexpr uint32_t bits(std::initializer_list<int32_t> formats) {
 //     so a format of 8 bits a channel or fewer draws at its precision or better and is reported; the float, 10-bit
 //     and 16-bit ones would lose range or precision and are not (no HDR targets on the Vita: Device::hdr_targets).
 //     Depth: the camera depth texture (Camera.depthTextureMode). No shadow maps (no shadow sampling).
+//   - Sampled textures: GXM has no RGBA32F or RG11B10F texture format (device_gxm.cpp texture_format) and neither is
+//     CPU-decoded (bc::decodable), so SupportsTextureFormat(RGBAFloat) and IsFormatSupported(R32G32B32A32_SFloat /
+//     B10G11R11_UFloatPack32) report false.
 constexpr Caps kCaps = {
     /*device_type*/ 12,
     /*device_name*/ "Radical GXM",
@@ -51,6 +54,8 @@ constexpr Caps kCaps = {
     /*tiled_gpu*/ true,
     /*index32*/ true,
     /*color_targets_8bit*/ true,
+    /*rgba32f_textures*/ false,
+    /*rg11b10f_textures*/ false,
     bits({ARGB32, Depth, RGB565, ARGB4444, ARGB1555, Default, R8, BGRA32, RG16}),
     bits({ARGB32, RGB565, ARGB4444, ARGB1555, Default, R8, BGRA32, RG16}),
 };
@@ -75,6 +80,8 @@ constexpr Caps kCaps = {
     /*tiled_gpu*/ false,
     /*index32*/ true,
     /*color_targets_8bit*/ false,
+    /*rgba32f_textures*/ true,
+    /*rg11b10f_textures*/ true,
     bits({ARGB32, Depth, ARGBHalf, RGB565, ARGB4444, ARGB1555, Default, ARGB2101010, DefaultHDR, ARGBFloat, RGFloat,
           RGHalf, RFloat, RHalf, R8, BGRA32, RGB111110Float, RG16}),
     bits({ARGB32, ARGBHalf, RGB565, ARGB4444, ARGB1555, Default, ARGB2101010, DefaultHDR, ARGBFloat, RGFloat, RGHalf,

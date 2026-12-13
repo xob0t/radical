@@ -204,6 +204,8 @@ bool supported(int32_t gf, int32_t usage) {
     }
     if (gf > 95 && gf != D16_UNorm_S8_UInt) return false;
     if (gf >= 81 && gf <= 86) return false;  // XR formats
+    if (gf == R32G32B32A32_SFloat && !gfx::caps().rgba32f_textures) return false;
+    if (gf == B10G11R11_UFloatPack32 && !gfx::caps().rg11b10f_textures) return false;
     // A backend whose colour targets are 8-bit (sceGxm) draws any other colour format as RGBA8: only formats of 8 bits
     // a channel or fewer keep their range and precision there (gfx/caps.h).
     if ((usage & (kRender | kBlend | kMSAA)) && gfx::caps().color_targets_8bit && !unorm8_or_less(gf)) return false;
@@ -229,6 +231,7 @@ bool supports_texture_format(int32_t tf) {
     if (tf >= 30 && tf <= 34) return false;  // PVRTC, ETC_RGB4
     if (tf >= 41 && tf <= 53) return false;  // EAC, ETC2, ASTC
     if (tf >= 64 && tf <= 71) return false;  // ETC crunched, ASTC HDR
+    if (tf == tex::RGBAFloat && !gfx::caps().rgba32f_textures) return false;
     return tf > 0;
 }
 

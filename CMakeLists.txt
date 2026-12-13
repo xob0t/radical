@@ -695,6 +695,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
+  # SystemInfo capability icalls, Camera.depthTextureMode, and scoped _CameraDepthTexture lifecycle.
+  radical_add_test(system_info_depth SOURCES tests/render/system_info_depth_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
   # AudioMixer: group volume chains, snapshots and transitions, exposed parameters, group pitch, Play On Awake.

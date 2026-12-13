@@ -71,6 +71,11 @@ RADICAL_ICALL("UnityEngine.SystemInfo::Supports32bitsIndexBuffer()", bool, syste
     return gfx::caps().index32;
 }
 
+// Radical doesn't expose explicit RenderPass LoadStoreActions (and D3D11 reports false).
+RADICAL_ICALL("UnityEngine.SystemInfo::UsesLoadStoreActions()", bool, system_info_load_store_actions, ()) {
+    return false;
+}
+
 RADICAL_ICALL("UnityEngine.SystemInfo::HasRenderTextureNative(UnityEngine.RenderTextureFormat)", bool,
               system_info_has_render_texture, (int32_t rtf)) {
     return gfx::supports_render_texture_format(rtf);

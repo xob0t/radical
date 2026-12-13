@@ -29,6 +29,9 @@ struct Caps {
     // Colour targets are 8-bit UNorm only: any other colour format is drawn as RGBA8, losing its range or precision,
     // so GraphicsFormatUsage.Render and Blend are reported for formats of 8 bits a channel or fewer (render/formats).
     bool color_targets_8bit = false;
+    // Texture formats the backend can actually sample (no CPU decode fallback): GXM has no RGBA32F or RG11B10F.
+    bool rgba32f_textures = false;
+    bool rg11b10f_textures = false;
     // One bit per UnityEngine.RenderTextureFormat (1u << format): SystemInfo.SupportsRenderTextureFormat, and those
     // blended into (SupportsBlendingOnRenderTextureFormat).
     uint32_t render_texture_formats = 0;
