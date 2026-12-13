@@ -255,9 +255,10 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Clear_Injected(System.IntPtr,System.B
 RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System.Boolean)", bool, ps_is_alive,
               (intptr_t self, bool with_children)) {
     ParticleSystem* root = sys(self);
-    if (!with_children) return is_alive(root);
+    const bool alive = is_alive(root);
+    if (alive || !with_children) return alive;
     for (const ParticleSystem* ps : hierarchy(root, true))
-        if (is_alive(ps)) return true;
+        if (ps != root && is_alive(ps)) return true;
     return false;
 }
 

@@ -3259,9 +3259,14 @@ bool has_pair(uint64_t key) {
 }
 
 // An Exit of a contact a collider ended between steps, to whatever handles events, while both colliders exist.
-void deliver_exit(const Event& e) {
+void deliver_exit(const Event& e, const BeforeExit& before_exit = {}) {
     EventSink sink = g_sink ? g_sink : g_default_sink;
-    if (sink && live_collider(e.collider_a) && live_collider(e.collider_b)) sink(e);
+    if (!sink) return;
+    Collider2D* a = live_collider(e.collider_a);
+    Collider2D* b = live_collider(e.collider_b);
+    if (!a || !b) return;
+    if (before_exit) before_exit(e, a->game_object, b->game_object);
+    sink(e);
 }
 
 // The Exits queued during a dispatch. A handler may end more contacts: they join the queue and go out in this loop.
@@ -3588,7 +3593,7 @@ void end_contacts(const std::vector<int32_t>& ids, std::vector<Event>& exits) {
 
 }  // namespace
 
-void colliders_leaving(Object* o, bool destroyed) {
+void colliders_leaving(Object* o, bool destroyed, const BeforeExit& before_exit) {
     if (o && !g_joints.empty()) g_joints_dirty = true;
     // No Collider2D anywhere (registered ones include inactive and pooled): nothing to walk for.
     if (!o || g_colliders.empty() || !alive(o)) return;
@@ -3622,7 +3627,7 @@ void colliders_leaving(Object* o, bool destroyed) {
         for (Event& e : exits) g_deferred_exits.push_back(std::move(e));
         return;
     }
-    for (const Event& e : exits) deliver_exit(e);
+    for (const Event& e : exits) deliver_exit(e, before_exit);
 }
 
 bool has_world() { return g_world != nullptr; }

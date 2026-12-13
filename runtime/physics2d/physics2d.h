@@ -34,6 +34,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -388,7 +389,11 @@ void behaviour_enabled_changed(Behaviour* b);
 // DestroyImmediate). `destroyed`: a Destroy, which keeps them out until the object is retired. Their contacts end, and
 // with Physics2D.callbacksOnDisable each contact the scripts saw begin gets its Exit, to both sides, before this
 // returns (during a dispatch, after the messages of the current kind). Other objects are ignored.
-void colliders_leaving(Object* o, bool destroyed);
+// The activity transition can advance other components just before each synchronous Exit. Deferred Exits
+// already run after the transition. Never keep the callback.
+struct Event;
+using BeforeExit = std::function<void(const Event&, const GameObject*, const GameObject*)>;
+void colliders_leaving(Object* o, bool destroyed, const BeforeExit& before_exit = {});
 // The physics world, made on first use; null before (no physics object yet).
 bool has_world();
 
