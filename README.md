@@ -33,6 +33,15 @@ Use the linked port to prepare your game, then build and run Radical on [Windows
 
 [Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md)
 
+## Acknowledgements
+
+Radical builds on open-source projects and community tooling across the .NET, C++, and PS Vita ecosystems:
+
+- **AOT & managed runtime:** [dn2cpp](https://github.com/takuma-komatsu/dn2cpp) (IL-to-C++17 AOT compiler and managed runtime powering Radical's PS Vita and PC builds) and [bdwgc](https://github.com/bdwgc/bdwgc) (Boehm–Demers–Weiser garbage collector).
+- **PS Vita & graphics tooling:** [VitaSDK](https://github.com/vitasdk) (open-source PS Vita toolchain and runtime libraries), [Vita3K](https://github.com/Vita3K/Vita3K) & [VitaAutotests](https://github.com/Vita3K/VitaAutotests) (emulation, offline shader precompilation, and kernel behaviour references), and [DXVK](https://github.com/doitsujin/dxvk) (D3D11-over-Vulkan for headless Linux builds and tests).
+- **Engine libraries:** [Box2D](https://github.com/erincatto/box2d) (Physics2D), [libogg](https://github.com/xiph/ogg) & [libvorbis](https://github.com/xiph/vorbis) (FSB5 Vorbis audio), [stb](https://github.com/nothings/stb) & [Wuffs](https://github.com/google/wuffs) (image decoding and PNG output), [LZ4](https://github.com/lz4/lz4) (texture-pack compression), [xxHash](https://github.com/Cyan4973/xxHash) (asset digests), and [bcdec](https://github.com/iOrange/bcdec) (BC1–BC7 block decoding). Full versions and licences are listed in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
+- **Port & schema tooling:** [Mono.Cecil](https://github.com/jbevain/cecil) (IL inspection and port repair passes) and [UnityPy](https://github.com/K0lb3/UnityPy) (local type-tree schema generation).
+
 ## Licence
 
 Radical's code is [MIT-licensed](LICENSE). [Third-party notices](THIRD_PARTY_NOTICES) list the libraries fetched at build time.
