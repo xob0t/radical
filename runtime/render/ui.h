@@ -53,9 +53,7 @@ public:
     // plus cached inputs for fast no-op skip across prepare_canvases()'s three passes.
     struct DrivenAncestor {
         const Transform* t = nullptr;
-        uint32_t trs_bits[10]{};
-        uint32_t rt_bits[10]{};
-        bool is_rt = false;
+        uint64_t transform_version = 0;
     };
     static constexpr int kMaxDrivenAncestors = 8;
     float last_driven_w = -1.0f;
@@ -69,8 +67,6 @@ public:
     float driven_sf = -1.0f;
     float driven_plane_distance = 0.0f;
     float driven_cam_lens = 0.0f;
-    uint32_t driven_rt_trs[10]{};
-    uint32_t driven_rt_bits[10]{};
     DrivenAncestor driven_parent_chain[kMaxDrivenAncestors]{};
     DrivenAncestor driven_cam_chain[kMaxDrivenAncestors]{};
     int8_t driven_parent_depth = -1;  // -1: deeper than kMaxDrivenAncestors
@@ -289,6 +285,20 @@ void forget_mesh_in_ui(const Mesh* m);
 void forget_assets_in_ui(const std::vector<const Texture*>& textures, const std::vector<const Material*>& materials,
                          const std::vector<const Mesh*>& meshes);
 void forget_camera_in_ui(const Camera* c);
+
+// TEST-ONLY: override RADICAL_CANVAS_CACHE (-1: env default, 0: off, 1: on) and inspect dirty-skip counters.
+struct CanvasCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t empty_fast_skips = 0;
+    uint64_t xform_gen_skips = 0;
+    uint64_t xform_version_skips = 0;
+    uint64_t skipped_renderers_watched = 0;
+    uint64_t rect_drive_fast_skips = 0;
+};
+void set_canvas_cache_for_test(int mode);
+CanvasCacheStats canvas_cache_stats_for_test();
+void reset_canvas_cache_stats_for_test();
 
 }  // namespace radical::render
 
