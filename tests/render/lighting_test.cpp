@@ -136,6 +136,150 @@ int main() {
         expect(a.main == -1 && a.pixel.size() == 1 && a.pixel[0] == 3, "no directional light: no main light");
     }
 
+    // Spot-cone vs AABB culling (conservative, zero false negatives).
+    {
+        const Vector3 apex{0, 0, 0}, right{1, 0, 0}, up{0, 1, 0}, fwd{0, 0, 1};
+        const float range = 10.0f;
+        const float angle = 60.0f;  // half-angle 30 deg, tan(30) = 0.57735
+
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {0, 0, 5}, {0.5f, 0.5f, 0.5f}),
+               "spot AABB: box on axis inside cone");
+        expect(!spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {0, 0, -2}, {0.5f, 0.5f, 0.5f}),
+               "spot AABB: box wholly behind apex plane");
+        expect(!spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {0, 0, 12}, {0.5f, 0.5f, 0.5f}),
+               "spot AABB: box wholly beyond range");
+        // At z = 5, cone radius is 5 * tan(30) = 2.887. Box at x = 5..6 is well outside.
+        expect(!spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {5.5f, 0, 5}, {0.5f, 0.5f, 0.5f}),
+               "spot AABB: box laterally outside cone");
+        // Box touching cone boundary at z = 5 (x in [2.5, 3.5] overlaps 2.887).
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {3.0f, 0, 5}, {0.5f, 0.5f, 0.5f}),
+               "spot AABB: box straddling cone edge");
+        // Diagonal corner at z = 5: x = 2.4, y = 2.4 -> |x|,|y| < 2.887 (inside square frustum),
+        // but sqrt(x^2+y^2) = 3.394 > 2.887 (outside circular cone even with half-extent 0.1 -> min r ~ 3.25).
+        expect(!spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {2.4f, 2.4f, 5}, {0.1f, 0.1f, 0.1f}),
+               "spot AABB: diagonal corner outside circular cone culled");
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, true, {2.4f, 2.4f, 5}, {0.1f, 0.1f, 0.1f}),
+               "spot AABB: diagonal corner kept for square custom cookie");
+        // Apex strictly inside AABB.
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {0, 0, 0}, {1, 1, 1}),
+               "spot AABB: box enclosing apex");
+        // Giant AABB enclosing entire cone.
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, range, angle, false, {0, 0, 5}, {50, 50, 50}),
+               "spot AABB: giant enclosing AABB");
+        // Zero range.
+        expect(!spot_cone_intersects_aabb(apex, right, up, fwd, 0.0f, angle, false, {0, 0, 0}, {1, 1, 1}),
+               "spot AABB: zero range never intersects");
+        // Rotated 2D spotlight pointing down-right along (0.6, -0.8, 0).
+        const Vector3 rfwd{0.6f, -0.8f, 0.0f}, rright{0.8f, 0.6f, 0.0f}, rup{0.0f, 0.0f, 1.0f};
+        expect(spot_cone_intersects_aabb({0, 10, 0}, rright, rup, rfwd, 12.0f, 30.0f, false, {3.0f, 6.0f, 0.0f},
+                                         {0.5f, 0.5f, 0.5f}),
+               "spot AABB: rotated 2D spotlight hits target on beam");
+        expect(!spot_cone_intersects_aabb({0, 10, 0}, rright, rup, rfwd, 12.0f, 30.0f, false, {-3.0f, 6.0f, 0.0f},
+                                          {0.5f, 0.5f, 0.5f}),
+               "spot AABB: rotated 2D spotlight culls sprite on opposite side");
+        // Wide spot angle (130 deg): tan(65) = 2.1445, at z = 5 illuminated radius is > 10.
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, 10.0f, 130.0f, false, {9.0f, 0.0f, 5.0f},
+                                         {0.2f, 0.2f, 0.2f}),
+               "spot AABB: wide spot cone keeps point inside wide illuminated disc");
+    }
+
+    // Screen-space light scissor projection: orthographic camera.
+    {
+        const int W = 960, H = 544;
+        const gfx::Viewport vp{0, 0, W, H};
+        // Ortho camera at origin looking down -Z: visible X in [-10, 10], Y in [-5, 5], Z in [-20, 0].
+        const Matrix4 view = Matrix4::identity();
+        const Matrix4 proj_gl = Matrix4::ortho(-10.0f, 10.0f, -5.0f, 5.0f, 0.0f, 20.0f);
+        const Matrix4 proj_gpu = gpu_projection(proj_gl, false);
+        const Matrix4 vp_mat = proj_gpu * view;
+
+        // Small point light at (0, 0, -5), range 2 -> X in [-2, 2] (width 20% of 960 = 192px), Y in [-2, 2] (40% of 544 = 218px).
+        const LightScissorResult c = project_point_light_scissor({0, 0, -5}, 2.0f, view, proj_gpu, vp, W, H);
+        expect(c.kind == LightScissorKind::Clipped && c.rect.x > 370 && c.rect.x < 390 &&
+                   c.rect.width >= 192 && c.rect.width <= 202 && c.rect.height >= 216 && c.rect.height <= 228,
+               "ortho point scissor: centered light projects symmetrically with conservative pad");
+
+        // Offset light in upper-right world (+5, +2.5, -5), range 1 -> right half, top half (small y in window coords).
+        const LightScissorResult ur = project_point_light_scissor({5.0f, 2.5f, -5.0f}, 1.0f, view, proj_gpu, vp, W, H);
+        expect(ur.kind == LightScissorKind::Clipped && ur.rect.x >= W / 2 && ur.rect.y + ur.rect.height <= H / 2,
+               "ortho point scissor: upper-right world maps to upper-right device coords");
+
+        // Offscreen point light at (+15, 0, -5), range 2 -> Empty.
+        const LightScissorResult off = project_point_light_scissor({15.0f, 0.0f, -5.0f}, 2.0f, view, proj_gpu, vp, W, H);
+        expect(off.kind == LightScissorKind::Empty, "ortho point scissor: offscreen light is Empty");
+
+        // Huge point light covering entire viewport -> Full.
+        const LightScissorResult huge = project_point_light_scissor({0.0f, 0.0f, -5.0f}, 25.0f, view, proj_gpu, vp, W, H);
+        expect(huge.kind == LightScissorKind::Full, "ortho point scissor: screen-covering light is Full");
+
+        // Sub-viewport clamping: light overlapping right edge of a [100, 50, 400, 300] viewport.
+        const gfx::Viewport sub_vp{100, 50, 400, 300};
+        const LightScissorResult sub = project_point_light_scissor({9.0f, 0.0f, -5.0f}, 2.0f, view, proj_gpu, sub_vp, W, H);
+        expect(sub.kind == LightScissorKind::Clipped && sub.rect.x >= sub_vp.x &&
+                   sub.rect.x + sub.rect.width <= sub_vp.x + sub_vp.width && sub.rect.y >= sub_vp.y &&
+                   sub.rect.y + sub.rect.height <= sub_vp.y + sub_vp.height,
+               "ortho point scissor: clamped to active sub-viewport");
+
+        // Render-to-texture Y-flip: upper-right world (+5, +2.5) flips to bottom half (y >= H/2) when into_texture=true.
+        const Matrix4 proj_tex = gpu_projection(proj_gl, true);
+        const LightScissorResult ur_tex =
+            project_point_light_scissor({5.0f, 2.5f, -5.0f}, 1.0f, view, proj_tex, vp, W, H);
+        expect(ur_tex.kind == LightScissorKind::Clipped && ur_tex.rect.x >= W / 2 && ur_tex.rect.y >= H / 2,
+               "ortho point scissor: into_texture Y-flip maps upper world to bottom device Y");
+
+        // Ortho spot light pointing straight down from (0, 4, -5), range 4, angle 30 deg.
+        const LightScissorResult sp =
+            project_spot_light_scissor({0, 4, -5}, {1, 0, 0}, {0, 0, 1}, {0, -1, 0}, 4.0f, 30.0f, vp_mat, vp, W, H);
+        const LightScissorResult pt_same = project_point_light_scissor({0, 4, -5}, 4.0f, view, proj_gpu, vp, W, H);
+        expect(sp.kind == LightScissorKind::Clipped && sp.rect.width < pt_same.rect.width / 2,
+               "ortho spot scissor: narrow spotlight is much tighter than range sphere");
+    }
+
+    // Screen-space light scissor projection: perspective camera (including behind & crossing near plane).
+    {
+        const int W = 960, H = 544;
+        const gfx::Viewport vp{0, 0, W, H};
+        const Matrix4 view = Matrix4::identity();
+        const Matrix4 proj_gl = Matrix4::perspective(60.0f, float(W) / float(H), 0.5f, 100.0f);
+        const Matrix4 proj_gpu = gpu_projection(proj_gl, false);
+        const Matrix4 vp_mat = proj_gpu * view;
+
+        // Centered small point light in front of camera at z = -10, range 1.5 -> Clipped.
+        const LightScissorResult p = project_point_light_scissor({0, 0, -10}, 1.5f, view, proj_gpu, vp, W, H);
+        expect(p.kind == LightScissorKind::Clipped && p.rect.width > 50 && p.rect.width < W / 2,
+               "persp point scissor: small light in front is Clipped");
+
+        // Point light wholly behind camera at z = +5, range 2 -> Empty.
+        const LightScissorResult beh = project_point_light_scissor({0, 0, 5}, 2.0f, view, proj_gpu, vp, W, H);
+        expect(beh.kind == LightScissorKind::Empty, "persp point scissor: light wholly behind camera is Empty");
+
+        // Point light wholly past far plane at z = -120, range 5 -> Empty.
+        const LightScissorResult far_l = project_point_light_scissor({0, 0, -120}, 5.0f, view, proj_gpu, vp, W, H);
+        expect(far_l.kind == LightScissorKind::Empty, "persp point scissor: light past far plane is Empty");
+
+        // Point light enclosing camera eye -> Full.
+        const LightScissorResult enc = project_point_light_scissor({0, 0, 0}, 5.0f, view, proj_gpu, vp, W, H);
+        expect(enc.kind == LightScissorKind::Full, "persp point scissor: light enclosing camera eye falls back to Full");
+
+        // Point light crossing near plane off to the left: (-3, 0, -1), range 2 -> Clipped on left half of screen.
+        const LightScissorResult cross = project_point_light_scissor({-3.0f, 0.0f, -1.0f}, 2.0f, view, proj_gpu, vp, W, H);
+        expect(cross.kind == LightScissorKind::Clipped && cross.rect.x == 0 &&
+                   cross.rect.x + cross.rect.width < W / 2,
+               "persp point scissor: light crossing near plane on left stays safely clipped to left side");
+
+        // Spot light crossing near plane pointing forward from behind camera (0, 0, +1) -> (0, 0, -1), range 10, angle 40.
+        const LightScissorResult sp_cross =
+            project_spot_light_scissor({0, 0, 1}, {1, 0, 0}, {0, 1, 0}, {0, 0, -1}, 10.0f, 40.0f, vp_mat, vp, W, H);
+        expect(sp_cross.kind != LightScissorKind::Empty,
+               "persp spot scissor: spotlight behind camera shining forward into frustum is never culled");
+
+        // Spot light wholly behind camera pointing away (+Z) -> Empty.
+        const LightScissorResult sp_beh =
+            project_spot_light_scissor({0, 0, 2}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 10.0f, 40.0f, vp_mat, vp, W, H);
+        expect(sp_beh.kind == LightScissorKind::Empty,
+               "persp spot scissor: spotlight behind camera pointing away is Empty");
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");
     return g_failures ? 1 : 0;
 }

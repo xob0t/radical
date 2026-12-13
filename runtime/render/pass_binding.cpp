@@ -108,6 +108,38 @@ const LightIds& light_ids() {
 // The light block of the lit pass being drawn (render/lighting.h); null outside ForwardBase/ForwardAdd draws.
 const LightBlock* g_lit_block = nullptr;
 const LightBlock kNoLights{};
+// True while drawing a ForwardAdd pass clipped to its light's projected screen-space scissor rect.
+bool g_light_scissor_active = false;
+
+gfx::Viewport active_device_viewport(const CamEnv& cam) {
+    const Rect r = pixel_viewport();
+    if (r.width <= 0.0f || r.height <= 0.0f) return {0, 0, cam.target_w, cam.target_h};
+    gfx::Viewport v;
+    v.x = int(r.x);
+    v.width = int(r.width);
+    v.height = int(r.height);
+    const int y = int(r.y);
+    v.y = cam.into_texture ? y : cam.target_h - y - v.height;
+    return v;
+}
+
+// Applies the screen-space scissor rect for one ForwardAdd light pass; returns false if the light projects
+// wholly outside the active viewport so the caller can skip the draw.
+bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam) {
+    g_light_scissor_active = false;
+    if (!light_scissor_enabled() || !ol.add_light_index || ol.add_kind[i] == AddKind::Directional) return true;
+    gfx::Device* dev = device();
+    if (!dev || cam.target_w <= 0 || cam.target_h <= 0) return true;
+    const gfx::Viewport vp = active_device_viewport(cam);
+    const LightScissorResult sc = forward_add_light_scissor(ol.add_light_index[i], cam.view, cam.proj_gpu, cam.vp, vp,
+                                                            cam.target_w, cam.target_h, cam.gl_ver);
+    if (sc.kind == LightScissorKind::Empty) return false;
+    if (sc.kind == LightScissorKind::Clipped) {
+        dev->set_scissor(sc.rect);
+        g_light_scissor_active = true;
+    }
+    return true;
+}
 
 // _LightTexture0 / _LightTextureB0 of the lit pass being drawn, or null for any other texture.
 bool light_texture(int32_t prop, const LightBlock& b, gfx::Texture*& tex, gfx::Sampler& smp) {
@@ -957,6 +989,7 @@ void draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramV
     geometry.vs = programs.vs;
     geometry.ps = programs.ps;
     geometry.state = resolve_state(pass.state, props, env.into_texture);
+    if (g_light_scissor_active) geometry.state.scissor = true;
     apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
     dev->draw(geometry);
 }
@@ -1079,15 +1112,19 @@ void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
     kw.assign(keywords.begin(), keywords.end());
     add_base_keywords(kw, ol.vertex_lights);
     g_lit_block = ol.base;
+    g_light_scissor_active = false;
     draw_pass(sd, base, props, kw, env, c);
     if (const ShaderPass* add = ol.add_count ? add_pass_of(sub) : nullptr) {
+        const CamEnv& cam = env.cam ? *env.cam : current_cam_env();
         for (uint32_t i = 0; i < ol.add_count; i++) {
+            if (!begin_forward_add_scissor(ol, i, cam)) continue;
             kw.assign(keywords.begin(), keywords.end());
             kw.emplace_back(add_kind_keyword(ol.add_kind[i]));
             g_lit_block = ol.add[i];
             draw_pass(sd, *add, props, kw, env, c);
         }
     }
+    g_light_scissor_active = false;
     g_lit_block = nullptr;
 }
 
@@ -2516,6 +2553,7 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     geometry.ps = pc.programs.ps;
     geometry.state = plan.base_state;
     geometry.state.front_ccw = cam.into_texture;
+    if (g_light_scissor_active) geometry.state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
         apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
     }
@@ -2840,6 +2878,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
         geometry.state = plan.base_state;
         geometry.state.front_ccw = cam.into_texture;
     }
+    if (g_light_scissor_active) geometry.state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
         apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
     }
@@ -2962,14 +3001,20 @@ void draw_lit(const Material* material, const ShaderData& sd, const SubShader* s
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
     if (Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0)) {
         g_lit_block = ol.base;
+        g_light_scissor_active = false;
         exec(sub->passes[size_t(base_index)], *b, c);
     }
-    for (uint32_t i = 0; i < ol.add_count && lp.add_index >= 0; i++) {
-        if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
-            g_lit_block = ol.add[i];
-            exec(sub->passes[size_t(lp.add_index)], *a, c);
+    if (ol.add_count && lp.add_index >= 0) {
+        const CamEnv& cam = current_cam_env();
+        for (uint32_t i = 0; i < ol.add_count; i++) {
+            if (!begin_forward_add_scissor(ol, i, cam)) continue;
+            if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
+                g_lit_block = ol.add[i];
+                exec(sub->passes[size_t(lp.add_index)], *a, c);
+            }
         }
     }
+    g_light_scissor_active = false;
     g_lit_block = nullptr;
 }
 

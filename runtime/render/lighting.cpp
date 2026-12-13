@@ -10,6 +10,7 @@
 
 #include "assets/assets.h"
 #include "assets/settings.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "render/objects.h"
@@ -290,6 +291,344 @@ void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_count, Light
     if (out.main >= 0) out.main = int32_t(c[out.main].index);
 }
 
+// --- spot-cone culling and screen-space light scissor --------------------------------------------------------------
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kTwoOverSqrt5 = 0.89442719099991588f;   // 2 / sqrt(5)
+constexpr float kCapRadiusRatio = 0.47213595499957939f; // 2*sqrt(5) - 4
+constexpr float kInvSqrt2 = 0.70710678118654752f;
+constexpr int kScissorPadPx = 2;
+
+struct ClipVert {
+    float x, y, z, w;
+};
+
+struct PolyEdge {
+    uint8_t a, b;
+};
+
+// Builds the 9-vertex conservative convex hull of a Unity spot light's illuminated volume in world space:
+//   - apex at 0
+//   - 4 corners at z1 = (2/sqrt(5)) * R with |x|,|y| = r1 = z1 * tan(half)
+//   - 4 corners at z2 = R with |x|,|y| = r2 = (2*sqrt(5) - 4) * R * tan(half)
+// Proof: in Unity's spot shader, d2 = (0.25 * cot^2 * (x^2 + y^2) + z^2) / R^2 <= 1 and |x|,|y| <= z * tan(half).
+// The ellipsoid's tangent planes at (x = ±r1, z = z1) meet z = R at |x| = r2, so every point with atten > 0
+// (for circular or square cookies) lies strictly inside this hull.
+void build_spot_hull(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                     float range, float spot_angle_deg, Vector3 out[9]) {
+    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
+    const float tan_h = std::tan(half);
+    const float r_pad = range * 1.001f;
+    const float z1 = kTwoOverSqrt5 * r_pad;
+    const float r1 = z1 * tan_h;
+    const float z2 = r_pad;
+    const float r2 = kCapRadiusRatio * r_pad * tan_h;
+
+    out[0] = apex;
+    auto pt = [&](float sx, float sy, float sz) -> Vector3 {
+        return {apex.x + right.x * sx + up.x * sy + fwd.x * sz,
+                apex.y + right.y * sx + up.y * sy + fwd.y * sz,
+                apex.z + right.z * sx + up.z * sy + fwd.z * sz};
+    };
+    out[1] = pt(-r1, -r1, z1);
+    out[2] = pt(+r1, -r1, z1);
+    out[3] = pt(+r1, +r1, z1);
+    out[4] = pt(-r1, +r1, z1);
+    out[5] = pt(-r2, -r2, z2);
+    out[6] = pt(+r2, -r2, z2);
+    out[7] = pt(+r2, +r2, z2);
+    out[8] = pt(-r2, +r2, z2);
+}
+
+inline ClipVert mul_mat4_pt(const Matrix4& m, const Vector3& p) {
+    return {
+        m.at(0, 0) * p.x + m.at(0, 1) * p.y + m.at(0, 2) * p.z + m.at(0, 3),
+        m.at(1, 0) * p.x + m.at(1, 1) * p.y + m.at(1, 2) * p.z + m.at(1, 3),
+        m.at(2, 0) * p.x + m.at(2, 1) * p.y + m.at(2, 2) * p.z + m.at(2, 3),
+        m.at(3, 0) * p.x + m.at(3, 1) * p.y + m.at(3, 2) * p.z + m.at(3, 3),
+    };
+}
+
+// Clips a convex polyhedron in GPU clip space (reversed-Z: near is z = w, far is z = 0, visible is 0 <= z <= w)
+// against the near half-space (w - z >= 0) and projects its conservative screen-space rect clamped to `viewport`.
+LightScissorResult project_clip_polyhedron(const ClipVert* verts, size_t vcount, const PolyEdge* edges, size_t ecount,
+                                           const gfx::Viewport& viewport, int target_w, int target_h) {
+    LightScissorResult res;
+    if (viewport.width <= 0 || viewport.height <= 0 || target_w <= 0 || target_h <= 0) {
+        res.kind = LightScissorKind::Full;
+        return res;
+    }
+    const int vx0 = std::max(0, viewport.x);
+    const int vy0 = std::max(0, viewport.y);
+    const int vx1 = std::min(target_w, viewport.x + viewport.width);
+    const int vy1 = std::min(target_h, viewport.y + viewport.height);
+    if (vx1 <= vx0 || vy1 <= vy0) {
+        res.kind = LightScissorKind::Empty;
+        return res;
+    }
+
+    float d_near[16];
+    bool any_in_near = false;
+    for (size_t i = 0; i < vcount; i++) {
+        const ClipVert& c = verts[i];
+        if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) || !std::isfinite(c.w)) {
+            res.kind = LightScissorKind::Full;
+            return res;
+        }
+        d_near[i] = c.w - c.z;
+        if (d_near[i] >= 0.0f) any_in_near = true;
+    }
+    if (!any_in_near) {
+        res.kind = LightScissorKind::Empty;
+        return res;
+    }
+
+    ClipVert clipped[32];
+    size_t n_clipped = 0;
+    for (size_t i = 0; i < vcount; i++) {
+        if (d_near[i] >= 0.0f) clipped[n_clipped++] = verts[i];
+    }
+    for (size_t i = 0; i < ecount; i++) {
+        const float da = d_near[edges[i].a];
+        const float db = d_near[edges[i].b];
+        if ((da < 0.0f) != (db < 0.0f)) {
+            const float denom = da - db;
+            if (std::fabs(denom) <= 1e-12f) {
+                res.kind = LightScissorKind::Full;
+                return res;
+            }
+            const float t = da / denom;
+            const ClipVert& a = verts[edges[i].a];
+            const ClipVert& b = verts[edges[i].b];
+            clipped[n_clipped++] = {
+                a.x + (b.x - a.x) * t,
+                a.y + (b.y - a.y) * t,
+                a.z + (b.z - a.z) * t,
+                a.w + (b.w - a.w) * t,
+            };
+        }
+    }
+    if (n_clipped == 0) {
+        res.kind = LightScissorKind::Empty;
+        return res;
+    }
+
+    bool any_in_far = false;
+    float min_nx = 1e30f, max_nx = -1e30f, min_ny = 1e30f, max_ny = -1e30f;
+    for (size_t i = 0; i < n_clipped; i++) {
+        const ClipVert& c = clipped[i];
+        if (!(c.w > 1e-4f)) {
+            res.kind = LightScissorKind::Full;
+            return res;
+        }
+        if (c.z >= 0.0f) any_in_far = true;
+        const float inv_w = 1.0f / c.w;
+        const float nx = c.x * inv_w;
+        const float ny = c.y * inv_w;
+        if (!std::isfinite(nx) || !std::isfinite(ny)) {
+            res.kind = LightScissorKind::Full;
+            return res;
+        }
+        min_nx = std::min(min_nx, nx);
+        max_nx = std::max(max_nx, nx);
+        min_ny = std::min(min_ny, ny);
+        max_ny = std::max(max_ny, ny);
+    }
+    if (!any_in_far) {
+        res.kind = LightScissorKind::Empty;
+        return res;
+    }
+
+    // Device window coordinates (origin top-left, y-down): NDC x [-1, 1] -> [vp.x, vp.x + vp.width],
+    // NDC y [+1, -1] -> [vp.y, vp.y + vp.height].
+    const float vpx = float(viewport.x), vpy = float(viewport.y);
+    const float vpw = float(viewport.width), vph = float(viewport.height);
+    const float wx0 = vpx + (min_nx * 0.5f + 0.5f) * vpw;
+    const float wx1 = vpx + (max_nx * 0.5f + 0.5f) * vpw;
+    const float wy0 = vpy + (0.5f - max_ny * 0.5f) * vph;
+    const float wy1 = vpy + (0.5f - min_ny * 0.5f) * vph;
+    if (!std::isfinite(wx0) || !std::isfinite(wx1) || !std::isfinite(wy0) || !std::isfinite(wy1)) {
+        res.kind = LightScissorKind::Full;
+        return res;
+    }
+
+    const auto clamp_i = [](float v, int lo, int hi) -> int {
+        if (v <= float(lo)) return lo;
+        if (v >= float(hi)) return hi;
+        return int(v);
+    };
+    const int sx0 = clamp_i(std::floor(wx0) - float(kScissorPadPx), vx0, vx1);
+    const int sy0 = clamp_i(std::floor(wy0) - float(kScissorPadPx), vy0, vy1);
+    const int sx1 = clamp_i(std::ceil(wx1) + float(kScissorPadPx), vx0, vx1);
+    const int sy1 = clamp_i(std::ceil(wy1) + float(kScissorPadPx), vy0, vy1);
+    if (sx1 <= sx0 || sy1 <= sy0) {
+        res.kind = LightScissorKind::Empty;
+        return res;
+    }
+    if (sx0 <= vx0 && sy0 <= vy0 && sx1 >= vx1 && sy1 >= vy1) {
+        res.kind = LightScissorKind::Full;
+        return res;
+    }
+    res.kind = LightScissorKind::Clipped;
+    res.rect = {sx0, sy0, sx1 - sx0, sy1 - sy0};
+    return res;
+}
+
+int g_light_scissor_override = -1;
+
+}  // namespace
+
+void set_light_scissor_for_test(int mode) { g_light_scissor_override = mode; }
+
+bool light_scissor_enabled() {
+    if (g_light_scissor_override >= 0) return g_light_scissor_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_LIGHT_SCISSOR", true);
+        if (!on) RLOG("render", "ForwardAdd light scissor off (RADICAL_LIGHT_SCISSOR=0)");
+    }
+    return on != 0;
+}
+
+bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                               float range, float spot_angle_deg, bool square_cookie, const Vector3& box_center,
+                               const Vector3& box_extents) {
+    if (!(range > 0.0f)) return false;
+    const Vector3 d{box_center.x - apex.x, box_center.y - apex.y, box_center.z - apex.z};
+
+    // 1. Axial slab [0, range] along fwd.
+    const float s = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+    const float reach =
+        std::fabs(box_extents.x * fwd.x) + std::fabs(box_extents.y * fwd.y) + std::fabs(box_extents.z * fwd.z);
+    if (s + reach <= 0.0f) return false;
+    if (s - reach >= range * 1.001f) return false;
+
+    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
+    const float tan_h = std::tan(half) * 1.0005f + 1e-5f;
+
+    auto separated_by_dir = [&](const Vector3& u) -> bool {
+        // Outward normal to the cone boundary along orthogonal unit direction `u`: n = u - tan_h * fwd.
+        // Every point in the cone satisfies n . (p - apex) <= 0.
+        const float nx = u.x - tan_h * fwd.x;
+        const float ny = u.y - tan_h * fwd.y;
+        const float nz = u.z - tan_h * fwd.z;
+        const float dist = d.x * nx + d.y * ny + d.z * nz;
+        const float r =
+            std::fabs(box_extents.x * nx) + std::fabs(box_extents.y * ny) + std::fabs(box_extents.z * nz);
+        return dist - r > 0.0f;
+    };
+
+    // 2. Four frustum side planes (exact for both square cookies and circular cones).
+    if (separated_by_dir(right)) return false;
+    if (separated_by_dir({-right.x, -right.y, -right.z})) return false;
+    if (separated_by_dir(up)) return false;
+    if (separated_by_dir({-up.x, -up.y, -up.z})) return false;
+
+    if (!square_cookie) {
+        // 3. Four 45-degree diagonal tangent planes (octagonal circumscribing bound for circular cones).
+        if (separated_by_dir({(right.x + up.x) * kInvSqrt2, (right.y + up.y) * kInvSqrt2,
+                              (right.z + up.z) * kInvSqrt2}))
+            return false;
+        if (separated_by_dir({(right.x - up.x) * kInvSqrt2, (right.y - up.y) * kInvSqrt2,
+                              (right.z - up.z) * kInvSqrt2}))
+            return false;
+        if (separated_by_dir({(-right.x + up.x) * kInvSqrt2, (-right.y + up.y) * kInvSqrt2,
+                              (-right.z + up.z) * kInvSqrt2}))
+            return false;
+        if (separated_by_dir({(-right.x - up.x) * kInvSqrt2, (-right.y - up.y) * kInvSqrt2,
+                              (-right.z - up.z) * kInvSqrt2}))
+            return false;
+
+        // 4. Tangent plane aimed toward the AABB centre perpendicular to fwd.
+        const Vector3 vp{d.x - s * fwd.x, d.y - s * fwd.y, d.z - s * fwd.z};
+        const float vp2 = vp.x * vp.x + vp.y * vp.y + vp.z * vp.z;
+        if (vp2 > 1e-12f) {
+            const float inv = 1.0f / std::sqrt(vp2);
+            if (separated_by_dir({vp.x * inv, vp.y * inv, vp.z * inv})) return false;
+        }
+
+        // 5. Tangent plane aimed toward the closest point of the AABB to the apex.
+        const Vector3 cl{
+            std::clamp(apex.x, box_center.x - box_extents.x, box_center.x + box_extents.x) - apex.x,
+            std::clamp(apex.y, box_center.y - box_extents.y, box_center.y + box_extents.y) - apex.y,
+            std::clamp(apex.z, box_center.z - box_extents.z, box_center.z + box_extents.z) - apex.z,
+        };
+        const float cs = cl.x * fwd.x + cl.y * fwd.y + cl.z * fwd.z;
+        const Vector3 cp{cl.x - cs * fwd.x, cl.y - cs * fwd.y, cl.z - cs * fwd.z};
+        const float cp2 = cp.x * cp.x + cp.y * cp.y + cp.z * cp.z;
+        if (cp2 > 1e-12f) {
+            const float inv = 1.0f / std::sqrt(cp2);
+            if (separated_by_dir({cp.x * inv, cp.y * inv, cp.z * inv})) return false;
+        }
+    }
+
+    // 6. Conservative world-space AABB of the spot light's illuminated hull.
+    Vector3 hull[9];
+    build_spot_hull(apex, right, up, fwd, range, spot_angle_deg, hull);
+    Vector3 hmin = hull[0], hmax = hull[0];
+    for (int i = 1; i < 9; i++) {
+        hmin.x = std::min(hmin.x, hull[i].x);
+        hmin.y = std::min(hmin.y, hull[i].y);
+        hmin.z = std::min(hmin.z, hull[i].z);
+        hmax.x = std::max(hmax.x, hull[i].x);
+        hmax.y = std::max(hmax.y, hull[i].y);
+        hmax.z = std::max(hmax.z, hull[i].z);
+    }
+    if (box_center.x + box_extents.x < hmin.x || box_center.x - box_extents.x > hmax.x ||
+        box_center.y + box_extents.y < hmin.y || box_center.y - box_extents.y > hmax.y ||
+        box_center.z + box_extents.z < hmin.z || box_center.z - box_extents.z > hmax.z)
+        return false;
+
+    return true;
+}
+
+LightScissorResult project_point_light_scissor(const Vector3& world_pos, float range, const Matrix4& view,
+                                               const Matrix4& proj_gpu, const gfx::Viewport& viewport, int target_w,
+                                               int target_h) {
+    if (!(range > 0.0f)) return {LightScissorKind::Empty, {}};
+    // View-aligned bounding box of the world-space sphere (exact for any affine view matrix, including scale/shear).
+    const Vector3 vc = view.point(world_pos);
+    const float r = range * 1.001f;
+    const float ex = r * std::sqrt(view.at(0, 0) * view.at(0, 0) + view.at(0, 1) * view.at(0, 1) +
+                                   view.at(0, 2) * view.at(0, 2));
+    const float ey = r * std::sqrt(view.at(1, 0) * view.at(1, 0) + view.at(1, 1) * view.at(1, 1) +
+                                   view.at(1, 2) * view.at(1, 2));
+    const float ez = r * std::sqrt(view.at(2, 0) * view.at(2, 0) + view.at(2, 1) * view.at(2, 1) +
+                                   view.at(2, 2) * view.at(2, 2));
+
+    ClipVert cv[8];
+    for (int i = 0; i < 8; i++) {
+        const Vector3 p{vc.x + ((i & 1) ? ex : -ex), vc.y + ((i & 2) ? ey : -ey), vc.z + ((i & 4) ? ez : -ez)};
+        cv[i] = mul_mat4_pt(proj_gpu, p);
+    }
+    static constexpr PolyEdge kBoxEdges[12] = {
+        {0, 1}, {2, 3}, {4, 5}, {6, 7},
+        {0, 2}, {1, 3}, {4, 6}, {5, 7},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7},
+    };
+    return project_clip_polyhedron(cv, 8, kBoxEdges, 12, viewport, target_w, target_h);
+}
+
+LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3& right, const Vector3& up,
+                                              const Vector3& fwd, float range, float spot_angle_deg,
+                                              const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
+                                              int target_h) {
+    if (!(range > 0.0f)) return {LightScissorKind::Empty, {}};
+    Vector3 hull[9];
+    build_spot_hull(apex, right, up, fwd, range, spot_angle_deg, hull);
+    ClipVert cv[9];
+    for (int i = 0; i < 9; i++) cv[i] = mul_mat4_pt(vp, hull[i]);
+    static constexpr PolyEdge kSpotEdges[16] = {
+        {0, 1}, {0, 2}, {0, 3}, {0, 4},
+        {1, 2}, {2, 3}, {3, 4}, {4, 1},
+        {1, 5}, {2, 6}, {3, 7}, {4, 8},
+        {5, 6}, {6, 7}, {7, 8}, {8, 5},
+    };
+    return project_clip_polyhedron(cv, 9, kSpotEdges, 16, viewport, target_w, target_h);
+}
+
 // --- per camera: the scene's lights --------------------------------------------------------------------------------
 
 namespace {
@@ -301,6 +640,9 @@ struct FrameLight {
     uint32_t mask = 0;
     Vector3 pos{0, 0, 0};
     Vector3 to_light{0, 0, -1};  // directional: unit vector towards the light (minus its forward)
+    Vector3 right{1, 0, 0};
+    Vector3 up{0, 1, 0};
+    Vector3 fwd{0, 0, 1};
     float range = 10.0f;
     float color[3] = {};        // the shader's: color x intensity, in the active colour space
     float color_linear[3] = {};  // for the spherical harmonics, which are linear
@@ -310,6 +652,11 @@ struct FrameLight {
     Texture* cookie = nullptr;
     bool add_ready = false;
     LightBlock add;
+    // Cached screen-space scissor for ForwardAdd (recomputed only when camera/viewport changes).
+    uint64_t scissor_gl_ver = 0;
+    gfx::Viewport scissor_vp{};
+    int scissor_tw = 0, scissor_th = 0;
+    LightScissorResult scissor_cached;
 };
 
 struct FrameLights {
@@ -420,8 +767,10 @@ void gather(const Camera* cam) {
             fl.pos = t->position();
             q = t->rotation();
         }
-        const Vector3 fwd = rotate(q, Vector3{0, 0, 1});
-        fl.to_light = {-fwd.x, -fwd.y, -fwd.z};
+        fl.right = rotate(q, Vector3{1, 0, 0});
+        fl.up = rotate(q, Vector3{0, 1, 0});
+        fl.fwd = rotate(q, Vector3{0, 0, 1});
+        fl.to_light = {-fl.fwd.x, -fl.fwd.y, -fl.fwd.z};
         fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
         fl.cookie = l->cookie();
         f.lights.push_back(fl);
@@ -591,6 +940,30 @@ void forget_lighting_textures() {
     g_frame.frame = -1;
 }
 
+LightScissorResult forward_add_light_scissor(uint32_t light_index, const Matrix4& view, const Matrix4& proj_gpu,
+                                             const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
+                                             int target_h, uint64_t gl_ver) {
+    if (light_index >= g_frame.lights.size()) return {LightScissorKind::Full, {}};
+    FrameLight& fl = g_frame.lights[light_index];
+    if (fl.type == Light::Directional) return {LightScissorKind::Full, {}};
+    if (fl.scissor_gl_ver == gl_ver && gl_ver != 0 && fl.scissor_tw == target_w && fl.scissor_th == target_h &&
+        fl.scissor_vp.x == viewport.x && fl.scissor_vp.y == viewport.y && fl.scissor_vp.width == viewport.width &&
+        fl.scissor_vp.height == viewport.height) {
+        return fl.scissor_cached;
+    }
+    if (fl.type == Light::Spot) {
+        fl.scissor_cached = project_spot_light_scissor(fl.pos, fl.right, fl.up, fl.fwd, fl.range, fl.spot_angle, vp,
+                                                       viewport, target_w, target_h);
+    } else {
+        fl.scissor_cached = project_point_light_scissor(fl.pos, fl.range, view, proj_gpu, viewport, target_w, target_h);
+    }
+    fl.scissor_gl_ver = gl_ver;
+    fl.scissor_vp = viewport;
+    fl.scissor_tw = target_w;
+    fl.scissor_th = target_h;
+    return fl.scissor_cached;
+}
+
 const ObjectLights& object_lights() {
     static ObjectLights out;
     static std::vector<LightCandidate> cands;
@@ -598,6 +971,7 @@ const ObjectLights& object_lights() {
     static LightAssignment assign;
     static std::vector<const LightBlock*> add_blocks;
     static std::vector<AddKind> add_kinds;
+    static std::vector<uint32_t> add_indices;
     static LightBlock base;
     FrameLights& f = frame_lights();
     out = ObjectLights{};
@@ -635,11 +1009,9 @@ const ObjectLights& object_lights() {
             const float r2 = fl.range * fl.range;
             if (d2 > r2) continue;
             if (fl.type == Light::Spot) {
-                // Wholly behind the spot's plane: unlit by it.
-                const Vector3 fwd{-fl.to_light.x, -fl.to_light.y, -fl.to_light.z};
-                const float s = (bc.x - fl.pos.x) * fwd.x + (bc.y - fl.pos.y) * fwd.y + (bc.z - fl.pos.z) * fwd.z;
-                const float reach = std::fabs(be.x * fwd.x) + std::fabs(be.y * fwd.y) + std::fabs(be.z * fwd.z);
-                if (s + reach <= 0.0f) continue;
+                if (!spot_cone_intersects_aabb(fl.pos, fl.right, fl.up, fl.fwd, fl.range, fl.spot_angle,
+                                               fl.cookie != nullptr, bc, be))
+                    continue;
             }
             // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
             const float cx = bc.x - fl.pos.x, cy = bc.y - fl.pos.y, cz = bc.z - fl.pos.z;
@@ -700,16 +1072,19 @@ const ObjectLights& object_lights() {
 
     add_blocks.clear();
     add_kinds.clear();
+    add_indices.clear();
     for (uint32_t li : assign.pixel) {
         FrameLight& p = f.lights[li];
         add_blocks.push_back(&add_block(f, p));
         add_kinds.push_back(p.type == Light::Directional ? AddKind::Directional
                             : p.type == Light::Spot      ? AddKind::Spot
                                                          : AddKind::Point);
+        add_indices.push_back(li);
     }
     out.add_count = uint32_t(add_blocks.size());
     out.add = add_blocks.data();
     out.add_kind = add_kinds.data();
+    out.add_light_index = add_indices.data();
     return out;
 }
 
