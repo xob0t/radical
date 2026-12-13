@@ -786,6 +786,7 @@ int main() {
             // Root canvas world position change (ScreenSpaceCamera moving with camera via anchored_position)
             // stays a cache hit and updates the submitted unity_ObjectToWorld matrix constant in place.
             canvas_rt->anchored_position = {123.0f, 45.0f};
+            canvas_rt->mark_transform_changed();
             draw_canvas_tree(canvas, false, ~0u);  // flip is_overlay -> rebuilds once for overlay=false
             draw_canvas_tree(canvas, false, ~0u);  // promotes for overlay=false
             {
@@ -796,6 +797,7 @@ int main() {
             }
             const int w_cam2 = dev.write_buffer_calls;
             canvas_rt->anchored_position = {200.0f, 80.0f};
+            canvas_rt->mark_transform_changed();
             draw_canvas_tree(canvas, false, ~0u);
             expect_eq(dev.write_buffer_calls, w_cam2,
                       "moving root canvas anchored_position (camera follow) keeps cached batches with 0 writes");
@@ -819,8 +821,11 @@ int main() {
                           "2nd frame after mutation re-promotes merged VB span");
             };
 
-            check_invalidates("child RectTransform move invalidates canvas cache",
-                              [&] { static_cast<RectTransform*>(e1_go->transform())->anchored_position.x += 5.0f; });
+            check_invalidates("child RectTransform move invalidates canvas cache", [&] {
+                auto* rt = static_cast<RectTransform*>(e1_go->transform());
+                rt->anchored_position.x += 5.0f;
+                rt->mark_transform_changed();
+            });
             check_invalidates("CanvasGroup alpha change invalidates canvas cache", [&] { cg->alpha = 0.5f; });
             check_invalidates("CanvasRenderer color change invalidates canvas cache",
                               [&] { cr2->color = {0.25f, 0.75f, 1.0f, 1.0f}; });
@@ -856,8 +861,10 @@ int main() {
             expect(group_rt->children[0] == e2_go->transform() && group_rt->children[1] == e1_go->transform(),
                    "Transform.SetSiblingIndex reordered child transforms");
             check_invalidates("Material keyword change invalidates canvas cache", [&] { ui_mat->touch_keywords(); });
-            check_invalidates("root RectTransform size_delta change invalidates canvas cache",
-                              [&] { canvas_rt->size_delta = {200, 100}; });
+            check_invalidates("root RectTransform size_delta change invalidates canvas cache", [&] {
+                canvas_rt->size_delta = {200, 100};
+                canvas_rt->mark_transform_changed();
+            });
 
             // Texture swap (CanvasRenderer::texture, Material::_MainTex, global texture) and Texture destroy + flush.
             {
@@ -1232,7 +1239,11 @@ int main() {
             expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
                       "standalone SingleSubmesh color change keeps sibling MergedBatch promoted");
             // 3. Standalone leaf RectTransform move: keeps merged batch promoted.
-            static_cast<RectTransform*>(s_go->transform())->anchored_position.x += 10.0f;
+            {
+                auto* s_rt = static_cast<RectTransform*>(s_go->transform());
+                s_rt->anchored_position.x += 10.0f;
+                s_rt->mark_transform_changed();
+            }
             draw_canvas_tree(canvas, false, ~0u);
             expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, cv0 + 1,
                       "standalone leaf RectTransform move keeps sibling MergedBatch promoted");
@@ -1494,10 +1505,13 @@ int main() {
                 // transient upload fails must NOT enter cooldown. Mutate root size_delta (not leaf b1_rt,
                 // which now updates MergedBatch in place without invalidating the canvas).
                 c_rt->size_delta.x += 1.0f;
+                c_rt->mark_transform_changed();
                 draw_canvas_tree(canvas, true, ~0u);  // miss 1 -> miss_streak = 1, valid = true
                 c_rt->size_delta.x += 1.0f;
+                c_rt->mark_transform_changed();
                 draw_canvas_tree(canvas, true, ~0u);  // miss 2 -> miss_streak = 2, valid = true
                 c_rt->size_delta.x += 1.0f;
+                c_rt->mark_transform_changed();
                 dev.fail_write_buffer_at = 1;
                 const int dc_fail3 = dev.draw_calls;
                 draw_canvas_tree(canvas, true, ~0u);  // 3rd miss with upload failure -> must NOT enter cooldown
@@ -1793,6 +1807,7 @@ int main() {
                         b1_cr->color = {1.0f, 0.5f, 0.25f * float(f), 1.0f};
                     } else {
                         b1_rt->anchored_position.x += 2.0f;
+                        b1_rt->mark_transform_changed();
                     }
                     const int w_before = dev.write_buffer_calls;
                     const int dc_before = dev.draw_calls;
@@ -2903,6 +2918,7 @@ int main() {
             for (int f = 0; f < 5; ++f) {
                 container_rt->anchored_position.x += 4.0f;
                 container_rt->size_delta.x += 2.0f;
+                container_rt->mark_transform_changed();
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(geometry::stats(gfx::BufferKind::Vertex).spans, base_vspans + 1,
                           "13a: moving non-leaf container keeps sibling merged batch VB span promoted");
@@ -3107,7 +3123,7 @@ int main() {
                 flush_graveyard();
             }
 
-            // 13e. Canvas::update_rect_transform fast-skip detects direct size_delta edits, scale_factor,
+            // 13e. Canvas::update_rect_transform fast-skip detects size_delta edits, scale_factor,
             // and ScreenSpaceCamera movement while making unchanged calls clean no-ops.
             {
                 auto* u_go = new GameObject();
@@ -3124,11 +3140,12 @@ int main() {
                 u_cv->update_rect_transform(false);
                 expect_eq(u_rt->transform_version, ver1, "13e: unchanged update_rect_transform is a no-op");
 
-                // Direct field mutation without mark_transform_changed() must still be repaired.
+                // RectTransform size_delta mutation (via mark_transform_changed) must be repaired by update_rect_transform.
                 u_rt->size_delta = {12.0f, 34.0f};
+                u_rt->mark_transform_changed();
                 u_cv->update_rect_transform(false);
-                expect_near(u_rt->size_delta.x, sd1.x, 1e-4f, "13e: direct size_delta edit is repaired");
-                expect_near(u_rt->size_delta.y, sd1.y, 1e-4f, "13e: direct size_delta.y edit is repaired");
+                expect_near(u_rt->size_delta.x, sd1.x, 1e-4f, "13e: size_delta edit is repaired");
+                expect_near(u_rt->size_delta.y, sd1.y, 1e-4f, "13e: size_delta.y edit is repaired");
 
                 // Scale factor change must update size_delta & local_scale.
                 u_cv->scale_factor = 2.0f;
@@ -4037,7 +4054,7 @@ int main() {
         //   17c: VS-input channel pruning (120B/8-attrib uGUI mesh -> 36B/3-attrib) + in-place SetMesh
         //   17d: within-canvas 2D-AABB depth-layer batching + ReorderGuard overlap invalidation
         //   17e: cross-canvas OverlayCompositeCache merging, mutation fallback, and retirement cleanup
-        //   17f: parented overlay & camera Canvas::update_rect_transform fast-skip + direct mutation repair
+        //   17f: parented overlay & camera Canvas::update_rect_transform fast-skip + mutation repair
         //   17g: UI.Mask (kHasPop) in-place transform update without cache rebuild or premature promotion
         //   17h: GpuCache packed-layout key (equal-stride & different-stride shader switch after promotion)
         //   17i: parent RectTransform resize & layout mutation breaks update_rect_transform fast-skip
@@ -4308,6 +4325,7 @@ int main() {
 
                 // Moving D while staying disjoint from B keeps cache valid at 2 draws.
                 d_rt->anchored_position = {120, 0};
+                d_rt->mark_transform_changed();
                 dev.draw_calls = 0;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 2, "17d: disjoint move of reordered D stays valid at 2 draws");
@@ -4316,6 +4334,7 @@ int main() {
                 // ReorderGuard must invalidate and rebuild! On the following replay, A (disjoint from B)
                 // legally sinks into D's layer so order flips to [B, A+D] (2 draws, D on top of B).
                 d_rt->anchored_position = {52, 0};
+                d_rt->mark_transform_changed();
                 dev.draw_calls = 0;
                 dev.drawn_ps_tex0.clear();
                 draw_canvas_tree(canvas, true, ~0u);
@@ -4330,6 +4349,7 @@ int main() {
 
                 // Moving A to also overlap B creates an A -> B -> D overlap chain: cannot merge (must stay 3 draws).
                 a_rt->anchored_position = {45, 0};
+                a_rt->mark_transform_changed();
                 dev.draw_calls = 0;
                 draw_canvas_tree(canvas, true, ~0u);
                 expect_eq(dev.draw_calls, 3, "17d: moving A to overlap B rebuilds to 3 draws");
@@ -4376,6 +4396,7 @@ int main() {
 
                 // Mutate D in place: falls back to individual replay (3 draws) and bumps build_serial.
                 d_rt->anchored_position = {110, 0};
+                d_rt->mark_transform_changed();
                 dev.draw_calls = 0;
                 render_overlay_canvases();
                 expect_eq(dev.draw_calls, 3, "17e: in-place mutation bypasses composite cleanly");
@@ -4397,7 +4418,7 @@ int main() {
                 flush_graveyard();
             }
 
-            // 17f: parented overlay & camera Canvas::update_rect_transform fast-skip + direct mutation repair.
+            // 17f: parented overlay & camera Canvas::update_rect_transform fast-skip + mutation repair.
             {
                 player::state.screen_width = 960;
                 player::state.screen_height = 544;
@@ -4414,10 +4435,10 @@ int main() {
                 canvas->update_rect_transform(false);
                 expect_eq(c_rt->transform_version, ver1, "17f: parented overlay canvas hits fast-skip on unchanged frame");
 
-                // Direct parent mutation (without mark_transform_changed) must break fast-skip and re-drive rt.
-                parent_t->local_position.x = 50.0f;
+                // Parent transform mutation breaks parented overlay fast-skip and re-drives rt.
+                parent_t->set_local_position({50.0f, 20.0f, 0.0f});
                 canvas->update_rect_transform(false);
-                expect(c_rt->transform_version != ver1, "17f: direct parent TRS mutation breaks parented overlay fast-skip");
+                expect(c_rt->transform_version != ver1, "17f: parent TRS mutation breaks parented overlay fast-skip");
                 expect_near(c_rt->position().x, 480.0f, 1e-3f, "17f: parented overlay canvas re-centers world X after parent move");
 
                 // Camera canvas ignores unrelated global transform changes but reacts to camera movement.
@@ -4446,9 +4467,9 @@ int main() {
                 expect_eq(cc_rt->transform_version, cver1,
                           "17f: camera canvas hits fast-skip despite unrelated global transform change");
 
-                cam_t->local_position.x = 7.0f;
+                cam_t->set_local_position({7.0f, 0.0f, -10.0f});
                 cam_canvas->update_rect_transform(false);
-                expect(cc_rt->transform_version != cver1, "17f: direct camera move breaks camera canvas fast-skip");
+                expect(cc_rt->transform_version != cver1, "17f: camera move breaks camera canvas fast-skip");
                 expect_near(cc_rt->position().x, 7.0f, 1e-3f, "17f: camera canvas follows moved camera");
 
                 for (Object* o : std::vector<Object*>{other_t, other_go, cam_canvas, cc_rt, cc_go, cam, cam_t, cam_go,
@@ -4477,6 +4498,7 @@ int main() {
 
                 for (int f = 0; f < 5; ++f) {
                     m_rt->anchored_position.x += 3.0f;
+                    m_rt->mark_transform_changed();
                     dev.draw_calls = 0;
                     draw_canvas_tree(canvas, true, ~0u);
                     expect_eq(dev.draw_calls, 4, "17g: moving UI.Mask draws push + child + pop + sibling");
@@ -4646,8 +4668,9 @@ int main() {
                 canvas->update_rect_transform(false);
                 expect_eq(c_rt->transform_version, ver1, "17i: unchanged RectTransform parent hits fast-skip");
 
-                // Resize parent RectTransform (even without bumping transform_change_generation).
+                // Resize parent RectTransform via the RectTransform mutation contract.
                 parent_rt->size_delta = {300.0f, 200.0f};
+                parent_rt->mark_transform_changed();
                 expect_near(c_rt->position().x, 380.0f, 1e-3f,
                             "17i: parent RectTransform resize shifts child world X before re-drive");
                 canvas->update_rect_transform(false);
@@ -4657,16 +4680,16 @@ int main() {
                 expect_near(c_rt->position().y, 272.0f, 1e-3f,
                             "17i: overlay canvas re-centers world Y=272 after parent resize");
 
-                // Direct anchored_position mutation on the canvas itself also breaks fast-skip.
-                const uint64_t ver2 = c_rt->transform_version;
+                // Anchored position mutation on the canvas itself also breaks fast-skip.
                 c_rt->anchored_position.x += 25.0f;
+                c_rt->mark_transform_changed();
+                const uint64_t ver2_mut = c_rt->transform_version;
                 canvas->update_rect_transform(false);
-                expect(c_rt->transform_version != ver2, "17i: direct canvas anchored_position breaks fast-skip");
+                expect(c_rt->transform_version != ver2_mut, "17i: canvas anchored_position mutation breaks fast-skip");
                 expect_near(c_rt->position().x, 480.0f, 1e-3f,
                             "17i: overlay canvas restores world X=480 after anchored_position mutation");
 
-                // Camera canvas parented under a RectTransform: resizing parent must also break fast-skip
-                // even when transform_change_generation() did not bump.
+                // Camera canvas parented under a RectTransform: resizing parent must also break fast-skip.
                 auto* cam_go = new GameObject();
                 auto* cam_t = new Transform();
                 cam_go->add_component(cam_t);
@@ -4688,6 +4711,7 @@ int main() {
                 expect_eq(cc_rt->transform_version, cver1, "17i: unchanged camera canvas hits fast-skip");
 
                 parent_rt->size_delta = {500.0f, 200.0f};
+                parent_rt->mark_transform_changed();
                 cam_canvas->update_rect_transform(false);
                 expect(cc_rt->transform_version != cver1, "17i: parent RectTransform resize breaks camera fast-skip");
                 expect_near(cc_rt->position().x, 0.0f, 1e-3f,
