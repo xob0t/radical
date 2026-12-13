@@ -415,7 +415,7 @@ RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPt
     GameObject* go = object_cast<GameObject>(self);
     if (!go) return false;
     const int32_t id = find_tag_id(managed::SpanUtf8(tag).view());
-    return id >= 0 && int32_t(go->tag_id) == id;
+    return id >= 0 && int32_t(go->tag_id()) == id;
 }
 
 // TagHandle (Unity 6's CompareTag(TagHandle)): non-inserting lookup; unknown tags map to ~0u (never matches).
@@ -428,7 +428,7 @@ RADICAL_ICALL("UnityEngine.TagHandle::ExtractTagThrowing_Injected(UnityEngine.Bi
 RADICAL_ICALL("UnityEngine.GameObject::CompareTagHandle_Internal_Injected(System.IntPtr,UnityEngine.TagHandle&)", bool,
               game_object_compare_tag_handle, (intptr_t self, uint32_t* handle)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && handle && uint32_t(go->tag_id) == *handle;
+    return go && handle && uint32_t(go->tag_id()) == *handle;
 }
 
 // --- LayerMask: the TagManager's 32 layer names ------------------------------------------------

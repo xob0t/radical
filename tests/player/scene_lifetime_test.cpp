@@ -16,6 +16,7 @@
 //   a clip that runs to the end is on there (Hold, None's last evaluation) and LeaveAsIs keeps it on after the stop; a
 //   fixed-length timeline's clip that ends exactly at the fixed duration is off there, as in Unity.
 // - Time.timeSinceLevelLoad and the shaders' clock count from the last Single load; an additive load leaves them.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -331,9 +332,86 @@ int main() {
         asset->persistent_asset = true;
         tagged("d", "Player", nullptr);
         std::vector<GameObject*> found = player::game_objects_with_tag("Enemy");
-        expect(found.size() == 2 && ((found[0] == a && found[1] == b) || (found[0] == b && found[1] == a)),
-               "FindGameObjectsWithTag: the two active Enemy objects");
-        expect(c->tag() == "Enemy" && player::game_objects_with_tag("Nope").empty(), "an inactive parent hides a tagged child; an unused tag finds none");
+        expect(found.size() == 2 && found[0] == b && found[1] == a && b->instance_id < a->instance_id,
+               "FindGameObjectsWithTag: active Enemy objects sorted by ascending instance_id");
+        expect(player::find_game_object_with_tag("Enemy") == b,
+               "FindWithTag: returns the matching GameObject with smallest instance_id");
+        expect(c->tag() == "Enemy" && player::game_objects_with_tag("Nope").empty() &&
+                   player::find_game_object_with_tag("Nope") == nullptr &&
+                   player::game_objects_with_tag("").empty(),
+               "an inactive parent hides a tagged child; an unused or empty tag finds none");
+
+        // Re-enabling the inactive parent exposes the tagged child without re-tagging; disabling hides again.
+        off_parent->set_active_self(true);
+        found = player::game_objects_with_tag("Enemy");
+        expect(found.size() == 3 && found[0] == c && found[1] == b && found[2] == a,
+               "enabling parent exposes tagged child in instance_id order");
+        b->set_active_self(false);
+        found = player::game_objects_with_tag("Enemy");
+        expect(found.size() == 2 && found[0] == c && found[1] == a && player::find_game_object_with_tag("Enemy") == c,
+               "disabling self hides from FindGameObjectsWithTag and FindWithTag");
+        b->set_active_self(true);
+
+        // Tag mutations: Enemy -> Boss -> Untagged -> Enemy (and swap-and-pop removal preserves order).
+        GameObject* e1 = tagged("e1", "Enemy", nullptr);
+        GameObject* e2 = tagged("e2", "Enemy", nullptr);
+        b->set_tag("Boss");
+        found = player::game_objects_with_tag("Enemy");
+        expect(found.size() == 4 && found[0] == e2 && found[1] == e1 && found[2] == c && found[3] == a,
+               "re-tagging removes from old bucket without disturbing order of remaining matches");
+        std::vector<GameObject*> bosses = player::game_objects_with_tag("Boss");
+        expect(bosses.size() == 1 && bosses[0] == b && player::find_game_object_with_tag("Boss") == b,
+               "re-tagging inserts into new tag bucket");
+        b->set_tag("Untagged");
+        expect(b->tag_index_slot_for_test() == ~uint32_t(0),
+               "removing sole/tail element resets tag_index_slot_ to ~0u");
+        expect(player::game_objects_with_tag("Boss").empty() && player::find_game_object_with_tag("Boss") == nullptr,
+               "re-tagging to Untagged removes from non-zero tag bucket");
+        std::vector<GameObject*> untagged = player::game_objects_with_tag("Untagged");
+        expect(std::find(untagged.begin(), untagged.end(), b) != untagged.end() &&
+                   std::find(untagged.begin(), untagged.end(), off_parent) != untagged.end() &&
+                   std::find(untagged.begin(), untagged.end(), a) == untagged.end(),
+               "Untagged query returns active Untagged objects and excludes tagged ones");
+        b->set_tag("Enemy");
+
+        // Deferred destroy (destroying flag) and retirement/deletion exclude objects immediately.
+        e1->destroying = true;
+        found = player::game_objects_with_tag("Enemy");
+        expect(found.size() == 4 && std::find(found.begin(), found.end(), e1) == found.end(),
+               "destroying GameObject is excluded from tag queries");
+        retire_object(e1);
+        retire_object(e2);
+        found = player::game_objects_with_tag("Enemy");
+        expect(found.size() == 3 && found[0] == c && found[1] == b && found[2] == a,
+               "retire_object removes GameObject from tag bucket");
+
+        // Direct delete removes from tag bucket cleanly.
+        GameObject* temp = tagged("temp", "TempTag", nullptr);
+        expect(player::find_game_object_with_tag("TempTag") == temp, "direct-delete object found before delete");
+        delete temp;
+        expect(player::game_objects_with_tag("TempTag").empty() && player::find_game_object_with_tag("TempTag") == nullptr,
+               "direct delete removes object from tag bucket");
+
+        // Scene unload clears scene objects from tag buckets while keeping DontDestroyOnLoad objects.
+        player::load_empty_scene_for_test("TagSceneA", 0, nullptr);
+        const int32_t scene_a = player::active_scene_handle();
+        GameObject* sa = tagged("sa", "SceneTag", nullptr);
+        sa->scene_handle = scene_a;
+        GameObject* ddol = tagged("ddol", "SceneTag", nullptr);
+        ddol->scene_handle = -1;
+        found = player::game_objects_with_tag("SceneTag");
+        expect(found.size() == 2 && found[0] == ddol && found[1] == sa,
+               "scene and DDOL objects both found before scene unload");
+        player::load_empty_scene_for_test("TagSceneB", 0, nullptr);
+        found = player::game_objects_with_tag("SceneTag");
+        expect(found.size() == 1 && found[0] == ddol && player::find_game_object_with_tag("SceneTag") == ddol,
+               "scene unload removes scene objects from tag bucket and preserves DDOL objects");
+        retire_object(ddol);
+        retire_object(a);
+        retire_object(b);
+        retire_object(c);
+        retire_object(off_parent);
+        retire_object(asset);
     }
 
     flush_graveyard();
