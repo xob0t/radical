@@ -104,12 +104,13 @@ If a route differs, bisect upstream between the two pins, rebasing the patch at 
 
 Radical ships two game-agnostic synthetic tests for the `dn2cpp` bridge, plus pipeline tests:
 
-1. **PC Bridge Test (`tests/dn2cpp/test_dn2cpp_bridge.py`):**
+1. **PC Bridge Test (`tests/dn2cpp/test_dn2cpp_bridge.py`, CTest `dn2cpp_bridge`):**
    Compiles `tests/dn2cpp/UnityBridgeTest.cs` (`UnityEngine.Object` with `m_CachedPtr`, `MonoBehaviour`, `[SerializeField]`, `MethodImplOptions.InternalCall`, `List`, `Dictionary`, LINQ, closures, `try/catch/finally`, managed exception throw), transpiles with `tools/dn2cpp-radical`, builds `GameAssembly.dll` with MinGW GCC 15.2 + upstream `bdwgc 8.2.8`, and runs it through Radical's real `il2cpp::load`:
    ```
+   ctest --test-dir build -R "^dn2cpp_bridge$" --output-on-failure
    python -I tests/dn2cpp/test_dn2cpp_bridge.py
    ```
-   Expected output ends with `DN2CPP_RADICAL_HOST_TEST_OK ...` and `ALL DN2CPP BRIDGE CHECKS PASSED!`.
+   CTest skips this contract (exit 77) without Windows, .NET Framework 4, Windows PowerShell, MinGW, CMake, Ninja, Git, the .NET 11 SDK and runtime, or a dn2cpp checkout. A checkout that fails the build's pin check fails the test. The direct command ends with `DN2CPP_RADICAL_HOST_TEST_OK ...` and `ALL DN2CPP BRIDGE CHECKS PASSED!`.
 
    `tests/dn2cpp/float_semantics_test.py` builds `GameAssembly.dll` the same way from `tests/dn2cpp/FloatSemanticsFixture.cs`, with and without `--float-semantics mono`, and runs it through `tests/dn2cpp/float_probe_host.cpp`.
 
