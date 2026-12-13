@@ -25,6 +25,7 @@
 #include "render/line.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/ui.h"
@@ -3374,6 +3375,14 @@ int main() {
                 expect_eq(dev.draw_calls, 2, "14b: rotated high-vertex sprites stay unbatched");
             }
 
+            sr_r1->sprite = sr_r2->sprite = sp_lo;
+            render_frame(126);
+            expect_eq(dev.draw_calls, 1, "14b: the same rotated matrices can batch small sprites");
+            sr_r1->sprite = sr_r2->sprite = sp_hi;
+            for (int f = 126; f <= 129; ++f) {
+                render_frame(f);
+                expect_eq(dev.draw_calls, 2, "14b: a cached affine result cannot promote dense sprites");
+            }
             sr_r1->enabled = sr_r2->enabled = false;
 
             // 14c. Compact dynamic batching: white (20B, 1 stream), uniform tint (20B, 2 streams), mixed (36B, 1 stream).
@@ -3414,6 +3423,55 @@ int main() {
             sr_d2->sprite = sp_lo;
             render_frame(143);
             expect(dev.write_buffer_calls > 0, "14d: forget_sprite_in_renderers evicted cached static batch");
+
+            // 14e. Draw a sorted pair directly so even non-finite matrices reach batch eligibility.
+            // A parent can move between two camera passes in the same frame.
+            {
+                using namespace radical::render::detail;
+                TransformWorldCache cache;
+                std::vector<Drawable> pair{{Drawable::SpriteR, sr_d1}, {Drawable::SpriteR, sr_d2}};
+                auto* parent = g_h1->transform();
+                auto* child = g_d1->transform();
+                child->set_parent(parent, false);
+                auto draw_pair = [&](TransformWorldCache& tc) {
+                    tc.begin_pass(true, 143);
+                    pair[0].world_idx = tc.resolve_idx(child);
+                    pair[1].world_idx = tc.resolve_idx(g_d2->transform());
+                    dev.draw_calls = 0;
+                    draw_scene_list(cam14, cam14->culling_mask, pair, tc, {0, 0, 1}, true, false);
+                    return dev.draw_calls;
+                };
+                set_sprite_extended_batch_for_test(0);
+                expect_eq(draw_pair(cache), 1, "14e: exact matrices batch with extended batching off");
+                parent->local_rotation = q45;
+                parent->mark_transform_changed();
+                expect_eq(draw_pair(cache), 2, "14e: a rotated parent invalidates the child's exact matrix");
+                set_sprite_extended_batch_for_test(1);
+                expect_eq(draw_pair(cache), 1, "14e: a failed exact test can still pass the affine test");
+                set_sprite_extended_batch_for_test(0);
+                expect_eq(draw_pair(cache), 2, "14e: a cached affine result does not bypass exact-only batching");
+                set_sprite_extended_batch_for_test(1);
+                child->set_local_position({std::numeric_limits<float>::infinity(), 0, 0});
+                expect_eq(draw_pair(cache), 2, "14e: a non-finite translation breaks the batch");
+                child->set_local_position({0, 0, 0});
+                parent->local_rotation = {0, 0, 0, 1};
+                parent->mark_transform_changed();
+                expect_eq(draw_pair(cache), 1, "14e: finite exact matrices batch again");
+                child->set_parent(nullptr, false);
+
+                cache.pass_stamp += 257;
+                cache.sweep_stale();
+                expect_eq(cache.free_slots.size(), size_t(3), "14e: both children and the parent were swept");
+                child->local_rotation = q45;
+                child->mark_transform_changed();
+                set_sprite_extended_batch_for_test(0);
+                expect_eq(draw_pair(cache), 2, "14e: reused slots forget their previous exact matrices");
+                cache.reset_all();
+                child->local_rotation = {0, 0, 0, 1};
+                child->mark_transform_changed();
+                expect_eq(draw_pair(cache), 1, "14e: a reset forgets previous matrix checks");
+                set_sprite_extended_batch_for_test(1);
+            }
 
             player::state.frame_count = saved_fc;
             clear_static_sprite_batches();
