@@ -2332,6 +2332,66 @@ class AbRunner(Quick):
             self.assertFalse(lock1.exists())
             self.assertFalse(lock2.exists())
 
+    def test_run_ab_forwards_arg_into_worker_plan_and_rejects_newlines(self):
+        """run_ab forwards --arg into each worker's plan.json and validates newlines upfront."""
+        vpk = self.dir / "ab-arg.vpk"
+        make_full_vpk(vpk, eboot=b"EBOOT-ARG", shader_cache=b"SC-ARG")
+        cfg_dir = self.dir / "cfg-arg"
+        cfg_dir.mkdir()
+        lock1 = cfg_dir / "c1.lock"
+        cfg = cfg_dir / "local.json"
+        cfg.write_text(json.dumps({"consoles": {HOST: {"lock": str(lock1)}}}), encoding="utf-8")
+
+        def make_ab_ns(extra_args):
+            return argparse.Namespace(
+                vpk=str(vpk), out=str(self.dir / "out-arg"), frames=10, seconds=60,
+                env=[], env_a=["FOO=0"], env_b=["FOO=1"], arg=list(extra_args),
+                label_a="A", label_b="B", input=None,
+                system_language=run.DEFAULT_SYSTEM_LANGUAGE, no_system_language=False,
+                clear_saves=False, real_saves=False, save_backup_dir=None,
+                keep_cache=True, no_install=False, deploy="auto",
+                order="auto", pairs=1, window=None, window_marker=run.DEFAULT_WINDOW_MARKER,
+                stall_ms=50.0, expect_build_id=None, expect_data_sha=None, expect_shader_sha=None,
+                allow_data_diff=False, screen="off", holder=None, wait=0,
+            )
+
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}):
+            with self.assertRaises(SystemExit):
+                run.run_ab([HOST], make_ab_ns(["ok", "bad\nline"]))
+
+        captured = {}
+
+        class _DoneProc:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_acquire(hosts, ctrl_root, holder, wait_s, pool=None):
+            cdir = ctrl_root / run._host_slug(HOST)
+            cdir.mkdir(parents=True, exist_ok=True)
+            captured["cdir"] = cdir
+            run._write_json_atomic(cdir / "result.json", {
+                "ok": True,
+                "result": {
+                    "host": HOST, "deploy": {"method": "none", "elapsed_s": 0.0},
+                    "integrity": {}, "save_backup": {}, "lock_wait_s": 0.0,
+                    "device_time_s": 0.1, "aborted": False, "runs": [],
+                },
+            })
+            return {HOST: (_DoneProc(), cdir, 0.0)}
+
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run, "_acquire_ab_workers", side_effect=fake_acquire), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_ab([HOST], make_ab_ns(["-diag", "-scene", "Level 1"]))
+
+        plan = json.loads((captured["cdir"] / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["args"]["arg"], ["-diag", "-scene", "Level 1"])
+
 
 class ConsoleSaveSafety(Quick):
     """Console save protection: default sandboxing, mandatory pre-run backup, --clear-real-saves, and restore-saves."""

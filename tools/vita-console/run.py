@@ -2184,6 +2184,7 @@ def run_ab(hosts, a):
         sys.exit(f"no input script: {a.input}")
     if a.window is not None:
         parse_window_spec(a.window)
+    _validate_arg_list(getattr(a, "arg", None))
     build_ab_schedules(hosts, order=a.order, pairs=a.pairs)
 
     env_a_full = _merge_env(a.env, a.env_a)
@@ -2271,6 +2272,7 @@ def run_ab(hosts, a):
             "env": list(a.env),
             "env_a": list(a.env_a),
             "env_b": list(a.env_b),
+            "arg": list(getattr(a, "arg", ()) or ()),
             "label_a": a.label_a,
             "label_b": a.label_b,
             "input": str(Path(a.input).resolve()) if a.input else None,
