@@ -846,6 +846,10 @@ private:
     // colour clear of a target that already holds that colour, with nothing drawn into it since, is skipped. With no
     // draw, a pass that only clears makes no scene at all.
     bool lazy_clears_ = false;
+    // RADICAL_GXM_SKIP_DRAWS=<part>[,<part>...]: diagnostic. Draws whose fragment program's name (`<shader>#<pass>`)
+    // contains a part aren't submitted, so a GPU profile can tell what those draws cost. Wrong pictures, by design.
+    std::vector<std::string> skip_draws_;
+    uint64_t skipped_draws_ = 0;
     // The internal clear triangle over the viewport (fp: clear_fp_color_ or clear_fp_depth_), with depth z and stencil s
     // written where asked. False when it wasn't submitted.
     bool clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, float z, uint8_t s,
@@ -1348,6 +1352,17 @@ bool GxmDevice::init() {
                  gp, gpu_win_lo_, gpu_win_hi_, gpu_dump_frame_);
         }
     }
+    if (const char* sk = std::getenv("RADICAL_GXM_SKIP_DRAWS"); sk && *sk) {
+        std::string all(sk);
+        size_t at = 0;
+        while (at <= all.size()) {
+            size_t comma = all.find(',', at);
+            if (comma == std::string::npos) comma = all.size();
+            if (comma > at) skip_draws_.push_back(all.substr(at, comma - at));
+            at = comma + 1;
+        }
+        RWARN("gxm", "RADICAL_GXM_SKIP_DRAWS=%s: draws of those programs aren't submitted (a diagnostic)", sk);
+    }
     if (const char* lc = std::getenv("RADICAL_GXM_LAZY_CLEARS"); lc && std::strcmp(lc, "1") == 0) {
         lazy_clears_ = true;
         RLOG("gxm", "lazy clears on (RADICAL_GXM_LAZY_CLEARS=1): clears nothing observes draw no triangle");
@@ -1377,6 +1392,7 @@ bool GxmDevice::init() {
 
 void GxmDevice::shutdown() {
     // Reverse order of init. Also runs after a failed init, so every step checks what exists.
+    if (!skip_draws_.empty()) RLOG("gxm", "RADICAL_GXM_SKIP_DRAWS: %llu draws not submitted", (unsigned long long)skipped_draws_);
     if (ctx_) {
         end_scene();
         sceGxmFinish(ctx_);
@@ -3327,6 +3343,13 @@ void GxmDevice::draw(const DrawCall& c) {
     auto* vs = static_cast<GxmProgram*>(c.vs);
     auto* ps = static_cast<GxmProgram*>(c.ps);
     if (!vs || !ps || !c.index_count || lost_) return;
+    if (!skip_draws_.empty()) {
+        for (const std::string& part : skip_draws_)
+            if (ps->debug_name.find(part) != std::string::npos) {
+                skipped_draws_++;
+                return;
+            }
+    }
 
     // Indices first, before the scene: a line strip's expansion takes transient memory, and
     // getting it may end the scene in progress (to wait for older draws that read the ring).
@@ -3389,7 +3412,8 @@ void GxmDevice::draw(const DrawCall& c) {
     const uint8_t* stream_of = nullptr;
     uint8_t gxm_stream_count = 0;
     SceGxmVertexProgram* vp = vertex_program(vs, c, index32, fallback_stream_of, stream_of, gxm_stream_count);
-    SceGxmFragmentProgram* fp = fragment_program(ps, vs, c.state.blend);
+    const BlendState blend = draw_blend(ps, c.state.blend);
+    SceGxmFragmentProgram* fp = fragment_program(ps, vs, blend);
     const double t1 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_patch_ += t1 - t0;
     if (!vp || !fp) return;
@@ -3806,7 +3830,7 @@ void GxmDevice::draw(const DrawCall& c) {
                           "#%u pass=%s ps=%s blend=%c mask=%x zt=%d zw=%d st=%d tris=%u tex=%d(%dx%d%s) vp=%dx%d",
                           scene_prof_draws_, gpu_pass_label_.c_str(),
                           ps->debug_name.empty() ? "?" : ps->debug_name.c_str(),
-                          st.blend.enabled() ? 'B' : 'O', unsigned(st.blend.write_mask), int(st.ztest), int(st.zwrite),
+                          blend.enabled() ? (ps->blend_override ? 'P' : 'B') : 'O', unsigned(blend.write_mask), int(st.ztest), int(st.zwrite),
                           int(st.stencil.enabled), tris, t_count, t0_tex ? t0_tex->desc.width : 0,
                           t0_tex ? t0_tex->desc.height : 0,
                           t0_tex ? (t0_tex->tiled ? "T" : (t0_tex->swizzled ? "S" : "L")) : "-",

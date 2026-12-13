@@ -349,10 +349,40 @@ def vita_env_lines(env, where="vita.env"):
     return [f"env {k}={val}" for k, val in validate_vita_env(env, where=where).items()]
 
 
+CG_BLEND_FACTORS = ("Zero", "One", "DstColor", "SrcColor", "OneMinusDstColor", "SrcAlpha", "OneMinusSrcColor",
+                    "DstAlpha", "OneMinusDstAlpha", "SrcAlphaSaturate", "OneMinusSrcAlpha")
+CG_BLEND_OPS = ("Add", "Subtract", "ReverseSubtract", "Min", "Max")
+
+
+def cg_blend_error(field):
+    """Why a program line's seventh field isn't a blend the engine reads (program_source.cpp parse_cg_blend):
+    `blend=<src>:<dst> [blend_alpha=<src>:<dst>] [op=<op>] [op_alpha=<op>]`, each item once, blend= required.
+    None when it is one."""
+    seen = set()
+    for item in field.split(" "):
+        k, eq, v = item.partition("=")
+        if not eq or k not in ("blend", "blend_alpha", "op", "op_alpha"):
+            return f"bad blend item {item!r} (blend=, blend_alpha=, op= or op_alpha=)"
+        if k in seen:
+            return f"{k} given twice"
+        seen.add(k)
+        if k.startswith("blend"):
+            src, colon, dst = v.partition(":")
+            ok = colon and src in CG_BLEND_FACTORS and dst in CG_BLEND_FACTORS
+        else:
+            ok = v in CG_BLEND_OPS
+        if not ok:
+            return f"bad {k} {v!r}"
+    if "blend" not in seen:
+        return "a blend field needs blend=<src>:<dst>"
+    return None
+
+
 def cg_program_files(manifest, where="vita.cg_programs"):
     """The files a Cg program manifest names, as [(name, Path)], checked as the engine reads them
     (runtime/render/program_source.cpp parse_cg_programs): the header line, program lines of six tab-separated fields
-    (program, shader, pass 0-255, keywords or -, vertex file, fragment file), one program per shader, pass and keyword
+    (program, shader, pass 0-255, keywords or -, vertex file, fragment file) and an optional seventh (a blend,
+    cg_blend_error), one program per shader, pass and keyword
     set, and every file a plain relative name inside the manifest's folder, a regular file there, not empty, without
     NUL bytes and at most 256 KiB. PackError otherwise."""
     manifest = Path(manifest)
@@ -379,8 +409,13 @@ def cg_program_files(manifest, where="vita.cg_programs"):
             header = True
             continue
         f = line.split("\t")
-        if len(f) != 6 or f[0] != "program":
-            raise PackError(f"{at}: expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file")
+        if len(f) not in (6, 7) or f[0] != "program":
+            raise PackError(f"{at}: expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file"
+                            "[<TAB>blend]")
+        if len(f) == 7:
+            why = cg_blend_error(f[6])
+            if why:
+                raise PackError(f"{at}: {why}")
         shader, pass_, kws = f[1], f[2], f[3]
         if not shader or len(shader) > 256 or shader != shader.strip(" "):
             raise PackError(f"{at}: bad shader name {shader!r}")
@@ -393,7 +428,7 @@ def cg_program_files(manifest, where="vita.cg_programs"):
         if key in seen:
             raise PackError(f"{at}: a second program for {shader} pass {pass_} with the same keywords")
         seen.add(key)
-        for name in f[4:]:
+        for name in f[4:6]:
             if (not CG_NAME.fullmatch(name) or len(name) > 200 or any(x in (".", "..") for x in name.split("/"))
                     or name == CG_MANIFEST):
                 raise PackError(f"{at}: {name!r} is not a plain relative file name (or is {CG_MANIFEST})")
