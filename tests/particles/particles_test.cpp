@@ -688,6 +688,43 @@ int main() {
         };
         expect(alive && awake_pair(read_alive) == untouched && pooled_clone(read_alive) == parented,
                "Awake: IsAlive preserves both streams and the pooled identity");
+        // Query the pending flags directly, including a child that has never been reconciled.
+        using Flag = bool (*)(intptr_t);
+        const auto playing = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isPlaying_Injected(System.IntPtr)");
+        const auto emitting = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isEmitting_Injected(System.IntPtr)");
+        const auto stopped = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isStopped_Injected(System.IntPtr)");
+        const auto paused = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isPaused_Injected(System.IntPtr)");
+        auto check_flags = [&](ParticleSystem* ps, bool pending, bool with_children, const char* label) {
+            const auto self = reinterpret_cast<intptr_t>(ps);
+            expect(playing && emitting && stopped && paused && alive &&
+                       playing(self) == pending && emitting(self) == pending && stopped(self) == !pending &&
+                       !paused(self) && alive(self, false) == pending && alive(self, true) == with_children,
+                   label);
+        };
+        auto* parent = make_go("Parent");
+        auto* child = make_go("Child");
+        auto* inactive = make_go("Inactive");
+        player::set_parent(child->transform(), parent->transform(), false);
+        player::set_active(inactive, false);
+        auto pending_system = [](GameObject* go, bool play) {
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            ps->edit().main.play_on_awake = play;
+            return ps;
+        };
+        auto* root_ps = pending_system(parent, false);
+        auto* child_ps = pending_system(child, true);
+        auto* inactive_ps = pending_system(inactive, true);
+        check_flags(nullptr, false, false, "Awake: null system is stopped");
+        check_flags(inactive_ps, false, false, "Awake: inactive system is stopped");
+        check_flags(root_ps, false, true, "Awake: stopped parent sees a pending child only with children");
+        check_flags(child_ps, true, true, "Awake: active pending system reports playing and emitting");
+        expect(!root_ps->reconciled && !child_ps->reconciled && !inactive_ps->reconciled &&
+                   !root_ps->seed_identity && !child_ps->seed_identity && !inactive_ps->seed_identity,
+               "Awake: playback queries leave the entire hierarchy untouched");
+        retire_object(inactive_ps);
+        check_flags(inactive_ps, false, false, "Awake: retired system is stopped");
+        drop({child, parent, inactive});
         const auto reversed = std::make_pair(untouched.second, untouched.first);
         const auto start = test::test_icall<void (*)(intptr_t, bool)>(
             "UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Boolean)");
