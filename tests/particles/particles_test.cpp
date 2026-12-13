@@ -2976,6 +2976,178 @@ int main() {
             retire_object(stex);
         }
 
+        // --- Per-particle frustum culling (world/local, stretched, edge-straddling, sorted, mesh, multicam) --------
+        {
+            set_particle_frustum_cull_for_test(1);
+            cam1->orthographic = true;
+            cam1->orthographic_size = 5.0f;
+            cam1->aspect = 1.0f;  // world x,y in [-5, 5], z in [-9.7, 90]
+            cam1->near_clip = 0.3f;
+            cam1->far_clip = 100.0f;
+            cam1_go->transform()->set_local_position({0, 0, -10});
+            cam1_go->transform()->local_rotation = {0, 0, 0, 1};
+            cam1_go->transform()->mark_transform_changed();
+            cam1->culling_mask = 1u << 2;
+
+            cam2->orthographic = true;
+            cam2->orthographic_size = 5.0f;
+            cam2->aspect = 1.0f;  // world x in [15, 25], y in [-5, 5]
+            cam2->near_clip = 0.3f;
+            cam2->far_clip = 100.0f;
+            cam2_go->transform()->set_local_position({20, 0, -10});  // world x in [15, 25]
+            cam2_go->transform()->local_rotation = {0, 0, 0, 1};
+            cam2_go->transform()->mark_transform_changed();
+            cam2->culling_mask = 1u << 2;
+
+            auto [go_fc, ps_fc, pr_fc] = make_ps_r("fc_world", 0, 1, 2, 1);  // layer 2, World space
+            pr_fc->max_particle_size = 0.0f;
+            pr_fc->min_particle_size = 0.0f;
+            pr_fc->edit_property_block().set_float(render::property_id("_FcSolo"), 1.0f);
+
+            // 1. World-space culling: 2 inside, 1 edge-straddling (center at x=5.3, size=1.0 -> reaches 4.8 <= 5.0),
+            //    1 rotated edge-straddling (center at x=5.6, size=1.0, pivot=(0.25,0) -> reaches 4.85),
+            //    and 3 far outside (x=-20, x=20, x=21).
+            ps_fc->particles.clear();
+            ps_fc->particles.push_back(make_p({0.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 1));    // inside cam1
+            ps_fc->particles.push_back(make_p({-4.0f, 2.0f, 0.0f}, 1.0f, {0, 0, 0}, 2));   // inside cam1
+            ps_fc->particles.push_back(make_p({5.3f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 3));    // straddles cam1 right edge
+            Particle p_rot = make_p({5.6f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 4);
+            p_rot.rotation = 0.78539816f;  // 45 deg
+            ps_fc->particles.push_back(p_rot);                                             // straddles with 45 deg rot
+            ps_fc->particles.push_back(make_p({-20.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 5));  // outside both
+            ps_fc->particles.push_back(make_p({20.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 6));   // inside cam2 only
+            ps_fc->particles.push_back(make_p({21.0f, 1.0f, 0.0f}, 1.0f, {0, 0, 0}, 7));   // inside cam2 only
+            sync_nonempty(ps_fc);
+
+            render::end_transient_ring_frame_for_test();
+            reset_particle_cull_stats();
+            reset_multicam_cache_stats();
+            dev.draws.clear();
+            dev.vertex_writes = 0;
+            render::render_camera_scene(cam1);
+            const ParticleCullStats cs1 = particle_cull_stats();
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 24u && cs1.tested == 7u && cs1.culled == 3u,
+                   "world-space per-particle cull keeps inside + edge-straddling particles and drops far off-screen");
+
+            // 2. Multi-camera cache interaction: cam1 culled particles, so cam2 (shifted frustum) MUST miss cache
+            //    and draw cam2's own 2 visible particles instead of reusing cam1's culled buffer!
+            render::render_camera_scene(cam2);
+            const MulticamCacheStats mcs_diff = multicam_cache_stats();
+            expect(dev.draws.size() == 2 && dev.draws[1].index_count == 12u && dev.vertex_writes == 2 &&
+                       mcs_diff.hits == 0 && mcs_diff.misses == 2,
+                   "multicam cache misses when cached geometry was culled for a different camera frustum");
+
+            // Same frustum as cam2 still hits the cache with 0 extra vertex writes even when culled_any == true!
+            cam1_go->transform()->set_local_position({20, 0, -10});
+            render::render_camera_scene(cam1);
+            const MulticamCacheStats mcs_same = multicam_cache_stats();
+            expect(dev.draws.size() == 3 && dev.draws[2].index_count == 12u && dev.vertex_writes == 2 &&
+                       mcs_same.hits == 1,
+                   "multicam cache still hits when a second camera has the exact same frustum as the culled entry");
+            cam1_go->transform()->set_local_position({0, 0, -10});
+
+            // Disabling culling via test hook emits all 7 particles and invalidates the culled cache entry.
+            set_particle_frustum_cull_for_test(0);
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 42u,
+                   "RADICAL_PARTICLE_FRUSTUM_CULL=0 disables per-particle culling and emits all particles");
+            set_particle_frustum_cull_for_test(1);
+
+            // 3. Sorted system (ByDistance): culls BEFORE sorting and emits only the 4 visible particles.
+            pr_fc->sort_mode = 1;  // ByDistance
+            render::end_transient_ring_frame_for_test();
+            reset_particle_cull_stats();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            const ParticleCullStats cs_sort = particle_cull_stats();
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 24u && cs_sort.tested == 7u &&
+                       cs_sort.culled == 3u,
+                   "sorted particle system culls off-screen particles before sorting");
+            pr_fc->sort_mode = 0;
+
+            // 4. Local-space culling: emitter placed at x=20; particle at local (-20,0,0) lands at world (0,0,0) (visible),
+            //    particle at local (0,0,0) lands at world (20,0,0) (culled for cam1).
+            ps_fc->edit().main.simulation_space = 0;  // Local
+            go_fc->transform()->set_local_position({20.0f, 0.0f, 0.0f});
+            ps_fc->particles.clear();
+            ps_fc->particles.push_back(make_p({-20.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 10));  // world (0,0,0) -> kept
+            ps_fc->particles.push_back(make_p({0.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 11));    // world (20,0,0) -> culled
+            sync_nonempty(ps_fc);
+            render::end_transient_ring_frame_for_test();
+            reset_particle_cull_stats();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 6u && particle_cull_stats().culled == 1u,
+                   "local-space per-particle cull transforms particle positions to world space before testing");
+
+            // 5. Stretched billboard: particle at x=7.5 (2.5 units past edge x=5.0) with velocity_scale=1.0,
+            //    speed=6.0 -> half-length = 0.5*(1*1 + 6*1) = 3.5 -> reaches x=4.0 inside frustum -> MUST NOT cull!
+            //    Second stretched particle at x=12.0 with same speed=6.0 -> reaches x=8.5 > 5.0 -> MUST cull!
+            ps_fc->edit().main.simulation_space = 1;  // World
+            go_fc->transform()->set_local_position({0.0f, 0.0f, 0.0f});
+            pr_fc->render_mode = 1;  // StretchedBillboard
+            pr_fc->length_scale = 1.0f;
+            pr_fc->velocity_scale = 1.0f;
+            ps_fc->particles.clear();
+            ps_fc->particles.push_back(make_p({7.5f, 0.0f, 0.0f}, 1.0f, {6.0f, 0.0f, 0.0f}, 20));   // reaches inside
+            ps_fc->particles.push_back(make_p({12.0f, 0.0f, 0.0f}, 1.0f, {6.0f, 0.0f, 0.0f}, 21));  // fully outside
+            sync_nonempty(ps_fc);
+            render::end_transient_ring_frame_for_test();
+            reset_particle_cull_stats();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 6u && particle_cull_stats().culled == 1u,
+                   "stretched billboard keeps off-center particle whose velocity stretch enters frustum and culls far one");
+            pr_fc->render_mode = 0;
+
+            // 6. Perspective camera frustum culling (general 6-plane path): particle at (0,0,0) visible,
+            //    particle at (50,0,0) outside, particle behind camera at (0,0,-20) outside.
+            cam1->orthographic = false;
+            cam1->field_of_view = 60.0f;
+            ps_fc->particles.clear();
+            ps_fc->particles.push_back(make_p({0.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 30));    // visible
+            ps_fc->particles.push_back(make_p({50.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 31));   // outside right
+            ps_fc->particles.push_back(make_p({0.0f, 0.0f, -20.0f}, 1.0f, {0, 0, 0}, 32));  // behind camera
+            sync_nonempty(ps_fc);
+            render::end_transient_ring_frame_for_test();
+            reset_particle_cull_stats();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 6u && particle_cull_stats().culled == 2u,
+                   "perspective camera culls off-frustum and behind-camera particles via general 6-plane test");
+
+            // 7. Mesh render mode (render_mode == 4): respects mesh vertex extents ([-1, 1] -> reach 1.0*size).
+            cam1->orthographic = true;
+            pr_fc->render_mode = 4;
+            pr_fc->mesh_id = pmesh->instance_id;  // tri_pos2 spans [-1, 1]
+            ps_fc->particles.clear();
+            ps_fc->particles.push_back(make_p({5.8f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 40));   // reaches 4.8 <= 5.0 -> kept
+            ps_fc->particles.push_back(make_p({8.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 41));   // reaches 6.0 > 5.0 -> culled
+            sync_nonempty(ps_fc);
+            render::end_transient_ring_frame_for_test();
+            reset_particle_cull_stats();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            expect(dev.draws.size() == 1 && dev.draws[0].index_count == 3u && particle_cull_stats().culled == 1u,
+                   "Mesh render mode per-particle cull accounts for mesh vertex extents");
+            pr_fc->render_mode = 0;
+            pr_fc->mesh_id = 0;
+
+            // 8. BakeMesh never culls off-screen particles even when given a camera.
+            auto* baked = new render::Mesh();
+            bake_mesh(pr_fc, cam1, 3, baked);
+            expect(baked->vertex_count() == 8, "bake_mesh emits all particles without per-particle frustum culling");
+            retire_object(baked);
+
+            // Cleanup
+            cam1->aspect = 0.0f;
+            cam2->aspect = 0.0f;
+            set_particle_frustum_cull_for_test(-1);
+            for (Component* c : go_fc->components) retire_object(c);
+            retire_object(go_fc);
+        }
+
         render::set_device_for_test(nullptr);
         for (GameObject* g : {go_a, go_b, go_c, cam1_go, cam2_go}) {
             for (Component* c : g->components) retire_object(c);

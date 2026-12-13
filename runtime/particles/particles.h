@@ -633,6 +633,15 @@ struct MulticamCacheStats {
 };
 MulticamCacheStats multicam_cache_stats();
 void reset_multicam_cache_stats();
+// Per-particle frustum culling statistics and test override (render.cpp).
+struct ParticleCullStats {
+    uint64_t tested = 0;
+    uint64_t culled = 0;
+};
+ParticleCullStats particle_cull_stats();
+void reset_particle_cull_stats();
+// Override RADICAL_PARTICLE_FRUSTUM_CULL in unit tests (-1: use env, 0: force off, 1: force on).
+void set_particle_frustum_cull_for_test(int mode);
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
 // (positions, Color32 colours, uv0, one triangle list), whether or not the renderer is enabled. options is
 // ParticleSystemBakeMeshOptions: 1 BakeRotationAndScale, 2 BakePosition; without both the vertices are in the
