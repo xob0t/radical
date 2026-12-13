@@ -729,8 +729,8 @@ NrbfPrimitiveType enum_underlying_prim(const RadicalClassDesc* cd) {
         NrbfPrimitiveType p = prim_from_type_enum(cd->enum_basetype->type_enum);
         if (p != kPrimNone) return p;
     }
-    if (cd->ti && cd->ti->enumUnderlying) {
-        NrbfPrimitiveType p = prim_from_ti(cd->ti->enumUnderlying);
+    if (cd->ti && cd->ti->enum_underlying()) {
+        NrbfPrimitiveType p = prim_from_ti(cd->ti->enum_underlying());
         if (p != kPrimNone) return p;
     }
     return kPrimInt32;
@@ -742,7 +742,7 @@ int32_t packed_elem_size(const Dn2CppTypeInfo* elem_ti) {
         return static_cast<int32_t>(sizeof(Dn2CppObject*));
     }
     if ((elem_ti->flags & DN2CPP_TF_ENUM) != 0) {
-        const Dn2CppTypeInfo* u = elem_ti->enumUnderlying ? elem_ti->enumUnderlying : &dn2cpp_int32_type;
+        const Dn2CppTypeInfo* u = elem_ti->enum_underlying() ? elem_ti->enum_underlying() : &dn2cpp_int32_type;
         NrbfPrimitiveType p = prim_from_ti(u);
         return p != kPrimNone ? prim_storage_size(p) : 4;
     }
@@ -2074,7 +2074,7 @@ struct NrbfDeserializer {
         }
         NrbfPrimitiveType p = prim_from_ti(target_ti);
         if (p == kPrimNone && (target_ti->flags & DN2CPP_TF_ENUM) != 0) {
-            const Dn2CppTypeInfo* u = target_ti->enumUnderlying ? target_ti->enumUnderlying : &dn2cpp_int32_type;
+            const Dn2CppTypeInfo* u = target_ti->enum_underlying() ? target_ti->enum_underlying() : &dn2cpp_int32_type;
             p = prim_from_ti(u);
         }
         if (p != kPrimNone) {

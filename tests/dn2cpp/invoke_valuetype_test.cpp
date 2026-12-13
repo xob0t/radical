@@ -432,7 +432,7 @@ int main() {
         Dn2CppTypeInfo byte_enum_ti{};
         byte_enum_ti.name = "Test.ByteEnum";
         byte_enum_ti.flags = DN2CPP_TF_VALUETYPE | DN2CPP_TF_ENUM;
-        byte_enum_ti.enumUnderlying = &dn2cpp_byte_type;
+        byte_enum_ti.enumOrFinalizer = Dn2CppEnumOrFinalizer::for_enum(&dn2cpp_byte_type);
         Dn2CppTypeInfo pod_arr_ti{};
         pod_arr_ti.flags = DN2CPP_TF_ARRAY;
         pod_arr_ti.arrayRank = 1;

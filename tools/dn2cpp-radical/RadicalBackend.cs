@@ -158,6 +158,8 @@ internal sealed class RadicalBackend : IEmitBackend
         return n;
     }
 
+    private Compilation? _compilation;
+
     public RadicalBackend(
         bool rootAllAppMethods = true,
         IEnumerable<string>? rootAssemblies = null,
@@ -800,6 +802,7 @@ internal sealed class RadicalBackend : IEmitBackend
 
     public IEnumerable<ClassInfo> ExternallyAllocatedClasses(Compilation c)
     {
+        _compilation = c;
         _seededClasses.Clear();
         _seededListClasses.Clear();
         _serializedFieldClasses.Clear();
@@ -951,6 +954,7 @@ internal sealed class RadicalBackend : IEmitBackend
 
     public IEnumerable<MethodInfo> AdditionalRootMethods(Compilation c)
     {
+        _compilation = c;
         // PersistentCall.GetObjectCall finds the (Object, MethodInfo, T) constructor by reflection.
         foreach (var call in _seededInvokableCalls)
         {
@@ -1968,24 +1972,33 @@ internal sealed class RadicalBackend : IEmitBackend
         var streamCls = emitter.Classes.FirstOrDefault(x => !IsOpenGenericClass(x) && x.FullName == "System.IO.Stream");
         if (streamCls is not null)
         {
+            int PhysicalSlotOf(MethodInfo? m)
+            {
+                if (m is null || m.VtableSlot < 0) return -1;
+                if (_compilation?.EmittedClassVtableLayout is not { } layout) return m.VtableSlot;
+                try { return layout.Index(m.DeclaringClass, m.VtableSlot); }
+                catch (InvalidOperationException) { return -1; }
+            }
             var readSlotMethod = Compilation.StreamSyncSlot(streamCls, read: true);
             var writeSlotMethod = Compilation.StreamSyncSlot(streamCls, read: false);
-            if (readSlotMethod is not null && readSlotMethod.VtableSlot >= 0)
+            int readPhysSlot = PhysicalSlotOf(readSlotMethod);
+            int writePhysSlot = PhysicalSlotOf(writeSlotMethod);
+            if (readPhysSlot >= 0)
             {
                 sb.AppendLine("static int32_t dn2cpp_radical_stream_read(Dn2CppObject* _s, Dn2CppArrayN* _buf, int32_t _off, int32_t _cnt)");
                 sb.AppendLine("{");
                 sb.AppendLine("    if (!_s || !_s->type || !_s->type->vtable) dn2cpp_throw_argument_null_param(\"serializationStream\");");
-                sb.AppendLine($"    auto _fn = reinterpret_cast<int32_t(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(_s->type->vtable[{readSlotMethod.VtableSlot}]);");
+                sb.AppendLine($"    auto _fn = reinterpret_cast<int32_t(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(_s->type->vtable[{readPhysSlot}]);");
                 sb.AppendLine("    return _fn(_s, _buf, _off, _cnt);");
                 sb.AppendLine("}");
                 streamReadFn = "&dn2cpp_radical_stream_read";
             }
-            if (writeSlotMethod is not null && writeSlotMethod.VtableSlot >= 0)
+            if (writePhysSlot >= 0)
             {
                 sb.AppendLine("static void dn2cpp_radical_stream_write(Dn2CppObject* _s, Dn2CppArrayN* _buf, int32_t _off, int32_t _cnt)");
                 sb.AppendLine("{");
                 sb.AppendLine("    if (!_s || !_s->type || !_s->type->vtable) dn2cpp_throw_argument_null_param(\"serializationStream\");");
-                sb.AppendLine($"    auto _fn = reinterpret_cast<void(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(_s->type->vtable[{writeSlotMethod.VtableSlot}]);");
+                sb.AppendLine($"    auto _fn = reinterpret_cast<void(*)(Dn2CppObject*, Dn2CppArrayN*, int32_t, int32_t)>(_s->type->vtable[{writePhysSlot}]);");
                 sb.AppendLine("    _fn(_s, _buf, _off, _cnt);");
                 sb.AppendLine("}");
                 streamWriteFn = "&dn2cpp_radical_stream_write";
