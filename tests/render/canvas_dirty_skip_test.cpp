@@ -662,6 +662,30 @@ int main() {
         (void)wchild;
 
         draw_canvas_only(wcv, false);
+        const float wchild_vx0 = read_f32(dev.last_vb_bytes, 0);
+        // P2 regression: same-frame round trip through a temporary outer Canvas (cv1) where a watched child
+        // detaches to world space (clearing ui_transform_watched) and reattaches before returning to wcv root.
+        world_parent_t->set_parent(cv1_rt, false);
+        wchild.rt->set_parent(nullptr, false);
+        wchild.rt->set_parent(wcv_rt, false);
+        world_parent_t->set_parent(nullptr, false);
+        wchild.rt->anchored_position.x += 42.0f;
+        wchild.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(wcv, false);
+        const float wchild_vx1 = read_f32(dev.last_vb_bytes, 0);
+        expect(wchild.rt->ui_transform_watched && std::fabs(wchild_vx1 - (wchild_vx0 + 42.0f)) < 1e-2f,
+               "same-frame round trip through temporary outer canvas updates vertex position");
+        wchild.rt->anchored_position.x += 18.0f;
+        wchild.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(wcv, false);
+        st = canvas_cache_stats_for_test();
+        const float wchild_vx2 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 &&
+                   std::fabs(wchild_vx2 - (wchild_vx0 + 60.0f)) < 1e-2f,
+               "subsequent leaf movement after same-frame round trip updates vertex position on cache replay");
+
         world_parent_t->set_local_position({50.0f, -12.0f, 0.0f});
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(wcv, false);
@@ -707,11 +731,183 @@ int main() {
         expect(st.hits == 2 && st.xform_gen_skips == 1 && st.xform_version_skips == 1,
                "render_overlay_canvases wakes only mutated cv1 while cv2 keeps O(1) transform skip");
 
+        // 13h. Nested overrideSorting Canvas round trip through non-UI intermediate ancestors:
+        //      detaching an unobserved intermediate ancestor cannot hide a child detach/reattach from sub_wcv.
+        auto* outer_cv_go = new GameObject();
+        auto* outer_cv_rt = new RectTransform();
+        outer_cv_go->add_component(outer_cv_rt, false);
+        auto* outer_cv = new Canvas();
+        outer_cv->render_mode = 0;
+        outer_cv_go->add_component(outer_cv, false);
+        auto* grand_go = new GameObject();
+        auto* grand_t = new Transform();
+        grand_go->add_component(grand_t, false);
+        grand_t->set_parent(outer_cv_rt, false);
+        auto* mid_go = new GameObject();
+        auto* mid_t = new Transform();
+        mid_go->add_component(mid_t, false);
+        mid_t->set_parent(grand_t, false);
+        auto* nested_cv_go = new GameObject();
+        auto* nested_cv_rt = new RectTransform();
+        nested_cv_go->add_component(nested_cv_rt, false);
+        auto* nested_cv = new Canvas();
+        nested_cv->render_mode = 0;
+        nested_cv->override_sorting = true;
+        nested_cv_go->add_component(nested_cv, false);
+        nested_cv_rt->set_parent(mid_t, false);
+        UiNode nested_leaf = make_ui_node(nested_cv_rt, "NestedRoundTripLeaf", quad, mat1);
+
+        draw_canvas_only(nested_cv, true);
+        const float nested_vx0 = read_f32(dev.last_vb_bytes, 0);
+        mid_t->set_parent(nullptr, false);
+        nested_leaf.rt->set_parent(nullptr, false);
+        nested_leaf.rt->set_parent(nested_cv_rt, false);
+        mid_t->set_parent(grand_t, false);
+        nested_leaf.rt->anchored_position.x += 25.0f;
+        nested_leaf.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(nested_cv, true);
+        const float nested_vx1 = read_f32(dev.last_vb_bytes, 0);
+        expect(nested_leaf.rt->ui_transform_watched && std::fabs(nested_vx1 - (nested_vx0 + 25.0f)) < 1e-2f,
+               "nested overrideSorting canvas round trip through non-UI ancestors updates vertex position");
+        nested_leaf.rt->anchored_position.x += 15.0f;
+        nested_leaf.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(nested_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float nested_vx2 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(nested_vx2 - (nested_vx0 + 40.0f)) < 1e-2f,
+               "subsequent move after nested overrideSorting round trip updates on cache replay");
+
+        // 13i. P3 regression: visible -> culled -> animate -> visible releases watches on pruned branches
+        //      so animating a culled branch does not wake the owning Canvas, and restores watches when visible.
+        auto* p3_cv_go = new GameObject();
+        auto* p3_cv_rt = new RectTransform();
+        p3_cv_go->add_component(p3_cv_rt, false);
+        auto* p3_cv = new Canvas();
+        p3_cv->render_mode = 0;
+        p3_cv_go->add_component(p3_cv, false);
+        UiNode p3_vis = make_ui_node(p3_cv_rt, "P3VisibleSib", quad, mat1);
+        auto* p3_branch_go = new GameObject();
+        auto* p3_branch_rt = new RectTransform();
+        p3_branch_go->add_component(p3_branch_rt, false);
+        p3_branch_rt->set_parent(p3_cv_rt, false);
+        UiNode p3_leaf = make_ui_node(p3_branch_rt, "P3ToggleLeaf", quad, mat2);
+
+        draw_canvas_only(p3_cv, true);
+        const float p3_leaf_vx0 = read_f32(dev.last_vb_bytes, 0);
+        expect(p3_vis.rt->ui_transform_watched && p3_branch_rt->ui_transform_watched &&
+                   p3_leaf.rt->ui_transform_watched,
+               "visible sibling and branch nodes start watched after initial cache build");
+
+        // Cull the branch: rebuild prunes p3_branch_rt and p3_leaf.rt and releases their watch bits.
+        p3_leaf.cr->cull = true;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && p3_vis.rt->ui_transform_watched && !p3_branch_rt->ui_transform_watched &&
+                   !p3_leaf.rt->ui_transform_watched,
+               "pruning a culled branch releases ui_transform_watched while keeping visible sibling watched");
+
+        // Animate the culled branch: owning canvas stays on O(1) xform_gen_skips without walking p3_vis.
+        p3_branch_rt->anchored_position.x += 30.0f;
+        p3_branch_rt->mark_transform_changed();
+        p3_leaf.rt->anchored_position.x += 20.0f;
+        p3_leaf.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "animating culled branch nodes does not wake owning canvas transform validation");
+
+        // Un-cull the branch: cache rebuilds with the animated position (+50) and re-watches the branch.
+        p3_leaf.cr->cull = false;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float p3_leaf_vx1 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.misses == 1 && p3_branch_rt->ui_transform_watched && p3_leaf.rt->ui_transform_watched &&
+                   std::fabs(p3_leaf_vx1 - (p3_leaf_vx0 + 50.0f)) < 1e-2f,
+               "un-culling branch rebuilds with accumulated animation and restores ui_transform_watched");
+
+        // Subsequent visible animation wakes p3_cv on cache replay.
+        p3_leaf.rt->anchored_position.x += 10.0f;
+        p3_leaf.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float p3_leaf_vx2 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(p3_leaf_vx2 - (p3_leaf_vx0 + 60.0f)) < 1e-2f,
+               "subsequent move after visible->culled->animate->visible updates on cache replay");
+
+        // 13j. P3 inactive branch: SetActive(false) -> animate -> SetActive(true), plus same-frame toggle.
+        p3_branch_go->set_active_self(false);
+        draw_canvas_only(p3_cv, true);
+        p3_leaf.rt->anchored_position.x += 15.0f;
+        p3_leaf.rt->mark_transform_changed();
+        expect(!p3_leaf.rt->ui_transform_watched,
+               "moving inactive UI branch lazily clears ui_transform_watched");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "animating inactive branch keeps owning canvas on O(1) transform skip");
+
+        p3_branch_go->set_active_self(true);
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float p3_leaf_vx3 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.misses == 1 && p3_leaf.rt->ui_transform_watched &&
+                   std::fabs(p3_leaf_vx3 - (p3_leaf_vx0 + 75.0f)) < 1e-2f,
+               "reactivating animated branch rebuilds with updated position and restores watch");
+
+        // Same-frame deactivate -> animate -> reactivate must invalidate and render updated position.
+        p3_branch_go->set_active_self(false);
+        p3_leaf.rt->anchored_position.x += 12.0f;
+        p3_leaf.rt->mark_transform_changed();
+        p3_branch_go->set_active_self(true);
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(p3_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float p3_leaf_vx4 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.misses == 1 && p3_leaf.rt->ui_transform_watched &&
+                   std::fabs(p3_leaf_vx4 - (p3_leaf_vx0 + 87.0f)) < 1e-2f,
+               "same-frame deactivate->animate->reactivate rebuilds and restores watch");
+
+        // 13k. Pruning in one CanvasDrawCache must NEVER clear a watch still held by another live cache.
+        parent_go->set_active_self(true);
+        sub_cv->override_sorting = false;
+        draw_canvas_only(parent_cv, true);
+        const float sub_vx_before = read_f32(dev.last_vb_bytes, 0);
+        expect(sub_child.rt->ui_transform_watched, "parent_cv caches and watches sub_child");
+        sub_cv->override_sorting = true;
+        sub_child.cr->cull = true;
+        // Build sub_cv while parent_cv's cache is still live and references sub_child.rt.
+        draw_canvas_only(sub_cv, true);
+        expect(sub_child.rt->ui_transform_watched,
+               "pruning culled branch in sub_cv does not clear watch still held by parent_cv cache");
+        // Flip back to parent_cv in the same frame and move sub_child: parent_cv must still observe the move.
+        sub_cv->override_sorting = false;
+        sub_child.cr->cull = false;
+        sub_child.rt->anchored_position.x += 17.0f;
+        sub_child.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float sub_vx_after = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 &&
+                   std::fabs(sub_vx_after - (sub_vx_before + 17.0f)) < 1e-2f,
+               "preserved cross-cache watch still wakes parent_cv after same-frame toggle back");
+
         retire_object(cv1);
         retire_object(cv2);
         retire_object(parent_cv);
         retire_object(sub_cv);
         retire_object(wcv);
+        retire_object(outer_cv);
+        retire_object(nested_cv);
+        retire_object(p3_cv);
         flush_graveyard();
     }
 

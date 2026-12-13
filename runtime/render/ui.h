@@ -41,8 +41,9 @@ public:
     // at runtime); 0 while inactive. Unity leaves equal-sortingOrder overlay order undocumented, and this tie-break
     // matches the shipped game's observed startup behaviour.
     uint64_t enable_order = 0;
-    // Per-root-canvas structural generation for CanvasDrawCache invalidation so hierarchy/active edits
-    // inside one canvas do not invalidate unrelated canvases.
+    // Per-canvas structural generation bumped on every live Canvas along an edited UI node's
+    // ancestor chain so hierarchy/active edits inside one canvas invalidate both root and nested
+    // CanvasDrawCaches without invalidating unrelated canvases.
     uint64_t structure_gen = 0;
     // Per-canvas transform generation bumped when a watched Transform under this Canvas changes,
     // allowing unchanged canvases to skip walking CanvasDrawCache::transforms when unrelated world

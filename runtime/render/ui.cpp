@@ -364,28 +364,45 @@ void unregister_cached_canvas(Canvas* c) {
 }
 
 bool on_ui_structure_changed_for_go(const GameObject* go) {
-    if (!go) return false;
-    Canvas* root = nullptr;
-    const GameObject* cur = go;
-    while (cur && !cur->is_destroyed()) {
-        for (Component* c : cur->components) {
+    if (!go || go->is_destroyed()) return false;
+    bool found = false;
+    auto bump_go = [&](const GameObject* g) {
+        if (!g->has_activity_observer(GameObject::kObserverCanvas)) return;
+        for (Component* c : g->components) {
             if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas) {
-                root = static_cast<Canvas*>(c);
-                break;
+                static_cast<Canvas*>(c)->structure_gen++;
+                found = true;
             }
         }
-        Transform* t = cur->transform();
-        cur = (t && t->parent && !t->parent->is_destroyed()) ? t->parent->game_object : nullptr;
+    };
+    bump_go(go);
+    Transform* t = go->transform();
+    if (t && t->is_destroyed()) return false;
+    if (!t) return found;
+    int depth = 0;
+    for (Transform* cur = t->parent; cur; cur = cur->parent) {
+        if (cur->is_destroyed() || ++depth > 256) return false;
+        const GameObject* pgo = cur->game_object;
+        if (!pgo) continue;
+        if (pgo->is_destroyed()) return false;
+        bump_go(pgo);
     }
-    if (!root) return false;
-    root->structure_gen++;
-    return true;
+    return found;
 }
 
 bool on_ui_transform_changed(Transform* t) {
     if (!t || t->is_destroyed()) return false;
+    if (t->game_object && !t->game_object->is_destroyed() && !t->game_object->active_in_hierarchy()) {
+        // Any active->inactive transition on an observed UI node already bumped structure_gen on all
+        // enclosing canvases, so no valid CanvasDrawCache can rely on `t` until reactivated and rebuilt.
+        t->ui_transform_watched = false;
+        return true;
+    }
     bool found = false;
     int depth = 0;
+    // Conservatively notify every live Canvas ancestor regardless of Canvas::enabled or
+    // Canvas::override_sorting so same-frame toggles of those plain booleans cannot hide a child
+    // transform write from an enclosing CanvasDrawCache.
     for (Transform* cur = t->parent; cur; cur = cur->parent) {
         if (cur->is_destroyed() || ++depth > 256) return false;
         const GameObject* go = cur->game_object;
@@ -401,7 +418,8 @@ bool on_ui_transform_changed(Transform* t) {
     }
     if (!found) {
         // No live Canvas ancestor: `t` cannot belong to any valid CanvasDrawCache::transforms
-        // (reparenting, unlinking, or retiring any observed UI ancestor already bumped structure_gen).
+        // (reparenting, unlinking, or retiring any observed UI ancestor already bumped structure_gen
+        // and the canvas Transform's subtree_structure_version).
         // Clear the watch bit so objects detached into world space stop entering this hook.
         t->ui_transform_watched = false;
     }
@@ -900,10 +918,13 @@ struct CanvasDrawCache {
     uint64_t build_serial = 0;
     uint64_t structure_gen = 0;
     uint64_t root_structure_gen = 0;
+    uint64_t owner_structure_gen = 0;
     uint64_t global_kw_gen = 0;
     uint64_t ui_transform_gen = 0;
     uint64_t canvas_transform_gen = 0;
     uint64_t tex_state_gen = 0;
+    const Transform* start_transform = nullptr;  // pointer identity only; never dereferenced
+    uint32_t start_subtree_structure_version = 0;
     bool batching_on = true;
     bool is_overlay = false;
     bool valid = false;
@@ -1027,6 +1048,9 @@ void CanvasDrawCache::clear() {
     mask_count = 0;
     stable_frames = 0;
     dev = nullptr;
+    owner_structure_gen = 0;
+    start_transform = nullptr;
+    start_subtree_structure_version = 0;
     sub_canvases.clear();
     groups.clear();
     transforms.clear();
@@ -1041,6 +1065,21 @@ void CanvasDrawCache::clear() {
 }
 
 namespace {
+
+// Pointer-identity scan across other live CanvasDrawCaches so pruning a branch in one canvas
+// never clears ui_transform_watched while another cache still references that Transform.
+bool transform_watched_by_other_cache(const Transform* t, const Canvas* exclude_owner) {
+    if (!t) return false;
+    for (Canvas* c : g_cached_canvases) {
+        if (!c || c == exclude_owner || c->is_destroyed() || !c->draw_cache) continue;
+        const CanvasDrawCache& other = *c->draw_cache;
+        if (!other.valid && !other.building) continue;
+        for (const auto& wt : other.transforms) {
+            if (wt.t == t) return true;
+        }
+    }
+    return false;
+}
 
 CanvasInterleavedLayout build_canvas_layout(const CanvasMesh::Channel* const* ex_chs, const uint32_t* ex_strides,
                                             int ex_n, uint16_t vs_channel_mask = 0xffffu) {
@@ -2141,12 +2180,17 @@ void link_updatable_draws(CanvasDrawCache& cache) {
     }
 }
 
-bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const Canvas* root, bool is_overlay,
-                           const Matrix4& start_to_canvas, bool start_is_rt, const Rect& start_rect,
-                           size_t start_child_count, float parent_alpha, bool* out_mutated = nullptr) {
+bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const Canvas* root,
+                           const Transform* start_transform, bool is_overlay, const Matrix4& start_to_canvas,
+                           bool start_is_rt, const Rect& start_rect, size_t start_child_count, float parent_alpha,
+                           bool* out_mutated = nullptr) {
     if (out_mutated) *out_mutated = false;
     if (!cache.valid || cache.dev != dev || cache.structure_gen != ui_structure_generation() ||
-        cache.root_structure_gen != root->structure_gen || cache.global_kw_gen != global_keywords_generation() ||
+        cache.root_structure_gen != root->structure_gen ||
+        (cache.owner && cache.owner_structure_gen != cache.owner->structure_gen) ||
+        cache.start_transform != start_transform ||
+        (start_transform && cache.start_subtree_structure_version != start_transform->subtree_structure_version) ||
+        cache.global_kw_gen != global_keywords_generation() ||
         cache.batching_on != draw_batching_enabled() || cache.is_overlay != is_overlay || cache.root_canvas != root ||
         cache.start_is_rt != start_is_rt || cache.start_child_count != start_child_count ||
         !float_bits_equal(cache.parent_alpha, parent_alpha) ||
@@ -3291,6 +3335,15 @@ WalkResult walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix
     // (kObserverUi) and SkippedRenderer entries still invalidate on any activation, enable, or alpha change.
     if (cache) {
         if (!res.needs_xform) {
+            // Release ui_transform_watched on previously visible nodes pruned from this branch so
+            // animating them while culled does not wake this canvas, without clearing a watch held
+            // by any other live CanvasDrawCache.
+            for (size_t i = xform_mark; i < cache->transforms.size(); ++i) {
+                Transform* pt = cache->transforms[i].t;
+                if (pt && pt->ui_transform_watched && !transform_watched_by_other_cache(pt, cache->owner)) {
+                    pt->ui_transform_watched = false;
+                }
+            }
             cache->transforms.resize(xform_mark);
             cache->xform_nodes.resize(xform_mark);
         } else if (t && !is_root_node) {
@@ -4143,8 +4196,8 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
     // Fast path for a cached empty root canvas: validate without computing canvas_to_world or touching gui_ztest.
     if (use_cache && !skip_validate && canvas == root && canvas->draw_cache && !canvas->draw_cache->building &&
         canvas->draw_cache->valid && canvas->draw_cache->draws.empty()) {
-        if (validate_canvas_cache(*canvas->draw_cache, dev, root, is_overlay, Matrix4::identity(), start_is_rt,
-                                  start_rect, start_child_count, parent_alpha)) {
+        if (validate_canvas_cache(*canvas->draw_cache, dev, root, canvas_t, is_overlay, Matrix4::identity(),
+                                  start_is_rt, start_rect, start_child_count, parent_alpha)) {
             canvas->draw_cache->miss_streak = 0;
             canvas->draw_cache->cooldown = 0;
             canvas->draw_cache->stable_frames++;
@@ -4160,8 +4213,8 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
     if (canvas != root) start_to_canvas = canvas_to_world.inverse() * transform_local_to_world(canvas_t);
 
     if (use_cache && !skip_validate && canvas->draw_cache && !canvas->draw_cache->building &&
-        validate_canvas_cache(*canvas->draw_cache, dev, root, is_overlay, start_to_canvas, start_is_rt, start_rect,
-                              start_child_count, parent_alpha)) {
+        validate_canvas_cache(*canvas->draw_cache, dev, root, canvas_t, is_overlay, start_to_canvas, start_is_rt,
+                              start_rect, start_child_count, parent_alpha)) {
         canvas->draw_cache->miss_streak = 0;
         canvas->draw_cache->cooldown = 0;
         g_canvas_cache_stats.hits++;
@@ -4220,6 +4273,9 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
                     build_cache->dev = dev;
                     build_cache->structure_gen = ui_structure_generation();
                     build_cache->root_structure_gen = root->structure_gen;
+                    build_cache->owner_structure_gen = canvas->structure_gen;
+                    build_cache->start_transform = canvas_t;
+                    build_cache->start_subtree_structure_version = canvas_t->subtree_structure_version;
                     build_cache->global_kw_gen = global_keywords_generation();
                     build_cache->ui_transform_gen = ui_transform_change_generation();
                     build_cache->canvas_transform_gen = canvas->transform_gen;
@@ -4479,8 +4535,8 @@ void render_overlay_canvases() {
                 parent_alpha = compute_inherited_alpha(canvas_t->parent->game_object);
             }
             bool mutated = false;
-            if (validate_canvas_cache(*c->draw_cache, dev, root, true, start_to_canvas, start_is_rt, start_rect,
-                                      start_child_count, parent_alpha, &mutated)) {
+            if (validate_canvas_cache(*c->draw_cache, dev, root, canvas_t, true, start_to_canvas, start_is_rt,
+                                      start_rect, start_child_count, parent_alpha, &mutated)) {
                 c->draw_cache->miss_streak = 0;
                 c->draw_cache->cooldown = 0;
                 g_canvas_cache_stats.hits++;
