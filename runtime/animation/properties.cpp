@@ -33,6 +33,14 @@ using render::SpriteRenderer;
 #define PROP(cls, name, get_expr, set_stmt)                                          \
     register_float_property(cls, name, [](Component* c) -> float { return get_expr; }, \
                             [](Component* c, float v) { set_stmt; }, true)
+#define PROP_RPROP(cls, name, get_expr, set_stmt)                                                            \
+    register_float_property(                                                                                 \
+        cls, name, [](Component* c) -> float { return get_expr; },                                           \
+        [](Component* c, float v) {                                                                          \
+            set_stmt;                                                                                        \
+            note_anim_target_write(c, AnimWriteDomain::RenderProp, in_controller_write());                   \
+        },                                                                                                   \
+        true, uint8_t(AnimWriteDomain::RenderProp))
 // Byte offset of a float member relative to Object* (accounts for base-class subobject offsets; used for direct
 // Kind::FloatField access in animator_binding.cpp).
 #define FIELD_OFF(Type, expr)                                                                             \
@@ -95,20 +103,20 @@ const bool g_registered = [] {
     FIELD(1971053207, "m_Color.a", render::SpriteShapeRenderer, color.a);
     FIELD(212, "m_Size.x", SpriteRenderer, size.x);
     FIELD(212, "m_Size.y", SpriteRenderer, size.y);
-    PROP(212, "m_FlipX", SR(c)->flip_x ? 1.0f : 0.0f, SR(c)->flip_x = float_to_bool(v));
-    PROP(212, "m_FlipY", SR(c)->flip_y ? 1.0f : 0.0f, SR(c)->flip_y = float_to_bool(v));
-    PROP(212, "m_DrawMode", float(SR(c)->draw_mode), SR(c)->draw_mode = int32_t(v + 0.5f));
+    PROP_RPROP(212, "m_FlipX", SR(c)->flip_x ? 1.0f : 0.0f, SR(c)->flip_x = float_to_bool(v));
+    PROP_RPROP(212, "m_FlipY", SR(c)->flip_y ? 1.0f : 0.0f, SR(c)->flip_y = float_to_bool(v));
+    PROP_RPROP(212, "m_DrawMode", float(SR(c)->draw_mode), SR(c)->draw_mode = int32_t(v + 0.5f));
     // Every Renderer (25 stands for its subclasses).
-    PROP(25, "m_SortingOrder", float(R(c)->sorting_order), R(c)->sorting_order = int32_t(v < 0 ? v - 0.5f : v + 0.5f));
-    PROP(25, "m_SortingLayerID", float(R(c)->sorting_layer_id), R(c)->sorting_layer_id = int32_t(v));
-    PROP(25, "m_MaskInteraction", float(R(c)->mask_interaction), R(c)->mask_interaction = int32_t(v + 0.5f));
+    PROP_RPROP(25, "m_SortingOrder", float(R(c)->sorting_order), R(c)->sorting_order = int32_t(v < 0 ? v - 0.5f : v + 0.5f));
+    PROP_RPROP(25, "m_SortingLayerID", float(R(c)->sorting_layer_id), R(c)->sorting_layer_id = int32_t(v));
+    PROP_RPROP(25, "m_MaskInteraction", float(R(c)->mask_interaction), R(c)->mask_interaction = int32_t(v + 0.5f));
     // SpriteMask (331).
     FIELD(331, "m_MaskAlphaCutoff", SpriteMask, alpha_cutoff);
     // CanvasGroup (225).
     FIELD(225, "m_Alpha", CanvasGroup, alpha);
-    PROP(225, "m_Interactable", CG(c)->interactable ? 1.0f : 0.0f, CG(c)->interactable = float_to_bool(v));
-    PROP(225, "m_BlocksRaycasts", CG(c)->blocks_raycasts ? 1.0f : 0.0f, CG(c)->blocks_raycasts = float_to_bool(v));
-    PROP(225, "m_IgnoreParentGroups", CG(c)->ignore_parent_groups ? 1.0f : 0.0f, CG(c)->ignore_parent_groups = float_to_bool(v));
+    PROP_RPROP(225, "m_Interactable", CG(c)->interactable ? 1.0f : 0.0f, CG(c)->interactable = float_to_bool(v));
+    PROP_RPROP(225, "m_BlocksRaycasts", CG(c)->blocks_raycasts ? 1.0f : 0.0f, CG(c)->blocks_raycasts = float_to_bool(v));
+    PROP_RPROP(225, "m_IgnoreParentGroups", CG(c)->ignore_parent_groups ? 1.0f : 0.0f, CG(c)->ignore_parent_groups = float_to_bool(v));
     // RectTransform (224).
     PROP(224, "m_AnchoredPosition.x", RT(c)->anchored_position.x,
          if (RT(c)->anchored_position.x != v) { RT(c)->anchored_position.x = v; RT(c)->mark_transform_changed(); });
@@ -140,8 +148,8 @@ const bool g_registered = [] {
     FIELD(96, "m_Parameters.widthMultiplier", render::TrailRenderer, width_multiplier);
     FIELD(96, "m_Time", render::TrailRenderer, time);
     FIELD(96, "m_MinVertexDistance", render::TrailRenderer, min_vertex_distance);
-    PROP(96, "m_Emitting", TR(c)->emitting ? 1.0f : 0.0f, TR(c)->emitting = float_to_bool(v));
-    PROP(96, "m_Autodestruct", TR(c)->autodestruct ? 1.0f : 0.0f, TR(c)->autodestruct = float_to_bool(v));
+    PROP_RPROP(96, "m_Emitting", TR(c)->emitting ? 1.0f : 0.0f, TR(c)->emitting = float_to_bool(v));
+    PROP_RPROP(96, "m_Autodestruct", TR(c)->autodestruct ? 1.0f : 0.0f, TR(c)->autodestruct = float_to_bool(v));
     // The colour gradient's keys, m_Parameters.colorGradient.key<i>.r/g/b (colour keys) and .a (alpha keys), as Unity
     // stores both in key<i>. The names are built here, so register_float_property's lambdas can't capture <i>: one
     // getter and setter per key and channel, by template.

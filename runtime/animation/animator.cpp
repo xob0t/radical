@@ -17,6 +17,7 @@
 #include "animation/data.h"
 #include "assets/asset_objects.h"
 #include "core/det_math.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/profile.h"
@@ -46,6 +47,35 @@ namespace {
 inline int32_t round_pptr_index(float f) { return f >= 0.0f ? int32_t(f + 0.5f) : int32_t(f - 0.5f); }
 
 EventObserver g_event_observer = nullptr;
+
+// Unchanged-write skipping (RADICAL_ANIM_SKIP_UNCHANGED, default on).
+int g_skip_unchanged_override = -1;  // -1: read env, 0: off, 1: on
+SkipWriteStats g_skip_stats{};
+
+bool skip_unchanged_enabled() {
+    if (g_skip_unchanged_override >= 0) return g_skip_unchanged_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_ANIM_SKIP_UNCHANGED", true);
+        if (!on) RLOG("anim", "unchanged write skipping off (RADICAL_ANIM_SKIP_UNCHANGED=0)");
+    }
+    return on != 0;
+}
+
+inline bool slot_value_matches(const Slot& s, const float* a, int32_t a_obj, const float* b, int32_t b_obj) {
+    switch (s.kind) {
+        case Kind::Active:
+        case Kind::BehaviourEnabled:
+        case Kind::RendererEnabled: return float_to_bool(a[0]) == float_to_bool(b[0]);
+        case Kind::Sprite: return a_obj == b_obj;
+        case Kind::Position:
+        case Kind::Scale: return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+        case Kind::Rotation: return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+        case Kind::FloatField:
+        case Kind::Registered: return a[0] == b[0];
+        default: return false;
+    }
+}
 
 // ---- helpers ----
 
@@ -152,6 +182,10 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->renderer_ptrs.clear();
             rt->renderer_ptrs_epoch = 0;
             rt->stamp = 0;
+            rt->skippable_domain_mask = 0;
+            rt->has_script_non_skippable = false;
+            rt->written_valid = false;
+            rt->non_skippable_slots.clear();
             invalidate_single_cache(*rt);
             rt->delta_position = {0, 0, 0};
             rt->velocity = {0, 0, 0};
@@ -581,12 +615,15 @@ void rebind_values(AnimatorRuntime& rt, uint64_t flush_epoch) {
     for (size_t i = 0, n = rt.slots.size(); i < n; i++) {
         Slot& s = slots[i];
         s.wrote_is_def = false;
+        s.wrote_valid = false;
+        s.last_write_was_def = false;
         s.out_stamp = 0;
         std::memset(s.def, 0, sizeof s.def);
         s.def_obj = 0;
         if (Object* o = slot_target_fast(s, flush_epoch)) read_slot(s, o, s.def, &s.def_obj);
     }
     rt.slot_blends.assign(rt.slots.size(), SlotBlend{});
+    rt.written_valid = false;
     invalidate_single_cache(rt);
 }
 
@@ -694,7 +731,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 std::vector<int32_t> per;
                 per.reserve(d.bindings.size());
                 for (size_t bi = 0; bi < d.bindings.size(); bi++)
-                    per.push_back(bind_one(a, *rt, d, bi, d.bindings[bi]));
+                    per.push_back(bind_one(a, *rt, d, bi, d.bindings[bi], a->creation));
                 cs = rt->clip_slots.emplace(cid, std::move(per)).first;
             }
             direct_slots = &cs->second;
@@ -708,6 +745,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Bypasses gather()/LayerMotions and skips ClipData::sample() + binding loop when (clip, t, wd) matches
     // the previous evaluation.
     bool used_single_fast_path = false;
+    bool same_single_pose = false;
     if (nlayers == 1 && !rt->root_motion) {
         const StateMachine* sm = machine_of(*rt, 0);
         const MachineRuntime* mr = machine_rt(*rt, 0);
@@ -785,6 +823,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         rt->last_single_wd == base_wd && rt->last_single_out_stamp == rt->stamp &&
                         (!rt->last_single_has_pptr || rt->last_single_pptr_epoch == cur_retire_ep)) {
                         out_stamp = rt->last_single_out_stamp;
+                        same_single_pose = true;
                     } else {
                         out_stamp = ++rt->stamp;
                         const std::vector<int32_t>* compiled_map = nullptr;
@@ -1096,76 +1135,251 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         const size_t nslots = rt->slots.size();
         Slot* slot_data = rt->slots.data();
         SlotBlend* blend_data = rt->slot_blends.data();
-        for (size_t si = 0; si < nslots; si++) {
-            Slot& s = slot_data[si];
-            if (s.kind == Kind::Root) continue;
-            const bool animated = s.out_stamp == out_stamp;
-            if (!animated && base_wd <= 0.0f) continue;
-            Object* o = slot_target_fast(s, flush_epoch);
-            if (!o) continue;
-            float v_buf[4];
-            const float* v = nullptr;
-            int32_t obj = 0;
-            if (animated) {
-                SlotBlend& sb = blend_data[si];
-                v = sb.out;
-                obj = sb.out_obj;
-                if (track_hold) {
+
+        const bool skip_on = skip_unchanged_enabled();
+        const uint64_t cur_retire_ep = anim_retire_epoch();
+        uint8_t clean_domains = 0;
+        if (skip_on && rt->written_valid && rt->written_retire_epoch == cur_retire_ep &&
+            rt->skippable_domain_mask != 0) {
+            uint8_t mask = rt->skippable_domain_mask;
+            while (mask) {
+                const unsigned bit = unsigned(__builtin_ctz(mask));
+                mask &= uint8_t(mask - 1u);
+                if (anim_write_epoch(AnimWriteDomain(bit)) == rt->written_epochs[bit])
+                    clean_domains |= uint8_t(1u << bit);
+            }
+        }
+        const bool all_skippable_clean =
+            skip_on && rt->written_valid && rt->skippable_domain_mask != 0 &&
+            rt->written_retire_epoch == cur_retire_ep && clean_domains == rt->skippable_domain_mask;
+        const bool whole_skip =
+            same_single_pose && all_skippable_clean && !rt->has_script_non_skippable &&
+            rt->written_out_stamp == out_stamp && rt->written_base_wd == base_wd;
+
+        if (whole_skip) {
+            // Whole-Animator O(1) skip: same single-clip pose and no skippable domain epoch or retire epoch moved
+            // since our last clean write pass. Execute only non-skippable slots (e.g. managed script fields).
+            g_skip_stats.whole_skipped_animators++;
+            g_skip_stats.whole_skipped_slots += nslots - rt->non_skippable_slots.size();
+            size_t local_written = 0;
+            for (int32_t si_i32 : rt->non_skippable_slots) {
+                const size_t si = size_t(si_i32);
+                Slot& s = slot_data[si];
+                const bool animated = s.out_stamp == out_stamp;
+                if (!animated && base_wd <= 0.0f) continue;
+                Object* o = slot_target_fast(s, flush_epoch);
+                if (!o) continue;
+                const float* v = nullptr;
+                int32_t obj = 0;
+                if (animated) {
+                    SlotBlend& sb = blend_data[si];
+                    v = sb.out;
+                    obj = sb.out_obj;
+                    if (track_hold) {
+                        std::memcpy(sb.wrote, v, sizeof sb.wrote);
+                        sb.wrote_obj = obj;
+                        sb.has_wrote = true;
+                        s.wrote_is_def = false;
+                    }
+                } else {
+                    v = s.def;
+                    obj = s.def_obj;
+                    if (track_hold && !s.wrote_is_def) {
+                        SlotBlend& sb = blend_data[si];
+                        set_hold(s, sb, s.def, s.def_obj);
+                        std::memcpy(sb.wrote, s.def, sizeof sb.wrote);
+                        sb.wrote_obj = s.def_obj;
+                        sb.has_wrote = true;
+                        s.wrote_is_def = true;
+                    }
+                }
+                const Kind kind = s.kind;
+                const int32_t target = s.target;
+                Il2CppObject* pre_wrap = nullptr;
+                if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) {
+                    if (o == last_wrap_obj) {
+                        pre_wrap = last_wrap;
+                    } else {
+                        pre_wrap = managed::bound_wrapper(o);
+                        last_wrap_obj = o;
+                        last_wrap = pre_wrap;
+                    }
+                }
+                local_written++;
+                const bool changed = write_slot(s, o, v, obj, pre_wrap, true);
+                if (changed && (kind == Kind::ManagedValue || kind == Kind::ManagedObject))
+                    applied_scripts.push_back(target);
+            }
+            g_skip_stats.slot_written += local_written;
+        } else {
+            bool write_ran_scripts = false;
+            size_t local_skipped = 0;
+            size_t local_written = 0;
+            for (size_t si = 0; si < nslots; si++) {
+                Slot& s = slot_data[si];
+                if (s.kind == Kind::Root) continue;
+                const bool animated = s.out_stamp == out_stamp;
+                if (!animated && base_wd <= 0.0f) {
+                    if (s.wrote_valid && s.write_domain < kAnimWriteDomainCount &&
+                        !(clean_domains & uint8_t(1u << s.write_domain))) {
+                        s.wrote_valid = false;
+                        s.last_write_was_def = false;
+                    }
+                    continue;
+                }
+                const uint8_t dom = s.write_domain;
+                const bool dom_clean = dom < kAnimWriteDomainCount && ((clean_domains & uint8_t(1u << dom)) != 0);
+
+                // Per-slot fast path 1: unanimated WriteDefaults slot that already wrote s.def in a clean pass.
+                // Skips touching SlotBlend and dereferencing Object* o.
+                if (!animated && base_wd >= 1.0f && dom_clean && s.wrote_valid && s.last_write_was_def &&
+                    (!track_hold || s.wrote_is_def)) {
+                    local_skipped++;
+                    continue;
+                }
+
+                float v_buf[4];
+                const float* v = nullptr;
+                int32_t obj = 0;
+                if (animated) {
+                    SlotBlend& sb = blend_data[si];
+                    v = sb.out;
+                    obj = sb.out_obj;
+                    // Per-slot fast path 2: animated slot whose sampled value equals our last written value
+                    // and whose write domain is clean since our last write.
+                    if (dom_clean && s.wrote_valid) {
+                        const bool same = s.last_write_was_def
+                                              ? slot_value_matches(s, s.def, s.def_obj, v, obj)
+                                              : slot_value_matches(s, sb.last_v, sb.last_obj, v, obj);
+                        if (same) {
+                            if (track_hold) {
+                                std::memcpy(sb.wrote, v, sizeof sb.wrote);
+                                sb.wrote_obj = obj;
+                                sb.has_wrote = true;
+                                s.wrote_is_def = false;
+                            }
+                            local_skipped++;
+                            continue;
+                        }
+                    }
+                }
+
+                Object* o = slot_target_fast(s, flush_epoch);
+                if (!o) {
+                    s.wrote_valid = false;
+                    s.last_write_was_def = false;
+                    continue;
+                }
+                if (animated) {
+                    if (track_hold) {
+                        SlotBlend& sb = blend_data[si];
+                        std::memcpy(sb.wrote, v, sizeof sb.wrote);
+                        sb.wrote_obj = obj;
+                        sb.has_wrote = true;
+                        s.wrote_is_def = false;
+                    }
+                } else if (base_wd >= 1.0f) {
+                    v = s.def;
+                    obj = s.def_obj;
+                    if (track_hold && !s.wrote_is_def) {
+                        SlotBlend& sb = blend_data[si];
+                        set_hold(s, sb, s.def, s.def_obj);
+                        std::memcpy(sb.wrote, s.def, sizeof sb.wrote);
+                        sb.wrote_obj = s.def_obj;
+                        sb.has_wrote = true;
+                        s.wrote_is_def = true;
+                    }
+                } else {
+                    SlotBlend& sb = blend_data[si];
+                    rest_value(s, sb, base_wd, v_buf, &obj, o, flush_epoch);
+                    v = v_buf;
                     std::memcpy(sb.wrote, v, sizeof sb.wrote);
                     sb.wrote_obj = obj;
                     sb.has_wrote = true;
                     s.wrote_is_def = false;
                 }
-            } else if (base_wd >= 1.0f) {
-                v = s.def;
-                obj = s.def_obj;
-                if (track_hold && !s.wrote_is_def) {
-                    SlotBlend& sb = blend_data[si];
-                    set_hold(s, sb, s.def, s.def_obj);
-                    std::memcpy(sb.wrote, s.def, sizeof sb.wrote);
-                    sb.wrote_obj = s.def_obj;
-                    sb.has_wrote = true;
-                    s.wrote_is_def = true;
+                const Kind kind = s.kind;
+                const Property* prop = s.prop;
+                const int32_t target = s.target;
+                Il2CppObject* pre_wrap = nullptr;
+                if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) {
+                    if (o == last_wrap_obj) {
+                        pre_wrap = last_wrap;
+                    } else {
+                        pre_wrap = managed::bound_wrapper(o);
+                        last_wrap_obj = o;
+                        last_wrap = pre_wrap;
+                    }
                 }
-            } else {
-                SlotBlend& sb = blend_data[si];
-                rest_value(s, sb, base_wd, v_buf, &obj, o, flush_epoch);
-                v = v_buf;
-                std::memcpy(sb.wrote, v, sizeof sb.wrote);
-                sb.wrote_obj = obj;
-                sb.has_wrote = true;
-                s.wrote_is_def = false;
-            }
-            const Kind kind = s.kind;
-            const Property* prop = s.prop;
-            const int32_t target = s.target;
-            Il2CppObject* pre_wrap = nullptr;
-            if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) {
-                if (o == last_wrap_obj) {
-                    pre_wrap = last_wrap;
-                } else {
-                    pre_wrap = managed::bound_wrapper(o);
-                    last_wrap_obj = o;
-                    last_wrap = pre_wrap;
+                local_written++;
+                const bool changed = write_slot(s, o, v, obj, pre_wrap, true);
+                if (dom < kAnimWriteDomainCount) {
+                    s.wrote_valid = true;
+                    if (!animated && base_wd >= 1.0f) {
+                        s.last_write_was_def = true;
+                    } else {
+                        s.last_write_was_def = false;
+                        SlotBlend& sb = blend_data[si];
+                        if (kind == Kind::Sprite) {
+                            sb.last_obj = obj;
+                        } else {
+                            sb.last_v[0] = v[0];
+                            if (s.width > 1) {
+                                sb.last_v[1] = v[1];
+                                sb.last_v[2] = v[2];
+                                if (s.width > 3) sb.last_v[3] = v[3];
+                            }
+                        }
+                    }
                 }
-            }
-            const bool changed = write_slot(s, o, v, obj, pre_wrap);
-            // Non-pure registered getters/setters may invoke arbitrary callbacks even when the value compares equal.
-            if (kind == Kind::Registered && (!prop || !prop->pure)) {
-                flush_epoch = graveyard_flush_epoch();
-                last_wrap_obj = nullptr;
-                last_wrap = nullptr;
-            }
-            if (changed) {
-                if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
-                // Only Active/BehaviourEnabled/non-pure Registered writes can run scripts (OnEnable, OnDisable).
-                if (slot_may_run_scripts(kind, prop)) {
-                    ran_scripts = true;
-                    if (!still_ours()) return true;
+                // Non-pure registered getters/setters may invoke arbitrary callbacks even when the value compares equal.
+                if (kind == Kind::Registered && (!prop || !prop->pure)) {
+                    write_ran_scripts = true;
+                    clean_domains = 0;
+                    rt->written_valid = false;
                     flush_epoch = graveyard_flush_epoch();
                     last_wrap_obj = nullptr;
                     last_wrap = nullptr;
                 }
+                if (changed) {
+                    if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
+                    // Active, BehaviourEnabled, RendererEnabled (OnBecameInvisible), and non-pure Registered writes
+                    // may invoke scripts that mutate scene properties written earlier in this pass.
+                    if (slot_may_run_scripts(kind, prop) || kind == Kind::RendererEnabled) {
+                        write_ran_scripts = true;
+                        clean_domains = 0;
+                        rt->written_valid = false;
+                    }
+                    // Only Active/BehaviourEnabled/non-pure Registered writes can run scripts (OnEnable, OnDisable).
+                    if (slot_may_run_scripts(kind, prop)) {
+                        ran_scripts = true;
+                        if (!still_ours()) return true;
+                        flush_epoch = graveyard_flush_epoch();
+                        last_wrap_obj = nullptr;
+                        last_wrap = nullptr;
+                    }
+                }
+            }
+            g_skip_stats.slot_skipped += local_skipped;
+            g_skip_stats.slot_written += local_written;
+            if (skip_on && !write_ran_scripts) {
+                const uint64_t end_retire_ep = anim_retire_epoch();
+                if (end_retire_ep == cur_retire_ep) {
+                    uint8_t mask = rt->skippable_domain_mask;
+                    while (mask) {
+                        const unsigned bit = unsigned(__builtin_ctz(mask));
+                        mask &= uint8_t(mask - 1u);
+                        rt->written_epochs[bit] = anim_write_epoch(AnimWriteDomain(bit));
+                    }
+                    rt->written_retire_epoch = end_retire_ep;
+                    rt->written_out_stamp = out_stamp;
+                    rt->written_base_wd = base_wd;
+                    rt->written_valid = true;
+                } else {
+                    rt->written_valid = false;
+                }
+            } else {
+                rt->written_valid = false;
             }
         }
         // Scripts whose fields were animated hear OnDidApplyAnimationProperties (uGUI's Graphic redraws).
@@ -1770,11 +1984,14 @@ void write_defaults(Animator* a) {
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
     if (!rt || !rt->bound) return;
+    rt->written_valid = false;
     const int32_t id = a->instance_id;
     for (size_t i = 0; i < rt->slots.size(); i++) {
         Slot& s = rt->slots[i];
         if (s.kind == Kind::Root) continue;
         s.wrote_is_def = false;
+        s.wrote_valid = false;
+        s.last_write_was_def = false;
         if (Object* o = slot_target(s)) {
             if (write_slot(s, o, s.def, s.def_obj) && slot_may_run_scripts(s.kind, s.prop) &&
                 (find_object(id) != a || a->runtime.get() != rt))
@@ -2082,6 +2299,24 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
     if (a->runtime) visit_rt(*a->runtime);
     if (a->timeline) visit_tl(*a->timeline);
     if (a->released_timeline) visit_tl(*a->released_timeline);
+}
+
+void set_skip_unchanged_for_test(int override_mode) { g_skip_unchanged_override = override_mode; }
+
+SkipWriteStats skip_write_stats() { return g_skip_stats; }
+
+void reset_skip_write_stats() { g_skip_stats = {}; }
+
+void log_skip_write_summary() {
+    const uint64_t total_slots = g_skip_stats.whole_skipped_slots + g_skip_stats.slot_skipped + g_skip_stats.slot_written;
+    if (total_slots == 0) return;
+    const uint64_t total_skipped = g_skip_stats.whole_skipped_slots + g_skip_stats.slot_skipped;
+    const double pct = 100.0 * double(total_skipped) / double(total_slots);
+    RLOG("anim", "write-skip: %llu/%llu slots skipped (%.1f%%: %llu whole-anim across %llu evals + %llu per-slot, %llu written)",
+         (unsigned long long)total_skipped, (unsigned long long)total_slots, pct,
+         (unsigned long long)g_skip_stats.whole_skipped_slots,
+         (unsigned long long)g_skip_stats.whole_skipped_animators,
+         (unsigned long long)g_skip_stats.slot_skipped, (unsigned long long)g_skip_stats.slot_written);
 }
 
 void set_event_observer_for_test(EventObserver observer) { g_event_observer = observer; }

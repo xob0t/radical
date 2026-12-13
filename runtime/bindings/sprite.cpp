@@ -508,7 +508,10 @@ RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerID_Injected(System.IntPtr)"
 
 RADICAL_ICALL("UnityEngine.Renderer::set_sortingLayerID_Injected(System.IntPtr,System.Int32)", void,
               renderer_set_sorting_layer_id, (intptr_t self, int32_t v)) {
-    if (auto* r = object_cast<Renderer>(self)) r->sorting_layer_id = v;
+    if (auto* r = object_cast<Renderer>(self); r && r->sorting_layer_id != v) {
+        r->sorting_layer_id = v;
+        note_anim_target_write(r, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
@@ -519,7 +522,13 @@ RADICAL_ICALL("UnityEngine.Renderer::get_sortingLayerName_Injected(System.IntPtr
 
 RADICAL_ICALL("UnityEngine.Renderer::set_sortingLayerName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, renderer_set_sorting_layer_name, (intptr_t self, ManagedSpanWrapper* name)) {
-    if (auto* r = object_cast<Renderer>(self)) r->sorting_layer_id = sorting_layer_name_to_id(name);
+    if (auto* r = object_cast<Renderer>(self)) {
+        const int32_t next = sorting_layer_name_to_id(name);
+        if (r->sorting_layer_id != next) {
+            r->sorting_layer_id = next;
+            note_anim_target_write(r, AnimWriteDomain::RenderProp);
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_sortingOrder_Injected(System.IntPtr)", int32_t, renderer_get_sorting_order,
@@ -530,7 +539,10 @@ RADICAL_ICALL("UnityEngine.Renderer::get_sortingOrder_Injected(System.IntPtr)", 
 
 RADICAL_ICALL("UnityEngine.Renderer::set_sortingOrder_Injected(System.IntPtr,System.Int32)", void,
               renderer_set_sorting_order, (intptr_t self, int32_t v)) {
-    if (auto* r = object_cast<Renderer>(self)) r->sorting_order = v;
+    if (auto* r = object_cast<Renderer>(self); r && r->sorting_order != v) {
+        r->sorting_order = v;
+        note_anim_target_write(r, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_rendererPriority_Injected(System.IntPtr)", int32_t, renderer_get_priority,
@@ -563,7 +575,10 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_GetSpriteMaskInteraction_Injected(
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_SetSpriteMaskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)",
               void, renderer_set_mask_interaction, (intptr_t self, int32_t v)) {
-    if (auto* r = object_cast<Renderer>(self)) r->mask_interaction = v;
+    if (auto* r = object_cast<Renderer>(self); r && r->mask_interaction != v) {
+        r->mask_interaction = v;
+        note_anim_target_write(r, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
@@ -591,7 +606,13 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_sprite_Injected(System.IntPtr)", 
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_sprite_Injected(System.IntPtr,System.IntPtr)", void, sprite_renderer_set_sprite,
               (intptr_t self, intptr_t sp)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->sprite = object_cast<Sprite>(sp);
+    if (auto* sr = object_cast<SpriteRenderer>(self)) {
+        Sprite* next = object_cast<Sprite>(sp);
+        if (sr->sprite != next) {
+            sr->sprite = next;
+            note_anim_target_write(sr, AnimWriteDomain::Sprite);
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
@@ -602,7 +623,12 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_color_Injected(System.IntPtr,Unit
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
               sprite_renderer_set_color, (intptr_t self, const Color* c)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self); sr && c) sr->color = *c;
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && c) {
+        if (sr->color.r != c->r || sr->color.g != c->g || sr->color.b != c->b || sr->color.a != c->a) {
+            sr->color = *c;
+            note_anim_target_write(sr, AnimWriteDomain::FloatField);
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipX_Injected(System.IntPtr)", bool, sprite_renderer_get_flip_x,
@@ -613,7 +639,10 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipX_Injected(System.IntPtr)", b
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipX_Injected(System.IntPtr,System.Boolean)", void,
               sprite_renderer_set_flip_x, (intptr_t self, bool v)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->flip_x = v;
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->flip_x != v) {
+        sr->flip_x = v;
+        note_anim_target_write(sr, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipY_Injected(System.IntPtr)", bool, sprite_renderer_get_flip_y,
@@ -624,7 +653,10 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_flipY_Injected(System.IntPtr)", b
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_flipY_Injected(System.IntPtr,System.Boolean)", void,
               sprite_renderer_set_flip_y, (intptr_t self, bool v)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->flip_y = v;
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->flip_y != v) {
+        sr->flip_y = v;
+        note_anim_target_write(sr, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_drawMode_Injected(System.IntPtr)", int32_t, sprite_renderer_get_draw_mode,
@@ -635,7 +667,10 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_drawMode_Injected(System.IntPtr)"
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_drawMode_Injected(System.IntPtr,UnityEngine.SpriteDrawMode)", void,
               sprite_renderer_set_draw_mode, (intptr_t self, int32_t v)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->draw_mode = v;
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->draw_mode != v) {
+        sr->draw_mode = v;
+        note_anim_target_write(sr, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_size_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
@@ -646,7 +681,12 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_size_Injected(System.IntPtr,Unity
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_size_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               sprite_renderer_set_size, (intptr_t self, const Vector2* v)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self); sr && v) sr->size = *v;
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && v) {
+        if (sr->size.x != v->x || sr->size.y != v->y) {
+            sr->size = *v;
+            note_anim_target_write(sr, AnimWriteDomain::FloatField);
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_tileMode_Injected(System.IntPtr)", int32_t, sprite_renderer_get_tile_mode,
@@ -679,7 +719,10 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::get_maskInteraction_Injected(System.I
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::set_maskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)", void,
               sprite_renderer_set_mask_interaction, (intptr_t self, int32_t v)) {
-    if (auto* sr = object_cast<SpriteRenderer>(self)) sr->mask_interaction = v;
+    if (auto* sr = object_cast<SpriteRenderer>(self); sr && sr->mask_interaction != v) {
+        sr->mask_interaction = v;
+        note_anim_target_write(sr, AnimWriteDomain::RenderProp);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteRenderer::get_spriteSortPoint_Injected(System.IntPtr)", int32_t,
@@ -766,7 +809,10 @@ RADICAL_ICALL("UnityEngine.SpriteMask::get_alphaCutoff_Injected(System.IntPtr)",
 
 RADICAL_ICALL("UnityEngine.SpriteMask::set_alphaCutoff_Injected(System.IntPtr,System.Single)", void,
               sprite_mask_set_alpha_cutoff, (intptr_t self, float v)) {
-    if (auto* sm = object_cast<SpriteMask>(self)) sm->alpha_cutoff = v;
+    if (auto* sm = object_cast<SpriteMask>(self); sm && sm->alpha_cutoff != v) {
+        sm->alpha_cutoff = v;
+        note_anim_target_write(sm, AnimWriteDomain::FloatField);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.SpriteMask::get_frontSortingLayerID_Injected(System.IntPtr)", int32_t, sprite_mask_get_front_layer,
@@ -859,7 +905,12 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::get_color_Injected(System.In
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::set_color_Injected(System.IntPtr,UnityEngine.Color&)", void,
               sprite_shape_set_color, (intptr_t self, const Color* c)) {
-    if (auto* r = object_cast<SpriteShapeRenderer>(self); r && c) r->color = *c;
+    if (auto* r = object_cast<SpriteShapeRenderer>(self); r && c) {
+        if (r->color.r != c->r || r->color.g != c->g || r->color.b != c->b || r->color.a != c->a) {
+            r->color = *c;
+            note_anim_target_write(r, AnimWriteDomain::FloatField);
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,
@@ -870,7 +921,10 @@ RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::get_maskInteraction_Injected
 
 RADICAL_ICALL("UnityEngine.U2D.SpriteShapeRenderer::set_maskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)",
               void, sprite_shape_set_mask_interaction, (intptr_t self, int32_t v)) {
-    if (auto* r = object_cast<SpriteShapeRenderer>(self)) r->mask_interaction = v;
+    if (auto* r = object_cast<SpriteShapeRenderer>(self); r && r->mask_interaction != v) {
+        r->mask_interaction = v;
+        note_anim_target_write(r, AnimWriteDomain::RenderProp);
+    }
 }
 
 // Prepare(JobHandle, SpriteShapeParameters, Sprite[]): the job has run (the controller generates on the main

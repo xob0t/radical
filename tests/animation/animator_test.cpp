@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifdef _WIN32
@@ -48,6 +49,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "render/line.h"
 #include "render/sprite.h"
 #include "render/ui.h"
+#include "render/visibility.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
@@ -2765,7 +2767,7 @@ int main() {
                "fast-eval: single-clip steady state writes animated ChildA and default ChildB");
 
         // External script mutates ChildB while ChildB is on the wrote_is_def fast path; WriteDefaults must restore it.
-        child_b->transform()->local_position.x = 99.0f;
+        child_b->transform()->set_local_position({99.0f, 0.0f, 0.0f});
         anim::update_one(anim26, 0.1f);
         expect(near(child_b->transform()->local_position.x, 3.0f),
                "fast-eval: wrote_is_def fast path still restores WriteDefaults after external mutation");
@@ -2774,7 +2776,7 @@ int main() {
         auto* dummy_go = new GameObject();
         retire_object(dummy_go);
         flush_graveyard();
-        child_b->transform()->local_position.x = 77.0f;
+        child_b->transform()->set_local_position({77.0f, 0.0f, 0.0f});
         anim::update_one(anim26, 0.1f);
         expect(near(child_b->transform()->local_position.x, 3.0f),
                "fast-eval: slot target cache refreshes cleanly after flush_graveyard()");
@@ -3297,8 +3299,9 @@ int main() {
                    "single-clip cache: initial clamped pose writes position, sprite, and default color.g");
 
             // External script mutates both animated slot and wd=1 slot: same-(clip, t) hit must still overwrite both!
-            sc_viz->transform()->local_position.x = 99.0f;
+            sc_viz->transform()->set_local_position({99.0f, 0.0f, 0.0f});
             sc_sr->color.g = 0.1f;
+            note_anim_target_write(sc_sr, AnimWriteDomain::FloatField);
             step(1, 0.05f);
             expect(near(sc_viz->transform()->local_position.x, 4.0f) && near(sc_sr->color.g, 0.8f),
                    "single-clip cache: same-(clip, t) still overwrites external edits on animated and wd=1 slots");
@@ -3761,6 +3764,575 @@ int main() {
 
         retire_object(ctrl29);
         retire_object(clip);
+        flush_graveyard();
+    }
+
+    // 30. Unchanged-write skipping (RADICAL_ANIM_SKIP_UNCHANGED): whole-Animator O(1) skip on held frames,
+    //     per-slot skip on advancing frames, immediate restoration after external writes across all 8 domains,
+    //     unshared isolation, multi-Animator conflict safety, non-skippable pass-through, retire invalidation,
+    //     write_defaults=false interleaving, and A/B parity with RADICAL_ANIM_SKIP_UNCHANGED=0.
+    {
+        auto prop_binding = [&](const char* path, int32_t type_id, const char* attr) {
+            anim::Binding b;
+            b.path = path && *path ? h(path) : 0;
+            b.attribute = h(attr);
+            b.type_id = type_id;
+            b.curves = 1;
+            return b;
+        };
+        auto finalize_ctrl = [](RuntimeAnimatorController* c) {
+            std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
+        };
+
+        auto* sp_a = new render::Sprite();
+        auto* sp_b = new render::Sprite();
+
+        // Build a controller with 2 states:
+        // - Held (wd=true, non-looping 0.1s): clamps at t=0.1 and drives Active, Position, Rotation, Scale,
+        //   BehaviourEnabled, RendererEnabled, FloatField (color.a, CanvasGroup.alpha), Sprite, Collider2D.size.x.
+        // - Moving (wd=true, looping 1.0s): linearly animates Position.x while keeping Active and color.a constant,
+        //   and leaving Collider2D.size.x unanimated (WriteDefaults restores it).
+        // - NoWD (wd=false, non-looping 0.1s): animates only Position.x so Active is left alone.
+        auto d_held = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b_act;
+            b_act.path = h("sub");
+            b_act.type_id = 1;
+            b_act.attribute = h("m_IsActive");
+            b_act.first_curve = 0;
+
+            anim::Binding b_pos;
+            b_pos.path = h("sub");
+            b_pos.type_id = 4;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.curves = 3;
+            b_pos.first_curve = 1;
+
+            anim::Binding b_rot;
+            b_rot.path = h("sub");
+            b_rot.type_id = 4;
+            b_rot.attribute = anim::kTransformRotation;
+            b_rot.curves = 4;
+            b_rot.first_curve = 4;
+
+            anim::Binding b_scl;
+            b_scl.path = h("sub");
+            b_scl.type_id = 4;
+            b_scl.attribute = anim::kTransformScale;
+            b_scl.curves = 3;
+            b_scl.first_curve = 8;
+
+            anim::Binding b_ben = prop_binding("sub", int32_t(ClassID::BoxCollider2D), "m_Enabled");
+            b_ben.first_curve = 11;
+
+            anim::Binding b_ren = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_Enabled");
+            b_ren.first_curve = 12;
+
+            anim::Binding b_col = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_Color.a");
+            b_col.first_curve = 13;
+
+            anim::Binding b_cg = prop_binding("sub", int32_t(ClassID::CanvasGroup), "m_Alpha");
+            b_cg.first_curve = 14;
+
+            anim::Binding b_spr;
+            b_spr.path = h("sub");
+            b_spr.type_id = int32_t(ClassID::SpriteRenderer);
+            b_spr.custom_type = anim::kCustomSpriteRenderer;
+            b_spr.is_pptr = true;
+            b_spr.first_curve = 15;
+
+            anim::Binding b_c2d = prop_binding("sub", int32_t(ClassID::BoxCollider2D), "m_Size.x");
+            b_c2d.first_curve = 16;
+
+            anim::Binding b_flip = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_FlipX");
+            b_flip.first_curve = 17;
+
+            d_held->bindings = {b_act, b_pos, b_rot, b_scl, b_ben, b_ren, b_col, b_cg, b_spr, b_c2d, b_flip};
+            d_held->constants = {
+                1.0f,                    // Active = true
+                5.0f,  6.0f, 7.0f,       // Position
+                0.0f,  0.0f, 0.0f, 1.0f, // Rotation
+                2.0f,  3.0f, 4.0f,       // Scale
+                1.0f,                    // BoxCollider2D.enabled = true
+                1.0f,                    // SpriteRenderer.enabled = true
+                0.75f,                   // SpriteRenderer.color.a
+                0.6f,                    // CanvasGroup.alpha
+                0.0f,                    // pptr index 0 -> sp_a
+                3.5f,                    // BoxCollider2D.size.x
+                1.0f,                    // SpriteRenderer.flip_x = true (RenderProp)
+            };
+            d_held->pptrs.resize(1);
+            d_held->pptr_ids = {sp_a->instance_id};
+            d_held->pptr_resolved = {1};
+        }
+        auto* c_held = make_clip("skip30-held", 0.1f, false, d_held);
+
+        auto d_move = std::make_shared<anim::ClipData>();
+        {
+            add_streamed_curve(*d_move, {{0.0f, 1.0f}, {1.0f, 11.0f}}, true);  // pos.x
+            add_streamed_curve(*d_move, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);  // pos.y
+            add_streamed_curve(*d_move, {{0.0f, 0.0f}, {1.0f, 0.0f}}, false);  // pos.z
+            anim::Binding b_pos;
+            b_pos.path = h("sub");
+            b_pos.type_id = 4;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.curves = 3;
+            b_pos.first_curve = 0;
+
+            anim::Binding b_act;
+            b_act.path = h("sub");
+            b_act.type_id = 1;
+            b_act.attribute = h("m_IsActive");
+            b_act.first_curve = 3;
+
+            anim::Binding b_col = prop_binding("sub", int32_t(ClassID::SpriteRenderer), "m_Color.a");
+            b_col.first_curve = 4;
+
+            d_move->bindings = {b_pos, b_act, b_col};
+            d_move->constants = {1.0f, 0.75f};
+        }
+        auto* c_move = make_clip("skip30-move", 1.0f, true, d_move);
+
+        auto d_nowd = std::make_shared<anim::ClipData>();
+        {
+            anim::Binding b_pos;
+            b_pos.path = h("sub");
+            b_pos.type_id = 4;
+            b_pos.attribute = anim::kTransformPosition;
+            b_pos.curves = 3;
+            b_pos.first_curve = 0;
+            d_nowd->bindings = {b_pos};
+            d_nowd->constants = {9.0f, 0.0f, 0.0f};
+        }
+        auto* c_nowd = make_clip("skip30-nowd", 0.1f, false, d_nowd);
+
+        anim::State st_held = state("Held", 0);
+        anim::State st_move = state("Moving", 1);
+        anim::State st_nowd = state("NoWD", 2);
+        st_nowd.write_defaults = false;
+        anim::StateMachine sm30;
+        sm30.states = {st_held, st_move, st_nowd};
+        auto* ctrl30 = make_ctrl({c_held, c_move, c_nowd}, {}, {sm30}, {anim::Layer{}});
+        finalize_ctrl(ctrl30);
+
+        auto* root30 = make_go("skip30-root", nullptr);
+        auto* sub30 = make_go("sub", root30->transform());
+        auto* sr30 = new render::SpriteRenderer();
+        sr30->color = {1.0f, 1.0f, 1.0f, 1.0f};
+        sub30->add_component(sr30);
+        auto* cg30 = new render::CanvasGroup();
+        cg30->alpha = 1.0f;
+        sub30->add_component(cg30);
+        auto* box30 = new physics2d::Collider2D(ClassID::BoxCollider2D);
+        box30->size = {1.0f, 1.0f};
+        sub30->add_component(box30);
+        auto* a30 = new Animator();
+        a30->controller = ctrl30;
+        root30->add_component(a30);
+        a30->ensure_initialized();
+
+        // 30a. Held single-clip frame takes whole-Animator O(1) skip (0 slot_written).
+        anim::set_skip_unchanged_for_test(1);
+        anim::update_one(a30, 0.2f);  // clamps at t=0.1, writes all 11 slots cleanly
+        anim::update_one(a30, 0.2f);  // settles same_single_pose
+        anim::reset_skip_write_stats();
+        anim::update_one(a30, 0.05f);
+        {
+            const anim::SkipWriteStats st = anim::skip_write_stats();
+            expect(st.whole_skipped_animators == 1 && st.whole_skipped_slots == 11 && st.slot_written == 0,
+                   "skip30a: held single-clip frame skips all 11 skippable slots in O(1)");
+        }
+
+        // 30b. External write to EACH of the 8 domains immediately restores the animated value on next tick.
+        player::set_active(sub30, false);
+        anim::update_one(a30, 0.05f);
+        expect(sub30->active_self() == true, "skip30b: external SetActive restored immediately");
+
+        sub30->transform()->set_local_position({99.0f, 88.0f, 77.0f});
+        anim::update_one(a30, 0.05f);
+        expect(near(sub30->transform()->local_position.x, 5.0f) && near(sub30->transform()->local_position.y, 6.0f),
+               "skip30b: external Transform position restored immediately");
+
+        sub30->transform()->local_rotation = anim::euler_degrees({0.0f, 0.0f, 45.0f});
+        sub30->transform()->mark_transform_changed();
+        anim::update_one(a30, 0.05f);
+        expect(near(sub30->transform()->local_rotation.w, 1.0f),
+               "skip30b: external Transform rotation restored immediately");
+
+        sub30->transform()->local_scale = {9.0f, 9.0f, 9.0f};
+        sub30->transform()->mark_transform_changed();
+        anim::update_one(a30, 0.05f);
+        expect(near(sub30->transform()->local_scale.x, 2.0f),
+               "skip30b: external Transform scale restored immediately");
+
+        player::set_behaviour_enabled(box30, false);
+        anim::update_one(a30, 0.05f);
+        expect(box30->enabled == true, "skip30b: external Behaviour.enabled restored immediately");
+
+        render::set_renderer_enabled(sr30, false);
+        anim::update_one(a30, 0.05f);
+        expect(sr30->enabled == true, "skip30b: external Renderer.enabled restored immediately");
+
+        sr30->color.a = 0.1f;
+        note_anim_target_write(sr30, AnimWriteDomain::FloatField);
+        cg30->alpha = 0.2f;
+        note_anim_target_write(cg30, AnimWriteDomain::FloatField);
+        anim::update_one(a30, 0.05f);
+        expect(near(sr30->color.a, 0.75f) && near(cg30->alpha, 0.6f),
+               "skip30b: external FloatField writes restored immediately");
+
+        sr30->sprite = sp_b;
+        note_anim_target_write(sr30, AnimWriteDomain::Sprite);
+        anim::update_one(a30, 0.05f);
+        expect(sr30->sprite == sp_a, "skip30b: external SpriteRenderer.sprite restored immediately");
+
+        box30->size.x = 12.0f;
+        physics2d::collider_changed(box30);
+        anim::update_one(a30, 0.05f);
+        expect(near(box30->size.x, 3.5f), "skip30b: external Collider2D property restored immediately");
+
+        sr30->flip_x = false;
+        note_anim_target_write(sr30, AnimWriteDomain::RenderProp);
+        anim::update_one(a30, 0.05f);
+        expect(sr30->flip_x == true, "skip30b: external RenderProp property restored immediately");
+
+        // 30c. Mutating UN-ANIMATED sibling objects does NOT invalidate skipping on a30.
+        auto* uninit_go = make_go("unanimated-sibling", nullptr);
+        auto* uninit_sr = new render::SpriteRenderer();
+        uninit_go->add_component(uninit_sr);
+        anim::update_one(a30, 0.05f);  // settle after box30 restore
+        anim::reset_skip_write_stats();
+        player::set_active(uninit_go, false);
+        uninit_go->transform()->set_local_position({42.0f, 0.0f, 0.0f});
+        render::set_renderer_enabled(uninit_sr, false);
+        uninit_sr->color.a = 0.123f;
+        note_anim_target_write(uninit_sr, AnimWriteDomain::FloatField);
+        anim::update_one(a30, 0.05f);
+        {
+            const anim::SkipWriteStats st = anim::skip_write_stats();
+            expect(st.whole_skipped_animators == 1 && st.slot_written == 0,
+                   "skip30c: writes to un-animated objects never break skipping");
+        }
+
+        // 30d. Advancing clip (per-slot skip): Moving animates Position.x every frame, while unchanged
+        //      animated slots (Active, color.a) and unanimated WriteDefaults slots (Rotation, Scale,
+        //      BehaviourEnabled, RendererEnabled, CanvasGroup.alpha, Sprite, Collider2D) are skipped!
+        anim::play(a30, int32_t(h("Moving")), 0, 0.0f, false);
+        anim::update_one(a30, 0.1f);  // first frame of Moving (sets up clean baseline for all 11 slots)
+        anim::update_one(a30, 0.1f);  // second frame: Position moves, all other 10 slots unchanged
+        anim::reset_skip_write_stats();
+        anim::update_one(a30, 0.1f);
+        {
+            const anim::SkipWriteStats st = anim::skip_write_stats();
+            expect(st.whole_skipped_animators == 0 && st.slot_skipped == 10 && st.slot_written == 1 &&
+                       near(sub30->transform()->local_position.x, 3.0f),
+                   "skip30d: advancing clip writes only changing Position slot and skips 10 unchanged/WD slots");
+        }
+
+        // 30e. Unshared isolation: another Animator mutating its OWN Transform does NOT invalidate a30.
+        auto* root30_other = make_go("skip30-other", nullptr);
+        auto* sub30_other = make_go("sub", root30_other->transform());
+        auto* a30_other = new Animator();
+        a30_other->controller = ctrl30;
+        root30_other->add_component(a30_other);
+        a30_other->ensure_initialized();
+        anim::play(a30, int32_t(h("Held")), 0, 0.0f, false);
+        anim::update_one(a30, 0.2f);  // entry frame (t=0)
+        anim::update_one(a30, 0.2f);  // advances and clamps at t=0.1, writes clean baseline
+        anim::play(a30_other, int32_t(h("Moving")), 0, 0.0f, false);
+        anim::update_one(a30_other, 0.1f);
+        anim::reset_skip_write_stats();
+        anim::update_one(a30_other, 0.1f);  // mutates sub30_other's unshared Transform
+        anim::update_one(a30, 0.05f);       // a30 clamps at t=0.1 again -> must whole-skip!
+        {
+            const anim::SkipWriteStats st = anim::skip_write_stats();
+            expect(st.whole_skipped_animators == 1,
+                   "skip30e: another Animator mutating its own unshared target does not break skipping");
+        }
+
+        // 30f. Two Animators binding the SAME GameObject / Transform / SpriteRenderer with different values:
+        //      second Animator wins every frame, and when second is disabled first IMMEDIATELY restores its value!
+        {
+            auto make_const_ctrl = [&](const char* nm, float active_v, float pos_x, float alpha_v) {
+                auto cd = std::make_shared<anim::ClipData>();
+                anim::Binding ba;
+                ba.path = h("shared");
+                ba.type_id = 1;
+                ba.attribute = h("m_IsActive");
+                ba.first_curve = 0;
+                anim::Binding bp;
+                bp.path = h("shared");
+                bp.type_id = 4;
+                bp.attribute = anim::kTransformPosition;
+                bp.curves = 3;
+                bp.first_curve = 1;
+                anim::Binding bc = prop_binding("shared", int32_t(ClassID::SpriteRenderer), "m_Color.a");
+                bc.first_curve = 4;
+                cd->bindings = {ba, bp, bc};
+                cd->constants = {active_v, pos_x, 0.0f, 0.0f, alpha_v};
+                auto* cl = make_clip(nm, 0.1f, false, cd);
+                anim::StateMachine sm;
+                sm.states = {state("S", 0)};
+                auto* c = make_ctrl({cl}, {}, {sm}, {anim::Layer{}});
+                finalize_ctrl(c);
+                return std::pair{c, cl};
+            };
+            auto [ctrl_a, clip_a] = make_const_ctrl("conflict-a", 1.0f, 10.0f, 0.25f);
+            auto [ctrl_b, clip_b] = make_const_ctrl("conflict-b", 0.0f, 20.0f, 0.85f);
+            auto* sh_root = make_go("conflict-root", nullptr);
+            auto* sh_child = make_go("shared", sh_root->transform());
+            auto* sh_sr = new render::SpriteRenderer();
+            sh_child->add_component(sh_sr);
+            auto* anim_a = new Animator();
+            anim_a->controller = ctrl_a;
+            sh_root->add_component(anim_a);
+            auto* anim_b = new Animator();
+            anim_b->controller = ctrl_b;
+            sh_root->add_component(anim_b);
+            anim_a->ensure_initialized();
+            anim_b->ensure_initialized();
+
+            // Run 3 frames with both active: anim_b (later creation) must win every frame, and anim_a must NOT skip.
+            bool order_ok = true;
+            for (int f = 0; f < 3; f++) {
+                anim::update_one(anim_a, 0.1f);
+                order_ok = order_ok && sh_child->active_self() == true &&
+                           near(sh_child->transform()->local_position.x, 10.0f) && near(sh_sr->color.a, 0.25f);
+                anim::update_one(anim_b, 0.1f);
+                order_ok = order_ok && sh_child->active_self() == false &&
+                           near(sh_child->transform()->local_position.x, 20.0f) && near(sh_sr->color.a, 0.85f);
+            }
+            expect(order_ok && sh_child->anim_shared && sh_child->transform()->anim_shared && sh_sr->anim_shared,
+                   "skip30f: two Animators on the same target never skip each other and keep Unity order");
+
+            // Disable anim_b: anim_a immediately restores its values on the very next tick!
+            anim::update_one(anim_a, 0.1f);
+            expect(sh_child->active_self() == true && near(sh_child->transform()->local_position.x, 10.0f) &&
+                       near(sh_sr->color.a, 0.25f),
+                   "skip30f: once second Animator stops, first restores all shared properties immediately");
+
+            retire_object(anim_b);
+            retire_object(anim_a);
+            retire_object(sh_sr);
+            retire_object(sh_child);
+            retire_object(sh_root);
+            retire_object(ctrl_b);
+            retire_object(ctrl_a);
+            retire_object(clip_b);
+            retire_object(clip_a);
+            flush_graveyard();
+        }
+
+        // 30g. Non-skippable slots (e.g. a domain-less pure Registered property, or a non-pure Registered whose
+        //      setter mutates a later skippable slot in the same Animator) are NEVER skipped!
+        {
+            static GameObject* side_effect_go = nullptr;
+            static float custom_field = 0.0f;
+            static float pure_custom_field = 0.0f;
+            custom_field = 0.0f;
+            pure_custom_field = 0.0f;
+            anim::register_float_property(
+                212, "m_SkipTestPureNonDom", +[](Component*) { return pure_custom_field; },
+                +[](Component*, float v) { pure_custom_field = v; }, true);
+            anim::register_float_property(
+                212, "m_SkipTestNonPure", +[](Component*) { return custom_field; },
+                +[](Component*, float v) {
+                    custom_field = v;
+                    if (side_effect_go) player::set_active(side_effect_go, false);
+                },
+                false);
+
+            auto cd = std::make_shared<anim::ClipData>();
+            anim::Binding b_pnd = prop_binding("ns", int32_t(ClassID::SpriteRenderer), "m_SkipTestPureNonDom");
+            b_pnd.first_curve = 0;
+            anim::Binding b_act;
+            b_act.path = h("ns");
+            b_act.type_id = 1;
+            b_act.attribute = h("m_IsActive");
+            b_act.first_curve = 1;
+            cd->bindings = {b_pnd, b_act};
+            cd->constants = {1.0f, 1.0f};
+            auto* cl = make_clip("skip30g-pure-ns", 0.1f, false, cd);
+            anim::StateMachine sm;
+            sm.states = {state("S", 0)};
+            auto* c = make_ctrl({cl}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(c);
+
+            auto* ns_root = make_go("skip30g-root", nullptr);
+            auto* ns_child = make_go("ns", ns_root->transform());
+            auto* ns_sr = new render::SpriteRenderer();
+            ns_child->add_component(ns_sr);
+            auto* ns_anim = new Animator();
+            ns_anim->controller = c;
+            ns_root->add_component(ns_anim);
+            ns_anim->ensure_initialized();
+
+            anim::update_one(ns_anim, 0.2f);
+            anim::update_one(ns_anim, 0.05f);
+            // Mutate non-skippable pure_custom_field directly in memory without any epoch bump: must still be
+            // overwritten even while the skippable Active slot is whole-skipped!
+            pure_custom_field = 0.0f;
+            anim::reset_skip_write_stats();
+            anim::update_one(ns_anim, 0.05f);
+            {
+                const anim::SkipWriteStats st = anim::skip_write_stats();
+                expect(near(pure_custom_field, 1.0f) && st.whole_skipped_animators == 1 && st.whole_skipped_slots == 1 &&
+                           st.slot_written == 1,
+                       "skip30g: whole-skip still executes non-skippable slots while skipping skippable ones");
+            }
+
+            // Non-pure Registered slot before Active slot: whole-skip disabled and same-frame mutation restored!
+            auto cd2 = std::make_shared<anim::ClipData>();
+            anim::Binding b_np = prop_binding("ns", int32_t(ClassID::SpriteRenderer), "m_SkipTestNonPure");
+            b_np.first_curve = 0;
+            cd2->bindings = {b_np, b_act};
+            cd2->constants = {1.0f, 1.0f};
+            auto* cl2 = make_clip("skip30g-nonpure", 0.1f, false, cd2);
+            anim::StateMachine sm2;
+            sm2.states = {state("S", 0)};
+            auto* c2 = make_ctrl({cl2}, {}, {sm2}, {anim::Layer{}});
+            finalize_ctrl(c2);
+            anim::set_controller(ns_anim, c2);
+            side_effect_go = ns_child;
+            anim::update_one(ns_anim, 0.2f);
+            custom_field = 0.0f;  // force non-pure setter to run on held frame and deactivate ns_child
+            anim::update_one(ns_anim, 0.05f);
+            expect(ns_child->active_self() == true && near(custom_field, 1.0f),
+                   "skip30g: non-pure Registered setter side effect on later skippable slot is restored same frame");
+            side_effect_go = nullptr;
+
+            retire_object(ns_anim);
+            retire_object(ns_sr);
+            retire_object(ns_child);
+            retire_object(ns_root);
+            retire_object(c2);
+            retire_object(c);
+            retire_object(cl2);
+            retire_object(cl);
+            flush_graveyard();
+        }
+
+        // 30h. write_defaults=false interleaving: external SetActive while slot is skipped by base_wd==0
+        //      must NOT be forgotten when returning to write_defaults=true!
+        anim::play(a30, int32_t(h("Held")), 0, 0.0f, false);
+        anim::update_one(a30, 0.2f);
+        expect(sub30->active_self() == true, "skip30h: Held activates sub30");
+        player::set_active(sub30, false);  // external edit before entering NoWD
+        anim::play(a30, int32_t(h("NoWD")), 0, 0.0f, false);
+        anim::update_one(a30, 0.2f);  // NoWD leaves Active alone, but MUST clear Active slot's stale wrote_valid!
+        expect(sub30->active_self() == false, "skip30h: NoWD leaves external inactive state alone");
+        anim::play(a30, int32_t(h("Held")), 0, 0.0f, false);
+        anim::update_one(a30, 0.2f);  // returning to Held must NOT falsely skip Active!
+        expect(sub30->active_self() == true,
+               "skip30h: returning from write_defaults=false restores externally changed Active slot");
+
+        // 30i. Target retirement invalidates skip cleanly (retiring sp_a clears sr30->sprite).
+        anim::update_one(a30, 0.05f);  // settle Held with sp_a
+        retire_object(sp_a);
+        flush_graveyard();
+        anim::update_one(a30, 0.05f);
+        expect(sr30->sprite == nullptr, "skip30i: retiring animated Sprite asset invalidates skip cleanly");
+
+        // 30j. RADICAL_ANIM_SKIP_UNCHANGED=0 vs =1 produces bit-for-bit identical values with 0 skips when off.
+        auto run_ab = [&](int mode) {
+            anim::set_skip_unchanged_for_test(mode);
+            anim::reset_skip_write_stats();
+            anim::play(a30, int32_t(h("Moving")), 0, 0.0f, false);
+            for (int f = 0; f < 5; f++) anim::update_one(a30, 0.1f);
+            anim::play(a30, int32_t(h("Held")), 0, 0.0f, false);
+            for (int f = 0; f < 3; f++) anim::update_one(a30, 0.1f);
+            return std::tuple{sub30->active_self(), sub30->transform()->local_position, sr30->color.a, cg30->alpha,
+                              box30->size.x, anim::skip_write_stats()};
+        };
+        auto [act0, pos0, ca0, ga0, bx0, st0] = run_ab(0);
+        auto [act1, pos1, ca1, ga1, bx1, st1] = run_ab(1);
+        anim::set_skip_unchanged_for_test(-1);
+        expect(act0 == act1 && pos0.x == pos1.x && pos0.y == pos1.y && pos0.z == pos1.z && ca0 == ca1 &&
+                   ga0 == ga1 && bx0 == bx1 && st0.whole_skipped_animators == 0 && st0.slot_skipped == 0 &&
+                   st1.whole_skipped_animators > 0 && st1.slot_skipped > 0,
+               "skip30j: RADICAL_ANIM_SKIP_UNCHANGED=0 matches =1 bit-for-bit (0 skips off, skips active on)");
+
+        // 30k. Intra-Animator slot aliasing (e.g. clip A binds quaternion Rotation custom_type=0 and clip B
+        //      binds Euler Rotation custom_type=4 on the same Transform in the same Animator): both aliasing
+        //      slots are demoted to non-skippable so they match RADICAL_ANIM_SKIP_UNCHANGED=0 bit-for-bit.
+        {
+            auto d_q = std::make_shared<anim::ClipData>();
+            anim::Binding bq;
+            bq.path = h("joint");
+            bq.type_id = 4;
+            bq.attribute = anim::kTransformRotation;
+            bq.custom_type = 0;
+            bq.curves = 4;
+            d_q->bindings = {bq};
+            d_q->constants = {0.0f, 0.0f, 0.0f, 1.0f};
+            auto* cl_q = make_clip("skip30k-quat", 0.1f, false, d_q);
+
+            auto d_e = std::make_shared<anim::ClipData>();
+            anim::Binding be;
+            be.path = h("joint");
+            be.type_id = 4;
+            be.attribute = anim::kTransformEuler;
+            be.custom_type = 4;
+            be.curves = 3;
+            d_e->bindings = {be};
+            d_e->constants = {0.0f, 0.0f, 0.0f};
+            auto* cl_e = make_clip("skip30k-euler", 0.1f, false, d_e);
+
+            anim::StateMachine smk;
+            smk.states = {state("Q", 0), state("E", 1)};
+            auto* ctrlk = make_ctrl({cl_q, cl_e}, {}, {smk}, {anim::Layer{}});
+            finalize_ctrl(ctrlk);
+
+            auto run_alias = [&](int mode) {
+                anim::set_skip_unchanged_for_test(mode);
+                auto* rk = make_go("skip30k-root", nullptr);
+                auto* jk = make_go("joint", rk->transform());
+                jk->transform()->local_rotation = anim::euler_degrees({0.0f, 0.0f, 90.0f});
+                auto* ak = new Animator();
+                ak->controller = ctrlk;
+                rk->add_component(ak);
+                ak->ensure_initialized();
+                anim::update_one(ak, 0.2f);  // Q writes identity, E writes default (90 deg)
+                anim::update_one(ak, 0.05f);
+                const Quaternion q1 = jk->transform()->local_rotation;
+                anim::play(ak, int32_t(h("E")), 0, 0.0f, false);
+                anim::update_one(ak, 0.2f);
+                anim::update_one(ak, 0.2f);
+                const Quaternion q2 = jk->transform()->local_rotation;
+                retire_object(ak);
+                retire_object(jk);
+                retire_object(rk);
+                flush_graveyard();
+                return std::pair{q1, q2};
+            };
+            auto [a1, a2] = run_alias(0);
+            auto [b1, b2] = run_alias(1);
+            anim::set_skip_unchanged_for_test(-1);
+            expect(near(a1.z, b1.z) && near(a1.w, b1.w) && near(a2.z, b2.z) && near(a2.w, b2.w),
+                   "skip30k: intra-Animator aliased Rotation slots (quat + euler) match off path bit-for-bit");
+
+            retire_object(ctrlk);
+            retire_object(cl_e);
+            retire_object(cl_q);
+            flush_graveyard();
+        }
+
+        retire_object(a30_other);
+        retire_object(sub30_other);
+        retire_object(root30_other);
+        retire_object(uninit_sr);
+        retire_object(uninit_go);
+        retire_object(a30);
+        retire_object(box30);
+        retire_object(cg30);
+        retire_object(sr30);
+        retire_object(sub30);
+        retire_object(root30);
+        retire_object(ctrl30);
+        retire_object(c_nowd);
+        retire_object(c_move);
+        retire_object(c_held);
+        retire_object(sp_b);
         flush_graveyard();
     }
 

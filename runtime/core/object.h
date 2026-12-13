@@ -258,6 +258,12 @@ public:
     bool preload_pinned : 1;
     // True while this object has an entry in assets' global origin table (assets::handle_of).
     bool has_asset_origin : 1;
+    // True once an Animator has bound a skippable write-domain slot to this object (sticky for the
+    // object's lifetime; checked by property mutators so writes to un-animated objects skip epoch bumps).
+    bool anim_bound : 1;
+    // True when more than one Animator (or a Timeline) has bound a skippable slot to this object,
+    // so even an Animator's own write bumps the domain epoch to prevent cross-Animator stale skips.
+    bool anim_shared : 1;
 
     bool is_destroyed() const { return destroyed; }
     bool is_component() const;
@@ -297,6 +303,33 @@ protected:
     void unlink_component();
 };
 
+// Property write domains tracked by Animator unchanged-write skipping. Each domain's monotonic epoch
+// increments whenever an anim_bound object's property in that domain changes externally (or when an
+// anim_shared object changes from an Animator write).
+enum class AnimWriteDomain : uint8_t {
+    Active = 0,            // GameObject::active_self
+    Transform = 1,         // Transform local_position / local_rotation / local_scale (excluding RectTransform Position)
+    BehaviourEnabled = 2,  // Behaviour::enabled
+    RendererEnabled = 3,   // render::Renderer::enabled
+    FloatField = 4,        // Kind::FloatField built-in float members (SpriteRenderer color/size, CanvasGroup alpha, ...)
+    Sprite = 5,            // SpriteRenderer::sprite
+    Collider2D = 6,        // Collider2D properties (physics2d/animated.cpp)
+    RenderProp = 7,        // Renderer/SpriteRenderer/CanvasGroup/TrailRenderer registered bool/int props
+    Count = 8,
+};
+inline constexpr uint8_t kAnimWriteDomainCount = uint8_t(AnimWriteDomain::Count);
+inline constexpr uint8_t kAnimWriteDomainNone = 0xffu;
+
+uint64_t anim_write_epoch(AnimWriteDomain d) noexcept;
+void bump_anim_write_epoch(AnimWriteDomain d) noexcept;
+// Monotonic counter bumped only when an anim_bound object or a Sprite asset is retired/destroyed
+// (unrelated GameObject/bullet/VFX destroys do not invalidate Animator unchanged-write caches).
+uint64_t anim_retire_epoch() noexcept;
+inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from_animator = false) noexcept {
+    if (!o) return;
+    if (from_animator ? o->anim_shared : o->anim_bound) bump_anim_write_epoch(d);
+}
+
 // Incremented whenever a Transform or RectTransform changes pose, scale, rect layout, or parent.
 uint64_t transform_change_generation() noexcept;
 uint64_t bump_transform_change_generation() noexcept;
@@ -321,7 +354,14 @@ public:
     mutable uint64_t cached_world_version = 0;
     mutable uint64_t cached_world_epoch = 0;
 
-    void mark_transform_changed() noexcept { transform_version = bump_transform_change_generation(); }
+    void mark_transform_changed() noexcept {
+        transform_version = bump_transform_change_generation();
+        if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
+    }
+    void mark_transform_changed_from_animator() noexcept {
+        transform_version = bump_transform_change_generation();
+        if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
+    }
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
     void set_position(const Vector3& world_pos);
@@ -505,7 +545,7 @@ public:
 
     bool active_self() const { return active_; }
     bool active_in_hierarchy() const { return active_in_hierarchy_; }
-    void set_active_self(bool active);
+    void set_active_self(bool active, bool from_animator = false);
     // Recomputes active_in_hierarchy_ from ancestors and propagates to descendants whose cached state changes
     // (or unconditionally when force_children is true, e.g. after out-of-order scene/clone wiring).
     void refresh_active_in_hierarchy(bool force_children = false);

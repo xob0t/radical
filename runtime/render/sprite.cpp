@@ -3450,7 +3450,10 @@ void forget_sprites(const std::vector<const Sprite*>& sorted) {
     g_static_sprite_batches.evict_matching_sprites(gone);
     for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
         auto* sr = static_cast<SpriteRenderer*>(o);
-        if (gone(sr->sprite)) sr->sprite = nullptr;
+        if (gone(sr->sprite)) {
+            sr->sprite = nullptr;
+            note_anim_target_write(sr, AnimWriteDomain::Sprite);
+        }
     }
     for (Object* o : objects_of_class_raw(ClassID::SpriteMask)) {
         auto* sm = static_cast<SpriteMask*>(o);
@@ -3499,7 +3502,10 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
         const bool has_sp = !sprites.empty();
         for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
             auto* sr = static_cast<SpriteRenderer*>(o);
-            if (has_sp && sprite_gone(sr->sprite)) sr->sprite = nullptr;
+            if (has_sp && sprite_gone(sr->sprite)) {
+                sr->sprite = nullptr;
+                note_anim_target_write(sr, AnimWriteDomain::Sprite);
+            }
             if (has_mat) sr->forget_materials(materials);
             if (has_tex) sr->forget_property_block_textures(textures);
         }

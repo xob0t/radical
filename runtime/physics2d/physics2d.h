@@ -390,7 +390,7 @@ void note_move(Rigidbody2D* rb, bool position, bool rotation);
 void body_changed(Rigidbody2D* rb, bool material = false);
 // Collider changed (shape, trigger, material, offset): rebuilt now, or with `now` false at the next sync, query or mass
 // read (apply_pending_shapes). A rebuild wakes the collider's body and the bodies its old and new shapes overlap.
-void collider_changed(Collider2D* c, bool now = true);
+void collider_changed(Collider2D* c, bool now = true, bool from_animator = false);
 // The rebuilds collider_changed(c, false) left pending, now (every sync and query does this first).
 void apply_pending_shapes();
 

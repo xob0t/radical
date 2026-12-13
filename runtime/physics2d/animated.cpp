@@ -16,25 +16,25 @@ Collider2D* col(Component* c) { return static_cast<Collider2D*>(c); }
 void set(Component* c, float& field, float v) {
     if (field == v) return;
     field = v;
-    collider_changed(col(c), false);
+    collider_changed(col(c), false, anim::in_controller_write());
 }
 
 void set_flag(Component* c, bool& field, float v) {
     const bool on = anim::float_to_bool(v);
     if (field == on) return;
     field = on;
-    collider_changed(col(c), false);
+    collider_changed(col(c), false, anim::in_controller_write());
 }
 
-#define COLLIDER_PROP(cls, name, field)                                                     \
-    anim::register_float_property(                                                          \
-        int32_t(ClassID::cls), name, [](Component* c) -> float { return col(c)->field; }, \
-        [](Component* c, float v) { set(c, col(c)->field, v); }, true)
+#define COLLIDER_PROP(cls, name, field)                                                              \
+    anim::register_float_property(                                                                   \
+        int32_t(ClassID::cls), name, [](Component* c) -> float { return col(c)->field; },            \
+        [](Component* c, float v) { set(c, col(c)->field, v); }, true, uint8_t(AnimWriteDomain::Collider2D))
 
-#define COLLIDER_FLAG(cls, name, field)                                                                    \
-    anim::register_float_property(                                                                         \
-        int32_t(ClassID::cls), name, [](Component* c) -> float { return col(c)->field ? 1.0f : 0.0f; }, \
-        [](Component* c, float v) { set_flag(c, col(c)->field, v); }, true)
+#define COLLIDER_FLAG(cls, name, field)                                                                     \
+    anim::register_float_property(                                                                          \
+        int32_t(ClassID::cls), name, [](Component* c) -> float { return col(c)->field ? 1.0f : 0.0f; },     \
+        [](Component* c, float v) { set_flag(c, col(c)->field, v); }, true, uint8_t(AnimWriteDomain::Collider2D))
 
 #define COMMON(cls)                                       \
     COLLIDER_PROP(cls, "m_Offset.x", offset.x);           \

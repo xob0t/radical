@@ -2460,16 +2460,16 @@ void reset_inactive_directors_in_subtree(GameObject* root) {
 
 }  // namespace
 
-void set_active(GameObject* go, bool active) {
+void set_active(GameObject* go, bool active, bool from_animator) {
     if (!go || go->active_self() == active || go->destroying) return;
     if (go->persistent_asset) {
-        go->set_active_self(active);
+        go->set_active_self(active, from_animator);
         return;
     }
     // If an ancestor is inactive, toggling activeSelf changes no object's activeInHierarchy.
     if (Transform* t = go->transform(); t && t->parent && t->parent->game_object &&
         !active_in_hierarchy(t->parent->game_object)) {
-        go->set_active_self(active);
+        go->set_active_self(active, from_animator);
         reset_inactive_directors_in_subtree(go);
         return;
     }
@@ -2481,7 +2481,7 @@ void set_active(GameObject* go, bool active) {
                                       has_inactive_subtree_director(go), sc, has_physics2d, has_directors);
     if (has_physics2d) physics2d::mark_dirty(go);
     const int32_t root_id = go->instance_id;
-    go->set_active_self(active);
+    go->set_active_self(active, from_animator);
     // Its colliders' contacts end now, their Exits before the scripts' OnDisable (Unity: in component order).
     if (has_physics2d && !active) {
         physics2d::colliders_leaving(go, false);
@@ -2530,9 +2530,10 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     if (GameObject* moved = resolve_go_fast(go, root_id, epoch0)) send_hierarchy_message(moved, "OnTransformParentChanged");
 }
 
-void set_behaviour_enabled(Behaviour* b, bool enabled) {
+void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     if (!b || b->enabled == enabled) return;
     b->enabled = enabled;
+    note_anim_target_write(b, AnimWriteDomain::BehaviourEnabled, from_animator);
     physics2d::behaviour_enabled_changed(b);
     anim::behaviour_enabled_changed(b);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
@@ -4247,6 +4248,7 @@ int run(const Options& options) {
     }
     icalls::set_phase("shutdown");
     player_loop::log_summary();
+    if (profile::enabled()) anim::log_skip_write_summary();
     flush_graveyard_and_prune_ticks();
     save_player_prefs();
     audio::shutdown();

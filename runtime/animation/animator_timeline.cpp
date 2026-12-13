@@ -68,7 +68,7 @@ void apply_timeline(Animator* a) {
                 std::vector<int32_t> per;
                 per.reserve(clip->data->bindings.size());
                 for (size_t bi = 0; bi < clip->data->bindings.size(); bi++)
-                    per.push_back(bind_one(a, rt, *clip->data, bi, clip->data->bindings[bi]));
+                    per.push_back(bind_one(a, rt, *clip->data, bi, clip->data->bindings[bi], 0));
                 static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);
                 if (trace) {
                     size_t bound = 0;
@@ -122,7 +122,7 @@ void apply_timeline(Animator* a) {
                         b.type_id = 4;
                         b.attribute = attr;
                         b.curves = attr == kTransformRotation ? 4 : 3;
-                        cached = bind_one_resolved(rt, root, b, nullptr);
+                        cached = bind_one_resolved(rt, root, b, nullptr, 0);
                     }
                     return cached >= 0 && rt.slots[size_t(cached)].kind == kind ? cached : -1;
                 };

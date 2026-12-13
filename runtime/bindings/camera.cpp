@@ -92,7 +92,10 @@ RADICAL_ICALL("UnityEngine.Camera::get_orthographicSize_Injected(System.IntPtr)"
 
 RADICAL_ICALL("UnityEngine.Camera::set_orthographicSize_Injected(System.IntPtr,System.Single)", void,
               camera_set_ortho_size, (intptr_t self, float v)) {
-    if (Camera* c = object_cast<Camera>(self)) c->orthographic_size = v;
+    if (Camera* c = object_cast<Camera>(self); c && c->orthographic_size != v) {
+        c->orthographic_size = v;
+        note_anim_target_write(c, AnimWriteDomain::FloatField);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_nearClipPlane_Injected(System.IntPtr)", float, camera_get_near, (intptr_t self)) {
@@ -135,7 +138,12 @@ RADICAL_ICALL("UnityEngine.Camera::get_backgroundColor_Injected(System.IntPtr,Un
 
 RADICAL_ICALL("UnityEngine.Camera::set_backgroundColor_Injected(System.IntPtr,UnityEngine.Color&)", void,
               camera_set_bg_color, (intptr_t self, const Color* v)) {
-    if (Camera* c = object_cast<Camera>(self); c && v) c->background = *v;
+    if (Camera* c = object_cast<Camera>(self); c && v) {
+        if (c->background.r != v->r || c->background.g != v->g || c->background.b != v->b || c->background.a != v->a) {
+            c->background = *v;
+            note_anim_target_write(c, AnimWriteDomain::FloatField);
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_cullingMask_Injected(System.IntPtr)", int32_t, camera_get_culling_mask,
@@ -166,7 +174,10 @@ RADICAL_ICALL("UnityEngine.Camera::get_fieldOfView_Injected(System.IntPtr)", flo
 
 RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView_Injected(System.IntPtr,System.Single)", void, camera_set_fov,
               (intptr_t self, float v)) {
-    if (Camera* c = object_cast<Camera>(self)) c->field_of_view = v;
+    if (Camera* c = object_cast<Camera>(self); c && c->field_of_view != v) {
+        c->field_of_view = v;
+        note_anim_target_write(c, AnimWriteDomain::FloatField);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_aspect_Injected(System.IntPtr)", float, camera_get_aspect, (intptr_t self)) {

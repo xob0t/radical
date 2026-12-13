@@ -59,7 +59,7 @@ void visibility_frame_start();
 void visibility_renderer_off(Renderer* r);
 void visibility_game_object_off(GameObject* go);
 // Every write of Renderer::enabled from the engine (the icall, animation): the off-transition above when it turns off.
-void set_renderer_enabled(Renderer* r, bool enabled);
+void set_renderer_enabled(Renderer* r, bool enabled, bool from_animator = false);
 // A renderer's memory goes: forget it without messages.
 void visibility_forget(Renderer* r);
 // Counts renderers turned off (disabled, deactivated, destroyed) since start-up: a cull's list is rechecked after
