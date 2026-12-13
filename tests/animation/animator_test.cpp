@@ -42,6 +42,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "animation/timeline.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "assets/settings.h"
 #include "core/object.h"
 #include "physics2d/physics2d.h"
 #include "player/player.h"
@@ -4334,6 +4335,89 @@ int main() {
         retire_object(c_held);
         retire_object(sp_b);
         flush_graveyard();
+    }
+
+    // 31. Zero-allocation UTF-16 CRC32 and SpanUtf8 parity (Animator.StringToHash, LayerMask.NameToLayer, tags).
+    {
+        auto check_utf16_case = [&](const char* label, const std::vector<uint16_t>& u16) {
+            managed::ManagedSpanWrapper span{u16.empty() ? nullptr : const_cast<uint16_t*>(u16.data()),
+                                             int32_t(u16.size())};
+            const std::string ref_utf8 = managed::to_utf8(&span);
+            const uint32_t ref_crc = anim::crc32(ref_utf8);
+            const uint32_t got_crc = anim::crc32_utf16(u16.empty() ? nullptr : u16.data(), u16.size());
+            const managed::SpanUtf8 view(&span);
+            expect(got_crc == ref_crc && view.view() == ref_utf8, label);
+        };
+        auto ascii_u16 = [](const char* s) {
+            std::vector<uint16_t> out;
+            for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) out.push_back(*p);
+            return out;
+        };
+
+        // Null / empty / zero-length spans.
+        expect(anim::crc32_utf16(nullptr, 0) == anim::crc32("", 0), "utf16 crc32: null pointer matches empty");
+        expect(managed::SpanUtf8(nullptr).empty(), "SpanUtf8: null wrapper is empty");
+        {
+            managed::ManagedSpanWrapper neg{reinterpret_cast<void*>(uintptr_t(1)), -5};
+            expect(managed::SpanUtf8(&neg).empty(), "SpanUtf8: negative length is empty");
+        }
+        check_utf16_case("utf16 parity: empty", {});
+        check_utf16_case("utf16 parity: short ASCII param", ascii_u16("WalkSpeed"));
+        check_utf16_case("utf16 parity: dotted ASCII state path", ascii_u16("Base Layer.Combat.Attack_01"));
+        {
+            std::vector<uint16_t> long_ascii(300);
+            for (size_t i = 0; i < long_ascii.size(); i++) long_ascii[i] = uint16_t('a' + (i % 26));
+            check_utf16_case("utf16 parity: long ASCII (>128 stack buffer)", long_ascii);
+        }
+        check_utf16_case("utf16 parity: embedded NUL", {'A', 0, 'B', 'C'});
+        check_utf16_case("utf16 parity: 2-byte UTF-8 boundaries", {0x0080, 0x00e9, 0x0416, 0x07ff});
+        check_utf16_case("utf16 parity: 3-byte UTF-8 boundaries", {0x0800, 0x4e2d, 0xfffd, 0xffff});
+        // Valid surrogate pairs: U+10000 (D800 DC00), U+1F600 (D83D DE00), U+10FFFF (DBFF DFFF).
+        check_utf16_case("utf16 parity: surrogate pairs (4-byte UTF-8)",
+                         {0xd800, 0xdc00, 0xd83d, 0xde00, 0xdbff, 0xdfff});
+        // Lone surrogates and reversed surrogate pair (must match managed::utf16_to_utf8 identically).
+        check_utf16_case("utf16 parity: lone high surrogate mid-string", {'x', 0xd800, 'y'});
+        check_utf16_case("utf16 parity: lone high surrogate at end", {'x', 0xdbff});
+        check_utf16_case("utf16 parity: lone low surrogate", {'x', 0xdc00, 'y'});
+        check_utf16_case("utf16 parity: reversed surrogate pair", {0xdc00, 0xd800});
+        // Mixed ASCII prefix + multi-byte + surrogate pair + ASCII suffix (fits in stack buffer).
+        check_utf16_case("utf16 parity: mixed ASCII + UTF-8 + surrogate",
+                         {'H', 'i', '_', 0x00e9, 0x4e2d, 0xd83d, 0xde00, '_', '1'});
+        // Long non-ASCII string (>42 code units -> exercises SpanUtf8 heap fallback).
+        {
+            std::vector<uint16_t> long_uni(60, 0x4e2d);
+            check_utf16_case("utf16 parity: long non-ASCII (heap fallback)", long_uni);
+        }
+
+        // LayerMask::NameToLayer parity via SpanUtf8.
+        assets::Settings s;
+        s.layers.resize(32);
+        s.layers[0] = "Default";
+        s.layers[8] = "Ground";
+        s.layers[15] = "EnemyHitbox";
+        s.layers[31] = "Étage";  // UTF-8 2-byte char
+        auto layer_of_u16 = [&](const std::vector<uint16_t>& u16) {
+            managed::ManagedSpanWrapper span{u16.empty() ? nullptr : const_cast<uint16_t*>(u16.data()),
+                                             int32_t(u16.size())};
+            return assets::name_to_layer(s, managed::SpanUtf8(&span).view());
+        };
+        expect(layer_of_u16({}) == -1 && layer_of_u16(ascii_u16("Missing")) == -1,
+               "NameToLayer via SpanUtf8: empty and unknown return -1");
+        expect(layer_of_u16(ascii_u16("Default")) == 0 && layer_of_u16(ascii_u16("Ground")) == 8 &&
+                   layer_of_u16(ascii_u16("EnemyHitbox")) == 15,
+               "NameToLayer via SpanUtf8: ASCII layers resolve identically");
+        expect(layer_of_u16({0x00c9, 't', 'a', 'g', 'e'}) == 31,
+               "NameToLayer via SpanUtf8: non-ASCII layer name resolves identically");
+
+        // Tag lookup / interning parity via SpanUtf8.
+        const std::vector<uint16_t> tag_u16 = {'Z', 'e', 'r', 'o', 'A', 'l', 'l', 'o', 'c', '_', 0x00e9};
+        managed::ManagedSpanWrapper tag_span{const_cast<uint16_t*>(tag_u16.data()), int32_t(tag_u16.size())};
+        const managed::SpanUtf8 tag_sv(&tag_span);
+        expect(find_tag_id(tag_sv.view()) == -1, "find_tag_id via SpanUtf8: unknown tag returns -1");
+        const uint16_t tid = intern_tag(tag_sv.view());
+        expect(tid != 0 && find_tag_id(tag_sv.view()) == int32_t(tid) &&
+                   find_tag_id(managed::to_utf8(&tag_span)) == int32_t(tid),
+               "intern_tag / find_tag_id via SpanUtf8 matches managed::to_utf8");
     }
 
     delete move;

@@ -1,0 +1,510 @@
+// Tests for async lazy AudioClip loading (RADICAL_AUDIO_PRELOAD=0 / preloadAudioData=false):
+// - Real-time runs defer lazy clip reads onto the mixer's loader thread (0 main-thread clip reads)
+//   and start playback cleanly for both Play() and PlayOneShot().
+// - Concurrent Play() + PlayOneShot() on the same in-flight lazy clip deduplicates to one worker read.
+// - Stop() + clip_gone() + AudioClip destruction while queued cancels the queued read without UAF.
+// - clip_gone() + AudioClip destruction while an uncancelled PlayOneShot is queued preserves the one-shot without UAF.
+// - RADICAL_AUDIO_ASYNC_LAZY=0 restores synchronous main-thread reads.
+// - Frame-driven runs (deterministic RADICAL_FIXED_DT null mixer and RADICAL_AUDIO=wav:...) stay 100% synchronous.
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "assets/asset_objects.h"
+#include "audio/audio.h"
+#include "audio/clip.h"
+#include "audio/fsb5.h"
+#include "audio/mixer.h"
+#include "player/timing.h"
+#include "test_env.h"
+
+namespace fs = std::filesystem;
+using namespace radical;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* what) {
+    std::printf("%s: %s\n", cond ? "PASS" : "FAIL", what);
+    if (!cond) g_failures++;
+}
+
+void put32(std::vector<uint8_t>& b, uint32_t v) {
+    for (int i = 0; i < 4; i++) b.push_back(uint8_t(v >> (8 * i)));
+}
+
+void put64(std::vector<uint8_t>& b, uint64_t v) {
+    for (int i = 0; i < 8; i++) b.push_back(uint8_t(v >> (8 * i)));
+}
+
+void put_tag(std::vector<uint8_t>& b, const char tag[4]) {
+    b.insert(b.end(), reinterpret_cast<const uint8_t*>(tag), reinterpret_cast<const uint8_t*>(tag) + 4);
+}
+
+std::vector<uint8_t> build_pcm16_fsb5(int count, int samples_per_sound) {
+    std::vector<uint8_t> data;
+    std::vector<uint64_t> offsets;
+    for (int i = 0; i < count; i++) {
+        while (data.size() % 32 != 0) data.push_back(0);
+        offsets.push_back(data.size());
+        const int16_t val = int16_t(12000 + i * 2000);
+        for (int s = 0; s < samples_per_sound; s++) {
+            data.push_back(uint8_t(val & 0xff));
+            data.push_back(uint8_t((uint16_t(val) >> 8) & 0xff));
+        }
+    }
+    while (data.size() % 32 != 0) data.push_back(0);
+
+    std::vector<uint8_t> sh;
+    for (int i = 0; i < count; i++) {
+        // rate_index=9 (48000 Hz), ch_index=0 (mono)
+        const uint64_t packed = (9ull << 1) | (0ull << 5) | (((offsets[size_t(i)] / 32u) & 0x7ffffffull) << 7) |
+                                ((uint64_t(samples_per_sound) & 0x3fffffffull) << 34);
+        put64(sh, packed);
+    }
+
+    std::vector<uint8_t> bank;
+    put_tag(bank, "FSB5");
+    put32(bank, 1);  // version
+    put32(bank, uint32_t(count));
+    put32(bank, uint32_t(sh.size()));
+    put32(bank, 0);  // name_table_size
+    put32(bank, uint32_t(data.size()));
+    put32(bank, uint32_t(audio::Codec::PCM16));
+    bank.resize(0x3c, 0);
+    bank.insert(bank.end(), sh.begin(), sh.end());
+    bank.insert(bank.end(), data.begin(), data.end());
+    return bank;
+}
+
+bool write_bytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    return bool(out);
+}
+
+struct TempDir {
+    fs::path path;
+    explicit TempDir(const char* tag) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = fs::temp_directory_path() / ("radical_async_lazy_" + std::string(tag) + "_" + std::to_string(stamp));
+        fs::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+AudioClip* make_clip(const char* name, const fs::path& file, uint64_t size, int32_t load_type,
+                     bool preload_audio_data, int samples = 48000) {
+    auto* c = new AudioClip();
+    c->name = name;
+    c->load_type = load_type;  // 0 = DecompressOnLoad, 1 = CompressedInMemory
+    c->channels = 1;
+    c->frequency = 48000;
+    c->bits_per_sample = 16;
+    c->compression_format = 0;  // PCM
+    c->length = float(double(samples) / 48000.0);
+    c->preload_audio_data = preload_audio_data;
+    c->load_in_background = false;
+    c->resource.path = file.string();
+    c->resource.offset = 0;
+    c->resource.size = size;
+    return c;
+}
+
+template <class Pred>
+bool wait_until(Pred&& pred, int timeout_ms = 3000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!pred() && std::chrono::steady_clock::now() < deadline) {
+        if (audio::Mixer* m = audio::mixer()) m->collect();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (audio::Mixer* m = audio::mixer()) m->collect();
+    return pred();
+}
+
+struct LoaderBlocker {
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::shared_ptr<const audio::ClipAudio> clip;
+
+    bool start(audio::Mixer* m) {
+        const std::vector<uint8_t> blk_bank = build_pcm16_fsb5(1, 256);
+        audio::Fsb5Bank parsed;
+        audio::Fsb5Location loc;
+        std::string err;
+        auto whole = std::make_shared<audio::MemoryBytes>(blk_bank);
+        if (!audio::parse_fsb5_bank(*whole, parsed, &err, &loc) || parsed.sounds.size() != 1) return false;
+        const audio::Fsb5Sound& bs = parsed.sounds[0];
+        auto payload = std::make_shared<std::vector<uint8_t>>(
+            blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset),
+            blk_bank.begin() + ptrdiff_t(loc.offset + bs.data_offset + bs.data_size));
+        clip = audio::ClipAudio::deferred_sound(
+            "loader_blocker", bs, audio::LoadType::CompressedInMemory,
+            [payload, this](std::string*, double*) -> std::shared_ptr<audio::Bytes> {
+                entered.store(true, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return std::make_shared<audio::MemoryBytes>(*payload);
+            });
+        m->load_clip(clip, audio::Mixer::LoadPriority::Background);
+        return wait_until([&] { return entered.load(std::memory_order_acquire); });
+    }
+
+    bool finish() {
+        release.store(true, std::memory_order_release);
+        return wait_until([&] { return clip && clip->ready(); });
+    }
+};
+
+void run_realtime_mode() {
+    TempDir tmp("realtime");
+    const std::vector<uint8_t> bank = build_pcm16_fsb5(1, 48000);  // 1 s mono PCM16 @ 48 kHz
+    auto write_bank = [&](const char* name) {
+        fs::path p = tmp.path / name;
+        check(write_bytes(p, bank), name);
+        return p;
+    };
+
+    test::set_env("RADICAL_AUDIO", "null");
+    test::set_env("RADICAL_AUDIO_CLOCK", "");
+    test::set_env("RADICAL_FIXED_DT", "");
+    test::set_env("RADICAL_AUDIO_PRELOAD", "0");
+    test::set_env("RADICAL_AUDIO_KEEP_COMPRESSED", "1");
+    test::set_env("RADICAL_AUDIO_ASYNC_LAZY", "1");
+
+    audio::Mixer* m = audio::mixer();
+    check(m != nullptr && !m->config().frame_driven && m->has_loader(),
+          "real-time null mixer started with live loader thread");
+    if (!m) return;
+
+    // Install an open hook to count exact worker clip reads per ClipAudio* without race conditions.
+    std::atomic<const audio::ClipAudio*> watched_clip{nullptr};
+    std::atomic<int> watched_reads{0};
+    m->set_open_hook([&](const audio::OpenTimes& o) {
+        if (o.clip_read && o.clip == watched_clip.load(std::memory_order_acquire))
+            watched_reads.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    // 1. Play() on a lazy RADICAL_AUDIO_PRELOAD=0 clip (KEEP_COMPRESSED=1): 0 main-thread reads,
+    //    worker loads off main thread and playback starts cleanly.
+    {
+        const fs::path f = write_bank("lazy_play.resource");
+        AudioClip* c = make_clip("lazy_play", f, bank.size(), 0 /*DecompressOnLoad*/, true);
+        audio::clip_loaded(c);
+        check(!audio::clip_audio_read(c), "RADICAL_AUDIO_PRELOAD=0: clip_loaded does not eagerly load");
+
+        auto* s = new audio::AudioSourceComponent();
+        (void)audio::take_frame();
+        audio::set_source_clip(s, c);
+        const std::shared_ptr<const audio::ClipAudio>& ca = audio::source_clip(s);
+        check(ca != nullptr, "Play lazy: source_clip creates deferred ClipAudio");
+        m->play(s->source);
+        const audio::FrameFigures f0 = audio::take_frame();
+        check(f0.clip_reads == 0, "Play lazy: zero synchronous main-thread clip reads");
+
+        check(wait_until([&] { return ca && ca->ready() && m->waiting() == 0; }),
+              "Play lazy: loader finishes reading and voice opens");
+        check(m->is_playing(s->source), "Play lazy: source is playing after async load");
+        int total_starts = f0.starts;
+        const bool sounded = wait_until([&] {
+            total_starts += audio::take_frame().starts;
+            return total_starts >= 1;
+        });
+        check(sounded, "Play lazy: voice starts sounding on mixer thread");
+        m->stop(s->source, true);
+        audio::clip_gone(c);
+        delete s;
+        delete c;
+    }
+
+    // 2. PlayOneShot() with KEEP_COMPRESSED=0 (DecompressOnLoad) also loads asynchronously.
+    {
+        test::set_env("RADICAL_AUDIO_KEEP_COMPRESSED", "0");
+        const fs::path f = write_bank("lazy_oneshot.resource");
+        AudioClip* c = make_clip("lazy_oneshot", f, bank.size(), 0 /*DecompressOnLoad*/, true);
+        auto* s = new audio::AudioSourceComponent();
+        (void)audio::take_frame();
+        std::shared_ptr<const audio::ClipAudio> ca = audio::clip_audio(c);
+        m->play_one_shot(s->source, ca, 1.0f);
+        const audio::FrameFigures f0 = audio::take_frame();
+        check(f0.clip_reads == 0, "PlayOneShot lazy: zero synchronous main-thread clip reads");
+        check(wait_until([&] { return ca && ca->ready() && m->waiting() == 0; }),
+              "PlayOneShot lazy: loader finishes reading and voice opens");
+        int total_starts = f0.starts;
+        const bool sounded = wait_until([&] {
+            total_starts += audio::take_frame().starts;
+            return total_starts >= 1;
+        });
+        check(sounded, "PlayOneShot lazy: voice starts sounding on mixer thread");
+        m->stop(s->source, true);
+        audio::clip_gone(c);
+        delete s;
+        delete c;
+        test::set_env("RADICAL_AUDIO_KEEP_COMPRESSED", "1");
+    }
+
+    // 3. Duplicate Play() + PlayOneShot() while load is in flight: deduplicated (single worker read),
+    //    both voices open and play once loader finishes.
+    {
+        LoaderBlocker blocker;
+        check(blocker.start(m), "dedup: loader busy on blocker");
+
+        const fs::path f = write_bank("lazy_dedup.resource");
+        AudioClip* c = make_clip("lazy_dedup", f, bank.size(), 0, true);
+        auto* s1 = new audio::AudioSourceComponent();
+        auto* s2 = new audio::AudioSourceComponent();
+        const uint64_t reads_before = audio::clip_audio_reads();
+        (void)audio::take_frame();
+
+        audio::set_source_clip(s1, c);
+        const std::shared_ptr<const audio::ClipAudio>& ca1 = audio::source_clip(s1);
+        watched_reads.store(0, std::memory_order_relaxed);
+        watched_clip.store(ca1.get(), std::memory_order_release);
+        m->play(s1->source);
+
+        // Second concurrent trigger (PlayOneShot on another source) while still Pending behind blocker.
+        std::shared_ptr<const audio::ClipAudio> ca2 = audio::clip_audio(c);
+        m->play_one_shot(s2->source, ca2, 0.8f);
+        const audio::FrameFigures f0 = audio::take_frame();
+
+        check(ca1 != nullptr && ca1 == ca2 && ca1->state() == audio::ClipAudio::State::Pending,
+              "dedup: both callers share one Pending ClipAudio while loader is blocked");
+        check(audio::clip_audio_reads() == reads_before + 1 && f0.clip_reads == 0,
+              "dedup: clip_audio_reads incremented once with zero main-thread reads");
+
+        check(blocker.finish(), "dedup: blocker released and finished");
+        check(wait_until([&] { return ca1->ready() && m->waiting() == 0; }),
+              "dedup: clip loaded and both voices opened");
+        int total_starts = f0.starts;
+        const bool both_sounded = wait_until([&] {
+            total_starts += audio::take_frame().starts;
+            return total_starts >= 2;
+        });
+        check(both_sounded, "dedup: both Play() and PlayOneShot() voices started sounding");
+        check(watched_reads.load(std::memory_order_relaxed) == 1,
+              "dedup: worker read the clip exactly once (no double read)");
+
+        watched_clip.store(nullptr, std::memory_order_release);
+        m->stop(s1->source, true);
+        m->stop(s2->source, true);
+        audio::clip_gone(c);
+        delete s1;
+        delete s2;
+        delete c;
+    }
+
+    // 4. Stop() + clip_gone() + delete AudioClip while queued behind busy loader:
+    //    load is cancelled (never read by worker), voice never plays, zero UAF.
+    {
+        LoaderBlocker blocker;
+        check(blocker.start(m), "cancel: loader busy on blocker");
+
+        const fs::path f = write_bank("lazy_cancel.resource");
+        AudioClip* c = make_clip("lazy_cancel", f, bank.size(), 0, true);
+        auto* s = new audio::AudioSourceComponent();
+        audio::set_source_clip(s, c);
+        std::weak_ptr<const audio::ClipAudio> weak_ca;
+        {
+            const std::shared_ptr<const audio::ClipAudio>& ca = audio::source_clip(s);
+            check(ca && ca->state() == audio::ClipAudio::State::Pending,
+                  "cancel: clip is Pending behind busy loader");
+            weak_ca = ca;
+            watched_reads.store(0, std::memory_order_relaxed);
+            watched_clip.store(ca.get(), std::memory_order_release);
+        }
+        m->play(s->source);
+
+        // Stop and destroy AudioClip while loader is STILL blocked on blocker.
+        m->stop(s->source, true);
+        audio::clip_gone(c);
+        delete c;
+
+        check(blocker.finish(), "cancel: blocker released and finished");
+        // Wait for mixer to process Stop + mem_worker to drop cancelled Stream.
+        check(wait_until([&] { return weak_ca.expired(); }),
+              "cancel: ClipAudio freed cleanly after Stop + clip_gone");
+        check(watched_reads.load(std::memory_order_relaxed) == 0,
+              "cancel: cancelled clip was never read by loader thread");
+        check(!m->is_playing(s->source), "cancel: stopped source is not playing");
+
+        watched_clip.store(nullptr, std::memory_order_release);
+        delete s;
+    }
+
+    // 5. clip_gone() + delete AudioClip while an uncancelled PlayOneShot is queued behind busy loader:
+    //    one-shot stream stays alive and plays cleanly without UAF.
+    {
+        LoaderBlocker blocker;
+        check(blocker.start(m), "oneshot-destroy: loader busy on blocker");
+
+        const fs::path f = write_bank("lazy_oneshot_destroy.resource");
+        AudioClip* c = make_clip("lazy_oneshot_destroy", f, bank.size(), 0, true);
+        auto* s = new audio::AudioSourceComponent();
+        (void)audio::take_frame();
+        std::weak_ptr<const audio::ClipAudio> weak_ca;
+        {
+            std::shared_ptr<const audio::ClipAudio> ca = audio::clip_audio(c);
+            weak_ca = ca;
+            watched_reads.store(0, std::memory_order_relaxed);
+            watched_clip.store(ca.get(), std::memory_order_release);
+            m->play_one_shot(s->source, ca, 1.0f);
+        }
+
+        // Destroy AudioClip while one-shot is still queued behind blocker.
+        audio::clip_gone(c);
+        delete c;
+
+        check(blocker.finish(), "oneshot-destroy: blocker released and finished");
+        int total_starts = 0;
+        const bool sounded = wait_until([&] {
+            total_starts += audio::take_frame().starts;
+            return watched_reads.load(std::memory_order_relaxed) == 1 && total_starts >= 1;
+        });
+        check(sounded, "oneshot-destroy: live one-shot still loads and sounds cleanly with no UAF");
+
+        watched_clip.store(nullptr, std::memory_order_release);
+        m->stop(s->source, true);
+        check(wait_until([&] { return weak_ca.expired(); }),
+              "oneshot-destroy: ClipAudio freed cleanly once one-shot stops");
+        delete s;
+    }
+
+    // 6. RADICAL_AUDIO_ASYNC_LAZY=0 restores synchronous main-thread reads.
+    {
+        test::set_env("RADICAL_AUDIO_ASYNC_LAZY", "0");
+        const fs::path f = write_bank("lazy_sync_optout.resource");
+        AudioClip* c = make_clip("lazy_sync_optout", f, bank.size(), 0, true);
+        (void)audio::take_frame();
+        std::shared_ptr<const audio::ClipAudio> ca = audio::clip_audio(c);
+        const audio::FrameFigures f0 = audio::take_frame();
+        check(ca != nullptr && ca->ready() && f0.clip_reads == 1,
+              "RADICAL_AUDIO_ASYNC_LAZY=0: reads synchronously on main thread");
+        audio::clip_gone(c);
+        delete c;
+        test::set_env("RADICAL_AUDIO_ASYNC_LAZY", "1");
+    }
+
+    // 7. RADICAL_AUDIO_PRELOAD=1 with preloadAudioData=false also defers on real-time loader.
+    {
+        test::set_env("RADICAL_AUDIO_PRELOAD", "1");
+        const fs::path f = write_bank("no_preload_flag.resource");
+        AudioClip* c = make_clip("no_preload_flag", f, bank.size(), 0, false /*preload_audio_data*/);
+        auto* s = new audio::AudioSourceComponent();
+        (void)audio::take_frame();
+        audio::set_source_clip(s, c);
+        const std::shared_ptr<const audio::ClipAudio>& ca = audio::source_clip(s);
+        m->play(s->source);
+        const audio::FrameFigures f0 = audio::take_frame();
+        check(ca != nullptr && f0.clip_reads == 0,
+              "preloadAudioData=false: defers clip read off main thread");
+        check(wait_until([&] { return ca->ready() && m->waiting() == 0; }),
+              "preloadAudioData=false: loader finishes reading and voice opens");
+        m->stop(s->source, true);
+        audio::clip_gone(c);
+        delete s;
+        delete c;
+    }
+
+    m->set_open_hook(nullptr);
+    audio::shutdown();
+}
+
+void run_deterministic_mode() {
+    TempDir tmp("deterministic");
+    const std::vector<uint8_t> bank = build_pcm16_fsb5(1, 24000);
+    const fs::path f = tmp.path / "det.resource";
+    check(write_bytes(f, bank), "deterministic: wrote resource file");
+
+    test::set_env("RADICAL_AUDIO", "null");
+    test::set_env("RADICAL_AUDIO_CLOCK", "");
+    test::set_env("RADICAL_FIXED_DT", "50");
+    test::set_env("RADICAL_AUDIO_PRELOAD", "0");
+    test::set_env("RADICAL_AUDIO_ASYNC_LAZY", "1");
+    player::timing::init();
+
+    audio::Mixer* m = audio::mixer();
+    check(m != nullptr && m->config().frame_driven && !m->has_loader(),
+          "deterministic: null mixer is frame-driven with no loader thread");
+    if (!m) return;
+
+    AudioClip* c = make_clip("det_lazy", f, bank.size(), 0, true, 24000);
+    auto* s = new audio::AudioSourceComponent();
+    (void)audio::take_frame();
+    audio::set_source_clip(s, c);
+    const std::shared_ptr<const audio::ClipAudio>& ca = audio::source_clip(s);
+    const audio::FrameFigures f0 = audio::take_frame();
+    check(ca != nullptr && ca->ready() && f0.clip_reads == 1,
+          "deterministic: lazy clip stays 100% synchronous on main thread");
+
+    m->play(s->source);
+    audio::end_frame(0.02);
+    check(m->is_playing(s->source), "deterministic: source plays on frame-driven mixer");
+
+    m->stop(s->source, true);
+    audio::clip_gone(c);
+    delete s;
+    delete c;
+    audio::shutdown();
+}
+
+void run_wav_mode() {
+    TempDir tmp("wav");
+    const std::vector<uint8_t> bank = build_pcm16_fsb5(1, 24000);
+    const fs::path f = tmp.path / "wav_clip.resource";
+    const fs::path wav = tmp.path / "out.wav";
+    check(write_bytes(f, bank), "wav: wrote resource file");
+
+    test::set_env("RADICAL_AUDIO", ("wav:" + wav.string()).c_str());
+    test::set_env("RADICAL_AUDIO_CLOCK", "");
+    test::set_env("RADICAL_FIXED_DT", "");
+    test::set_env("RADICAL_AUDIO_PRELOAD", "0");
+    test::set_env("RADICAL_AUDIO_ASYNC_LAZY", "1");
+
+    audio::Mixer* m = audio::mixer();
+    check(m != nullptr && m->config().frame_driven && !m->has_loader(),
+          "wav: mixer is frame-driven with no loader thread");
+    if (!m) return;
+
+    AudioClip* c = make_clip("wav_lazy", f, bank.size(), 0, true, 24000);
+    auto* s = new audio::AudioSourceComponent();
+    (void)audio::take_frame();
+    audio::set_source_clip(s, c);
+    const std::shared_ptr<const audio::ClipAudio>& ca = audio::source_clip(s);
+    const audio::FrameFigures f0 = audio::take_frame();
+    check(ca != nullptr && ca->ready() && f0.clip_reads == 1,
+          "wav: lazy clip stays 100% synchronous on main thread");
+
+    m->play(s->source);
+    audio::end_frame(0.05);
+    audio::clip_gone(c);
+    delete s;
+    delete c;
+    audio::shutdown();
+
+    std::error_code ec;
+    const uintmax_t wav_size = fs::file_size(wav, ec);
+    check(!ec && wav_size > 44, "wav: output WAV file contains mixed audio frames");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "realtime";
+    if (mode == "deterministic") run_deterministic_mode();
+    else if (mode == "wav") run_wav_mode();
+    else run_realtime_mode();
+    return g_failures == 0 ? 0 : 1;
+}

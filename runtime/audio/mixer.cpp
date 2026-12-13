@@ -769,6 +769,39 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority
     load_wake_.notify();
 }
 
+void Mixer::cancel_load(const std::shared_ptr<const ClipAudio>& clip) {
+    if (!clip || config_.frame_driven || !loader_running_) return;
+    {
+        std::lock_guard<platform::Mutex> lock(streams_mutex_);
+        for (const auto& s : streams_) {
+            if (s.use_count() > 1 && !s->released.load() && !s->cancelled.load() && s->clip() == clip)
+                return;  // a live uncancelled stream (e.g. an active one-shot) still needs this clip
+        }
+    }
+    std::vector<std::shared_ptr<const ClipAudio>> dropped;
+    const std::weak_ptr<const ClipAudio> weak_clip = clip;
+    {
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
+        size_t w = 0;
+        for (size_t r = 0; r < load_queue_.size(); ++r) {
+            if (load_queue_[r] == clip) {
+                dropped.push_back(std::move(load_queue_[r]));
+            } else {
+                if (w != r) load_queue_[w] = std::move(load_queue_[r]);
+                ++w;
+            }
+        }
+        load_queue_.resize(w);
+        preload_queue_.erase(
+            std::remove_if(preload_queue_.begin(), preload_queue_.end(),
+                           [&weak_clip](const std::weak_ptr<const ClipAudio>& wp) {
+                               return wp.expired() || (!wp.owner_before(weak_clip) && !weak_clip.owner_before(wp));
+                           }),
+            preload_queue_.end());
+    }
+    // `dropped` releases its ClipAudio references outside load_mutex_.
+}
+
 void Mixer::upgrade_clip(const std::shared_ptr<const ClipAudio>& clip) {
     if (!clip || config_.frame_driven || !loader_running_ || !clip->needs_play_upgrade()) return;
     if (!clip->claim_upgrade()) return;

@@ -371,6 +371,8 @@ public:
     // urgent queue so a play never waits behind a burst of unplayed creations.
     enum class LoadPriority : uint8_t { Urgent, Background };
     void load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority priority = LoadPriority::Urgent);
+    // Cancels a queued (not yet started) load for `clip` if no live uncancelled stream still needs it. Main thread.
+    void cancel_load(const std::shared_ptr<const ClipAudio>& clip);
     // Primes a clip that isn't read yet: the loader reads it when nothing more urgent is waiting ("Priming"
     // above). False, and nothing done, in frame-driven runs, without a loader thread, or for a clip read (or
     // queued to be primed) already. Main thread.
