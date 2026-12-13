@@ -2,6 +2,7 @@
 import concurrent.futures as cf
 import io
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,39 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gate"))
 import batch
 import gate
+
+
+class InputKeyTest(unittest.TestCase):
+    def test_tool_and_gameassembly_dependencies(self):
+        # Use real Git trees so the test covers nested inputs, absent files and directory object IDs.
+        shaders = runpy.run_path(str(gate.REPO / "tools/recovered/precompile_shaders.py"))["SHADER_SOURCE_FILES"]
+        tools_only = ("tools/tests/test_gate.py", "runtime/assets/assets.cpp", "CMakeLists.txt",
+                      "hosts/vita/game.cmake", "hosts/vita/relpack.cmake", *shaders)
+        both = ("tools/recovered/build.py", "runtime/dn2cpp/dn2cpp_vita.cmake", "runtime/core/mutex.h",
+                "runtime/core/thread_sema.h", "runtime/core/cond_var.h")
+        unrelated = ("docs/gate.md", "runtime/player/player.cpp", "runtime/core/log.h", "hosts/pc/main.cpp")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gate.git(repo, "init")
+
+            def keys():
+                gate.git(repo, "add", "-A")
+                tree = gate.git(repo, "write-tree")
+                return (gate.subtree_key(repo, tree, gate.TOOL_TEST_INPUTS),
+                        gate.subtree_key(repo, tree, gate.GA_INPUTS))
+
+            for name in (*tools_only, *both, *unrelated):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            before = keys()
+            for name in (*tools_only, *both, *unrelated):
+                with self.subTest(name=name):
+                    (repo / name).write_bytes(b"changed")
+                    after = keys()
+                    self.assertEqual(before[0] != after[0], name not in unrelated)
+                    self.assertEqual(before[1] != after[1], name in both)
+                    before = after
 
 
 class QueueTest(unittest.TestCase):

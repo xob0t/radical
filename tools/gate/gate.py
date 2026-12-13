@@ -66,8 +66,19 @@ IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS 
 EXE = "radical.exe" if os.name == "nt" else "radical"
 # Radical's trees a radical.exe is built from, and the ones a port's dn2cpp GameAssembly is built from.
 EXE_INPUTS = ("CMakeLists.txt", "runtime", "hosts")
-GA_INPUTS = ("runtime/dn2cpp", "runtime/scripting/il2cpp_api.h", "tools/recovered", "tools/dn2cpp-radical",
+# The bridge includes mutex.h (which includes thread_sema.h) and the dn2cpp patch includes cond_var.h.
+BRIDGE_INPUTS = ("runtime/dn2cpp", "runtime/core/mutex.h", "runtime/core/thread_sema.h", "runtime/core/cond_var.h")
+GA_INPUTS = (*BRIDGE_INPUTS, "runtime/scripting/il2cpp_api.h", "tools/recovered", "tools/dn2cpp-radical",
              "tools/api.json", "tools/port_locate.py")
+# The tool suites also check the engine class table, configure Vita CMake fragments, exercise the bridge build
+# and package shader caches against precompile_shaders.SHADER_SOURCE_FILES.
+TOOL_TEST_INPUTS = (
+    "tools", "CMakeLists.txt", "runtime/assets/assets.cpp", "hosts/vita/game.cmake", "hosts/vita/relpack.cmake",
+    *BRIDGE_INPUTS,
+    "runtime/gfx/gxm/shader_cache.h", "runtime/gfx/gxm/shader_cache.cpp", "runtime/gfx/gxm/shader_compiler.cpp",
+    "runtime/render/builtin_cg.cpp", "runtime/render/program_source.h", "runtime/render/program_source.cpp",
+    "runtime/render/shader.h", "runtime/render/shader.cpp", "hosts/common/host_common.cpp",
+)
 EXC = re.compile(r"^E .*(exception|Exception)")
 STATE = re.compile(r"\bf=(\d+)\s+h=(\S+)")
 DONE = re.compile(r"Frames completed: (\d+)")
@@ -617,9 +628,15 @@ def side_commit(spec, repo):
 
 
 def subtree_key(repo, commit, paths, *extra):
+    # Resolve all files and directories in one Git call. An absent path has the same marker across commits.
+    entries = git(repo, "ls-tree", commit, "--", *paths)
+    oids = {}
+    for line in entries.splitlines():
+        meta, path = line.split("\t", 1)
+        oids[path] = meta.split()[2]
     h = hashlib.sha256()
     for p in paths:
-        oid = git(repo, "rev-parse", f"{commit}:{p}", check=False) or "-"
+        oid = oids.get(p, "-")
         h.update(f"{p}={oid}\n".encode())
     for e in extra:
         h.update(f"{e}\n".encode())
@@ -943,10 +960,10 @@ class Builder:
 
     def tool_tests(self, commit, logdir):
         """Runs Radical's Python tool tests (every tools/**/tests folder, and tools/tests) at `commit`, in the gate's
-        Radical worktree under the build lock, with the dn2cpp checkout pinned for it. A pass is cached by the `tools`
-        tree, the dn2cpp pin and patch and the Python, so an unchanged input costs nothing. Returns {"status", "key",
+        Radical worktree under the build lock, with the dn2cpp checkout pinned for it. A pass is cached by the tools
+        and engine inputs, the dn2cpp pin and patch and the Python version. Returns {"status", "key",
         "seconds", "suites": [{"dir", "status", "ran", "seconds", "error"}], "cached"}."""
-        key = subtree_key(REPO, commit, ("tools",), "tool-tests", sys.version, f"dn2cpp {dn2cpp_pin(commit)}",
+        key = subtree_key(REPO, commit, TOOL_TEST_INPUTS, "tool-tests", sys.version, f"dn2cpp {dn2cpp_pin(commit)}",
                           f"check {TOOL_TESTS_VERSION}")
         f = self.cache / "tool-tests" / f"{key[:16]}.json"
 
