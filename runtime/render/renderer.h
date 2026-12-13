@@ -34,8 +34,18 @@ struct CameraHooks {
     std::function<void(Camera*, int, RenderTexture*, RenderTexture*)> image_effect;
 };
 
-// Renders every enabled camera (target-texture cameras first, then by depth), presents the
-// back buffer and ends the frame. `cameras` are the enabled cameras on active GameObjects.
+// Renders every enabled camera (target-texture cameras first, then by depth) and Screen Space Overlay
+// canvases into the back buffer, without presenting it yet (so WaitForEndOfFrame coroutines can read
+// back the screen or draw into it before present_frame()). `cameras` are the enabled cameras on active
+// GameObjects.
+void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where);
+
+// Presents the back buffer to the display and finishes the renderer's frame (ring/geometry fences,
+// temporary RT pool trim, deferred RenderTexture.Release() sweep, frame counter advance).
+void present_frame();
+
+// Convenience for hosts/tests without WaitForEndOfFrame coroutines: render_frame_cameras() followed by
+// present_frame().
 void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where);
 
 // Draws one camera's scene (clear and its DrawMesh queue) into its target, without messages,
