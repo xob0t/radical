@@ -1,4 +1,6 @@
-# Texture substitution
+# Texture packs for `LoadImage` atlases
+
+For whole `Texture2D` assets, see [texture substitution](texture-subst.md).
 
 Some games decode big texture atlases at start and keep them. A few 4096² PNGs held as RGBA32 take hundreds of MiB, more than the PS Vita has. A game port can cut the frames the game draws out of those atlases at build time and pack them into small pages. Radical then serves the game from the pages without changing the game's code. This page covers the engine's side. A game's own layout and figures live in its port (for T2D: `xob0t/t2d-radical`, `docs/atlas-repack.md`).
 
@@ -301,7 +303,6 @@ A group's first draw is too late for a scene cut: the cut's first frame draws pa
 ## What's left
 
 1. **Loading ahead of a group's first draw.** Done for a group's other pages ("Loading ahead") and for groups the game's code names before a cut ("Groups the game names"). A port still has to order a named group so that the cut's first pages come first; the engine reads it as given.
-2. **The Vita's budget counts CDRAM only** (vita-game.md), and with the auto budget pages never go to LPDDR. Using LPDDR too would need a budget for the C heap and the GC heap as well.
-3. **More declarations.** A pass that reads `_MainTex_TexelSize` or a non-identity `_MainTex_ST` could be served by declaring and moving the derived values too. Today it decodes its source.
-4. **Sources whose sides aren't powers of two** can't be in a pack: their pages couldn't be tori with exact UVs, and GXM can't repeat a linear texture that isn't a power of two.
-5. **Pinning on the Vita.** The Vita opens containers by path and holds the handles for page reads. A console's file systems have no links, and type and size are checked on the descriptor. On Vita3K the host's links are followed, so the port passes a folder that never changes and the manifest's SHA-256 ("Pages and the budget").
+2. **More declarations.** A pass that reads `_MainTex_TexelSize` or a non-identity `_MainTex_ST` could be served by declaring and moving the derived values too. Today it decodes its source.
+3. **Sources whose sides aren't powers of two** can't be in a pack: their pages couldn't be tori with exact UVs, and GXM can't repeat a linear texture that isn't a power of two.
+4. **Pinning on the Vita.** The Vita opens containers by path and holds the handles for page reads. A console's file systems have no links, and type and size are checked on the descriptor. On Vita3K the host's links are followed, so the port passes a folder that never changes and the manifest's SHA-256 ("Pages and the budget").

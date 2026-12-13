@@ -30,7 +30,7 @@ bash tools/vita-engine/emu.sh --keep-cache                   # the same, reading
 
 The probes can run against staged game `_Data` in `ux0:radical-data/<name>/Data` with type-tree schemas in `ux0:radical-data/typetrees` (on the Vita host: `<root>/data/Vita3K/ux0/radical-data/`, staged by each game's port after its build identity check). `emu.sh --data <name>` verifies the staged folder is present.
 
-The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake`. The toolchain file sets `VITA`, and the root `CMakeLists.txt` selects the Vita sources and `hosts/vita/vita.cmake`. `FetchContent` fetches stb, Wuffs, libogg, and libvorbis just as on PC.
+The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$VITASDK/share/vita.toolchain.cmake`. The toolchain file sets `VITA`, and the root `CMakeLists.txt` selects the Vita sources and `hosts/vita/vita.cmake`. `FetchContent` supplies stb, Wuffs, LZ4, xxHash, bcdec, Box2D, libogg and libvorbis.
 
 ## Building for vitasdk: platform details
 
@@ -69,7 +69,7 @@ The build is plain CMake: `cmake -G Ninja -B build-vita -DCMAKE_TOOLCHAIN_FILE=$
   - **Stencil** (`PipelineState::stencil`): test, fail/depth-fail/pass ops, reference, read and write masks. Unity's CompareFunction and StencilOp values are in GXM's order, so they map one to one. Faces are set two-sided only when the pass gives them different state; D3D's front face (`front_ccw`) goes on the GXM state that reaches that winding. GXM's front state reaches the triangles that are clockwise on the target (y down), the ones `SCE_GXM_CULL_CW` removes; `front_ccw` already carries the render-to-texture flip, as it does for culling, so the back buffer and render targets need nothing else. The stencil probe checks it for both targets, both windings, and culling alongside (measured on a console, 2026-12-11). Stencil needs a depth surface with stencil bits (the back buffer's, D24S8, and D32FS8 drawn as S8D24); on a colour target with no depth target, or a D16/D32F one, stencil state changes nothing, as on D3D11 with no stencil view. A draw without stencil makes no stencil call until a stencil draw has run (`stencil_dirty_` then resets the default once), so a game that never uses stencil pays nothing.
   - **Depth and stencil across scene splits:** GXM keeps depth and stencil on chip and starts each scene from the background (depth 0, stencil 0), so a target change or read-back would lose what D3D11 keeps. Each depth surface has a `SurfaceKeep` record: whether depth/stencil may differ from the background (`depth_live`, `stencil_live`) and whether a non-storing scene dropped them (`depth_lost`, `stencil_lost`); clears reset them. A surface switches to force-store (`sceGxmDepthStencilSurfaceSetForceStoreMode`) from its first stencil use, or from the first draw that tests depth or reads stencil a split dropped (counted as a `lost test` and logged once per surface). A storing scene force-loads only while depth or stencil may differ from the background. GXM reads both modes at `sceGxmBeginScene`, so a scene already running at a surface's first stencil use ends there if its depth is still the background (nothing lost), and otherwise keeps running so the mask tests depth on chip. Surfaces cleared before they're tested keep GXM's defaults and make no setter call. The end-of-run `gxm` log line counts stencil state calls, kept/loaded scenes, scenes that dropped depth or stencil, and lost tests.
     - **What a kept surface's store costs.** Once kept, a surface's scenes store its depth and stencil whether or not a later scene loads them: the store mode is fixed at `sceGxmBeginScene`, before the device knows whether the scene will be split, and a scene that ends with live depth or stencil the renderer still uses must have stored them. On its own, a store and load costs a 960×544 scene about 1 ms (the GPU bench's "stencil kept" scene, `hosts/vita/gpu_bench.cpp`). In a real frame it overlaps the scene's fragment work. An upper bound measured on a console (2026-12-11, Rubinite's `RubFightBench`, `RADICAL_GPU_PROFILE=gpu`, A B B A), with every store and load turned off by a temporary test switch (wrong whenever a split needs them, so it only bounds the gain): `PlagueRootLevel` 14.49 → 14.32 ms of GPU time per frame (Main Camera 9.84 → 9.80 ms, the back buffer's scene 4.00 → 3.88 ms), and fps unchanged (34.16 → 34.38, within run-to-run spread); `EyesTreeLevel` within its run-to-run spread (11.1–13.2 ms either way). Storing exactly when a later scene loads would mean recording each scene in a GXM deferred command list and choosing its store mode when the scene is submitted, which is a large change to the device for at most ~0.2 ms here, so it isn't done.
-- **Textures:** Linear mip-0 support for RGBA8, BGRA8, R8, RG8, R16F, RG16F, RGBA16F, R32F, RG32F, and RGBA4444; swizzled power-of-two UBC1/3/4/5 for BC1/BC3/BC4/BC5 (y-first Morton, staged in L1 tiles for sequential CDRAM writes). Samplers configure filter and wrap per draw (NPOT linear textures clamp).
+- **Textures:** Linear mip-0 support for RGBA8, BGRA8, R8, RG8, R16F, RG16F, RGBA16F, R32F, RG32F, and RGBA4444; swizzled power-of-two UBC1/3/4/5 for BC1/BC3/BC4/BC5 (y-first Morton, staged in L1 tiles for sequential CDRAM writes). Power-of-two uncompressed textures can also use swizzled storage. Paletted textures support `P4_ABGR` and `P8_ABGR` at mip 0. Samplers configure filter and wrap per draw (NPOT linear textures clamp).
 - **Copying into CDRAM** (`RADICAL_GXM_COPY_BENCH=1` logs these at init; a console, 4 MiB): `memcpy` from the C heap 17 ms (240 MB/s), `sceClibMemcpy` 11–17 ms, `sceDmacMemcpy` from the C heap 13 ms (the kernel cleans the source from the caches; the bytes arrive intact), `sceDmacMemcpy` from an uncached main-memory block 6 ms (700 MB/s). Swizzling 4 MiB of DXT1 takes 46–50 ms whether it writes CDRAM or cached memory: its cost is the CPU's, not CDRAM's. A staged texture image (texture-subst.md, "Staging ahead of first use") is therefore swizzled on the read-ahead thread into an uncached block and DMA-copied (`upload_device_image`; `RADICAL_GXM_IMAGE_COPY=memcpy` or `clib` to compare).
   - **Mip chains:** a swizzled texture (power-of-two sides: the block formats, and uncompressed ones of at least 8×8) holds the mip chain its data carries: the asset's own (its import settings made it), or a port's substitution pack's. Levels follow each other in GXM's layout (`gfx/gxm/gxm_mips.h`), down to where the shorter side reaches 1. GXM samples the levels written from 0 on, without a gap, so a texture made with mips whose data has mip 0 only samples mip 0 as before. Unity's filter picks the mip filter: Trilinear blends two levels, Point and Bilinear take the nearest. Nothing makes mips on the Vita at run time (`generate_mips` does nothing): a texture imported without mips stays one level, and making a chain for one is the port's choice, at pack time. A chain costs a third more of the texture's memory; `texture_memory_for` counts it, so the texture budget and the prewarm reserve see it. Linear and tiled textures (sides that aren't powers of two, render targets) hold mip 0 only.
   - **When a chain pays.** The console's GPU bench (`hosts/vita/gpu_bench.cpp`, "minified 512x512 sources") draws a 512×512 source repeated across a 960×544 target, so each target pixel covers 0.9 to 7.5 source texels, without a chain and with one. Measured on a console at 222 MHz (2026-12-11), as ms per full-screen Sprites/Default pass:
@@ -391,9 +391,7 @@ The write pass prefetched each slot's cached target ahead of it: the object's he
 
 The pass got about 6% (0.08 ms) cheaper, less than the spread between two runs of one state, and the fights' frame times didn't move. Target cache misses are not what makes the pass slow. The cost is the work per slot, repeated on values that don't change.
 
-What's left: skip a slot whose target can't have changed since this Animator last wrote it, without reading the target. That needs both:
-- an engine-wide count of every write of that kind of property made outside the Animators (a SetActive, a Transform write, a field write);
-- knowing that no other Animator binds the same target.
+The engine now skips unchanged writes in supported property domains when it can rule out external writes, shared targets and binding changes. See [`RADICAL_ANIM_SKIP_UNCHANGED`](engine-switches.md#animation) for coverage and the comparison switch. The measurements above predate this optimization.
 
 ## Pose sync after the step's own writes
 
@@ -630,7 +628,7 @@ change itself, behind the transition mask). The log line gives where the time go
   progress, then clears every mark and marks the heap again before it clears weak links. One collection now
   (`RADICAL_UNLOAD_SINGLE_GC=0` brings the first back).
 - **retire:** each retired sprite swept every SpriteRenderer, SpriteMask, SpriteShapeRenderer, tilemap and static batch.
-  They are swept once for all of them now (`render::begin_sprite_forget_batch`, `RADICAL_UNLOAD_BATCH_FORGET=0`).
+  They are swept once for all of them now (`render::RenderForgetBatch`, `RADICAL_UNLOAD_BATCH_FORGET=0`).
 
 Measured 2026-12-12 on a console, Rubinite's phase bench with the death segment (`RADICAL_FIXED_DT=50`, VPK with
 `--precompile-shaders`, A B B A, one VPK, the switches as the A side; ms, A / B):
@@ -648,10 +646,12 @@ The sprite sweep alone (`RADICAL_UNLOAD_BATCH_FORGET`, A B B A on `MasterLevel`,
 808 → 651 / 660 ms, the scene-change frame 2537 / 2551 → 2405 / 2420 ms. The fight's phases didn't change (own work
 p50 11.3–12.8 ms in p1, 15.2–15.5 in p2, in all four runs of the first A/B).
 
-### What's left
+### Remaining costs in that measurement
+
+Later work batched retirement across rendering, animation and audio and added a cached managed-field scan. The figures below describe the original measurement. For the current paths see [`RADICAL_UNLOAD_BATCH_FORGET` and `RADICAL_UNLOAD_FAST_REF_SCAN`](engine-switches.md#assets-and-audio).
 
 - **retire, ~650 ms:** the other ~1,700 assets the call unloads at that scene change (242 textures, 318 clips, 1,097
-  others); not broken down yet.
+  others).
 - **mark, ~600 ms:** mostly the walk of serialized managed fields of every wrapped MonoBehaviour
   (`assets::for_each_managed_object_ref`).
 - **gc, ~320–550 ms:** one full collection of a 40 MiB heap.
