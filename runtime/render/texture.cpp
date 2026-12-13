@@ -804,8 +804,8 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
             return tex.get();
         }
     }
-    // Mips the data doesn't carry are generated, for uncompressed formats; a CPU decode has mip 0 only.
-    const int levels = upload_mips ? held : !was_decoded && !gfx::is_block(upload_format) ? mip_count : 1;
+    // Mips the data doesn't carry are generated, for uncompressed formats; a CPU decode or paletted format has mip 0 only.
+    const int levels = upload_mips ? held : !was_decoded && !gfx::is_block(upload_format) && !gfx::is_paletted(upload_format) ? mip_count : 1;
     d.mips = std::max(1, levels);
     d.fast_memory_only = fast_memory_only;
     d.no_reclaim = no_reclaim;
@@ -909,6 +909,16 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
         pixels = std::move(rgba);
         pixel_format = d.format = gfx::Format::RGBA8;
         pos = 0;
+    }
+    if (!dev->texture_supported(d) && gfx::is_paletted(d.format)) {
+        std::vector<uint8_t> rgba;
+        if (d.mips == 1 && pos <= pixels.size() &&
+            texture_subst::expand_paletted_to_rgba8(d.format, d.width, d.height, pixels.data() + pos, pixels.size() - pos,
+                                                    rgba)) {
+            pixels = std::move(rgba);
+            pixel_format = d.format = gfx::Format::RGBA8;
+            pos = 0;
+        }
     }
     if (!dev->texture_supported(d)) {
         RERROR("texture", "%s: stored %dx%d format %d isn't a texture the device takes", name.c_str(), d.width, d.height,

@@ -215,10 +215,12 @@ public:
     ~GxmTexture() override;
     SceGxmTexture tex{};
     Allocation mem;
+    size_t texel_offset = 0;    // byte offset of texels inside mem (0 normally; 64 for P4, 1024 for P8)
     size_t stride = 0;          // bytes per row of mip 0 (linear), 0 for swizzled/tiled
     size_t tile_stride_px = 0;  // pixels per tile-row stride (32x32 tiled RTs)
     bool swizzled = false;
     bool tiled = false;
+    bool linear_strided = false;  // initialized via sceGxmTextureInitLinearStrided (clamp only; MagFilter sets both)
     // Render targets.
     SceGxmColorSurface color{};
     SceGxmDepthStencilSurface depth{};
@@ -370,6 +372,8 @@ bool texture_format(Format f, SceGxmTextureFormat& out) {
         case Format::R32F: out = SCE_GXM_TEXTURE_FORMAT_F32_111R; return true;
         case Format::RG32F: out = SCE_GXM_TEXTURE_FORMAT_F32F32_00GR; return true;
         case Format::RGBA4: out = SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ABGR; return true;
+        case Format::P4: out = SCE_GXM_TEXTURE_FORMAT_P4_ABGR; return true;
+        case Format::P8: out = SCE_GXM_TEXTURE_FORMAT_P8_ABGR; return true;
         case Format::BC1: out = SCE_GXM_TEXTURE_FORMAT_UBC1_ABGR; return true;
         case Format::BC3: out = SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR; return true;
         case Format::BC4: out = SCE_GXM_TEXTURE_FORMAT_UBC4_000R; return true;
@@ -665,6 +669,9 @@ public:
         SceGxmTextureFormat tf;
         if (is_depth(d.format)) return d.render_target;
         if (!texture_format(d.format, tf)) return false;
+        if (is_paletted(d.format))
+            return !d.render_target && d.mips == 1 && d.width > 0 && d.height > 0 && d.width <= kMaxSide &&
+                   d.height <= kMaxSide;
         return !is_block(d.format) || d.render_target || (is_pow2(std::max(1, d.width)) && is_pow2(std::max(1, d.height)));
     }
     size_t texture_memory(const Texture* t) override;
@@ -1815,6 +1822,10 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         return nullptr;
     }
     if (desc.render_target) {
+        if (is_paletted(desc.format)) {
+            RERROR("gxm", "paletted format %d cannot be a render target", int(desc.format));
+            return nullptr;
+        }
         SceGxmColorFormat cf = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
         size_t bpp = 4;
         size_t align_px = 32;
@@ -1874,9 +1885,57 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
                        unsigned(tr));
                 return nullptr;
             }
+            t->linear_strided = true;
         }
         t->is_color_target = true;
         if (!render_target(w, h)) return nullptr;
+    } else if (is_paletted(desc.format)) {
+        if (desc.mips != 1 || desc.width <= 0 || desc.height <= 0) {
+            RERROR("gxm", "paletted texture %dx%d (mips %d) requires valid size and mips == 1", desc.width, desc.height,
+                   desc.mips);
+            return nullptr;
+        }
+        // Single GPU buffer: [64B-aligned RGBA8 palette | 64B-aligned texel indices].
+        // Both P4 (64B) and P8 (1024B) palette sizes are multiples of SCE_GXM_PALETTE_ALIGNMENT (64)
+        // and SCE_GXM_TEXTURE_ALIGNMENT (16).
+        const size_t pal_bytes = palette_bytes(desc.format);
+        t->texel_offset = pal_bytes;
+        t->levels = 1;
+        if (desc.format == Format::P8 && t->is_pot && w >= 8 && h >= 8) {
+            t->swizzled = true;
+            t->stride = 0;
+            const size_t bytes = pal_bytes + size_t(w) * size_t(h);
+            t->mem = alloc_texture_memory(bytes, SCE_GXM_PALETTE_ALIGNMENT, desc.fast_memory_only, desc.no_reclaim);
+            if (!t->mem) return nullptr;
+            const int tr = sceGxmTextureInitSwizzled(&t->tex, t->mem.ptr + t->texel_offset, tf, unsigned(w),
+                                                     unsigned(h), 0);
+            if (tr < 0) {
+                RERROR("gxm", "sceGxmTextureInitSwizzled(P8 %dx%d) failed: 0x%08x", w, h, unsigned(tr));
+                return nullptr;
+            }
+        } else {
+            // NPOT P8, small POT P8 (< 8), and all P4: linear strided with 8-byte aligned row stride.
+            t->swizzled = false;
+            t->linear_strided = true;
+            t->stride = align_up(row_pitch(desc.format, w), 8);
+            const size_t bytes = pal_bytes + t->stride * size_t(h);
+            t->mem = alloc_texture_memory(bytes, SCE_GXM_PALETTE_ALIGNMENT, desc.fast_memory_only, desc.no_reclaim);
+            if (!t->mem) return nullptr;
+            const int tr = sceGxmTextureInitLinearStrided(&t->tex, t->mem.ptr + t->texel_offset, tf, unsigned(w),
+                                                          unsigned(h), unsigned(t->stride));
+            if (tr < 0) {
+                RERROR("gxm", "sceGxmTextureInitLinearStrided(fmt %d %dx%d, stride %zu) failed: 0x%08x",
+                       int(desc.format), w, h, t->stride, unsigned(tr));
+                return nullptr;
+            }
+        }
+        const int pr = sceGxmTextureSetPalette(&t->tex, t->mem.ptr);
+        if (pr < 0) {
+            RERROR("gxm", "sceGxmTextureSetPalette(%dx%d, fmt %d) failed: 0x%08x", w, h, int(desc.format), unsigned(pr));
+            return nullptr;
+        }
+        if (!t->linear_strided) sceGxmTextureSetMinFilter(&t->tex, SCE_GXM_TEXTURE_FILTER_POINT);
+        sceGxmTextureSetMagFilter(&t->tex, SCE_GXM_TEXTURE_FILTER_POINT);
     } else if (is_block(desc.format)) {
         // UBC formats are read swizzled; GXM's swizzle needs power-of-two sides.
         if (!is_pow2(w) || !is_pow2(h)) {
@@ -1934,11 +1993,13 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
     if (t->last_use && !fence_done(t->last_use)) {
         // Fresh memory holds only the level written: a chain's other levels would be lost, so it waits.
         const bool target = t->is_color_target || t->is_depth_target || t->tiled || t->levels > 1;
+        const size_t align = t->texel_offset ? SCE_GXM_PALETTE_ALIGNMENT : SCE_GXM_TEXTURE_ALIGNMENT;
         if (gxm::may_rename_upload(target, t->mem.size, renamed_frame_bytes_, kRenameFrameBytes,
-                                   heaps_[0]->can_fit_shared(t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT))) {
-            Allocation fresh = alloc(0, t->mem.size, SCE_GXM_TEXTURE_ALIGNMENT, false, AllocKind::Texture, false);
+                                   heaps_[0]->can_fit_shared(t->mem.size, align))) {
+            Allocation fresh = alloc(0, t->mem.size, align, false, AllocKind::Texture, false);
             if (fresh) {
-                sceGxmTextureSetData(&t->tex, fresh.ptr);
+                sceGxmTextureSetData(&t->tex, fresh.ptr + t->texel_offset);
+                if (t->texel_offset) sceGxmTextureSetPalette(&t->tex, fresh.ptr);
                 // The units it is bound to hold the old descriptor: the next draw binds it again.
                 for (int s = 0; s < 2; s++)
                     for (int u = 0; u < kSlots; u++)
@@ -1961,6 +2022,31 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
         return;
     }
     const auto* src = static_cast<const uint8_t*>(data);
+    if (is_paletted(t->desc.format)) {
+        const size_t pal_bytes = palette_bytes(t->desc.format);
+        std::memcpy(t->mem.ptr, src, pal_bytes);
+        const uint8_t* idx_src = src + pal_bytes;
+        uint8_t* texel_dst = t->mem.ptr + t->texel_offset;
+        if (t->swizzled) {
+            const size_t in_pitch = pitch ? pitch : size_t(w);
+            gxm::swizzle_blocks(texel_dst, idx_src, uint32_t(w), uint32_t(h), in_pitch, 1);
+            mark_written(t, 0);
+            return;
+        }
+        const size_t row = row_pitch(t->desc.format, w);
+        const size_t in_pitch = pitch ? pitch : row;
+        const size_t pad = t->stride > row ? t->stride - row : 0;
+        if (in_pitch == t->stride && pad == 0) {
+            std::memcpy(texel_dst, idx_src, t->stride * size_t(h));
+        } else {
+            for (int y = 0; y < h; y++) {
+                uint8_t* dst_row = texel_dst + size_t(y) * t->stride;
+                std::memcpy(dst_row, idx_src + size_t(y) * in_pitch, row);
+                if (pad) std::memset(dst_row + row, 0, pad);
+            }
+        }
+        return;
+    }
     if (t->swizzled) {
         // 4x4 BC blocks or POT pixels in GXM's Morton swizzled order, staged per 8x8 tile in L1 cache so writes
         // to uncached CDRAM are sequential bursts instead of scattered byte/word copies. Level `mip` of a chain
@@ -2117,6 +2203,16 @@ std::unique_ptr<DeviceImage> GxmDevice::device_image(const TextureDesc& d, const
     SceGxmTextureFormat tf;
     if (!texture_format(d.format, tf)) return nullptr;
     const int w = std::max(1, d.width), h = std::max(1, d.height), mips = std::max(1, d.mips);
+    if (is_paletted(d.format)) {
+        const size_t pal_bytes = palette_bytes(d.format);
+        const size_t bytes = gxm::paletted_swizzled_image_bytes(w, h, mips, pal_bytes, format_bytes(d.format));
+        if (!bytes || chain_bytes < bytes) return nullptr;
+        std::unique_ptr<GxmStagedImage> img = GxmStagedImage::make(bytes);
+        if (!img || !gxm::write_paletted_swizzled_image(img->bytes(), bytes, w, h, mips, pal_bytes,
+                                                        format_bytes(d.format), chain, chain_bytes))
+            return nullptr;
+        return img;
+    }
     const bool blk = is_block(d.format);
     const size_t bytes = gxm::swizzled_image_bytes(w, h, mips, blk, format_bytes(d.format));
     if (!bytes || chain_bytes < bytes) return nullptr;
@@ -2136,7 +2232,8 @@ bool GxmDevice::upload_device_image(Texture* tex, const DeviceImage& img) {
     if (!t || !image || !t->mem || !t->swizzled || t->is_color_target || t->is_depth_target) return false;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
     const bool blk = is_block(t->desc.format);
-    if (size != gxm::chain_bytes(w, h, t->levels, blk, format_bytes(t->desc.format)) || size > t->mem.size) return false;
+    const size_t expected = t->texel_offset + gxm::chain_bytes(w, h, t->levels, blk, format_bytes(t->desc.format));
+    if (size != expected || size > t->mem.size) return false;
     // A texture made just now has no draws; one a draw in flight still reads is waited for, as update_texture does
     // when it can't rename.
     if (t->last_use && !fence_done(t->last_use) && (!finish() || !fence_done(t->last_use))) {
@@ -2287,6 +2384,13 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
             bytes = tile_stride * align_up(h, SCE_GXM_TILE_SIZEY) * bpp;
         } else {
             bytes = align_up(w, align_px) * bpp * h;
+        }
+    } else if (is_paletted(d.format)) {
+        const size_t pal = palette_bytes(d.format);
+        if (d.format == Format::P8 && is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8) {
+            bytes = pal + w * h;
+        } else {
+            bytes = pal + align_up(row_pitch(d.format, int(w)), 8) * h;
         }
     } else if (is_block(d.format)) {
         bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), true, format_bytes(d.format));
@@ -3775,18 +3879,23 @@ void GxmDevice::draw(const DrawCall& c) {
             }
             if (!t->sampler_applied || t->applied_sampler_key != smp_key) {
                 const Sampler& smp = valid_ss ? samplers_[s][sm.sampler_slot] : kDefaultSampler;
+                // Hardware bilinear filtering on palette indices corrupts colors; force Point on P4/P8.
+                const bool paletted = is_paletted(t->desc.format);
                 SceGxmTextureFilter f =
-                    smp.filter == Filter::Point ? SCE_GXM_TEXTURE_FILTER_POINT : SCE_GXM_TEXTURE_FILTER_LINEAR;
-                sceGxmTextureSetMinFilter(&t->tex, f);
+                    (paletted || smp.filter == Filter::Point) ? SCE_GXM_TEXTURE_FILTER_POINT
+                                                              : SCE_GXM_TEXTURE_FILTER_LINEAR;
+                // LINEAR_STRIDED textures share min_filter bits with stride_low; MagFilter sets both min & mag.
+                if (!t->linear_strided) sceGxmTextureSetMinFilter(&t->tex, f);
                 sceGxmTextureSetMagFilter(&t->tex, f);
                 // Between levels: Unity's Trilinear blends the two nearest, Point and Bilinear take the nearest one.
                 if (t->levels > 1)
                     sceGxmTextureSetMipFilter(&t->tex, smp.filter == Filter::Trilinear ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
                                                                                         : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
-                // Linear textures of other than power-of-two sides only clamp.
-                if (sceGxmTextureSetUAddrMode(&t->tex, t->is_pot ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
+                // Linear-strided textures and NPOT linear textures only clamp; POT swizzled (including POT P8) support wrap.
+                const bool allow_wrap = t->swizzled || (t->is_pot && !t->linear_strided);
+                if (sceGxmTextureSetUAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
                     sceGxmTextureSetUAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-                if (sceGxmTextureSetVAddrMode(&t->tex, t->is_pot ? addr_mode(smp.wrap_v) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
+                if (sceGxmTextureSetVAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_v) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
                     sceGxmTextureSetVAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
                 t->applied_sampler_key = smp_key;
                 t->sampler_applied = true;
@@ -4104,18 +4213,22 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     dst->clear_known = false;
     counters().copies++;
     if (!finish()) return;  // the GPU may still use them
-    if (src->swizzled == dst->swizzled && src->tiled == dst->tiled &&
+    if (src->swizzled == dst->swizzled && src->tiled == dst->tiled && src->texel_offset == dst->texel_offset &&
         (!src->tiled || src->tile_stride_px == dst->tile_stride_px)) {
         if (src->swizzled || src->tiled || !src->stride || !dst->stride) {
             std::memcpy(dst->mem.ptr, src->mem.ptr, std::min(src->mem.size, dst->mem.size));
             return;
         }
+        if (src->texel_offset) std::memcpy(dst->mem.ptr, src->mem.ptr, src->texel_offset);
         size_t row = std::min(src->stride, dst->stride);
         for (int y = 0; y < std::min(src->desc.height, dst->desc.height); y++)
-            std::memcpy(dst->mem.ptr + size_t(y) * dst->stride, src->mem.ptr + size_t(y) * src->stride, row);
+            std::memcpy(dst->mem.ptr + dst->texel_offset + size_t(y) * dst->stride,
+                        src->mem.ptr + src->texel_offset + size_t(y) * src->stride, row);
         return;
     }
-    if (is_block(src->desc.format) || is_block(dst->desc.format) || src->desc.format != dst->desc.format) return;
+    if (is_block(src->desc.format) || is_block(dst->desc.format) || is_paletted(src->desc.format) ||
+        is_paletted(dst->desc.format) || src->desc.format != dst->desc.format)
+        return;
     const size_t bpp = format_bytes(src->desc.format);
     const int w = std::min(src->desc.width, dst->desc.width);
     const int h = std::min(src->desc.height, dst->desc.height);

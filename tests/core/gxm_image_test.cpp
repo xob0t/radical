@@ -61,5 +61,26 @@ int main() {
     expect(gxm::swizzled_image(4, 4, 1, true, 8, chain.data(), chain.size(), out), "a 4x4 block texture is swizzled");
     expect(!gxm::swizzled_image(64, 64, 1, false, 4, chain.data(), 100, out), "a chain too short is refused");
     expect(!gxm::stored_swizzled(1024, 768, true), "block formats need powers of two");
+    // Paletted POT P8 staged image: [1024B palette | Morton-swizzled w*h indices].
+    {
+        const int w = 16, h = 16;
+        const size_t pal = 1024;
+        const size_t total = gxm::paletted_swizzled_image_bytes(w, h, 1, pal, 1);
+        expect(total == pal + size_t(w) * h, "POT P8 staged image bytes");
+        const std::vector<uint8_t> src = pattern(total);
+        std::vector<uint8_t> dst(total, 0xcd);
+        expect(gxm::write_paletted_swizzled_image(dst.data(), dst.size(), w, h, 1, pal, 1, src.data(), src.size()),
+               "POT P8 staged image writes");
+        expect(std::equal(src.begin(), src.begin() + ptrdiff_t(pal), dst.begin()), "POT P8 staged image keeps palette");
+        const std::vector<uint8_t> idx(src.begin() + ptrdiff_t(pal), src.end());
+        const std::vector<uint8_t> want = level_by_level(w, h, 1, false, 1, idx);
+        expect(std::equal(want.begin(), want.end(), dst.begin() + ptrdiff_t(pal)), "POT P8 staged image swizzles indices");
+        expect(gxm::paletted_swizzled_image_bytes(17, 9, 1, pal, 1) == 0, "NPOT P8 has no swizzled image");
+        expect(gxm::paletted_swizzled_image_bytes(4, 4, 1, pal, 1) == 0, "small POT P8 (<8) has no swizzled image");
+        expect(gxm::paletted_swizzled_image_bytes(16, 16, 2, pal, 1) == 0, "paletted mips!=1 has no swizzled image");
+        expect(gxm::paletted_swizzled_image_bytes(16, 16, 1, 64, 0) == 0, "P4 (elem_bytes 0) has no swizzled image");
+        expect(!gxm::write_paletted_swizzled_image(dst.data(), dst.size(), w, h, 1, pal, 1, src.data(), total - 1),
+               "truncated P8 source is refused");
+    }
     return radical::test::summary("gxm_image");
 }

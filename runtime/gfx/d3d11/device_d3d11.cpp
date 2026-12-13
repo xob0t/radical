@@ -178,7 +178,7 @@ DXGI_FORMAT dxgi_format(Format f) {
         case Format::BC4: return DXGI_FORMAT_BC4_UNORM;
         case Format::BC5: return DXGI_FORMAT_BC5_UNORM;
         case Format::BC7: return DXGI_FORMAT_BC7_UNORM;
-        case Format::RGBA4: case Format::RGBX8: case Format::Unknown: break;  // RGBA4, RGBX8: sceGxm only
+        case Format::RGBA4: case Format::RGBX8: case Format::P4: case Format::P8: case Format::Unknown: break;  // RGBA4, RGBX8, P4, P8: sceGxm only
     }
     return DXGI_FORMAT_UNKNOWN;
 }

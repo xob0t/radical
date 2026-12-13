@@ -138,10 +138,14 @@ class WriterTest(unittest.TestCase):
 
 class EncodeTest(unittest.TestCase):
     def test_sizes(self):
+        pal_img = np.zeros((32, 64, 4), np.uint8)
+        for i in range(16):
+            pal_img[:, i * 4:(i + 1) * 4] = [i * 17, 255 - i * 17, (i * 53) & 255, 255 if i else 0]
         for fmt in subst.FORMAT_NAMES:
             if fmt in (subst.A8, subst.R8):
                 continue
-            self.assertEqual(len(subst.encode(rgba(64, 32), fmt)), subst.level_bytes(fmt, 64, 32), fmt)
+            src = pal_img if fmt in subst.PALETTED else rgba(64, 32)
+            self.assertEqual(len(subst.encode(src, fmt)), subst.level_bytes(fmt, 64, 32), fmt)
         self.assertEqual(len(subst.mip_chain(rgba(64, 32), subst.DXT5, 7)), subst.chain_bytes(subst.DXT5, 64, 32, 7))
 
     def test_bc1a_keeps_transparency(self):
@@ -182,6 +186,106 @@ class EncodeTest(unittest.TestCase):
     def test_rgba4444_layout(self):
         px = np.array([[[255, 0, 0, 0], [0, 0, 0, 255]]], np.uint8)
         self.assertEqual(struct.unpack('<2H', subst.encode(px, subst.RGBA4444)), (0x000F, 0xF000))
+
+    def test_paletted_transparent_normalization_and_determinism(self):
+        # Different RGB garbage under alpha == 0 must collapse to one (0, 0, 0, 0) slot.
+        img = np.array([
+            [[255, 10, 20, 0], [30, 40, 50, 0], [10, 20, 30, 255]],
+            [[0, 0, 0, 0], [99, 88, 77, 0], [200, 100, 50, 128]],
+        ], np.uint8)
+        self.assertEqual(subst.count_unique_colors(img), 3)
+        p4_a = subst.encode_paletted(img, bits=4)
+        p4_b = subst.encode_paletted(img, bits=4)
+        self.assertEqual(p4_a, p4_b)
+        # Palette[0] must be (0, 0, 0, 0) and palette entries sorted ascending by '<u4'.
+        pal = np.frombuffer(p4_a[:64], dtype='<u4')
+        self.assertEqual(int(pal[0]), 0)
+        self.assertTrue(np.all(pal[:3] == np.sort(pal[:3])))
+        want = img.copy()
+        want[want[..., 3] == 0] = 0
+        self.assertTrue(np.array_equal(subst.decode_paletted(p4_a, 3, 2, subst.P4_ABGR), want))
+        p8 = subst.encode_paletted(img, bits=8)
+        self.assertTrue(np.array_equal(subst.decode_paletted(p8, 3, 2, subst.P8_ABGR), want))
+
+    def test_paletted_nibble_order_and_odd_sizes(self):
+        # Verify explicit P4 nibble packing: low nibble = even x, high nibble = odd x, odd-width high nibble = 0.
+        row = np.array([[
+            [10, 0, 0, 255],
+            [20, 0, 0, 255],
+            [30, 0, 0, 255],
+        ]], np.uint8)
+        raw = subst.encode_paletted(row, bits=4)
+        self.assertEqual(len(raw), 64 + 2)
+        # Sorted '<u4': (10,0,0,255)=idx 0, (20,0,0,255)=idx 1, (30,0,0,255)=idx 2.
+        self.assertEqual(raw[64], 0 | (1 << 4))
+        self.assertEqual(raw[65], 2 | (0 << 4))
+
+        for w, h in ((1, 1), (3, 5), (15, 7), (16, 16), (17, 9), (256, 256)):
+            r = np.random.RandomState(w * 31 + h)
+            pal4 = r.randint(0, 256, size=(16, 4), dtype=np.uint8)
+            pal4[0] = [0, 0, 0, 0]
+            pal4[1:, 3] = np.maximum(pal4[1:, 3], 1)
+            idx4 = r.randint(0, 16, size=(h, w))
+            img4 = pal4[idx4]
+            enc4 = subst.encode(img4, subst.P4_ABGR)
+            self.assertEqual(len(enc4), subst.level_bytes(subst.P4_ABGR, w, h))
+            self.assertTrue(np.array_equal(subst.decode_paletted(enc4, w, h, subst.P4_ABGR), img4))
+
+            pal8 = r.randint(0, 256, size=(256, 4), dtype=np.uint8)
+            pal8[0] = [0, 0, 0, 0]
+            pal8[1:, 3] = np.maximum(pal8[1:, 3], 1)
+            idx8 = r.randint(0, 256, size=(h, w))
+            img8 = pal8[idx8]
+            enc8 = subst.encode(img8, subst.P8_ABGR)
+            self.assertEqual(len(enc8), subst.level_bytes(subst.P8_ABGR, w, h))
+            self.assertTrue(np.array_equal(subst.decode_paletted(enc8, w, h, subst.P8_ABGR), img8))
+
+    def test_paletted_overflow_and_quantize(self):
+        img = rgba(32, 32, seed=7)
+        img[0, 0] = [123, 45, 67, 0]  # transparent pixel must remain exact (0, 0, 0, 0)
+        self.assertGreater(subst.count_unique_colors(img), 256)
+        with self.assertRaises(subst.SubstError):
+            subst.encode_paletted(img, bits=4, quantize=False)
+        with self.assertRaises(subst.SubstError):
+            subst.encode_paletted(img, bits=8, quantize=False)
+        q4_a = subst.encode_paletted(img, bits=4, quantize=True)
+        q4_b = subst.encode_paletted(img, bits=4, quantize=True)
+        self.assertEqual(q4_a, q4_b)
+        dec4 = subst.decode_paletted(q4_a, 32, 32, subst.P4_ABGR)
+        self.assertTrue(np.array_equal(dec4[0, 0], [0, 0, 0, 0]))
+        q8_a = subst.encode_paletted(img, bits=8, quantize=True)
+        q8_b = subst.encode_paletted(img, bits=8, quantize=True)
+        self.assertEqual(q8_a, q8_b)
+        dec8 = subst.decode_paletted(q8_a, 32, 32, subst.P8_ABGR)
+        self.assertTrue(np.array_equal(dec8[0, 0], [0, 0, 0, 0]))
+
+    def test_paletted_writer_round_trip_and_mips_refusal(self):
+        img4 = np.zeros((7, 15, 4), np.uint8)
+        for y in range(7):
+            for x in range(15):
+                c = (x + y * 3) % 16
+                img4[y, x] = [c * 17, 255 - c * 17, (c * 53) & 255, 255 if c else 0]
+        img8 = np.zeros((9, 17, 4), np.uint8)
+        for y in range(9):
+            for x in range(17):
+                c = (x * 13 + y * 29) % 256
+                img8[y, x] = [c, (c * 3) & 255, (255 - c) & 255, 255 if c else 0]
+        with tempfile.TemporaryDirectory() as d:
+            for lz4 in (True, False):
+                w = subst.Writer('paletted build', lz4=lz4)
+                w.add('sharedassets0.assets', 1, asset('p4', 15, 7), subst.P4_ABGR, 15, 7, 1,
+                      subst.encode(img4, subst.P4_ABGR))
+                w.add('sharedassets0.assets', 2, asset('p8', 17, 9, off=100), subst.P8_ABGR, 17, 9, 1,
+                      subst.encode(img8, subst.P8_ABGR))
+                man = w.write(d)
+                m, _ = subst.verify_pack(man)
+                self.assertEqual([(r.fmt, r.width, r.height, r.mips) for r in m.textures],
+                                 [(subst.P4_ABGR, 15, 7, 1), (subst.P8_ABGR, 17, 9, 1)])
+            bad = subst.Writer('b')
+            with self.assertRaises(subst.SubstError):
+                bad.add('f', 1, asset(), subst.P4_ABGR, 16, 16, 2, b'\0' * subst.chain_bytes(subst.P4_ABGR, 16, 16, 2))
+            with self.assertRaises(subst.SubstError):
+                bad.add('f', 1, asset(), subst.P8_ABGR, 16, 16, 2, b'\0' * subst.chain_bytes(subst.P8_ABGR, 16, 16, 2))
 
 
 class StreamsTest(unittest.TestCase):

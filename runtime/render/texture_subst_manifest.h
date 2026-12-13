@@ -41,8 +41,8 @@ namespace radical::render::texture_subst {
 constexpr uint32_t kFormat = 1;
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 
-// How the texels are stored. Every one is a format GXM samples as it is; D3D11 takes all but RGBA 4444, which the
-// engine expands to RGBA8 at load on a device without it.
+// How the texels are stored. Every one is a format GXM samples as it is; D3D11 takes all but RGBA 4444, P4_ABGR and
+// P8_ABGR, which the engine expands to RGBA8 at load on a device without them.
 enum StoredFormat : uint8_t {
     kDXT1 = 1,      // BC1, opaque blocks
     kDXT1A = 2,     // BC1 with one-bit alpha: three-colour blocks whose index 3 is transparent black
@@ -51,6 +51,8 @@ enum StoredFormat : uint8_t {
     kRGBA8 = 5,     // bytes R G B A
     kA8 = 6,        // one byte, sampled as (0, 0, 0, a): only for an Alpha8 asset
     kR8 = 7,        // one byte, sampled as R8 is: only for an R8 asset
+    kP4_ABGR = 8,   // 64B RGBA8 palette (16 entries) + ((w+1)/2)*h packed 4-bit indices (low=even x, high=odd x); mips==1
+    kP8_ABGR = 9,   // 1024B RGBA8 palette (256 entries) + w*h 8-bit indices; mips==1
 };
 enum Codec : uint8_t { kCodecNone = 0, kCodecLz4 = 1 };
 enum DataKind : uint8_t { kInline = 0, kStream = 1 };
@@ -63,7 +65,8 @@ enum Flags : uint8_t { kApprovedReadable = 1 };
 constexpr int32_t kTextureFormatAlpha8 = 1, kTextureFormatR8 = 63;
 
 bool is_block(uint8_t f);
-// Bytes of one w x h level of `f` (block formats round up to whole 4x4 blocks).
+bool is_paletted(uint8_t f);
+// Bytes of one w x h level of `f` (block formats round up to whole 4x4 blocks; paletted includes the RGBA8 palette).
 uint64_t level_bytes(uint8_t f, uint32_t w, uint32_t h);
 // Bytes of `mips` levels from w x h down.
 uint64_t chain_bytes(uint8_t f, uint32_t w, uint32_t h, uint32_t mips);

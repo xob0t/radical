@@ -104,6 +104,11 @@ size_t staged_bytes();
 size_t drop_staged();
 void use_device(gfx::Device* dev);
 
+// Expands a P4 or P8 paletted payload ([RGBA8 palette | tightly packed row-major indices]) into RGBA8 pixels.
+// Validates format, dimensions and input byte length; returns false without reading past src + src_size.
+bool expand_paletted_to_rgba8(gfx::Format format, int width, int height, const uint8_t* src, size_t src_size,
+                              std::vector<uint8_t>& out);
+
 // The run's figures, logged at the end of the run (player/stats.cpp).
 void log_run_end();
 

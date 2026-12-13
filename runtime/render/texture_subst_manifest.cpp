@@ -7,6 +7,7 @@
 namespace radical::render::texture_subst {
 
 bool is_block(uint8_t f) { return f == kDXT1 || f == kDXT1A || f == kDXT5; }
+bool is_paletted(uint8_t f) { return f == kP4_ABGR || f == kP8_ABGR; }
 
 uint64_t level_bytes(uint8_t f, uint32_t w, uint32_t h) {
     w = std::max(1u, w);
@@ -17,6 +18,8 @@ uint64_t level_bytes(uint8_t f, uint32_t w, uint32_t h) {
         case kRGBA4444: return uint64_t(w) * h * 2;
         case kRGBA8: return uint64_t(w) * h * 4;
         case kA8: case kR8: return uint64_t(w) * h;
+        case kP4_ABGR: return 64 + uint64_t((w + 1) / 2) * h;
+        case kP8_ABGR: return 1024 + uint64_t(w) * h;
         default: return 0;
     }
 }
@@ -208,7 +211,7 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         } else {
             return fail(why, key + ": unknown data kind");
         }
-        if (t.format < kDXT1 || t.format > kR8) return fail(why, key + ": unknown stored format");
+        if (t.format < kDXT1 || t.format > kP8_ABGR) return fail(why, key + ": unknown stored format");
         if (t.format == kA8 && t.texture_format != kTextureFormatAlpha8) return fail(why, key + ": A8 for an asset that isn't Alpha8");
         if (t.format == kR8 && t.texture_format != kTextureFormatR8) return fail(why, key + ": R8 for an asset that isn't R8");
         if (t.stored_width == 0 || t.stored_height == 0 || t.stored_width > kMaxSide || t.stored_height > kMaxSide)
@@ -222,6 +225,7 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         uint32_t max_mips = 1;
         for (uint32_t s = std::max<uint32_t>(t.stored_width, t.stored_height); s > 1; s >>= 1) max_mips++;
         if (t.mips < 1 || t.mips > max_mips) return fail(why, key + ": more mips than the stored size has");
+        if (is_paletted(t.format) && t.mips != 1) return fail(why, key + ": paletted formats take one mip");
         if (!pot && t.mips != 1) return fail(why, key + ": sides that aren't powers of two take one mip");
         t.texel_bytes = chain_bytes(t.format, t.stored_width, t.stored_height, t.mips);
         if (t.codec == kCodecNone) {

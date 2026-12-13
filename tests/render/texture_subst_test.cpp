@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "core/sha256.h"
+#include "gfx/device.h"
 #include "render/objects.h"
+#include "render/renderer.h"
 #include "render/texture_subst.h"
 #include "render/texture_subst_manifest.h"
 #include "serialize/asset_db.h"
@@ -157,6 +159,157 @@ texture_subst::Load load(int64_t id, const serialize::unity::Texture2D& a, std::
 
 void write_text(const fs::path& p, const std::string& s) { std::ofstream(p, std::ios::binary) << s; }
 
+// Minimal mock gfx::Device to verify GXM-like passthrough vs D3D11-like CPU expansion on P4/P8.
+class MockPalettedDevice final : public gfx::Device {
+public:
+    bool support_paletted = false;
+    std::vector<gfx::TextureDesc> created;
+    std::vector<std::vector<uint8_t>> uploaded;
+
+    bool texture_supported(const gfx::TextureDesc& d) const override {
+        if (gfx::is_paletted(d.format)) return support_paletted && !d.render_target && d.mips == 1;
+        return d.format != gfx::Format::Unknown;
+    }
+    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void* data, size_t) override {
+        if (!texture_supported(desc)) return nullptr;
+        created.push_back(desc);
+        auto t = std::make_unique<gfx::Texture>();
+        t->desc = desc;
+        if (data) update_texture(t.get(), 0, data, 0);
+        return t;
+    }
+    void update_texture(gfx::Texture* t, int mip, const void* data, size_t) override {
+        if (!t || !data || mip != 0) return;
+        const size_t n = gfx::image_size(t->desc.format, t->desc.width, t->desc.height);
+        const auto* p = static_cast<const uint8_t*>(data);
+        uploaded.emplace_back(p, p + n);
+    }
+    void generate_mips(gfx::Texture*) override {}
+    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind, size_t, const void*, gfx::BufferUsage) override {
+        return nullptr;
+    }
+    bool update_buffer(gfx::Buffer*, const void*, size_t) override { return false; }
+    bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return false; }
+    uint64_t insert_fence() override { return 1; }
+    bool fence_done(uint64_t) override { return true; }
+    std::unique_ptr<gfx::Program> create_program(gfx::Stage, const void*, size_t, const gfx::ProgramLayout*) override {
+        return nullptr;
+    }
+    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+    void target_size(int& w, int& h) const override { w = 64; h = 64; }
+    void set_viewport(const gfx::Viewport&) override {}
+    void set_scissor(const gfx::Viewport&) override {}
+    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+    void set_constants(gfx::Stage, int, const void*, size_t) override {}
+    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+    void draw(const gfx::DrawCall&) override {}
+    void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+    void resize(int, int) override {}
+    void present(int) override {}
+    bool pump_events() override { return true; }
+    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+};
+
+// Builds a deterministic P4 or P8 payload and its ground-truth RGBA8 pixels for w x h.
+void make_paletted_case(gfx::Format fmt, int w, int h, std::vector<uint8_t>& payload, std::vector<uint8_t>& want_rgba) {
+    const int ncolors = fmt == gfx::Format::P4 ? 16 : 256;
+    const size_t pal_bytes = size_t(ncolors) * 4;
+    const size_t row_bytes = gfx::row_pitch(fmt, w);
+    payload.assign(pal_bytes + row_bytes * size_t(h), 0);
+    for (int i = 0; i < ncolors; i++) {
+        payload[size_t(i) * 4 + 0] = uint8_t((i * 37 + 11) & 0xFF);
+        payload[size_t(i) * 4 + 1] = uint8_t((i * 73 + 29) & 0xFF);
+        payload[size_t(i) * 4 + 2] = uint8_t((i * 151 + 53) & 0xFF);
+        payload[size_t(i) * 4 + 3] = uint8_t(i == 0 ? 0 : ((i * 19 + 127) & 0xFF));
+    }
+    want_rgba.resize(size_t(w) * size_t(h) * 4);
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            const uint8_t idx = uint8_t((x * 3 + y * 5 + (x & 1) * 7) % ncolors);
+            std::memcpy(&want_rgba[(size_t(y) * size_t(w) + size_t(x)) * 4], &payload[size_t(idx) * 4], 4);
+            if (fmt == gfx::Format::P8) {
+                payload[pal_bytes + size_t(y) * row_bytes + size_t(x)] = idx;
+            } else {
+                uint8_t& b = payload[pal_bytes + size_t(y) * row_bytes + size_t(x >> 1)];
+                if (x & 1) b |= uint8_t(idx << 4);
+                else b |= uint8_t(idx & 0x0Fu);
+            }
+        }
+    }
+}
+
+// Writes a v3 substitution pack with one P4_ABGR (15x7) and one P8_ABGR (17x9) texture.
+std::string write_paletted_pack(const fs::path& dir, const std::vector<uint8_t>& p4_payload,
+                                const std::vector<uint8_t>& p8_payload) {
+    fs::create_directories(dir);
+    std::vector<uint8_t> container;
+    container.insert(container.end(), p4_payload.begin(), p4_payload.end());
+    container.insert(container.end(), p8_payload.begin(), p8_payload.end());
+    uint8_t own[32];
+    sha256(kOwn.data(), kOwn.size(), own);
+    struct T {
+        int64_t id;
+        const char* name;
+        uint8_t fmt;
+        uint16_t sw, sh;
+        uint64_t off, size;
+    };
+    const T ts[] = {
+        {10, "p4_odd", texture_subst::kP4_ABGR, 15, 7, 0, p4_payload.size()},
+        {11, "p8_odd", texture_subst::kP8_ABGR, 17, 9, p4_payload.size(), p8_payload.size()},
+    };
+    W w;
+    w.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+    w.le(1, 4);
+    w.le(0, 4);
+    w.str("paletted build");
+    w.le(1, 4);
+    w.le(2, 4);
+    w.le(2, 4);
+    w.str("textures.bin");
+    w.le(container.size(), 8);
+    w.str("sharedassets0.assets");
+    w.str("sharedassets0.assets.resS");
+    for (const T& t : ts) {
+        w.le(0, 4);
+        w.le(uint64_t(t.id), 8);
+        w.str(t.name);
+        w.le(t.sw, 4);
+        w.le(t.sh, 4);
+        w.le(4, 4);
+        w.le(1, 4);
+        w.le(uint32_t(t.sw) * t.sh * 4, 4);
+        w.le(texture_subst::kStream, 1);
+        w.le(0, 1);
+        w.le(0, 2);
+        w.le(1, 4);
+        w.le(uint64_t(t.id) * 100, 8);
+        w.le(kOwn.size(), 8);
+        w.raw(own, 32);
+        w.le(t.fmt, 1);
+        w.le(texture_subst::kCodecNone, 1);
+        w.le(1, 1);
+        w.le(0, 1);
+        w.le(t.sw, 2);
+        w.le(t.sh, 2);
+        w.le(0, 4);
+        w.le(t.off, 8);
+        w.le(t.size, 8);
+        uint8_t d[32];
+        sha256(container.data() + t.off, size_t(t.size), d);
+        w.raw(d, 32);
+    }
+    std::ofstream(dir / "textures.bin", std::ios::binary)
+        .write(reinterpret_cast<const char*>(container.data()), std::streamsize(container.size()));
+    std::ofstream(dir / "manifest.bin", std::ios::binary)
+        .write(reinterpret_cast<const char*>(w.b.data()), std::streamsize(w.b.size()));
+    uint8_t d[32];
+    sha256(w.b.data(), w.b.size(), d);
+    return hex(d, 32);
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +441,128 @@ int main() {
         r->source_loaded = false;
         r->reinitialize(2, 2, false, 0);  // a script's write detaches the asset
         expect(!r->unload_asset_data() && r->pixels.size() == 16, "UnloadAsset: a texture a script changed keeps it");
+    }
+
+    // Paletted P4_ABGR and P8_ABGR round-trip decode on odd/NPOT/POT dimensions + truncation/bounds rejection.
+    {
+        const int dims[][2] = {{1, 1}, {3, 5}, {15, 7}, {16, 16}, {17, 9}, {256, 256}};
+        for (const auto& dim : dims) {
+            for (gfx::Format fmt : {gfx::Format::P4, gfx::Format::P8}) {
+                std::vector<uint8_t> payload, want, got;
+                make_paletted_case(fmt, dim[0], dim[1], payload, want);
+                expect(payload.size() == gfx::image_size(fmt, dim[0], dim[1]), "paletted payload size matches gfx::image_size");
+                expect(texture_subst::expand_paletted_to_rgba8(fmt, dim[0], dim[1], payload.data(), payload.size(), got) &&
+                           got == want,
+                       "paletted expand_paletted_to_rgba8 exact RGBA8 match");
+                // Truncated payloads (including short palette and 1-byte short indices) must fail cleanly.
+                expect(!texture_subst::expand_paletted_to_rgba8(fmt, dim[0], dim[1], payload.data(), payload.size() - 1, got),
+                       "paletted expand rejects 1-byte truncation");
+                expect(!texture_subst::expand_paletted_to_rgba8(fmt, dim[0], dim[1], payload.data(),
+                                                                gfx::palette_bytes(fmt) - 1, got),
+                       "paletted expand rejects truncated palette");
+            }
+        }
+        // Explicit P4 nibble order check: low nibble (bits 3..0) = even x, high nibble (bits 7..4) = odd x.
+        std::vector<uint8_t> nib(64 + 2, 0);
+        nib[1 * 4 + 0] = 0xAA; nib[1 * 4 + 3] = 0xFF;   // palette[1] = (0xAA, 0, 0, 0xFF)
+        nib[2 * 4 + 1] = 0xBB; nib[2 * 4 + 3] = 0xFF;   // palette[2] = (0, 0xBB, 0, 0xFF)
+        nib[3 * 4 + 2] = 0xCC; nib[3 * 4 + 3] = 0xFF;   // palette[3] = (0, 0, 0xCC, 0xFF)
+        nib[64 + 0] = uint8_t(1 | (2 << 4));             // x=0 -> 1, x=1 -> 2
+        nib[64 + 1] = uint8_t(3 | (15 << 4));            // x=2 -> 3, high nibble unused on w=3
+        std::vector<uint8_t> out;
+        expect(texture_subst::expand_paletted_to_rgba8(gfx::Format::P4, 3, 1, nib.data(), nib.size(), out) &&
+                   out == std::vector<uint8_t>({0xAA, 0, 0, 0xFF, 0, 0xBB, 0, 0xFF, 0, 0, 0xCC, 0xFF}),
+               "P4 nibble order: low nibble=even x, high nibble=odd x, odd-width trailing nibble ignored");
+        expect(!texture_subst::expand_paletted_to_rgba8(gfx::Format::RGBA8, 2, 2, nib.data(), nib.size(), out),
+               "expand_paletted_to_rgba8 rejects non-paletted format");
+        expect(!texture_subst::expand_paletted_to_rgba8(gfx::Format::P4, 0, 2, nib.data(), nib.size(), out),
+               "expand_paletted_to_rgba8 rejects zero width");
+        expect(!texture_subst::expand_paletted_to_rgba8(gfx::Format::P4, 2, 0, nib.data(), nib.size(), out),
+               "expand_paletted_to_rgba8 rejects zero height");
+        expect(!texture_subst::expand_paletted_to_rgba8(gfx::Format::P4, 2, 2, nullptr, 100, out),
+               "expand_paletted_to_rgba8 rejects null source");
+    }
+
+    // Mock device passthrough (GXM-like: texture_supported == true) vs CPU expand (D3D11-like: texture_supported == false).
+    {
+        std::vector<uint8_t> p4_payload, p4_rgba, p8_payload, p8_rgba;
+        make_paletted_case(gfx::Format::P4, 15, 7, p4_payload, p4_rgba);
+        make_paletted_case(gfx::Format::P8, 17, 9, p8_payload, p8_rgba);
+        const fs::path pdata = root / "Paletted_Data";
+        fs::create_directories(pdata);
+        const std::string pdigest = write_paletted_pack(pdata / "radical-textures", p4_payload, p8_payload);
+        write_text(pdata / texture_subst::kRequiredName, pdigest);
+        expect(texture_subst::open_for_data(pdata.generic_string(), ""), "paletted pack opens");
+
+        auto make_asset = [](int64_t id, const char* name, int w, int h) {
+            serialize::unity::Texture2D a = asset(id, name);
+            a.width = w;
+            a.height = h;
+            a.complete_image_size = uint32_t(w) * uint32_t(h) * 4;
+            return a;
+        };
+
+        // 1. GXM-like device: receives raw Format::P4 / Format::P8 payload directly (zero CPU decode).
+        MockPalettedDevice gxm_like;
+        gxm_like.support_paletted = true;
+        render::set_device_for_test(&gxm_like);
+        {
+            auto* t4 = new Texture2D();
+            t4->width = 15;
+            t4->height = 7;
+            expect(texture_subst::load(*t4, "sharedassets0.assets", 10, make_asset(10, "p4_odd", 15, 7), nullptr) ==
+                       Load::Loaded,
+                   "GXM-like: P4 loads from pack");
+            expect(t4->pixel_format == gfx::Format::P4 && t4->pixels == p4_payload,
+                   "GXM-like: P4 stays raw paletted payload (zero CPU decode)");
+            expect(t4->gpu() != nullptr && gxm_like.created.size() == 1 &&
+                       gxm_like.created[0].format == gfx::Format::P4 && gxm_like.uploaded[0] == p4_payload,
+                   "GXM-like: P4 uploads raw [palette | indices] to device");
+
+            auto* t8 = new Texture2D();
+            t8->width = 17;
+            t8->height = 9;
+            expect(texture_subst::load(*t8, "sharedassets0.assets", 11, make_asset(11, "p8_odd", 17, 9), nullptr) ==
+                       Load::Loaded,
+                   "GXM-like: P8 loads from pack");
+            expect(t8->pixel_format == gfx::Format::P8 && t8->pixels == p8_payload,
+                   "GXM-like: P8 stays raw paletted payload (zero CPU decode)");
+            expect(t8->gpu() != nullptr && gxm_like.created.size() == 2 &&
+                       gxm_like.created[1].format == gfx::Format::P8 && gxm_like.uploaded[1] == p8_payload,
+                   "GXM-like: P8 uploads raw [palette | indices] to device");
+        }
+
+        // 2. D3D11-like device: expands P4 and P8 to RGBA8 on CPU at load time.
+        MockPalettedDevice d3d_like;
+        d3d_like.support_paletted = false;
+        render::set_device_for_test(&d3d_like);
+        {
+            auto* t4 = new Texture2D();
+            t4->width = 15;
+            t4->height = 7;
+            expect(texture_subst::load(*t4, "sharedassets0.assets", 10, make_asset(10, "p4_odd", 15, 7), nullptr) ==
+                       Load::Loaded,
+                   "D3D11-like: P4 loads from pack");
+            expect(t4->pixel_format == gfx::Format::RGBA8 && t4->pixels == p4_rgba,
+                   "D3D11-like: P4 expands to exact RGBA8 pixels");
+            expect(t4->gpu() != nullptr && d3d_like.created.size() == 1 &&
+                       d3d_like.created[0].format == gfx::Format::RGBA8 && d3d_like.uploaded[0] == p4_rgba,
+                   "D3D11-like: P4 uploads expanded RGBA8 to device");
+
+            auto* t8 = new Texture2D();
+            t8->width = 17;
+            t8->height = 9;
+            expect(texture_subst::load(*t8, "sharedassets0.assets", 11, make_asset(11, "p8_odd", 17, 9), nullptr) ==
+                       Load::Loaded,
+                   "D3D11-like: P8 loads from pack");
+            expect(t8->pixel_format == gfx::Format::RGBA8 && t8->pixels == p8_rgba,
+                   "D3D11-like: P8 expands to exact RGBA8 pixels");
+            expect(t8->gpu() != nullptr && d3d_like.created.size() == 2 &&
+                       d3d_like.created[1].format == gfx::Format::RGBA8 && d3d_like.uploaded[1] == p8_rgba,
+                   "D3D11-like: P8 uploads expanded RGBA8 to device");
+        }
+        render::set_device_for_test(nullptr);
+        texture_subst::close();
     }
 
     if (g_failed) return 1;
