@@ -4528,6 +4528,125 @@ void forget_mesh_in_ui(const Mesh* m) {
     }
 }
 
+void forget_assets_in_ui(const std::vector<const Texture*>& textures, const std::vector<const Material*>& materials,
+                         const std::vector<const Mesh*>& meshes) {
+    if (textures.empty() && materials.empty() && meshes.empty()) return;
+    auto in_sorted = [](const auto& sorted, auto* p) {
+        if (!p || sorted.empty()) return false;
+        const std::less<decltype(p)> lt;
+        return !lt(p, sorted.front()) && !lt(sorted.back(), p) && std::binary_search(sorted.begin(), sorted.end(), p);
+    };
+    auto tex_gone = [&](const Texture* t) { return in_sorted(textures, t); };
+    auto mat_gone = [&](const Material* m) { return in_sorted(materials, m); };
+    auto mesh_gone = [&](const Mesh* m) { return in_sorted(meshes, m); };
+
+    auto draws_hit = [&](const std::vector<CanvasDrawCache::CachedDraw>& draws) {
+        for (const auto& d : draws) {
+            if (!materials.empty() && (mat_gone(d.mat) || mat_gone(d.binding.mat))) return true;
+            if (!textures.empty()) {
+                if (tex_gone(d.main_tex) || tex_gone(d.alpha_tex)) return true;
+                for (const auto& st : d.secondary_textures)
+                    if (tex_gone(st.texture)) return true;
+                for (const auto& ts : d.binding.textures)
+                    if (tex_gone(ts.tex)) return true;
+                for (const auto& td : d.binding.texel_deps)
+                    if (tex_gone(td.tex)) return true;
+                for (const auto& gd : d.binding.global_deps)
+                    if (gd.present && gd.value.type() == PropValue::Type::Texture && tex_gone(gd.value.texture()))
+                        return true;
+            }
+        }
+        return false;
+    };
+    auto cache_hit = [&](const CanvasDrawCache& cache) {
+        if (!materials.empty()) {
+            for (const auto& wm : cache.materials)
+                if (mat_gone(wm.mat)) return true;
+            for (const auto& wr : cache.renderers)
+                if (mat_gone(wr.mat0)) return true;
+            for (const auto& cold : cache.cold_renderers) {
+                for (const Material* em : cold.extra_mats)
+                    if (mat_gone(em)) return true;
+                for (const Material* pm : cold.pop_mats)
+                    if (mat_gone(pm)) return true;
+            }
+        }
+        if (!textures.empty()) {
+            for (const auto& wm : cache.materials)
+                if (tex_gone(wm.main_tex)) return true;
+            for (const auto& wr : cache.renderers)
+                if (tex_gone(wr.texture) || tex_gone(wr.alpha_texture)) return true;
+            for (const auto& cold : cache.cold_renderers)
+                for (const auto& st : cold.sec_textures)
+                    if (tex_gone(st.texture)) return true;
+        }
+        return draws_hit(cache.draws);
+    };
+
+    if (!textures.empty() || !materials.empty()) {
+        if (!g_overlay_composites.empty()) {
+            g_overlay_composites.erase(
+                std::remove_if(g_overlay_composites.begin(), g_overlay_composites.end(),
+                               [&](const std::unique_ptr<OverlayCompositeEntry>& e) {
+                                   return !e || draws_hit(e->draws);
+                               }),
+                g_overlay_composites.end());
+        }
+        for (Canvas* c : g_cached_canvases) {
+            if (!c || !c->draw_cache) continue;
+            CanvasDrawCache& dc = *c->draw_cache;
+            if (cache_hit(dc)) {
+                if (dc.building) dc.build_incomplete = true;
+                else dc.clear();
+            }
+        }
+    }
+    if (!materials.empty()) {
+        for (DefaultMaterial* d : {&g_default_ui, &g_default_ui_etc1})
+            if (mat_gone(d->m)) *d = DefaultMaterial{};
+    }
+    for (Object* o : objects_of_class_raw(ClassID::CanvasRenderer)) {
+        auto* cr = static_cast<CanvasRenderer*>(o);
+        if (!cr->data_) continue;
+        bool touched = false;
+        if (!textures.empty()) {
+            if (tex_gone(cr->data_->texture)) {
+                cr->data_->texture = nullptr;
+                touched = true;
+            }
+            if (tex_gone(cr->data_->alpha_texture)) {
+                cr->data_->alpha_texture = nullptr;
+                touched = true;
+            }
+            for (auto& st : cr->data_->secondary_textures) {
+                if (tex_gone(st.texture)) {
+                    st.texture = nullptr;
+                    touched = true;
+                }
+            }
+        }
+        if (!materials.empty()) {
+            for (Material*& slot : cr->data_->materials) {
+                if (mat_gone(slot)) {
+                    slot = nullptr;
+                    touched = true;
+                }
+            }
+            for (Material*& slot : cr->data_->pop_materials) {
+                if (mat_gone(slot)) {
+                    slot = nullptr;
+                    touched = true;
+                }
+            }
+        }
+        if (!meshes.empty() && mesh_gone(cr->data_->source_mesh)) {
+            cr->data_->source_mesh = nullptr;
+            cr->data_->mesh_data.source_mesh_rev = 0;
+        }
+        if (touched && cr->game_object) on_ui_structure_changed_for_go(cr->game_object);
+    }
+}
+
 void forget_camera_in_ui(const Camera* c) {
     if (!c) return;
     for (Object* o : objects_of_class_raw(ClassID::Canvas)) {

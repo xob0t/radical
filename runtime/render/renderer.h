@@ -166,6 +166,7 @@ size_t idle_temporary_color_bytes();
 // Test-only override for the idle temporary RT color-byte budget (0 restores platform default).
 void set_temp_rt_budget_for_test(size_t bytes);
 void forget_texture_in_renderer(Texture* t);
+void forget_textures_in_renderer(const std::vector<const Texture*>& sorted);
 // Whether `t` is referenced by a pending PreparedPass or unsubmitted draw batch (so memory
 // reclaim must not destroy it before submission).
 bool texture_pending_draw(const gfx::Texture* t);

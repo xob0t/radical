@@ -3322,14 +3322,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         t_stage = now;
     };
 
-    // Collect standalone object ids still owned by currently loaded scenes so they stay rooted until their scene unloads.
-    std::unordered_set<int32_t> loaded_scene_standalones;
-    for (const SceneRecord& s : g_scenes) {
-        if (auto it = g_scene_standalone_ids.find(s.handle); it != g_scene_standalone_ids.end()) {
-            loaded_scene_standalones.insert(it->second.begin(), it->second.end());
-        }
-    }
-
     // Snapshot all live objects once and classify into unconditional roots vs unload candidates.
     std::vector<Object*> all;
     {
@@ -3359,19 +3351,9 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         alive_set.reserve(all.size());
         for (Object* o : all) live_set.insert(o);
     }
-    auto in_snapshot = [&](const Object* target) {
-        return slot_marks ? target->slot < slot_end && by_slot[target->slot] == target : live_set.count(target) != 0;
-    };
-    auto is_alive = [&](const Object* o) {
-        return slot_marks ? in_snapshot(o) && alive_mark[o->slot] != 0 : alive_set.count(o) != 0;
-    };
-    // Marks `target` alive; false when it was already (or isn't in the snapshot).
-    auto set_alive = [&](const Object* target) {
-        if (!slot_marks) return alive_set.insert(target).second;
-        uint8_t& m = alive_mark[target->slot];
-        if (m) return false;
-        m = 1;
-        return true;
+    // For objects already known to belong to `all` (e.g. `candidates`), skip the `by_slot` identity load.
+    auto is_snapshot_alive = [&](const Object* o) {
+        return slot_marks ? alive_mark[o->slot] != 0 : alive_set.count(o) != 0;
     };
 
     std::vector<Object*> candidates;
@@ -3381,12 +3363,33 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
 
     auto mark_alive = [&](Object* target) {
         if (!target || target->destroying || target->destroyed) return;
-        if (!in_snapshot(target)) return;
-        if (set_alive(target)) work.push_back(target);
+        if (slot_marks) {
+            const uint32_t s = target->slot;
+            if (s >= slot_end) return;
+            uint8_t& m = alive_mark[s];
+            if (m) return;  // already marked (no object is retired before Pass 4, so a live marked slot is this target)
+            if (by_slot[s] != target) return;
+            m = 1;
+            work.push_back(target);
+        } else {
+            if (live_set.count(target) == 0) return;
+            if (alive_set.insert(target).second) work.push_back(target);
+        }
     };
+
+    // Standalone objects still owned by currently loaded scenes stay rooted until their scene unloads.
+    // Pre-mark them via find_object() rather than hashing every live object against an unordered_set.
+    for (const SceneRecord& s : g_scenes) {
+        if (auto it = g_scene_standalone_ids.find(s.handle); it != g_scene_standalone_ids.end()) {
+            for (int32_t id : it->second) {
+                if (Object* so = find_object(id)) mark_alive(so);
+            }
+        }
+    }
 
     render::RenderTexture* active_rt = render::active_target();
     for (Object* o : all) {
+        if (is_snapshot_alive(o)) continue;  // already rooted (e.g. loaded scene standalone)
         bool is_root = false;
         if ((o->hide_flags & kDontUnloadUnusedAsset) != 0) {
             is_root = true;
@@ -3395,8 +3398,6 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         } else if (o->class_id == ClassID::Shader || o->class_id == ClassID::MonoScript) {
             is_root = true;
         } else if (o == active_rt) {
-            is_root = true;
-        } else if (loaded_scene_standalones.count(o->instance_id) != 0) {
             is_root = true;
         } else if (o->class_id == ClassID::GameObject) {
             is_root = !o->persistent_asset;
@@ -3408,7 +3409,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
                 is_root = true;
             } else if (!go && !o->persistent_asset && !o->from_scene_file) {
                 is_root = true;
-            } else if (o->class_id == ClassID::MonoBehaviour && !assets::handle_of(o)) {
+            } else if (o->class_id == ClassID::MonoBehaviour && !assets::has_handle(o)) {
                 // Runtime-added MonoBehaviour on a prefab cannot be re-deserialized if its wrapper were collected.
                 is_root = true;
             }
@@ -3417,7 +3418,12 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         }
 
         if (is_root) {
-            mark_alive(o);
+            if (slot_marks) {
+                alive_mark[o->slot] = 1;
+                work.push_back(o);
+            } else if (alive_set.insert(o).second) {
+                work.push_back(o);
+            }
         } else {
             candidates.push_back(o);
         }
@@ -3447,20 +3453,25 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         for (Object* q : queued_objs) mark_alive(q);
     }
 
+    assets::ManagedRefScanSession ref_scan_session;
     auto drain_work = [&]() {
         auto visit_fn = [](Object* target, void* ctx) { (*static_cast<decltype(mark_alive)*>(ctx))(target); };
-        while (!work.empty()) {
-            Object* o = work.back();
-            work.pop_back();
-            for_each_native_ref(o, mark_alive);
-            if (o->class_id == ClassID::MonoBehaviour) {
-                auto* mb = static_cast<MonoBehaviour*>(o);
-                if (Il2CppObject* w = managed::bound_wrapper(mb)) {
-                    if (Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire)) {
-                        assets::for_each_managed_object_ref(w, k, visit_fn, &mark_alive);
+        for (;;) {
+            while (!work.empty()) {
+                Object* o = work.back();
+                work.pop_back();
+                for_each_native_ref(o, mark_alive);
+                if (o->class_id == ClassID::MonoBehaviour) {
+                    auto* mb = static_cast<MonoBehaviour*>(o);
+                    if (Il2CppObject* w = managed::bound_wrapper(mb)) {
+                        if (Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire)) {
+                            ref_scan_session.scan(w, k, visit_fn, &mark_alive);
+                        }
                     }
                 }
             }
+            ref_scan_session.flush(visit_fn, &mark_alive);
+            if (work.empty()) break;
         }
     };
 
@@ -3487,7 +3498,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         };
         std::unordered_map<GameObject*, PrefabWrapInfo> prefab_wraps;
         for (Object* o : candidates) {
-            if (is_alive(o) || !managed::has_wrapper(o)) continue;
+            if (is_snapshot_alive(o) || !managed::has_wrapper(o)) continue;
             GameObject* go = nullptr;
             if (o->class_id == ClassID::GameObject && o->persistent_asset) {
                 go = static_cast<GameObject*>(o);
@@ -3519,7 +3530,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     // Pass 2: GC weak-handle liveness probe for remaining wrapped candidates.
     std::vector<Object*> wrapped_candidates;
     for (Object* o : candidates) {
-        if (is_alive(o)) continue;
+        if (is_snapshot_alive(o)) continue;
         if (managed::has_wrapper(o)) {
             wrapped_candidates.push_back(o);
         }
@@ -3549,7 +3560,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
     std::vector<Object*> dead;
     dead.reserve(candidates.size());
     for (Object* o : candidates) {
-        if (!is_alive(o)) {
+        if (!is_snapshot_alive(o)) {
             dead.push_back(o);
         } else {
             stats.kept++;
@@ -3560,11 +3571,14 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         std::stable_sort(dead.begin(), dead.end(),
                          [](const Object* a, const Object* b) { return unload_retire_tier(a) < unload_retire_tier(b); });
         assets::forget_objects_batch(dead);
-        // The retired sprites' references are dropped in one sweep of the renderers after the loop, not one sweep per
-        // sprite (render/sprite.h). RADICAL_UNLOAD_BATCH_FORGET=0: one per sprite, for A/B runs.
+        // References to retired Textures, Materials, Meshes, Sprites, AnimationClips, RuntimeAnimatorControllers, and
+        // AudioClips are dropped in one sweep per subsystem after the loop instead of one sweep per retired asset.
+        // RADICAL_UNLOAD_BATCH_FORGET=0: one sweep per retired asset, for A/B runs.
         static const bool batch_forget = env_switch("RADICAL_UNLOAD_BATCH_FORGET", true);
         {
-        render::SpriteForgetBatch forget_batch(batch_forget);
+        render::RenderForgetBatch render_forget_batch(batch_forget);
+        AnimationForgetBatch anim_forget_batch(batch_forget);
+        audio::ClipForgetBatch audio_forget_batch(batch_forget);
         for (Object* o : dead) {
             if (o->destroying || o->destroyed) continue;
             stats.unloaded++;
@@ -3600,7 +3614,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             }
             retire_object(o);
         }
-        }  // forget_batch: one sweep for the retired sprites
+        }  // forget batches: one sweep across renderers/UI/materials/animators/audio for all retired assets
         if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
 

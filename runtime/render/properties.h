@@ -128,6 +128,8 @@ public:
     uint64_t layout_version() const { return layout_version_; }
     // Drops references to a texture being destroyed.
     void forget_texture(const Texture* t);
+    // Drops references to any texture in `sorted` (ascending pointers).
+    void forget_textures(const std::vector<const Texture*>& sorted);
     const std::vector<std::pair<int32_t, PropValue>>& all() const { return props_; }
 
 private:

@@ -504,4 +504,10 @@ void forget_texture_in_property_blocks(const Texture* t) {
     std::lock_guard<platform::Mutex> lock(g_blocks_lock);
     for (MaterialPropertyBlock* b : blocks()) b->props.forget_texture(t);
 }
+
+void forget_textures_in_property_blocks(const std::vector<const Texture*>& sorted) {
+    if (sorted.empty()) return;
+    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
+    for (MaterialPropertyBlock* b : blocks()) b->props.forget_textures(sorted);
+}
 }  // namespace radical::render

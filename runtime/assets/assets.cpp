@@ -385,6 +385,7 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     } else {
         std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         g_origin.insert_or_assign(o, h);
+        o->has_asset_origin = true;
     }
     if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
     int32_t persistent_id = 0;
@@ -665,7 +666,7 @@ Il2CppObject* managed(Object* o) {
 
 ser::ObjectHandle handle_of(const Object* o) {
     if (!o) return {};
-    {
+    if (o->has_asset_origin) {
         std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         if (ser::ObjectHandle h = g_origin.find(o)) return h;
     }
@@ -676,6 +677,15 @@ ser::ObjectHandle handle_of(const Object* o) {
     return {};
 }
 
+bool has_handle(const Object* o) {
+    if (!o) return false;
+    if (o->has_asset_origin) return true;
+    for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+        if (s->origins.find(o) != s->origins.end()) return true;
+    }
+    return false;
+}
+
 bool from_scene(const Object* o) {
     return o && o->from_scene_file;
 }
@@ -684,9 +694,10 @@ void forget_object(const Object* o) {
     if (!o) return;
     ser::ObjectHandle h;
     bool in_global = false;
-    {
+    if (o->has_asset_origin) {
         std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         in_global = g_origin.erase(o, h);
+        const_cast<Object*>(o)->has_asset_origin = false;
     }
     if (in_global && h) {
         if (o->persistent_asset && o->instance_id > 0)
@@ -713,38 +724,63 @@ void forget_object(const Object* o) {
 
 void forget_objects_batch(const std::vector<Object*>& objs) {
     if (objs.empty()) return;
-    std::unordered_set<const Object*> drop_from_loaded;
-    drop_from_loaded.reserve(objs.size());
-    for (const Object* o : objs) {
-        if (!o) continue;
-        ser::ObjectHandle h;
-        bool in_global = false;
-        {
-            std::lock_guard<platform::Mutex> lock(g_origin_mutex);
-            in_global = g_origin.erase(o, h);
+    struct GlobalErased {
+        const Object* obj;
+        ser::ObjectHandle handle;
+    };
+    std::vector<GlobalErased> erased_global;
+    erased_global.reserve(objs.size());
+    std::vector<const Object*> drop_list;
+    drop_list.reserve(objs.size());
+    uint32_t max_slot = 0;
+
+    {
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
+        for (Object* o : objs) {
+            if (!o) continue;
+            bool in_global = false;
+            if (o->has_asset_origin) {
+                ser::ObjectHandle h;
+                in_global = g_origin.erase(o, h);
+                o->has_asset_origin = false;
+                if (in_global && h) erased_global.push_back({o, h});
+            }
+            if (in_global || o->class_id == ClassID::TextAsset) {
+                drop_list.push_back(o);
+                if (o->slot >= max_slot) max_slot = o->slot + 1;
+            }
         }
-        if (in_global && h) {
-            if (o->persistent_asset && o->instance_id > 0)
-                g_retired_persistent_ids[{h.file, h.info->path_id}] = o->instance_id;
-            g_cache.erase_if_matches(h.file, h.info->path_id, o);
-        }
-        for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
-            auto oit = s->origins.find(o);
-            if (oit != s->origins.end()) {
-                const ser::ObjectHandle sh = oit->second;
-                s->origins.erase(oit);
-                if (sh) {
-                    auto sit = s->entries.find(sh.info->path_id);
-                    if (sit != s->entries.end() && sit->second.object == o) s->entries.erase(sit);
+    }
+
+    for (const GlobalErased& e : erased_global) {
+        if (e.obj->persistent_asset && e.obj->instance_id > 0)
+            g_retired_persistent_ids[{e.handle.file, e.handle.info->path_id}] = e.obj->instance_id;
+        g_cache.erase_if_matches(e.handle.file, e.handle.info->path_id, e.obj);
+    }
+    if (g_scene_load) {
+        for (const Object* o : objs) {
+            if (!o) continue;
+            for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
+                auto oit = s->origins.find(o);
+                if (oit != s->origins.end()) {
+                    const ser::ObjectHandle sh = oit->second;
+                    s->origins.erase(oit);
+                    if (sh) {
+                        auto sit = s->entries.find(sh.info->path_id);
+                        if (sit != s->entries.end() && sit->second.object == o) s->entries.erase(sit);
+                    }
                 }
             }
         }
-        if (in_global || o->class_id == ClassID::TextAsset) drop_from_loaded.insert(o);
-        forget_scene_metadata(o);
     }
-    if (!drop_from_loaded.empty()) {
+    for (const Object* o : objs) {
+        if (o) forget_scene_metadata(o);
+    }
+    if (!drop_list.empty()) {
+        std::vector<uint8_t> drop_slot(max_slot, 0);
+        for (const Object* o : drop_list) drop_slot[o->slot] = 1;
         g_loaded.erase(std::remove_if(g_loaded.begin(), g_loaded.end(),
-                                      [&](Object* o) { return drop_from_loaded.count(o) != 0; }),
+                                      [&](Object* o) { return o && o->slot < drop_slot.size() && drop_slot[o->slot] != 0; }),
                        g_loaded.end());
     }
 }
@@ -757,10 +793,12 @@ void replace_object(const Object* old_obj, Object* new_obj) {
     new_obj->asset_finished = old_obj->asset_finished;
     ser::ObjectHandle h;
     bool in_global = false;
-    {
+    if (old_obj->has_asset_origin) {
         std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         if (g_origin.erase(old_obj, h)) {
+            const_cast<Object*>(old_obj)->has_asset_origin = false;
             g_origin.insert_or_assign(new_obj, h);
+            new_obj->has_asset_origin = true;
             in_global = true;
         }
     }

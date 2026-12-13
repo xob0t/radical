@@ -1929,6 +1929,24 @@ void forget_texture_in_renderer(Texture* t) {
     }
 }
 
+void forget_textures_in_renderer(const std::vector<const Texture*>& sorted) {
+    if (sorted.empty()) return;
+    const Texture* lo = sorted.front();
+    const Texture* hi = sorted.back();
+    const std::less<const Texture*> lt;
+    auto gone = [&](const Texture* t) {
+        return t && !lt(t, lo) && !lt(hi, t) && std::binary_search(sorted.begin(), sorted.end(), t);
+    };
+    g_pass.props.forget_textures(sorted);
+    for (Queued& q : g_queue) {
+        if (q.has_props) q.props.forget_textures(sorted);
+        if (gone(q.quad_stand_in)) q.quad_stand_in = nullptr;
+    }
+    for (StagedQuad& sq : g_staged_quads) {
+        if (gone(sq.q.texture)) sq.q.texture = nullptr;
+    }
+}
+
 bool texture_pending_draw(const gfx::Texture* t) {
     if (!t) return false;
     for (const PreparedPass* pp : g_pending_passes) {

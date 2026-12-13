@@ -30,11 +30,14 @@
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
+#include "assets/managed_fields.h"
+#include "audio/audio.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #include "player/player.h"
+#include "render/camera.h"
 #include "render/formats.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -1153,6 +1156,692 @@ int main() {
         player::unload_unused_assets("test-single-shared-cleanup");
         expect(find_object(shared_tex_id) == nullptr && find_object(shared_so_id) == nullptr,
                "shared assets unload once SceneNew is unloaded");
+    }
+
+    // 10. Batch-forget cleanup (RenderForgetBatch, AnimationForgetBatch, audio::ClipForgetBatch) + assets::has_handle
+    //     + resolve_live_object_ptrs: retiring Textures, RenderTextures, Materials, Meshes, Sprites, AnimationClips,
+    //     RuntimeAnimatorControllers, and AudioClips in a batch clears every reference in every surviving holder with
+    //     zero dangling pointers.
+    {
+        auto* tex1 = new render::Texture2D();
+        auto* tex2 = new render::Texture2D();
+        auto* tex_keep = new render::Texture2D();
+        auto* rt1 = new render::RenderTexture();
+        auto* mat1 = new render::Material();
+        auto* mat_keep = new render::Material();
+        auto* mesh1 = new render::Mesh();
+        auto* mesh_keep = new render::Mesh();
+        auto* sp1 = new render::Sprite();
+        auto* sp_keep = new render::Sprite();
+        auto* clip1 = new AnimationClip();
+        auto* clip_keep = new AnimationClip();
+        auto* ctrl1 = new RuntimeAnimatorController(ClassID::AnimatorController);
+        auto* ctrl_keep = new RuntimeAnimatorController(ClassID::AnimatorController);
+        auto* ov_keep = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+        auto* aclip1 = new AudioClip();
+        auto* aclip_keep = new AudioClip();
+
+        // Surviving holders pointing at both dying and kept assets.
+        const int32_t prop_main = render::property_id("_MainTex");
+        const int32_t prop_aux = render::property_id("_AuxTex");
+        mat_keep->props.set_texture(prop_main, tex1);
+        mat_keep->props.set_texture(prop_aux, tex_keep);
+        render::global_properties().set_texture(prop_main, tex2);
+        render::MaterialPropertyBlock* mpb = render::create_property_block_for_test();
+        mpb->props.set_texture(prop_main, tex1);
+        mpb->props.set_texture(prop_aux, tex_keep);
+
+        auto* cam = new Camera();
+        cam->target_texture = rt1;
+
+        sp_keep->texture = tex1;
+        sp_keep->alpha_texture = tex2;
+        sp_keep->secondary_textures.push_back({"_Sec", tex1});
+        sp_keep->secondary_textures.push_back({"_SecKeep", tex_keep});
+
+        auto* sr = new render::SpriteRenderer();
+        sr->sprite = sp1;
+        sr->set_shared_material(0, mat1);
+        sr->set_shared_material(1, mat_keep);
+        sr->edit_property_block().set_texture(prop_main, tex2);
+
+        auto* sm = new render::SpriteMask();
+        sm->sprite = sp1;
+        sm->set_shared_material(0, mat1);
+
+        auto* ss = new render::SpriteShapeRenderer();
+        ss->sprites = {sp1, sp_keep};
+        ss->fill_texture = tex2;
+        ss->set_shared_material(0, mat1);
+
+        auto* mf = new render::MeshFilter();
+        mf->shared_mesh = mesh1;
+        mf->instanced_mesh = mesh_keep;
+
+        auto* cr = new render::CanvasRenderer();
+        {
+            auto& d = cr->ensure_data();
+            d.texture = tex1;
+            d.alpha_texture = tex2;
+            d.secondary_textures = {{"_Sec", tex1}, {"_SecKeep", tex_keep}};
+            d.materials = {mat1, mat_keep};
+            d.pop_materials = {mat1};
+            d.source_mesh = mesh1;
+        }
+
+        auto* tm = new render::Tilemap();
+        tm->sprites = {sp1, sp_keep};
+
+        ctrl_keep->clips = {clip1, clip_keep};
+        ov_keep->base_controller = ctrl1;
+        ov_keep->overrides = {{clip1, clip_keep}, {clip_keep, clip_keep}};
+
+        auto* anim = new Animator();
+        anim->controller = ctrl1;
+
+        auto* asrc = new audio::AudioSourceComponent();
+        asrc->clip = aclip1;
+
+        // Exercise assets::has_handle + forget_objects_batch on persistent assets.
+        serialize::SerializedFile* sf = assets::db().file("sharedassets0.assets");
+        auto* origin_probe = new render::Texture2D();
+        origin_probe->name = "OriginProbe";
+        expect(!assets::has_handle(origin_probe), "fresh runtime object has_handle() is false");
+        assets::adopt(assets::db().find(sf, 100), origin_probe);
+        expect(assets::has_handle(origin_probe) && bool(assets::handle_of(origin_probe)),
+               "adopted object has_handle() is true");
+        assets::forget_objects_batch({origin_probe});
+        expect(!assets::has_handle(origin_probe) && !assets::handle_of(origin_probe),
+               "forget_objects_batch clears has_handle() and global origin entry");
+
+        // Exercise resolve_live_object_ptrs on live + null + retired pointers.
+        const intptr_t probe_ptrs[3] = {reinterpret_cast<intptr_t>(tex_keep), 0,
+                                        reinterpret_cast<intptr_t>(origin_probe)};
+        retire_object(origin_probe);
+        std::vector<Object*> resolved;
+        resolve_live_object_ptrs(probe_ptrs, 3, resolved);
+        expect(resolved.size() == 1 && resolved[0] == tex_keep,
+               "resolve_live_object_ptrs returns only live non-destroyed objects");
+
+        // Retire all dying assets inside the combined forget batches.
+        {
+            render::RenderForgetBatch rfb(true);
+            AnimationForgetBatch afb(true);
+            audio::ClipForgetBatch cfb(true);
+            retire_object(sp1);
+            retire_object(mat1);
+            retire_object(mesh1);
+            retire_object(tex1);
+            retire_object(tex2);
+            retire_object(rt1);
+            retire_object(clip1);
+            retire_object(ctrl1);
+            retire_object(aclip1);
+        }
+        flush_graveyard();
+
+        const auto* pm_main = mat_keep->props.find(prop_main);
+        const auto* pm_aux = mat_keep->props.find(prop_aux);
+        expect(pm_main && pm_main->texture() == nullptr && pm_aux && pm_aux->texture() == tex_keep,
+               "RenderForgetBatch clears retired Texture from Material::props while keeping live Texture");
+        const auto* gp_main = render::global_properties().find(prop_main);
+        expect(gp_main && gp_main->texture() == nullptr,
+               "RenderForgetBatch clears retired Texture from global_properties");
+        const auto* mpb_main = mpb->props.find(prop_main);
+        const auto* mpb_aux = mpb->props.find(prop_aux);
+        expect(mpb_main && mpb_main->texture() == nullptr && mpb_aux && mpb_aux->texture() == tex_keep,
+               "RenderForgetBatch clears retired Texture from MaterialPropertyBlock");
+        expect(cam->target_texture == nullptr, "RenderForgetBatch clears retired RenderTexture from Camera");
+        expect(sp_keep->texture == nullptr && sp_keep->alpha_texture == nullptr &&
+                   sp_keep->secondary_textures.size() == 2 && sp_keep->secondary_textures[0].texture == nullptr &&
+                   sp_keep->secondary_textures[1].texture == tex_keep,
+               "RenderForgetBatch clears retired Textures from surviving Sprite");
+        const auto* sr_pb = sr->property_block_if_any() ? sr->property_block_if_any()->find(prop_main) : nullptr;
+        expect(sr->sprite == nullptr && sr->shared_material(0) == nullptr && sr->shared_material(1) == mat_keep &&
+                   sr_pb && sr_pb->texture() == nullptr,
+               "RenderForgetBatch clears retired Sprite, Material, and property-block Texture from SpriteRenderer");
+        expect(sm->sprite == nullptr && sm->shared_material(0) == nullptr,
+               "RenderForgetBatch clears retired Sprite and Material from SpriteMask");
+        expect(ss->sprites.size() == 2 && ss->sprites[0] == nullptr && ss->sprites[1] == sp_keep &&
+                   ss->fill_texture == nullptr && ss->shared_material(0) == nullptr,
+               "RenderForgetBatch clears retired Sprite, fill_texture, and Material from SpriteShapeRenderer");
+        expect(mf->shared_mesh == nullptr && mf->instanced_mesh == mesh_keep,
+               "RenderForgetBatch clears retired Mesh from MeshFilter while keeping live Mesh");
+        expect(cr->data() && cr->data()->texture == nullptr && cr->data()->alpha_texture == nullptr &&
+                   cr->data()->secondary_textures.size() == 2 && cr->data()->secondary_textures[0].texture == nullptr &&
+                   cr->data()->secondary_textures[1].texture == tex_keep && cr->data()->materials.size() == 2 &&
+                   cr->data()->materials[0] == nullptr && cr->data()->materials[1] == mat_keep &&
+                   cr->data()->pop_materials.size() == 1 && cr->data()->pop_materials[0] == nullptr &&
+                   cr->data()->source_mesh == nullptr,
+               "RenderForgetBatch clears retired Textures, Materials, and Mesh from CanvasRenderer");
+        expect(tm->sprites.size() == 2 && tm->sprites[0] == nullptr && tm->sprites[1] == sp_keep,
+               "RenderForgetBatch clears retired Sprite from Tilemap");
+        expect(ctrl_keep->clips.size() == 2 && ctrl_keep->clips[0] == nullptr && ctrl_keep->clips[1] == clip_keep &&
+                   ov_keep->base_controller == nullptr && ov_keep->overrides.size() == 1 &&
+                   ov_keep->overrides[0].first == clip_keep && anim->controller == nullptr,
+               "AnimationForgetBatch clears retired AnimationClip and RuntimeAnimatorController from all holders");
+        expect(asrc->clip == nullptr, "audio::ClipForgetBatch clears retired AudioClip from AudioSource");
+
+        render::destroy_property_block_for_test(mpb);
+        render::global_properties().clear();
+        Object* cleanup[] = {asrc, anim, ov_keep, ctrl_keep, clip_keep, aclip_keep, tm, cr, mf, ss, sm, sr, sp_keep,
+                             mesh_keep, mat_keep, cam, tex_keep};
+        for (Object* o : cleanup) retire_object(o);
+        flush_graveyard();
+    }
+
+    // 11. ManagedRefScanSession / RefScanPlan exact parity with legacy RefScanner:
+    //     zero-ref classes, inheritance, 2-level nested structs, sealed & effectively-sealed classes, unsealed base
+    //     holding a polymorphic subclass with ObjectRef, acyclic 1-field wrapper chain, cyclic class with min_depth
+    //     tracking across two MonoBehaviours, arrays/Lists (empty, partial, polymorphic), and >512 batch flush.
+    {
+        struct FCls;
+        struct FType {
+            int type_enum = 0;
+            FCls* klass = nullptr;
+        };
+        struct FField {
+            const char* name = "";
+            const FType* type = nullptr;
+            size_t offset = 0;
+            int flags = kFieldPublic;
+        };
+        struct FCls {
+            const char* ns = "";
+            const char* name = "";
+            FCls* parent = nullptr;
+            FCls* elem = nullptr;
+            int flags = 0;
+            int instance_size = 64;
+            int elem_size = int(sizeof(void*));
+            bool valuetype = false;
+            std::vector<FField> fields{};
+            FType type{};
+            FCls(const char* ns_, const char* name_, FCls* parent_, FCls* elem_, int flags_, int inst_sz,
+                 int elem_sz = int(sizeof(void*)), bool vt = false)
+                : ns(ns_),
+                  name(name_),
+                  parent(parent_),
+                  elem(elem_),
+                  flags(flags_),
+                  instance_size(inst_sz),
+                  elem_size(elem_sz),
+                  valuetype(vt) {}
+        };
+        struct FArray {
+            FCls* klass = nullptr;
+            uintptr_t length = 0;
+            std::vector<uint8_t> data;
+        };
+        struct FObj {
+            FCls* klass = nullptr;
+            std::vector<uint8_t> bytes;
+        };
+
+        static std::vector<FCls*> s_classes;
+        static std::unordered_map<const void*, FCls*> s_obj_cls;
+        static std::unordered_map<const void*, FArray*> s_arr_map;
+        static int s_dom = 1, s_asm = 1, s_img = 1;
+        s_classes.clear();
+        s_obj_cls.clear();
+        s_arr_map.clear();
+
+        auto reg_cls = [&](FCls& c, int type_enum) {
+            c.type = {type_enum, &c};
+            s_classes.push_back(&c);
+        };
+
+        constexpr int kSer = kTypeSerializable;
+        constexpr int kSerSealed = kTypeSerializable | 0x0100;
+
+        static FCls c_sys_obj{"System", "Object", nullptr, nullptr, 0, 16};
+        static FCls c_sys_int{"System", "Int32", &c_sys_obj, nullptr, kSerSealed, 20, 4, true};
+        static FCls c_u_obj{"UnityEngine", "Object", &c_sys_obj, nullptr, 0, 24};
+        static FCls c_u_mb{"UnityEngine", "MonoBehaviour", &c_u_obj, nullptr, 0, 24};
+        static FCls c_u_tex{"UnityEngine", "Texture2D", &c_u_obj, nullptr, 0, 24};
+        static FCls c_u_sf{"UnityEngine", "SerializeField", &c_sys_obj, nullptr, 0, 16};
+        static FCls c_u_sr{"UnityEngine", "SerializeReference", &c_sys_obj, nullptr, 0, 16};
+        static FCls c_u_so{"UnityEngine", "ScriptableObject", &c_u_obj, nullptr, 0, 24};
+        static FCls c_u_cb{"UnityEngine", "ISerializationCallbackReceiver", nullptr, nullptr, 0x20, 16};
+
+        // Zero-ref classes/structs: sealed, effectively-sealed (no subclass in domain), and nested struct.
+        static FCls c_zero_struct{"Game", "ZeroStruct", &c_sys_obj, nullptr, kSerSealed, 24, 8, true};
+        static FCls c_sealed_zero{"Game", "SealedZero", &c_sys_obj, nullptr, kSerSealed, 32};
+        static FCls c_eff_sealed_zero{"Game", "EffSealedZero", &c_sys_obj, nullptr, kSer, 32};
+        static FCls c_zero_mb{"Game", "ZeroMB", &c_u_mb, nullptr, 0, 64};
+
+        // 2-level nested struct containing an ObjectRef (unboxed layout: offset >= 16 header).
+        static FCls c_inner_struct{"Game", "InnerStruct", &c_sys_obj, nullptr, kSerSealed, 24, int(sizeof(void*)), true};
+        static FCls c_outer_struct{"Game", "OuterStruct", &c_sys_obj, nullptr, kSerSealed, 32, int(sizeof(void*)) + 8, true};
+
+        // Unsealed zero-ref base with a derived subclass that DOES hold an ObjectRef!
+        static FCls c_poly_base{"Game", "PolyBase", &c_sys_obj, nullptr, kSer, 32};
+        static FCls c_poly_sub{"Game", "PolySub", &c_poly_base, nullptr, kSer, 40};
+
+        // Acyclic 1-field wrapper chain (like UnityEvent -> PersistentCallGroup -> ArgCache -> ObjectRef).
+        static FCls c_arg_cache{"Game", "ArgCache", &c_sys_obj, nullptr, kSer, 32};
+        static FCls c_call_group{"Game", "CallGroup", &c_sys_obj, nullptr, kSer, 32};
+        static FCls c_event_wrap{"Game", "EventWrap", &c_sys_obj, nullptr, kSer, 32};
+
+        // Cyclic class node (Node -> next: Node, target: Texture2D).
+        static FCls c_cycle_node{"Game", "CycleNode", &c_sys_obj, nullptr, kSer, 40};
+
+        // Arrays & Lists.
+        static FCls c_int_arr{"System", "Int32[]", &c_sys_obj, &c_sys_int, 0, 32, 4};
+        static FCls c_tex_arr{"UnityEngine", "Texture2D[]", &c_sys_obj, &c_u_tex, 0, 32, int(sizeof(void*))};
+        static FCls c_inner_arr{"Game", "InnerStruct[]", &c_sys_obj, &c_inner_struct, 0, 32, int(sizeof(void*))};
+        static FCls c_poly_arr{"Game", "PolyBase[]", &c_sys_obj, &c_poly_base, 0, 32, int(sizeof(void*))};
+        static FCls c_eff_arr{"Game", "EffSealedZero[]", &c_sys_obj, &c_eff_sealed_zero, 0, 32, int(sizeof(void*))};
+        static FCls c_list_tex{"System.Collections.Generic", "List`1", &c_sys_obj, nullptr, 0, 40};
+        static FCls c_list_poly{"System.Collections.Generic", "List`1", &c_sys_obj, nullptr, 0, 40};
+        static FCls c_list_eff{"System.Collections.Generic", "List`1", &c_sys_obj, nullptr, 0, 40};
+
+        // Base & Derived MonoBehaviours.
+        static FCls c_base_mb{"Game", "BaseMB", &c_u_mb, nullptr, 0, 32};
+        static FCls c_derived_mb{"Game", "DerivedMB", &c_base_mb, nullptr, 0, 160};
+        static FCls c_depth_mb{"Game", "DepthMB", &c_u_mb, nullptr, 0, 32};
+
+        reg_cls(c_sys_obj, IL2CPP_TYPE_CLASS);
+        reg_cls(c_sys_int, IL2CPP_TYPE_I4);
+        reg_cls(c_u_obj, IL2CPP_TYPE_CLASS);
+        reg_cls(c_u_mb, IL2CPP_TYPE_CLASS);
+        reg_cls(c_u_tex, IL2CPP_TYPE_CLASS);
+        reg_cls(c_u_sf, IL2CPP_TYPE_CLASS);
+        reg_cls(c_u_sr, IL2CPP_TYPE_CLASS);
+        reg_cls(c_u_so, IL2CPP_TYPE_CLASS);
+        reg_cls(c_u_cb, IL2CPP_TYPE_CLASS);
+        reg_cls(c_zero_struct, IL2CPP_TYPE_VALUETYPE);
+        reg_cls(c_sealed_zero, IL2CPP_TYPE_CLASS);
+        reg_cls(c_eff_sealed_zero, IL2CPP_TYPE_CLASS);
+        reg_cls(c_zero_mb, IL2CPP_TYPE_CLASS);
+        reg_cls(c_inner_struct, IL2CPP_TYPE_VALUETYPE);
+        reg_cls(c_outer_struct, IL2CPP_TYPE_VALUETYPE);
+        reg_cls(c_poly_base, IL2CPP_TYPE_CLASS);
+        reg_cls(c_poly_sub, IL2CPP_TYPE_CLASS);
+        reg_cls(c_arg_cache, IL2CPP_TYPE_CLASS);
+        reg_cls(c_call_group, IL2CPP_TYPE_CLASS);
+        reg_cls(c_event_wrap, IL2CPP_TYPE_CLASS);
+        reg_cls(c_cycle_node, IL2CPP_TYPE_CLASS);
+        reg_cls(c_int_arr, IL2CPP_TYPE_SZARRAY);
+        reg_cls(c_tex_arr, IL2CPP_TYPE_SZARRAY);
+        reg_cls(c_inner_arr, IL2CPP_TYPE_SZARRAY);
+        reg_cls(c_poly_arr, IL2CPP_TYPE_SZARRAY);
+        reg_cls(c_eff_arr, IL2CPP_TYPE_SZARRAY);
+        reg_cls(c_list_tex, IL2CPP_TYPE_GENERICINST);
+        reg_cls(c_list_poly, IL2CPP_TYPE_GENERICINST);
+        reg_cls(c_list_eff, IL2CPP_TYPE_GENERICINST);
+        reg_cls(c_base_mb, IL2CPP_TYPE_CLASS);
+        reg_cls(c_derived_mb, IL2CPP_TYPE_CLASS);
+        reg_cls(c_depth_mb, IL2CPP_TYPE_CLASS);
+
+        c_zero_struct.fields = {{"x", &c_sys_int.type, 16, kFieldPublic}};
+        c_sealed_zero.fields = {{"x", &c_sys_int.type, 16, kFieldPublic},
+                                {"self", &c_sealed_zero.type, 24, kFieldPublic}};
+        c_eff_sealed_zero.fields = {{"x", &c_sys_int.type, 16, kFieldPublic}};
+        c_zero_mb.fields = {{"x", &c_sys_int.type, 16, kFieldPublic},
+                            {"zs", &c_zero_struct.type, 24, kFieldPublic},
+                            {"sz", &c_sealed_zero.type, 32, kFieldPublic},
+                            {"ez", &c_eff_sealed_zero.type, 40, kFieldPublic},
+                            {"ia", &c_int_arr.type, 48, kFieldPublic},
+                            {"le", &c_list_eff.type, 56, kFieldPublic}};
+
+        c_inner_struct.fields = {{"tex", &c_u_tex.type, 16, kFieldPublic}};
+        c_outer_struct.fields = {{"tag", &c_sys_int.type, 16, kFieldPublic},
+                                 {"inner", &c_inner_struct.type, 24, kFieldPublic}};
+
+        c_poly_base.fields = {{"x", &c_sys_int.type, 16, kFieldPublic}};
+        c_poly_sub.fields = {{"tex", &c_u_tex.type, 24, kFieldPublic}};
+
+        c_arg_cache.fields = {{"target", &c_u_tex.type, 16, kFieldPublic}};
+        c_call_group.fields = {{"arg", &c_arg_cache.type, 16, kFieldPublic}};
+        c_event_wrap.fields = {{"group", &c_call_group.type, 16, kFieldPublic}};
+
+        c_cycle_node.fields = {{"next", &c_cycle_node.type, 16, kFieldPublic},
+                               {"tex", &c_u_tex.type, 24, kFieldPublic}};
+
+        c_list_tex.fields = {{"_items", &c_tex_arr.type, 16, kFieldPublic},
+                             {"_size", &c_sys_int.type, 24, kFieldPublic}};
+        c_list_poly.fields = {{"_items", &c_poly_arr.type, 16, kFieldPublic},
+                              {"_size", &c_sys_int.type, 24, kFieldPublic}};
+        c_list_eff.fields = {{"_items", &c_eff_arr.type, 16, kFieldPublic},
+                             {"_size", &c_sys_int.type, 24, kFieldPublic}};
+
+        c_base_mb.fields = {{"baseTex", &c_u_tex.type, 16, kFieldPublic}};
+        c_derived_mb.fields = {{"outer", &c_outer_struct.type, 24, kFieldPublic},      // 24..39 (inner.tex at 32)
+                               {"polyExact", &c_poly_base.type, 40, kFieldPublic},
+                               {"polyDerived", &c_poly_base.type, 48, kFieldPublic},
+                               {"ev", &c_event_wrap.type, 56, kFieldPublic},
+                               {"cycle", &c_cycle_node.type, 64, kFieldPublic},
+                               {"texArr", &c_tex_arr.type, 72, kFieldPublic},
+                               {"structArr", &c_inner_arr.type, 80, kFieldPublic},
+                               {"polyList", &c_list_poly.type, 88, kFieldPublic},
+                               {"texList", &c_list_tex.type, 96, kFieldPublic},
+                               {"effList", &c_list_eff.type, 104, kFieldPublic}};
+        c_depth_mb.fields = {{"head", &c_cycle_node.type, 16, kFieldPublic}};
+
+        // Wire mock il2cpp reflection hooks for managed_fields.cpp.
+        il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return reinterpret_cast<Il2CppDomain*>(&s_dom); };
+        il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) -> const Il2CppAssembly** {
+            static const Il2CppAssembly* list[1] = {reinterpret_cast<const Il2CppAssembly*>(&s_asm)};
+            *n = 1;
+            return list;
+        };
+        il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* {
+            return reinterpret_cast<const Il2CppImage*>(&s_img);
+        };
+        il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) { return "Test.dll"; };
+        il2cpp::il2cpp_image_get_class_count = [](const Il2CppImage*) { return s_classes.size(); };
+        il2cpp::il2cpp_image_get_class = [](const Il2CppImage*, size_t i) -> const Il2CppClass* {
+            return i < s_classes.size() ? reinterpret_cast<const Il2CppClass*>(s_classes[i]) : nullptr;
+        };
+        il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+            for (FCls* c : s_classes) {
+                if (std::strcmp(c->ns, ns ? ns : "") == 0 && std::strcmp(c->name, name ? name : "") == 0)
+                    return reinterpret_cast<Il2CppClass*>(c);
+            }
+            return nullptr;
+        };
+        il2cpp::il2cpp_class_get_image = [](Il2CppClass*) -> const Il2CppImage* {
+            return reinterpret_cast<const Il2CppImage*>(&s_img);
+        };
+        il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
+            return t ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<const FType*>(t)->klass) : nullptr;
+        };
+        il2cpp::il2cpp_class_get_type = [](Il2CppClass* k) -> const Il2CppType* {
+            return k ? reinterpret_cast<const Il2CppType*>(&reinterpret_cast<FCls*>(k)->type) : nullptr;
+        };
+        il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
+            return t ? reinterpret_cast<const FType*>(t)->type_enum : 0;
+        };
+        il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) { return k ? reinterpret_cast<FCls*>(k)->name : ""; };
+        il2cpp::il2cpp_class_get_namespace = [](Il2CppClass* k) { return k ? reinterpret_cast<FCls*>(k)->ns : ""; };
+        il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
+            return k ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FCls*>(k)->parent) : nullptr;
+        };
+        il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* k, Il2CppClass* base, bool) -> bool {
+            for (FCls* cur = reinterpret_cast<FCls*>(k); cur; cur = cur->parent)
+                if (cur == reinterpret_cast<FCls*>(base)) return true;
+            return false;
+        };
+        il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_class_get_flags = [](const Il2CppClass* k) -> int {
+            return k ? reinterpret_cast<const FCls*>(k)->flags : 0;
+        };
+        il2cpp::il2cpp_class_is_abstract = [](const Il2CppClass*) { return false; };
+        il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass* k) {
+            return k && reinterpret_cast<const FCls*>(k)->valuetype;
+        };
+        il2cpp::il2cpp_class_is_enum = [](const Il2CppClass*) { return false; };
+        il2cpp::il2cpp_class_get_element_class = [](Il2CppClass* k) -> Il2CppClass* {
+            return k ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FCls*>(k)->elem) : nullptr;
+        };
+        il2cpp::il2cpp_class_instance_size = [](Il2CppClass* k) -> int32_t {
+            return k ? reinterpret_cast<FCls*>(k)->instance_size : 16;
+        };
+        il2cpp::il2cpp_class_array_element_size = [](const Il2CppClass* k) -> int32_t {
+            return k ? reinterpret_cast<const FCls*>(k)->elem_size : int32_t(sizeof(void*));
+        };
+        il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass*, const char*, int) -> const MethodInfo* {
+            return nullptr;
+        };
+        il2cpp::il2cpp_class_get_fields = [](Il2CppClass* k, void** iter) -> FieldInfo* {
+            auto* c = reinterpret_cast<FCls*>(k);
+            size_t idx = *iter ? reinterpret_cast<uintptr_t>(*iter) : 0;
+            if (!c || idx >= c->fields.size()) return nullptr;
+            *iter = reinterpret_cast<void*>(idx + 1);
+            return reinterpret_cast<FieldInfo*>(&c->fields[idx]);
+        };
+        il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) -> FieldInfo* {
+            auto* c = reinterpret_cast<FCls*>(k);
+            if (!c || !name) return nullptr;
+            for (FField& f : c->fields)
+                if (std::strcmp(f.name, name) == 0) return reinterpret_cast<FieldInfo*>(&f);
+            return nullptr;
+        };
+        il2cpp::il2cpp_field_get_name = [](FieldInfo* f) { return reinterpret_cast<FField*>(f)->name; };
+        il2cpp::il2cpp_field_get_type = [](FieldInfo* f) -> const Il2CppType* {
+            return reinterpret_cast<const Il2CppType*>(reinterpret_cast<FField*>(f)->type);
+        };
+        il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) { return reinterpret_cast<FField*>(f)->offset; };
+        il2cpp::il2cpp_field_get_flags = [](FieldInfo* f) { return reinterpret_cast<FField*>(f)->flags; };
+        il2cpp::il2cpp_field_has_attribute = [](FieldInfo*, Il2CppClass*) { return false; };
+        il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) -> Il2CppClass* {
+            auto it = s_obj_cls.find(o);
+            return it != s_obj_cls.end() ? reinterpret_cast<Il2CppClass*>(it->second) : nullptr;
+        };
+        il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t {
+            auto it = s_arr_map.find(a);
+            return it != s_arr_map.end() ? uint32_t(it->second->length) : 0u;
+        };
+        il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
+            auto it = s_arr_map.find(a);
+            return it != s_arr_map.end() ? it->second->data.data() : nullptr;
+        };
+        managed::classes.object = reinterpret_cast<Il2CppClass*>(&c_u_obj);
+        managed::classes.mono_behaviour = reinterpret_cast<Il2CppClass*>(&c_u_mb);
+
+        std::vector<std::unique_ptr<FObj>> owned_objs;
+        std::vector<std::unique_ptr<FArray>> owned_arrs;
+        auto make_obj = [&](FCls* k, size_t sz) -> Il2CppObject* {
+            auto o = std::make_unique<FObj>();
+            o->klass = k;
+            o->bytes.assign(sz, 0);
+            void* raw = o->bytes.data();
+            s_obj_cls[raw] = k;
+            owned_objs.push_back(std::move(o));
+            return reinterpret_cast<Il2CppObject*>(raw);
+        };
+        auto make_wrapper = [&](Object* nat) -> Il2CppObject* {
+            Il2CppObject* w = make_obj(&c_u_tex, 32);
+            managed::set_cached_ptr(w, nat);
+            return w;
+        };
+        auto make_arr = [&](FCls* k, size_t len, size_t stride) -> Il2CppArray* {
+            auto a = std::make_unique<FArray>();
+            a->klass = k;
+            a->length = len;
+            a->data.assign(len * stride, 0);
+            FArray* raw = a.get();
+            s_arr_map[raw] = raw;
+            s_obj_cls[raw] = k;
+            owned_arrs.push_back(std::move(a));
+            return reinterpret_cast<Il2CppArray*>(raw);
+        };
+        auto put_ptr = [](Il2CppObject* o, size_t off, const void* p) {
+            std::memcpy(reinterpret_cast<uint8_t*>(o) + off, &p, sizeof p);
+        };
+        auto put_i32 = [](Il2CppObject* o, size_t off, int32_t v) {
+            std::memcpy(reinterpret_cast<uint8_t*>(o) + off, &v, sizeof v);
+        };
+
+        // Create native Texture2D targets.
+        std::vector<render::Texture2D*> texs;
+        for (int i = 0; i < 600; i++) texs.push_back(new render::Texture2D());
+
+        // Build ZeroMB (no object refs anywhere, even with non-null sealed/effectively-sealed/int[]/List).
+        Il2CppObject* zero_mb = make_obj(&c_zero_mb, 64);
+        Il2CppObject* sz_inst = make_obj(&c_sealed_zero, 32);
+        put_ptr(sz_inst, 24, sz_inst);  // cycle of sealed zero-ref class!
+        Il2CppObject* ez_inst = make_obj(&c_eff_sealed_zero, 32);
+        Il2CppArray* int_arr = make_arr(&c_int_arr, 4, 4);
+        Il2CppObject* eff_list = make_obj(&c_list_eff, 40);
+        Il2CppArray* eff_arr = make_arr(&c_eff_arr, 2, sizeof(void*));
+        std::memcpy(s_arr_map[eff_arr]->data.data(), &ez_inst, sizeof(void*));
+        put_ptr(eff_list, 16, eff_arr);
+        put_i32(eff_list, 24, 2);
+        put_ptr(zero_mb, 32, sz_inst);
+        put_ptr(zero_mb, 40, ez_inst);
+        put_ptr(zero_mb, 48, int_arr);
+        put_ptr(zero_mb, 56, eff_list);
+
+        // Build DerivedMB covering every case (plus >512 refs in texArr for batch flush!).
+        Il2CppObject* dmb = make_obj(&c_derived_mb, 160);
+        put_ptr(dmb, 16, make_wrapper(texs[0]));  // baseTex (inherited)
+        put_ptr(dmb, 32, make_wrapper(texs[1]));  // outer.inner.tex (2-level nested struct!)
+        Il2CppObject* poly_exact = make_obj(&c_poly_base, 32);
+        Il2CppObject* poly_sub = make_obj(&c_poly_sub, 40);
+        put_ptr(poly_sub, 24, make_wrapper(texs[2]));
+        put_ptr(dmb, 40, poly_exact);
+        put_ptr(dmb, 48, poly_sub);
+
+        // Acyclic 1-field wrapper chain -> texs[3]
+        Il2CppObject* arg_c = make_obj(&c_arg_cache, 32);
+        put_ptr(arg_c, 16, make_wrapper(texs[3]));
+        Il2CppObject* cg = make_obj(&c_call_group, 32);
+        put_ptr(cg, 16, arg_c);
+        Il2CppObject* ev = make_obj(&c_event_wrap, 32);
+        put_ptr(ev, 16, cg);
+        put_ptr(dmb, 56, ev);
+
+        // Cyclic class graph: n1 -> n2 -> n1, with texs[4] on n2
+        Il2CppObject* n1 = make_obj(&c_cycle_node, 40);
+        Il2CppObject* n2 = make_obj(&c_cycle_node, 40);
+        put_ptr(n1, 16, n2);
+        put_ptr(n2, 16, n1);
+        put_ptr(n2, 24, make_wrapper(texs[4]));
+        put_ptr(dmb, 64, n1);
+
+        // Texture2D[] with 550 elements (triggers batch flush threshold 512!)
+        Il2CppArray* t_arr = make_arr(&c_tex_arr, 550, sizeof(void*));
+        for (int i = 0; i < 550; i++) {
+            Il2CppObject* w = (i == 10) ? nullptr : make_wrapper(texs[20 + i]);
+            std::memcpy(s_arr_map[t_arr]->data.data() + size_t(i) * sizeof(void*), &w, sizeof(void*));
+        }
+        put_ptr(dmb, 72, t_arr);
+
+        // InnerStruct[] -> texs[5], texs[6]
+        Il2CppArray* st_arr = make_arr(&c_inner_arr, 2, sizeof(void*));
+        Il2CppObject* sw0 = make_wrapper(texs[5]);
+        Il2CppObject* sw1 = make_wrapper(texs[6]);
+        std::memcpy(s_arr_map[st_arr]->data.data(), &sw0, sizeof(void*));
+        std::memcpy(s_arr_map[st_arr]->data.data() + sizeof(void*), &sw1, sizeof(void*));
+        put_ptr(dmb, 80, st_arr);
+
+        // List<PolyBase> with _size = 2 < _items.Length = 3 (slot 2 past _size MUST NOT be scanned!)
+        Il2CppObject* plist = make_obj(&c_list_poly, 40);
+        Il2CppArray* parr = make_arr(&c_poly_arr, 3, sizeof(void*));
+        Il2CppObject* psub2 = make_obj(&c_poly_sub, 40);
+        put_ptr(psub2, 24, make_wrapper(texs[7]));
+        Il2CppObject* psub_past = make_obj(&c_poly_sub, 40);
+        put_ptr(psub_past, 24, make_wrapper(texs[8]));  // past _size -> must NOT be found!
+        std::memcpy(s_arr_map[parr]->data.data() + 0 * sizeof(void*), &poly_exact, sizeof(void*));
+        std::memcpy(s_arr_map[parr]->data.data() + 1 * sizeof(void*), &psub2, sizeof(void*));
+        std::memcpy(s_arr_map[parr]->data.data() + 2 * sizeof(void*), &psub_past, sizeof(void*));
+        put_ptr(plist, 16, parr);
+        put_i32(plist, 24, 2);
+        put_ptr(dmb, 88, plist);
+
+        // List<Texture2D> -> texs[9]
+        Il2CppObject* tlist = make_obj(&c_list_tex, 40);
+        Il2CppArray* tlist_arr = make_arr(&c_tex_arr, 2, sizeof(void*));
+        Il2CppObject* tw9 = make_wrapper(texs[9]);
+        Il2CppObject* tw_past = make_wrapper(texs[10]);  // past _size -> must NOT be found!
+        std::memcpy(s_arr_map[tlist_arr]->data.data() + 0 * sizeof(void*), &tw9, sizeof(void*));
+        std::memcpy(s_arr_map[tlist_arr]->data.data() + 1 * sizeof(void*), &tw_past, sizeof(void*));
+        put_ptr(tlist, 16, tlist_arr);
+        put_i32(tlist, 24, 1);
+        put_ptr(dmb, 96, tlist);
+        put_ptr(dmb, 104, eff_list);
+
+        // Min-depth tracking test across two MonoBehaviours in one ManagedRefScanSession:
+        // Chain of 11 CycleNodes: chain[0] -> ... -> chain[10] (texs[11] is on chain[10]).
+        // depth_mb_a points at chain[0] (reaches chain[9] at depth 9, cuts off chain[10] at depth 10).
+        // depth_mb_b points at chain[8] (reaches chain[9] at depth 1 < 9, MUST re-enter chain[9] and find texs[11]!).
+        std::vector<Il2CppObject*> chain;
+        for (int i = 0; i < 11; i++) chain.push_back(make_obj(&c_cycle_node, 40));
+        for (int i = 0; i < 10; i++) put_ptr(chain[size_t(i)], 16, chain[size_t(i + 1)]);
+        put_ptr(chain[10], 24, make_wrapper(texs[11]));
+        Il2CppObject* depth_mb_a = make_obj(&c_depth_mb, 32);
+        Il2CppObject* depth_mb_b = make_obj(&c_depth_mb, 32);
+        put_ptr(depth_mb_a, 16, chain[0]);
+        put_ptr(depth_mb_b, 16, chain[8]);
+
+        auto run_scan = [&](int mode, bool use_session) {
+            assets::set_fast_ref_scan_for_test(mode);
+            std::unordered_set<Object*> found;
+            auto cb = [](Object* o, void* ctx) { static_cast<std::unordered_set<Object*>*>(ctx)->insert(o); };
+            if (use_session) {
+                assets::ManagedRefScanSession sess;
+                sess.scan(zero_mb, reinterpret_cast<Il2CppClass*>(&c_zero_mb), cb, &found);
+                sess.scan(dmb, reinterpret_cast<Il2CppClass*>(&c_derived_mb), cb, &found);
+                sess.scan(depth_mb_a, reinterpret_cast<Il2CppClass*>(&c_depth_mb), cb, &found);
+                sess.scan(depth_mb_b, reinterpret_cast<Il2CppClass*>(&c_depth_mb), cb, &found);
+                sess.flush(cb, &found);
+            } else {
+                assets::for_each_managed_object_ref(zero_mb, reinterpret_cast<Il2CppClass*>(&c_zero_mb), cb, &found);
+                assets::for_each_managed_object_ref(dmb, reinterpret_cast<Il2CppClass*>(&c_derived_mb), cb, &found);
+                assets::for_each_managed_object_ref(depth_mb_a, reinterpret_cast<Il2CppClass*>(&c_depth_mb), cb, &found);
+                assets::for_each_managed_object_ref(depth_mb_b, reinterpret_cast<Il2CppClass*>(&c_depth_mb), cb, &found);
+            }
+            assets::set_fast_ref_scan_for_test(-1);
+            return found;
+        };
+
+        const auto legacy_refs = run_scan(0, false);
+        const auto fast_single_refs = run_scan(1, false);
+        const auto fast_session_refs = run_scan(1, true);
+
+        expect(fast_single_refs == legacy_refs,
+               "for_each_managed_object_ref fast RefScanPlan matches legacy RefScanner exactly");
+        expect(fast_session_refs == legacy_refs,
+               "ManagedRefScanSession (shared visited + min_depth + batched resolve) matches legacy RefScanner exactly");
+        expect(legacy_refs.count(texs[0]) && legacy_refs.count(texs[1]) && legacy_refs.count(texs[2]) &&
+                   legacy_refs.count(texs[3]) && legacy_refs.count(texs[4]) && legacy_refs.count(texs[5]) &&
+                   legacy_refs.count(texs[6]) && legacy_refs.count(texs[7]) && legacy_refs.count(texs[9]) &&
+                   legacy_refs.count(texs[11]) && !legacy_refs.count(texs[8]) && !legacy_refs.count(texs[10]) &&
+                   legacy_refs.size() == 10 + 549,
+               "RefScanPlan finds inherited, nested struct, polymorphic subclass, acyclic chain, cyclic min_depth, "
+               "array/list, and >512 batch refs while skipping elements past List._size");
+
+        // Zero-ref class returns empty on both paths.
+        {
+            std::vector<Object*> z0, z1;
+            assets::set_fast_ref_scan_for_test(0);
+            assets::collect_managed_object_refs(zero_mb, reinterpret_cast<Il2CppClass*>(&c_zero_mb), z0);
+            assets::set_fast_ref_scan_for_test(1);
+            assets::collect_managed_object_refs(zero_mb, reinterpret_cast<Il2CppClass*>(&c_zero_mb), z1);
+            assets::set_fast_ref_scan_for_test(-1);
+            expect(z0.empty() && z1.empty(), "zero-ref MonoBehaviour yields 0 refs on both legacy and fast paths");
+        }
+
+        for (render::Texture2D* t : texs) retire_object(t);
+        flush_graveyard();
+        managed::classes.object = nullptr;
+        managed::classes.mono_behaviour = nullptr;
+        il2cpp::il2cpp_domain_get = nullptr;
+        il2cpp::il2cpp_domain_get_assemblies = nullptr;
+        il2cpp::il2cpp_assembly_get_image = nullptr;
+        il2cpp::il2cpp_image_get_name = nullptr;
+        il2cpp::il2cpp_image_get_class_count = nullptr;
+        il2cpp::il2cpp_image_get_class = nullptr;
+        il2cpp::il2cpp_class_from_name = nullptr;
+        il2cpp::il2cpp_class_get_image = nullptr;
+        il2cpp::il2cpp_class_from_type = nullptr;
+        il2cpp::il2cpp_class_get_type = nullptr;
+        il2cpp::il2cpp_type_get_type = nullptr;
+        il2cpp::il2cpp_class_get_name = nullptr;
+        il2cpp::il2cpp_class_get_namespace = nullptr;
+        il2cpp::il2cpp_class_get_parent = nullptr;
+        il2cpp::il2cpp_class_is_subclass_of = nullptr;
+        il2cpp::il2cpp_class_get_declaring_type = nullptr;
+        il2cpp::il2cpp_class_get_flags = nullptr;
+        il2cpp::il2cpp_class_is_abstract = nullptr;
+        il2cpp::il2cpp_class_is_valuetype = nullptr;
+        il2cpp::il2cpp_class_is_enum = nullptr;
+        il2cpp::il2cpp_class_get_element_class = nullptr;
+        il2cpp::il2cpp_class_instance_size = nullptr;
+        il2cpp::il2cpp_class_array_element_size = nullptr;
+        il2cpp::il2cpp_class_get_method_from_name = nullptr;
+        il2cpp::il2cpp_class_get_fields = nullptr;
+        il2cpp::il2cpp_class_get_field_from_name = nullptr;
+        il2cpp::il2cpp_field_get_name = nullptr;
+        il2cpp::il2cpp_field_get_type = nullptr;
+        il2cpp::il2cpp_field_get_offset = nullptr;
+        il2cpp::il2cpp_field_get_flags = nullptr;
+        il2cpp::il2cpp_field_has_attribute = nullptr;
+        il2cpp::il2cpp_object_get_class = nullptr;
+        il2cpp::il2cpp_array_length = nullptr;
+        il2cpp::il2cpp_array_data_ptr = nullptr;
     }
 
     render::set_device_for_test(nullptr);

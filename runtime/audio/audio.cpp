@@ -881,8 +881,69 @@ void clip_loaded(AudioClip* clip) {
     else if (!g.tried) g_background_loads.push_back(audio);
 }
 
+namespace {
+int g_clip_forget_batch = 0;
+std::vector<AudioClip*> g_clips_to_forget;
+}  // namespace
+
+void begin_clip_forget_batch() { g_clip_forget_batch++; }
+
+void end_clip_forget_batch() {
+    if (g_clip_forget_batch <= 0 || --g_clip_forget_batch > 0) return;
+    std::vector<AudioClip*> clips;
+    clips.swap(g_clips_to_forget);
+    if (clips.empty() || !g_clip_tables_alive) return;
+    std::sort(clips.begin(), clips.end(), std::less<AudioClip*>{});
+    clips.erase(std::unique(clips.begin(), clips.end()), clips.end());
+    const AudioClip* lo = clips.front();
+    const AudioClip* hi = clips.back();
+    const std::less<const AudioClip*> lt;
+    auto gone = [&](const AudioClip* c) {
+        return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(clips.begin(), clips.end(), const_cast<AudioClip*>(c));
+    };
+    for (AudioSourceComponent* s : g_sources) {
+        if (gone(s->clip)) {
+            s->clip = nullptr;
+            s->clip_resolved = true;
+            if (g.mixer) g.mixer->set_clip(s->source, nullptr);
+        }
+    }
+    if (!g_background_primes.empty()) {
+        g_background_primes.erase(
+            std::remove_if(g_background_primes.begin(), g_background_primes.end(), gone),
+            g_background_primes.end());
+    }
+    if (!g_prime_backlog.empty()) {
+        g_prime_backlog.erase(
+            std::remove_if(g_prime_backlog.begin(), g_prime_backlog.end(), gone),
+            g_prime_backlog.end());
+    }
+    std::vector<const ClipAudio*> dead_audio;
+    for (AudioClip* clip : clips) {
+        if (auto it = g_clips.find(clip); it != g_clips.end()) {
+            if (!g_background_loads.empty() && it->second) dead_audio.push_back(it->second.get());
+            g_clips.erase(it);
+        }
+        g_owned_fsb5_clips.erase(clip);
+    }
+    if (!dead_audio.empty() && !g_background_loads.empty()) {
+        std::sort(dead_audio.begin(), dead_audio.end(), std::less<const ClipAudio*>{});
+        dead_audio.erase(std::unique(dead_audio.begin(), dead_audio.end()), dead_audio.end());
+        g_background_loads.erase(
+            std::remove_if(g_background_loads.begin(), g_background_loads.end(),
+                           [&](const std::shared_ptr<const ClipAudio>& ca) {
+                               return ca && std::binary_search(dead_audio.begin(), dead_audio.end(), ca.get());
+                           }),
+            g_background_loads.end());
+    }
+}
+
 void clip_gone(AudioClip* clip) {
     if (!clip || !g_clip_tables_alive) return;
+    if (g_clip_forget_batch > 0) {
+        g_clips_to_forget.push_back(clip);
+        return;
+    }
     for (AudioSourceComponent* s : g_sources) {
         if (s->clip == clip) {
             s->clip = nullptr;

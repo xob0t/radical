@@ -471,6 +471,7 @@ struct MaterialPropertyBlock {
 void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx);
 // Clears a texture being destroyed from every live MaterialPropertyBlock.
 void forget_texture_in_property_blocks(const Texture* t);
+void forget_textures_in_property_blocks(const std::vector<const Texture*>& sorted);
 // TEST-ONLY (tests/player/scene_lifetime_test.cpp): MaterialPropertyBlock.CreateImpl / DestroyImpl.
 MaterialPropertyBlock* create_property_block_for_test();
 void destroy_property_block_for_test(MaterialPropertyBlock* b);
@@ -504,6 +505,27 @@ Texture2D* black_texture();
 void forget_material(Material* m);
 void forget_mesh(Mesh* m);
 void forget_camera_in_render(Camera* c);
+
+class Sprite;
+// While a render forget batch is open, retiring Textures, Materials, Meshes, and Sprites only records them; when the
+// last batch closes, every Material, Camera, PropertyBlock, queued draw, CanvasRenderer, UI cache, Sprite, Renderer,
+// MeshFilter, Tilemap, and static sprite batch is swept once for all of them instead of once per retired asset.
+// Close it before the graveyard is flushed: until then holders may still point at the retired objects.
+void begin_render_forget_batch();
+void end_render_forget_batch();
+bool defer_sprite_forget_in_render_batch(const Sprite* s);
+struct RenderForgetBatch {
+    explicit RenderForgetBatch(bool on) : on_(on) {
+        if (on_) begin_render_forget_batch();
+    }
+    ~RenderForgetBatch() {
+        if (on_) end_render_forget_batch();
+    }
+    RenderForgetBatch(const RenderForgetBatch&) = delete;
+    RenderForgetBatch& operator=(const RenderForgetBatch&) = delete;
+private:
+    bool on_;
+};
 
 }  // namespace radical::render
 

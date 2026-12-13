@@ -286,6 +286,8 @@ void set_dimensions_change_observer_for_test(DimensionsChangeObserver observer);
 void forget_texture_in_ui(const Texture* t);
 void forget_material_in_ui(const Material* m);
 void forget_mesh_in_ui(const Mesh* m);
+void forget_assets_in_ui(const std::vector<const Texture*>& textures, const std::vector<const Material*>& materials,
+                         const std::vector<const Mesh*>& meshes);
 void forget_camera_in_ui(const Camera* c);
 
 }  // namespace radical::render

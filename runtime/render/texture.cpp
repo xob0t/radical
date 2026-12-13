@@ -65,11 +65,76 @@ namespace {
 // unload or UnloadUnusedAssets), so the next call makes new ones instead of returning a dangling pointer.
 Texture2D* g_white_texture = nullptr;
 Texture2D* g_black_texture = nullptr;
+
+int g_render_forget_batch = 0;
+std::vector<const Texture*> g_textures_to_forget;
+std::vector<const Material*> g_materials_to_forget;
+std::vector<const Mesh*> g_meshes_to_forget;
+std::vector<const Sprite*> g_sprites_to_forget_render;
+
+template <typename T>
+void sort_unique_ptrs(std::vector<const T*>& v) {
+    std::sort(v.begin(), v.end(), std::less<const T*>{});
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+}
 }  // namespace
 
+void begin_render_forget_batch() { g_render_forget_batch++; }
+
+bool defer_sprite_forget_in_render_batch(const Sprite* s) {
+    if (g_render_forget_batch <= 0) return false;
+    if (s) g_sprites_to_forget_render.push_back(s);
+    return true;
+}
+
+void end_render_forget_batch() {
+    if (g_render_forget_batch <= 0 || --g_render_forget_batch > 0) return;
+    std::vector<const Texture*> textures;
+    std::vector<const Material*> materials;
+    std::vector<const Mesh*> meshes;
+    std::vector<const Sprite*> sprites;
+    textures.swap(g_textures_to_forget);
+    materials.swap(g_materials_to_forget);
+    meshes.swap(g_meshes_to_forget);
+    sprites.swap(g_sprites_to_forget_render);
+    sort_unique_ptrs(textures);
+    sort_unique_ptrs(materials);
+    sort_unique_ptrs(meshes);
+    sort_unique_ptrs(sprites);
+
+    if (!textures.empty()) {
+        const Texture* lo = textures.front();
+        const Texture* hi = textures.back();
+        const std::less<const Texture*> lt;
+        auto tex_gone = [&](const Texture* t) {
+            return t && !lt(t, lo) && !lt(hi, t) && std::binary_search(textures.begin(), textures.end(), t);
+        };
+        for (Object* o : objects_of_class_raw(ClassID::Material))
+            static_cast<Material*>(o)->props.forget_textures(textures);
+        for (Object* o : objects_of_class_raw(ClassID::Camera)) {
+            auto* cam = static_cast<Camera*>(o);
+            if (tex_gone(fast_object_cast<Texture>(cam->target_texture))) cam->target_texture = nullptr;
+        }
+        global_properties().forget_textures(textures);
+        forget_textures_in_property_blocks(textures);
+        forget_textures_in_renderer(textures);
+    }
+    if (!textures.empty() || !materials.empty() || !meshes.empty()) {
+        forget_assets_in_ui(textures, materials, meshes);
+    }
+    if (!textures.empty() || !materials.empty() || !meshes.empty() || !sprites.empty()) {
+        forget_assets_in_sprites(textures, materials, meshes, sprites);
+    }
+}
+
 void forget_texture(Texture* t) {
-    if (t && t == g_white_texture) g_white_texture = nullptr;
-    if (t && t == g_black_texture) g_black_texture = nullptr;
+    if (!t) return;
+    if (t == g_white_texture) g_white_texture = nullptr;
+    if (t == g_black_texture) g_black_texture = nullptr;
+    if (g_render_forget_batch > 0) {
+        g_textures_to_forget.push_back(t);
+        return;
+    }
     for (Object* o : objects_of_class_raw(ClassID::Material)) static_cast<Material*>(o)->props.forget_texture(t);
     for (Object* o : objects_of_class_raw(ClassID::Camera)) {
         auto* cam = static_cast<Camera*>(o);
@@ -84,12 +149,20 @@ void forget_texture(Texture* t) {
 
 void forget_material(Material* m) {
     if (!m) return;
+    if (g_render_forget_batch > 0) {
+        g_materials_to_forget.push_back(m);
+        return;
+    }
     forget_material_in_ui(m);
     forget_material_in_sprites(m);
 }
 
 void forget_mesh(Mesh* m) {
     if (!m) return;
+    if (g_render_forget_batch > 0) {
+        g_meshes_to_forget.push_back(m);
+        return;
+    }
     forget_mesh_in_ui(m);
     forget_mesh_in_sprites(m);
 }
