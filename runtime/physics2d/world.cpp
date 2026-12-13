@@ -3651,9 +3651,10 @@ void body_changed(Rigidbody2D* rb, bool material) {
             if (c->attached_id == rb->instance_id) c->changed();
 }
 
-void collider_changed(Collider2D* c, bool now) {
+void collider_changed(Collider2D* c, bool now, bool from_animator) {
     if (!c) return;
     c->changed();
+    note_anim_target_write(c, AnimWriteDomain::Collider2D, from_animator);
     if (now && c->host && g_world) rebuild_shape(c);
     else if (!now) g_shape_pending.push_back(c->instance_id);
 }

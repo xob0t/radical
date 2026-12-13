@@ -53,6 +53,12 @@ On the Vita host, `RADICAL_SHADER_CACHE=<path>` names the precompiled GXP cache 
 | `RADICAL_AUDIO_PRELOAD` | each call | Turning it off (`0`) disables eager `AudioClip` `m_PreloadAudioData` loading at scene load so clips load lazily on first `Play`, reducing boot/scene-load C-heap spikes on constrained targets. | `runtime/audio/audio.cpp:171` |
 | `RADICAL_AUDIO_KEEP_COMPRESSED` | each call | Default off; turning it on (`1`) keeps `DecompressOnLoad` `AudioClip`s in their compressed format (`CompressedInMemory`) instead of expanding them to PCM16 on load, cutting C-heap audio memory on constrained targets. Keeps the decode-once PCM cache (`#589`) active unless `RADICAL_AUDIO_DECODE_CACHE=0` is also set. | `runtime/audio/audio.cpp:177` |
 
+## Animation
+
+| Variable | Read | What turning it off does | Reader |
+|---|---|---|---|
+| `RADICAL_ANIM_SKIP_UNCHANGED` | once (test hook) | Stops skipping unchanged Animator writes (`Kind::Active`, `Transform` pose — excluding `RectTransform` position, `Behaviour::enabled`, `Renderer::enabled`, `Kind::FloatField`, `SpriteRenderer::sprite`, `Collider2D` properties, and audited `Renderer`/`SpriteRenderer`/`CanvasGroup`/`TrailRenderer` registered properties) when no external or shared-Animator write and no bound-object retirement occurred in that domain since this Animator's last clean write pass, including the whole-Animator O(1) skip on held single-clip frames. Every slot then resolves its target and runs `write_slot` every frame. | `runtime/animation/animator.cpp` (`skip_unchanged_enabled`) |
+
 ## Other switches
 
 `RADICAL_ANIM_TRACE` (`runtime/animation/animator_binding.cpp:1139`, `runtime/animation/animator_timeline.cpp:72`, [run-harness.md](run-harness.md)) uses the same rule with a default of off, so `RADICAL_ANIM_TRACE=0` leaves tracing off.

@@ -755,5 +755,8 @@ RADICAL_ICALL("UnityEngine.Tilemaps.TilemapRenderer::get_maskInteraction_Injecte
 
 RADICAL_ICALL("UnityEngine.Tilemaps.TilemapRenderer::set_maskInteraction_Injected(System.IntPtr,UnityEngine.SpriteMaskInteraction)",
               void, tilemap_renderer_set_mask_interaction, (intptr_t self, int32_t v)) {
-    if (auto* r = object_cast<TilemapRenderer>(self)) r->mask_interaction = v;
+    if (auto* r = object_cast<TilemapRenderer>(self); r && r->mask_interaction != v) {
+        r->mask_interaction = v;
+        note_anim_target_write(r, AnimWriteDomain::RenderProp);
+    }
 }

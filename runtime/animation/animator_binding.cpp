@@ -380,6 +380,60 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
 
 namespace {
 
+static bool g_in_controller_write = false;
+
+struct TargetOwner {
+    uint32_t target_creation = 0;
+    uint32_t owner_anim_creation = 0;  // 0 = shared across multiple Animators or a Timeline
+};
+
+std::vector<TargetOwner>& target_owners() {
+    static auto* vec = new std::vector<TargetOwner>();
+    return *vec;
+}
+
+uint8_t slot_write_domain(Kind kind, const Object* target, const Property* prop) {
+    switch (kind) {
+        case Kind::Active: return uint8_t(AnimWriteDomain::Active);
+        case Kind::Position:
+            // Exclude RectTransform Position: its effective_local_position depends on parent rect layout and aliases
+            // m_AnchoredPosition / m_SizeDelta / anchor / pivot properties.
+            return (target && target->class_id == ClassID::Transform) ? uint8_t(AnimWriteDomain::Transform)
+                                                                      : kAnimWriteDomainNone;
+        case Kind::Rotation:
+        case Kind::Scale: return uint8_t(AnimWriteDomain::Transform);
+        case Kind::BehaviourEnabled: return uint8_t(AnimWriteDomain::BehaviourEnabled);
+        case Kind::RendererEnabled: return uint8_t(AnimWriteDomain::RendererEnabled);
+        case Kind::FloatField: return uint8_t(AnimWriteDomain::FloatField);
+        case Kind::Sprite: return uint8_t(AnimWriteDomain::Sprite);
+        case Kind::Registered:
+            return (prop && prop->pure && prop->write_domain < kAnimWriteDomainCount) ? prop->write_domain
+                                                                                      : kAnimWriteDomainNone;
+        default: return kAnimWriteDomainNone;
+    }
+}
+
+bool slots_alias_field(const Slot& a, const Slot& b) {
+    if (a.target != b.target || a.kind != b.kind) return false;
+    if (a.kind == Kind::FloatField) return a.offset == b.offset;
+    if (a.kind == Kind::Registered) return a.prop == b.prop;
+    return true;  // Position, Rotation (e.g. quaternion custom_type=0 vs Euler custom_type=4), Scale, Active, Enabled, Sprite
+}
+
+void add_non_skippable_slot(AnimatorRuntime& rt, int32_t index, const Slot& s) {
+    auto it = std::lower_bound(rt.non_skippable_slots.begin(), rt.non_skippable_slots.end(), index);
+    if (it == rt.non_skippable_slots.end() || *it != index) rt.non_skippable_slots.insert(it, index);
+    if (slot_may_run_scripts(s.kind, s.prop) || s.kind == Kind::RendererEnabled)
+        rt.has_script_non_skippable = true;
+}
+
+void recompute_skippable_domain_mask(AnimatorRuntime& rt) {
+    uint8_t mask = 0;
+    for (const Slot& s : rt.slots)
+        if (s.write_domain < kAnimWriteDomainCount) mask |= uint8_t(1u << s.write_domain);
+    rt.skippable_domain_mask = mask;
+}
+
 // Whether `ref` may be stored in a ManagedObject slot's field: its class derives from (or implements) the field's
 // declared class. A curve naming another kind of object is skipped, and logged once per pair of classes.
 bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
@@ -394,8 +448,32 @@ bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
 
 }  // namespace
 
+bool in_controller_write() noexcept { return g_in_controller_write; }
+
+void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain) {
+    if (!target || target->destroyed) return;
+    auto& vec = target_owners();
+    if (vec.size() <= target->slot) vec.resize(size_t(target->slot) + 1);
+    TargetOwner& e = vec[target->slot];
+    target->anim_bound = true;
+    if (e.target_creation != target->creation) {
+        e.target_creation = target->creation;
+        e.owner_anim_creation = owner_anim_creation;
+        if (owner_anim_creation == 0 && !target->anim_shared) {
+            target->anim_shared = true;
+            bump_anim_write_epoch(domain);
+        }
+    } else if (owner_anim_creation == 0 || e.owner_anim_creation != owner_anim_creation) {
+        e.owner_anim_creation = 0;
+        if (!target->anim_shared) {
+            target->anim_shared = true;
+            bump_anim_write_epoch(domain);
+        }
+    }
+}
+
 // Writes a slot's value to the scene when it differs. True when something changed.
-bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper) {
+bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper, bool from_animator) {
     switch (s.kind) {
         case Kind::Position: {
             auto* t = static_cast<Transform*>(o);
@@ -403,7 +481,8 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
                 const Vector3& p = t->local_position;
                 if (p.x == v[0] && p.y == v[1] && p.z == v[2]) return false;
                 t->local_position = {v[0], v[1], v[2]};
-                t->mark_transform_changed();
+                if (from_animator) t->mark_transform_changed_from_animator();
+                else t->mark_transform_changed();
                 return true;
             }
             const Vector3 p = t->effective_local_position();
@@ -416,7 +495,8 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             const Quaternion& q = t->local_rotation;
             if (q.x == v[0] && q.y == v[1] && q.z == v[2] && q.w == v[3]) return false;
             t->local_rotation = {v[0], v[1], v[2], v[3]};
-            t->mark_transform_changed();
+            if (from_animator) t->mark_transform_changed_from_animator();
+            else t->mark_transform_changed();
             return true;
         }
         case Kind::Scale: {
@@ -424,40 +504,45 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             const Vector3& sc = t->local_scale;
             if (sc.x == v[0] && sc.y == v[1] && sc.z == v[2]) return false;
             t->local_scale = {v[0], v[1], v[2]};
-            t->mark_transform_changed();
+            if (from_animator) t->mark_transform_changed_from_animator();
+            else t->mark_transform_changed();
             return true;
         }
         case Kind::Active: {
             auto* go = static_cast<GameObject*>(o);
             const bool on = float_to_bool(v[0]);
             if (go->active_self() == on) return false;
-            player::set_active(go, on);
+            player::set_active(go, on, from_animator);
             return true;
         }
         case Kind::BehaviourEnabled: {
             auto* b = static_cast<Behaviour*>(o);
             const bool on = float_to_bool(v[0]);
             if (b->enabled == on) return false;
-            player::set_behaviour_enabled(b, on);
+            player::set_behaviour_enabled(b, on, from_animator);
             return true;
         }
         case Kind::RendererEnabled: {
             auto* r = static_cast<render::Renderer*>(o);
             const bool on = float_to_bool(v[0]);
             if (r->enabled == on) return false;
-            render::set_renderer_enabled(r, on);  // turning off: OnBecameInvisible at once (render/visibility.h)
+            render::set_renderer_enabled(r, on, from_animator);  // turning off: OnBecameInvisible at once (render/visibility.h)
             return true;
         }
         case Kind::FloatField: {
             float& f = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(o) + s.offset);
             if (f == v[0]) return false;
             f = v[0];
+            note_anim_target_write(o, AnimWriteDomain::FloatField, from_animator);
             return true;
         }
         case Kind::Registered: {
             auto* c = static_cast<Component*>(o);
             if (s.prop->get(c) == v[0]) return false;
+            const bool prev_cw = g_in_controller_write;
+            g_in_controller_write = from_animator && s.prop->pure;
             s.prop->set(c, v[0]);
+            g_in_controller_write = prev_cw;
             return true;
         }
         case Kind::Material: {
@@ -484,6 +569,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             if (cur_obj == obj) return false;
             Object* n = obj ? find_object(obj) : nullptr;
             sr->sprite = (n && n->class_id == ClassID::Sprite) ? static_cast<render::Sprite*>(n) : nullptr;
+            note_anim_target_write(sr, AnimWriteDomain::Sprite, from_animator);
             return true;
         }
         case Kind::MaterialRef: {
@@ -590,7 +676,8 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
 }
 
 // Finds (or makes) the slot a binding drives on a resolved Transform, -1 when it binds to nothing.
-int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class) {
+int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
+                          uint32_t owner_anim_creation) {
     if (!t || !t->game_object) return -1;
     GameObject* go = t->game_object;
 
@@ -679,6 +766,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
         } else if (b.is_pptr) {
             if (b.custom_type == kCustomSpriteRenderer && comp->class_id == ClassID::SpriteRenderer) {
                 s.kind = Kind::Sprite;
+                attr = 0;  // SpriteRenderer has a single m_Sprite field
             } else if (b.custom_type == kCustomRenderer && is_renderer(comp)) {
                 s.kind = Kind::MaterialRef;
                 s.index = b.attribute;
@@ -744,6 +832,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     s.target_flush_epoch = graveyard_flush_epoch();
     s.key_attr = attr;
     s.key_custom_type = b.custom_type;
+    s.write_domain = slot_write_domain(s.kind, target, s.prop);
     const SlotKey key{s.target, attr, uint8_t(s.kind), b.custom_type, 0};
     const int32_t existing = rt.slot_keys.find(key);
     if (existing >= 0) return existing;
@@ -752,11 +841,43 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     rt.slot_blends.emplace_back();
     const int32_t index = int32_t(rt.slots.size() - 1);
     rt.slot_keys.emplace(key, index);
+    if (s.write_domain < kAnimWriteDomainCount) {
+        // Check for intra-Animator aliasing (e.g. a clip with quaternion Rotation custom_type=0 and another
+        // clip with Euler Rotation custom_type=4 binding the same Transform in the same Animator). Both
+        // aliasing slots must stay non-skippable so they always execute in Unity slot order.
+        bool aliased = false;
+        const uint8_t dom = s.write_domain;
+        for (int32_t i = 0; i < index; i++) {
+            Slot& prev = rt.slots[size_t(i)];
+            if (!slots_alias_field(prev, rt.slots[size_t(index)])) continue;
+            aliased = true;
+            if (prev.write_domain < kAnimWriteDomainCount) {
+                prev.write_domain = kAnimWriteDomainNone;
+                add_non_skippable_slot(rt, i, prev);
+            }
+        }
+        register_bound_target(owner_anim_creation, target, AnimWriteDomain(dom));
+        if (aliased) {
+            rt.slots[size_t(index)].write_domain = kAnimWriteDomainNone;
+            add_non_skippable_slot(rt, index, rt.slots[size_t(index)]);
+            if (!target->anim_shared) {
+                target->anim_shared = true;
+                bump_anim_write_epoch(AnimWriteDomain(dom));
+            }
+            recompute_skippable_domain_mask(rt);
+        } else {
+            rt.skippable_domain_mask |= uint8_t(1u << dom);
+        }
+    } else if (s.kind != Kind::Root) {
+        add_non_skippable_slot(rt, index, rt.slots[size_t(index)]);
+    }
+    rt.written_valid = false;
     return index;
 }
 
 // Finds (or makes) the slot a binding drives, -1 when it binds to nothing.
-int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b) {
+int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
+                 uint32_t owner_anim_creation) {
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root) return -1;
     Transform* t = nullptr;
@@ -768,7 +889,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t 
         t = fast_object_cast<Transform>(find_object(it->second));
     }
     Il2CppClass* sk = b.type_id == 114 ? clip.resolve_binding_script(binding_index) : nullptr;
-    return bind_one_resolved(rt, t, b, sk);
+    return bind_one_resolved(rt, t, b, sk, owner_anim_creation);
 }
 
 namespace {
@@ -986,6 +1107,10 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     rt.renderers.clear();
     rt.renderer_ptrs.clear();
     rt.renderer_ptrs_epoch = 0;
+    rt.skippable_domain_mask = 0;
+    rt.has_script_non_skippable = false;
+    rt.written_valid = false;
+    rt.non_skippable_slots.clear();
     invalidate_single_cache(rt);
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     rt.revalidate = false;
@@ -1029,6 +1154,10 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                 rt.compiled_plan = bc.plan;
                 rt.bind_cache_ref = a->bind_cache;
                 rt.compiled_unique_slots = bc.compiled_unique_slots;
+                rt.skippable_domain_mask = bc.skippable_domain_mask;
+                rt.has_script_non_skippable = bc.has_script_non_skippable;
+                rt.non_skippable_slots = bc.non_skippable_slots;
+                rt.written_valid = false;
                 const size_t nslots = bc.slots.size();
                 rt.slots.resize(nslots);
                 rt.slot_blends.assign(nslots, SlotBlend{});
@@ -1041,6 +1170,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                     s.discrete = st.discrete;
                     s.comp = st.comp;
                     s.vtype = st.vtype;
+                    s.write_domain = st.write_domain;
                     s.target = st.target;
                     s.target_ptr = st.target_ptr;
                     s.target_flush_epoch = cur_flush_ep;
@@ -1051,8 +1181,11 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                     s.index = st.index;
                     s.key_attr = st.key_attr;
                     s.key_custom_type = st.key_custom_type;
-                    if (s.target_ptr && !s.target_ptr->destroyed && !s.target_ptr->destroying)
+                    if (s.target_ptr && !s.target_ptr->destroyed && !s.target_ptr->destroying) {
                         read_slot(s, s.target_ptr, s.def, &s.def_obj);
+                        if (s.write_domain < kAnimWriteDomainCount)
+                            register_bound_target(a->creation, s.target_ptr, AnimWriteDomain(s.write_domain));
+                    }
                 }
                 return;
             }
@@ -1082,7 +1215,8 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         rt.compiled_unique_slots.reserve(plan->unique.size());
         for (const auto& ub : plan->unique) {
             Transform* t = ub.path_index < 0 ? root : resolved[size_t(ub.path_index)];
-            rt.compiled_unique_slots.push_back(t ? bind_one_resolved(rt, t, ub.binding, ub.script_class) : -1);
+            rt.compiled_unique_slots.push_back(t ? bind_one_resolved(rt, t, ub.binding, ub.script_class, a->creation)
+                                                 : -1);
         }
         rt.compiled_plan = plan;
 
@@ -1100,11 +1234,14 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             bc->apply_root_motion = a->apply_root_motion;
             bc->has_on_animator_move = rt.has_on_animator_move;
             bc->root_motion = rt.root_motion;
+            bc->skippable_domain_mask = rt.skippable_domain_mask;
+            bc->has_script_non_skippable = rt.has_script_non_skippable;
+            bc->non_skippable_slots = rt.non_skippable_slots;
             bc->slots.reserve(rt.slots.size());
             for (const Slot& s : rt.slots) {
                 bc->slots.push_back({s.kind, s.width, s.discrete, s.comp, s.vtype, s.target, s.target_ptr,
                                      s.prop, s.field_class, s.prop_id, s.offset, s.index, s.key_attr,
-                                     s.key_custom_type});
+                                     s.key_custom_type, s.write_domain});
             }
             bc->compiled_unique_slots = rt.compiled_unique_slots;
             bc->renderers = rt.renderers;
@@ -1124,7 +1261,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             std::vector<int32_t> per;
             per.reserve(c->data->bindings.size());
             for (size_t bi = 0; bi < c->data->bindings.size(); bi++)
-                per.push_back(bind_one(a, rt, *c->data, bi, c->data->bindings[bi]));
+                per.push_back(bind_one(a, rt, *c->data, bi, c->data->bindings[bi], a->creation));
             rt.clip_slots.emplace(c->instance_id, std::move(per));
         }
     }
@@ -1149,14 +1286,16 @@ void bind(Animator* a, AnimatorRuntime& rt) {
 
 // ---- public API ----------------------------------------------------------------------------------------------
 
-void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set, bool pure) {
-    properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {get, set, 0, false, pure};
+void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set, bool pure,
+                             uint8_t write_domain) {
+    properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {get, set, 0, false, pure,
+                                                                                  write_domain};
     g_registered_props_version.fetch_add(1, std::memory_order_release);
 }
 
 void register_float_field(int32_t class_id, const char* attribute, uint32_t byte_offset) {
     properties()[prop_key(class_id, crc32(attribute, std::strlen(attribute)))] = {nullptr, nullptr, byte_offset, true,
-                                                                                  true};
+                                                                                  true, uint8_t(AnimWriteDomain::FloatField)};
     g_registered_props_version.fetch_add(1, std::memory_order_release);
 }
 

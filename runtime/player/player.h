@@ -108,8 +108,8 @@ void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool inc
                     std::vector<Component*>& out);
 
 // GameObject.SetActive / Behaviour.enabled / Transform.SetParent lifecycle transitions (Awake, OnEnable, OnDisable).
-void set_active(GameObject* go, bool active);
-void set_behaviour_enabled(Behaviour* b, bool enabled);
+void set_active(GameObject* go, bool active, bool from_animator = false);
+void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator = false);
 void set_parent(Transform* t, Transform* new_parent, bool world_position_stays);
 
 // Object.Instantiate: deep-clones a GameObject/Component hierarchy (remapping internal references)

@@ -274,6 +274,7 @@ template <class T>
 void set_group_value(CanvasGroup* cg, T& field, T v) {
     if (field == v) return;
     field = v;
+    note_anim_target_write(cg, AnimWriteDomain::RenderProp);
     notify_group_changed(cg);
 }
 }  // namespace
@@ -291,6 +292,7 @@ RADICAL_ICALL("UnityEngine.CanvasGroup::set_alpha_Injected(System.IntPtr,System.
     auto* cg = object_cast<CanvasGroup>(self);
     if (!cg || cg->alpha == v) return;
     cg->alpha = std::clamp(v, 0.0f, 1.0f);
+    note_anim_target_write(cg, AnimWriteDomain::FloatField);
     notify_group_changed(cg);
 }
 

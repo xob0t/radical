@@ -41,10 +41,13 @@ NativeKeyframe& width_end(LineParameters* r, bool end) {
     return end ? r->width_curve.keys.back() : r->width_curve.keys.front();
 }
 
-void set_width_end(LineParameters* r, bool end, float v) {
+void set_width_end(const Object* obj, LineParameters* r, bool end, float v) {
     NativeKeyframe& k = width_end(r, end);
     k.value = r->width_multiplier != 0 ? v / r->width_multiplier : v;
-    if (r->width_multiplier == 0) r->width_multiplier = 1;
+    if (r->width_multiplier == 0) {
+        r->width_multiplier = 1;
+        note_anim_target_write(obj, AnimWriteDomain::FloatField);
+    }
     std::vector<NativeKeyframe> keys = r->width_curve.keys;
     r->width_curve.set_keys(keys);
 }
@@ -198,7 +201,10 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::set_widthMultiplier_Injected(System.IntPtr,System.Single)", void,           \
                   P##_set_width_multiplier, (intptr_t self, float v)) {                                             \
-        if (CLS* r = GET(self)) r->width_multiplier = v;                                                            \
+        if (CLS* r = GET(self); r && r->width_multiplier != v) {                                                    \
+            r->width_multiplier = v;                                                                                \
+            note_anim_target_write(r, AnimWriteDomain::FloatField);                                                 \
+        }                                                                                                           \
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::get_startWidth_Injected(System.IntPtr)", float, P##_get_start_width,        \
                   (intptr_t self)) {                                                                                \
@@ -207,7 +213,7 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::set_startWidth_Injected(System.IntPtr,System.Single)", void,                \
                   P##_set_start_width, (intptr_t self, float v)) {                                                  \
-        if (CLS* r = GET(self)) set_width_end(r, false, v);                                                         \
+        if (CLS* r = GET(self)) set_width_end(r, r, false, v);                                                      \
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::get_endWidth_Injected(System.IntPtr)", float, P##_get_end_width,            \
                   (intptr_t self)) {                                                                                \
@@ -216,7 +222,7 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::set_endWidth_Injected(System.IntPtr,System.Single)", void, P##_set_end_width, \
                   (intptr_t self, float v)) {                                                                       \
-        if (CLS* r = GET(self)) set_width_end(r, true, v);                                                          \
+        if (CLS* r = GET(self)) set_width_end(r, r, true, v);                                                       \
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::get_startColor_Injected(System.IntPtr,UnityEngine.Color&)", void,           \
                   P##_get_start_color, (intptr_t self, Color* out)) {                                               \
@@ -262,7 +268,11 @@ RADICAL_ICALL("UnityEngine.LineRenderer::SetPositionsWithNativeContainer_Injecte
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine." #CLS "::set_" name "_Injected(System.IntPtr," setter_type ")", void,                \
                   P##_set_##member, (intptr_t self, type v)) {                                                      \
-        if (CLS* r = GET(self)) r->member = v;                                                                      \
+        if (CLS* r = GET(self); r && r->member != v) {                                                              \
+            r->member = v;                                                                                          \
+            note_anim_target_write(r, AnimWriteDomain::FloatField);                                                 \
+            note_anim_target_write(r, AnimWriteDomain::RenderProp);                                                 \
+        }                                                                                                           \
     }
 
 #define LINE_PARAMETER_FIELDS(CLS, GET, P)                                                                           \

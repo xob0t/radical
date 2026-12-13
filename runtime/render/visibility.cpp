@@ -182,9 +182,11 @@ void visibility_game_object_off(GameObject* go) {
     send_to_collected(VisibilityMessage::BecameInvisible);
 }
 
-void set_renderer_enabled(Renderer* r, bool enabled) {
+void set_renderer_enabled(Renderer* r, bool enabled, bool from_animator) {
     if (!r) return;
+    const bool changed = r->enabled != enabled;
     r->enabled = enabled;
+    if (changed) note_anim_target_write(r, AnimWriteDomain::RendererEnabled, from_animator);
     if (!enabled) visibility_renderer_off(r);
 }
 

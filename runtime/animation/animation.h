@@ -197,10 +197,25 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
 using FloatGetter = float (*)(Component* c);
 using FloatSetter = void (*)(Component* c, float v);
 void register_float_property(int32_t class_id, const char* attribute, FloatGetter get, FloatSetter set,
-                             bool pure = false);
+                             bool pure = false, uint8_t write_domain = 0xffu);
 // Direct float-member registration (byte offset from Object*): avoids indirect getter/setter calls on hot
 // built-in float properties like SpriteRenderer.m_Color, CanvasGroup.m_Alpha, and Camera fields.
 void register_float_field(int32_t class_id, const char* attribute, uint32_t byte_offset);
+// True while Animator::evaluate() is executing a controller write_slot() (used by domain-tagged registered
+// property setters like Collider2D to distinguish controller writes from external/Timeline/write_defaults writes).
+bool in_controller_write() noexcept;
+
+// Test/diagnostic hooks for RADICAL_ANIM_SKIP_UNCHANGED (-1: read env, 0: force off, 1: force on).
+struct SkipWriteStats {
+    uint64_t whole_skipped_animators = 0;
+    uint64_t whole_skipped_slots = 0;
+    uint64_t slot_skipped = 0;
+    uint64_t slot_written = 0;
+};
+void set_skip_unchanged_for_test(int override_mode);
+SkipWriteStats skip_write_stats();
+void reset_skip_write_stats();
+void log_skip_write_summary();
 
 // TEST-ONLY: sees every animation event as it fires (before it is sent to the scripts), with the receiving
 // GameObject. Runs even when no managed runtime is loaded.

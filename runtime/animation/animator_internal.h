@@ -84,6 +84,7 @@ struct Property {
     uint32_t field_offset = 0;
     bool is_field = false;
     bool pure = false;  // true for built-in C++ field accessors that never run scripts or retire objects
+    uint8_t write_domain = kAnimWriteDomainNone;
 };
 
 // Hot per-slot data read by evaluate()'s steady-state write loop (fits in ~2 cache lines on Vita).
@@ -96,6 +97,8 @@ struct Slot {
     bool wrote_is_def = false;
     int8_t comp = -1;  // Material: 0..3, -1 a float
     VType vtype = VType::F32;
+    uint8_t write_domain = kAnimWriteDomainNone;
+    bool wrote_valid = false;
     int32_t target = 0;
     uint32_t out_stamp = 0;
     Object* target_ptr = nullptr;         // cached main-thread target validated against target_flush_epoch
@@ -107,6 +110,7 @@ struct Slot {
     uint32_t index = 0;                   // MaterialRef
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
+    bool last_write_was_def = false;
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
 };
@@ -126,6 +130,9 @@ struct SlotBlend {
     float wrote[4] = {0, 0, 0, 0};
     int32_t wrote_obj = 0;
     bool has_wrote = false;
+    // Last value written/verified by this Animator for unchanged-write skipping (not pinned as a saved asset).
+    float last_v[4] = {0, 0, 0, 0};
+    int32_t last_obj = 0;
     int32_t obj = 0;
     float obj_w = -1;
     uint32_t layer_stamp = 0;
@@ -316,6 +323,7 @@ struct AnimatorBindCache {
         uint32_t index = 0;
         uint32_t key_attr = 0;
         uint8_t key_custom_type = 0;
+        uint8_t write_domain = kAnimWriteDomainNone;
     };
     int32_t controller_id = 0;
     std::shared_ptr<const CompiledControllerBindings> plan;
@@ -329,8 +337,11 @@ struct AnimatorBindCache {
     bool apply_root_motion = false;
     bool has_on_animator_move = false;
     bool root_motion = false;
+    uint8_t skippable_domain_mask = 0;
+    bool has_script_non_skippable = false;
 
     std::vector<SlotTemplate> slots;
+    std::vector<int32_t> non_skippable_slots;
     std::vector<int32_t> compiled_unique_slots;
     std::vector<int32_t> renderers;
     std::vector<AnimatorRuntimePathEntry> path_snapshot;
@@ -408,6 +419,16 @@ struct AnimatorRuntime {
     uint64_t last_single_pptr_epoch = 0;
     bool last_single_has_pptr = false;
 
+    // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
+    uint8_t skippable_domain_mask = 0;
+    bool has_script_non_skippable = false;
+    bool written_valid = false;
+    std::vector<int32_t> non_skippable_slots;
+    uint64_t written_epochs[kAnimWriteDomainCount] = {};
+    uint64_t written_retire_epoch = 0;
+    uint32_t written_out_stamp = 0;
+    float written_base_wd = -1.0f;
+
     Vector3 delta_position{0, 0, 0};
     Vector3 velocity{0, 0, 0};
 };
@@ -456,9 +477,13 @@ const MethodInfo* cached_on_animator_move(Il2CppClass* k);
 const MethodInfo* cached_on_did_apply(Il2CppClass* k);
 bool go_has_on_animator_move(GameObject* go);
 void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj);
-bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr);
-int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class);
-int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b);
+bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr,
+                bool from_animator = false);
+void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain);
+int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
+                          uint32_t owner_anim_creation);
+int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
+                 uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
 

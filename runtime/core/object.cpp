@@ -266,6 +266,7 @@ PointerSet g_live;
 std::atomic<uint64_t> g_main_destroy_epoch{1};
 std::atomic<uint64_t> g_main_id_epoch{1};
 std::atomic<uint64_t> g_object_retire_epoch{1};
+std::atomic<uint64_t> g_anim_retire_epoch{1};
 std::atomic<uint64_t> g_instance_id_change_epoch{1};
 std::atomic<uint64_t> g_compact_name_rename_epoch{1};
 std::atomic<uint64_t> g_compact_name_any_write_epoch{1};
@@ -657,6 +658,8 @@ Object::Object(ClassID id, DeferRegister)
       asset_finished(false),
       preload_pinned(false),
       has_asset_origin(false),
+      anim_bound(false),
+      anim_shared(false),
       deferred_register_(true) {}
 
 Object::Object(ClassID id)
@@ -666,6 +669,8 @@ Object::Object(ClassID id)
       asset_finished(false),
       preload_pinned(false),
       has_asset_origin(false),
+      anim_bound(false),
+      anim_shared(false),
       deferred_register_(false) {
     register_object();
 }
@@ -902,6 +907,7 @@ void Object::begin_destroy() {
         if (instance_id != slot_id(slot)) erase_moved_locked(instance_id, this);
         g_live.erase(this);
         g_object_retire_epoch.fetch_add(1, std::memory_order_release);
+        if (anim_bound || class_id == ClassID::Sprite) g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
         if (on_main) {
             evict_main_live(this);
             evict_main_id(instance_id);
@@ -1206,9 +1212,10 @@ void GameObject::refresh_active_in_hierarchy(bool force_children) {
     }
 }
 
-void GameObject::set_active_self(bool active) {
+void GameObject::set_active_self(bool active, bool from_animator) {
     if (active_ == active) return;
     active_ = active;
+    note_anim_target_write(this, AnimWriteDomain::Active, from_animator);
     refresh_active_in_hierarchy(false);
 }
 
@@ -1723,6 +1730,19 @@ void RectTransform::set_local_position(const Vector3& lp) {
 
 static std::atomic<uint64_t> g_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
+static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
+
+uint64_t anim_write_epoch(AnimWriteDomain d) noexcept {
+    const uint8_t idx = uint8_t(d);
+    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx].load(std::memory_order_acquire) : 0;
+}
+
+void bump_anim_write_epoch(AnimWriteDomain d) noexcept {
+    const uint8_t idx = uint8_t(d);
+    if (idx < kAnimWriteDomainCount) g_anim_write_epochs[idx].fetch_add(1, std::memory_order_acq_rel);
+}
+
+uint64_t anim_retire_epoch() noexcept { return g_anim_retire_epoch.load(std::memory_order_acquire); }
 
 uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_acquire); }
 
@@ -1985,6 +2005,7 @@ bool set_instance_id(Object* o, int32_t instance_id) {
     // Commit point (noexcept).
     o->instance_id = instance_id;
     g_object_retire_epoch.fetch_add(1, std::memory_order_release);
+    g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
     g_instance_id_change_epoch.fetch_add(1, std::memory_order_release);
     if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
     if (on_main) {
