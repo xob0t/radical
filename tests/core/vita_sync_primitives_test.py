@@ -230,8 +230,9 @@ def scan_source(rel_path: str, text: str) -> list[str]:
             j += 1
         if j >= len(tokens) or tokens[j][0] not in ("*", "&"):
             return False
-        # Inside a parameter list (e.g. `int f(pthread_mutex_t* a, int b)`), commas separate independent parameters.
-        # At paren/angle depth 0, a comma starts another declarator sharing the same base type (`pthread_mutex_t* p, owned;`).
+        # Inside a parameter or template list (e.g. `int f(pthread_mutex_t* a, int b)`), commas separate independent
+        # parameters. Inside a `for (...)` initializer (`for (pthread_mutex_t* p = nullptr, owned; ...)`), commas
+        # still share the base type.
         depth = 0
         k = idx - 1
         while k >= 0 and tokens[k][0] not in (";", "{", "}"):
@@ -239,18 +240,26 @@ def scan_source(rel_path: str, text: str) -> list[str]:
                 depth += 1
             elif tokens[k][0] in ("(", "<"):
                 if depth == 0:
+                    if tokens[k][0] == "(" and k > 0 and tokens[k - 1][0] == "for":
+                        break
                     return True  # inside parameter/template list
                 depth -= 1
             k -= 1
-        # Scan forward in this declaration for top-level commas; each following declarator must also start with * or &.
+        # Scan forward in this declaration for top-level commas; track nested (), [], {} initializers.
         depth = 0
         k = j + 1
-        while k < len(tokens) and tokens[k][0] not in (";", "{", "}"):
+        while k < len(tokens):
             tk = tokens[k][0]
+            if tk == "{" and depth == 0 and k > j + 1 and tokens[k - 1][0] in (")", "const", "noexcept", "override", "final"):
+                break  # function body, not a declarator brace-initializer
             if tk in ("(", "[", "{"):
                 depth += 1
             elif tk in (")", "]", "}"):
-                depth = max(0, depth - 1)
+                if depth == 0:
+                    break
+                depth -= 1
+            elif tk == ";" and depth == 0:
+                break
             elif tk == "," and depth == 0:
                 m = k + 1
                 while m < len(tokens) and tokens[m][0] in ("const", "volatile"):
@@ -310,6 +319,10 @@ def run_self_tests() -> None:
         ("runtime/foo.cpp", 'const char* s = R"(a" std::mutex fake; b)";\n', False),
         ("runtime/foo.cpp", "int f(pthread_mutex_t const* p, int n);\n", False),
         ("runtime/foo.cpp", "pthread_mutex_t* p, owned;\n", True),
+        ("runtime/foo.cpp", "pthread_mutex_t* p{}, owned = PTHREAD_MUTEX_INITIALIZER;\n", True),
+        ("runtime/foo.cpp", "for (pthread_mutex_t* p = nullptr, owned = PTHREAD_MUTEX_INITIALIZER; false;) {}\n", True),
+        ("runtime/foo.cpp", "for (pthread_mutex_t* p = nullptr, *q = nullptr; false;) {}\n", False),
+        ("runtime/foo.cpp", "pthread_mutex_t* get_lock() { return nullptr; }\nint x, y;\n", False),
         # Ternary #if expressions stay undecided (fail-closed -> compiled).
         ("runtime/foo.cpp", "#if 1 ? 1 : 1 && 0\nstd::mutex m;\n#endif\n", True),
         ("runtime/foo.cpp", "#if 1 ? 0 : 0 || 1\nint a;\n#else\nstd::mutex m;\n#endif\n", True),
