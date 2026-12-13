@@ -407,6 +407,13 @@ bool check_and_update_render_env_key(RenderEnvKey& key);
 // Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset);
+// Monotonic epoch for a transient ring buffer (Vertex or Index): increments whenever the ring
+// is (re)created or `rings_end_frame()` closes the current frame's open range. While the epoch
+// and `device()` are unchanged, any (buf, offset) returned by `upload_transient_bytes(kind, ...)`
+// remains valid and untouched in GPU memory.
+uint64_t transient_ring_epoch(gfx::BufferKind kind);
+// Test-only: runs the transient rings' end-of-frame transition on the current device.
+void end_transient_ring_frame_for_test();
 // Uploads (or reuses within the current frame's active vertex ring) a single 16-byte Color
 // suitable for binding as a stride-0 constant vertex color stream.
 bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset);

@@ -1271,6 +1271,15 @@ void run_end() {
     log_memory("end of run");
     render::texture_pack::log_run_end();
     render::texture_subst::log_run_end();
+    {
+        const particles::MulticamCacheStats ps = particles::multicam_cache_stats();
+        if (ps.hits > 0 || ps.misses > 0) {
+            RLOG("particles",
+                 "multicam geometry cache: %llu hits, %llu misses (%llu batch hits, %llu quads saved, %llu mesh particles saved)",
+                 (unsigned long long)ps.hits, (unsigned long long)ps.misses, (unsigned long long)ps.batch_hits,
+                 (unsigned long long)ps.quads_saved, (unsigned long long)ps.mesh_particles_saved);
+        }
+    }
 #ifdef __vita__
     {
         const gfx::gxm::ShaderCacheStats sc = gfx::gxm::shader_cache_stats();

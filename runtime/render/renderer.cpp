@@ -494,7 +494,10 @@ namespace {
 gfx::Device* g_test_device = nullptr;
 }
 
-void set_device_for_test(gfx::Device* dev) { g_test_device = dev; }
+void set_device_for_test(gfx::Device* dev) {
+    g_test_device = dev;
+    for (Ring& r : g_ring) ++r.epoch;
+}
 
 gfx::Device* device() {
     if (g_test_device) return g_test_device;
