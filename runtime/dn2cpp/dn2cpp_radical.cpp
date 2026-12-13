@@ -531,7 +531,7 @@ Il2CppClass* class_from_ti(const Dn2CppTypeInfo* ti) {
     }
     if (ti->base) k->parent = class_from_ti(ti->base);
     if (ti->elementType) k->element_class = class_from_ti(ti->elementType);
-    if (ti->enumUnderlying) k->enum_basetype = class_from_ti(ti->enumUnderlying)->byval_arg;
+    if (ti->enum_underlying()) k->enum_basetype = class_from_ti(ti->enum_underlying())->byval_arg;
     return k;
 }
 
@@ -718,21 +718,21 @@ Dn2CppObject* box_value_for_ti(const Dn2CppTypeInfo* ti, const void* data) {
     if (!ti || !data) return nullptr;
     // dn2cpp boxes sub-32-bit enums as 4-byte int32_t (ti->instanceSize == 4), whereas IL2CPP callers
     // pass a pointer to the enum's narrow underlying storage (1 or 2 bytes). Widen safely before boxing.
-    if ((ti->flags & DN2CPP_TF_ENUM) && ti->enumUnderlying && ti->instanceSize == static_cast<int32_t>(sizeof(int32_t))) {
+    if (const Dn2CppTypeInfo* under = ti->enum_underlying(); under && ti->instanceSize == static_cast<int32_t>(sizeof(int32_t))) {
         int32_t widened = 0;
-        if (ti->enumUnderlying == &dn2cpp_sbyte_type) {
+        if (under == &dn2cpp_sbyte_type) {
             widened = static_cast<int32_t>(*static_cast<const int8_t*>(data));
             return dn2cpp_box_by_handle(ti, &widened);
         }
-        if (ti->enumUnderlying == &dn2cpp_byte_type || ti->enumUnderlying == &dn2cpp_bool_type) {
+        if (under == &dn2cpp_byte_type || under == &dn2cpp_bool_type) {
             widened = static_cast<int32_t>(*static_cast<const uint8_t*>(data));
             return dn2cpp_box_by_handle(ti, &widened);
         }
-        if (ti->enumUnderlying == &dn2cpp_int16_type) {
+        if (under == &dn2cpp_int16_type) {
             widened = static_cast<int32_t>(*static_cast<const int16_t*>(data));
             return dn2cpp_box_by_handle(ti, &widened);
         }
-        if (ti->enumUnderlying == &dn2cpp_uint16_type || ti->enumUnderlying == &dn2cpp_char_type) {
+        if (under == &dn2cpp_uint16_type || under == &dn2cpp_char_type) {
             widened = static_cast<int32_t>(*static_cast<const uint16_t*>(data));
             return dn2cpp_box_by_handle(ti, &widened);
         }
@@ -1448,8 +1448,8 @@ RADICAL_DN2CPP_EXPORT int32_t il2cpp_class_value_size(Il2CppClass* klass, uint32
         return klass->dyn->value_size;
     }
     if (align) *align = 4u;
-    if (klass->ti && klass->ti->enumUnderlying) {
-        Il2CppClass* under = class_from_ti(klass->ti->enumUnderlying);
+    if (klass->ti && klass->ti->enum_underlying()) {
+        Il2CppClass* under = class_from_ti(klass->ti->enum_underlying());
         if (under) return il2cpp_class_value_size(under, align);
     }
     return klass->ti ? klass->ti->instanceSize : 0;
@@ -1873,7 +1873,7 @@ RADICAL_DN2CPP_EXPORT Il2CppArray* il2cpp_array_new(Il2CppClass* element_class, 
                 const bool is_ref = dn2cpp_array_element_is_reference(el);
                 const bool is_enum = (el->flags & DN2CPP_TF_ENUM) != 0;
                 const Dn2CppTypeInfo* eff =
-                    is_enum ? (el->enumUnderlying != nullptr ? el->enumUnderlying : &dn2cpp_int32_type) : el;
+                    is_enum ? (el->enum_underlying() != nullptr ? el->enum_underlying() : &dn2cpp_int32_type) : el;
                 const int32_t code = is_ref ? -1 : dn2cpp_prim_code(eff);
                 if (is_ref) {
                     next_kind = kSzRef;

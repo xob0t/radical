@@ -778,6 +778,9 @@ class Builder:
             log(f"making a dn2cpp checkout at {base[:10]} + the patch of {commit[:10]} in {where}")
             where.parent.mkdir(parents=True, exist_ok=True)
             git(where.parent, "clone", "-q", "-c", "core.autocrlf=false", "--no-checkout", origin, str(where))
+            if subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], cwd=where,
+                              capture_output=True).returncode != 0:
+                git(where, "fetch", "-q", origin, "refs/remotes/origin/*:refs/remotes/upstream/*")
             git(where, "checkout", "-q", "--detach", base)
             pfile = where.parent / f"{key}.patch"
             pfile.write_bytes(patch)
