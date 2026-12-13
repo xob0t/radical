@@ -275,6 +275,21 @@ public:
     std::vector<gxm::DirectF16Uniform> direct_f16_uniforms;
     std::vector<gxm::ZeroGap> zero_gaps;
     std::vector<Uniform> fallback_uniforms;
+    // A vertex program's uniforms that its own reflection data doesn't have: read from the constants of the fragment
+    // program it is drawn with, by name (docs/vita-shaders.md, "Constants only the fragment stage has"). A game's
+    // vertex shader seldom reads its material's constants, so a port's Cg vertex program that works out per-draw
+    // values for its fragment program (a colour's sRGB conversion, an angle's sine and cosine) finds them only there.
+    struct CrossUniform {
+        const SceGxmProgramParameter* param;
+        std::string name;
+        unsigned components, array;
+    };
+    std::vector<CrossUniform> cross_uniforms;
+    // Fragment programs: their reflection's constants, which cross uniforms are looked up in.
+    std::vector<ProgramLayout::Constant> constants;
+    // The last fragment program the cross uniforms were looked up in, and what each found (-1: nothing).
+    uint64_t cross_ps_serial = 0;
+    std::vector<int> cross_found;
     std::vector<Sampler> samplers;
     std::vector<Attribute> attributes;
     unsigned default_uniform_bytes = 0;
@@ -831,6 +846,10 @@ private:
     // colour clear of a target that already holds that colour, with nothing drawn into it since, is skipped. With no
     // draw, a pass that only clears makes no scene at all.
     bool lazy_clears_ = false;
+    // RADICAL_GXM_SKIP_DRAWS=<part>[,<part>...]: diagnostic. Draws whose fragment program's name (`<shader>#<pass>`)
+    // contains a part aren't submitted, so a GPU profile can tell what those draws cost. Wrong pictures, by design.
+    std::vector<std::string> skip_draws_;
+    uint64_t skipped_draws_ = 0;
     // The internal clear triangle over the viewport (fp: clear_fp_color_ or clear_fp_depth_), with depth z and stencil s
     // written where asked. False when it wasn't submitted.
     bool clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, float z, uint8_t s,
@@ -1333,6 +1352,17 @@ bool GxmDevice::init() {
                  gp, gpu_win_lo_, gpu_win_hi_, gpu_dump_frame_);
         }
     }
+    if (const char* sk = std::getenv("RADICAL_GXM_SKIP_DRAWS"); sk && *sk) {
+        std::string all(sk);
+        size_t at = 0;
+        while (at <= all.size()) {
+            size_t comma = all.find(',', at);
+            if (comma == std::string::npos) comma = all.size();
+            if (comma > at) skip_draws_.push_back(all.substr(at, comma - at));
+            at = comma + 1;
+        }
+        RWARN("gxm", "RADICAL_GXM_SKIP_DRAWS=%s: draws of those programs aren't submitted (a diagnostic)", sk);
+    }
     if (const char* lc = std::getenv("RADICAL_GXM_LAZY_CLEARS"); lc && std::strcmp(lc, "1") == 0) {
         lazy_clears_ = true;
         RLOG("gxm", "lazy clears on (RADICAL_GXM_LAZY_CLEARS=1): clears nothing observes draw no triangle");
@@ -1362,6 +1392,7 @@ bool GxmDevice::init() {
 
 void GxmDevice::shutdown() {
     // Reverse order of init. Also runs after a failed init, so every step checks what exists.
+    if (!skip_draws_.empty()) RLOG("gxm", "RADICAL_GXM_SKIP_DRAWS: %llu draws not submitted", (unsigned long long)skipped_draws_);
     if (ctx_) {
         end_scene();
         sceGxmFinish(ctx_);
@@ -2342,6 +2373,10 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
             for (const auto& k : layout->constants)
                 if (k.name == name) c = &k;
             if (!c) {
+                if (stage == Stage::Vertex) {
+                    p->cross_uniforms.push_back({param, name, components, array});
+                    continue;
+                }
                 RWARN("gxm", "uniform %s isn't in the program's reflection data: it reads 0", name);
                 continue;
             }
@@ -2410,12 +2445,14 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     }
     gxm::coalesce_direct_uniforms(p->direct_uniforms);
     gxm::coalesce_direct_f16_uniforms(p->direct_f16_uniforms);
+    if (stage == Stage::Fragment && layout) p->constants = layout->constants;
     p->ub_use_zero_gaps = p->fallback_uniforms.empty() && p->default_uniform_bytes > 0 && p->default_uniform_bytes <= 65535u;
     if (p->ub_use_zero_gaps) {
         p->zero_gaps = gxm::compute_ub_zero_gaps(p->default_uniform_bytes, p->direct_uniforms, p->direct_f16_uniforms);
     }
-    p->ub_direct_uncached_ok =
-        p->ub_use_zero_gaps && p->zero_gaps.empty() && p->direct_f16_uniforms.empty() && p->direct_uniforms.size() <= 4;
+    // (A cross uniform's place is in the zero gaps, so its program always takes the path that clears them.)
+    p->ub_direct_uncached_ok = p->ub_use_zero_gaps && p->zero_gaps.empty() && p->direct_f16_uniforms.empty() &&
+                               p->direct_uniforms.size() <= 4 && p->cross_uniforms.empty();
     if (p->ub_direct_uncached_ok) {
         for (const gxm::DirectUniform& du : p->direct_uniforms) {
             if (du.bytes < 16 || (du.dst_off & 3) != 0) {
@@ -3306,6 +3343,13 @@ void GxmDevice::draw(const DrawCall& c) {
     auto* vs = static_cast<GxmProgram*>(c.vs);
     auto* ps = static_cast<GxmProgram*>(c.ps);
     if (!vs || !ps || !c.index_count || lost_) return;
+    if (!skip_draws_.empty()) {
+        for (const std::string& part : skip_draws_)
+            if (ps->debug_name.find(part) != std::string::npos) {
+                skipped_draws_++;
+                return;
+            }
+    }
 
     // Indices first, before the scene: a line strip's expansion takes transient memory, and
     // getting it may end the scene in progress (to wait for older draws that read the ring).
@@ -3368,7 +3412,8 @@ void GxmDevice::draw(const DrawCall& c) {
     const uint8_t* stream_of = nullptr;
     uint8_t gxm_stream_count = 0;
     SceGxmVertexProgram* vp = vertex_program(vs, c, index32, fallback_stream_of, stream_of, gxm_stream_count);
-    SceGxmFragmentProgram* fp = fragment_program(ps, vs, c.state.blend);
+    const BlendState blend = draw_blend(ps, c.state.blend);
+    SceGxmFragmentProgram* fp = fragment_program(ps, vs, blend);
     const double t1 = prof ? platform::now() : 0.0;
     if (prof) gxm_t_patch_ += t1 - t0;
     if (!vp || !fp) return;
@@ -3586,9 +3631,68 @@ void GxmDevice::draw(const DrawCall& c) {
         }
     };
 
+    // A vertex program's cross uniforms (GxmProgram::CrossUniform), copied after its own: each found by name in the
+    // fragment program's constants (looked up again when the fragment program changes), from the fragment stage's
+    // constant data. One that isn't there stays 0, as in its zero gap.
+    auto pack_cross_uniforms = [&](GxmProgram* v, const GxmProgram* f, void* dst) {
+        if (v->cross_ps_serial != f->serial || v->cross_found.size() != v->cross_uniforms.size()) {
+            v->cross_ps_serial = f->serial;
+            v->cross_found.assign(v->cross_uniforms.size(), -1);
+            for (size_t i = 0; i < v->cross_uniforms.size(); i++) {
+                for (size_t k = 0; k < f->constants.size(); k++)
+                    if (f->constants[k].name == v->cross_uniforms[i].name) v->cross_found[i] = int(k);
+                if (v->cross_found[i] < 0) {
+                    static int warned = 0;
+                    if (warned++ < 16)
+                        RWARN("gxm", "vertex uniform %s is in neither its own nor its fragment program's reflection data: "
+                              "it reads 0", v->cross_uniforms[i].name.c_str());
+                }
+            }
+        }
+        for (size_t i = 0; i < v->cross_uniforms.size(); i++) {
+            if (v->cross_found[i] < 0) continue;
+            const GxmProgram::CrossUniform& u = v->cross_uniforms[i];
+            const ProgramLayout::Constant& c = f->constants[size_t(v->cross_found[i])];
+            if (c.slot < 0 || c.slot >= kSlots || c.offset < 0) continue;
+            const ConstSlot& slot = constants_[1][c.slot];
+            const size_t bsz = slot.size();
+            const uint8_t* bdata = slot.data();
+            // As the fallback uniforms: an array of narrower elements is one element per 16-byte register.
+            const bool by_element = u.array > 1 && u.components < 4;
+            const unsigned elements = by_element ? std::min(u.array, unsigned((c.bytes + 15) / 16)) : 1;
+            const unsigned per = by_element ? u.components : std::min(u.components * u.array, unsigned(c.bytes / 4));
+            for (unsigned e = 0; e < elements; e++) {
+                const size_t at = size_t(c.offset) + size_t(e) * 16;
+                if (at >= bsz) break;
+                const unsigned floats = std::min<unsigned>(per, unsigned((bsz - at) / 4));
+                if (floats)
+                    sceGxmSetUniformDataF(dst, u.param, e * per, floats, reinterpret_cast<const float*>(bdata + at));
+            }
+        }
+    };
+
     for (int s = 0; s < 2; s++) {
         GxmProgram* p = s == 0 ? vs : ps;
         if (!p->default_uniform_bytes) continue;
+        const bool cross = s == 0 && !p->cross_uniforms.empty();
+        if (cross) {
+            // Its buffer reads the fragment stage's constants too: packed for every draw, and not left bound as
+            // what the next draw of the program might match.
+            void* ub = nullptr;
+            const int r = sceGxmReserveVertexDefaultUniformBuffer(ctx_, &ub);
+            if (prof) gxm_ub_bytes_[s] += p->default_uniform_bytes;
+            if (r < 0 || !ub) {
+                static int errors = 0;
+                if (errors++ < 8) RERROR("gxm", "reserving the vertex uniforms failed: 0x%08x; draw skipped", unsigned(r));
+                return;
+            }
+            pack_uniforms(s, p, ub);
+            pack_cross_uniforms(p, ps, ub);
+            state_cache_.ub[s].clear();
+            ctr.cb_uploads++;
+            if (prof) gxm_ub_pack_++;
+            continue;
+        }
         const uint8_t nslots = p->used_slot_count;
         uint64_t cur_keys[gxm::BoundUbState::kMaxTrackedSlots];
         if (nslots == 1) {
@@ -3726,7 +3830,7 @@ void GxmDevice::draw(const DrawCall& c) {
                           "#%u pass=%s ps=%s blend=%c mask=%x zt=%d zw=%d st=%d tris=%u tex=%d(%dx%d%s) vp=%dx%d",
                           scene_prof_draws_, gpu_pass_label_.c_str(),
                           ps->debug_name.empty() ? "?" : ps->debug_name.c_str(),
-                          st.blend.enabled() ? 'B' : 'O', unsigned(st.blend.write_mask), int(st.ztest), int(st.zwrite),
+                          blend.enabled() ? (ps->blend_override ? 'P' : 'B') : 'O', unsigned(blend.write_mask), int(st.ztest), int(st.zwrite),
                           int(st.stencil.enabled), tris, t_count, t0_tex ? t0_tex->desc.width : 0,
                           t0_tex ? t0_tex->desc.height : 0,
                           t0_tex ? (t0_tex->tiled ? "T" : (t0_tex->swizzled ? "S" : "L")) : "-",

@@ -75,6 +75,38 @@ int main() {
            "a CRLF manifest parses");
     expect(parse(kHeader, p, why) && p.empty(), "a manifest with no programs parses");
 
+    // The optional blend field (docs/vita-shaders.md, "Blend modes without GrabPass").
+    expect(parse(kHeader + "program\tX\t0\tBMOverlay\ta.vert.cg\ta.frag.cg\tblend=DstColor:SrcColor blend_alpha=Zero:One\n"
+                           "program\tX\t0\tBMDarken\ta.vert.cg\ta.frag.cg\tblend=One:One op=Min op_alpha=Add\n"
+                           "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\n", p, why) && p.size() == 3,
+           "programs with blends parse: " + why);
+    if (p.size() == 3) {
+        const gfx::BlendState& o = p[0].blend;
+        expect(p[0].has_blend && o.src == 2 && o.dst == 3 && o.src_alpha == 0 && o.dst_alpha == 1 && o.op == 0 &&
+                   o.op_alpha == 0, "blend= and blend_alpha= give the factors");
+        const gfx::BlendState& d = p[1].blend;
+        expect(p[1].has_blend && d.src == 1 && d.dst == 1 && d.src_alpha == 1 && d.dst_alpha == 1 && d.op == 3 &&
+                   d.op_alpha == 0, "without blend_alpha the alpha factors are the colour's; op and op_alpha");
+        expect(!p[2].has_blend, "a six-field program keeps its pass's blend");
+    }
+    {
+        CgProgram q;
+        expect(parse_cg_blend("blend=OneMinusDstColor:One op=Max", q, why) && q.blend.src == 4 && q.blend.dst == 1 &&
+                   q.blend.op == 4 && q.blend.op_alpha == 4,
+               "without op_alpha the alpha op is op's");
+        gfx::Program prog;
+        prog.blend_override = true;
+        prog.blend = q.blend;
+        gfx::BlendState pass;
+        pass.src = 5;
+        pass.dst = 10;
+        pass.write_mask = 7;
+        const gfx::BlendState drawn = gfx::draw_blend(&prog, pass);
+        expect(drawn.src == 4 && drawn.dst == 1 && drawn.op == 4 && drawn.write_mask == 7,
+               "a program's blend replaces the pass's factors and ops, and keeps its write mask");
+        expect(gfx::draw_blend(nullptr, pass).src == 5, "no program: the pass's blend");
+    }
+
     struct Bad {
         std::string text, what;
     };
@@ -83,7 +115,14 @@ int main() {
         {"radical-cg-programs 2\n", "another format"},
         {"program\tX\t0\t-\ta.vert.cg\ta.frag.cg\n", "a program before the header"},
         {kHeader + "program\tX\t0\t-\ta.vert.cg\n", "five fields"},
-        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\textra\n", "seven fields"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\textra\n", "a seventh field that isn't a blend"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One\tx\n", "eight fields"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\top=Min\n", "a blend without blend="},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One\n", "blend= with one factor"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:Two\n", "an unknown factor"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One op=Mul\n", "an unknown op"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One blend=Zero:One\n", "blend= twice"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One  op=Min\n", "two spaces in a blend"},
         {kHeader + "programs\tX\t0\t-\ta.vert.cg\ta.frag.cg\n", "not 'program'"},
         {kHeader + "program\t\t0\t-\ta.vert.cg\ta.frag.cg\n", "an empty shader name"},
         {kHeader + "program\t X\t0\t-\ta.vert.cg\ta.frag.cg\n", "a shader name with a leading space"},

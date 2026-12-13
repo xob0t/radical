@@ -22,6 +22,7 @@
 #include "gfx/device.h"
 #include "render/program_source.h"
 #include "serialize/object_handle.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 class AssetDatabase;
@@ -176,7 +177,7 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps);
 // What select_variant chose for a set of material keywords, while the global keywords stay as they were (indices into
 // the variants, so a copied StageProgram's cache stays right).
 struct VariantCache {
-    std::mutex lock;
+    platform::Mutex lock;
     uint64_t generation = 0;
     std::unordered_map<std::string, int> chosen;
     // Lock-free fast path for the common case of a material with no local keywords.

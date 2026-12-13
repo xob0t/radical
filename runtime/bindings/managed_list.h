@@ -13,6 +13,7 @@
 #include "core/log.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 namespace radical::bindings {
 
@@ -25,10 +26,10 @@ struct ListLayout {
 
 // The field offsets and element class of a List<T> class, or null when `k` isn't one.
 inline const ListLayout* list_layout(Il2CppClass* k) {
-    static std::mutex mu;
+    static platform::Mutex mu;
     static std::unordered_map<Il2CppClass*, ListLayout> cache;
     if (!k) return nullptr;
-    std::lock_guard<std::mutex> lock(mu);
+    std::lock_guard<platform::Mutex> lock(mu);
     if (auto it = cache.find(k); it != cache.end()) return it->second.elem ? &it->second : nullptr;
     ListLayout l;
     FieldInfo* items = il2cpp::il2cpp_class_get_field_from_name(k, "_items");

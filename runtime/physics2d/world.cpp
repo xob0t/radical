@@ -840,7 +840,13 @@ void make_shapes(const Collider2D* c, const Affine& m, std::vector<Shape>& out, 
                 paths.push_back(std::move(p));
             }
             geom::DecomposeStats st;
-            for (const geom::Path& piece : geom::decompose(paths, b2_maxPolygonVertices, weld, min_area, &st))
+            std::vector<geom::Path> pieces;
+            {
+                static profile::Counter* p_decompose = nullptr;
+                profile::Scope timed(physics_counter(p_decompose, "physics2d: polygon decompose"));
+                pieces = geom::decompose(paths, b2_maxPolygonVertices, weld, min_area, &st);
+            }
+            for (const geom::Path& piece : pieces)
                 if (!polygon(piece, -1)) st.dropped++;
             if (st.dropped > 0) dropped = true;
             if (st.dropped || st.forced_ears || st.self_crossings) {
@@ -1447,25 +1453,50 @@ void dispatch_joint_breaks() {
 
 // Wakes the collider's body and every body whose fixtures overlap its fixtures: a contact that a shape change makes
 // or breaks (a trigger made solid, a hitbox grown or shrunk) only happens between awake bodies in Box2D.
+//
+// "Overlap" is the broad phase's: another fixture's fat box against one of this collider's fixture boxes. One tree
+// walk over the box around them all finds every candidate, and each is tested against the fixtures' own boxes, so
+// the same bodies wake as with a walk per fixture. A polygon collider's pieces are many fixtures (a ring set every
+// frame: 29 of them, a walk each, twice a rebuild), and on the Vita the walks cost more than the rest of the rebuild.
 void wake_overlapping(Collider2D* c) {
     if (!c->host || !g_world) return;
+    static profile::Counter* p_wake = nullptr;
+    profile::Scope timed(physics_counter(p_wake, "physics2d: wake overlapping"));
     if (c->host->GetType() != b2_staticBody) c->host->SetAwake(true);
-    struct Cb final : b2QueryCallback {
-        b2Body* self = nullptr;
-        bool ReportFixture(b2Fixture* f) override {
-            b2Body* b = f->GetBody();
-            if (b != self && b->GetType() != b2_staticBody) b->SetAwake(true);
+    static std::vector<b2AABB> boxes;
+    boxes.clear();
+    b2AABB around;
+    for (b2Fixture* f : c->fixtures)
+        for (int32 i = 0; i < f->GetShape()->GetChildCount(); i++) {
+            const b2AABB& box = f->GetAABB(i);
+            if (boxes.empty()) around = box;
+            else around.Combine(box);
+            boxes.push_back(box);
+        }
+    if (boxes.empty()) return;
+    struct Cb {
+        const b2BroadPhase* bp;
+        const b2Body* self;
+        bool QueryCallback(int32 proxy_id) {
+            b2Body* b = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id))->fixture->GetBody();
+            if (b == self || b->GetType() == b2_staticBody) return true;
+            const b2AABB& fat = bp->GetFatAABB(proxy_id);
+            for (const b2AABB& box : boxes)
+                if (b2TestOverlap(fat, box)) {
+                    b->SetAwake(true);
+                    break;
+                }
             return true;
         }
-    } cb;
-    cb.self = c->host;
-    for (b2Fixture* f : c->fixtures)
-        for (int32 i = 0; i < f->GetShape()->GetChildCount(); i++) g_world->QueryAABB(&cb, f->GetAABB(i));
+    } cb{&g_world->GetContactManager().m_broadPhase, c->host};
+    cb.bp->Query(&cb, around);
 }
 
 // A collider's fixtures made again for its new shape, waking what its old and new shapes touch.
 void rebuild_shape(Collider2D* c) {
     if (!c->host || !g_world) return;
+    static profile::Counter* p_rebuild_shape = nullptr;
+    profile::Scope timed(physics_counter(p_rebuild_shape, "physics2d: shape rebuild"));
     wake_overlapping(c);
     Rigidbody2D* rb = rigidbody_of(c);
     destroy_fixtures(c);

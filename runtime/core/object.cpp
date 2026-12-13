@@ -19,6 +19,7 @@
 #include "core/profile.h"
 #include "core/rect_offset.h"
 #include "player/director.h"
+#include "core/mutex.h"
 
 namespace radical {
 
@@ -28,7 +29,7 @@ namespace {
 // entries are freed when their last CompactName drops them. Allocated once and intentionally
 // leaked at process exit so static destruction order cannot race with global/test Objects.
 struct NameInternPool {
-    std::mutex mtx;
+    platform::Mutex mtx;
     std::unordered_map<std::string_view, CompactName::Entry*> by_text;
 };
 
@@ -42,7 +43,7 @@ NameInternPool& name_pool() {
 CompactName::Entry* CompactName::intern_acquire(const char* s, size_t n) {
     if (!s || n == 0) return nullptr;
     NameInternPool& pool = name_pool();
-    std::lock_guard<std::mutex> lock(pool.mtx);
+    std::lock_guard<platform::Mutex> lock(pool.mtx);
     std::string_view sv(s, n);
     if (auto it = pool.by_text.find(sv); it != pool.by_text.end()) {
         Entry* cur = it->second;
@@ -85,7 +86,7 @@ void CompactName::intern_release(Entry* e) {
     // Exactly one thread observes the 1 -> 0 transition and owns freeing `e`.
     {
         NameInternPool& pool = name_pool();
-        std::lock_guard<std::mutex> lock(pool.mtx);
+        std::lock_guard<platform::Mutex> lock(pool.mtx);
         if (auto it = pool.by_text.find(std::string_view(e->data, e->len));
             it != pool.by_text.end() && it->second == e) {
             pool.by_text.erase(it);
@@ -104,7 +105,7 @@ namespace {
 // g_free_slots boundaries. Objects whose id differs from -(slot + 1) are indexed in g_recycled_pages / g_moved.
 // g_live answers "is this pointer a live object" for m_CachedPtr values; g_classes lists each class's live
 // objects with O(1) swap-and-pop removal via Object::class_index.
-std::mutex g_objects_mutex;
+platform::Mutex g_objects_mutex;
 platform::CondVar g_snapshot_cv;
 size_t g_active_snapshots = 0;
 size_t g_blocked_snapshots = 0;  // snapshots held by threads currently blocked inside begin_destroy()
@@ -429,7 +430,7 @@ void evict_main_id(int32_t id) { g_main_cache.evict_id(id); }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
 constexpr size_t kMaxActivityHooks = 8;
-std::mutex g_hooks_mutex;
+platform::Mutex g_hooks_mutex;
 std::atomic<GameObjectActivityHook> g_activity_hooks[kMaxActivityHooks] = {};
 std::atomic<size_t> g_activity_hook_count{0};
 std::atomic<ComponentAttachHook> g_component_attach_hooks[kMaxActivityHooks] = {};
@@ -473,7 +474,7 @@ void notify_component_attach(Component* c) {
 // Graveyard: logically destroyed Objects wait here until a safe point (frame boundary or top-level
 // scene load/unload) so raw Object* pointers held across managed callbacks remain valid to check
 // `is_destroyed()` without use-after-free.
-std::mutex g_graveyard_mutex;
+platform::Mutex g_graveyard_mutex;
 std::vector<Object*> g_graveyard;
 std::atomic<size_t> g_graveyard_count{0};
 std::atomic<uint64_t> g_graveyard_flush_epoch{0};
@@ -695,7 +696,7 @@ void Object::set_effective_name(std::string_view n) {
 
 namespace {
 struct TagTable {
-    std::mutex mu;
+    platform::Mutex mu;
     // deque keeps element references valid across push_back (GameObject::tag() returns const std::string&).
     std::deque<std::string> names{"Untagged"};
 };
@@ -708,7 +709,7 @@ TagTable& tag_table() {
 uint16_t intern_tag(const std::string& tag) {
     if (tag.empty() || tag == "Untagged") return 0;
     TagTable& t = tag_table();
-    std::lock_guard<std::mutex> lock(t.mu);
+    std::lock_guard<platform::Mutex> lock(t.mu);
     for (size_t i = 0; i < t.names.size(); i++)
         if (t.names[i] == tag) return uint16_t(i);
     if (t.names.size() >= 65535) return 0;
@@ -720,7 +721,7 @@ int32_t find_tag_id(const std::string& tag) {
     if (tag.empty()) return -1;
     if (tag == "Untagged") return 0;
     TagTable& t = tag_table();
-    std::lock_guard<std::mutex> lock(t.mu);
+    std::lock_guard<platform::Mutex> lock(t.mu);
     for (size_t i = 1; i < t.names.size(); i++)
         if (t.names[i] == tag) return int32_t(i);
     return -1;
@@ -728,7 +729,7 @@ int32_t find_tag_id(const std::string& tag) {
 
 const std::string& tag_from_id(uint16_t id) {
     TagTable& t = tag_table();
-    std::lock_guard<std::mutex> lock(t.mu);
+    std::lock_guard<platform::Mutex> lock(t.mu);
     return id < t.names.size() ? t.names[id] : t.names[0];
 }
 
@@ -736,7 +737,7 @@ void Object::register_object() {
     if (registered_.load(std::memory_order_acquire)) return;
     // Unity hands out positive ids to objects loaded from files and negative ones to objects
     // made at run time. Ours are all made at run time.
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     if (registered_.load(std::memory_order_relaxed)) return;
 
     const uint32_t prev_creation = creation;
@@ -830,7 +831,7 @@ void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook
 
 void add_game_object_activity_hook(GameObjectActivityHook hook) {
     if (!hook) return;
-    std::lock_guard<std::mutex> lock(g_hooks_mutex);
+    std::lock_guard<platform::Mutex> lock(g_hooks_mutex);
     const size_t n = g_activity_hook_count.load(std::memory_order_relaxed);
     for (size_t i = 0; i < n; i++) {
         if (g_activity_hooks[i].load(std::memory_order_relaxed) == hook) return;
@@ -847,7 +848,7 @@ void add_game_object_activity_hook(GameObjectActivityHook hook) {
 
 void add_component_attach_hook(ComponentAttachHook hook) {
     if (!hook) return;
-    std::lock_guard<std::mutex> lock(g_hooks_mutex);
+    std::lock_guard<platform::Mutex> lock(g_hooks_mutex);
     const size_t n = g_component_attach_hook_count.load(std::memory_order_relaxed);
     for (size_t i = 0; i < n; i++) {
         if (g_component_attach_hooks[i].load(std::memory_order_relaxed) == hook) return;
@@ -887,7 +888,7 @@ void Object::begin_destroy() {
                "must not destroy an Object while holding an ObjectSnapshot");
     }
     {
-        std::unique_lock<std::mutex> lock(g_objects_mutex);
+        std::unique_lock<platform::Mutex> lock(g_objects_mutex);
         if (slot < g_slots.size() && g_slots[slot] == this) {
             g_slots[slot] = nullptr;
             try {
@@ -1022,7 +1023,7 @@ void retire_object(Object* o) {
     o->on_retire();
     o->retired_ = true;
     {
-        std::lock_guard<std::mutex> lock(g_graveyard_mutex);
+        std::lock_guard<platform::Mutex> lock(g_graveyard_mutex);
         g_graveyard.push_back(o);
         g_graveyard_count.store(g_graveyard.size(), std::memory_order_release);
     }
@@ -1045,7 +1046,7 @@ void flush_graveyard() {
     for (;;) {
         std::vector<Object*> dead;
         {
-            std::lock_guard<std::mutex> lock(g_graveyard_mutex);
+            std::lock_guard<platform::Mutex> lock(g_graveyard_mutex);
             if (g_graveyard.empty()) {
                 g_graveyard_count.store(0, std::memory_order_release);
                 break;
@@ -1692,7 +1693,7 @@ ObjectSnapshot::ObjectSnapshot(std::vector<Object*>&& objects, bool active, bool
 ObjectSnapshot::~ObjectSnapshot() {
     if (!active_) return;
     assert(owner_ == std::this_thread::get_id() && "ObjectSnapshot must be destroyed on the thread that created it");
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     current_snapshot_depth(on_main_)--;
     g_active_snapshots--;
     if (g_destroy_waiters > 0) g_snapshot_cv.notify_all();
@@ -1702,7 +1703,7 @@ ObjectSnapshot all_objects() {
     std::vector<Object*> out;
     const bool on_main = profile::on_main();
     {
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         out.reserve(g_live_count);
         for (Object* o : g_slots)
             if (o) out.push_back(o);
@@ -1716,7 +1717,7 @@ ObjectSnapshot all_objects() {
 ObjectSnapshot snapshot_guard() {
     const bool on_main = profile::on_main();
     {
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         g_active_snapshots++;
         current_snapshot_depth(on_main)++;
     }
@@ -1730,7 +1731,7 @@ uint64_t managed_class_epoch() noexcept { return g_managed_class_epoch.load(std:
 uint64_t live_classes_generation() noexcept { return g_live_classes_generation.load(std::memory_order_acquire); }
 
 size_t live_object_count() {
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     return g_live_count;
 }
 
@@ -1738,7 +1739,7 @@ ObjectSnapshot objects_of_class_raw(ClassID id) {
     std::vector<Object*> out;
     const bool on_main = profile::on_main();
     {
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         auto it = g_classes.find(int32_t(id));
         if (it != g_classes.end()) out = it->second;
         // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
@@ -1749,7 +1750,7 @@ ObjectSnapshot objects_of_class_raw(ClassID id) {
 }
 
 std::vector<ClassID> live_class_ids() {
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     std::vector<ClassID> ids;
     for (auto& [id, objects] : g_classes)
         if (!objects.empty()) ids.push_back(ClassID(id));
@@ -1760,7 +1761,7 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
     std::vector<Object*> out;
     const bool on_main = profile::on_main();
     {
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         size_t n = 0;
         for (ClassID id : ids)
             if (auto it = g_classes.find(int32_t(id)); it != g_classes.end()) n += it->second.size();
@@ -1776,7 +1777,7 @@ ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids) {
 }
 
 ObjectTableMemory object_table_memory() {
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     ObjectTableMemory m;
     m.slots.add(g_slots.capacity() * sizeof(Object*));
     m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
@@ -1791,7 +1792,7 @@ ObjectTableMemory object_table_memory() {
     }
     {
         NameInternPool& pool = name_pool();
-        std::lock_guard<std::mutex> plock(pool.mtx);
+        std::lock_guard<platform::Mutex> plock(pool.mtx);
         if (!pool.by_text.empty() || pool.by_text.bucket_count() > 0) {
             m.slots.add_repeated(pool.by_text.size(),
                                  sizeof(void*) + sizeof(std::pair<const std::string_view, CompactName::Entry*>));
@@ -1811,7 +1812,7 @@ ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag) {
     std::vector<std::pair<Object*, bool>> events;
     const bool on_main = profile::on_main();
     {
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         const int32_t cid = int32_t(id);
         ClassDeltaState* found = nullptr;
         for (ClassDeltaState& d : g_class_deltas) {
@@ -1855,7 +1856,7 @@ void note_object_reclassified(Object* o) noexcept {
     if (!o) return;
     const ClassID cid = o->class_id;
     if (cid != ClassID::MonoBehaviour && cid != ClassID::Placeholder) return;
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     if (!o->registered_.load(std::memory_order_acquire) || o->is_destroyed()) return;
     record_class_delta_locked(cid, o, false);
     record_class_delta_locked(cid, o, true);
@@ -1878,14 +1879,14 @@ Object* find_object(int32_t instance_id) {
         if (Object* hit = g_main_cache.lookup_id_entry(instance_id, entry_ep);
             hit && entry_ep == g_main_id_epoch.load(std::memory_order_acquire))
             return hit;
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         Object* o = find_object_locked(instance_id);
         if (o) g_main_cache.insert_id(instance_id, o, g_main_id_epoch.load(std::memory_order_relaxed));
         return o;
     }
     // Worker threads validate directly under g_objects_mutex (no TLS epoch cache) so a paused worker
     // can never return a stale entry after a main-thread destroy or re-ID.
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     return find_object_locked(instance_id);
 }
 
@@ -1898,7 +1899,7 @@ bool set_instance_id(Object* o, int32_t instance_id) {
             RWARN("object", "set_instance_id(%d) called off the main thread (%s %d)", instance_id,
                   class_id_name(o->class_id), o->instance_id);
     }
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     if (!g_live.contains(o) || o->is_destroyed()) return false;
     if (o->instance_id == instance_id) return true;
     if (Object* existing = find_object_locked(instance_id); existing && existing != o) {
@@ -1932,13 +1933,13 @@ Object* object_from_ptr(intptr_t ptr) {
         if (g_main_cache.find_live_entry(o, entry_ep) &&
             entry_ep == g_main_destroy_epoch.load(std::memory_order_acquire))
             return o;
-        std::lock_guard<std::mutex> lock(g_objects_mutex);
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         if (!g_live.contains(o)) return nullptr;
         g_main_cache.insert_live(o, g_main_destroy_epoch.load(std::memory_order_relaxed));
         return o;
     }
     // Worker threads validate directly under g_objects_mutex (no TLS epoch cache).
-    std::lock_guard<std::mutex> lock(g_objects_mutex);
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     return g_live.contains(o) ? o : nullptr;
 }
 
@@ -1996,7 +1997,7 @@ std::vector<AnimationClip*> RuntimeAnimatorController::all_clips() const {
 
 namespace {
 
-std::mutex g_native_types_mutex;
+platform::Mutex g_native_types_mutex;
 std::unordered_set<NativeRectOffset*> g_rect_offsets;
 std::unordered_map<NativeAnimationCurve*, std::shared_ptr<NativeAnimationCurve>> g_anim_curves;
 // Bumped whenever a curve is destroyed so the main-thread direct-mapped cache never returns a stale pointer.
@@ -2025,7 +2026,7 @@ void drain_anim_curve_graveyard() {
     if (g_anim_curve_graveyard_count.load(std::memory_order_acquire) == 0) return;
     std::vector<std::shared_ptr<NativeAnimationCurve>> doomed;
     {
-        std::lock_guard<std::mutex> lock(g_native_types_mutex);
+        std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
         doomed.swap(g_anim_curve_graveyard);
         g_anim_curve_graveyard_count.store(0, std::memory_order_release);
     }
@@ -2033,7 +2034,7 @@ void drain_anim_curve_graveyard() {
 }
 
 struct SpinRwWaitBucket {
-    std::mutex mu;
+    platform::Mutex mu;
     platform::CondVar cv;
 };
 constexpr size_t kSpinRwBuckets = 16;
@@ -2051,7 +2052,7 @@ constexpr int kSpinRwSpinLimit = 64;
 
 void SpinRwMutex::wake_waiters() noexcept {
     SpinRwWaitBucket& b = spin_rw_bucket(this);
-    std::lock_guard<std::mutex> lk(b.mu);
+    std::lock_guard<platform::Mutex> lk(b.mu);
     state.fetch_and(~kWaiters, std::memory_order_acq_rel);
     b.cv.notify_all();
 }
@@ -2065,7 +2066,7 @@ void SpinRwMutex::lock_slow() noexcept {
         }
     }
     SpinRwWaitBucket& b = spin_rw_bucket(this);
-    std::unique_lock<std::mutex> lk(b.mu);
+    std::unique_lock<platform::Mutex> lk(b.mu);
     for (;;) {
         uint32_t cur = state.load(std::memory_order_acquire);
         if ((cur & ~kWaiters) == 0u) {
@@ -2094,7 +2095,7 @@ void SpinRwMutex::lock_shared_slow() noexcept {
         }
     }
     SpinRwWaitBucket& b = spin_rw_bucket(this);
-    std::unique_lock<std::mutex> lk(b.mu);
+    std::unique_lock<platform::Mutex> lk(b.mu);
     for (;;) {
         uint32_t cur = state.load(std::memory_order_acquire);
         if ((cur & kWriter) == 0u) {
@@ -2113,7 +2114,7 @@ void SpinRwMutex::lock_shared_slow() noexcept {
 
 NativeRectOffset* create_rect_offset(int32_t left, int32_t right, int32_t top, int32_t bottom) {
     auto* ro = new NativeRectOffset{left, right, top, bottom};
-    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
     g_rect_offsets.insert(ro);
     return ro;
 }
@@ -2121,7 +2122,7 @@ NativeRectOffset* create_rect_offset(int32_t left, int32_t right, int32_t top, i
 NativeRectOffset* rect_offset_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     auto* ro = reinterpret_cast<NativeRectOffset*>(ptr);
-    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
     return g_rect_offsets.count(ro) ? ro : nullptr;
 }
 
@@ -2129,7 +2130,7 @@ void destroy_rect_offset(intptr_t ptr) {
     if (!ptr) return;
     auto* ro = reinterpret_cast<NativeRectOffset*>(ptr);
     {
-        std::lock_guard<std::mutex> lock(g_native_types_mutex);
+        std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
         if (!g_rect_offsets.erase(ro)) return;
     }
     delete ro;
@@ -2260,7 +2261,7 @@ NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t 
     curve->post_wrap_mode = post_wrap;
     curve->rotation_order = rot_order;
     NativeAnimationCurve* raw = curve.get();
-    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
     g_anim_curves.emplace(raw, std::move(curve));
     return raw;
 }
@@ -2268,7 +2269,7 @@ NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t 
 std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr) {
     if (!ptr) return nullptr;
     auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
-    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
     auto it = g_anim_curves.find(curve);
     return it == g_anim_curves.end() ? nullptr : it->second;
 }
@@ -2300,7 +2301,7 @@ float evaluate_animation_curve(intptr_t ptr, float time) {
 NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
-    std::lock_guard<std::mutex> lock(g_native_types_mutex);
+    std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
     return g_anim_curves.count(curve) ? curve : nullptr;
 }
 
@@ -2310,7 +2311,7 @@ void destroy_animation_curve(intptr_t ptr) {
     std::shared_ptr<NativeAnimationCurve> doomed;
     const bool on_main = profile::on_main();
     {
-        std::lock_guard<std::mutex> lock(g_native_types_mutex);
+        std::lock_guard<platform::Mutex> lock(g_native_types_mutex);
         auto it = g_anim_curves.find(curve);
         if (it == g_anim_curves.end()) return;
         doomed = std::move(it->second);

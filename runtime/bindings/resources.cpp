@@ -25,6 +25,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/block_cache.h"
+#include "core/mutex.h"
 
 using namespace radical;
 using bindings::class_of;
@@ -54,7 +55,7 @@ Il2CppClass* class_of_object(Object* o) {
 // are promoted and matches are collected.
 struct ClassGroupCache {
     ClassID class_id;
-    std::mutex mutex;
+    platform::Mutex mutex;
     uint64_t last_gen = ~uint64_t(0);
     uint64_t last_bind_epoch = ~uint64_t(0);
     bool initialized = false;
@@ -232,7 +233,7 @@ struct ClassGroupCache {
     }
 
     void collect(Il2CppClass* k, std::vector<Object*>& out) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         if (cached_mb_cls != managed::classes.mono_behaviour) {
             cached_mb_cls = managed::classes.mono_behaviour;
             untyped_dirty = true;
@@ -316,7 +317,7 @@ struct FindPlan {
 };
 
 struct FindPlanCache {
-    std::mutex mutex;
+    platform::Mutex mutex;
     uint64_t classes_gen = ~uint64_t(0);
     decltype(il2cpp::il2cpp_class_is_subclass_of) is_sub_fn = nullptr;
     decltype(il2cpp::il2cpp_class_get_flags) get_flags_fn = nullptr;
@@ -326,7 +327,7 @@ struct FindPlanCache {
     std::unordered_map<Il2CppClass*, FindPlan> plans;
 
     FindPlan get(Il2CppClass* k) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         const uint64_t cgen = live_classes_generation();
         if (classes_gen != cgen || is_sub_fn != il2cpp::il2cpp_class_is_subclass_of ||
             get_flags_fn != il2cpp::il2cpp_class_get_flags || mb_cls != managed::classes.mono_behaviour ||

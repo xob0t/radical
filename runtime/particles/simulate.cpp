@@ -13,6 +13,7 @@
 #include "particles/internal.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "core/mutex.h"
 
 namespace radical::particles {
 
@@ -1544,7 +1545,7 @@ void emit_step(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float dt, 
 std::vector<ParticleSystem*> g_active, g_active_scratch;
 std::vector<ParticleSystem*> g_nonempty;
 std::vector<ParticleSystem*> g_pending, g_pending_scratch;
-std::mutex g_pending_mutex;  // systems may be made by a loading thread
+platform::Mutex g_pending_mutex;  // systems may be made by a loading thread
 std::atomic<size_t> g_pending_unreconciled{0};
 
 void set_listed_nonempty(ParticleSystem* ps, bool on) {
@@ -1581,7 +1582,7 @@ void forget(ParticleSystem* ps) {
     set_listed_active(ps, false);
     set_listed_nonempty(ps, false);
     if (ps->pending) {
-        std::lock_guard<std::mutex> lock(g_pending_mutex);
+        std::lock_guard<platform::Mutex> lock(g_pending_mutex);
         g_pending.erase(std::remove(g_pending.begin(), g_pending.end(), ps), g_pending.end());
         ps->pending = false;
         if (ps->pending_unreconciled) {
@@ -1667,7 +1668,7 @@ void prewarm(ParticleSystem* ps) {
 ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegister{}) {
     config = std::make_shared<SystemConfig>();
     {
-        std::lock_guard<std::mutex> lock(g_pending_mutex);
+        std::lock_guard<platform::Mutex> lock(g_pending_mutex);
         g_pending.push_back(this);
         pending = true;
         pending_unreconciled = true;
@@ -1753,7 +1754,7 @@ void reconcile(ParticleSystem* ps) {
     if (!ps->reconciled) {
         ps->reconciled = true;
         if (ps->pending) {
-            std::lock_guard<std::mutex> lock(g_pending_mutex);
+            std::lock_guard<platform::Mutex> lock(g_pending_mutex);
             if (ps->pending_unreconciled) {
                 ps->pending_unreconciled = false;
                 g_pending_unreconciled.fetch_sub(1, std::memory_order_release);
@@ -2048,7 +2049,7 @@ void sync_nonempty(ParticleSystem* ps) {
 void update(float delta_time, float unscaled_delta_time, float max_step) {
     // Systems made since the last frame: Play On Awake for the active ones.
     {
-        std::lock_guard<std::mutex> lock(g_pending_mutex);
+        std::lock_guard<platform::Mutex> lock(g_pending_mutex);
         g_pending_scratch.swap(g_pending);
         for (ParticleSystem* ps : g_pending_scratch) {
             ps->pending = false;
@@ -2069,7 +2070,7 @@ void update(float delta_time, float unscaled_delta_time, float max_step) {
     }
     g_pending_scratch.clear();
     if (!defer_unattached.empty()) {
-        std::lock_guard<std::mutex> lock(g_pending_mutex);
+        std::lock_guard<platform::Mutex> lock(g_pending_mutex);
         for (ParticleSystem* ps : defer_unattached) {
             if (!ps->reconciled && !ps->is_destroyed() && !ps->persistent_asset && !ps->pending) {
                 g_pending.push_back(ps);

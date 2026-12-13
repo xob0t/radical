@@ -16,6 +16,7 @@
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "serialize/io.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
@@ -23,7 +24,7 @@ namespace radical::audio {
 
 namespace {
 struct WorkerRegistry {
-    std::mutex mutex;
+    platform::Mutex mutex;
     std::vector<std::thread::id> ids;  // a few: two or three a mixer
 };
 // Never destroyed: outlives every global Engine/Mixer regardless of static destruction order across TUs.
@@ -35,13 +36,13 @@ WorkerRegistry& worker_registry() {
 
 WorkerThreadLogs::WorkerThreadLogs() : id_(std::this_thread::get_id()) {
     WorkerRegistry& reg = worker_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::lock_guard<platform::Mutex> lock(reg.mutex);
     reg.ids.push_back(id_);
 }
 
 WorkerThreadLogs::~WorkerThreadLogs() {
     WorkerRegistry& reg = worker_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::lock_guard<platform::Mutex> lock(reg.mutex);
     auto it = std::find(reg.ids.begin(), reg.ids.end(), id_);
     if (it != reg.ids.end()) reg.ids.erase(it);
 }
@@ -49,13 +50,13 @@ WorkerThreadLogs::~WorkerThreadLogs() {
 bool on_worker_thread() {
     const std::thread::id me = std::this_thread::get_id();
     WorkerRegistry& reg = worker_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::lock_guard<platform::Mutex> lock(reg.mutex);
     return std::find(reg.ids.begin(), reg.ids.end(), me) != reg.ids.end();
 }
 
 size_t worker_thread_count() {
     WorkerRegistry& reg = worker_registry();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::lock_guard<platform::Mutex> lock(reg.mutex);
     return reg.ids.size();
 }
 
@@ -83,12 +84,12 @@ bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
     if (n == 0) return false;
     // A free handle.
     for (int i = 0; i < n; i++) {
-        std::unique_lock<std::mutex> lock(handles_[i]->mutex, std::try_to_lock);
+        std::unique_lock<platform::Mutex> lock(handles_[i]->mutex, std::try_to_lock);
         if (lock.owns_lock()) return handles_[i]->file->read(offset, dst, len);
     }
     // Every handle reads: another one, if the file can be opened again.
     if (n < kMaxHandles && can_reopen_.load(std::memory_order_relaxed)) {
-        std::unique_lock<std::mutex> open_lock(open_mutex_);
+        std::unique_lock<platform::Mutex> open_lock(open_mutex_);
         const int at = count_.load(std::memory_order_acquire);
         if (at < kMaxHandles) {
             std::unique_ptr<Handle> h;
@@ -100,7 +101,7 @@ bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
             }
             if (h && h->file) {
                 Handle* mine = h.get();
-                std::lock_guard<std::mutex> lock(mine->mutex);
+                std::lock_guard<platform::Mutex> lock(mine->mutex);
                 handles_[at] = std::move(h);
                 count_.store(at + 1, std::memory_order_release);
                 open_lock.unlock();
@@ -109,7 +110,7 @@ bool SharedFile::read(uint64_t offset, void* dst, size_t len) {
             can_reopen_.store(false);  // it can't be opened again: share the ones there are
         }
     }
-    std::lock_guard<std::mutex> lock(handles_[0]->mutex);
+    std::lock_guard<platform::Mutex> lock(handles_[0]->mutex);
     return handles_[0]->file->read(offset, dst, len);
 }
 
@@ -412,10 +413,10 @@ bool vorbis_shared_enabled() {
 // The shared state for a setup's headers (vorbis_headers keeps those for the process, so the pointer names the
 // setup). Null when it can't be built: the decoder then builds its own, as it would without sharing.
 std::shared_ptr<const VorbisSharedInfo> vorbis_shared_info(const std::shared_ptr<const VorbisHeaders>& headers) {
-    static std::mutex* mutex = new std::mutex();
+    static auto* mutex = new platform::Mutex();
     // Never destroyed: worker threads may still open streams while statics are torn down at exit.
     static auto* cache = new std::map<const VorbisHeaders*, std::shared_ptr<const VorbisSharedInfo>>();
-    std::lock_guard<std::mutex> lock(*mutex);
+    std::lock_guard<platform::Mutex> lock(*mutex);
     auto it = cache->find(headers.get());
     if (it != cache->end()) return it->second;
     auto info = std::make_shared<const VorbisSharedInfo>(*headers);
@@ -607,9 +608,9 @@ bool can_decode(Codec c) {
 }
 
 std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc) {
-    static std::mutex mutex;
+    static platform::Mutex mutex;
     static std::map<std::tuple<int, int, uint32_t>, std::shared_ptr<const VorbisHeaders>> cache;
-    std::lock_guard<std::mutex> lock(mutex);
+    std::lock_guard<platform::Mutex> lock(mutex);
     auto key = std::make_tuple(channels, rate, crc);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;

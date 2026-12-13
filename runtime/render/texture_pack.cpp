@@ -28,6 +28,7 @@
 #include "render/texture_pack_preload.h"
 #include "scripting/icalls.h"
 #include "serialize/serialized_file.h"
+#include "core/mutex.h"
 
 namespace radical::render::texture_pack {
 
@@ -215,7 +216,7 @@ struct Requests {
         PreloadPriority priority = PreloadPriority::kLater;
     };
     static constexpr size_t kMax = 64;  // a frame's names; more are dropped, and counted
-    std::mutex mu;
+    platform::Mutex mu;
     bool open = false;  // a pack is open, with g.group_index and g.preloader as open() made them
     Request queue[kMax];
     size_t count = 0;
@@ -991,7 +992,7 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
     g_generation++;
     {
         // From here the game's code may name groups from any thread (request_preload).
-        std::lock_guard<std::mutex> lk(g_requests.mu);
+        std::lock_guard<platform::Mutex> lk(g_requests.mu);
         g_requests.open = true;
         g_requests.count = 0;
         g_requests.unknown = g_requests.dropped = g_requests.warned = 0;
@@ -1035,7 +1036,7 @@ bool open(const std::string& manifest_path, size_t budget_bytes, const OpenOptio
 void close() {
     {
         // No request looks at the pack from here, and none waiting is applied.
-        std::lock_guard<std::mutex> lk(g_requests.mu);
+        std::lock_guard<platform::Mutex> lk(g_requests.mu);
         g_requests.open = false;
         g_requests.count = 0;
         g_requests.waiting.store(false);
@@ -1729,7 +1730,7 @@ int keep_request(uint32_t index, PreloadPriority priority) {
 int request_preload(const std::string& name, PreloadPriority priority) {
     uint64_t warn = 0;  // the name no group has is said after the lock is let go
     {
-        std::lock_guard<std::mutex> lk(g_requests.mu);
+        std::lock_guard<platform::Mutex> lk(g_requests.mu);
         Requests& r = g_requests;
         if (!r.open) return -1;
         // g.group_index and g.preloader stay as open() made them while `open` is true (close() clears it first).
@@ -1752,7 +1753,7 @@ void apply_requests() {
     Requests::Request taken[Requests::kMax];
     size_t n = 0;
     {
-        std::lock_guard<std::mutex> lk(g_requests.mu);
+        std::lock_guard<platform::Mutex> lk(g_requests.mu);
         n = g_requests.count;
         std::copy(g_requests.queue, g_requests.queue + n, taken);
         g_requests.count = 0;

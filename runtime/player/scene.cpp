@@ -15,6 +15,7 @@
 #include "assets/assets.h"
 #include "assets/scene.h"
 #include "assets/settings.h"
+#include "core/kernel_objects.h"
 #include "core/log.h"
 #include "core/profile.h"
 #include "player/first_use.h"
@@ -27,6 +28,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 namespace radical::player {
 
@@ -61,7 +63,7 @@ struct AsyncOpState {
     bool must_complete_next_frame = false;
 };
 
-std::mutex g_async_ops_mutex;
+platform::Mutex g_async_ops_mutex;
 intptr_t g_next_async_op_id = 1;
 std::unordered_map<intptr_t, std::shared_ptr<AsyncOpState>> g_async_ops;
 std::vector<void*> g_async_op_handles_to_free;
@@ -70,7 +72,7 @@ std::vector<std::shared_ptr<AsyncOpState>> g_pending_scene_ops;   // request ord
 void drain_async_op_handles() {
     std::vector<void*> to_free;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         to_free.swap(g_async_op_handles_to_free);
     }
     for (void* h : to_free)
@@ -82,7 +84,7 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
     void* weak_h = nullptr;
     void* strong_h = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         weak_h = op->managed_handle;
         strong_h = op->strong_handle;
         op->strong_handle = nullptr;
@@ -126,7 +128,7 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
 void finish_scene_op(const std::shared_ptr<AsyncOpState>& op, const std::string& where) {
     void* h = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         h = op->strong_handle ? op->strong_handle : op->managed_handle;
     }
     if (Il2CppObject* self = h ? il2cpp::il2cpp_gchandle_get_target(h) : nullptr)
@@ -145,7 +147,7 @@ void tick_async_scene_ops(const std::string& where) {
     const size_t requested = g_pending_scene_ops.size();
     size_t forced = 0;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         for (size_t i = 0; i < requested; i++)
             if (g_pending_scene_ops[i]->must_complete_next_frame) forced = i + 1;
     }
@@ -156,7 +158,7 @@ void tick_async_scene_ops(const std::string& where) {
         std::string name_or_path;
         int32_t build_index, load_mode, handle;
         {
-            std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+            std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
             if (op->kind == SceneOpKind::Load && !force) {
                 if (!op->reached_head) {
                     op->reached_head = true;
@@ -174,7 +176,7 @@ void tick_async_scene_ops(const std::string& where) {
         if (kind == SceneOpKind::Load) load_scene_runtime(name_or_path, build_index, load_mode);
         else if (kind == SceneOpKind::Unload) unload_scene_runtime(handle);
         {
-            std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+            std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
             op->progress = 1.0f;
             op->done = true;
         }
@@ -723,6 +725,9 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
          scene_load_log_line(idx, rec.name, load_mode, rec.handle, loaded.game_objects.size(), loaded.scripts.size(),
                              g_coro_frame)
              .c_str());
+    // The Vita's kernel objects at each load: a count that grows from scene to scene is a leak (core/kernel_objects.h).
+    if (const std::string k = platform::kernel_object_summary(); !k.empty())
+        RLOG("mem", "scene '%s' loaded: %s", rec.name.c_str(), k.c_str());
     std::vector<int32_t> loaded_script_ids;
     loaded_script_ids.reserve(loaded.scripts.size());
     for (MonoBehaviour* mb : loaded.scripts) loaded_script_ids.push_back(mb->instance_id);
@@ -782,7 +787,7 @@ void set_scene_loaded_observer_for_test(SceneLoadedObserver observer) { g_scene_
 
 intptr_t create_completed_async_op() {
     auto op = std::make_shared<AsyncOpState>();
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     op->id = g_next_async_op_id++;
     g_async_ops[op->id] = op;
     return op->id;
@@ -805,7 +810,7 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
     op->scene_load_mode = load_mode;
     op->must_complete_next_frame = must_complete_next_frame;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         op->id = g_next_async_op_id++;
         g_async_ops[op->id] = op;
     }
@@ -823,7 +828,7 @@ intptr_t queue_unload_scene_async(int32_t handle) {
     op->kind = SceneOpKind::Unload;
     op->scene_handle = handle;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         op->id = g_next_async_op_id++;
         g_async_ops[op->id] = op;
     }
@@ -837,7 +842,7 @@ void async_op_set_managed(intptr_t op_id, Il2CppObject* self) {
     void* old_h = nullptr;
     void* old_strong = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
         auto it = g_async_ops.find(op_id);
         if (it != g_async_ops.end()) {
             AsyncOpState& op = *it->second;
@@ -858,7 +863,7 @@ void async_op_set_managed(intptr_t op_id, Il2CppObject* self) {
 }
 
 void async_op_destroy(intptr_t op_id) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     if (it == g_async_ops.end()) return;
     for (void** h : {&it->second->managed_handle, &it->second->strong_handle}) {
@@ -869,37 +874,37 @@ void async_op_destroy(intptr_t op_id) {
 }
 
 bool async_op_is_done(intptr_t op_id) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     return it != g_async_ops.end() ? it->second->done : true;
 }
 
 float async_op_progress(intptr_t op_id) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     return it != g_async_ops.end() ? it->second->progress : 1.0f;
 }
 
 int32_t async_op_get_priority(intptr_t op_id) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     return it != g_async_ops.end() ? it->second->priority : 0;
 }
 
 void async_op_set_priority(intptr_t op_id, int32_t value) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     if (it != g_async_ops.end()) it->second->priority = value;
 }
 
 bool async_op_get_allow_activation(intptr_t op_id) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     return it != g_async_ops.end() ? it->second->allow_scene_activation : true;
 }
 
 void async_op_set_allow_activation(intptr_t op_id, bool value) {
-    std::lock_guard<std::mutex> lock(g_async_ops_mutex);
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
     auto it = g_async_ops.find(op_id);
     if (it != g_async_ops.end()) it->second->allow_scene_activation = value;
 }

@@ -78,6 +78,7 @@
 #include "audio/clip.h"
 #include "audio/reverb.h"
 #include "core/native_thread.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
@@ -437,12 +438,12 @@ public:
     void set_start_record_cap(size_t n) { start_record_cap_ = std::min(n, kMaxStartRecords); }
     // Tests: hooks to deterministically exercise worker handoff and mem_worker_ start failures.
     void set_streamer_scan_hook(std::function<void(bool cached_scan)> hook) {
-        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
         streamer_scan_hook_ = std::move(hook);
         has_streamer_scan_hook_.store(bool(streamer_scan_hook_), std::memory_order_release);
     }
     void set_mem_worker_open_hook(std::function<void()> hook) {
-        std::lock_guard<std::mutex> lock(test_hook_mutex_);
+        std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
         mem_worker_open_hook_ = std::move(hook);
         has_mem_worker_open_hook_.store(bool(mem_worker_open_hook_), std::memory_order_release);
     }
@@ -536,7 +537,7 @@ private:
     std::unique_ptr<Command> staged_[kMaxBuses];
     int staged_count_ = 0;
     // Queue (intrusive lists so the mixer thread never allocates or drops shared_ptrs).
-    std::mutex queue_mutex_;
+    platform::Mutex queue_mutex_;
     CommandBatch* pending_ = nullptr;        // guarded by queue_mutex_
     CommandBatch* retired_head_ = nullptr;   // guarded by queue_mutex_; cleared/recycled by collect()
     CommandBatch* retired_tail_ = nullptr;
@@ -577,12 +578,12 @@ private:
     std::atomic<int> frame_starts_{0};
     std::atomic<int64_t> frame_delay_max_{0};
     // Streamer (file-backed streams) and dedicated in-memory decode worker (never waits on disk I/O).
-    std::mutex streams_mutex_;  // guards streams_
+    platform::Mutex streams_mutex_;  // guards streams_
     // Notified whenever work for the streamer (file-backed streams) or the in-memory worker arrives; each sleeps on
     // its own between passes (at most kWorkerIdleMs), never on a condition variable (platform::WakeSignal).
     platform::WakeSignal streamer_wake_;
     platform::NativeThread streamer_;  // never runs managed code: not a GC thread on the Vita
-    std::mutex mem_start_mutex_;
+    platform::Mutex mem_start_mutex_;
     platform::WakeSignal mem_wake_;
     platform::NativeThread mem_worker_;
     std::atomic<bool> mem_running_{false};
@@ -590,13 +591,13 @@ private:
     std::atomic<int> fail_mem_worker_starts_{0};
     std::atomic<bool> has_streamer_scan_hook_{false};
     std::atomic<bool> has_mem_worker_open_hook_{false};
-    std::mutex test_hook_mutex_;
+    platform::Mutex test_hook_mutex_;
     std::function<void(bool cached_scan)> streamer_scan_hook_;
     std::function<void()> mem_worker_open_hook_;
     std::atomic<bool> quit_{false};
     // Loader.
     void upgrade_clip(const std::shared_ptr<const ClipAudio>& clip);
-    std::mutex load_mutex_;
+    platform::Mutex load_mutex_;
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades

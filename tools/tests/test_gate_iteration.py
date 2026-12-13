@@ -1,11 +1,14 @@
 """Shared execution, candidate publication, and integration checkpoints."""
 import concurrent.futures as cf
+import io
 import json
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -171,6 +174,98 @@ class BatchTest(unittest.TestCase):
         reg = gate.load_registry({"gate": {"games": {"private": {"routes": routes}}}})
         self.assertEqual([n for n, r in reg["private"]["routes"].items() if "smoke" in r["tier"]], ["short"])
         self.assertEqual(routes["short"]["tier"], "fast")
+
+
+class BatchPortRefTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "port"
+        self.port.mkdir()
+        for args in (("init",), ("config", "user.name", "Gate Test"),
+                     ("config", "user.email", "gate@example.invalid"),
+                     ("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "old"),
+                     ("-c", "tag.gpgsign=false", "tag", "-a", "legacy", "-m", "pre-bump"),
+                     ("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "new")):
+            subprocess.run(["git", *args], cwd=self.port, check=True, capture_output=True)
+        self.old = gate.git(self.port, "rev-parse", "legacy^{commit}")
+        self.head = gate.git(self.port, "rev-parse", "HEAD")
+        self.registry = {"g": {"port_ref": "HEAD"}, "other": {}}
+        self.path = self.root / "work/gate-batch/state.json"
+        self.path.parent.mkdir(parents=True)
+        self.initial = {"verified": "base", "blocked": "tip", "error": "bad game pack"}
+        batch.save(self.path, self.initial)
+        real_git = gate.git
+
+        def git(repo, *args):
+            if repo == self.port:
+                return real_git(repo, *args)
+            return "tip\nbase" if args[0] == "rev-list" else "tip"
+
+        for mocked in (patch.object(gate, "main_checkout", return_value=self.root),
+                       patch.object(gate.local_config, "load", return_value={}),
+                       patch.object(gate, "load_registry", return_value=self.registry),
+                       patch.object(gate, "port_checkout", return_value=self.port),
+                       patch.object(gate, "git", side_effect=git)):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        run = patch.object(batch, "run_batch", return_value={})
+        self.run = run.start()
+        self.addCleanup(run.stop)
+
+    def result(self):
+        state = json.loads(self.path.read_text())
+        result = json.loads((Path(state["reports"]) / "result.json").read_text())
+        self.assertEqual(state, result)
+        return result
+
+    def test_override_resolves_tag_and_records_shas_on_verified_and_blocked_results(self):
+        for edges in ({}, {"g/level": "tip"}):
+            with self.subTest(edges=edges):
+                batch.save(self.path, self.initial)
+                self.run.return_value = edges
+                self.assertEqual(batch.main(["--retry", "--port-ref", "g=legacy"]), int(bool(edges)))
+                ports = {"g": self.old, "other": self.head}
+                self.assertEqual(self.run.call_args.args[3], ports)
+                result = self.result()
+                self.assertEqual(result["ports"], ports)
+                self.assertEqual(result["verified"], "base" if edges else "tip")
+                self.assertEqual(gate.git(self.port, "rev-parse", "HEAD"), self.head)
+
+    def test_repeatable_overrides_use_last_ref_for_each_game(self):
+        self.assertEqual(batch.main(["--retry", "--port-ref", "g=HEAD", "--port-ref", "g=legacy",
+                                     "--port-ref", "other=legacy"]), 0)
+        self.assertEqual(self.result()["ports"], {"g": self.old, "other": self.old})
+
+    def assert_invalid(self, args, message):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+            batch.main(args)
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn(message, stderr.getvalue())
+        self.run.assert_not_called()
+        self.assertEqual(json.loads(self.path.read_text()), self.initial)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_malformed_and_unknown_game_fail_before_writing_state(self):
+        for value in ("g", "=HEAD", "g=", ""):
+            with self.subTest(value=value):
+                self.assert_invalid(["--retry", "--port-ref", value], "expected GAME=REF")
+        self.assert_invalid(["--retry", "--port-ref", "missing=HEAD"], "unknown game missing")
+
+    def test_override_requires_retry_and_rejects_non_running_actions(self):
+        for action in ([], ["--status"], ["--init", "base"], ["--accept", "tip"]):
+            with self.subTest(action=action):
+                self.assert_invalid([*action, "--port-ref", "g=legacy"], "--port-ref requires --retry")
+
+    def test_unknown_ref_blocks_without_running_or_advancing_verified(self):
+        self.assertEqual(batch.main(["--retry", "--port-ref", "g=does-not-exist"]), 1)
+        self.run.assert_not_called()
+        result = self.result()
+        self.assertEqual(result["verified"], "base")
+        self.assertEqual(result["blocked"], "tip")
+        self.assertIn("does-not-exist^{commit}", result["error"])
 
 
 if __name__ == "__main__":

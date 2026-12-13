@@ -102,7 +102,23 @@ def main(argv=None):
     action.add_argument("--status", action="store_true", help="show the shared checkpoint without running")
     action.add_argument("--accept", metavar="FULL_SHA", help="accept a reviewed intentional difference")
     action.add_argument("--retry", action="store_true", help="recheck through current main after a fix")
+    ap.add_argument("--port-ref", action="append", default=[], metavar="GAME=REF",
+                    help="override a port commit for this retry (requires --retry; repeatable)")
     a = ap.parse_args(argv)
+    if a.port_ref and not a.retry:
+        ap.error("--port-ref requires --retry")
+    port_refs = {}
+    for value in a.port_ref:
+        game, sep, ref = value.partition("=")
+        if not sep or not game or not ref:
+            ap.error(f"invalid --port-ref {value!r}; expected GAME=REF")
+        port_refs[game] = ref
+    if port_refs:
+        cfg = gate.local_config.load()
+        registry = gate.load_registry(cfg)
+        for game in port_refs:
+            if game not in registry:
+                ap.error(f"unknown game {game}; registered: {', '.join(registry)}")
     checkout = gate.main_checkout(gate.REPO)
     root = checkout / "work" / "gate-batch"
     path = root / "state.json"
@@ -151,17 +167,19 @@ def main(argv=None):
         folder.mkdir(parents=True)
         result = {"verified": base, "blocked": tip, "reports": str(folder)}
         try:
-            cfg = gate.local_config.load()
-            registry = gate.load_registry(cfg)
+            if not port_refs:
+                cfg = gate.local_config.load()
+                registry = gate.load_registry(cfg)
             ports = {g: gate.git(gate.port_checkout(cfg, g, e, checkout), "rev-parse",
-                                 (e.get("port_ref") or "HEAD") + "^{commit}") for g, e in registry.items()}
+                                 (port_refs.get(g) or e.get("port_ref") or "HEAD") + "^{commit}")
+                     for g, e in registry.items()}
             result["ports"] = ports
             # Pause landings as soon as the difference repeats, even during a lengthy bisection.
             edges = run_batch(folder, commits, registry, ports, lambda: save(path, {**result, "bisecting": True}))
             if edges:
                 result["edges"] = edges
             else:
-                result = {"verified": tip, "reports": str(folder)}
+                result = {"verified": tip, "reports": str(folder), "ports": ports}
         except (ValueError, KeyError, OSError, SystemExit) as exc:
             result["error"] = str(exc)
         save(folder / "result.json", result)

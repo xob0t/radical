@@ -27,10 +27,8 @@ WRAPPER_FILES = {
     "runtime/core/native_thread.cpp",
 }
 
-# Frozen subsystem per AGENTS.md (untimed wait only; timed waits are STILL forbidden here).
-FROZEN_UNTIMED_CV_FILES = {
-    "runtime/core/trophy_vita.cpp",
-}
+# Files allowed an untimed std::condition_variable wait (none: trophy_vita.cpp uses platform::CondVar now).
+FROZEN_UNTIMED_CV_FILES: set[str] = set()
 
 # Forbidden tokens everywhere in Vita-reachable code.
 FORBIDDEN_PATTERNS = [
@@ -75,6 +73,38 @@ def strip_comments_and_strings(text: str) -> str:
                     break
                 out.append("\n" if text[i] == "\n" else " ")
                 i += 1
+        elif c.isdigit() and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            # Consume C++ pp-number verbatim so C++14 digit separators (1'000) do not open char literals.
+            out.append(c)
+            i += 1
+            while i < n:
+                ch = text[i]
+                if ch == "'" and i + 1 < n and (text[i + 1].isalnum() or text[i + 1] == "_"):
+                    out.append(ch)
+                    out.append(text[i + 1])
+                    i += 2
+                elif ch in ("e", "E", "p", "P") and i + 1 < n and text[i + 1] in ("+", "-"):
+                    out.append(ch)
+                    out.append(text[i + 1])
+                    i += 2
+                elif ch.isalnum() or ch in ("_", "."):
+                    out.append(ch)
+                    i += 1
+                else:
+                    break
+        elif c == '"' and _is_raw_string_prefix(text, i):
+            paren = text.find("(", i + 1)
+            delim = text[i + 1:paren] if paren != -1 else None
+            if delim is not None and len(delim) <= 16 and not any(ch in delim for ch in " \t\r\n\v\f\\)"):
+                end_marker = ")" + delim + '"'
+                end = text.find(end_marker, paren + 1)
+                stop = end + len(end_marker) if end != -1 else n
+                while i < stop:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            else:
+                out.append(" ")
+                i += 1
         elif c in ('"', "'"):
             quote = c
             out.append(" ")
@@ -94,6 +124,16 @@ def strip_comments_and_strings(text: str) -> str:
             out.append(c)
             i += 1
     return "".join(out)
+
+
+def _is_raw_string_prefix(text: str, quote_pos: int) -> bool:
+    """True when text[quote_pos] opens a C++11 raw string literal (R, u8R, uR, UR, LR)."""
+    if quote_pos == 0 or text[quote_pos - 1] != "R":
+        return False
+    start = quote_pos - 1
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] == "_"):
+        start -= 1
+    return text[start:quote_pos] in ("R", "u8R", "uR", "UR", "LR")
 
 
 def vita_active_per_line(cleaned: str) -> list[bool]:

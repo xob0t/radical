@@ -2,7 +2,8 @@
 # Radical's one Vita3K runner: runs a VPK headless in Vita3K on the Vita host and fetches what it wrote. Two kinds of VPK:
 #
 #   bash tools/recovered/vita_emu.sh --vpk <file> --out <dir> [--instance 44] [--seconds 120] [--frames N]
-#                                    [--env NAME=VALUE]... [--input <script>] [--system-language LANG | --no-system-language]
+#                                    [--env NAME=VALUE]... [--input <script>] [--calls <file>]
+#                                    [--system-language LANG | --no-system-language]
 #                                    [--clear-saves] [--keep-cache]
 #                                    [--shots 3] [--stage-request <ux0 file> --stage-lock <name>]
 #   bash tools/recovered/vita_emu.sh --probes --vpk <file> --out <dir> [--instance 42] [--seconds 90] [--keep-cache]
@@ -13,7 +14,9 @@
 # screenshots. The title ID is read from the VPK's param.sfo (its TITLE_ID entry). --frames and --env go into
 # ux0:data/radical-game/<ID>/run.txt, which the game host reads after app0:radical-game.txt
 # (hosts/vita/game_main.cpp): for example --env RADICAL_RENDER_SHOT=60,300. --input copies an input script
-# (runtime/input/script.cpp) beside it and sets RADICAL_INPUT_SCRIPT to it. The game's data must already be staged
+# (runtime/input/script.cpp) beside it and sets RADICAL_INPUT_SCRIPT to it; --calls does the same with a test-calls file
+# (RADICAL_TEST_CALLS, runtime/player/test_calls.h; the VPK must be built with --vita-test-controls, and the host saves
+# in its sandbox). The game's data must already be staged
 # where the VPK's radical-game.txt says (ux0:radical-data/..., by the game port's own tool, after its build identity check);
 # the run refuses otherwise. The saves (ux0:data/radical/<product>, resolved by the host) stay on the instance
 # from one run to the next, so a second run reads what the first wrote; --clear-saves writes `clear_saves 1` into
@@ -73,6 +76,7 @@ SHOTS=3
 VPK=
 OUTDIR=
 INPUT=
+CALLS=
 KEEP_CACHE=
 CLEAR_SAVES=
 PROBES=
@@ -104,6 +108,7 @@ while [ $# -gt 0 ]; do
     --shots) SHOTS="$2"; shift 2 ;;
     --env) ENVS+=("$2"); shift 2 ;;
     --input) INPUT="$2"; shift 2 ;;
+    --calls) CALLS="$2"; shift 2 ;;
     --system-language) SYSTEM_LANGUAGE="$2"; NO_SYSTEM_LANGUAGE=; shift 2 ;;
     --no-system-language) NO_SYSTEM_LANGUAGE=1; shift ;;
     --keep-cache) KEEP_CACHE=1; shift ;;
@@ -122,9 +127,9 @@ if [ -n "$PROBES" ]; then
   N=${N:-42}; SECS=${SECS:-90}
   OWNER_TAG='radical vita-engine probes'
   HOLDER='radical: vita-engine probes'
-  [ -z "$FRAMES$INPUT$CLEAR_SAVES$STAGE_REQ$STAGE_LOCK$NO_SYSTEM_LANGUAGE" ] && [ ${#ENVS[@]} -eq 0 ] &&
+  [ -z "$FRAMES$INPUT$CALLS$CLEAR_SAVES$STAGE_REQ$STAGE_LOCK$NO_SYSTEM_LANGUAGE" ] && [ ${#ENVS[@]} -eq 0 ] &&
     [ "$SYSTEM_LANGUAGE" = "English" ] ||
-    { echo "--frames, --env, --input, --system-language, --clear-saves and --stage-request are for a game VPK, not --probes" >&2; exit 2; }
+    { echo "--frames, --env, --input, --calls, --system-language, --clear-saves and --stage-request are for a game VPK, not --probes" >&2; exit 2; }
   [ -z "$DATA_NAME" ] || [[ "$DATA_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--data takes a plain name" >&2; exit 2; }
   [ -z "$RESULTS" ] || [[ "$RESULTS" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "--results takes a plain name" >&2; exit 2; }
 else
@@ -139,6 +144,7 @@ fi
 [ -n "$VPK" ] && [ -n "$OUTDIR" ] || { echo "give --vpk <file> and --out <dir>" >&2; exit 2; }
 [ -f "$VPK" ] || { echo "no $VPK" >&2; exit 1; }
 [ -z "$INPUT" ] || [ -f "$INPUT" ] || { echo "no $INPUT" >&2; exit 1; }
+[ -z "$CALLS" ] || [ -f "$CALLS" ] || { echo "no $CALLS" >&2; exit 1; }
 [ -z "$CG_JOBS" ] || [ -f "$CG_JOBS" ] || { echo "no $CG_JOBS" >&2; exit 1; }
 [[ "$SECS" =~ ^[1-9][0-9]*$ ]] && [[ "$SHOTS" =~ ^[1-9][0-9]*$ ]] ||
   { echo "--seconds and --shots take positive numbers" >&2; exit 2; }
@@ -174,8 +180,8 @@ fi
 for e in "${ENVS[@]}"; do
   [[ "$e" =~ ^RADICAL_[A-Z0-9_]+=[A-Za-z0-9_.,:/=+@-]*$ ]] ||
     { echo "--env takes RADICAL_NAME=value (letters, digits and _.,:/=+@- in the value), not $e" >&2; exit 2; }
-  case "$e" in RADICAL_RUN_ID=*|RADICAL_INPUT_SCRIPT=*)
-    echo "--env ${e%%=*} is this script's (see --input)" >&2; exit 2 ;; esac
+  case "$e" in RADICAL_RUN_ID=*|RADICAL_INPUT_SCRIPT=*|RADICAL_TEST_CALLS=*)
+    echo "--env ${e%%=*} is this script's (see --input and --calls)" >&2; exit 2 ;; esac
 done
 if [ -z "$PROBES" ] && [ -z "$NO_SYSTEM_LANGUAGE" ]; then
   case "${SYSTEM_LANGUAGE,,}" in
@@ -186,6 +192,7 @@ if [ -z "$PROBES" ] && [ -z "$NO_SYSTEM_LANGUAGE" ]; then
 fi
 VPK=$(cd "$(dirname "$VPK")" && pwd)/$(basename "$VPK")
 [ -z "$INPUT" ] || INPUT=$(cd "$(dirname "$INPUT")" && pwd)/$(basename "$INPUT")
+[ -z "$CALLS" ] || CALLS=$(cd "$(dirname "$CALLS")" && pwd)/$(basename "$CALLS")
 mkdir -p "$OUTDIR"
 OUTDIR=$(cd "$OUTDIR" && pwd)
 
@@ -194,7 +201,8 @@ OUTDIR=$(cd "$OUTDIR" && pwd)
 if [ -z "${INNER:-}" ]; then
   [ -f "$LOCK_PY" ] || { echo "no $LOCK_PY" >&2; exit 1; }
   MORE=()
-  [ -z "$INPUT" ] || MORE=(--input "$INPUT")
+  [ -z "$INPUT" ] || MORE+=(--input "$INPUT")
+  [ -z "$CALLS" ] || MORE+=(--calls "$CALLS")
   LOCK_PY_W=$(cygpath -m "$LOCK_PY" 2>/dev/null || echo "$LOCK_PY")
   exec python -I "$LOCK_PY_W" run vita3k-$N "$HOLDER" --wait "$LOCK_WAIT" -- \
     bash "$HERE/vita_emu.sh" --inner "${ARGV[@]}" --vpk "$VPK" --out "$OUTDIR" "${MORE[@]}"
@@ -321,9 +329,11 @@ if [ -z "$PROBES" ]; then
     RUNCFG+="env $e"$'\n'
   done
   [ -z "$INPUT" ] || RUNCFG+="env RADICAL_INPUT_SCRIPT=ux0:data/radical-game/$TITLE/input.txt"$'\n'
+  [ -z "$CALLS" ] || RUNCFG+="env RADICAL_TEST_CALLS=ux0:data/radical-game/$TITLE/calls.txt"$'\n'
   RUNCFG+="env RADICAL_RUN_ID=$RUN_ID"$'\n'
   printf '%s' "$RUNCFG" > "$STAGE_LOCAL/meta/run.txt"
   [ -z "$INPUT" ] || cp -- "$INPUT" "$STAGE_LOCAL/meta/input.txt"
+  [ -z "$CALLS" ] || cp -- "$CALLS" "$STAGE_LOCAL/meta/calls.txt"
 else
   [ -z "$CG_JOBS" ] || cp -- "$CG_JOBS" "$STAGE_LOCAL/meta/compile-jobs.bin"
 fi
@@ -566,6 +576,9 @@ if [ -n "$REQ_DATA" ]; then
 fi
 if [ -f "$RSTAGE/meta/input.txt" ]; then
   cp -- "$RSTAGE/meta/input.txt" "$OUT/input.txt"
+fi
+if [ -f "$RSTAGE/meta/calls.txt" ]; then
+  cp -- "$RSTAGE/meta/calls.txt" "$OUT/calls.txt"
 fi
 if [ "$PROBES" = 1 ]; then
   printf "%s\n" "$TP_PIN" > "$OUT/texture-pack.request"

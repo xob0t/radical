@@ -24,6 +24,7 @@
 #include <mutex>
 #include <unordered_set>
 #include <vector>
+#include "core/mutex.h"
 
 namespace radical::serialize::prefetch {
 
@@ -92,7 +93,7 @@ inline uint64_t now_ns() {
 class Store;
 // Every Store that holds something, for evict_used_everywhere().
 struct Registry {
-    std::mutex m;
+    platform::Mutex m;
     std::unordered_set<Store*> stores;
 };
 inline Registry& registry() {
@@ -106,7 +107,7 @@ public:
 
     ~Store() {
         clear();
-        std::lock_guard<std::mutex> lk(registry().m);
+        std::lock_guard<platform::Mutex> lk(registry().m);
         registry().stores.erase(this);
     }
 
@@ -122,10 +123,10 @@ public:
         c.read.assign(c.ranges.size(), false);
         c.left = c.ranges.size();
         {
-            std::lock_guard<std::mutex> rk(registry().m);
+            std::lock_guard<platform::Mutex> rk(registry().m);
             registry().stores.insert(this);
         }
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         if (generation().load() != gen) return false;
         auto at = std::lower_bound(chunks_.begin(), chunks_.end(), c.offset,
                                    [](const Chunk& x, uint64_t off) { return x.offset < off; });
@@ -142,7 +143,7 @@ public:
     // read. Any thread.
     bool serve(uint64_t offset, void* dst, size_t len) {
         if (!any_.load(std::memory_order_acquire) || len == 0) return false;
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         auto it = std::upper_bound(chunks_.begin(), chunks_.end(), offset,
                                    [](uint64_t off, const Chunk& x) { return off < x.offset; });
         if (it == chunks_.begin()) return false;
@@ -170,7 +171,7 @@ public:
     // Whether a chunk holds all of [offset, offset + len).
     bool holds(uint64_t offset, uint64_t len) const {
         if (!any_.load(std::memory_order_acquire)) return false;
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         auto it = std::upper_bound(chunks_.begin(), chunks_.end(), offset,
                                    [](uint64_t off, const Chunk& x) { return off < x.offset; });
         if (it == chunks_.begin()) return false;
@@ -180,7 +181,7 @@ public:
 
     // Frees the chunks whose objects have all been read, at least kUsedKeepNs ago (`now`). Returns the bytes.
     size_t evict_used(uint64_t now) {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         size_t freed = 0;
         for (auto it = chunks_.begin(); it != chunks_.end();) {
             if (it->used_at && now - it->used_at >= kUsedKeepNs) {
@@ -198,7 +199,7 @@ public:
 
     // Frees every chunk; returns the bytes they held.
     size_t clear() {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         const size_t b = bytes_;
         chunks_.clear();
         held_bytes() -= b;
@@ -207,15 +208,15 @@ public:
         return b;
     }
     size_t bytes() const {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         return bytes_;
     }
     size_t chunks() const {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         return chunks_.size();
     }
     uint64_t served() const {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         return served_;
     }
 
@@ -228,7 +229,7 @@ private:
         size_t left = 0;
         uint64_t used_at = 0;  // when the last of its objects was read (now_ns), 0 before
     };
-    mutable std::mutex m_;
+    mutable platform::Mutex m_;
     std::vector<Chunk> chunks_;  // sorted by offset, disjoint
     size_t bytes_ = 0;
     uint64_t served_ = 0;
@@ -238,7 +239,7 @@ private:
 // evict_used() on every Store; returns the bytes freed. Any thread.
 inline size_t evict_used_everywhere() {
     const uint64_t now = now_ns();
-    std::lock_guard<std::mutex> lk(registry().m);
+    std::lock_guard<platform::Mutex> lk(registry().m);
     size_t freed = 0;
     for (Store* s : registry().stores) freed += s->evict_used(now);
     return freed;

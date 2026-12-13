@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "core/cond_var.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -64,7 +65,7 @@ public:
 
     // A slot for path with no descriptor yet; acquire() opens it.
     Slot* add(std::string path) {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         slots_.push_back(Slot{});
         Slot* s = &slots_.back();
         s->path = std::move(path);
@@ -75,7 +76,7 @@ public:
     void remove(Slot* s) {
         int fd = -1;
         {
-            std::lock_guard<std::mutex> lk(m_);
+            std::lock_guard<platform::Mutex> lk(m_);
             for (auto it = slots_.begin(); it != slots_.end(); ++it) {
                 if (&*it != s) continue;
                 fd = it->fd;
@@ -95,7 +96,7 @@ public:
             std::vector<int> victims;
             bool reopen;
             {
-                std::unique_lock<std::mutex> lk(m_);
+                std::unique_lock<platform::Mutex> lk(m_);
                 for (;;) {
                     while (s->opening) cv_.wait(lk);
                     s->used = ++tick_;
@@ -124,7 +125,7 @@ public:
             int fd = open_(s->path, reopen);
             bool retry = false;
             {
-                std::unique_lock<std::mutex> lk(m_);
+                std::unique_lock<platform::Mutex> lk(m_);
                 s->opening = false;
                 if (fd >= 0) {
                     s->fd = fd;
@@ -168,7 +169,7 @@ public:
     void release(Slot* s) {
         bool idle;
         {
-            std::lock_guard<std::mutex> lk(m_);
+            std::lock_guard<platform::Mutex> lk(m_);
             if (s->busy > 0) s->busy--;
             idle = s->busy == 0;
         }
@@ -180,7 +181,7 @@ public:
     bool shed() {
         std::vector<int> victims;
         {
-            std::lock_guard<std::mutex> lk(m_);
+            std::lock_guard<platform::Mutex> lk(m_);
             if (!evict_one_locked(nullptr, victims)) return false;
             ceiling_ = open_count_ ? open_count_ : 1;
             opens_since_ceiling_ = 0;
@@ -193,7 +194,7 @@ public:
     void external_opened() {
         std::vector<int> victims;
         {
-            std::lock_guard<std::mutex> lk(m_);
+            std::lock_guard<platform::Mutex> lk(m_);
             external_++;
             while (open_count_ > limit_locked() && evict_one_locked(nullptr, victims)) {}
         }
@@ -201,7 +202,7 @@ public:
     }
     void external_closed() {
         {
-            std::lock_guard<std::mutex> lk(m_);
+            std::lock_guard<platform::Mutex> lk(m_);
             if (external_ > 0) external_--;
             ceiling_ = 0;  // a descriptor came back: whatever EMFILE taught may be stale
         }
@@ -209,7 +210,7 @@ public:
     }
 
     Stats stats() const {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         Stats s = stats_;
         s.open = open_count_;
         s.external = external_;
@@ -217,7 +218,7 @@ public:
         return s;
     }
     size_t open_count() const {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         return open_count_;
     }
     uint64_t reopens() const { return stats().reopens; }
@@ -226,7 +227,7 @@ public:
     std::vector<std::pair<std::string, uint64_t>> opens_by_file(size_t n) const {
         std::vector<std::pair<std::string, uint64_t>> out;
         {
-            std::lock_guard<std::mutex> lk(m_);
+            std::lock_guard<platform::Mutex> lk(m_);
             for (const Slot& s : slots_)
                 if (s.opens > 1) out.emplace_back(s.path, s.opens);
         }
@@ -270,7 +271,7 @@ private:
     const int too_many_;
     OpenFn open_;
     CloseFn close_;
-    mutable std::mutex m_;
+    mutable platform::Mutex m_;
     platform::CondVar cv_;
     std::list<Slot> slots_;  // stable addresses
     size_t open_count_ = 0;

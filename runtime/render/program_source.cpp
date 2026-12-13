@@ -1,6 +1,7 @@
 #include "render/program_source.h"
 
 #include <algorithm>
+#include <iterator>
 #include <set>
 
 #include "core/log.h"
@@ -150,6 +151,69 @@ void collect_cg_programs_for_shader(const std::string& shader, std::vector<const
 
 void clear_game_cg_programs() { game_programs().clear(); }
 
+bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error) {
+    static const char* const factors[] = {"Zero",     "One",      "DstColor",         "SrcColor",
+                                          "OneMinusDstColor", "SrcAlpha", "OneMinusSrcColor", "DstAlpha",
+                                          "OneMinusDstAlpha", "SrcAlphaSaturate", "OneMinusSrcAlpha"};
+    static const char* const ops[] = {"Add", "Subtract", "ReverseSubtract", "Min", "Max"};
+    auto index = [](const char* const* names, size_t n, const std::string& v) -> int {
+        for (size_t i = 0; i < n; i++)
+            if (v == names[i]) return int(i);
+        return -1;
+    };
+    auto pair = [&](const std::string& v, uint8_t& src, uint8_t& dst) {
+        const size_t colon = v.find(':');
+        if (colon == std::string::npos) return false;
+        const int s = index(factors, std::size(factors), v.substr(0, colon));
+        const int d = index(factors, std::size(factors), v.substr(colon + 1));
+        if (s < 0 || d < 0) return false;
+        src = uint8_t(s);
+        dst = uint8_t(d);
+        return true;
+    };
+    gfx::BlendState b;
+    bool seen[4] = {};
+    for (const std::string& item : split(field, ' ')) {
+        const size_t eq = item.find('=');
+        const std::string k = eq == std::string::npos ? item : item.substr(0, eq);
+        const std::string v = eq == std::string::npos ? std::string() : item.substr(eq + 1);
+        const int which = k == "blend" ? 0 : k == "blend_alpha" ? 1 : k == "op" ? 2 : k == "op_alpha" ? 3 : -1;
+        if (which < 0 || eq == std::string::npos) {
+            error = "bad blend item '" + item + "' (blend=, blend_alpha=, op= or op_alpha=)";
+            return false;
+        }
+        if (seen[which]) {
+            error = k + " given twice";
+            return false;
+        }
+        seen[which] = true;
+        bool ok = true;
+        if (which == 0) ok = pair(v, b.src, b.dst);
+        else if (which == 1) ok = pair(v, b.src_alpha, b.dst_alpha);
+        else {
+            const int o = index(ops, std::size(ops), v);
+            ok = o >= 0;
+            (which == 2 ? b.op : b.op_alpha) = uint8_t(o < 0 ? 0 : o);
+        }
+        if (!ok) {
+            error = "bad " + k + " '" + v + "'";
+            return false;
+        }
+    }
+    if (!seen[0]) {
+        error = "a blend field needs blend=<src>:<dst>";
+        return false;
+    }
+    if (!seen[1]) {
+        b.src_alpha = b.src;
+        b.dst_alpha = b.dst;
+    }
+    if (!seen[3]) b.op_alpha = b.op;
+    out.has_blend = true;
+    out.blend = b;
+    return true;
+}
+
 bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const std::string& name, std::string& out),
                        void* ctx, std::vector<CgProgram>& result, std::string& error) {
     result.clear();
@@ -176,8 +240,8 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
             continue;
         }
         std::vector<std::string> f = split(line, '\t');
-        if (f.size() != 6 || f[0] != "program") {
-            error = at + "expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file";
+        if ((f.size() != 6 && f.size() != 7) || f[0] != "program") {
+            error = at + "expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file[<TAB>blend]";
             return false;
         }
         CgProgram p;
@@ -233,6 +297,13 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
             dst = normalized(bytes);
             if (dst.find_first_not_of(" \t\n") == std::string::npos) {
                 error = at + name + " is empty";
+                return false;
+            }
+        }
+        if (f.size() == 7) {
+            std::string why;
+            if (!parse_cg_blend(f[6], p, why)) {
+                error = at + why;
                 return false;
             }
         }
@@ -364,6 +435,10 @@ std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram&
         if (!r.log.empty()) RLOG("shader", "compiler: %s", r.log.c_str());
         if (auto p = dev->create_program(key.stage, r.gxp.data(), r.gxp.size(), &layout)) {
             p->debug_name = key.shader + "#" + std::to_string(key.pass);
+            if (!vertex && program.has_blend) {
+                p->blend_override = true;
+                p->blend = program.blend;
+            }
             return p;
         }
         if (!r.from_cache) return nullptr;

@@ -11,6 +11,7 @@
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -20,7 +21,7 @@ using managed::ManagedSpanWrapper;
 namespace {
 
 // Live blocks. DestroyImpl runs on the finalizer thread, so the set is locked.
-std::mutex g_blocks_lock;
+platform::Mutex g_blocks_lock;
 std::unordered_set<MaterialPropertyBlock*>& blocks() {
     static std::unordered_set<MaterialPropertyBlock*> s;
     return s;
@@ -28,7 +29,7 @@ std::unordered_set<MaterialPropertyBlock*>& blocks() {
 
 MaterialPropertyBlock* block(intptr_t p) {
     auto* b = reinterpret_cast<MaterialPropertyBlock*>(p);
-    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
     return b && blocks().count(b) ? b : nullptr;
 }
 
@@ -335,7 +336,7 @@ RADICAL_ICALL("UnityEngine.Material::GetDefaultMaterial_Injected()", intptr_t, m
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_create, ()) {
     auto* b = new MaterialPropertyBlock();
-    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
     blocks().insert(b);
     return reinterpret_cast<intptr_t>(b);
 }
@@ -343,7 +344,7 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_c
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::DestroyImpl(System.IntPtr)", void, mpb_destroy, (intptr_t p)) {
     // Called from the finalizer thread; the block is only unlinked and freed.
     auto* b = reinterpret_cast<MaterialPropertyBlock*>(p);
-    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
     if (b && blocks().erase(b)) delete b;
 }
 
@@ -487,7 +488,7 @@ namespace radical::render {
 MaterialPropertyBlock* property_block(intptr_t p) { return block(p); }
 
 void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx) {
-    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
     for (MaterialPropertyBlock* b : blocks())
         for (const auto& [id, v] : b->props.all())
             if (Texture* t = v.texture()) f(t, ctx);
@@ -500,7 +501,7 @@ MaterialPropertyBlock* create_property_block_for_test() {
 void destroy_property_block_for_test(MaterialPropertyBlock* b) { mpb_destroy(reinterpret_cast<intptr_t>(b)); }
 
 void forget_texture_in_property_blocks(const Texture* t) {
-    std::lock_guard<std::mutex> lock(g_blocks_lock);
+    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
     for (MaterialPropertyBlock* b : blocks()) b->props.forget_texture(t);
 }
 }  // namespace radical::render

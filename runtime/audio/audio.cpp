@@ -30,6 +30,7 @@
 #include "player/timing.h"
 #include "serialize/asset_db.h"
 #include "serialize/io.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
@@ -138,12 +139,12 @@ std::unordered_set<AudioSourceComponent*> g_sources;
 std::vector<AudioSourceComponent*> g_awake_queue;  // Play On Awake candidates since the last update_frame; main thread  // live AudioSourceComponents; main thread
 uint64_t g_clip_reads = 0;
 std::unordered_map<std::string, std::shared_ptr<SharedFile>> g_files;  // under g_files_mutex: the loader opens them
-std::mutex g_files_mutex;
+platform::Mutex g_files_mutex;
 std::unordered_map<std::string, std::shared_ptr<const CachedFsb5Bank>> g_fsb5_banks;  // under g_fsb5_banks_mutex
 std::unordered_map<Fsb5BankPathKey, CachedFsb5BankPath, Fsb5BankPathKeyHash> g_fsb5_bank_paths;  // under g_fsb5_banks_mutex
-std::mutex g_fsb5_banks_mutex;
+platform::Mutex g_fsb5_banks_mutex;
 std::atomic<int> g_frame_no{0};  // the frame, for the worker threads' trace lines
-std::mutex g_trace_mutex;
+platform::Mutex g_trace_mutex;
 std::vector<std::string> g_trace_lines;  // the worker threads' trace lines, logged by take_frame
 
 std::vector<std::shared_ptr<const ClipAudio>> g_background_loads;  // loadInBackground clips loaded before the engine
@@ -421,7 +422,7 @@ void start() {
                 RLOG("audio", "%s", line);
                 return;
             }
-            std::lock_guard<std::mutex> lock(g_trace_mutex);
+            std::lock_guard<platform::Mutex> lock(g_trace_mutex);
             g_trace_lines.emplace_back(line);
         });
     // loadInBackground clips loaded before the engine: queued at low priority so
@@ -485,7 +486,7 @@ void feed_primes() {
 // opened for a clip nobody played doesn't hold a play's read of another file.
 std::shared_ptr<SharedFile> shared_file(const std::string& full) {
     {
-        std::lock_guard<std::mutex> lock(g_files_mutex);
+        std::lock_guard<platform::Mutex> lock(g_files_mutex);
         auto it = g_files.find(full);
         if (it != g_files.end()) return it->second;
     }
@@ -496,7 +497,7 @@ std::shared_ptr<SharedFile> shared_file(const std::string& full) {
         f ? std::make_shared<SharedFile>(std::move(f), [full] { return ser::default_file_system().open(full); }) : nullptr;
     bool first = false;
     {
-        std::lock_guard<std::mutex> lock(g_files_mutex);
+        std::lock_guard<platform::Mutex> lock(g_files_mutex);
         auto [it, added] = g_files.emplace(full, file);
         if (!added) return it->second;  // another thread opened it meanwhile: one SharedFile a path
         first = true;
@@ -521,7 +522,7 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     const Fsb5BankPathKey path_key{std::move(resolved), streaming_dir, data_dir};
     const bool cache_path = async_fsb5_enabled();
     if (cache_path) {
-        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        std::lock_guard<platform::Mutex> lock(g_fsb5_banks_mutex);
         auto pit = g_fsb5_bank_paths.find(path_key);
         if (pit != g_fsb5_bank_paths.end()) {
             matched_path = pit->second.canonical_path;
@@ -541,7 +542,7 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     matched_path = opened.canonical_path;
 
     {
-        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        std::lock_guard<platform::Mutex> lock(g_fsb5_banks_mutex);
         auto it = g_fsb5_banks.find(opened.cache_key);
         if (it != g_fsb5_banks.end()) {
             if (cache_path) g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
@@ -555,7 +556,7 @@ std::shared_ptr<const CachedFsb5Bank> open_fsb5_bank_cached(const std::string& r
     if (!parse_fsb5_bank(whole, cached->bank, error, &cached->location)) return nullptr;
     traced.done(uint32_t(cached->bank.sounds.size()));
 
-    std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+    std::lock_guard<platform::Mutex> lock(g_fsb5_banks_mutex);
     auto [it, added] = g_fsb5_banks.emplace(opened.cache_key, std::move(cached));
     if (cache_path) g_fsb5_bank_paths.emplace(path_key, CachedFsb5BankPath{opened.canonical_path, it->second});
     return it->second;
@@ -770,7 +771,7 @@ FrameFigures take_frame() {
     if (trace()) {
         std::vector<std::string> lines;
         {
-            std::lock_guard<std::mutex> lock(g_trace_mutex);
+            std::lock_guard<platform::Mutex> lock(g_trace_mutex);
             lines.swap(g_trace_lines);
         }
         for (const std::string& l : lines) RLOG("audio", "%s", l.c_str());
@@ -1064,7 +1065,7 @@ void release_fsb5_clip(AudioClip* clip) {
 }
 
 void clear_fsb5_bank_cache() {
-    std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+    std::lock_guard<platform::Mutex> lock(g_fsb5_banks_mutex);
     g_fsb5_banks.clear();
     g_fsb5_bank_paths.clear();
 }
@@ -1242,7 +1243,7 @@ void shutdown() {
     }
     clear_fsb5_bank_cache();
     {
-        std::lock_guard<std::mutex> lock(g_files_mutex);
+        std::lock_guard<platform::Mutex> lock(g_files_mutex);
         g_files.clear();
     }
 }
@@ -1257,7 +1258,7 @@ MemoryStats memory_stats() {
                 m.read_ahead_bytes += audio->read_ahead_bytes();
             }
         }
-        std::lock_guard<std::mutex> lock(g_fsb5_banks_mutex);
+        std::lock_guard<platform::Mutex> lock(g_fsb5_banks_mutex);
         m.fsb5_banks = g_fsb5_banks.size();
         for (const auto& [key, bank] : g_fsb5_banks)
             if (bank) m.fsb5_bank_bytes += bank_header_bytes(*bank);

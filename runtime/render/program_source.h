@@ -44,7 +44,19 @@ struct CgProgram {
     std::string vertex;    // Cg source of the vertex program
     std::string fragment;  // and of the fragment program
     bool game = false;     // from the game's port (load_cg_programs), not one of Radical's built-ins
+    // The manifest's optional seventh field (`blend=... op=...`): the blend factors and ops this program draws with,
+    // in place of its pass's (the write mask stays the pass's). A device without GrabPass draws a grab-based blend
+    // mode (Overlay, Multiply, Darken, ...) with the blend unit instead: docs/vita-shaders.md, "Blend modes without
+    // GrabPass". The PC runs the game's own DXBC with the pass's state and its grabs, so it applies to Cg programs only.
+    bool has_blend = false;
+    gfx::BlendState blend;
 };
+
+// Parses a manifest's seventh field into `out` (has_blend set); false with `error` when it isn't
+// `blend=<src>:<dst> [blend_alpha=<src>:<dst>] [op=<op>] [op_alpha=<op>]` with UnityEngine.Rendering.BlendMode and
+// BlendOp names (Add, Subtract, ReverseSubtract, Min, Max). Without blend_alpha the alpha factors are the colour's;
+// without op_alpha the alpha op is op's.
+bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error);
 
 // The program for a variant: of the game's programs for its shader and pass whose keywords the variant all has, the
 // one with the most keywords (the first listed of those); if the game has none, the same among the built-ins. Null if

@@ -19,6 +19,7 @@
 #include "core/object.h"
 #include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
+#include "core/mutex.h"
 
 namespace radical::anim {
 
@@ -731,14 +732,14 @@ Object* ClipData::resolve_pptr(int32_t index) const {
     }
 #endif
     {
-        std::lock_guard<std::mutex> lock(resolve_mutex);
+        std::lock_guard<platform::Mutex> lock(resolve_mutex);
         if (pptr_resolved[idx]) {
             const int32_t id = pptr_ids[idx];
             return id ? find_object(id) : nullptr;
         }
     }
     Object* o = resolve(pptrs[idx].file_id, pptrs[idx].path_id);
-    std::lock_guard<std::mutex> lock(resolve_mutex);
+    std::lock_guard<platform::Mutex> lock(resolve_mutex);
     if (!pptr_resolved[idx]) {
         pptr_ids[idx] = o ? o->instance_id : 0;
 #if defined(__GNUC__) || defined(__clang__)
@@ -780,7 +781,7 @@ int32_t ClipData::resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) cons
 Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
     if (binding_index >= bindings.size()) return nullptr;
     {
-        std::lock_guard<std::mutex> lock(resolve_mutex);
+        std::lock_guard<platform::Mutex> lock(resolve_mutex);
         if (binding_index < binding_script_resolved.size() && binding_script_resolved[binding_index]) {
             return binding_scripts[binding_index];
         }
@@ -789,7 +790,7 @@ Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
     Object* so = resolve(b.script_file_id, b.script_path_id);
     auto* script = fast_object_cast<MonoScript>(so);
     Il2CppClass* sk = script ? script->script_class : nullptr;
-    std::lock_guard<std::mutex> lock(resolve_mutex);
+    std::lock_guard<platform::Mutex> lock(resolve_mutex);
     if (binding_scripts.size() < bindings.size()) {
         binding_scripts.resize(bindings.size(), nullptr);
         binding_script_resolved.resize(bindings.size(), 0);

@@ -35,7 +35,7 @@ For a variant (shader, pass, the variant's keywords):
 
 A vertex and a fragment variant drawn together run one program's two stages: the one chosen for the keywords of both variants together. Unity strips a keyword from the variants of a stage that doesn't use it, so a fragment-only keyword (`FOAM` above) is in the fragment variant's keywords and not the vertex variant's; each stage's own choice would pair the `FOAM` program's fragment stage with the general program's vertex stage, which needn't pass the same interpolants. Each stage is still compiled with its own variant's keywords and constants. The log says when a pair runs a program other than a stage's own.
 
-So a port can replace a built-in program, or give one variant a program of its own, for example a cheaper one for a shader that is too slow on the Vita's GPU. Every program is compiled with the variant's keywords defined, plus `HAS_<name>` for each constant in the game's reflection data for that stage. Uniforms and samplers are bound by name to the game's reflection data. A uniform the data doesn't have reads 0, and a sampler it doesn't have reads white; each logs a warning. Vertex inputs are bound by semantic (`POSITION`, `NORMAL`, `COLOR`, `TEXCOORDn`) to the mesh's channels. A channel the mesh doesn't have reads 0, or white for a colour.
+So a port can replace a built-in program, or give one variant a program of its own, for example a cheaper one for a shader that is too slow on the Vita's GPU. Every program is compiled with the variant's keywords defined, plus `HAS_<name>` for each constant in the game's reflection data for that stage. Uniforms and samplers are bound by name to the game's reflection data. A uniform the data doesn't have reads 0 (a vertex program's is looked for in the fragment stage's data first: "Constants only the fragment stage has" below), and a sampler it doesn't have reads white; each logs a warning. Vertex inputs are bound by semantic (`POSITION`, `NORMAL`, `COLOR`, `TEXCOORDn`) to the mesh's channels. A channel the mesh doesn't have reads 0, or white for a colour.
 
 Each program's digest (`cg_program_digest`) covers its source, defines, compile options and binding layout. Where the program came from is not part of it. A port that moves a program from Radical into its own manifest, byte for byte, keeps its digest. T2D's did, so its texture pack's pass declarations still match.
 
@@ -54,17 +54,46 @@ program<TAB>Custom/Water<TAB>0<TAB>WAVES_ON FOAM<TAB>water.vert.cg<TAB>water-foa
 ```
 
 - The first line that isn't a comment is `radical-cg-programs 1`.
-- Each program line has six tab-separated fields:
+- Each program line has six tab-separated fields, and an optional seventh:
   - `program`;
   - the shader's ShaderLab name, as `Shader.Find` takes it: not empty, at most 256 bytes, no leading or trailing space;
   - the pass, 0 to 255;
   - the keywords, one space between names (letters, digits and `_`), each once; or `-` for every variant;
   - the vertex file and the fragment file.
+- A seventh field, optional, gives the blend the program draws with in place of its pass's
+  ("Blend modes without GrabPass", below): `blend=<src>:<dst>`, then optionally `blend_alpha=<src>:<dst>`, `op=<op>` and
+  `op_alpha=<op>`, one space between items, each once. Factors are `UnityEngine.Rendering.BlendMode` names (`Zero`,
+  `One`, `DstColor`, `SrcColor`, `OneMinusDstColor`, `SrcAlpha`, `OneMinusSrcColor`, `DstAlpha`, `OneMinusDstAlpha`,
+  `SrcAlphaSaturate`, `OneMinusSrcAlpha`), ops `Add`, `Subtract`, `ReverseSubtract`, `Min`, `Max`. Without
+  `blend_alpha` the alpha factors are the colour's; without `op_alpha` the alpha op is `op`'s.
 - File names are relative to the manifest's folder: parts of letters, digits, `_`, `-` and `.`, separated by `/`, with no `.` or `..` part and no drive. A file may serve several programs.
 - A file is at most 256 KiB, has no NUL byte, and isn't empty. The manifest is at most 1 MiB and holds at most 4096 programs.
 - Two programs for the same shader, pass and set of keywords (in any order) are an error.
 
 Any error stops the load, and nothing changes. On the Vita, a manifest that the configuration names but that doesn't load stops the game host. The PC host exits with code 2. `tools/recovered/pack.py` checks the same rules when it loads the pack, so a bad manifest stops the build before the package stage.
+
+## Blend modes without GrabPass
+
+A shader that grabs the screen (`GrabPass`) and blends the grab with its sprite in the fragment program can't draw on
+the Vita: GXM keeps the scene in progress on chip, so Radical has no mid-frame grab there (`Device::grabs()` is false,
+and a GrabPass does nothing). Photoshop-style blend-mode packs draw this way (Rubinite's `BlendModes`: its Overlay
+lights, Multiply shadows, Screen glows). Many of those modes are what the blend unit does by itself, or close to it,
+with the screen as the destination:
+
+| Mode | Program output (colour `c`, alpha `a`) | Blend |
+|---|---|---|
+| Multiply | `lerp(1, c, a)` | `blend=DstColor:Zero` |
+| Darken | `lerp(1, c, a)` | `blend=One:One op=Min` |
+| Screen | `c * a` | `blend=OneMinusDstColor:One` |
+| Linear dodge (add) | `c * a` | `blend=One:One` |
+| Lighten | `c * a` | `blend=One:One op=Max` |
+| Overlay, as a doubled multiply | `0.5 + a * (c - 0.5)` | `blend=DstColor:SrcColor`: `2 * screen * output`, Overlay exactly where the screen is darker than mid grey |
+
+So a port's program for such a pass gives its blend in the manifest's seventh field, and the program returns what the
+table says. Add `blend_alpha=Zero:One` to keep the target's alpha. The program's blend replaces the pass's factors and
+ops at every draw with it (`gfx::draw_blend`); the pass's write mask, depth and stencil state stay. Only Cg programs
+carry it: on PC the device runs the game's DXBC with the pass's own blend and real grabs, so a PC run draws as before.
+`RADICAL_GPU_PROFILE`'s per-draw dump (`RADICAL_GPU_DUMP_FRAME`) marks such a draw `blend=P`.
 
 Writing a game's program:
 - Write standalone Cg with `main` as the entry point, and no `UnityCG.cginc`.
@@ -72,6 +101,23 @@ Writing a game's program:
 - Declare matrices as `float4 name[4]`, one column each, and transform positions as Unity's FXC output does: `c0 * x + c1 * y + c2 * z + c3`.
 - Read an optional constant only under `#ifdef HAS_<name>`.
 - `psp2cgc`'s rules for HLSL-style code don't apply here, since the source is Cg to begin with. A vertex program writes `POSITION`, and interpolants are `TEXCOORDn` and `COLOR0`/`COLOR1`.
+
+### Constants only the fragment stage has
+
+A game's vertex shader seldom reads its material's constants, so its reflection data has the matrices and little else,
+and its `HAS_` defines name only those. A fragment program that works out the same value from uniforms at every pixel
+(a colour's sRGB conversion, an angle's sine and cosine, a reciprocal) spends instructions on what is constant over the
+draw: `psp2cgc` moves such expressions into the program's secondary program, which runs once per draw, only while it
+has registers to spare, and in a large program it leaves them in every pixel.
+
+So on the Vita, a Cg vertex program may read a constant that only the fragment stage has: a vertex uniform that isn't
+in the vertex shader's reflection data is looked up by name in the reflection data of the fragment program it is drawn
+with, and read from the fragment stage's constants (`runtime/gfx/gxm/device_gxm.cpp`, `CrossUniform`). Declare it
+without a `HAS_` guard, since the vertex stage's defines never name it, work the value out in the vertex program, and
+pass it through an interpolator: a value that is the same at every vertex reaches every pixel unchanged, and the
+fragment program spends no instruction on it. A name the fragment program doesn't have either reads 0, with a warning.
+The vertex program's uniforms are packed again for every draw that has such a constant (the draw's fragment-stage
+constants feed them). Rubinite's `Shader Graphs/Fire_BakedNoise` does this: 98 cycles a pixel down to 52.
 
 ## The built-in programs
 

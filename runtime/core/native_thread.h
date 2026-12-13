@@ -14,7 +14,7 @@
 // the kernel refuses or limits VM threads. They take their creator's priority (the game thread's,
 // as std::threads on pthreads did) and any core. Managed threads still go through pthreads and the wrap.
 //
-// The body may use std::mutex, platform::CondVar (core/cond_var.h), and WakeSignal (below), never
+// The body may use platform::Mutex, platform::CondVar (core/cond_var.h), and WakeSignal (below), never
 // std::condition_variable::wait_for (broken clock conversion on vitasdk). It starts with
 // cancellation turned off for its implicit pthread handle, so pthread-embedded's waits don't look for
 // the per-thread data only its own pthread_create sets up. Calling pthread_setcancelstate allocates
@@ -31,6 +31,8 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include "core/mutex.h"
+#include "core/cond_var.h"
 
 #ifndef __vita__
 #include <condition_variable>
@@ -65,8 +67,8 @@ private:
 #ifdef __vita__
     int sema_ = -1;
 #else
-    std::mutex mutex_;
-    std::condition_variable cv_;
+    platform::Mutex mutex_;
+    platform::CondVar cv_;
     bool set_ = false;
 #endif
 };
