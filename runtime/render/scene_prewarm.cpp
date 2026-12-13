@@ -481,6 +481,10 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         size_t est_bytes = 0;
         bool is_substituted = false;
         bool from_inactive = false;
+        bool has_pack_loc = false;
+        uint32_t pack_container = 0;
+        uint64_t pack_offset = 0;
+        uint64_t pack_size = 0;
     };
     std::vector<PendingTex> to_upload;
     to_upload.reserve(textures.size());
@@ -500,20 +504,40 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
         bool is_subst = false;
         const size_t est = estimate_texture_gpu_bytes(tex, dev, &is_subst);
         const bool from_inactive = (active_textures.count(tex) == 0);
+        uint32_t pack_container = 0;
+        uint64_t pack_offset = 0;
+        uint64_t pack_size = 0;
+        const bool has_pack_loc =
+            tex->source && !tex->source_loaded &&
+            texture_subst::stored_location(tex->source.file->name(), tex->source.path_id, pack_container, pack_offset,
+                                           &pack_size);
         stats.estimated_gpu_bytes += est;
         if (est < kMaxSharedEstimate) {
             total_shared_bytes += est;
             if (!from_inactive) active_shared_bytes += est;
         }
-        to_upload.push_back({tex, est, is_subst, from_inactive});
+        to_upload.push_back({tex, est, is_subst, from_inactive, has_pack_loc, pack_container, pack_offset, pack_size});
     }
 
     if (!to_upload.empty()) {
         ensure_prewarm_reclaim_installed();
         // Prewarm active-scope textures before inactive-only speculative textures so active scene
-        // assets always get priority within the fast-memory budget.
-        std::stable_partition(to_upload.begin(), to_upload.end(),
-                              [](const PendingTex& p) { return !p.from_inactive; });
+        // assets always get priority within the fast-memory budget. Within each scope, sort
+        // pack-backed textures by ascending (container, offset) so storage reads stream
+        // sequentially instead of seeking randomly across textures.bin.
+        std::stable_sort(to_upload.begin(), to_upload.end(), [](const PendingTex& a, const PendingTex& b) {
+            if (a.from_inactive != b.from_inactive) return !a.from_inactive;
+            if (a.has_pack_loc != b.has_pack_loc) return a.has_pack_loc;
+            if (!a.has_pack_loc) return false;
+            if (a.pack_container != b.pack_container) return a.pack_container < b.pack_container;
+            return a.pack_offset < b.pack_offset;
+        });
+        std::vector<texture_subst::ReadSpan> pack_spans;
+        pack_spans.reserve(to_upload.size());
+        for (const PendingTex& item : to_upload) {
+            if (item.has_pack_loc) pack_spans.push_back({item.pack_container, item.pack_offset, item.pack_size});
+        }
+        texture_subst::SequentialReadScope seq_reads(std::move(pack_spans));
         const size_t working_set_req = active_shared_bytes > 0 ? active_shared_bytes : total_shared_bytes;
         stats.working_set_reserved = dev->prewarm_texture_working_set(working_set_req);
         constexpr size_t kMinFreeCHeap = size_t(24) << 20;  // C-heap reserve on fixed-heap targets (Vita)

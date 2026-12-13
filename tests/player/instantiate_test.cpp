@@ -648,7 +648,7 @@ bool vec3_near(const Vector3& a, const Vector3& b, float eps = 1e-4f) {
 void test_deep_hierarchy_clone() {
     GameObject* root = make_go("Hero");
     root->layer = 7;
-    root->tag_id = 3;
+    root->set_tag_id(3);
     root->hide_flags = 4;
     root->transform()->local_position = {1.0f, 2.0f, 3.0f};
     root->transform()->local_scale = {2.0f, 3.0f, 4.0f};
@@ -686,7 +686,7 @@ void test_deep_hierarchy_clone() {
     expect(clone != nullptr && clone != root, "Instantiate(GameObject) returns a new GameObject");
     expect_eq(clone->name.str(), std::string("Hero(Clone)"), "root clone gets '(Clone)' suffix");
     expect_eq(clone->layer, 7, "clone copies layer");
-    expect_eq(clone->tag_id, 3, "clone copies tag_id");
+    expect_eq(clone->tag_id(), 3, "clone copies tag_id");
     expect_eq(clone->hide_flags, 4, "clone copies hide_flags");
     expect(clone->instance_id != root->instance_id, "clone has fresh instance_id");
     expect(vec3_near(clone->transform()->local_position, {1.0f, 2.0f, 3.0f}), "clone copies root local_position");

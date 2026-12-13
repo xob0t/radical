@@ -15,6 +15,7 @@
 
 #include <lz4.h>
 
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/sha256.h"
@@ -37,10 +38,19 @@ struct State {
     std::vector<int> containers;  // PackFolder indices, by manifest container
     std::string digest;           // the manifest's SHA-256, hex
     bool bound = false;           // the data folder requires this very pack (kRequiredName)
+    bool verify_stored = true;    // check each entry's stored bytes against manifest sha256 (default: !bound)
     // The run's figures.
     uint64_t loaded = 0, failed = 0, not_listed = 0, stale = 0, checked = 0, approved = 0;
     uint64_t stored_bytes = 0, texel_bytes = 0;
+    std::atomic<uint64_t> stored_hashes{0}, container_reads{0};
     double read_ms = 0, hash_ms = 0, decode_ms = 0, check_ms = 0;
+    // Main-thread scoped sequential read-ahead buffer (SequentialReadScope).
+    bool seq_active = false;
+    std::vector<ReadSpan> seq_spans;
+    size_t seq_cursor = 0;
+    uint32_t seq_buf_container = 0;
+    uint64_t seq_buf_offset = 0;
+    std::vector<uint8_t> seq_buf;
     // What was read (and checked against its SHA-256) ahead of load() on another thread (prefetch_stored), by
     // manifest index; load() takes it. Stored: the stored bytes. Staged (stage_stored): the texels decoded, or the
     // device's memory image of them (gfx::Device::DeviceImageFn). Busy: being staged on the reading thread, which
@@ -224,6 +234,11 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
         }
         g->bound = true;
     }
+    g->verify_stored = env_switch("RADICAL_TEXTURE_SUBST_VERIFY", !g->bound);
+    if (!g->verify_stored) {
+        RLOG("texture-subst", "%s: skipping per-texture stored-byte SHA-256 (set RADICAL_TEXTURE_SUBST_VERIFY=1 to verify)",
+             g->bound ? "bound pack" : "RADICAL_TEXTURE_SUBST_VERIFY=0");
+    }
     return true;
 }
 
@@ -265,6 +280,99 @@ bool stored_desc(const std::string& file, int64_t path_id, int& width, int& heig
     mips = std::max(1, int(t.mips));
     return true;
 }
+
+bool stored_location(const std::string& file, int64_t path_id, uint32_t& container, uint64_t& offset,
+                     uint64_t* stored_size) {
+    const long i = g ? g->manifest.find(file, path_id) : -1;
+    if (i < 0) return false;
+    const Texture& t = g->manifest.textures[size_t(i)];
+    container = t.container;
+    offset = t.offset;
+    if (stored_size) *stored_size = t.stored_size;
+    return true;
+}
+
+SequentialReadScope::SequentialReadScope(std::vector<ReadSpan> spans) {
+    if (!g || g->seq_active || spans.size() < 2) return;
+    g->seq_active = true;
+    g->seq_spans = std::move(spans);
+    g->seq_cursor = 0;
+    g->seq_buf_container = 0;
+    g->seq_buf_offset = 0;
+    g->seq_buf.clear();
+    active_ = true;
+}
+
+SequentialReadScope::~SequentialReadScope() {
+    if (!active_ || !g) return;
+    g->seq_active = false;
+    std::vector<ReadSpan>().swap(g->seq_spans);
+    g->seq_cursor = 0;
+    g->seq_buf_container = 0;
+    g->seq_buf_offset = 0;
+    std::vector<uint8_t>().swap(g->seq_buf);
+}
+
+namespace {
+constexpr uint64_t kCoalesceGap = 32 * 1024;
+constexpr uint64_t kCoalesceMaxSpan = 512 * 1024;
+
+texture_pack::ReadResult read_stored_bytes(State& s, uint32_t container, uint64_t offset, uint64_t size,
+                                           std::vector<uint8_t>& out, std::string& why, bool& did_io) {
+    did_io = false;
+    if (s.seq_active) {
+        // Fast path: already inside the coalesced read-ahead buffer from an earlier entry.
+        if (!s.seq_buf.empty() && s.seq_buf_container == container && offset >= s.seq_buf_offset &&
+            size <= s.seq_buf.size() && (offset - s.seq_buf_offset) <= s.seq_buf.size() - size) {
+            const uint8_t* p = s.seq_buf.data() + size_t(offset - s.seq_buf_offset);
+            out.assign(p, p + size_t(size));
+            return texture_pack::ReadResult::Ok;
+        }
+        // Locate this entry in the remaining sorted plan and coalesce consecutive nearby entries.
+        size_t match = s.seq_spans.size();
+        for (size_t k = s.seq_cursor; k < s.seq_spans.size(); k++) {
+            const ReadSpan& sp = s.seq_spans[k];
+            if (sp.container == container && sp.offset == offset && sp.size == size) {
+                match = k;
+                break;
+            }
+        }
+        if (match < s.seq_spans.size()) {
+            s.seq_cursor = match + 1;
+            uint64_t span_end = offset + size;
+            size_t count = 1;
+            while (match + count < s.seq_spans.size()) {
+                const ReadSpan& nxt = s.seq_spans[match + count];
+                if (nxt.container != container || nxt.offset < span_end) break;
+                if (nxt.offset - span_end > kCoalesceGap) break;
+                if (nxt.size > kCoalesceMaxSpan || (nxt.offset - offset) > kCoalesceMaxSpan - nxt.size) break;
+                span_end = nxt.offset + nxt.size;
+                count++;
+            }
+            if (count >= 2) {
+                std::string span_why;
+                const texture_pack::ReadResult r =
+                    s.folder.read_at(s.containers[container], offset, span_end - offset, s.seq_buf, span_why);
+                if (r == texture_pack::ReadResult::Ok) {
+                    s.container_reads++;
+                    did_io = true;
+                    s.seq_buf_container = container;
+                    s.seq_buf_offset = offset;
+                    out.assign(s.seq_buf.data(), s.seq_buf.data() + size_t(size));
+                    return texture_pack::ReadResult::Ok;
+                }
+                s.seq_buf.clear();
+            }
+        }
+    }
+    const texture_pack::ReadResult r = s.folder.read_at(s.containers[container], offset, size, out, why);
+    if (r == texture_pack::ReadResult::Ok) {
+        s.container_reads++;
+        did_io = true;
+    }
+    return r;
+}
+}  // namespace
 
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
           const SourceHasher& hash_source) {
@@ -356,18 +464,24 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
         return Load::Loaded;
     }
     std::string why;
+    bool did_io = false;
     if (!checked &&
-        g->folder.read_at(g->containers[t.container], t.offset, t.stored_size, stored, why) != texture_pack::ReadResult::Ok) {
+        read_stored_bytes(*g, t.container, t.offset, t.stored_size, stored, why, did_io) !=
+            texture_pack::ReadResult::Ok) {
         RERROR("texture-subst", "%s: stored bytes can't be read (%s)", asset.name.c_str(), why.c_str());
         g->failed++;
         return Load::Failed;
     }
     const double t1 = platform::now();
-    if (!checked) serialize::add_this_thread_io_ns(uint64_t((t1 - t0) * 1e9));
+    if (!checked && did_io) serialize::add_this_thread_io_ns(uint64_t((t1 - t0) * 1e9));
+    const bool do_verify = !checked && g->verify_stored;
     uint8_t digest[32];
-    if (!checked) sha256(stored.data(), stored.size(), digest);
+    if (do_verify) {
+        sha256(stored.data(), stored.size(), digest);
+        g->stored_hashes++;
+    }
     const double t2 = platform::now();
-    if (!checked && std::memcmp(digest, t.sha256, 32) != 0) {
+    if (do_verify && std::memcmp(digest, t.sha256, 32) != 0) {
         RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", asset.name.c_str(), hex(digest, 32).c_str());
         g->failed++;
         return Load::Failed;
@@ -498,9 +612,13 @@ bool prefetch_stored(long index, uint64_t gen, bool* stage_open) {
     std::string why;
     if (g->folder.read_at(g->containers[t.container], t.offset, t.stored_size, stored, why) != texture_pack::ReadResult::Ok)
         return false;
-    uint8_t digest[32];
-    sha256(stored.data(), stored.size(), digest);
-    if (std::memcmp(digest, t.sha256, 32) != 0) return false;  // load() reads them again and says why
+    g->container_reads++;
+    if (g->verify_stored) {
+        uint8_t digest[32];
+        sha256(stored.data(), stored.size(), digest);
+        g->stored_hashes++;
+        if (std::memcmp(digest, t.sha256, 32) != 0) return false;  // load() reads them again and says why
+    }
     State::Ahead entry;
     // Staged in list order (first use order): once one has no room, the ones after it wait for stage_held.
     const Room room = stage_open && *stage_open ? stage_room(t.texel_bytes) : Room::Never;
@@ -612,5 +730,9 @@ void log_run_end() {
          (unsigned long long)g->stale, (unsigned long long)g->not_listed, g->bound ? "bound to the data" : "not bound",
          (unsigned long long)g->checked, g->check_ms);
 }
+
+bool verify_stored_enabled() { return g && g->verify_stored; }
+uint64_t stored_hashes_for_test() { return g ? g->stored_hashes.load() : 0; }
+uint64_t container_reads_for_test() { return g ? g->container_reads.load() : 0; }
 
 }  // namespace radical::render::texture_subst

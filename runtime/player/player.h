@@ -291,8 +291,10 @@ void log_no_receiver(const std::string& name);
 // asked for after the destroy raised it is cancelled at once.
 void note_cancellation_token_created(MonoBehaviour* mb);
 
-// GameObject.FindGameObjectsWithTag: the active scene GameObjects (no prefab assets) with that tag.
+// GameObject.FindGameObjectsWithTag: the active scene GameObjects (no prefab assets) with that tag, sorted by instance_id.
 std::vector<GameObject*> game_objects_with_tag(const std::string& tag);
+// GameObject.FindWithTag: the active scene GameObject with that tag having the smallest instance_id (or null).
+GameObject* find_game_object_with_tag(const std::string& tag);
 // GameObject.Find: the first active scene GameObject named `path`; a path with '/' names its parents too (each part the
 // parent of the next), and a leading '/' means the first part is a root. Of several matches, the one that became active
 // first (Unity's active-object list: an object deactivated and activated again goes after the others), objects activated

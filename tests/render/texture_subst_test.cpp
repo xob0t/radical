@@ -16,6 +16,7 @@
 #include "render/texture_subst_manifest.h"
 #include "serialize/asset_db.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -172,13 +173,37 @@ int main() {
     expect(!texture_subst::stored_size("sharedassets0.assets", 1, w, h), "no pack, no stored size");
 
     // The data folder's own pack, not bound to the data (a full install): own texels are checked.
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
     const std::string digest = write_pack(data / "radical-textures");
     expect(texture_subst::open_for_data(data.generic_string(), ""), "the data folder's own pack opens");
+    expect(texture_subst::verify_stored_enabled(), "unbound pack verifies stored-byte SHA-256 by default");
     expect(texture_subst::stored_size("sharedassets0.assets", 1, w, h) && w == 2 && h == 2,
            "the stored size is known before the texels are read (first draw's _TexelSize)");
+    uint32_t loc_c = 99;
+    uint64_t loc_off = 99, loc_sz = 99;
+    expect(texture_subst::stored_location("sharedassets0.assets", 2, loc_c, loc_off, &loc_sz) && loc_c == 0 &&
+               loc_off == 16 && loc_sz == 32,
+           "stored_location returns container, offset, and stored size");
+    expect(!texture_subst::stored_location("sharedassets0.assets", 999, loc_c, loc_off, &loc_sz),
+           "stored_location returns false for unlisted texture");
     int reads = 0, sw = 0;
     expect(load(1, asset(1, "a"), kOwn, &reads, &sw) == Load::Loaded && reads == 1 && sw == 2,
            "unbound: the asset's own texels are checked, and match");
+    expect(texture_subst::stored_hashes_for_test() == 1, "unbound: stored-byte SHA-256 was checked on load");
+    // Unbound with RADICAL_TEXTURE_SUBST_VERIFY=0 skips stored-byte SHA-256 while still verifying source texels.
+    {
+        radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "0");
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "unbound pack opens with VERIFY=0");
+        expect(!texture_subst::verify_stored_enabled(), "unbound + VERIFY=0 disables stored-byte SHA-256");
+        int r_unb = 0;
+        expect(load(1, asset(1, "a"), kOwn, &r_unb) == Load::Loaded && r_unb == 1 &&
+                   texture_subst::stored_hashes_for_test() == 0,
+               "unbound + VERIFY=0 still checks own texels but skips stored-byte SHA-256");
+        expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Failed,
+               "unbound + VERIFY=0 still rejects mismatched own texels");
+        radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "unbound pack reopens with default verify");
+    }
     expect(load(1, asset(1, "a"), {9, 9, 9}) == Load::Failed,
            "unbound: an asset whose texels changed (same name, size, format and range) is refused");
     expect(load(1, asset(1, "a"), {}) == Load::Failed, "unbound: own texels that can't be read are refused");
@@ -202,14 +227,66 @@ int main() {
     expect(load(4, inline_asset(0), kOwn) == Load::Failed, "unbound: inline texels cut to 0 bytes are refused");
     expect(load(3, asset(3, "c"), kOwn) == Load::NotListed, "an asset the pack doesn't list");
 
-    // Bound: the stager's marker names this manifest. Own texels aren't read (the stager left them out).
+    // Bound: the stager's marker names this manifest. Own texels aren't read (the stager left them out),
+    // and per-texture stored-byte SHA-256 is skipped by default unless RADICAL_TEXTURE_SUBST_VERIFY=1.
     write_text(data / texture_subst::kRequiredName, digest + "\n");
     expect(texture_subst::open_for_data(data.generic_string(), ""), "the required pack opens");
+    expect(!texture_subst::verify_stored_enabled(), "bound pack skips stored-byte SHA-256 by default");
     reads = 0;
     expect(load(1, asset(1, "a"), {}, &reads) == Load::Loaded && reads == 0, "bound: own texels aren't needed");
+    expect(texture_subst::stored_hashes_for_test() == 0, "bound: 0 per-texture stored-byte SHA-256 hashes run");
     expect(load(4, inline_asset(0), {}, &reads) == Load::Loaded && reads == 0 &&
                texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(0)),
            "bound: inline texels the stager cut to 0 bytes");
+    expect(texture_subst::stored_hashes_for_test() == 0, "bound: still 0 stored-byte SHA-256 hashes after second load");
+
+    // SequentialReadScope coalesces adjacent/nearby entries into a single container read.
+    {
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "reopen bound pack for coalescing check");
+        std::vector<texture_subst::ReadSpan> spans = {{0, 0, 16}, {0, 16, 32}, {0, 48, 16}};
+        texture_subst::SequentialReadScope scope(std::move(spans));
+        expect(load(1, asset(1, "a"), {}) == Load::Loaded, "coalesced load 1");
+        expect(load(2, asset(2, kLongName), {}) == Load::Loaded, "coalesced load 2");
+        expect(load(4, inline_asset(0), {}) == Load::Loaded, "coalesced load 3");
+        expect(texture_subst::container_reads_for_test() == 1,
+               "SequentialReadScope coalesced 3 adjacent entries into 1 container read");
+    }
+    // prefetch_stored on a bound pack also skips stored-byte SHA-256 by default.
+    {
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "reopen bound pack for prefetch check");
+        const long idx = texture_subst::find_listed("sharedassets0.assets", 1, nullptr);
+        expect(idx >= 0 && texture_subst::prefetch_stored(idx, 0) && texture_subst::stored_hashes_for_test() == 0,
+               "bound prefetch_stored skips per-texture stored-byte SHA-256");
+        texture_subst::drop_prefetched();
+    }
+
+    // Opt-in RADICAL_TEXTURE_SUBST_VERIFY=1 forces stored-byte SHA-256 on a bound pack and catches corruption.
+    {
+        radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "1");
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "bound pack opens with VERIFY=1");
+        expect(texture_subst::verify_stored_enabled(), "RADICAL_TEXTURE_SUBST_VERIFY=1 enables stored-byte SHA-256");
+        expect(load(1, asset(1, "a"), {}) == Load::Loaded && texture_subst::stored_hashes_for_test() == 1,
+               "bound + VERIFY=1 checks stored-byte SHA-256");
+        texture_subst::close();
+
+        // Corrupt 1 byte in textures.bin for entry 1 (offset 0).
+        const fs::path bin_path = data / "radical-textures" / "textures.bin";
+        std::vector<uint8_t> orig_bin(64, 0x40);
+        std::vector<uint8_t> bad_bin = orig_bin;
+        bad_bin[0] ^= 0xFF;
+        std::ofstream(bin_path, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bad_bin.data()), std::streamsize(bad_bin.size()));
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "corrupted bound pack opens (size unchanged)");
+        expect(load(1, asset(1, "a"), {}) == Load::Failed,
+               "bound + VERIFY=1 rejects corrupted stored bytes");
+        texture_subst::close();
+
+        // Restore textures.bin and reset env var.
+        std::ofstream(bin_path, std::ios::binary)
+            .write(reinterpret_cast<const char*>(orig_bin.data()), std::streamsize(orig_bin.size()));
+        radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
+        expect(texture_subst::open_for_data(data.generic_string(), ""), "restored bound pack opens");
+    }
     expect(load(4, inline_asset(3), {}) == Load::Failed, "bound: inline texels of another size are refused");
     expect(!texture_subst::open_for_data(data.generic_string(), "none"), "required data refuses no pack");
     write_text(data / texture_subst::kRequiredName, std::string(64, 'a'));

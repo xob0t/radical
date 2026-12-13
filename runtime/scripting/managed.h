@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "scripting/exception_table.h"
@@ -85,6 +86,68 @@ std::string utf16_to_utf8(const Il2CppChar* s, int32_t len);
 std::u16string utf8_to_utf16(std::string_view s);
 std::string to_utf8(const ManagedSpanWrapper* span);
 std::string to_utf8(Il2CppString* s);
+
+// Zero-allocation UTF-16 ManagedSpanWrapper -> UTF-8 std::string_view using a stack buffer for typical
+// Unity identifiers (ASCII <= 128 chars or non-ASCII <= 42 UTF-16 code units), falling back to a heap
+// std::string only for longer strings. Matches managed::to_utf8() byte-for-byte.
+class SpanUtf8 {
+public:
+    explicit SpanUtf8(const ManagedSpanWrapper* span) {
+        if (!span || !span->begin || span->length <= 0) return;
+        const auto* s = static_cast<const Il2CppChar*>(span->begin);
+        const int32_t len = span->length;
+        if (size_t(len) <= sizeof(stack_)) {
+            int32_t i = 0;
+            for (; i < len && s[i] < 0x80; i++) stack_[i] = char(s[i]);
+            if (i == len) {
+                view_ = std::string_view(stack_, size_t(len));
+                return;
+            }
+            if (size_t(len) * 3 <= sizeof(stack_)) {
+                size_t out = size_t(i);
+                for (; i < len; i++) {
+                    uint32_t c = s[i];
+                    if (c >= 0xd800u && c < 0xdc00u && i + 1 < len && s[i + 1] >= 0xdc00u && s[i + 1] < 0xe000u) {
+                        c = 0x10000u + ((c - 0xd800u) << 10) + (s[i + 1] - 0xdc00u);
+                        i++;
+                    }
+                    if (c < 0x80u) {
+                        stack_[out++] = char(c);
+                    } else if (c < 0x800u) {
+                        stack_[out++] = char(0xc0u | (c >> 6));
+                        stack_[out++] = char(0x80u | (c & 0x3fu));
+                    } else if (c < 0x10000u) {
+                        stack_[out++] = char(0xe0u | (c >> 12));
+                        stack_[out++] = char(0x80u | ((c >> 6) & 0x3fu));
+                        stack_[out++] = char(0x80u | (c & 0x3fu));
+                    } else {
+                        stack_[out++] = char(0xf0u | (c >> 18));
+                        stack_[out++] = char(0x80u | ((c >> 12) & 0x3fu));
+                        stack_[out++] = char(0x80u | ((c >> 6) & 0x3fu));
+                        stack_[out++] = char(0x80u | (c & 0x3fu));
+                    }
+                }
+                view_ = std::string_view(stack_, out);
+                return;
+            }
+        }
+        heap_ = utf16_to_utf8(s, len);
+        view_ = heap_;
+    }
+
+    SpanUtf8(const SpanUtf8&) = delete;
+    SpanUtf8& operator=(const SpanUtf8&) = delete;
+
+    std::string_view view() const noexcept { return view_; }
+    bool empty() const noexcept { return view_.empty(); }
+    const char* data() const noexcept { return view_.data(); }
+    size_t size() const noexcept { return view_.size(); }
+
+private:
+    char stack_[128];
+    std::string heap_;
+    std::string_view view_;
+};
 // Fills an out-string span with a copy allocated by bindings_malloc.
 void set_out_string(ManagedSpanWrapper* out, std::string_view utf8);
 void* bindings_malloc(size_t size);

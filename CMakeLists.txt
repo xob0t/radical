@@ -699,6 +699,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(canvas_nested SOURCES tests/render/canvas_nested_test.cpp RUNTIME BUILD_DIR)
   # Screen Space - Overlay canvas draw order: sortingOrder, then CanvasManager enable order.
   radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
+  # Canvas dirty-skip, SkippedRenderer classification, camera-move cache hits, and invalidation.
+  radical_add_test(canvas_dirty_skip SOURCES tests/render/canvas_dirty_skip_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # SystemInfo capability icalls, Camera.depthTextureMode, and scoped _CameraDepthTexture lifecycle.
