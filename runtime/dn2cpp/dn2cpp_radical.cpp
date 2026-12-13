@@ -2,6 +2,7 @@
 // Exports every symbol in runtime/scripting/il2cpp_api.h (RADICAL_IL2CPP_FUNCTIONS)
 // backed by dn2cpp's runtime, Boehm GC, and RadicalBackend metadata tables.
 #include "dn2cpp_radical.h"
+#include "win32_shim_logic.h"
 #include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
 
 #include <algorithm>
@@ -314,6 +315,7 @@ Il2CppSetFindPlugInCallback g_plugin_cb = nullptr;
 std::string g_data_dir;
 std::string g_config_dir;
 std::string g_config_exe;
+std::vector<uint16_t> g_command_line_u16;
 int64_t g_max_time_slice_ns = 3000000;
 bool g_stop_limit_pinned = false;  // true when RADICAL_GC_STOP_LIMIT_MS explicitly pins Boehm's stop limit
 #ifdef __vita__
@@ -1124,9 +1126,19 @@ RADICAL_DN2CPP_EXPORT void il2cpp_set_data_dir(const char* data_path) { g_data_d
 RADICAL_DN2CPP_EXPORT void il2cpp_set_config_dir(const char* config_path) { g_config_dir = config_path ? config_path : ""; }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_config(const char* executable_path) { g_config_exe = executable_path ? executable_path : ""; }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_commandline_arguments(int argc, const char* const argv[], const char* basedir) {
-    (void)argc;
-    (void)argv;
     (void)basedir;
+    // Build a Windows CommandLineToArgvW-compatible UTF-16 command line so Environment.GetCommandLineArgs()
+    // returns the host-configured arguments on targets without an OS command line (PS Vita).
+    const std::string joined = radical::win32shim::format_windows_command_line(argc, argv);
+    std::vector<char16_t> u16 = utf8_to_utf16(joined.c_str(), joined.size());
+    g_command_line_u16.clear();
+    g_command_line_u16.reserve(u16.size() + 1);
+    for (char16_t c : u16) g_command_line_u16.push_back(static_cast<uint16_t>(c));
+    g_command_line_u16.push_back(0);
+}
+extern "C" const uint16_t* radical_dn2cpp_get_command_line_utf16() {
+    if (g_command_line_u16.size() <= 1) return nullptr;
+    return g_command_line_u16.data();
 }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_find_plugin_callback(Il2CppSetFindPlugInCallback method) { g_plugin_cb = method; }
 RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method) { g_log_cb = method; }

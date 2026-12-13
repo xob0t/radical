@@ -581,3 +581,22 @@ void dn2cpp_mmap_view_flush(Dn2CppMappedView) {}
 void dn2cpp_mmap_view_dispose(Dn2CppMappedView) {}
 int32_t dn2cpp_mmap_read_into(Dn2CppMappedView, int64_t, void*, int32_t, int32_t) { return 0; }
 void dn2cpp_mmap_write_from(Dn2CppMappedView, int64_t, const void*, int32_t, int32_t) {}
+
+#ifdef __vita__
+// PS Vita has no libdl; dn2cpp_marshal.cpp calls dlopen/dlsym for dynamic NativeLibrary / P/Invoke fallback.
+extern "C" void* dlopen(const char* filename, int flags) {
+    (void)filename;
+    (void)flags;
+    return nullptr;
+}
+extern "C" void* dlsym(void* handle, const char* symbol) {
+    (void)handle;
+    (void)symbol;
+    return nullptr;
+}
+extern "C" int dlclose(void* handle) {
+    (void)handle;
+    return 0;
+}
+extern "C" char* dlerror(void) { return const_cast<char*>("dynamic library loading is not supported on PS Vita"); }
+#endif

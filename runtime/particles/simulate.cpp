@@ -876,6 +876,7 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
     }
     grow_pool(ps, m.max_particles);
     ps->particles.push_back(p);
+    ++ps->geometry_version;
     if (ps->nonempty_slot < 0) set_listed_nonempty(ps, true);
     ps->emitted_total++;
 }
@@ -1174,6 +1175,7 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
 void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdate& pu) {
     std::vector<Particle>& v = ps->particles;
     if (v.empty()) return;
+    ++ps->geometry_version;
     const float dt = pu.dt;
 
     if (pu.fast_ballistic) {
@@ -1689,12 +1691,14 @@ void ParticleSystem::on_retire() {
     particles.clear();
     particles.shrink_to_fit();
     sub_instances.clear();
+    ++geometry_version;
     Component::on_retire();
 }
 
 SystemConfig& ParticleSystem::edit() {
     if (!config) config = std::make_shared<SystemConfig>();
     if (config.use_count() > 1) config = std::make_shared<SystemConfig>(*config);
+    ++geometry_version;
     return *config;
 }
 
@@ -1781,6 +1785,7 @@ void reconcile(ParticleSystem* ps) {
         ps->playing = ps->emitting = ps->paused = false;
         ps->needs_prewarm = false;
         ps->particles.clear();
+        ++ps->geometry_version;
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->time = 0;
@@ -1827,6 +1832,7 @@ void stop(ParticleSystem* ps, int32_t behavior) {
     ps->needs_prewarm = false;
     if (behavior == 0) {
         ps->particles.clear();
+        ++ps->geometry_version;
         set_listed_nonempty(ps, false);
     }
     if (ps->particles.empty() && ps->playing) {
@@ -1843,6 +1849,7 @@ void pause(ParticleSystem* ps) {
 void clear(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     ps->particles.clear();
+    ++ps->geometry_version;
     set_listed_nonempty(ps, false);
     ps->sub_instances.clear();
 }
@@ -1869,6 +1876,7 @@ void simulate(ParticleSystem* ps, float t, bool restart, bool fixed_time_step) {
     if (!simulated(ps)) return;
     if (restart) {
         ps->particles.clear();
+        ++ps->geometry_version;
         set_listed_nonempty(ps, false);
         ps->sub_instances.clear();
         ps->playing = ps->emitting = ps->paused = false;
@@ -1942,6 +1950,7 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
 
         std::vector<Particle>& v = ps->particles;
         if (!v.empty()) {
+            ++ps->geometry_version;
             const float flip_rot = m.flip_rotation;
             for (size_t i = 0; i < v.size();) {
                 Particle& p = v[i];
@@ -2043,6 +2052,7 @@ const std::vector<ParticleSystem*>& nonempty_systems() { return g_nonempty; }
 
 void sync_nonempty(ParticleSystem* ps) {
     if (!ps) return;
+    ++ps->geometry_version;
     set_listed_nonempty(ps, !ps->is_destroyed() && !ps->particles.empty());
 }
 

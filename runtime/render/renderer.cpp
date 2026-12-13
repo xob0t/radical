@@ -19,6 +19,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "gfx/caps.h"
 #include "gfx/gpu_cost.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -494,7 +495,15 @@ namespace {
 gfx::Device* g_test_device = nullptr;
 }
 
-void set_device_for_test(gfx::Device* dev) { g_test_device = dev; }
+void set_device_for_test(gfx::Device* dev) {
+    g_test_device = dev;
+    for (Ring& r : g_ring) {
+        r.buf.reset();
+        r.space.reset();
+        ++r.buffer_gen;
+        ++r.epoch;
+    }
+}
 
 gfx::Device* device() {
     if (g_test_device) return g_test_device;
@@ -763,6 +772,165 @@ Matrix4 transform_world_to_local(const Transform* t) { return transform_local_to
 
 namespace {
 
+// 1x1 far-plane Texture2D bound as global _CameraDepthTexture while a camera with DepthTextureMode.Depth draws
+// (cleared in forget_texture_in_renderer when destroyed, avoiding RenderTexture tile-buffer/scene-split overhead on GXM).
+Texture2D* g_camera_depth_texture = nullptr;
+bool g_camera_depth_logged = false;
+bool g_shadow_caster_warned = false;
+
+class ScopedCameraDepthTexture;
+ScopedCameraDepthTexture* g_depth_scope_top = nullptr;
+
+bool has_opaque_shadow_caster(const Material* m) {
+    if (!m || m->is_destroyed() || !m->shader || m->shader->is_destroyed() || !m->shader->data) return false;
+    const SubShader* sub = m->shader->data->active();
+    if (!sub || m->queue() > 2500) return false;
+    for (const ShaderPass& pass : sub->passes)
+        for (const auto& t : pass.tags)
+            if (strcasecmp(t.first.c_str(), "LightMode") == 0 && strcasecmp(t.second.c_str(), "ShadowCaster") == 0)
+                return true;
+    return false;
+}
+
+void warn_opaque_shadow_casters(Camera* cam, const std::vector<Item>& items) {
+    if (g_shadow_caster_warned || !cam) return;
+    auto warn_once = [&](const Material* m) {
+        RWARN("render", "camera %s wants a depth texture and draws opaque shadow casters (%s): they aren't "
+              "in it, it holds the far plane",
+              cam->game_object ? cam->game_object->name.c_str() : "?", m->name.c_str());
+        g_shadow_caster_warned = true;
+    };
+    for (const Item& it : items) {
+        const Material* m = it.q && !it.q->quad_data ? it.q->material : nullptr;
+        if (has_opaque_shadow_caster(m)) {
+            warn_once(m);
+            return;
+        }
+    }
+    const uint32_t mask = cam->culling_mask;
+    if (mask == 0) return;
+    for (Object* o : objects_of_class_raw(ClassID::MeshRenderer)) {
+        auto* mr = static_cast<MeshRenderer*>(o);
+        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) continue;
+        GameObject* go = mr->game_object;
+        if (!go || go->is_destroyed() || !go->active_in_hierarchy()) continue;
+        if (!((mask >> (go->layer & 31)) & 1u)) continue;
+        const size_t n = mr->material_count();
+        for (size_t i = 0; i < n; i++) {
+            const Material* m = mr->active_material(i);
+            if (has_opaque_shadow_caster(m)) {
+                warn_once(m);
+                return;
+            }
+        }
+    }
+}
+
+Texture2D* camera_depth_far_texture() {
+    gfx::Device* dev = device();
+    if (!dev) return nullptr;
+    if (g_camera_depth_texture) {
+        return g_camera_depth_texture->gpu() ? g_camera_depth_texture : nullptr;
+    }
+    Texture2D* far = new Texture2D();
+    far->name = "_CameraDepthTexture";
+    far->managed_class = render_classes().texture2d;
+    far->hide_flags = 61;  // HideAndDontSave, as the engine's other internal objects
+    far->filter = 0;       // Point
+    far->wrap_u = 1;       // Clamp
+    far->wrap_v = 1;       // Clamp
+    const uint32_t pixel = gfx::caps().reversed_z ? 0x00000000u : 0xffffffffu;
+    far->reinitialize(1, 1, false, pixel);
+    far->readable = false;
+    if (!far->gpu() || !far->tex) {
+        delete far;
+        return nullptr;
+    }
+    g_camera_depth_texture = far;
+    if (!g_camera_depth_logged) {
+        g_camera_depth_logged = true;
+        RLOG("render", "camera depth texture: the far plane (opaque shadow casters aren't drawn into it)");
+    }
+    return g_camera_depth_texture;
+}
+
+// Camera.depthTextureMode Depth: Unity draws the ShadowCaster passes of the camera's opaque objects (queue 2500 and
+// below) into _CameraDepthTexture, cleared to the far plane, before the camera's own draw, and image effects sample it.
+// Radical's devices don't sample depth yet, so the texture is a 1x1 Texture2D holding the far plane (0 with reversed Z),
+// which matches Unity when the camera draws no opaque shadow caster (2D sprites are transparent). A camera that does
+// draw some still gets the far plane everywhere, and the log says so once.
+//
+// RAII-scoped across the camera's draw and image effects (covering early exits and Camera.Render): restores any prior
+// global _CameraDepthTexture value (or erases the entry if none existed) when the camera finishes, unless a script
+// overwrote _CameraDepthTexture during the camera pass.
+class ScopedCameraDepthTexture {
+public:
+    ScopedCameraDepthTexture() = default;
+    ScopedCameraDepthTexture(const ScopedCameraDepthTexture&) = delete;
+    ScopedCameraDepthTexture& operator=(const ScopedCameraDepthTexture&) = delete;
+    ~ScopedCameraDepthTexture() { restore(); }
+
+    void bind(Camera* cam, const std::vector<Item>& items) {
+        if (active_ || !cam || !(cam->depth_texture_mode & 1)) return;
+        Texture2D* far = camera_depth_far_texture();
+        if (!far) return;
+        id_ = property_id("_CameraDepthTexture");
+        if (const PropValue* existing = global_properties().find(id_)) {
+            had_prev_ = true;
+            prev_ = *existing;
+        }
+        global_properties().set_texture(id_, far);
+        bound_ = far;
+        bound_destroyed_ = false;
+        active_ = true;
+        next_ = g_depth_scope_top;
+        g_depth_scope_top = this;
+        warn_opaque_shadow_casters(cam, items);
+    }
+
+    void restore() {
+        if (!active_) return;
+        for (ScopedCameraDepthTexture** p = &g_depth_scope_top; *p; p = &(*p)->next_) {
+            if (*p == this) {
+                *p = next_;
+                break;
+            }
+        }
+        next_ = nullptr;
+        active_ = false;
+        const PropValue* cur = global_properties().find(id_);
+        const bool still_ours = cur && cur->type() == PropValue::Type::Texture &&
+                                (bound_destroyed_ ? cur->texture() == nullptr : cur->texture() == bound_);
+        if (still_ours) {
+            if (had_prev_) global_properties().set_value(id_, prev_);
+            else global_properties().erase(id_);
+        }
+        bound_ = nullptr;
+        bound_destroyed_ = false;
+        had_prev_ = false;
+        prev_ = PropValue{};
+    }
+
+    void on_forget_texture(Texture* t) {
+        if (had_prev_ && prev_.texture() == t) prev_.clear_texture();
+        if (bound_ && bound_ == t) {
+            bound_ = nullptr;
+            bound_destroyed_ = true;
+        }
+    }
+
+    ScopedCameraDepthTexture* next() const { return next_; }
+
+private:
+    int32_t id_ = 0;
+    Texture* bound_ = nullptr;
+    bool active_ = false;
+    bool bound_destroyed_ = false;
+    bool had_prev_ = false;
+    PropValue prev_{};
+    ScopedCameraDepthTexture* next_ = nullptr;
+};
+
 void end_of_camera(Camera* cam) {
     // Items for this camera are drawn once.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [&](const Queued& q) { return q.camera == cam; }),
@@ -787,6 +955,8 @@ void render_camera_scene(Camera* cam) {
                        : nullptr;
     begin_camera_lighting();
     std::vector<Item> items = resolve_queue(cam);
+    ScopedCameraDepthTexture depth_scope;
+    depth_scope.bind(cam, items);
     g_active = target;
     bind_device_target(target);
     set_pixel_viewport(camera_pixel_rect(cam));
@@ -815,7 +985,7 @@ Rect pixel_viewport() { return g_pixel_viewport; }
 
 void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
 
-void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
+void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     static int64_t g_render_frame_stamp = 0;
     const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
@@ -936,6 +1106,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         bool camera_gone = false;
         std::vector<Item> items;
         std::optional<gfx::ScopedGpuStage> gpu_scene_stage;
+        ScopedCameraDepthTexture depth_scope;
         const std::function<bool()> prepare = [&]() -> bool {
             if (hooks.pre_render) hooks.pre_render(cam);
             if (!live_camera(cam)) {
@@ -1032,6 +1203,7 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
             }
             begin_camera_lighting();
             items = resolve_queue(cam);
+            depth_scope.bind(cam, items);
             g_active = scene;
             bind_device_target(scene);
             // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
@@ -1193,6 +1365,15 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     capture_render_shots(cams);
     write_requested_screenshots();
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
+    // Items for no particular camera live for the frame's camera pass; clear them now so anything
+    // queued in WaitForEndOfFrame survives to the next frame.
+    g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
+                  g_queue.end());
+    (void)where;
+}
+
+void present_frame() {
+    gfx::Device* dev = device();
     if (dev) {
         static profile::Counter* const c_present = profile::counter("render: present");
         profile::Scope sc_pres(c_present);
@@ -1201,9 +1382,6 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     }
     rings_end_frame(dev);
     geometry::end_frame(g_frame);
-    // Items for no particular camera live for the frame.
-    g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
-                  g_queue.end());
     drop_destroyed_references();
     // Temporaries unused for a while give back their memory when idle pool exceeds its budget.
     trim_temporary_pool();
@@ -1216,7 +1394,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
     }
     g_frame++;
-    (void)where;
+}
+
+void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
+    render_frame_cameras(cameras, hooks, where);
+    present_frame();
 }
 
 // --- immediate drawing -----------------------------------------------------------------------
@@ -1919,6 +2101,8 @@ bool is_cpu_affine_matrix(const Matrix4& m) { return cpu_affine_matrix(m); }
 
 void forget_texture_in_renderer(Texture* t) {
     if (!t) return;
+    if (t == g_camera_depth_texture) g_camera_depth_texture = nullptr;
+    for (ScopedCameraDepthTexture* s = g_depth_scope_top; s; s = s->next()) s->on_forget_texture(t);
     g_pass.props.forget_texture(t);
     for (Queued& q : g_queue) {
         if (q.has_props) q.props.forget_texture(t);

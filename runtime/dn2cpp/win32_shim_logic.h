@@ -1158,4 +1158,40 @@ inline bool seed_from_listing(StatCache& cache, uint64_t expected_gen, const std
     return cache.seed_dir_listing(expected_gen, dir, entries, clean);
 }
 
+// Formats an (argc, argv) vector into a Windows CommandLineToArgvW-compatible command line string
+// so CoreLib's Environment.GetCommandLineArgs() recovers each argument verbatim on targets without
+// a native OS command line (PS Vita).
+inline std::string format_windows_command_line(int argc, const char* const argv[]) {
+    std::string joined;
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) joined.push_back(' ');
+        const char* s = (argv && argv[i]) ? argv[i] : "";
+        const bool need_quotes = (*s == '\0') || (std::strpbrk(s, " \t\n\v\"") != nullptr);
+        if (!need_quotes) {
+            joined.append(s);
+            continue;
+        }
+        joined.push_back('"');
+        size_t backslashes = 0;
+        for (const char* p = s; *p; ++p) {
+            if (*p == '\\') {
+                ++backslashes;
+            } else if (*p == '"') {
+                joined.append(backslashes * 2 + 1, '\\');
+                joined.push_back('"');
+                backslashes = 0;
+            } else {
+                if (backslashes) {
+                    joined.append(backslashes, '\\');
+                    backslashes = 0;
+                }
+                joined.push_back(*p);
+            }
+        }
+        if (backslashes) joined.append(backslashes * 2, '\\');
+        joined.push_back('"');
+    }
+    return joined;
+}
+
 }  // namespace radical::win32shim

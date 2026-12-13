@@ -1262,7 +1262,7 @@ void render_cameras(const std::string& where) {
         icalls::set_phase(label(cam) + " OnRenderImage");
         send(target, method, "OnRenderImage", args);
     };
-    render::render_frame(cams, hooks, where);
+    render::render_frame_cameras(cams, hooks, where);
 }
 
 void probe_progress(const std::string& when) { report::probe(when); }
@@ -4193,6 +4193,11 @@ int run(const Options& options) {
             static profile::Counter* const end_of_frame = profile::counter("player: end-of-frame coroutines");
             profile::Scope timed(end_of_frame);
             tick_coroutines(WaitKind::EndOfFrame, where);
+        }
+        {
+            static profile::Counter* const present = profile::counter("player: present");
+            profile::Scope timed(present);
+            render::present_frame();
         }
         {
             profile::Scope timed(audio_frame);

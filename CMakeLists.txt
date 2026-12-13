@@ -547,6 +547,12 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_library(radical_win32_shim_host_check OBJECT runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp)
   target_include_directories(radical_win32_shim_host_check PRIVATE runtime/dn2cpp)
   target_compile_options(radical_win32_shim_host_check PRIVATE -Wall -Wextra -Wno-unused-function)
+  radical_add_test(win32_vita_shim
+    SOURCES tests/dn2cpp/win32_vita_shim_test.cpp runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp
+    LIBS radical_native_thread)
+  target_compile_definitions(radical_win32_vita_shim_test PRIVATE RADICAL_WIN32_SHIM_HOST_TEST)
+  target_include_directories(radical_win32_vita_shim_test PRIVATE runtime/dn2cpp)
+  target_compile_options(radical_win32_vita_shim_test PRIVATE -Wno-unused-function)
   radical_add_test(log SOURCES tests/core/log_test.cpp runtime/core/log.cpp LIBS radical_native_thread BUILD_DIR)
   radical_add_test(profile_frame
     SOURCES tests/core/profile_frame_test.cpp runtime/core/profile.cpp runtime/core/log.cpp
@@ -695,6 +701,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
+  # SystemInfo capability icalls, Camera.depthTextureMode, and scoped _CameraDepthTexture lifecycle.
+  radical_add_test(system_info_depth SOURCES tests/render/system_info_depth_test.cpp RUNTIME BUILD_DIR)
   # AudioSource icalls: timeSamples and the 3D settings (bindings/audio.cpp).
   radical_add_test(audio_source_icalls SOURCES tests/audio/audio_source_icalls_test.cpp RUNTIME BUILD_DIR)
   # AudioMixer: group volume chains, snapshots and transitions, exposed parameters, group pitch, Play On Awake.
@@ -753,7 +761,8 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   radical_add_test(texture_mips SOURCES tests/render/texture_mips_test.cpp RUNTIME)
   # SystemInfo.GetGraphicsFormat(DefaultFormat) for the project's colour space, gamma and linear.
   radical_add_test(default_format
-    SOURCES tests/render/default_format_test.cpp runtime/render/formats.cpp runtime/render/crunch.cpp)
+    SOURCES tests/render/default_format_test.cpp runtime/render/formats.cpp runtime/render/crunch.cpp
+    runtime/gfx/caps.cpp)
   # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
@@ -790,6 +799,10 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
     add_test(NAME float_semantics COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/float_semantics_test.py
              --work ${CMAKE_BINARY_DIR}/float-semantics)
     set_tests_properties(float_semantics PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
+    # dn2cpp's dead-box elision for null-checked and popped value types; skipped (77) like native_invokers.
+    add_test(NAME box_elision COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/box_elision_test.py
+             --work ${CMAKE_BINARY_DIR}/box-elision)
+    set_tests_properties(box_elision PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
     # The Unity conformance suite (docs/conformance.md): the probes in radical.exe against goldens recorded in Unity's
     # player; skipped (77) until the probes' player and its Radical build exist (tools/conformance/conformance.py).
     add_test(NAME unity_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py

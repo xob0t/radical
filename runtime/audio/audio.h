@@ -16,11 +16,21 @@
 //                                         its own threads. The au_ columns still count the reads and opens.
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
+//   RADICAL_AUDIO_PRELOAD=0      disable eager AudioClip m_PreloadAudioData at scene load (clips load lazily on Play)
+//   RADICAL_AUDIO_KEEP_COMPRESSED=1  keep DecompressOnLoad AudioClips compressed in memory (CompressedInMemory)
+//                                    instead of expanding to PCM16 on load; keeps the decode-once PCM cache active
+//                                    unless RADICAL_AUDIO_DECODE_CACHE=0 is also set
 //   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
 //   RADICAL_AUDIO_STARTS=1       log each voice's delay to its first sample at shutdown (the summary is
 //                                always logged)
 //   RADICAL_AUDIO_REVERB=full|off  bus reverbs (Radical.Audio.AddBusReverb) on, or off (their dry level only, no
 //                                tail). Default: full; off on the PS Vita
+//   RADICAL_AUDIO_DECODE_CACHE=<MiB>  the decode-once budget: a short compressed clip played again is decoded once,
+//                                on the loader, and kept as 16-bit samples (ClipAudio::decode_once). Default 6; 0 off
+//   RADICAL_AUDIO_DECODE_SECONDS=<s>  the longest clip decoded once (default 3)
+//   RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms>  how far ahead a compressed clip in memory is decoded (real time: 1000; at
+//                                least 250); a file's streams keep 3 s
+//   RADICAL_AUDIO_VORBIS_SHARED=0  each Vorbis decoder builds its own setup's codebook tables (decoder.cpp)
 //
 // The output opens lazily, on the first audio call. If the device can't open, the engine
 // falls back to null, so dspTime keeps running and the game goes on.

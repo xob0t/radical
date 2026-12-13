@@ -271,12 +271,32 @@ int main() {
         }
     }
     for (const char* want : {"Hidden/BlitCopy", "Hidden/Internal-Colored", "Hidden/PostProcessing/Uber",
-                             "Sprites/Default", "UI/Default",
+                             "Sprites/Default", "Sprites/Diffuse", "Legacy Shaders/Diffuse", "UI/Default",
                              "TextMeshPro/Distance Field", "TextMeshPro/Mobile/Distance Field",
                              "TextMeshPro/Distance Field SSD", "TextMeshPro/Mobile/Distance Field SSD",
                              "Legacy Shaders/Particles/Alpha Blended", "Legacy Shaders/Particles/Additive",
-                             "Particles/Alpha Blended", "Particles/Additive"})
+                             "Legacy Shaders/Particles/Additive (Soft)",
+                             "Particles/Alpha Blended", "Particles/Additive", "Particles/Additive (Soft)"})
         expect(names.count(std::string(want) + "\t0") == 1, std::string("built in: ") + want);
+    for (const char* want_add : {"Sprites/Diffuse", "Legacy Shaders/Diffuse"})
+        expect(names.count(std::string(want_add) + "\t1") == 1, std::string("built in pass 1: ") + want_add);
+
+    // Diffuse built-ins clamp pow() base away from 0, guard normal/light normalize(), and gate SH bands separately.
+    {
+        const CgProgram* sd0 = find_cg_program("Sprites/Diffuse", 0, {});
+        const CgProgram* sd1 = find_cg_program("Sprites/Diffuse", 1, {});
+        expect(sd0 && sd0->vertex.find("HAS_unity_SHBr") != std::string::npos &&
+                   sd0->vertex.find("HAS_unity_SHC") != std::string::npos &&
+                   sd0->vertex.find("float3(1e-6, 1e-6, 1e-6)") != std::string::npos,
+               "Sprites/Diffuse pass 0 guards L2 SH bands separately and clamps pow base");
+        expect(sd1 && sd1->fragment.find("normalize(") == std::string::npos &&
+                   sd1->fragment.find("rsqrt(max(dot(world_normal, world_normal), 1e-12))") != std::string::npos,
+               "Sprites/Diffuse pass 1 guards normalize() against zero-length vectors");
+        const CgProgram* tmp = find_cg_program("TextMeshPro/Distance Field", 0, {});
+        expect(tmp && tmp->vertex.find("defined(HAS_glstate_matrix_mvp) && defined(HAS_unity_ObjectToWorld)") !=
+                          std::string::npos,
+               "TMP SDF keeps perspective slant softening when both glstate_matrix_mvp and unity_ObjectToWorld exist");
+    }
 
     // Hidden/PostProcessing/Uber restricts allowed_keywords to lightweight Vita variants (VIGNETTE, FINALPASS).
     {

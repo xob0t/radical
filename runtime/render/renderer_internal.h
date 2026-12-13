@@ -316,6 +316,7 @@ struct Ring {
     std::unique_ptr<gfx::Buffer> buf;
     RingSpace space;
     uint64_t buffer_gen = 0;
+    uint64_t epoch = 1;  // bumped on buffer (re)creation and at rings_end_frame()
 };
 extern Ring g_ring[2];
 

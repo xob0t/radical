@@ -1686,6 +1686,10 @@ bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes
     return out_buf != nullptr;
 }
 
+uint64_t transient_ring_epoch(gfx::BufferKind kind) { return g_ring[int(kind)].epoch; }
+
+void end_transient_ring_frame_for_test() { rings_end_frame(device()); }
+
 bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset) {
     struct Entry {
         Color color;

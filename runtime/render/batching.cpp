@@ -171,7 +171,7 @@ bool same_layout(const Mesh* a, const Mesh* b) {
 
 namespace detail {
 
-Ring g_ring[2] = {Ring{nullptr, RingSpace(kRingVertexBytes), 0}, Ring{nullptr, RingSpace(kRingIndexBytes), 0}};
+Ring g_ring[2] = {Ring{nullptr, RingSpace(kRingVertexBytes), 0, 1}, Ring{nullptr, RingSpace(kRingIndexBytes), 0, 1}};
 
 }  // namespace detail
 
@@ -204,6 +204,7 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
         r.buf = dev->create_buffer(kind, cap, nullptr, gfx::BufferUsage::Static);
         r.space.reset();
         ++r.buffer_gen;
+        ++r.epoch;
         if (!r.buf) return SIZE_MAX;
         off = r.space.place(want, fences);
         if (off == RingSpace::kNoRoom) return SIZE_MAX;
@@ -225,11 +226,13 @@ void make_rings(gfx::Device* dev) {
         r.buf = dev->create_buffer(gfx::BufferKind(k), r.space.capacity(), nullptr, gfx::BufferUsage::Static);
         r.space.reset();
         ++r.buffer_gen;
+        ++r.epoch;
     }
 }
 
 // After the frame's present: the rings' ranges this frame wrote are fenced, and those the GPU is done with are free.
 void rings_end_frame(gfx::Device* dev) {
+    for (Ring& r : g_ring) ++r.epoch;
     if (!dev) return;
     DeviceFences fences(dev);
     for (Ring& r : g_ring)

@@ -56,6 +56,8 @@
 //     clear_saves 1           empty the game's resolved save folder (<save_root>/<product>, or ux0:data/radical/<product>
 //                             when unsandboxed) before the game starts; only that folder, never another game's. It logs
 //                             "saves cleared: <folder> ..." or fails the run.
+//     arg <value>             append one command-line argument to Environment.GetCommandLineArgs (test runs only,
+//                             read from run.txt, never from app0:radical-game.txt).
 //     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
 //                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables (RADICAL_VITA_SCREEN=off,
@@ -157,6 +159,10 @@ _Unwind_Reason_Code _Unwind_Backtrace(_Unwind_Reason_Code (*)(struct _Unwind_Con
 int _Unwind_VRS_Get(struct _Unwind_Context*, int, uint32_t, int, void*);
 void __real_abort(void) __attribute__((noreturn));
 void __wrap_abort(void) __attribute__((noreturn));
+// std::__throw_system_error(int), libstdc++'s throw of a std::system_error (a std::mutex, std::thread or
+// std::condition_variable call that failed): wrapped (game.cmake) to log where, before the throw unwinds the stack.
+void __real__ZSt20__throw_system_errori(int) __attribute__((noreturn));
+void __wrap__ZSt20__throw_system_errori(int) __attribute__((noreturn));
 typedef void (*GC_abort_func)(const char*);
 void GC_set_abort_func(GC_abort_func);
 }
@@ -199,6 +205,7 @@ struct Config {
     bool clear_saves = false;
     std::string save_root;
     std::vector<std::string> env;
+    std::vector<std::string> args;
 };
 
 Config g_config;
@@ -212,17 +219,37 @@ std::string trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+bool read_full_line(std::FILE* f, std::string& out) {
+    out.clear();
+    char buf[1024];
+    bool any = false;
+    while (std::fgets(buf, sizeof buf, f)) {
+        any = true;
+        out.append(buf);
+        if (!out.empty() && out.back() == '\n') break;
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return any;
+}
+
 // "key value" lines into the config; returns false if the file isn't there. Errors go to the emulator's log, since
 // the log file can't be opened before the config names its folder.
 bool read_config(const char* path, Config& c, bool is_run_txt = false) {
     std::FILE* f = std::fopen(path, "r");
     if (!f) return false;
-    char line[1024];
-    while (std::fgets(line, sizeof line, f)) {
-        std::string l = trim(line);
-        if (l.empty() || l[0] == '#') continue;
-        size_t sp = l.find_first_of(" \t");
-        std::string key = l.substr(0, sp), value = sp == std::string::npos ? std::string() : trim(l.substr(sp));
+    std::string raw_line;
+    while (read_full_line(f, raw_line)) {
+        size_t start = raw_line.find_first_not_of(" \t");
+        if (start == std::string::npos || raw_line[start] == '#') continue;
+        size_t sp = raw_line.find_first_of(" \t", start);
+        std::string key = raw_line.substr(start, sp == std::string::npos ? std::string::npos : sp - start);
+        if (is_run_txt && key == "arg") {
+            // Preserve leading, interior, and trailing spaces inside the argument value: run.txt writes
+            // literally "arg <value>\n", so strip only the single separator after "arg".
+            c.args.push_back(sp == std::string::npos ? std::string() : raw_line.substr(sp + 1));
+            continue;
+        }
+        std::string value = sp == std::string::npos ? std::string() : trim(raw_line.substr(sp));
         if (key == "title_id") c.title_id = value;
         else if (key == "title") c.title = value;
         else if (key == "short_title") c.short_title = value;
@@ -1214,15 +1241,46 @@ void fatal(const char* why, const char* detail = nullptr) {
     // log_enter_emergency() already drained the queue and every RERROR above went straight to the file.
 }
 
+// The calling thread's name, for a fatal line (no allocation).
+void thread_name(char* out, size_t size) {
+    SceKernelThreadInfo info{};
+    info.size = sizeof info;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0) {
+        std::snprintf(out, size, "?");
+        return;
+    }
+    std::snprintf(out, size, "%.*s", int(sizeof info.name), info.name);
+}
+
+std::atomic<bool> g_in_terminate{false};
+
 void on_terminate() {
+    if (g_in_terminate.exchange(true, std::memory_order_acq_rel)) {
+        __real_abort();
+    }
     // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
     // exceptions aren't C++ ones). The mangled name only (no demangling, which allocates), logged by fatal() after it
     // entered emergency mode, and not looked up at all after a failed operator new: that exception is the bad_alloc.
     char detail[160] = "uncaught C++ exception: std::bad_alloc after the failed operator new above";
     if (!g_new_failed.load()) {
         const std::type_info* t = abi::__cxa_current_exception_type();
-        if (t) std::snprintf(detail, sizeof detail, "uncaught C++ exception: %s", t->name());
-        else detail[0] = 0;
+        char name[40];
+        thread_name(name, sizeof name);
+        if (t) {
+            // What it says, too: rethrown and caught here (the exception exists already; nothing is allocated).
+            char what[96] = "";
+            if (std::exception_ptr ep = std::current_exception()) {
+                try {
+                    std::rethrow_exception(ep);
+                } catch (const std::exception& e) {
+                    std::snprintf(what, sizeof what, ": %s", e.what());
+                } catch (...) {
+                }
+            }
+            std::snprintf(detail, sizeof detail, "uncaught C++ exception on thread '%s': %s%s", name, t->name(), what);
+        } else {
+            detail[0] = 0;
+        }
     }
     fatal("std::terminate", detail[0] ? detail : nullptr);
     __real_abort();
@@ -1428,6 +1486,7 @@ int run_game() {
     }
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    for (const std::string& a : g_config.args) RLOG("host", "arg %s", a.c_str());
     {
         const uintptr_t self_pc = reinterpret_cast<uintptr_t>(&run_game) & ~uintptr_t(1);
         SceUID modules[64];
@@ -1570,8 +1629,11 @@ int run_game() {
     if (!il2cpp::load(radical_il2cpp_static_resolve, nullptr)) return 1;
     il2cpp::il2cpp_set_data_dir("app0:/il2cpp_data");
     il2cpp::il2cpp_set_config_dir("app0:/il2cpp_data/etc");
-    const char* game_argv[] = {"app0:/eboot.bin"};
-    il2cpp::il2cpp_set_commandline_arguments(1, game_argv, nullptr);
+    std::vector<const char*> game_argv;
+    game_argv.reserve(1 + g_config.args.size());
+    game_argv.push_back("app0:/eboot.bin");
+    for (const std::string& a : g_config.args) game_argv.push_back(a.c_str());
+    il2cpp::il2cpp_set_commandline_arguments(int(game_argv.size()), game_argv.data(), nullptr);
 
     icalls::set_phase("il2cpp_init");
     t0 = platform::now();
@@ -1753,6 +1815,16 @@ void* managed_main(void* arg) {
 }
 
 }  // namespace
+
+extern "C" void __wrap__ZSt20__throw_system_errori(int ec) {
+    char name[40];
+    thread_name(name, sizeof name);
+    RERROR_NOWAIT("native", "std::system_error thrown on thread 0x%08X '%s': error %d (%s); where:",
+                  unsigned(sceKernelGetThreadId()), name, ec, std::strerror(ec));
+    int n = 0;
+    _Unwind_Backtrace(print_frame_nowait, &n);
+    __real__ZSt20__throw_system_errori(ec);
+}
 
 void __wrap_abort(void) {
     fatal("abort()");

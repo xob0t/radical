@@ -1173,6 +1173,16 @@ void frame_end(int frame, double work_seconds) {
             RLOG("stats", "slow frame %d: %s", frame, threads.c_str());
         }
     }
+    // RADICAL_THREAD_CPU_EVERY=<n>: every n frames, which threads had the CPU since the last report (the slow frames'
+    // reports above included), so a window's CPU per thread is the sum of the reports that end in it.
+    static const int thread_every = [] {
+        const char* v = std::getenv("RADICAL_THREAD_CPU_EVERY");
+        return v ? std::max(0, std::atoi(v)) : 0;
+    }();
+    if (thread_every > 0 && frame > 0 && frame % thread_every == 0) {
+        const std::string threads = platform::thread_report(16);
+        if (!threads.empty()) RLOG("stats", "frame %d: %s", frame, threads.c_str());
+    }
     g_last_gc_used = gc_used;
     collect_gpu_timings(false);
     profile_window_frame(frame, ms);  // before profile::frame_end, which drops the frame's per-counter shares
@@ -1271,6 +1281,15 @@ void run_end() {
     log_memory("end of run");
     render::texture_pack::log_run_end();
     render::texture_subst::log_run_end();
+    {
+        const particles::MulticamCacheStats ps = particles::multicam_cache_stats();
+        if (ps.hits > 0 || ps.misses > 0) {
+            RLOG("particles",
+                 "multicam geometry cache: %llu hits, %llu misses (%llu batch hits, %llu quads saved, %llu mesh particles saved)",
+                 (unsigned long long)ps.hits, (unsigned long long)ps.misses, (unsigned long long)ps.batch_hits,
+                 (unsigned long long)ps.quads_saved, (unsigned long long)ps.mesh_particles_saved);
+        }
+    }
 #ifdef __vita__
     {
         const gfx::gxm::ShaderCacheStats sc = gfx::gxm::shader_cache_stats();
