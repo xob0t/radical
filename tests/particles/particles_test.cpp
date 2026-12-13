@@ -2446,6 +2446,547 @@ int main() {
         flush_graveyard();
     }
 
+    // --- Same-frame multi-camera particle geometry cache ------------------------------------------------------------
+    {
+        struct McMockBuffer final : gfx::Buffer {
+            std::vector<uint8_t> data;
+        };
+        struct RecordedDraw {
+            gfx::Buffer* vb = nullptr;
+            uint32_t vb_off = 0;
+            uint32_t stride = 0;
+            gfx::AttribFormat color_fmt = gfx::AttribFormat::Float32;
+            gfx::Buffer* ib = nullptr;
+            uint32_t first_index = 0;
+            uint32_t index_count = 0;
+            std::vector<uint8_t> vert_bytes;
+        };
+        struct McMockDevice final : gfx::Device {
+            int vertex_writes = 0;
+            int index_writes = 0;
+            std::vector<RecordedDraw> draws;
+
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                                       gfx::BufferUsage usage) override {
+                auto b = std::make_unique<McMockBuffer>();
+                b->kind = kind;
+                b->usage = usage;
+                b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+                b->data.assign(b->size, 0);
+                if (data && size) std::memcpy(b->data.data(), data, size);
+                return b;
+            }
+            bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+                if (!buf || !data || !size || size > buf->size) return false;
+                std::memcpy(static_cast<McMockBuffer*>(buf)->data.data(), data, size);
+                return true;
+            }
+            bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+                if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
+                if (buf->kind == gfx::BufferKind::Index) index_writes++;
+                else vertex_writes++;
+                std::memcpy(static_cast<McMockBuffer*>(buf)->data.data() + offset, data, size);
+                return true;
+            }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<gfx::Program>();
+                p->stage = stage;
+                return p;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 128; h = 128; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall& call) override {
+                RecordedDraw rd;
+                if (call.stream_count > 0) {
+                    rd.vb = call.streams[0].buffer;
+                    rd.vb_off = call.streams[0].offset;
+                    rd.stride = call.streams[0].stride;
+                }
+                for (int i = 0; i < call.attrib_count; ++i) {
+                    if (call.attribs[i].semantic == gfx::Semantic::Color) rd.color_fmt = call.attribs[i].format;
+                }
+                rd.ib = call.index_buffer;
+                rd.first_index = call.first_index;
+                rd.index_count = call.index_count;
+                if (rd.vb && rd.stride > 0 && rd.index_count > 0) {
+                    const auto* mb = static_cast<const McMockBuffer*>(rd.vb);
+                    const size_t verts = (rd.index_count / 6u) * 4u;
+                    const size_t bytes = verts * rd.stride;
+                    if (rd.vb_off + bytes <= mb->data.size()) {
+                        rd.vert_bytes.assign(mb->data.data() + rd.vb_off, mb->data.data() + rd.vb_off + bytes);
+                    }
+                }
+                draws.push_back(std::move(rd));
+            }
+            void backbuffer_size(int& w, int& h) const override { w = 128; h = 128; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        McMockDevice dev;
+        render::set_device_for_test(&dev);
+
+        auto* sh = new render::Shader();
+        sh->data = std::make_shared<render::ShaderData>();
+        {
+            render::SubShader sub;
+            render::ShaderPass pass;
+            pass.type = 0;
+            render::ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            render::ProgramVariant ps_v;
+            ps_v.materialized = true;
+            ps_v.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            pass.vs.variants.push_back(std::move(vs));
+            pass.ps.variants.push_back(std::move(ps_v));
+            sub.passes.push_back(std::move(pass));
+            sh->data->subshaders.push_back(std::move(sub));
+        }
+        auto* mat = new render::Material();
+        mat->shader = sh;
+
+        auto make_cam = [&](const char* name, Vector3 pos, bool ortho, float ortho_size, uint32_t mask = 0xffffffffu) {
+            GameObject* g = make_go(name, pos);
+            auto* c = new Camera();
+            c->orthographic = ortho;
+            c->orthographic_size = ortho_size;
+            c->field_of_view = 60.0f;
+            c->culling_mask = mask;
+            g->add_component(c);
+            return std::pair<GameObject*, Camera*>{g, c};
+        };
+
+        auto [cam1_go, cam1] = make_cam("mc_cam1", {0, 0, -10}, true, 10.0f);
+        auto [cam2_go, cam2] = make_cam("mc_cam2", {0, 0, -10}, true, 10.0f);
+
+        auto make_p = [](Vector3 pos, float size, Vector3 vel = {1, 0, 0}, uint32_t seed = 42u) {
+            Particle p{};
+            p.position = pos;
+            p.velocity = vel;
+            p.start_size = {size, size, size};
+            p.start_color = 0xffcc8844u;
+            p.start_lifetime = 5.0f;
+            p.lifetime = 3.0f;
+            p.seed = seed;
+            return p;
+        };
+
+        auto make_ps_r = [&](const char* name, int count, int order, int layer = 0, int sim_space = 1) {
+            GameObject* g = make_go(name, {0, 0, 0});
+            g->layer = layer;
+            auto* ps = new ParticleSystem();
+            auto* pr = new ParticleSystemRenderer();
+            g->add_component(ps);
+            g->add_component(pr);
+            ps->edit().main.simulation_space = sim_space;
+            ps->edit().main.play_on_awake = false;
+            ps->edit().emission.rate_over_time = MinMaxCurve(0.0f);
+            ps->edit().shape.enabled = false;
+            reconcile(ps);
+            pr->set_shared_material(0, mat);
+            pr->sorting_order = order;
+            pr->max_particle_size = 0.5f;
+            pr->min_particle_size = 0.0f;
+            for (int i = 0; i < count; ++i) ps->particles.push_back(make_p({float(i) * 0.5f, 0.25f, 0.0f}, 1.0f, {1, 0, 0}, uint32_t(i + 1)));
+            sync_nonempty(ps);
+            return std::tuple<GameObject*, ParticleSystem*, ParticleSystemRenderer*>{g, ps, pr};
+        };
+
+        auto [go_a, ps_a, pr_a] = make_ps_r("mc_a", 6, 1, 0, 0);  // Local space
+        // Isolate standalone draws with a custom property block first (tests draw_renderer path directly).
+        pr_a->edit_property_block().set_float(render::property_id("_McSolo"), 1.0f);
+
+        // 1. Same-frame reuse across two cameras with identical basis (ParticleVert24).
+        render::end_transient_ring_frame_for_test();
+        reset_multicam_cache_stats();
+        dev.draws.clear();
+        dev.vertex_writes = 0;
+        render::render_camera_scene(cam1);
+        const int vw_after_c1 = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        const MulticamCacheStats st1 = multicam_cache_stats();
+        expect(dev.draws.size() == 2 && vw_after_c1 == 1 && dev.vertex_writes == 1 &&
+                   dev.draws[0].vb == dev.draws[1].vb && dev.draws[0].vb_off == dev.draws[1].vb_off &&
+                   dev.draws[0].stride == 24u && dev.draws[1].stride == 24u &&
+                   dev.draws[0].vert_bytes == dev.draws[1].vert_bytes && st1.misses == 1 && st1.hits == 1 &&
+                   st1.quads_saved == 6u,
+               "multicam cache reuses ParticleVert24 GPU span across 2 cameras with 0 extra vertex writes");
+
+        // 2. Float32 ParticleVert (ColorModule enabled) also reuses GPU span across cameras.
+        ps_a->edit().color.ensure().enabled = true;
+        dev.draws.clear();
+        dev.vertex_writes = 0;
+        render::render_camera_scene(cam1);
+        render::render_camera_scene(cam2);
+        expect(dev.draws.size() == 2 && dev.vertex_writes == 1 && dev.draws[0].stride == 36u &&
+                   dev.draws[0].color_fmt == gfx::AttribFormat::Float32 && dev.draws[0].vb == dev.draws[1].vb &&
+                   dev.draws[0].vb_off == dev.draws[1].vb_off,
+               "multicam cache reuses 36B Float32 ParticleVert GPU span across 2 cameras");
+        ps_a->edit().color.ensure().enabled = false;
+
+        // 3. New frame boundary invalidates the cache.
+        render::render_camera_scene(cam1);
+        const int vw_before_frame = dev.vertex_writes;
+        render::end_transient_ring_frame_for_test();
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw_before_frame + 1,
+               "multicam cache invalidates on new frame (end_transient_ring_frame)");
+
+        // 4. Particle mutations invalidate: step/simulate, emit, sync_nonempty (SetParticles), clear.
+        render::render_camera_scene(cam1);
+        int vw = dev.vertex_writes;
+        step(ps_a, 0.02f);
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "multicam cache invalidates after step()");
+
+        vw = dev.vertex_writes;
+        emit(ps_a, 2);
+        render::render_camera_scene(cam1);
+        expect(dev.vertex_writes == vw + 1, "multicam cache invalidates after emit()");
+
+        vw = dev.vertex_writes;
+        ps_a->particles[0].position.x += 1.0f;
+        sync_nonempty(ps_a);
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "multicam cache invalidates after SetParticles/sync_nonempty()");
+
+        vw = dev.vertex_writes;
+        simulate(ps_a, 0.04f, false, true);
+        render::render_camera_scene(cam1);
+        expect(dev.vertex_writes == vw + 1, "multicam cache invalidates after simulate()");
+
+        clear(ps_a);
+        dev.draws.clear();
+        render::render_camera_scene(cam2);
+        expect(dev.draws.empty(), "multicam cache draws nothing after clear()");
+        for (int i = 0; i < 6; ++i) ps_a->particles.push_back(make_p({float(i) * 0.5f, 0.25f, 0.0f}, 1.0f, {2, 1, 0}, uint32_t(i + 10)));
+        sync_nonempty(ps_a);
+
+        // 5. Transform move: local-space invalidates; world-space with Shape scaling still hits.
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        go_a->transform()->set_local_position({3.0f, 0.0f, 0.0f});
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "multicam cache invalidates when local-space emitter transform moves");
+
+        ps_a->edit().main.simulation_space = 1;  // World space
+        ps_a->edit().main.scaling_mode = 2;      // Shape scaling (render scale is fixed {1,1,1})
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        go_a->transform()->set_local_position({9.0f, 4.0f, 0.0f});
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw,
+               "multicam cache hits when world-space emitter moves without affecting particle render frame");
+        ps_a->edit().main.scaling_mode = 1;
+
+        // 6. Camera position change: ortho View billboard hits, ByDistance / Depth / perspective Facing invalidate.
+        cam2_go->transform()->set_local_position({5.0f, -3.0f, -20.0f});
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw, "ortho View billboard hits cache even when camera position differs");
+
+        pr_a->sort_mode = 1;  // ByDistance
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "ByDistance sort invalidates when camera position differs");
+
+        pr_a->sort_mode = 4;  // Depth
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "Depth sort invalidates when camera position differs");
+        pr_a->sort_mode = 0;
+
+        // Perspective Facing invalidates on camera position change.
+        cam1->orthographic = false;
+        cam2->orthographic = false;
+        pr_a->render_alignment = 3;  // Facing
+        pr_a->max_particle_size = 0.0f;
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "perspective Facing alignment invalidates when camera position differs");
+        pr_a->render_alignment = 0;
+        pr_a->max_particle_size = 0.5f;
+
+        // Perspective max_particle_size invalidates on FOV or position change.
+        cam2_go->transform()->set_local_position(cam1_go->transform()->local_position);
+        cam2->field_of_view = 90.0f;
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "perspective min/max particle size invalidates on FOV change");
+        cam2->field_of_view = cam1->field_of_view;
+        cam2->orthographic = true;
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "ortho vs perspective switch invalidates when max_particle_size > 0");
+        cam1->orthographic = true;
+
+        // Ortho min/max particle size: different ortho_size hits when unclamped, invalidates when clamped.
+        cam1->orthographic_size = 10.0f;  // ortho_hi = 10.0, particle size = 1.0 (unclamped)
+        cam2->orthographic_size = 8.0f;   // ortho_hi = 8.0, particle size = 1.0 (still unclamped)
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw,
+               "ortho cameras with different ortho_size still hit cache when no particle is clamped");
+        cam2->orthographic_size = 0.5f;  // ortho_hi = 0.5 < 1.0 -> must clamp!
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1,
+               "ortho camera with smaller ortho_size invalidates cache when particles would be clamped");
+        cam2->orthographic_size = 10.0f;
+
+        // 7. Camera rotation change: View billboard invalidates; World-aligned hits; Stretched checks forward/up.
+        cam2_go->transform()->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f};  // 90 deg around Z
+        cam2_go->transform()->mark_transform_changed();
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "View billboard invalidates on camera rotation change");
+
+        pr_a->render_alignment = 1;  // World aligned
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw, "World-aligned billboard hits cache despite camera rotation change");
+        pr_a->render_alignment = 0;
+
+        pr_a->render_mode = 1;  // Stretched billboard
+        cam2_go->transform()->local_rotation = {0.0f, 0.70710678f, 0.0f, 0.70710678f};  // 90 deg around Y (changes forward)
+        cam2_go->transform()->mark_transform_changed();
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "Stretched billboard invalidates when camera forward changes");
+        cam2_go->transform()->local_rotation = {0, 0, 0, 1};
+        cam2_go->transform()->mark_transform_changed();
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        cam2_go->transform()->set_local_position({12.0f, -4.0f, -30.0f});
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw, "Stretched billboard hits cache when camera position changes but basis matches");
+        cam2_go->transform()->set_local_position({0, 0, -10});
+        pr_a->render_mode = 0;
+
+        // 8. Renderer property changes invalidate (flip, pivot, render_mode, velocity_scale, length_scale).
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        pr_a->pivot = {0.25f, 0.0f, 0.0f};
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "renderer pivot change invalidates cache");
+
+        vw = dev.vertex_writes;
+        pr_a->flip = {1.0f, 0.0f, 0.0f};
+        render::render_camera_scene(cam1);
+        expect(dev.vertex_writes == vw + 1, "renderer flip change invalidates cache");
+
+        vw = dev.vertex_writes;
+        pr_a->render_mode = 2;  // HorizontalBillboard
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == vw + 1, "renderer render_mode change invalidates cache");
+        pr_a->render_mode = 0;
+        pr_a->pivot = {0, 0, 0};
+        pr_a->flip = {0, 0, 0};
+
+        // 9. Transient ring overflow/recreation (epoch change) invalidates safely.
+        render::render_camera_scene(cam1);
+        vw = dev.vertex_writes;
+        const uint64_t vb_ep_before = render::transient_ring_epoch(gfx::BufferKind::Vertex);
+        {
+            std::vector<uint8_t> big(1024 * 1024, 0);
+            gfx::Buffer* tmp_b = nullptr;
+            uint32_t tmp_off = 0;
+            for (int k = 0; k < 6 && render::transient_ring_epoch(gfx::BufferKind::Vertex) == vb_ep_before; ++k) {
+                render::upload_transient_bytes(gfx::BufferKind::Vertex, big.data(), big.size(), tmp_b, tmp_off);
+            }
+        }
+        const uint64_t vb_ep_after = render::transient_ring_epoch(gfx::BufferKind::Vertex);
+        const int vw_after_overflow = dev.vertex_writes;
+        render::render_camera_scene(cam2);
+        expect(vb_ep_after > vb_ep_before && dev.vertex_writes == vw_after_overflow + 1,
+               "transient vertex ring overflow bumps epoch and invalidates particle cache");
+
+        // 10. Mesh render mode (render_mode == 4): reuse across cameras + invalidation on mesh revision & IB ring wrap.
+        auto* pmesh = new render::Mesh();
+        const Vector3 tri_pos[3] = {{-0.5f, -0.5f, 0}, {0.5f, -0.5f, 0}, {0.0f, 0.5f, 0}};
+        const Vector2 tri_uv[3] = {{0, 0}, {1, 0}, {0.5f, 1}};
+        const uint32_t tri_idx[3] = {0, 1, 2};
+        pmesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos), 3, true);
+        pmesh->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(tri_uv), 3, true);
+        pmesh->set_indices(-1, 0, tri_idx, 3, true, 0);
+        pr_a->render_mode = 4;
+        pr_a->mesh_id = pmesh->instance_id;
+        render::end_transient_ring_frame_for_test();
+        reset_multicam_cache_stats();
+        dev.draws.clear();
+        dev.vertex_writes = 0;
+        dev.index_writes = 0;
+        render::render_camera_scene(cam1);
+        const int mesh_vw1 = dev.vertex_writes;
+        const int mesh_iw1 = dev.index_writes;
+        render::render_camera_scene(cam2);
+        const MulticamCacheStats st_mesh = multicam_cache_stats();
+        expect(dev.draws.size() == 2 && mesh_vw1 == 1 && mesh_iw1 == 1 && dev.vertex_writes == 1 &&
+                   dev.index_writes == 1 && dev.draws[0].vb == dev.draws[1].vb &&
+                   dev.draws[0].vb_off == dev.draws[1].vb_off && dev.draws[0].ib == dev.draws[1].ib &&
+                   dev.draws[0].first_index == dev.draws[1].first_index && dev.draws[0].index_count == 18u &&
+                   st_mesh.hits == 1 && st_mesh.mesh_particles_saved == 6u,
+               "Mesh render mode reuses both transient VB and IB spans across 2 cameras with 0 uploads");
+
+        // Mesh revision change invalidates cache.
+        const Vector3 tri_pos2[3] = {{-1.0f, -1.0f, 0}, {1.0f, -1.0f, 0}, {0.0f, 1.0f, 0}};
+        pmesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos2), 3, true);
+        render::render_camera_scene(cam2);
+        expect(dev.vertex_writes == 2 && dev.index_writes == 2,
+               "Mesh render mode invalidates cache when Mesh revision changes");
+
+        // Transient index ring overflow invalidates mesh cache even if vertex ring epoch did not change.
+        const uint64_t ib_ep_before = render::transient_ring_epoch(gfx::BufferKind::Index);
+        {
+            std::vector<uint8_t> big_ib(512 * 1024, 0);
+            gfx::Buffer* tmp_b = nullptr;
+            uint32_t tmp_off = 0;
+            for (int k = 0; k < 4 && render::transient_ring_epoch(gfx::BufferKind::Index) == ib_ep_before; ++k) {
+                render::upload_transient_bytes(gfx::BufferKind::Index, big_ib.data(), big_ib.size(), tmp_b, tmp_off);
+            }
+        }
+        const uint64_t ib_ep_after = render::transient_ring_epoch(gfx::BufferKind::Index);
+        const int vw_before_ib_recheck = dev.vertex_writes;
+        render::render_camera_scene(cam1);
+        expect(ib_ep_after > ib_ep_before && dev.vertex_writes == vw_before_ib_recheck + 1,
+               "transient index ring overflow invalidates Mesh render mode cache");
+
+        // 11. Batched draws: exact batch reuse, batch->single sub-span reuse, and large cached renderer inside batch.
+        pr_a->render_mode = 0;
+        pr_a->mesh_id = 0;
+        pr_a->clear_property_block();
+        auto [go_b, ps_b, pr_b] = make_ps_r("mc_b", 8, 2, 1, 1);   // layer 1
+        auto [go_c, ps_c, pr_c] = make_ps_r("mc_c", 10, 3, 0, 1);  // layer 0
+        render::end_transient_ring_frame_for_test();
+        reset_multicam_cache_stats();
+        dev.draws.clear();
+        dev.vertex_writes = 0;
+        render::render_camera_scene(cam1);  // draws batch [a, b, c] = 24 quads
+        const int b_vw1 = dev.vertex_writes;
+        render::render_camera_scene(cam2);  // identical batch [a, b, c] -> 1 draw, 0 uploads!
+        const MulticamCacheStats st_batch = multicam_cache_stats();
+        expect(dev.draws.size() == 2 && b_vw1 == 1 && dev.vertex_writes == 1 &&
+                   dev.draws[0].index_count == 144u && dev.draws[1].index_count == 144u &&
+                   dev.draws[0].vb == dev.draws[1].vb && dev.draws[0].vb_off == dev.draws[1].vb_off &&
+                   st_batch.batch_hits == 1 && st_batch.hits == 3 && st_batch.quads_saved == 24u,
+               "draw_renderer_batch reuses contiguous GPU span across 2 cameras in 1 draw call with 0 uploads");
+
+        // Batch -> single sub-span reuse: cam2 only sees layer 1 (pr_b alone via draw_renderer).
+        cam2->culling_mask = 1u << 1;
+        dev.draws.clear();
+        render::render_camera_scene(cam2);
+        expect(dev.draws.size() == 1 && dev.vertex_writes == 1 && dev.draws[0].index_count == 48u,
+               "single draw_renderer reuses sub-span uploaded by earlier draw_renderer_batch with 0 uploads");
+        cam2->culling_mask = 0xffffffffu;
+
+        // Single (large >=32 quads) -> mixed batch: LightMaskCamera draws layer-1 large renderer alone, then Main Camera
+        // draws [pr_a, pr_b, pr_c] -> pr_b reuses its GPU span while preserving exact draw order [a, b, c].
+        for (int i = 0; i < 40; ++i) ps_b->particles.push_back(make_p({float(i) * 0.1f, 0, 0}, 1.0f, {1, 0, 0}, uint32_t(i + 100)));
+        sync_nonempty(ps_b);  // now 48 quads
+        render::end_transient_ring_frame_for_test();
+        reset_multicam_cache_stats();
+        cam1->culling_mask = 1u << 1;  // only pr_b (48 quads)
+        cam2->culling_mask = 0xffffffffu;  // [pr_a (6), pr_b (48), pr_c (10)]
+        dev.draws.clear();
+        dev.vertex_writes = 0;
+        render::render_camera_scene(cam1);
+        const int solo_vw = dev.vertex_writes;
+        gfx::Buffer* solo_vb = dev.draws[0].vb;
+        const uint32_t solo_vb_off = dev.draws[0].vb_off;
+        render::render_camera_scene(cam2);
+        const MulticamCacheStats st_mixed = multicam_cache_stats();
+        expect(solo_vw == 1 && dev.draws.size() == 4 && dev.draws[1].index_count == 36u &&
+                   dev.draws[2].index_count == 288u && dev.draws[2].vb == solo_vb &&
+                   dev.draws[2].vb_off == solo_vb_off && dev.draws[3].index_count == 60u &&
+                   st_mixed.hits == 1 && st_mixed.quads_saved == 48u,
+               "large cached renderer inside mixed batch reuses GPU span in exact draw order");
+
+        // 12. Unrelated texture_state_generation bumps between cameras do NOT falsely invalidate either plain
+        // systems or Sprites-mode TextureSheetModule systems whose resolved sprite frames are unchanged;
+        // actually changing/retiring the referenced sprite DOES invalidate.
+        {
+            auto* stex = new render::Texture2D();
+            stex->width = 64;
+            stex->height = 64;
+            auto* sp1 = new render::Sprite();
+            sp1->texture = stex;
+            sp1->rect = {0, 0, 64, 32};
+            sp1->pivot_norm = {0.5f, 0.5f};
+            auto* sp2 = new render::Sprite();
+            sp2->texture = stex;
+            sp2->rect = {0, 0, 32, 64};
+            sp2->pivot_norm = {0.5f, 0.5f};
+            TextureSheetModule& ts = ps_a->edit().texture_sheet.ensure();
+            ts.enabled = true;
+            ts.mode = 1;
+            ts.sprite_ids = {sp1->instance_id};
+            cam1->culling_mask = 1u << 0;
+            cam2->culling_mask = 1u << 0;
+            pr_a->edit_property_block().set_float(render::property_id("_McSheet"), 1.0f);
+            render::end_transient_ring_frame_for_test();
+            dev.vertex_writes = 0;
+            render::render_camera_scene(cam1);
+            const int vw_s1 = dev.vertex_writes;
+            render::bump_texture_state_generation();  // unrelated texture/RT creation between cameras
+            render::render_camera_scene(cam2);
+            expect(dev.vertex_writes == vw_s1,
+                   "unrelated texture_state_generation bump does not falsely invalidate Sprites-mode sheet cache");
+            ps_a->edit().texture_sheet.ensure().sprite_ids = {sp2->instance_id};
+            render::render_camera_scene(cam2);
+            expect(dev.vertex_writes == vw_s1 + 1,
+                   "changing Sprites-mode TextureSheetModule sprite_ids invalidates cache");
+            retire_object(sp2);
+            render::render_camera_scene(cam1);
+            expect(dev.vertex_writes == vw_s1 + 2,
+                   "retiring a referenced Sprites-mode TextureSheetModule sprite invalidates cache");
+            ps_a->edit().texture_sheet.ensure().enabled = false;
+            pr_a->clear_property_block();
+            retire_object(sp1);
+            retire_object(stex);
+        }
+
+        render::set_device_for_test(nullptr);
+        for (GameObject* g : {go_a, go_b, go_c, cam1_go, cam2_go}) {
+            for (Component* c : g->components) retire_object(c);
+            retire_object(g);
+        }
+        retire_object(pmesh);
+        retire_object(mat);
+        retire_object(sh);
+        flush_graveyard();
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

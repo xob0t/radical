@@ -343,6 +343,10 @@ struct ResolvedSpriteFrame {
     float u0 = 0, v0 = 0, u1 = 1, v1 = 1;
     float px = 0.5f, py = 0.5f;
     float aspect_x = 1, aspect_y = 1;
+    bool operator==(const ResolvedSpriteFrame& o) const {
+        return u0 == o.u0 && v0 == o.v0 && u1 == o.u1 && v1 == o.v1 && px == o.px && py == o.py &&
+               aspect_x == o.aspect_x && aspect_y == o.aspect_y;
+    }
 };
 
 struct TextureSheetModule {
@@ -363,9 +367,12 @@ struct TextureSheetModule {
     // Cached Sprites-mode resolution (invalidated on object retire, texture state change, or sprite_ids change).
     mutable uint64_t cache_retire_epoch = ~uint64_t(0);
     mutable uint64_t cache_tex_gen = ~uint64_t(0);
+    mutable uint64_t cache_content_version = 1;  // bumped only when resolved frames or first texture actually change
     mutable std::vector<int32_t> cache_ids;
     mutable std::vector<ResolvedSpriteFrame> cache_frames;
     mutable const render::Sprite* cache_first_sprite = nullptr;
+    mutable render::Texture* cache_first_tex = nullptr;
+    mutable int32_t cache_first_tex_id = 0;
     mutable float cache_max_ax = 1.0f, cache_max_ay = 1.0f;
     mutable float cache_min_px = 0.5f, cache_max_px = 0.5f;
     mutable float cache_min_py = 0.5f, cache_max_py = 0.5f;
@@ -494,6 +501,7 @@ public:
     Vector3 emitter_velocity{0, 0, 0};
 
     std::vector<Particle> particles;  // live particles; capacity grows to max particles
+    uint64_t geometry_version = 1;    // bumped on every particle or config mutation (for same-frame render cache)
     mutable ParticleSystemRenderer* cached_renderer = nullptr;
     void unlink_cached_renderer();
 
@@ -529,6 +537,9 @@ public:
     mutable uint64_t bounds_cache_tgen = 0;
     mutable bool bounds_cache_valid = false;
     mutable Vector3 bounds_cache_center{0, 0, 0}, bounds_cache_extents{0, 0, 0};
+    // Per-frame multi-camera transient geometry cache hint (render.cpp).
+    mutable uint32_t geom_cache_gen = 0;
+    mutable uint16_t geom_cache_slot = 0xffffu;
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
@@ -612,6 +623,16 @@ ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r);
 // transient draw calls as 16-bit indexing allows (up to 16,383 quads per draw).
 void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count,
                          const ParticleBatchKey* precomputed_key = nullptr);
+// Same-frame multi-camera particle geometry cache statistics (render.cpp).
+struct MulticamCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t quads_saved = 0;
+    uint64_t mesh_particles_saved = 0;
+    uint64_t batch_hits = 0;
+};
+MulticamCacheStats multicam_cache_stats();
+void reset_multicam_cache_stats();
 // ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
 // (positions, Color32 colours, uv0, one triangle list), whether or not the renderer is enabled. options is
 // ParticleSystemBakeMeshOptions: 1 BakeRotationAndScale, 2 BakePosition; without both the vertices are in the
