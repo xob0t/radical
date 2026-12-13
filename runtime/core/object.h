@@ -266,8 +266,8 @@ public:
     bool anim_shared : 1;
     // True while this Transform is watched by a CanvasDrawCache::transforms array; checked by
     // mark_transform_changed*() so unrelated world Transform writes skip UI transform notifications.
-    // Cleared when pruned from a CanvasDrawCache rebuild (if no other cache watches it), or lazily
-    // if notified while detached from any live Canvas ancestor or inactive in hierarchy.
+    // Cleared lazily when notified while no live ancestor CanvasDrawCache watches this Transform
+    // (detached, inactive, pruned, hidden under a disabled/overrideSorting nested Canvas, or cache cleared).
     bool ui_transform_watched : 1;
 
     bool is_destroyed() const { return destroyed; }

@@ -1,5 +1,6 @@
 // Headless tests of Canvas dirty-skip, SkippedRenderer classification, Transform version fast-path,
 // Screen Space - Camera camera-move cache hits, Animator/script dirty invalidation, and RADICAL_CANVAS_CACHE=0.
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -188,9 +189,155 @@ float read_f32(const std::vector<uint8_t>& buf, size_t byte_off) {
     return v;
 }
 
+int run_synthetic_benchmark() {
+    UiTrackingDevice dev;
+    set_device_for_test(&dev);
+    set_canvas_cache_for_test(1);
+
+    Material* mat = make_ui_material(dev);
+    Mesh* quad = make_quad_mesh(-10, -10, 10, 10);
+
+    auto measure_prune = [&](int unrelated_canvases, int nodes_per_unrelated, int pruned_nodes, int rounds) -> double {
+        std::vector<Object*> cleanup;
+        auto make_canvas_go = [&]() -> std::pair<Canvas*, RectTransform*> {
+            auto* go = new GameObject();
+            auto* rt = new RectTransform();
+            go->add_component(rt, false);
+            auto* cv = new Canvas();
+            cv->render_mode = 0;
+            go->add_component(cv, false);
+            cleanup.push_back(go);
+            cleanup.push_back(rt);
+            cleanup.push_back(cv);
+            return {cv, rt};
+        };
+
+        for (int ci = 0; ci < unrelated_canvases; ++ci) {
+            auto [ucv, urt] = make_canvas_go();
+            for (int ni = 0; ni < nodes_per_unrelated; ++ni) {
+                UiNode n = make_ui_node(urt, "Unrel", quad, mat);
+                cleanup.push_back(n.go);
+                cleanup.push_back(n.rt);
+                cleanup.push_back(n.cr);
+            }
+            draw_canvas_tree(ucv, true, 0xffffffffu);
+        }
+
+        auto [pcv, prt] = make_canvas_go();
+        UiNode keep_vis = make_ui_node(prt, "KeepVis", quad, mat);
+        cleanup.push_back(keep_vis.go);
+        cleanup.push_back(keep_vis.rt);
+        cleanup.push_back(keep_vis.cr);
+
+        auto* branch_go = new GameObject();
+        auto* branch_rt = new RectTransform();
+        branch_go->add_component(branch_rt, false);
+        auto* branch_cg = new CanvasGroup();
+        branch_go->add_component(branch_cg, false);
+        branch_rt->set_parent(prt, false);
+        cleanup.push_back(branch_go);
+        cleanup.push_back(branch_rt);
+        cleanup.push_back(branch_cg);
+
+        for (int ni = 0; ni < pruned_nodes; ++ni) {
+            UiNode n = make_ui_node(branch_rt, "PruneNode", quad, mat);
+            cleanup.push_back(n.go);
+            cleanup.push_back(n.rt);
+            cleanup.push_back(n.cr);
+        }
+
+        double total_us = 0.0;
+        for (int r = 0; r < rounds; ++r) {
+            branch_cg->alpha = 1.0f;
+            draw_canvas_tree(pcv, true, 0xffffffffu);  // visible build (watches all pruned_nodes)
+            draw_canvas_tree(pcv, true, 0xffffffffu);  // steady hit resets miss_streak so next miss rebuilds cache
+            branch_cg->alpha = 0.0f;
+            auto t0 = std::chrono::steady_clock::now();
+            draw_canvas_tree(pcv, true, 0xffffffffu);  // pruned rebuild
+            auto t1 = std::chrono::steady_clock::now();
+            total_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            draw_canvas_tree(pcv, true, 0xffffffffu);  // steady hit resets miss_streak before next visible build
+        }
+
+        for (Object* o : cleanup) retire_object(o);
+        flush_graveyard();
+        return total_us / double(rounds);
+    };
+
+    const double prune_0_us = measure_prune(0, 0, 1000, 10);
+    const double prune_5k_us = measure_prune(10, 500, 1000, 10);
+
+    // P3 benchmark: parent canvas with 200 visible siblings + disabled nested Canvas whose active child animates.
+    std::vector<Object*> p3_cleanup;
+    auto* pgo = new GameObject();
+    auto* prt = new RectTransform();
+    pgo->add_component(prt, false);
+    auto* pcv = new Canvas();
+    pcv->render_mode = 0;
+    pgo->add_component(pcv, false);
+    p3_cleanup.push_back(pgo);
+    p3_cleanup.push_back(prt);
+    p3_cleanup.push_back(pcv);
+    for (int i = 0; i < 200; ++i) {
+        UiNode n = make_ui_node(prt, "Sib", quad, mat);
+        p3_cleanup.push_back(n.go);
+        p3_cleanup.push_back(n.rt);
+        p3_cleanup.push_back(n.cr);
+    }
+    auto* sgo = new GameObject();
+    auto* srt = new RectTransform();
+    sgo->add_component(srt, false);
+    auto* scv = new Canvas();
+    scv->render_mode = 0;
+    scv->override_sorting = false;
+    sgo->add_component(scv, false);
+    srt->set_parent(prt, false);
+    p3_cleanup.push_back(sgo);
+    p3_cleanup.push_back(srt);
+    p3_cleanup.push_back(scv);
+    UiNode schild = make_ui_node(srt, "DisabledSubChild", quad, mat);
+    p3_cleanup.push_back(schild.go);
+    p3_cleanup.push_back(schild.rt);
+    p3_cleanup.push_back(schild.cr);
+
+    draw_canvas_tree(pcv, true, 0xffffffffu);
+    scv->enabled = false;
+    draw_canvas_tree(pcv, true, 0xffffffffu);  // rebuild with sub_cv disabled
+
+    reset_canvas_cache_stats_for_test();
+    const int frames = 500;
+    auto p3_t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < frames; ++f) {
+        schild.rt->anchored_position.x += 1.0f;
+        schild.rt->mark_transform_changed();
+        draw_canvas_tree(pcv, true, 0xffffffffu);
+    }
+    auto p3_t1 = std::chrono::steady_clock::now();
+    const double p3_us = std::chrono::duration<double, std::micro>(p3_t1 - p3_t0).count();
+    const CanvasCacheStats p3_st = canvas_cache_stats_for_test();
+
+    for (Object* o : p3_cleanup) retire_object(o);
+    retire_object(mat);
+    retire_object(quad);
+    flush_graveyard();
+    set_canvas_cache_for_test(-1);
+    set_device_for_test(nullptr);
+
+    std::printf("BENCH P2_prune_1k_with_0_unrelated:   %.1f us/rebuild\n", prune_0_us);
+    std::printf("BENCH P2_prune_1k_with_5k_unrelated:  %.1f us/rebuild (ratio=%.2fx)\n",
+                prune_5k_us, prune_0_us > 0.0 ? prune_5k_us / prune_0_us : 0.0);
+    std::printf("BENCH P3_disabled_nested_500_frames:  %.1f us total (hits=%llu gen_skips=%llu ver_skips=%llu)\n",
+                p3_us, (unsigned long long)p3_st.hits, (unsigned long long)p3_st.xform_gen_skips,
+                (unsigned long long)p3_st.xform_version_skips);
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) return run_synthetic_benchmark();
+    }
     UiTrackingDevice dev;
     set_device_for_test(&dev);
     set_canvas_cache_for_test(1);
@@ -800,20 +947,22 @@ int main() {
                    p3_leaf.rt->ui_transform_watched,
                "visible sibling and branch nodes start watched after initial cache build");
 
-        // Cull the branch: rebuild prunes p3_branch_rt and p3_leaf.rt and releases their watch bits.
+        // Cull the branch: rebuild prunes p3_branch_rt and p3_leaf.rt from p3_cv's watched set.
         p3_leaf.cr->cull = true;
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(p3_cv, true);
         st = canvas_cache_stats_for_test();
-        expect(st.misses == 1 && p3_vis.rt->ui_transform_watched && !p3_branch_rt->ui_transform_watched &&
-                   !p3_leaf.rt->ui_transform_watched,
-               "pruning a culled branch releases ui_transform_watched while keeping visible sibling watched");
+        expect(st.misses == 1 && p3_vis.rt->ui_transform_watched,
+               "pruning a culled branch rebuilds while keeping visible sibling watched");
 
-        // Animate the culled branch: owning canvas stays on O(1) xform_gen_skips without walking p3_vis.
+        // Animate the culled branch: first write lazily clears ui_transform_watched via owner-local
+        // lookup without waking p3_cv, and subsequent writes bypass the hook completely.
         p3_branch_rt->anchored_position.x += 30.0f;
         p3_branch_rt->mark_transform_changed();
         p3_leaf.rt->anchored_position.x += 20.0f;
         p3_leaf.rt->mark_transform_changed();
+        expect(!p3_branch_rt->ui_transform_watched && !p3_leaf.rt->ui_transform_watched,
+               "animating pruned culled branch lazily clears ui_transform_watched");
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(p3_cv, true);
         st = canvas_cache_stats_for_test();
@@ -892,6 +1041,8 @@ int main() {
         sub_child.cr->cull = false;
         sub_child.rt->anchored_position.x += 17.0f;
         sub_child.rt->mark_transform_changed();
+        expect(sub_child.rt->ui_transform_watched,
+               "moving node watched by parent_cv keeps ui_transform_watched even after sub_cv pruned it");
         reset_canvas_cache_stats_for_test();
         draw_canvas_only(parent_cv, true);
         st = canvas_cache_stats_for_test();
@@ -900,6 +1051,300 @@ int main() {
                    std::fabs(sub_vx_after - (sub_vx_before + 17.0f)) < 1e-2f,
                "preserved cross-cache watch still wakes parent_cv after same-frame toggle back");
 
+        // 13l. P3 disabled nested Canvas component:
+        //      component disable -> rebuild -> child motion -> enable, same-frame off/on, and overrideSorting isolation.
+        auto* dnc_parent_go = new GameObject();
+        auto* dnc_parent_rt = new RectTransform();
+        dnc_parent_go->add_component(dnc_parent_rt, false);
+        auto* dnc_parent_cv = new Canvas();
+        dnc_parent_cv->render_mode = 0;
+        dnc_parent_go->add_component(dnc_parent_cv, false);
+        UiNode dnc_vis = make_ui_node(dnc_parent_rt, "DncVisibleSib", quad, mat1);
+
+        auto* dnc_sub_go = new GameObject();
+        auto* dnc_sub_rt = new RectTransform();
+        dnc_sub_go->add_component(dnc_sub_rt, false);
+        auto* dnc_sub_cv = new Canvas();
+        dnc_sub_cv->render_mode = 0;
+        dnc_sub_cv->override_sorting = false;
+        dnc_sub_go->add_component(dnc_sub_cv, false);
+        dnc_sub_rt->set_parent(dnc_parent_rt, false);
+        UiNode dnc_child = make_ui_node(dnc_sub_rt, "DncNestedChild", quad, mat2);
+
+        draw_canvas_only(dnc_parent_cv, true);
+        const float dnc_vx0 = read_f32(dev.last_vb_bytes, 0);
+        expect(dnc_vis.rt->ui_transform_watched && dnc_sub_rt->ui_transform_watched &&
+                   dnc_child.rt->ui_transform_watched,
+               "nested enabled Canvas subtree nodes start watched");
+
+        // Disable nested Canvas component (GameObject stays active_in_hierarchy!) and rebuild parent.
+        dnc_sub_cv->enabled = false;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && dnc_vis.rt->ui_transform_watched,
+               "disabling nested Canvas component invalidates and rebuilds parent cache");
+
+        // Active child motion under disabled nested Canvas clears watches lazily and NEVER wakes parent_cv.
+        dnc_sub_rt->anchored_position.x += 14.0f;
+        dnc_sub_rt->mark_transform_changed();
+        dnc_child.rt->anchored_position.x += 21.0f;
+        dnc_child.rt->mark_transform_changed();
+        expect(!dnc_sub_rt->ui_transform_watched && !dnc_child.rt->ui_transform_watched,
+               "moving active nodes under disabled nested Canvas clears ui_transform_watched");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "first motion under disabled nested Canvas keeps parent visible sibling on O(1) skip");
+
+        // Repeated motion stays on O(1) skip without entering hook.
+        dnc_child.rt->anchored_position.x += 9.0f;
+        dnc_child.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "repeated motion under disabled nested Canvas keeps parent on O(1) skip");
+
+        // Re-enable nested Canvas component: parent rebuilds with accumulated position (+44) and restores watches.
+        dnc_sub_cv->enabled = true;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float dnc_vx1 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.misses == 1 && dnc_sub_rt->ui_transform_watched && dnc_child.rt->ui_transform_watched &&
+                   std::fabs(dnc_vx1 - (dnc_vx0 + 44.0f)) < 1e-2f,
+               "re-enabling nested Canvas rebuilds with accumulated child motion and restores watches");
+
+        // Subsequent child motion wakes parent_cv on cache replay (+50).
+        dnc_child.rt->anchored_position.x += 6.0f;
+        dnc_child.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float dnc_vx2 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(dnc_vx2 - (dnc_vx0 + 50.0f)) < 1e-2f,
+               "child motion after re-enabling nested Canvas updates vertices on cache replay");
+
+        // Same-frame nested Canvas disable -> child motion -> re-enable (no rebuild in between) must still wake parent.
+        dnc_sub_cv->enabled = false;
+        dnc_child.rt->anchored_position.x += 13.0f;
+        dnc_child.rt->mark_transform_changed();
+        dnc_sub_cv->enabled = true;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float dnc_vx3 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && dnc_child.rt->ui_transform_watched &&
+                   std::fabs(dnc_vx3 - (dnc_vx0 + 63.0f)) < 1e-2f,
+               "same-frame nested Canvas off->move->on preserves watch and updates parent vertices");
+
+        // Nested overrideSorting=true isolation: moving child wakes ONLY dnc_sub_cv, NOT dnc_parent_cv;
+        // disabling dnc_sub_cv clears its stale cache on parent rebuild so child motion stops waking both.
+        dnc_sub_cv->override_sorting = true;
+        draw_canvas_only(dnc_parent_cv, true);
+        draw_canvas_only(dnc_sub_cv, true);
+        dnc_child.rt->anchored_position.x += 7.0f;
+        dnc_child.rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "moving child inside overrideSorting nested Canvas does not wake parent Canvas");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_sub_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float dnc_vx4 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.hits == 1 && st.xform_gen_skips == 0 && std::fabs(dnc_vx4 - (dnc_vx0 + 70.0f)) < 1e-2f,
+               "moving child inside overrideSorting nested Canvas still updates nested Canvas");
+
+        dnc_sub_cv->enabled = false;
+        draw_canvas_only(dnc_parent_cv, true);  // clears stale dnc_sub_cv->draw_cache on disabled nested Canvas
+        dnc_child.rt->anchored_position.x += 11.0f;
+        dnc_child.rt->mark_transform_changed();
+        expect(!dnc_child.rt->ui_transform_watched,
+               "disabling overrideSorting nested Canvas clears child watch on next move");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_parent_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "child motion under disabled overrideSorting nested Canvas keeps parent on O(1) skip");
+        dnc_sub_cv->enabled = true;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(dnc_sub_cv, true);
+        st = canvas_cache_stats_for_test();
+        const float dnc_vx5 = read_f32(dev.last_vb_bytes, 0);
+        expect(st.misses == 1 && dnc_child.rt->ui_transform_watched &&
+                   std::fabs(dnc_vx5 - (dnc_vx0 + 81.0f)) < 1e-2f,
+               "re-enabling overrideSorting nested Canvas rebuilds with accumulated motion and restores watch");
+
+        // 13m. Destruction and flush_graveyard() safety with hash-table WatchedTransformSet (> 8 nodes):
+        //      retiring & freeing watched Transforms while a CanvasDrawCache is still live never dereferences
+        //      freed pointers during on_ui_transform_changed(), clear(), rebuild, or ~CanvasDrawCache().
+        auto* gy_go = new GameObject();
+        auto* gy_rt = new RectTransform();
+        gy_go->add_component(gy_rt, false);
+        auto* gy_cv = new Canvas();
+        gy_cv->render_mode = 0;
+        gy_go->add_component(gy_cv, false);
+        std::vector<UiNode> gy_nodes;
+        gy_nodes.reserve(24);
+        for (int i = 0; i < 24; ++i) {
+            gy_nodes.push_back(make_ui_node(gy_rt, "GyNode", quad, (i & 1) ? mat1 : mat2));
+        }
+        draw_canvas_only(gy_cv, true);
+        expect(gy_nodes[0].rt->ui_transform_watched && gy_nodes[23].rt->ui_transform_watched,
+               "hash-table canvas (>8 transforms) marks all children watched");
+
+        // Retire half the children and flush_graveyard() while gy_cv->draw_cache still holds their addresses.
+        for (int i = 0; i < 12; ++i) {
+            retire_object(gy_nodes[i].go);
+            retire_object(gy_nodes[i].rt);
+            retire_object(gy_nodes[i].cr);
+        }
+        flush_graveyard();
+
+        // Trigger on_ui_transform_changed() -> watched_set.contains() on a surviving child while freed pointers
+        // remain inside gy_cv->draw_cache's hash slots, then rebuild gy_cv.
+        gy_nodes[23].rt->anchored_position.x = 31.0f;
+        gy_nodes[23].rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(gy_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && dev.total_indices == 12 * 6 &&
+                   std::fabs(read_f32(dev.last_vb_bytes, 0) - 21.0f) < 1e-2f,
+               "canvas rebuilds safely after watched Transforms were freed by flush_graveyard()");
+
+        // Surviving child moves still update on cache replay via rebuilt hash-table WatchedTransformSet.
+        gy_nodes[23].rt->anchored_position.x = 45.0f;
+        gy_nodes[23].rt->mark_transform_changed();
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(gy_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 0 &&
+                   std::fabs(read_f32(dev.last_vb_bytes, 0) - 35.0f) < 1e-2f,
+               "surviving child updates via rebuilt hash-table WatchedTransformSet");
+
+        // Free more watched children before retiring gy_cv itself so ~CanvasDrawCache runs with freed slots.
+        for (int i = 12; i < 16; ++i) {
+            retire_object(gy_nodes[i].go);
+            retire_object(gy_nodes[i].rt);
+            retire_object(gy_nodes[i].cr);
+        }
+        flush_graveyard();
+        retire_object(gy_cv);
+        retire_object(gy_go);
+        retire_object(gy_rt);
+        for (int i = 16; i < 24; ++i) {
+            retire_object(gy_nodes[i].go);
+            retire_object(gy_nodes[i].rt);
+            retire_object(gy_nodes[i].cr);
+        }
+        flush_graveyard();
+
+        // 13n. P2 mass pruning with large unrelated cached canvases:
+        //      pruning 500 nodes while 2,000 unrelated transforms sit in other live caches stays O(P),
+        //      leaves unrelated caches untouched, and stops waking the pruning canvas on culled-branch motion.
+        std::vector<Object*> mp_cleanup;
+        std::vector<Canvas*> mp_unrel_cvs;
+        for (int ci = 0; ci < 5; ++ci) {
+            auto* ugo = new GameObject();
+            auto* urt = new RectTransform();
+            ugo->add_component(urt, false);
+            auto* ucv = new Canvas();
+            ucv->render_mode = 0;
+            ugo->add_component(ucv, false);
+            mp_cleanup.push_back(ugo);
+            mp_cleanup.push_back(urt);
+            mp_cleanup.push_back(ucv);
+            for (int ni = 0; ni < 400; ++ni) {
+                UiNode n = make_ui_node(urt, "MpUnrel", quad, mat1);
+                mp_cleanup.push_back(n.go);
+                mp_cleanup.push_back(n.rt);
+                mp_cleanup.push_back(n.cr);
+            }
+            draw_canvas_only(ucv, true);
+            mp_unrel_cvs.push_back(ucv);
+        }
+
+        auto* mp_go = new GameObject();
+        auto* mp_rt = new RectTransform();
+        mp_go->add_component(mp_rt, false);
+        auto* mp_cv = new Canvas();
+        mp_cv->render_mode = 0;
+        mp_go->add_component(mp_cv, false);
+        mp_cleanup.push_back(mp_go);
+        mp_cleanup.push_back(mp_rt);
+        mp_cleanup.push_back(mp_cv);
+        UiNode mp_vis = make_ui_node(mp_rt, "MpKeepVis", quad, mat1);
+        mp_cleanup.push_back(mp_vis.go);
+        mp_cleanup.push_back(mp_vis.rt);
+        mp_cleanup.push_back(mp_vis.cr);
+
+        auto* mp_br_go = new GameObject();
+        auto* mp_br_rt = new RectTransform();
+        mp_br_go->add_component(mp_br_rt, false);
+        auto* mp_cg = new CanvasGroup();
+        mp_br_go->add_component(mp_cg, false);
+        mp_br_rt->set_parent(mp_rt, false);
+        mp_cleanup.push_back(mp_br_go);
+        mp_cleanup.push_back(mp_br_rt);
+        mp_cleanup.push_back(mp_cg);
+
+        std::vector<UiNode> mp_pruned;
+        mp_pruned.reserve(500);
+        for (int ni = 0; ni < 500; ++ni) {
+            UiNode n = make_ui_node(mp_br_rt, "MpPruned", quad, mat2);
+            mp_pruned.push_back(n);
+            mp_cleanup.push_back(n.go);
+            mp_cleanup.push_back(n.rt);
+            mp_cleanup.push_back(n.cr);
+        }
+
+        draw_canvas_only(mp_cv, true);
+        draw_canvas_only(mp_cv, true);  // steady hit resets miss_streak
+        expect(mp_pruned[0].rt->ui_transform_watched && mp_pruned[499].rt->ui_transform_watched,
+               "mass-prune branch nodes start watched");
+
+        mp_cg->alpha = 0.0f;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(mp_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && mp_vis.rt->ui_transform_watched,
+               "mass pruning 500 nodes with 2,000 unrelated cached transforms rebuilds cleanly");
+
+        // Animate pruned nodes: watches lazily clear and mp_cv stays on O(1) xform_gen_skips.
+        mp_pruned[0].rt->anchored_position.x += 19.0f;
+        mp_pruned[0].rt->mark_transform_changed();
+        mp_pruned[499].rt->anchored_position.x += 23.0f;
+        mp_pruned[499].rt->mark_transform_changed();
+        expect(!mp_pruned[0].rt->ui_transform_watched && !mp_pruned[499].rt->ui_transform_watched,
+               "animating mass-pruned nodes lazily clears their watch bits");
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(mp_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 1 && st.xform_gen_skips == 1 && st.xform_version_skips == 0,
+               "animating mass-pruned nodes does not wake pruning canvas");
+
+        // Unrelated canvases remain on O(1) transform skips as well.
+        reset_canvas_cache_stats_for_test();
+        for (Canvas* ucv : mp_unrel_cvs) draw_canvas_only(ucv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.hits == 5 && st.xform_gen_skips == 5 && st.xform_version_skips == 0,
+               "mass pruning and pruned-node motion leave unrelated cached canvases on O(1) skips");
+
+        // Restore visibility: mp_cv rebuilds, re-watches all 500 nodes, and renders updated leaf position.
+        mp_cg->alpha = 1.0f;
+        reset_canvas_cache_stats_for_test();
+        draw_canvas_only(mp_cv, true);
+        st = canvas_cache_stats_for_test();
+        expect(st.misses == 1 && mp_pruned[0].rt->ui_transform_watched && mp_pruned[499].rt->ui_transform_watched,
+               "un-pruning 500-node branch restores watches on rebuild");
+
+        for (Object* o : mp_cleanup) retire_object(o);
+        retire_object(dnc_parent_cv);
+        retire_object(dnc_sub_cv);
         retire_object(cv1);
         retire_object(cv2);
         retire_object(parent_cv);
