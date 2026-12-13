@@ -129,6 +129,9 @@ struct ProgramVariant {
     // On a vertex variant: the fragment variants it was drawn with that no Cg program covers, each logged once
     // (pair_programs): per pair, so a second fragment variant with the same vertex variant is reported too.
     mutable std::set<const ProgramVariant*> reported_no_cg;
+    // On a vertex variant: its per-vertex-properties program for each Cg program it runs that has vertex_props
+    // (vertex_props_program), null when that didn't compile or no Cg runs here.
+    mutable std::map<const CgProgram*, std::shared_ptr<gfx::Program>> vertex_props_programs;
 
     // Deferred materialization state: load_shader() records only keyword sets and blob indices, deferring
     // parameter parsing, DXBC reflection/hashing/scanning, and device shader creation until scene-load warm-up
@@ -172,6 +175,16 @@ struct PairPrograms {
     const uint8_t* ps_cg = nullptr;
 };
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps);
+// The Cg program a vertex and a fragment variant run together (pair_programs' choice); null if none.
+const CgProgram* pair_cg_program(const ProgramVariant& vs, const ProgramVariant& ps);
+// The program the vertex variant `vs` runs in place of its own to read `cg`'s vertex_props per vertex
+// (render/program_source.h, vertex_props_key): made on first use and kept. Null when `cg` has no vertex_props, on a
+// device that runs no Cg (the PC runs the game's DXBC, whose stages can't trade a uniform for an input), or if it
+// doesn't compile.
+gfx::Program* vertex_props_program(const ProgramVariant& vs, const CgProgram* cg);
+// TEST-ONLY: makes the programs vertex_props_program returns on a device that runs no Cg (null: back to none).
+void set_vertex_props_program_factory_for_test(std::shared_ptr<gfx::Program> (*make)(const ProgramVariant&,
+                                                                                    const CgProgram&));
 
 // What select_variant chose for a set of material keywords, while the global keywords stay as they were (indices into
 // the variants, so a copied StageProgram's cache stays right).

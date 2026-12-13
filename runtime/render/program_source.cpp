@@ -15,6 +15,13 @@
 namespace radical::render {
 
 const char* const kCgCompileOptions = "entry=main fx=1 O3 fastmath=0 fastprecision=0 fastint=0 W1 locale=en";
+const char* const kVertexPropsDefine = "RADICAL_VERTEX_PROPS";
+
+ProgramKey vertex_props_key(const ProgramKey& key) {
+    ProgramKey k = key;
+    k.keywords.push_back(kVertexPropsDefine);
+    return k;
+}
 
 namespace {
 
@@ -151,7 +158,7 @@ void collect_cg_programs_for_shader(const std::string& shader, std::vector<const
 
 void clear_game_cg_programs() { game_programs().clear(); }
 
-bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error) {
+bool parse_cg_options(const std::string& field, CgProgram& out, std::string& error) {
     static const char* const factors[] = {"Zero",     "One",      "DstColor",         "SrcColor",
                                           "OneMinusDstColor", "SrcAlpha", "OneMinusSrcColor", "DstAlpha",
                                           "OneMinusDstAlpha", "SrcAlphaSaturate", "OneMinusSrcAlpha"};
@@ -172,14 +179,16 @@ bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error
         return true;
     };
     gfx::BlendState b;
-    bool seen[4] = {};
+    bool seen[5] = {};
+    std::vector<std::string> props;
     for (const std::string& item : split(field, ' ')) {
         const size_t eq = item.find('=');
         const std::string k = eq == std::string::npos ? item : item.substr(0, eq);
         const std::string v = eq == std::string::npos ? std::string() : item.substr(eq + 1);
-        const int which = k == "blend" ? 0 : k == "blend_alpha" ? 1 : k == "op" ? 2 : k == "op_alpha" ? 3 : -1;
+        const int which = k == "blend" ? 0 : k == "blend_alpha" ? 1 : k == "op" ? 2 : k == "op_alpha" ? 3
+                        : k == "vertex_props" ? 4 : -1;
         if (which < 0 || eq == std::string::npos) {
-            error = "bad blend item '" + item + "' (blend=, blend_alpha=, op= or op_alpha=)";
+            error = "bad item '" + item + "' (blend=, blend_alpha=, op=, op_alpha= or vertex_props=)";
             return false;
         }
         if (seen[which]) {
@@ -187,6 +196,26 @@ bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error
             return false;
         }
         seen[which] = true;
+        if (which == 4) {
+            props = split(v, ',');
+            if (props.size() > 4) {
+                error = "vertex_props names more than four properties";
+                return false;
+            }
+            for (size_t i = 0; i < props.size(); i++) {
+                const std::string& n = props[i];
+                if (n.empty() || n.size() > 128 || !std::all_of(n.begin(), n.end(), word_char) ||
+                    (n[0] >= '0' && n[0] <= '9')) {
+                    error = "bad vertex_props '" + v + "' (property names separated by ',')";
+                    return false;
+                }
+                if (std::find(props.begin(), props.begin() + long(i), n) != props.begin() + long(i)) {
+                    error = "vertex_props names " + n + " twice";
+                    return false;
+                }
+            }
+            continue;
+        }
         bool ok = true;
         if (which == 0) ok = pair(v, b.src, b.dst);
         else if (which == 1) ok = pair(v, b.src_alpha, b.dst_alpha);
@@ -200,8 +229,10 @@ bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error
             return false;
         }
     }
+    out.vertex_props = std::move(props);
+    if (!seen[0] && !seen[1] && !seen[2] && !seen[3]) return true;
     if (!seen[0]) {
-        error = "a blend field needs blend=<src>:<dst>";
+        error = "a blend needs blend=<src>:<dst>";
         return false;
     }
     if (!seen[1]) {
@@ -213,6 +244,20 @@ bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error
     out.blend = b;
     return true;
 }
+
+namespace {
+
+// Whether `name` is in `src` as a whole word (an identifier the program may read).
+bool mentions(const std::string& src, const std::string& name) {
+    for (size_t at = src.find(name); at != std::string::npos; at = src.find(name, at + 1)) {
+        const bool before = at > 0 && word_char(src[at - 1]);
+        const bool after = at + name.size() < src.size() && word_char(src[at + name.size()]);
+        if (!before && !after) return true;
+    }
+    return false;
+}
+
+}  // namespace
 
 bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const std::string& name, std::string& out),
                        void* ctx, std::vector<CgProgram>& result, std::string& error) {
@@ -241,7 +286,7 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
         }
         std::vector<std::string> f = split(line, '\t');
         if ((f.size() != 6 && f.size() != 7) || f[0] != "program") {
-            error = at + "expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file[<TAB>blend]";
+            error = at + "expected program<TAB>shader<TAB>pass<TAB>keywords<TAB>vertex file<TAB>fragment file[<TAB>options]";
             return false;
         }
         CgProgram p;
@@ -302,10 +347,21 @@ bool parse_cg_programs(const std::string& text_in, bool (*read)(void* ctx, const
         }
         if (f.size() == 7) {
             std::string why;
-            if (!parse_cg_blend(f[6], p, why)) {
+            if (!parse_cg_options(f[6], p, why)) {
                 error = at + why;
                 return false;
             }
+            // A property taken per vertex is the same at every vertex of a sprite only for the vertex program; the
+            // fragment program would read the uniform, which a merged draw can't give each sprite.
+            if (!p.vertex_props.empty() && !mentions(p.vertex, kVertexPropsDefine)) {
+                error = at + f[4] + " has vertex_props but never tests " + kVertexPropsDefine;
+                return false;
+            }
+            for (const std::string& n : p.vertex_props)
+                if (mentions(p.fragment, n)) {
+                    error = at + "vertex_props " + n + ": " + f[5] + " reads it";
+                    return false;
+                }
         }
         if (out.size() >= kMaxPrograms) {
             error = "more than " + std::to_string(kMaxPrograms) + " programs";

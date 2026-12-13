@@ -50,13 +50,28 @@ struct CgProgram {
     // GrabPass". The PC runs the game's own DXBC with the pass's state and its grabs, so it applies to Cg programs only.
     bool has_blend = false;
     gfx::BlendState blend;
+    // The manifest's `vertex_props=<name>[,<name>...]` item: up to four float material properties the vertex program
+    // can also take per vertex. Compiled with kVertexPropsDefine defined, it reads them, in that order, from the
+    // components of a TEXCOORD<kVertexPropsTexcoord> input in place of their uniforms. The sprite batcher then merges
+    // neighbouring sprites whose property blocks differ only in those values, one value per sprite on its vertices
+    // (docs/vita-shaders.md, "Properties per vertex"). The fragment program never reads them (the manifest's check).
+    std::vector<std::string> vertex_props;
 };
 
-// Parses a manifest's seventh field into `out` (has_blend set); false with `error` when it isn't
-// `blend=<src>:<dst> [blend_alpha=<src>:<dst>] [op=<op>] [op_alpha=<op>]` with UnityEngine.Rendering.BlendMode and
-// BlendOp names (Add, Subtract, ReverseSubtract, Min, Max). Without blend_alpha the alpha factors are the colour's;
-// without op_alpha the alpha op is op's.
-bool parse_cg_blend(const std::string& field, CgProgram& out, std::string& error);
+// What a vertex program with `vertex_props` is compiled with to read them per vertex, and where it reads them.
+extern const char* const kVertexPropsDefine;  // "RADICAL_VERTEX_PROPS"
+constexpr int kVertexPropsTexcoord = 7;
+// A vertex variant's key for its per-vertex-properties program: the define added after its keywords (cg_defines puts
+// keywords first), so the program, its digest and its shader-cache key are those of an ordinary define.
+ProgramKey vertex_props_key(const ProgramKey& key);
+
+// Parses a manifest's seventh field into `out`; false with `error` when it isn't a list of items, one space between
+// them, each once:
+// - `blend=<src>:<dst> [blend_alpha=<src>:<dst>] [op=<op>] [op_alpha=<op>]` (has_blend set), with
+//   UnityEngine.Rendering.BlendMode and BlendOp names (Add, Subtract, ReverseSubtract, Min, Max). Without blend_alpha
+//   the alpha factors are the colour's; without op_alpha the alpha op is op's. The others need blend=.
+// - `vertex_props=<name>[,<name>...]`: one to four property names (letters, digits and _), each once.
+bool parse_cg_options(const std::string& field, CgProgram& out, std::string& error);
 
 // The program for a variant: of the game's programs for its shader and pass whose keywords the variant all has, the
 // one with the most keywords (the first listed of those); if the game has none, the same among the built-ins. Null if

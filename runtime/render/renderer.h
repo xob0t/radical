@@ -254,10 +254,22 @@ struct SpriteSecondaryTexRef {
 // sprite secondary textures: executes through the material's compiled PassDrawPlan when eligible
 // (skipping PropertySheet copy, bind_stage_direct, and unchanged CB/state work; falling back cleanly
 // when draw plans are disabled or multi-pass).
+// `vertex_props`: merged sprites whose material_vertex_props values are in the call's TEXCOORD7 stream; drawn with
+// the vertex program that reads them there (false, drawing nothing, without a draw plan).
 bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Texture* alpha_tex,
                                        const SpriteSecondaryTexRef* sec_tex, size_t sec_count,
                                        const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
-                                       bool world_is_identity = false);
+                                       bool world_is_identity = false, bool vertex_props = false);
+// The properties a material's single camera pass can take per vertex when the sprite batcher merges sprites whose
+// property blocks differ in them: the vertex_props of the Cg program its pass runs (render/program_source.h), when
+// that program's per-vertex twin exists on this device (only GXM runs Cg). count 0: none (also for lit passes).
+struct VertexProps {
+    uint8_t count = 0;
+    int32_t ids[4] = {};
+};
+VertexProps material_vertex_props(const Material* mat);
+// Whether draws go through compiled PassDrawPlans (RADICAL_DRAW_PLAN, on by default).
+bool draw_plan_enabled();
 // Fast path for plain ParticleSystemRenderer draws (no MaterialPropertyBlock): uses the material's compiled
 // PassDrawPlan with identity world transform, _RendererColor/_Flip defaulting to (1,1,1,1) when absent from
 // `material`, and optional Sprites-mode texture-sheet `_MainTex` override (`override_tex`).

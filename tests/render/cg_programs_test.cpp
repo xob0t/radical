@@ -91,7 +91,7 @@ int main() {
     }
     {
         CgProgram q;
-        expect(parse_cg_blend("blend=OneMinusDstColor:One op=Max", q, why) && q.blend.src == 4 && q.blend.dst == 1 &&
+        expect(parse_cg_options("blend=OneMinusDstColor:One op=Max", q, why) && q.blend.src == 4 && q.blend.dst == 1 &&
                    q.blend.op == 4 && q.blend.op_alpha == 4,
                "without op_alpha the alpha op is op's");
         gfx::Program prog;
@@ -106,6 +106,26 @@ int main() {
                "a program's blend replaces the pass's factors and ops, and keeps its write mask");
         expect(gfx::draw_blend(nullptr, pass).src == 5, "no program: the pass's blend");
     }
+
+    // vertex_props (docs/vita-shaders.md, "Properties per vertex").
+    g_files["vp.vert.cg"] = "#ifdef RADICAL_VERTEX_PROPS\n#define _Seed props.x\n#else\nuniform float _Seed;\n#endif\n";
+    g_files["seed.frag.cg"] = "uniform float _Seeds; float4 main() : COLOR { return _Seeds; }\n";
+    expect(parse(kHeader + "program\tX\t0\t-\tvp.vert.cg\tseed.frag.cg\tvertex_props=_Seed,_Angle\n"
+                           "program\tX\t1\t-\tvp.vert.cg\ta.frag.cg\tblend=One:One vertex_props=_Seed\n", p, why) &&
+               p.size() == 2,
+           "programs with vertex_props parse: " + why);
+    if (p.size() == 2) {
+        expect(p[0].vertex_props == std::vector<std::string>({"_Seed", "_Angle"}) && !p[0].has_blend,
+               "vertex_props in order, no blend");
+        expect(p[1].vertex_props == std::vector<std::string>({"_Seed"}) && p[1].has_blend, "vertex_props with a blend");
+    }
+    {
+        const ProgramKey k{"X", 0, gfx::Stage::Vertex, {"A"}};
+        const ProgramKey vk = vertex_props_key(k);
+        expect(vk.keywords == std::vector<std::string>({"A", kVertexPropsDefine}) && vk.shader == "X",
+               "the per-vertex key adds the define after the keywords");
+    }
+    g_files["readseed.frag.cg"] = "uniform float _Seed; float4 main() : COLOR { return _Seed; }\n";
 
     struct Bad {
         std::string text, what;
@@ -123,6 +143,18 @@ int main() {
         {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One op=Mul\n", "an unknown op"},
         {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One blend=Zero:One\n", "blend= twice"},
         {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One  op=Min\n", "two spaces in a blend"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\treadseed.frag.cg\tvertex_props=_Seed\n",
+         "vertex_props the fragment program reads"},
+        {kHeader + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tvertex_props=_Seed\n",
+         "vertex_props without RADICAL_VERTEX_PROPS in the vertex program"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=\n", "empty vertex_props"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=_A,_A\n", "a vertex prop twice"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=_A,_B,_C,_D,_E\n", "five vertex props"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=_A-B\n", "a vertex prop with '-'"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=_A vertex_props=_B\n",
+         "vertex_props twice"},
+        {kHeader + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\top=Min vertex_props=_A\n",
+         "an op without blend= beside vertex_props"},
         {kHeader + "programs\tX\t0\t-\ta.vert.cg\ta.frag.cg\n", "not 'program'"},
         {kHeader + "program\t\t0\t-\ta.vert.cg\ta.frag.cg\n", "an empty shader name"},
         {kHeader + "program\t X\t0\t-\ta.vert.cg\ta.frag.cg\n", "a shader name with a leading space"},

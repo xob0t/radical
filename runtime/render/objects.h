@@ -426,6 +426,12 @@ public:
         bool lit = false;
         uint16_t vs_channel_mask = 0xffffu;
         uint8_t cpu_xform_order[3] = {1, 0, 2};
+        // The properties the pass's vertex program can take per vertex (material_vertex_props, renderer.h), and the
+        // program that reads them so.
+        bool vertex_props_checked = false;
+        uint8_t vertex_props_count = 0;
+        int32_t vertex_props_ids[4] = {};
+        gfx::Program* vertex_props_vs = nullptr;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_direct;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_sprite;
         std::unique_ptr<PassDrawPlan, PassDrawPlanDeleter> plan_particle;

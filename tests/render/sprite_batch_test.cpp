@@ -121,6 +121,9 @@ struct CountingDevice final : gfx::Device {
     uint32_t last_stream0_offset = 0;
     uint32_t last_index_count = 0;
     std::vector<gfx::ProgramInput> next_vs_inputs;
+    const gfx::Program* last_vs = nullptr;
+    std::vector<gfx::VertexAttrib> last_attribs;
+    std::vector<gfx::VertexStream> last_streams;
 
     bool grabs() const override { return supports_grabs; }
 
@@ -224,6 +227,9 @@ struct CountingDevice final : gfx::Device {
         last_stream0_offset = c.stream_count > 0 ? c.streams[0].offset : 0;
         last_index_count = c.index_count;
         drawn_ps_tex0.push_back(last_ps_tex[0]);
+        last_vs = c.vs;
+        last_attribs.assign(c.attribs, c.attribs + c.attrib_count);
+        last_streams.assign(c.streams, c.streams + c.stream_count);
     }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
     void resize(int, int) override {}
@@ -3818,6 +3824,158 @@ int main() {
                 for (Object* o :
                      std::initializer_list<Object*>{sr_sec, go_sec, sra0, ga0, sra1, ga1, sp_sec, sp_alpha, mat_ovr, sh_ovr})
                     retire_object(o);
+                flush_graveyard();
+            }
+
+            // 16b2. Sprites with MaterialPropertyBlocks merge: equal blocks always (the first block's values are the
+            // uniforms), blocks that differ only in the Cg program's vertex_props when the device has its per-vertex
+            // vertex program (values on each sprite's vertices, TEXCOORD7), never with _Flip in a block, and not
+            // with RADICAL_SPRITE_BATCH_PROPERTY_BLOCKS=0.
+            {
+                static CgProgram cg_pb;
+                cg_pb = CgProgram();
+                cg_pb.shader = "Test/PbBatch";
+                cg_pb.vertex_props = {"_Seed"};
+                auto* sh_pb = new Shader();
+                sh_pb->data = std::make_shared<ShaderData>();
+                sh_pb->data->name = "Test/PbBatch";
+                SubShader sub;
+                ShaderPass pass;
+                {
+                    ProgramVariant vs = make_canonical_vs16();
+                    vs.key.shader = "Test/PbBatch";
+                    vs.key.stage = gfx::Stage::Vertex;
+                    vs.cg = &cg_pb;
+                    pass.vs.variants.push_back(std::move(vs));
+                }
+                {
+                    ProgramVariant ps;
+                    ps.materialized = true;
+                    ps.key.shader = "Test/PbBatch";
+                    ps.key.stage = gfx::Stage::Fragment;
+                    ps.cg = &cg_pb;
+                    ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    CBLayout cb;
+                    cb.slot = 0;
+                    cb.size = 32;
+                    CBParam p_col;
+                    p_col.prop = property_id("_Color");
+                    p_col.name = "_Color";
+                    p_col.offset = 0;
+                    p_col.rows = 4;
+                    p_col.columns = 1;
+                    cb.params.push_back(p_col);
+                    CBParam p_seed;
+                    p_seed.prop = property_id("_Seed");
+                    p_seed.name = "_Seed";
+                    p_seed.offset = 16;
+                    p_seed.rows = 1;
+                    p_seed.columns = 1;
+                    cb.params.push_back(p_seed);
+                    ps.cbs.push_back(cb);
+                    TexBinding tb;
+                    tb.prop = property_id("_MainTex");
+                    tb.name = "_MainTex";
+                    tb.slot = 0;
+                    ps.textures.push_back(tb);
+                    pass.ps.variants.push_back(std::move(ps));
+                }
+                sub.passes.push_back(std::move(pass));
+                sh_pb->data->subshaders.push_back(std::move(sub));
+                auto* mat_pb = new Material();
+                mat_pb->shader = sh_pb;
+                mat_pb->render_queue = 3000;
+                Sprite* sp_pb = make_quad_sprite(tex16);
+                sp_pb->recompute_bounds();
+
+                std::vector<std::pair<GameObject*, SpriteRenderer*>> srs;
+                for (int k = 0; k < 3; ++k) {
+                    auto* go = new GameObject();
+                    auto* t = new Transform();
+                    t->local_position = {float(k * 3 - 3), 0, 0};
+                    go->add_component(t);
+                    auto* sr = make_sprite_renderer(go, sp_pb, mat_pb);
+                    sr->sorting_order = 1;
+                    const float col[4] = {0.5f, 0.25f, 1.0f, 1.0f};
+                    sr->edit_property_block().set_vector(property_id("_Color"), col);
+                    sr->edit_property_block().set_float(property_id("_Seed"), 7.0f);
+                    srs.push_back({go, sr});
+                }
+                auto draws = [&](int frame) {
+                    dev.draw_calls = 0;
+                    render_camera_scene_components(cam16, frame);
+                    return dev.draw_calls;
+                };
+
+                expect_eq(draws(230), 1, "16b2: 3 sprites with equal property blocks draw as 1");
+                float got[4] = {};
+                std::memcpy(got, dev.last_ps_cb0.data(), 16);
+                expect_near(got[1], 0.25f, 1e-6f, "16b2: the merged draw's uniforms are the blocks' values");
+                expect(dev.last_vs == mat_pb->shader->data->subshaders[0].passes[0].vs.variants[0].program.get(),
+                       "16b2: equal blocks draw with the pass's own vertex program");
+
+                for (size_t k = 0; k < srs.size(); ++k) srs[k].second->edit_property_block().set_float(property_id("_Seed"), float(k + 1));
+                expect_eq(draws(231), 3, "16b2: blocks differing in _Seed stay apart without a per-vertex program");
+
+                // The device has the per-vertex program now (the Vita's GXM compiles it from the Cg program).
+                static gfx::Program twin;
+                set_vertex_props_program_factory_for_test(
+                    [](const ProgramVariant&, const CgProgram&) {
+                        return std::shared_ptr<gfx::Program>(&twin, [](gfx::Program*) {});
+                    });
+                mat_pb->touch_keywords();  // a fresh PassCache
+                sh_pb->data->subshaders[0].passes[0].vs.variants[0].vertex_props_programs.clear();  // "none" was kept
+                expect_eq(draws(232), 1, "16b2: blocks differing only in vertex_props merge");
+                expect(dev.last_vs == &twin, "16b2: the merged draw runs the per-vertex vertex program");
+                const gfx::VertexAttrib* a7 = nullptr;
+                for (const gfx::VertexAttrib& a : dev.last_attribs)
+                    if (a.semantic == gfx::Semantic::TexCoord && a.index == kVertexPropsTexcoord) a7 = &a;
+                expect(a7 && a7->dim == 4 && a7->stream < dev.last_streams.size(), "16b2: TEXCOORD7 carries the values");
+                if (a7 && a7->stream < dev.last_streams.size()) {
+                    const gfx::VertexStream& st = dev.last_streams[a7->stream];
+                    auto* buf = dynamic_cast<CountingBuffer*>(st.buffer);
+                    expect(buf && st.stride == 16, "16b2: four floats a vertex");
+                    if (buf) {
+                        float v[12 * 4] = {};
+                        std::memcpy(v, buf->data.data() + st.offset, sizeof v);
+                        bool ok = true;
+                        for (int vert = 0; vert < 12; ++vert)
+                            ok = ok && v[vert * 4] == float(vert / 4 + 1) && v[vert * 4 + 1] == 0.0f;
+                        expect(ok, "16b2: each sprite's _Seed on its own 4 vertices, in draw order");
+                    }
+                }
+
+                // A block that also differs in a property the vertices don't carry splits the run there.
+                const float other[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+                srs[2].second->edit_property_block().set_vector(property_id("_Color"), other);
+                expect_eq(draws(233), 2, "16b2: a different _Color starts a new draw");
+                const float col[4] = {0.5f, 0.25f, 1.0f, 1.0f};
+                srs[2].second->edit_property_block().set_vector(property_id("_Color"), col);
+
+                // A block without _Seed (the vertices would have no value for it) doesn't join.
+                srs[1].second->clear_property_block();
+                srs[1].second->edit_property_block().set_vector(property_id("_Color"), col);
+                expect_eq(draws(234), 3, "16b2: blocks with other properties stay apart");
+                srs[1].second->edit_property_block().set_float(property_id("_Seed"), 2.0f);
+                expect_eq(draws(235), 1, "16b2: back to one draw");
+
+                // _Flip in a block: the merged vertices are flipped on the CPU and drawn with _Flip = 1.
+                const float flip[4] = {-1.0f, 1.0f, 0.0f, 0.0f};
+                for (auto& [g, sr] : srs) sr->edit_property_block().set_vector(property_id("_Flip"), flip);
+                expect_eq(draws(236), 3, "16b2: blocks with _Flip never merge");
+                for (auto& [g, sr] : srs) sr->edit_property_block().erase(property_id("_Flip"));
+
+                set_sprite_property_block_batch_for_test(0);
+                expect_eq(draws(237), 3, "16b2: RADICAL_SPRITE_BATCH_PROPERTY_BLOCKS=0 draws each on its own");
+                set_sprite_property_block_batch_for_test(-1);
+                expect_eq(draws(238), 1, "16b2: and back on");
+
+                set_vertex_props_program_factory_for_test(nullptr);
+                for (auto& [g, sr] : srs) {
+                    retire_object(sr);
+                    retire_object(g);
+                }
+                for (Object* o : std::initializer_list<Object*>{sp_pb, mat_pb, sh_pb}) retire_object(o);
                 flush_graveyard();
             }
 

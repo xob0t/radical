@@ -60,12 +60,16 @@ program<TAB>Custom/Water<TAB>0<TAB>WAVES_ON FOAM<TAB>water.vert.cg<TAB>water-foa
   - the pass, 0 to 255;
   - the keywords, one space between names (letters, digits and `_`), each once; or `-` for every variant;
   - the vertex file and the fragment file.
-- A seventh field, optional, gives the blend the program draws with in place of its pass's
-  ("Blend modes without GrabPass", below): `blend=<src>:<dst>`, then optionally `blend_alpha=<src>:<dst>`, `op=<op>` and
-  `op_alpha=<op>`, one space between items, each once. Factors are `UnityEngine.Rendering.BlendMode` names (`Zero`,
-  `One`, `DstColor`, `SrcColor`, `OneMinusDstColor`, `SrcAlpha`, `OneMinusSrcColor`, `DstAlpha`, `OneMinusDstAlpha`,
-  `SrcAlphaSaturate`, `OneMinusSrcAlpha`), ops `Add`, `Subtract`, `ReverseSubtract`, `Min`, `Max`. Without
-  `blend_alpha` the alpha factors are the colour's; without `op_alpha` the alpha op is `op`'s.
+- A seventh field, optional, holds options, one space between items, each once:
+  - the blend the program draws with in place of its pass's ("Blend modes without GrabPass", below): `blend=<src>:<dst>`,
+    then optionally `blend_alpha=<src>:<dst>`, `op=<op>` and `op_alpha=<op>`. Factors are
+    `UnityEngine.Rendering.BlendMode` names (`Zero`, `One`, `DstColor`, `SrcColor`, `OneMinusDstColor`, `SrcAlpha`,
+    `OneMinusSrcColor`, `DstAlpha`, `OneMinusDstAlpha`, `SrcAlphaSaturate`, `OneMinusSrcAlpha`), ops `Add`, `Subtract`,
+    `ReverseSubtract`, `Min`, `Max`. Without `blend_alpha` the alpha factors are the colour's; without `op_alpha` the
+    alpha op is `op`'s.
+  - `vertex_props=<name>[,<name>...]`: one to four float properties the vertex program can also read per vertex
+    ("Properties per vertex", below). The vertex file must test `RADICAL_VERTEX_PROPS`, and the fragment file must not
+    name any of them.
 - File names are relative to the manifest's folder: parts of letters, digits, `_`, `-` and `.`, separated by `/`, with no `.` or `..` part and no drive. A file may serve several programs.
 - A file is at most 256 KiB, has no NUL byte, and isn't empty. The manifest is at most 1 MiB and holds at most 4096 programs.
 - Two programs for the same shader, pass and set of keywords (in any order) are an error.
@@ -118,6 +122,46 @@ pass it through an interpolator: a value that is the same at every vertex reache
 fragment program spends no instruction on it. A name the fragment program doesn't have either reads 0, with a warning.
 The vertex program's uniforms are packed again for every draw that has such a constant (the draw's fragment-stage
 constants feed them). Rubinite's `Shader Graphs/Fire_BakedNoise` does this: 98 cycles a pixel down to 52.
+
+## Properties per vertex
+
+A game often gives each copy of an effect its own value through a `MaterialPropertyBlock`: Rubinite's ground fires each
+set a random `_Seed`, so 25 to 70 flames with the same material and texture are each a draw of their own, though they
+are neighbours in sorting order. Sprites whose blocks hold the same values are merged like plain sprites (the first
+sprite's block gives the uniforms). When the values differ, they can only be merged if the shader reads them per
+vertex: a program's `vertex_props` are the properties its vertex program can take from the vertices instead of
+uniforms.
+
+- The vertex program is compiled a second time with `RADICAL_VERTEX_PROPS` defined. That version reads the properties,
+  in the manifest's order, from the components of a `float4` input at `TEXCOORD7` (x, y, z, w) and declares no uniform
+  for them:
+
+  ```
+  #ifdef RADICAL_VERTEX_PROPS
+  #define _Seed radical_props.x
+  #else
+  uniform float _Seed;
+  #endif
+  void main(float3 position : POSITION, ...,
+  #ifdef RADICAL_VERTEX_PROPS
+            float4 radical_props : TEXCOORD7,
+  #endif
+            out float4 o_position : POSITION, ...)
+  ```
+
+  Both versions compute the same thing; only where the value comes from differs. The package's
+  `--precompile-shaders` compiles both (`--export-cg-jobs` lists the second with the define).
+- The fragment program must not read them (the manifest is refused if the fragment file names one): a merged draw has
+  one set of uniforms. A value the fragment stage needs is passed to it through an interpolator, as Rubinite's
+  `Fire_BakedNoise` does for its phase seed.
+- The sprite batcher (`runtime/render/sprite.cpp`) merges neighbouring sprites that share material, textures and
+  stencil when their blocks hold the same properties with the same values, except the `vertex_props`, which must be
+  floats in every block. Each sprite's values go on each of its vertices, four floats a vertex. Blocks with `_Flip` or a
+  built-in `unity_*` value never merge, nor do lit passes, sprites over 64 vertices, or runs in the static batch cache.
+  Only adjacent sprites in the camera's sorted list merge, so draw order doesn't change.
+- Only GXM runs Cg. The PC runs the game's DXBC, whose stages can't trade a uniform for an input, so on PC only blocks
+  with the same values merge. `RADICAL_SPRITE_BATCH_PROPERTY_BLOCKS=0` turns all of it off for A/B runs
+  ([engine-switches.md](engine-switches.md)).
 
 ## The built-in programs
 

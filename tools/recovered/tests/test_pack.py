@@ -351,7 +351,11 @@ class PackLoad(unittest.TestCase):
         d = self.cg_folder("vita-cg", "# T\nradical-cg-programs 1\r\n"
                            "program\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n"
                            "program\tGame/A\t1\tK1 K2\ta.vert.cg\tsub/b.frag.cg\n"
-                           "program\tGame/A\t1\tK3\ta.vert.cg\ta.frag.cg\tblend=DstColor:SrcColor blend_alpha=Zero:One\n")
+                           "program\tGame/A\t1\tK3\ta.vert.cg\ta.frag.cg\tblend=DstColor:SrcColor blend_alpha=Zero:One\n"
+                           "program\tGame/A\t1\tK4\ta.vert.cg\ta.frag.cg\tvertex_props=_Seed,_B\n",
+                           {"a.vert.cg": b"#ifdef RADICAL_VERTEX_PROPS\n#endif\nvoid main() {}\n",
+                            "a.frag.cg": b"uniform float _Seeds; float4 main() : COLOR { return 1; }\r\n",
+                            "sub/b.frag.cg": b"float4 main() : COLOR { return 0; }\n"})
         v = packs.load(self.write(data, "vita-cg"), self.env).vita
         self.assertEqual(v.cg_programs, (d / "cg-programs.txt").resolve())
         self.assertEqual([n for n, _ in v.cg_files], ["a.vert.cg", "a.frag.cg", "sub/b.frag.cg"])
@@ -373,8 +377,15 @@ class PackLoad(unittest.TestCase):
                                (h + "program\tX\t0\t-\tempty.cg\ta.frag.cg\n", "is empty"),
                                (h + "program\tX\t0\tB A\ta.vert.cg\ta.frag.cg\n"
                                     "program\tX\t0\tA B\ta.vert.cg\ta.frag.cg\n", "a second program"),
-                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\textra\n", "bad blend item"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\textra\n", "bad item"),
                                (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\top=Min\n", "needs blend="),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tvertex_props=_A\n",
+                                "never tests RADICAL_VERTEX_PROPS"),
+                               (h + "program\tX\t0\t-\tvp.vert.cg\tseed.frag.cg\tvertex_props=_Seed\n", "reads it"),
+                               (h + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=\n", "bad vertex_props"),
+                               (h + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=_A,_A\n", "twice"),
+                               (h + "program\tX\t0\t-\tvp.vert.cg\ta.frag.cg\tvertex_props=_A,_B,_C,_D,_E\n",
+                                "more than four"),
                                (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:Two\n", "bad blend"),
                                (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One op=Mul\n", "bad op"),
                                (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One blend=One:One\n",
@@ -382,7 +393,9 @@ class PackLoad(unittest.TestCase):
                                (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One\tx\n", "expected program")):
             with self.subTest(manifest=manifest):
                 self.cg_folder("p", manifest, {"a.vert.cg": b"void main() {}", "a.frag.cg": b"x",
-                                                         "empty.cg": b" \n"})
+                                                         "empty.cg": b" \n",
+                                                         "vp.vert.cg": b"#ifdef RADICAL_VERTEX_PROPS\n#endif\n",
+                                                         "seed.frag.cg": b"uniform float _Seed;"})
                 self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo",
                                                       "data": "ux0:radical-data/demo/Data", "platform": "WindowsPlayer",
                                                       "cg_programs": "cg/cg-programs.txt"}), text)

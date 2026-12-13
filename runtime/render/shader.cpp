@@ -2496,6 +2496,38 @@ const ProgramVariant::CgAlternate& cg_alternate(const ProgramVariant& v, const C
 
 }  // namespace
 
+const CgProgram* pair_cg_program(const ProgramVariant& vs, const ProgramVariant& ps) {
+    ensure_variant_ready(vs);
+    ensure_variant_ready(ps);
+    if (vs.cg == ps.cg && vs.key.keywords == ps.key.keywords) return vs.cg;
+    auto cached = vs.cg_pairs.find(&ps);
+    if (cached == vs.cg_pairs.end())
+        cached = vs.cg_pairs.emplace(&ps, pick_cg_pair_program(vs.cg, ps.cg, vs.key.shader, vs.key.pass,
+                                                                vs.key.keywords, ps.key.keywords)).first;
+    return cached->second;
+}
+
+namespace {
+std::shared_ptr<gfx::Program> (*g_vertex_props_factory)(const ProgramVariant&, const CgProgram&) = nullptr;
+}
+
+void set_vertex_props_program_factory_for_test(std::shared_ptr<gfx::Program> (*make)(const ProgramVariant&,
+                                                                                    const CgProgram&)) {
+    g_vertex_props_factory = make;
+}
+
+gfx::Program* vertex_props_program(const ProgramVariant& vs, const CgProgram* cg) {
+    if (!cg || cg->vertex_props.empty() || vs.key.stage != gfx::Stage::Vertex) return nullptr;
+    auto it = vs.vertex_props_programs.find(cg);
+    if (it != vs.vertex_props_programs.end()) return it->second.get();
+    std::shared_ptr<gfx::Program> p;
+#ifdef __vita__
+    if (gfx::Device* dev = device()) p = make_cg_program(dev, *cg, vertex_props_key(vs.key), vs.layout);
+#endif
+    if (!p && g_vertex_props_factory) p = g_vertex_props_factory(vs, *cg);
+    return vs.vertex_props_programs.emplace(cg, std::move(p)).first->second.get();
+}
+
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
     ensure_variant_ready(vs);
     ensure_variant_ready(ps);

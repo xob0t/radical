@@ -266,6 +266,11 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                             label += "]";
                         }
                         add_job(v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
+                        // The per-vertex-properties vertex program merged sprites draw with
+                        // (render/shader.h vertex_props_program).
+                        if (vert && !cg->vertex_props.empty())
+                            add_job(v.key.stage, label + " " + render::kVertexPropsDefine, cg->vertex,
+                                    render::cg_defines(render::vertex_props_key(v.key), v.layout));
                     };
                     std::vector<const render::ProgramVariant*> active_vs, active_ps;
                     for (const render::ProgramVariant& vs : pass.vs.variants) {
