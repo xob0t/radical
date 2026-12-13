@@ -143,6 +143,7 @@ if(RADICAL_VITA_TEST_CONTROLS)
 endif()
 target_compile_options(radical_vita_game PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_options(radical_vita_game PRIVATE ${_AOT_LINK_OPTIONS} -Wl,--wrap=abort
+  -Wl,--wrap=_ZSt20__throw_system_errori
   -Wl,-Map=${CMAKE_BINARY_DIR}/radical_vita_game.map)
 if(RADICAL_VITA_LTO)
   # Keep game_main.cpp (--wrap=abort) out of LTO. CMake already passes CMAKE_CXX_FLAGS_<CONFIG>
