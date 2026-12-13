@@ -1,0 +1,5 @@
+{
+  "probe": "particle-exit-callback",
+  "case": "stop-parent",
+  "fps": 50
+}

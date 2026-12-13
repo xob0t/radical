@@ -1,0 +1,5 @@
+{
+  "probe": "particle-exit-callback",
+  "case": "dual",
+  "fps": 50
+}

@@ -35,11 +35,14 @@ using ModuleRef = Il2CppObject*;
 ParticleSystem* sys(intptr_t self) { return object_cast<ParticleSystem>(self); }
 ParticleSystem* sys(const ModuleRef* m) { return m && *m ? sys(managed::cached_ptr(*m)) : nullptr; }
 
+ParticleSystem* prepare_write(ParticleSystem* ps) {
+    if (ps && !ps->deactivation_depth) reconcile(ps);
+    return ps;
+}
+
 template <class T>
 ParticleSystem* for_write(T self) {
-    ParticleSystem* ps = sys(self);
-    if (ps) reconcile(ps);
-    return ps;
+    return prepare_write(sys(self));
 }
 
 // UnityEngine.ParticleSystem.MinMaxCurveBlittable.
@@ -226,7 +229,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_proceduralSimulationSupported_Inj
 RADICAL_ICALL("UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Boolean)", void, ps_play,
               (intptr_t self, bool with_children)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         play(ps);
     }
 }
@@ -234,7 +237,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Bo
 RADICAL_ICALL("UnityEngine.ParticleSystem::Stop_Injected(System.IntPtr,System.Boolean,UnityEngine.ParticleSystemStopBehavior)",
               void, ps_stop, (intptr_t self, bool with_children, int32_t behavior)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         stop(ps, behavior);
     }
 }
@@ -242,7 +245,9 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Stop_Injected(System.IntPtr,System.Bo
 RADICAL_ICALL("UnityEngine.ParticleSystem::Pause_Injected(System.IntPtr,System.Boolean)", void, ps_pause,
               (intptr_t self, bool with_children)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
+        // Pause still latches after this component has stopped, even with no remaining particles.
+        if (ps->deactivation_depth && !ps->was_active) ps->playing = true;
         pause(ps);
     }
 }
@@ -265,14 +270,15 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System
 RADICAL_ICALL("UnityEngine.ParticleSystem::Simulate_Injected(System.IntPtr,System.Single,System.Boolean,System.Boolean,System.Boolean)",
               void, ps_simulate, (intptr_t self, float t, bool with_children, bool restart, bool fixed_time_step)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         simulate(ps, t, restart, fixed_time_step);
     }
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::Emit_Internal_Injected(System.IntPtr,System.Int32)", void, ps_emit,
               (intptr_t self, int32_t count)) {
-    if (ParticleSystem* ps = for_write(self)) emit(ps, count);
+    // The GameObject is already inactive even if this system has not yet reached its stop.
+    if (ParticleSystem* ps = for_write(self); ps && !ps->deactivation_depth) emit(ps, count);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",

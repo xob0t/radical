@@ -2229,6 +2229,12 @@ struct ParticleEntry {
     particles::ParticleSystem* ps;
     int32_t id;
     uint32_t node;
+
+    particles::ParticleSystem* resolve(uint64_t epoch) const {
+        if (!ps) return nullptr;
+        if (graveyard_flush_epoch() != epoch) return fast_object_cast<particles::ParticleSystem>(find_object(id));
+        return ps->is_destroyed() ? nullptr : ps;
+    }
 };
 
 struct MbEntry {
@@ -2248,6 +2254,9 @@ struct HierarchyActivityScratch {
     std::vector<MbEntry> mbs;
     std::vector<ParticleEntry> particle_systems;
     uint32_t disable_order = 0;
+    // Number of preceding particle stops, then original position in the same contiguous batch.
+    using ExitStep = std::pair<size_t, const physics2d::Event*>;
+    std::vector<ExitStep> exit_steps;
     std::vector<DirectorEntry> directors;
 
     void clear() {
@@ -2255,6 +2264,7 @@ struct HierarchyActivityScratch {
         mbs.clear();
         particle_systems.clear();
         disable_order = 0;
+        exit_steps.clear();
         directors.clear();
     }
 };
@@ -2406,44 +2416,66 @@ bool precedes_exit(const particles::ParticleSystem* ps, const physics2d::Event& 
     return false;
 }
 
-// A synchronous Exit observes the native components deactivated so far. Only mixed hierarchies with
-// actual Exits need this work. Keep physics' delivery order and finish the other systems before OnDisable.
-void deactivate_colliders(GameObject* root, HierarchyActivityScratch& sc) {
+// Plan before invoking scripts. The original contact order is the tie breaker, so only Exits separated
+// by a particle stop can change places. In particular, a trigger may follow a solid on the same object.
+void deactivate_colliders(GameObject* root, HierarchyActivityScratch& sc, uint64_t epoch) {
     if (sc.particle_systems.empty()) return physics2d::colliders_leaving(root, false);
-    auto advance = [&sc](const physics2d::Event& e, const GameObject* a, const GameObject* b) {
-        uint32_t first = UINT32_MAX;
-        for (const GoEntry& g : sc.tree) {
-            if (g.disable_order && (g.go == a || g.go == b)) first = std::min(first, g.disable_order);
+    auto schedule = [&](const std::vector<physics2d::Event>& exits, physics2d::EventSink send) {
+        auto order = [&sc](const ParticleEntry& p) {
+            return p.node == UINT32_MAX ? UINT32_MAX : sc.tree[p.node].disable_order;
+        };
+        auto earlier = [&order](const ParticleEntry& a, const ParticleEntry& b) { return order(a) < order(b); };
+        auto& systems = sc.particle_systems;
+        if (!std::is_sorted(systems.begin(), systems.end(), earlier))
+            std::stable_sort(systems.begin(), systems.end(), earlier);
+        auto end = std::find_if(systems.begin(), systems.end(), [](const ParticleEntry& p) { return p.node == UINT32_MAX; });
+
+        HierarchyActivityScratch::ExitStep single;
+        if (exits.size() > 1) sc.exit_steps.resize(exits.size());
+        auto* steps = exits.size() == 1 ? &single : sc.exit_steps.data();
+        for (size_t i = 0; i < exits.size(); ++i) {
+            const physics2d::Event& e = exits[i];
+            const auto* a = fast_object_cast<physics2d::Collider2D>(find_object(e.collider_a));
+            const auto* b = fast_object_cast<physics2d::Collider2D>(find_object(e.collider_b));
+            uint32_t first = UINT32_MAX;
+            for (const GoEntry& g : sc.tree) {
+                if (g.disable_order && ((a && g.go == a->game_object) || (b && g.go == b->game_object)))
+                    first = std::min(first, g.disable_order);
+            }
+            auto cut = std::lower_bound(systems.begin(), end, first,
+                                        [&](const ParticleEntry& p, uint32_t key) { return order(p) < key; });
+            while (cut != end && order(*cut) == first && precedes_exit(cut->ps, e)) ++cut;
+            steps[i] = {size_t(cut - systems.begin()), &e};
         }
-        if (first == UINT32_MAX) return;
-        for (ParticleEntry& p : sc.particle_systems) {
-            if (!p.ps || p.node == UINT32_MAX) continue;
-            const uint32_t order = sc.tree[p.node].disable_order;
-            if (order > first || find_object(p.id) != p.ps || p.ps->is_destroyed()) continue;
-            if (order == first && !precedes_exit(p.ps, e)) continue;
-            particles::reconcile(p.ps);
-            p.ps = nullptr;
+        if (exits.size() > 1) std::sort(steps, steps + exits.size());
+
+        // Mutations from callbacks must not stop a system ahead of this transition. Resolve by ID after
+        // a native graveyard flush, even if the caller's root was destroyed and a child survived elsewhere.
+        for (auto it = systems.begin(); it != end; ++it) ++it->ps->deactivation_depth;
+        size_t next = 0;
+        for (auto it = systems.begin(); it != end; ++it) {
+            while (next < exits.size() && steps[next].first == size_t(it - systems.begin())) send(*steps[next++].second);
+            if (auto* ps = it->resolve(epoch)) particles::reconcile(ps);
+        }
+        while (next < exits.size()) send(*steps[next++].second);
+        for (auto it = systems.begin(); it != end; ++it) {
+            if (auto* ps = it->resolve(epoch)) --ps->deactivation_depth;
+            it->ps = nullptr;  // already reconciled
         }
     };
-    const uint64_t epoch = graveyard_flush_epoch();
-    physics2d::colliders_leaving(root, false, advance);
-    if (graveyard_flush_epoch() != epoch) {
-        for (ParticleEntry& p : sc.particle_systems)
-            if (p.ps && find_object(p.id) != p.ps) p.ps = nullptr;
-    }
+    physics2d::colliders_leaving(root, false, schedule);
 }
 
 void reset_inactive_directors_in_subtree(GameObject* root);
 
 void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activating, HierarchyActivityScratch& sc,
-                                   bool has_directors) {
+                                   bool has_directors, uint64_t epoch0) {
     // Particle systems play on activation (Play On Awake) and stop and clear on deactivation, before scripts'
     // OnEnable and OnDisable see them.
     for (const ParticleEntry& p : sc.particle_systems) {
-        if (p.ps && !p.ps->is_destroyed()) particles::reconcile(p.ps);
+        if (auto* ps = p.resolve(epoch0)) particles::reconcile(ps);
     }
     const uint64_t director_gen_before = class_generation(ClassID::PlayableDirector);
-    const uint64_t epoch0 = graveyard_flush_epoch();
 
     if (activating) {
         // Activation pass: scripts that transitioned inactive -> active, in execution order.
@@ -2555,13 +2587,14 @@ void set_active(GameObject* go, bool active, bool from_animator) {
                                       has_inactive_subtree_director(go), sc, has_physics2d, has_directors);
     if (has_physics2d) physics2d::mark_dirty(go);
     const int32_t root_id = go->instance_id;
+    const uint64_t epoch0 = graveyard_flush_epoch();
     go->set_active_self(active, from_animator);
     // Its colliders' contacts end now, their Exits before the scripts' OnDisable (Unity: in component order).
     if (has_physics2d && !active) {
-        deactivate_colliders(go, sc);
+        deactivate_colliders(go, sc, epoch0);
         if (!live_game_object(root_id)) return;
     }
-    dispatch_hierarchy_transition(go, root_id, active, sc, has_directors);
+    dispatch_hierarchy_transition(go, root_id, active, sc, has_directors, epoch0);
 }
 
 void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) {
@@ -2579,6 +2612,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
     const int32_t root_id = go->instance_id;
     const uint64_t epoch0 = graveyard_flush_epoch();
     auto* rt = fast_object_cast<RectTransform>(t);
+    const int32_t rt_id = rt ? rt->instance_id : 0;
     const Rect rect_before = rt ? rt->rect() : Rect{0, 0, 0, 0};
     if (activity_may_change) {
         ActivityScratchScope scratch_scope;
@@ -2588,8 +2622,8 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         collect_active_changing_hierarchy(go, true, new_parent_active, particles::has_unreconciled(),
                                           has_inactive_subtree_director(go), sc, has_physics2d, has_directors);
         t->set_parent(new_parent, world_position_stays);
-        if (has_physics2d && !new_parent_active) deactivate_colliders(go, sc);
-        dispatch_hierarchy_transition(go, root_id, new_parent_active, sc, has_directors);
+        if (has_physics2d && !new_parent_active) deactivate_colliders(go, sc, epoch0);
+        dispatch_hierarchy_transition(go, root_id, new_parent_active, sc, has_directors, epoch0);
     } else {
         t->set_parent(new_parent, world_position_stays);
         // Even when activeInHierarchy did not change (e.g. fresh Instantiate then SetParent onto an
@@ -2599,6 +2633,7 @@ void set_parent(Transform* t, Transform* new_parent, bool world_position_stays) 
         reset_inactive_directors_in_subtree(go);
     }
     // A new parent can change a stretched RectTransform's size: OnRectTransformDimensionsChange, as from a setter.
+    if (rt && graveyard_flush_epoch() != epoch0) rt = fast_object_cast<RectTransform>(find_object(rt_id));
     if (rt && !rt->is_destroyed()) render::rect_transform_resized(rt, rect_before);
     // uGUI's Selectable recomputes its CanvasGroups here, Graphic and LayoutGroup re-dirty themselves.
     if (GameObject* moved = resolve_go_fast(go, root_id, epoch0)) send_hierarchy_message(moved, "OnTransformParentChanged");

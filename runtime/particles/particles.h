@@ -485,6 +485,7 @@ public:
     bool needs_prewarm = false;  // deferred from play() to the first update() so pooled objects can move first
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
+    uint8_t deactivation_depth = 0;  // the activity transition owns reconciliation during synchronous callbacks
     bool stop_pending = false;   // stopAction to run when the last particle dies
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
