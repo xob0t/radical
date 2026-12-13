@@ -363,6 +363,8 @@ int main() {
         expect(bosses.size() == 1 && bosses[0] == b && player::find_game_object_with_tag("Boss") == b,
                "re-tagging inserts into new tag bucket");
         b->set_tag("Untagged");
+        expect(b->tag_index_slot_for_test() == ~uint32_t(0),
+               "removing sole/tail element resets tag_index_slot_ to ~0u");
         expect(player::game_objects_with_tag("Boss").empty() && player::find_game_object_with_tag("Boss") == nullptr,
                "re-tagging to Untagged removes from non-zero tag bucket");
         std::vector<GameObject*> untagged = player::game_objects_with_tag("Untagged");

@@ -564,6 +564,7 @@ public:
     bool has_activity_observer(uint8_t mask) const { return (activity_observer_mask_ & mask) != 0; }
     void mark_ui_observed() { activity_observer_mask_ |= kObserverUi; }
     void apply_active_in_hierarchy(bool v);
+    uint32_t tag_index_slot_for_test() const noexcept { return tag_index_slot_; }
 
 private:
     friend class Object;

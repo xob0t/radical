@@ -1310,8 +1310,10 @@ void remove_from_tag_bucket_locked(GameObject* go) noexcept {
     std::vector<Object*>& b = g_tag_buckets[tid];
     if (idx >= b.size() || b[idx] != go) return;
     Object* last = b.back();
-    b[idx] = last;
-    static_cast<GameObject*>(last)->tag_index_slot_ = idx;
+    if (last != go) {
+        b[idx] = last;
+        static_cast<GameObject*>(last)->tag_index_slot_ = idx;
+    }
     b.pop_back();
 }
 
@@ -1935,6 +1937,7 @@ ObjectTableMemory object_table_memory() {
     m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
     m.live.add(g_live.slots.capacity() * sizeof(Object*));
     for (auto& c : g_classes) m.classes.add(c.second.capacity() * sizeof(Object*));
+    m.classes.add(g_tag_buckets.capacity() * sizeof(std::vector<Object*>));
     for (const auto& b : g_tag_buckets) m.classes.add(b.capacity() * sizeof(Object*));
     m.moved_count = g_persistent_pages.live_count + g_recycled_pages.live_count + g_moved.size();
     g_persistent_pages.add_memory(m.moved);
