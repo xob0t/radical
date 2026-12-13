@@ -519,15 +519,15 @@ struct ParticleFrustum {
                 const float n = cam->near_clip;
                 const float fc = cam->far_clip;
                 if (std::isfinite(s) && s != 0.0f && std::isfinite(aspect) && aspect != 0.0f &&
-                    std::isfinite(n) && std::isfinite(fc) && n != fc && std::isfinite(pos.x) &&
-                    std::isfinite(pos.y) && std::isfinite(pos.z)) {
+                    std::isfinite(n) && std::isfinite(fc) && n != fc && std::isfinite(fc - n) &&
+                    std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z)) {
                     const float hw = std::fabs(s * aspect);
                     const float hh = std::fabs(s);
                     const float x0 = pos.x - hw, x1 = pos.x + hw;
                     const float y0 = pos.y - hh, y1 = pos.y + hh;
                     const float z0 = pos.z + n, z1 = pos.z + fc;
-                    if (std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1) &&
-                        std::isfinite(z0) && std::isfinite(z1)) {
+                    if (hw > 0.0f && hh > 0.0f && std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) &&
+                        std::isfinite(y1) && std::isfinite(z0) && std::isfinite(z1)) {
                         f.valid = true;
                         f.ortho_axis_aligned = true;
                         f.min_x = x0;
@@ -551,8 +551,8 @@ struct ParticleFrustum {
 
         // Check axis-aligned orthographic VP before normalizing 6 planes (planes[] are unread when ortho_axis_aligned).
         if (r3[0] == 0.0f && r3[1] == 0.0f && r3[2] == 0.0f && r3[3] == 1.0f && r0[1] == 0.0f && r0[2] == 0.0f &&
-            r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f && r0[0] != 0.0f && r1[1] != 0.0f &&
-            r2[2] != 0.0f) {
+            r1[0] == 0.0f && r1[2] == 0.0f && r2[0] == 0.0f && r2[1] == 0.0f && std::isfinite(r0[0]) &&
+            std::isfinite(r1[1]) && std::isfinite(r2[2]) && r0[0] != 0.0f && r1[1] != 0.0f && r2[2] != 0.0f) {
             const float x0 = (-1.0f - r0[3]) / r0[0], x1 = (1.0f - r0[3]) / r0[0];
             const float y0 = (-1.0f - r1[3]) / r1[1], y1 = (1.0f - r1[3]) / r1[1];
             const float z0 = (-1.0f - r2[3]) / r2[2], z1 = (1.0f - r2[3]) / r2[2];
@@ -579,11 +579,12 @@ struct ParticleFrustum {
                 return {};
             }
             const float inv = 1.0f / std::sqrt(len2);
-            if (!std::isfinite(inv)) {
+            const float dn = d * inv;
+            if (!std::isfinite(inv) || !std::isfinite(dn)) {
                 ok = false;
                 return {};
             }
-            return {a * inv, b * inv, c * inv, d * inv};
+            return {a * inv, b * inv, c * inv, dn};
         };
         bool ok = true;
         f.planes[0] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3], ok);
@@ -639,7 +640,7 @@ struct CachedCameraView {
     float far_clip = 0.0f;
     float raw_aspect = 0.0f;
     Rect rect{0, 0, 0, 0};
-    const Object* target_tex = nullptr;
+    bool to_texture = false;
     int target_w = 0;
     int target_h = 0;
     bool phys = false;
@@ -665,7 +666,8 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
         (cur_cam->target_texture && !cur_cam->target_texture->is_destroyed()) ? cur_cam->target_texture : nullptr;
     const render::RenderTexture* rt =
         (ttex && ttex->class_id == ClassID::RenderTexture) ? static_cast<const render::RenderTexture*>(ttex) : nullptr;
-    if (rt && rt->width > 0 && rt->height > 0) {
+    const bool to_texture = (rt != nullptr);
+    if (rt) {
         tw = rt->width;
         th = rt->height;
     } else if (gfx::Device* dev = gfx::existing_device()) {
@@ -677,7 +679,7 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
         c.valid && c.cam == cur_cam && c.cam_id == cur_cam->instance_id && c.cam_t == t && c.cull_on == cull_on &&
         c.ortho == cur_cam->orthographic && c.ortho_size == cur_cam->orthographic_size &&
         c.fov == cur_cam->field_of_view && c.near_clip == cur_cam->near_clip && c.far_clip == cur_cam->far_clip &&
-        c.raw_aspect == cur_cam->aspect && c.target_tex == ttex && c.target_w == tw && c.target_h == th &&
+        c.raw_aspect == cur_cam->aspect && c.to_texture == to_texture && c.target_w == tw && c.target_h == th &&
         c.rect.x == cur_cam->rect.x && c.rect.y == cur_cam->rect.y && c.rect.width == cur_cam->rect.width &&
         c.rect.height == cur_cam->rect.height && c.phys == cur_cam->use_physical_properties &&
         c.lens_shift.x == cur_cam->lens_shift.x && c.lens_shift.y == cur_cam->lens_shift.y;
@@ -688,7 +690,7 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
     if (params_match) {
         if (!t || c.tgen == cur_tgen || (!t->parent && t->transform_version == c.cam_t_ver)) {
             c.tgen = cur_tgen;
-            ++g_cull_stats.frustum_cache_hits;
+            if (cull_on) ++g_cull_stats.frustum_cache_hits;
             out_basis = c.basis;
             out_frustum = c.frustum;
             return;
@@ -700,7 +702,7 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
             rot.y == c.cam_rot.y && rot.z == c.cam_rot.z && rot.w == c.cam_rot.w) {
             c.tgen = cur_tgen;
             c.cam_t_ver = t->transform_version;
-            ++g_cull_stats.frustum_cache_hits;
+            if (cull_on) ++g_cull_stats.frustum_cache_hits;
             out_basis = c.basis;
             out_frustum = c.frustum;
             return;
@@ -724,7 +726,7 @@ void resolve_camera_view(const Camera* cur_cam, CameraBasis& out_basis, Particle
     c.far_clip = cur_cam->far_clip;
     c.raw_aspect = cur_cam->aspect;
     c.rect = cur_cam->rect;
-    c.target_tex = ttex;
+    c.to_texture = to_texture;
     c.target_w = tw;
     c.target_h = th;
     c.phys = cur_cam->use_physical_properties;

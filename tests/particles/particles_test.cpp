@@ -3182,9 +3182,20 @@ int main() {
                        "changing orthographic_size invalidates per-camera frustum cache immediately");
                 cam1->orthographic_size = 5.0f;
 
+                // Translating the same camera invalidates cached frustum without resetting stats.
+                cam1_go->transform()->set_local_position({25.0f, 0, -10});
+                render::end_transient_ring_frame_for_test();
+                dev.draws.clear();
+                render::render_camera_scene(cam1);
+                const ParticleCullStats cs_moved = particle_cull_stats();
+                expect(cs_moved.frustum_rebuilds == 3u && cs_moved.frustum_ortho_fast == 3u &&
+                           dev.draws.size() == 1u && dev.draws[0].index_count == 6u,
+                       "translating same camera invalidates per-camera frustum cache immediately");
+                cam1_go->transform()->set_local_position({0, 0, -10});
+
                 // Rotated 45 deg around Z orthographic camera: falls back cleanly to 6-plane path (not ortho_fast)
-                // and keeps a particle at (6, 0, 0) (rotated into diamond corner sqrt(2)*5 = 7.07 -> visible!)
-                // while culling one at (12, 0, 0).
+                // without calling reset_particle_cull_stats() first, and keeps a particle at (6, 0, 0)
+                // (rotated into diamond corner sqrt(2)*5 = 7.07 -> visible!) while culling one at (12, 0, 0).
                 const float half45 = 0.38268343f;  // sin(22.5 deg)
                 const float cos45h = 0.92387953f;  // cos(22.5 deg)
                 cam1_go->transform()->local_rotation = {0, 0, half45, cos45h};
@@ -3196,13 +3207,12 @@ int main() {
                 sync_nonempty(ps_fc);
                 sync_nonempty(ps_fc2);
                 render::end_transient_ring_frame_for_test();
-                reset_particle_cull_stats();
                 dev.draws.clear();
                 render::render_camera_scene(cam1);
                 const ParticleCullStats cs_rot = particle_cull_stats();
-                expect(dev.draws.size() == 1 && dev.draws[0].index_count == 6u && cs_rot.frustum_rebuilds == 1u &&
-                           cs_rot.frustum_ortho_fast == 0u && cs_rot.culled == 1u,
-                       "rotated ortho camera falls through to 6-plane frustum path and culls accurately");
+                expect(dev.draws.size() == 1 && dev.draws[0].index_count == 6u && cs_rot.frustum_rebuilds == 4u &&
+                           cs_rot.frustum_ortho_fast == 3u && cs_rot.culled == cs_moved.culled + 1u,
+                       "rotated ortho camera invalidates cache, falls through to 6-plane frustum path, and culls accurately");
                 cam1_go->transform()->local_rotation = {0, 0, 0, 1};
                 cam1_go->transform()->mark_transform_changed();
 
