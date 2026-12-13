@@ -56,6 +56,8 @@
 //     clear_saves 1           empty the game's resolved save folder (<save_root>/<product>, or ux0:data/radical/<product>
 //                             when unsandboxed) before the game starts; only that folder, never another game's. It logs
 //                             "saves cleared: <folder> ..." or fails the run.
+//     arg <value>             append one command-line argument to Environment.GetCommandLineArgs (test runs only,
+//                             read from run.txt, never from app0:radical-game.txt).
 //     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
 //                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables (RADICAL_VITA_SCREEN=off,
@@ -203,6 +205,7 @@ struct Config {
     bool clear_saves = false;
     std::string save_root;
     std::vector<std::string> env;
+    std::vector<std::string> args;
 };
 
 Config g_config;
@@ -216,17 +219,37 @@ std::string trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+bool read_full_line(std::FILE* f, std::string& out) {
+    out.clear();
+    char buf[1024];
+    bool any = false;
+    while (std::fgets(buf, sizeof buf, f)) {
+        any = true;
+        out.append(buf);
+        if (!out.empty() && out.back() == '\n') break;
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return any;
+}
+
 // "key value" lines into the config; returns false if the file isn't there. Errors go to the emulator's log, since
 // the log file can't be opened before the config names its folder.
 bool read_config(const char* path, Config& c, bool is_run_txt = false) {
     std::FILE* f = std::fopen(path, "r");
     if (!f) return false;
-    char line[1024];
-    while (std::fgets(line, sizeof line, f)) {
-        std::string l = trim(line);
-        if (l.empty() || l[0] == '#') continue;
-        size_t sp = l.find_first_of(" \t");
-        std::string key = l.substr(0, sp), value = sp == std::string::npos ? std::string() : trim(l.substr(sp));
+    std::string raw_line;
+    while (read_full_line(f, raw_line)) {
+        size_t start = raw_line.find_first_not_of(" \t");
+        if (start == std::string::npos || raw_line[start] == '#') continue;
+        size_t sp = raw_line.find_first_of(" \t", start);
+        std::string key = raw_line.substr(start, sp == std::string::npos ? std::string::npos : sp - start);
+        if (is_run_txt && key == "arg") {
+            // Preserve leading, interior, and trailing spaces inside the argument value: run.txt writes
+            // literally "arg <value>\n", so strip only the single separator after "arg".
+            c.args.push_back(sp == std::string::npos ? std::string() : raw_line.substr(sp + 1));
+            continue;
+        }
+        std::string value = sp == std::string::npos ? std::string() : trim(raw_line.substr(sp));
         if (key == "title_id") c.title_id = value;
         else if (key == "title") c.title = value;
         else if (key == "short_title") c.short_title = value;
@@ -1463,6 +1486,7 @@ int run_game() {
     }
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    for (const std::string& a : g_config.args) RLOG("host", "arg %s", a.c_str());
     {
         const uintptr_t self_pc = reinterpret_cast<uintptr_t>(&run_game) & ~uintptr_t(1);
         SceUID modules[64];
@@ -1605,8 +1629,11 @@ int run_game() {
     if (!il2cpp::load(radical_il2cpp_static_resolve, nullptr)) return 1;
     il2cpp::il2cpp_set_data_dir("app0:/il2cpp_data");
     il2cpp::il2cpp_set_config_dir("app0:/il2cpp_data/etc");
-    const char* game_argv[] = {"app0:/eboot.bin"};
-    il2cpp::il2cpp_set_commandline_arguments(1, game_argv, nullptr);
+    std::vector<const char*> game_argv;
+    game_argv.reserve(1 + g_config.args.size());
+    game_argv.push_back("app0:/eboot.bin");
+    for (const std::string& a : g_config.args) game_argv.push_back(a.c_str());
+    il2cpp::il2cpp_set_commandline_arguments(int(game_argv.size()), game_argv.data(), nullptr);
 
     icalls::set_phase("il2cpp_init");
     t0 = platform::now();

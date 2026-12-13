@@ -1427,6 +1427,10 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     if getattr(a, "screen", "off") == "off":
         lines.append(f"env {SCREEN_OFF_ENV}")  # before --env, so an --env RADICAL_VITA_SCREEN=on wins
     lines += [f"env {e}" for e in a.env]
+    for ga in getattr(a, "arg", ()) or ():
+        if "\n" in ga or "\r" in ga:
+            raise ValueError("--arg cannot contain newlines")
+        lines.append(f"arg {ga}")
     own_pack_sha = any(e.startswith("RADICAL_TEXTURE_PACK_SHA256=") for e in a.env)
     if pack_digest is not None and not own_pack_sha:
         lines.append(f"env RADICAL_TEXTURE_PACK_SHA256={pack_digest}")
@@ -1538,6 +1542,12 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
     return (1 if why else 0), why, metrics
 
 
+def _validate_arg_list(args_list, flag="--arg"):
+    for v in args_list or ():
+        if "\n" in v or "\r" in v:
+            sys.exit(f"{flag}: {v!r} cannot contain newlines")
+
+
 def _validate_game_prereqs(c, meta, env_list, input_path=None):
     """Validates local inputs, effective data/texture/shader paths (from radical-game.txt + env overrides),
     staged data existence, and optional texture_pack manifest BEFORE deploy/empty."""
@@ -1614,6 +1624,7 @@ def run_game(c, a):
         real_saves=bool(getattr(a, "real_saves", False)),
         clear_real_saves=bool(getattr(a, "clear_real_saves", False)),
     )
+    _validate_arg_list(getattr(a, "arg", None))
     inputs, pack_digest = _validate_game_prereqs(c, meta, a.env, a.input)
     backup_info = backup_real_saves(
         c,
@@ -1827,7 +1838,7 @@ def _run_ab_on_console(c, meta, a, schedule, host_out, lock_wait_s=0.0, verified
         pack_digest = pack_digest_a if state == "A" else pack_digest_b
         run_args = argparse.Namespace(
             vpk=a.vpk, out=str(host_out), frames=a.frames, seconds=a.seconds,
-            env=state_env, input=a.input,
+            env=state_env, arg=list(getattr(a, "arg", ()) or ()), input=a.input,
             system_language=getattr(a, "system_language", DEFAULT_SYSTEM_LANGUAGE),
             no_system_language=bool(getattr(a, "no_system_language", False)),
             clear_saves=a.clear_saves, real_saves=real_saves,
@@ -2449,6 +2460,9 @@ def main(argv=None):
     g = sub.add_parser("game")
     g.add_argument("--frames", type=int)
     g.add_argument("--env", action="append", default=[])
+    g.add_argument("--arg", action="append", default=[],
+                   help="append one command-line argument to Environment.GetCommandLineArgs via run.txt "
+                        "(use --arg=-flag for values starting with '-')")
     g.add_argument("--input")
     g.add_argument("--calls", help="a RADICAL_TEST_CALLS file, put beside run.txt (needs a --vita-test-controls VPK; "
                    "saves go to the harness's sandbox)")
@@ -2480,6 +2494,9 @@ def main(argv=None):
     ab.add_argument("--env", action="append", default=[], help="shared env applied to both A and B")
     ab.add_argument("--env-a", action="append", default=[], help="env override for state A")
     ab.add_argument("--env-b", action="append", default=[], help="env override for state B")
+    ab.add_argument("--arg", action="append", default=[],
+                    help="append one command-line argument to Environment.GetCommandLineArgs via run.txt "
+                         "(use --arg=-flag for values starting with '-')")
     ab.add_argument("--label-a", default="A")
     ab.add_argument("--label-b", default="B")
     ab.add_argument("--input")
@@ -2545,6 +2562,7 @@ def main(argv=None):
     _validate_env_list(getattr(a, "env", []), "--env")
     _validate_env_list(getattr(a, "env_a", []), "--env-a")
     _validate_env_list(getattr(a, "env_b", []), "--env-b")
+    _validate_arg_list(getattr(a, "arg", None), "--arg")
     if a.what in ("game", "ab"):
         try:
             resolve_system_language([], a.system_language, a.no_system_language)

@@ -166,6 +166,17 @@ bool priming() {
     return on;
 }
 
+// RADICAL_AUDIO_PRELOAD=0 disables eager AudioClip m_PreloadAudioData at scene load so clips load lazily on first Play.
+bool preload_audio_enabled() {
+    return env_switch("RADICAL_AUDIO_PRELOAD", true);
+}
+
+// RADICAL_AUDIO_KEEP_COMPRESSED=1 keeps DecompressOnLoad AudioClips in their compressed format (CompressedInMemory)
+// instead of expanding them to PCM16 on load, cutting C-heap audio memory on constrained targets like the PS Vita.
+bool keep_compressed_audio() {
+    return env_switch("RADICAL_AUDIO_KEEP_COMPRESSED", false);
+}
+
 // RADICAL_AUDIO_ASYNC_FSB5=0 restores synchronous main-thread reads for non-streaming CreateFsb5Clip() (comparisons).
 bool async_fsb5_enabled() {
     return env_switch("RADICAL_AUDIO_ASYNC_FSB5", true);
@@ -706,7 +717,8 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
         g_clips[clip] = audio;
         return audio;
     }
-    const LoadType load_type = LoadType(clip->load_type);
+    LoadType load_type = LoadType(clip->load_type);
+    if (load_type == LoadType::DecompressOnLoad && keep_compressed_audio()) load_type = LoadType::CompressedInMemory;
     const std::string path = resource_path(clip->resource.path);
     const uint64_t offset = clip->resource.offset, size = clip->resource.size;
     // Map Unity's AudioCompressionFormat + bits_per_sample when known (0 = PCM, 1 = Vorbis, 2 = ADPCM).
@@ -903,7 +915,7 @@ void update_frame(float delta_time, float unscaled_delta_time) {
 // first audio call. A background clip loaded before the engine waits for it: then the loader reads it,
 // or in a frame-driven run the engine's start does.
 void clip_loaded(AudioClip* clip) {
-    if (!clip || !clip->preload_audio_data) return;
+    if (!clip || !clip->preload_audio_data || !preload_audio_enabled()) return;
     if (LoadType(clip->load_type) == LoadType::Streaming) {
         if (!priming() || clip->resource.empty()) return;
         if (!g.tried) g_background_primes.push_back(clip);

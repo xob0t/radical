@@ -16,6 +16,10 @@
 //                                         its own threads. The au_ columns still count the reads and opens.
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
+//   RADICAL_AUDIO_PRELOAD=0      disable eager AudioClip m_PreloadAudioData at scene load (clips load lazily on Play)
+//   RADICAL_AUDIO_KEEP_COMPRESSED=1  keep DecompressOnLoad AudioClips compressed in memory (CompressedInMemory)
+//                                    instead of expanding to PCM16 on load; keeps the decode-once PCM cache active
+//                                    unless RADICAL_AUDIO_DECODE_CACHE=0 is also set
 //   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
 //   RADICAL_AUDIO_STARTS=1       log each voice's delay to its first sample at shutdown (the summary is
 //                                always logged)
