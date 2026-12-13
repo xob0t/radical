@@ -147,6 +147,29 @@ with tempfile.TemporaryDirectory() as tmp:
     expect(res["status"] == "DIFF" and res["first"] == 2 and any(n.startswith("run3:") for n in res["notes"])
            and "6017/6017/6461" in str(res["death"]), f"a moved run is a DIFF from its first differing frame: {res}")
 
+    # A route's expect: a run whose traces lack an expected line fails, even when both sides are identical.
+    def play(*lines):
+        return {"rc": 0, "log_lines": 10, "exceptions": 0, "traces": list(lines), "death": None,
+                "state": [(0, "aa")], "shots": {}}
+    done = play("PLAY end Level 4-2 forced", "PLAY done levels=34 frame=33847")
+    stuck = play("PLAY end Level 4-1 forced")
+    route = {"expect": ["PLAY done levels=34"]}
+    res = gate.compare(done, done, route)
+    expect(res["status"] == "PASS", f"both sides reaching the expected line pass: {res}")
+    res = gate.compare(stuck, stuck, route)
+    expect(res["status"] == "FAIL" and any("base lacks expected" in n for n in res["notes"])
+           and any("candidate lacks expected" in n for n in res["notes"]),
+           f"two identical runs that miss the expected line fail: {res}")
+    res = gate.compare(done, stuck, route)
+    expect(res["status"] == "FAIL" and not any(n.startswith("base lacks") for n in res["notes"]),
+           f"a candidate that stops early fails: {res}")
+    res = gate.replay_result({("g", "r", f"run{i}"): stuck for i in (1, 2, 3)}, "g", "r", route, 3)
+    expect(res["status"] == "FAIL" and any(n.startswith("run1 lacks expected") for n in res["notes"]),
+           f"--replay fails runs that agree but miss the expected line: {res}")
+    res = gate.replay_result({("g", "r", "run1"): done, ("g", "r", "run2"): stuck}, "g", "r", route, 2)
+    expect(res["status"] == "FAIL" and any(n.startswith("run2:") and "run2 lacks expected" in n for n in res["notes"]),
+           f"--replay names the run that misses the expected line: {res}")
+
     # The base result cache's key: each field that decides a run's output moves it; the same inputs give the same key.
     rroot = tmp / "routes"
     rroot.mkdir()
@@ -167,6 +190,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     k0 = key()
     expect(key() == k0, "the same inputs give the same base key")
+    expect(key(route={**route, "expect": ["RUB_TRACE done"]}) == k0, "route expect does not change the base key")
     moved = {"exe": key(exe_key="exe2"), "game build": key(game_build="gb2"), "schemas": key(schemas_id="s2"),
              "machine": key(machine="m2"), "frames": key(route={**route, "frames": 101}),
              "shots": key(route={**route, "shots": [51]}), "env": key(entry={**entry, "env": {"RADICAL_FIXED_DT": "1"}}),

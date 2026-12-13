@@ -41,12 +41,32 @@ def missing_evidence(f, route):
     return out
 
 
-def compare(base, cand, route):
-    """PASS / DIFF / FAIL, the first differing frame, and notes, for one route's two runs. FAIL when a run failed or
-    left incomplete evidence (missing_evidence): a PASS means everything the route asks for was there and identical."""
+def validate_expect(expect, where="route"):
+    """Validate a route's `expect` value: None/absent, or a list of non-empty strings.
+
+    Guards against writing a scalar string (which would iterate character-by-character and falsely pass) or an empty
+    substring (which matches every trace line)."""
+    if expect is None:
+        return []
+    if not isinstance(expect, list) or any(not isinstance(e, str) or not e for e in expect):
+        raise ValueError(f"{where}: expect must be a list of non-empty strings, got {expect!r}")
+    return expect
+
+
+def missing_expected(f, route):
+    """The route's `expect` lines that a run's traces lack: each entry must be a substring of one trace line (the
+    lines the game's `traces` prefixes pick). A route that two broken sides play alike still fails on them."""
+    expected = validate_expect(route.get("expect"))
+    return [e for e in expected if not any(e in t for t in f.get("traces", []))]
+
+
+def compare(base, cand, route, sides=("base", "candidate")):
+    """PASS / DIFF / FAIL, the first differing frame, and notes, for one route's two runs. FAIL when a run failed,
+    left incomplete evidence (missing_evidence), or lacks a line in the route's `expect` (missing_expected): a PASS
+    means everything the route asks for was there and identical."""
     notes, firsts = [], []
     status = "PASS"
-    for side, f in (("base", base), ("candidate", cand)):
+    for side, f in zip(sides, (base, cand)):
         if f["rc"] != 0:
             status = "FAIL"
             notes.append(f"{side} exit {f['rc']}")
@@ -57,6 +77,10 @@ def compare(base, cand, route):
         if lost:
             status = "FAIL"
             notes += [f"{side}: {n}" for n in lost]
+        missing = missing_expected(f, route)
+        if missing:
+            status = "FAIL"
+            notes.append(f"{side} lacks expected " + ", ".join(f"'{e}'" for e in missing))
     if base["exceptions"] != cand["exceptions"]:
         notes.append(f"exceptions {base['exceptions']}→{cand['exceptions']}")
     tb, tc = base["traces"], cand["traces"]
@@ -111,12 +135,18 @@ def replay_result(facts, game, name, route, n):
     differing frame, and which runs differ."""
     first = facts[(game, name, "run1")]
     status, firsts, notes, deaths = "PASS", [], [], [first["death"]]
+    missing = missing_expected(first, route)
+    if missing:
+        status = "FAIL"
+        notes.append("run1 lacks expected " + ", ".join(f"'{e}'" for e in missing))
     for i in range(2, n + 1):
-        c = compare(first, facts[(game, name, f"run{i}")], route)
+        c = compare(first, facts[(game, name, f"run{i}")], route, sides=("run1", f"run{i}"))
         deaths.append(c["death"][1])
         if c["status"] != "PASS":
             status = "FAIL" if "FAIL" in (status, c["status"]) else "DIFF"
-            notes.append(f"run{i}: " + "; ".join(n_ for n_ in c["notes"] if not n_.startswith("base death")))
+            rem = [n_ for n_ in c["notes"] if not n_.startswith(("base death", "run1 lacks expected"))]
+            if rem:
+                notes.append(f"run{i}: " + "; ".join(rem))
             if c["first"] is not None:
                 firsts.append(c["first"])
     expect = route.get("death")
@@ -153,6 +183,8 @@ def colab_result(rep, r):
     if r.get("death") and death[0] != r["death"]:
         notes.append(f"base death {death[0]} ≠ baseline {r['death']}")
     notes.append(COLAB_NOTE)
+    if validate_expect(r.get("expect")):
+        notes.append("expect not checked on Colab")
     if status == "PASS" and (bad or not rep.get("traces_identical", True) or death[0] != death[1]):
         status = "DIFF"
     return {"status": status, "first": min(firsts) if firsts else None, "notes": notes, "death": death,
@@ -185,7 +217,7 @@ def report_md(rows, meta):
         death = "" if d == (None, None) else (f"{d[0]}" if d[0] == d[1] else f"{d[0]} → {d[1]}")
         result = f"**{r['status']}**" + (" (reduced)" if r.get("coverage") == COLAB_COVERAGE else "")
         out.append(f"| {r['game']} | {r['route']} | {r['frames']} | {result} | {'' if r['first'] is None else r['first']} | {death} | "
-                   f"{'; '.join(r['notes'])} |")
+                   f"{'; '.join(n.replace('|', '\\|') for n in r['notes'])} |")
     if not rows:
         out[2:4] = ["No game runs."]
     checks = meta.get("checks") or []

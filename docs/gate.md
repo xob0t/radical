@@ -22,7 +22,7 @@ It prints a markdown table, one row per game and route, and writes it with the d
 |---|---|
 | **PASS** | Both runs exited 0, both left everything the route asks for (below), and they are identical: trace lines, state hash, screenshots byte for byte, exception count, death frame. |
 | **DIFF** | Both runs exited 0 and are complete, and they differ. *First diff* is the first frame where anything differs. |
-| **FAIL** | A run didn't exit 0 (or timed out, or wrote no log), or its evidence is incomplete. |
+| **FAIL** | A run didn't exit 0 (or timed out, or wrote no log), its evidence is incomplete, or its traces lack a line the route's `expect` names. |
 
 **Complete evidence.** Every run has `RADICAL_STATE_HASH=1`, so it writes one state record per frame it ran: frames 0
 to the route's `frames` − 1, or, when the game called `Application.Quit`, up to the frame it quit in (the icall
@@ -178,6 +178,13 @@ merge clients the integration owner must enforce the same pause. This local chec
    (`RADICAL_STATE_HASH_DETAIL=<frame>` dumps per-object values). It covers the engine's objects: for a game that
    keeps its state in managed code (T2D), screenshots and exceptions are what count. A route's `death` is the expected baseline death frame:
    when the base side doesn't reach it, the row says so (the baseline in the port's docs is stale, or main moved).
+   A route's `expect` is an absolute check: a list of non-empty substrings that must appear in the run's trace lines
+   (the lines picked by the game's `traces` prefixes; `load_registry` rejects scalar strings, empty entries, or a game
+   with no `traces` prefixes). A/B alone only says the two sides agree, so a route that broke in one PR passes every
+   later gate, both sides stuck alike; with `expect`, each such gate fails it instead (`base lacks expected ...`),
+   until main is fixed. Because an `expect` failure is a `FAIL` rather than a `DIFF`, `batch.py` fails closed and
+   refuses `--accept` without bisecting; enable `expect` in `local.json` only once the current port and engine already
+   satisfy it (otherwise `batch.py --retry` stays blocked on `base lacks expected`).
 
 ### Cached base runs
 
@@ -193,8 +200,8 @@ The key is everything that decides a run's output:
 - the game's runtime: a built GameAssembly's cache key and which of its `staged` files exist, or for a `prebuilt` one
   the sizes and times of its files and staged files;
 - the installed game's build (as in the GameAssembly key), the typetree schemas' contents;
-- the route as registered (`frames`, `shots`, `args`, `shot_dirs`, `calls_allow`; not `tier` or the expected
-  `death`) and the contents of its copied `input` and `calls` files;
+- the route as registered (`frames`, `shots`, `args`, `shot_dirs`, `calls_allow`; not `tier`, the expected
+  `death` or `expect`) and the contents of its copied `input` and `calls` files;
 - the game's `env`, `traces` and `death` prefix;
 - the PC: the OS build and the display drivers, which move screenshots without any file the gate reads changing;
 - the gate's own part: `RUN_CACHE_VERSION` in `gate.py` and the source of `run_route` and `collect` (how a run is
@@ -274,8 +281,8 @@ Any number of agents can run `gate.py` on one PC at the same time:
 
 `--colab` A/Bs the games whose entry has `"colab": true` on Colab, through the Colab tool's `run --ab` (its README is
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
-(`--no-dxvk`), so its rows compare traces, death frames and exit codes only: no state hash, no screenshots, and none
-of a local row's completeness checks. Such a row says `**PASS** (reduced)` and its notes start `reduced coverage`,
+(`--no-dxvk`), so its rows compare traces, death frames and exit codes only: no state hash, no screenshots, none
+of a local row's completeness checks, and `expect` is not checked (`expect not checked on Colab`). Such a row says `**PASS** (reduced)` and its notes start `reduced coverage`,
 and the report's last line counts them: a reduced PASS is weaker evidence than a local one. Its screenshots and state
 hash are never compared with Windows runs, but its traces and death frames can be: a Linux run and a Windows run of the same commit
 play the same, line for line (all fourteen Rubinite win routes, checked for the PR that added `core/det_math.h`). A
@@ -409,7 +416,9 @@ over it; no private details go in this repo):
   `death`: the trace prefix whose first `dead=True` line is the boss's death frame.
 - Routes: `tier` (space-separated `smoke`, `fast`, `full`. Assign one smoke route per game), `input` (`RADICAL_INPUT_SCRIPT`), `calls` (`RADICAL_TEST_CALLS`; the
   allowlist comes from its `RADICAL_TEST_CALLS_ALLOW="..."` comment, or `calls_allow`), `frames`, `shots`
-  (`RADICAL_RENDER_SHOT` frames), `death` (the expected baseline), `args` (passed to the game after `--`; `{out}` is
+  (`RADICAL_RENDER_SHOT` frames), `death` (the expected baseline), `expect` (a list of strings each run's trace
+  lines must contain, each as a substring of one line, or the row FAILs: for a route that plays to a known end, such
+  as `["MYGAME_TRACE done"]`; not checked on Colab), `args` (passed to the game after `--`; `{out}` is
   the run folder) and `shot_dirs` (more folders of PNGs under the run folder, for a game that writes its own shots).
 - `colab`: true when the Colab tool's `run --ab` can run the game.
 - `vita`: the game's Vita code path for the Vita check: `build` (run in the port worktree; `{python}` as above) and
