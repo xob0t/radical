@@ -484,18 +484,29 @@ Each voice of a compressed clip runs its own Vorbis decoder, and on the console 
 a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that plays again is decoded once and kept
 (`ClipAudio::decode_once`, `runtime/audio/clip.h`).
 
-- **What.** A compressed clip whose bytes are all in memory, up to 3 s (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in
-  full on the mixer's loader thread at its second play, into 16-bit samples with full scale at 2.0 (6 dB of headroom,
-  so a decoder's overshoot isn't clipped; the rounding is at -96 dB of full scale). The budget is 6 MiB over all clips
-  (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off), nothing is evicted, and a clip's samples go back to the budget when the
-  clip is freed. Later voices of the clip read those samples; the mixer fills them itself, as it does PCM clips.
-- **Locks.** The samples are published once (set, then a release store of the flag the readers acquire), and the loader
-  reads a fully cached clip's bytes without its lock. A first version took the clip's `data_mutex_` on both sides; on
-  the console 4 of 6 cached runs then ended in `std::terminate`: `std::system_error` 22 (EINVAL) from that lock on the
-  in-memory decoder thread (`radical_audio_mem`), found with the game host's throw-site log (below). pthread-embedded
-  makes a `std::mutex`'s kernel semaphore at its first lock and doesn't check that it was made, so a mutex is only
-  known to work once two threads have met in it; and on PC under AddressSanitizer a stress test of the cache (24
-  sources, 6 clips played, stopped and dropped in real time) found no use after free. The version without the lock hasn't run on a console yet.
+- **What.** A compressed clip (Vorbis or IMA ADPCM) whose bytes are all in memory, up to 3 s
+  (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in full on the mixer's loader thread at its second play, into 16-bit
+  samples with full scale at 2.0 (6 dB of headroom, so a decoder's overshoot isn't clipped; each sample within half a
+  step, 3e-5, of the decoder's float). Later voices of the clip read those samples; the mixer fills them itself, as it
+  does PCM clips. Frame-driven runs (a WAV, a deterministic null mixer) decode at the Play, so their output differs
+  from main's by that rounding after a clip's second play; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
+- **In pieces.** The loader decodes 4096 frames at a time (about 4 ms on the console; a 3 s stereo clip is about 0.14 s
+  in all) and looks at its queues between pieces: a play's read and a full-cache upgrade go first.
+- **Memory.** The budget is 6 MiB (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts every buffer of samples that
+  lives, also one a clip has let go while a voice still reads it. A decode that finds no room lets go of the clips no
+  voice played for 2 s, least recent first; when the C heap is below its reserve (16 MiB), every clip not played in
+  the last second is let go (checked twice a second). A clip let go is decoded again if it plays again.
+- **Locks.** The samples are published under a spinlock that holds no kernel object (`QueueLock`, `core/cond_var.h`),
+  for a pointer copy, and the loader reads a fully cached clip's bytes without the clip's `data_mutex_`. A first
+  version took `data_mutex_` on both sides; on the console 4 of 6 cached runs then ended in `std::terminate`:
+  `std::system_error` 22 (EINVAL) from that lock on the in-memory decoder thread (`radical_audio_mem`), found with the
+  game host's throw-site log (below). vitasdk's `std::mutex` has no destructor, so every mutex locked once and then
+  destroyed leaks its kernel semaphore (made at the first lock, its creation unchecked); a `ClipAudio` holds two, and
+  clips come and go at every scene change, so once the kernel makes no more semaphores, a mutex used for the first
+  time works until two threads meet in it, then throws. The cache made two threads meet in each clip's mutex. The fix
+  for every mutex (a Vita mutex type of Radical's, and a count of the semaphores) is separate work. On PC under
+  AddressSanitizer a stress test of the cache (24 sources, 6 clips played, stopped and dropped in real time) found
+  nothing. The version without the lock hasn't run on a console yet.
 - **Rings.** A compressed clip in memory is decoded 1 s ahead (`RADICAL_AUDIO_MEMORY_BUFFER_MS`), not the 3 s a file's
   stream needs: what a voice cut off early had decoded ahead was 16% of all decoding in PlagueRoot's bench.
 - **Shared setups.** A Vorbis setup header's codebooks are unpacked and their decode tables built once and shared by

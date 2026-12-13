@@ -387,6 +387,8 @@ public:
     static constexpr int kPrimeQuietMs = 50;
     // The streamer and the in-memory worker look again at least this often with nothing to do.
     static constexpr int kWorkerIdleMs = 4;
+    // A decode-once's piece between two looks at the loader's queues: 4096 frames, about 4 ms on the PS Vita.
+    static constexpr int64_t kDecodePieceFrames = 4096;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
     // (tracing). Set before any play, load_clip, or prime_clip.
@@ -598,7 +600,7 @@ private:
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
-    std::vector<std::shared_ptr<const ClipAudio>> decode_queue_;   // Play-requested decodes (ClipAudio::decode_once)
+    std::vector<std::weak_ptr<const ClipAudio>> decode_queue_;     // Play-requested decodes (ClipAudio::begin_decode)
     std::vector<std::weak_ptr<const ClipAudio>> preload_queue_;    // Low-priority creation-time / loadInBackground reads (weak so released clips drop immediately)
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first

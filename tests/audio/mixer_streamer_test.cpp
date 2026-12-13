@@ -1709,9 +1709,26 @@ void test_decode_once_stress() {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     for (Source& s : sources) m.stop(s);
+    m.render(out.data(), cfg.block);
+    m.collect();
+    // A later voice of a clip decoded once reads its samples: its stream is one the mixer fills (not a decoder's).
+    int read_cached = 0, decoded = 0;
+    for (int i = 0; i < kClips; i++) {
+        if (!clips[size_t(i)]->decoded()) continue;
+        decoded++;
+        Source s;
+        s.clip = clips[size_t(i)];
+        m.play(s);
+        wait_for([&] { return s.stream && s.stream->settled(); });
+        if (s.stream && s.stream->opened() && !s.stream->streamer_filled()) read_cached++;
+        m.stop(s);
+        m.render(out.data(), cfg.block);
+        m.collect();
+    }
     const ClipAudio::DecodeCacheFigures f = ClipAudio::decode_cache_figures();
-    check(f.clips > 0 && f.failed == 0, "decode-once stress: %d plays, %u clips decoded once, %u failed", plays, f.clips,
-          f.failed);
+    check(f.clips > 0 && f.failed == 0 && decoded > 0 && read_cached == decoded,
+          "decode-once stress: %d plays, %u clips decoded once, %u failed; %d of the %d decoded clips' next voices read "
+          "the samples", plays, f.clips, f.failed, read_cached, decoded);
     ClipAudio::set_decode_cache(0, 3.0);
 }
 

@@ -18,6 +18,7 @@
 
 #include "audio/decoder.h"
 #include "audio/fsb5.h"
+#include "core/cond_var.h"
 
 namespace radical::audio {
 
@@ -96,26 +97,44 @@ public:
     bool upgrade_read_ahead(const Yield& between_reads = nullptr) const;
 
     // Decoded once (set_decode_cache): a short compressed clip whose bytes are all in memory is decoded in full the
-    // second time it is played, and later opens read those samples instead of running its decoder again. The
-    // samples are the decoder's own floats, so a voice of it sounds the same. True when a play should ask for it
-    // now: the clip is read and fully in memory, compressed, short enough, played before, not decoded or claimed,
-    // and the budget has room for it.
+    // second time it is played, into 16-bit samples (kDecodedScale), and later opens read those samples instead of
+    // running its decoder again: each sample is within half a 16-bit step (3e-5 of full scale) of the decoder's float.
+    // True when a play should ask for it now: the clip is read and fully in memory, Vorbis or IMA ADPCM, short
+    // enough, played before, not decoded or claimed, and not waiting out a retry.
     bool wants_decode() const;
     bool claim_decode() const { return !decode_claimed_.exchange(true, std::memory_order_acq_rel); }
-    // Decodes it in full (any thread but the mixer's): true if its opens now read the decoded samples. On failure,
-    // or without room in the budget, the clip stays as it was and isn't tried again; when the C heap is short
-    // (set_c_heap_probe's reserve), a play a second later asks again.
+    // The decode in pieces, for the loader (any thread but the mixer's): begin_decode charges the budget (evicting
+    // clips idle for kEvictIdleSeconds to make room) and makes the decoder, or gives null (no room, C heap short,
+    // nothing to decode; a later play asks again). step_decode decodes up to `frames` more and is true once the job
+    // is over: then the clip's opens read the samples, or, on a failure, the clip stays as it was.
+    class DecodeJob;
+    struct DecodeJobDelete {
+        void operator()(DecodeJob* job) const;
+    };
+    using DecodeJobPtr = std::unique_ptr<DecodeJob, DecodeJobDelete>;
+    DecodeJobPtr begin_decode() const;
+    static bool step_decode(DecodeJob& job, int64_t frames);
+    // All of it at once (frame-driven runs, tests): true if its opens now read the decoded samples.
     bool decode_once() const;
     bool decoded() const { return decoded_ready_.load(std::memory_order_acquire); }
     // A decoded sample's value: the samples are 16-bit with full scale at 2.0 (6 dB of headroom).
     static constexpr float kDecodedScale = 2.0f / 32768.0f;
     // Bytes of decoded samples over all clips (at most `budget_bytes`), and clips decoded or left out for the budget.
-    // A clip longer than `max_seconds` isn't decoded. A budget of 0 turns it off. Nothing is evicted: a clip's
-    // samples are given back when the clip is freed.
+    // A clip longer than `max_seconds` isn't decoded. A budget of 0 turns it off. The budget counts every buffer of
+    // decoded samples that lives, also one a clip has let go while a voice still reads it.
     static void set_decode_cache(uint64_t budget_bytes, double max_seconds);
+    // Lets the decoded samples of the clips played least recently go, until `need_bytes` are let go, and none played
+    // in the last `idle_seconds`; the clips decode again if played again. Their memory comes back once no voice reads
+    // it. Any thread. The clips let go.
+    static uint64_t evict_decoded(int64_t need_bytes, double idle_seconds);
+    // When the C heap is below its reserve (set_c_heap_probe): every decoded clip not played in the last second.
+    static uint64_t evict_decoded_for_heap();
+    static constexpr double kEvictIdleSeconds = 2.0;
+    // The clip was played (the mixer, at each voice): the eviction's order.
+    void note_play() const;
     struct DecodeCacheFigures {
         uint64_t used_bytes = 0, budget_bytes = 0;
-        uint32_t clips = 0, no_room = 0, failed = 0;
+        uint32_t clips = 0, no_room = 0, failed = 0, evicted = 0;
         double seconds = 0;  // the decodes' time
     };
     static DecodeCacheFigures decode_cache_figures();
@@ -138,8 +157,8 @@ public:
     bool fully_cached() const { return ready() && fully_cached_.load(std::memory_order_acquire); }
     // True when the real-time mixer thread can decode it itself without heap allocations or heavy codec
     // work: fully resident PCM (DecompressOnLoad decodes to PCM16 at load, and short streaming PCM clips
-    // whose whole sound fits in HeadBytes read straight from view()). CompressedInMemory or cached Vorbis
-    // decodes on the in-memory worker thread instead.
+    // whose whole sound fits in HeadBytes read straight from view()), or a compressed clip decoded once (its
+    // 16-bit samples). Any other CompressedInMemory or cached Vorbis decodes on the in-memory worker thread.
     bool mixer_decodable() const {
         return decoded() || (fully_cached() && (sound_.codec == Codec::PCM8 || sound_.codec == Codec::PCM16 ||
                                                 sound_.codec == Codec::PCM32 || sound_.codec == Codec::PCMFloat));
@@ -182,6 +201,11 @@ public:
 
 private:
     ClipAudio() = default;
+    void publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) const;
+    bool drop_decoded() const;
+    uint64_t decoded_bytes() const;
+    void decode_heap_short() const;
+    static std::shared_ptr<ClipAudio> make();  // a new clip that knows its own weak_ptr
     // Fills sound_ and data_ from the bank; false and *error on failure.
     bool load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds,
                    const Yield& between_reads, size_t prime_frames, bool* no_room) const;
@@ -214,11 +238,14 @@ private:
     mutable bool primed_ = false;  // written before state_ is Ready (release), read after (acquire)
     mutable std::atomic<bool> open_failed_logged_{false};
     mutable std::atomic<uint32_t> plays_{0};
-    // Decoded once: interleaved 16-bit samples (MemoryBytes, kDecodedScale), set once (no lock) before decoded_ready_'s
-    // release; read only after acquiring it.
+    // Decoded once: interleaved 16-bit samples (kDecodedScale).
+    // decoded_lock_ guards decoded_: a spinlock holding no kernel object (on the PS Vita a std::mutex takes a kernel
+    // semaphore), for a pointer copy or move only.
     mutable std::shared_ptr<Bytes> decoded_;
-    mutable uint64_t decoded_bytes_ = 0;  // charged to the budget until the clip is freed
+    mutable platform::detail::QueueLock decoded_lock_;
     mutable std::atomic<bool> decoded_ready_{false};
+    mutable std::atomic<double> last_play_{0.0};
+    std::weak_ptr<const ClipAudio> weak_self_;  // set at creation, for the decoded clips' list
     mutable std::atomic<bool> decode_claimed_{false};
     mutable std::atomic<double> decode_retry_after_{0.0};  // after the C heap was short
 };

@@ -1075,6 +1075,9 @@ void end_frame(double dt) {
     if (!g.frame_driven) {
         g.mixer->collect();
         feed_primes();
+        // Decoded clips give their memory back when the C heap runs short (twice a second at 60 fps).
+        static int frames = 0;
+        if (++frames % 30 == 0) ClipAudio::evict_decoded_for_heap();
         return;
     }
     const double t0 = platform::now();
@@ -1226,9 +1229,10 @@ void shutdown() {
         RLOG("audio", "clips: %zu with data, %.1f MiB of it in memory, %.1f MiB read ahead", loaded,
              double(memory) / (1024.0 * 1024.0), double(ahead) / (1024.0 * 1024.0));
         const ClipAudio::DecodeCacheFigures dc = ClipAudio::decode_cache_figures();
-        RLOG("audio", "decoded once: %u clips, %.2f of %.2f MiB, in %.1f ms; %u left out for the budget, %u failed",
+        RLOG("audio", "decoded once: %u clips, %.2f of %.2f MiB held, in %.1f ms; %u left out for the budget or the "
+             "heap, %u failed, %u let go",
              dc.clips, double(dc.used_bytes) / (1024.0 * 1024.0), double(dc.budget_bytes) / (1024.0 * 1024.0),
-             dc.seconds * 1000, dc.no_room, dc.failed);
+             dc.seconds * 1000, dc.no_room, dc.failed, dc.evicted);
     }
     while (!g_owned_fsb5_clips.empty()) {
         auto it = g_owned_fsb5_clips.begin();

@@ -1486,8 +1486,31 @@ void test_decode_once() {
     } else {
         check(false, "decode once: an open past the start");
     }
+    // Let go while a voice still reads the samples: the clip decodes again from then on, and the budget keeps the
+    // samples charged until that voice lets them go.
+    check(ClipAudio::evict_decoded(INT64_MAX, 0.0) == 1 && !clip->decoded(), "decode once: let go");
+    check(ClipAudio::decode_cache_figures().used_bytes == before + uint64_t(kFrames) * 2 * sizeof(int16_t),
+          "decode once: samples a voice still reads stay charged");
+    {
+        bool md = true;
+        auto again = clip->open(0, &md);
+        check(again && !md, "decode once: once let go, an open runs the decoder again");
+    }
     d.reset();
     mid.reset();
+    check(ClipAudio::decode_cache_figures().used_bytes == before, "decode once: the last voice's end gives them back");
+    // Decoded again, in pieces as the loader does it.
+    clip->count_play();
+    check(clip->wants_decode() && clip->claim_decode(), "decode once: asked again after being let go");
+    {
+        ClipAudio::DecodeJobPtr job = clip->begin_decode();
+        int pieces = 0;
+        while (job && !ClipAudio::step_decode(*job, 1000)) pieces++;
+        check(job && pieces >= 8 && clip->decoded(), "decode once: in pieces, decoded at the last");
+    }
+    // A clip played in the last idle_seconds stays.
+    clip->note_play();
+    check(ClipAudio::evict_decoded(INT64_MAX, 60.0) == 0 && clip->decoded(), "decode once: a clip just played stays");
     clip.reset();
     check(ClipAudio::decode_cache_figures().used_bytes == before, "decode once: freeing the clip gives the budget back");
 

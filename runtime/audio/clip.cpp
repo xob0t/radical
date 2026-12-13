@@ -7,6 +7,7 @@
 #include <new>
 
 #include "audio/worker_log.h"
+#include "core/cond_var.h"
 #include "core/log.h"
 
 namespace radical::audio {
@@ -25,6 +26,7 @@ std::atomic<double> g_decode_max_seconds{0.0};
 std::atomic<int64_t> g_decode_used{0};
 std::atomic<uint32_t> g_decode_clips{0}, g_decode_no_room{0}, g_decode_failed{0};
 std::atomic<int64_t> g_decode_ns{0};
+std::atomic<uint32_t> g_decode_evicted{0};
 
 // What a prime or a full-cache upgrade must leave free in the C heap (the probe the engine sets): both are
 // optional, and the streams' rings, the decoders and the game itself still need that heap. A prime reads at most
@@ -154,24 +156,12 @@ private:
 
 }  // namespace
 
-ClipAudio::~ClipAudio() {
-    if (decoded_bytes_ > 0) g_decode_used.fetch_sub(int64_t(decoded_bytes_));
-}
+ClipAudio::~ClipAudio() = default;
 
-void ClipAudio::set_decode_cache(uint64_t budget_bytes, double max_seconds) {
-    g_decode_budget.store(int64_t(std::min<uint64_t>(budget_bytes, uint64_t(INT64_MAX))));
-    g_decode_max_seconds.store(max_seconds > 0 ? max_seconds : 0.0);
-}
-
-ClipAudio::DecodeCacheFigures ClipAudio::decode_cache_figures() {
-    DecodeCacheFigures f;
-    f.used_bytes = uint64_t(std::max<int64_t>(0, g_decode_used.load()));
-    f.budget_bytes = uint64_t(std::max<int64_t>(0, g_decode_budget.load()));
-    f.clips = g_decode_clips.load();
-    f.no_room = g_decode_no_room.load();
-    f.failed = g_decode_failed.load();
-    f.seconds = double(g_decode_ns.load()) * 1e-9;
-    return f;
+std::shared_ptr<ClipAudio> ClipAudio::make() {
+    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    clip->weak_self_ = clip;
+    return clip;
 }
 
 namespace {
@@ -193,88 +183,251 @@ uint64_t decoded_size(int channels, int rate, int64_t frames) {
     if (double(frames) > g_decode_max_seconds.load(std::memory_order_relaxed) * double(rate)) return 0;
     return uint64_t(frames) * uint64_t(channels) * sizeof(int16_t);
 }
+
+// A clip's decoded samples. Charged to the budget for as long as they live: a clip evicted while a voice still reads
+// them keeps them charged until that voice lets them go.
+class DecodedBytes final : public MemoryBytes {
+public:
+    DecodedBytes(std::vector<uint8_t> bytes, uint64_t charged) : MemoryBytes(std::move(bytes)), charged_(charged) {}
+    ~DecodedBytes() override { g_decode_used.fetch_sub(int64_t(charged_)); }
+
+private:
+    uint64_t charged_;
+};
+
+// The clips holding decoded samples, for eviction (any thread; the lock holds no kernel object and guards only
+// pointer moves).
+platform::detail::QueueLock g_decoded_lock;
+std::vector<std::weak_ptr<const ClipAudio>>* g_decoded_clips = new std::vector<std::weak_ptr<const ClipAudio>>();
 }  // namespace
+
+void ClipAudio::set_decode_cache(uint64_t budget_bytes, double max_seconds) {
+    g_decode_budget.store(int64_t(std::min<uint64_t>(budget_bytes, uint64_t(INT64_MAX))));
+    g_decode_max_seconds.store(max_seconds > 0 ? max_seconds : 0.0);
+}
+
+ClipAudio::DecodeCacheFigures ClipAudio::decode_cache_figures() {
+    DecodeCacheFigures f;
+    f.used_bytes = uint64_t(std::max<int64_t>(0, g_decode_used.load()));
+    f.budget_bytes = uint64_t(std::max<int64_t>(0, g_decode_budget.load()));
+    f.clips = g_decode_clips.load();
+    f.no_room = g_decode_no_room.load();
+    f.failed = g_decode_failed.load();
+    f.evicted = g_decode_evicted.load();
+    f.seconds = double(g_decode_ns.load()) * 1e-9;
+    return f;
+}
 
 bool ClipAudio::wants_decode() const {
     if (decoded_ready_.load(std::memory_order_acquire) || decode_claimed_.load(std::memory_order_acquire)) return false;
     if (plays_.load(std::memory_order_relaxed) == 0 || !fully_cached()) return false;
     const double retry_at = decode_retry_after_.load(std::memory_order_acquire);
     if (retry_at > 0.0 && now_seconds() < retry_at) return false;
-    switch (sound_.codec) {
-        case Codec::PCM8:
-        case Codec::PCM16:
-        case Codec::PCM32:
-        case Codec::PCMFloat:
-        case Codec::None: return false;  // read straight from memory already
-        default: break;
-    }
+    // Only the compressed codecs a decoder runs on: PCM is read from memory already, and other codecs aren't decoded.
+    if (sound_.codec != Codec::Vorbis && sound_.codec != Codec::IMAADPCM) return false;
     const int64_t budget = g_decode_budget.load(std::memory_order_relaxed);
     const uint64_t bytes = decoded_size(sound_.channels, sound_.rate, sound_.samples);
-    return budget > 0 && bytes > 0 && g_decode_used.load(std::memory_order_relaxed) + int64_t(bytes) <= budget;
+    return budget > 0 && bytes > 0 && bytes <= uint64_t(budget);
 }
 
-bool ClipAudio::decode_once() const {
-    if (decoded_ready_.load(std::memory_order_acquire)) return true;
-    if (!fully_cached()) return false;
+void ClipAudio::note_play() const { last_play_.store(now_seconds(), std::memory_order_relaxed); }
+
+// A clip's decode, in pieces: the loader decodes one piece at a time, and a play's read waiting goes first.
+class ClipAudio::DecodeJob {
+public:
+    DecodeJob(const ClipAudio& clip, uint64_t bytes, std::unique_ptr<Decoder> decoder)
+        : clip_(clip), bytes_(bytes), decoder_(std::move(decoder)) {}
+    ~DecodeJob() {
+        if (!published_) g_decode_used.fetch_sub(int64_t(bytes_));  // the samples never made it: their charge goes
+    }
+    DecodeJob(const DecodeJob&) = delete;
+    DecodeJob& operator=(const DecodeJob&) = delete;
+
+    // Decodes up to `frames` more. True when the job is over: done (published) or failed.
+    bool step(int64_t frames) {
+        if (over_) return true;
+        const double t_start = now_seconds();
+        const int channels = clip_.sound_.channels;
+        const int64_t total = clip_.sound_.samples;
+        try {
+            if (buf_.empty()) {
+                maybe_fail_allocation();
+                buf_.resize(size_t(bytes_));
+                chunk_.resize(size_t(kDecodeChunk) * size_t(channels));
+            }
+            int16_t* out = reinterpret_cast<int16_t*>(buf_.data());
+            for (int64_t left = frames; left > 0 && done_ < total;) {
+                const int64_t n = decoder_->read(chunk_.data(), std::min({total - done_, kDecodeChunk, left}));
+                if (n <= 0) {
+                    ended_ = true;  // the data ended early, or an error
+                    break;
+                }
+                to_decoded_pcm(chunk_.data(), out + done_ * channels, size_t(n) * size_t(channels));
+                done_ += n;
+                left -= n;
+            }
+        } catch (const std::bad_alloc&) {
+            clip_.decode_heap_short();
+            return over_ = true;
+        }
+        seconds_ += now_seconds() - t_start;
+        if (done_ < total && !ended_) return false;  // more to come
+        over_ = true;
+        // A sound the decoder gives fewer frames of than it declares (or an error) plays as it did, from its decoder.
+        if (done_ != total || decoder_->failed() || decoder_->packet_errors() > 0) {
+            g_decode_failed.fetch_add(1);
+            return true;
+        }
+        published_ = true;
+        clip_.publish_decoded(std::make_shared<DecodedBytes>(std::move(buf_), bytes_), seconds_);
+        return true;
+    }
+
+private:
+    const ClipAudio& clip_;
+    uint64_t bytes_;
+    std::unique_ptr<Decoder> decoder_;
+    std::vector<uint8_t> buf_;
+    std::vector<float> chunk_;
+    int64_t done_ = 0;
+    double seconds_ = 0;  // the decode's own time (the loader's other work between pieces left out)
+    bool over_ = false, published_ = false, ended_ = false;
+};
+
+void ClipAudio::decode_heap_short() const {
+    log_heap_short("decoding once", name_);
+    g_decode_no_room.fetch_add(1);
+    decode_retry_after_.store(now_seconds() + 1.0, std::memory_order_release);
+    decode_claimed_.store(false, std::memory_order_release);
+}
+
+ClipAudio::DecodeJobPtr ClipAudio::begin_decode() const {
+    if (decoded_ready_.load(std::memory_order_acquire) || !fully_cached()) return nullptr;
+    if (sound_.codec != Codec::Vorbis && sound_.codec != Codec::IMAADPCM) return nullptr;
     const uint64_t bytes = decoded_size(sound_.channels, sound_.rate, sound_.samples);
-    if (bytes == 0) return false;
+    if (bytes == 0) return nullptr;
+    // Room in the budget, made by evicting clips no voice has played for a while; else a later play asks again.
+    if (g_decode_used.load() + int64_t(bytes) > g_decode_budget.load())
+        evict_decoded(g_decode_used.load() + int64_t(bytes) - g_decode_budget.load(), kEvictIdleSeconds);
     if (g_decode_used.fetch_add(int64_t(bytes)) + int64_t(bytes) > g_decode_budget.load()) {
         g_decode_used.fetch_sub(int64_t(bytes));
         g_decode_no_room.fetch_add(1);
-        return false;
-    }
-    const auto refund = [&](bool failed) {
-        g_decode_used.fetch_sub(int64_t(bytes));
-        if (failed) g_decode_failed.fetch_add(1);
-        return false;
-    };
-    // Short of C heap, or out of it: the clip goes on as it was, and a later play asks again in a second.
-    const auto heap_short = [&] {
-        log_heap_short("decoding once", name_);
-        g_decode_no_room.fetch_add(1);
-        decode_retry_after_.store(now_seconds() + 1.0, std::memory_order_release);
+        decode_retry_after_.store(now_seconds() + kEvictIdleSeconds, std::memory_order_release);
         decode_claimed_.store(false, std::memory_order_release);
-        return refund(false);
-    };
-    if (!heap_allows(bytes)) return heap_short();
-    const double t0 = now_seconds();
+        return nullptr;
+    }
+    if (!heap_allows(bytes)) {
+        g_decode_used.fetch_sub(int64_t(bytes));
+        decode_heap_short();
+        return nullptr;
+    }
     // Without data_mutex_: once a clip is fully cached its data_ is never set again (a streaming clip's upgrade sets it
     // before fully_cached_, both under data_mutex_ and with a release, which fully_cached() acquires), and copying a
-    // shared_ptr that only other copies read is safe. On the PS Vita a std::mutex that two threads meet in waits on a
-    // kernel semaphore, and a voice's open of this clip on the in-memory worker would meet the loader here.
+    // shared_ptr that only other copies read is safe.
     std::shared_ptr<Bytes> data = data_;
     std::unique_ptr<Decoder> d = make_decoder(sound_, std::move(data), nullptr);
-    if (!d) return refund(true);
-    const int64_t frames = sound_.samples;
-    std::shared_ptr<Bytes> pcm;
-    try {
-        maybe_fail_allocation();
-        std::vector<uint8_t> buf(static_cast<size_t>(bytes));
-        int16_t* out = reinterpret_cast<int16_t*>(buf.data());
-        std::vector<float> chunk(size_t(kDecodeChunk) * size_t(sound_.channels));
-        int64_t done = 0;
-        while (done < frames) {
-            const int64_t n = d->read(chunk.data(), std::min<int64_t>(frames - done, kDecodeChunk));
-            if (n <= 0) break;
-            to_decoded_pcm(chunk.data(), out + done * sound_.channels, size_t(n) * size_t(sound_.channels));
-            done += n;
-        }
-        // A sound the decoder gives fewer frames of than it declares (or an error) plays as it did, from its decoder.
-        if (done != frames || d->failed() || d->packet_errors() > 0) return refund(true);
-        pcm = std::make_shared<MemoryBytes>(std::move(buf));
-    } catch (const std::bad_alloc&) {
-        return heap_short();
+    if (!d) {
+        g_decode_used.fetch_sub(int64_t(bytes));
+        g_decode_failed.fetch_add(1);
+        return nullptr;
     }
-    // Published once: decoded_ is written here only, before the release; readers read it after acquiring the flag.
-    decoded_ = std::move(pcm);
-    decoded_bytes_ = bytes;
+    return DecodeJobPtr(new DecodeJob(*this, bytes, std::move(d)));
+}
+
+bool ClipAudio::step_decode(DecodeJob& job, int64_t frames) { return job.step(frames); }
+
+void ClipAudio::DecodeJobDelete::operator()(DecodeJob* job) const { delete job; }
+
+bool ClipAudio::decode_once() const {
+    if (decoded_ready_.load(std::memory_order_acquire)) return true;
+    DecodeJobPtr job = begin_decode();
+    if (!job) return false;
+    while (!job->step(kDecodeChunk)) {
+    }
+    job.reset();
+    return decoded_ready_.load(std::memory_order_acquire);
+}
+
+void ClipAudio::publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) const {
+    const uint64_t bytes = pcm->size();
+    {
+        std::lock_guard<platform::detail::QueueLock> lock(decoded_lock_);
+        decoded_ = std::move(pcm);
+    }
     decoded_ready_.store(true, std::memory_order_release);
+    if (auto self = weak_self_.lock()) {
+        std::lock_guard<platform::detail::QueueLock> lock(g_decoded_lock);
+        g_decoded_clips->push_back(self);
+    }
     g_decode_clips.fetch_add(1);
-    const double took = now_seconds() - t0;
-    g_decode_ns.fetch_add(int64_t(took * 1e9));
+    g_decode_ns.fetch_add(int64_t(seconds * 1e9));
     AUDIO_LOG(Info, "clip '%s' decoded once: %lld frames, %d ch, %llu KiB, in %.1f ms", name_.c_str(),
-              (long long)frames, sound_.channels, (unsigned long long)(bytes / 1024), took * 1000);
-    return true;
+              (long long)sound_.samples, sound_.channels, (unsigned long long)(bytes / 1024), seconds * 1000);
+}
+
+bool ClipAudio::drop_decoded() const {
+    std::shared_ptr<Bytes> gone;
+    {
+        std::lock_guard<platform::detail::QueueLock> lock(decoded_lock_);
+        if (!decoded_) return false;
+        decoded_ready_.store(false, std::memory_order_release);
+        gone = std::move(decoded_);
+        decoded_.reset();
+    }
+    // Played again later, it may be decoded again (once a voice asks).
+    decode_claimed_.store(false, std::memory_order_release);
+    g_decode_evicted.fetch_add(1);
+    return true;  // `gone` is freed here, or by the last voice that reads it
+}
+
+uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
+    // The decoded clips, least recently played first; those played within `idle_seconds` stay.
+    std::vector<std::shared_ptr<const ClipAudio>> clips;
+    {
+        std::lock_guard<platform::detail::QueueLock> lock(g_decoded_lock);
+        auto& v = *g_decoded_clips;
+        size_t w = 0;
+        for (size_t r = 0; r < v.size(); r++) {
+            if (auto c = v[r].lock()) {
+                if (c->decoded()) {
+                    clips.push_back(std::move(c));
+                    v[w++] = v[r];
+                }
+            }
+        }
+        v.resize(w);
+    }
+    std::sort(clips.begin(), clips.end(), [](const auto& a, const auto& b) {
+        return a->last_play_.load(std::memory_order_relaxed) < b->last_play_.load(std::memory_order_relaxed);
+    });
+    const double now = now_seconds();
+    uint64_t evicted = 0;
+    for (const auto& c : clips) {
+        if (need_bytes <= 0) break;
+        if (now - c->last_play_.load(std::memory_order_relaxed) < idle_seconds) break;
+        const int64_t bytes = int64_t(c->decoded_bytes());
+        if (c->drop_decoded()) {
+            need_bytes -= bytes;
+            evicted++;
+        }
+    }
+    return evicted;
+}
+
+uint64_t ClipAudio::decoded_bytes() const {
+    std::lock_guard<platform::detail::QueueLock> lock(decoded_lock_);
+    return decoded_ ? decoded_->size() : 0;
+}
+
+uint64_t ClipAudio::evict_decoded_for_heap() {
+    const int64_t avail = g_heap_free.load()();
+    if (avail < 0 || avail >= kCHeapReserve || g_decode_used.load() <= 0) return 0;
+    // Short of C heap: every decoded clip goes that no voice played in the last second; what voices still read goes
+    // when they end.
+    const uint64_t n = evict_decoded(INT64_MAX, 1.0);
+    if (n) AUDIO_LOG(Info, "C heap short (%lld KiB free): %llu decoded clips let go", (long long)(avail / 1024),
+                     (unsigned long long)n);
+    return n;
 }
 
 void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget, uint64_t prime_budget) {
@@ -628,7 +781,7 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
 
 std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_ptr<Bytes> bank, LoadType load_type,
                                            std::string* error, double* file_seconds) {
-    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    auto clip = make();
     clip->name_ = name;
     clip->load_type_ = load_type;
     double file_time = 0;
@@ -642,7 +795,7 @@ std::shared_ptr<ClipAudio> ClipAudio::load(const std::string& name, std::shared_
 std::shared_ptr<ClipAudio> ClipAudio::from_sound(const std::string& name, const Fsb5Sound& sound,
                                                  std::shared_ptr<Bytes> sound_data, LoadType load_type,
                                                  std::string* error, double* file_seconds) {
-    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    auto clip = make();
     clip->name_ = name;
     clip->load_type_ = load_type;
     double file_time = 0;
@@ -655,7 +808,7 @@ std::shared_ptr<ClipAudio> ClipAudio::from_sound(const std::string& name, const 
 
 std::shared_ptr<ClipAudio> ClipAudio::deferred(const std::string& name, LoadType load_type, int channels, int rate,
                                                int64_t samples, BankOpener open_bank, Codec declared_codec) {
-    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    auto clip = make();
     clip->name_ = name;
     clip->load_type_ = load_type;
     clip->declared_.codec = declared_codec;
@@ -668,7 +821,7 @@ std::shared_ptr<ClipAudio> ClipAudio::deferred(const std::string& name, LoadType
 
 std::shared_ptr<ClipAudio> ClipAudio::deferred_sound(const std::string& name, const Fsb5Sound& sound,
                                                      LoadType load_type, BankOpener open_sound_data) {
-    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    auto clip = make();
     clip->name_ = name;
     clip->load_type_ = load_type;
     clip->pre_parsed_ = true;
@@ -764,7 +917,7 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
 std::shared_ptr<ClipAudio> ClipAudio::from_pcm16(const std::string& name, std::vector<int16_t> samples, int channels,
                                                  int rate) {
     if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate) return nullptr;
-    auto clip = std::shared_ptr<ClipAudio>(new ClipAudio());
+    auto clip = make();
     clip->name_ = name;
     clip->original_codec_ = Codec::PCM16;
     clip->load_type_ = LoadType::DecompressOnLoad;
@@ -884,8 +1037,12 @@ std::unique_ptr<Decoder> ClipAudio::open(int64_t frame, bool* mixer_decodable_ou
     if (mixer_decodable_out) *mixer_decodable_out = false;
     if (!ready()) return nullptr;  // not read yet, or the read failed (logged then)
     if (decoded_ready_.load(std::memory_order_acquire)) {
-        std::shared_ptr<Bytes> pcm = decoded_;  // set once before the flag (decode_once): no lock
-        std::unique_ptr<Decoder> d =
+        std::shared_ptr<Bytes> pcm;
+        {
+            std::lock_guard<platform::detail::QueueLock> lock(decoded_lock_);
+            pcm = decoded_;
+        }
+        std::unique_ptr<Decoder> d = !pcm ? nullptr :
             make_pcm16_decoder(sound_.channels, sound_.rate, sound_.samples, std::move(pcm), kDecodedScale);
         if (d && frame > 0 && !d->seek(frame)) d.reset();
         if (d) {

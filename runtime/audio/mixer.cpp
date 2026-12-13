@@ -918,7 +918,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
                 // This voice decodes as before; the clip's next ones read what the loader decodes.
                 {
                     std::lock_guard<std::mutex> lock(load_mutex_);
-                    decode_queue_.push_back(clip);
+                    decode_queue_.emplace_back(clip);
                 }
                 load_wake_.notify();
             }
@@ -961,6 +961,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
 uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
                             bool scheduled) {
     const bool first = clip->count_play() == 0;
+    clip->note_play();
     if (start_records_.size() >= start_record_cap_) {
         starts_unrecorded_++;
         return 0;
@@ -2701,11 +2702,16 @@ void Mixer::loader_main() {
     const auto busy = [this] {
         return streams_low_.load(std::memory_order_relaxed) || io::foreground_recent(kPrimeQuietMs * 1e-3);
     };
+    // A clip's decode-once (ClipAudio::begin_decode), done a piece at a time: between pieces a play's read or a
+    // full-cache upgrade goes first, so a 3 s clip's decode (about 0.14 s on the PS Vita) never holds one up.
+    ClipAudio::DecodeJobPtr job;
+    std::shared_ptr<const ClipAudio> job_clip;
     while (true) {
         std::shared_ptr<const ClipAudio> clip;
         bool prime = false;
         bool upgrade = false;
         bool decode = false;
+        bool step = false;
         {
             std::unique_lock<std::mutex> lock(load_mutex_);
             // Waits on load_wake_ outside the lock; whatever a queue got meanwhile was notified and wakes it.
@@ -2725,7 +2731,7 @@ void Mixer::loader_main() {
                 }
                 return true;
             };
-            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && decode_queue_.empty() &&
+            while (!quit_.load() && !job && load_queue_.empty() && upgrade_queue_.empty() && decode_queue_.empty() &&
                    preload_queue_.empty() && prime_queue_.empty())
                 wait_for_wake(-1);
             if (quit_.load()) return;
@@ -2737,9 +2743,12 @@ void Mixer::loader_main() {
                 clip = std::move(upgrade_queue_.front());
                 upgrade_queue_.erase(upgrade_queue_.begin());
                 upgrade = true;
+            } else if (job) {
+                step = true;
             } else if (!decode_queue_.empty()) {
-                clip = std::move(decode_queue_.front());
+                clip = decode_queue_.front().lock();
                 decode_queue_.erase(decode_queue_.begin());
+                if (!clip) continue;  // freed since its play
                 decode = true;
             } else if (!preload_queue_.empty()) {
                 clip = preload_queue_.front().lock();
@@ -2771,7 +2780,15 @@ void Mixer::loader_main() {
             continue;
         }
         if (decode) {
-            clip->decode_once();  // from memory: no read of the card to give way to
+            job = clip->begin_decode();  // from memory: no read of the card to give way to
+            if (job) job_clip = std::move(clip);
+            step = bool(job);
+        }
+        if (step) {
+            if (ClipAudio::step_decode(*job, kDecodePieceFrames)) {
+                job.reset();
+                job_clip.reset();
+            }
             continue;
         }
         if (!prime) give_way();
