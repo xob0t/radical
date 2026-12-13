@@ -193,6 +193,25 @@ class PrecompileShadersTest(unittest.TestCase):
         for rel in cmake_sources:
             self.assertTrue((repo_root / rel).is_file(), f"declared shader source missing: {rel}")
 
+    def test_find_bash_skips_windows_wsl_stub_and_raises_when_missing(self):
+        import shutil
+        git_bash = r"C:\Program Files\Git\bin\bash.exe"
+        env = {
+            "WINDIR": r"C:\Windows",
+            "ProgramFiles": r"C:\Program Files",
+            "PATH": r"C:\Windows\System32",
+        }
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(os, "name", "nt"), \
+                mock.patch.object(shutil, "which", side_effect=lambda cmd, path=None: r"C:\Windows\System32\bash.exe" if (cmd == "bash" and path is None) else None), \
+                mock.patch.object(os.path, "isfile", side_effect=lambda p: p == git_bash):
+            self.assertEqual(precomp.find_bash(), git_bash)
+
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(shutil, "which", return_value=None):
+            with self.assertRaises(precomp.PrecompileError):
+                precomp.find_bash()
+
 
 if __name__ == "__main__":
     unittest.main()
