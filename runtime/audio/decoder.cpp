@@ -231,13 +231,15 @@ public:
         : data_(std::move(data)), scale_(scale) {
         channels_ = channels;
         rate_ = rate;
-        length_ = std::min(frames, int64_t(data_->size() / (2 * size_t(channels))));
+        const uint64_t avail = data_->size() / (sizeof(int16_t) * size_t(channels));
+        const int64_t clamped_avail = avail > uint64_t(INT64_MAX) ? INT64_MAX : int64_t(avail);
+        length_ = std::min(std::max<int64_t>(0, frames), clamped_avail);
         samples_ = reinterpret_cast<const int16_t*>(data_->data());
     }
 
     int64_t read(float* out, int64_t frames) override {
+        if (frames <= 0 || position_ >= length_) return 0;
         frames = std::min(frames, length_ - position_);
-        if (frames <= 0) return 0;
         const int16_t* src = samples_ + position_ * channels_;
         const size_t count = size_t(frames) * size_t(channels_);
         for (size_t i = 0; i < count; i++) out[i] = float(src[i]) * scale_;
@@ -401,7 +403,11 @@ struct VorbisSharedInfo {
     }
 };
 
+std::atomic<int> g_vorbis_shared_override{-1};
+
 bool vorbis_shared_enabled() {
+    const int ov = g_vorbis_shared_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
     static const bool on = [] {
         const bool v = env_switch("RADICAL_AUDIO_VORBIS_SHARED", true);
         if (!v) AUDIO_LOG(Info, "Vorbis setups built per decoder (RADICAL_AUDIO_VORBIS_SHARED=0)");
@@ -657,9 +663,13 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
     return found;
 }
 
+void set_vorbis_shared_for_tests(int mode) { g_vorbis_shared_override.store(mode, std::memory_order_release); }
+
 std::unique_ptr<Decoder> make_pcm16_decoder(int channels, int rate, int64_t frames, std::shared_ptr<Bytes> data,
                                             float scale) {
-    if (!data || !data->data() || channels < 1 || channels > kMaxChannels) return nullptr;
+    if (!data || !data->data() || channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate ||
+        frames < 0 || !std::isfinite(scale))
+        return nullptr;
     return std::make_unique<ScaledPcm16Decoder>(channels, rate, frames, std::move(data), scale);
 }
 

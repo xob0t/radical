@@ -144,7 +144,8 @@ public:
     // needn't be the size start_cached estimates), it keeps what it decoded, stays unopened and returns
     // NeedsFile (needs_file() is then set); a later open() without it goes on from there.
     enum class Opening { Opened, Failed, NeedsFile };
-    Opening open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr, bool from_memory = false);
+    Opening open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr, bool from_memory = false,
+                 size_t mixer_capacity_frames = 0);
     bool needs_file() const { return needs_file_; }
     // Ends a stream that can't be opened (its clip's read failed).
     void fail();
@@ -172,6 +173,7 @@ public:
     // Once opened: the clip's channels, and the clip frame the stream starts at (atomic; requested_frame()
     // is the immutable start frame requested at construction).
     int channels() const { return channels_; }
+    size_t capacity() const { return capacity_; }
     int64_t first_frame() const { return first_frame_.load(std::memory_order_acquire); }
     int64_t requested_frame() const { return requested_frame_; }
     // Filled by a worker thread (streamer or mem_worker): not opened yet, or the byte snapshot bound to
@@ -502,7 +504,7 @@ private:
     // Opens a stream on the owning worker; with `from_memory` false if it stopped short of the file (Stream::open).
     bool open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener);
     size_t prefill() const { return size_t(config_.block) * 4; }  // the frames an open decodes
-    size_t capacity_for(const ClipAudio& clip) const;
+    size_t capacity_for(const ClipAudio& clip, bool mixer_decodable) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
     double start_time(const Voice& v, int64_t now) const;
     int64_t first_output(const Voice& v, int64_t now) const;

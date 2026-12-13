@@ -1520,8 +1520,298 @@ void test_decode_once() {
     check(!fresh->wants_decode(), "decode once: a clip over the longest isn't asked");
     ClipAudio::set_decode_cache(1000, 3.0);
     check(!fresh->wants_decode(), "decode once: a clip over the budget isn't asked");
-    check(fresh->claim_decode() && !fresh->decode_once() && !fresh->decoded(), "decode once: no room leaves it as is");
+    check(fresh->claim_decode() && !fresh->decode_once() && !fresh->decoded() && !fresh->decode_claimed(),
+          "decode once: no room leaves it as is and releases decode claim");
     ClipAudio::set_decode_cache(0, 3.0);
+}
+
+void test_decode_once_edge_cases_and_oom() {
+    std::vector<uint8_t> payload;
+    uint32_t crc = 0;
+    constexpr int64_t kFrames = 9000;
+    check(encode_fsb5_vorbis(2, 48000, kFrames, 0.30f, payload, crc), "decode edge: encode Vorbis");
+    SoundSpec spec;
+    spec.samples = uint64_t(kFrames);
+    spec.payload = payload;
+    ExtraChunkSpec vc{11, {}};
+    put32(vc.body, crc);
+    spec.chunks.push_back(vc);
+    const std::vector<uint8_t> fsb = build_fsb5(Codec::Vorbis, {spec}, 1, 32);
+    auto load = [&](const char* name) {
+        std::string err;
+        return ClipAudio::load(name, std::make_shared<MemoryBytes>(fsb), LoadType::CompressedInMemory, &err);
+    };
+    const uint64_t clip_bytes = uint64_t(kFrames) * 2 * sizeof(int16_t);
+
+    // 1. RADICAL_AUDIO_VORBIS_SHARED toggle: shared vs per-decoder produce bit-identical output.
+    {
+        auto read_all = [](Decoder& d) {
+            std::vector<float> out, buf(1024 * 2);
+            for (int64_t n; (n = d.read(buf.data(), 1024)) > 0;) out.insert(out.end(), buf.begin(), buf.begin() + n * 2);
+            return out;
+        };
+        auto c = load("vorbis-shared-toggle");
+        check(c != nullptr, "vorbis shared toggle: clip loads");
+        if (c) {
+            set_vorbis_shared_for_tests(1);
+            auto d_shared = c->open(0);
+            std::vector<float> pcm_shared = d_shared ? read_all(*d_shared) : std::vector<float>{};
+            set_vorbis_shared_for_tests(0);
+            auto d_priv = c->open(0);
+            std::vector<float> pcm_priv = d_priv ? read_all(*d_priv) : std::vector<float>{};
+            set_vorbis_shared_for_tests(-1);
+            check(!pcm_shared.empty() && pcm_shared == pcm_priv,
+                  "vorbis shared toggle: shared and per-decoder outputs are bit-identical");
+        }
+    }
+
+    // 2. to_decoded_pcm NaN / +/-Inf / clamp safety, and make_pcm16_decoder negative frames / bad args.
+    {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+        const float in[] = {nan_v, -nan_v, inf_v, -inf_v, 0.0f, 1.0f, -1.0f, 2.0f, -2.0f, 5.0f, -5.0f, 1e30f, -1e30f};
+        int16_t out[sizeof(in) / sizeof(in[0])] = {};
+        ClipAudio::to_decoded_pcm(in, out, sizeof(in) / sizeof(in[0]));
+        check(out[0] == 0 && out[1] == 0 && out[2] == 32767 && out[3] == -32768 && out[4] == 0 && out[5] == 16384 &&
+                  out[6] == -16384 && out[7] == 32767 && out[8] == -32768 && out[9] == 32767 && out[10] == -32768 &&
+                  out[11] == 32767 && out[12] == -32768,
+              "to_decoded_pcm: NaN -> 0, +/-Inf and out-of-range finite values clamp safely");
+
+        auto mem = std::make_shared<MemoryBytes>(std::vector<uint8_t>(64, 0));
+        check(!make_pcm16_decoder(2, 48000, -1, mem, ClipAudio::kDecodedScale),
+              "make_pcm16_decoder: rejects negative frames (-1)");
+        check(!make_pcm16_decoder(2, 48000, -1000, mem, ClipAudio::kDecodedScale),
+              "make_pcm16_decoder: rejects negative frames (-1000)");
+        check(!make_pcm16_decoder(0, 48000, 10, mem, ClipAudio::kDecodedScale),
+              "make_pcm16_decoder: rejects 0 channels");
+        check(!make_pcm16_decoder(2, 0, 10, mem, ClipAudio::kDecodedScale),
+              "make_pcm16_decoder: rejects 0 sample rate");
+        check(!make_pcm16_decoder(2, 48000, 10, mem, nan_v),
+              "make_pcm16_decoder: rejects NaN scale");
+        auto zero_d = make_pcm16_decoder(2, 48000, 0, mem, ClipAudio::kDecodedScale);
+        float tmp[4] = {};
+        check(zero_d && zero_d->length() == 0 && zero_d->seek(0) && zero_d->read(tmp, 2) == 0,
+              "make_pcm16_decoder: 0 frames succeeds and seeks/reads cleanly");
+
+        // Non-finite / extreme set_decode_cache values are clamped safely.
+        ClipAudio::set_decode_cache(UINT64_MAX, std::numeric_limits<double>::infinity());
+        auto figs = ClipAudio::decode_cache_figures();
+        check(figs.budget_bytes <= (1024ull << 20), "set_decode_cache: clamps UINT64_MAX budget");
+        ClipAudio::set_decode_cache(1024 * 1024, std::numeric_limits<double>::quiet_NaN());
+        auto c = load("nan-sec");
+        if (c) {
+            c->count_play();
+            check(!c->wants_decode(), "set_decode_cache: NaN max_seconds disables decode");
+        }
+    }
+
+    // 3. Evicting past a voice-pinned LRU clip: clip A (oldest, pinned), clip B (middle, unpinned), clip C (newest).
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(4 * 1024 * 1024, 3.0);
+        const uint64_t base_used = ClipAudio::decode_cache_figures().used_bytes;
+        auto a = load("lru-a");
+        auto b = load("lru-b");
+        auto c = load("lru-c");
+        check(a && b && c, "pinned LRU: clips load");
+        if (a && b && c) {
+            check(a->decode_once() && b->decode_once() && c->decode_once(), "pinned LRU: all 3 decode");
+            a->note_play();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            b->note_play();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            c->note_play();
+            // Pin clip A with an active decoder.
+            auto pin_a = a->open(0);
+            check(pin_a != nullptr, "pinned LRU: clip A pinned by voice");
+            // Request eviction of 1 clip's worth of bytes: A is dropped but pinned (0 freed), so eviction must
+            // continue past A and actually evict B to reclaim clip_bytes, leaving C intact!
+            const uint64_t ev = ClipAudio::evict_decoded(int64_t(clip_bytes), 0.0);
+            check(ev == 2 && !a->decoded() && !b->decoded() && c->decoded(),
+                  "pinned LRU: evicts past pinned A to actually free B, leaving C decoded");
+            check(ClipAudio::decode_cache_figures().used_bytes == base_used + 2 * clip_bytes,
+                  "pinned LRU: used_bytes reflects B freed while A stays pinned and C stays cached");
+            pin_a.reset();
+            check(ClipAudio::decode_cache_figures().used_bytes == base_used + clip_bytes,
+                  "pinned LRU: releasing A's voice reclaims A's bytes");
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    }
+
+    // 4. Repeated evict + re-decode cycles do not accumulate duplicates in g_decoded_clips.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(4 * 1024 * 1024, 3.0);
+        auto c = load("dedup");
+        check(c != nullptr, "dedup: clip loads");
+        if (c) {
+            for (int i = 0; i < 20; i++) {
+                check(c->claim_decode() && c->decode_once() && c->decoded(), "dedup: cycle decode");
+                check(ClipAudio::evict_decoded(INT64_MAX, 0.0) == 1 && !c->decoded(), "dedup: cycle evict");
+            }
+            check(ClipAudio::decoded_list_size_for_tests() <= 1,
+                  "dedup: 20 evict+re-decode cycles keep <= 1 entry in g_decoded_clips");
+            // One more evict pass prunes the non-decoded entry completely.
+            ClipAudio::evict_decoded(INT64_MAX, 0.0);
+            check(ClipAudio::decoded_list_size_for_tests() == 0,
+                  "dedup: subsequent evict prunes non-decoded entry to 0");
+        }
+    }
+
+    // 5. OOM resilience across begin_decode, step(buf_.resize), step(make_shared), publish_decoded, evict_decoded,
+    //    plus early-abort and bytes==0 decode_claimed_ release.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(4 * 1024 * 1024, 3.0);
+        const uint64_t base_used = ClipAudio::decode_cache_figures().used_bytes;
+
+        // 5a: begin_decode OOM on make_decoder (skip=0, n=1) and on new DecodeJob (skip=1, n=1)
+        auto c1 = load("oom-begin");
+        if (c1) {
+            ClipAudio::fail_allocations_for_tests(1, 0);
+            check(c1->claim_decode() && !c1->begin_decode() && !c1->decode_claimed() &&
+                      ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "OOM begin_decode (make_decoder): refunds budget and releases decode_claimed_");
+            ClipAudio::fail_allocations_for_tests(1, 1);
+            check(c1->claim_decode() && !c1->begin_decode() && !c1->decode_claimed() &&
+                      ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "OOM begin_decode (new DecodeJob): refunds budget and releases decode_claimed_");
+        }
+
+        // 5b: step() OOM on buf_.resize
+        auto c2 = load("oom-buf");
+        if (c2) {
+            ClipAudio::fail_allocations_for_tests(0);
+            check(c2->claim_decode(), "OOM buf: claim");
+            auto job = c2->begin_decode();
+            check(job != nullptr, "OOM buf: begin_decode succeeds");
+            ClipAudio::fail_allocations_for_tests(1, 0);
+            check(job && ClipAudio::step_decode(*job, 1000) && !c2->decoded(),
+                  "OOM buf: step catches bad_alloc and ends job");
+            job.reset();
+            check(!c2->decode_claimed() && ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "OOM buf: refunds budget and releases decode_claimed_");
+        }
+
+        // 5c: step() OOM on std::make_shared<DecodedBytes>
+        auto c3 = load("oom-make-shared");
+        if (c3) {
+            ClipAudio::fail_allocations_for_tests(0);
+            check(c3->claim_decode(), "OOM make_shared: claim");
+            auto job = c3->begin_decode();
+            check(job && !ClipAudio::step_decode(*job, 1000), "OOM make_shared: first piece succeeds");
+            ClipAudio::fail_allocations_for_tests(1, 0);  // fails right at make_shared<DecodedBytes>
+            check(job && ClipAudio::step_decode(*job, kFrames) && !c3->decoded(),
+                  "OOM make_shared: final step catches bad_alloc without publishing");
+            job.reset();
+            check(!c3->decode_claimed() && ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "OOM make_shared: refunds budget cleanly and releases decode_claimed_");
+        }
+
+        // 5d: publish_decoded() OOM on g_decoded_clips->push_back(self)
+        auto c4 = load("oom-publish");
+        if (c4) {
+            ClipAudio::fail_allocations_for_tests(0);
+            check(c4->claim_decode(), "OOM publish: claim");
+            auto job = c4->begin_decode();
+            check(job && !ClipAudio::step_decode(*job, 1000), "OOM publish: first piece succeeds");
+            ClipAudio::fail_allocations_for_tests(1, 1);  // skip make_shared, fail g_decoded_clips->push_back
+            check(job && ClipAudio::step_decode(*job, kFrames) && !c4->decoded(),
+                  "OOM publish: rejects untracked decoded buffer cleanly");
+            job.reset();
+            check(!c4->decode_claimed() && ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "OOM publish: DecodedBytes destructor refunds budget and releases decode_claimed_");
+        }
+
+        // 5e: evict_decoded() OOM fallback (held.reserve throws bad_alloc, stack-batch fallback still evicts)
+        {
+            ClipAudio::fail_allocations_for_tests(0);
+            auto e1 = load("oom-ev1"), e2 = load("oom-ev2"), e3 = load("oom-ev3");
+            check(e1 && e2 && e3 && e1->decode_once() && e2->decode_once() && e3->decode_once(),
+                  "OOM evict: 3 clips decoded");
+            ClipAudio::fail_allocations_for_tests(1, 0);  // fail held.reserve(v.size())
+            const uint64_t ev = ClipAudio::evict_decoded(INT64_MAX, 0.0);
+            ClipAudio::fail_allocations_for_tests(0);
+            check(ev == 3 && !e1->decoded() && !e2->decoded() && !e3->decoded() &&
+                      ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "OOM evict: zero-alloc fallback evicts all 3 clips without throwing and frees budget");
+        }
+
+        // 5f: early-abort of DecodeJob and bytes==0 early return both release decode_claimed_
+        auto c5 = load("abort-claim");
+        if (c5) {
+            ClipAudio::fail_allocations_for_tests(0);
+            check(c5->claim_decode(), "abort: claim");
+            auto job = c5->begin_decode();
+            check(job && !ClipAudio::step_decode(*job, 1000), "abort: partial step");
+            job.reset();  // aborted mid-decode
+            check(!c5->decode_claimed() && !c5->decoded() &&
+                      ClipAudio::decode_cache_figures().used_bytes == base_used,
+                  "abort: destroying unfinished DecodeJob refunds budget and releases decode_claimed_");
+
+            ClipAudio::set_decode_cache(4 * 1024 * 1024, 0.05);  // clip is 0.1875 s -> bytes == 0
+            check(c5->claim_decode() && !c5->begin_decode() && !c5->decode_claimed(),
+                  "bytes==0: begin_decode releases decode_claimed_ when max_seconds shrank");
+        }
+        ClipAudio::fail_allocations_for_tests(0);
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+
+    // 6. IMA ADPCM decode-once eligibility and sample accuracy.
+    {
+        auto encode_ima_block = [](std::vector<uint8_t>& out, int16_t h0, uint8_t idx0, uint8_t n0, int16_t h1,
+                                   uint8_t idx1, uint8_t n1) {
+            out.push_back(uint8_t(uint16_t(h0) & 0xff));
+            out.push_back(uint8_t(uint16_t(h0) >> 8));
+            out.push_back(idx0);
+            out.push_back(0);
+            out.push_back(uint8_t(uint16_t(h1) & 0xff));
+            out.push_back(uint8_t(uint16_t(h1) >> 8));
+            out.push_back(idx1);
+            out.push_back(0);
+            for (int w = 0; w < 8; w++) {
+                for (int b = 0; b < 4; b++) out.push_back(n0);
+                for (int b = 0; b < 4; b++) out.push_back(n1);
+            }
+        };
+        SoundSpec ima;
+        ima.rate_index = 9;  // 48000
+        ima.ch_index = 1;    // stereo
+        ima.samples = 64 * 16;
+        for (int b = 0; b < 16; b++)
+            encode_ima_block(ima.payload, int16_t(500 * ((b % 4) - 1)), 20, 0x31, int16_t(-400 * ((b % 4) - 1)), 25,
+                             0xb9);
+        const std::vector<uint8_t> ima_fsb = build_fsb5(Codec::IMAADPCM, {ima}, 1, 0);
+        std::string err;
+        auto clip = ClipAudio::load("ima-decode-once", std::make_shared<MemoryBytes>(ima_fsb),
+                                    LoadType::CompressedInMemory, &err);
+        check(clip && clip->ready() && clip->codec() == Codec::IMAADPCM, "IMA decode once: loads");
+        if (clip) {
+            auto read_all = [](Decoder& d) {
+                std::vector<float> out, buf(256 * 2);
+                for (int64_t n; (n = d.read(buf.data(), 256)) > 0;)
+                    out.insert(out.end(), buf.begin(), buf.begin() + n * 2);
+                return out;
+            };
+            std::vector<float> ref;
+            if (auto d = clip->open(0)) ref = read_all(*d);
+            ClipAudio::set_decode_cache(1024 * 1024, 3.0);
+            clip->count_play();
+            check(clip->wants_decode() && clip->claim_decode() && clip->decode_once() && clip->decoded() &&
+                      clip->mixer_decodable(),
+                  "IMA decode once: eligible, decoded, and mixer-decodable");
+            bool md = false;
+            auto d = clip->open(0, &md);
+            std::vector<float> got = d ? read_all(*d) : std::vector<float>{};
+            float worst = 0;
+            for (size_t i = 0; i < ref.size() && i < got.size(); i++) worst = std::max(worst, std::fabs(ref[i] - got[i]));
+            const float kHalfStep = 0.5f * ClipAudio::kDecodedScale + 1e-7f;
+            check(md && got.size() == ref.size() && worst <= kHalfStep,
+                  "IMA decode once: samples match decoder within half a 16-bit step");
+            ClipAudio::evict_decoded(INT64_MAX, 0.0);
+            ClipAudio::set_decode_cache(0, 3.0);
+        }
+    }
 }
 
 int main() {
@@ -1534,6 +1824,7 @@ int main() {
     test_deferred_in_memory_sound();
     test_preload_priority_and_play_promotion();
     test_decode_once();
+    test_decode_once_edge_cases_and_oom();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

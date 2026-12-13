@@ -19,7 +19,6 @@
 #include "audio/decoder.h"
 #include "audio/fsb5.h"
 #include "core/mutex.h"
-#include "core/thread_sema.h"
 
 namespace radical::audio {
 
@@ -104,6 +103,8 @@ public:
     // enough, played before, not decoded or claimed, and not waiting out a retry.
     bool wants_decode() const;
     bool claim_decode() const { return !decode_claimed_.exchange(true, std::memory_order_acq_rel); }
+    void release_decode_claim() const { decode_claimed_.store(false, std::memory_order_release); }
+    bool decode_claimed() const { return decode_claimed_.load(std::memory_order_acquire); }
     // The decode in pieces, for the loader (any thread but the mixer's): begin_decode charges the budget (evicting
     // clips idle for kEvictIdleSeconds to make room) and makes the decoder, or gives null (no room, C heap short,
     // nothing to decode; a later play asks again). step_decode decodes up to `frames` more and is true once the job
@@ -120,6 +121,8 @@ public:
     bool decoded() const { return decoded_ready_.load(std::memory_order_acquire); }
     // A decoded sample's value: the samples are 16-bit with full scale at 2.0 (6 dB of headroom).
     static constexpr float kDecodedScale = 2.0f / 32768.0f;
+    // Quantizes float samples to 16-bit integers at kDecodedScale (NaN -> 0, +/-Inf clamped to full scale).
+    static void to_decoded_pcm(const float* src, int16_t* dst, size_t count);
     // Bytes of decoded samples over all clips (at most `budget_bytes`), and clips decoded or left out for the budget.
     // A clip longer than `max_seconds` isn't decoded. A budget of 0 turns it off. The budget counts every buffer of
     // decoded samples that lives, also one a clip has let go while a voice still reads it.
@@ -198,13 +201,17 @@ public:
     // sets platform::c_heap_free_bytes (audio.cpp; only the PS Vita's C heap has a fixed size); null, the default,
     // is unknown: no check. Tests: the next `n` allocations of a prime or an upgrade throw std::bad_alloc.
     static void set_c_heap_probe(int64_t (*probe)());
-    static void fail_allocations_for_tests(int n);
+    static void fail_allocations_for_tests(int n, int skip = 0);
+    static size_t decoded_list_size_for_tests();
 
 private:
+    struct DropResult {
+        bool dropped = false;
+        uint64_t freed_bytes = 0;
+    };
     ClipAudio() = default;
-    void publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) const;
-    bool drop_decoded() const;
-    uint64_t decoded_bytes() const;
+    bool publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) const;
+    DropResult drop_decoded() const;
     void decode_heap_short() const;
     static std::shared_ptr<ClipAudio> make();  // a new clip that knows its own weak_ptr
     // Fills sound_ and data_ from the bank; false and *error on failure.
@@ -240,11 +247,12 @@ private:
     mutable std::atomic<bool> open_failed_logged_{false};
     mutable std::atomic<uint32_t> plays_{0};
     // Decoded once: interleaved 16-bit samples (kDecodedScale).
-    // decoded_lock_ guards decoded_: a spinlock holding no kernel object (on the PS Vita a std::mutex takes a kernel
-    // semaphore), for a pointer copy or move only.
+    // decoded_lock_ guards decoded_, decoded_ready_, and decode_claimed_ transitions (platform::Mutex holds no
+    // kernel object on the PS Vita). Lock order with the decoded-clips registry: g_decoded_lock -> decoded_lock_.
     mutable std::shared_ptr<Bytes> decoded_;
-    mutable platform::detail::QueueLock decoded_lock_;
+    mutable platform::Mutex decoded_lock_;
     mutable std::atomic<bool> decoded_ready_{false};
+    mutable bool in_decoded_list_ = false;  // guarded by g_decoded_lock: prevents duplicate registry entries
     mutable std::atomic<double> last_play_{0.0};
     std::weak_ptr<const ClipAudio> weak_self_;  // set at creation, for the decoded clips' list
     mutable std::atomic<bool> decode_claimed_{false};

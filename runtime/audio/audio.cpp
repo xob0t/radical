@@ -319,15 +319,27 @@ void start() {
     // often are the short ones. RADICAL_AUDIO_DECODE_CACHE=<MiB> sets the budget, 0 turns it off;
     // RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
     {
+        constexpr double kMaxDecodeCacheMiB = 1024.0;
+        constexpr double kMaxDecodeSeconds = 3600.0;
         double mib = 6.0;
         if (const std::string v = env("RADICAL_AUDIO_DECODE_CACHE"); !v.empty()) {
             char* end = nullptr;
             const double d = std::strtod(v.c_str(), &end);
-            if (end != v.c_str() && std::isfinite(d) && d >= 0) mib = d;
-            else RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (6) holds", v.c_str());
+            if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
+                mib = std::min(d, kMaxDecodeCacheMiB);
+            else
+                RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (6) holds", v.c_str());
         }
         double longest = 3.0;
-        if (const std::string v = env("RADICAL_AUDIO_DECODE_SECONDS"); !v.empty()) longest = std::atof(v.c_str());
+        if (const std::string v = env("RADICAL_AUDIO_DECODE_SECONDS"); !v.empty()) {
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
+                longest = std::min(d, kMaxDecodeSeconds);
+            else
+                RWARN("audio", "RADICAL_AUDIO_DECODE_SECONDS=%s: not a duration in seconds; the default (3) holds",
+                      v.c_str());
+        }
         ClipAudio::set_decode_cache(uint64_t(mib * 1024.0 * 1024.0), longest);
     }
 

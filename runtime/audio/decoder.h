@@ -163,6 +163,9 @@ struct VorbisHeaders {
 };
 std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc);
 
+// Tests: override RADICAL_AUDIO_VORBIS_SHARED (-1 = follow env, 0 = per decoder, 1 = shared).
+void set_vorbis_shared_for_tests(int mode);
+
 uint32_t crc32(const uint8_t* data, size_t size);
 
 }  // namespace radical::audio

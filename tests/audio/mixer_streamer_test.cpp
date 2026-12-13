@@ -1729,11 +1729,196 @@ void test_decode_once_stress() {
     check(f.clips > 0 && f.failed == 0 && decoded > 0 && read_cached == decoded,
           "decode-once stress: %d plays, %u clips decoded once, %u failed; %d of the %d decoded clips' next voices read "
           "the samples", plays, f.clips, f.failed, read_cached, decoded);
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
     ClipAudio::set_decode_cache(0, 3.0);
+}
+
+void test_decode_once_tight_budget_and_shutdown() {
+    // 1. Tight-budget concurrent stress: budget holds only ~2 of 6 clips so eviction + re-decode fire repeatedly
+    //    under concurrency, and g_decoded_clips must never accumulate duplicate entries.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        const int64_t want = 22050;  // 0.5 s stereo -> ~88 KiB decoded
+        int64_t samples = 0;
+        const std::vector<uint8_t> bank = make_vorbis_bank(want, want / 4, &samples);
+        const uint64_t clip_bytes = uint64_t(samples) * 2 * sizeof(int16_t);
+        const uint64_t base_used = ClipAudio::decode_cache_figures().used_bytes;
+        const uint32_t evicted_before = ClipAudio::decode_cache_figures().evicted;
+        ClipAudio::set_decode_cache(clip_bytes * 2 + 1024, 3.0);
+        MixerConfig cfg;
+        cfg.rate = 44100;
+        cfg.block = 512;
+        cfg.frame_driven = false;
+        cfg.memory_buffer_ms = 250;
+        constexpr int kClips = 6, kSources = 12;
+        std::vector<std::shared_ptr<ClipAudio>> clips(kClips);
+        for (int i = 0; i < kClips; i++) {
+            std::string err;
+            clips[size_t(i)] = ClipAudio::load("tight#" + std::to_string(i), std::make_shared<MemoryBytes>(bank),
+                                               LoadType::CompressedInMemory, &err);
+        }
+        size_t max_list_size = 0;
+        {
+            Mixer m(cfg);
+            std::vector<Source> sources(kSources);
+            std::vector<float> out(size_t(cfg.block) * 2);
+            uint32_t rnd = 67890;
+            auto next = [&] { return rnd = rnd * 1664525u + 1013904223u, rnd >> 8; };
+            for (int iter = 0; iter < 120; iter++) {
+                for (int k = 0; k < 2; k++) {
+                    Source& s = sources[next() % kSources];
+                    s.clip = clips[next() % kClips];
+                    s.start_frame = 0;
+                    m.play(s);
+                }
+                if (iter % 10 == 5) {
+                    ClipAudio::evict_decoded(int64_t(clip_bytes * 2), 0.0);
+                }
+                max_list_size = std::max(max_list_size, ClipAudio::decoded_list_size_for_tests());
+                m.render(out.data(), cfg.block);
+                m.collect();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            for (Source& s : sources) m.stop(s);
+            m.render(out.data(), cfg.block);
+            m.collect();
+            m.stop_workers();
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        const ClipAudio::DecodeCacheFigures f = ClipAudio::decode_cache_figures();
+        check(f.evicted > evicted_before && f.failed == 0 && max_list_size <= size_t(kClips),
+              "tight-budget stress: eviction fired (%u total), 0 failed (%u), max registry size %llu (<= %d)",
+              f.evicted - evicted_before, f.failed, (unsigned long long)max_list_size, kClips);
+        clips.clear();
+        check(ClipAudio::decode_cache_figures().used_bytes == base_used,
+              "tight-budget stress: all decoded bytes reclaimed after shutdown (%llu vs %llu)",
+              (unsigned long long)ClipAudio::decode_cache_figures().used_bytes, (unsigned long long)base_used);
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+
+    // 2. Mixer shutdown with queued and in-flight decode jobs releases decode_claimed_ and refunds budget,
+    //    so a subsequent Mixer can decode the clips cleanly.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        const int64_t want = 44100;  // 1.0 s -> 11 pieces of 4096 frames
+        int64_t samples = 0;
+        const std::vector<uint8_t> bank = make_vorbis_bank(want, want / 4, &samples);
+        const uint64_t clip_bytes = uint64_t(samples) * 2 * sizeof(int16_t);
+        const uint64_t base_used = ClipAudio::decode_cache_figures().used_bytes;
+        ClipAudio::set_decode_cache(16u << 20, 3.0);
+        constexpr int kClips = 12;
+        std::vector<std::shared_ptr<ClipAudio>> clips(kClips);
+        for (int i = 0; i < kClips; i++) {
+            std::string err;
+            clips[size_t(i)] = ClipAudio::load("shut#" + std::to_string(i), std::make_shared<MemoryBytes>(bank),
+                                               LoadType::CompressedInMemory, &err);
+            clips[size_t(i)]->count_play();  // ready to decode on next Play
+        }
+        {
+            MixerConfig cfg;
+            cfg.rate = 44100;
+            cfg.block = 512;
+            cfg.frame_driven = false;
+            Mixer m1(cfg);
+            std::vector<Source> srcs(kClips);
+            for (int i = 0; i < kClips; i++) {
+                srcs[size_t(i)].clip = clips[size_t(i)];
+                m1.play(srcs[size_t(i)]);
+            }
+            // Shut down immediately while decode jobs are in-flight and queued in decode_queue_.
+            m1.stop_workers();
+        }
+        int decoded_before = 0, wedged = 0;
+        for (const auto& c : clips) {
+            if (c->decoded()) decoded_before++;
+            else if (c->decode_claimed()) wedged++;
+        }
+        const uint64_t used_after_m1 = ClipAudio::decode_cache_figures().used_bytes;
+        check(wedged == 0 && used_after_m1 == base_used + uint64_t(decoded_before) * clip_bytes,
+              "shutdown with queued/in-flight decodes: 0 wedged claims (%d), %d finished, used=%llu matches",
+              wedged, decoded_before, (unsigned long long)used_after_m1);
+        // A second Mixer can now decode all remaining clips.
+        {
+            MixerConfig cfg;
+            cfg.rate = 44100;
+            cfg.block = 512;
+            cfg.frame_driven = false;
+            Mixer m2(cfg);
+            std::vector<Source> srcs(kClips);
+            for (int i = 0; i < kClips; i++) {
+                srcs[size_t(i)].clip = clips[size_t(i)];
+                m2.play(srcs[size_t(i)]);
+            }
+            const bool all_done = wait_for([&] {
+                for (const auto& c : clips)
+                    if (!c->decoded()) return false;
+                return true;
+            });
+            check(all_done, "subsequent Mixer decodes all clips after prior shutdown");
+            m2.stop_workers();
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+
+    // 3. memory_buffer_ms=250 produces a ~250 ms ring (not 500 ms), and Stream::open sizes from actual mixer_dec.
+    {
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        ClipAudio::set_decode_cache(0, 3.0);
+        const int64_t want = 88200;  // 2.0 s at 44100 Hz
+        int64_t samples = 0;
+        const std::vector<uint8_t> bank = make_vorbis_bank(want, want / 4, &samples);
+        std::string err;
+        auto clip = ClipAudio::load("ring-250ms", std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
+        check(clip != nullptr, "250 ms ring: clip loads");
+        if (clip) {
+            MixerConfig cfg;
+            cfg.rate = 44100;
+            cfg.block = 512;
+            cfg.frame_driven = false;
+            cfg.stream_buffer_ms = 3000;
+            cfg.memory_buffer_ms = 250;
+            Mixer m(cfg);
+            Source s;
+            s.clip = clip;
+            m.play(s);
+            const bool opened = wait_for([&] { return s.stream && s.stream->opened(); });
+            const size_t cap = s.stream ? s.stream->capacity() : 0;
+            check(opened && cap == 44100 / 4,
+                  "memory_buffer_ms=250 produces 250 ms ring (%llu frames, expected %d, not 500 ms)",
+                  (unsigned long long)cap, 44100 / 4);
+            m.stop(s);
+            m.stop_workers();
+
+            // Stream::open picks capacity from actual mixer_dec returned by clip->open():
+            // Vorbis (not decoded) -> stream capacity 22050, NOT mixer capacity 4096.
+            Stream st_vorbis(clip, 0, false);
+            check(st_vorbis.open(22050, 4096, nullptr, true, 4096) == Stream::Opening::Opened &&
+                      st_vorbis.capacity() == 22050 && st_vorbis.streamer_filled(),
+                  "Stream::open: Vorbis snapshot gets stream ring (22050), not mixer ring (4096)");
+
+            // After decode-once -> mixer capacity 4096 and !streamer_filled.
+            ClipAudio::set_decode_cache(4 * 1024 * 1024, 3.0);
+            check(clip->decode_once() && clip->decoded(), "Stream::open: clip decoded once");
+            Stream st_pcm(clip, 0, false);
+            check(st_pcm.open(22050, 4096, nullptr, true, 4096) == Stream::Opening::Opened &&
+                      st_pcm.capacity() == 4096 && !st_pcm.streamer_filled(),
+                  "Stream::open: decoded-once snapshot gets mixer ring (4096)");
+
+            // After eviction -> back to stream capacity 22050.
+            ClipAudio::evict_decoded(INT64_MAX, 0.0);
+            Stream st_after(clip, 0, false);
+            check(st_after.open(22050, 4096, nullptr, true, 4096) == Stream::Opening::Opened &&
+                      st_after.capacity() == 22050 && st_after.streamer_filled(),
+                  "Stream::open: evicted snapshot reverts to stream ring (22050)");
+            ClipAudio::set_decode_cache(0, 3.0);
+        }
+    }
 }
 
 int main() {
     test_decode_once_stress();
+    test_decode_once_tight_budget_and_shutdown();
     test_stream_underrun();
     first_play_tests();
     first_play_review_tests();

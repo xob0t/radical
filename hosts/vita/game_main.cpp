@@ -1229,7 +1229,12 @@ void thread_name(char* out, size_t size) {
     std::snprintf(out, size, "%.*s", int(sizeof info.name), info.name);
 }
 
+std::atomic<bool> g_in_terminate{false};
+
 void on_terminate() {
+    if (g_in_terminate.exchange(true, std::memory_order_acq_rel)) {
+        __real_abort();
+    }
     // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
     // exceptions aren't C++ ones). The mangled name only (no demangling, which allocates), logged by fatal() after it
     // entered emergency mode, and not looked up at all after a failed operator new: that exception is the bad_alloc.
@@ -1241,11 +1246,13 @@ void on_terminate() {
         if (t) {
             // What it says, too: rethrown and caught here (the exception exists already; nothing is allocated).
             char what[96] = "";
-            try {
-                std::rethrow_exception(std::current_exception());
-            } catch (const std::exception& e) {
-                std::snprintf(what, sizeof what, ": %s", e.what());
-            } catch (...) {
+            if (std::exception_ptr ep = std::current_exception()) {
+                try {
+                    std::rethrow_exception(ep);
+                } catch (const std::exception& e) {
+                    std::snprintf(what, sizeof what, ": %s", e.what());
+                } catch (...) {
+                }
             }
             std::snprintf(detail, sizeof detail, "uncaught C++ exception on thread '%s': %s%s", name, t->name(), what);
         } else {

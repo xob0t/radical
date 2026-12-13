@@ -497,17 +497,15 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
   lives, also one a clip has let go while a voice still reads it. A decode that finds no room lets go of the clips no
   voice played for 2 s, least recent first; when the C heap is below its reserve (16 MiB), every clip not played in
   the last second is let go (checked twice a second). A clip let go is decoded again if it plays again.
-- **Locks.** The samples are published under a spinlock that holds no kernel object (`QueueLock`, `core/cond_var.h`),
-  for a pointer copy, and the loader reads a fully cached clip's bytes without the clip's `data_mutex_`. A first
-  version took `data_mutex_` on both sides; on the console 4 of 6 cached runs then ended in `std::terminate`:
-  `std::system_error` 22 (EINVAL) from that lock on the in-memory decoder thread (`radical_audio_mem`), found with the
-  game host's throw-site log (below). vitasdk's `std::mutex` has no destructor, so every mutex locked once and then
-  destroyed leaks its kernel semaphore (made at the first lock, its creation unchecked); a `ClipAudio` holds two, and
-  clips come and go at every scene change, so once the kernel makes no more semaphores, a mutex used for the first
-  time works until two threads meet in it, then throws. The cache made two threads meet in each clip's mutex. The fix
-  for every mutex (a Vita mutex type of Radical's, and a count of the semaphores) is separate work. On PC under
-  AddressSanitizer a stress test of the cache (24 sources, 6 clips played, stopped and dropped in real time) found
-  nothing. The version without the lock hasn't run on a console yet.
+- **Locks.** The samples and decoded-clips registry are guarded by `platform::Mutex` (`core/mutex.h`, 4 bytes and zero
+  kernel objects on the Vita), and the loader reads a fully cached clip's bytes without the clip's `data_mutex_`. An
+  earlier version ran before #591 replaced `std::mutex` with `platform::Mutex`, and took `data_mutex_` on both sides;
+  on the console 4 of 6 cached runs ended in `std::terminate` with `std::system_error` 22 (EINVAL) from that lock on
+  `radical_audio_mem`, found with the game host's throw-site log (below). vitasdk's `std::mutex` has no destructor, so
+  every mutex locked once and then destroyed leaked its kernel semaphore (made at the first lock, unchecked), exhausting
+  kernel semaphores across scene changes. That led to #591 (`platform::Mutex` and `core/kernel_objects_vita.cpp`). On PC
+  under AddressSanitizer, a stress test of the cache (24 sources, 6 clips played, stopped and dropped in real time)
+  found nothing.
 - **Rings.** A compressed clip in memory is decoded 1 s ahead (`RADICAL_AUDIO_MEMORY_BUFFER_MS`), not the 3 s a file's
   stream needs: what a voice cut off early had decoded ahead was 16% of all decoding in PlagueRoot's bench.
 - **Shared setups.** A Vorbis setup header's codebooks are unpacked and their decode tables built once and shared by
