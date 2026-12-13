@@ -3752,6 +3752,18 @@ int main() {
             const render::PropValue* pv = pb ? pb->find(fade_id) : nullptr;
             expect(unbound && pv && near(pv->as_float(), 0.35f),
                    "sleep 29d: a material curve unbound before the sleep binds to the new material on waking");
+            // The next sleep re-resolves the same property. The live block contains our own
+            // animated fade, while WriteDefaultValues must still recover the original 1.0.
+            a29->enabled = false;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            a29->enabled = true;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            anim::write_defaults(a29);
+            pb = sr->property_block_if_any();
+            pv = pb ? pb->find(fade_id) : nullptr;
+            expect(pv && near(pv->as_float(), 1.0f), "sleep 29d: a kept material curve restores its original default");
             retire_object(sr);
             retire_object(fx);
             retire_object(a29->game_object);

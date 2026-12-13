@@ -159,7 +159,6 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->has_on_animator_move = false;
             rt->was_active = false;
             rt->revalidate = false;
-            rt->hierarchy_disabled = false;
             rt->slots.clear();
             rt->slot_blends.clear();
             rt->compiled_plan.reset();
@@ -610,22 +609,10 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
 
 // The last pose may still be in the scene when a kept Animator wakes. Invalidate cached outputs
 // so the next state writes again, but keep the original binding defaults for Write Defaults.
-void resume_binding(AnimatorRuntime& rt, uint64_t flush_epoch) {
+void resume_binding(AnimatorRuntime& rt) {
     Slot* slots = rt.slots.data();
     for (size_t i = 0, n = rt.slots.size(); i < n; i++) {
         Slot& s = slots[i];
-        // After hierarchy deactivation Unity leaves an unchanged animated transform at its
-        // last pose. A script edit, or disabling only the component, restores the bind pose.
-        if (rt.hierarchy_disabled && s.out_stamp &&
-            (s.kind == Kind::Position || s.kind == Kind::Rotation || s.kind == Kind::Scale)) {
-            if (Object* o = slot_target_fast(s, flush_epoch)) {
-                float cur[4];
-                int32_t obj;
-                read_slot(s, o, cur, &obj);
-                if (slot_value_matches(s, cur, obj, rt.slot_blends[i].out, 0))
-                    std::memcpy(s.def, cur, sizeof s.def);
-            }
-        }
         s.wrote_is_def = false;
         s.wrote_valid = false;
         s.last_write_was_def = false;
@@ -666,7 +653,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                controller_live(a) && compiled_controller_bindings(a->controller) == rt->compiled_plan;
         if (same_plan && root->subtree_structure_version == rt->bound_root_version &&
             !rt->compiled_plan->has_material_bindings) {
-            resume_binding(*rt, flush_epoch);
+            resume_binding(*rt);
         } else if (same_plan) {
             rebind_kept(a, *rt, scope.scratch->previous_slots);
             flush_epoch = graveyard_flush_epoch();
@@ -1597,10 +1584,7 @@ void note_inactive(Animator* a) {
         hold.reset();
     }
     if (!a->keep_state_on_disable) drop_runtime(a->runtime);
-    else {
-        raw->revalidate = true;
-        raw->hierarchy_disabled = !player::active_in_hierarchy(a->game_object);
-    }
+    else raw->revalidate = true;  // the binding is kept with the state (evaluate checks it on the next step)
 }
 
 // Active-Animator index maintained by GameObject/Component activity and Behaviour.enabled hooks

@@ -107,7 +107,7 @@ struct Slot {
     Il2CppClass* field_class = nullptr;   // ManagedObject: the field's declared class
     int32_t prop_id = -1;                 // Material
     uint32_t offset = 0;                  // FloatField / ManagedValue / ManagedObject
-    uint32_t index = 0;                   // MaterialRef
+    uint32_t index = 0;                   // MaterialRef slot, or Material source instance ID
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
     bool last_write_was_def = false;
@@ -371,7 +371,6 @@ struct AnimatorRuntime {
     // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
-    bool hierarchy_disabled = false;
     bool bound_apply_root_motion = false;
     int32_t bound_root_id = 0;
     uint32_t bound_root_version = 0;
