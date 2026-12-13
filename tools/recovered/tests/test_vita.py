@@ -19,6 +19,7 @@ Everything is written under work/tests/recovered.
 """
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -42,6 +43,11 @@ import pack as packs  # noqa: E402
 import vita  # noqa: E402
 import vita_result  # noqa: E402
 from helpers import CSC, csc, fresh  # noqa: E402
+
+_fb_spec = importlib.util.spec_from_file_location("radical_find_bash", TOOLS.parent / "find_bash.py")
+_find_bash_mod = importlib.util.module_from_spec(_fb_spec)
+_fb_spec.loader.exec_module(_find_bash_mod)
+_bash = _find_bash_mod.find_bash
 
 # The Vita host is a placeholder (docs/local-config.md): ssh and scp are faked, and no test reads the local config.
 VITA_HOST, VITA_ROOT = "vita-host.example", "/srv/vita-test"
@@ -1936,9 +1942,7 @@ class VitaBuild(unittest.TestCase):
         self.assertNotIn("2 h limit", str(e_oom.exception))
 
         # 3. Exercise the actual remote wrapper shell snippet with GNU timeout (soft 124, hard 137, early SIGKILL 137).
-        bash = shutil.which("bash")
-        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
-            bash = r"C:\Program Files\Git\bin\bash.exe"
+        bash = _bash()
         if bash:
             has_tmo = subprocess.run([bash, "-c", "command -v timeout >/dev/null"], capture_output=True).returncode == 0
             if has_tmo:
@@ -2449,9 +2453,7 @@ class VitaResult(unittest.TestCase):
     def test_vita_emu_relative_path_and_radical_lock(self):
         """Relative `bash tools/recovered/vita_emu.sh` resolves its own dir, and the client lock vita3k-<n> is taken
         through Radical's own tools/vita-console/lock.py (no other checkout is needed)."""
-        bash = shutil.which("bash")
-        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
-            bash = r"C:\Program Files\Git\bin\bash.exe"
+        bash = _bash()
         if not bash:
             self.skipTest("no bash available")
         repo = TOOLS.parents[1]
@@ -2491,9 +2493,7 @@ class VitaResult(unittest.TestCase):
     def _run_vita_emu_inner(self, tag, product_line, create_save=None, check_mode="normal", tar_mode="normal",
                             scp_mode="normal"):
         """Helper to run tools/recovered/vita_emu.sh --inner with mocked ssh/scp under a single-session flock."""
-        bash = shutil.which("bash")
-        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
-            bash = r"C:\Program Files\Git\bin\bash.exe"
+        bash = _bash()
         if not bash:
             self.skipTest("no bash available")
         repo = TOOLS.parents[1]
@@ -2635,9 +2635,7 @@ class VitaResult(unittest.TestCase):
 
     def test_vita_emu_refuses_instance_zero(self):
         """--instance 0 uses Vita3K's shared default config and container name 'vita3k', so vita_emu.sh refuses it."""
-        bash = shutil.which("bash")
-        if not bash and Path(r"C:\Program Files\Git\bin\bash.exe").is_file():
-            bash = r"C:\Program Files\Git\bin\bash.exe"
+        bash = _bash()
         if not bash:
             self.skipTest("no bash available")
         repo = TOOLS.parents[1]

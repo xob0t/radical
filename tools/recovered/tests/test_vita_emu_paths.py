@@ -8,6 +8,7 @@ local config (RADICAL_LOCAL_CONFIG names a missing file); without them the run r
     python -I -m unittest discover -s tools/recovered/tests -v
 """
 
+import importlib.util
 import os
 import shutil
 import struct
@@ -35,13 +36,10 @@ def param_sfo(title_id):
     return head + entry + key.ljust(data_off - keys_off, b"\0") + value.ljust(16, b"\0")
 
 
-def find_bash():
-    if os.name != "nt":
-        return shutil.which("bash")
-    for p in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
-        if Path(p).is_file():
-            return p
-    return shutil.which("bash")
+_fb_spec = importlib.util.spec_from_file_location("radical_find_bash", ROOT / "tools" / "find_bash.py")
+_find_bash_mod = importlib.util.module_from_spec(_fb_spec)
+_fb_spec.loader.exec_module(_find_bash_mod)
+find_bash = _find_bash_mod.find_bash
 
 
 @unittest.skipIf(find_bash() is None, "no bash")

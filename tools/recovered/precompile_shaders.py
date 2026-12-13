@@ -15,6 +15,7 @@ Bulk shader compilation runs on PC / Vita3K, never on a real console.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -27,6 +28,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
+_fb_spec = importlib.util.spec_from_file_location("radical_find_bash", REPO / "tools" / "find_bash.py")
+_find_bash_mod = importlib.util.module_from_spec(_fb_spec)
+_fb_spec.loader.exec_module(_find_bash_mod)
 
 RCGJ_MAGIC = b"RCGJ"
 RCGJ_VERSION = 1
@@ -246,13 +250,10 @@ def parse_cache_pack_keys(blob):
 
 
 def find_bash():
-    """Finds bash on PATH or standard Git for Windows locations."""
-    found = shutil.which("bash")
+    """Finds bash on PATH or standard Git for Windows locations, avoiding Windows WSL stubs."""
+    found = _find_bash_mod.find_bash()
     if found:
         return found
-    for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
-        if Path(cand).is_file():
-            return cand
     raise PrecompileError("bash not found on PATH (needed to run tools/recovered/vita_emu.sh)")
 
 
