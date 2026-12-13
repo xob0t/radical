@@ -1222,7 +1222,21 @@ void GameObject::set_active_self(bool active, bool from_animator) {
 void Component::unlink_component() {
     if (game_object) {
         GameObject* old_go = game_object;
-        if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
+        Transform* old_tr = old_go->transform();
+        const bool was_primary_tr = (old_tr == this);
+        if (old_tr) old_tr->bump_subtree_structure();
+        if (is_physics2d_component(class_id)) {
+            if (old_tr) old_tr->adjust_physics_subtree_count(-1);
+            bump_physics_transform_change_generation();
+        } else if (was_primary_tr) {
+            int32_t own_phys = 0;
+            for (const Component* comp : old_go->components)
+                if (comp && comp != this && is_physics2d_component(comp->class_id)) own_phys++;
+            if (own_phys > 0) {
+                static_cast<Transform*>(this)->adjust_physics_subtree_count(-own_phys);
+                bump_physics_transform_change_generation();
+            }
+        }
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
@@ -1259,6 +1273,7 @@ void Transform::unlink_transform() {
         }
     }
     if (parent) {
+        if (physics_subtree_count > 0) parent->adjust_physics_subtree_count(-int32_t(physics_subtree_count));
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
@@ -1270,6 +1285,7 @@ void Transform::unlink_transform() {
     if (!detached.empty()) bump_transform_reparent_generation();
     for (Transform* child : detached) {
         if (child && child->parent == this) {
+            if (child->physics_subtree_count > 0) adjust_physics_subtree_count(-int32_t(child->physics_subtree_count));
             child->parent = nullptr;
             child->mark_transform_changed();
         }
@@ -1304,13 +1320,19 @@ void GameObject::unlink_game_object() {
         else notify_ui_structure_changed_for(this);
     }
     activity_observer_mask_ = 0;
+    int32_t own_phys = 0;
     std::vector<Component*> old_comps;
     old_comps.swap(components);
     for (Component* c : old_comps) {
         if (c && c->game_object == this) {
+            if (is_physics2d_component(c->class_id)) own_phys++;
             c->game_object = nullptr;
             if (notify_obs && is_activity_observed_component(c)) notify_component_attach(c);
         }
+    }
+    if (tr && own_phys > 0) {
+        tr->adjust_physics_subtree_count(-own_phys);
+        bump_physics_transform_change_generation();
     }
     if (tr) propagate_active_to_children(tr, false, false);
 }
@@ -1487,12 +1509,33 @@ Transform* GameObject::transform() const {
 void GameObject::add_component(Component* c, bool refresh_active) {
     if (!c || c->game_object == this) return;
     GameObject* old_go = c->game_object;
+    Transform* old_go_tr = old_go ? old_go->transform() : nullptr;
+    const bool was_old_primary_tr = (old_go_tr == c);
     if (old_go) {
+        if (is_physics2d_component(c->class_id)) {
+            if (old_go_tr) old_go_tr->adjust_physics_subtree_count(-1);
+        } else if (was_old_primary_tr) {
+            int32_t old_phys = 0;
+            for (const Component* comp : old_go->components)
+                if (comp && comp != c && is_physics2d_component(comp->class_id)) old_phys++;
+            if (old_phys > 0) static_cast<Transform*>(c)->adjust_physics_subtree_count(-old_phys);
+        }
         auto& old = old_go->components;
         old.erase(std::remove(old.begin(), old.end(), c), old.end());
     }
     c->game_object = this;
     components.push_back(c);
+    if (is_physics2d_component(c->class_id)) {
+        if (Transform* tr = transform()) tr->adjust_physics_subtree_count(1);
+        bump_physics_transform_change_generation();
+    } else if (is_transform_component(c) && transform() == c) {
+        int32_t own_phys = 0;
+        for (const Component* comp : components)
+            if (comp && comp != c && is_physics2d_component(comp->class_id)) own_phys++;
+        auto* tr = static_cast<Transform*>(c);
+        if (own_phys > 0) tr->adjust_physics_subtree_count(own_phys);
+        if (tr->physics_subtree_count > 0 || was_old_primary_tr) bump_physics_transform_change_generation();
+    }
     if (old_go) {
         if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
     }
@@ -1641,7 +1684,9 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         (old_parent && old_parent->game_object && old_parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (new_parent && new_parent->game_object &&
          new_parent->game_object->has_activity_observer(GameObject::kObserverUi));
+    const uint32_t sub_phys = physics_subtree_count;
     if (parent) {
+        if (sub_phys > 0) parent->adjust_physics_subtree_count(-int32_t(sub_phys));
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
     }
@@ -1649,6 +1694,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     parent = new_parent;
     bump_transform_reparent_generation();
     if (parent) {
+        if (sub_phys > 0) parent->adjust_physics_subtree_count(int32_t(sub_phys));
         parent->children.push_back(this);
         parent->bump_subtree_structure();
         if (parent->game_object && parent->game_object->scene_handle != 0) {
@@ -1729,6 +1775,7 @@ void RectTransform::set_local_position(const Vector3& lp) {
 }
 
 static std::atomic<uint64_t> g_transform_change_gen{1};
+static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
 static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
 
@@ -1748,6 +1795,32 @@ uint64_t transform_change_generation() noexcept { return g_transform_change_gen.
 
 uint64_t bump_transform_change_generation() noexcept {
     return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t physics_transform_change_generation() noexcept {
+    return g_physics_transform_change_gen.load(std::memory_order_acquire);
+}
+
+uint64_t bump_physics_transform_change_generation() noexcept {
+    return g_physics_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
+    if (delta == 0) return;
+    for (Transform* cur = this; cur; cur = cur->parent) {
+        if (delta > 0) {
+            cur->physics_subtree_count += uint32_t(delta);
+        } else {
+            const uint32_t sub = uint32_t(-delta);
+            cur->physics_subtree_count = cur->physics_subtree_count >= sub ? (cur->physics_subtree_count - sub) : 0;
+        }
+    }
+}
+
+void Transform::attach_parent_direct(Transform* new_parent) noexcept {
+    parent = new_parent;
+    if (new_parent && physics_subtree_count > 0)
+        new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
 }
 
 uint64_t transform_reparent_generation() noexcept {

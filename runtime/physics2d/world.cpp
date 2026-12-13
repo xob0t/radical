@@ -56,7 +56,9 @@ struct BrokenJoint {
 std::vector<BrokenJoint> g_broken_joints;
 JointBreakSink g_break_sink = nullptr;
 JointBreakSink g_default_break_sink = nullptr;
-uint64_t g_joint_transform_gen = 0;  // transform_change_generation() at the last anchor check
+uint64_t g_joint_transform_gen = 0;  // physics_transform_change_generation() at the last anchor check
+bool g_joints_dirty = true;
+std::vector<Joint2D*> g_live_joints;  // subset of g_joints currently in g_world (j->joint != nullptr)
 // The registries' members that are in the Box2D world (a body with its b2Body, a collider with a host), in registry
 // order: the per-step passes walk these instead of every registered component. A pooled game keeps hundreds or
 // thousands of inactive Rigidbody2Ds and Collider2Ds registered (Rubinite's PlagueRootLevel: ~1,050 bodies and ~1,870
@@ -154,6 +156,8 @@ uint64_t g_last_pose_layer_gen = 0;
 uint64_t g_last_pose_shape_gen = 0;
 uint64_t g_world_version_epoch = 0;
 bool g_pose_sync_dirty = true;
+uint64_t g_pose_sync_walks_for_test = 0;
+uint64_t g_joint_sync_calls_for_test = 0;
 
 bool g_trigger_cache_dirty = true;
 bool g_layer_matrix_cached = false;
@@ -537,16 +541,19 @@ void PlatformEffector2D::on_retire() { Behaviour::on_retire(); }
 
 Joint2D::Joint2D(ClassID kind) : Behaviour(kind, DeferRegister{}) {
     registry_add(g_joints, this);
+    g_joints_dirty = true;
     register_object();
 }
 Joint2D::~Joint2D() {
     begin_destroy();
     destroy_joint(this);
     registry_remove(g_joints, this);
+    g_joints_dirty = true;
 }
 void Joint2D::on_retire() {
     destroy_joint(this);
     registry_remove(g_joints, this);
+    g_joints_dirty = true;
     Behaviour::on_retire();
 }
 
@@ -1066,6 +1073,7 @@ void create_body(Rigidbody2D* rb) {
     bd.userData.pointer = reinterpret_cast<uintptr_t>(rb);
     rb->body = g_world->CreateBody(&bd);
     g_live_dirty = true;
+    g_joints_dirty = true;
     rb->synced = p;
     rb->has_synced = true;
     rb->synced_transform_version = 0;
@@ -1096,6 +1104,7 @@ void destroy_body(Rigidbody2D* rb) {
     g_world->DestroyBody(b);
     rb->body = nullptr;
     g_live_dirty = true;
+    g_joints_dirty = true;
     rb->interp_valid = false;  // as write_pose leaves a body out of the world
     rb->has_synced = false;
     rb->synced_transform_version = 0;
@@ -1166,6 +1175,7 @@ void collect(GameObject* go, std::vector<Rigidbody2D*>& bodies, std::vector<Coll
 void structural() {
     if (g_dirty_all) {
         g_dirty_all = false;
+        g_joints_dirty = true;
         g_dirty_roots.clear();
         g_pending.clear();
         for (Rigidbody2D* rb : std::vector<Rigidbody2D*>(g_bodies)) update_body(rb);
@@ -1174,6 +1184,7 @@ void structural() {
         return;
     }
     if (g_dirty_roots.empty() && g_pending.empty()) return;
+    g_joints_dirty = true;
     std::vector<Rigidbody2D*> bodies;
     std::vector<Collider2D*> colliders;
     for (int32_t id : g_dirty_roots) {
@@ -1230,6 +1241,8 @@ void destroy_joint(Joint2D* j) {
     }
     j->joint = nullptr;
     j->joint_a = j->joint_b = nullptr;
+    j->synced_ver_a = j->synced_ver_b = 0;
+    g_joints_dirty = true;
 }
 
 // Unity's rule for a joint with enableCollision off: its two bodies make no contacts, solid or trigger; with no
@@ -1326,9 +1339,49 @@ void apply_joint_params(Joint2D* j, b2DistanceJoint* dj) {
 // configured again as Unity does when it makes a joint; anchors, distance and spring change in place.
 void sync_joints() {
     if (g_joints.empty()) return;
-    const uint64_t tgen = transform_change_generation();
-    const bool transforms_moved = tgen != g_joint_transform_gen;
+    const bool cache_on = substep_cache_enabled();
+    const uint64_t tgen = cache_on ? physics_transform_change_generation() : transform_change_generation();
+    const bool transforms_moved = !cache_on || (tgen != g_joint_transform_gen);
+    if (cache_on && !g_joints_dirty && !transforms_moved) return;
     g_joint_transform_gen = tgen;
+    if (cache_on && !g_joints_dirty) {
+        // Structural state is clean: no inactive joint can become wanted and no live joint's bodies or params changed.
+        // Check only live joints whose own or connected body's Transform chain moved since their last anchor check.
+        if (g_live_joints.empty()) return;
+        const uint64_t epoch = ++g_world_version_epoch;
+        for (Joint2D* j : g_live_joints) {
+            if (!j->joint) continue;
+            const Transform* ta = transform_of(j);
+            Rigidbody2D* other = (j->connected_body_id && j->joint_b && j->joint_b != g_ground)
+                                     ? reinterpret_cast<Rigidbody2D*>(j->joint_b->GetUserData().pointer)
+                                     : nullptr;
+            const Transform* tb = other ? transform_of(other) : nullptr;
+            const uint64_t wva = ta ? effective_world_version(ta, epoch) : 0;
+            const uint64_t wvb = tb ? effective_world_version(tb, epoch) : 0;
+            if (wva == j->synced_ver_a && wvb == j->synced_ver_b) continue;
+            g_joint_sync_calls_for_test++;
+            j->synced_ver_a = wva;
+            j->synced_ver_b = wvb;
+            auto* dj = static_cast<b2DistanceJoint*>(j->joint);
+            b2Vec2 la, lb;
+            joint_anchors(j, other, la, lb);
+            // Beyond rounding: a turning body's anchors come back a few ulps apart.
+            const auto differs = [](float u, float v) { return std::fabs(u - v) > 1e-5f * (1 + std::fabs(u)); };
+            if (differs(la.x, j->built_anchor_a.x) || differs(la.y, j->built_anchor_a.y) ||
+                differs(lb.x, j->built_anchor_b.x) || differs(lb.y, j->built_anchor_b.y)) {
+                dj->SetLocalAnchors(la, lb);
+                j->built_anchor_a = {la.x, la.y};
+                j->built_anchor_b = {lb.x, lb.y};
+                j->joint_a->SetAwake(true);
+                j->joint_b->SetAwake(true);
+            }
+        }
+        return;
+    }
+    g_joint_sync_calls_for_test++;
+    g_joints_dirty = false;
+    g_live_joints.clear();
+    const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     for (Joint2D* j : g_joints) {
         Rigidbody2D* rb = nullptr;
         Rigidbody2D* other = nullptr;
@@ -1347,9 +1400,16 @@ void sync_joints() {
         if (j->joint && (!want || j->joint_a != a || j->joint_b != b || j->built_version != j->config_version))
             destroy_joint(j);
         if (!want) continue;
+        const Transform* ta = cache_on ? transform_of(j) : nullptr;
+        const Transform* tb = cache_on && other ? transform_of(other) : nullptr;
+        const uint64_t wva = cache_on && ta ? effective_world_version(ta, epoch) : 0;
+        const uint64_t wvb = cache_on && tb ? effective_world_version(tb, epoch) : 0;
         if (j->joint) {
+            g_live_joints.push_back(j);
             // In place: what a script set (params_changed), or anchors a Transform's scale changed.
-            if (!j->reconfigure && j->built_params == j->params_version && !transforms_moved) continue;
+            const bool need_anchor_check =
+                transforms_moved && (!cache_on || wva != j->synced_ver_a || wvb != j->synced_ver_b);
+            if (!j->reconfigure && j->built_params == j->params_version && !need_anchor_check) continue;
             const bool by_script = j->built_params != j->params_version;
             if (j->reconfigure) {
                 configure_joint(j, true, true);
@@ -1372,6 +1432,10 @@ void sync_joints() {
                 a->SetAwake(true);
                 b->SetAwake(true);
             }
+            if (cache_on) {
+                j->synced_ver_a = wva;
+                j->synced_ver_b = wvb;
+            }
             continue;
         }
         configure_joint(j, true, true);  // Unity configures a joint when it makes it
@@ -1390,6 +1454,11 @@ void sync_joints() {
         j->built_anchor_a = {def.localAnchorA.x, def.localAnchorA.y};
         j->built_anchor_b = {def.localAnchorB.x, def.localAnchorB.y};
         j->built_version = j->config_version;
+        if (cache_on) {
+            j->synced_ver_a = wva;
+            j->synced_ver_b = wvb;
+        }
+        g_live_joints.push_back(j);
         apply_joint_params(j, static_cast<b2DistanceJoint*>(j->joint));
         if (!j->enable_collision) {
             // Box2D drops the two bodies' contacts itself; the ground's are colliders without a body (joint_separates).
@@ -1511,13 +1580,14 @@ void pose_sync() {
     static profile::Counter* p_pose = nullptr;
     profile::Scope timed(physics_counter(p_pose, "physics2d: sync (pose)"));
     const bool cache_on = substep_cache_enabled();
-    const uint64_t tgen = cache_on ? transform_change_generation() : 0;
+    const uint64_t tgen = cache_on ? physics_transform_change_generation() : 0;
     const uint64_t lgen = cache_on ? layer_generation() : 0;
     const uint64_t sgen = cache_on ? g_shape_change_gen : 0;
     if (cache_on && !g_pose_sync_dirty && tgen == g_last_pose_transform_gen && lgen == g_last_pose_layer_gen &&
         sgen == g_last_pose_shape_gen) {
         return;
     }
+    g_pose_sync_walks_for_test++;
     const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     refresh_live();
     for (Rigidbody2D* rb : g_live_bodies) {
@@ -3447,14 +3517,27 @@ void prepare_query() {
     detail::sync_fixture_layers();
 }
 
-void mark_dirty() { g_dirty_all = true; }
+void mark_joints_dirty() { g_joints_dirty = true; }
+
+void mark_dirty() {
+    g_dirty_all = true;
+    g_joints_dirty = true;
+}
 
 void mark_dirty(GameObject* root) {
-    if (root && !root->persistent_asset) g_dirty_roots.insert(root->instance_id);
+    if (root && !root->persistent_asset) {
+        g_dirty_roots.insert(root->instance_id);
+        g_joints_dirty = true;
+    }
 }
 
 void behaviour_enabled_changed(Behaviour* b) {
-    if (!b || !is_collider(b->class_id)) return;
+    if (!b) return;
+    if (b->class_id == ClassID::SpringJoint2D) {
+        g_joints_dirty = true;
+        return;
+    }
+    if (!is_collider(b->class_id)) return;
     auto* c = static_cast<Collider2D*>(b);
     c->epoch++;  // disabled and enabled again between two steps: still an Exit and a new Enter
     g_pending.insert(c);
@@ -3506,6 +3589,7 @@ void end_contacts(const std::vector<int32_t>& ids, std::vector<Event>& exits) {
 }  // namespace
 
 void colliders_leaving(Object* o, bool destroyed) {
+    if (o && !g_joints.empty()) g_joints_dirty = true;
     // No Collider2D anywhere (registered ones include inactive and pooled): nothing to walk for.
     if (!o || g_colliders.empty() || !alive(o)) return;
     std::vector<Collider2D*> cols;
@@ -3736,12 +3820,20 @@ void log_event_hash_summary() {
 void set_substep_cache_enabled_for_test(bool enabled) {
     g_substep_cache_override = enabled ? 1 : 0;
     g_certs.clear();
+    g_joint_transform_gen = 0;
+    g_joints_dirty = true;
     g_pose_sync_dirty = true;
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
 }
 
+uint64_t pose_sync_walks_for_test() { return g_pose_sync_walks_for_test; }
+
+uint64_t joint_sync_calls_for_test() { return g_joint_sync_calls_for_test; }
+
 void reset_for_test() {
+    g_pose_sync_walks_for_test = 0;
+    g_joint_sync_calls_for_test = 0;
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
     g_cum_events_hash = 14695981039346656037ULL;
@@ -3806,7 +3898,10 @@ void reset_for_test() {
     for (Joint2D* j : g_joints) {
         j->joint = nullptr;
         j->joint_a = j->joint_b = nullptr;
+        j->synced_ver_a = j->synced_ver_b = 0;
     }
+    g_live_joints.clear();
+    g_joints_dirty = true;
     g_ground = nullptr;
     g_separating_joints = 0;
     g_broken_joints.clear();
