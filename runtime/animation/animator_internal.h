@@ -503,7 +503,6 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
 
 // animator_timeline.cpp
 void apply_timelines();
-void write_released_defaults(Animator* a);
 
 // ---- parameters and states (animator_state_machine.cpp has the rest) ----
 

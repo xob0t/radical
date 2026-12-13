@@ -1,0 +1,15 @@
+BEGIN timeline-handoff plain
+frame i=0 root=p:0 child=p:0 alpha=p:10000
+frame i=1 root=p:0 child=p:0 alpha=p:10000
+frame i=2 root=p:30000 child=p:20000 alpha=p:2500
+frame i=3 root=p:30000 child=p:20000 alpha=p:2500
+frame i=4 root=p:30000 child=p:20000 alpha=p:2500
+frame i=5 root=p:30000 child=p:20000 alpha=p:2500
+frame i=6 root=p:30000 child=p:20000 alpha=p:2500
+frame i=7 root=p:30000 child=p:20000 alpha=p:2500
+frame i=8 root=p:30000 child=p:20000 alpha=p:2500
+frame i=9 root=p:30000 child=p:20000 alpha=p:2500
+frame i=10 root=p:30000 child=p:20000 alpha=p:2500
+frame i=11 root=p:30000 child=p:20000 alpha=p:2500
+frame i=12 root=p:30000 child=p:20000 alpha=p:2500
+END

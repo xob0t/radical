@@ -317,28 +317,12 @@ void apply_timelines() {
     }
 }
 
-// The controller's first run after a director let go of its Animator (release_timeline): what only the tracks
-// animated goes back to its value from before they bound, then the controller writes its own output.
-void write_released_defaults(Animator* a) {
-    const std::shared_ptr<TimelineRuntime> hold = std::move(a->released_timeline);
-    if (!hold || !hold->rt.bound) return;
-    const int32_t id = a->instance_id;
-    for (const Slot& s : hold->rt.slots) {
-        if (s.kind == Kind::Root) continue;
-        if (Object* o = slot_target(s)) {
-            if (write_slot(s, o, s.def, s.def_obj) && slot_may_run_scripts(s.kind) && find_object(id) != a) return;
-        }
-    }
-}
-
 void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector<TimelineSample>> layers) {
     if (!a || a->destroying) return;
     if (!a->timeline || a->timeline->director_id != director_id) {
         // Another director's tracks had it: they let go first.
         if (a->timeline) release_timeline(a, a->timeline->director_id);
         if (find_object(a->instance_id) != a || a->destroying) return;
-        // A new graph takes the Animator before its controller ran: nothing goes back in between.
-        a->released_timeline.reset();
         a->timeline = std::make_shared<TimelineRuntime>();
         a->timeline->director_id = director_id;
         std::vector<int32_t>& reg = timeline_animators();
@@ -358,17 +342,11 @@ void apply_timeline_now(Animator* a) {
 
 void release_timeline(Animator* a, int32_t director_id) {
     if (!a || !a->timeline || a->timeline->director_id != director_id) return;
-    // Unity's AnimationTracks don't revert. Without a controller nothing writes what they animated once the output is
-    // gone, so it keeps the last pose. With one, the state machine takes over again and always writes its whole
-    // binding, so what only the tracks animated goes back to its default at the controller's next update (Unity's
-    // Timeline team: "Timeline interrupts the state machine, but returns to it when the timeline completes"; "the
-    // animator controller always writes something, even if write defaults is off"). Until then the last pose stays,
-    // so a stopped handler or an OnDisable in the same frame reads it.
-    std::shared_ptr<TimelineRuntime> hold = std::move(a->timeline);
+    // The graph leaves its last pose in the scene. A controller that resumes can write its
+    // own bindings, but the outgoing track has no further writes, including defaults.
     a->timeline.reset();
     std::vector<int32_t>& reg = timeline_animators();
     reg.erase(std::remove(reg.begin(), reg.end(), a->instance_id), reg.end());
-    if (a->controller && hold && hold->rt.bound && !a->destroying) a->released_timeline = std::move(hold);
 }
 
 }  // namespace radical::anim
