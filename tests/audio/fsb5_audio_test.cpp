@@ -1814,6 +1814,165 @@ void test_decode_once_edge_cases_and_oom() {
     }
 }
 
+void test_decode_once_admission_and_eviction_policy() {
+    auto make_clip = [](const char* name, int64_t frames) {
+        std::vector<uint8_t> payload;
+        uint32_t crc = 0;
+        check(encode_fsb5_vorbis(2, 48000, frames, 0.25f, payload, crc), "policy test: encode Vorbis");
+        SoundSpec spec;
+        spec.samples = uint64_t(frames);
+        spec.payload = payload;
+        ExtraChunkSpec vc{11, {}};
+        put32(vc.body, crc);
+        spec.chunks.push_back(vc);
+        const std::vector<uint8_t> fsb = build_fsb5(Codec::Vorbis, {spec}, 1, 32);
+        std::string err;
+        return ClipAudio::load(name, std::make_shared<MemoryBytes>(fsb), LoadType::CompressedInMemory, &err);
+    };
+
+    constexpr int64_t kFrames = 9000;  // 0.1875 s stereo -> 36000 B decoded
+    const uint64_t clip_bytes = uint64_t(kFrames) * 2 * sizeof(int16_t);
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    const uint64_t base_used = ClipAudio::decode_cache_figures().used_bytes;
+
+    // 1. Repeat-window gate and post-eviction re-admission gate.
+    {
+        ClipAudio::set_decode_cache(4 * 1024 * 1024, 3.0);
+        auto c = make_clip("policy-window", kFrames);
+        check(c != nullptr, "policy window: clip loads");
+        if (c) {
+            c->count_play();
+            c->note_play();
+            // Aged beyond kDecodeRepeatWindowSeconds: must not ask to decode on a cold repeat.
+            c->age_play_for_tests(ClipAudio::kDecodeRepeatWindowSeconds + 5.0);
+            check(!c->wants_decode(), "policy window: stale prior play (> repeat window) is not admitted");
+            // A fresh play refreshes last_play_ so the next repeat within the window is admitted.
+            c->count_play();
+            c->note_play();
+            check(c->wants_decode() && c->claim_decode() && c->decode_once() && c->decoded(),
+                  "policy window: repeat within window is admitted and decoded");
+
+            // After eviction, plays_since_evict_ resets to 0: first play back does not immediately re-decode.
+            check(ClipAudio::evict_decoded(INT64_MAX, 0.0) == 1 && !c->decoded(), "policy window: evicted");
+            check(!c->wants_decode(), "policy window: 1st play after eviction does not immediately re-admit");
+            c->count_play();
+            c->note_play();
+            check(c->wants_decode(), "policy window: 2nd play after eviction within window re-admits");
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    }
+
+    // 2. Heat-ordered eviction: a hotter clip played slightly earlier survives over a colder more-recent clip.
+    {
+        ClipAudio::set_decode_cache(4 * 1024 * 1024, 3.0);
+        auto hot = make_clip("policy-hot", kFrames);
+        auto cold = make_clip("policy-cold", kFrames);
+        check(hot && cold && hot->decode_once() && cold->decode_once(), "policy heat order: both decode");
+        if (hot && cold) {
+            for (int i = 0; i < 8; i++) {
+                hot->count_play();
+                hot->note_play();
+            }
+            hot->age_play_for_tests(2.5);   // older than cold, but much hotter (~6.9 vs ~0.97)
+            cold->count_play();
+            cold->note_play();
+            cold->age_play_for_tests(0.5);  // more recent than hot, but cold
+            const uint64_t ev = ClipAudio::evict_decoded(int64_t(clip_bytes), 0.0);
+            check(ev == 1 && hot->decoded() && !cold->decoded(),
+                  "policy heat order: evicts colder recent clip while keeping hotter clip cached");
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    }
+
+    // 3. Admission guard: stream of cold 2-shot clips must not evict hot repeated clips,
+    //    and a large newcomer that would need a hot victim must not partially evict a colder neighbor.
+    {
+        ClipAudio::set_decode_cache(clip_bytes * 2, 3.0);
+        auto h1 = make_clip("policy-h1", kFrames);
+        auto h2 = make_clip("policy-h2", kFrames);
+        check(h1 && h2 && h1->decode_once() && h2->decode_once(), "policy guard: hot clips decode");
+        if (h1 && h2) {
+            for (int i = 0; i < 8; i++) {
+                h1->count_play();
+                h1->note_play();
+                h2->count_play();
+                h2->note_play();
+            }
+            // Age past kEvictIdleSeconds so LRU would evict them, while decayed heat stays high (~6.7).
+            h1->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+            h2->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+
+            const uint32_t ev_before = ClipAudio::decode_cache_figures().evicted;
+            const uint32_t nor_before = ClipAudio::decode_cache_figures().no_room;
+            for (int i = 0; i < 6; i++) {
+                auto cold = make_clip(("policy-cold-" + std::to_string(i)).c_str(), kFrames);
+                check(cold != nullptr, "policy guard: cold clip loads");
+                if (!cold) continue;
+                // Two-shot cold clip (heat ~2.0 << ~6.7).
+                cold->count_play();
+                cold->note_play();
+                cold->count_play();
+                cold->note_play();
+                check(cold->claim_decode() && !cold->decode_once() && !cold->decoded() && !cold->decode_claimed(),
+                      "policy guard: cold 2-shot clip is declined without thrashing hot clips");
+            }
+            const auto figs = ClipAudio::decode_cache_figures();
+            check(h1->decoded() && h2->decoded() && figs.evicted == ev_before && figs.no_room >= nor_before + 6,
+                  "policy guard: hot clips remain cached with 0 evictions across cold 2-shot stream");
+
+            // Phase transition: once h1 and h2 cool down (aged 40 s -> heat < 0.7), a new active clip (heat ~3)
+            // smoothly evicts one stale clip and enters the cache.
+            h1->age_play_for_tests(40.0);
+            h2->age_play_for_tests(40.0);
+            auto phase2 = make_clip("policy-phase2", kFrames);
+            if (phase2) {
+                for (int i = 0; i < 3; i++) {
+                    phase2->count_play();
+                    phase2->note_play();
+                }
+                check(phase2->claim_decode() && phase2->decode_once() && phase2->decoded(),
+                      "policy phase shift: new active clip smoothly replaces cooled-down clip");
+                check((h1->decoded() != h2->decoded()) &&
+                          ClipAudio::decode_cache_figures().used_bytes == base_used + clip_bytes * 2,
+                      "policy phase shift: evicts exactly one stale clip and stays within budget");
+            }
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    }
+
+    // 4. Zero partial eviction: a 2x-sized newcomer (heat ~3) needing both a cold clip (heat ~1) and a hot clip
+    //    (heat ~8) must be declined without dropping the cold clip.
+    {
+        ClipAudio::set_decode_cache(clip_bytes * 2, 3.0);
+        auto hot = make_clip("policy-partial-hot", kFrames);
+        auto cold = make_clip("policy-partial-cold", kFrames);
+        auto big = make_clip("policy-partial-big", kFrames * 2);
+        check(hot && cold && big && hot->decode_once() && cold->decode_once(), "policy partial: setup clips decode");
+        if (hot && cold && big) {
+            for (int i = 0; i < 8; i++) {
+                hot->count_play();
+                hot->note_play();
+            }
+            cold->count_play();
+            cold->note_play();
+            hot->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+            cold->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+            for (int i = 0; i < 3; i++) {
+                big->count_play();
+                big->note_play();
+            }
+            const uint32_t ev_before = ClipAudio::decode_cache_figures().evicted;
+            check(big->claim_decode() && !big->decode_once() && !big->decoded(),
+                  "policy partial: large newcomer needing a hotter victim is declined");
+            check(hot->decoded() && cold->decoded() && ClipAudio::decode_cache_figures().evicted == ev_before,
+                  "policy partial: neither hot nor cold clip is partially evicted");
+        }
+        ClipAudio::evict_decoded(INT64_MAX, 0.0);
+        check(ClipAudio::decode_cache_figures().used_bytes == base_used, "policy tests: all decoded bytes reclaimed");
+        ClipAudio::set_decode_cache(0, 3.0);
+    }
+}
+
 int main() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
@@ -1825,6 +1984,7 @@ int main() {
     test_preload_priority_and_play_promotion();
     test_decode_once();
     test_decode_once_edge_cases_and_oom();
+    test_decode_once_admission_and_eviction_policy();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

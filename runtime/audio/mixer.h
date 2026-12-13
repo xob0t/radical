@@ -481,7 +481,9 @@ private:
     bool mixer_reaches(int from, int to) const;  // mixer thread
     void remove_send(Bus& b, int i);
     void flush_to_main_locked();
-    std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop);
+    void queue_decode(const std::shared_ptr<const ClipAudio>& clip);
+    std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop,
+                                        bool* decode_flag = nullptr);
     void mix_block(float* out);
     void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
     void process_buses(float* out, int n);
@@ -509,7 +511,7 @@ private:
     double start_time(const Voice& v, int64_t now) const;
     int64_t first_output(const Voice& v, int64_t now) const;
     uint32_t record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
-                         bool scheduled);
+                         bool scheduled, bool play_noted = false);
 
     MixerConfig config_;
     std::function<void(const OpenTimes&)> open_hook_;

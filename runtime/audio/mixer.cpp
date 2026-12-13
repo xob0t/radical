@@ -893,7 +893,19 @@ void Mixer::collect() {
     for (const auto& s : reports) s->report();  // the log's write outside the lock the streamer takes
 }
 
-std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop) {
+void Mixer::queue_decode(const std::shared_ptr<const ClipAudio>& clip) {
+    if (!clip || config_.frame_driven || !loader_running_ || quit_.load()) return;
+    if (!clip->claim_decode()) return;
+    // This voice decodes as before; the clip's next ones read what the loader decodes.
+    {
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
+        decode_queue_.emplace_back(clip);
+    }
+    load_wake_.notify();
+}
+
+std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop,
+                                           bool* decode_flag) {
     // A voice reads at most kMaxChannels per frame (Voice::chunk); FSB5 parsing and from_pcm16
     // already refuse more, this guards any other way a clip is made.
     if (clip->state() == ClipAudio::State::Failed) return nullptr;  // logged when its read failed
@@ -926,19 +938,23 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         if (loader_running_ && !quit_.load()) {
             if (clip->state() == ClipAudio::State::Pending) load_clip(clip);
             else if (clip->needs_play_upgrade()) upgrade_clip(clip);
-            else if (clip->wants_decode() && clip->claim_decode()) {
-                // This voice decodes as before; the clip's next ones read what the loader decodes.
-                {
-                    std::lock_guard<platform::Mutex> lock(load_mutex_);
-                    decode_queue_.emplace_back(clip);
-                }
-                load_wake_.notify();
+            else if (clip->wants_decode()) {
+                // Defer queueing until after record_play() updates play heat via note_play(), so begin_decode()
+                // on loader_ sees this play's heat when evaluating cache admission.
+                if (decode_flag) *decode_flag = true;
+                else queue_decode(clip);
             }
         }
         return s;
     }
     if (!clip->read() || bad_channels()) return nullptr;
-    if (clip->wants_decode() && clip->claim_decode()) clip->decode_once();
+    if (clip->wants_decode() && clip->claim_decode()) {
+        if (decode_flag) {
+            clip->note_play();
+            *decode_flag = true;
+        }
+        clip->decode_once();
+    }
     frame = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, clip->length() - 1));
     const double t0 = now_seconds();
     bool mixer_dec = false;
@@ -971,9 +987,9 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
 }
 
 uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
-                            bool scheduled) {
+                            bool scheduled, bool play_noted) {
     const bool first = clip->count_play() == 0;
-    clip->note_play();
+    if (!play_noted) clip->note_play();
     if (start_records_.size() >= start_record_cap_) {
         starts_unrecorded_++;
         return 0;
@@ -1003,7 +1019,8 @@ void Mixer::play(Source& s, When when, double value) {
     const int64_t start = s.clip->ready() ? std::clamp<int64_t>(s.start_frame, 0, std::max<int64_t>(0, length - 1))
                                           : std::max<int64_t>(0, s.start_frame);
     if (s.stream) s.stream->cancelled.store(true);  // the voice of it ends: don't open it
-    std::shared_ptr<Stream> stream = open_stream(s.clip, start, s.loop);
+    bool decode_flag = false;
+    std::shared_ptr<Stream> stream = open_stream(s.clip, start, s.loop, &decode_flag);
     s.serial++;
     s.seek = 0;
     s.play_frame = stream && stream->opened() ? stream->first_frame() : start;
@@ -1031,7 +1048,8 @@ void Mixer::play(Source& s, When when, double value) {
 
     auto* v = new Voice();
     v->due = std::max(at, double(dsp_frames()));
-    v->record = record_play(s.clip, start, v->due, false, at > double(dsp_frames()));
+    v->record = record_play(s.clip, start, v->due, false, at > double(dsp_frames()), config_.frame_driven && decode_flag);
+    if (!config_.frame_driven && decode_flag) queue_decode(s.clip);
     s.record = v->record;
     v->src = s.shared;
     v->serial = s.serial;
@@ -1058,7 +1076,8 @@ void Mixer::play(Source& s, When when, double value) {
 void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& clip, float volume_scale) {
     collect();
     if (!clip) return;
-    std::shared_ptr<Stream> stream = open_stream(clip, 0, false);
+    bool decode_flag = false;
+    std::shared_ptr<Stream> stream = open_stream(clip, 0, false, &decode_flag);
     if (!stream) return;
     s.oneshot_serial++;
     auto* v = new Voice();
@@ -1079,7 +1098,8 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->bus_input_scale = s.bus_input_scale;
     v->paused = s.paused;
     v->due = double(dsp_frames());
-    v->record = record_play(clip, 0, v->due, true, false);
+    v->record = record_play(clip, 0, v->due, true, false, config_.frame_driven && decode_flag);
+    if (!config_.frame_driven && decode_flag) queue_decode(clip);
     v->reset_stream(stream, 0);
     Command c(Command::OneShot);
     c.src = s.shared;

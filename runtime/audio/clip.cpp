@@ -242,9 +242,13 @@ ClipAudio::DecodeCacheFigures ClipAudio::decode_cache_figures() {
 
 bool ClipAudio::wants_decode() const {
     if (decoded_ready_.load(std::memory_order_acquire) || decode_claimed_.load(std::memory_order_acquire)) return false;
-    if (plays_.load(std::memory_order_relaxed) == 0 || !fully_cached()) return false;
+    if (plays_since_evict_.load(std::memory_order_relaxed) == 0 || !fully_cached()) return false;
+    const double now = now_seconds();
     const double retry_at = decode_retry_after_.load(std::memory_order_acquire);
-    if (retry_at > 0.0 && now_seconds() < retry_at) return false;
+    if (retry_at > 0.0 && now < retry_at) return false;
+    // Require a recent repeat so cold clips played once long ago (or once after eviction) don't churn the cache.
+    const double lp = last_play_.load(std::memory_order_acquire);
+    if (lp > 0.0 && now - lp > kDecodeRepeatWindowSeconds) return false;
     // Only the compressed codecs a decoder runs on: PCM is read from memory already, and other codecs aren't decoded.
     if (sound_.codec != Codec::Vorbis && sound_.codec != Codec::IMAADPCM) return false;
     const int64_t budget = g_decode_budget.load(std::memory_order_relaxed);
@@ -252,7 +256,35 @@ bool ClipAudio::wants_decode() const {
     return budget > 0 && bytes > 0 && bytes <= uint64_t(budget);
 }
 
-void ClipAudio::note_play() const { last_play_.store(now_seconds(), std::memory_order_relaxed); }
+void ClipAudio::note_play() const {
+    const double now = now_seconds();
+    const double prev = last_play_.load(std::memory_order_relaxed);
+    const double old_heat = heat_.load(std::memory_order_relaxed);
+    const double dt = prev > 0.0 ? std::max(0.0, now - prev) : 0.0;
+    const double decayed = prev > 0.0 ? old_heat * std::exp2(-dt / kDecodeHeatHalfLifeSeconds) : 0.0;
+    const double next = std::min((std::isfinite(decayed) && decayed > 0.0 ? decayed : 0.0) + 1.0, 1e6);
+    // Store heat_ before release-storing last_play_ so readers acquiring last_play_ never observe a newer timestamp
+    // paired with stale heat_.
+    heat_.store(next, std::memory_order_relaxed);
+    last_play_.store(now, std::memory_order_release);
+}
+
+double ClipAudio::decode_heat(double now) const {
+    const double lp = last_play_.load(std::memory_order_acquire);
+    const double h = heat_.load(std::memory_order_relaxed);
+    if (lp <= 0.0 || h <= 0.0) return 0.0;
+    const double dt = std::max(0.0, now - lp);
+    const double v = h * std::exp2(-dt / kDecodeHeatHalfLifeSeconds);
+    return std::isfinite(v) && v > 0.0 ? v : 0.0;
+}
+
+double ClipAudio::decode_heat() const { return decode_heat(now_seconds()); }
+
+void ClipAudio::age_play_for_tests(double seconds) const {
+    const double lp = last_play_.load(std::memory_order_acquire);
+    if (lp <= 0.0 || !std::isfinite(seconds)) return;
+    last_play_.store(std::max(1e-6, lp - seconds), std::memory_order_release);
+}
 
 // A clip's decode, in pieces: the loader decodes one piece at a time, and a play's read waiting goes first.
 // Holds a strong shared_ptr to its ClipAudio so lifetime is guaranteed regardless of caller local order.
@@ -368,15 +400,18 @@ ClipAudio::DecodeJobPtr ClipAudio::begin_decode() const {
         return nullptr;
     }
     const int64_t used_now = g_decode_used.load();
+    bool admission_declined = false;
     if (used_now > budget - int64_t(bytes)) {
-        evict_decoded(used_now - (budget - int64_t(bytes)), kEvictIdleSeconds);
+        const double my_heat = decode_heat(now_seconds());
+        evict_decoded_internal(used_now - (budget - int64_t(bytes)), kEvictIdleSeconds, my_heat, &admission_declined);
     }
     const int64_t prev_used = g_decode_used.fetch_add(int64_t(bytes));
     const int64_t cur_budget = g_decode_budget.load();
     if (cur_budget < int64_t(bytes) || prev_used > cur_budget - int64_t(bytes)) {
         g_decode_used.fetch_sub(int64_t(bytes));
         g_decode_no_room.fetch_add(1);
-        decode_retry_after_.store(now_seconds() + kEvictIdleSeconds, std::memory_order_release);
+        const double backoff = admission_declined ? kDecodeAdmissionBackoffSeconds : kEvictIdleSeconds;
+        decode_retry_after_.store(now_seconds() + backoff, std::memory_order_release);
         release_claim();
         return nullptr;
     }
@@ -485,6 +520,9 @@ ClipAudio::DropResult ClipAudio::drop_decoded() const {
         decoded_ready_.store(false, std::memory_order_release);
         gone = std::move(decoded_);
         decoded_.reset();
+        // Reset plays_since_evict_ so an evicted clip must repeat again within kDecodeRepeatWindowSeconds
+        // rather than re-entering immediately on its next single play.
+        plays_since_evict_.store(0, std::memory_order_relaxed);
         // Transition decoded_, decoded_ready_, and decode_claimed_ atomically under decoded_lock_ so a
         // concurrent play/re-decode cannot observe decoded_ready_==false before decode_claimed_ resets.
         decode_claimed_.store(false, std::memory_order_release);
@@ -500,14 +538,24 @@ ClipAudio::DropResult ClipAudio::drop_decoded() const {
 }
 
 uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
+    return evict_decoded_internal(need_bytes, idle_seconds, -1.0, nullptr);
+}
+
+uint64_t ClipAudio::evict_decoded_internal(int64_t need_bytes, double idle_seconds, double max_victim_heat,
+                                           bool* declined) {
     if (need_bytes <= 0) return 0;
-    // The decoded clips, least recently played first; those played within `idle_seconds` stay.
+    // The decoded clips, coldest (lowest decayed play heat, tie-breaking least recently played) first; those played
+    // within `idle_seconds` stay. When `max_victim_heat >= 0`, only clips no hotter than the incoming clip may be
+    // evicted, and nothing is dropped unless colder idle clips can cover `need_bytes` (prevents cold bursts from
+    // partially or wholly thrashing hot combat SFX).
     // Never destroy a shared_ptr<ClipAudio> while holding g_decoded_lock, and never throw std::bad_alloc.
-    // Snapshot last_play_ once before sorting: main thread mutates last_play_ concurrently in note_play(),
+    // Snapshot heat and last_play once before sorting: main thread mutates both concurrently in note_play(),
     // and std::sort requires a stable strict weak ordering.
     struct EvictEntry {
         std::shared_ptr<const ClipAudio> clip;
+        double heat = 0.0;
         double last_play = 0.0;
+        uint64_t bytes = 0;
     };
     std::vector<EvictEntry> held;
     bool oom = false;
@@ -532,8 +580,10 @@ uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
                     } else {
                         c->in_decoded_list_ = false;
                     }
-                    const double lp = c->last_play_.load(std::memory_order_relaxed);
-                    held.push_back({std::move(c), lp});  // noexcept: capacity >= v.size()
+                    const uint64_t b = (c->sound_.samples > 0 && c->sound_.channels > 0)
+                                           ? uint64_t(c->sound_.samples) * uint64_t(c->sound_.channels) * sizeof(int16_t)
+                                           : 0;
+                    held.push_back({std::move(c), 0.0, 0.0, b});  // noexcept: capacity >= v.size()
                 }
             }
             v.resize(w);
@@ -545,10 +595,30 @@ uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
         held.erase(std::remove_if(held.begin(), held.end(),
                                   [](const EvictEntry& e) { return !e.clip->decoded(); }),
                    held.end());
-        std::sort(held.begin(), held.end(),
-                  [](const EvictEntry& a, const EvictEntry& b) { return a.last_play < b.last_play; });
+        for (EvictEntry& e : held) {
+            e.last_play = e.clip->last_play_.load(std::memory_order_acquire);
+            e.heat = e.clip->decode_heat(now);
+        }
+        std::sort(held.begin(), held.end(), [](const EvictEntry& a, const EvictEntry& b) {
+            if (a.heat != b.heat) return a.heat < b.heat;
+            return a.last_play < b.last_play;
+        });
+        if (max_victim_heat >= 0.0) {
+            uint64_t eligible_bytes = 0;
+            for (const auto& e : held) {
+                if (e.heat > max_victim_heat) break;
+                if (now - e.clip->last_play_.load(std::memory_order_relaxed) < idle_seconds) continue;
+                eligible_bytes += e.bytes;
+                if (eligible_bytes >= uint64_t(need_bytes)) break;
+            }
+            if (eligible_bytes < uint64_t(need_bytes)) {
+                if (declined) *declined = true;
+                return 0;
+            }
+        }
         for (const auto& e : held) {
             if (need_bytes <= 0) break;
+            if (max_victim_heat >= 0.0 && e.heat > max_victim_heat) break;
             if (now - e.clip->last_play_.load(std::memory_order_relaxed) < idle_seconds) continue;
             const DropResult r = e.clip->drop_decoded();
             if (r.dropped) {
@@ -559,8 +629,13 @@ uint64_t ClipAudio::evict_decoded(int64_t need_bytes, double idle_seconds) {
         }
         return evicted;
     }
-    // Zero-allocation fallback on low C heap: process g_decoded_clips in fixed stack batches so we can
-    // still free memory without allocating or destroying any shared_ptr under g_decoded_lock.
+    if (max_victim_heat >= 0.0) {
+        // Under C-heap pressure during admission, decline rather than arbitrarily evicting hot clips.
+        if (declined) *declined = true;
+        return 0;
+    }
+    // Zero-allocation fallback on low C heap (unconditional eviction): process g_decoded_clips in fixed stack batches
+    // so we can still free memory without allocating or destroying any shared_ptr under g_decoded_lock.
     constexpr size_t kBatch = 32;
     std::shared_ptr<const ClipAudio> batch[kBatch];
     size_t cursor = 0;
