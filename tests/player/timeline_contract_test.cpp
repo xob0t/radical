@@ -477,6 +477,26 @@ int main() {
         expect(near(x_of(a), 1.0), "controller: and keeps it");
     }
 
+    // Repeating the controller's previous pose still requires a write after the track moved it.
+    {
+        Animator* a = actor("resume");
+        a->controller = idle_controller();
+        a->controller->clips[0] = walk;
+        a->runtime.reset();
+        a->ensure_initialized();
+        a->speed = 0.0f;
+        animate();
+        const bool initial = near(x_of(a), 0.0);
+        PlayableDirector* pd = director(2.0, make_go("takeover"), nullptr, 0, 0, 0, a, walk);
+        player::director_play(pd);
+        player::director_advance(pd, 1.0);
+        animate();
+        const bool posed = near(x_of(a), 1.0);
+        player::director_stop(pd);
+        animate();
+        expect(initial && posed && near(x_of(a), 0.0), "controller: a bound curve takes back the track target");
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;

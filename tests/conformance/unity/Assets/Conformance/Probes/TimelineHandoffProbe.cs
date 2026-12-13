@@ -37,9 +37,10 @@ namespace RadicalConformance
                         director.playableGraph.GetRootPlayable(0).SetSpeed(0);
                         director.SetGenericBinding(track, null);
                     }
-                    actor.enabled = false;
+                    if (Conf.Case != "enabled") actor.enabled = false;
                     break;
                 case 5:
+                    if (Conf.Case == "enabled") break;
                     actor.enabled = true;
                     if (Conf.Case != "no-rebind") actor.Rebind();
                     actor.updateMode = AnimatorUpdateMode.UnscaledTime;
