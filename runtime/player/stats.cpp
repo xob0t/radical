@@ -38,6 +38,7 @@
 #include "render/line.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/scene_prewarm.h"
 #include "render/sprite.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
@@ -900,6 +901,12 @@ void log_memory(const char* when) {
              tms.built_chunks, tms.prewarmed_renderers, tms.renderers, mib(double(tms.static_gpu_bytes)),
              mib(double(tms.anim_gpu_bytes)), mib(double(tms.cpu_staging_bytes)));
 
+        const render::ColdTextureReclaimStats cold = render::cold_texture_reclaim_stats();
+        if (cold.evictions > 0 || cold.reuploads > 0) {
+            RLOG("mem", "%s cold-lru-evict: evicted %llu (%.2f MiB), re-uploaded %llu (%.2f MiB)", when,
+                 (unsigned long long)cold.evictions, mib(double(cold.bytes_reclaimed)),
+                 (unsigned long long)cold.reuploads, mib(double(cold.bytes_reuploaded)));
+        }
         auto dump_top = [&](const char* label, std::vector<TexRow>& rows, size_t max_n) {
             if (rows.empty()) return;
             std::sort(rows.begin(), rows.end(), [](const TexRow& a, const TexRow& b) { return a.bytes > b.bytes; });

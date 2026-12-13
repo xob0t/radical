@@ -606,11 +606,10 @@ RADICAL_ICALL("UnityEngine.Object::FindObjectsByType(System.Type,UnityEngine.Fin
     return object_array(out, k);
 }
 
-// GameObject.FindWithTag / FindGameObjectsWithTag (player::game_objects_with_tag).
+// GameObject.FindWithTag / FindGameObjectsWithTag (player::find_game_object_with_tag / game_objects_with_tag).
 RADICAL_ICALL("UnityEngine.GameObject::FindGameObjectWithTag_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", intptr_t,
               game_object_find_with_tag, (ManagedSpanWrapper* tag)) {
-    std::vector<GameObject*> found = player::game_objects_with_tag(managed::to_utf8(tag));
-    return managed::return_object(found.empty() ? nullptr : found.front());
+    return managed::return_object(player::find_game_object_with_tag(managed::to_utf8(tag)));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::FindGameObjectsWithTag_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",

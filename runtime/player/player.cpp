@@ -1567,12 +1567,32 @@ std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
     const int32_t want = find_tag_id(tag);
     if (want < 0) return out;
-    for (Object* o : all_objects()) {
-        auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
-        if (go && !go->persistent_asset && int32_t(go->tag_id) == want && active_in_hierarchy(go)) out.push_back(go);
+    ObjectSnapshot candidates = objects_with_tag_id(uint16_t(want));
+    if (want > 0) out.reserve(candidates.size());
+    for (Object* o : candidates) {
+        auto* go = static_cast<GameObject*>(o);
+        if (!go->destroying && !go->persistent_asset && int32_t(go->tag_id()) == want && active_in_hierarchy(go))
+            out.push_back(go);
     }
-    std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const GameObject* a, const GameObject* b) { return a->instance_id < b->instance_id; });
+    }
     return out;
+}
+
+GameObject* find_game_object_with_tag(const std::string& tag) {
+    const int32_t want = find_tag_id(tag);
+    if (want < 0) return nullptr;
+    GameObject* best = nullptr;
+    ObjectSnapshot candidates = objects_with_tag_id(uint16_t(want));
+    for (Object* o : candidates) {
+        auto* go = static_cast<GameObject*>(o);
+        if (!go->destroying && !go->persistent_asset && int32_t(go->tag_id()) == want && active_in_hierarchy(go)) {
+            if (!best || go->instance_id < best->instance_id) best = go;
+        }
+    }
+    return best;
 }
 
 namespace {
@@ -2053,6 +2073,8 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->local_position = old->local_position;
             rt->local_rotation = old->local_rotation;
             rt->local_scale = old->local_scale;
+            rt->physics_subtree_count = old->physics_subtree_count;
+            old->physics_subtree_count = 0;
             rt->mark_transform_changed();
             if (Transform* p = old->parent) {
                 auto it = std::find(p->children.begin(), p->children.end(), old);
@@ -2281,7 +2303,7 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
-            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid)) {
+            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
                 has_physics2d = true;
             }
         }
@@ -2627,7 +2649,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = new GameObject();
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
-        dst_go->tag_id = src_go->tag_id;
+        dst_go->set_tag_id(src_go->tag_id());
         dst_go->set_active_self(src_go->active_self());
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;
@@ -2786,7 +2808,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         for (Transform* src_ch : src_t->children) {
             auto* dst_ch = static_cast<Transform*>(clone_map.find_or_null(src_ch));
             if (!dst_ch) continue;
-            dst_ch->parent = dst_t;
+            dst_ch->attach_parent_direct(dst_t);
             dst_t->children.push_back(dst_ch);
         }
         if (!dst_t->children.empty()) bump_transform_reparent_generation();
@@ -2797,8 +2819,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     if (Transform* new_root_t = new_root_go->destroyed ? nullptr : new_root_go->transform()) {
         if (parent) {
             if (pos && rot) {
-                new_root_t->parent = parent;
+                new_root_t->attach_parent_direct(parent);
                 parent->children.push_back(new_root_t);
+                if (new_root_t->physics_subtree_count > 0) bump_physics_transform_change_generation();
                 parent->bump_subtree_structure();
                 bump_transform_reparent_generation();
                 if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))

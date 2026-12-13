@@ -610,13 +610,13 @@ int main() {
         tr->set_effective_name("HeroRenamed");
         expect(go->name == "HeroRenamed" && tr->effective_name() == "HeroRenamed" && tr->name.empty(),
                "Component::set_effective_name() updates GameObject::name");
-        expect(go->tag_id == 0 && go->tag() == "Untagged", "default GameObject tag is interned Untagged (id 0)");
+        expect(go->tag_id() == 0 && go->tag() == "Untagged", "default GameObject tag is interned Untagged (id 0)");
         go->set_tag("Player");
-        const uint16_t player_id = go->tag_id;
+        const uint16_t player_id = go->tag_id();
         auto go2 = std::make_unique<GameObject>();
         go2->name = "Hero2";
         go2->set_tag("Player");
-        expect(player_id != 0 && go2->tag_id == player_id && go->tag() == "Player",
+        expect(player_id != 0 && go2->tag_id() == player_id && go->tag() == "Player",
                "identical GameObject tags share a single interned tag_id");
         // Tag reference stability across growth (deque storage) and non-inserting lookup semantics.
         const std::string& stable_ref = go->tag();

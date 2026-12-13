@@ -637,6 +637,9 @@ void reset_multicam_cache_stats();
 struct ParticleCullStats {
     uint64_t tested = 0;
     uint64_t culled = 0;
+    uint64_t frustum_rebuilds = 0;
+    uint64_t frustum_ortho_fast = 0;
+    uint64_t frustum_cache_hits = 0;
 };
 ParticleCullStats particle_cull_stats();
 void reset_particle_cull_stats();

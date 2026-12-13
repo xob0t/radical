@@ -407,35 +407,35 @@ RADICAL_ICALL("UnityEngine.GameObject::get_tag_Injected(System.IntPtr,UnityEngin
 
 RADICAL_ICALL("UnityEngine.GameObject::set_tag_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               game_object_set_tag, (intptr_t self, ManagedSpanWrapper* value)) {
-    if (GameObject* go = object_cast<GameObject>(self)) go->set_tag(managed::to_utf8(value));
+    if (GameObject* go = object_cast<GameObject>(self)) go->set_tag(managed::SpanUtf8(value).view());
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTag_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, game_object_compare_tag, (intptr_t self, ManagedSpanWrapper* tag)) {
     GameObject* go = object_cast<GameObject>(self);
     if (!go) return false;
-    const int32_t id = find_tag_id(managed::to_utf8(tag));
-    return id >= 0 && int32_t(go->tag_id) == id;
+    const int32_t id = find_tag_id(managed::SpanUtf8(tag).view());
+    return id >= 0 && int32_t(go->tag_id()) == id;
 }
 
 // TagHandle (Unity 6's CompareTag(TagHandle)): non-inserting lookup; unknown tags map to ~0u (never matches).
 RADICAL_ICALL("UnityEngine.TagHandle::ExtractTagThrowing_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", uint32_t,
               tag_handle_extract, (ManagedSpanWrapper* tag)) {
-    const int32_t id = find_tag_id(managed::to_utf8(tag));
+    const int32_t id = find_tag_id(managed::SpanUtf8(tag).view());
     return id >= 0 ? uint32_t(id) : ~uint32_t(0);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::CompareTagHandle_Internal_Injected(System.IntPtr,UnityEngine.TagHandle&)", bool,
               game_object_compare_tag_handle, (intptr_t self, uint32_t* handle)) {
     GameObject* go = object_cast<GameObject>(self);
-    return go && handle && uint32_t(go->tag_id) == *handle;
+    return go && handle && uint32_t(go->tag_id()) == *handle;
 }
 
 // --- LayerMask: the TagManager's 32 layer names ------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
               layer_mask_name_to_layer, (ManagedSpanWrapper * name)) {
-    return assets::name_to_layer(assets::settings(), managed::to_utf8(name));
+    return assets::name_to_layer(assets::settings(), managed::SpanUtf8(name).view());
 }
 
 RADICAL_ICALL("UnityEngine.LayerMask::LayerToName_Injected(System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)", void,
@@ -1296,7 +1296,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ClearReferenceValue_Injec
 // new PropertyName(string): a name, hashed (core/property_name.h).
 RADICAL_ICALL("UnityEngine.PropertyNameUtils::PropertyNameFromString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.PropertyName&)",
               void, property_name_from_string, (const managed::ManagedSpanWrapper* name, int32_t* ret)) {
-    if (ret) *ret = property_name_hash(managed::to_utf8(name));
+    if (ret) *ret = property_name_hash(managed::SpanUtf8(name).view());
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::RebuildGraph_Injected(System.IntPtr)", void,

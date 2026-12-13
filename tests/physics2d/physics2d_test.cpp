@@ -2488,6 +2488,126 @@ int main() {
         for (Cell& cell : cells) destroy(cell.go);
     }
 
+    // Query sync fast path: non-physics Transform writes do not bump physics_transform_change_generation() or trigger
+    // pose_sync(), while physics Transform / ancestor / reparent moves do, and read-only queries skip sync_joints().
+    {
+        begin();
+        settings().auto_sync_transforms = true;
+        set_substep_cache_enabled_for_test(true);
+
+        const ContactFilter all_filter{};
+        GameObject* ui_go = make_go("ui_sprite", {0, 0, 0});
+        GameObject* parent_a = make_go("parent_a", {0, 0, 0});
+        GameObject* parent_b = make_go("parent_b", {10, 0, 0});
+        GameObject* box_go = make_go("box", {0, 0, 0});
+        Collider2D* box = add_box(box_go, {2, 2});
+        box_go->transform()->set_parent(parent_a->transform(), false);
+
+        GameObject* joint_go = make_go("joint_body", {0, 5, 0});
+        add_body(joint_go, 0);
+        add_box(joint_go, {1, 1});
+        add_spring(joint_go, nullptr, {0, 0}, {0, 6}, 1.0f, 4.0f, true);
+
+        // Initial simulate populates bodies, fixtures, and joints cleanly.
+        simulate(1.0f / 60.0f);
+        const uint64_t jcalls0 = joint_sync_calls_for_test();
+        expect(jcalls0 >= 1, "simulate() runs sync_joints()");
+
+        // Warm query after step: write_pose moved joint_go once; settle it.
+        std::vector<Hit> hits;
+        raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
+        const uint64_t walks_settled = pose_sync_walks_for_test();
+        const uint64_t jcalls_settled = joint_sync_calls_for_test();
+
+        // Moving a non-physics Transform bumps transform_change_generation() but NOT physics_transform_change_generation()
+        // and triggers zero pose_sync() walks or sync_joints() work during repeated queries.
+        const uint64_t tgen_before = transform_change_generation();
+        const uint64_t pgen_before = physics_transform_change_generation();
+        ui_go->transform()->set_position({42.0f, -13.0f, 0.0f});
+        expect(transform_change_generation() > tgen_before && physics_transform_change_generation() == pgen_before,
+               "moving a non-physics Transform leaves physics_transform_change_generation() unchanged");
+        hits.clear();
+        raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
+        auto ov = overlap_point({0, 0}, all_filter);
+        expect(pose_sync_walks_for_test() == walks_settled && joint_sync_calls_for_test() == jcalls_settled,
+               "queries after non-physics Transform move trigger zero pose_sync walks and zero sync_joints work");
+        expect(!hits.empty() && hits[0].collider == box && ov.size() == 1 && ov[0] == box,
+               "queries still hit collider at original position");
+
+        // Moving the collider's own Transform bumps physics_transform_change_generation() and updates queries,
+        // while still doing zero joint anchor work because joint_go did not move.
+        box_go->transform()->set_local_position({0, 4, 0});
+        expect(physics_transform_change_generation() > pgen_before,
+               "moving a physics Transform bumps physics_transform_change_generation()");
+        ov = overlap_point({0, 4}, all_filter);
+        expect(pose_sync_walks_for_test() == walks_settled + 1 && joint_sync_calls_for_test() == jcalls_settled &&
+                   ov.size() == 1 && ov[0] == box,
+               "query after moving non-joint collider triggers pose_sync, skips joint anchors, and finds collider");
+        expect(overlap_point({0, 0}, all_filter).empty(), "old collider position is now empty");
+
+        // Moving an ancestor (parent_a) of the collider bumps physics_transform_change_generation() and updates queries.
+        const uint64_t walks_before_parent = pose_sync_walks_for_test();
+        parent_a->transform()->set_position({5, 0, 0});
+        ov = overlap_point({5, 4}, all_filter);
+        expect(pose_sync_walks_for_test() == walks_before_parent + 1 && joint_sync_calls_for_test() == jcalls_settled &&
+                   ov.size() == 1 && ov[0] == box,
+               "moving ancestor of collider triggers pose_sync and updates overlap_point without joint anchor work");
+
+        // Reparenting collider from parent_a -> parent_b transfers physics_subtree_count cleanly.
+        box_go->transform()->set_parent(parent_b->transform(), false);
+        ov = overlap_point({10, 4}, all_filter);
+        expect(ov.size() == 1 && ov[0] == box, "reparenting collider under parent_b moves it to parent_b's world pose");
+        const uint64_t walks_after_reparent = pose_sync_walks_for_test();
+        const uint64_t pgen_after_reparent = physics_transform_change_generation();
+        // Old parent (parent_a) now has no physics descendants -> moving it does NOT trigger pose_sync!
+        parent_a->transform()->set_position({-100, 0, 0});
+        expect(physics_transform_change_generation() == pgen_after_reparent,
+               "moving old parent after reparenting collider away leaves physics_transform_change_generation unchanged");
+        ov = overlap_point({10, 4}, all_filter);
+        expect(pose_sync_walks_for_test() == walks_after_reparent && ov.size() == 1 && ov[0] == box,
+               "query after moving old parent skips pose_sync");
+        // New parent (parent_b) DOES have the collider -> moving it DOES trigger pose_sync!
+        parent_b->transform()->set_position({20, 0, 0});
+        ov = overlap_point({20, 4}, all_filter);
+        expect(pose_sync_walks_for_test() == walks_after_reparent + 1 && ov.size() == 1 && ov[0] == box,
+               "moving new parent after reparenting collider triggers pose_sync and updates query");
+
+        // Destroying collider decrements physics_subtree_count on parent_b.
+        destroy(box_go);
+        ov = overlap_point({20, 4}, all_filter);
+        expect(ov.empty(), "destroyed collider no longer overlaps");
+        const uint64_t walks_after_destroy = pose_sync_walks_for_test();
+        const uint64_t jcalls_after_destroy = joint_sync_calls_for_test();
+        const uint64_t pgen_after_destroy = physics_transform_change_generation();
+        parent_b->transform()->set_position({99, 0, 0});
+        expect(physics_transform_change_generation() == pgen_after_destroy,
+               "moving parent after destroying its collider leaves physics_transform_change_generation unchanged");
+        ov = overlap_point({99, 4}, all_filter);
+        expect(pose_sync_walks_for_test() == walks_after_destroy && joint_sync_calls_for_test() == jcalls_after_destroy &&
+                   ov.empty(),
+               "query after moving former parent skips both pose_sync and sync_joints");
+
+        // Moving joint_go itself DOES trigger joint anchor sync on the next query/step.
+        joint_go->transform()->set_position({1, 5, 0});
+        raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
+        expect(joint_sync_calls_for_test() == jcalls_after_destroy + 1,
+               "moving joint_go triggers joint anchor check on next sync");
+
+        // Disabling substep cache reverts to uncached sync (both pose_sync and sync_joints run on query).
+        set_substep_cache_enabled_for_test(false);
+        const uint64_t walks_uncached = pose_sync_walks_for_test();
+        const uint64_t jcalls_uncached = joint_sync_calls_for_test();
+        raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
+        expect(pose_sync_walks_for_test() == walks_uncached + 1 && joint_sync_calls_for_test() == jcalls_uncached + 1,
+               "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs both pose_sync and sync_joints on query");
+        set_substep_cache_enabled_for_test(true);
+
+        destroy(joint_go);
+        destroy(parent_b);
+        destroy(parent_a);
+        destroy(ui_go);
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;

@@ -116,6 +116,9 @@ size_t& current_snapshot_depth(bool on_main) { return on_main ? g_main_snapshot_
 std::atomic<bool> g_allow_destroy_under_snapshot_for_test{false};
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
+// Per-tag_id buckets of live GameObjects for non-zero tags (id 0 "Untagged" is not bucketed so untagged
+// create/destroy pays zero index cost). Protected by g_objects_mutex; O(1) swap-and-pop via tag_index_slot_.
+std::vector<std::vector<Object*>> g_tag_buckets;
 size_t g_live_count = 0;
 std::atomic<uint32_t> g_next_creation{0};
 int32_t g_next_runtime_id = -1;
@@ -713,18 +716,18 @@ TagTable& tag_table() {
 }
 }  // namespace
 
-uint16_t intern_tag(const std::string& tag) {
+uint16_t intern_tag(std::string_view tag) {
     if (tag.empty() || tag == "Untagged") return 0;
     TagTable& t = tag_table();
     std::lock_guard<platform::Mutex> lock(t.mu);
     for (size_t i = 0; i < t.names.size(); i++)
         if (t.names[i] == tag) return uint16_t(i);
     if (t.names.size() >= 65535) return 0;
-    t.names.push_back(tag);
+    t.names.emplace_back(tag);
     return uint16_t(t.names.size() - 1);
 }
 
-int32_t find_tag_id(const std::string& tag) {
+int32_t find_tag_id(std::string_view tag) {
     if (tag.empty()) return -1;
     if (tag == "Untagged") return 0;
     TagTable& t = tag_table();
@@ -874,6 +877,8 @@ void set_allow_destroy_under_snapshot_for_test(bool allow) {
     g_allow_destroy_under_snapshot_for_test.store(allow, std::memory_order_release);
 }
 
+void remove_from_tag_bucket_locked(GameObject* go) noexcept;
+
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
     const bool on_main = profile::on_main();
@@ -923,6 +928,10 @@ void Object::begin_destroy() {
             last->class_index = idx;
             c.pop_back();
             if (c.empty()) g_live_classes_generation.fetch_add(1, std::memory_order_release);
+        }
+        if (class_id == ClassID::GameObject) {
+            auto* go = static_cast<GameObject*>(this);
+            if (go->tag_index_slot_ != ~uint32_t(0)) remove_from_tag_bucket_locked(go);
         }
         record_class_delta_locked(class_id, this, false);
         generation_of(class_id).fetch_add(1, std::memory_order_release);
@@ -1222,7 +1231,21 @@ void GameObject::set_active_self(bool active, bool from_animator) {
 void Component::unlink_component() {
     if (game_object) {
         GameObject* old_go = game_object;
-        if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
+        Transform* old_tr = old_go->transform();
+        const bool was_primary_tr = (old_tr == this);
+        if (old_tr) old_tr->bump_subtree_structure();
+        if (is_physics2d_component(class_id)) {
+            if (old_tr) old_tr->adjust_physics_subtree_count(-1);
+            bump_physics_transform_change_generation();
+        } else if (was_primary_tr) {
+            int32_t own_phys = 0;
+            for (const Component* comp : old_go->components)
+                if (comp && comp != this && is_physics2d_component(comp->class_id)) own_phys++;
+            if (own_phys > 0) {
+                static_cast<Transform*>(this)->adjust_physics_subtree_count(-own_phys);
+                bump_physics_transform_change_generation();
+            }
+        }
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
@@ -1259,6 +1282,7 @@ void Transform::unlink_transform() {
         }
     }
     if (parent) {
+        if (physics_subtree_count > 0) parent->adjust_physics_subtree_count(-int32_t(physics_subtree_count));
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
@@ -1270,6 +1294,7 @@ void Transform::unlink_transform() {
     if (!detached.empty()) bump_transform_reparent_generation();
     for (Transform* child : detached) {
         if (child && child->parent == this) {
+            if (child->physics_subtree_count > 0) adjust_physics_subtree_count(-int32_t(child->physics_subtree_count));
             child->parent = nullptr;
             child->mark_transform_changed();
         }
@@ -1293,6 +1318,44 @@ Transform::~Transform() {
     if (!retired_) unlink_transform();
 }
 
+void remove_from_tag_bucket_locked(GameObject* go) noexcept {
+    const uint32_t idx = go->tag_index_slot_;
+    const uint16_t tid = go->tag_id_;
+    go->tag_index_slot_ = ~uint32_t(0);
+    if (idx == ~uint32_t(0) || tid == 0 || tid >= g_tag_buckets.size()) return;
+    std::vector<Object*>& b = g_tag_buckets[tid];
+    if (idx >= b.size() || b[idx] != go) return;
+    Object* last = b.back();
+    if (last != go) {
+        b[idx] = last;
+        static_cast<GameObject*>(last)->tag_index_slot_ = idx;
+    }
+    b.pop_back();
+}
+
+void GameObject::set_tag_id(uint16_t id) {
+    if (id == tag_id_) return;
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
+    if (id == tag_id_) return;
+    const bool can_index = id != 0 && g_live.contains(this) && !destroyed;
+    if (can_index) {
+        if (g_tag_buckets.size() <= id) g_tag_buckets.resize(size_t(id) + 1);
+        std::vector<Object*>& dst = g_tag_buckets[id];
+        if (dst.size() == dst.capacity()) {
+            const size_t cap = dst.capacity();
+            const size_t next = cap ? (cap <= dst.max_size() / 2 ? cap * 2 : cap + 1) : 16;
+            dst.reserve(next);  // last throwing operation before mutating state
+        }
+        if (tag_index_slot_ != ~uint32_t(0)) remove_from_tag_bucket_locked(this);
+        tag_id_ = id;
+        tag_index_slot_ = uint32_t(dst.size());
+        dst.push_back(this);
+    } else {
+        if (tag_index_slot_ != ~uint32_t(0)) remove_from_tag_bucket_locked(this);
+        tag_id_ = id;
+    }
+}
+
 void GameObject::unlink_game_object() {
     // Unlink without deleting components: components may be owned independently (e.g. AssetDatabase cache).
     Transform* tr = transform();
@@ -1304,13 +1367,19 @@ void GameObject::unlink_game_object() {
         else notify_ui_structure_changed_for(this);
     }
     activity_observer_mask_ = 0;
+    int32_t own_phys = 0;
     std::vector<Component*> old_comps;
     old_comps.swap(components);
     for (Component* c : old_comps) {
         if (c && c->game_object == this) {
+            if (is_physics2d_component(c->class_id)) own_phys++;
             c->game_object = nullptr;
             if (notify_obs && is_activity_observed_component(c)) notify_component_attach(c);
         }
+    }
+    if (tr && own_phys > 0) {
+        tr->adjust_physics_subtree_count(-own_phys);
+        bump_physics_transform_change_generation();
     }
     if (tr) propagate_active_to_children(tr, false, false);
 }
@@ -1487,12 +1556,33 @@ Transform* GameObject::transform() const {
 void GameObject::add_component(Component* c, bool refresh_active) {
     if (!c || c->game_object == this) return;
     GameObject* old_go = c->game_object;
+    Transform* old_go_tr = old_go ? old_go->transform() : nullptr;
+    const bool was_old_primary_tr = (old_go_tr == c);
     if (old_go) {
+        if (is_physics2d_component(c->class_id)) {
+            if (old_go_tr) old_go_tr->adjust_physics_subtree_count(-1);
+        } else if (was_old_primary_tr) {
+            int32_t old_phys = 0;
+            for (const Component* comp : old_go->components)
+                if (comp && comp != c && is_physics2d_component(comp->class_id)) old_phys++;
+            if (old_phys > 0) static_cast<Transform*>(c)->adjust_physics_subtree_count(-old_phys);
+        }
         auto& old = old_go->components;
         old.erase(std::remove(old.begin(), old.end(), c), old.end());
     }
     c->game_object = this;
     components.push_back(c);
+    if (is_physics2d_component(c->class_id)) {
+        if (Transform* tr = transform()) tr->adjust_physics_subtree_count(1);
+        bump_physics_transform_change_generation();
+    } else if (is_transform_component(c) && transform() == c) {
+        int32_t own_phys = 0;
+        for (const Component* comp : components)
+            if (comp && comp != c && is_physics2d_component(comp->class_id)) own_phys++;
+        auto* tr = static_cast<Transform*>(c);
+        if (own_phys > 0) tr->adjust_physics_subtree_count(own_phys);
+        if (tr->physics_subtree_count > 0 || was_old_primary_tr) bump_physics_transform_change_generation();
+    }
     if (old_go) {
         if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
     }
@@ -1641,7 +1731,9 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         (old_parent && old_parent->game_object && old_parent->game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (new_parent && new_parent->game_object &&
          new_parent->game_object->has_activity_observer(GameObject::kObserverUi));
+    const uint32_t sub_phys = physics_subtree_count;
     if (parent) {
+        if (sub_phys > 0) parent->adjust_physics_subtree_count(-int32_t(sub_phys));
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
     }
@@ -1649,6 +1741,7 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     parent = new_parent;
     bump_transform_reparent_generation();
     if (parent) {
+        if (sub_phys > 0) parent->adjust_physics_subtree_count(int32_t(sub_phys));
         parent->children.push_back(this);
         parent->bump_subtree_structure();
         if (parent->game_object && parent->game_object->scene_handle != 0) {
@@ -1729,6 +1822,7 @@ void RectTransform::set_local_position(const Vector3& lp) {
 }
 
 static std::atomic<uint64_t> g_transform_change_gen{1};
+static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
 static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
 
@@ -1748,6 +1842,32 @@ uint64_t transform_change_generation() noexcept { return g_transform_change_gen.
 
 uint64_t bump_transform_change_generation() noexcept {
     return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t physics_transform_change_generation() noexcept {
+    return g_physics_transform_change_gen.load(std::memory_order_acquire);
+}
+
+uint64_t bump_physics_transform_change_generation() noexcept {
+    return g_physics_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
+    if (delta == 0) return;
+    for (Transform* cur = this; cur; cur = cur->parent) {
+        if (delta > 0) {
+            cur->physics_subtree_count += uint32_t(delta);
+        } else {
+            const uint32_t sub = uint32_t(-delta);
+            cur->physics_subtree_count = cur->physics_subtree_count >= sub ? (cur->physics_subtree_count - sub) : 0;
+        }
+    }
+}
+
+void Transform::attach_parent_direct(Transform* new_parent) noexcept {
+    parent = new_parent;
+    if (new_parent && physics_subtree_count > 0)
+        new_parent->adjust_physics_subtree_count(int32_t(physics_subtree_count));
 }
 
 uint64_t transform_reparent_generation() noexcept {
@@ -1840,6 +1960,22 @@ ObjectSnapshot objects_of_class_raw(ClassID id) {
     return ObjectSnapshot(std::move(out), true, on_main);
 }
 
+ObjectSnapshot objects_with_tag_id(uint16_t tag_id) {
+    if (tag_id == 0) return objects_of_class_raw(ClassID::GameObject);
+    std::vector<Object*> out;
+    const bool on_main = profile::on_main();
+    {
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
+        if (tag_id >= g_tag_buckets.size() || g_tag_buckets[tag_id].empty())
+            return ObjectSnapshot({}, false, on_main);
+        out = g_tag_buckets[tag_id];
+        // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
+        g_active_snapshots++;
+        current_snapshot_depth(on_main)++;
+    }
+    return ObjectSnapshot(std::move(out), true, on_main);
+}
+
 std::vector<ClassID> live_class_ids() {
     std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     std::vector<ClassID> ids;
@@ -1874,6 +2010,8 @@ ObjectTableMemory object_table_memory() {
     m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
     m.live.add(g_live.slots.capacity() * sizeof(Object*));
     for (auto& c : g_classes) m.classes.add(c.second.capacity() * sizeof(Object*));
+    m.classes.add(g_tag_buckets.capacity() * sizeof(std::vector<Object*>));
+    for (const auto& b : g_tag_buckets) m.classes.add(b.capacity() * sizeof(Object*));
     m.moved_count = g_persistent_pages.live_count + g_recycled_pages.live_count + g_moved.size();
     g_persistent_pages.add_memory(m.moved);
     g_recycled_pages.add_memory(m.moved);

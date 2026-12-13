@@ -28,6 +28,9 @@ namespace radical::anim {
 // Incremental CRC32 (matches Unity's Animator.StringToHash): start with 0xffffffffu, finish with ^ 0xffffffffu.
 uint32_t crc32_update(uint32_t crc, const char* s, size_t n);
 uint32_t crc32(const char* s, size_t n);
+// Streams UTF-16 code units directly into UTF-8 bytes for CRC32 without heap allocation.
+// Bit-for-bit identical to crc32(managed::utf16_to_utf8(s, n)) for all UTF-16 sequences.
+uint32_t crc32_utf16(const uint16_t* s, size_t n);
 inline uint32_t crc32(const std::string& s) { return crc32(s.data(), s.size()); }
 
 // ---- AnimationClip -------------------------------------------------------------------------------------------

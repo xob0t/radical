@@ -55,6 +55,29 @@ bool approved_readable(const std::string& file, int64_t path_id, const serialize
 bool stored_size(const std::string& file, int64_t path_id, int& width, int& height);
 // The stored size, device format and mip count of a pack-listed texture, before its texels are read.
 bool stored_desc(const std::string& file, int64_t path_id, int& width, int& height, gfx::Format& format, int& mips);
+// Container index and byte range of a pack-listed texture's stored bytes, for ordering sequential reads.
+bool stored_location(const std::string& file, int64_t path_id, uint32_t& container, uint64_t& offset,
+                     uint64_t* stored_size = nullptr);
+
+struct ReadSpan {
+    uint32_t container = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+
+// Scopes coalesced read-ahead for a sorted sequence of pack reads on the main thread (e.g. scene_prewarm).
+// Adjacent or nearby entries in the same container (gap <= 32 KiB, combined span <= 512 KiB) are read in one
+// PackFolder::read_at call instead of one positional read per texture. Releases its buffer on destruction.
+class SequentialReadScope {
+public:
+    explicit SequentialReadScope(std::vector<ReadSpan> spans);
+    ~SequentialReadScope();
+    SequentialReadScope(const SequentialReadScope&) = delete;
+    SequentialReadScope& operator=(const SequentialReadScope&) = delete;
+
+private:
+    bool active_ = false;
+};
 
 enum class Load {
     NotListed,  // no pack, or the pack doesn't list it: read the asset's own data
@@ -111,5 +134,10 @@ bool expand_paletted_to_rgba8(gfx::Format format, int width, int height, const u
 
 // The run's figures, logged at the end of the run (player/stats.cpp).
 void log_run_end();
+
+// Inspection hooks for unit tests.
+bool verify_stored_enabled();
+uint64_t stored_hashes_for_test();
+uint64_t container_reads_for_test();
 
 }  // namespace radical::render::texture_subst
