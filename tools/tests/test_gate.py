@@ -147,6 +147,48 @@ class CompletenessTest(unittest.TestCase):
                          ["no state hash records (state.tsv missing or empty)", "no shot at 100, 200"])
 
 
+class ExpectTest(unittest.TestCase):
+    """A route's `expect` fails any run whose traces lack one of its substrings, even when both sides agree."""
+
+    def test_both_sides_meeting_expect_pass(self):
+        run = full(traces=["PLAY end 4-2", "PLAY done levels=34 frame=100"])
+        r = gate.compare(run, run, {**ROUTE, "expect": ["PLAY done levels=34"]})
+        self.assertEqual((r["status"], r["notes"]), ("PASS", []))
+
+    def test_identical_runs_missing_expect_fail(self):
+        stuck = full(traces=["PLAY end 4-1"])
+        r = gate.compare(stuck, stuck, {**ROUTE, "expect": ["PLAY done levels=34"]})
+        self.assertEqual(r["status"], "FAIL")
+        self.assertIn("base lacks expected 'PLAY done levels=34'", r["notes"])
+        self.assertIn("candidate lacks expected 'PLAY done levels=34'", r["notes"])
+
+    def test_only_candidate_missing_expect_names_candidate(self):
+        done = full(traces=["PLAY done levels=34"])
+        stuck = full(traces=["PLAY end 4-1"])
+        r = gate.compare(done, stuck, {**ROUTE, "expect": ["PLAY done levels=34"]})
+        self.assertEqual(r["status"], "FAIL")
+        self.assertFalse(any(n.startswith("base lacks") for n in r["notes"]))
+        self.assertIn("candidate lacks expected 'PLAY done levels=34'", r["notes"])
+
+    def test_replay_fails_when_all_or_one_run_misses_expect(self):
+        done = full(traces=["PLAY done levels=34"])
+        stuck = full(traces=["PLAY end 4-1"])
+        route = {**ROUTE, "expect": ["PLAY done levels=34"]}
+        r = gate.replay_result({("g", "r", "run1"): stuck, ("g", "r", "run2"): stuck}, "g", "r", route, 2)
+        self.assertEqual(r["status"], "FAIL")
+        self.assertIn("run1 lacks expected 'PLAY done levels=34'", r["notes"])
+        self.assertIn("run2: run2 lacks expected 'PLAY done levels=34'", r["notes"])
+        r2 = gate.replay_result({("g", "r", "run1"): done, ("g", "r", "run2"): stuck}, "g", "r", route, 2)
+        self.assertEqual(r2["status"], "FAIL")
+        self.assertFalse(any(n.startswith("run1 lacks") for n in r2["notes"]))
+        self.assertTrue(any(n.startswith("run2:") and "run2 lacks expected" in n for n in r2["notes"]), r2["notes"])
+
+    def test_missing_expected_lists_each_absent_substring(self):
+        run = full(traces=["PLAY step1"])
+        self.assertEqual(gate.missing_expected(run, {"expect": ["step1", "step2", "done"]}), ["step2", "done"])
+        self.assertEqual(gate.missing_expected(run, {}), [])
+
+
 class ReportTest(unittest.TestCase):
     def test_a_first_diff_at_frame_0_is_shown(self):
         md = gate.report_md([{"game": "g", "route": "r", "frames": 9, "status": "DIFF", "first": 0, "notes": [],

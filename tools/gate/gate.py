@@ -59,7 +59,8 @@ sys.path.insert(0, str(HERE))
 # The comparison of two runs' facts and the report: pure, no files or processes (verdict.py). Imported by name so
 # gate.compare, gate.report_md ... stay where callers and tests find them.
 from verdict import (COLAB_COVERAGE, FRAME, GPU_BUDGET_MS, SHOT, colab_result, compare,  # noqa: E402,F401
-                     gpu_cost_compare, gpu_cost_summary, missing_evidence, replay_result, report_md, shot_frame)
+                     gpu_cost_compare, gpu_cost_summary, missing_evidence, missing_expected, replay_result, report_md,
+                     shot_frame)
 
 IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW
 EXE = "radical.exe" if os.name == "nt" else "radical"
@@ -1256,8 +1257,9 @@ def base_key_fields(exe_key, ga, game_build, schemas_id, machine, game, entry, r
             files[k] = hashlib.sha256((Path(route_root) / route[k]).read_bytes()).hexdigest()[:16]
     return {"gate": run_code_version(), "exe": exe_key, "runtime": runtime_key(ga), "game_build": game_build,
             "schemas": schemas_id, "machine": machine, "game": game,
-            # tier and death (the expected baseline) don't change what a run does; compare() reads them afresh.
-            "route": json.dumps({k: v for k, v in route.items() if k not in ("tier", "death")}, sort_keys=True),
+            # tier, death (the expected baseline) and expect don't change what a run does; compare() reads them afresh.
+            "route": json.dumps({k: v for k, v in route.items() if k not in ("tier", "death", "expect")},
+                                sort_keys=True),
             "route_files": files,
             "env": json.dumps(entry.get("env", {}), sort_keys=True),
             "traces": entry.get("traces", []), "death_prefix": entry.get("death"), "gpu_cost": gpu_cost_id}
@@ -1821,7 +1823,8 @@ def main(argv=None):
             cache_stats["checked"] += 1
         if res.get("rc") != 0 or missing_evidence(res, j["route"]):  # its row FAILs; the entry may still be right
             return
-        c = compare(hit["facts"], res, j["route"])
+        # Check whether the fresh run reproduces the cached run (determinism), not whether it meets expect.
+        c = compare(hit["facts"], res, {k: v for k, v in j["route"].items() if k != "expect"})
         key = (j["game"], j["name"])
         if c["status"] == "PASS":
             if j["side"] != "candidate":

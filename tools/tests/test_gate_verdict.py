@@ -28,8 +28,8 @@ verdict = sys.modules["verdict"]  # the module gate.py imported
 
 class ModuleTest(unittest.TestCase):
     def test_gate_reexports_the_verdict_code(self):
-        for name in ("compare", "missing_evidence", "replay_result", "report_md", "colab_result", "shot_frame",
-                     "FRAME", "SHOT"):
+        for name in ("compare", "missing_evidence", "missing_expected", "replay_result", "report_md", "colab_result",
+                     "shot_frame", "FRAME", "SHOT"):
             self.assertIs(getattr(gate, name), getattr(verdict, name), name)
 
     def test_verdict_needs_no_gate_machinery(self):
@@ -72,6 +72,11 @@ class ColabResultTest(unittest.TestCase):
         self.assertEqual(r["status"], "DIFF")
         self.assertIn("death frame 2766→2801", r["notes"])
         self.assertIn("base death 2766 ≠ baseline 2700", r["notes"])
+
+    def test_expect_is_noted_not_checked_on_colab(self):
+        r = verdict.colab_result(ab(), {"death": 2766, "expect": ["PLAY done"]})
+        self.assertEqual(r["status"], "PASS")
+        self.assertIn("expect not checked on Colab", r["notes"])
 
 
 class ColabReportTest(unittest.TestCase):
