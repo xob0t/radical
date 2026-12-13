@@ -333,9 +333,30 @@ inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from
 // Incremented whenever a Transform or RectTransform changes pose, scale, rect layout, or parent.
 uint64_t transform_change_generation() noexcept;
 uint64_t bump_transform_change_generation() noexcept;
+// Incremented whenever a Transform bearing (or ancestor of) a Physics2D component changes, or when a Physics2D
+// component attaches to or detaches from a Transform. Allows Physics2D pose/joint sync to skip walks when only
+// non-physics Transforms (UI, sprites, cameras) moved.
+uint64_t physics_transform_change_generation() noexcept;
+uint64_t bump_physics_transform_change_generation() noexcept;
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
+
+inline bool is_physics2d_component(ClassID id) noexcept {
+    switch (id) {
+        case ClassID::Rigidbody2D:
+        case ClassID::CircleCollider2D:
+        case ClassID::PolygonCollider2D:
+        case ClassID::BoxCollider2D:
+        case ClassID::CompositeCollider2D:
+        case ClassID::EdgeCollider2D:
+        case ClassID::CapsuleCollider2D:
+        case ClassID::SpringJoint2D:
+            return true;
+        default:
+            return false;
+    }
+}
 
 class Transform : public Component {
 public:
@@ -348,6 +369,8 @@ public:
     Transform* parent = nullptr;
     // Direct slot index in the scene pass's shared TransformWorldCache (scene_collect.cpp; ~0u when unassigned).
     mutable uint32_t render_world_slot = ~uint32_t(0);
+    // Number of Physics2D components (Rigidbody2D, Collider2D, Joint2D) on this Transform or its descendants.
+    uint32_t physics_subtree_count = 0;
     std::vector<Transform*> children;
     // Monotonic version bumped whenever this Transform (or RectTransform) changes locally or reparents.
     uint64_t transform_version = bump_transform_change_generation();
@@ -357,11 +380,15 @@ public:
     void mark_transform_changed() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
+        if (physics_subtree_count != 0) bump_physics_transform_change_generation();
     }
     void mark_transform_changed_from_animator() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
+        if (physics_subtree_count != 0) bump_physics_transform_change_generation();
     }
+    void adjust_physics_subtree_count(int32_t delta) noexcept;
+    void attach_parent_direct(Transform* new_parent) noexcept;
 
     Vector3 position() const;  // world position (translation and parent scale/rotation)
     void set_position(const Vector3& world_pos);

@@ -263,13 +263,22 @@ public:
 // - Anchors are in the space of their body's Transform, scale and mirroring included.
 // - Breaking: after a step whose reaction force or torque exceeds breakForce or breakTorque, breakAction is applied
 //   (OnJointBreak2D, then disabled or destroyed).
+// Marks joint structural/parameter state dirty so the next sync_joints() re-evaluates g_joints.
+void mark_joints_dirty();
+
 class Joint2D final : public Behaviour {
 public:
     explicit Joint2D(ClassID kind);
     ~Joint2D() override;
     void on_retire() override;
-    void changed() { config_version++; }        // remade at the next sync
-    void params_changed() { params_version++; }  // changed in place at the next sync
+    void changed() {
+        config_version++;
+        mark_joints_dirty();
+    }  // remade at the next sync
+    void params_changed() {
+        params_version++;
+        mark_joints_dirty();
+    }  // changed in place at the next sync
 
     // Joint2D, AnchoredJoint2D and SpringJoint2D's serialized fields, Unity's defaults.
     bool enable_collision = false;
@@ -292,8 +301,17 @@ public:
     uint32_t config_version = 1, built_version = 0;
     uint32_t params_version = 1, built_params = 0;
     bool broken = false;      // broke with breakAction Destroy: out of the world until its destruction
-    bool reconfigure = true;  // auto configuration again at the next sync (made, or an anchor or body set)
+    struct ReconfigureSlot {
+        bool value = true;
+        bool operator=(bool v) {
+            value = v;
+            if (v) mark_joints_dirty();
+            return v;
+        }
+        operator bool() const noexcept { return value; }
+    } reconfigure;            // auto configuration again at the next sync (made, or an anchor or body set)
     Vector2 built_anchor_a{0, 0}, built_anchor_b{0, 0};  // the bodies' local anchors given to Box2D
+    uint64_t synced_ver_a = 0, synced_ver_b = 0;         // effective_world_version of ta/tb at last anchor check
     size_t registry_index = SIZE_MAX;
 };
 
@@ -506,6 +524,9 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 // TEST-ONLY: override RADICAL_PHYSICS2D_SUBSTEP_CACHE at runtime (tests/physics2d/physics2d_test.cpp).
 void set_substep_cache_enabled_for_test(bool enabled);
+// TEST-ONLY: counters for pose_sync() full walks and sync_joints() calls (tests/physics2d/physics2d_test.cpp).
+uint64_t pose_sync_walks_for_test();
+uint64_t joint_sync_calls_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();
 // Debug-only RADICAL_PHYSICS2D_EVENT_HASH=1|2 helpers (cached flag, zero work when off).

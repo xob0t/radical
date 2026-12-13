@@ -2053,6 +2053,8 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->local_position = old->local_position;
             rt->local_rotation = old->local_rotation;
             rt->local_scale = old->local_scale;
+            rt->physics_subtree_count = old->physics_subtree_count;
+            old->physics_subtree_count = 0;
             rt->mark_transform_changed();
             if (Transform* p = old->parent) {
                 auto it = std::find(p->children.begin(), p->children.end(), old);
@@ -2281,7 +2283,7 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
-            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid)) {
+            } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
                 has_physics2d = true;
             }
         }
@@ -2786,7 +2788,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         for (Transform* src_ch : src_t->children) {
             auto* dst_ch = static_cast<Transform*>(clone_map.find_or_null(src_ch));
             if (!dst_ch) continue;
-            dst_ch->parent = dst_t;
+            dst_ch->attach_parent_direct(dst_t);
             dst_t->children.push_back(dst_ch);
         }
         if (!dst_t->children.empty()) bump_transform_reparent_generation();
@@ -2797,8 +2799,9 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
     if (Transform* new_root_t = new_root_go->destroyed ? nullptr : new_root_go->transform()) {
         if (parent) {
             if (pos && rot) {
-                new_root_t->parent = parent;
+                new_root_t->attach_parent_direct(parent);
                 parent->children.push_back(new_root_t);
+                if (new_root_t->physics_subtree_count > 0) bump_physics_transform_change_generation();
                 parent->bump_subtree_structure();
                 bump_transform_reparent_generation();
                 if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))
