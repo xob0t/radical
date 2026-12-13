@@ -250,7 +250,8 @@ def scan_source(rel_path: str, text: str) -> list[str]:
         k = j + 1
         while k < len(tokens):
             tk = tokens[k][0]
-            if tk == "{" and depth == 0 and k > j + 1 and tokens[k - 1][0] in (")", "const", "noexcept", "override", "final"):
+            if (tk == "{" and depth == 0 and k > j + 1
+                    and tokens[k - 1][0] in (")", "const", "volatile", "noexcept", "override", "final", "&", "&&")):
                 break  # function body, not a declarator brace-initializer
             if tk in ("(", "[", "{"):
                 depth += 1
@@ -323,6 +324,9 @@ def run_self_tests() -> None:
         ("runtime/foo.cpp", "for (pthread_mutex_t* p = nullptr, owned = PTHREAD_MUTEX_INITIALIZER; false;) {}\n", True),
         ("runtime/foo.cpp", "for (pthread_mutex_t* p = nullptr, *q = nullptr; false;) {}\n", False),
         ("runtime/foo.cpp", "pthread_mutex_t* get_lock() { return nullptr; }\nint x, y;\n", False),
+        ("runtime/foo.cpp", "struct S { pthread_mutex_t* get_lock() const & { return nullptr; } int x, y; };\n", False),
+        ("runtime/foo.cpp", "struct S { pthread_mutex_t* get_lock() volatile && { return nullptr; } int x, y; };\n", False),
+        ("runtime/foo.cpp", "struct S { pthread_mutex_t* get_lock() const volatile { return nullptr; } int x, y; };\n", False),
         # Ternary #if expressions stay undecided (fail-closed -> compiled).
         ("runtime/foo.cpp", "#if 1 ? 1 : 1 && 0\nstd::mutex m;\n#endif\n", True),
         ("runtime/foo.cpp", "#if 1 ? 0 : 0 || 1\nint a;\n#else\nstd::mutex m;\n#endif\n", True),
