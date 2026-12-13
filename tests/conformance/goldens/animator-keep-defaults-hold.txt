@@ -1,0 +1,11 @@
+BEGIN animator-keep-defaults hold
+frame i=0 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=1 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=2 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=3 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=4 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=5 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=6 active=0 x=p:70000 enabled=0 alpha=p:5000
+frame i=7 active=1 x=p:20000 enabled=1 alpha=p:10000
+frame i=8 active=1 x=p:20000 enabled=1 alpha=p:10000
+END

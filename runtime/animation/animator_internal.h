@@ -371,6 +371,7 @@ struct AnimatorRuntime {
     // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
+    bool hierarchy_disabled = false;
     bool bound_apply_root_motion = false;
     int32_t bound_root_id = 0;
     uint32_t bound_root_version = 0;
@@ -445,6 +446,7 @@ struct EvalScratch {
     std::vector<PendingEvent> events;
     std::vector<int32_t> touched;
     std::vector<int32_t> applied_scripts;
+    std::vector<Slot> previous_slots;
 };
 
 constexpr size_t kMaxPooledEvalScratch = 4;
@@ -486,6 +488,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t 
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
 
 // animator_state_machine.cpp
 const StateMachine* machine_of(const AnimatorRuntime& rt, int32_t layer);

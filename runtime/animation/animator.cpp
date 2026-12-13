@@ -159,6 +159,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->has_on_animator_move = false;
             rt->was_active = false;
             rt->revalidate = false;
+            rt->hierarchy_disabled = false;
             rt->slots.clear();
             rt->slot_blends.clear();
             rt->compiled_plan.reset();
@@ -607,20 +608,28 @@ void rest_value(Slot& s, SlotBlend& sb, float wd, float v[4], int32_t* obj, Obje
     if (s.kind == Kind::Rotation) normalize_quat(v);
 }
 
-// What bind() gives a binding that resolves to the slots the runtime already has: each slot's default taken from the
-// scene again, its blend state and per-run marks cleared, and the single-clip sample cache dropped (the slots' outputs
-// start over). The same values a rebind through the bind cache would give, without rebuilding the slots.
-void rebind_values(AnimatorRuntime& rt, uint64_t flush_epoch) {
+// The last pose may still be in the scene when a kept Animator wakes. Invalidate cached outputs
+// so the next state writes again, but keep the original binding defaults for Write Defaults.
+void resume_binding(AnimatorRuntime& rt, uint64_t flush_epoch) {
     Slot* slots = rt.slots.data();
     for (size_t i = 0, n = rt.slots.size(); i < n; i++) {
         Slot& s = slots[i];
+        // After hierarchy deactivation Unity leaves an unchanged animated transform at its
+        // last pose. A script edit, or disabling only the component, restores the bind pose.
+        if (rt.hierarchy_disabled && s.out_stamp &&
+            (s.kind == Kind::Position || s.kind == Kind::Rotation || s.kind == Kind::Scale)) {
+            if (Object* o = slot_target_fast(s, flush_epoch)) {
+                float cur[4];
+                int32_t obj;
+                read_slot(s, o, cur, &obj);
+                if (slot_value_matches(s, cur, obj, rt.slot_blends[i].out, 0))
+                    std::memcpy(s.def, cur, sizeof s.def);
+            }
+        }
         s.wrote_is_def = false;
         s.wrote_valid = false;
         s.last_write_was_def = false;
         s.out_stamp = 0;
-        std::memset(s.def, 0, sizeof s.def);
-        s.def_obj = 0;
-        if (Object* o = slot_target_fast(s, flush_epoch)) read_slot(s, o, s.def, &s.def_obj);
     }
     rt.slot_blends.assign(rt.slots.size(), SlotBlend{});
     rt.written_valid = false;
@@ -648,21 +657,19 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
     if (rt->revalidate) {
-        // Back after a stretch of not running with its state kept. While the hierarchy under the Animator (children,
-        // components, names), root motion and the controller's binding plan (an override set or edited meanwhile
-        // gives another plan) are as they were, the binding resolves to the same slots: only what a fresh bind reads
-        // from the scene is taken again (rebind_values). Otherwise it binds again; the state machines keep their
-        // progress either way. Material curves always bind again: they resolve against the renderer's materials,
-        // which change without moving the hierarchy's version (as the bind cache leaves them out).
+        // Retain defaults across sleep only for the same root, root motion and controller plan.
+        // A changed hierarchy or a material curve still needs fresh target resolution.
         rt->revalidate = false;
         const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
-        bool keep = rt->bound && root && root->instance_id == rt->bound_root_id &&
-                    root->subtree_structure_version == rt->bound_root_version &&
-                    a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
-                    !rt->compiled_plan->has_material_bindings && controller_live(a);
-        if (keep) keep = compiled_controller_bindings(a->controller).get() == rt->compiled_plan.get();
-        if (keep) {
-            rebind_values(*rt, flush_epoch);
+        const bool same_plan = rt->bound && root && root->instance_id == rt->bound_root_id &&
+                               a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
+                               controller_live(a) && compiled_controller_bindings(a->controller) == rt->compiled_plan;
+        if (same_plan && root->subtree_structure_version == rt->bound_root_version &&
+            !rt->compiled_plan->has_material_bindings) {
+            resume_binding(*rt, flush_epoch);
+        } else if (same_plan) {
+            rebind_kept(a, *rt, scope.scratch->previous_slots);
+            flush_epoch = graveyard_flush_epoch();
         } else {
             rt->bound = false;
         }
@@ -1590,7 +1597,10 @@ void note_inactive(Animator* a) {
         hold.reset();
     }
     if (!a->keep_state_on_disable) drop_runtime(a->runtime);
-    else raw->revalidate = true;  // the binding is kept with the state (evaluate checks it on the next step)
+    else {
+        raw->revalidate = true;
+        raw->hierarchy_disabled = !player::active_in_hierarchy(a->game_object);
+    }
 }
 
 // Active-Animator index maintained by GameObject/Component activity and Behaviour.enabled hooks

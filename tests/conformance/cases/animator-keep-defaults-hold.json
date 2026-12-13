@@ -1,0 +1,5 @@
+{
+  "probe": "animator-keep-defaults",
+  "case": "hold",
+  "fps": 50
+}
