@@ -2033,12 +2033,13 @@ RADICAL_DN2CPP_EXPORT const char* il2cpp_class_get_assemblyname(const Il2CppClas
 }
 
 RADICAL_DN2CPP_EXPORT void il2cpp_field_set_value(Il2CppObject* obj, FieldInfo* field, void* value) {
-    if (!obj || !field || !field->desc || !value) return;
+    if (!obj || !field || !field->desc) return;
     if ((field->desc->flags & 0x10) != 0) return;  // FIELD_ATTRIBUTE_STATIC
     if (field->desc->offset == kRadicalInvalidFieldOffset || field->desc->offset < sizeof(Dn2CppObject)) return;
     uint8_t* dst = reinterpret_cast<uint8_t*>(obj) + field->desc->offset;
     Il2CppClass* fk = field->type ? field->type->klass : nullptr;
     if (fk && il2cpp_class_is_valuetype(fk)) {
+        if (!value) return;  // Value types need source bytes. A reference is the value itself and may be null.
         int32_t sz = il2cpp_class_value_size(fk, nullptr);
         // The struct may hold references (the type info doesn't say): dirtied before the copy, as any store.
         if (sz > 0) dn2cpp_gc_write_barrier(dst);

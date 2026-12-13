@@ -378,6 +378,31 @@ int main() {
                "GC-boxed 1-byte value type is recognized as boxed and updated in place");
     }
 
+    // Reference fields take the object itself (including null). Value fields require source bytes.
+    {
+        auto* obj = static_cast<Il2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + sizeof(void*)));
+        RadicalFieldDesc desc{};
+        desc.offset = sizeof(Dn2CppObject);
+        Il2CppClass ref_cls{};
+        ref_cls.ti = &dn2cpp_object_type;
+        Il2CppType type{nullptr, &ref_cls};
+        FieldInfo field{&desc, nullptr, &type};
+        il2cpp_field_set_value(obj, &field, obj);
+        Il2CppObject* got = nullptr;
+        il2cpp_field_get_value(obj, &field, &got);
+        expect(got == obj, "field_set_value stores the reference itself");
+        il2cpp_field_set_value(obj, &field, nullptr);
+        il2cpp_field_get_value(obj, &field, &got);
+        expect(got == nullptr, "field_set_value clears a non-null reference");
+
+        type.klass = class_from_ti(&dn2cpp_int32_type);
+        int32_t value = 42, read = 0;
+        il2cpp_field_set_value(obj, &field, &value);
+        il2cpp_field_set_value(obj, &field, nullptr);
+        il2cpp_field_get_value(obj, &field, &read);
+        expect(read == value, "field_set_value ignores a null source for a value type");
+    }
+
     // 5. il2cpp_array_new caches SZ-array type info & allocator per Il2CppClass across ref, i4, struct, and pod types.
     {
         Dn2CppTypeInfo ref_elem_ti{};
