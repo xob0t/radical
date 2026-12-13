@@ -6,7 +6,7 @@
 //   GameObject draws it. The config is shared, copy-on-write, between a prefab's instances: a script setter
 //   (MainModule.duration, ...) gives the system its own copy first.
 // - Systems update once per frame at PreLateUpdate.ParticleSystemBeginUpdateAll (after Animators, before LateUpdate),
-//   in steps no longer than TimeManager's maximum particle timestep. Only systems on active GameObjects are looked at
+//   using TimeManager's maximum particle timestep to choose up to eight substeps. Only active GameObjects are checked
 //   (a list kept on activation changes; new systems wait in a pending list until the next update). A frame's sub-steps
 //   share the emitter's velocity over the whole frame; outside local space, new particles start where the emitter was
 //   at their birth within the step.
@@ -571,7 +571,7 @@ void set_time(ParticleSystem* ps, float t);
 // --- Per frame ----------------------------------------------------------------------------------------------------
 
 // PreLateUpdate.ParticleSystemBeginUpdateAll: every active system advances by its delta time (scaled or unscaled,
-// times simulationSpeed) in steps of at most max_step seconds; stop actions run afterwards.
+// times simulationSpeed) in up to eight equal substeps targeting max_step. Stop actions run afterwards.
 void update(float delta_time, float unscaled_delta_time, float max_step);
 // Advances one system by dt seconds (one step, no stop actions): tests, prewarm and Simulate.
 void step(ParticleSystem* ps, float dt);
