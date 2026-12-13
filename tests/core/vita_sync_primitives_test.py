@@ -74,6 +74,9 @@ def _expr_tokens(expr: str) -> list[str]:
 def eval_on_vita(expr: str):
     """The value of an #if expression on the Vita: True, False, or None when it depends on something else."""
     toks = _expr_tokens(expr)
+    # Ternary and comma operators bind looser than && / ||; leave them undecided (fail-closed -> compiled).
+    if any(t in ("?", ":", ",") for t in toks):
+        return None
     pos = 0
 
     def peek():
@@ -220,17 +223,62 @@ def scan_source(rel_path: str, text: str) -> list[str]:
         src = lines[ln - 1].strip() if ln <= len(lines) else ""
         errors.append(f"{rel_path}:{ln}: {why}: {src}")
 
+    def _is_pointer_or_ref_only_pthread(idx: int) -> bool:
+        """True only when every declarator attached to this pthread_*_t type is a pointer or reference."""
+        j = idx + 1
+        while j < len(tokens) and tokens[j][0] in ("const", "volatile"):
+            j += 1
+        if j >= len(tokens) or tokens[j][0] not in ("*", "&"):
+            return False
+        # Inside a parameter list (e.g. `int f(pthread_mutex_t* a, int b)`), commas separate independent parameters.
+        # At paren/angle depth 0, a comma starts another declarator sharing the same base type (`pthread_mutex_t* p, owned;`).
+        depth = 0
+        k = idx - 1
+        while k >= 0 and tokens[k][0] not in (";", "{", "}"):
+            if tokens[k][0] in (")", ">"):
+                depth += 1
+            elif tokens[k][0] in ("(", "<"):
+                if depth == 0:
+                    return True  # inside parameter/template list
+                depth -= 1
+            k -= 1
+        # Scan forward in this declaration for top-level commas; each following declarator must also start with * or &.
+        depth = 0
+        k = j + 1
+        while k < len(tokens) and tokens[k][0] not in (";", "{", "}"):
+            tk = tokens[k][0]
+            if tk in ("(", "[", "{"):
+                depth += 1
+            elif tk in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif tk == "," and depth == 0:
+                m = k + 1
+                while m < len(tokens) and tokens[m][0] in ("const", "volatile"):
+                    m += 1
+                if m >= len(tokens) or tokens[m][0] not in ("*", "&"):
+                    return False
+            k += 1
+        return True
+
     for i, (t, ln) in enumerate(tokens):
         if t == "std" and i + 2 < len(tokens) and tokens[i + 1][0] == "::" and tokens[i + 2][0] in STD_FORBIDDEN:
             report(i, ln, STD_FORBIDDEN[tokens[i + 2][0]])
         elif t in PTHREAD_FORBIDDEN:
-            nxt = tokens[i + 1][0] if i + 1 < len(tokens) else ""
-            if nxt not in ("*", "&"):
+            if not _is_pointer_or_ref_only_pthread(i):
                 report(i, ln, f"a {t} object (pthread-embedded, kernel semaphores, unchecked); use core/mutex.h, "
                               "core/cond_var.h or WakeSignal")
-        elif (t == "using" and i + 3 < len(tokens) and tokens[i + 1][0] == "namespace" and tokens[i + 2][0] == "std"
-              and tokens[i + 3][0] == ";"):
-            report(i, ln, "using namespace std hides std::mutex from this check")
+        elif t == "using" and i + 3 < len(tokens) and tokens[i + 1][0] == "namespace":
+            j = i + 2
+            if j < len(tokens) and tokens[j][0] == "::":
+                j += 1
+            if j + 1 < len(tokens) and tokens[j][0] == "std" and tokens[j + 1][0] == ";":
+                report(i, ln, "using namespace std hides std::mutex from this check")
+        elif t == "namespace" and i + 4 < len(tokens) and tokens[i + 2][0] == "=":
+            j = i + 3
+            if j < len(tokens) and tokens[j][0] == "::":
+                j += 1
+            if j + 1 < len(tokens) and tokens[j][0] == "std" and tokens[j + 1][0] == ";":
+                report(i, ln, "namespace alias for std hides std::mutex from this check")
     return errors
 
 
@@ -253,7 +301,18 @@ def run_self_tests() -> None:
         ("runtime/foo.cpp", "::std::mutex m;\n", True),
         ("runtime/foo.cpp", "std /* x */ :: recursive_mutex m;\n", True),
         ("runtime/foo.cpp", "using namespace std;\nmutex m;\n", True),
+        ("runtime/foo.cpp", "using namespace ::std;\nmutex m;\n", True),
+        ("runtime/foo.cpp", "namespace st = std;\nst::mutex m;\n", True),
         ("runtime/foo.cpp", "using namespace std::chrono;\n", False),
+        # C++14 digit separators and C++11 raw strings don't hide later declarations or false-positive.
+        ("runtime/foo.cpp", "int size = 1'000;\nstd::mutex m;\n", True),
+        ("runtime/foo.cpp", 'const char* s = R"(a"b)";\nstd::mutex m;\n', True),
+        ("runtime/foo.cpp", 'const char* s = R"(a" std::mutex fake; b)";\n', False),
+        ("runtime/foo.cpp", "int f(pthread_mutex_t const* p, int n);\n", False),
+        ("runtime/foo.cpp", "pthread_mutex_t* p, owned;\n", True),
+        # Ternary #if expressions stay undecided (fail-closed -> compiled).
+        ("runtime/foo.cpp", "#if 1 ? 1 : 1 && 0\nstd::mutex m;\n#endif\n", True),
+        ("runtime/foo.cpp", "#if 1 ? 0 : 0 || 1\nint a;\n#else\nstd::mutex m;\n#endif\n", True),
         # Branches the Vita never compiles, and ones it may.
         ("runtime/foo.cpp", "#ifndef __vita__\nstd::mutex m;\n#endif\n", False),
         ("runtime/foo.cpp", "#ifdef __vita__\n#else\nstd::mutex m;\n#endif\n", False),
