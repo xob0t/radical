@@ -96,19 +96,22 @@ public:
     // Clears any upgrade claim on failure (and applies a short backoff after an I/O failure) so later plays retry.
     bool upgrade_read_ahead(const Yield& between_reads = nullptr) const;
 
-    // Decoded once (set_decode_cache): a short compressed clip whose bytes are all in memory is decoded in full the
-    // second time it is played, into 16-bit samples (kDecodedScale), and later opens read those samples instead of
-    // running its decoder again: each sample is within half a 16-bit step (3e-5 of full scale) of the decoder's float.
+    // Decoded once (set_decode_cache): a short compressed clip whose bytes are all in memory is decoded in full when
+    // played again within kDecodeRepeatWindowSeconds, into 16-bit samples (kDecodedScale), and later opens read those
+    // samples instead of running its decoder again: each sample is within half a 16-bit step (3e-5 of full scale) of
+    // the decoder's float.
     // True when a play should ask for it now: the clip is read and fully in memory, Vorbis or IMA ADPCM, short
-    // enough, played before, not decoded or claimed, and not waiting out a retry.
+    // enough, played again within kDecodeRepeatWindowSeconds (and since any prior eviction), not decoded or claimed,
+    // and not waiting out a retry.
     bool wants_decode() const;
     bool claim_decode() const { return !decode_claimed_.exchange(true, std::memory_order_acq_rel); }
     void release_decode_claim() const { decode_claimed_.store(false, std::memory_order_release); }
     bool decode_claimed() const { return decode_claimed_.load(std::memory_order_acquire); }
     // The decode in pieces, for the loader (any thread but the mixer's): begin_decode charges the budget (evicting
-    // clips idle for kEvictIdleSeconds to make room) and makes the decoder, or gives null (no room, C heap short,
-    // nothing to decode; a later play asks again). step_decode decodes up to `frames` more and is true once the job
-    // is over: then the clip's opens read the samples, or, on a failure, the clip stays as it was.
+    // colder clips idle for kEvictIdleSeconds to make room, refusing to evict hotter clips) and makes the decoder, or
+    // gives null (no room, C heap short, nothing to decode; a later play asks again). step_decode decodes up to
+    // `frames` more and is true once the job is over: then the clip's opens read the samples, or, on a failure, the
+    // clip stays as it was.
     class DecodeJob;
     struct DecodeJobDelete {
         void operator()(DecodeJob* job) const;
@@ -127,15 +130,19 @@ public:
     // A clip longer than `max_seconds` isn't decoded. A budget of 0 turns it off. The budget counts every buffer of
     // decoded samples that lives, also one a clip has let go while a voice still reads it.
     static void set_decode_cache(uint64_t budget_bytes, double max_seconds);
-    // Lets the decoded samples of the clips played least recently go, until `need_bytes` are let go, and none played
-    // in the last `idle_seconds`; the clips decode again if played again. Their memory comes back once no voice reads
-    // it. Any thread. The clips let go.
+    // Lets the decoded samples of the coldest clips go first (lowest decayed play heat, tie-breaking least recently
+    // played), until `need_bytes` are let go, and none played in the last `idle_seconds`; the clips decode again if
+    // repeated again. Their memory comes back once no voice reads it. Any thread. The clips let go.
     static uint64_t evict_decoded(int64_t need_bytes, double idle_seconds);
     // When the C heap is below its reserve (set_c_heap_probe): every decoded clip not played in the last second.
     static uint64_t evict_decoded_for_heap();
     static constexpr double kEvictIdleSeconds = 2.0;
-    // The clip was played (the mixer, at each voice): the eviction's order.
+    static constexpr double kDecodeRepeatWindowSeconds = 15.0;
+    static constexpr double kDecodeHeatHalfLifeSeconds = 12.0;
+    static constexpr double kDecodeAdmissionBackoffSeconds = 0.5;
+    // The clip was played (main thread, via the mixer at each voice): updates recency and exponentially decayed play heat.
     void note_play() const;
+    double decode_heat() const;
     struct DecodeCacheFigures {
         uint64_t used_bytes = 0, budget_bytes = 0;
         uint32_t clips = 0, no_room = 0, failed = 0, evicted = 0;
@@ -177,7 +184,10 @@ public:
     // frames aren't all one size).
     bool start_cached(int64_t frame, size_t frames) const;
     // Plays of it so far (the mixer counts each voice made, main thread): 0 for its first.
-    uint32_t count_play() const { return plays_.fetch_add(1, std::memory_order_relaxed); }
+    uint32_t count_play() const {
+        plays_since_evict_.fetch_add(1, std::memory_order_relaxed);
+        return plays_.fetch_add(1, std::memory_order_relaxed);
+    }
     uint32_t plays() const { return plays_.load(std::memory_order_relaxed); }
 
     // A streaming clip's first read takes its bank's header and the start of its sound in one read of up to
@@ -203,6 +213,8 @@ public:
     static void set_c_heap_probe(int64_t (*probe)());
     static void fail_allocations_for_tests(int n, int skip = 0);
     static size_t decoded_list_size_for_tests();
+    // Tests: shifts last_play_ back by `seconds` to exercise repeat-window and heat-decay behaviour without sleeping.
+    void age_play_for_tests(double seconds) const;
 
 private:
     struct DropResult {
@@ -210,8 +222,12 @@ private:
         uint64_t freed_bytes = 0;
     };
     ClipAudio() = default;
+    double decode_heat(double now) const;
+    static uint64_t evict_decoded_internal(int64_t need_bytes, double idle_seconds, double max_victim_heat,
+                                           bool* declined = nullptr);
     bool publish_decoded(std::shared_ptr<Bytes> pcm, double seconds) const;
-    DropResult drop_decoded() const;
+    bool decoded_evictable() const;
+    DropResult drop_decoded(bool skip_if_pinned = false) const;
     void decode_heap_short() const;
     static std::shared_ptr<ClipAudio> make();  // a new clip that knows its own weak_ptr
     // Fills sound_ and data_ from the bank; false and *error on failure.
@@ -246,6 +262,7 @@ private:
     mutable bool primed_ = false;  // written before state_ is Ready (release), read after (acquire)
     mutable std::atomic<bool> open_failed_logged_{false};
     mutable std::atomic<uint32_t> plays_{0};
+    mutable std::atomic<uint32_t> plays_since_evict_{0};
     // Decoded once: interleaved 16-bit samples (kDecodedScale).
     // decoded_lock_ guards decoded_, decoded_ready_, and decode_claimed_ transitions (platform::Mutex holds no
     // kernel object on the PS Vita). Lock order with the decoded-clips registry: g_decoded_lock -> decoded_lock_.
@@ -253,10 +270,11 @@ private:
     mutable platform::Mutex decoded_lock_;
     mutable std::atomic<bool> decoded_ready_{false};
     mutable bool in_decoded_list_ = false;  // guarded by g_decoded_lock: prevents duplicate registry entries
+    mutable std::atomic<double> heat_{0.0};  // exponentially decayed play count as of last_play_
     mutable std::atomic<double> last_play_{0.0};
     std::weak_ptr<const ClipAudio> weak_self_;  // set at creation, for the decoded clips' list
     mutable std::atomic<bool> decode_claimed_{false};
-    mutable std::atomic<double> decode_retry_after_{0.0};  // after the C heap was short
+    mutable std::atomic<double> decode_retry_after_{0.0};  // after the C heap was short or admission declined
 };
 
 }  // namespace radical::audio

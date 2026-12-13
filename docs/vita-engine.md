@@ -486,17 +486,21 @@ a core: a fight's 20 to 30 voices fill the decoder thread. So a short clip that 
 (`ClipAudio::decode_once`, `runtime/audio/clip.h`).
 
 - **What.** A compressed clip (Vorbis or IMA ADPCM) whose bytes are all in memory, up to 3 s
-  (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in full on the mixer's loader thread at its second play, into 16-bit
-  samples with full scale at 2.0 (6 dB of headroom, so a decoder's overshoot isn't clipped; each sample within half a
-  step, 3e-5, of the decoder's float). Later voices of the clip read those samples; the mixer fills them itself, as it
-  does PCM clips. Frame-driven runs (a WAV, a deterministic null mixer) decode at the Play, so their output differs
-  from main's by that rounding after a clip's second play; `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
+  (`RADICAL_AUDIO_DECODE_SECONDS`), is decoded in full on the mixer's loader thread when it repeats within a 15 s window
+  (`kDecodeRepeatWindowSeconds`), into 16-bit samples with full scale at 2.0 (6 dB of headroom, so a decoder's overshoot
+  isn't clipped; each sample within half a step, 3e-5, of the decoder's float). Later voices of the clip read those
+  samples; the mixer fills them itself, as it does PCM clips. Frame-driven runs (a WAV, a deterministic null mixer)
+  decode at the Play, so their output differs from main's by that rounding after a clip repeats;
+  `RADICAL_AUDIO_DECODE_CACHE=0` gives main's output.
 - **In pieces.** The loader decodes 4096 frames at a time (about 4 ms on the console; a 3 s stereo clip is about 0.14 s
   in all) and looks at its queues between pieces: a play's read and a full-cache upgrade go first.
-- **Memory.** The budget is 6 MiB (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts every buffer of samples that
-  lives, also one a clip has let go while a voice still reads it. A decode that finds no room lets go of the clips no
-  voice played for 2 s, least recent first; when the C heap is below its reserve (16 MiB), every clip not played in
-  the last second is let go (checked twice a second). A clip let go is decoded again if it plays again.
+- **Memory.** The budget is 8 MiB (`RADICAL_AUDIO_DECODE_CACHE=<MiB>`, 0 off). It counts every buffer of samples that
+  lives, also one a clip has let go while a voice still reads it. A decode that finds no room lets go of unpinned clips
+  no voice started for 2 s, coldest first by exponentially decayed play heat (12 s half-life, tie-breaking least recent
+  first), and only when colder victims can cover the newcomer's size (otherwise admission is declined with a 0.5 s
+  backoff so cold bursts don't thrash hot combat SFX). When the C heap is below its reserve (16 MiB), every clip not
+  played in the last second is let go unconditionally (checked twice a second). A clip let go must repeat within 15 s
+  again before re-entering the cache.
 - **Locks.** The samples and decoded-clips registry are guarded by `platform::Mutex` (`core/mutex.h`, 4 bytes and zero
   kernel objects on the Vita), and the loader reads a fully cached clip's bytes without the clip's `data_mutex_`. An
   earlier version ran before #591 replaced `std::mutex` with `platform::Mutex`, and took `data_mutex_` on both sides;

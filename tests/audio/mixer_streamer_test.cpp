@@ -1916,9 +1916,109 @@ void test_decode_once_tight_budget_and_shutdown() {
     }
 }
 
+// A real-time Mixer stream of one-shot and cold 2-shot clips must not evict hot repeated clips in a tight budget.
+void test_decode_once_hot_vs_cold_stream() {
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    const int64_t want = 22050;  // 0.5 s stereo -> ~88 KiB decoded
+    int64_t samples = 0;
+    const std::vector<uint8_t> bank = make_vorbis_bank(want, want / 4, &samples);
+    const uint64_t clip_bytes = uint64_t(samples) * 2 * sizeof(int16_t);
+    const uint64_t base_used = ClipAudio::decode_cache_figures().used_bytes;
+    ClipAudio::set_decode_cache(clip_bytes * 2 + 1024, 3.0);  // fits exactly 2 clips
+
+    auto load = [&](const std::string& name) {
+        std::string err;
+        return ClipAudio::load(name, std::make_shared<MemoryBytes>(bank), LoadType::CompressedInMemory, &err);
+    };
+    auto hot0 = load("hot#0");
+    auto hot1 = load("hot#1");
+    check(hot0 && hot1, "hot-vs-cold: hot clips load");
+    if (!hot0 || !hot1) {
+        ClipAudio::set_decode_cache(0, 3.0);
+        return;
+    }
+
+    MixerConfig cfg;
+    cfg.rate = 44100;
+    cfg.block = 512;
+    cfg.frame_driven = false;
+    cfg.memory_buffer_ms = 250;
+    {
+        Mixer m(cfg);
+        Source s0, s1, oneshot_src;
+        s0.clip = hot0;
+        s1.clip = hot1;
+        std::vector<float> out(size_t(cfg.block) * 2);
+
+        // Warm up hot0 and hot1 so both decode once and build strong heat.
+        for (int i = 0; i < 8; i++) {
+            m.play(s0);
+            m.play(s1);
+            m.render(out.data(), cfg.block);
+            m.collect();
+        }
+        const bool hot_decoded = wait_for([&] { return hot0->decoded() && hot1->decoded(); });
+        check(hot_decoded, "hot-vs-cold: both hot clips decoded once");
+
+        // Age hot clips past kEvictIdleSeconds so pure LRU would immediately evict them.
+        hot0->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+        hot1->age_play_for_tests(ClipAudio::kEvictIdleSeconds + 1.0);
+        const uint32_t ev_before = ClipAudio::decode_cache_figures().evicted;
+
+        // Play 10 one-shot clips (1 play each) and 6 cold 2-shot clips (2 plays each).
+        std::vector<std::shared_ptr<ClipAudio>> cold_clips;
+        for (int i = 0; i < 10; i++) {
+            auto c = load("oneshot#" + std::to_string(i));
+            cold_clips.push_back(c);
+            m.play_one_shot(oneshot_src, c, 1.0f);
+        }
+        for (int i = 0; i < 6; i++) {
+            auto c = load("cold2#" + std::to_string(i));
+            cold_clips.push_back(c);
+            m.play_one_shot(oneshot_src, c, 1.0f);
+            m.play_one_shot(oneshot_src, c, 1.0f);
+        }
+        // Let loader process the entire decode queue.
+        for (int i = 0; i < 20; i++) {
+            m.render(out.data(), cfg.block);
+            m.collect();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const bool claims_settled = wait_for([&] {
+            for (const auto& c : cold_clips)
+                if (c && c->decode_claimed()) return false;
+            return true;
+        });
+        check(claims_settled, "hot-vs-cold: cold decode claims settled");
+
+        const auto figs = ClipAudio::decode_cache_figures();
+        check(hot0->decoded() && hot1->decoded() && figs.evicted == ev_before && figs.failed == 0,
+              "hot-vs-cold: hot clips stay cached with 0 evictions (%u) and 0 failures (%u)",
+              figs.evicted - ev_before, figs.failed);
+
+        // Next play of hot0 still opens directly as mixer-decodable PCM.
+        m.play(s0);
+        wait_for([&] { return s0.stream && s0.stream->settled(); });
+        check(s0.stream && s0.stream->opened() && !s0.stream->streamer_filled(),
+              "hot-vs-cold: subsequent play of hot clip reads cached PCM on mixer thread");
+        m.stop(s0);
+        m.stop(s1);
+        m.stop(oneshot_src, true);
+        m.render(out.data(), cfg.block);
+        m.collect();
+        m.stop_workers();
+    }
+    ClipAudio::evict_decoded(INT64_MAX, 0.0);
+    hot0.reset();
+    hot1.reset();
+    check(ClipAudio::decode_cache_figures().used_bytes == base_used, "hot-vs-cold: all decoded bytes reclaimed");
+    ClipAudio::set_decode_cache(0, 3.0);
+}
+
 int main() {
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();
+    test_decode_once_hot_vs_cold_stream();
     test_stream_underrun();
     first_play_tests();
     first_play_review_tests();

@@ -323,23 +323,23 @@ void start() {
         ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
         ClipAudio::set_c_heap_probe(&platform::c_heap_free_bytes);
     }
-    // Short compressed clips are decoded once, at their second play, and kept as 16-bit samples (ClipAudio::
-    // decode_once): a sound effect a fight plays hundreds of times is decoded once, not once a play. In Rubinite's
-    // PlagueRoot, a decoder per voice took nearly a whole core of the console with three worms. Clips up to 3 s, 6 MiB
-    // of samples over all clips by default (a 0.5 s stereo sound at 48 kHz holds 94 KiB): the sounds played most
-    // often are the short ones. RADICAL_AUDIO_DECODE_CACHE=<MiB> sets the budget, 0 turns it off;
-    // RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
+    // Short compressed clips are decoded once, when repeated within ClipAudio::kDecodeRepeatWindowSeconds, and kept
+    // as 16-bit samples (ClipAudio::decode_once): a sound effect a fight plays hundreds of times is decoded once, not
+    // once a play. In Rubinite's PlagueRoot, a decoder per voice took nearly a whole core of the console with three
+    // worms. Clips up to 3 s, 8 MiB of samples over all clips by default (a 0.5 s stereo sound at 48 kHz holds 94 KiB):
+    // the sounds played most often are the short ones. RADICAL_AUDIO_DECODE_CACHE=<MiB> sets the budget, 0 turns it
+    // off; RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
     {
         constexpr double kMaxDecodeCacheMiB = 1024.0;
         constexpr double kMaxDecodeSeconds = 3600.0;
-        double mib = 6.0;
+        double mib = 8.0;
         if (const std::string v = env("RADICAL_AUDIO_DECODE_CACHE"); !v.empty()) {
             char* end = nullptr;
             const double d = std::strtod(v.c_str(), &end);
             if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
                 mib = std::min(d, kMaxDecodeCacheMiB);
             else
-                RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (6) holds", v.c_str());
+                RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (8) holds", v.c_str());
         }
         double longest = 3.0;
         if (const std::string v = env("RADICAL_AUDIO_DECODE_SECONDS"); !v.empty()) {
