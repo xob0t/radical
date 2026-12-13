@@ -1752,6 +1752,11 @@ uint8_t listed_sub_depth(const ParticleSystem* ps, int guard = 0) {
 
 }  // namespace
 
+bool play_on_awake_pending(const ParticleSystem* ps) {
+    return ps && !ps->reconciled && simulated(ps) && ps->cfg().main.play_on_awake &&
+           player::active_in_hierarchy(ps->game_object);
+}
+
 void reconcile(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     const bool now = player::active_in_hierarchy(ps->game_object);
@@ -1856,7 +1861,7 @@ void clear(ParticleSystem* ps) {
 
 bool is_alive(const ParticleSystem* ps) {
     if (!ps || ps->is_destroyed()) return false;
-    return (ps->playing && (ps->emitting || ps->paused)) || !ps->particles.empty();
+    return (ps->playing && (ps->emitting || ps->paused)) || !ps->particles.empty() || play_on_awake_pending(ps);
 }
 
 void emit(ParticleSystem* ps, int32_t count) {

@@ -551,8 +551,10 @@ public:
 std::vector<ParticleSystem*> hierarchy(ParticleSystem* ps, bool with_children);
 
 // Play On Awake and deactivation: called when the GameObject's activeInHierarchy may have changed (SetActive,
-// SetParent) and before any script call on a system, so a script sees what Unity's Awake-time play left.
+// SetParent), on update and before script mutations.
 void reconcile(ParticleSystem* ps);
+// State queries in Awake see the pending start without consuming a seed or changing the active list.
+bool play_on_awake_pending(const ParticleSystem* ps);
 // SetActive / SetParent changed activeInHierarchy for the GameObjects of `tree_ids` (player.cpp).
 void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids);
 // True when at least one ParticleSystem has been created but not yet reconciled.
