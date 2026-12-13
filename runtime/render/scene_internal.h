@@ -222,7 +222,7 @@ struct TransformWorldCache {
     // NotExact leaves the affine test pending. Exact is also affine.
     enum class SpriteMatrix : uint8_t { Unknown, Exact, NotExact, Affine, Invalid };
     struct HotEntry {
-        // First 28 bytes (32B ARMv7 cache line 0): touched on same-pass & parent-hit fast paths.
+        // The slot metadata and sprite classification fit in the first 32 bytes on ARMv7.
         const Transform* key = nullptr;
         const Transform* parent = nullptr;
         uint32_t creation = 0;

@@ -3370,13 +3370,13 @@ int main() {
             const Quaternion q45{0.0f, 0.0f, 0.38268343f, 0.92387953f};
             g_r1->transform()->local_rotation = q45;
             g_r2->transform()->local_rotation = q45;
-            for (int f = 120; f <= 125; ++f) {
+            for (int f = 119; f <= 124; ++f) {
                 render_frame(f);
                 expect_eq(dev.draw_calls, 2, "14b: rotated high-vertex sprites stay unbatched");
             }
 
             sr_r1->sprite = sr_r2->sprite = sp_lo;
-            render_frame(126);
+            render_frame(125);
             expect_eq(dev.draw_calls, 1, "14b: the same rotated matrices can batch small sprites");
             sr_r1->sprite = sr_r2->sprite = sp_hi;
             for (int f = 126; f <= 129; ++f) {
