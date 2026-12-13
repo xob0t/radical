@@ -1567,12 +1567,32 @@ std::vector<GameObject*> game_objects_with_tag(const std::string& tag) {
     std::vector<GameObject*> out;
     const int32_t want = find_tag_id(tag);
     if (want < 0) return out;
-    for (Object* o : all_objects()) {
-        auto* go = o->class_id == ClassID::GameObject && !o->destroying ? static_cast<GameObject*>(o) : nullptr;
-        if (go && !go->persistent_asset && int32_t(go->tag_id) == want && active_in_hierarchy(go)) out.push_back(go);
+    ObjectSnapshot candidates = objects_with_tag_id(uint16_t(want));
+    if (want > 0) out.reserve(candidates.size());
+    for (Object* o : candidates) {
+        auto* go = static_cast<GameObject*>(o);
+        if (!go->destroying && !go->persistent_asset && int32_t(go->tag_id()) == want && active_in_hierarchy(go))
+            out.push_back(go);
     }
-    std::stable_sort(out.begin(), out.end(), [](GameObject* a, GameObject* b) { return a->instance_id < b->instance_id; });
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const GameObject* a, const GameObject* b) { return a->instance_id < b->instance_id; });
+    }
     return out;
+}
+
+GameObject* find_game_object_with_tag(const std::string& tag) {
+    const int32_t want = find_tag_id(tag);
+    if (want < 0) return nullptr;
+    GameObject* best = nullptr;
+    ObjectSnapshot candidates = objects_with_tag_id(uint16_t(want));
+    for (Object* o : candidates) {
+        auto* go = static_cast<GameObject*>(o);
+        if (!go->destroying && !go->persistent_asset && int32_t(go->tag_id()) == want && active_in_hierarchy(go)) {
+            if (!best || go->instance_id < best->instance_id) best = go;
+        }
+    }
+    return best;
 }
 
 namespace {
@@ -2627,7 +2647,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = new GameObject();
         dst_go->name = gi == 0 ? (src_go->name + "(Clone)") : src_go->name;
         dst_go->layer = src_go->layer;
-        dst_go->tag_id = src_go->tag_id;
+        dst_go->set_tag_id(src_go->tag_id());
         dst_go->set_active_self(src_go->active_self());
         dst_go->scene_handle = target_scene;
         dst_go->hide_flags = src_go->hide_flags;

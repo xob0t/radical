@@ -116,6 +116,9 @@ size_t& current_snapshot_depth(bool on_main) { return on_main ? g_main_snapshot_
 std::atomic<bool> g_allow_destroy_under_snapshot_for_test{false};
 std::vector<Object*> g_slots;
 std::vector<uint32_t> g_free_slots;
+// Per-tag_id buckets of live GameObjects for non-zero tags (id 0 "Untagged" is not bucketed so untagged
+// create/destroy pays zero index cost). Protected by g_objects_mutex; O(1) swap-and-pop via tag_index_slot_.
+std::vector<std::vector<Object*>> g_tag_buckets;
 size_t g_live_count = 0;
 std::atomic<uint32_t> g_next_creation{0};
 int32_t g_next_runtime_id = -1;
@@ -874,6 +877,8 @@ void set_allow_destroy_under_snapshot_for_test(bool allow) {
     g_allow_destroy_under_snapshot_for_test.store(allow, std::memory_order_release);
 }
 
+void remove_from_tag_bucket_locked(GameObject* go) noexcept;
+
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
     const bool on_main = profile::on_main();
@@ -923,6 +928,10 @@ void Object::begin_destroy() {
             last->class_index = idx;
             c.pop_back();
             if (c.empty()) g_live_classes_generation.fetch_add(1, std::memory_order_release);
+        }
+        if (class_id == ClassID::GameObject) {
+            auto* go = static_cast<GameObject*>(this);
+            if (go->tag_index_slot_ != ~uint32_t(0)) remove_from_tag_bucket_locked(go);
         }
         record_class_delta_locked(class_id, this, false);
         generation_of(class_id).fetch_add(1, std::memory_order_release);
@@ -1291,6 +1300,42 @@ void Transform::on_retire() {
 Transform::~Transform() {
     begin_destroy();
     if (!retired_) unlink_transform();
+}
+
+void remove_from_tag_bucket_locked(GameObject* go) noexcept {
+    const uint32_t idx = go->tag_index_slot_;
+    const uint16_t tid = go->tag_id_;
+    go->tag_index_slot_ = ~uint32_t(0);
+    if (idx == ~uint32_t(0) || tid == 0 || tid >= g_tag_buckets.size()) return;
+    std::vector<Object*>& b = g_tag_buckets[tid];
+    if (idx >= b.size() || b[idx] != go) return;
+    Object* last = b.back();
+    b[idx] = last;
+    static_cast<GameObject*>(last)->tag_index_slot_ = idx;
+    b.pop_back();
+}
+
+void GameObject::set_tag_id(uint16_t id) {
+    if (id == tag_id_) return;
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
+    if (id == tag_id_) return;
+    const bool can_index = id != 0 && g_live.contains(this) && !destroyed;
+    if (can_index) {
+        if (g_tag_buckets.size() <= id) g_tag_buckets.resize(size_t(id) + 1);
+        std::vector<Object*>& dst = g_tag_buckets[id];
+        if (dst.size() == dst.capacity()) {
+            const size_t cap = dst.capacity();
+            const size_t next = cap ? (cap <= dst.max_size() / 2 ? cap * 2 : cap + 1) : 16;
+            dst.reserve(next);  // last throwing operation before mutating state
+        }
+        if (tag_index_slot_ != ~uint32_t(0)) remove_from_tag_bucket_locked(this);
+        tag_id_ = id;
+        tag_index_slot_ = uint32_t(dst.size());
+        dst.push_back(this);
+    } else {
+        if (tag_index_slot_ != ~uint32_t(0)) remove_from_tag_bucket_locked(this);
+        tag_id_ = id;
+    }
 }
 
 void GameObject::unlink_game_object() {
@@ -1840,6 +1885,22 @@ ObjectSnapshot objects_of_class_raw(ClassID id) {
     return ObjectSnapshot(std::move(out), true, on_main);
 }
 
+ObjectSnapshot objects_with_tag_id(uint16_t tag_id) {
+    if (tag_id == 0) return objects_of_class_raw(ClassID::GameObject);
+    std::vector<Object*> out;
+    const bool on_main = profile::on_main();
+    {
+        std::lock_guard<platform::Mutex> lock(g_objects_mutex);
+        if (tag_id >= g_tag_buckets.size() || g_tag_buckets[tag_id].empty())
+            return ObjectSnapshot({}, false, on_main);
+        out = g_tag_buckets[tag_id];
+        // Increment only after allocations succeed so bad_alloc cannot leak g_active_snapshots.
+        g_active_snapshots++;
+        current_snapshot_depth(on_main)++;
+    }
+    return ObjectSnapshot(std::move(out), true, on_main);
+}
+
 std::vector<ClassID> live_class_ids() {
     std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     std::vector<ClassID> ids;
@@ -1874,6 +1935,7 @@ ObjectTableMemory object_table_memory() {
     m.slots.add(g_free_slots.capacity() * sizeof(uint32_t));
     m.live.add(g_live.slots.capacity() * sizeof(Object*));
     for (auto& c : g_classes) m.classes.add(c.second.capacity() * sizeof(Object*));
+    for (const auto& b : g_tag_buckets) m.classes.add(b.capacity() * sizeof(Object*));
     m.moved_count = g_persistent_pages.live_count + g_recycled_pages.live_count + g_moved.size();
     g_persistent_pages.add_memory(m.moved);
     g_recycled_pages.add_memory(m.moved);

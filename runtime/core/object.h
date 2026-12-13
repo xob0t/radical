@@ -535,13 +535,14 @@ public:
     int32_t layer = 0;
     // Scene handle: >0 for a loaded build/runtime scene, -1 for DontDestroyOnLoad, 0 unassigned.
     int32_t scene_handle = 0;
-    uint16_t tag_id = 0;  // interned tag index (0 = "Untagged")
     // When it last became active in hierarchy (made active, or activated again): GameObject.Find returns the earliest,
     // as Unity's active-object list does.
     uint32_t activation_seq = next_activation_seq();
 
-    const std::string& tag() const { return tag_from_id(tag_id); }
-    void set_tag(const std::string& t) { tag_id = intern_tag(t); }
+    uint16_t tag_id() const noexcept { return tag_id_; }
+    const std::string& tag() const { return tag_from_id(tag_id_); }
+    void set_tag(const std::string& t) { set_tag_id(intern_tag(t)); }
+    void set_tag_id(uint16_t id);
 
     bool active_self() const { return active_; }
     bool active_in_hierarchy() const { return active_in_hierarchy_; }
@@ -565,7 +566,11 @@ public:
     void apply_active_in_hierarchy(bool v);
 
 private:
+    friend class Object;
+    friend void remove_from_tag_bucket_locked(GameObject* go) noexcept;
     void unlink_game_object();
+    uint32_t tag_index_slot_ = ~uint32_t(0);  // index in g_tag_buckets[tag_id_] when tag_id_ != 0, ~0u otherwise
+    uint16_t tag_id_ = 0;                     // interned tag index (0 = "Untagged")
     bool active_ = true;
     bool active_in_hierarchy_ = true;
     uint8_t activity_observer_mask_ = 0;
@@ -656,6 +661,7 @@ private:
     friend ObjectSnapshot all_objects();
     friend ObjectSnapshot snapshot_guard();
     friend ObjectSnapshot objects_of_class_raw(ClassID id);
+    friend ObjectSnapshot objects_with_tag_id(uint16_t tag_id);
     friend ObjectSnapshot objects_of_classes(const std::vector<ClassID>& ids);
     friend struct ClassDeltaBatch;
     friend ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag);
@@ -679,6 +685,9 @@ void resolve_live_object_ptrs(const intptr_t* ptrs, size_t count, std::vector<Ob
 size_t live_object_count();
 // Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
 ObjectSnapshot objects_of_class_raw(ClassID id);
+// Scoped snapshot of live GameObjects currently indexed under `tag_id` (tag_id == 0 returns all live GameObjects
+// so callers filter tag_id() == 0; non-zero tags return the exact per-tag bucket).
+ObjectSnapshot objects_with_tag_id(uint16_t tag_id);
 // The class ids that have live objects.
 std::vector<ClassID> live_class_ids();
 // Incremented whenever a ClassID enters or leaves the set of non-empty live classes.
