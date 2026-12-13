@@ -1,6 +1,8 @@
 // Scene-scoped texture and device working-set prewarming (render/scene_prewarm.h).
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <unordered_set>
 #include <vector>
@@ -8,6 +10,7 @@
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "core/object.h"
+#include "core/sha256.h"
 #include "gfx/device.h"
 #include "particles/particles.h"
 #include "player/director.h"
@@ -19,8 +22,12 @@
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "render/texture_subst.h"
+#include "render/texture_subst_manifest.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
+#include "serialize/serialized_file.h"
+#include "test_assert.h"
 #include "test_env.h"
 
 namespace {
@@ -947,6 +954,183 @@ int main() {
                "unbound inactive actor sibling SpriteRenderer is NOT prewarmed");
         expect(tex_other_sr->tex == nullptr && tex_other_sr->dirty,
                "director-bound Animator in another scene is NOT prewarmed");
+    }
+
+    // 16. Pack-backed prewarm sorts uploads by ascending (container, offset) within each scope,
+    //     while keeping active textures ahead of inactive-only speculative textures.
+    {
+        namespace fs = std::filesystem;
+        radical::test::TempDir tmp("radical-prewarm-sort-test-");
+        const fs::path data_dir = tmp.path() / "Game_Data";
+        const fs::path pack_dir = data_dir / "radical-textures";
+        fs::create_directories(pack_dir);
+
+        // Minimal valid v17 SerializedFile named "sharedassets0.assets" (for tex->source.file->name()).
+        std::vector<uint8_t> meta;
+        auto push_u32_le = [&](uint32_t v) {
+            for (int i = 0; i < 4; i++) meta.push_back(uint8_t(v >> (8 * i)));
+        };
+        const char ver[] = "6000.0.60f1";
+        meta.insert(meta.end(), ver, ver + sizeof ver);
+        push_u32_le(5);
+        meta.push_back(0);
+        push_u32_le(0);  // types
+        push_u32_le(0);  // objects
+        push_u32_le(0);  // scripts
+        push_u32_le(0);  // externals
+        meta.push_back(0);
+        const uint32_t data_off = uint32_t(meta.size()) + 20;
+        std::vector<uint8_t> sf_bytes;
+        for (uint32_t n : {uint32_t(meta.size()), data_off + 4, 17u, data_off})
+            for (int i = 3; i >= 0; i--) sf_bytes.push_back(uint8_t(n >> (8 * i)));
+        sf_bytes.resize(20, 0);
+        sf_bytes.insert(sf_bytes.end(), meta.begin(), meta.end());
+        sf_bytes.resize(data_off + 4, 0);
+        auto sf = serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(sf_bytes)),
+                                                  "sharedassets0.assets", nullptr);
+        expect(sf != nullptr, "synthetic SerializedFile opened for sorted prewarm test");
+
+        // Build a 2-container texture substitution pack with 4 entries whose offsets are out of scene order:
+        //   path_id 10: container 0, offset 32 (4x4 = 64B), active GO #1 (visited 1st)
+        //   path_id 20: container 0, offset  0 (2x2 = 16B), active GO #2 (visited 2nd)
+        //   path_id 30: container 1, offset  0 (8x8 = 256B), active GO #3 (visited 3rd)
+        //   path_id 40: container 0, offset 16 (2x2 = 16B), inactive Animator (visited 4th, smallest c0 mid-offset)
+        // Expected upload order: path_id 20 (w=2, c0:0) -> path_id 10 (w=4, c0:32) -> path_id 30 (w=8, c1:0)
+        //                        -> path_id 40 (w=2, inactive c0:16).
+        struct W {
+            std::vector<uint8_t> b;
+            void le(uint64_t v, int n) {
+                for (int i = 0; i < n; i++) b.push_back(uint8_t(v >> (8 * i)));
+            }
+            void str(const std::string& s) {
+                le(s.size(), 2);
+                b.insert(b.end(), s.begin(), s.end());
+            }
+            void raw(const uint8_t* p, size_t n) { b.insert(b.end(), p, p + n); }
+        };
+        std::vector<uint8_t> c0(16 + 16 + 64, 0x33);
+        std::vector<uint8_t> c1(256, 0x55);
+        uint8_t own_sha[32];
+        const uint8_t own_raw[4] = {1, 2, 3, 4};
+        sha256(own_raw, sizeof own_raw, own_sha);
+        struct Entry {
+            int64_t id;
+            const char* name;
+            uint16_t w, h;
+            uint32_t cont;
+            uint64_t off, sz;
+        };
+        const Entry entries[] = {
+            {10, "act_c0_off32", 4, 4, 0, 32, 64},
+            {20, "act_c0_off0", 2, 2, 0, 0, 16},
+            {30, "act_c1_off0", 8, 8, 1, 0, 256},
+            {40, "inact_c0_off16", 2, 2, 0, 16, 16},
+        };
+        W w;
+        w.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
+        w.le(1, 4);
+        w.le(0, 4);
+        w.str("sort-test");
+        w.le(2, 4);  // containers
+        w.le(2, 4);  // names
+        w.le(4, 4);  // textures
+        w.str("c0.bin");
+        w.le(c0.size(), 8);
+        w.str("c1.bin");
+        w.le(c1.size(), 8);
+        w.str("sharedassets0.assets");
+        w.str("sharedassets0.assets.resS");
+        for (const Entry& e : entries) {
+            w.le(0, 4);
+            w.le(uint64_t(e.id), 8);
+            w.str(e.name);
+            w.le(e.w, 4);
+            w.le(e.h, 4);
+            w.le(4, 4);
+            w.le(1, 4);
+            w.le(uint32_t(e.sz), 4);
+            w.le(texture_subst::kStream, 1);
+            w.le(0, 1);
+            w.le(0, 2);
+            w.le(1, 4);
+            w.le(uint64_t(e.id) * 100, 8);
+            w.le(sizeof own_raw, 8);
+            w.raw(own_sha, 32);
+            w.le(texture_subst::kRGBA8, 1);
+            w.le(texture_subst::kCodecNone, 1);
+            w.le(1, 1);
+            w.le(0, 1);
+            w.le(e.w, 2);
+            w.le(e.h, 2);
+            w.le(e.cont, 4);
+            w.le(e.off, 8);
+            w.le(e.sz, 8);
+            uint8_t d[32];
+            const std::vector<uint8_t>& cb = e.cont == 0 ? c0 : c1;
+            sha256(cb.data() + e.off, size_t(e.sz), d);
+            w.raw(d, 32);
+        }
+        std::ofstream(pack_dir / "c0.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(c0.data()), std::streamsize(c0.size()));
+        std::ofstream(pack_dir / "c1.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(c1.data()), std::streamsize(c1.size()));
+        std::ofstream(pack_dir / "manifest.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(w.b.data()), std::streamsize(w.b.size()));
+        expect(texture_subst::open_for_data(data_dir.generic_string(), ""), "sort-test pack opens");
+
+        // Create textures with source pointing into sf (readable=true so load_source falls through
+        // cleanly to the pre-filled pixels without needing AssetDatabase open, while scene_prewarm
+        // queries texture_subst::stored_location to order the uploads!).
+        auto make_pack_tex = [&](int w_px, int h_px, const char* name, int64_t pid) {
+            Texture2D* t = make_tex(w_px, h_px, name);
+            t->readable = true;
+            t->source = serialize::ObjectRef{sf.get(), pid};
+            t->source_loaded = false;
+            return t;
+        };
+
+        // Visit order in scene 16: pid 30 (c1:0, w=8) -> pid 10 (c0:32, w=4) -> pid 20 (c0:0, w=2) -> inactive pid 40 (c0:16, w=2)
+        GameObject* go_p30 = make_go(16, "P30");
+        auto* sr_p30 = new SpriteRenderer();
+        go_p30->add_component(sr_p30, false);
+        sr_p30->sprite = make_sprite(make_pack_tex(8, 8, "p30", 30));
+
+        GameObject* go_p10 = make_go(16, "P10");
+        auto* sr_p10 = new SpriteRenderer();
+        go_p10->add_component(sr_p10, false);
+        sr_p10->sprite = make_sprite(make_pack_tex(4, 4, "p10", 10));
+
+        GameObject* go_p20 = make_go(16, "P20");
+        auto* sr_p20 = new SpriteRenderer();
+        go_p20->add_component(sr_p20, false);
+        sr_p20->sprite = make_sprite(make_pack_tex(2, 2, "p20", 20));
+
+        GameObject* go_p40 = make_go(16, "P40Inactive");
+        go_p40->set_active_self(false);
+        auto* anim_p40 = new Animator();
+        go_p40->add_component(anim_p40, false);
+        auto* ctrl_p40 = new RuntimeAnimatorController(ClassID::AnimatorController);
+        auto* clip_p40 = new AnimationClip();
+        Texture2D* tex_p40 = make_pack_tex(6, 6, "p40", 40);
+        Sprite* sp_p40 = make_sprite(tex_p40);
+        auto cd_p40 = std::make_shared<anim::ClipData>();
+        cd_p40->pptrs.push_back({0, 40});
+        cd_p40->pptr_ids.push_back(sp_p40->instance_id);
+        cd_p40->pptr_resolved.push_back(1);
+        clip_p40->data = cd_p40;
+        ctrl_p40->clips.push_back(clip_p40);
+        anim_p40->controller = ctrl_p40;
+
+        dev.created_descs.clear();
+        const ScenePrewarmStats s16 = prewarm_scene_textures(16);
+        expect(s16.textures_uploaded == 4 && dev.created_descs.size() == 4,
+               "scene 16 uploads all 4 pack-backed textures");
+        if (dev.created_descs.size() == 4) {
+            expect(dev.created_descs[0].width == 2 && dev.created_descs[1].width == 4 &&
+                       dev.created_descs[2].width == 8 && dev.created_descs[3].width == 6,
+                   "pack-backed uploads are sorted by (active, container, offset): c0:0 -> c0:32 -> c1:0 -> inactive c0:16");
+        }
+        texture_subst::close();
     }
 
     set_device_for_test(nullptr);
