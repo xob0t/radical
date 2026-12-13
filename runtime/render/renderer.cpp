@@ -919,6 +919,15 @@ public:
         }
     }
 
+    template <typename Fn>
+    void on_forget_textures(Fn&& gone) {
+        if (had_prev_ && gone(prev_.texture())) prev_.clear_texture();
+        if (bound_ && gone(bound_)) {
+            bound_ = nullptr;
+            bound_destroyed_ = true;
+        }
+    }
+
     ScopedCameraDepthTexture* next() const { return next_; }
 
 private:
@@ -2110,6 +2119,26 @@ void forget_texture_in_renderer(Texture* t) {
     }
     for (StagedQuad& sq : g_staged_quads) {
         if (sq.q.texture == t) sq.q.texture = nullptr;
+    }
+}
+
+void forget_textures_in_renderer(const std::vector<const Texture*>& sorted) {
+    if (sorted.empty()) return;
+    const Texture* lo = sorted.front();
+    const Texture* hi = sorted.back();
+    const std::less<const Texture*> lt;
+    auto gone = [&](const Texture* t) {
+        return t && !lt(t, lo) && !lt(hi, t) && std::binary_search(sorted.begin(), sorted.end(), t, lt);
+    };
+    if (gone(g_camera_depth_texture)) g_camera_depth_texture = nullptr;
+    for (ScopedCameraDepthTexture* s = g_depth_scope_top; s; s = s->next()) s->on_forget_textures(gone);
+    g_pass.props.forget_textures(sorted);
+    for (Queued& q : g_queue) {
+        if (q.has_props) q.props.forget_textures(sorted);
+        if (gone(q.quad_stand_in)) q.quad_stand_in = nullptr;
+    }
+    for (StagedQuad& sq : g_staged_quads) {
+        if (gone(sq.q.texture)) sq.q.texture = nullptr;
     }
 }
 

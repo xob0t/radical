@@ -135,6 +135,23 @@ void release_fsb5_clip(AudioClip* clip);
 // non-streaming clips drop their deferred opener and release the bank handle once loaded). Main thread.
 void clear_fsb5_bank_cache();
 
+// While a clip forget batch is open, clip_gone() only records retiring AudioClips; when the last batch closes,
+// sources, prime queues, and background loads are swept once for all of them.
+void begin_clip_forget_batch();
+void end_clip_forget_batch();
+struct ClipForgetBatch {
+    explicit ClipForgetBatch(bool on) : on_(on) {
+        if (on_) begin_clip_forget_batch();
+    }
+    ~ClipForgetBatch() {
+        if (on_) end_clip_forget_batch();
+    }
+    ClipForgetBatch(const ClipForgetBatch&) = delete;
+    ClipForgetBatch& operator=(const ClipForgetBatch&) = delete;
+private:
+    bool on_;
+};
+
 // Frame-driven runs: mixes the frame's share of samples (unscaled delta time). Call once per
 // frame from the player loop; does nothing in real-time modes.
 void end_frame(double unscaled_delta_time);

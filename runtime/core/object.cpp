@@ -656,6 +656,7 @@ Object::Object(ClassID id, DeferRegister)
       from_scene_file(false),
       asset_finished(false),
       preload_pinned(false),
+      has_asset_origin(false),
       deferred_register_(true) {}
 
 Object::Object(ClassID id)
@@ -664,6 +665,7 @@ Object::Object(ClassID id)
       from_scene_file(false),
       asset_finished(false),
       preload_pinned(false),
+      has_asset_origin(false),
       deferred_register_(false) {
     register_object();
 }
@@ -1346,7 +1348,16 @@ Animator::~Animator() {
 
 namespace {
 
+int g_anim_forget_batch = 0;
+std::vector<const AnimationClip*> g_clips_to_forget;
+std::vector<const RuntimeAnimatorController*> g_controllers_to_forget;
+
 void detach_animation_clip(AnimationClip* clip) {
+    if (!clip) return;
+    if (g_anim_forget_batch > 0) {
+        g_clips_to_forget.push_back(clip);
+        return;
+    }
     for (ClassID cid : {ClassID::AnimatorController, ClassID::AnimatorOverrideController}) {
         for (Object* o : objects_of_class_raw(cid)) {
             auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
@@ -1360,6 +1371,11 @@ void detach_animation_clip(AnimationClip* clip) {
 }
 
 void detach_animator_controller(RuntimeAnimatorController* ctrl) {
+    if (!ctrl) return;
+    if (g_anim_forget_batch > 0) {
+        g_controllers_to_forget.push_back(ctrl);
+        return;
+    }
     for (Object* o : objects_of_class_raw(ClassID::Animator)) {
         auto* a = static_cast<Animator*>(o);
         if (a->controller == ctrl) {
@@ -1375,6 +1391,61 @@ void detach_animator_controller(RuntimeAnimatorController* ctrl) {
 }
 
 }  // namespace
+
+void begin_animation_forget_batch() { g_anim_forget_batch++; }
+
+void end_animation_forget_batch() {
+    if (g_anim_forget_batch <= 0 || --g_anim_forget_batch > 0) return;
+    std::vector<const AnimationClip*> clips;
+    std::vector<const RuntimeAnimatorController*> ctrls;
+    clips.swap(g_clips_to_forget);
+    ctrls.swap(g_controllers_to_forget);
+    if (!clips.empty()) {
+        std::sort(clips.begin(), clips.end(), std::less<const AnimationClip*>{});
+        clips.erase(std::unique(clips.begin(), clips.end()), clips.end());
+        const AnimationClip* lo = clips.front();
+        const AnimationClip* hi = clips.back();
+        const std::less<const AnimationClip*> lt;
+        auto gone = [&](const AnimationClip* c) {
+            return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(clips.begin(), clips.end(), c, lt);
+        };
+        for (ClassID cid : {ClassID::AnimatorController, ClassID::AnimatorOverrideController}) {
+            for (Object* o : objects_of_class_raw(cid)) {
+                auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
+                for (AnimationClip*& c : ctrl->clips)
+                    if (gone(c)) c = nullptr;
+                if (!ctrl->overrides.empty()) {
+                    ctrl->overrides.erase(
+                        std::remove_if(ctrl->overrides.begin(), ctrl->overrides.end(),
+                                       [&](const auto& p) { return gone(p.first) || gone(p.second); }),
+                        ctrl->overrides.end());
+                }
+            }
+        }
+    }
+    if (!ctrls.empty()) {
+        std::sort(ctrls.begin(), ctrls.end(), std::less<const RuntimeAnimatorController*>{});
+        ctrls.erase(std::unique(ctrls.begin(), ctrls.end()), ctrls.end());
+        const RuntimeAnimatorController* lo = ctrls.front();
+        const RuntimeAnimatorController* hi = ctrls.back();
+        const std::less<const RuntimeAnimatorController*> lt;
+        auto gone = [&](const RuntimeAnimatorController* c) {
+            return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(ctrls.begin(), ctrls.end(), c, lt);
+        };
+        for (Object* o : objects_of_class_raw(ClassID::Animator)) {
+            auto* a = static_cast<Animator*>(o);
+            if (gone(a->controller)) {
+                a->controller = nullptr;
+                a->runtime.reset();
+                a->bind_cache.reset();
+            }
+        }
+        for (Object* o : objects_of_class_raw(ClassID::AnimatorOverrideController)) {
+            auto* ov = static_cast<RuntimeAnimatorController*>(o);
+            if (gone(ov->base_controller)) ov->base_controller = nullptr;
+        }
+    }
+}
 
 void AnimationClip::on_retire() {
     detach_animation_clip(this);
@@ -1941,6 +2012,17 @@ Object* object_from_ptr(intptr_t ptr) {
     // Worker threads validate directly under g_objects_mutex (no TLS epoch cache).
     std::lock_guard<platform::Mutex> lock(g_objects_mutex);
     return g_live.contains(o) ? o : nullptr;
+}
+
+void resolve_live_object_ptrs(const intptr_t* ptrs, size_t count, std::vector<Object*>& out) {
+    if (!ptrs || count == 0) return;
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
+    for (size_t i = 0; i < count; i++) {
+        const intptr_t p = ptrs[i];
+        if (!p) continue;
+        Object* o = reinterpret_cast<Object*>(p);
+        if (g_live.contains(o) && !o->is_destroyed()) out.push_back(o);
+    }
 }
 
 const anim::ControllerData* RuntimeAnimatorController::effective_data() const {

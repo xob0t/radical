@@ -444,6 +444,22 @@ void Renderer::forget_material(const Material* m) {
         if (slot == m) slot = nullptr;
 }
 
+void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
+    if (sorted.empty()) return;
+    const Material* lo = sorted.front();
+    const Material* hi = sorted.back();
+    const std::less<const Material*> lt;
+    auto gone = [&](const Material* m) {
+        return m && !lt(m, lo) && !lt(hi, m) && std::binary_search(sorted.begin(), sorted.end(), m, lt);
+    };
+    if (gone(primary_shared_material_)) primary_shared_material_ = nullptr;
+    if (!rare_) return;
+    for (Material*& slot : rare_->extra_shared)
+        if (gone(slot)) slot = nullptr;
+    for (Material*& slot : rare_->instanced_materials)
+        if (gone(slot)) slot = nullptr;
+}
+
 PropertySheet& Renderer::edit_property_block() {
     has_property_block = true;
     return ensure_rare().property_block;
@@ -456,6 +472,10 @@ void Renderer::clear_property_block() {
 
 void Renderer::forget_property_block_texture(const Texture* t) {
     if (rare_) rare_->property_block.forget_texture(t);
+}
+
+void Renderer::forget_property_block_textures(const std::vector<const Texture*>& sorted) {
+    if (rare_) rare_->property_block.forget_textures(sorted);
 }
 
 void Renderer::set_custom_bounds(Vector3 center, Vector3 extents) {
@@ -1958,6 +1978,34 @@ struct StaticSpriteBatchCache {
         if (removed) rebuild_hash();
     }
 
+    template <typename TexGone, typename MatGone, typename SpriteGone>
+    void evict_matching_assets(bool check_tex, const TexGone& tex_gone, bool check_mat, const MatGone& mat_gone,
+                               bool check_sp, const SpriteGone& sprite_gone) {
+        if (entries.empty()) return;
+        bool removed = false;
+        for (size_t i = 0; i < entries.size();) {
+            bool hit = (check_mat && mat_gone(entries[i].mat)) ||
+                       (check_tex && (tex_gone(entries[i].main_tex) || tex_gone(entries[i].alpha_tex)));
+            if (!hit && check_sp) {
+                for (const Member& m : entries[i].members) {
+                    if (sprite_gone(m.sp)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit) {
+                release_entry_gpu(entries[i]);
+                entries[i] = std::move(entries.back());
+                entries.pop_back();
+                removed = true;
+            } else {
+                ++i;
+            }
+        }
+        if (removed) rebuild_hash();
+    }
+
     void evict_matching_material(const Material* m) {
         if (!m || entries.empty()) return;
         bool removed = false;
@@ -3416,8 +3464,91 @@ void forget_sprites(const std::vector<const Sprite*>& sorted) {
 
 }  // namespace
 
+void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const std::vector<const Material*>& materials,
+                              const std::vector<const Mesh*>& meshes, const std::vector<const Sprite*>& sprites) {
+    if (textures.empty() && materials.empty() && meshes.empty() && sprites.empty()) return;
+    auto in_sorted = [](const auto& sorted, auto* p) {
+        if (!p || sorted.empty()) return false;
+        const std::less<decltype(p)> lt;
+        return !lt(p, sorted.front()) && !lt(sorted.back(), p) && std::binary_search(sorted.begin(), sorted.end(), p, lt);
+    };
+    auto tex_gone = [&](const Texture* t) { return in_sorted(textures, t); };
+    auto mat_gone = [&](const Material* m) { return in_sorted(materials, m); };
+    auto mesh_gone = [&](const Mesh* m) { return in_sorted(meshes, m); };
+    auto sprite_gone = [&](const Sprite* s) { return in_sorted(sprites, s); };
+
+    if (!textures.empty() || !materials.empty() || !sprites.empty()) {
+        g_static_sprite_batches.evict_matching_assets(!textures.empty(), tex_gone, !materials.empty(), mat_gone,
+                                                      !sprites.empty(), sprite_gone);
+    }
+    if (!materials.empty() && mat_gone(g_default_sprite_material)) g_default_sprite_material = nullptr;
+
+    if (!textures.empty()) {
+        for (Object* o : objects_of_class_raw(ClassID::Sprite)) {
+            auto* sp = static_cast<Sprite*>(o);
+            if (tex_gone(sp->texture)) sp->texture = nullptr;
+            if (tex_gone(sp->alpha_texture)) sp->alpha_texture = nullptr;
+            for (auto& st : sp->secondary_textures)
+                if (tex_gone(st.texture)) st.texture = nullptr;
+        }
+    }
+
+    if (!textures.empty() || !materials.empty() || !sprites.empty()) {
+        const bool has_tex = !textures.empty();
+        const bool has_mat = !materials.empty();
+        const bool has_sp = !sprites.empty();
+        for (Object* o : objects_of_class_raw(ClassID::SpriteRenderer)) {
+            auto* sr = static_cast<SpriteRenderer*>(o);
+            if (has_sp && sprite_gone(sr->sprite)) sr->sprite = nullptr;
+            if (has_mat) sr->forget_materials(materials);
+            if (has_tex) sr->forget_property_block_textures(textures);
+        }
+        for (Object* o : objects_of_class_raw(ClassID::SpriteMask)) {
+            auto* sm = static_cast<SpriteMask*>(o);
+            if (has_sp && sprite_gone(sm->sprite)) sm->sprite = nullptr;
+            if (has_mat) sm->forget_materials(materials);
+            if (has_tex) sm->forget_property_block_textures(textures);
+        }
+        for (Object* o : objects_of_class_raw(ClassID::SpriteShapeRenderer)) {
+            auto* ss = static_cast<SpriteShapeRenderer*>(o);
+            if (has_sp) {
+                for (Sprite*& slot : ss->sprites)
+                    if (sprite_gone(slot)) slot = nullptr;
+            }
+            if (has_tex && tex_gone(ss->fill_texture)) ss->fill_texture = nullptr;
+            if (has_mat) ss->forget_materials(materials);
+            if (has_tex) ss->forget_property_block_textures(textures);
+        }
+        if (has_tex || has_mat) {
+            for (ClassID cid : {ClassID::MeshRenderer, ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer,
+                                ClassID::LineRenderer, ClassID::TrailRenderer}) {
+                for (Object* o : objects_of_class_raw(cid)) {
+                    auto* r = static_cast<Renderer*>(o);
+                    if (has_mat) r->forget_materials(materials);
+                    if (has_tex) r->forget_property_block_textures(textures);
+                }
+            }
+        }
+    }
+
+    if (!meshes.empty()) {
+        for (Object* o : objects_of_class_raw(ClassID::MeshFilter)) {
+            auto* mf = static_cast<MeshFilter*>(o);
+            if (mesh_gone(mf->shared_mesh)) mf->shared_mesh = nullptr;
+            if (mesh_gone(mf->instanced_mesh)) mf->instanced_mesh = nullptr;
+        }
+    }
+
+    if (!sprites.empty()) {
+        forget_sprites_in_tilemaps(sprites);
+    } else if (!textures.empty() && !objects_of_class_raw(ClassID::TilemapRenderer).empty()) {
+        invalidate_tilemap_geometry();
+    }
+}
+
 void forget_sprite_in_renderers(const Sprite* s) {
     if (!s) return;
+    if (defer_sprite_forget_in_render_batch(s)) return;
     if (g_sprite_forget_batch > 0) {
         g_sprites_to_forget.push_back(s);
         return;

@@ -256,6 +256,8 @@ public:
     // Loaded ahead of its first use by the scene load's first-use list (player/first_use.h) and not used yet: kept
     // loaded through UnloadUnusedAssets until then.
     bool preload_pinned : 1;
+    // True while this object has an entry in assets' global origin table (assets::handle_of).
+    bool has_asset_origin : 1;
 
     bool is_destroyed() const { return destroyed; }
     bool is_component() const;
@@ -560,6 +562,22 @@ uint32_t next_object_creation();
 // Every holder keeping a raw Object* across callbacks must treat `obj->is_destroyed()` as absent.
 void retire_object(Object* o);
 void flush_graveyard();
+// While an animation forget batch is open, retiring AnimationClips and RuntimeAnimatorControllers only notes them;
+// when the last batch closes, every Animator, AnimatorController, and AnimatorOverrideController is swept once.
+void begin_animation_forget_batch();
+void end_animation_forget_batch();
+struct AnimationForgetBatch {
+    explicit AnimationForgetBatch(bool on) : on_(on) {
+        if (on_) begin_animation_forget_batch();
+    }
+    ~AnimationForgetBatch() {
+        if (on_) end_animation_forget_batch();
+    }
+    AnimationForgetBatch(const AnimationForgetBatch&) = delete;
+    AnimationForgetBatch& operator=(const AnimationForgetBatch&) = delete;
+private:
+    bool on_;
+};
 size_t graveyard_size();
 // Incremented each time flush_graveyard() actually frees retired objects; while unchanged, raw Object* pointers
 // collected on the main thread remain valid memory (callers still check o->is_destroyed() / o->destroying).
@@ -615,6 +633,9 @@ ObjectSnapshot all_objects();
 // Lightweight zero-copy lifetime guard: prevents other threads from tearing down live Objects while held
 // without copying any class vectors.
 ObjectSnapshot snapshot_guard();
+// Batch-validates `ptrs` against the live object registry under a single lock, appending every live non-destroyed
+// Object* to `out` (used by UnloadUnusedAssets' managed reference scan to avoid per-reference mutex locks).
+void resolve_live_object_ptrs(const intptr_t* ptrs, size_t count, std::vector<Object*>& out);
 size_t live_object_count();
 // Scoped snapshot of live objects whose class_id is id (protects object lifetime while held).
 ObjectSnapshot objects_of_class_raw(ClassID id);

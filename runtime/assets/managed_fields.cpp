@@ -10,6 +10,7 @@
 
 #include "assets/assets.h"
 #include "core/animation_curve.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "core/rect_offset.h"
@@ -71,8 +72,48 @@ struct FieldPlan {
     bool reference;  // [SerializeReference]
 };
 
+struct DirectRefSlot {
+    uint32_t offset = 0;
+    uint8_t struct_depth = 0;  // number of enclosing value-type structs (0 for direct field)
+};
+
+struct ComplexRefSlot {
+    enum class Op : uint8_t {
+        Class = 0,
+        ArrayObjRef = 1,
+        ArrayStruct = 2,
+        ArrayClass = 3,
+        ListObjRef = 4,
+        ListStruct = 5,
+        ListClass = 6,
+    };
+    uint32_t offset = 0;
+    Op op = Op::Class;
+    uint8_t struct_depth = 0;
+    uint8_t target_sealed = 0;
+    uint8_t target_has_static_refs = 0;
+    uint32_t elem_stride = 0;
+    uint32_t list_items_off = 0;
+    uint32_t list_size_off = 0;
+    Il2CppClass* declared_class = nullptr;
+    const ClassPlan* sub_plan = nullptr;
+};
+
+struct RefScanPlan {
+    bool built = false;
+    bool has_any = false;
+    // True when entering an instance of this class does not need a visited-set insertion: either it has no nested
+    // complex fields (leaf ObjectRef class) or it is a single-field acyclic chain wrapper (e.g. UnityEvent ->
+    // PersistentCallGroup -> List<PersistentCall>) whose reachable subgraph is sealed and cycle-free.
+    bool skip_visited = false;
+    uint8_t max_direct_depth = 0;
+    std::vector<DirectRefSlot> direct_refs;
+    std::vector<ComplexRefSlot> complex_refs;
+};
+
 struct ClassPlan {
     std::vector<FieldPlan> fields;
+    mutable RefScanPlan ref_scan;
     std::string full_name;
     std::string ctor_what;
     std::string before_serialize_what;
@@ -606,9 +647,22 @@ TypeInfo classify(const Il2CppType* type, bool as_element) {
 
 // Serialized fields, constructor and serialization callbacks of a class, bases first; cached.
 const ClassPlan& plan_of(Il2CppClass* klass) {
+    struct FastSlot {
+        Il2CppClass* klass = nullptr;
+        const ClassPlan* plan = nullptr;
+    };
+    constexpr size_t kFastCap = 512;
+    static FastSlot fast[kFastCap];
+    const size_t fidx = ((uintptr_t(klass) >> 4) ^ (uintptr_t(klass) >> 13)) & (kFastCap - 1);
+    if (klass && fast[fidx].klass == klass) return *fast[fidx].plan;
+
     static std::unordered_map<Il2CppClass*, std::unique_ptr<ClassPlan>> cache;
     auto it = cache.find(klass);
-    if (it != cache.end()) return *it->second;
+    if (it != cache.end()) {
+        // Note: on cyclic re-entry `plan` is populated in place before the outer `plan_of()` returns.
+        if (klass) fast[fidx] = {klass, it->second.get()};
+        return *it->second;
+    }
 
     auto owned = std::make_unique<ClassPlan>();
     ClassPlan* plan = owned.get();
@@ -666,6 +720,7 @@ const ClassPlan& plan_of(Il2CppClass* klass) {
         }
     }
     plan->fields = std::move(fields);
+    fast[fidx] = {klass, plan};
     return *plan;
 }
 
@@ -1393,14 +1448,591 @@ private:
     std::unordered_set<const void*> seen_;
 };
 
+constexpr int kTypeSealed = 0x0100;  // ECMA-335 TYPE_ATTRIBUTE_SEALED
+
+// Closed-world subclass index across all loaded AOT assemblies: if a non-generic image class has no subclass in any
+// loaded assembly, no runtime instance of a field typed as that class can ever be a derived subclass. Built once
+// lazily when domain/image enumeration is available (mock unit tests without domain enumeration fall back to false).
+struct SubclassIndex {
+    bool built = false;
+    bool available = false;
+    std::unordered_set<const Il2CppClass*> known_classes;
+    std::unordered_set<const Il2CppClass*> has_subclass;
+
+    void ensure_built() {
+        if (built) return;
+        if (!il2cpp::il2cpp_domain_get || !il2cpp::il2cpp_domain_get_assemblies || !il2cpp::il2cpp_assembly_get_image ||
+            !il2cpp::il2cpp_image_get_class_count || !il2cpp::il2cpp_image_get_class ||
+            !il2cpp::il2cpp_class_get_parent)
+            return;
+        Il2CppDomain* dom = il2cpp::il2cpp_domain_get();
+        if (!dom) return;
+        size_t asm_count = 0;
+        const Il2CppAssembly** asms = il2cpp::il2cpp_domain_get_assemblies(dom, &asm_count);
+        if (!asms || asm_count == 0) return;
+        built = true;
+        available = true;
+        for (size_t a = 0; a < asm_count; a++) {
+            const Il2CppImage* img = il2cpp::il2cpp_assembly_get_image(asms[a]);
+            if (!img) continue;
+            const size_t n = il2cpp::il2cpp_image_get_class_count(img);
+            for (size_t i = 0; i < n; i++) {
+                const Il2CppClass* c = il2cpp::il2cpp_image_get_class(img, i);
+                if (!c) continue;
+                known_classes.insert(c);
+                for (Il2CppClass* p = il2cpp::il2cpp_class_get_parent(const_cast<Il2CppClass*>(c)); p;
+                     p = il2cpp::il2cpp_class_get_parent(p)) {
+                    if (!has_subclass.insert(p).second) break;
+                }
+            }
+        }
+    }
+};
+
+SubclassIndex& subclass_index() {
+    static SubclassIndex idx;
+    return idx;
+}
+
+bool is_class_sealed(Il2CppClass* k) {
+    if (!k) return false;
+    if (il2cpp::il2cpp_class_get_flags && (il2cpp::il2cpp_class_get_flags(k) & kTypeSealed) != 0) return true;
+    // Closed-world effectively-final check for non-generic image classes (generic instantiations stay conservative
+    // because open-generic derived TypeDefs point at the open-generic base rather than each closed instantiation).
+    if (il2cpp::il2cpp_class_get_type && il2cpp::il2cpp_type_get_type) {
+        if (const Il2CppType* t = il2cpp::il2cpp_class_get_type(k)) {
+            if (il2cpp::il2cpp_type_get_type(t) == IL2CPP_TYPE_GENERICINST) return false;
+        }
+    }
+    SubclassIndex& idx = subclass_index();
+    idx.ensure_built();
+    if (!idx.available) return false;
+    return idx.known_classes.count(k) != 0 && idx.has_subclass.count(k) == 0;
+}
+
+// Returns true if `root` can reach itself (or any unsealed class whose runtime subclass could cycle back) via
+// Class/Struct/Array/List field edges. Used to determine when a 1-field wrapper class can safely skip visited_.
+bool plan_may_cycle_to_self(const ClassPlan* root) {
+    if (!root) return true;
+    std::vector<const ClassPlan*> stack;
+    std::unordered_set<const ClassPlan*> visited;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        const ClassPlan* cur = stack.back();
+        stack.pop_back();
+        for (const FieldPlan& f : cur->fields) {
+            const TypeInfo& ti = f.type;
+            auto follow = [&](const ClassPlan* sub, bool sealed) -> bool {
+                if (!sealed) return true;  // runtime subclass could form a cycle
+                if (sub == root) return true;
+                if (visited.insert(sub).second) stack.push_back(sub);
+                return false;
+            };
+            switch (ti.kind) {
+                case Kind::Struct: {
+                    const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
+                    if (follow(sub, true)) return true;
+                    break;
+                }
+                case Kind::Class: {
+                    const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
+                    if (follow(sub, is_class_sealed(ti.klass))) return true;
+                    break;
+                }
+                case Kind::Array:
+                case Kind::List: {
+                    if (!ti.elem_info || ti.elem_stride <= 0) break;
+                    if (ti.kind == Kind::List && (!ti.has_field0 || !ti.has_field1)) break;
+                    const TypeInfo& et = *ti.elem_info;
+                    if (et.kind == Kind::Struct) {
+                        const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
+                        if (follow(sub, true)) return true;
+                    } else if (et.kind == Kind::Class) {
+                        const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
+                        if (follow(sub, is_class_sealed(et.klass))) return true;
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+    return false;
+}
+
+// Returns true iff `root`'s own serialized fields can statically reach any ObjectRef OR any unsealed [Serializable]
+// class (whose runtime value could be a subclass with an ObjectRef). Handles arbitrary cycles cleanly.
+bool plan_static_may_reach_ref(const ClassPlan* root) {
+    if (!root) return false;
+    std::vector<const ClassPlan*> stack;
+    std::unordered_set<const ClassPlan*> visited;
+    stack.push_back(root);
+    visited.insert(root);
+    while (!stack.empty()) {
+        const ClassPlan* cur = stack.back();
+        stack.pop_back();
+        for (const FieldPlan& f : cur->fields) {
+            const TypeInfo& ti = f.type;
+            switch (ti.kind) {
+                case Kind::ObjectRef:
+                    return true;
+                case Kind::Struct: {
+                    const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
+                    if (visited.insert(sub).second) stack.push_back(sub);
+                    break;
+                }
+                case Kind::Class: {
+                    if (!is_class_sealed(ti.klass)) return true;
+                    const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
+                    if (visited.insert(sub).second) stack.push_back(sub);
+                    break;
+                }
+                case Kind::Array:
+                case Kind::List: {
+                    if (!ti.elem_info || ti.elem_stride <= 0) break;
+                    if (ti.kind == Kind::List && (!ti.has_field0 || !ti.has_field1)) break;
+                    const TypeInfo& et = *ti.elem_info;
+                    if (et.kind == Kind::ObjectRef) return true;
+                    if (et.kind == Kind::Struct) {
+                        const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
+                        if (visited.insert(sub).second) stack.push_back(sub);
+                    } else if (et.kind == Kind::Class) {
+                        if (!is_class_sealed(et.klass)) return true;
+                        const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
+                        if (visited.insert(sub).second) stack.push_back(sub);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+    return false;
+}
+
+void flatten_ref_scan_fields(const ClassPlan& cur, ptrdiff_t base_offset, int struct_depth, RefScanPlan& out) {
+    for (const FieldPlan& f : cur.fields) {
+        const ptrdiff_t field_off = base_offset + ptrdiff_t(f.offset);
+        if (field_off < 0) continue;
+        const TypeInfo& ti = f.type;
+        switch (ti.kind) {
+            case Kind::ObjectRef:
+                out.direct_refs.push_back({uint32_t(field_off), uint8_t(struct_depth)});
+                if (uint8_t(struct_depth) > out.max_direct_depth) out.max_direct_depth = uint8_t(struct_depth);
+                break;
+            case Kind::Struct: {
+                if (struct_depth >= kMaxDepth) break;
+                const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
+                if (!plan_static_may_reach_ref(sub)) break;
+                flatten_ref_scan_fields(*sub, field_off - ptrdiff_t(g.object_header), struct_depth + 1, out);
+                break;
+            }
+            case Kind::Class: {
+                if (struct_depth >= kMaxDepth) break;
+                const ClassPlan* sub = ti.sub_plan ? ti.sub_plan : &plan_of(ti.klass);
+                const bool sealed = is_class_sealed(ti.klass);
+                const bool sub_has_refs = plan_static_may_reach_ref(sub);
+                if (sealed && !sub_has_refs) break;
+                ComplexRefSlot slot;
+                slot.offset = uint32_t(field_off);
+                slot.op = ComplexRefSlot::Op::Class;
+                slot.struct_depth = uint8_t(struct_depth);
+                slot.target_sealed = sealed ? 1 : 0;
+                slot.target_has_static_refs = sub_has_refs ? 1 : 0;
+                slot.declared_class = ti.klass;
+                slot.sub_plan = sub;
+                out.complex_refs.push_back(slot);
+                break;
+            }
+            case Kind::Array:
+            case Kind::List: {
+                if (!ti.elem_info || ti.elem_stride <= 0) break;
+                const bool is_list_kind = (ti.kind == Kind::List);
+                if (is_list_kind && (!ti.has_field0 || !ti.has_field1)) break;
+                const TypeInfo& et = *ti.elem_info;
+                ComplexRefSlot slot;
+                slot.offset = uint32_t(field_off);
+                slot.struct_depth = uint8_t(struct_depth);
+                slot.elem_stride = uint32_t(ti.elem_stride);
+                if (is_list_kind) {
+                    slot.list_items_off = uint32_t(ti.field_off0);
+                    slot.list_size_off = uint32_t(ti.field_off1);
+                }
+                if (et.kind == Kind::ObjectRef) {
+                    slot.op = is_list_kind ? ComplexRefSlot::Op::ListObjRef : ComplexRefSlot::Op::ArrayObjRef;
+                    out.complex_refs.push_back(slot);
+                } else if (et.kind == Kind::Struct) {
+                    if (struct_depth >= kMaxDepth) break;
+                    const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
+                    if (!plan_static_may_reach_ref(sub)) break;
+                    slot.op = is_list_kind ? ComplexRefSlot::Op::ListStruct : ComplexRefSlot::Op::ArrayStruct;
+                    slot.sub_plan = sub;
+                    out.complex_refs.push_back(slot);
+                } else if (et.kind == Kind::Class) {
+                    if (struct_depth >= kMaxDepth) break;
+                    const ClassPlan* sub = et.sub_plan ? et.sub_plan : &plan_of(et.klass);
+                    const bool sealed = is_class_sealed(et.klass);
+                    const bool sub_has_refs = plan_static_may_reach_ref(sub);
+                    if (sealed && !sub_has_refs) break;
+                    slot.op = is_list_kind ? ComplexRefSlot::Op::ListClass : ComplexRefSlot::Op::ArrayClass;
+                    slot.target_sealed = sealed ? 1 : 0;
+                    slot.target_has_static_refs = sub_has_refs ? 1 : 0;
+                    slot.declared_class = et.klass;
+                    slot.sub_plan = sub;
+                    out.complex_refs.push_back(slot);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+}
+
+const RefScanPlan& ref_scan_plan_of(const ClassPlan& plan) {
+    if (!plan.ref_scan.built) {
+        plan.ref_scan.built = true;
+        flatten_ref_scan_fields(plan, 0, 0, plan.ref_scan);
+        plan.ref_scan.has_any = !plan.ref_scan.direct_refs.empty() || !plan.ref_scan.complex_refs.empty();
+        plan.ref_scan.skip_visited =
+            plan.ref_scan.complex_refs.empty() ||
+            (plan.ref_scan.direct_refs.empty() && plan.ref_scan.complex_refs.size() == 1 &&
+             !plan_may_cycle_to_self(&plan));
+    }
+    return plan.ref_scan;
+}
+
+// Flat open-addressed visited pointer set with per-entry min-depth tracking (no per-node heap allocations).
+struct FastVisitedSet {
+    struct Entry {
+        const void* ptr = nullptr;
+        uint8_t min_depth = 0;
+    };
+    static constexpr size_t kInlineCap = 8;
+    Entry inline_entries[kInlineCap];
+    size_t inline_used = 0;
+    std::vector<Entry> slots;
+    size_t used = 0;
+
+    static size_t hash_ptr(const void* p) {
+        uint64_t x = uint64_t(reinterpret_cast<uintptr_t>(p)) >> 3;
+        x *= 0x9E3779B97F4A7C15ull;
+        return size_t(x ^ (x >> 29));
+    }
+
+    void rehash(size_t next_cap) {
+        std::vector<Entry> grown(next_cap);
+        const size_t mask = next_cap - 1;
+        auto place = [&](const Entry& e) {
+            size_t idx = hash_ptr(e.ptr) & mask;
+            while (grown[idx].ptr) idx = (idx + 1) & mask;
+            grown[idx] = e;
+        };
+        if (slots.empty()) {
+            for (size_t i = 0; i < inline_used; i++) place(inline_entries[i]);
+            used = inline_used;
+        } else {
+            for (const Entry& e : slots)
+                if (e.ptr) place(e);
+        }
+        slots.swap(grown);
+    }
+
+    // Returns true if `ptr` has not yet been scanned at <= `depth`, and records `depth`.
+    bool enter(const void* ptr, int depth) {
+        const uint8_t d = uint8_t(depth);
+        if (slots.empty()) {
+            for (size_t i = 0; i < inline_used; i++) {
+                if (inline_entries[i].ptr == ptr) {
+                    if (d < inline_entries[i].min_depth) {
+                        inline_entries[i].min_depth = d;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            if (inline_used < kInlineCap) {
+                inline_entries[inline_used++] = {ptr, d};
+                return true;
+            }
+            rehash(64);
+        }
+        if ((used + 1) * 10 > slots.size() * 7) rehash(slots.size() * 2);
+        const size_t mask = slots.size() - 1;
+        size_t idx = hash_ptr(ptr) & mask;
+        while (slots[idx].ptr) {
+            if (slots[idx].ptr == ptr) {
+                if (d < slots[idx].min_depth) {
+                    slots[idx].min_depth = d;
+                    return true;
+                }
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+        slots[idx] = {ptr, d};
+        used++;
+        return true;
+    }
+};
+
+class FastRefScanner {
+public:
+    FastRefScanner(FastVisitedSet& visited, void (*visit)(Object*, void*), void* ctx,
+                   std::vector<intptr_t>* batch_ptrs = nullptr, std::vector<Object*>* batch_resolved = nullptr)
+        : visited_(visited), visit_(visit), ctx_(ctx), batch_ptrs_(batch_ptrs), batch_resolved_(batch_resolved) {}
+
+    void scan_plan(const ClassPlan& plan, const uint8_t* base, int depth) {
+        const RefScanPlan& rp = ref_scan_plan_of(plan);
+        if (!rp.has_any) return;
+
+        if (!rp.direct_refs.empty()) {
+            if (depth + int(rp.max_direct_depth) <= kMaxDepth) {
+                for (const DirectRefSlot& d : rp.direct_refs) {
+                    visit_obj_ref(*reinterpret_cast<Il2CppObject* const*>(base + d.offset));
+                }
+            } else {
+                for (const DirectRefSlot& d : rp.direct_refs) {
+                    if (d.struct_depth > 0 && depth + int(d.struct_depth) > kMaxDepth) continue;
+                    visit_obj_ref(*reinterpret_cast<Il2CppObject* const*>(base + d.offset));
+                }
+            }
+        }
+
+        for (const ComplexRefSlot& slot : rp.complex_refs) {
+            const int eff_depth = depth + int(slot.struct_depth);
+            if (slot.struct_depth > 0 && eff_depth > kMaxDepth) continue;
+            const uint8_t* ptr = base + slot.offset;
+            switch (slot.op) {
+                case ComplexRefSlot::Op::Class: {
+                    if (eff_depth >= kMaxDepth) break;
+                    Il2CppObject* obj = *reinterpret_cast<Il2CppObject* const*>(ptr);
+                    if (!obj) break;
+                    scan_class_obj(slot, obj, eff_depth);
+                    break;
+                }
+                case ComplexRefSlot::Op::ArrayObjRef: {
+                    Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(ptr);
+                    if (!arr) break;
+                    const uintptr_t len = il2cpp::il2cpp_array_length(arr);
+                    if (len == 0 || !visited_.enter(arr, 0)) break;
+                    scan_objref_elements(arr, len, slot.elem_stride);
+                    break;
+                }
+                case ComplexRefSlot::Op::ArrayStruct: {
+                    if (eff_depth >= kMaxDepth) break;
+                    Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(ptr);
+                    if (!arr) break;
+                    const uintptr_t len = il2cpp::il2cpp_array_length(arr);
+                    if (len == 0 || !visited_.enter(arr, eff_depth)) break;
+                    scan_struct_elements(*slot.sub_plan, arr, len, slot.elem_stride, eff_depth);
+                    break;
+                }
+                case ComplexRefSlot::Op::ArrayClass: {
+                    if (eff_depth >= kMaxDepth) break;
+                    Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(ptr);
+                    if (!arr) break;
+                    const uintptr_t len = il2cpp::il2cpp_array_length(arr);
+                    if (len == 0 || !visited_.enter(arr, eff_depth)) break;
+                    scan_class_elements(slot, arr, len, eff_depth);
+                    break;
+                }
+                case ComplexRefSlot::Op::ListObjRef: {
+                    Il2CppObject* list = *reinterpret_cast<Il2CppObject* const*>(ptr);
+                    if (!list) break;
+                    Il2CppArray* arr = nullptr;
+                    const uintptr_t n = read_list_slice(list, slot, arr);
+                    if (n == 0 || !visited_.enter(list, 0)) break;
+                    scan_objref_elements(arr, n, slot.elem_stride);
+                    break;
+                }
+                case ComplexRefSlot::Op::ListStruct: {
+                    if (eff_depth >= kMaxDepth) break;
+                    Il2CppObject* list = *reinterpret_cast<Il2CppObject* const*>(ptr);
+                    if (!list) break;
+                    Il2CppArray* arr = nullptr;
+                    const uintptr_t n = read_list_slice(list, slot, arr);
+                    if (n == 0 || !visited_.enter(list, eff_depth)) break;
+                    scan_struct_elements(*slot.sub_plan, arr, n, slot.elem_stride, eff_depth);
+                    break;
+                }
+                case ComplexRefSlot::Op::ListClass: {
+                    if (eff_depth >= kMaxDepth) break;
+                    Il2CppObject* list = *reinterpret_cast<Il2CppObject* const*>(ptr);
+                    if (!list) break;
+                    Il2CppArray* arr = nullptr;
+                    const uintptr_t n = read_list_slice(list, slot, arr);
+                    if (n == 0 || !visited_.enter(list, eff_depth)) break;
+                    scan_class_elements(slot, arr, n, eff_depth);
+                    break;
+                }
+            }
+        }
+    }
+
+private:
+    static constexpr size_t kBatchFlushThreshold = 512;
+
+    inline void visit_obj_ref(Il2CppObject* ref) {
+        if (!ref) return;
+        const intptr_t ptr = managed::cached_ptr(ref);
+        if (!ptr) return;
+        if (batch_ptrs_) {
+            batch_ptrs_->push_back(ptr);
+            if (batch_ptrs_->size() >= kBatchFlushThreshold) flush_batch();
+            return;
+        }
+        if (Object* nat = object_from_ptr(ptr)) {
+            if (!nat->is_destroyed()) visit_(nat, ctx_);
+        }
+    }
+
+    void flush_batch() {
+        batch_resolved_->clear();
+        resolve_live_object_ptrs(batch_ptrs_->data(), batch_ptrs_->size(), *batch_resolved_);
+        batch_ptrs_->clear();
+        for (Object* nat : *batch_resolved_) visit_(nat, ctx_);
+    }
+
+    static inline uintptr_t read_list_slice(Il2CppObject* list, const ComplexRefSlot& slot, Il2CppArray*& arr_out) {
+        const auto* sb = reinterpret_cast<const uint8_t*>(list);
+        Il2CppArray* arr = *reinterpret_cast<Il2CppArray* const*>(sb + slot.list_items_off);
+        int32_t count = 0;
+        std::memcpy(&count, sb + slot.list_size_off, sizeof count);
+        if (count <= 0 || !arr) return 0;
+        arr_out = arr;
+        const uintptr_t arr_len = il2cpp::il2cpp_array_length(arr);
+        return uintptr_t(count) < arr_len ? uintptr_t(count) : arr_len;
+    }
+
+    void scan_class_obj(const ComplexRefSlot& slot, Il2CppObject* obj, int eff_depth) {
+        const ClassPlan* sub = nullptr;
+        if (slot.target_sealed) {
+            sub = slot.sub_plan;
+        } else {
+            Il2CppClass* ck = il2cpp::il2cpp_object_get_class(obj);
+            if (!ck) return;
+            if (ck == slot.declared_class) {
+                if (!slot.target_has_static_refs) return;
+                sub = slot.sub_plan;
+            } else {
+                sub = &plan_of(ck);
+            }
+        }
+        const RefScanPlan& srp = ref_scan_plan_of(*sub);
+        if (!srp.has_any) return;
+        if (!srp.skip_visited && !visited_.enter(obj, eff_depth)) return;
+        scan_plan(*sub, reinterpret_cast<const uint8_t*>(obj), eff_depth + 1);
+    }
+
+    void scan_objref_elements(Il2CppArray* arr, uintptr_t count, uint32_t stride) {
+        const auto* data = static_cast<const uint8_t*>(managed::array_data(arr));
+        if (!data) return;
+        if (stride == sizeof(Il2CppObject*)) {
+            const auto* refs = reinterpret_cast<Il2CppObject* const*>(data);
+            for (uintptr_t i = 0; i < count; i++) visit_obj_ref(refs[i]);
+        } else {
+            for (uintptr_t i = 0; i < count; i++) {
+                visit_obj_ref(*reinterpret_cast<Il2CppObject* const*>(data + size_t(i) * size_t(stride)));
+            }
+        }
+    }
+
+    void scan_struct_elements(const ClassPlan& elem_plan, Il2CppArray* arr, uintptr_t count, uint32_t stride,
+                              int eff_depth) {
+        const auto* data = static_cast<const uint8_t*>(managed::array_data(arr));
+        if (!data) return;
+        for (uintptr_t i = 0; i < count; i++) {
+            const uint8_t* elem = data + size_t(i) * size_t(stride);
+            scan_plan(elem_plan, elem - g.object_header, eff_depth + 1);
+        }
+    }
+
+    void scan_class_elements(const ComplexRefSlot& slot, Il2CppArray* arr, uintptr_t count, int eff_depth) {
+        const auto* data = static_cast<const uint8_t*>(managed::array_data(arr));
+        if (!data) return;
+        const uint32_t stride = slot.elem_stride;
+        for (uintptr_t i = 0; i < count; i++) {
+            Il2CppObject* obj = *reinterpret_cast<Il2CppObject* const*>(data + size_t(i) * size_t(stride));
+            if (obj) scan_class_obj(slot, obj, eff_depth);
+        }
+    }
+
+    FastVisitedSet& visited_;
+    void (*visit_)(Object*, void*);
+    void* ctx_;
+    std::vector<intptr_t>* batch_ptrs_ = nullptr;
+    std::vector<Object*>* batch_resolved_ = nullptr;
+};
+
+int g_fast_ref_scan_override = -1;
+
+bool fast_ref_scan_enabled() {
+    if (g_fast_ref_scan_override >= 0) return g_fast_ref_scan_override != 0;
+    static const bool enabled = [] {
+        const bool on = env_switch("RADICAL_UNLOAD_FAST_REF_SCAN", true);
+        if (!on) RLOG("assets", "RADICAL_UNLOAD_FAST_REF_SCAN=0: using legacy per-instance RefScanner");
+        return on;
+    }();
+    return enabled;
+}
+
 }  // namespace
+
+void set_fast_ref_scan_for_test(int mode) { g_fast_ref_scan_override = mode; }
+
+struct ManagedRefScanSession::Impl {
+    FastVisitedSet visited;
+    std::vector<intptr_t> pending_ptrs;
+    std::vector<Object*> resolved;
+};
+
+ManagedRefScanSession::ManagedRefScanSession() : impl_(new Impl()) {
+    impl_->pending_ptrs.reserve(512);
+    impl_->resolved.reserve(512);
+}
+
+ManagedRefScanSession::~ManagedRefScanSession() { delete impl_; }
+
+void ManagedRefScanSession::scan(Il2CppObject* obj, Il2CppClass* klass, void (*visit)(Object*, void*), void* ctx) {
+    if (!obj || !klass || !visit || !il2cpp::il2cpp_object_get_class) return;
+    init_globals();
+    const ClassPlan& plan = plan_of(klass);
+    if (!fast_ref_scan_enabled()) {
+        RefScanner scanner(visit, ctx);
+        scanner.scan_fields(plan, reinterpret_cast<const uint8_t*>(obj), 0);
+        return;
+    }
+    const RefScanPlan& rp = ref_scan_plan_of(plan);
+    if (!rp.has_any) return;
+    FastRefScanner scanner(impl_->visited, visit, ctx, &impl_->pending_ptrs, &impl_->resolved);
+    scanner.scan_plan(plan, reinterpret_cast<const uint8_t*>(obj), 0);
+}
+
+void ManagedRefScanSession::flush(void (*visit)(Object*, void*), void* ctx) {
+    if (!impl_ || !visit || impl_->pending_ptrs.empty()) return;
+    impl_->resolved.clear();
+    resolve_live_object_ptrs(impl_->pending_ptrs.data(), impl_->pending_ptrs.size(), impl_->resolved);
+    impl_->pending_ptrs.clear();
+    for (Object* nat : impl_->resolved) visit(nat, ctx);
+}
 
 void for_each_managed_object_ref(Il2CppObject* obj, Il2CppClass* klass, void (*visit)(Object*, void*), void* ctx) {
     if (!obj || !klass || !visit || !il2cpp::il2cpp_object_get_class) return;
     init_globals();
     const ClassPlan& plan = plan_of(klass);
-    RefScanner scanner(visit, ctx);
-    scanner.scan_fields(plan, reinterpret_cast<const uint8_t*>(obj), 0);
+    if (!fast_ref_scan_enabled()) {
+        RefScanner scanner(visit, ctx);
+        scanner.scan_fields(plan, reinterpret_cast<const uint8_t*>(obj), 0);
+        return;
+    }
+    const RefScanPlan& rp = ref_scan_plan_of(plan);
+    if (!rp.has_any) return;
+    FastVisitedSet visited;
+    FastRefScanner scanner(visited, visit, ctx);
+    scanner.scan_plan(plan, reinterpret_cast<const uint8_t*>(obj), 0);
 }
 
 void collect_managed_object_refs(Il2CppObject* obj, Il2CppClass* klass, std::vector<Object*>& out) {

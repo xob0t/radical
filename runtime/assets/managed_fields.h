@@ -144,6 +144,29 @@ void clone_managed_fields(Il2CppObject* src, Il2CppObject* dst, Il2CppClass* kla
 // calling `visit(target, ctx)` for every live native UnityEngine.Object referenced.
 void for_each_managed_object_ref(Il2CppObject* obj, Il2CppClass* klass, void (*visit)(Object*, void*), void* ctx);
 
+// Reusable managed reference scanner for bulk reachability passes (UnloadUnusedAssets): shares an open-addressed
+// visited table across all scanned objects (with per-pointer min-depth tracking so depth-limited cyclic graphs keep
+// exact semantics), avoiding per-object hash allocations and repeated walks of shared [Serializable] graphs.
+class ManagedRefScanSession {
+public:
+    ManagedRefScanSession();
+    ~ManagedRefScanSession();
+    ManagedRefScanSession(const ManagedRefScanSession&) = delete;
+    ManagedRefScanSession& operator=(const ManagedRefScanSession&) = delete;
+
+    void scan(Il2CppObject* obj, Il2CppClass* klass, void (*visit)(Object*, void*), void* ctx);
+    // Flushes any buffered managed object references collected by scan() into `visit(target, ctx)`.
+    // Call when the outer worklist drains so all buffered references are resolved and delivered.
+    void flush(void (*visit)(Object*, void*), void* ctx);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+// Test hook for RADICAL_UNLOAD_FAST_REF_SCAN: -1 env default, 0 off (legacy RefScanner), 1 on (RefScanPlan).
+void set_fast_ref_scan_for_test(int mode);
+
 // Collects every live native UnityEngine.Object* referenced by Unity-serialized fields of `obj`
 // (an instance of `klass`), walking nested structs, [Serializable] classes, arrays, and List<T>s.
 // Read-only: never invokes managed callbacks or mutates managed state.

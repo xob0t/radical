@@ -137,11 +137,13 @@ public:
     void set_shared_materials(const std::vector<Material*>& mats);
     void clear_materials();
     void forget_material(const Material* m);
+    void forget_materials(const std::vector<const Material*>& sorted);
 
     const PropertySheet* property_block_if_any() const { return (has_property_block && rare_) ? &rare_->property_block : nullptr; }
     PropertySheet& edit_property_block();
     void clear_property_block();
     void forget_property_block_texture(const Texture* t);
+    void forget_property_block_textures(const std::vector<const Texture*>& sorted);
 
     void set_custom_bounds(Vector3 center, Vector3 extents);
     void reset_custom_bounds() { has_custom_bounds = false; }
@@ -384,6 +386,8 @@ void forget_texture_in_sprites(const Texture* t);
 void forget_material_in_sprites(const Material* m);
 void forget_mesh_in_sprites(const Mesh* m);
 void forget_sprite_in_renderers(const Sprite* s);
+void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const std::vector<const Material*>& materials,
+                              const std::vector<const Mesh*>& meshes, const std::vector<const Sprite*>& sprites);
 // While a batch is open, a retired sprite is only noted; when the last batch closes, every renderer, mask, sprite
 // shape, tilemap and static batch is swept once for all of them, instead of once per sprite. UnloadUnusedAssets
 // retires thousands of sprites at once (Rubinite's scene changes: ~2,000, each sweep over every SpriteRenderer).

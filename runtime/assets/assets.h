@@ -58,8 +58,11 @@ bool is_open();
 // instead of recursing. Optional; load() caches the factory's result either way.
 void adopt(serialize::ObjectHandle h, Object* o);
 
-// Where a native object came from; an empty handle for objects made at run time.
+// Where a native object came from; an empty handle for objects made at run time. Main-thread only.
 serialize::ObjectHandle handle_of(const Object* o);
+// Fast check for bool(handle_of(o)): O(1) without locking g_origin_mutex outside an active SceneLoadScope.
+// Main-thread only (reads Object::has_asset_origin alongside sibling main-thread bitfields).
+bool has_handle(const Object* o);
 // True for objects loaded from a scene file (levelN), as opposed to assets.
 bool from_scene(const Object* o);
 // Removes a destroyed object from the asset/scene load cache so reloading its scene makes fresh objects.

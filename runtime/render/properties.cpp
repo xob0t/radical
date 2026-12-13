@@ -424,6 +424,22 @@ void PropertySheet::forget_texture(const Texture* t) {
     if (changed) ++version_;
 }
 
+void PropertySheet::forget_textures(const std::vector<const Texture*>& sorted) {
+    if (sorted.empty() || props_.empty()) return;
+    const Texture* lo = sorted.front();
+    const Texture* hi = sorted.back();
+    const std::less<const Texture*> lt;
+    bool changed = false;
+    for (auto& p : props_) {
+        const Texture* t = p.second.texture();
+        if (t && !lt(t, lo) && !lt(hi, t) && std::binary_search(sorted.begin(), sorted.end(), t, lt)) {
+            p.second.clear_texture();
+            changed = true;
+        }
+    }
+    if (changed) ++version_;
+}
+
 PropertySheet& global_properties() {
     static PropertySheet g;
     return g;
