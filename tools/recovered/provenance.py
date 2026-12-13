@@ -40,13 +40,16 @@ PROVENANCE = "provenance.json"
 PROVENANCE_FORMAT = 1
 
 
-def tree_digest(folder, pattern="*"):
-    """SHA-256 of every file under folder that matches pattern, by relative name and content. Missing: None."""
+def tree_digest(folder, pattern="*", *, exclude_dirs=()):
+    """Hash matching files by relative name and content, skipping the named root directories. Missing: None."""
     folder = Path(folder)
     if not folder.is_dir():
         return None
     h = hashlib.sha256()
+    excluded = tuple(folder / name for name in exclude_dirs)
     for f in sorted(folder.rglob(pattern)):
+        if excluded and any(f.is_relative_to(d) for d in excluded):
+            continue
         if f.is_file():
             h.update(f"{f.relative_to(folder).as_posix()}\0{sha256(f)}\n".encode("utf-8"))
     return h.hexdigest()

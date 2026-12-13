@@ -2948,6 +2948,22 @@ class VitaDn2Cpp(unittest.TestCase):
         self.addCleanup(pin.stop)
         d1 = build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"]
 
+        # A package can be compiled in a fresh worktree, or one with other SDK builds.
+        for project in (proj_dir, dn / "src" / "Dn2Cpp.Transpiler", dn / "src" / "Dn2Cpp.Runtime"):
+            for output in ("obj/Release/net11.0/AssemblyInfo.cs", "obj/Debug/GlobalUsings.g.cs", "bin/Debug/Temp.csproj"):
+                generated = project / output
+                generated.parent.mkdir(parents=True, exist_ok=True)
+                generated.write_text("generated", encoding="utf-8")
+        self.assertEqual(build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"], d1)
+
+        # Only SDK output roots are excluded. Nested sources and project files are inputs.
+        nested = proj_dir / "src" / "obj" / "Helper.cs"
+        for path in (nested, proj_dir / "Extra.csproj", fw_dir / "bin" / "Other.dll"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"input")
+            self.assertNotEqual(build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"], d1)
+            path.unlink()
+
         # Another dn2cpp source (another patch, or an unpinned checkout) invalidates the transpiler digest.
         source["patch"] = "e" * 64
         self.assertNotEqual(build_mod.toolchain(fake_p, ("dn2cpp_transpiler",))["dn2cpp_transpiler"], d1)

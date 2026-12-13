@@ -760,7 +760,11 @@ def toolchain(p, keys):
             ):
                 if not folder.is_dir():
                     raise Refused(f"dn2cpp_transpiler: missing {label} directory {folder}")
-                h.update(f"{label}\0{tree_digest(folder, pat)}\n".encode("utf-8"))
+                # The SDK writes generated C# under obj/. A VPK build can reuse a package
+                # in another checkout without building the transpiler there first.
+                skip = ("bin", "obj") if pat in ("*.cs", "*.csproj") else ()
+                digest = tree_digest(folder, pat, exclude_dirs=skip)
+                h.update(f"{label}\0{digest}\n".encode("utf-8"))
             out[k] = h.hexdigest()
         elif k == "dn2cpp":
             import vita
@@ -780,7 +784,10 @@ def toolchain(p, keys):
             h = hashlib.sha256()
             h.update(f"dn2cpp\0{dn_dig}\n".encode("utf-8"))
             h.update(f"pc_cxx\0{_pc_cxx_identity()}\n".encode("utf-8"))
-            for pat in ("*.h", "*.cpp", "*.c"):
+            # The bridge includes the platform mutex from outside runtime/dn2cpp.
+            core = REPO / "runtime" / "core"
+            h.update(files_digest([core / "mutex.h", core / "thread_sema.h"]).encode("ascii"))
+            for pat in ("*.h", "*.cpp", "*.c", "*.inc"):
                 h.update(f"radical_dn2cpp_{pat}\0{tree_digest(rad_dn_dir, pat)}\n".encode("utf-8"))
             out[k] = h.hexdigest()
         elif k == "radical_sources":
