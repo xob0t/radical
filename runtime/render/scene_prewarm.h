@@ -15,9 +15,13 @@
 namespace radical {
 class GameObject;
 class Object;
+namespace gfx {
+class Texture;
+}
 }
 
 namespace radical::render {
+class Texture2D;
 
 struct ScenePrewarmStats {
     size_t objects_visited = 0;
@@ -53,10 +57,37 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
 // memory. Returns total device texture bytes freed.
 size_t reclaim_unused_prewarmed_textures(size_t bytes_needed);
 
-// Installs `reclaim_unused_prewarmed_textures` as the device's first-tier memory reclaim handler.
+// Default minimum idle render frames (~2 s at 60 fps) before a drawn, reloadable non-readable
+// Texture2D in fast texture memory becomes eligible for cold-LRU eviction under CDRAM pressure.
+inline constexpr uint32_t kDefaultColdTextureIdleFrames = 120;
+
+struct ColdTextureReclaimStats {
+    uint64_t evictions = 0;
+    uint64_t bytes_reclaimed = 0;
+    uint64_t reuploads = 0;
+    uint64_t bytes_reuploaded = 0;
+};
+
+// Evicts cold, GPU-finished, reloadable non-readable Texture2Ds from fast texture memory (oldest
+// `last_used_frame` first, tie-breaking largest byte size then instance_id) as a last-resort
+// fallback after prewarm/temp-RT/texture-pack reclaim and before spilling to slower memory.
+// Disabled when RADICAL_CDRAM_LRU_EVICT=0. Returns total device texture bytes freed.
+size_t reclaim_cold_textures(size_t bytes_needed);
+
+// Installs `reclaim_unused_prewarmed_textures` (tier 1) and `reclaim_cold_textures` (tier 4).
 void ensure_prewarm_reclaim_installed();
+// Installs `reclaim_cold_textures` as the device's cold-LRU memory reclaim fallback (tier 4).
+void ensure_cold_texture_reclaim_installed();
+
+// Records a successful draw-time re-upload of a texture that was previously evicted by cold LRU.
+void note_cold_texture_reupload(const Texture2D& tex, const gfx::Texture* gpu_tex);
+ColdTextureReclaimStats cold_texture_reclaim_stats();
 
 // Test-only override for the C-heap free-bytes probe (default: platform::c_heap_free_bytes).
 void set_prewarm_c_heap_probe_for_test(int64_t (*probe)());
+// Test-only override for the cold-LRU idle frame threshold (0 restores kDefaultColdTextureIdleFrames).
+void set_cold_lru_idle_frames_for_test(uint32_t frames);
+// Test-only reset for ColdTextureReclaimStats counters.
+void reset_cold_texture_reclaim_stats_for_test();
 
 }  // namespace radical::render

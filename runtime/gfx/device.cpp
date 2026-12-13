@@ -56,6 +56,7 @@ int g_injected_buffer_update_failures = 0;
 ReclaimHandler g_reclaim;
 ReclaimHandler g_prewarm_reclaim;
 ReclaimHandler g_temp_rt_reclaim;
+ReclaimHandler g_cold_texture_reclaim;
 bool g_reclaiming = false;
 }  // namespace
 
@@ -67,6 +68,8 @@ void set_prewarm_reclaim_handler(ReclaimHandler handler) { g_prewarm_reclaim = s
 
 void set_temp_rt_reclaim_handler(ReclaimHandler handler) { g_temp_rt_reclaim = std::move(handler); }
 
+void set_cold_texture_reclaim_handler(ReclaimHandler handler) { g_cold_texture_reclaim = std::move(handler); }
+
 size_t reclaim_memory(size_t bytes) {
     if (g_reclaiming) return 0;
     g_reclaiming = true;
@@ -77,6 +80,9 @@ size_t reclaim_memory(size_t bytes) {
     }
     if (g_reclaim && (bytes == 0 || got < bytes)) {
         got += g_reclaim(bytes > got ? bytes - got : 0);
+    }
+    if (g_cold_texture_reclaim && (bytes == 0 || got < bytes)) {
+        got += g_cold_texture_reclaim(bytes > got ? bytes - got : 0);
     }
     g_reclaiming = false;
     return got;
