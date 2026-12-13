@@ -247,6 +247,8 @@ const std::vector<ExceptionRecord>& exceptions();
 // Counts an exception that left managed code somewhere other than invoke() (dn2cpp code called straight through a
 // delegate's method pointer, where only a C++ catch sees it), with what is known of it.
 void record_exception(const char* what, const std::string& text);
+// Direct dn2cpp delegate calls expose no Il2CppException to format. Group failures by callback.
+void record_delegate_exception(const char* what);
 // Exception.StackTrace of a managed exception.
 std::string exception_stack_trace(Il2CppException* exc);
 

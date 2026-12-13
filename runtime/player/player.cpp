@@ -1121,7 +1121,7 @@ void render_cameras(const std::string& where) {
             try {
                 invoke_dn2cpp_action1(del, w);
             } catch (...) {
-                RERROR("render", "exception while invoking Camera.%s", field_name);
+                managed::record_delegate_exception(invoke_name);
             }
             return;
         }

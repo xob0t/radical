@@ -1074,6 +1074,10 @@ void record_exception(const char* what, const std::string& text) {
     RERROR("managed", "exception in %s [%s]: %s", what, first_phase.c_str(), text.c_str());
 }
 
+void record_delegate_exception(const char* what) {
+    record_exception(what, "exception in a dn2cpp delegate (no details)");
+}
+
 bool static_field(Il2CppClass* klass, const char* field, void* out) {
     if (!klass) return false;
     FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(klass, field);
