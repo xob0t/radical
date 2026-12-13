@@ -410,6 +410,41 @@ Console, on the first version (before those two conditions; the PC sync zone is 
 | PlagueRoot CPU a frame, mean (ms) | 16.47, 16.47, 16.63 | 16.27, 16.26, 16.21 |
 | GuardianLevel2 fps (control, A B B A) | 58.82, 58.68 | 59.14, 58.05 |
 
+## A Physics2D query on the console
+
+Rubinite's `ColliderTrigger` asks `Collider2D.Overlap` (`overlap_collider`) two or three times a frame with a wide box
+and a `ContactFilter2D` of a few layers and triggers. On the console that cost about 190–210 µs a query, against 5–6 µs
+on PC (`BeastLevel` p1, the 10-notch loadout `BloodFire,BloodFly,WichiHat`). Nothing in it allocates, rebuilds the tree
+or takes a slow float path: a query is bound by cache misses. A cold query (the cache as the frame left it) costs 2.7
+times a warm one (230 µs against 86). Box2D's tree handed each query about 80–107 candidates of 130–190 fixtures. 75–80
+of them were then rejected for their layer alone, each after a chain of dependent loads (tree leaf, `b2FixtureProxy`,
+`b2Fixture`, its filter) that costs the console about a microsecond. On PC the same chain is cheap.
+
+The class fix is Box2D's tree itself (`physics2d.cmake`, "Layer-pruned queries"). Each node keeps the layers of the
+solid and of the sensor fixtures below it, and every Physics2D query (`Overlap*`, `Collider2D.Overlap`, `Cast*`,
+`Raycast`, `OverlapPoint`, `GetRayIntersection`) hands the walk its filter's layer mask and triggers. A subtree with
+nothing the filter takes is never entered. The results and their order are the same (unit test: 3600 queries against
+brute force through moves, layer and trigger changes and `SetActive`; conformance probe `physics2d-query`).
+`RADICAL_PHYSICS2D_QUERY_LAYERS=0` turns it off for A/B.
+
+Second console, one VPK, `RADICAL_FIXED_DT=50`, `BeastLevel` p1 with the 10-notch loadout (2026-12-13):
+- Candidates per query: 107 → 26 (PC: 78 → 17); the tree walk alone, cold: 92 → 51 µs.
+- The same queries timed cold within one run, pruning off and on alternately (a temporary diagnostic, two runs, 1400
+  samples): 280 → 215 µs and 248 → 150 µs a query. The profile's `overlap_collider` (`RADICAL_PROFILE=1`, frames
+  400–1800, one run each): 208 µs off; 132 and 194 µs on. The fight is not the same from run to run (1650–2680 queries,
+  15–23 results each), so these runs spread widely.
+- Unprofiled, A B B A: p1 fps 58.70 / 54.47 off, 59.39 / 59.25 on; dropped frames a minute 70.5 / 327.1 off, 30.9 /
+  40.3 on; own work p50 14.09 / 15.23 ms off, 13.94 / 13.83 on. The query saves about 0.2 ms a frame. The second off
+  run's drop is mostly the fight's spread, not this.
+
+### What's left
+
+What a query costs now is mostly what it keeps. That is the shape tests on the 15–25 fixtures that pass the filter
+(about 5 µs each, cold: fixture, shape, body) and the sort of the results by Transform z (about 3.5 µs a result: each
+one's GameObject, Transform and parents). A z-only walk with no quaternion math measured the same, so the cost is the
+loads, not the math. Caching each collider's world z would need Unity's answer to when a query sees a Transform's new
+z with `autoSyncTransforms` off. The step's own tree walks (`trigger_pairs`, `step colliders`) don't use the layer bits.
+
 ## What PlagueRoot's worms cost
 
 Rubinite's phase-complete bench (bench #7, the port's `docs/vita.md`) drives `PlagueRootLevel` through its three worm stages. Each stage adds worms, and the console's frame rate falls with them: one worm 57.7 fps, two 51.7, three 44.3 (940 dropped frames a minute), CPU-bound. Measured 2026-12-12 on the second console with bench #7's VPK (radical `e552b2f` + #573, `--precompile-shaders`), `RADICAL_FIXED_DT=50`, `RADICAL_GAME_BENCH_PHASES=30:5`.
