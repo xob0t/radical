@@ -8,10 +8,13 @@ refuses new ones, a mutex first locked after that throws std::system_error (EINV
 std::recursive_mutex is the same, std::shared_mutex keeps a pthread rwlock (two mutexes and a condition variable: seven
 semaphores), and std::promise / std::future share a state that holds a std::mutex.
 
-This test scans the C/C++ sources under runtime/, hosts/vita/ and hosts/common/ (the lines that can be compiled for
-the Vita) and fails on any of those types, or on a raw pthread_mutex_t / pthread_cond_t / pthread_rwlock_t / sem_t.
-std::condition_variable is vita_timed_waits_test.py's (use platform::CondVar). A use that runs a bounded number of times
-per run may be allowed below, with the reason.
+The scan works on tokens, not text, so `std :: mutex` or a name split over lines is still `std::mutex`. It covers the
+C/C++ sources under runtime/, hosts/vita/ and hosts/common/, on every line the Vita may compile: a preprocessor branch is
+skipped only when its condition is false with __vita__ defined (`#ifndef __vita__`, `#if !defined(__vita__) && ...`,
+`#if 0`, the `#else` of `#ifdef __vita__`); a condition it can't decide counts as compiled. It fails on those types, on a
+pthread_mutex_t / pthread_cond_t / pthread_rwlock_t / sem_t object (a pointer or reference to one is fine), and on
+`using namespace std;`. std::condition_variable is vita_timed_waits_test.py's (use platform::CondVar). A use that runs a
+bounded number of times per run may be allowed below, by its exact statement, with the reason.
 
     python -I tests/core/vita_sync_primitives_test.py <repo root>
 """
@@ -29,37 +32,205 @@ _spec.loader.exec_module(_tw)
 
 SCAN_DIRS = ("runtime", "hosts/vita", "hosts/common")
 
-FORBIDDEN = [
-    (re.compile(r"\bstd::(?:recursive_)?mutex\b"), "use platform::Mutex / platform::RecursiveMutex (core/mutex.h)"),
-    (re.compile(r"\bstd::shared_(?:timed_)?mutex\b"), "a pthread rwlock that is never destroyed (core/mutex.h)"),
-    (re.compile(r"\bstd::condition_variable_any\b"), "holds a std::mutex (use platform::CondVar)"),
-    (re.compile(r"\bstd::(?:promise|future|shared_future|packaged_task|async)\b"),
-     "the shared state holds a std::mutex (use platform::Mutex + platform::CondVar)"),
-    (re.compile(r"\bpthread_(?:mutex|cond|rwlock)_t\b|\bsem_t\b"),
-     "a pthread-embedded object (kernel semaphores, unchecked); use core/mutex.h, core/cond_var.h or WakeSignal"),
-]
-
-# file -> why the forbidden uses in it are acceptable. Keep it short.
-ALLOWED = {
-    # Measures vitasdk's std::mutex next to platform::Mutex (RADICAL_VITA_MUTEX_BENCH); wraps pthread's create calls.
-    "runtime/core/kernel_objects_vita.cpp": "the mutex bench and the pthread wraps",
-    # One promise pair when the audio output starts, once per run.
-    "runtime/audio/audio.cpp": "audio start-up's promise/future, once per run",
+STD_FORBIDDEN = {
+    "mutex": "use platform::Mutex (core/mutex.h)",
+    "recursive_mutex": "use platform::RecursiveMutex (core/mutex.h)",
+    "timed_mutex": "use platform::Mutex (core/mutex.h)",
+    "recursive_timed_mutex": "use platform::RecursiveMutex (core/mutex.h)",
+    "shared_mutex": "a pthread rwlock that is never destroyed (core/mutex.h)",
+    "shared_timed_mutex": "a pthread rwlock that is never destroyed (core/mutex.h)",
+    "condition_variable_any": "holds a std::mutex (use platform::CondVar)",
+    "promise": "the shared state holds a std::mutex (use platform::Mutex + platform::CondVar)",
+    "future": "the shared state holds a std::mutex (use platform::Mutex + platform::CondVar)",
+    "shared_future": "the shared state holds a std::mutex (use platform::Mutex + platform::CondVar)",
+    "packaged_task": "the shared state holds a std::mutex (use platform::Mutex + platform::CondVar)",
+    "async": "the shared state holds a std::mutex (use platform::Mutex + platform::CondVar)",
 }
+PTHREAD_FORBIDDEN = {"pthread_mutex_t", "pthread_cond_t", "pthread_rwlock_t", "sem_t"}
+
+# (file, the exact statement with white space removed) -> why it may stay. Keep it short.
+ALLOWED = {
+    ("runtime/audio/audio.cpp", "std::promise<std::pair<int,std::string>>rate_promise;"):
+        "audio start-up's output-rate handshake, once per run",
+    ("runtime/audio/audio.cpp", "std::promise<Mixer*>mixer_promise;"):
+        "audio start-up's output-rate handshake, once per run",
+    ("runtime/audio/audio.cpp", "std::future<std::pair<int,std::string>>rate_future=rate_promise.get_future();"):
+        "audio start-up's output-rate handshake, once per run",
+    ("runtime/audio/audio.cpp", "std::shared_future<Mixer*>mixer_future=mixer_promise.get_future().share();"):
+        "audio start-up's output-rate handshake, once per run",
+    ("runtime/core/kernel_objects_vita.cpp", "std::mutextheirs;"):
+        "RADICAL_VITA_MUTEX_BENCH measures vitasdk's std::mutex next to platform::Mutex",
+}
+
+TOKEN_RE = re.compile(r"\s+|[A-Za-z_][A-Za-z0-9_]*|::|\S")
+
+
+# --- the preprocessor: three-valued (True, False, None = can't tell) with __vita__ defined --------------------------
+
+def _expr_tokens(expr: str) -> list[str]:
+    return re.findall(r"[A-Za-z_][A-Za-z0-9_]*|\d+[A-Za-z0-9_]*|&&|\|\||==|!=|<=|>=|<<|>>|\S", expr)
+
+
+def eval_on_vita(expr: str):
+    """The value of an #if expression on the Vita: True, False, or None when it depends on something else."""
+    toks = _expr_tokens(expr)
+    pos = 0
+
+    def peek():
+        return toks[pos] if pos < len(toks) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return toks[pos - 1]
+
+    def primary():
+        t = peek()
+        if t is None:
+            raise ValueError
+        if t == "!":
+            take()
+            v = primary()
+            return None if v is None else not v
+        if t == "(":
+            take()
+            v = disjunction()
+            if peek() != ")":
+                raise ValueError
+            take()
+            return v
+        if t == "defined":
+            take()
+            paren = peek() == "("
+            if paren:
+                take()
+            name = take()
+            if paren:
+                if peek() != ")":
+                    raise ValueError
+                take()
+            return True if name == "__vita__" else None
+        take()
+        if t == "__vita__":
+            return True
+        if re.fullmatch(r"\d+[uUlL]*", t):
+            return int(re.match(r"\d+", t).group()) != 0
+        return None
+
+    def term():
+        # Anything with comparison or arithmetic operators is undecided; skip over it.
+        v = primary()
+        while peek() is not None and peek() not in ("&&", "||", ")"):
+            take()
+            primary()
+            v = None
+        return v
+
+    def conjunction():
+        v = term()
+        while peek() == "&&":
+            take()
+            w = term()
+            v = False if (v is False or w is False) else (True if (v and w) else None)
+        return v
+
+    def disjunction():
+        v = conjunction()
+        while peek() == "||":
+            take()
+            w = conjunction()
+            v = True if (v is True or w is True) else (False if (v is False and w is False) else None)
+        return v
+
+    try:
+        v = disjunction()
+        return v if pos == len(toks) else None
+    except (ValueError, IndexError):
+        return None
+
+
+def vita_lines(cleaned: str) -> list[bool]:
+    """Per line: whether the Vita may compile it. A branch is skipped only when it is surely not taken on the Vita."""
+    # Each group: [this branch may be taken, an earlier branch was surely taken].
+    stack: list[list[bool]] = []
+    out = []
+    for line in cleaned.splitlines():
+        s = line.strip()
+        m = re.match(r"#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", s)
+        if m:
+            kind, rest = m.group(1), m.group(2).strip()
+            if kind in ("ifdef", "ifndef", "if"):
+                if kind == "ifdef":
+                    v = True if rest.split()[:1] == ["__vita__"] else None
+                elif kind == "ifndef":
+                    v = False if rest.split()[:1] == ["__vita__"] else None
+                else:
+                    v = eval_on_vita(rest)
+                stack.append([v is not False, v is True])
+            elif kind == "elif" and stack:
+                g = stack[-1]
+                v = eval_on_vita(rest)
+                g[0] = not g[1] and v is not False
+                g[1] = g[1] or v is True
+            elif kind == "else" and stack:
+                g = stack[-1]
+                g[0] = not g[1]
+                g[1] = True
+            elif kind == "endif" and stack:
+                stack.pop()
+            out.append(False)  # the directive itself
+            continue
+        out.append(all(g[0] for g in stack))
+    return out
+
+
+# --- the scan ----------------------------------------------------------------------------------------------------------
+
+def statement_at(tokens, i: int) -> str:
+    """The statement holding token i, white space removed: from after the last ; { or } to the next ; { or }."""
+    a = i
+    while a > 0 and tokens[a - 1][0] not in (";", "{", "}"):
+        a -= 1
+    b = i
+    while b < len(tokens) and tokens[b][0] not in (";", "{", "}"):
+        b += 1
+    return "".join(t for t, _ in tokens[a:b + 1])
 
 
 def scan_source(rel_path: str, text: str) -> list[str]:
-    if rel_path in ALLOWED:
-        return []
     cleaned = _tw.strip_comments_and_strings(text)
-    vita = _tw.vita_active_per_line(cleaned)
-    errors = []
-    for idx, (line, is_vita) in enumerate(zip(cleaned.splitlines(), vita), start=1):
-        if not is_vita:
+    vita = vita_lines(cleaned)
+    tokens = []  # (token, line number)
+    line = 1
+    for m in TOKEN_RE.finditer(cleaned):
+        t = m.group()
+        if t.isspace():
+            line += t.count("\n")
             continue
-        for pat, why in FORBIDDEN:
-            if pat.search(line):
-                errors.append(f"{rel_path}:{idx}: {why}: {line.strip()}")
+        tokens.append((t, line))
+    # Directive lines and lines the Vita never compiles are dropped before matching.
+    tokens = [(t, ln) for t, ln in tokens if vita[ln - 1]]
+    errors = []
+    lines = text.splitlines()
+
+    def report(i: int, ln: int, why: str):
+        stmt = statement_at(tokens, i)
+        if (rel_path, stmt) in ALLOWED:
+            return
+        src = lines[ln - 1].strip() if ln <= len(lines) else ""
+        errors.append(f"{rel_path}:{ln}: {why}: {src}")
+
+    for i, (t, ln) in enumerate(tokens):
+        if t == "std" and i + 2 < len(tokens) and tokens[i + 1][0] == "::" and tokens[i + 2][0] in STD_FORBIDDEN:
+            report(i, ln, STD_FORBIDDEN[tokens[i + 2][0]])
+        elif t in PTHREAD_FORBIDDEN:
+            nxt = tokens[i + 1][0] if i + 1 < len(tokens) else ""
+            if nxt not in ("*", "&"):
+                report(i, ln, f"a {t} object (pthread-embedded, kernel semaphores, unchecked); use core/mutex.h, "
+                              "core/cond_var.h or WakeSignal")
+        elif (t == "using" and i + 3 < len(tokens) and tokens[i + 1][0] == "namespace" and tokens[i + 2][0] == "std"
+              and tokens[i + 3][0] == ";"):
+            report(i, ln, "using namespace std hides std::mutex from this check")
     return errors
 
 
@@ -71,12 +242,39 @@ def run_self_tests() -> None:
         ("runtime/foo.cpp", "std::shared_mutex rw;\n", True),
         ("runtime/foo.cpp", "std::promise<int> p;\n", True),
         ("runtime/foo.cpp", "pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;\n", True),
+        ("runtime/foo.cpp", "struct S { sem_t s; };\n", True),
+        ("runtime/foo.cpp", "int f(pthread_mutex_t* m, pthread_cond_t& c);\n", False),
         ("runtime/foo.cpp", "platform::Mutex m;\nstd::lock_guard<platform::Mutex> lk(m);\n", False),
         ("runtime/foo.cpp", "// std::mutex is not used here\n", False),
+        ("runtime/foo.cpp", "const char* s = \"std::mutex\";\n", False),
+        # Spelling the name differently doesn't hide it.
+        ("runtime/foo.cpp", "std :: mutex m;\n", True),
+        ("runtime/foo.cpp", "std::\n    mutex m;\n", True),
+        ("runtime/foo.cpp", "::std::mutex m;\n", True),
+        ("runtime/foo.cpp", "std /* x */ :: recursive_mutex m;\n", True),
+        ("runtime/foo.cpp", "using namespace std;\nmutex m;\n", True),
+        ("runtime/foo.cpp", "using namespace std::chrono;\n", False),
+        # Branches the Vita never compiles, and ones it may.
         ("runtime/foo.cpp", "#ifndef __vita__\nstd::mutex m;\n#endif\n", False),
         ("runtime/foo.cpp", "#ifdef __vita__\n#else\nstd::mutex m;\n#endif\n", False),
+        ("runtime/foo.cpp", "#if !defined(__vita__)\nstd::mutex m;\n#endif\n", False),
+        ("runtime/foo.cpp", "#if !defined(__vita__) && defined(FOO)\nstd::mutex m;\n#endif\n", False),
+        ("runtime/foo.cpp", "#if 0\nstd::mutex m;\n#endif\n", False),
+        ("runtime/foo.cpp", "#ifdef __vita__\nint a;\n#elif defined(_WIN32)\nstd::mutex m;\n#endif\n", False),
+        ("runtime/foo.cpp", "#if defined(__vita__) || defined(FOO)\n#else\nstd::mutex m;\n#endif\n", False),
         ("runtime/foo.cpp", "#ifdef _WIN32\nstd::mutex m;\n#endif\n", True),  # not provably PC-only
-        ("runtime/core/kernel_objects_vita.cpp", "std::mutex theirs;\n", False),
+        ("runtime/foo.cpp", "#if !defined(__vita__) || defined(ENABLE_FOO)\nstd::mutex m;\n#endif\n", True),
+        ("runtime/foo.cpp", "#if !(defined(__vita__) && defined(FOO))\nstd::mutex m;\n#endif\n", True),
+        ("runtime/foo.cpp", "#if defined(_WIN32)\nint a;\n#elif defined(__linux__)\nint b;\n#else\nstd::mutex m;\n#endif\n",
+         True),
+        ("runtime/foo.cpp", "#ifndef __vita__\n#if 1\n#endif\nint a;\n#else\nstd::mutex m;\n#endif\n", True),
+        ("runtime/foo.cpp", "#if __vita__ + 0 > 1\nstd::mutex m;\n#endif\n", True),
+        # The allowed statements, and nothing more in the same file.
+        ("runtime/core/kernel_objects_vita.cpp", "    std::mutex theirs;  // vitasdk's\n", False),
+        ("runtime/core/kernel_objects_vita.cpp", "    std::mutex others;\n", True),
+        ("runtime/audio/audio.cpp", "        std::promise<Mixer*> mixer_promise;\n", False),
+        ("runtime/audio/audio.cpp", "struct Clip { std::mutex m; };\n", True),
+        ("runtime/audio/audio.cpp", "std::promise<int> other;\n", True),
     ]
     for path, src, expect_err in cases:
         errs = scan_source(path, src)
@@ -93,11 +291,15 @@ def main(argv: list[str]) -> int:
         if base.exists():
             files += [p for p in sorted(base.rglob("*")) if p.is_file() and p.suffix in _tw.SOURCE_EXTS]
     errors = []
+    texts = {}
     for p in files:
-        errors += scan_source(p.relative_to(root).as_posix(), p.read_text(encoding="utf-8", errors="replace"))
-    for rel in ALLOWED:
-        if not (root / rel).exists():
-            errors.append(f"{rel}: allowed in vita_sync_primitives_test.py but missing (drop it from ALLOWED)")
+        rel = p.relative_to(root).as_posix()
+        texts[rel] = p.read_text(encoding="utf-8", errors="replace")
+        errors += scan_source(rel, texts[rel])
+    # An allowance whose statement is gone is stale: drop it.
+    for (rel, stmt), _why in ALLOWED.items():
+        if rel not in texts or stmt not in re.sub(r"\s+", "", _tw.strip_comments_and_strings(texts[rel])):
+            errors.append(f"{rel}: allowed statement {stmt!r} not found (drop it from ALLOWED)")
     if errors:
         print(f"FAIL: {len(errors)} leak-prone sync primitive(s) in Vita-reachable code:")
         for e in errors:

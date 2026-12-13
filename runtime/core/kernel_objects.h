@@ -18,16 +18,12 @@ std::string kernel_object_summary();
 // RADICAL_VITA_MUTEX_BENCH=1: logs what a lock and unlock cost, platform::Mutex against vitasdk's std::mutex, alone and
 // with two threads taking turns.
 void log_mutex_bench();
-// Reads the test switches once, before the host starts its threads: RADICAL_VITA_STD_MUTEX=pthread leaves vitasdk's
-// std::mutex to pthread-embedded (a kernel semaphore each, never freed) instead of the word lock, to compare;
-// RADICAL_VITA_SEMA_LIMIT (above).
+// Reads RADICAL_VITA_SEMA_LIMIT (above) once, before the host starts its threads.
 void configure_kernel_objects();
-bool std_mutexes_are_words();
 #else
 inline std::string kernel_object_summary() { return {}; }
 inline void log_mutex_bench() {}
 inline void configure_kernel_objects() {}
-inline bool std_mutexes_are_words() { return false; }
 #endif
 
 }  // namespace radical::platform

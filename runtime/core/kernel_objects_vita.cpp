@@ -4,11 +4,10 @@
 // can say what holds the semaphores. The first refusal is logged with the code addresses on the failing thread's
 // stack (an offset into the eboot's text segment, for addr2line against the unstripped ELF).
 //
-// It also runs every statically initialized pthread mutex (vitasdk's std::mutex: the dn2cpp runtime's, the game's
-// generated code's, libstdc++'s) as a word lock with no kernel object (detail::StdMutexWord in core/mutex.h), by
-// wrapping pthread_mutex_lock, _trylock, _timedlock, _unlock and _destroy; a mutex made by pthread_mutex_init goes to
-// pthread-embedded as before. RADICAL_VITA_STD_MUTEX=pthread (test only, read once at start-up) leaves every mutex
-// to pthread-embedded, to compare.
+// The wraps only count: every call goes on to the kernel or to pthread-embedded unchanged. (Running pthread mutexes
+// through core/mutex.h's word lock at link time was tried and dropped: pthread-embedded's own TLS bookkeeping locks
+// are statically initialized mutexes too, and a word lock's waiter needs C++ TLS to park, so a new thread could recurse
+// into its own TLS set-up.)
 //
 // Built without LTO: --wrap works on the symbols of real object files.
 #include "core/kernel_objects.h"
@@ -18,11 +17,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cerrno>
 #include <cstring>
 #include <pthread.h>
 #include <semaphore.h>
-#include <sys/time.h>
 
 #include <psp2/kernel/error.h>
 #include <psp2/kernel/modulemgr.h>
@@ -112,22 +109,6 @@ __attribute__((noinline)) void report_failure(const char* what, const char* name
     t_in_report = false;
 }
 
-using StdWord = radical::platform::detail::StdMutexWord<radical::platform::detail::VitaThreadSema>;
-static_assert(sizeof(pthread_mutex_t) == sizeof(uint32_t), "pthread-embedded's mutex is one pointer");
-std::atomic<bool> g_std_mutex_words{true};
-
-uint32_t* word_of(pthread_mutex_t* m) { return reinterpret_cast<uint32_t*>(m); }
-
-// Whether m is a word lock: held by one (whatever the mode), or free and statically initialized while word locks are
-// on. pthread-embedded's own mutexes are pointers, and -2 and -3 (its recursive and error-checking initializers) stay
-// with it.
-bool is_word(pthread_mutex_t* m) {
-    if (!m) return false;
-    const uint32_t v = __atomic_load_n(word_of(m), __ATOMIC_RELAXED);
-    if (v == radical::platform::detail::kStdMutexHeld || v == radical::platform::detail::kStdMutexContended) return true;
-    return v == radical::platform::detail::kStdMutexFree && g_std_mutex_words.load(std::memory_order_relaxed);
-}
-
 }  // namespace
 
 extern "C" {
@@ -140,10 +121,6 @@ SceUID __real_sceKernelCreateEventFlag(const char* name, int attr, int bits, Sce
 int __real_sceKernelDeleteEventFlag(int id);
 int __real_pthread_mutex_init(pthread_mutex_t* m, const pthread_mutexattr_t* a);
 int __real_pthread_mutex_destroy(pthread_mutex_t* m);
-int __real_pthread_mutex_lock(pthread_mutex_t* m);
-int __real_pthread_mutex_trylock(pthread_mutex_t* m);
-int __real_pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* abstime);
-int __real_pthread_mutex_unlock(pthread_mutex_t* m);
 int __real_pthread_cond_init(pthread_cond_t* c, const pthread_condattr_t* a);
 int __real_pthread_cond_destroy(pthread_cond_t* c);
 int __real_sem_init(sem_t* s, int pshared, unsigned value);
@@ -218,48 +195,11 @@ int __wrap_pthread_mutex_init(pthread_mutex_t* m, const pthread_mutexattr_t* a) 
 }
 
 int __wrap_pthread_mutex_destroy(pthread_mutex_t* m) {
-    if (is_word(m)) {
-        // A word lock holds nothing; it stays statically initialized, so it can be locked again.
-        return __atomic_load_n(word_of(m), __ATOMIC_RELAXED) == radical::platform::detail::kStdMutexFree ? 0 : EBUSY;
-    }
     // A statically initialized mutex never locked (PTHREAD_*_MUTEX_INITIALIZER: -1, -2, -3) holds nothing.
     const bool real = m && *m && reinterpret_cast<uintptr_t>(*m) < uintptr_t(-3);
     const int r = __real_pthread_mutex_destroy(m);
     if (r == 0 && real) g_pthread_mutex.remove();
     return r;
-}
-
-int __wrap_pthread_mutex_lock(pthread_mutex_t* m) {
-    if (!is_word(m)) return __real_pthread_mutex_lock(m);
-    StdWord::lock(word_of(m));
-    return 0;
-}
-
-int __wrap_pthread_mutex_trylock(pthread_mutex_t* m) {
-    if (!is_word(m)) return __real_pthread_mutex_trylock(m);
-    return StdWord::try_lock(word_of(m)) ? 0 : EBUSY;
-}
-
-int __wrap_pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* abstime) {
-    if (!is_word(m)) return __real_pthread_mutex_timedlock(m, abstime);
-    // Polls: nothing in the engine waits on a timed mutex (vita_timed_waits_test.py), and a deadline is on the wall
-    // clock libstdc++ uses (gettimeofday).
-    for (;;) {
-        if (StdWord::try_lock(word_of(m))) return 0;
-        timeval now;
-        gettimeofday(&now, nullptr);
-        if (!abstime || now.tv_sec > abstime->tv_sec ||
-            (now.tv_sec == abstime->tv_sec && long(now.tv_usec) * 1000 >= abstime->tv_nsec))
-            return ETIMEDOUT;
-        sceKernelDelayThread(200);
-    }
-}
-
-int __wrap_pthread_mutex_unlock(pthread_mutex_t* m) {
-    if (!is_word(m)) return __real_pthread_mutex_unlock(m);
-    if (__atomic_load_n(word_of(m), __ATOMIC_RELAXED) == radical::platform::detail::kStdMutexFree) return EPERM;
-    StdWord::unlock(word_of(m));
-    return 0;
 }
 
 int __wrap_pthread_cond_init(pthread_cond_t* c, const pthread_condattr_t* a) {
@@ -304,13 +244,9 @@ std::string kernel_object_summary() {
 }
 
 void configure_kernel_objects() {
-    const char* e = std::getenv("RADICAL_VITA_STD_MUTEX");
-    if (e && std::strcmp(e, "pthread") == 0) g_std_mutex_words.store(false, std::memory_order_relaxed);
     const char* limit = std::getenv("RADICAL_VITA_SEMA_LIMIT");
     g_sema_limit.store(limit && *limit ? int32_t(std::atoi(limit)) : 0, std::memory_order_relaxed);
 }
-
-bool std_mutexes_are_words() { return g_std_mutex_words.load(std::memory_order_relaxed); }
 
 namespace {
 

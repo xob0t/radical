@@ -302,27 +302,6 @@ void test_no_semaphore_fallback() {
     expect(counter == 600, "threads without a semaphore poll and still exclude each other");
 }
 
-void test_std_mutex_word() {
-    // core/kernel_objects_vita.cpp's encoding for a statically initialized pthread mutex (PTHREAD_MUTEX_INITIALIZER).
-    using W = radical::platform::detail::StdMutexWord<HostThreadSema>;
-    uint32_t word = 0xFFFFFFFFu;
-    long counter = 0;
-    std::vector<std::thread> ts;
-    for (int t = 0; t < 6; t++)
-        ts.emplace_back([&] {
-            for (int i = 0; i < 50000; i++) {
-                W::lock(&word);
-                counter++;
-                W::unlock(&word);
-            }
-        });
-    for (auto& t : ts) t.join();
-    expect(counter == 300000 && word == 0xFFFFFFFFu, "pthread static-initializer word: 6 x 50000 under it, free again");
-    expect(W::try_lock(&word) && word == 0xFFFFFFF0u, "held is 0xFFFFFFF0");
-    W::unlock(&word);
-    expect(tokens_balanced(), "every wake-up taken (std::mutex word)");
-}
-
 void test_platform_alias() {
 #ifndef __vita__
     static_assert(std::is_same_v<radical::platform::Mutex, std::mutex>, "PC: std::mutex");
@@ -363,7 +342,6 @@ int main() {
     test_recursive();
     test_cond_var_over_mutex();
     test_no_semaphore_fallback();
-    test_std_mutex_word();
     test_platform_alias();
     bench_uncontended();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);

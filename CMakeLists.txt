@@ -280,7 +280,6 @@ elseif(VITA)
   set(_RADICAL_KERNEL_OBJECT_WRAPS)
   foreach(fn sceKernelCreateSema sceKernelDeleteSema sceKernelCreateMutex sceKernelDeleteMutex
              sceKernelCreateEventFlag sceKernelDeleteEventFlag pthread_mutex_init pthread_mutex_destroy
-             pthread_mutex_lock pthread_mutex_trylock pthread_mutex_timedlock pthread_mutex_unlock
              pthread_cond_init pthread_cond_destroy sem_init sem_destroy)
     list(APPEND _RADICAL_KERNEL_OBJECT_WRAPS "-Wl,--wrap=${fn}")
   endforeach()

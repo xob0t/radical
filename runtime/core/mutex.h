@@ -20,9 +20,8 @@
 // finds the waiters by address in the table, so a thread may destroy a mutex as soon as it has unlocked it, even while
 // the thread that unlocked it before is still waking a waiter.
 //
-// The same word lock backs the std::mutex of code we don't build with this header (the dn2cpp runtime, the game's
-// generated code, libstdc++): core/kernel_objects_vita.cpp wraps pthread_mutex_lock and friends at link time and runs
-// a statically initialized mutex's word through detail::StdMutexWord.
+// The std::mutex of code we don't build with this header (the dn2cpp runtime, the game's generated code, libstdc++)
+// still makes its semaphore; core/kernel_objects_vita.cpp counts them (about 20 in Rubinite).
 //
 // Costs: an uncontended lock or unlock is one atomic read-modify-write (pthread-embedded's is one too, after its
 // static-initializer check and a call). A contended lock is a semaphore wait, like pthread-embedded's.
@@ -161,13 +160,6 @@ struct WordLock {
         }
     }
 };
-
-// A statically initialized pthread mutex's word (PTHREAD_MUTEX_INITIALIZER, (pthread_mutex_t)-1, is "free"), run as a
-// WordLock by core/kernel_objects_vita.cpp. Held and held-with-waiters are values no pointer pthread-embedded makes
-// takes, and none of its other initializers (-2, -3).
-inline constexpr uint32_t kStdMutexFree = 0xFFFFFFFFu, kStdMutexHeld = 0xFFFFFFF0u, kStdMutexContended = 0xFFFFFFF1u;
-template <class ThreadSema>
-using StdMutexWord = WordLock<ThreadSema, kStdMutexFree, kStdMutexHeld, kStdMutexContended>;
 
 // platform::Mutex on the Vita: a WordLock (0 free, 1 held, 2 held with waiters).
 template <class ThreadSema>

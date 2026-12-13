@@ -1453,9 +1453,7 @@ int run_game() {
     profile::set_main_thread();
     set_clocks();
     platform::log_mutex_bench();
-    RLOG("mem", "start: std::mutex %s; %s",
-         platform::std_mutexes_are_words() ? "word locks (core/mutex.h)" : "pthread-embedded (RADICAL_VITA_STD_MUTEX)",
-         platform::kernel_object_summary().c_str());
+    RLOG("mem", "start: %s", platform::kernel_object_summary().c_str());
     // TEST-ONLY: RADICAL_VITA_CDRAM_BALLAST_MIB=<n> takes n MiB of kernel CDRAM for the whole run before GXM starts, so
     // Vita3K (90 MiB free for an app) runs with a console's 74 MiB: the texture budget and the kernel blocks the pages
     // and render targets can get are then the console's.
