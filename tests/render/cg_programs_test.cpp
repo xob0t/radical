@@ -317,6 +317,57 @@ int main() {
         expect(!find_cg_pair_program("Hidden/PostProcessing/Uber", 0, {}, {"VIGNETTE", "BLOOM"}),
                "Uber pair {} + {VIGNETTE, BLOOM} rejected");
     }
+
+    // Sprites/Diffuse & Legacy Shaders/Diffuse pass 0 & 1: pass 0 marks lit sprite batching + range-faded
+    // VERTEXLIGHT_ON; pass 1 computes light_coord in VS, analytic attenuation with FP32 d2/ndotl guards in FS,
+    // RADICAL_SPOT_COOKIE custom-cookie opt-in, and cross-stage VS light defines for pre-5.4 shaders.
+    {
+        const CgProgram* d0 = find_cg_program("Sprites/Diffuse", 0, {"DIRECTIONAL"});
+        const CgProgram* d1 = find_cg_program("Sprites/Diffuse", 1, {"SPOT"});
+        const CgProgram* ld1 = find_cg_program("Legacy Shaders/Diffuse", 1, {"SPOT"});
+        expect(d0 && d0->allows_lit_sprite_batch && d0->vertex.find("2.7777778") != std::string::npos,
+               "Sprites/Diffuse pass 0 allows lit sprite batching and fades VERTEXLIGHT_ON at range");
+        expect(d1 && d1->has_spot_cookie_variant && d1->cross_stage_light_defines &&
+                   d1->vertex.find("o_light_coord") != std::string::npos &&
+                   d1->fragment.find("analytic_atten((half)min(d2f, 1.0))") != std::string::npos &&
+                   d1->fragment.find("RADICAL_SPOT_COOKIE") != std::string::npos &&
+                   d1->fragment.find("defined(SPOT_COOKIE)") == std::string::npos &&
+                   d1->fragment.find("rsqrt(max(d2f, 1e-12))") != std::string::npos,
+               "Sprites/Diffuse pass 1 uses float d2/ndotl guards and RADICAL_SPOT_COOKIE");
+        expect(ld1 && ld1->has_spot_cookie_variant && ld1->cross_stage_light_defines,
+               "Legacy Shaders/Diffuse pass 1 enables spot cookie variant and cross-stage VS light defines");
+
+        // cg_defines extra defines deduplicate and change cg_program_digest.
+        gfx::ProgramLayout l0;
+        ProgramKey skey{"Sprites/Diffuse", 1, gfx::Stage::Fragment, {"SPOT"}};
+        const auto defs_base = cg_defines(skey, l0);
+        const auto defs_cookie = cg_defines(skey, l0, {"RADICAL_SPOT_COOKIE", "SPOT"});
+        expect(defs_cookie.size() == defs_base.size() + 1 && defs_cookie.back() == "RADICAL_SPOT_COOKIE",
+               "cg_defines appends deduplicated extra defines");
+        uint8_t dig_base[32], dig_cookie[32];
+        cg_program_digest(*d1, skey, l0, dig_base);
+        cg_program_digest(*d1, skey, l0, dig_cookie, {"RADICAL_SPOT_COOKIE"});
+        expect(std::memcmp(dig_base, dig_cookie, 32) != 0,
+               "cg_program_digest distinguishes RADICAL_SPOT_COOKIE from default SPOT");
+
+        // forward_add_vs_extra_defines: empty for modern Unity 5.4+/6000.x; fills missing keyword + HAS__LightMatrix0
+        // for pre-5.4 shaders where _LightMatrix0 or light keywords appear only in the fragment stage.
+        gfx::ProgramLayout vs_modern, ps_modern;
+        vs_modern.constants.push_back({"unity_WorldToLight", 0, 0, 64});
+        ps_modern.constants.push_back({"unity_WorldToLight", 0, 0, 64});
+        ProgramKey vs_mkey{"Sprites/Diffuse", 1, gfx::Stage::Vertex, {"SPOT"}};
+        ProgramKey ps_mkey{"Sprites/Diffuse", 1, gfx::Stage::Fragment, {"SPOT"}};
+        expect(forward_add_vs_extra_defines(vs_mkey, vs_modern, ps_mkey, ps_modern).empty(),
+               "forward_add_vs_extra_defines: empty when VS and PS match");
+
+        gfx::ProgramLayout vs_old, ps_old;
+        ps_old.constants.push_back({"_LightMatrix0", 0, 0, 64});
+        ProgramKey vs_okey{"Sprites/Diffuse", 1, gfx::Stage::Vertex, {}};
+        ProgramKey ps_okey{"Sprites/Diffuse", 1, gfx::Stage::Fragment, {"SPOT"}};
+        const auto extra_old = forward_add_vs_extra_defines(vs_okey, vs_old, ps_okey, ps_old);
+        expect(extra_old == std::vector<std::string>({"SPOT", "HAS__LightMatrix0"}),
+               "forward_add_vs_extra_defines: mirrors missing SPOT and HAS__LightMatrix0 from PS to VS");
+    }
     for (const char* game_shader : {"Unlit/NormalShader", "Unlit/ColorTransformShader", "Unlit/CRTShader"})
         expect(names.count(std::string(game_shader) + "\t0") == 0, std::string("not built in: ") + game_shader);
 

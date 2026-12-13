@@ -3020,6 +3020,11 @@ void SceneDraw::pf_upto(size_t x) {
     }
 }
 
+inline bool is_xy_planar_affine(const Matrix4& m) {
+    return is_cpu_affine_matrix(m) && m.at(0, 2) == 0.0f && m.at(1, 2) == 0.0f && m.at(2, 0) == 0.0f &&
+           m.at(2, 1) == 0.0f && m.at(2, 2) > 0.0f;
+}
+
 void SceneDraw::draw_sprite_item(size_t& i) {
     const Drawable& d = list[i];
     auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
@@ -3124,6 +3129,73 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                         }
                         i = end - 1;
                         return;
+                    }
+                }
+            }
+        } else if (sr1_vis && mat1 == mat0 && stencil_state_equal(st0.stencil, st1.stencil) &&
+                   sr0->sprite && sr1->sprite &&
+                   (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
+                    !sr1->sprite->texture)) {
+            OnePassLightMode lit_mode = OnePassLightMode::Off;
+            if (material_allows_onepass_lit_sprite_batching(mat0, lit_mode)) {
+                const Matrix4& w0 = tcache.world_at(d.world_idx);
+                const Matrix4& w1 = tcache.world_at(list[i + 1].world_idx);
+                if (is_xy_planar_affine(w0) && is_xy_planar_affine(w1)) {
+                    const SpriteBatchKey k0 = sprite_batch_key_impl(sr0, w0, false, mat0, true);
+                    const SpriteBatchKey k1 = k0.ok ? sprite_batch_key_impl(sr1, w1, false, mat1, true)
+                                                    : SpriteBatchKey{};
+                    if (k0.ok && k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex &&
+                        k1.alpha_tex == k0.alpha_tex) {
+                        LightTarget lt0;
+                        lt0.renderer = sr0;
+                        ScopedLightTarget slt0(&lt0);
+                        const ObjectLights ol0 = object_lights(lit_mode);
+                        if (ol0.add_count == 0 && ol0.base) {
+                            const LightBlock* base0 = ol0.base;
+                            const uint64_t ver0 = base0->version;
+                            const bool vl0 = ol0.vertex_lights;
+                            lt0.renderer = sr1;
+                            const ObjectLights ol1 = object_lights(lit_mode);
+                            if (ol1.add_count == 0 && ol1.base == base0 && ol1.base->version == ver0 &&
+                                ol1.vertex_lights == vl0) {
+                                const size_t sv0 = (sr0->draw_mode == 0) ? sr0->sprite->positions.size() : 0;
+                                const size_t sv1 = (sr1->draw_mode == 0) ? sr1->sprite->positions.size() : 0;
+                                size_t run_verts = sv0 + sv1;
+                                if (run_verts <= 65535u) {
+                                    size_t end = i + 2;
+                                    while (end < list.size() && list[end].kind == Drawable::SpriteR) {
+                                        pf_upto(end);
+                                        auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
+                                        StencilOverride stn;
+                                        if (sr->mask_interaction == 1 || sr->mask_interaction == 2) {
+                                            if (!mask_test(sr, stn)) break;
+                                        }
+                                        if (!stencil_state_equal(st0.stencil, stn.stencil)) break;
+                                        Material* matn = sr->active_material_0();
+                                        if (!matn) matn = default_sprite_material();
+                                        if (matn != k0.mat) break;
+                                        const Matrix4& wn = tcache.world_at(list[end].world_idx);
+                                        if (!is_xy_planar_affine(wn)) break;
+                                        const SpriteBatchKey kn = sprite_batch_key_impl(sr, wn, false, matn, true);
+                                        if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex) break;
+                                        const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
+                                        if (run_verts + sv > 65535u) break;
+                                        lt0.renderer = sr;
+                                        const ObjectLights oln = object_lights(lit_mode);
+                                        if (oln.add_count != 0 || oln.base != base0 || oln.base->version != ver0 ||
+                                            oln.vertex_lights != vl0)
+                                            break;
+                                        run_verts += sv;
+                                        ++end;
+                                    }
+                                    lt0.renderer = sr0;
+                                    static constexpr uint8_t kLitOrder[3] = {0, 1, 2};
+                                    draw_dynamic_sprite_run(k0, kLitOrder, i, end, stencil_ovr);
+                                    i = end - 1;
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
             }

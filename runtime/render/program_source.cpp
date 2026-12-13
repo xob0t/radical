@@ -341,19 +341,45 @@ bool load_cg_programs(const std::string& manifest, std::string& error) {
     return true;
 }
 
-std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout) {
+std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout,
+                                    const std::vector<std::string>& extra) {
     std::vector<std::string> defines = key.keywords;
-    std::set<std::string> seen;
+    std::set<std::string> seen(defines.begin(), defines.end());
     for (const auto& c : layout.constants) {
         std::string d = "HAS_" + c.name;
         for (char& ch : d)
             if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')) ch = '_';
         if (seen.insert(d).second) defines.push_back(d);
     }
+    for (const std::string& d : extra) {
+        if (!d.empty() && seen.insert(d).second) defines.push_back(d);
+    }
     return defines;
 }
 
-void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]) {
+std::vector<std::string> forward_add_vs_extra_defines(const ProgramKey& vs_key, const gfx::ProgramLayout& vs_layout,
+                                                      const ProgramKey& ps_key, const gfx::ProgramLayout& ps_layout) {
+    std::vector<std::string> extra;
+    static const char* const kLightKeywords[] = {"DIRECTIONAL", "POINT", "SPOT", "POINT_COOKIE", "DIRECTIONAL_COOKIE"};
+    auto has_kw = [](const std::vector<std::string>& kws, const char* name) {
+        return std::find(kws.begin(), kws.end(), name) != kws.end();
+    };
+    for (const char* kw : kLightKeywords) {
+        if (has_kw(ps_key.keywords, kw) && !has_kw(vs_key.keywords, kw)) extra.emplace_back(kw);
+    }
+    auto has_const = [](const gfx::ProgramLayout& l, const char* name) {
+        for (const auto& c : l.constants)
+            if (c.name == name) return true;
+        return false;
+    };
+    if (has_const(ps_layout, "_LightMatrix0") && !has_const(vs_layout, "_LightMatrix0")) {
+        extra.emplace_back("HAS__LightMatrix0");
+    }
+    return extra;
+}
+
+void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32],
+                       const std::vector<std::string>& extra) {
     const bool vertex = key.stage == gfx::Stage::Vertex;
     Sha256 h;
     // Each field ends with a NUL, and numbers are written as text, so no two inputs share bytes.
@@ -362,7 +388,7 @@ void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gf
     field(vertex ? "sce_vp_psp2" : "sce_fp_psp2");
     field(kCgCompileOptions);
     field(vertex ? program.vertex : program.fragment);
-    const std::vector<std::string> defines = cg_defines(key, layout);
+    const std::vector<std::string> defines = cg_defines(key, layout, extra);
     field(std::to_string(defines.size()));
     for (const std::string& d : defines) field(d);
     field(std::to_string(layout.constants.size()));
@@ -394,16 +420,17 @@ std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& k
     return p;
 }
 
-std::unique_ptr<gfx::Program> make_cg_program(gfx::Device*, const CgProgram&, const ProgramKey&, const gfx::ProgramLayout&) {
+std::unique_ptr<gfx::Program> make_cg_program(gfx::Device*, const CgProgram&, const ProgramKey&, const gfx::ProgramLayout&,
+                                              const std::vector<std::string>&) {
     return nullptr;
 }
 
 #else
 
 std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram& program, const ProgramKey& key,
-                                              const gfx::ProgramLayout& layout) {
+                                              const gfx::ProgramLayout& layout, const std::vector<std::string>& extra) {
     if (!dev) return nullptr;
-    const std::vector<std::string> defines = cg_defines(key, layout);
+    const std::vector<std::string> defines = cg_defines(key, layout, extra);
     const bool vertex = key.stage == gfx::Stage::Vertex;
     std::string list;
     for (const std::string& d : defines) list += (list.empty() ? "" : " ") + d;

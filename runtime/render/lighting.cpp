@@ -136,7 +136,8 @@ const char* add_kind_keyword(AddKind k) {
     switch (k) {
         case AddKind::Directional: return "DIRECTIONAL";
         case AddKind::Point: return "POINT";
-        case AddKind::Spot: return "SPOT";
+        case AddKind::Spot:
+        case AddKind::SpotCookie: return "SPOT";
         default: return "";
     }
 }
@@ -477,6 +478,7 @@ LightScissorResult project_clip_polyhedron(const ClipVert* verts, size_t vcount,
 }
 
 int g_light_scissor_override = -1;
+int g_sprite_onepass_override = -1;
 
 }  // namespace
 
@@ -492,16 +494,52 @@ bool light_scissor_enabled() {
     return on != 0;
 }
 
+void set_sprite_onepass_lights_for_test(int mode) { g_sprite_onepass_override = mode; }
+
+bool sprite_onepass_lights_enabled() {
+    if (g_sprite_onepass_override >= 0) return g_sprite_onepass_override != 0;
+    static int on = -1;
+    if (on < 0) {
+#ifdef __vita__
+        constexpr bool kDefault = true;
+#else
+        constexpr bool kDefault = false;
+#endif
+        on = env_switch("RADICAL_SPRITE_ONEPASS_LIGHTS", kDefault);
+        if (on != int(kDefault))
+            RLOG("render", "single-pass sprite lights %s (RADICAL_SPRITE_ONEPASS_LIGHTS=%d)", on ? "on" : "off", on);
+    }
+    return on != 0;
+}
+
+float spot_cookie_at(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                     float spot_angle_deg, const Vector3& p) {
+    if (!std::isfinite(spot_angle_deg)) return 0.0f;
+    const Vector3 d{p.x - apex.x, p.y - apex.y, p.z - apex.z};
+    const float z = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+    if (z <= 0.0f) return 0.0f;
+    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
+    const float max_r = z * std::tan(half);
+    if (max_r <= 1e-6f) return 0.0f;
+    const float x = d.x * right.x + d.y * right.y + d.z * right.z;
+    const float y = d.x * up.x + d.y * up.y + d.z * up.z;
+    const float r = std::sqrt(x * x + y * y) / max_r;
+    if (r >= 1.0f) return 0.0f;
+    const float a = std::clamp((1.0f - r) * 2.0f, 0.0f, 1.0f);
+    return a * a * (3.0f - 2.0f * a);
+}
+
 bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
                                float range, float spot_angle_deg, bool square_cookie, const Vector3& box_center,
                                const Vector3& box_extents) {
     if (!(range > 0.0f)) return false;
+    if (!std::isfinite(spot_angle_deg)) return true;
+    const Vector3 ext{std::fabs(box_extents.x), std::fabs(box_extents.y), std::fabs(box_extents.z)};
     const Vector3 d{box_center.x - apex.x, box_center.y - apex.y, box_center.z - apex.z};
 
     // 1. Axial slab [0, range] along fwd.
     const float s = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
-    const float reach =
-        std::fabs(box_extents.x * fwd.x) + std::fabs(box_extents.y * fwd.y) + std::fabs(box_extents.z * fwd.z);
+    const float reach = std::fabs(ext.x * fwd.x) + std::fabs(ext.y * fwd.y) + std::fabs(ext.z * fwd.z);
     if (s + reach <= 0.0f) return false;
     if (s - reach >= range * 1.001f) return false;
 
@@ -515,8 +553,7 @@ bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const 
         const float ny = u.y - tan_h * fwd.y;
         const float nz = u.z - tan_h * fwd.z;
         const float dist = d.x * nx + d.y * ny + d.z * nz;
-        const float r =
-            std::fabs(box_extents.x * nx) + std::fabs(box_extents.y * ny) + std::fabs(box_extents.z * nz);
+        const float r = std::fabs(ext.x * nx) + std::fabs(ext.y * ny) + std::fabs(ext.z * nz);
         return dist - r > 0.0f;
     };
 
@@ -551,9 +588,9 @@ bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const 
 
         // 5. Tangent plane aimed toward the closest point of the AABB to the apex.
         const Vector3 cl{
-            std::clamp(apex.x, box_center.x - box_extents.x, box_center.x + box_extents.x) - apex.x,
-            std::clamp(apex.y, box_center.y - box_extents.y, box_center.y + box_extents.y) - apex.y,
-            std::clamp(apex.z, box_center.z - box_extents.z, box_center.z + box_extents.z) - apex.z,
+            std::clamp(apex.x, box_center.x - ext.x, box_center.x + ext.x) - apex.x,
+            std::clamp(apex.y, box_center.y - ext.y, box_center.y + ext.y) - apex.y,
+            std::clamp(apex.z, box_center.z - ext.z, box_center.z + ext.z) - apex.z,
         };
         const float cs = cl.x * fwd.x + cl.y * fwd.y + cl.z * fwd.z;
         const Vector3 cp{cl.x - cs * fwd.x, cl.y - cs * fwd.y, cl.z - cs * fwd.z};
@@ -576,9 +613,9 @@ bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const 
         hmax.y = std::max(hmax.y, hull[i].y);
         hmax.z = std::max(hmax.z, hull[i].z);
     }
-    if (box_center.x + box_extents.x < hmin.x || box_center.x - box_extents.x > hmax.x ||
-        box_center.y + box_extents.y < hmin.y || box_center.y - box_extents.y > hmax.y ||
-        box_center.z + box_extents.z < hmin.z || box_center.z - box_extents.z > hmax.z)
+    if (box_center.x + ext.x < hmin.x || box_center.x - ext.x > hmax.x ||
+        box_center.y + ext.y < hmin.y || box_center.y - ext.y > hmax.y ||
+        box_center.z + ext.z < hmin.z || box_center.z - ext.z > hmax.z)
         return false;
 
     return true;
@@ -616,6 +653,7 @@ LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3
                                               const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
                                               int target_h) {
     if (!(range > 0.0f)) return {LightScissorKind::Empty, {}};
+    if (!std::isfinite(spot_angle_deg)) return {LightScissorKind::Full, {}};
     Vector3 hull[9];
     build_spot_hull(apex, right, up, fwd, range, spot_angle_deg, hull);
     ClipVert cv[9];
@@ -672,6 +710,7 @@ struct FrameLights {
     SHPoly ambient;
     float ambient_sky[4] = {}, ambient_equator[4] = {}, ambient_ground[4] = {}, lightmodel[4] = {};
     Texture* spot_cookie = nullptr;
+    bool spot_cookie_custom = false;
 };
 FrameLights g_frame;
 uint64_t g_epoch = 1;
@@ -821,9 +860,12 @@ void gather(const Camera* cam) {
         f.colors_zero = f.colors_zero && f.ambient_sky[i] == 0.0f && f.ambient_equator[i] == 0.0f &&
                         f.ambient_ground[i] == 0.0f;
     f.spot_cookie = nullptr;
+    f.spot_cookie_custom = false;
     if (rs.spot_cookie_id)
-        if (auto* tex = fast_object_cast<Texture>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
+        if (auto* tex = fast_object_cast<Texture>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed()) {
             f.spot_cookie = tex;
+            f.spot_cookie_custom = (rs.spot_cookie_id != rs.default_spot_cookie_id);
+        }
 }
 
 FrameLights& frame_lights() {
@@ -888,8 +930,8 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
 }
 
 // The base blocks of the last few renderers: one with the same contents keeps its version, so a draw plan rewrites
-// its light constants only when they change.
-constexpr int kBaseCache = 4;
+// its light constants only when they change, and consecutive single-pass lit sprites with matching base blocks batch.
+constexpr int kBaseCache = 32;
 LightBlock g_base[kBaseCache];
 uint64_t g_base_epoch[kBaseCache] = {};
 int g_base_next = 0;
@@ -964,10 +1006,46 @@ LightScissorResult forward_add_light_scissor(uint32_t light_index, const Matrix4
     return fl.scissor_cached;
 }
 
-const ObjectLights& object_lights() {
+namespace {
+
+// Max half-extent (in world units) of a sprite considered "small" for single-pass light folding & SH overflow
+// (characters, enemies, props, particles <= 5x5 world units; large floor/wall quads keep sharp scissored ForwardAdd pools).
+constexpr float kOnePassSmallExtent = 2.5f;
+// Point lights with range >= this threshold span entire rooms (scissor cannot clip them), so folding them into
+// ForwardBase VERTEXLIGHT_ON saves full-screen ForwardAdd passes even on large background quads.
+constexpr float kOnePassWidePointRange = 25.0f;
+
+float spot_cookie_for_small_aabb(const FrameLight& fl, const Vector3& bc, const Vector3& be) {
+    float c = spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, bc);
+    if (c >= 0.99f) return c;
+    // Also sample the 4 XY corners at half weight so a sprite entering a spotlight cone ramps in smoothly.
+    const float corners[4] = {
+        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x - be.x, bc.y - be.y, bc.z}),
+        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x + be.x, bc.y - be.y, bc.z}),
+        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x - be.x, bc.y + be.y, bc.z}),
+        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x + be.x, bc.y + be.y, bc.z}),
+    };
+    const float max_corner = std::max(std::max(corners[0], corners[1]), std::max(corners[2], corners[3]));
+    return std::max(c, 0.5f * max_corner);
+}
+
+}  // namespace
+
+bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vector3& box_center,
+                               const Vector3& box_extents) {
+    if (!(range >= kOnePassWidePointRange)) return false;
+    const Vector3 ext{std::fabs(box_extents.x), std::fabs(box_extents.y), std::fabs(box_extents.z)};
+    if (std::max({ext.x, ext.y, ext.z}) > 0.5f * range) return false;
+    const float dx = std::fabs(light_pos.x - box_center.x) + ext.x;
+    const float dy = std::fabs(light_pos.y - box_center.y) + ext.y;
+    const float dz = std::fabs(light_pos.z - box_center.z) + ext.z;
+    const float limit = 0.85f * range;
+    return dx * dx + dy * dy + dz * dz <= limit * limit;
+}
+
+const ObjectLights& object_lights(OnePassLightMode onepass) {
     static ObjectLights out;
     static std::vector<LightCandidate> cands;
-    static std::vector<uint32_t> cand_light;  // candidate -> frame light
     static LightAssignment assign;
     static std::vector<const LightBlock*> add_blocks;
     static std::vector<AddKind> add_kinds;
@@ -1010,7 +1088,7 @@ const ObjectLights& object_lights() {
             if (d2 > r2) continue;
             if (fl.type == Light::Spot) {
                 if (!spot_cone_intersects_aabb(fl.pos, fl.right, fl.up, fl.fwd, fl.range, fl.spot_angle,
-                                               fl.cookie != nullptr, bc, be))
+                                               fl.cookie != nullptr || f.spot_cookie_custom, bc, be))
                     continue;
             }
             // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
@@ -1026,7 +1104,7 @@ const ObjectLights& object_lights() {
     }
     assign_lights(cands.data(), cands.size(), pixel_light_count(), assign);
 
-    // The base pass: the main directional light, the vertex lights, and the rest in the spherical harmonics.
+    // The base pass: the main directional light, the vertex/single-pass lights, and the rest in the spherical harmonics.
     base = LightBlock{};
     SHPoly sh = f.ambient;
     if (assign.main >= 0) {
@@ -1042,43 +1120,115 @@ const ObjectLights& object_lights() {
         base.light_pos[1] = 0.0f;
         base.light_pos[2] = 1.0f;
     }
-    for (size_t k = 0; k < assign.vertex.size(); k++) {
-        const FrameLight& v = f.lights[assign.vertex[k]];
+
+    struct Pass0Light {
+        uint32_t index;
+        float scale;
+    };
+    Pass0Light pass0[4];
+    size_t pass0_n = 0;
+
+    static std::vector<uint32_t> remain_pixel;
+    static std::vector<Pass0Light> extra_sh;
+    remain_pixel.clear();
+    extra_sh.clear();
+
+    const Vector3 ext{std::fabs(be.x), std::fabs(be.y), std::fabs(be.z)};
+    const bool is_small = have_bounds && std::max({ext.x, ext.y, ext.z}) <= kOnePassSmallExtent;
+
+    if (onepass != OnePassLightMode::Off && (!assign.pixel.empty() || !assign.vertex.empty())) {
+        for (uint32_t li : assign.pixel) {
+            const FrameLight& p = f.lights[li];
+            if (p.type == Light::Point && !p.cookie) {
+                const bool fold_point = is_small || (have_bounds && can_fold_wide_point_light(p.pos, p.range, bc, ext));
+                if (pass0_n < 4 && fold_point) {
+                    pass0[pass0_n++] = {li, 1.0f};
+                } else if (is_small) {
+                    extra_sh.push_back({li, 1.0f});
+                } else {
+                    remain_pixel.push_back(li);
+                }
+            } else if (p.type == Light::Spot && !p.cookie && !f.spot_cookie_custom) {
+                if (is_small) {
+                    const float sc = spot_cookie_for_small_aabb(p, bc, ext);
+                    if (sc > 1e-4f) {
+                        if (pass0_n < 4) pass0[pass0_n++] = {li, sc};
+                        else extra_sh.push_back({li, sc});
+                    }
+                } else {
+                    remain_pixel.push_back(li);
+                }
+            } else if (p.type == Light::Directional && !p.cookie) {
+                if (is_small) extra_sh.push_back({li, 1.0f});
+                else remain_pixel.push_back(li);
+            } else {
+                remain_pixel.push_back(li);
+            }
+        }
+        for (uint32_t li : assign.vertex) {
+            if (pass0_n < 4) pass0[pass0_n++] = {li, 1.0f};
+            else extra_sh.push_back({li, 1.0f});
+        }
+    } else {
+        for (size_t k = 0; k < assign.vertex.size() && pass0_n < 4; k++) pass0[pass0_n++] = {assign.vertex[k], 1.0f};
+        remain_pixel = assign.pixel;
+    }
+
+    for (size_t k = 0; k < pass0_n; k++) {
+        const FrameLight& v = f.lights[pass0[k].index];
+        const float sc = pass0[k].scale;
         base.pos_x[k] = v.pos.x;
         base.pos_y[k] = v.pos.y;
         base.pos_z[k] = v.pos.z;
         base.atten4[k] = 25.0f / (v.range * v.range);
-        std::memcpy(base.vertex_colors[k], v.color, sizeof v.color);
+        base.vertex_colors[k][0] = v.color[0] * sc;
+        base.vertex_colors[k][1] = v.color[1] * sc;
+        base.vertex_colors[k][2] = v.color[2] * sc;
+        base.vertex_colors[k][3] = 0.0f;
     }
-    for (uint32_t li : assign.sh) {
+
+    auto fold_sh = [&](uint32_t li, float scale) {
         const FrameLight& s = f.lights[li];
         if (s.type == Light::Directional) {
-            sh.add_directional(s.to_light, s.color_linear);
+            const float rgb[3] = {s.color_linear[0] * scale, s.color_linear[1] * scale, s.color_linear[2] * scale};
+            sh.add_directional(s.to_light, rgb);
         } else {
             Vector3 d{s.pos.x - bc.x, s.pos.y - bc.y, s.pos.z - bc.z};
             const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
-            const float atten = light_attenuation(len2 / (s.range * s.range));
-            if (atten <= 0.0f) continue;
+            const float atten = light_attenuation(len2 / (s.range * s.range)) * scale;
+            if (atten <= 0.0f) return;
             const float inv = len2 > 0.0f ? 1.0f / std::sqrt(len2) : 0.0f;
             d = {d.x * inv, d.y * inv, d.z * inv};
             if (len2 <= 0.0f) d = {0, 0, -1};
             const float rgb[3] = {s.color_linear[0] * atten, s.color_linear[1] * atten, s.color_linear[2] * atten};
             sh.add_directional(d, rgb);
         }
+    };
+    for (uint32_t li : assign.sh) {
+        if (onepass != OnePassLightMode::Off && is_small && f.lights[li].type == Light::Spot &&
+            !f.lights[li].cookie && !f.spot_cookie_custom) {
+            const float sc = spot_cookie_for_small_aabb(f.lights[li], bc, ext);
+            if (sc > 1e-4f) fold_sh(li, sc);
+        } else {
+            fold_sh(li, 1.0f);
+        }
     }
+    for (const Pass0Light& ex : extra_sh) fold_sh(ex.index, ex.scale);
+
     fill_ambient(base, f, sh);
     out.base = intern_base(base, f.epoch);
-    out.vertex_lights = !assign.vertex.empty();
+    out.vertex_lights = pass0_n > 0;
 
     add_blocks.clear();
     add_kinds.clear();
     add_indices.clear();
-    for (uint32_t li : assign.pixel) {
+    for (uint32_t li : remain_pixel) {
         FrameLight& p = f.lights[li];
         add_blocks.push_back(&add_block(f, p));
-        add_kinds.push_back(p.type == Light::Directional ? AddKind::Directional
-                            : p.type == Light::Spot      ? AddKind::Spot
-                                                         : AddKind::Point);
+        add_kinds.push_back(p.type == Light::Directional                                 ? AddKind::Directional
+                            : p.type == Light::Spot && (p.cookie || f.spot_cookie_custom) ? AddKind::SpotCookie
+                            : p.type == Light::Spot                                      ? AddKind::Spot
+                                                                                         : AddKind::Point);
         add_indices.push_back(li);
     }
     out.add_count = uint32_t(add_blocks.size());
@@ -1226,8 +1376,17 @@ Object* load_render_settings(ser::ObjectHandle h) {
     rs->ambient_mode = d.ambient_mode;
     std::memcpy(rs->ambient_probe, d.probe, sizeof d.probe);
     assets::adopt(h, rs);
-    if (!d.spot_cookie.null())
-        if (Object* c = assets::load(h.file, d.spot_cookie)) rs->spot_cookie_id = c->instance_id;
+    if (!d.spot_cookie.null()) {
+        const ser::ObjectHandle sh = assets::db().resolve(h.file, d.spot_cookie);
+        if (Object* c = assets::load(h.file, d.spot_cookie)) {
+            rs->spot_cookie_id = c->instance_id;
+            const std::string& fn = (sh && sh.file) ? sh.file->name() : std::string();
+            if (c->name == "Soft" && (strcasecmp(fn.c_str(), "Resources/unity default resources") == 0 ||
+                                      strcasecmp(fn.c_str(), "Resources/unity_builtin_extra") == 0)) {
+                rs->default_spot_cookie_id = c->instance_id;
+            }
+        }
+    }
     g_lights_generation++;
     RLOG("light", "%s: RenderSettings ambient mode %d, sky (%.3f, %.3f, %.3f)", rs->file.c_str(), rs->ambient_mode,
          double(rs->ambient_sky.r), double(rs->ambient_sky.g), double(rs->ambient_sky.b));

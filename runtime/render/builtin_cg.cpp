@@ -419,9 +419,11 @@ half4 main(float2 texcoord : TEXCOORD0) : COLOR {
 // Written from the behaviour of Unity's built-in Sprites-Diffuse.shader and Normal-Diffuse.shader (MIT):
 // - Pass 0 (ForwardBase): main directional light (_WorldSpaceLightPos0, _LightColor0), spherical harmonics ambient
 //   (unity_SHAr..C, evaluated in linear space and converted to gamma), and optional 4 vertex point lights
-//   (VERTEXLIGHT_ON: unity_4LightPos*, unity_4LightAtten0, unity_LightColor).
-// - Pass 1 (ForwardAdd): one additive per-pixel light (POINT, SPOT, POINT_COOKIE, DIRECTIONAL_COOKIE, DIRECTIONAL)
-//   with unity_WorldToLight / _LightMatrix0 and _LightTexture0 / _LightTextureB0.
+//   (VERTEXLIGHT_ON: unity_4LightPos*, unity_4LightAtten0, unity_LightColor) with range fade matching Unity's LUT.
+// - Pass 1 (ForwardAdd): one additive per-pixel light (POINT, SPOT, POINT_COOKIE, DIRECTIONAL_COOKIE, DIRECTIONAL).
+//   Affine unity_WorldToLight * world_pos and range-normalized light vectors run in the vertex shader (via GXM
+//   cross-stage uniforms when only in FS reflection), and non-cookie POINT/SPOT use pure-half analytic falloff
+//   matching Unity's 1/(1+25*d^2) + fade and soft spot cone (zero dependent texture reads, zero sqrt on SGX543).
 // RADICAL_DIFFUSE_SPRITE enables sprite colour/flip/PIXELSNAP_ON/ETC1_EXTERNAL_ALPHA, fixed (0, 0, -1) object normal,
 // and premultiplied albedo; without it (Legacy Shaders/Diffuse) the mesh normal and straight albedo with fragment
 // _Color are used. RADICAL_DIFFUSE_ADD selects ForwardAdd (pass 1) instead of ForwardBase (pass 0).
@@ -458,7 +460,20 @@ uniform float2 _Flip;
 uniform float4 _ScreenParams;
 #endif
 #endif
-#ifndef RADICAL_DIFFUSE_ADD
+#ifdef RADICAL_DIFFUSE_ADD
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+#ifdef HAS__LightMatrix0
+uniform float4 _LightMatrix0[4];
+#define RADICAL_VS_WORLD_TO_LIGHT _LightMatrix0
+#else
+uniform float4 unity_WorldToLight[4];
+#define RADICAL_VS_WORLD_TO_LIGHT unity_WorldToLight
+#endif
+#endif
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+uniform float4 _WorldSpaceLightPos0;
+#endif
+#else
 #ifdef HAS_unity_SHAr
 uniform float4 unity_SHAr;
 uniform float4 unity_SHAg;
@@ -493,11 +508,26 @@ void main(float3 position : POSITION,
 #ifdef RADICAL_DIFFUSE_SPRITE
           out float4 o_color : COLOR0,
 #endif
-          out float3 o_world_normal : TEXCOORD1,
-#ifdef RADICAL_DIFFUSE_ADD
-          out float3 o_world_pos : TEXCOORD2
+#if !defined(RADICAL_DIFFUSE_ADD) || !defined(RADICAL_DIFFUSE_SPRITE) || (!defined(POINT) && !defined(SPOT))
+          out float3 o_world_normal : TEXCOORD1
 #else
-          out float3 o_indirect : TEXCOORD2
+          out float4 o_aux : TEXCOORD1
+#endif
+#ifdef RADICAL_DIFFUSE_ADD
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(POINT)
+          , out float3 o_light_coord : TEXCOORD2
+#elif defined(RADICAL_DIFFUSE_SPRITE) && defined(SPOT)
+          , out float3 o_light_coord : TEXCOORD2
+#else
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+          , out float3 o_to_light : TEXCOORD2
+#endif
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+          , out float3 o_light_coord : TEXCOORD3
+#endif
+#endif
+#else
+          , out float3 o_indirect : TEXCOORD2
 #endif
           ) {
 #ifdef RADICAL_DIFFUSE_SPRITE
@@ -543,10 +573,38 @@ void main(float3 position : POSITION,
 #else
     float3 wn = obj_n;
 #endif
-    o_world_normal = wn;
 #ifdef RADICAL_DIFFUSE_ADD
-    o_world_pos = w.xyz;
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(POINT)
+    float inv_r = length(RADICAL_VS_WORLD_TO_LIGHT[0].xyz);
+    o_aux = float4(dot(wn, _WorldSpaceLightPos0.xyz - w.xyz) * inv_r, 0.0, 0.0, 0.0);
+    o_light_coord = RADICAL_VS_WORLD_TO_LIGHT[0].xyz * w.x +
+                    RADICAL_VS_WORLD_TO_LIGHT[1].xyz * w.y +
+                    RADICAL_VS_WORLD_TO_LIGHT[2].xyz * w.z +
+                    RADICAL_VS_WORLD_TO_LIGHT[3].xyz;
+#elif defined(RADICAL_DIFFUSE_SPRITE) && defined(SPOT)
+    float inv_r = length(float3(RADICAL_VS_WORLD_TO_LIGHT[0].z,
+                                RADICAL_VS_WORLD_TO_LIGHT[1].z,
+                                RADICAL_VS_WORLD_TO_LIGHT[2].z));
+    float3 tl = (_WorldSpaceLightPos0.xyz - w.xyz) * inv_r;
+    o_aux = float4(tl, dot(wn, tl));
+    o_light_coord = RADICAL_VS_WORLD_TO_LIGHT[0].xyz * w.x +
+                    RADICAL_VS_WORLD_TO_LIGHT[1].xyz * w.y +
+                    RADICAL_VS_WORLD_TO_LIGHT[2].xyz * w.z +
+                    RADICAL_VS_WORLD_TO_LIGHT[3].xyz;
 #else
+    o_world_normal = wn;
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+    o_to_light = _WorldSpaceLightPos0.xyz - w.xyz;
+#endif
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+    o_light_coord = RADICAL_VS_WORLD_TO_LIGHT[0].xyz * w.x +
+                    RADICAL_VS_WORLD_TO_LIGHT[1].xyz * w.y +
+                    RADICAL_VS_WORLD_TO_LIGHT[2].xyz * w.z +
+                    RADICAL_VS_WORLD_TO_LIGHT[3].xyz;
+#endif
+#endif
+#else
+    o_world_normal = wn;
     float3 indirect = float3(0.0, 0.0, 0.0);
 #if defined(HAS_unity_SHAr) || defined(HAS_unity_SHBr) || defined(HAS_unity_SHC)
     float3 sh_sum = float3(0.0, 0.0, 0.0);
@@ -572,7 +630,9 @@ void main(float3 position : POSITION,
     float4 toZ = unity_4LightPosZ0 - w.z;
     float4 lenSq = max(toX * toX + toY * toY + toZ * toZ, 1e-6);
     float4 ndl = max(0.0, toX * wn.x + toY * wn.y + toZ * wn.z) * rsqrt(lenSq);
-    float4 diff = ndl / (1.0 + lenSq * unity_4LightAtten0);
+    float4 d2n = lenSq * unity_4LightAtten0 * 0.04;
+    float4 fade = saturate((1.0 - d2n) * 2.7777778);
+    float4 diff = (ndl * fade) / (1.0 + lenSq * unity_4LightAtten0);
     indirect += unity_LightColor[0].rgb * diff.x + unity_LightColor[1].rgb * diff.y +
                 unity_LightColor[2].rgb * diff.z + unity_LightColor[3].rgb * diff.w;
 #endif
@@ -598,10 +658,12 @@ uniform float4 _Color;
 #define _Color float4(1.0, 1.0, 1.0, 1.0)
 #endif
 #endif
+#if !defined(RADICAL_DIFFUSE_ADD) || (!defined(SPOT) && !defined(POINT) && !defined(POINT_COOKIE))
 #ifdef HAS__WorldSpaceLightPos0
 uniform float4 _WorldSpaceLightPos0;
 #else
 #define _WorldSpaceLightPos0 float4(0.0, 0.0, 1.0, 0.0)
+#endif
 #endif
 #ifdef HAS__LightColor0
 uniform float4 _LightColor0;
@@ -609,20 +671,17 @@ uniform float4 _LightColor0;
 #define _LightColor0 float4(0.0, 0.0, 0.0, 1.0)
 #endif
 #ifdef RADICAL_DIFFUSE_ADD
-#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
-#ifdef HAS__LightMatrix0
-uniform float4 _LightMatrix0[4];
-#define RADICAL_WORLD_TO_LIGHT _LightMatrix0
-#else
-uniform float4 unity_WorldToLight[4];
-#define RADICAL_WORLD_TO_LIGHT unity_WorldToLight
-#endif
-#endif
-#if defined(SPOT) || defined(POINT) || defined(DIRECTIONAL_COOKIE)
+#if defined(RADICAL_SPOT_COOKIE) || defined(DIRECTIONAL_COOKIE)
 uniform sampler2D _LightTexture0;
 #endif
-#if defined(SPOT) || defined(POINT_COOKIE)
+#if defined(POINT_COOKIE)
 uniform sampler2D _LightTextureB0;
+#endif
+#if defined(SPOT) || defined(POINT)
+half analytic_atten(half d2) {
+    half hd2 = min(d2, half(1.0));
+    return saturate((half(1.0) - hd2) * half(2.7777778)) / (half(1.0) + half(25.0) * hd2);
+}
 #endif
 #endif
 
@@ -630,63 +689,106 @@ half4 main(float2 uv : TEXCOORD0,
 #ifdef RADICAL_DIFFUSE_SPRITE
            half4 color : COLOR0,
 #endif
-           float3 world_normal : TEXCOORD1,
-#ifdef RADICAL_DIFFUSE_ADD
-           float3 world_pos : TEXCOORD2
+#if !defined(RADICAL_DIFFUSE_ADD) || !defined(RADICAL_DIFFUSE_SPRITE) || (!defined(POINT) && !defined(SPOT))
+           float3 world_normal : TEXCOORD1
 #else
-           half3 indirect : TEXCOORD2
+           float4 aux : TEXCOORD1
+#endif
+#ifdef RADICAL_DIFFUSE_ADD
+#if defined(RADICAL_DIFFUSE_SPRITE) && (defined(POINT) || defined(SPOT))
+           , float3 light_coord : TEXCOORD2
+#else
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+           , float3 to_light : TEXCOORD2
+#endif
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+           , float3 light_coord : TEXCOORD3
+#endif
+#endif
+#else
+           , half3 indirect : TEXCOORD2
 #endif
            ) : COLOR {
     half4 t = (half4)tex2D(_MainTex, uv);
 #if defined(RADICAL_DIFFUSE_SPRITE) && defined(ETC1_EXTERNAL_ALPHA)
     t.a = lerp(t.a, (half)tex2D(_AlphaTex, uv).r, (half)_EnableExternalAlpha);
 #endif
+#if defined(RADICAL_DIFFUSE_ADD) && defined(RADICAL_DIFFUSE_SPRITE) && defined(POINT)
+    half4 c = t * color;
+    float d2f = dot(light_coord, light_coord);
+    half atten = analytic_atten((half)min(d2f, 1.0));
+    half ndotl = (half)saturate(aux.x * rsqrt(max(d2f, 1e-12)));
+    half3 lit = c.rgb * (c.a * ndotl * atten) * (half3)_LightColor0.rgb;
+    return half4(lit, c.a);
+#elif defined(RADICAL_DIFFUSE_ADD) && defined(RADICAL_DIFFUSE_SPRITE) && defined(SPOT) && !defined(RADICAL_SPOT_COOKIE)
+    half4 c = t * color;
+    float d2f = dot(light_coord, light_coord);
+    half atten = analytic_atten((half)min(d2f, 1.0));
+    float inv_z = 2.0 / max(light_coord.z, 1e-4);
+    half2 cxy = (half2)saturate(abs(light_coord.xy * inv_z));
+    half u = saturate((half(1.0) - dot(cxy, cxy)) * half(1.3333333));
+    half cookie = u * u * (half(3.0) - half(2.0) * u) * (light_coord.z > 0.0 ? half(1.0) : half(0.0));
+    half ndotl = (half)saturate(aux.w * rsqrt(max(dot(aux.xyz, aux.xyz), 1e-12)));
+    half3 lit = c.rgb * (c.a * ndotl * atten * cookie) * (half3)_LightColor0.rgb;
+    return half4(lit, c.a);
+#elif defined(RADICAL_DIFFUSE_ADD) && defined(RADICAL_DIFFUSE_SPRITE) && defined(RADICAL_SPOT_COOKIE)
+    half4 c = t * color;
+    float d2f = dot(light_coord, light_coord);
+    half cookie = (light_coord.z > 0.0) ? (half)tex2D(_LightTexture0, light_coord.xy / light_coord.z + 0.5).a : half(0.0);
+    half atten = cookie * analytic_atten((half)min(d2f, 1.0));
+    half ndotl = (half)saturate(aux.w * rsqrt(max(dot(aux.xyz, aux.xyz), 1e-12)));
+    half3 lit = c.rgb * (c.a * ndotl * atten) * (half3)_LightColor0.rgb;
+    return half4(lit, c.a);
+#else
 #ifdef RADICAL_DIFFUSE_SPRITE
     half4 c = t * color;
     half3 albedo = c.rgb * c.a;
     half alpha = c.a;
+    half3 wn = (half3)world_normal;
 #else
     half4 c = t * (half4)_Color;
     half3 albedo = c.rgb;
     half alpha = c.a;
-#endif
     half3 wn = (half3)(world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12)));
+#endif
 #ifndef RADICAL_DIFFUSE_ADD
     half ndotl = max(half(0.0), dot(wn, (half3)_WorldSpaceLightPos0.xyz));
     half3 lit = albedo * ((half3)_LightColor0.rgb * ndotl + indirect);
     return half4(lit, alpha);
 #else
 #if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
-    float3 to_light = _WorldSpaceLightPos0.xyz - world_pos;
     half3 ldir = (half3)(to_light * rsqrt(max(dot(to_light, to_light), 1e-12)));
 #else
     half3 ldir = (half3)(_WorldSpaceLightPos0.xyz *
                          rsqrt(max(dot(_WorldSpaceLightPos0.xyz, _WorldSpaceLightPos0.xyz), 1e-12)));
 #endif
-#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
-    float4 lc = RADICAL_WORLD_TO_LIGHT[0] * world_pos.x +
-                RADICAL_WORLD_TO_LIGHT[1] * world_pos.y +
-                RADICAL_WORLD_TO_LIGHT[2] * world_pos.z +
-                RADICAL_WORLD_TO_LIGHT[3];
-#endif
-#if defined(SPOT)
-    float d2 = dot(lc.xyz, lc.xyz);
-    half cookie = (lc.z > 0.0) ? (half)tex2D(_LightTexture0, lc.xy / lc.w + 0.5).a : half(0.0);
-    half atten = cookie * (half)tex2D(_LightTextureB0, float2(d2, d2)).a;
+#if defined(SPOT) && !defined(RADICAL_SPOT_COOKIE)
+    float d2f = dot(light_coord, light_coord);
+    half atten = analytic_atten((half)min(d2f, 1.0));
+    float inv_z = 2.0 / max(light_coord.z, 1e-4);
+    half2 cxy = (half2)saturate(abs(light_coord.xy * inv_z));
+    half u = saturate((half(1.0) - dot(cxy, cxy)) * half(1.3333333));
+    half cookie = u * u * (half(3.0) - half(2.0) * u) * (light_coord.z > 0.0 ? half(1.0) : half(0.0));
+    atten *= cookie;
+#elif defined(RADICAL_SPOT_COOKIE)
+    float d2f = dot(light_coord, light_coord);
+    half cookie = (light_coord.z > 0.0) ? (half)tex2D(_LightTexture0, light_coord.xy / light_coord.z + 0.5).a : half(0.0);
+    half atten = cookie * analytic_atten((half)min(d2f, 1.0));
 #elif defined(POINT)
-    float d2 = dot(lc.xyz, lc.xyz);
-    half atten = (half)tex2D(_LightTexture0, float2(d2, d2)).a;
+    float d2f = dot(light_coord, light_coord);
+    half atten = analytic_atten((half)min(d2f, 1.0));
 #elif defined(POINT_COOKIE)
-    float d2 = dot(lc.xyz, lc.xyz);
+    float d2 = dot(light_coord, light_coord);
     half atten = (half)tex2D(_LightTextureB0, float2(d2, d2)).a;
 #elif defined(DIRECTIONAL_COOKIE)
-    half atten = (half)tex2D(_LightTexture0, lc.xy).a;
+    half atten = (half)tex2D(_LightTexture0, light_coord.xy).a;
 #else
     half atten = half(1.0);
 #endif
     half ndotl = max(half(0.0), dot(wn, ldir));
     half3 lit = albedo * (half3)_LightColor0.rgb * (ndotl * atten);
     return half4(lit, alpha);
+#endif
 #endif
 }
 )";
@@ -1307,11 +1409,26 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         const std::string sprite_vs = cat({kObjectToClip, kSpriteVertexBody});
         v.push_back(builtin("Sprites/Default", sprite_vs, kSpriteFragment));
         v.push_back(builtin("Sprites/Mask", sprite_vs, kSpriteMaskFragment));
-        v.push_back(builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseVertex, kDiffuseSprite + kDiffuseFragment, 0));
-        v.push_back(builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseAdd + kDiffuseVertex,
-                            kDiffuseSprite + kDiffuseAdd + kDiffuseFragment, 1));
+        {
+            CgProgram sd0 = builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseVertex, kDiffuseSprite + kDiffuseFragment, 0);
+            sd0.allows_lit_sprite_batch = true;
+            v.push_back(std::move(sd0));
+        }
+        {
+            CgProgram sd1 = builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseAdd + kDiffuseVertex,
+                                    kDiffuseSprite + kDiffuseAdd + kDiffuseFragment, 1);
+            sd1.has_spot_cookie_variant = true;
+            sd1.cross_stage_light_defines = true;
+            v.push_back(std::move(sd1));
+        }
         v.push_back(builtin("Legacy Shaders/Diffuse", kDiffuseVertex, kDiffuseFragment, 0));
-        v.push_back(builtin("Legacy Shaders/Diffuse", kDiffuseAdd + kDiffuseVertex, kDiffuseAdd + kDiffuseFragment, 1));
+        {
+            CgProgram ld1 = builtin("Legacy Shaders/Diffuse", kDiffuseAdd + kDiffuseVertex,
+                                    kDiffuseAdd + kDiffuseFragment, 1);
+            ld1.has_spot_cookie_variant = true;
+            ld1.cross_stage_light_defines = true;
+            v.push_back(std::move(ld1));
+        }
 
         const std::string ui_vs = cat({kObjectToClip, kPixelSize, kUiVertexBody});
         v.push_back(builtin("UI/Default", ui_vs, kUiFragment));

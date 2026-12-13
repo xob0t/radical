@@ -124,7 +124,8 @@ struct ProgramVariant {
         uint8_t cg_sha256[32] = {};
         bool has_cg = false;
     };
-    mutable std::map<const CgProgram*, CgAlternate> cg_alternates;
+    using CgAlternateKey = std::pair<const CgProgram*, std::vector<std::string>>;
+    mutable std::map<CgAlternateKey, CgAlternate> cg_alternates;
     // On a vertex variant: the Cg program it runs with each fragment variant of the same pass (pair_programs).
     mutable std::map<const ProgramVariant*, const CgProgram*> cg_pairs;
     // On a vertex variant: the fragment variants it was drawn with that no Cg program covers, each logged once
@@ -172,7 +173,7 @@ struct PairPrograms {
     const uint8_t* vs_cg = nullptr;
     const uint8_t* ps_cg = nullptr;
 };
-PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps);
+PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, bool spot_cookie = false);
 
 // What select_variant chose for a set of material keywords, while the global keywords stay as they were (indices into
 // the variants, so a copied StageProgram's cache stays right).

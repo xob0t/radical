@@ -253,19 +253,33 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                         };
                         return check(render::game_cg_programs()) || check(render::builtin_cg_programs());
                     };
-                    auto emit_variant = [&](const render::ProgramVariant& v, const render::CgProgram* cg) {
+                    auto emit_variant = [&](const render::ProgramVariant& v, const render::CgProgram* cg,
+                                            const std::vector<std::string>& extra = {}) {
                         if (!cg) return;
                         had_cg = true;
                         const bool vert = v.key.stage == gfx::Stage::Vertex;
-                        const std::vector<std::string> defs = render::cg_defines(v.key, v.layout);
+                        const std::vector<std::string> defs = render::cg_defines(v.key, v.layout, extra);
                         std::string label = sd->name + " pass " + std::to_string(pi) + (vert ? " vs" : " fs");
-                        if (!v.key.keywords.empty()) {
+                        if (!v.key.keywords.empty() || !extra.empty()) {
                             label += " [";
-                            for (size_t k = 0; k < v.key.keywords.size(); k++)
-                                label += (k ? " " : "") + v.key.keywords[k];
+                            bool first = true;
+                            for (const std::string& kw : v.key.keywords) {
+                                label += (first ? "" : " ") + kw;
+                                first = false;
+                            }
+                            for (const std::string& kw : extra) {
+                                label += (first ? "" : " ") + kw;
+                                first = false;
+                            }
                             label += "]";
                         }
                         add_job(v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
+                    };
+                    auto maybe_emit_spot_cookie = [&](const render::ProgramVariant& ps, const render::CgProgram* cg) {
+                        if (!cg || !cg->has_spot_cookie_variant) return;
+                        if (std::find(ps.key.keywords.begin(), ps.key.keywords.end(), "SPOT") != ps.key.keywords.end()) {
+                            emit_variant(ps, cg, {"RADICAL_SPOT_COOKIE"});
+                        }
                     };
                     std::vector<const render::ProgramVariant*> active_vs, active_ps;
                     for (const render::ProgramVariant& vs : pass.vs.variants) {
@@ -279,14 +293,22 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                         render::ensure_variant_ready(ps);
                         active_ps.push_back(&ps);
                         emit_variant(ps, ps.cg);
+                        maybe_emit_spot_cookie(ps, ps.cg);
                     }
                     for (const render::ProgramVariant* vs : active_vs) {
                         for (const render::ProgramVariant* ps : active_ps) {
                             const render::CgProgram* pair_cg = render::pick_cg_pair_program(
                                 vs->cg, ps->cg, vs->key.shader, vs->key.pass, vs->key.keywords, ps->key.keywords);
                             if (!pair_cg) continue;
-                            if (pair_cg != vs->cg) emit_variant(*vs, pair_cg);
-                            if (pair_cg != ps->cg) emit_variant(*ps, pair_cg);
+                            std::vector<std::string> vs_extra;
+                            if (pair_cg->cross_stage_light_defines) {
+                                vs_extra = render::forward_add_vs_extra_defines(vs->key, vs->layout, ps->key, ps->layout);
+                            }
+                            if (pair_cg != vs->cg || !vs_extra.empty()) emit_variant(*vs, pair_cg, vs_extra);
+                            if (pair_cg != ps->cg) {
+                                emit_variant(*ps, pair_cg);
+                                maybe_emit_spot_cookie(*ps, pair_cg);
+                            }
                         }
                     }
                 }

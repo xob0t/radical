@@ -1008,8 +1008,13 @@ void warm_extra_shader(const ShaderData& sd) {
         const CgProgram* pair_cg =
             pick_cg_pair_program(vs->cg, ps->cg, vs->key.shader, vs->key.pass, vs->key.keywords, ps->key.keywords);
         if (!pair_cg) return;
-        if (pair_cg != vs->cg &&
-            !gfx::gxm::has_precompiled_entry(gfx::Stage::Vertex, pair_cg->vertex, cg_defines(vs->key, vs->layout)))
+        const std::vector<std::string> vs_extra =
+            pair_cg->cross_stage_light_defines
+                ? forward_add_vs_extra_defines(vs->key, vs->layout, ps->key, ps->layout)
+                : std::vector<std::string>{};
+        if ((pair_cg != vs->cg || !vs_extra.empty()) &&
+            !gfx::gxm::has_precompiled_entry(gfx::Stage::Vertex, pair_cg->vertex,
+                                             cg_defines(vs->key, vs->layout, vs_extra)))
             return;
         if (pair_cg != ps->cg &&
             !gfx::gxm::has_precompiled_entry(gfx::Stage::Fragment, pair_cg->fragment, cg_defines(ps->key, ps->layout)))
@@ -2478,26 +2483,28 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
 
 namespace {
 
-// A variant's stage of `program`, made once and kept with the variant.
-const ProgramVariant::CgAlternate& cg_alternate(const ProgramVariant& v, const CgProgram* program) {
-    auto it = v.cg_alternates.find(program);
+// A variant's stage of `program` with `extra` defines, made once and kept with the variant.
+const ProgramVariant::CgAlternate& cg_alternate(const ProgramVariant& v, const CgProgram* program,
+                                                const std::vector<std::string>& extra = {}) {
+    ProgramVariant::CgAlternateKey key{program, extra};
+    auto it = v.cg_alternates.find(key);
     if (it != v.cg_alternates.end()) return it->second;
     ProgramVariant::CgAlternate a;
     if (program) {
         a.has_cg = true;
-        cg_program_digest(*program, v.key, v.layout, a.cg_sha256);
+        cg_program_digest(*program, v.key, v.layout, a.cg_sha256, extra);
 #ifdef __vita__
-        a.program = make_cg_program(device(), *program, v.key, v.layout);
+        a.program = make_cg_program(device(), *program, v.key, v.layout, extra);
 #else
         a.program = v.program;  // the device runs the game's DXBC; only the digest names the Cg program
 #endif
     }
-    return v.cg_alternates.emplace(program, std::move(a)).first->second;
+    return v.cg_alternates.emplace(std::move(key), std::move(a)).first->second;
 }
 
 }  // namespace
 
-PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
+PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, bool spot_cookie) {
     ensure_variant_ready(vs);
     ensure_variant_ready(ps);
     PairPrograms out;
@@ -2536,13 +2543,21 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
 #endif
         );
     }
+    const std::vector<std::string> vs_extra =
+        (program && program->cross_stage_light_defines)
+            ? forward_add_vs_extra_defines(vs.key, vs.layout, ps.key, ps.layout)
+            : std::vector<std::string>{};
+    std::vector<std::string> ps_extra;
+    if (program && program->has_spot_cookie_variant && spot_cookie) ps_extra.emplace_back("RADICAL_SPOT_COOKIE");
+
     const ProgramVariant* stages[2] = {&vs, &ps};
     for (int s = 0; s < 2; s++) {
         const ProgramVariant& v = *stages[s];
+        const std::vector<std::string>& extra = s == 0 ? vs_extra : ps_extra;
         gfx::Program* prog = v.program.get();
         const uint8_t* digest = v.has_cg ? v.cg_sha256 : nullptr;
-        if (v.cg != program) {
-            const ProgramVariant::CgAlternate& a = cg_alternate(v, program);
+        if (v.cg != program || !extra.empty()) {
+            const ProgramVariant::CgAlternate& a = cg_alternate(v, program, extra);
             prog = a.program.get();
             digest = a.has_cg ? a.cg_sha256 : nullptr;
         }
@@ -2555,7 +2570,8 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps) {
     if (out.ps && gfx::gpu_cost::enabled() && !gfx::gpu_cost::fragment_known(out.ps)) {
         if (program)
             gfx::gpu_cost::set_fragment_key(
-                out.ps, gfx::gxm::cache_key(gfx::Stage::Fragment, program->fragment, cg_defines(ps.key, ps.layout)));
+                out.ps, gfx::gxm::cache_key(gfx::Stage::Fragment, program->fragment,
+                                            cg_defines(ps.key, ps.layout, ps_extra)));
         else
             gfx::gpu_cost::set_fragment_none(out.ps);
     }
