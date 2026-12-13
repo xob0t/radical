@@ -45,6 +45,43 @@ uint32_t crc32_update(uint32_t crc, const char* s, size_t n) {
 
 uint32_t crc32(const char* s, size_t n) { return crc32_update(0xffffffffu, s, n) ^ 0xffffffffu; }
 
+uint32_t crc32_utf16(const uint16_t* s, size_t n) {
+    if (!s || n == 0) return 0u;
+    const uint32_t* table = crc32_table();
+    uint32_t crc = 0xffffffffu;
+    size_t i = 0;
+    // Fast path: pure ASCII prefix hashed directly without intermediate buffer.
+    for (; i < n; i++) {
+        const uint16_t u = s[i];
+        if (u >= 0x80u) break;
+        crc = table[(crc ^ uint8_t(u)) & 0xffu] ^ (crc >> 8);
+    }
+    // Streaming UTF-8 encoding for any non-ASCII tail (exact parity with managed::utf16_to_utf8).
+    for (; i < n; i++) {
+        uint32_t c = s[i];
+        if (c >= 0xd800u && c < 0xdc00u && i + 1 < n && s[i + 1] >= 0xdc00u && s[i + 1] < 0xe000u) {
+            c = 0x10000u + ((c - 0xd800u) << 10) + (s[i + 1] - 0xdc00u);
+            i++;
+        }
+        if (c < 0x80u) {
+            crc = table[(crc ^ uint8_t(c)) & 0xffu] ^ (crc >> 8);
+        } else if (c < 0x800u) {
+            crc = table[(crc ^ uint8_t(0xc0u | (c >> 6))) & 0xffu] ^ (crc >> 8);
+            crc = table[(crc ^ uint8_t(0x80u | (c & 0x3fu))) & 0xffu] ^ (crc >> 8);
+        } else if (c < 0x10000u) {
+            crc = table[(crc ^ uint8_t(0xe0u | (c >> 12))) & 0xffu] ^ (crc >> 8);
+            crc = table[(crc ^ uint8_t(0x80u | ((c >> 6) & 0x3fu))) & 0xffu] ^ (crc >> 8);
+            crc = table[(crc ^ uint8_t(0x80u | (c & 0x3fu))) & 0xffu] ^ (crc >> 8);
+        } else {
+            crc = table[(crc ^ uint8_t(0xf0u | (c >> 18))) & 0xffu] ^ (crc >> 8);
+            crc = table[(crc ^ uint8_t(0x80u | ((c >> 12) & 0x3fu))) & 0xffu] ^ (crc >> 8);
+            crc = table[(crc ^ uint8_t(0x80u | ((c >> 6) & 0x3fu))) & 0xffu] ^ (crc >> 8);
+            crc = table[(crc ^ uint8_t(0x80u | (c & 0x3fu))) & 0xffu] ^ (crc >> 8);
+        }
+    }
+    return crc ^ 0xffffffffu;
+}
+
 namespace {
 
 namespace ser = serialize;

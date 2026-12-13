@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "serialize/classes.h"
@@ -61,7 +62,7 @@ Settings read_settings(serialize::AssetDatabase& db);
 const Settings& settings();
 
 // LayerMask.NameToLayer / LayerToName over the TagManager's 32 layer names: -1 / "" when there's none.
-int32_t name_to_layer(const Settings& s, const std::string& name);
+int32_t name_to_layer(const Settings& s, std::string_view name);
 std::string layer_to_name(const Settings& s, int32_t layer);
 
 // The tag string for a GameObject's m_Tag.

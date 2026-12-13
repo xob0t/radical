@@ -713,18 +713,18 @@ TagTable& tag_table() {
 }
 }  // namespace
 
-uint16_t intern_tag(const std::string& tag) {
+uint16_t intern_tag(std::string_view tag) {
     if (tag.empty() || tag == "Untagged") return 0;
     TagTable& t = tag_table();
     std::lock_guard<platform::Mutex> lock(t.mu);
     for (size_t i = 0; i < t.names.size(); i++)
         if (t.names[i] == tag) return uint16_t(i);
     if (t.names.size() >= 65535) return 0;
-    t.names.push_back(tag);
+    t.names.emplace_back(tag);
     return uint16_t(t.names.size() - 1);
 }
 
-int32_t find_tag_id(const std::string& tag) {
+int32_t find_tag_id(std::string_view tag) {
     if (tag.empty()) return -1;
     if (tag == "Untagged") return 0;
     TagTable& t = tag_table();

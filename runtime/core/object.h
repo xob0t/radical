@@ -518,8 +518,8 @@ public:
 // Interned GameObject tag table (index 0 is always "Untagged").
 // Interned GameObject tag table (id 0 is always "Untagged"). Only set_tag / intern_tag inserts;
 // lookup paths (CompareTag, TagHandle, FindGameObjectsWithTag) use non-inserting find_tag_id().
-uint16_t intern_tag(const std::string& tag);
-int32_t find_tag_id(const std::string& tag);
+uint16_t intern_tag(std::string_view tag);
+int32_t find_tag_id(std::string_view tag);
 const std::string& tag_from_id(uint16_t id);
 
 // When GameObjects became active in hierarchy, in order (GameObject::activation_seq): one number per GameObject made,
@@ -541,7 +541,7 @@ public:
     uint32_t activation_seq = next_activation_seq();
 
     const std::string& tag() const { return tag_from_id(tag_id); }
-    void set_tag(const std::string& t) { tag_id = intern_tag(t); }
+    void set_tag(std::string_view t) { tag_id = intern_tag(t); }
 
     bool active_self() const { return active_; }
     bool active_in_hierarchy() const { return active_in_hierarchy_; }
