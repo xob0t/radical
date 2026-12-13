@@ -103,17 +103,20 @@ void end_render_forget_batch() {
     sort_unique_ptrs(sprites);
 
     if (!textures.empty()) {
-        const Texture* lo = textures.front();
-        const Texture* hi = textures.back();
-        const std::less<const Texture*> lt;
-        auto tex_gone = [&](const Texture* t) {
-            return t && !lt(t, lo) && !lt(hi, t) && std::binary_search(textures.begin(), textures.end(), t);
+        std::vector<const Object*> tex_objs(textures.begin(), textures.end());
+        const std::less<const Object*> obj_lt;
+        std::sort(tex_objs.begin(), tex_objs.end(), obj_lt);
+        const Object* obj_lo = tex_objs.front();
+        const Object* obj_hi = tex_objs.back();
+        auto tex_obj_gone = [&](const Object* o) {
+            return o && !obj_lt(o, obj_lo) && !obj_lt(obj_hi, o) &&
+                   std::binary_search(tex_objs.begin(), tex_objs.end(), o, obj_lt);
         };
         for (Object* o : objects_of_class_raw(ClassID::Material))
             static_cast<Material*>(o)->props.forget_textures(textures);
         for (Object* o : objects_of_class_raw(ClassID::Camera)) {
             auto* cam = static_cast<Camera*>(o);
-            if (tex_gone(fast_object_cast<Texture>(cam->target_texture))) cam->target_texture = nullptr;
+            if (tex_obj_gone(cam->target_texture)) cam->target_texture = nullptr;
         }
         global_properties().forget_textures(textures);
         forget_textures_in_property_blocks(textures);

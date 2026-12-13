@@ -1407,7 +1407,7 @@ void end_animation_forget_batch() {
         const AnimationClip* hi = clips.back();
         const std::less<const AnimationClip*> lt;
         auto gone = [&](const AnimationClip* c) {
-            return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(clips.begin(), clips.end(), c);
+            return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(clips.begin(), clips.end(), c, lt);
         };
         for (ClassID cid : {ClassID::AnimatorController, ClassID::AnimatorOverrideController}) {
             for (Object* o : objects_of_class_raw(cid)) {
@@ -1430,7 +1430,7 @@ void end_animation_forget_batch() {
         const RuntimeAnimatorController* hi = ctrls.back();
         const std::less<const RuntimeAnimatorController*> lt;
         auto gone = [&](const RuntimeAnimatorController* c) {
-            return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(ctrls.begin(), ctrls.end(), c);
+            return c && !lt(c, lo) && !lt(hi, c) && std::binary_search(ctrls.begin(), ctrls.end(), c, lt);
         };
         for (Object* o : objects_of_class_raw(ClassID::Animator)) {
             auto* a = static_cast<Animator*>(o);

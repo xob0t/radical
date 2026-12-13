@@ -358,6 +358,39 @@ void test_camera_depth_texture_scoping() {
     expect(after_mid_destroy && after_mid_destroy->texture() == script_tex,
            "destroying _CameraDepthTexture mid-scope safely restores prior global texture");
 
+    // 9. Batch-forget (RenderForgetBatch) clears both displaced prev_ texture and g_camera_depth_texture mid-scope.
+    Texture2D* prev_batched = new Texture2D();
+    prev_batched->name = "PrevBatchedDepth";
+    global_properties().set_texture(depth_id, prev_batched);
+    {
+        CameraHooks hooks;
+        hooks.post_render = [&](Camera*) {
+            const PropValue* v = global_properties().find(depth_id);
+            Texture* cur = v ? v->texture() : nullptr;
+            {
+                RenderForgetBatch batch(true);
+                if (cur && cur != prev_batched) retire_object(cur);
+                retire_object(prev_batched);
+            }
+            flush_graveyard();
+        };
+        render_frame({depth_cam}, hooks, "batch_forget_mid_scope");
+    }
+    const PropValue* after_batch_destroy = global_properties().find(depth_id);
+    expect(after_batch_destroy && after_batch_destroy->texture() == nullptr,
+           "batch-forgetting displaced prev_ and _CameraDepthTexture mid-scope leaves no dangling pointer");
+    Texture* third_far = nullptr;
+    {
+        CameraHooks hooks;
+        hooks.post_render = [&](Camera*) {
+            const PropValue* v = global_properties().find(depth_id);
+            third_far = v ? v->texture() : nullptr;
+        };
+        render_frame({depth_cam}, hooks, "recreate_after_batch_forget");
+    }
+    expect(third_far != nullptr && third_far->class_id == ClassID::Texture2D && !third_far->is_destroyed(),
+           "batch-forgetting g_camera_depth_texture clears cache and next draw recreates it safely");
+
     global_properties().erase(depth_id);
     delete script_tex;
     delete override_tex;

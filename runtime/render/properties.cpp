@@ -432,7 +432,7 @@ void PropertySheet::forget_textures(const std::vector<const Texture*>& sorted) {
     bool changed = false;
     for (auto& p : props_) {
         const Texture* t = p.second.texture();
-        if (t && !lt(t, lo) && !lt(hi, t) && std::binary_search(sorted.begin(), sorted.end(), t)) {
+        if (t && !lt(t, lo) && !lt(hi, t) && std::binary_search(sorted.begin(), sorted.end(), t, lt)) {
             p.second.clear_texture();
             changed = true;
         }

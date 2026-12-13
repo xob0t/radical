@@ -4534,7 +4534,7 @@ void forget_assets_in_ui(const std::vector<const Texture*>& textures, const std:
     auto in_sorted = [](const auto& sorted, auto* p) {
         if (!p || sorted.empty()) return false;
         const std::less<decltype(p)> lt;
-        return !lt(p, sorted.front()) && !lt(sorted.back(), p) && std::binary_search(sorted.begin(), sorted.end(), p);
+        return !lt(p, sorted.front()) && !lt(sorted.back(), p) && std::binary_search(sorted.begin(), sorted.end(), p, lt);
     };
     auto tex_gone = [&](const Texture* t) { return in_sorted(textures, t); };
     auto mat_gone = [&](const Material* m) { return in_sorted(materials, m); };

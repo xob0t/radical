@@ -450,7 +450,7 @@ void Renderer::forget_materials(const std::vector<const Material*>& sorted) {
     const Material* hi = sorted.back();
     const std::less<const Material*> lt;
     auto gone = [&](const Material* m) {
-        return m && !lt(m, lo) && !lt(hi, m) && std::binary_search(sorted.begin(), sorted.end(), m);
+        return m && !lt(m, lo) && !lt(hi, m) && std::binary_search(sorted.begin(), sorted.end(), m, lt);
     };
     if (gone(primary_shared_material_)) primary_shared_material_ = nullptr;
     if (!rare_) return;
@@ -3470,7 +3470,7 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
     auto in_sorted = [](const auto& sorted, auto* p) {
         if (!p || sorted.empty()) return false;
         const std::less<decltype(p)> lt;
-        return !lt(p, sorted.front()) && !lt(sorted.back(), p) && std::binary_search(sorted.begin(), sorted.end(), p);
+        return !lt(p, sorted.front()) && !lt(sorted.back(), p) && std::binary_search(sorted.begin(), sorted.end(), p, lt);
     };
     auto tex_gone = [&](const Texture* t) { return in_sorted(textures, t); };
     auto mat_gone = [&](const Material* m) { return in_sorted(materials, m); };

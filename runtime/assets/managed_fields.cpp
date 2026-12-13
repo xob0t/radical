@@ -654,13 +654,13 @@ const ClassPlan& plan_of(Il2CppClass* klass) {
     constexpr size_t kFastCap = 512;
     static FastSlot fast[kFastCap];
     const size_t fidx = ((uintptr_t(klass) >> 4) ^ (uintptr_t(klass) >> 13)) & (kFastCap - 1);
-    if (fast[fidx].klass == klass) return *fast[fidx].plan;
+    if (klass && fast[fidx].klass == klass) return *fast[fidx].plan;
 
     static std::unordered_map<Il2CppClass*, std::unique_ptr<ClassPlan>> cache;
     auto it = cache.find(klass);
     if (it != cache.end()) {
-        // Only populate fast cache once fields are built (avoid caching half-built cyclic entries).
-        fast[fidx] = {klass, it->second.get()};
+        // Note: on cyclic re-entry `plan` is populated in place before the outer `plan_of()` returns.
+        if (klass) fast[fidx] = {klass, it->second.get()};
         return *it->second;
     }
 

@@ -777,10 +777,21 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
         if (o) forget_scene_metadata(o);
     }
     if (!drop_list.empty()) {
-        std::vector<uint8_t> drop_slot(max_slot, 0);
-        for (const Object* o : drop_list) drop_slot[o->slot] = 1;
+        std::vector<const Object*> drop_by_slot(max_slot, nullptr);
+        std::unordered_set<const Object*> drop_overflow;
+        for (const Object* o : drop_list) {
+            if (drop_by_slot[o->slot] == nullptr || drop_by_slot[o->slot] == o) {
+                drop_by_slot[o->slot] = o;
+            } else {
+                drop_overflow.insert(o);
+            }
+        }
         g_loaded.erase(std::remove_if(g_loaded.begin(), g_loaded.end(),
-                                      [&](Object* o) { return o && o->slot < drop_slot.size() && drop_slot[o->slot] != 0; }),
+                                      [&](Object* o) {
+                                          if (!o) return false;
+                                          if (o->slot < drop_by_slot.size() && drop_by_slot[o->slot] == o) return true;
+                                          return !drop_overflow.empty() && drop_overflow.count(o) != 0;
+                                      }),
                        g_loaded.end());
     }
 }
