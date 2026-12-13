@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
@@ -228,22 +229,20 @@ void ear_clip(const Path& poly, std::vector<Tri>& tris, int& forced) {
         tris.push_back({idx[0], idx[1], idx[2]});
 }
 
-bool convex(const Path& poly, const std::vector<int>& ids) {
-    const size_t n = ids.size();
+bool convex(const Path& poly, const int* ids, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (cross(poly[size_t(ids[(i + n - 1) % n])], poly[size_t(ids[i])], poly[size_t(ids[(i + 1) % n])]) < -1e-9f)
             return false;
     return true;
 }
 
-// a (whose edge e is u->v) and b (whose edge f is v->u) joined across that edge: v ... u of a, then b's points
-// after u and before v.
-std::vector<int> join_across(const std::vector<int>& a, size_t e, const std::vector<int>& b, size_t f) {
-    std::vector<int> m;
-    m.reserve(a.size() + b.size() - 2);
-    for (size_t k = 0; k < a.size(); k++) m.push_back(a[(e + 1 + k) % a.size()]);  // v ... u
-    for (size_t k = 2; k < b.size(); k++) m.push_back(b[(f + k) % b.size()]);      // after u, before v
-    return m;
+// a (na points, whose edge e is u->v) and b (nb points, whose edge f is v->u) joined across that edge into m: v ... u
+// of a, then b's points after u and before v. Returns m's size.
+size_t join_across(const int* a, size_t na, size_t e, const int* b, size_t nb, size_t f, int* m) {
+    size_t n = 0;
+    for (size_t k = 0; k < na; k++) m[n++] = a[(e + 1 + k) % na];  // v ... u
+    for (size_t k = 2; k < nb; k++) m[n++] = b[(f + k) % nb];      // after u, before v
+    return n;
 }
 
 // Hertel-Mehlhorn: triangles sharing an edge merged while the result stays convex and small enough.
@@ -257,10 +256,23 @@ std::vector<int> join_across(const std::vector<int>& a, size_t e, const std::vec
 // too. With float tolerance a near-collinear vertex can flip that test, so in rare cases (~0.08% of fuzzed
 // outlines) the pieces or their order differ from rescanning every polygon after each merge; both are valid. The table of edge owners is made once and updated in place,
 // not rebuilt for each merge: EllipsePolygonCollider sets a 52-point ring every frame, 50 triangles and 21 merges.
-std::vector<std::vector<int>> merge_convex(const Path& poly, const std::vector<Tri>& tris, int max_vertices) {
-    std::vector<std::vector<int>> polys;
-    polys.reserve(tris.size());
-    for (const Tri& t : tris) polys.push_back({t[0], t[1], t[2]});
+// The merged polygons, in one buffer: polygon p's points are ids[p * stride ...], size[p] of them (0: merged away).
+struct Merged {
+    size_t stride = 0;
+    std::vector<int> ids;
+    std::vector<uint8_t> size;
+    const int* at(size_t p) const { return ids.data() + p * stride; }
+    int* at(size_t p) { return ids.data() + p * stride; }
+};
+
+void merge_convex(const Path& poly, const std::vector<Tri>& tris, int max_vertices, Merged& out) {
+    // A polygon never has more than max_vertices points (or 3, a triangle), and its size fits a byte below 256.
+    out.stride = size_t(std::clamp(max_vertices, 3, 255));
+    out.ids.assign(tris.size() * out.stride, 0);
+    out.size.assign(tris.size(), 3);
+    for (size_t p = 0; p < tris.size(); p++)
+        for (size_t k = 0; k < 3; k++) out.at(p)[k] = tris[p][k];
+    std::vector<int> joined(2 * out.stride);
 
     // One slot per edge of a polygon, by start point: start[u] .. start[u + 1] hold the edges from u, with the
     // polygon that has each (-1 once merged away). A merge makes no edge, so the table is sized once.
@@ -273,22 +285,18 @@ std::vector<std::vector<int>> merge_convex(const Path& poly, const std::vector<T
     std::vector<int> edge_to(edges), edge_owner(edges);
     {
         std::vector<int> fill(start.begin(), start.end() - 1);
-        for (size_t p = 0; p < polys.size(); p++)
+        for (size_t p = 0; p < tris.size(); p++)
             for (size_t e = 0; e < 3; e++) {
-                const int s = fill[size_t(polys[p][e])]++;
-                edge_to[size_t(s)] = polys[p][(e + 1) % 3];
+                const int s = fill[size_t(tris[p][e])]++;
+                edge_to[size_t(s)] = tris[p][(e + 1) % 3];
                 edge_owner[size_t(s)] = int(p);
             }
     }
-    // The last polygon with edge u->v (-1: none), and how many have it.
-    auto owner_of = [&](int u, int v, int* count) {
-        int best = -1, n = 0;
+    // The last polygon with edge u->v (-1: none).
+    auto owner_of = [&](int u, int v) {
+        int best = -1;
         for (int s = start[size_t(u)]; s < start[size_t(u) + 1]; s++)
-            if (edge_to[size_t(s)] == v && edge_owner[size_t(s)] >= 0) {
-                best = std::max(best, edge_owner[size_t(s)]);
-                n++;
-            }
-        if (count) *count = n;
+            if (edge_to[size_t(s)] == v && edge_owner[size_t(s)] >= 0) best = std::max(best, edge_owner[size_t(s)]);
         return best;
     };
     // Gives polygon `from`'s edge u->v to `to` (-1: drops it); true if another polygon has that edge too.
@@ -306,35 +314,38 @@ std::vector<std::vector<int>> merge_convex(const Path& poly, const std::vector<T
         return shared;
     };
 
-    for (size_t p = 0; p < polys.size(); p++) {
-        for (size_t e = 0; e < polys[p].size();) {
-            const std::vector<int>& a = polys[p];
-            const int u = a[e], v = a[(e + 1) % a.size()];
-            const int owner = owner_of(v, u, nullptr);
+    for (size_t p = 0; p < tris.size(); p++) {
+        for (size_t e = 0; e < out.size[p];) {
+            const int* a = out.at(p);
+            const size_t na = out.size[p];
+            const int u = a[e], v = a[(e + 1) % na];
+            const int owner = owner_of(v, u);
             if (owner < 0 || size_t(owner) == p) {
                 e++;
                 continue;
             }
             const size_t q = size_t(owner);
-            const std::vector<int>& b = polys[q];
-            if (a.size() + b.size() - 2 > size_t(max_vertices)) {
+            const int* b = out.at(q);
+            const size_t nb = out.size[q];
+            if (na + nb - 2 > size_t(max_vertices)) {
                 e++;
                 continue;
             }
-            size_t f = b.size();  // the last v->u in b, as the first form's table kept
-            for (size_t k = 0; k < b.size(); k++)
-                if (b[k] == v && b[(k + 1) % b.size()] == u) f = k;
-            std::vector<int> m = join_across(a, e, b, f);
-            if (!convex(poly, m)) {
+            size_t f = nb;  // the last v->u in b, as the first form's table kept
+            for (size_t k = 0; k < nb; k++)
+                if (b[k] == v && b[(k + 1) % nb] == u) f = k;
+            const size_t nm = join_across(a, na, e, b, nb, f, joined.data());
+            if (!convex(poly, joined.data(), nm)) {
                 e++;
                 continue;
             }
             bool restart = move_edge(u, v, int(p), -1);
             restart |= move_edge(v, u, int(q), -1);
-            for (size_t k = 0; k < b.size(); k++)
-                if (k != f) restart |= move_edge(b[k], b[(k + 1) % b.size()], int(q), int(p));
-            polys[p] = std::move(m);
-            polys[q].clear();
+            for (size_t k = 0; k < nb; k++)
+                if (k != f) restart |= move_edge(b[k], b[(k + 1) % nb], int(q), int(p));
+            std::copy(joined.data(), joined.data() + nm, out.at(p));
+            out.size[p] = uint8_t(nm);
+            out.size[q] = 0;
             e = 0;
             if (restart) {  // an edge's owner may now be another polygon: scan everything again
                 p = size_t(-1);
@@ -342,9 +353,36 @@ std::vector<std::vector<int>> merge_convex(const Path& poly, const std::vector<T
             }
         }
     }
-    polys.erase(std::remove_if(polys.begin(), polys.end(), [](const std::vector<int>& x) { return x.empty(); }),
-                polys.end());
-    return polys;
+}
+
+// convex_hull of pts[0 .. n), into out, with ps as scratch (both reused, so a caller in a loop allocates nothing).
+void convex_hull_into(const P* pts, size_t n, float weld, Path& ps, Path& out) {
+    ps.clear();
+    out.clear();
+    for (size_t j = 0; j < n; j++) {
+        const P v = pts[j];
+        bool unique = std::isfinite(v.x) && std::isfinite(v.y);
+        for (P u : ps)
+            if (dist2(u, v) < weld * weld) {
+                unique = false;
+                break;
+            }
+        if (unique) ps.push_back(v);
+    }
+    if (ps.size() < 3) return;
+    std::sort(ps.begin(), ps.end(), [](P a, P b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+    out.resize(2 * ps.size());
+    size_t k = 0;
+    for (size_t i = 0; i < ps.size(); i++) {
+        while (k >= 2 && cross(out[k - 2], out[k - 1], ps[i]) <= 0) k--;
+        out[k++] = ps[i];
+    }
+    for (size_t i = ps.size() - 1, t = k + 1; i > 0; i--) {
+        while (k >= t && cross(out[k - 2], out[k - 1], ps[i - 1]) <= 0) k--;
+        out[k++] = ps[i - 1];
+    }
+    out.resize(k > 0 ? k - 1 : 0);
+    if (out.size() < 3) out.clear();
 }
 
 }  // namespace
@@ -368,31 +406,9 @@ bool point_in_polygon(const Path& poly, P pt) {
 }
 
 Path convex_hull(const Path& pts, float weld) {
-    Path ps;
-    for (P v : pts) {
-        bool unique = std::isfinite(v.x) && std::isfinite(v.y);
-        for (P u : ps)
-            if (dist2(u, v) < weld * weld) {
-                unique = false;
-                break;
-            }
-        if (unique) ps.push_back(v);
-    }
-    if (ps.size() < 3) return {};
-    std::sort(ps.begin(), ps.end(), [](P a, P b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
-    Path h(2 * ps.size());
-    size_t k = 0;
-    for (size_t i = 0; i < ps.size(); i++) {
-        while (k >= 2 && cross(h[k - 2], h[k - 1], ps[i]) <= 0) k--;
-        h[k++] = ps[i];
-    }
-    for (size_t i = ps.size() - 1, t = k + 1; i > 0; i--) {
-        while (k >= t && cross(h[k - 2], h[k - 1], ps[i - 1]) <= 0) k--;
-        h[k++] = ps[i - 1];
-    }
-    h.resize(k > 0 ? k - 1 : 0);
-    if (h.size() < 3) return {};
-    return h;
+    Path ps, out;
+    convex_hull_into(pts.data(), pts.size(), weld, ps, out);
+    return out;
 }
 
 std::vector<Path> decompose(const std::vector<Path>& paths, int max_vertices, float weld, float min_area,
@@ -439,22 +455,26 @@ std::vector<Path> decompose(const std::vector<Path>& paths, int max_vertices, fl
     }
 
     std::vector<Path> out;
+    Merged merged;
+    Path piece, scratch, hull;  // reused for every piece
     for (size_t i = 0; i < n; i++) {
         if (depth[i] % 2 != 0) continue;
         const Path poly = holes_of[i].empty() ? loops[i] : merge_holes(loops[i], holes_of[i]);
         std::vector<Tri> tris;
+        tris.reserve(poly.size());
         ear_clip(poly, tris, st.forced_ears);
         st.triangles += int(tris.size());
-        for (const std::vector<int>& ids : merge_convex(poly, tris, max_vertices)) {
-            Path piece;
-            piece.reserve(ids.size());
-            for (int id : ids) piece.push_back(poly[size_t(id)]);
-            Path hull = convex_hull(piece, weld);
+        merge_convex(poly, tris, max_vertices, merged);
+        for (size_t p = 0; p < merged.size.size(); p++) {
+            if (merged.size[p] == 0) continue;
+            piece.clear();
+            for (size_t k = 0; k < merged.size[p]; k++) piece.push_back(poly[size_t(merged.at(p)[k])]);
+            convex_hull_into(piece.data(), piece.size(), weld, scratch, hull);
             if (hull.size() < 3 || signed_area(hull) < min_area || hull.size() > size_t(max_vertices)) {
                 st.dropped++;
                 continue;
             }
-            out.push_back(std::move(hull));
+            out.emplace_back(hull.begin(), hull.end());
         }
     }
     if (stats) *stats = st;
