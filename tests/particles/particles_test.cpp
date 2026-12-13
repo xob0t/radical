@@ -3241,6 +3241,36 @@ int main() {
                            particle_cull_stats().tested == 3u && particle_cull_stats().culled == 1u,
                        "sorted emitter with size_mod + size_speed + min/max size culls and draws in single prep pass");
 
+                // Compare the emitted vertices to an explicitly ordered, unsorted draw. Leave an
+                // offscreen particle between survivors so the prep indices differ from the input indices.
+                auto draw_order = [&](int mode) {
+                    pr_fc->sort_mode = mode;
+                    sync_nonempty(ps_fc);
+                    render::end_transient_ring_frame_for_test();
+                    dev.draws.clear();
+                    render::render_camera_scene(cam1);
+                    if (dev.draws.size() != 1 || dev.draws[0].index_count != 18u) return std::vector<uint8_t>{};
+                    return dev.draws[0].vert_bytes;
+                };
+                Particle a = make_p({-1, 0, 0}, 1);
+                Particle b = make_p({0, 0, 0}, 1);
+                Particle c = make_p({1, 0, 0}, 1);
+                Particle outside = make_p({30, 0, 0}, 1);
+                ps_fc->particles = {a, outside, b, c};
+                const auto tied = draw_order(0);
+                expect(!tied.empty() && draw_order(2) == tied, "equal particle ages preserve emission order");
+                c.lifetime = 4.0f;  // youngest comes last in the input
+                ps_fc->particles = {c, outside, a, b};
+                const auto youngest_first = draw_order(0);
+                expect(!youngest_first.empty() && draw_order(2) == youngest_first,
+                       "ascending particle ages preserve the order of ties");
+                ps_fc->particles = {a, outside, b, c};
+                expect(draw_order(2) == youngest_first, "late inversion sorts the entire visible particle range");
+                const auto oldest_first = draw_order(0);
+                ps_fc->particles = {c, outside, a, b};
+                expect(!oldest_first.empty() && oldest_first != youngest_first && draw_order(3) == oldest_first,
+                       "youngest-in-front sorts in reverse age order with stable ties");
+
                 pr_fc->sort_mode = 0;
                 pr_fc->min_particle_size = 0.0f;
                 pr_fc->max_particle_size = 0.0f;

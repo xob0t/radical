@@ -1285,8 +1285,13 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 g_keys[kept++] = {key, uint32_t(i)};
             }
         }
-        // The index breaks ties (kept is strictly monotonic with i), so std::sort is stable without a temp buffer.
-        if (kept > 1) std::sort(g_keys.data(), g_keys.data() + kept);
+        // Both paths append strictly increasing indices, so ties are already in draw order.
+        // Equal-age bursts are common. Fall back to the full sort on the first inversion or NaN.
+        for (size_t i = 1; i < kept; ++i) {
+            if (g_keys[i - 1].first <= g_keys[i].first) continue;
+            std::sort(g_keys.data(), g_keys.data() + kept);
+            break;
+        }
         loop_count = kept;
         if (loop_count == 0) {
             if (cull_tested) {
