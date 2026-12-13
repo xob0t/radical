@@ -583,7 +583,11 @@ inline uint64_t next_canvas_mesh_version() {
     return g_canvas_mesh_version.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+int g_canvas_cache_override = -1;
+CanvasCacheStats g_canvas_cache_stats{};
+
 bool canvas_cache_enabled() {
+    if (g_canvas_cache_override >= 0) return g_canvas_cache_override != 0;
     static int on = -1;
     if (on < 0) {
         on = env_switch("RADICAL_CANVAS_CACHE", true);
@@ -698,9 +702,14 @@ struct CanvasDrawCache {
         bool enabled = true;
         bool ignore_parent_groups = false;
     };
-    // Compact hot validation entry for each active transform in pre-order DFS.
-    struct WatchedTransform {
+    // Compact 16-byte hot validation entry for each active transform in pre-order DFS.
+    // Unchanged transforms hit a single transform_version compare without touching cold TRS/Rect bits.
+    struct WatchedTransformHot {
         Transform* t = nullptr;
+        uint64_t transform_version = 0;
+    };
+    // Parallel cold payload (indexed identically to transforms), touched only on build or when dirty.
+    struct TransformNodeData {
         uint32_t child_count = 0;
         uint32_t subtree_end = 0;
         int32_t parent_idx = -1;
@@ -708,15 +717,30 @@ struct CanvasDrawCache {
         uint8_t has_unlinked_cr = 0;
         uint32_t trs_bits[10]{};
         uint32_t rt_bits[10]{};
-    };
-    // Parallel cold payload (indexed identically to transforms), touched only on build or in-place update.
-    struct TransformNodeData {
         Matrix4 node_to_canvas = Matrix4::identity();
         Rect node_rect{0, 0, 0, 0};
         int32_t single_draw_idx = -1;
         int32_t pop_draw_idx = -1;
         int32_t merged_draw_idx = -1;
         int32_t merged_item_idx = -1;
+    };
+    // Compact validation entry for CanvasRenderers that emitted no draw during build because they were
+    // empty, culled, or transparent-culled. Avoids watching their Transform subtrees and avoids chasing
+    // Texture/Material/Mesh state unless their skip condition stops holding.
+    struct SkippedRenderer {
+        enum class Reason : uint8_t {
+            Culled,           // cr->cull == true
+            NoData,           // cr->data() == nullptr
+            EmptyMeshOrMat,   // d != nullptr && (mesh_data.empty() || materials.empty())
+            ParentAlphaZero,  // cr->cull_transparent_mesh && parent_alpha <= 0
+            SelfAlphaZero,    // cr->cull_transparent_mesh && cr->color.a <= 0
+        };
+        CanvasRenderer* cr = nullptr;
+        const CanvasRenderer::Data* data_ptr = nullptr;
+        uint64_t mesh_version = 0;
+        uint32_t mat_count = 0;
+        int32_t depth = 0;
+        Reason reason = Reason::NoData;
     };
     // Cold per-renderer data allocated only for renderers with clipping, multiple materials, pop mats, or secondary textures.
     struct ColdRendererData {
@@ -850,6 +874,8 @@ struct CanvasDrawCache {
     uint64_t structure_gen = 0;
     uint64_t root_structure_gen = 0;
     uint64_t global_kw_gen = 0;
+    uint64_t transform_gen = 0;
+    uint64_t tex_state_gen = 0;
     bool batching_on = true;
     bool is_overlay = false;
     bool valid = false;
@@ -876,8 +902,9 @@ struct CanvasDrawCache {
 
     std::vector<WatchedSubCanvas> sub_canvases;
     std::vector<WatchedGroup> groups;
-    std::vector<WatchedTransform> transforms;
+    std::vector<WatchedTransformHot> transforms;
     std::vector<TransformNodeData> xform_nodes;
+    std::vector<SkippedRenderer> skipped_renderers;
     std::vector<WatchedRenderer> renderers;
     std::vector<ColdRendererData> cold_renderers;
     std::vector<WatchedMaterial> materials;
@@ -976,6 +1003,7 @@ void CanvasDrawCache::clear() {
     groups.clear();
     transforms.clear();
     xform_nodes.clear();
+    skipped_renderers.clear();
     renderers.clear();
     cold_renderers.clear();
     materials.clear();
@@ -2077,7 +2105,7 @@ void link_updatable_draws(CanvasDrawCache& cache) {
                     cache.xform_nodes[ti].merged_draw_idx = wr.merged_draw_idx;
                     cache.xform_nodes[ti].merged_item_idx = wr.merged_item_idx;
                 } else if (wr.flags & CanvasDrawCache::WatchedRenderer::kEmittedDraw) {
-                    wt.has_unlinked_cr = 1;
+                    cache.xform_nodes[ti].has_unlinked_cr = 1;
                 }
                 break;
             }
@@ -2114,63 +2142,120 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         }
     }
 
+    // Fast-check renderers that produced no draw at build time (empty, culled, or transparent-culled).
+    using SR = CanvasDrawCache::SkippedRenderer;
+    for (const auto& sr : cache.skipped_renderers) {
+        CanvasRenderer* cr = sr.cr;
+        if (__builtin_expect(!cr || cr->is_destroyed(), 0)) return false;
+        if (cr->relative_depth != sr.depth || cr->absolute_depth != sr.depth) {
+            cr->relative_depth = sr.depth;
+            cr->absolute_depth = sr.depth;
+        }
+        switch (sr.reason) {
+            case SR::Reason::Culled:
+                if (!cr->cull) return false;
+                break;
+            case SR::Reason::NoData:
+                if (cr->data() != nullptr) return false;
+                break;
+            case SR::Reason::EmptyMeshOrMat: {
+                const CanvasRenderer::Data* d = cr->data();
+                if (d != sr.data_ptr || d->mesh_version != sr.mesh_version ||
+                    d->materials.size() != sr.mat_count) {
+                    return false;
+                }
+                break;
+            }
+            case SR::Reason::ParentAlphaZero:
+                if (!cr->cull_transparent_mesh || !(cr->color.a * 0.0f <= 0.0f)) return false;
+                break;
+            case SR::Reason::SelfAlphaZero:
+                if (!cr->cull_transparent_mesh || !(cr->color.a <= 0.0f)) return false;
+                break;
+        }
+    }
+
     bool mutated = false;
     std::vector<const CanvasRenderer*> mutated_geom_crs;
 
-    uint32_t dirty_until = 0;
+    const uint64_t cur_tgen = transform_change_generation();
     const size_t xform_n = cache.transforms.size();
-    for (size_t ti = 0; ti < xform_n; ++ti) {
-        auto& wt = cache.transforms[ti];
-        const Transform* t = wt.t;
-        if (!t || t->is_destroyed() || t->children.size() != wt.child_count) return false;
-        bool changed = !trs_bits_equal(t, wt.trs_bits);
-        if (wt.is_rect) {
-            if (t->class_id != ClassID::RectTransform) return false;
-            const auto* rt = static_cast<const RectTransform*>(t);
-            if (!changed && !rt_bits_equal(rt, wt.rt_bits)) changed = true;
-        }
-        if (changed || uint32_t(ti) < dirty_until) {
-            // Recompute this node (and propagate across its pre-order subtree via dirty_until) in place.
-            if (wt.has_unlinked_cr) return false;
-            const Matrix4& p_mat =
-                (wt.parent_idx < 0) ? cache.start_to_canvas : cache.xform_nodes[size_t(wt.parent_idx)].node_to_canvas;
-            const Rect& p_rect =
-                (wt.parent_idx < 0) ? cache.start_rect : cache.xform_nodes[size_t(wt.parent_idx)].node_rect;
-            const bool p_is_rt =
-                (wt.parent_idx < 0) ? cache.start_is_rt : (cache.transforms[size_t(wt.parent_idx)].is_rect != 0);
-            bool node_is_rt = false;
-            Rect node_rect{0.0f, 0.0f, 0.0f, 0.0f};
-            const Vector3 child_lp = child_local_pos_and_rect(t, p_is_rt, p_rect, node_is_rt, node_rect);
-            const Matrix4 m = compose_local_affine_with_pos(p_mat, child_lp, t->local_rotation, t->local_scale);
-            auto& nd = cache.xform_nodes[ti];
-            nd.node_to_canvas = m;
-            nd.node_rect = node_rect;
-            if (nd.single_draw_idx >= 0) {
-                auto& cmd = cache.draws[size_t(nd.single_draw_idx)];
-                cmd.single_to_canvas = m;
-                cmd.single_gpu_synced = false;
-                if (nd.pop_draw_idx >= 0) {
-                    auto& pop_cmd = cache.draws[size_t(nd.pop_draw_idx)];
-                    pop_cmd.single_to_canvas = m;
-                    pop_cmd.single_gpu_synced = false;
+    if (xform_n > 0) {
+        if (cache.transform_gen == cur_tgen) {
+            g_canvas_cache_stats.xform_gen_skips++;
+        } else {
+            uint32_t dirty_until = 0;
+            for (size_t ti = 0; ti < xform_n; ++ti) {
+                auto& wt = cache.transforms[ti];
+                const Transform* t = wt.t;
+                if (__builtin_expect(!t || t->is_destroyed(), 0)) return false;
+                const bool in_dirty_subtree = uint32_t(ti) < dirty_until;
+                const uint64_t cur_ver = t->transform_version;
+                if (__builtin_expect(!in_dirty_subtree && cur_ver == wt.transform_version, 1)) {
+                    g_canvas_cache_stats.xform_version_skips++;
+                    continue;
                 }
-                mutated = true;
-                if (cache.has_reordered_draws && cmd.single_cr) mutated_geom_crs.push_back(cmd.single_cr);
-            } else if (nd.merged_draw_idx >= 0) {
-                auto& cmd = cache.draws[size_t(nd.merged_draw_idx)];
-                auto& mi = cmd.merged_items[size_t(nd.merged_item_idx)];
-                mi.to_canvas = m;
-                cmd.merged_dirty = true;
-                mutated = true;
-                if (cache.has_reordered_draws && mi.cr) mutated_geom_crs.push_back(mi.cr);
-            }
-            if (changed) {
-                pack_trs_bits(t, wt.trs_bits);
-                if (wt.is_rect) pack_rt_bits(static_cast<const RectTransform*>(t), wt.rt_bits);
-                if (wt.subtree_end > dirty_until) dirty_until = wt.subtree_end;
+                auto& nd = cache.xform_nodes[ti];
+                if (t->children.size() != nd.child_count) return false;
+                bool changed = false;
+                if (cur_ver != wt.transform_version) {
+                    changed = !trs_bits_equal(t, nd.trs_bits);
+                    if (nd.is_rect) {
+                        if (t->class_id != ClassID::RectTransform) return false;
+                        const auto* rt = static_cast<const RectTransform*>(t);
+                        if (!changed && !rt_bits_equal(rt, nd.rt_bits)) changed = true;
+                    }
+                    wt.transform_version = cur_ver;
+                }
+                if (changed || in_dirty_subtree) {
+                    // Recompute this node (and propagate across its pre-order subtree via dirty_until) in place.
+                    if (nd.has_unlinked_cr) return false;
+                    const Matrix4& p_mat = (nd.parent_idx < 0)
+                                               ? cache.start_to_canvas
+                                               : cache.xform_nodes[size_t(nd.parent_idx)].node_to_canvas;
+                    const Rect& p_rect = (nd.parent_idx < 0)
+                                             ? cache.start_rect
+                                             : cache.xform_nodes[size_t(nd.parent_idx)].node_rect;
+                    const bool p_is_rt = (nd.parent_idx < 0)
+                                             ? cache.start_is_rt
+                                             : (cache.xform_nodes[size_t(nd.parent_idx)].is_rect != 0);
+                    bool node_is_rt = false;
+                    Rect node_rect{0.0f, 0.0f, 0.0f, 0.0f};
+                    const Vector3 child_lp = child_local_pos_and_rect(t, p_is_rt, p_rect, node_is_rt, node_rect);
+                    const Matrix4 m = compose_local_affine_with_pos(p_mat, child_lp, t->local_rotation, t->local_scale);
+                    nd.node_to_canvas = m;
+                    nd.node_rect = node_rect;
+                    if (nd.single_draw_idx >= 0) {
+                        auto& cmd = cache.draws[size_t(nd.single_draw_idx)];
+                        cmd.single_to_canvas = m;
+                        cmd.single_gpu_synced = false;
+                        if (nd.pop_draw_idx >= 0) {
+                            auto& pop_cmd = cache.draws[size_t(nd.pop_draw_idx)];
+                            pop_cmd.single_to_canvas = m;
+                            pop_cmd.single_gpu_synced = false;
+                        }
+                        mutated = true;
+                        if (cache.has_reordered_draws && cmd.single_cr) mutated_geom_crs.push_back(cmd.single_cr);
+                    } else if (nd.merged_draw_idx >= 0) {
+                        auto& cmd = cache.draws[size_t(nd.merged_draw_idx)];
+                        auto& mi = cmd.merged_items[size_t(nd.merged_item_idx)];
+                        mi.to_canvas = m;
+                        cmd.merged_dirty = true;
+                        mutated = true;
+                        if (cache.has_reordered_draws && mi.cr) mutated_geom_crs.push_back(mi.cr);
+                    }
+                    if (changed) {
+                        pack_trs_bits(t, nd.trs_bits);
+                        if (nd.is_rect) pack_rt_bits(static_cast<const RectTransform*>(t), nd.rt_bits);
+                        if (nd.subtree_end > dirty_until) dirty_until = nd.subtree_end;
+                    }
+                }
             }
         }
     }
+
+    const uint64_t cur_tex_gen = texture_state_generation();
+    const bool check_tex_state = (cache.tex_state_gen != cur_tex_gen);
 
     using WR = CanvasDrawCache::WatchedRenderer;
     for (auto& wr : cache.renderers) {
@@ -2210,14 +2295,16 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         if (d != wr.data_ptr) return false;
         if (d) {
             if (d->texture != wr.texture || d->alpha_texture != wr.alpha_texture) return false;
-            if (wr.texture) {
-                if (wr.texture->is_destroyed()) return false;
-                if ((wr.flags & WR::kTexIs2D) &&
-                    static_cast<const Texture2D*>(wr.texture)->texture_format != wr.tex_format) {
-                    return false;
+            if (check_tex_state) {
+                if (wr.texture) {
+                    if (wr.texture->is_destroyed()) return false;
+                    if ((wr.flags & WR::kTexIs2D) &&
+                        static_cast<const Texture2D*>(wr.texture)->texture_format != wr.tex_format) {
+                        return false;
+                    }
                 }
+                if (wr.alpha_texture && wr.alpha_texture->is_destroyed()) return false;
             }
-            if (wr.alpha_texture && wr.alpha_texture->is_destroyed()) return false;
             if (d->materials.size() != wr.mat_count) return false;
             if (wr.mat_count > 0 && d->materials[0] != wr.mat0) return false;
             if (wr.cold_idx < 0) {
@@ -2349,13 +2436,15 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
                     if (cur_st != wm.stencil_op) return false;
                 }
                 wm.mat_props_ver = pver;
-            } else if (wm.check_main_tex && wm.main_tex &&
+            } else if (check_tex_state && wm.check_main_tex && wm.main_tex &&
                        (wm.main_tex->is_destroyed() || texture_format_key(wm.main_tex) != wm.main_tex_format)) {
                 return false;
             }
         }
     }
 
+    cache.transform_gen = cur_tgen;
+    cache.tex_state_gen = cur_tex_gen;
     if (mutated) {
         cache.build_serial = ++g_canvas_build_serial;
         if (out_mutated) *out_mutated = true;
@@ -2598,6 +2687,10 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
 
 void replay_canvas_cache(CanvasDrawCache& cache, const Matrix4& canvas_to_world) {
     cache.stable_frames++;
+    if (cache.draws.empty()) {
+        g_canvas_cache_stats.empty_fast_skips++;
+        return;
+    }
     replay_cached_draw_list(cache.draws, &cache.shared_raw_vbs, cache.mask_count, cache.last_env_key,
                             cache.last_replay_c2w, cache.last_replay_c2w_valid, canvas_to_world);
 }
@@ -2989,11 +3082,16 @@ bool draw_canvas_renderer(CanvasRenderer* cr, const Matrix4& to_canvas, const Ma
     return drew;
 }
 
-bool walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& canvas_to_world,
-                      const Matrix4& node_to_canvas, bool node_is_rt, const Rect& node_rect, float parent_alpha,
-                      bool is_root_node, int32_t parent_xform_idx, int32_t& depth_counter, CanvasBatch& batch,
-                      CanvasDrawCache* cache, bool* any_upload_failed = nullptr) {
-    if (!go || go->is_destroyed() || !go->active_self()) return false;
+struct WalkResult {
+    bool needs_xform = false;
+    bool needs_group = false;
+};
+
+WalkResult walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& canvas_to_world,
+                            const Matrix4& node_to_canvas, bool node_is_rt, const Rect& node_rect, float parent_alpha,
+                            bool is_root_node, int32_t parent_xform_idx, int32_t& depth_counter, CanvasBatch& batch,
+                            CanvasDrawCache* cache, bool* any_upload_failed = nullptr) {
+    if (!go || go->is_destroyed() || !go->active_self()) return {};
     if (cache) go->mark_ui_observed();
 
     // Single-pass scan of go->components for nested Canvas, CanvasGroup, and CanvasRenderer.
@@ -3009,7 +3107,7 @@ bool walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
                 // Disabled nested Canvas stops rendering its subtree; overrideSorting Canvas draws in its own batch.
                 if (!sub->enabled || sub->override_sorting) {
                     if (cache) cache->groups.resize(group_mark);
-                    return false;
+                    return {};
                 }
                 // Parent canvas is now rendering this nested Canvas's subtree: clear any stale cache
                 // left from an earlier overrideSorting=true period so its depths and GPU spans reset.
@@ -3032,42 +3130,91 @@ bool walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
     int32_t my_xform_idx = parent_xform_idx;
     if (cache && t && !is_root_node) {
         my_xform_idx = int32_t(xform_mark);
-        CanvasDrawCache::WatchedTransform wt;
+        CanvasDrawCache::WatchedTransformHot wt;
         wt.t = t;
-        wt.child_count = uint32_t(t->children.size());
-        wt.parent_idx = parent_xform_idx;
-        wt.is_rect = (t->class_id == ClassID::RectTransform) ? 1u : 0u;
-        pack_trs_bits(t, wt.trs_bits);
-        if (wt.is_rect) pack_rt_bits(static_cast<const RectTransform*>(t), wt.rt_bits);
+        wt.transform_version = t->transform_version;
         cache->transforms.push_back(wt);
         CanvasDrawCache::TransformNodeData nd;
+        nd.child_count = uint32_t(t->children.size());
+        nd.parent_idx = parent_xform_idx;
+        nd.is_rect = (t->class_id == ClassID::RectTransform) ? 1u : 0u;
+        pack_trs_bits(t, nd.trs_bits);
+        if (nd.is_rect) pack_rt_bits(static_cast<const RectTransform*>(t), nd.rt_bits);
         nd.node_to_canvas = node_to_canvas;
         nd.node_rect = node_rect;
         cache->xform_nodes.push_back(nd);
     }
 
-    bool subtree_has_cr = false;
+    WalkResult res{};
     bool pushed = false;
     int32_t mask_id = -1;
     if (cr && t) {
-        subtree_has_cr = true;
         const int32_t cr_depth = depth_counter++;
         cr->relative_depth = cr_depth;
         cr->absolute_depth = cr_depth;
-        size_t wr_idx = SIZE_MAX;
-        if (cache) wr_idx = record_watched_renderer(*cache, cr, local_alpha, cr_depth);
-        size_t push_draw_begin = cache ? cache->draws.size() : 0;
-        pushed = draw_canvas_renderer(cr, node_to_canvas, canvas_to_world, local_alpha, false, &batch, cache,
-                                      cache ? &push_draw_begin : nullptr, any_upload_failed);
-        if (cache && pushed && wr_idx != SIZE_MAX) {
-            cache->renderers[wr_idx].flags |= CanvasDrawCache::WatchedRenderer::kEmittedDraw;
+        // Classify renderers that cannot emit any draw so we avoid watching their Transform subtrees
+        // and avoid chasing Texture/Material/Mesh state on every frame while still invalidating the
+        // moment their skip condition stops holding (cull, data, mesh/material, CanvasGroup/color alpha).
+        const CanvasRenderer::Data* d = cr->data();
+        bool fast_skipped = false;
+        if (cr->cull) {
+            if (cache) {
+                cache->skipped_renderers.push_back(
+                    {cr, nullptr, 0, 0, cr_depth, CanvasDrawCache::SkippedRenderer::Reason::Culled});
+                g_canvas_cache_stats.skipped_renderers_watched++;
+            }
+            fast_skipped = true;
+        } else if (!d) {
+            if (cache) {
+                cache->skipped_renderers.push_back(
+                    {cr, nullptr, 0, 0, cr_depth, CanvasDrawCache::SkippedRenderer::Reason::NoData});
+                g_canvas_cache_stats.skipped_renderers_watched++;
+            }
+            fast_skipped = true;
+        } else if (d->mesh_data.empty() || d->materials.empty()) {
+            if (cache) {
+                cache->skipped_renderers.push_back(
+                    {cr, d, d->mesh_version, uint32_t(d->materials.size()), cr_depth,
+                     CanvasDrawCache::SkippedRenderer::Reason::EmptyMeshOrMat});
+                g_canvas_cache_stats.skipped_renderers_watched++;
+            }
+            fast_skipped = true;
+        } else if (cr->cull_transparent_mesh && local_alpha <= 0.0f && (cr->color.a * local_alpha <= 0.0f)) {
+            res.needs_group = true;
+            if (cache) {
+                cache->skipped_renderers.push_back(
+                    {cr, nullptr, 0, 0, cr_depth, CanvasDrawCache::SkippedRenderer::Reason::ParentAlphaZero});
+                g_canvas_cache_stats.skipped_renderers_watched++;
+            }
+            fast_skipped = true;
+        } else if (cr->cull_transparent_mesh && cr->color.a <= 0.0f && (cr->color.a * local_alpha <= 0.0f)) {
+            res.needs_group = true;
+            if (cache) {
+                cache->skipped_renderers.push_back(
+                    {cr, nullptr, 0, 0, cr_depth, CanvasDrawCache::SkippedRenderer::Reason::SelfAlphaZero});
+                g_canvas_cache_stats.skipped_renderers_watched++;
+            }
+            fast_skipped = true;
         }
-        if (cache && pushed && cr->has_pop_instruction && cr->data() && !cr->data()->pop_materials.empty() &&
-            cache->draws.size() > push_draw_begin) {
-            mask_id = int32_t(cache->mask_count++);
-            for (size_t i = push_draw_begin; i < cache->draws.size(); ++i) {
-                cache->draws[i].mask_id = mask_id;
-                cache->draws[i].is_mask_pop = false;
+
+        if (!fast_skipped) {
+            res.needs_group = true;
+            size_t wr_idx = SIZE_MAX;
+            if (cache) wr_idx = record_watched_renderer(*cache, cr, local_alpha, cr_depth);
+            size_t push_draw_begin = cache ? cache->draws.size() : 0;
+            pushed = draw_canvas_renderer(cr, node_to_canvas, canvas_to_world, local_alpha, false, &batch, cache,
+                                          cache ? &push_draw_begin : nullptr, any_upload_failed);
+            if (pushed) res.needs_xform = true;
+            if (cache && pushed && wr_idx != SIZE_MAX) {
+                cache->renderers[wr_idx].flags |= CanvasDrawCache::WatchedRenderer::kEmittedDraw;
+            }
+            if (cache && pushed && cr->has_pop_instruction && cr->data() && !cr->data()->pop_materials.empty() &&
+                cache->draws.size() > push_draw_begin) {
+                mask_id = int32_t(cache->mask_count++);
+                for (size_t i = push_draw_begin; i < cache->draws.size(); ++i) {
+                    cache->draws[i].mask_id = mask_id;
+                    cache->draws[i].is_mask_pop = false;
+                }
             }
         }
     }
@@ -3085,11 +3232,12 @@ bool walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
             const Vector3 child_lp = child_local_pos_and_rect(ch, node_is_rt, node_rect, child_is_rt, child_rect);
             const Matrix4 child_to_canvas =
                 compose_local_affine_with_pos(node_to_canvas, child_lp, ch->local_rotation, ch->local_scale);
-            if (walk_canvas_node(ch->game_object, drawing_canvas, canvas_to_world, child_to_canvas, child_is_rt,
+            const WalkResult child_res =
+                walk_canvas_node(ch->game_object, drawing_canvas, canvas_to_world, child_to_canvas, child_is_rt,
                                  child_rect, local_alpha, false, my_xform_idx, depth_counter, batch, cache,
-                                 any_upload_failed)) {
-                subtree_has_cr = true;
-            }
+                                 any_upload_failed);
+            res.needs_xform |= child_res.needs_xform;
+            res.needs_group |= child_res.needs_group;
         }
     }
 
@@ -3107,18 +3255,21 @@ bool walk_canvas_node(GameObject* go, Canvas* drawing_canvas, const Matrix4& can
         }
     }
 
-    // Prune watched transforms and groups on active branches with no CanvasRenderer descendants;
-    // structural hooks (kObserverUi) still invalidate if a renderer is added or an inactive child activates.
+    // Prune watched transforms on active branches with no drawing CanvasRenderer descendants, and prune
+    // CanvasGroups on branches with no alpha-sensitive CanvasRenderer descendants. Structural hooks
+    // (kObserverUi) and SkippedRenderer entries still invalidate on any activation, enable, or alpha change.
     if (cache) {
-        if (!subtree_has_cr) {
+        if (!res.needs_xform) {
             cache->transforms.resize(xform_mark);
             cache->xform_nodes.resize(xform_mark);
-            cache->groups.resize(group_mark);
         } else if (t && !is_root_node) {
-            cache->transforms[xform_mark].subtree_end = uint32_t(cache->transforms.size());
+            cache->xform_nodes[xform_mark].subtree_end = uint32_t(cache->transforms.size());
+        }
+        if (!res.needs_group) {
+            cache->groups.resize(group_mark);
         }
     }
-    return subtree_has_cr;
+    return res;
 }
 
 // --- Serialized factories & component makers -----------------------------------------------
@@ -3429,50 +3580,34 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
 
     // Fast no-op skip: prepare_canvases() drives every root canvas 3 times per frame, and >98%
     // of calls see identical inputs, RectTransform state, and ancestor/camera transforms.
-    auto chain_unchanged = [](Transform* start, const Canvas::DrivenAncestor* chain, int8_t depth) -> bool {
-        if (depth < 0) return false;
-        Transform* p = start;
-        for (int8_t i = 0; i < depth; ++i) {
-            if (!p || p != chain[i].t || p->is_destroyed() || !trs_bits_equal(p, chain[i].trs_bits)) return false;
-            const bool is_rt = (p->class_id == ClassID::RectTransform);
-            if (is_rt != chain[i].is_rt) return false;
-            if (is_rt && !rt_bits_equal(static_cast<const RectTransform*>(p), chain[i].rt_bits)) return false;
-            p = p->parent;
-        }
-        return p == nullptr;
-    };
-
+    const uint64_t cur_tgen = transform_change_generation();
+    const float cam_lens = cam ? (cam->orthographic ? cam->orthographic_size : cam->field_of_view) : 0.0f;
     if (c->driven_valid && c->driven_rt == rt && c->driven_parent == rt->parent && c->driven_cam == cam &&
         c->driven_sf == sf && c->driven_pr.x == pr.x && c->driven_pr.y == pr.y && c->driven_pr.width == pr.width &&
-        c->driven_pr.height == pr.height && rt->anchor_min.x == 0.0f && rt->anchor_min.y == 0.0f &&
-        rt->anchor_max.x == 0.0f && rt->anchor_max.y == 0.0f && rt->pivot.x == 0.5f && rt->pivot.y == 0.5f &&
-        rt->size_delta.x == c->last_driven_w && rt->size_delta.y == c->last_driven_h) {
-        if (!cam && !rt->parent) {
-            const float px = pr.x + pr.width * 0.5f;
-            const float py = pr.y + pr.height * 0.5f;
-            if (rt->local_position.x == px && rt->local_position.y == py && rt->local_position.z == 0.0f &&
-                rt->anchored_position.x == px && rt->anchored_position.y == py && rt->local_rotation.x == 0.0f &&
-                rt->local_rotation.y == 0.0f && rt->local_rotation.z == 0.0f && rt->local_rotation.w == 1.0f &&
-                rt->local_scale.x == sf && rt->local_scale.y == sf && rt->local_scale.z == sf) {
-                return;
+        c->driven_pr.height == pr.height &&
+        (!cam || (c->driven_plane_distance == c->plane_distance && c->driven_cam_ortho == cam->orthographic &&
+                  c->driven_cam_lens == cam_lens))) {
+        if (c->driven_global_t_gen == cur_tgen) {
+            g_canvas_cache_stats.rect_drive_fast_skips++;
+            return;
+        }
+        auto chain_unchanged = [](Transform* start, const Canvas::DrivenAncestor* chain, int8_t depth) -> bool {
+            if (depth < 0) return false;
+            Transform* p = start;
+            for (int8_t i = 0; i < depth; ++i) {
+                if (!p || p != chain[i].t || p->is_destroyed() || p->transform_version != chain[i].transform_version)
+                    return false;
+                p = p->parent;
             }
-        } else if (!cam && rt->parent) {
-            if (trs_bits_equal(rt, c->driven_rt_trs) && rt_bits_equal(rt, c->driven_rt_bits) &&
-                chain_unchanged(rt->parent, c->driven_parent_chain, c->driven_parent_depth)) {
-                return;
-            }
-        } else if (cam) {
-            const float cam_lens = cam->orthographic ? cam->orthographic_size : cam->field_of_view;
-            if (c->driven_plane_distance == c->plane_distance && c->driven_cam_ortho == cam->orthographic &&
-                c->driven_cam_lens == cam_lens && trs_bits_equal(rt, c->driven_rt_trs) &&
-                rt_bits_equal(rt, c->driven_rt_bits)) {
-                Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr;
-                if (c->driven_parent_depth >= 0 && c->driven_cam_depth >= 0 &&
-                    chain_unchanged(rt->parent, c->driven_parent_chain, c->driven_parent_depth) &&
-                    chain_unchanged(ct, c->driven_cam_chain, c->driven_cam_depth)) {
-                    return;
-                }
-            }
+            return p == nullptr;
+        };
+        if (rt->transform_version == c->driven_rt_ver &&
+            (!rt->parent || chain_unchanged(rt->parent, c->driven_parent_chain, c->driven_parent_depth)) &&
+            (!cam || chain_unchanged(cam->game_object ? cam->game_object->transform() : nullptr, c->driven_cam_chain,
+                                     c->driven_cam_depth))) {
+            c->driven_global_t_gen = cur_tgen;
+            g_canvas_cache_stats.rect_drive_fast_skips++;
+            return;
         }
     }
 
@@ -3552,9 +3687,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
         for (Transform* p = start; p; p = p->parent) {
             if (p->is_destroyed() || n >= Canvas::kMaxDrivenAncestors) return -1;
             chain[n].t = p;
-            pack_trs_bits(p, chain[n].trs_bits);
-            chain[n].is_rt = (p->class_id == ClassID::RectTransform);
-            if (chain[n].is_rt) pack_rt_bits(static_cast<const RectTransform*>(p), chain[n].rt_bits);
+            chain[n].transform_version = p->transform_version;
             ++n;
         }
         return n;
@@ -3570,9 +3703,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
     c->driven_sf = sf;
     c->driven_plane_distance = c->plane_distance;
     c->driven_cam_ortho = cam ? cam->orthographic : false;
-    c->driven_cam_lens = cam ? (cam->orthographic ? cam->orthographic_size : cam->field_of_view) : 0.0f;
-    pack_trs_bits(rt, c->driven_rt_trs);
-    pack_rt_bits(rt, c->driven_rt_bits);
+    c->driven_cam_lens = cam_lens;
     c->driven_parent_depth = capture_chain(rt->parent, c->driven_parent_chain);
     Transform* ct = (cam && cam->game_object) ? cam->game_object->transform() : nullptr;
     c->driven_cam_depth = cam ? capture_chain(ct, c->driven_cam_chain) : 0;
@@ -3885,31 +4016,32 @@ void prepare_canvases() {
         if (gfx::Device* dev = gfx::existing_device()) dev->backbuffer_size(bw, bh);
         return {0.0f, 0.0f, float(bw), float(bh)};
     };
-    auto active = cached_active_canvases();
+    auto drive_root_canvases = [&](bool notify_dims) {
+        auto active = cached_active_canvases();
+        if (active->empty()) return;
+        const Rect screen_rect = current_screen_rect();
+        for (Canvas* c : *active) {
+            if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
+                update_canvas_rect_transform(c, notify_dims, &screen_rect);
+            }
+        }
+    };
 
     // 1. Drive root Canvas RectTransforms before CanvasScaler runs so pixelRect/rect are valid.
-    Rect screen_rect = current_screen_rect();
-    for (Canvas* c : *active)
-        if (live_active_canvas(c) && c->is_root_canvas()) update_canvas_rect_transform(c, true, &screen_rect);
+    drive_root_canvases(true);
 
     // 2. CanvasScaler.Handle runs on preWillRenderCanvases and sets scaleFactor.
     invoke_canvas_static_event(0, "SendPreWillRenderCanvases", "preWillRenderCanvases",
                                "Canvas.SendPreWillRenderCanvases");
 
     // 3. Re-drive root Canvas RectTransforms with the new scaleFactor before Layout/Graphic rebuild!
-    active = cached_active_canvases();
-    screen_rect = current_screen_rect();
-    for (Canvas* c : *active)
-        if (live_active_canvas(c) && c->is_root_canvas()) update_canvas_rect_transform(c, true, &screen_rect);
+    drive_root_canvases(true);
 
     // 4. CanvasUpdateRegistry.PerformUpdate rebuilds layouts, UI.Image/RawImage, and TextMeshProUGUI!
     invoke_canvas_static_event(1, "SendWillRenderCanvases", "willRenderCanvases", "Canvas.SendWillRenderCanvases");
 
     // 5. Final refresh in case a callback changed camera/scaleFactor.
-    active = cached_active_canvases();
-    screen_rect = current_screen_rect();
-    for (Canvas* c : *active)
-        if (live_active_canvas(c) && c->is_root_canvas()) update_canvas_rect_transform(c, false, &screen_rect);
+    drive_root_canvases(false);
 }
 
 bool has_active_canvases() {
@@ -3931,9 +4063,11 @@ void canvases_for_camera(Camera* cam, std::vector<Canvas*>& out) {
     const auto active = cached_active_canvases();
     if (active->empty()) return;
     for (Canvas* c : *active) {
-        if (!live_active_canvas(c)) continue;
+        if (!c || c->is_destroyed() || c->persistent_asset || !c->enabled) continue;
         GameObject* go = c->game_object;
+        if (!go || go->is_destroyed() || go->persistent_asset) continue;
         if (!((mask >> (go->layer & 31)) & 1u)) continue;
+        if (!player::active_in_hierarchy(go)) continue;
         Canvas* root = c->root_canvas();
         if (!root) continue;
         if (c != root && !c->override_sorting) continue;
@@ -3954,12 +4088,69 @@ std::vector<Canvas*> canvases_for_camera(Camera* cam) {
 
 namespace {
 
-void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_culling_mask, bool ztest_already_set) {
+void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_culling_mask, bool ztest_already_set,
+                           bool skip_validate = false) {
     if (!live_active_canvas(canvas)) return;
     (void)camera_culling_mask;
     Canvas* root = canvas->root_canvas();
     Transform* root_t = root && root->game_object ? root->game_object->transform() : nullptr;
     if (!root_t) return;
+
+    Transform* canvas_t = canvas->game_object ? canvas->game_object->transform() : nullptr;
+    if (!canvas_t) return;
+    const bool start_is_rt = (canvas_t->class_id == ClassID::RectTransform);
+    const Rect start_rect = start_is_rt ? static_cast<const RectTransform*>(canvas_t)->rect() : Rect{0, 0, 0, 0};
+    const size_t start_child_count = canvas_t->children.size();
+    float parent_alpha = 1.0f;
+    if (canvas_t->parent && canvas_t->parent->game_object) {
+        parent_alpha = compute_inherited_alpha(canvas_t->parent->game_object);
+    }
+
+    gfx::Device* dev = device();
+    const bool use_cache = (dev != nullptr && canvas_cache_enabled());
+
+    // Fast path for a cached empty root canvas: validate without computing canvas_to_world or touching gui_ztest.
+    if (use_cache && !skip_validate && canvas == root && canvas->draw_cache && !canvas->draw_cache->building &&
+        canvas->draw_cache->valid && canvas->draw_cache->draws.empty()) {
+        if (validate_canvas_cache(*canvas->draw_cache, dev, root, is_overlay, Matrix4::identity(), start_is_rt,
+                                  start_rect, start_child_count, parent_alpha)) {
+            canvas->draw_cache->miss_streak = 0;
+            canvas->draw_cache->cooldown = 0;
+            canvas->draw_cache->stable_frames++;
+            g_canvas_cache_stats.hits++;
+            g_canvas_cache_stats.empty_fast_skips++;
+            return;
+        }
+        skip_validate = true;
+    }
+
+    Matrix4 canvas_to_world = transform_local_to_world(root_t);
+    Matrix4 start_to_canvas = Matrix4::identity();
+    if (canvas != root) start_to_canvas = canvas_to_world.inverse() * transform_local_to_world(canvas_t);
+
+    if (use_cache && !skip_validate && canvas->draw_cache && !canvas->draw_cache->building &&
+        validate_canvas_cache(*canvas->draw_cache, dev, root, is_overlay, start_to_canvas, start_is_rt, start_rect,
+                              start_child_count, parent_alpha)) {
+        canvas->draw_cache->miss_streak = 0;
+        canvas->draw_cache->cooldown = 0;
+        g_canvas_cache_stats.hits++;
+        if (canvas->draw_cache->draws.empty()) {
+            canvas->draw_cache->stable_frames++;
+            g_canvas_cache_stats.empty_fast_skips++;
+            return;
+        }
+        // UI/Default uses ZTest [unity_GUIZTestMode]: Always (8) for Overlay, LessEqual (4) for Camera/World.
+        // Avoid bumping global_properties().version() when the mode is already set to the same value.
+        if (!ztest_already_set) {
+            const float gui_ztest = is_overlay ? 8.0f : 4.0f;
+            const PropValue* cur_ztest = global_properties().find(ui_props().gui_ztest);
+            if (!cur_ztest || cur_ztest->type() != PropValue::Type::Float || cur_ztest->as_float() != gui_ztest) {
+                global_properties().set_float(ui_props().gui_ztest, gui_ztest);
+            }
+        }
+        replay_canvas_cache(*canvas->draw_cache, canvas_to_world);
+        return;
+    }
 
     // UI/Default uses ZTest [unity_GUIZTestMode]: Always (8) for Overlay, LessEqual (4) for Camera/World.
     // Avoid bumping global_properties().version() when the mode is already set to the same value.
@@ -3971,29 +4162,7 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
         }
     }
 
-    Transform* canvas_t = canvas->game_object ? canvas->game_object->transform() : nullptr;
-    if (!canvas_t) return;
-    Matrix4 canvas_to_world = transform_local_to_world(root_t);
-    Matrix4 start_to_canvas = Matrix4::identity();
-    if (canvas != root) start_to_canvas = canvas_to_world.inverse() * transform_local_to_world(canvas_t);
-    const bool start_is_rt = (canvas_t->class_id == ClassID::RectTransform);
-    const Rect start_rect = start_is_rt ? static_cast<const RectTransform*>(canvas_t)->rect() : Rect{0, 0, 0, 0};
-    const size_t start_child_count = canvas_t->children.size();
-    float parent_alpha = 1.0f;
-    if (canvas_t->parent && canvas_t->parent->game_object) {
-        parent_alpha = compute_inherited_alpha(canvas_t->parent->game_object);
-    }
-
-    gfx::Device* dev = device();
-    const bool use_cache = (dev != nullptr && canvas_cache_enabled());
-    if (use_cache && canvas->draw_cache && !canvas->draw_cache->building &&
-        validate_canvas_cache(*canvas->draw_cache, dev, root, is_overlay, start_to_canvas, start_is_rt, start_rect,
-                              start_child_count, parent_alpha)) {
-        canvas->draw_cache->miss_streak = 0;
-        canvas->draw_cache->cooldown = 0;
-        replay_canvas_cache(*canvas->draw_cache, canvas_to_world);
-        return;
-    }
+    if (use_cache) g_canvas_cache_stats.misses++;
 
     bool track_miss = false;
     bool enter_cooldown_on_ok = false;
@@ -4021,6 +4190,8 @@ void draw_canvas_tree_impl(Canvas* canvas, bool is_overlay, uint32_t camera_cull
                     build_cache->structure_gen = ui_structure_generation();
                     build_cache->root_structure_gen = root->structure_gen;
                     build_cache->global_kw_gen = global_keywords_generation();
+                    build_cache->transform_gen = transform_change_generation();
+                    build_cache->tex_state_gen = texture_state_generation();
                     build_cache->batching_on = draw_batching_enabled();
                     build_cache->is_overlay = is_overlay;
                     build_cache->root_canvas = root;
@@ -4277,6 +4448,7 @@ void render_overlay_canvases() {
                                       start_child_count, parent_alpha, &mutated)) {
                 c->draw_cache->miss_streak = 0;
                 c->draw_cache->cooldown = 0;
+                g_canvas_cache_stats.hits++;
                 po.valid = true;
                 bool has_raw = false;
                 for (const auto& d : c->draw_cache->draws) {
@@ -4307,7 +4479,7 @@ void render_overlay_canvases() {
             has_lookahead = false;
             if (!first.eligible) {
                 if (first.valid) replay_canvas_cache(*first.c->draw_cache, first.c2w);
-                else draw_canvas_tree_impl(first.c, true, 0xffffffffu, true);
+                else draw_canvas_tree_impl(first.c, true, 0xffffffffu, true, true);
                 ++i;
                 continue;
             }
@@ -4658,5 +4830,9 @@ void forget_camera_in_ui(const Camera* c) {
         }
     }
 }
+
+void set_canvas_cache_for_test(int mode) { g_canvas_cache_override = mode; }
+CanvasCacheStats canvas_cache_stats_for_test() { return g_canvas_cache_stats; }
+void reset_canvas_cache_stats_for_test() { g_canvas_cache_stats = CanvasCacheStats{}; }
 
 }  // namespace radical::render
