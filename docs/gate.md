@@ -97,7 +97,7 @@ A game whose entry has no `vita` (a port without a Vita target) isn't checked; t
 ### The tool tests
 
 Radical's Python tool tests, every `tools/**/tests` folder and `tools/tests` (`python -I -m unittest discover`), run
-at the candidate's commit in the gate's Radical worktree, with the dn2cpp checkout pinned for it (the dn2cpp-radical
+at the candidate's commit in a separate `gate-tools` worktree, with the dn2cpp checkout pinned for it (the dn2cpp-radical
 backend's rooting tests transpile with it). They run in the `tooling` and `full` tiers, not with `--replay` or
 `--routes` (an integration batch's bisection); `--tool-tests on|off` overrides that. A pass is kept as
 `<cache>/tool-tests/<key>.json`, keyed by the Python version, the dn2cpp pin and patch, the `tools` tree and the
@@ -107,6 +107,10 @@ and the shader sources used by the packaging tests. Keep `TOOL_TEST_INPUTS` in `
 starts reading another engine file. The row names each failing folder and its first failed tests. Each folder's log is
 `tool-tests-<folder>.log` in the run folder. Cost: about 7 minutes cold (555 tests, most of them in `tools/tests` and
 `tools/recovered/tests`), a few seconds cached.
+
+The tool tests never use the executable left by a previous build in `gate-src`. On Windows, build the candidate's
+`radical` target and run `ctest --test-dir build -R "^host_refusal$" --output-on-failure` for the host startup
+checks. CTest passes the executable from that build. The checks use synthetic files and need no game build.
 
 ## Integration batches
 
@@ -158,8 +162,9 @@ merge clients the integration owner must enforce the same pause. This local chec
    exactly what a branch adds, pass its merge-base (`--base $(git merge-base HEAD origin/main)`).
 2. **radical.exe per side,** built in the gate's own Radical worktree (`<worktrees>/radical/gate-src`) at that side's
    commit and kept in the gate cache, keyed by the trees it is built from (`CMakeLists.txt`, `runtime/`, `hosts/`) and
-   the toolchain. A
-   side whose trees are unchanged is never rebuilt, so a change outside those trees runs the same binary on both sides.
+   the toolchain and `--build-type`. On a cache miss the gate reconfigures Ninja if the build directory has a
+   different or missing `CMAKE_BUILD_TYPE` and checks the setting again before publishing the executable.
+   Both sides reuse the same binary when these inputs match.
    The build goes through the same CMake as any checkout's, so it uses ccache and the fetch cache ([build.md](build.md))
    and shares their objects with the agents' worktrees; the cache key doesn't depend on them, since a compiler cache
    doesn't change what is built.
