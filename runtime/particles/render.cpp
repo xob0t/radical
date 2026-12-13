@@ -1665,33 +1665,35 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
             const bool uploaded = upload_and_submit_particle_verts(
                 k0.mat, k0.override_tex, nullptr, verts.data(), sizeof(VertT), kPacked, quads, 0, nullptr, 0, vb,
                 vb_off, ib, first_index);
-            if (use_cache && uploaded && !pending.empty()) {
+            if (use_cache) {
                 cur_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
                 g_geom_cache.sync(dev, cur_vb_epoch);
-                for (const PendingCacheEntry& pe : pending) {
-                    if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(pe.r)) {
-                        slot->ps = pe.ps;
-                        slot->ps_id = pe.ps->instance_id;
-                        slot->config_ptr = pe.ps->config.get();
-                        slot->ps_version = pe.ps->geometry_version;
-                        slot->particle_count = pe.ps->particles.size();
-                        slot->particles_data = pe.ps->particles.data();
-                        slot->sprite_sheet_ver = pe.sprite_sheet_ver;
-                        slot->frame = pe.fkey;
-                        fill_renderer_props(pe.r, nullptr, slot->rprops);
-                        slot->cam = cam;
-                        slot->cam_deps = pe.cam_deps;
-                        slot->ortho_bounds = pe.ortho_bounds;
-                        slot->vb = vb;
-                        slot->vb_off = vb_off + pe.rel_quad_off * 4u * kStride;
-                        slot->draw_count = pe.quads;
-                        slot->mesh_drawn = 0;
-                        slot->ib = nullptr;
-                        slot->ib_first_index = 0;
-                        slot->ib_epoch = 0;
-                        slot->packed_color = kPacked;
-                        slot->is_mesh = false;
-                        slot->override_tex = pe.override_tex;
+                if (uploaded && !pending.empty()) {
+                    for (const PendingCacheEntry& pe : pending) {
+                        if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(pe.r)) {
+                            slot->ps = pe.ps;
+                            slot->ps_id = pe.ps->instance_id;
+                            slot->config_ptr = pe.ps->config.get();
+                            slot->ps_version = pe.ps->geometry_version;
+                            slot->particle_count = pe.ps->particles.size();
+                            slot->particles_data = pe.ps->particles.data();
+                            slot->sprite_sheet_ver = pe.sprite_sheet_ver;
+                            slot->frame = pe.fkey;
+                            fill_renderer_props(pe.r, nullptr, slot->rprops);
+                            slot->cam = cam;
+                            slot->cam_deps = pe.cam_deps;
+                            slot->ortho_bounds = pe.ortho_bounds;
+                            slot->vb = vb;
+                            slot->vb_off = vb_off + pe.rel_quad_off * 4u * kStride;
+                            slot->draw_count = pe.quads;
+                            slot->mesh_drawn = 0;
+                            slot->ib = nullptr;
+                            slot->ib_first_index = 0;
+                            slot->ib_epoch = 0;
+                            slot->packed_color = kPacked;
+                            slot->is_mesh = false;
+                            slot->override_tex = pe.override_tex;
+                        }
                     }
                 }
             }
@@ -1788,17 +1790,21 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
                         if (cur_vb_epoch != pre_flush_epoch) still_valid = false;
                     }
                     if (still_valid) {
+                        bool drew = (run_quads == 0);
                         if (run_quads > 0) {
                             gfx::Buffer* ib = nullptr;
                             uint32_t first_index = 0;
                             if (get_quad_index_buffer(run_quads, ib, first_index)) {
                                 submit_particle_gpu_draw(k0.mat, k0.override_tex, nullptr, run_vb, run_vb_off,
                                                          sizeof(VertT), kPacked, ib, first_index, run_quads * 6u);
+                                drew = true;
                             }
                         }
-                        g_mc_stats.hits += run_hits;
-                        g_mc_stats.quads_saved += run_quads;
-                        if (run_hits > 1) ++g_mc_stats.batch_hits;
+                        if (drew) {
+                            g_mc_stats.hits += run_hits;
+                            g_mc_stats.quads_saved += run_quads;
+                            if (run_hits > 1) ++g_mc_stats.batch_hits;
+                        }
                         i = j;
                         continue;
                     }
