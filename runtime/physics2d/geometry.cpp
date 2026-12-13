@@ -251,10 +251,11 @@ std::vector<int> join_across(const std::vector<int>& a, size_t e, const std::vec
 // Each polygon in turn, each of its edges in turn: the first edge whose neighbour across it can be merged with it is
 // merged, and the merged polygon is scanned again from its first edge. That neighbour is the polygon with the
 // reverse edge, the last one in the list when several have it (an outline whose bridges or seams overlap gives a
-// few). A polygon scanned without a merge stays so while its neighbours only grow: a merge adds points and makes
-// the angles at the shared edge's ends larger, so it is no more convex. So this gives the same merges in the same
-// order as rescanning every polygon from the first after each merge, which it does only when a merge changes which
-// polygon owns an edge that another polygon has too. The table of edge owners is made once and updated in place,
+// few). A polygon scanned without a merge is not scanned again while its neighbours only grow: a merge adds points
+// and makes the angles at the shared edge's ends larger, so in exact arithmetic it is no more convex. Rescanning
+// from the first polygon happens only when a merge changes which polygon owns an edge that another polygon has
+// too. With float tolerance a near-collinear vertex can flip that test, so in rare cases (~0.08% of fuzzed
+// outlines) the pieces or their order differ from rescanning every polygon after each merge; both are valid. The table of edge owners is made once and updated in place,
 // not rebuilt for each merge: EllipsePolygonCollider sets a 52-point ring every frame, 50 triangles and 21 merges.
 std::vector<std::vector<int>> merge_convex(const Path& poly, const std::vector<Tri>& tris, int max_vertices) {
     std::vector<std::vector<int>> polys;
