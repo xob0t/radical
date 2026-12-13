@@ -182,6 +182,11 @@ bool async_fsb5_enabled() {
     return env_switch("RADICAL_AUDIO_ASYNC_FSB5", true);
 }
 
+// RADICAL_AUDIO_ASYNC_LAZY=0 restores synchronous main-thread reads for lazy AudioClips (comparisons).
+bool async_lazy_enabled() {
+    return env_switch("RADICAL_AUDIO_ASYNC_LAZY", true);
+}
+
 FrameFigures g_frame;  // since the last take_frame; main thread
 int g_call_depth = 0;  // MainCall nesting
 
@@ -273,6 +278,23 @@ std::atomic<bool> g_fail_output_thread_for_tests{false};
 //   deterministic run, or with RADICAL_AUDIO_CLOCK=realtime) defer only the subsound payload read to loader_.
 bool use_async_fsb5() {
     if (!async_fsb5_enabled()) return false;
+    return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
+}
+
+// Policy for lazy non-streaming AudioClip reads (RADICAL_AUDIO_PRELOAD=0 or preloadAudioData=false):
+// - In wall-clock real-time runs with a confirmed loader thread (and unless RADICAL_AUDIO_ASYNC_LAZY=0),
+//   defer the clip's file read to the mixer's loader thread instead of blocking the main game thread on
+//   the first Play()/PlayOneShot().
+// - Pre-start calls (before start() confirms a loader), frame-driven runs (RADICAL_AUDIO=wav:...,
+//   RADICAL_AUDIO_CLOCK=frames, deterministic RADICAL_FIXED_DT with null output), startup-failure
+//   fallbacks, and RADICAL_AUDIO_ASYNC_LAZY=0 stay synchronous so deterministic runs remain bit-identical.
+bool use_async_lazy(const AudioClip* clip) {
+    if (!clip) return false;
+    if (preload_audio_enabled() && clip->preload_audio_data) return false;
+    if (!async_lazy_enabled()) {
+        RLOG_ONCE("audio", "async lazy clip loading off (RADICAL_AUDIO_ASYNC_LAZY=0)");
+        return false;
+    }
     return g.mixer != nullptr && !g.frame_driven && !g.mixer->config().frame_driven && g.mixer->has_loader();
 }
 
@@ -748,21 +770,27 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
             return std::make_shared<FileBytes>(file, offset, size);
         },
         declared_codec);
-    // Where Unity reads a clip's data: a streaming clip's (its header and the start of its sound) and one that
-    // loads in the background off the main thread, before their first sound: the mixer's loader reads them when a
-    // voice of theirs is opened (or ahead: clip_loaded). Any other clip loads on the main thread at its first use,
-    // and in frame-driven runs (a WAV) every clip does, so the mix stays deterministic.
+    // Where Unity reads a clip's data: a streaming clip's (its header and the start of its sound), one that
+    // loads in the background, and (in real-time runs with a live loader, unless RADICAL_AUDIO_ASYNC_LAZY=0)
+    // a lazy clip (RADICAL_AUDIO_PRELOAD=0 or preloadAudioData=false) load off the main thread: the mixer's
+    // loader reads them when a voice of theirs is opened (or ahead: clip_loaded). Any other clip loads on the
+    // main thread at its first use, and in frame-driven runs (a WAV or deterministic null) every clip does,
+    // so the mix stays deterministic.
     // A loadInBackground clip loaded before the engine starts waits for it (clip_loaded): only then is it known
     // whether the run is frame-driven.
-    const bool worker = (load_type == LoadType::Streaming || clip->load_in_background) && !(g.mixer && g.frame_driven) &&
-                        !(g.tried && !g.mixer);
+    const bool lazy_clip = !preload_audio_enabled() || !clip->preload_audio_data;
+    const bool async_lazy = use_async_lazy(clip);
+    const bool worker = ((load_type == LoadType::Streaming || clip->load_in_background) &&
+                         !(g.mixer && g.frame_driven) && !(g.tried && !g.mixer)) ||
+                        async_lazy;
     if (!worker) {
         static profile::Counter* const timed_loads = profile::counter("audio: clip read");
         profile::Scope timed(timed_loads);
         ClipAudio::ReadTimes t;
         const bool ok = audio->read(&t);
-        // A real-time run's loader reads this one (the clip streams or loads in the background).
-        if (g.off_main_excluded && g.mixer && (load_type == LoadType::Streaming || clip->load_in_background))
+        // A real-time run's loader reads this one (streaming, loadInBackground, or lazy clip).
+        if (g.off_main_excluded && g.mixer &&
+            (load_type == LoadType::Streaming || clip->load_in_background || (lazy_clip && async_lazy_enabled())))
             player::timing::exclude_from_frame_work(t.seconds);
         g_frame.clip_reads++;
         g_frame.read_seconds += t.seconds;
@@ -969,7 +997,10 @@ void end_clip_forget_batch() {
     std::vector<const ClipAudio*> dead_audio;
     for (AudioClip* clip : clips) {
         if (auto it = g_clips.find(clip); it != g_clips.end()) {
-            if (!g_background_loads.empty() && it->second) dead_audio.push_back(it->second.get());
+            if (it->second) {
+                if (g.mixer && it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
+                if (!g_background_loads.empty()) dead_audio.push_back(it->second.get());
+            }
             g_clips.erase(it);
         }
         g_owned_fsb5_clips.erase(clip);
@@ -1004,10 +1035,13 @@ void clip_gone(AudioClip* clip) {
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
     if (auto it = g_clips.find(clip); it != g_clips.end()) {
-        if (!g_background_loads.empty() && it->second) {
-            g_background_loads.erase(
-                std::remove(g_background_loads.begin(), g_background_loads.end(), it->second),
-                g_background_loads.end());
+        if (it->second) {
+            if (g.mixer && it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
+            if (!g_background_loads.empty()) {
+                g_background_loads.erase(
+                    std::remove(g_background_loads.begin(), g_background_loads.end(), it->second),
+                    g_background_loads.end());
+            }
         }
         g_clips.erase(it);
     }

@@ -21,6 +21,8 @@
 //                                    instead of expanding to PCM16 on load; keeps the decode-once PCM cache active
 //                                    unless RADICAL_AUDIO_DECODE_CACHE=0 is also set
 //   RADICAL_AUDIO_ASYNC_FSB5=0   read non-streaming CreateFsb5Clip subsounds synchronously on the main thread
+//   RADICAL_AUDIO_ASYNC_LAZY=0   read lazy AudioClips (RADICAL_AUDIO_PRELOAD=0 or preloadAudioData=false)
+//                                synchronously on the main thread
 //   RADICAL_AUDIO_STARTS=1       log each voice's delay to its first sample at shutdown (the summary is
 //                                always logged)
 //   RADICAL_AUDIO_REVERB=full|off  bus reverbs (Radical.Audio.AddBusReverb) on, or off (their dry level only, no
@@ -75,13 +77,14 @@ public:
 // The mixer, starting the engine on first use. Null only if audio is disabled.
 Mixer* mixer();
 bool started();
-// The clip's playable data, made on first use. A streaming clip's, and one that loads in the background,
-// are read later by the mixer's loader thread (ClipAudio::deferred; mixer.h, "Opening"): for a streaming
-// clip, its FSB5 bank's header with the read-ahead. Any other is read here, the bank whole, as is every
-// clip in frame-driven runs. Main thread only. Null if there is no data, or a read here failed, and that
-// is kept: the game's data doesn't change while it runs, so a clip that failed is logged once and plays
-// nothing, rather than reading the card again at every Play (a clip the loader fails to read is kept as
-// failed the same way).
+// The clip's playable data, made on first use. A streaming clip's, one that loads in the background, and
+// (in real-time runs with a live loader, unless RADICAL_AUDIO_ASYNC_LAZY=0) a lazy clip
+// (RADICAL_AUDIO_PRELOAD=0 or preloadAudioData=false) are read later by the mixer's loader thread
+// (ClipAudio::deferred; mixer.h, "Opening"): for a streaming clip, its FSB5 bank's header with the
+// read-ahead. Any other is read here, the bank whole, as is every clip in frame-driven runs. Main thread
+// only. Null if there is no data, or a read here failed, and that is kept: the game's data doesn't change
+// while it runs, so a clip that failed is logged once and plays nothing, rather than reading the card again
+// at every Play (a clip the loader fails to read is kept as failed the same way).
 std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip);
 // Whether clip_audio has made the clip's data (read it, or left it to the loader, or failed); and how many.
 bool clip_audio_read(const AudioClip* clip);

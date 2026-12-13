@@ -729,6 +729,15 @@ if(WIN32 OR RADICAL_LINUX_X64)
   add_test(NAME fsb5_clip_policy_fail_output
            COMMAND radical_fsb5_clip_policy_test fail-output
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  # Async lazy AudioClip reads (RADICAL_AUDIO_PRELOAD=0 / preloadAudioData=false): real-time worker deferral, dedup,
+  # cancellation/lifetime safety, opt-out, and deterministic/WAV synchronous fallback.
+  radical_add_test(audio_async_lazy SOURCES tests/audio/audio_async_lazy_test.cpp RUNTIME BUILD_DIR)
+  add_test(NAME audio_async_lazy_deterministic
+           COMMAND radical_audio_async_lazy_test deterministic
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_test(NAME audio_async_lazy_wav
+           COMMAND radical_audio_async_lazy_test wav
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   # Legacy Input manager: axis smoothing/snap/deadzone, key transitions, input-script parsing and touch-to-mouse.
   radical_add_test(input SOURCES tests/input/input_test.cpp RUNTIME BUILD_DIR)
   # localToWorldMatrix counts every ancestor of a deep chain (render/renderer.h transform_local_to_world).
