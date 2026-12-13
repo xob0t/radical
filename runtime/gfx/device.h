@@ -173,6 +173,16 @@ struct ProgramLayout {
     std::vector<TextureSlot> textures;
 };
 
+struct BlendState {
+    // UnityEngine.Rendering.BlendMode: 0 Zero, 1 One, 2 DstColor, 3 SrcColor, 4 OneMinusDstColor,
+    // 5 SrcAlpha, 6 OneMinusSrcColor, 7 DstAlpha, 8 OneMinusDstAlpha, 9 SrcAlphaSaturate,
+    // 10 OneMinusSrcAlpha.
+    uint8_t src = 1, dst = 0, src_alpha = 1, dst_alpha = 0;
+    uint8_t op = 0, op_alpha = 0;  // BlendOp: 0 Add, 1 Subtract, 2 ReverseSubtract, 3 Min, 4 Max
+    uint8_t write_mask = 15;       // ColorWriteMask: 1 A, 2 B, 4 G, 8 R
+    bool enabled() const { return !(src == 1 && dst == 0 && src_alpha == 1 && dst_alpha == 0 && op == 0 && op_alpha == 0); }
+};
+
 class Program {
 public:
     virtual ~Program() = default;
@@ -180,7 +190,19 @@ public:
     std::string debug_name;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
     uint32_t system_values = 0;        // SystemValueBits of the generated values it reads
+    // Fragment programs: draw with `blend`'s factors and ops instead of the draw state's (its write mask stays). Set
+    // for a port's Cg program that draws a GrabPass blend mode with the blend unit (render/program_source.h).
+    bool blend_override = false;
+    BlendState blend;
 };
+
+// The blend a draw with fragment program `ps` runs: the draw's, or the program's override with the draw's write mask.
+inline BlendState draw_blend(const Program* ps, const BlendState& state) {
+    if (!ps || !ps->blend_override) return state;
+    BlendState b = ps->blend;
+    b.write_mask = state.write_mask;
+    return b;
+}
 
 // UnityEngine.Rendering.VertexAttributeFormat.
 enum class AttribFormat : uint8_t {
@@ -204,15 +226,6 @@ struct VertexStream {
 };
 
 // Pass state, in ShaderLab's values.
-struct BlendState {
-    // UnityEngine.Rendering.BlendMode: 0 Zero, 1 One, 2 DstColor, 3 SrcColor, 4 OneMinusDstColor,
-    // 5 SrcAlpha, 6 OneMinusSrcColor, 7 DstAlpha, 8 OneMinusDstAlpha, 9 SrcAlphaSaturate,
-    // 10 OneMinusSrcAlpha.
-    uint8_t src = 1, dst = 0, src_alpha = 1, dst_alpha = 0;
-    uint8_t op = 0, op_alpha = 0;  // BlendOp: 0 Add, 1 Subtract, 2 ReverseSubtract, 3 Min, 4 Max
-    uint8_t write_mask = 15;       // ColorWriteMask: 1 A, 2 B, 4 G, 8 R
-    bool enabled() const { return !(src == 1 && dst == 0 && src_alpha == 1 && dst_alpha == 0 && op == 0 && op_alpha == 0); }
-};
 
 struct StencilFace {
     // CompareFunction: 8 Always; StencilOp: 0 Keep, 1 Zero, 2 Replace, 3 IncrSat, 4 DecrSat, 5 Invert, 6 IncrWrap, 7 DecrWrap.

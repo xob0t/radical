@@ -350,7 +350,8 @@ class PackLoad(unittest.TestCase):
                         "platform": "WindowsPlayer", "cg_programs": "cg/cg-programs.txt"}
         d = self.cg_folder("vita-cg", "# T\nradical-cg-programs 1\r\n"
                            "program\tGame/A\t0\t-\ta.vert.cg\ta.frag.cg\n"
-                           "program\tGame/A\t1\tK1 K2\ta.vert.cg\tsub/b.frag.cg\n")
+                           "program\tGame/A\t1\tK1 K2\ta.vert.cg\tsub/b.frag.cg\n"
+                           "program\tGame/A\t1\tK3\ta.vert.cg\ta.frag.cg\tblend=DstColor:SrcColor blend_alpha=Zero:One\n")
         v = packs.load(self.write(data, "vita-cg"), self.env).vita
         self.assertEqual(v.cg_programs, (d / "cg-programs.txt").resolve())
         self.assertEqual([n for n, _ in v.cg_files], ["a.vert.cg", "a.frag.cg", "sub/b.frag.cg"])
@@ -371,7 +372,14 @@ class PackLoad(unittest.TestCase):
                                (h + "program\tX\t0\t-\tmissing.cg\ta.frag.cg\n", "not a file inside"),
                                (h + "program\tX\t0\t-\tempty.cg\ta.frag.cg\n", "is empty"),
                                (h + "program\tX\t0\tB A\ta.vert.cg\ta.frag.cg\n"
-                                    "program\tX\t0\tA B\ta.vert.cg\ta.frag.cg\n", "a second program")):
+                                    "program\tX\t0\tA B\ta.vert.cg\ta.frag.cg\n", "a second program"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\textra\n", "bad blend item"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\top=Min\n", "needs blend="),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:Two\n", "bad blend"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One op=Mul\n", "bad op"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One blend=One:One\n",
+                                "given twice"),
+                               (h + "program\tX\t0\t-\ta.vert.cg\ta.frag.cg\tblend=One:One\tx\n", "expected program")):
             with self.subTest(manifest=manifest):
                 self.cg_folder("p", manifest, {"a.vert.cg": b"void main() {}", "a.frag.cg": b"x",
                                                          "empty.cg": b" \n"})
