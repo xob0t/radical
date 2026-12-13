@@ -35,6 +35,7 @@
 #include "physics2d/physics2d.h"
 #include "player/director.h"
 #include "player/player.h"
+#include "test_assert.h"
 
 using namespace radical;
 using namespace radical::physics2d;
@@ -683,6 +684,40 @@ int main() {
                "surviving particle system completes deactivation after a native Exit flush");
         if (!destroy_root) player::destroy_immediate(root);
         player::destroy_immediate(pool);
+        player::destroy_immediate(visitor);
+        flush_graveyard();
+    }
+
+    // Unity rejects reactivation inside Exit. A native sink can still reactivate the object and call
+    // the same Emit binding that an OnEnable would use, before the outer transition unwinds.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        auto* zone = make_go("zone", {});
+        static particles::ParticleSystem* ps;
+        ps = new particles::ParticleSystem();
+        zone->add_component(ps);
+        particles::reconcile(ps);
+        add_box(zone, {1, 1}, true);
+        auto* visitor = make_go("visitor", {});
+        add_body(visitor);
+        add_box(visitor, {1, 1});
+        steps(1);
+        set_event_sink([](const Event& e) {
+            if (e.kind != EventKind::TriggerExit) return;
+            const auto emit = test::test_icall<void (*)(intptr_t, int32_t)>(
+                "UnityEngine.ParticleSystem::Emit_Internal_Injected(System.IntPtr,System.Int32)");
+            if (!emit) return;
+            emit(reinterpret_cast<intptr_t>(ps), 1);
+            expect(!ps->particle_count(), "Emit during deactivation ignores the inactive object");
+            player::set_active(ps->game_object, true);
+            emit(reinterpret_cast<intptr_t>(ps), 1);
+        });
+        player::set_active(zone, false);
+        set_event_sink(sink);
+        expect(zone->active_in_hierarchy() && !ps->deactivation_depth && ps->particle_count() == 1,
+               "Emit on the reactivated object survives the outer deactivation");
+        player::destroy_immediate(zone);
         player::destroy_immediate(visitor);
         flush_graveyard();
     }

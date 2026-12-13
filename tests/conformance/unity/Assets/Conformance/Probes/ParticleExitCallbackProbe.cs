@@ -63,7 +63,14 @@ namespace RadicalConformance
             }
             var emission = ps.emission;
             emission.rateOverTime = 0f;
+            if (c.Contains("pool"))
+            {
+                var main = ps.main;
+                main.playOnAwake = !c.Contains("manual");
+                main.stopAction = ParticleSystemStopAction.Disable;
+            }
             root.SetActive(true);
+            if (c.Contains("manual")) ps.Play(false);
         }
 
         void State(string label)
@@ -77,6 +84,7 @@ namespace RadicalConformance
             Conf.Add("count", ps.particleCount);
             Conf.Add("paused", Conf.B(ps.isPaused));
             Conf.Add("loop", Conf.B(ps.main.loop));
+            if (Conf.Case.Contains("pool")) Conf.Add("emitting", Conf.B(ps.isEmitting));
             Conf.End();
         }
 
@@ -105,7 +113,20 @@ namespace RadicalConformance
                 inside = false;
                 State("after");
             }
-            if (Frame == 6) { State("later"); Finish(); }
+            if (Conf.Case.Contains("pool"))
+            {
+                if (Frame == 5)
+                {
+                    ps.Play(false);
+                    State("inactivePlay");
+                    root.SetActive(true);
+                    State("reuse");
+                    if (Conf.Case.Contains("manual")) { ps.Play(false); State("play"); }
+                }
+                if (Frame == 6) { State("next"); ps.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear); }
+                if (Frame == 7) { State("stopped"); Finish(); }
+            }
+            else if (Frame == 6) { State("later"); Finish(); }
         }
     }
 }

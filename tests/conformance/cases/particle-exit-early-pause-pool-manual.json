@@ -1,0 +1,5 @@
+{
+  "probe": "particle-exit-callback",
+  "case": "early-pause-pool-manual",
+  "fps": 50
+}

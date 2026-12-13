@@ -13,6 +13,7 @@
 
 #include "core/log.h"
 #include "particles/particles.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/objects.h"
@@ -246,8 +247,6 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Pause_Injected(System.IntPtr,System.B
               (intptr_t self, bool with_children)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
         prepare_write(ps);
-        // Pause still latches after this component has stopped, even with no remaining particles.
-        if (ps->deactivation_depth && !ps->was_active) ps->playing = true;
         pause(ps);
     }
 }
@@ -277,8 +276,9 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Simulate_Injected(System.IntPtr,Syste
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::Emit_Internal_Injected(System.IntPtr,System.Int32)", void, ps_emit,
               (intptr_t self, int32_t count)) {
-    // The GameObject is already inactive even if this system has not yet reached its stop.
-    if (ParticleSystem* ps = for_write(self); ps && !ps->deactivation_depth) emit(ps, count);
+    // A nested activation can already be running OnEnable while the outer transition unwinds.
+    ParticleSystem* ps = for_write(self);
+    if (ps && (!ps->deactivation_depth || player::active_in_hierarchy(ps->game_object))) emit(ps, count);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",
