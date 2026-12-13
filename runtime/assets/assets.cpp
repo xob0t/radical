@@ -20,6 +20,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
+#include "core/mutex.h"
 
 namespace radical::assets {
 
@@ -196,7 +197,7 @@ struct SceneLoadState {
     SceneLoadState* prev = nullptr;
 };
 SceneLoadState* g_scene_load = nullptr;
-std::mutex g_origin_mutex;
+platform::Mutex g_origin_mutex;
 OriginTable g_origin;
 std::vector<Object*> g_loaded;
 int32_t g_next_persistent_id = 0;
@@ -326,10 +327,10 @@ EngineClassSpec engine_class_spec(int32_t id) {
 // class is UnityEngine.Object, and GetComponent<T>() never finds the component the data holds: a game's
 // `GetComponent<AudioLowPassFilter>()` came back null and its next line threw.
 Il2CppClass* engine_class_named(int32_t class_id, const char* name) {
-    static std::mutex cache_mutex;
+    static platform::Mutex cache_mutex;
     static std::unordered_map<int32_t, Il2CppClass*> cache;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex);
+        std::lock_guard<platform::Mutex> lock(cache_mutex);
         auto it = cache.find(class_id);
         if (it != cache.end()) return it->second;
     }
@@ -340,7 +341,7 @@ Il2CppClass* engine_class_named(int32_t class_id, const char* name) {
     if (name && name[0])
         for (const char* ns : kNamespaces)
             if ((k = managed::find_class(ns, name))) break;
-    std::lock_guard<std::mutex> lock(cache_mutex);
+    std::lock_guard<platform::Mutex> lock(cache_mutex);
     return cache.emplace(class_id, k).first->second;
 }
 
@@ -382,7 +383,7 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     if (sc) {
         sc->origins[o] = h;
     } else {
-        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         g_origin.insert_or_assign(o, h);
     }
     if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
@@ -415,7 +416,7 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
 // Script execution orders (script_execution_order). Unity's player writes a MonoScript's order from the Script
 // Execution Order settings only (0 for a class that has none), and reads [DefaultExecutionOrder] from the class at
 // run time: the settings' order wins when there is one (tests/conformance exec-order).
-std::mutex g_exec_order_mutex;
+platform::Mutex g_exec_order_mutex;
 std::unordered_map<Il2CppClass*, int32_t> g_exec_orders;  // per script class, once worked out
 // The data's MonoScripts with an order of their own, by "<namespace>.<class>,<assembly without .dll>".
 std::unordered_map<std::string, int32_t> g_data_exec_orders;
@@ -432,7 +433,7 @@ std::string script_key(std::string_view name_space, std::string_view class_name,
 int32_t merged_execution_order(int32_t data_order, Il2CppClass* klass) {
     if (!klass) return data_order;
     const int32_t order = data_order != 0 ? data_order : managed::default_execution_order(klass);
-    std::lock_guard<std::mutex> lock(g_exec_order_mutex);
+    std::lock_guard<platform::Mutex> lock(g_exec_order_mutex);
     g_exec_orders.emplace(klass, order);
     return order;
 }
@@ -665,7 +666,7 @@ Il2CppObject* managed(Object* o) {
 ser::ObjectHandle handle_of(const Object* o) {
     if (!o) return {};
     {
-        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         if (ser::ObjectHandle h = g_origin.find(o)) return h;
     }
     for (SceneLoadState* s = g_scene_load; s; s = s->prev) {
@@ -684,7 +685,7 @@ void forget_object(const Object* o) {
     ser::ObjectHandle h;
     bool in_global = false;
     {
-        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         in_global = g_origin.erase(o, h);
     }
     if (in_global && h) {
@@ -719,7 +720,7 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
         ser::ObjectHandle h;
         bool in_global = false;
         {
-            std::lock_guard<std::mutex> lock(g_origin_mutex);
+            std::lock_guard<platform::Mutex> lock(g_origin_mutex);
             in_global = g_origin.erase(o, h);
         }
         if (in_global && h) {
@@ -757,7 +758,7 @@ void replace_object(const Object* old_obj, Object* new_obj) {
     ser::ObjectHandle h;
     bool in_global = false;
     {
-        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         if (g_origin.erase(old_obj, h)) {
             g_origin.insert_or_assign(new_obj, h);
             in_global = true;
@@ -787,10 +788,10 @@ void replace_object(const Object* old_obj, Object* new_obj) {
 const std::vector<Object*>& loaded() { return g_loaded; }
 
 Il2CppClass* engine_class(int32_t class_id) {
-    static std::mutex cache_mutex;
+    static platform::Mutex cache_mutex;
     static std::unordered_map<int32_t, Il2CppClass*> cache;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex);
+        std::lock_guard<platform::Mutex> lock(cache_mutex);
         auto it = cache.find(class_id);
         if (it != cache.end()) return it->second;
     }
@@ -798,7 +799,7 @@ Il2CppClass* engine_class(int32_t class_id) {
     if (EngineClassSpec spec = engine_class_spec(class_id); spec.name) k = managed::find_class(spec.ns, spec.name);
     if (!k) k = managed::classes.object;
     {
-        std::lock_guard<std::mutex> lock(cache_mutex);
+        std::lock_guard<platform::Mutex> lock(cache_mutex);
         auto [it, inserted] = cache.emplace(class_id, k);
         return it->second;
     }
@@ -828,7 +829,7 @@ int32_t script_execution_order(Il2CppClass* klass) {
     if (!klass) return 0;
     int32_t data_order = 0;
     {
-        std::lock_guard<std::mutex> lock(g_exec_order_mutex);
+        std::lock_guard<platform::Mutex> lock(g_exec_order_mutex);
         auto it = g_exec_orders.find(klass);
         if (it != g_exec_orders.end()) return it->second;
         read_data_exec_orders();
@@ -845,7 +846,7 @@ TableMemoryStats table_memory_stats() {
     TableMemoryStats m;
     m.cache = g_cache.memory_bytes();
     {
-        std::lock_guard<std::mutex> lock(g_origin_mutex);
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
         m.origin = g_origin.memory_bytes();
     }
     m.loaded.add(g_loaded.capacity() * sizeof(Object*));

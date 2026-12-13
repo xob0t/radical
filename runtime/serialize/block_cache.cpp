@@ -9,6 +9,7 @@
 
 #include "core/log.h"
 #include "serialize/pooled_fs.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -76,7 +77,7 @@ void BlockCache::reset_frame_counters_locked() noexcept {
 }
 
 void BlockCache::set_post_startup_for_tests(bool on) {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     reset_frame_counters_locked();
     post_startup_.store(on, std::memory_order_release);
 }
@@ -100,7 +101,7 @@ void BlockCache::shrink_after_startup() {
     size_t before_cap = 0;
     bool shrunk = false;
     {
-        std::lock_guard<std::mutex> lk(bc.m_);
+        std::lock_guard<platform::Mutex> lk(bc.m_);
         // Reset start-up frame counters before marking post-startup so frame-0 misses cannot carry into frame 1.
         bc.reset_frame_counters_locked();
         bc.post_startup_.store(true, std::memory_order_release);
@@ -141,19 +142,19 @@ void BlockCache::begin_boost(size_t min_blocks) {
     // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
     const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
     const size_t free_bytes = probe ? probe() : SIZE_MAX;
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     begin_boost_locked(min_blocks, free_bytes);
 }
 
 void BlockCache::end_boost() {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     end_boost_locked();
 }
 
 void BlockCache::boost_for_frame(size_t min_blocks) {
     if (frame_boost_tried_fast_.load(std::memory_order_acquire)) return;
     {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         if (frame_boost_tried_) return;
         frame_boost_tried_ = true;
         frame_boost_tried_fast_.store(true, std::memory_order_release);
@@ -167,7 +168,7 @@ void BlockCache::boost_for_frame(size_t min_blocks) {
     // Probe free heap before taking m_ so mallinfo()'s malloc lock is never nested inside m_.
     const FreeHeapProbe probe = g_free_heap_probe.load(std::memory_order_acquire);
     const size_t free_bytes = probe ? probe() : SIZE_MAX;
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     if (capacity_ >= min_blocks) return;
     if (frame_boosted_) {
         // Already holding a frame boost at a smaller size (e.g. halved earlier); try growing in place.
@@ -203,7 +204,7 @@ void BlockCache::end_frame() {
         frame_misses_fast_.load(std::memory_order_relaxed) == 0) {
         return;
     }
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     const bool busy = frame_boost_activity_ || frame_misses_ >= kFrameMissBurstThreshold;
     frame_misses_ = 0;
     frame_misses_fast_.store(0, std::memory_order_relaxed);
@@ -223,7 +224,7 @@ void BlockCache::end_frame() {
 }
 
 size_t BlockCache::try_release_for_oom() noexcept {
-    std::unique_lock<std::mutex> lk(m_, std::try_to_lock);
+    std::unique_lock<platform::Mutex> lk(m_, std::try_to_lock);
     if (!lk.owns_lock()) return 0;
     size_t freed = arena_bytes_ + (slots_ ? capacity_ * sizeof(Slot) : 0);
     for (const ScratchBuf& b : scratch_pool_) freed += b.cap;
@@ -468,7 +469,7 @@ void BlockCache::return_scratch_locked(ScratchBuf buf, size_t tracked_cap) {
 }
 
 bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offset, void* dst, size_t len,
-                      ReadAhead& ra, std::mutex& io) {
+                      ReadAhead& ra, platform::Mutex& io) {
     if (len == 0) return true;
     auto* out = static_cast<uint8_t*>(dst);
     const uint64_t end = offset + len;
@@ -480,7 +481,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
         const uint64_t lo = std::max(b0, offset), hi = std::min(b1, end);
         if (lo < hi) std::memcpy(out + (lo - offset), data + (lo - b0), size_t(hi - lo));
     };
-    std::unique_lock<std::mutex> lk(m_);
+    std::unique_lock<platform::Mutex> lk(m_);
     uint64_t k = offset / kBlock;
     while (k <= last) {
         auto it = map_.find(Key{owner, k});
@@ -498,7 +499,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
         bool want_burst_boost = false;
         {
             lk.unlock();
-            std::lock_guard<std::mutex> io_guard(io);
+            std::lock_guard<platform::Mutex> io_guard(io);
             lk.lock();
             it = map_.find(Key{owner, k});
             if (it != map_.end()) {
@@ -567,7 +568,7 @@ bool BlockCache::read(uint64_t owner, IFile& file, uint64_t total, uint64_t offs
 }
 
 void BlockCache::forget(uint64_t owner) {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     for (size_t i = 0; i < used_; i++) {
         Slot& s = slots_[i];
         if (!s.used || s.key.owner != owner) continue;
@@ -671,17 +672,17 @@ bool BlockCache::resize_locked(size_t blocks) {
 }
 
 bool BlockCache::set_capacity(size_t blocks) {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     return resize_locked(blocks);
 }
 
 void BlockCache::release_scratch() {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     clear_scratch_pool_locked();
 }
 
 size_t BlockCache::blocks_of(uint64_t owner) const {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     size_t n = 0;
     for (size_t i = 0; i < used_; i++)
         if (slots_[i].used && slots_[i].key.owner == owner) n++;
@@ -689,19 +690,19 @@ size_t BlockCache::blocks_of(uint64_t owner) const {
 }
 
 size_t BlockCache::arena_bytes() const {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     return arena_bytes_;
 }
 
 size_t BlockCache::scratch_bytes() const {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     size_t total = scratch_in_flight_;
     for (const ScratchBuf& b : scratch_pool_) total += b.cap;
     return total;
 }
 
 size_t BlockCache::owners() const {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     std::unordered_set<uint64_t> seen;
     for (size_t i = 0; i < used_; i++)
         if (slots_[i].used) seen.insert(slots_[i].key.owner);
@@ -709,7 +710,7 @@ size_t BlockCache::owners() const {
 }
 
 BlockCache::Stats BlockCache::stats() const {
-    std::lock_guard<std::mutex> lk(m_);
+    std::lock_guard<platform::Mutex> lk(m_);
     Stats s = stats_;
     s.blocks = map_.size();
     s.capacity = capacity_;

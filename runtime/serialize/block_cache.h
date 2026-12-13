@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "serialize/io.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -60,7 +61,7 @@ public:
     // Reads [offset, offset + len) of `file` (`total` bytes long; its blocks are keyed by `owner`), taking the
     // blocks it has and reading the rest. `io` is held around each read of `file`.
     bool read(uint64_t owner, IFile& file, uint64_t total, uint64_t offset, void* dst, size_t len, ReadAhead& ra,
-              std::mutex& io);
+              platform::Mutex& io);
     // Drops owner's blocks (its file is closing).
     void forget(uint64_t owner);
     // Resizes the cache to `blocks` (at least 1). Shrinking keeps the most recently used blocks and frees the
@@ -164,7 +165,7 @@ private:
     void clear_scratch_pool_locked();
 
     size_t capacity_;
-    mutable std::mutex m_;
+    mutable platform::Mutex m_;
     // Allocated via std::malloc/std::free so a failed resize never invokes operator new / the Vita new_handler.
     uint8_t* arena_ = nullptr;
     size_t arena_bytes_ = 0;

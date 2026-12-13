@@ -18,6 +18,7 @@
 #include "serialize/io.h"
 #include "serialize/prefetch.h"
 #include "serialize/typetree.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -200,7 +201,7 @@ private:
     // Small reads go through the shared block cache (block_cache.h) under this key.
     const uint64_t cache_owner_ = BlockCache::new_owner();
     mutable BlockCache::ReadAhead read_ahead_;
-    mutable std::mutex io_mutex_;  // a read of file_ through the cache (and any read, if file_ can't take two at once)
+    mutable platform::Mutex io_mutex_;  // a read of file_ through the cache (and any read, if file_ can't take two at once)
     mutable prefetch::Store prefetched_;
 };
 

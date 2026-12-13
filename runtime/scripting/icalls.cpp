@@ -15,6 +15,7 @@
 #include "scripting/icalls_internal.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 namespace radical::icalls {
 
@@ -29,7 +30,7 @@ std::unique_ptr<std::atomic<uint64_t>[]> g_calls;
 // The first-call records (Icall's first_* fields) and order counter are shared by the managed threads,
 // under g_first. Only the thread whose count went from 0 writes a record, once. The stack walk and the
 // log line are outside the lock.
-std::mutex g_first;
+platform::Mutex g_first;
 int g_next_order = 0;
 std::atomic<uint32_t> g_phase_gen{0};
 }  // namespace detail
@@ -57,7 +58,7 @@ struct PhaseSlot {
 };
 PhaseSlot g_phase_slots[kPhaseSlots] = {PhaseSlot("startup")};
 std::atomic<uint32_t> g_phase_active{0};
-std::mutex g_phase_write;
+platform::Mutex g_phase_write;
 std::atomic<PhaseReadHookForTest> g_phase_read_hook{nullptr};
 bool g_counting_implemented = true;
 
@@ -116,7 +117,7 @@ void note_first_call(size_t index, uint64_t return_address) {
     std::string phase = current_phase();
     int order;
     {
-        std::lock_guard<std::mutex> lock(g_first);
+        std::lock_guard<platform::Mutex> lock(g_first);
         order = g_next_order++;
         ic.first_order = order;
         ic.first_phase = phase;
@@ -239,7 +240,7 @@ void set_game_module(uintptr_t base, uintptr_t size) {
 uint64_t set_phase(const std::string& phase) { return set_phase(phase.data(), phase.size()); }
 
 uint64_t set_phase(const char* phase, size_t size) {
-    std::lock_guard<std::mutex> lock(g_phase_write);
+    std::lock_guard<platform::Mutex> lock(g_phase_write);
     const uint32_t next = (g_phase_active.load(std::memory_order_relaxed) + 1) % kPhaseSlots;
     PhaseSlot& slot = g_phase_slots[next];
     const uint32_t s = slot.seq.load(std::memory_order_relaxed);
@@ -443,7 +444,7 @@ std::vector<const MethodInfo*> methods() { return g_method_infos; }
 std::vector<Icall> called_in_order() {
     std::vector<Icall> out;
     {
-        std::lock_guard<std::mutex> lock(g_first);
+        std::lock_guard<platform::Mutex> lock(g_first);
         for (size_t i = 0; i < g_icalls.size(); i++) {
             if (g_icalls[i].first_order < 0) continue;
             out.push_back(g_icalls[i]);

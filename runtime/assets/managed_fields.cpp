@@ -18,6 +18,7 @@
 #include "serialize/asset_db.h"
 #include "serialize/io.h"
 #include "core/property_name.h"
+#include "core/mutex.h"
 
 namespace radical::assets {
 
@@ -124,11 +125,11 @@ void init_globals() {
 Il2CppArray* empty_array_of(Il2CppClass* elem) {
     if (!elem || !il2cpp::il2cpp_array_new) return nullptr;
     if (!il2cpp::il2cpp_gchandle_new) return il2cpp::il2cpp_array_new(elem, 0);
-    static std::mutex mu;
+    static platform::Mutex mu;
     static std::unordered_map<Il2CppClass*, Il2CppArray*> cache;
     static std::vector<Il2CppGCHandle> handles;
     {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<platform::Mutex> lock(mu);
         auto it = cache.find(elem);
         if (it != cache.end()) return it->second;
     }
@@ -136,7 +137,7 @@ Il2CppArray* empty_array_of(Il2CppClass* elem) {
     if (!arr) return nullptr;
     Il2CppGCHandle h = il2cpp::il2cpp_gchandle_new(reinterpret_cast<Il2CppObject*>(arr), false);
     if (!h) return arr;
-    std::lock_guard<std::mutex> lock(mu);
+    std::lock_guard<platform::Mutex> lock(mu);
     auto [it, inserted] = cache.emplace(elem, arr);
     if (inserted) {
         handles.push_back(h);

@@ -12,6 +12,7 @@
 #include "core/log.h"
 #include "serialize/block_cache.h"
 #include "serialize/schema.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -248,7 +249,7 @@ bool SerializedFile::ensure_object_table(std::string* error) {
     const size_t pad = object_table_offset_ & 3;
     std::vector<uint8_t> buf(pad + object_table_bytes_);
     {
-        std::lock_guard<std::mutex> lock(io_mutex_);
+        std::lock_guard<platform::Mutex> lock(io_mutex_);
         if (!file_->read(object_table_offset_, buf.data() + pad, object_table_bytes_))
             return fail(error, "object table reload read failed");
     }
@@ -364,7 +365,7 @@ bool SerializedFile::read_range(uint64_t offset, void* dst, size_t len) const {
         // A prefetch on another thread reads file_ too; a file that can't take two reads at once is read under
         // io_mutex_.
         if (file_->concurrent_reads()) return file_->read(offset, dst, len);
-        std::lock_guard<std::mutex> io(io_mutex_);
+        std::lock_guard<platform::Mutex> io(io_mutex_);
         return file_->read(offset, dst, len);
     }
     return BlockCache::shared().read(cache_owner_, *file_, total, offset, dst, len, read_ahead_, io_mutex_);
@@ -386,7 +387,7 @@ size_t SerializedFile::prefetch_ranges(const std::vector<prefetch::Range>& range
         if (good && file_->concurrent_reads()) {
             good = file_->read(run.offset, data.get(), size_t(run.size));
         } else if (good) {
-            std::lock_guard<std::mutex> io(io_mutex_);
+            std::lock_guard<platform::Mutex> io(io_mutex_);
             good = file_->read(run.offset, data.get(), size_t(run.size));
         }
         if (!good) {

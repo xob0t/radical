@@ -32,6 +32,7 @@
 #include "render/scene_internal.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
+#include "core/mutex.h"
 
 namespace radical::render {
 
@@ -543,7 +544,7 @@ ActiveRendererTable* active_table_for(ClassID id) {
 void remove_active_renderer(Renderer* r) {
     if (!r || r->active_slot < 0) return;
     if (ActiveRendererTable* tbl = active_table_for(r->class_id)) {
-        std::lock_guard<std::mutex> lock(tbl->mutex);
+        std::lock_guard<platform::Mutex> lock(tbl->mutex);
         tbl->remove_locked(r);
     }
 }
@@ -554,7 +555,7 @@ void on_game_object_activity_changed(GameObject* go) {
     for (Component* c : go->components) {
         if (!c) continue;
         if (ActiveRendererTable* tbl = active_table_for(c->class_id)) {
-            std::lock_guard<std::mutex> lock(tbl->mutex);
+            std::lock_guard<platform::Mutex> lock(tbl->mutex);
             tbl->sync_locked(static_cast<Renderer*>(c));
         }
     }
@@ -563,7 +564,7 @@ void on_game_object_activity_changed(GameObject* go) {
 void on_component_attached_or_unlinked(Component* c) {
     if (!c) return;
     if (ActiveRendererTable* tbl = active_table_for(c->class_id)) {
-        std::lock_guard<std::mutex> lock(tbl->mutex);
+        std::lock_guard<platform::Mutex> lock(tbl->mutex);
         tbl->sync_locked(static_cast<Renderer*>(c));
     }
 }

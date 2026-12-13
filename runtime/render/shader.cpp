@@ -1,4 +1,5 @@
 #include "render/shader.h"
+#include "core/mutex.h"
 #include "core/env_switch.h"
 #include "core/sha256.h"
 #include "render/dxbc_scan.h"
@@ -356,7 +357,7 @@ struct StageProgram::LazyTable {
     std::string shader;
     int pass = 0;
 
-    mutable std::mutex lock;
+    mutable platform::Mutex lock;
     mutable std::deque<ProgramVariant> materialized;
     mutable std::unordered_map<uint64_t, size_t> by_slot;
 };
@@ -2618,7 +2619,7 @@ void expand_lazy_variants(const ShaderData& s, const StageProgram& cp) {
         r.align(4);
     }
     if (p.cache) {
-        std::lock_guard<std::mutex> hold(p.cache->lock);
+        std::lock_guard<platform::Mutex> hold(p.cache->lock);
         p.cache->chosen.clear();
         p.cache->empty_choice.store(-2, std::memory_order_relaxed);
         p.cache->empty_gen.store(~uint64_t(0), std::memory_order_release);
@@ -2656,7 +2657,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
         if (idx < 0) return nullptr;
         const ProgramVariant* chosen = nullptr;
         {
-            std::lock_guard<std::mutex> hold(tbl.lock);
+            std::lock_guard<platform::Mutex> hold(tbl.lock);
             if (size_t(idx) < tbl.materialized.size()) chosen = &tbl.materialized[size_t(idx)];
         }
         if (!chosen) return nullptr;
@@ -2674,7 +2675,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
         key += '\n';
     }
     if (cache) {
-        std::lock_guard<std::mutex> hold(cache->lock);
+        std::lock_guard<platform::Mutex> hold(cache->lock);
         if (cache->generation != generation) {
             cache->chosen.clear();
             cache->generation = generation;
@@ -2765,7 +2766,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
     const ProgramVariant* chosen = nullptr;
     if (found && tbl.blob) {
         const uint64_t slot_key = (uint64_t(best_tier) << 32) | uint64_t(best_index);
-        std::lock_guard<std::mutex> hold(tbl.lock);
+        std::lock_guard<platform::Mutex> hold(tbl.lock);
         auto it = tbl.by_slot.find(slot_key);
         if (it != tbl.by_slot.end()) {
             chosen_idx = int(it->second);
@@ -2799,7 +2800,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
         }
     }
     if (cache) {
-        std::lock_guard<std::mutex> hold(cache->lock);
+        std::lock_guard<platform::Mutex> hold(cache->lock);
         if (cache->generation == generation) {
             cache->chosen[key] = chosen_idx;
             if (keywords.empty()) {
@@ -2842,7 +2843,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
         key += '\n';
     }
     if (cache) {
-        std::lock_guard<std::mutex> hold(cache->lock);
+        std::lock_guard<platform::Mutex> hold(cache->lock);
         if (cache->generation != generation) {
             cache->chosen.clear();
             cache->generation = generation;
@@ -2893,7 +2894,7 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
         }
     }
     if (cache) {
-        std::lock_guard<std::mutex> hold(cache->lock);
+        std::lock_guard<platform::Mutex> hold(cache->lock);
         if (cache->generation == generation) {
             const int chosen_idx = best ? int(best - p.variants.data()) : -1;
             cache->chosen[key] = chosen_idx;

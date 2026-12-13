@@ -17,6 +17,7 @@
 
 #include "core/cond_var.h"
 #include "core/native_thread.h"
+#include "core/mutex.h"
 
 namespace radical::player {
 
@@ -80,7 +81,7 @@ private:
     size_t columns_ = 0, buffered_ = 0, written_ = 0, dropped_ = 0;
     bool open_ = false, truncated_ = false, failed_ = false;
     bool async_active_ = false;
-    std::mutex mu_;
+    platform::Mutex mu_;
     platform::CondVar cv_;
     std::deque<Chunk> queue_;
     bool stop_ = false;

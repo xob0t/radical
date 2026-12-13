@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "audio/fsb5.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 class IFile;
@@ -77,14 +78,14 @@ public:
 private:
     struct Handle {
         std::unique_ptr<serialize::IFile> file;
-        std::mutex mutex;
+        platform::Mutex mutex;
     };
     uint64_t size_ = 0;
     Reopen reopen_;  // set once, at construction
     std::atomic<bool> can_reopen_{false};
     std::unique_ptr<Handle> handles_[kMaxHandles];  // the first count_ are set, and stay
     std::atomic<int> count_{0};
-    std::mutex open_mutex_;  // one thread adds a handle at a time
+    platform::Mutex open_mutex_;  // one thread adds a handle at a time
 };
 
 class FileBytes : public Bytes {

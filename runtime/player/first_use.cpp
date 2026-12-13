@@ -30,6 +30,7 @@
 #include "serialize/pooled_fs.h"
 #include "serialize/prefetch.h"
 #include "serialize/serialized_file.h"
+#include "core/mutex.h"
 
 namespace radical::first_use {
 
@@ -347,7 +348,7 @@ constexpr double kLoadHead = 0.1;          // a load's own first 100 ms are left
 constexpr int64_t kHeapReserve = int64_t(32) << 20;  // free C heap the reads leave (BlockCache keeps 24 MiB)
 
 struct Worker {
-    std::mutex m;
+    platform::Mutex m;
     platform::WakeSignal wake;
     platform::NativeThread thread;
     std::vector<Item> job;
@@ -372,7 +373,7 @@ void worker_main(Worker* w) {
         uint64_t gen = 0;
         bool in_load = false;
         {
-            std::unique_lock<std::mutex> lk(w->m);
+            std::unique_lock<platform::Mutex> lk(w->m);
             while (!w->has_job && !w->stop.load()) {
                 lk.unlock();
                 w->wake.wait();
@@ -544,7 +545,7 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
     uint64_t bytes = 0;
     for (const Item& it : items) bytes += it.bytes;
     {
-        std::lock_guard<std::mutex> lk(w->m);
+        std::lock_guard<platform::Mutex> lk(w->m);
         // A new generation first: what an older job still has in flight is refused when it's published.
         ser::prefetch::generation()++;
         // After the preload the objects read during the load stay: those not loaded yet are what is still to come,
@@ -579,7 +580,7 @@ void scene_load_begin(const std::string& scene) {
     } else if (g_worker) {
         // A scene without a list: the last scene's reads stop (what they read stays for its first uses, but for the
         // decoded textures staged from it, which take far more memory).
-        std::lock_guard<std::mutex> lk(g_worker->m);
+        std::lock_guard<platform::Mutex> lk(g_worker->m);
         ser::prefetch::generation()++;
         g_worker->job.clear();
         g_worker->has_job = false;

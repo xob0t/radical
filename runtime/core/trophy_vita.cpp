@@ -21,6 +21,8 @@
 #include "core/native_thread.h"
 #include "core/platform.h"
 #include "core/vita_np_trophy_abi.h"
+#include "core/mutex.h"
+#include "core/cond_var.h"
 
 namespace radical::trophy {
 
@@ -41,9 +43,9 @@ enum class State : uint8_t {
     Ready = 2,
 };
 
-std::mutex g_mu;
-std::condition_variable g_cv;
-std::mutex g_handle_mu;
+platform::Mutex g_mu;
+platform::CondVar g_cv;
+platform::Mutex g_handle_mu;
 
 State g_state = State::Disabled;
 bool g_stop = false;
@@ -91,7 +93,7 @@ double setup_timeout_seconds() {
 }
 
 void disable_after_setup() {
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::lock_guard<platform::Mutex> lk(g_mu);
     g_state = State::Disabled;
     g_pending_queue.clear();
     std::memset(g_queued_mask, 0, sizeof g_queued_mask);
@@ -168,7 +170,7 @@ bool acquire_handle(SceNpTrophyHandle& out_handle) {
         return false;
     }
     {
-        std::lock_guard<std::mutex> hlk(g_handle_mu);
+        std::lock_guard<platform::Mutex> hlk(g_handle_mu);
         if (g_stopping.load(std::memory_order_acquire)) {
             sceNpTrophyDestroyHandle(h);
             return false;
@@ -180,7 +182,7 @@ bool acquire_handle(SceNpTrophyHandle& out_handle) {
 }
 
 void release_handle(SceNpTrophyHandle h) {
-    std::lock_guard<std::mutex> hlk(g_handle_mu);
+    std::lock_guard<platform::Mutex> hlk(g_handle_mu);
     g_active_handle.store(abi::kInvalidHandle, std::memory_order_release);
     sceNpTrophyDestroyHandle(h);
 }
@@ -197,7 +199,7 @@ void worker_loop() {
             if (r >= 0) {
                 int already = 0;
                 {
-                    std::lock_guard<std::mutex> lk(g_mu);
+                    std::lock_guard<platform::Mutex> lk(g_mu);
                     for (int i = 0; i < 4; i++) {
                         g_unlocked_mask[i] |= flags.flagBits[i];
                         already += __builtin_popcount(g_unlocked_mask[i]);
@@ -214,7 +216,7 @@ void worker_loop() {
     for (;;) {
         int32_t id = -1;
         {
-            std::unique_lock<std::mutex> lk(g_mu);
+            std::unique_lock<platform::Mutex> lk(g_mu);
             g_cv.wait(lk, [] { return g_stop || (!g_suspended && !g_pending_queue.empty()); });
             if (g_stop) break;
             id = g_pending_queue.front();
@@ -227,7 +229,7 @@ void worker_loop() {
 
         SceNpTrophyHandle h = abi::kInvalidHandle;
         if (!acquire_handle(h)) {
-            std::lock_guard<std::mutex> lk(g_mu);
+            std::lock_guard<platform::Mutex> lk(g_mu);
             mask_clear(g_queued_mask, id);
             if (g_stop) break;
             continue;
@@ -238,7 +240,7 @@ void worker_loop() {
         release_handle(h);
 
         {
-            std::lock_guard<std::mutex> lk(g_mu);
+            std::lock_guard<platform::Mutex> lk(g_mu);
             mask_clear(g_queued_mask, id);
             if (r >= 0) {
                 mask_set(g_unlocked_mask, id);
@@ -274,7 +276,7 @@ void init(const char* np_comm_id) {
     }
 
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         if (g_state != State::Disabled) return;
     }
 
@@ -359,7 +361,7 @@ void init(const char* np_comm_id) {
     }
 
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         g_stop = false;
         g_suspended = false;
         std::memset(g_unlocked_mask, 0, sizeof g_unlocked_mask);
@@ -519,7 +521,7 @@ void poll_setup() {
     RLOG("trophy", "setup dialog finished in %.1f s", open_for);
 
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         g_state = State::Ready;
     }
 
@@ -535,14 +537,14 @@ void poll_setup() {
 
 void set_suspended(bool suspended) {
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         g_suspended = suspended;
     }
     if (!suspended) g_cv.notify_one();
 }
 
 bool available() {
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::lock_guard<platform::Mutex> lk(g_mu);
     return g_state == State::Ready || g_state == State::SetupRunning;
 }
 
@@ -550,7 +552,7 @@ bool unlock(int32_t trophy_id) {
     if (trophy_id < 0 || trophy_id >= kMaxTrophies) return false;
     bool notify = false;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         if (g_state == State::Disabled || g_stop) return false;
         if (mask_get(g_unlocked_mask, trophy_id) || mask_get(g_queued_mask, trophy_id)) return true;
         mask_set(g_queued_mask, trophy_id);
@@ -564,7 +566,7 @@ bool unlock(int32_t trophy_id) {
 void shutdown() {
     g_stopping.store(true, std::memory_order_release);
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         g_stop = true;
         g_state = State::Disabled;
         g_pending_queue.clear();
@@ -573,7 +575,7 @@ void shutdown() {
     g_cv.notify_all();
 
     {
-        std::lock_guard<std::mutex> hlk(g_handle_mu);
+        std::lock_guard<platform::Mutex> hlk(g_handle_mu);
         const SceNpTrophyHandle h = g_active_handle.load(std::memory_order_acquire);
         if (h != abi::kInvalidHandle) sceNpTrophyAbortHandle(h);
     }
@@ -606,7 +608,7 @@ void shutdown() {
 
     if (!dialog_still_active) cleanup_context_and_modules();
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<platform::Mutex> lk(g_mu);
         std::memset(g_unlocked_mask, 0, sizeof g_unlocked_mask);
         g_stop = false;
         g_suspended = false;

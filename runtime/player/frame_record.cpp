@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <cstring>
 #include <utility>
+#include "core/mutex.h"
 
 namespace radical::player {
 
@@ -27,7 +28,7 @@ void FrameRecord::writer_loop() {
     for (;;) {
         Chunk chunk;
         {
-            std::unique_lock<std::mutex> lock(mu_);
+            std::unique_lock<platform::Mutex> lock(mu_);
             cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
             if (queue_.empty()) {
                 if (stop_) return;
@@ -37,7 +38,7 @@ void FrameRecord::writer_loop() {
             queue_.pop_front();
         }
         if (writer_failed_) {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::lock_guard<platform::Mutex> lock(mu_);
             writer_dropped_ += chunk.rows;
             continue;
         }
@@ -52,7 +53,7 @@ void FrameRecord::writer_loop() {
                  std::fflush(file_) == 0;
             if (!ok) err = std::string("write failed: ") + (errno ? std::strerror(errno) : "short write");
         }
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<platform::Mutex> lock(mu_);
         if (ok) {
             writer_written_ += chunk.rows;
         } else {
@@ -66,7 +67,7 @@ void FrameRecord::writer_loop() {
 void FrameRecord::stop_writer() {
     if (!async_active_) return;
     {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<platform::Mutex> lock(mu_);
         stop_ = true;
     }
     cv_.notify_all();
@@ -135,7 +136,7 @@ bool FrameRecord::flush_chunk() {
         std::string bytes;
         bytes.swap(buffer_);
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            std::lock_guard<platform::Mutex> lock(mu_);
             if (writer_failed_) {
                 failed_ = true;
                 error_ = writer_error_;
@@ -166,7 +167,7 @@ bool FrameRecord::flush_chunk() {
 
 FrameRecord::Add FrameRecord::add(const float* values, size_t count) {
     if (async_active_ && open_ && !failed_) {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::lock_guard<platform::Mutex> lock(mu_);
         if (writer_failed_) {
             failed_ = true;
             error_ = writer_error_;

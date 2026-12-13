@@ -2,6 +2,7 @@
 // Exports every symbol in runtime/scripting/il2cpp_api.h (RADICAL_IL2CPP_FUNCTIONS)
 // backed by dn2cpp's runtime, Boehm GC, and RadicalBackend metadata tables.
 #include "dn2cpp_radical.h"
+#include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
 
 #include <algorithm>
 #include <atomic>
@@ -302,10 +303,10 @@ struct ArrayKeyHash {
         return std::hash<void*>()(k.elem) ^ (static_cast<size_t>(k.rank) * 2654435761u);
     }
 };
-std::recursive_mutex g_meta_mu;
+radical::platform::RecursiveMutex g_meta_mu;
 std::unordered_map<ArrayKey, Il2CppClass*, ArrayKeyHash> g_array_classes;
 
-std::mutex g_icall_mu;
+radical::platform::Mutex g_icall_mu;
 std::unordered_map<std::string, Il2CppMethodPointer> g_icalls;
 
 Il2CppLogCallback g_log_cb = nullptr;
@@ -409,7 +410,7 @@ static void split_ns_and_name(const std::string& full, std::string& out_ns, std:
 
 Il2CppClass* class_from_full_name(const std::string& raw_name) {
     if (raw_name.empty()) return nullptr;
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     std::string full = raw_name;
     if (!full.empty() && full.back() == '&') full.pop_back();
     if (Il2CppClass* existing = lookup_class_by_name(full)) return existing;
@@ -472,7 +473,7 @@ Il2CppClass* class_from_ti(const Dn2CppTypeInfo* ti) {
             return k;
         }
     }
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (Il2CppClass* existing = lookup_class_by_ti(ti)) {
         if (on_main && g_tables_ready.load(std::memory_order_relaxed)) {
             g_main_ti_cache[ti_cache_slot(ti)] = {ti, existing};
@@ -537,7 +538,7 @@ Il2CppType* type_from_desc(const RadicalTypeDesc* td) {
     if (g_tables_ready.load(std::memory_order_acquire)) {
         if (Il2CppType* existing = find_sorted(g_static_td_to_type, td)) return existing;
     }
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (Il2CppType* existing = lookup_type_by_td(td)) return existing;
     // Arrays and pointers have no type info of their own, only a name, and building the element
     // class from the name loses what the element descriptor knows (System.Byte's type info, say).
@@ -581,7 +582,7 @@ void sort_and_dedup_first(std::vector<std::pair<K, V>>& table) {
 }
 
 void build_tables() {
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (!g_reg) return;
     size_t total_classes = 0;
     for (uint32_t ai = 0; ai < g_reg->assembly_count; ++ai) {
@@ -681,7 +682,7 @@ void build_tables() {
 
 void ensure_fields(Il2CppClass* k) {
     if (!k || k->fields_loaded.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (k->fields_loaded.load(std::memory_order_relaxed)) return;
     const RadicalClassDesc* cd = k->desc;
     if (cd && cd->field_count > 0 && cd->fields) {
@@ -698,7 +699,7 @@ void ensure_fields(Il2CppClass* k) {
 
 void ensure_methods(Il2CppClass* k) {
     if (!k || k->methods_loaded.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (k->methods_loaded.load(std::memory_order_relaxed)) return;
     const RadicalClassDesc* cd = k->desc;
     if (cd && cd->method_count > 0 && cd->methods) {
@@ -789,7 +790,7 @@ size_t hash_ns_name(const char* ns, const char* name) {
 
 void ensure_class_index(const Il2CppImage* image) {
     if (image->class_index_ready.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (image->class_index_ready.load(std::memory_order_relaxed)) return;
     const size_t n = image->classes.size();
     if (n > 0) {
@@ -830,7 +831,7 @@ RADICAL_DN2CPP_EXPORT const RadicalModuleRegistration* dn2cpp_radical_get_module
 
 RADICAL_DN2CPP_EXPORT void* dn2cpp_radical_resolve_icall(const char* name) {
     if (!name) return nullptr;
-    std::lock_guard<std::mutex> lk(g_icall_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_icall_mu);
     auto it = g_icalls.find(name);
     if (it != g_icalls.end()) return reinterpret_cast<void*>(it->second);
     const char* lp = std::strchr(name, '(');
@@ -1037,7 +1038,7 @@ bool fixed_dt_deterministic_rng() {
     return enabled;
 }
 
-std::mutex g_fixed_rng_mu;
+radical::platform::Mutex g_fixed_rng_mu;
 uint64_t g_fixed_rng_state = 0x9E3779B97F4A7C15ull;
 #endif  // RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
 
@@ -1052,7 +1053,7 @@ int32_t __wrap_SystemNative_GetCryptographicallySecureRandomBytes(uint8_t* buffe
         return __real_SystemNative_GetCryptographicallySecureRandomBytes(buffer, bufferLength);
     }
     if (!buffer || bufferLength < 0) return -1;
-    std::lock_guard<std::mutex> lk(g_fixed_rng_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_fixed_rng_mu);
     for (int32_t i = 0; i < bufferLength; ++i) {
         g_fixed_rng_state ^= g_fixed_rng_state << 13;
         g_fixed_rng_state ^= g_fixed_rng_state >> 7;
@@ -1065,7 +1066,7 @@ int32_t __wrap_SystemNative_GetCryptographicallySecureRandomBytes(uint8_t* buffe
 #endif  // RADICAL_DN2CPP_WRAP_SYSTEM_NATIVE_RNG
 
 RADICAL_DN2CPP_EXPORT int il2cpp_init(const char* domain_name) {
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (domain_name && *domain_name) g_domain.name = domain_name;
     if (!g_initialized) {
         g_initialized = true;
@@ -1140,7 +1141,7 @@ struct HostPInvokeResolver {
     Dn2CppObject* resolver = nullptr;  // GC-rooted by dn2cpp's own g_pinvoke_resolvers list
     Dn2CppPInvokeResolverInvoke invoke = nullptr;
 };
-std::mutex g_local_resolvers_mu;
+radical::platform::Mutex g_local_resolvers_mu;
 std::unordered_map<std::string, HostPInvokeResolver> g_local_resolvers;
 
 // Resolves a P/Invoke module name through the host's il2cpp_set_find_plugin_callback (PC host's
@@ -1204,7 +1205,7 @@ void RADICAL_WRAP_PINVOKE_SET_RESOLVER(const char* assemblyName, Dn2CppObject* r
                                        Dn2CppPInvokeResolverInvoke invoke) {
     // Serialize with both concurrent SetDllImportResolver calls and P/Invoke lookups so a second thread
     // can never observe duplicate-registration before g_local_resolvers publishes the resolver.
-    std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_local_resolvers_mu);
     // Let dn2cpp validate arguments, check duplicates, and GC-root the resolver first.
     RADICAL_REAL_PINVOKE_SET_RESOLVER(assemblyName, resolver, invoke);
     g_local_resolvers[assemblyName] = HostPInvokeResolver{resolver, invoke};
@@ -1244,7 +1245,7 @@ void* __wrap__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const
     //    original declared moduleName (never the host-mapped plugin path).
     HostPInvokeResolver local{};
     if (assemblyName) {
-        std::lock_guard<std::mutex> lk(g_local_resolvers_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_local_resolvers_mu);
         auto it = g_local_resolvers.find(assemblyName);
         if (it != g_local_resolvers.end()) local = it->second;
     }
@@ -1272,7 +1273,7 @@ void* __wrap__Z22dn2cpp_pinvoke_resolvePKcS0_S0_ii(const char* moduleName, const
 
 RADICAL_DN2CPP_EXPORT void il2cpp_add_internal_call(const char* name, Il2CppMethodPointer method) {
     if (!name) return;
-    std::lock_guard<std::mutex> lk(g_icall_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_icall_mu);
     g_icalls[name] = method;
     const char* lp = std::strchr(name, '(');
     if (lp) {
@@ -1558,10 +1559,10 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
     bool emit_msg = false;
     bool emit_cap = false;
     {
-        static std::mutex logged_mutex;
+        static radical::platform::Mutex logged_mutex;
         static std::unordered_set<const MethodInfo*> logged;
         static bool cap_notified = false;
-        std::lock_guard<std::mutex> lock(logged_mutex);
+        std::lock_guard<radical::platform::Mutex> lock(logged_mutex);
         if (logged.find(method) == logged.end()) {
             if (logged.size() < 512) {
                 logged.insert(method);
@@ -1850,7 +1851,7 @@ RADICAL_DN2CPP_EXPORT Il2CppArray* il2cpp_array_new(Il2CppClass* element_class, 
     Dn2CppType* elem_ty = dn2cpp_get_type_from_handle(element_class->ti);
     Dn2CppObject* arr = dn2cpp_array_create_instance(elem_ty, &len, 1);
     if (kind == kSzUncached && arr && valid_len) {
-        std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+        std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
         if (element_class->sz_array_kind.load(std::memory_order_relaxed) == kSzUncached) {
             const Dn2CppTypeInfo* el = element_class->ti;
             const Dn2CppTypeInfo* arr_ti = arr->type;
@@ -2211,7 +2212,7 @@ RADICAL_DN2CPP_EXPORT bool il2cpp_class_is_abstract(const Il2CppClass* klass) {
 
 RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_array_class_get(Il2CppClass* element_class, uint32_t rank) {
     if (rank == 0) rank = 1;
-    std::lock_guard<std::recursive_mutex> lk(g_meta_mu);
+    std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     ArrayKey key{element_class, rank};
     auto it = g_array_classes.find(key);
     if (it != g_array_classes.end()) return it->second;

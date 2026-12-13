@@ -32,6 +32,7 @@
 #include "render/ui.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 namespace radical::anim {
 
@@ -1383,7 +1384,7 @@ void note_inactive(Animator* a) {
 // scanning thousands of inactive pooled Animators every tick while preserving exact ascending
 // creation-order evaluation, mid-pass activation semantics, and note_inactive() timing.
 struct ActiveAnimatorTable {
-    std::mutex mutex;
+    platform::Mutex mutex;
     std::vector<Animator*> entries;
     std::shared_ptr<const std::vector<Animator*>> sorted_cache = std::make_shared<std::vector<Animator*>>();
     std::atomic<uint64_t> version{0};
@@ -1443,7 +1444,7 @@ struct ActiveAnimatorTable {
 
     void sync(Animator* a) {
         if (!a) return;
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         sync_locked(a);
     }
 
@@ -1453,7 +1454,7 @@ struct ActiveAnimatorTable {
 
     std::shared_ptr<const std::vector<Animator*>> snapshot(uint64_t& out_insert_version,
                                                            uint64_t* out_version = nullptr) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         const uint64_t v = version.load(std::memory_order_relaxed);
         if (sorted_version != v) {
             auto next = std::make_shared<std::vector<Animator*>>(entries);
@@ -1468,7 +1469,7 @@ struct ActiveAnimatorTable {
     }
 
     size_t size() {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         return entries.size();
     }
 };
@@ -1477,7 +1478,7 @@ ActiveAnimatorTable g_active_animators;
 
 void on_animator_game_object_activity_changed(GameObject* go) {
     if (!go) return;
-    std::lock_guard<std::mutex> lock(g_active_animators.mutex);
+    std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     for (Component* c : go->components) {
         if (c && c->class_id == ClassID::Animator)
             g_active_animators.sync_locked(static_cast<Animator*>(c));
@@ -1486,7 +1487,7 @@ void on_animator_game_object_activity_changed(GameObject* go) {
 
 void on_animator_component_changed(Component* c) {
     if (!c || c->class_id != ClassID::Animator) return;
-    std::lock_guard<std::mutex> lock(g_active_animators.mutex);
+    std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     g_active_animators.sync_locked(static_cast<Animator*>(c));
 }
 
@@ -1494,7 +1495,7 @@ void ensure_animator_hooks() {
     static const bool installed = []() {
         add_game_object_activity_hook(on_animator_game_object_activity_changed);
         add_component_attach_hook(on_animator_component_changed);
-        std::lock_guard<std::mutex> lock(g_active_animators.mutex);
+        std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
         for (Object* o : objects_of_class_raw(ClassID::Animator)) {
             if (o) g_active_animators.sync_locked(static_cast<Animator*>(o));
         }
