@@ -49,4 +49,20 @@ inline bool swizzled_image(int w, int h, int mips, bool block, size_t element_by
     return write_swizzled_image(out.data(), out.size(), w, h, mips, block, element_bytes, chain, chain_size);
 }
 
+// A single-mip swizzled paletted texture's memory image: [palette_bytes | swizzled w x h index bytes].
+// Returns 0 when the texture is stored linear (NPOT, < 8x8, mips != 1, or element_bytes == 0 such as P4).
+inline size_t paletted_swizzled_image_bytes(int w, int h, int mips, size_t palette_bytes, size_t element_bytes) {
+    if (mips != 1 || palette_bytes == 0 || element_bytes == 0 || !stored_swizzled(w, h, false)) return 0;
+    return palette_bytes + swizzled_image_bytes(w, h, 1, false, element_bytes);
+}
+
+inline bool write_paletted_swizzled_image(uint8_t* dst, size_t dst_size, int w, int h, int mips, size_t palette_bytes,
+                                          size_t element_bytes, const uint8_t* src, size_t src_size) {
+    const size_t total = paletted_swizzled_image_bytes(w, h, mips, palette_bytes, element_bytes);
+    if (!dst || !src || total == 0 || dst_size < total || src_size < total) return false;
+    std::memcpy(dst, src, palette_bytes);
+    return write_swizzled_image(dst + palette_bytes, dst_size - palette_bytes, w, h, 1, false, element_bytes,
+                                src + palette_bytes, src_size - palette_bytes);
+}
+
 }  // namespace radical::gfx::gxm

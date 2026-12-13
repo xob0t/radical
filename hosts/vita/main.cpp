@@ -34,6 +34,8 @@
 //   frames    N frames of the scene, timed (CPU work, GPU waits), with memory per heap
 //   stencil   gfx::StencilState on GXM: UI.Mask's passes nested, a mid-scene stencil clear, wrap
 //             and invert, two-sided state, and a colour target with no depth target
+//   paletted  hardware P4_ABGR (NPOT odd width 15x7) and P8_ABGR (NPOT 17x9 + POT swizzled 16x16 + Repeat)
+//             drawn 1:1 and read back bit-exact RGBA8
 //   audio     a few of the data's clips through the mixer and sceAudioOut
 //
 // Output: ux0:data/radical-engine/log.txt and PNGs of read-back frames in the same folder.
@@ -994,6 +996,237 @@ void probe_stencil(gfx::Device* dev) {
                        "and stencil kept after a counted split, no depth target" + list);
 }
 
+// Hardware paletted textures (P4_ABGR and P8_ABGR) on GXM:
+// - NPOT odd-width P4_ABGR (15x7) with distinct odd/even pixels to prove nibble order (low=even x, high=odd x),
+//   8-byte strided row layout, and hardware Point filter forcing even when Bilinear is requested;
+// - NPOT odd-width P8_ABGR (17x9) linear strided;
+// - POT swizzled P8_ABGR (16x16) covering all 256 palette entries, both 1:1 and 2x2 Wrap::Repeat.
+void probe_paletted(gfx::Device* dev) {
+    const char* vs_src =
+        "void main(float2 position : POSITION, float2 uv : TEXCOORD0, out float4 o : POSITION, out float2 o_uv : TEXCOORD0) {\n"
+        "    o = float4(position, 0.5, 1.0);\n"
+        "    o_uv = uv;\n"
+        "}\n";
+    const char* fs_src =
+        "uniform sampler2D _MainTex;\n"
+        "float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(_MainTex, uv); }\n";
+    gfx::gxm::CompileResult v, f;
+    if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, v) || !gfx::gxm::compile(gfx::Stage::Fragment, fs_src, {}, f)) {
+        check(false, "paletted probe: programs don't compile: " + v.log + f.log);
+        return;
+    }
+    gfx::ProgramLayout flayout;
+    flayout.textures.push_back({"_MainTex", 0, 0});
+    auto vs = dev->create_program(gfx::Stage::Vertex, v.gxp.data(), v.gxp.size());
+    auto ps = dev->create_program(gfx::Stage::Fragment, f.gxp.data(), f.gxp.size(), &flayout);
+    if (!vs || !ps) {
+        check(false, "paletted probe: no programs");
+        return;
+    }
+    int bb_w = 0, bb_h = 0;
+    dev->backbuffer_size(bb_w, bb_h);
+    struct Vertex {
+        float x, y, u, v;
+    };
+    auto make_quad = [&](float reps) {
+        const Vertex q[6] = {
+            {-1, -1, 0, reps}, {1, -1, reps, reps}, {-1, 1, 0, 0},
+            {1, -1, reps, reps}, {1, 1, reps, 0}, {-1, 1, 0, 0},
+        };
+        return dev->create_buffer(gfx::BufferKind::Vertex, sizeof q, q, gfx::BufferUsage::Static);
+    };
+    auto vb1 = make_quad(1.0f);
+    auto vb2 = make_quad(2.0f);
+    if (!vb1 || !vb2) {
+        check(false, "paletted probe: no vertex buffers");
+        return;
+    }
+
+    std::vector<std::string> bad;
+    auto check_reject = [&](const char* what, gfx::Format fmt, int w, int h, int mips, bool render_target) {
+        gfx::TextureDesc d;
+        d.width = w;
+        d.height = h;
+        d.mips = mips;
+        d.format = fmt;
+        d.render_target = render_target;
+        if (dev->texture_supported(d)) bad.push_back(std::string(what) + ": texture_supported returned true");
+        if (dev->create_texture(d)) bad.push_back(std::string(what) + ": create_texture succeeded");
+    };
+    check_reject("P4 mips=2", gfx::Format::P4, 16, 16, 2, false);
+    check_reject("P8 mips=2", gfx::Format::P8, 16, 16, 2, false);
+    check_reject("P4 RT", gfx::Format::P4, 16, 16, 1, true);
+    check_reject("P8 RT", gfx::Format::P8, 16, 16, 1, true);
+
+    auto draw_and_verify = [&](const std::string& label, gfx::Texture* tex, int draw_w, int draw_h,
+                               const gfx::Sampler& smp, gfx::Buffer* vb, int src_w, int src_h,
+                               const std::vector<uint8_t>& want_rgba) {
+        dev->set_render_target(nullptr, nullptr);
+        dev->set_viewport({0, 0, bb_w, bb_h});
+        const float clear_bg[4] = {0, 0, 0, 0};
+        dev->clear(true, clear_bg, false, 0, false, 0);
+        dev->set_viewport({0, 0, draw_w, draw_h});
+        dev->set_texture(gfx::Stage::Fragment, 0, tex);
+        dev->set_sampler(gfx::Stage::Fragment, 0, smp);
+        gfx::DrawCall c;
+        c.vs = vs.get();
+        c.ps = ps.get();
+        c.state.ztest = 0;
+        c.state.zwrite = false;
+        c.state.cull = 0;
+        gfx::VertexAttrib a[2];
+        a[0].semantic = gfx::Semantic::Position;
+        a[0].format = gfx::AttribFormat::Float32;
+        a[0].dim = 2;
+        a[1].semantic = gfx::Semantic::TexCoord;
+        a[1].format = gfx::AttribFormat::Float32;
+        a[1].dim = 2;
+        a[1].offset = 8;
+        c.attribs = a;
+        c.attrib_count = 2;
+        c.streams[0] = {vb, uint32_t(sizeof(Vertex)), 0};
+        c.stream_count = 1;
+        c.index_count = 6;
+        dev->draw(c);
+        std::vector<uint8_t> px;
+        if (!dev->read_pixels(nullptr, 0, 0, draw_w, draw_h, px)) {
+            bad.push_back(label + ": read_pixels failed");
+            return;
+        }
+        int wrong = 0;
+        std::string first_diff;
+        for (int y = 0; y < draw_h; y++) {
+            for (int x = 0; x < draw_w; x++) {
+                const uint8_t* got = &px[(size_t(y) * size_t(draw_w) + size_t(x)) * 4];
+                const uint8_t* exp = &want_rgba[(size_t(y % src_h) * size_t(src_w) + size_t(x % src_w)) * 4];
+                if (got[0] != exp[0] || got[1] != exp[1] || got[2] != exp[2] || got[3] != exp[3]) {
+                    if (wrong == 0) {
+                        char b[160];
+                        std::snprintf(b, sizeof b, "(%d,%d) got %u,%u,%u,%u want %u,%u,%u,%u", x, y, got[0], got[1],
+                                      got[2], got[3], exp[0], exp[1], exp[2], exp[3]);
+                        first_diff = b;
+                    }
+                    wrong++;
+                }
+            }
+        }
+        if (wrong) bad.push_back(label + ": " + std::to_string(wrong) + " pixels off, first " + first_diff);
+    };
+
+    // 1. NPOT odd-width P4_ABGR (15x7): distinct even/odd pixels prove nibble order (low=even x, high=odd x).
+    {
+        const int w = 15, h = 7;
+        const size_t row_bytes = gfx::row_pitch(gfx::Format::P4, w);
+        std::vector<uint8_t> payload(64 + row_bytes * size_t(h), 0);
+        for (int i = 0; i < 16; i++) {
+            payload[size_t(i) * 4 + 0] = uint8_t(i * 17);
+            payload[size_t(i) * 4 + 1] = uint8_t(255 - i * 15);
+            payload[size_t(i) * 4 + 2] = uint8_t((i * 53 + 19) & 0xFF);
+            payload[size_t(i) * 4 + 3] = uint8_t(i == 0 ? 0 : (120 + i * 9));
+        }
+        std::vector<uint8_t> want(size_t(w) * size_t(h) * 4);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                // Even x uses indices 0..7, odd x uses indices 8..15 so swapped nibbles always fail every pixel.
+                const uint8_t idx = uint8_t(((x & 1) ? 8 : 0) + ((x / 2 + y * 3) & 7));
+                std::memcpy(&want[(size_t(y) * size_t(w) + size_t(x)) * 4], &payload[size_t(idx) * 4], 4);
+                uint8_t& b = payload[64 + size_t(y) * row_bytes + size_t(x >> 1)];
+                if (x & 1) b |= uint8_t(idx << 4);
+                else b |= uint8_t(idx & 0x0Fu);
+            }
+        }
+        gfx::TextureDesc d;
+        d.width = w;
+        d.height = h;
+        d.format = gfx::Format::P4;
+        auto tex = dev->create_texture(d, payload.data());
+        if (!tex) {
+            bad.push_back("P4 15x7: create_texture failed");
+        } else {
+            gfx::Sampler smp;
+            smp.filter = gfx::Filter::Point;
+            smp.wrap_u = smp.wrap_v = gfx::Wrap::Clamp;
+            draw_and_verify("P4 15x7 Point", tex.get(), w, h, smp, vb1.get(), w, h, want);
+            // Request Bilinear to prove GXM forces Point on paletted textures.
+            smp.filter = gfx::Filter::Bilinear;
+            draw_and_verify("P4 15x7 Bilinear->Point", tex.get(), w, h, smp, vb1.get(), w, h, want);
+        }
+    }
+
+    // 2. NPOT odd-width P8_ABGR (17x9) linear strided.
+    {
+        const int w = 17, h = 9;
+        std::vector<uint8_t> payload(1024 + size_t(w) * size_t(h), 0);
+        for (int i = 0; i < 256; i++) {
+            payload[size_t(i) * 4 + 0] = uint8_t(i);
+            payload[size_t(i) * 4 + 1] = uint8_t((i * 5 + 37) & 0xFF);
+            payload[size_t(i) * 4 + 2] = uint8_t(255 - i);
+            payload[size_t(i) * 4 + 3] = uint8_t(i == 0 ? 0 : (128 | (i & 127)));
+        }
+        std::vector<uint8_t> want(size_t(w) * size_t(h) * 4);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                const uint8_t idx = uint8_t((y * w + x * 7 + 3) & 0xFF);
+                payload[1024 + size_t(y) * size_t(w) + size_t(x)] = idx;
+                std::memcpy(&want[(size_t(y) * size_t(w) + size_t(x)) * 4], &payload[size_t(idx) * 4], 4);
+            }
+        }
+        gfx::TextureDesc d;
+        d.width = w;
+        d.height = h;
+        d.format = gfx::Format::P8;
+        auto tex = dev->create_texture(d, payload.data());
+        if (!tex) {
+            bad.push_back("P8 17x9: create_texture failed");
+        } else {
+            gfx::Sampler smp;
+            smp.filter = gfx::Filter::Point;
+            smp.wrap_u = smp.wrap_v = gfx::Wrap::Clamp;
+            draw_and_verify("P8 17x9 NPOT linear", tex.get(), w, h, smp, vb1.get(), w, h, want);
+        }
+    }
+
+    // 3. POT swizzled P8_ABGR (16x16) covering all 256 palette entries, 1:1 and 2x2 Repeat.
+    {
+        const int w = 16, h = 16;
+        std::vector<uint8_t> payload(1024 + size_t(w) * size_t(h), 0);
+        for (int i = 0; i < 256; i++) {
+            payload[size_t(i) * 4 + 0] = uint8_t((i * 3 + 11) & 0xFF);
+            payload[size_t(i) * 4 + 1] = uint8_t((i * 7 + 29) & 0xFF);
+            payload[size_t(i) * 4 + 2] = uint8_t((i * 13 + 71) & 0xFF);
+            payload[size_t(i) * 4 + 3] = uint8_t(i == 0 ? 0 : 255);
+        }
+        std::vector<uint8_t> want(size_t(w) * size_t(h) * 4);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                const uint8_t idx = uint8_t(y * 16 + x);
+                payload[1024 + size_t(y) * size_t(w) + size_t(x)] = idx;
+                std::memcpy(&want[(size_t(y) * size_t(w) + size_t(x)) * 4], &payload[size_t(idx) * 4], 4);
+            }
+        }
+        gfx::TextureDesc d;
+        d.width = w;
+        d.height = h;
+        d.format = gfx::Format::P8;
+        auto tex = dev->create_texture(d, payload.data());
+        if (!tex) {
+            bad.push_back("P8 16x16: create_texture failed");
+        } else {
+            gfx::Sampler smp;
+            smp.filter = gfx::Filter::Point;
+            smp.wrap_u = smp.wrap_v = gfx::Wrap::Repeat;
+            draw_and_verify("P8 16x16 POT swizzled 1:1", tex.get(), w, h, smp, vb1.get(), w, h, want);
+            draw_and_verify("P8 16x16 POT swizzled 2x2 Repeat", tex.get(), w * 2, h * 2, smp, vb2.get(), w, h, want);
+        }
+    }
+
+    dev->set_render_target(nullptr, nullptr);
+    std::string list;
+    for (const std::string& b : bad) list += "; " + b;
+    check(bad.empty(), "paletted: NPOT P4_ABGR 15x7 (nibble order + Point forced), NPOT P8_ABGR 17x9, POT swizzled "
+                       "P8_ABGR 16x16 (all 256 entries + 2x2 Repeat), invalid desc rejected" + list);
+}
+
 // Two read-backs of the presented frame with no draw between see the same image.
 void probe_double_readback() {
     std::vector<uint8_t> a, b;
@@ -1386,6 +1619,7 @@ int main() {
     probe_shader_cache(dev);
     probe_line_strip32(dev);
     probe_stencil(dev);
+    probe_paletted(dev);
     probe_builtin_cg(dev);
     load_game_cg();
     input::init();

@@ -9,7 +9,7 @@ Counters& counters() {
 
 size_t format_bytes(Format f) {
     switch (f) {
-        case Format::R8: case Format::A8: return 1;
+        case Format::R8: case Format::A8: case Format::P8: return 1;
         case Format::RG8: case Format::R16F: case Format::D16: case Format::RGBA4: return 2;
         case Format::RGBA8: case Format::RGBA8_SRGB: case Format::BGRA8: case Format::BGRA8_SRGB:
         case Format::RGBX8: case Format::RG16F: case Format::R32F: case Format::D24S8: case Format::D32F:
@@ -18,7 +18,7 @@ size_t format_bytes(Format f) {
         case Format::RGBA32F: return 16;
         case Format::BC1: case Format::BC4: return 8;
         case Format::BC3: case Format::BC5: case Format::BC7: return 16;
-        case Format::Unknown: return 0;
+        case Format::P4: case Format::Unknown: return 0;
     }
     return 0;
 }
@@ -31,14 +31,27 @@ bool is_block(Format f) {
     return f == Format::BC1 || f == Format::BC3 || f == Format::BC4 || f == Format::BC5 || f == Format::BC7;
 }
 
+bool is_paletted(Format f) {
+    return f == Format::P4 || f == Format::P8;
+}
+
+size_t palette_bytes(Format f) {
+    if (f == Format::P4) return 64;
+    if (f == Format::P8) return 1024;
+    return 0;
+}
+
 size_t row_pitch(Format f, int width) {
+    if (width <= 0) return 0;
     if (is_block(f)) return size_t((width + 3) / 4) * format_bytes(f);
+    if (f == Format::P4) return size_t((width + 1) / 2);
     return size_t(width) * format_bytes(f);
 }
 
 size_t image_size(Format f, int width, int height) {
+    if (width <= 0 || height <= 0) return 0;
     int rows = is_block(f) ? (height + 3) / 4 : height;
-    return row_pitch(f, width) * size_t(rows);
+    return palette_bytes(f) + row_pitch(f, width) * size_t(rows);
 }
 
 size_t attrib_format_bytes(AttribFormat f) {

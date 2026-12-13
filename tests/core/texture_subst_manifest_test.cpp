@@ -188,6 +188,29 @@ int main() {
         }
         check(chain_bytes(kDXT1, 4, 4, 3) == 24, "DXT chains round each level up to a block");
         check(level_bytes(kDXT5, 1, 1) == 16 && level_bytes(kA8, 3, 5) == 15, "level sizes");
+        check(level_bytes(kP4_ABGR, 1, 1) == 65 && level_bytes(kP4_ABGR, 15, 7) == 64 + 8 * 7 &&
+                  level_bytes(kP4_ABGR, 16, 16) == 64 + 8 * 16,
+              "P4_ABGR level sizes (64B palette + ((w+1)/2)*h)");
+        check(level_bytes(kP8_ABGR, 1, 1) == 1025 && level_bytes(kP8_ABGR, 17, 9) == 1024 + 17 * 9 &&
+                  level_bytes(kP8_ABGR, 256, 256) == 1024 + 256 * 256,
+              "P8_ABGR level sizes (1024B palette + w*h)");
+        {
+            Spec n = good();
+            n.tex[0].fmt = kP4_ABGR;
+            n.tex[0].sw = 15;
+            n.tex[0].sh = 7;
+            n.tex[0].mips = 1;
+            n.tex[1].fmt = kP8_ABGR;
+            n.tex[1].sw = 17;
+            n.tex[1].sh = 9;
+            n.tex[1].mips = 1;
+            auto nb = build(n);
+            Manifest nm;
+            check(parse(nb.data(), nb.size(), nm, why) && nm.textures[0].format == kP4_ABGR &&
+                      nm.textures[0].texel_bytes == 64 + 8 * 7 && nm.textures[1].format == kP8_ABGR &&
+                      nm.textures[1].texel_bytes == 1024 + 17 * 9,
+                  "NPOT odd-width P4_ABGR and P8_ABGR parse (" + why + ")");
+        }
         // Every truncation is refused.
         bool all = true;
         for (size_t n = 0; n < bytes.size(); n++) {
@@ -207,7 +230,19 @@ int main() {
     refused("stream index", [](Spec& s) { s.tex[0].stream = 5; });
     refused("inline with a stream", [](Spec& s) { s.tex[2].stream = 1; });
     refused("data kind", [](Spec& s) { s.tex[0].kind = 2; });
-    refused("stored format", [](Spec& s) { s.tex[0].fmt = 9; });
+    refused("stored format", [](Spec& s) { s.tex[0].fmt = 10; });
+    refused("P4_ABGR with multiple mips", [](Spec& s) {
+        s.tex[0].fmt = kP4_ABGR;
+        s.tex[0].sw = 16;
+        s.tex[0].sh = 16;
+        s.tex[0].mips = 2;
+    }, "one mip");
+    refused("P8_ABGR with multiple mips", [](Spec& s) {
+        s.tex[0].fmt = kP8_ABGR;
+        s.tex[0].sw = 16;
+        s.tex[0].sh = 16;
+        s.tex[0].mips = 2;
+    }, "one mip");
     refused("A8 for a non-Alpha8 asset", [](Spec& s) { s.tex[2].tf = 4; }, "A8");
     refused("R8 for a non-R8 asset", [](Spec& s) { s.tex[0].fmt = kR8; });
     refused("a DXT side that isn't a power of two", [](Spec& s) { s.tex[0].sw = 96; }, "powers of two");

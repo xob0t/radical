@@ -119,6 +119,8 @@ gfx::Format device_format(uint8_t f) {
         case kRGBA8: return gfx::Format::RGBA8;
         case kA8: return gfx::Format::A8;
         case kR8: return gfx::Format::R8;
+        case kP4_ABGR: return gfx::Format::P4;
+        case kP8_ABGR: return gfx::Format::P8;
         default: return gfx::Format::Unknown;
     }
 }
@@ -510,6 +512,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
         gfx::TextureDesc d;
         d.width = t.stored_width;
         d.height = t.stored_height;
+        d.mips = t.mips;
         d.format = f;
         if (dev && !dev->texture_supported(d)) {
             const size_t n = texels.size() / 2;
@@ -517,6 +520,26 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
             for (size_t k = 0; k < n; k++) {
                 const uint16_t v = uint16_t(texels[2 * k] | texels[2 * k + 1] << 8);
                 for (int c = 0; c < 4; c++) out[4 * k + c] = uint8_t(((v >> (4 * c)) & 15) * 17);
+            }
+            texels = std::move(out);
+            f = gfx::Format::RGBA8;
+        }
+    } else if (gfx::is_paletted(f)) {
+        // A device without hardware paletted textures (D3D11 / headless) expands [palette | indices] to RGBA8 on CPU.
+        gfx::Device* dev = device();
+        gfx::TextureDesc d;
+        d.width = t.stored_width;
+        d.height = t.stored_height;
+        d.mips = t.mips;
+        d.format = f;
+        if (!dev || !dev->texture_supported(d)) {
+            std::vector<uint8_t> out;
+            if (!expand_paletted_to_rgba8(f, t.stored_width, t.stored_height, texels.data(), texels.size(), out)) {
+                RERROR("texture-subst", "%s: invalid paletted texel payload (%zu bytes for %ux%u format %u)",
+                       asset.name.c_str(), texels.size(), unsigned(t.stored_width), unsigned(t.stored_height),
+                       unsigned(t.format));
+                g->failed++;
+                return Load::Failed;
             }
             texels = std::move(out);
             f = gfx::Format::RGBA8;
@@ -712,6 +735,39 @@ size_t drop_where(const std::unordered_set<long>* keep, bool staged_only) {
 
 size_t drop_prefetched(const std::unordered_set<long>* keep) { return drop_where(keep, false); }
 size_t drop_staged() { return drop_where(nullptr, true); }
+
+bool expand_paletted_to_rgba8(gfx::Format format, int width, int height, const uint8_t* src, size_t src_size,
+                              std::vector<uint8_t>& out) {
+    if (!gfx::is_paletted(format) || width <= 0 || height <= 0 || width > 16384 || height > 16384 || !src) return false;
+    const size_t pal_bytes = gfx::palette_bytes(format);
+    const size_t row_bytes = gfx::row_pitch(format, width);
+    const size_t needed = pal_bytes + row_bytes * size_t(height);
+    if (src_size < needed) return false;
+    const uint8_t* pal = src;
+    const uint8_t* idx = src + pal_bytes;
+    out.resize(size_t(width) * size_t(height) * 4);
+    if (format == gfx::Format::P8) {
+        for (int y = 0; y < height; y++) {
+            const uint8_t* srow = idx + size_t(y) * row_bytes;
+            uint8_t* drow = out.data() + size_t(y) * size_t(width) * 4;
+            for (int x = 0; x < width; x++) {
+                std::memcpy(drow + size_t(x) * 4, pal + size_t(srow[x]) * 4, 4);
+            }
+        }
+        return true;
+    }
+    // P4: low nibble (bits 3..0) = even x, high nibble (bits 7..4) = odd x.
+    for (int y = 0; y < height; y++) {
+        const uint8_t* srow = idx + size_t(y) * row_bytes;
+        uint8_t* drow = out.data() + size_t(y) * size_t(width) * 4;
+        for (int x = 0; x < width; x++) {
+            const uint8_t b = srow[size_t(x >> 1)];
+            const uint8_t pi = (x & 1) ? uint8_t(b >> 4) : uint8_t(b & 0x0Fu);
+            std::memcpy(drow + size_t(x) * 4, pal + size_t(pi) * 4, 4);
+        }
+    }
+    return true;
+}
 
 void log_run_end() {
     if (!g) return;

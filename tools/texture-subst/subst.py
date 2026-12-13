@@ -39,8 +39,11 @@ sys.dont_write_bytecode = True
 MAGIC = b'RTXS'
 FORMAT = 1
 NONE = 0xFFFFFFFF
-DXT1, DXT1A, DXT5, RGBA4444, RGBA8, A8, R8 = 1, 2, 3, 4, 5, 6, 7
-FORMAT_NAMES = {DXT1: 'DXT1', DXT1A: 'DXT1A', DXT5: 'DXT5', RGBA4444: 'RGBA4444', RGBA8: 'RGBA8', A8: 'A8', R8: 'R8'}
+DXT1, DXT1A, DXT5, RGBA4444, RGBA8, A8, R8, P4_ABGR, P8_ABGR = 1, 2, 3, 4, 5, 6, 7, 8, 9
+FORMAT_NAMES = {
+    DXT1: 'DXT1', DXT1A: 'DXT1A', DXT5: 'DXT5', RGBA4444: 'RGBA4444',
+    RGBA8: 'RGBA8', A8: 'A8', R8: 'R8', P4_ABGR: 'P4_ABGR', P8_ABGR: 'P8_ABGR',
+}
 CODEC_NONE, CODEC_LZ4 = 0, 1
 INLINE, STREAM = 0, 1
 # A texture's flags (texture_subst_manifest.h): the asset is readable and its port approved substituting it.
@@ -66,6 +69,10 @@ def level_bytes(fmt, w, h):
         return ((w + 3) // 4) * ((h + 3) // 4) * 8
     if fmt == DXT5:
         return ((w + 3) // 4) * ((h + 3) // 4) * 16
+    if fmt == P4_ABGR:
+        return 64 + ((w + 1) // 2) * h
+    if fmt == P8_ABGR:
+        return 1024 + w * h
     return w * h * {RGBA4444: 2, RGBA8: 4, A8: 1, R8: 1}[fmt]
 
 
@@ -82,11 +89,12 @@ def max_mips(w, h):
 
 
 BLOCK = (DXT1, DXT1A, DXT5)
+PALETTED = (P4_ABGR, P8_ABGR)
 
 
 def check_stored(fmt, w, h, mips, at):
     """The engine's rules for a stored size: sides 1 to 4096, powers of two of at least 4 for the block formats (D3D11
-    makes them only of whole blocks), and one mip when a side isn't a power of two."""
+    makes them only of whole blocks), one mip for paletted formats, and one mip when a side isn't a power of two."""
     if not (0 < w <= MAX_SIDE and 0 < h <= MAX_SIDE):
         raise SubstError(f'{at}: stored sides must be 1 to 4096')
     pot = is_pow2(w) and is_pow2(h)
@@ -96,6 +104,8 @@ def check_stored(fmt, w, h, mips, at):
         raise SubstError(f"{at}: a block format's sides must be at least 4")
     if not 1 <= mips <= max_mips(w, h):
         raise SubstError(f'{at}: more mips than the stored size has')
+    if fmt in PALETTED and mips != 1:
+        raise SubstError(f'{at}: paletted formats take one mip')
     if not pot and mips != 1:
         raise SubstError(f"{at}: sides that aren't powers of two take one mip")
 
@@ -505,6 +515,160 @@ def _pad4(rgba):
     return out
 
 
+def _normalize_transparent(rgba):
+    """Contiguous (h, w, 4) uint8 array with every alpha == 0 pixel normalized to (0, 0, 0, 0)."""
+    np = _np()
+    a = np.ascontiguousarray(rgba, dtype=np.uint8)
+    if a.ndim != 3 or a.shape[2] != 4:
+        raise SubstError(f'expected (h, w, 4) RGBA uint8 array, got shape {a.shape}')
+    if (a[..., 3] == 0).any():
+        a = a.copy()
+        a[a[..., 3] == 0] = 0
+    return a
+
+
+def count_unique_colors(rgba):
+    """Unique RGBA8 colors after normalizing transparent pixels (alpha == 0) to (0, 0, 0, 0)."""
+    np = _np()
+    norm = _normalize_transparent(rgba)
+    packed = norm.view('<u4')[..., 0]
+    return int(np.unique(packed).size)
+
+
+def _quantize_palette_rgba(uniq_u32, uniq_rgba, counts, max_colors):
+    """Deterministic weighted median-cut quantizer over unique RGBA8 colors (int64 arithmetic, platform-independent).
+    Preserves exact (0, 0, 0, 0) whenever transparent pixels exist. Returns sorted '<u4' palette and per-unique LUT."""
+    np = _np()
+    has_zero = bool(uniq_u32.size > 0 and uniq_u32[0] == 0)
+    start = 1 if has_zero else 0
+    budget = max_colors - start
+    sub_u32 = uniq_u32[start:]
+    sub_rgba = uniq_rgba[start:]
+    sub_w = counts[start:].astype(np.int64)
+
+    def make_box(idxs):
+        c = sub_rgba[idxs]
+        lo = c.min(axis=0)
+        hi = c.max(axis=0)
+        ranges = (hi - lo).astype(np.int64)
+        spread = int(ranges.max())
+        ch = int(ranges.argmax())
+        total_w = int(sub_w[idxs].sum())
+        return (spread, total_w, -int(idxs[0]), ch, idxs)
+
+    boxes = [make_box(np.arange(sub_u32.size, dtype=np.int64))] if sub_u32.size else []
+    while len(boxes) < budget:
+        best_i = -1
+        best_key = None
+        for i, b in enumerate(boxes):
+            if b[0] > 0 and b[4].size >= 2:
+                key = (b[0], b[1], b[2])
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_i = i
+        if best_i < 0:
+            break
+        _, total_w, _, ch, idxs = boxes.pop(best_i)
+        order = np.lexsort((sub_u32[idxs], sub_rgba[idxs, ch]))
+        s_idx = idxs[order]
+        cw = np.cumsum(sub_w[s_idx], dtype=np.int64)
+        split = int(np.searchsorted(cw, (total_w + 1) // 2))
+        split = max(1, min(int(s_idx.size) - 1, split))
+        boxes.append(make_box(s_idx[:split]))
+        boxes.append(make_box(s_idx[split:]))
+
+    rep = []
+    if has_zero:
+        rep.append(np.array([0, 0, 0, 0], dtype=np.uint8))
+    for _, total_w, _, _, idxs in boxes:
+        w_col = sub_w[idxs][:, None]
+        mean = ((sub_rgba[idxs].astype(np.int64) * w_col).sum(axis=0) + total_w // 2) // total_w
+        mean = np.clip(mean, 0, 255).astype(np.uint8)
+        if has_zero and mean[3] == 0:
+            mean[3] = 1
+        rep.append(mean)
+
+    pal_rgba = np.ascontiguousarray(np.stack(rep, axis=0), dtype=np.uint8)
+    pal_u32 = np.unique(pal_rgba.view('<u4')[..., 0])  # sorted ascending, deduplicated
+    pal_rgba = pal_u32.view(np.uint8).reshape(-1, 4)
+
+    lut = np.empty(uniq_u32.size, dtype=np.uint8)
+    if has_zero:
+        lut[0] = 0
+        cand = pal_rgba[1:].astype(np.int64)
+        base_idx = 1
+    else:
+        cand = pal_rgba.astype(np.int64)
+        base_idx = 0
+    chunk = 2048
+    for off in range(start, uniq_u32.size, chunk):
+        src = uniq_rgba[off:off + chunk].astype(np.int64)
+        diff = src[:, None, :] - cand[None, :, :]
+        dist = (diff * diff).sum(axis=2, dtype=np.int64)
+        lut[off:off + chunk] = (dist.argmin(axis=1) + base_idx).astype(np.uint8)
+    return pal_u32, lut
+
+
+def encode_paletted(rgba, bits=8, quantize=False):
+    """Encodes an (h, w, 4) uint8 RGBA array (rows bottom first) into GXM P4_ABGR (bits=4) or P8_ABGR (bits=8).
+    Payload: [RGBA8 palette (64B for P4, 1024B for P8) | tightly packed row-major indices].
+    For P4, low nibble (bits 3..0) = even x and high nibble (bits 7..4) = odd x; odd-width trailing high nibble is 0.
+    Transparent pixels (alpha == 0) are normalized to (0, 0, 0, 0) and palette entries are sorted ascending by '<u4'
+    for deterministic hashes. Raises SubstError if unique colors exceed 2**bits unless quantize=True."""
+    np = _np()
+    if bits not in (4, 8):
+        raise SubstError(f'paletted bits must be 4 or 8, not {bits}')
+    max_colors = 16 if bits == 4 else 256
+    norm = _normalize_transparent(rgba)
+    h, w = norm.shape[:2]
+    if h == 0 or w == 0:
+        raise SubstError(f'empty image {w}x{h}')
+    packed = norm.view('<u4')[..., 0]
+    uniq, inv, counts = np.unique(packed.ravel(), return_inverse=True, return_counts=True)
+    if uniq.size <= max_colors:
+        pal_u32 = uniq
+        idx = inv.reshape(h, w).astype(np.uint8)
+    elif quantize:
+        uniq_rgba = uniq.view(np.uint8).reshape(-1, 4)
+        pal_u32, lut = _quantize_palette_rgba(uniq, uniq_rgba, counts, max_colors)
+        idx = lut[inv].reshape(h, w)
+    else:
+        raise SubstError(f'image has {uniq.size} unique colors, exceeding P{bits} limit of {max_colors}')
+
+    palette = np.zeros(max_colors, dtype='<u4')
+    palette[:pal_u32.size] = pal_u32
+    pal_bytes = palette.tobytes()
+    if bits == 8:
+        return pal_bytes + np.ascontiguousarray(idx, dtype=np.uint8).tobytes()
+    if w & 1:
+        idx = np.pad(idx, ((0, 0), (0, 1)), mode='constant', constant_values=0)
+    packed_nibbles = (idx[:, 0::2] & 0x0F) | ((idx[:, 1::2] & 0x0F) << 4)
+    return pal_bytes + np.ascontiguousarray(packed_nibbles, dtype=np.uint8).tobytes()
+
+
+def decode_paletted(data, w, h, fmt):
+    """RGBA (h, w, 4) uint8 decoded from a P4_ABGR or P8_ABGR payload, for checks."""
+    np = _np()
+    if fmt not in PALETTED:
+        raise SubstError(f'not a paletted format: {fmt}')
+    if w <= 0 or h <= 0:
+        raise SubstError(f'invalid dimensions {w}x{h}')
+    need = level_bytes(fmt, w, h)
+    if len(data) != need:
+        raise SubstError(f'paletted payload is {len(data)} bytes, not {need}')
+    if fmt == P8_ABGR:
+        pal = np.frombuffer(data, dtype=np.uint8, count=1024).reshape(256, 4)
+        idx = np.frombuffer(data, dtype=np.uint8, offset=1024).reshape(h, w)
+        return np.ascontiguousarray(pal[idx])
+    pal = np.frombuffer(data, dtype=np.uint8, count=64).reshape(16, 4)
+    row_bytes = (w + 1) // 2
+    raw = np.frombuffer(data, dtype=np.uint8, offset=64).reshape(h, row_bytes)
+    idx = np.empty((h, row_bytes * 2), dtype=np.uint8)
+    idx[:, 0::2] = raw & 0x0F
+    idx[:, 1::2] = raw >> 4
+    return np.ascontiguousarray(pal[idx[:, :w]])
+
+
 def encode(rgba, fmt):
     """The stored bytes of one level: rgba (h, w, 4) uint8, rows bottom first."""
     np = _np()
@@ -533,6 +697,10 @@ def encode(rgba, fmt):
         return np.ascontiguousarray(rgba[..., 3]).tobytes()
     if fmt == R8:
         return np.ascontiguousarray(rgba[..., 0]).tobytes()
+    if fmt == P4_ABGR:
+        return encode_paletted(rgba, bits=4, quantize=False)
+    if fmt == P8_ABGR:
+        return encode_paletted(rgba, bits=8, quantize=False)
     raise SubstError(f'unknown stored format {fmt}')
 
 

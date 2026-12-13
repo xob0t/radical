@@ -52,11 +52,15 @@ enum class Format : uint8_t {
     RGBA4,       // 16-bit, R in the low nibble (GXM U4U4U4U4_ABGR); not on D3D11
     RG11B10F,    // packed unsigned floats, no alpha (reads 1): R and G 6-bit mantissas, B 5-bit; not on sceGxm
     RGBX8,       // 8-bit RGB, no alpha (reads 1): GXM X8U8U8U8_1BGR over an A8B8G8R8 colour surface; not on D3D11
+    P4,          // 4-bit paletted (GXM P4_ABGR): 64B RGBA8 palette + ((w+1)/2)*h nibbles (low=even x, high=odd x); mips==1; not on D3D11
+    P8,          // 8-bit paletted (GXM P8_ABGR): 1024B RGBA8 palette + w*h index bytes; mips==1; not on D3D11
 };
-size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats
+size_t format_bytes(Format f);  // bytes per pixel, or per 4x4 block for block formats (0 for sub-byte P4 / Unknown)
 bool is_depth(Format f);
 bool is_block(Format f);
-size_t row_pitch(Format f, int width);            // bytes per row (per block row for block formats)
+bool is_paletted(Format f);
+size_t palette_bytes(Format f);  // RGBA8 palette bytes prepended to paletted upload payloads (64 for P4, 1024 for P8, 0 otherwise)
+size_t row_pitch(Format f, int width);            // bytes per row (per block row for block formats; packed index row for paletted)
 size_t image_size(Format f, int width, int height);
 
 enum class Stage : uint8_t { Vertex, Fragment, Count };
