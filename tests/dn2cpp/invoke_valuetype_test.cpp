@@ -8,11 +8,13 @@
 // - a genuinely GC-boxed value type (including a 1-byte struct) is recognized as boxed and mutated in place.
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #include <gc.h>
 
@@ -65,11 +67,31 @@ void dn2cpp_gc_set_incremental_default(int) {}
 void dn2cpp_gc_set_incremental_startup_override(int) {}
 void dn2cpp_set_diag_sink(void (*)(int32_t, const char*)) {}
 void dn2cpp_gc_publish_pending_finalizers() {}
-void dn2cpp_gc_write_barrier(void*) {}
+
+// Record barriers on empty slots since the last managed allocation. An allocation can
+// advance the collector, so a barrier before boxing or building a message is too early.
+static std::vector<void*> barriers;
+void dn2cpp_gc_write_barrier(void* slot) {
+    void* base = GC_base(slot);
+    if (!base) std::abort();  // the unconditional barrier requires a heap address
+    const size_t remaining = GC_size(base) - (reinterpret_cast<uintptr_t>(slot) - reinterpret_cast<uintptr_t>(base));
+    uintptr_t old = 0;
+    std::memcpy(&old, slot, std::min(remaining, sizeof(old)));
+    if (!old) barriers.push_back(slot);
+}
+void dn2cpp_gc_write_barrier_if_heap(void* slot) {
+    if (GC_base(slot)) dn2cpp_gc_write_barrier(slot);
+}
+static bool dirtied_before(void* slot) {
+    return std::find(barriers.begin(), barriers.end(), slot) != barriers.end();
+}
 int64_t dn2cpp_gc_heap_size_bytes() { return 0; }
 int64_t dn2cpp_gc_free_bytes() { return 0; }
 
-void* dn2cpp_alloc(size_t size) { return GC_MALLOC(size ? size : 1); }
+void* dn2cpp_alloc(size_t size) {
+    barriers.clear();
+    return GC_MALLOC(size ? size : 1);
+}
 
 Dn2CppObject* dn2cpp_box_by_handle(const Dn2CppTypeInfo* ti, const void* data) {
     const size_t sz = ti && ti->instanceSize > 0 ? static_cast<size_t>(ti->instanceSize) : 0;
@@ -241,6 +263,87 @@ Dn2CppObject* inv_mutate_and_throw(Dn2CppObject* self, Dn2CppObject**, const Dn2
     throw e;
 }
 
+void test_bridge_barriers() {
+    // An unboxed receiver inside a larger allocation. Its references span several GC blocks.
+    struct Large {
+        void* first;
+        char padding[8192];
+        void* last;
+    };
+    auto mutate = [](Dn2CppObject* self, Dn2CppObject**, const Dn2CppTypeInfo*) -> Dn2CppObject* {
+        auto* data = reinterpret_cast<Large*>(self + 1);
+        data->first = data->last = dn2cpp_alloc(32);
+        return nullptr;
+    };
+    Dn2CppTypeInfo ti = make_vt_ti();
+    ti.instanceSize = sizeof(Large);
+    Il2CppClass cls{};
+    cls.ti = &ti;
+    RadicalMethodDesc md{};
+    md.is_instance = 1;
+    md.invoker = reinterpret_cast<void*>(+mutate);
+    MethodInfo method{&md, &cls};
+    auto* holder = static_cast<Dn2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + sizeof(Large)));
+    auto* interior = reinterpret_cast<Large*>(holder + 1);
+    Il2CppException* exc = nullptr;
+    il2cpp_runtime_invoke(&method, interior, nullptr, &exc);
+    expect(!exc && interior->first && interior->last == interior->first && dirtied_before(interior),
+           "multi-page receiver write-back dirties its heap destination before copying");
+    Large local{};
+    il2cpp_runtime_invoke(&method, &local, nullptr, &exc);
+    expect(!exc && local.last && barriers.empty(), "stack receiver needs no heap barrier");
+
+    auto check_args = [](Dn2CppObject*, Dn2CppObject** args, const Dn2CppTypeInfo*) -> Dn2CppObject* {
+        if (GC_base(args)) {
+            expect(args[0] && dirtied_before(&args[0]), "heap argument slot dirtied after boxing and before store");
+            expect(args[16] && dirtied_before(&args[16]), "heap reference argument dirtied before store");
+        } else {
+            expect(args[0] && barriers.empty(), "stack arguments need no heap barrier");
+        }
+        return args[0];
+    };
+    RadicalTypeDesc arg{};
+    arg.ti = &ti;
+    const RadicalTypeDesc* types[17] = {&arg};
+    void* params[17] = {&local};
+    params[16] = holder;
+    md.param_types = types;
+    md.is_instance = 0;
+    md.invoker = reinterpret_cast<void*>(+check_args);
+    for (int count : {16, 17}) {
+        md.param_count = count;
+        expect(il2cpp_runtime_invoke(&method, nullptr, params, &exc) && !exc, "invoked with boxed arguments");
+    }
+
+    auto* named = reinterpret_cast<Dn2CppExceptionObject*>(
+        il2cpp_exception_from_name_msg(nullptr, "Test", "Missing", "message"));
+    expect(named->message && dirtied_before(&named->message), "named exception message dirtied after allocation");
+    md.invoker = nullptr;
+    md.name = "Missing";
+    auto** out = static_cast<Il2CppException**>(dn2cpp_alloc(sizeof(Il2CppException*)));
+    il2cpp_runtime_invoke(&method, nullptr, nullptr, out);
+    auto* missing = reinterpret_cast<Dn2CppExceptionObject*>(*out);
+    expect(missing && missing->message && dirtied_before(&missing->message),
+           "missing-invoker message dirtied after allocation");
+    expect(*out && dirtied_before(out), "exception output in heap dirtied before store");
+
+    RadicalFieldDesc desc{};
+    desc.offset = sizeof(Dn2CppObject);
+    Il2CppType type{nullptr, &cls};
+    FieldInfo field{&desc, nullptr, &type};
+    auto* dest = static_cast<Large*>(dn2cpp_alloc(sizeof(Large)));
+    il2cpp_field_get_value(reinterpret_cast<Il2CppObject*>(holder), &field, dest);
+    expect(dest->last == interior->last && dirtied_before(dest), "field getter dirties heap output before copy");
+    static void* ref;
+    ref = holder;
+    desc.static_addr_fn = []() -> void* { return &ref; };
+    field.type = nullptr;
+    auto** slot = static_cast<void**>(dn2cpp_alloc(sizeof(void*)));
+    il2cpp_field_static_get_value(&field, slot);
+    expect(*slot == holder && dirtied_before(slot), "static field getter dirties heap output before store");
+    ref = nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -327,6 +430,8 @@ int main() {
     expect(inc_m && bump_m && throw_m, "resolved test methods");
     if (!inc_m || !bump_m || !throw_m) return 1;
 
+    test_bridge_barriers();
+
     // 1. 1-byte unboxed value placed at the very last byte before a PAGE_NOACCESS guard page.
     //    An out-of-bounds 8-byte read in is_boxed_as immediately faults.
     {
@@ -365,6 +470,15 @@ int main() {
         il2cpp_runtime_invoke(throw_m, &v, nullptr, &exc);
         expect(exc != nullptr && v == 99,
                "unboxed receiver mutations are written back even when the invoked method throws");
+    }
+
+    {
+        auto* holder = static_cast<Dn2CppObject*>(dn2cpp_alloc(sizeof(Dn2CppObject) + sizeof(void*)));
+        auto* value = reinterpret_cast<int32_t*>(holder + 1);
+        auto** exc = static_cast<Il2CppException**>(dn2cpp_alloc(sizeof(Il2CppException*)));
+        il2cpp_runtime_invoke(throw_m, value, nullptr, exc);
+        expect(*exc && *value == 99 && dirtied_before(value), "throwing receiver dirties heap storage on unwind");
+        expect(*exc && dirtied_before(exc), "caught exception dirties heap output before store");
     }
 
     // 4. Genuine GC-boxed 1-byte value type is recognized as boxed and mutated in place.

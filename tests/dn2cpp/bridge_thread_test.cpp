@@ -63,6 +63,7 @@ void dn2cpp_gc_set_incremental_startup_override(int) {}
 void dn2cpp_set_diag_sink(void (*)(int32_t, const char*)) {}
 void dn2cpp_gc_publish_pending_finalizers() {}
 void dn2cpp_gc_write_barrier(void*) {}
+void dn2cpp_gc_write_barrier_if_heap(void*) {}
 int64_t dn2cpp_gc_heap_size_bytes() { return 0; }
 int64_t dn2cpp_gc_free_bytes() { return 0; }
 

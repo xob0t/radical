@@ -1555,6 +1555,22 @@ RADICAL_DN2CPP_EXPORT bool radical_method_invokable(const MethodInfo* method) {
 RADICAL_DN2CPP_EXPORT Il2CppString* il2cpp_string_new(const char* str);
 
 namespace {
+Dn2CppExceptionObject* new_exception(const Dn2CppTypeInfo* ti, const char* msg) {
+    size_t sz = sizeof(Dn2CppExceptionObject);
+    if (ti->instanceSize > 0 && static_cast<size_t>(ti->instanceSize) > sz) sz = static_cast<size_t>(ti->instanceSize);
+    auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sz));
+    ex->type = ti;
+    auto* message = reinterpret_cast<Dn2CppString*>(il2cpp_string_new(msg));
+    dn2cpp_gc_write_barrier(&ex->message);
+    ex->message = message;
+    return ex;
+}
+
+void store_exception(Il2CppException** dst, Dn2CppObject* ex) {
+    dn2cpp_gc_write_barrier_if_heap(dst);
+    *dst = reinterpret_cast<Il2CppException*>(ex);
+}
+
 // A method whose row has no invoker (its body was never compiled, or the backend can't call it by reflection): as
 // libil2cpp does for a method without AOT code, the call raises a System.ExecutionEngineException naming it, so the
 // caller (managed::invoke) sees a failure instead of a null result. Logged once per method to the diagnostics sink.
@@ -1596,12 +1612,7 @@ Dn2CppObject* no_invoker_exception(const MethodInfo* method) {
     const RadicalModuleRegistration* reg = dn2cpp_radical_get_module_reg();
     const Dn2CppTypeInfo* ti =
         reg && reg->execution_engine_exception_ti ? reg->execution_engine_exception_ti : &dn2cpp_exception_type;
-    size_t sz = sizeof(Dn2CppExceptionObject);
-    if (ti->instanceSize > 0 && static_cast<size_t>(ti->instanceSize) > sz) sz = static_cast<size_t>(ti->instanceSize);
-    auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sz));
-    ex->type = ti;
-    ex->message = reinterpret_cast<Dn2CppString*>(il2cpp_string_new(msg));
-    return reinterpret_cast<Dn2CppObject*>(ex);
+    return new_exception(ti, msg);
 }
 
 // A value type's instance method takes its receiver boxed, as libil2cpp's runtime_invoke does (the invoker steps over
@@ -1639,6 +1650,13 @@ inline void ensure_class_cctor(Il2CppClass* klass) {
     klass->desc->cctor_ensure();
 }
 
+// The caller can supply stack storage or an interior pointer into a managed object.
+// Boehm rescans a large object in full if even one of its blocks is dirty.
+void copy_to_caller(void* dst, const void* src, size_t size) {
+    dn2cpp_gc_write_barrier_if_heap(dst);
+    std::memcpy(dst, src, size);
+}
+
 [[gnu::noinline, gnu::cold]] Il2CppObject* runtime_invoke_slow(const MethodInfo* method, void* obj, void** params,
                                                                Dn2CppInvoker inv, const Dn2CppTypeInfo* dti,
                                                                const Dn2CppTypeInfo* ret_ti) {
@@ -1658,12 +1676,12 @@ inline void ensure_class_cctor(Il2CppClass* klass) {
         if (!params || !params[i]) continue;
         const RadicalTypeDesc* ptd = method->desc->param_types ? method->desc->param_types[i] : nullptr;
         const Dn2CppTypeInfo* pti = ptd ? ptd->ti : nullptr;
-        bool is_byref = ptd && ptd->byref;
-        if (!is_byref && pti && (pti->flags & DN2CPP_TF_VALUETYPE)) {
-            boxed[i] = box_value_for_ti(pti, params[i]);
-        } else {
-            boxed[i] = reinterpret_cast<Dn2CppObject*>(params[i]);
-        }
+        auto* arg = reinterpret_cast<Dn2CppObject*>(params[i]);
+        if (pti && !ptd->byref && (pti->flags & DN2CPP_TF_VALUETYPE))
+            arg = box_value_for_ti(pti, params[i]);
+        // Boxing can advance the collector, so dirty each heap slot after boxing, just before its store.
+        if (boxed != stack_boxed) dn2cpp_gc_write_barrier(&boxed[i]);
+        boxed[i] = arg;
     }
     Dn2CppObject* self = reinterpret_cast<Dn2CppObject*>(obj);
     // Copy mutated bytes back to an unboxed value-type receiver even when the invoked method throws.
@@ -1673,7 +1691,7 @@ inline void ensure_class_cctor(Il2CppClass* klass) {
         size_t size = 0;
         ~UnboxedWriteBack() {
             if (dst && box && size > 0)
-                std::memcpy(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), size);
+                copy_to_caller(dst, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), size);
         }
     } write_back;
     if (obj && method->desc->is_instance && dti && (dti->flags & DN2CPP_TF_VALUETYPE) && !is_boxed_as(obj, dti)) {
@@ -1724,7 +1742,7 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
     try {
         ensure_current_thread_registered();
         if (!raw_inv) {
-            if (exc) *exc = reinterpret_cast<Il2CppException*>(no_invoker_exception(method));
+            if (exc) store_exception(exc, no_invoker_exception(method));
             return nullptr;
         }
         ensure_class_cctor(method->klass);
@@ -1750,7 +1768,7 @@ RADICAL_DN2CPP_EXPORT Il2CppObject* il2cpp_runtime_invoke(const MethodInfo* meth
         }
         return runtime_invoke_slow(method, obj, params, inv, dti, ret_ti);
     } catch (Dn2CppException& e) {
-        if (exc) *exc = reinterpret_cast<Il2CppException*>(e.obj);
+        if (exc) store_exception(exc, e.obj);
         return nullptr;
     }
 }
@@ -1956,12 +1974,7 @@ RADICAL_DN2CPP_EXPORT Il2CppException* il2cpp_exception_from_name_msg(const Il2C
                                                                       const char* name, const char* msg) {
     Il2CppClass* k = il2cpp_class_from_name(image, ns, name);
     const Dn2CppTypeInfo* ti = (k && k->ti) ? k->ti : &dn2cpp_exception_type;
-    size_t sz = sizeof(Dn2CppExceptionObject);
-    if (ti->instanceSize > 0 && static_cast<size_t>(ti->instanceSize) > sz) sz = static_cast<size_t>(ti->instanceSize);
-    auto* ex = static_cast<Dn2CppExceptionObject*>(dn2cpp_alloc(sz));
-    ex->type = ti;
-    ex->message = reinterpret_cast<Dn2CppString*>(il2cpp_string_new(msg ? msg : ""));
-    return reinterpret_cast<Il2CppException*>(ex);
+    return reinterpret_cast<Il2CppException*>(new_exception(ti, msg));
 }
 
 RADICAL_DN2CPP_EXPORT void il2cpp_current_thread_walk_frame_stack(Il2CppFrameWalkFunc func, void* user_data) {
@@ -2049,18 +2062,24 @@ RADICAL_DN2CPP_EXPORT void il2cpp_field_set_value(Il2CppObject* obj, FieldInfo* 
     }
 }
 
+namespace {
+void copy_field_value(FieldInfo* field, void* dst, const void* src) {
+    Il2CppClass* fk = field->type ? field->type->klass : nullptr;
+    if (fk && il2cpp_class_is_valuetype(fk)) {
+        int32_t sz = il2cpp_class_value_size(fk, nullptr);
+        if (sz > 0) copy_to_caller(dst, src, static_cast<size_t>(sz));
+    } else {
+        copy_to_caller(dst, src, sizeof(void*));
+    }
+}
+}  // namespace
+
 RADICAL_DN2CPP_EXPORT void il2cpp_field_get_value(Il2CppObject* obj, FieldInfo* field, void* value) {
     if (!obj || !field || !field->desc || !value) return;
     if ((field->desc->flags & 0x10) != 0) return;  // FIELD_ATTRIBUTE_STATIC
     if (field->desc->offset == kRadicalInvalidFieldOffset || field->desc->offset < sizeof(Dn2CppObject)) return;
     const uint8_t* src = reinterpret_cast<const uint8_t*>(obj) + field->desc->offset;
-    Il2CppClass* fk = field->type ? field->type->klass : nullptr;
-    if (fk && il2cpp_class_is_valuetype(fk)) {
-        int32_t sz = il2cpp_class_value_size(fk, nullptr);
-        if (sz > 0) std::memcpy(value, src, static_cast<size_t>(sz));
-    } else {
-        std::memcpy(value, src, sizeof(void*));
-    }
+    copy_field_value(field, value, src);
 }
 
 RADICAL_DN2CPP_EXPORT void il2cpp_field_static_get_value(FieldInfo* field, void* value) {
@@ -2069,13 +2088,7 @@ RADICAL_DN2CPP_EXPORT void il2cpp_field_static_get_value(FieldInfo* field, void*
     if (field->parent) il2cpp_runtime_class_init(field->parent);
     void* addr = field->desc->static_addr_fn();
     if (!addr) return;
-    Il2CppClass* fk = field->type ? field->type->klass : nullptr;
-    if (fk && il2cpp_class_is_valuetype(fk)) {
-        int32_t sz = il2cpp_class_value_size(fk, nullptr);
-        if (sz > 0) std::memcpy(value, addr, static_cast<size_t>(sz));
-    } else {
-        std::memcpy(value, addr, sizeof(void*));
-    }
+    copy_field_value(field, value, addr);
 }
 
 RADICAL_DN2CPP_EXPORT void* il2cpp_object_unbox(Il2CppObject* obj) {
