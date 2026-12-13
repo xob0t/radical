@@ -790,6 +790,10 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
     add_test(NAME float_semantics COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/float_semantics_test.py
              --work ${CMAKE_BINARY_DIR}/float-semantics)
     set_tests_properties(float_semantics PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
+    # dn2cpp's dead-box elision for null-checked and popped value types; skipped (77) like native_invokers.
+    add_test(NAME box_elision COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/box_elision_test.py
+             --work ${CMAKE_BINARY_DIR}/box-elision)
+    set_tests_properties(box_elision PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
     # The Unity conformance suite (docs/conformance.md): the probes in radical.exe against goldens recorded in Unity's
     # player; skipped (77) until the probes' player and its Radical build exist (tools/conformance/conformance.py).
     add_test(NAME unity_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
