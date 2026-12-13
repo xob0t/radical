@@ -3140,6 +3140,106 @@ int main() {
             expect(baked->vertex_count() == 8, "bake_mesh emits all particles without per-particle frustum culling");
             retire_object(baked);
 
+            // 9. Ortho fast-path & per-camera frustum caching across multiple emitters in one camera pass,
+            //    plus invalidation on camera move, ortho_size change, and rotated ortho camera (6-plane path).
+            {
+                auto [go_fc2, ps_fc2, pr_fc2] = make_ps_r("fc_cache_2", 0, 1, 2, 1);
+                pr_fc2->edit_property_block().set_float(render::property_id("_FcSolo2"), 1.0f);
+                ps_fc->particles.clear();
+                ps_fc->particles.push_back(make_p({0.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 50));
+                ps_fc->particles.push_back(make_p({25.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 51));
+                ps_fc2->particles.clear();
+                ps_fc2->particles.push_back(make_p({1.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 52));
+                ps_fc2->particles.push_back(make_p({-25.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 53));
+                sync_nonempty(ps_fc);
+                sync_nonempty(ps_fc2);
+
+                cam1->orthographic = true;
+                cam1->orthographic_size = 5.0f;
+                cam1->aspect = 1.0f;
+                cam1_go->transform()->set_local_position({0, 0, -10});
+                cam1_go->transform()->local_rotation = {0, 0, 0, 1};
+                cam1_go->transform()->mark_transform_changed();
+
+                render::end_transient_ring_frame_for_test();
+                reset_particle_cull_stats();
+                dev.draws.clear();
+                render::render_camera_scene(cam1);
+                const ParticleCullStats cs_multi = particle_cull_stats();
+                expect(dev.draws.size() == 2 && cs_multi.frustum_rebuilds == 1u &&
+                           cs_multi.frustum_ortho_fast == 1u && cs_multi.frustum_cache_hits == 1u &&
+                           cs_multi.culled == 2u,
+                       "axis-aligned ortho camera takes ortho fast-path once and caches frustum across emitters");
+
+                // Enlarging orthographic_size invalidates cached frustum immediately and reveals x=25/-25 particles.
+                cam1->orthographic_size = 30.0f;
+                render::end_transient_ring_frame_for_test();
+                dev.draws.clear();
+                render::render_camera_scene(cam1);
+                const ParticleCullStats cs_big = particle_cull_stats();
+                expect(cs_big.frustum_rebuilds == 2u && cs_big.frustum_ortho_fast == 2u &&
+                           cs_big.frustum_cache_hits == 2u && cs_big.culled == 2u,
+                       "changing orthographic_size invalidates per-camera frustum cache immediately");
+                cam1->orthographic_size = 5.0f;
+
+                // Rotated 45 deg around Z orthographic camera: falls back cleanly to 6-plane path (not ortho_fast)
+                // and keeps a particle at (6, 0, 0) (rotated into diamond corner sqrt(2)*5 = 7.07 -> visible!)
+                // while culling one at (12, 0, 0).
+                const float half45 = 0.38268343f;  // sin(22.5 deg)
+                const float cos45h = 0.92387953f;  // cos(22.5 deg)
+                cam1_go->transform()->local_rotation = {0, 0, half45, cos45h};
+                cam1_go->transform()->mark_transform_changed();
+                ps_fc->particles.clear();
+                ps_fc->particles.push_back(make_p({6.0f, 0.0f, 0.0f}, 0.5f, {0, 0, 0}, 60));   // inside rotated corner
+                ps_fc->particles.push_back(make_p({12.0f, 0.0f, 0.0f}, 0.5f, {0, 0, 0}, 61));  // outside
+                ps_fc2->particles.clear();
+                sync_nonempty(ps_fc);
+                sync_nonempty(ps_fc2);
+                render::end_transient_ring_frame_for_test();
+                reset_particle_cull_stats();
+                dev.draws.clear();
+                render::render_camera_scene(cam1);
+                const ParticleCullStats cs_rot = particle_cull_stats();
+                expect(dev.draws.size() == 1 && dev.draws[0].index_count == 6u && cs_rot.frustum_rebuilds == 1u &&
+                           cs_rot.frustum_ortho_fast == 0u && cs_rot.culled == 1u,
+                       "rotated ortho camera falls through to 6-plane frustum path and culls accurately");
+                cam1_go->transform()->local_rotation = {0, 0, 0, 1};
+                cam1_go->transform()->mark_transform_changed();
+
+                // 10. Sorted emitter with size_mod + size_speed + min/max_particle_size (single-pass prep):
+                //     culls off-screen particle while keeping surviving particles with matching size/sort order.
+                pr_fc->sort_mode = 1;  // ByDistance
+                pr_fc->min_particle_size = 0.05f;
+                pr_fc->max_particle_size = 0.5f;
+                ps_fc->edit().size.ensure().enabled = true;
+                ps_fc->edit().size.ensure().x.mode = kConstant;
+                ps_fc->edit().size.ensure().x.scalar = 2.0f;
+                ps_fc->edit().size_by_speed.ensure().enabled = true;
+                ps_fc->edit().size_by_speed.ensure().range = {0.0f, 10.0f};
+                ps_fc->edit().size_by_speed.ensure().x.mode = kConstant;
+                ps_fc->edit().size_by_speed.ensure().x.scalar = 1.5f;
+                ps_fc->particles.clear();
+                ps_fc->particles.push_back(make_p({0.0f, 0.0f, 0.0f}, 1.0f, {2.0f, 0, 0}, 70));   // kept
+                ps_fc->particles.push_back(make_p({1.0f, 0.0f, 2.0f}, 1.0f, {3.0f, 0, 0}, 71));   // kept
+                ps_fc->particles.push_back(make_p({30.0f, 0.0f, 0.0f}, 1.0f, {1.0f, 0, 0}, 72));  // culled
+                sync_nonempty(ps_fc);
+                render::end_transient_ring_frame_for_test();
+                reset_particle_cull_stats();
+                dev.draws.clear();
+                render::render_camera_scene(cam1);
+                expect(dev.draws.size() == 1 && dev.draws[0].index_count == 12u &&
+                           particle_cull_stats().tested == 3u && particle_cull_stats().culled == 1u,
+                       "sorted emitter with size_mod + size_speed + min/max size culls and draws in single prep pass");
+
+                pr_fc->sort_mode = 0;
+                pr_fc->min_particle_size = 0.0f;
+                pr_fc->max_particle_size = 0.0f;
+                ps_fc->edit().size.ensure().enabled = false;
+                ps_fc->edit().size_by_speed.ensure().enabled = false;
+                for (Component* c : go_fc2->components) retire_object(c);
+                retire_object(go_fc2);
+            }
+
             // Cleanup
             cam1->aspect = 0.0f;
             cam2->aspect = 0.0f;
