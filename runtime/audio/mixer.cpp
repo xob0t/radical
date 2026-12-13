@@ -42,7 +42,22 @@ Stream::Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop_,
     loop.store(loop_);
 }
 
-Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* times, bool from_memory) {
+DecodeTally& decode_tally() {
+    static DecodeTally* t = new DecodeTally();  // never destroyed: workers may still fill while statics go
+    return *t;
+}
+
+Stream::~Stream() {
+    if (state_.load(std::memory_order_relaxed) == kOpened && !mixer_decodable_) {
+        DecodeTally& t = decode_tally();
+        const uint64_t frames = write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_relaxed);
+        t.unplayed.fetch_add(frames * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
+        t.streams.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* times, bool from_memory,
+                             size_t mixer_capacity_frames) {
     const double t0 = now_seconds();
     if (!decoder_) {
         // The clip's own format, now that it is read: a frame asked for past its end starts on its last frame, and
@@ -64,12 +79,17 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
         }
         mixer_decodable_ = mixer_dec;
         channels_ = clip_->channels();
-        if (capacity_frames == 0 || capacity_frames > SIZE_MAX / size_t(channels_)) {
+        // Size the ring from the actual `mixer_dec` snapshot bound to decoder_, so a concurrent decode-once
+        // eviction or publish between capacity_for() and clip_->open() can never give a Vorbis stream a 4096-frame
+        // ring (or over-allocate a stream ring for a decoded-once clip).
+        const size_t chosen_capacity =
+            (mixer_dec && mixer_capacity_frames > 0) ? mixer_capacity_frames : capacity_frames;
+        if (chosen_capacity == 0 || chosen_capacity > SIZE_MAX / size_t(channels_)) {
             fail();
             if (times) times->ok = false;
             return Opening::Failed;
         }
-        capacity_ = capacity_frames;
+        capacity_ = chosen_capacity;
         try {
             ring_.resize(capacity_ * size_t(channels_));
         } catch (const std::bad_alloc&) {
@@ -139,6 +159,18 @@ bool Stream::wants_fill() const {
 
 size_t Stream::fill(int64_t max_frames) {
     if (error_.load()) return 0;
+    const bool tally = !mixer_decodable_;
+    const double t0 = tally ? now_seconds() : 0.0;
+    const size_t total = fill_frames(max_frames);
+    if (tally && total > 0) {
+        DecodeTally& t = decode_tally();
+        t.frames.fetch_add(uint64_t(total) * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
+        t.ns.fetch_add(int64_t((now_seconds() - t0) * 1e9), std::memory_order_relaxed);
+    }
+    return total;
+}
+
+size_t Stream::fill_frames(int64_t max_frames) {
     const int64_t length = clip_->length();
     size_t w = write_.load(std::memory_order_relaxed);
     size_t room = capacity_ - (w - read_.load(std::memory_order_acquire));
@@ -606,10 +638,16 @@ void Mixer::stop_workers() {
     loader_.join();
     streamer_.join();
     mem_worker_.join();
+    std::vector<std::shared_ptr<const ClipAudio>> pending_upgrades;
+    std::vector<std::weak_ptr<const ClipAudio>> pending_decodes;
     {
         std::lock_guard<platform::Mutex> lock(load_mutex_);
-        for (const auto& clip : upgrade_queue_) clip->release_upgrade_claim();
-        upgrade_queue_.clear();
+        pending_upgrades.swap(upgrade_queue_);
+        pending_decodes.swap(decode_queue_);
+    }
+    for (const auto& clip : pending_upgrades) clip->release_upgrade_claim();
+    for (const auto& w : pending_decodes) {
+        if (auto clip = w.lock()) clip->release_decode_claim();
     }
 }
 
@@ -761,14 +799,15 @@ Mixer::PrimeStats Mixer::prime_stats() {
     return prime_stats_;
 }
 
-size_t Mixer::capacity_for(const ClipAudio& clip) const {
-    // Fully cached PCM clips are decoded on the mixer thread and only need what the next blocks consume.
-    // Streamed voices target stream_buffer_ms (3 s in real-time runs) so storage stalls never drain the ring,
-    // capped by the clip's own length (above the 0.5 s floor) so short clips don't over-allocate.
-    if (clip.mixer_decodable()) return size_t(std::max(4096, config_.block * 4));
+size_t Mixer::capacity_for(const ClipAudio& clip, bool mixer_decodable) const {
+    // Fully cached PCM clips (and clips decoded once) are decoded on the mixer thread and only need what the next
+    // blocks consume. Streamed voices target stream_buffer_ms (3 s in real-time runs) or memory_buffer_ms (1 s for
+    // compressed clips in memory, down to 250 ms), capped by the clip's own length above the 250 ms floor.
+    if (mixer_decodable) return size_t(std::max(4096, config_.block * 4));
     const int safe_rate = std::clamp(clip.rate(), 1, kMaxSampleRate);
-    const int64_t floor_frames = std::max<int64_t>(safe_rate / 2, int64_t(config_.block) * 8);
-    const int buf_ms = std::max(500, config_.stream_buffer_ms);
+    const int64_t floor_frames = std::max<int64_t>(safe_rate / 4, int64_t(config_.block) * 8);
+    const int want_ms = clip.in_memory() && config_.memory_buffer_ms > 0 ? config_.memory_buffer_ms : config_.stream_buffer_ms;
+    const int buf_ms = std::max(250, want_ms);
     constexpr int64_t kMaxRingFrames = 16 * 1024 * 1024;
     const int64_t target_frames = std::min<int64_t>(
         kMaxRingFrames, std::max<int64_t>(floor_frames, int64_t(safe_rate) * buf_ms / 1000));
@@ -884,19 +923,28 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         else streamer_wake_.notify();
         // Start urgent first-play loads and short primed-SFX full-cache upgrades immediately on loader_
         // rather than waiting for streamer_ to finish an in-progress fill().
-        if (loader_running_) {
+        if (loader_running_ && !quit_.load()) {
             if (clip->state() == ClipAudio::State::Pending) load_clip(clip);
             else if (clip->needs_play_upgrade()) upgrade_clip(clip);
+            else if (clip->wants_decode() && clip->claim_decode()) {
+                // This voice decodes as before; the clip's next ones read what the loader decodes.
+                {
+                    std::lock_guard<platform::Mutex> lock(load_mutex_);
+                    decode_queue_.emplace_back(clip);
+                }
+                load_wake_.notify();
+            }
         }
         return s;
     }
     if (!clip->read() || bad_channels()) return nullptr;
+    if (clip->wants_decode() && clip->claim_decode()) clip->decode_once();
     frame = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, clip->length() - 1));
     const double t0 = now_seconds();
     bool mixer_dec = false;
     std::unique_ptr<Decoder> d = clip->open(frame, &mixer_dec);
     if (!d) return nullptr;
-    const size_t capacity = capacity_for(*clip);
+    const size_t capacity = capacity_for(*clip, mixer_dec);
     auto s = std::make_shared<Stream>(clip, std::move(d), capacity, loop, mixer_dec);
     const double t1 = now_seconds();
     // The first part now, as Unity's Play does, so the voice can start on its first block.
@@ -925,6 +973,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
 uint32_t Mixer::record_play(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, double due, bool oneshot,
                             bool scheduled) {
     const bool first = clip->count_play() == 0;
+    clip->note_play();
     if (start_records_.size() >= start_record_cap_) {
         starts_unrecorded_++;
         return 0;
@@ -2432,7 +2481,8 @@ bool Mixer::open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener
     t.worker = true;
     t.opener = opener;
     const double t0 = now_seconds();
-    const Stream::Opening r = s.open(capacity_for(*s.clip()), prefill(), &t, from_memory);
+    const Stream::Opening r = s.open(capacity_for(*s.clip(), false), prefill(), &t, from_memory,
+                                     capacity_for(*s.clip(), true));
     worker_ns_.fetch_add(int64_t((now_seconds() - t0) * 1e9));
     if (r == Stream::Opening::NeedsFile) return false;  // its open goes on later, reading the file
     worker_opens_.fetch_add(1);
@@ -2657,17 +2707,25 @@ void Mixer::loader_main() {
     // A play's read, full-cache upgrade, or creation-time preload (or the end) is waiting: it goes before
     // any streaming prime, and wakes the loader.
     const auto urgent = [this] {
-        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !preload_queue_.empty();
+        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !decode_queue_.empty() ||
+               !preload_queue_.empty();
     };
     // What a prime gives way to: a stream that plays below half, a read the frame waits for in progress or ended in
     // the last kPrimeQuietMs.
     const auto busy = [this] {
         return streams_low_.load(std::memory_order_relaxed) || io::foreground_recent(kPrimeQuietMs * 1e-3);
     };
+    // A clip's decode-once (ClipAudio::begin_decode), done a piece at a time: between pieces a play's read or a
+    // full-cache upgrade goes first, so a 3 s clip's decode (about 0.14 s on the PS Vita) never holds one up.
+    // DecodeJob owns its own shared_ptr<const ClipAudio>; job_clip is also declared first so job destroys first.
+    std::shared_ptr<const ClipAudio> job_clip;
+    ClipAudio::DecodeJobPtr job;
     while (true) {
         std::shared_ptr<const ClipAudio> clip;
         bool prime = false;
         bool upgrade = false;
+        bool decode = false;
+        bool step = false;
         {
             std::unique_lock<platform::Mutex> lock(load_mutex_);
             // Waits on load_wake_ outside the lock; whatever a queue got meanwhile was notified and wakes it.
@@ -2687,8 +2745,8 @@ void Mixer::loader_main() {
                 }
                 return true;
             };
-            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && preload_queue_.empty() &&
-                   prime_queue_.empty())
+            while (!quit_.load() && !job && load_queue_.empty() && upgrade_queue_.empty() && decode_queue_.empty() &&
+                   preload_queue_.empty() && prime_queue_.empty())
                 wait_for_wake(-1);
             if (quit_.load()) return;
             if (!load_queue_.empty()) {
@@ -2699,6 +2757,13 @@ void Mixer::loader_main() {
                 clip = std::move(upgrade_queue_.front());
                 upgrade_queue_.erase(upgrade_queue_.begin());
                 upgrade = true;
+            } else if (job) {
+                step = true;
+            } else if (!decode_queue_.empty()) {
+                clip = decode_queue_.front().lock();
+                decode_queue_.erase(decode_queue_.begin());
+                if (!clip) continue;  // freed since its play
+                decode = true;
             } else if (!preload_queue_.empty()) {
                 clip = preload_queue_.front().lock();
                 preload_queue_.erase(preload_queue_.begin());
@@ -2726,6 +2791,18 @@ void Mixer::loader_main() {
         if (upgrade) {
             give_way();
             clip->upgrade_read_ahead(give_way);
+            continue;
+        }
+        if (decode) {
+            job = clip->begin_decode();  // from memory: no read of the card to give way to
+            if (job) job_clip = std::move(clip);
+            step = bool(job);
+        }
+        if (step) {
+            if (ClipAudio::step_decode(*job, kDecodePieceFrames)) {
+                job.reset();
+                job_clip.reset();
+            }
             continue;
         }
         if (!prime) give_way();

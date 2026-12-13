@@ -47,6 +47,7 @@ On the Vita host, `RADICAL_SHADER_CACHE=<path>` names the precompiled GXP cache 
 | `RADICAL_UNLOAD_BATCH_FORGET` | once | Each sprite the unload retires is forgotten by its own sweep over every SpriteRenderer, SpriteMask, SpriteShapeRenderer, tilemap and static sprite batch, instead of one sweep for all of them after the unload (`render::begin_sprite_forget_batch`). | `runtime/player/player.cpp` (`unload_unused_assets`) |
 | `RADICAL_UNLOAD_SINGLE_GC` | once | With an incremental GC, the unload's wrapper probe runs a full collection before it demotes the wrappers to weak handles, as well as the one after. The first only finished the cycle in progress, which the second (Boehm's `GC_gcollect`) does itself before it clears the marks and marks the whole heap again. | `runtime/scripting/managed.cpp` (`probe_wrappers_for_unload`) |
 | `RADICAL_AUDIO_ASYNC_FSB5` | each call | A non-streaming `CreateFsb5Clip` reads its subsound on the main thread instead of the mixer's loader thread. The bank-path lookup cache is skipped too. Frame-driven runs (`RADICAL_AUDIO=wav:`, a deterministic null mixer) load synchronously whatever this is set to. | `runtime/audio/audio.cpp:168` (used at `:261`, `:489`, `:970`) |
+| `RADICAL_AUDIO_VORBIS_SHARED` | once | Each Vorbis decoder unpacks its setup header's codebooks and builds their decode tables itself, instead of sharing one copy per setup header. | `runtime/audio/decoder.cpp:408` |
 
 ## Other switches
 

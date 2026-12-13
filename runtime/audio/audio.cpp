@@ -303,9 +303,44 @@ void start() {
     // unprimed is read from the card at its first play, which starts late. Primes and upgrades also leave the C heap
     // a reserve (ClipAudio::set_read_ahead's notes), so a title with little heap to spare primes fewer.
     cfg.stream_buffer_ms = g.frame_driven ? 500 : 3000;
+    // A compressed clip in memory decodes on its own worker, which never waits for the card: 1 s ahead is plenty, and a
+    // voice stopped early has decoded less in vain (Rubinite's PlagueRoot on PC: 12% of what the workers decoded was
+    // never played with 3 s, 3.5% with 0.5 s). RADICAL_AUDIO_MEMORY_BUFFER_MS=<ms> sets it (250 at least).
+    cfg.memory_buffer_ms = g.frame_driven ? 0 : 1000;
+    if (const std::string b = env("RADICAL_AUDIO_MEMORY_BUFFER_MS"); !b.empty()) cfg.memory_buffer_ms = std::atoi(b.c_str());
     if (!g.frame_driven) {
         ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
         ClipAudio::set_c_heap_probe(&platform::c_heap_free_bytes);
+    }
+    // Short compressed clips are decoded once, at their second play, and kept as 16-bit samples (ClipAudio::
+    // decode_once): a sound effect a fight plays hundreds of times is decoded once, not once a play. In Rubinite's
+    // PlagueRoot, a decoder per voice took nearly a whole core of the console with three worms. Clips up to 3 s, 6 MiB
+    // of samples over all clips by default (a 0.5 s stereo sound at 48 kHz holds 94 KiB): the sounds played most
+    // often are the short ones. RADICAL_AUDIO_DECODE_CACHE=<MiB> sets the budget, 0 turns it off;
+    // RADICAL_AUDIO_DECODE_SECONDS=<s> the longest clip.
+    {
+        constexpr double kMaxDecodeCacheMiB = 1024.0;
+        constexpr double kMaxDecodeSeconds = 3600.0;
+        double mib = 6.0;
+        if (const std::string v = env("RADICAL_AUDIO_DECODE_CACHE"); !v.empty()) {
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
+                mib = std::min(d, kMaxDecodeCacheMiB);
+            else
+                RWARN("audio", "RADICAL_AUDIO_DECODE_CACHE=%s: not a size in MiB; the default (6) holds", v.c_str());
+        }
+        double longest = 3.0;
+        if (const std::string v = env("RADICAL_AUDIO_DECODE_SECONDS"); !v.empty()) {
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (end != v.c_str() && *end == '\0' && std::isfinite(d) && d >= 0.0)
+                longest = std::min(d, kMaxDecodeSeconds);
+            else
+                RWARN("audio", "RADICAL_AUDIO_DECODE_SECONDS=%s: not a duration in seconds; the default (3) holds",
+                      v.c_str());
+        }
+        ClipAudio::set_decode_cache(uint64_t(mib * 1024.0 * 1024.0), longest);
     }
 
     auto make = [kind, wav_path, block = cfg.block]() -> std::unique_ptr<Output> {
@@ -1053,6 +1088,9 @@ void end_frame(double dt) {
     if (!g.frame_driven) {
         g.mixer->collect();
         feed_primes();
+        // Decoded clips give their memory back when the C heap runs short (twice a second at 60 fps).
+        static int frames = 0;
+        if (++frames % 30 == 0) ClipAudio::evict_decoded_for_heap();
         return;
     }
     const double t0 = platform::now();
@@ -1184,6 +1222,12 @@ void shutdown() {
              (unsigned long long)s.voices_ended.load(), (unsigned long long)s.peak_voices.load(),
              (unsigned long long)s.underruns.load(), (unsigned long long)s.virtual_blocks.load(),
              (unsigned long long)s.stolen.load(), double(s.start_delay_max.load()) * 1000.0 / double(g.mixer->rate()));
+        const DecodeTally& dt = decode_tally();
+        if (dt.frames.load())
+            RLOG("audio", "decoding: %llu compressed streams, %.1f s of audio decoded by the workers in %.0f ms, %.1f s of "
+                 "it (%.1f%%) never played",
+                 (unsigned long long)dt.streams.load(), double(dt.frames.load()) / 1e6, double(dt.ns.load()) / 1e6,
+                 double(dt.unplayed.load()) / 1e6, 100.0 * double(dt.unplayed.load()) / double(dt.frames.load()));
         const OutputFigures o = output_totals();
         if (!g.frame_driven)
             RLOG("audio", "output: %llu grains, %llu after the device ran dry (%.1f ms of silence); longest mixer call %.2f ms, "
@@ -1197,6 +1241,11 @@ void shutdown() {
             if (audio && audio->ready()) memory += audio->memory_bytes(), ahead += audio->read_ahead_bytes(), loaded++;
         RLOG("audio", "clips: %zu with data, %.1f MiB of it in memory, %.1f MiB read ahead", loaded,
              double(memory) / (1024.0 * 1024.0), double(ahead) / (1024.0 * 1024.0));
+        const ClipAudio::DecodeCacheFigures dc = ClipAudio::decode_cache_figures();
+        RLOG("audio", "decoded once: %u clips, %.2f of %.2f MiB held, in %.1f ms; %u left out for the budget or the "
+             "heap, %u failed, %u let go",
+             dc.clips, double(dc.used_bytes) / (1024.0 * 1024.0), double(dc.budget_bytes) / (1024.0 * 1024.0),
+             dc.seconds * 1000, dc.no_room, dc.failed, dc.evicted);
     }
     while (!g_owned_fsb5_clips.empty()) {
         auto it = g_owned_fsb5_clips.begin();

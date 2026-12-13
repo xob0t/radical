@@ -113,6 +113,16 @@ struct OpenTimes {
     size_t frames = 0;            // frames in that first part
 };
 
+// What the workers decoded for compressed streams (those a worker fills, not the mixer), over the process: the frames
+// decoded, the time that took, and the frames decoded that no voice played (the ring's unread part when the stream
+// went: its voice stopped, was stolen or ended first). Logged at shutdown (audio.cpp).
+struct DecodeTally {
+    std::atomic<uint64_t> frames{0}, unplayed{0};  // microseconds of audio
+    std::atomic<uint64_t> streams{0};
+    std::atomic<int64_t> ns{0};
+};
+DecodeTally& decode_tally();
+
 class Stream {
 public:
     // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
@@ -124,6 +134,9 @@ public:
            bool mixer_decodable);
     // A stream opened later by open(), at clip frame `frame` (owned by `owner` for its entire lifetime).
     Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer);
+    ~Stream();
+    Stream(const Stream&) = delete;
+    Stream& operator=(const Stream&) = delete;
     // Producer, on a stream made unopened whose clip is read: makes the decoder and a ring of
     // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened (Opened). Failed if
     // the clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
@@ -131,7 +144,8 @@ public:
     // needn't be the size start_cached estimates), it keeps what it decoded, stays unopened and returns
     // NeedsFile (needs_file() is then set); a later open() without it goes on from there.
     enum class Opening { Opened, Failed, NeedsFile };
-    Opening open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr, bool from_memory = false);
+    Opening open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr, bool from_memory = false,
+                 size_t mixer_capacity_frames = 0);
     bool needs_file() const { return needs_file_; }
     // Ends a stream that can't be opened (its clip's read failed).
     void fail();
@@ -159,6 +173,7 @@ public:
     // Once opened: the clip's channels, and the clip frame the stream starts at (atomic; requested_frame()
     // is the immutable start frame requested at construction).
     int channels() const { return channels_; }
+    size_t capacity() const { return capacity_; }
     int64_t first_frame() const { return first_frame_.load(std::memory_order_acquire); }
     int64_t requested_frame() const { return requested_frame_; }
     // Filled by a worker thread (streamer or mem_worker): not opened yet, or the byte snapshot bound to
@@ -186,6 +201,7 @@ public:
     uint8_t worker_mask() const { return worker_mask_.load(std::memory_order_acquire); }
 
 private:
+    size_t fill_frames(int64_t max_frames);
     enum { kUnopened, kOpened, kFailed };
     std::shared_ptr<const ClipAudio> clip_;
     std::unique_ptr<Decoder> decoder_;
@@ -256,6 +272,9 @@ struct MixerConfig {
     int virtual_voices = 512;  // AudioManager m_VirtualVoiceCount
     bool frame_driven = false; // no streamer thread; render() fills every stream itself
     int stream_buffer_ms = 500;  // ring buffer target for streamed voices (ms); real-time audio uses 3000 ms
+    // Ring target for a compressed clip decoded from memory (ms; 0: stream_buffer_ms). Its decoder never waits for the
+    // card, so it needs less ahead than a file's, and what a voice stopped early had decoded ahead is thrown away.
+    int memory_buffer_ms = 0;
     int worker_idle_ms = 4;    // max idle sleep before streamer/mem_worker re-scan (ms)
     // Bus reverbs (reverb.h) off: their dry level only, no tail. RADICAL_AUDIO_REVERB=off; the PS Vita's default.
     bool reverbs_off = false;
@@ -371,6 +390,8 @@ public:
     static constexpr int kPrimeQuietMs = 50;
     // The streamer and the in-memory worker look again at least this often with nothing to do.
     static constexpr int kWorkerIdleMs = 4;
+    // A decode-once's piece between two looks at the loader's queues: 4096 frames, about 4 ms on the PS Vita.
+    static constexpr int64_t kDecodePieceFrames = 4096;
 
     // Called after each stream is opened and each clip read by the loader, on the thread that did it
     // (tracing). Set before any play, load_clip, or prime_clip.
@@ -483,7 +504,7 @@ private:
     // Opens a stream on the owning worker; with `from_memory` false if it stopped short of the file (Stream::open).
     bool open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener);
     size_t prefill() const { return size_t(config_.block) * 4; }  // the frames an open decodes
-    size_t capacity_for(const ClipAudio& clip) const;
+    size_t capacity_for(const ClipAudio& clip, bool mixer_decodable) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
     double start_time(const Voice& v, int64_t now) const;
     int64_t first_output(const Voice& v, int64_t now) const;
@@ -582,6 +603,7 @@ private:
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
+    std::vector<std::weak_ptr<const ClipAudio>> decode_queue_;     // Play-requested decodes (ClipAudio::begin_decode)
     std::vector<std::weak_ptr<const ClipAudio>> preload_queue_;    // Low-priority creation-time / loadInBackground reads (weak so released clips drop immediately)
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first

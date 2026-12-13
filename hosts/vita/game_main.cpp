@@ -157,6 +157,10 @@ _Unwind_Reason_Code _Unwind_Backtrace(_Unwind_Reason_Code (*)(struct _Unwind_Con
 int _Unwind_VRS_Get(struct _Unwind_Context*, int, uint32_t, int, void*);
 void __real_abort(void) __attribute__((noreturn));
 void __wrap_abort(void) __attribute__((noreturn));
+// std::__throw_system_error(int), libstdc++'s throw of a std::system_error (a std::mutex, std::thread or
+// std::condition_variable call that failed): wrapped (game.cmake) to log where, before the throw unwinds the stack.
+void __real__ZSt20__throw_system_errori(int) __attribute__((noreturn));
+void __wrap__ZSt20__throw_system_errori(int) __attribute__((noreturn));
 typedef void (*GC_abort_func)(const char*);
 void GC_set_abort_func(GC_abort_func);
 }
@@ -1214,15 +1218,46 @@ void fatal(const char* why, const char* detail = nullptr) {
     // log_enter_emergency() already drained the queue and every RERROR above went straight to the file.
 }
 
+// The calling thread's name, for a fatal line (no allocation).
+void thread_name(char* out, size_t size) {
+    SceKernelThreadInfo info{};
+    info.size = sizeof info;
+    if (sceKernelGetThreadInfo(sceKernelGetThreadId(), &info) < 0) {
+        std::snprintf(out, size, "?");
+        return;
+    }
+    std::snprintf(out, size, "%.*s", int(sizeof info.name), info.name);
+}
+
+std::atomic<bool> g_in_terminate{false};
+
 void on_terminate() {
+    if (g_in_terminate.exchange(true, std::memory_order_acq_rel)) {
+        __real_abort();
+    }
     // Name what was thrown, when that is why: a C++ exception no one caught (the engine's own code; dn2cpp's managed
     // exceptions aren't C++ ones). The mangled name only (no demangling, which allocates), logged by fatal() after it
     // entered emergency mode, and not looked up at all after a failed operator new: that exception is the bad_alloc.
     char detail[160] = "uncaught C++ exception: std::bad_alloc after the failed operator new above";
     if (!g_new_failed.load()) {
         const std::type_info* t = abi::__cxa_current_exception_type();
-        if (t) std::snprintf(detail, sizeof detail, "uncaught C++ exception: %s", t->name());
-        else detail[0] = 0;
+        char name[40];
+        thread_name(name, sizeof name);
+        if (t) {
+            // What it says, too: rethrown and caught here (the exception exists already; nothing is allocated).
+            char what[96] = "";
+            if (std::exception_ptr ep = std::current_exception()) {
+                try {
+                    std::rethrow_exception(ep);
+                } catch (const std::exception& e) {
+                    std::snprintf(what, sizeof what, ": %s", e.what());
+                } catch (...) {
+                }
+            }
+            std::snprintf(detail, sizeof detail, "uncaught C++ exception on thread '%s': %s%s", name, t->name(), what);
+        } else {
+            detail[0] = 0;
+        }
     }
     fatal("std::terminate", detail[0] ? detail : nullptr);
     __real_abort();
@@ -1753,6 +1788,16 @@ void* managed_main(void* arg) {
 }
 
 }  // namespace
+
+extern "C" void __wrap__ZSt20__throw_system_errori(int ec) {
+    char name[40];
+    thread_name(name, sizeof name);
+    RERROR_NOWAIT("native", "std::system_error thrown on thread 0x%08X '%s': error %d (%s); where:",
+                  unsigned(sceKernelGetThreadId()), name, ec, std::strerror(ec));
+    int n = 0;
+    _Unwind_Backtrace(print_frame_nowait, &n);
+    __real__ZSt20__throw_system_errori(ec);
+}
 
 void __wrap_abort(void) {
     fatal("abort()");
