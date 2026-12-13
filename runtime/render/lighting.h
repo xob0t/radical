@@ -119,6 +119,7 @@ struct ObjectLights {
     uint32_t add_count = 0;            // ForwardAdd passes, one per further per-pixel light
     const LightBlock* const* add = nullptr;
     const AddKind* add_kind = nullptr;
+    const uint32_t* add_light_index = nullptr;  // index into the camera's active light list (for scissor lookup)
 };
 
 // The renderer the next draws are for (Unity lights each renderer by its layer and world bounds). Set by the scene
@@ -159,7 +160,44 @@ bool lighting_matters(uint8_t reads);
 // Drops the textures made on the device (device loss, shutdown).
 void forget_lighting_textures();
 
+// Screen-space scissor result for a ForwardAdd light pass (in device window coordinates, origin top-left).
+enum class LightScissorKind : uint8_t {
+    Full,     // Full active viewport (directional light, camera inside/near volume, or degenerate projection)
+    Clipped,  // Strict non-empty subset of the active viewport
+    Empty,    // Wholly outside the active viewport (skip the ForwardAdd draw)
+};
+struct LightScissorResult {
+    LightScissorKind kind = LightScissorKind::Full;
+    gfx::Viewport rect{};
+};
+
+// Env toggle for ForwardAdd screen-space light scissor rects (RADICAL_LIGHT_SCISSOR, default on).
+bool light_scissor_enabled();
+void set_light_scissor_for_test(int mode);
+
+// Cached screen-space scissor rect for one ForwardAdd light (`light_index` from ObjectLights::add_light_index).
+LightScissorResult forward_add_light_scissor(uint32_t light_index, const Matrix4& view, const Matrix4& proj_gpu,
+                                             const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
+                                             int target_h, uint64_t gl_ver);
+
 // --- pure helpers (unit-tested) ---------------------------------------------------------------------------------
+
+// Conservative spot-light illuminated volume vs AABB test (zero false negatives).
+// `right`, `up`, `fwd` form the spot light's orthonormal world basis (`fwd` is its +Z cone axis).
+bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                               float range, float spot_angle_deg, bool square_cookie, const Vector3& box_center,
+                               const Vector3& box_extents);
+
+// Conservative screen-space scissor rect for a point light's sphere (world_pos, range) in device window coords.
+LightScissorResult project_point_light_scissor(const Vector3& world_pos, float range, const Matrix4& view,
+                                               const Matrix4& proj_gpu, const gfx::Viewport& viewport, int target_w,
+                                               int target_h);
+
+// Conservative screen-space scissor rect for a spot light's illuminated volume in device window coords.
+LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3& right, const Vector3& up,
+                                              const Vector3& fwd, float range, float spot_angle_deg,
+                                              const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
+                                              int target_h);
 
 // Unity's point-light falloff for a squared distance over range squared: 1 / (1 + 25 d2), faded to 0 from 0.8 to 1.
 float light_attenuation(float dist2_norm);
