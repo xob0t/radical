@@ -1665,7 +1665,58 @@ void test_streaming_stall_resilience() {
 
 }  // namespace
 
+// The decode-once cache (ClipAudio::decode_once) under a fight's load: in real time, many voices of a few short
+// Vorbis clips start, end and are cut off, so the loader decodes clips once while the in-memory worker opens and
+// fills voices of the same clips; clips are dropped and loaded again (as a game's FMOD shim does). Nothing may crash,
+// fail or run dry for good, and every clip's later voices read its decoded samples.
+void test_decode_once_stress() {
+    const int64_t want = 22050;  // 0.5 s
+    int64_t samples = 0;
+    const std::vector<uint8_t> bank = make_vorbis_bank(want, want / 4, &samples);
+    ClipAudio::set_decode_cache(8u << 20, 3.0);
+    MixerConfig cfg;
+    cfg.rate = 44100;
+    cfg.block = 512;
+    cfg.frame_driven = false;
+    cfg.memory_buffer_ms = 250;
+    Mixer m(cfg);
+    constexpr int kClips = 6, kSources = 24;
+    std::vector<std::shared_ptr<ClipAudio>> clips(kClips);
+    auto load = [&](int i) {
+        std::string err;
+        clips[size_t(i)] = ClipAudio::load("stress#" + std::to_string(i), std::make_shared<MemoryBytes>(bank),
+                                           LoadType::CompressedInMemory, &err);
+    };
+    for (int i = 0; i < kClips; i++) load(i);
+    std::vector<Source> sources(kSources);
+    std::vector<float> out(size_t(cfg.block) * 2);
+    uint32_t rnd = 12345;
+    auto next = [&] { return rnd = rnd * 1664525u + 1013904223u, rnd >> 8; };
+    const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    int plays = 0;
+    while (std::chrono::steady_clock::now() < t_end) {
+        for (int k = 0; k < 3; k++) {
+            Source& s = sources[next() % kSources];
+            s.clip = clips[next() % kClips];
+            s.start_frame = 0;
+            m.play(s);
+            plays++;
+        }
+        if (next() % 4 == 0) m.stop(sources[next() % kSources]);
+        if (next() % 16 == 0) load(int(next() % kClips));  // the old clip lives on in the voices that play it
+        m.render(out.data(), cfg.block);
+        m.collect();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    for (Source& s : sources) m.stop(s);
+    const ClipAudio::DecodeCacheFigures f = ClipAudio::decode_cache_figures();
+    check(f.clips > 0 && f.failed == 0, "decode-once stress: %d plays, %u clips decoded once, %u failed", plays, f.clips,
+          f.failed);
+    ClipAudio::set_decode_cache(0, 3.0);
+}
+
 int main() {
+    test_decode_once_stress();
     test_stream_underrun();
     first_play_tests();
     first_play_review_tests();

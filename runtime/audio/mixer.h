@@ -112,6 +112,16 @@ struct OpenTimes {
     size_t frames = 0;            // frames in that first part
 };
 
+// What the workers decoded for compressed streams (those a worker fills, not the mixer), over the process: the frames
+// decoded, the time that took, and the frames decoded that no voice played (the ring's unread part when the stream
+// went: its voice stopped, was stolen or ended first). Logged at shutdown (audio.cpp).
+struct DecodeTally {
+    std::atomic<uint64_t> frames{0}, unplayed{0};  // microseconds of audio
+    std::atomic<uint64_t> streams{0};
+    std::atomic<int64_t> ns{0};
+};
+DecodeTally& decode_tally();
+
 class Stream {
 public:
     // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
@@ -123,6 +133,9 @@ public:
            bool mixer_decodable);
     // A stream opened later by open(), at clip frame `frame` (owned by `owner` for its entire lifetime).
     Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer);
+    ~Stream();
+    Stream(const Stream&) = delete;
+    Stream& operator=(const Stream&) = delete;
     // Producer, on a stream made unopened whose clip is read: makes the decoder and a ring of
     // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened (Opened). Failed if
     // the clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
@@ -185,6 +198,7 @@ public:
     uint8_t worker_mask() const { return worker_mask_.load(std::memory_order_acquire); }
 
 private:
+    size_t fill_frames(int64_t max_frames);
     enum { kUnopened, kOpened, kFailed };
     std::shared_ptr<const ClipAudio> clip_;
     std::unique_ptr<Decoder> decoder_;
@@ -255,6 +269,9 @@ struct MixerConfig {
     int virtual_voices = 512;  // AudioManager m_VirtualVoiceCount
     bool frame_driven = false; // no streamer thread; render() fills every stream itself
     int stream_buffer_ms = 500;  // ring buffer target for streamed voices (ms); real-time audio uses 3000 ms
+    // Ring target for a compressed clip decoded from memory (ms; 0: stream_buffer_ms). Its decoder never waits for the
+    // card, so it needs less ahead than a file's, and what a voice stopped early had decoded ahead is thrown away.
+    int memory_buffer_ms = 0;
     int worker_idle_ms = 4;    // max idle sleep before streamer/mem_worker re-scan (ms)
     // Bus reverbs (reverb.h) off: their dry level only, no tail. RADICAL_AUDIO_REVERB=off; the PS Vita's default.
     bool reverbs_off = false;
@@ -581,6 +598,7 @@ private:
     platform::WakeSignal load_wake_;  // notified whenever a queue below gets a clip, and at the end
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
+    std::vector<std::shared_ptr<const ClipAudio>> decode_queue_;   // Play-requested decodes (ClipAudio::decode_once)
     std::vector<std::weak_ptr<const ClipAudio>> preload_queue_;    // Low-priority creation-time / loadInBackground reads (weak so released clips drop immediately)
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first

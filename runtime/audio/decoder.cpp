@@ -13,6 +13,7 @@
 
 #include "audio/vorbis_setup.h"
 #include "audio/worker_log.h"
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "serialize/io.h"
 
@@ -221,6 +222,39 @@ private:
     std::vector<uint8_t> scratch_;
 };
 
+// --- Scaled 16-bit PCM in memory ------------------------------------------------------------------
+
+class ScaledPcm16Decoder : public Decoder {
+public:
+    ScaledPcm16Decoder(int channels, int rate, int64_t frames, std::shared_ptr<Bytes> data, float scale)
+        : data_(std::move(data)), scale_(scale) {
+        channels_ = channels;
+        rate_ = rate;
+        length_ = std::min(frames, int64_t(data_->size() / (2 * size_t(channels))));
+        samples_ = reinterpret_cast<const int16_t*>(data_->data());
+    }
+
+    int64_t read(float* out, int64_t frames) override {
+        frames = std::min(frames, length_ - position_);
+        if (frames <= 0) return 0;
+        const int16_t* src = samples_ + position_ * channels_;
+        const size_t count = size_t(frames) * size_t(channels_);
+        for (size_t i = 0; i < count; i++) out[i] = float(src[i]) * scale_;
+        position_ += frames;
+        return frames;
+    }
+
+    bool seek(int64_t frame) override {
+        position_ = std::clamp<int64_t>(frame, 0, length_);
+        return true;
+    }
+
+private:
+    std::shared_ptr<Bytes> data_;
+    const int16_t* samples_;  // data_'s bytes (a vector's storage: aligned for int16_t)
+    float scale_;
+};
+
 // --- IMA ADPCM ------------------------------------------------------------------------------------
 
 // FSB5 IMA ADPCM (Unity's "ADPCM" compression format), the Xbox layout as vgmstream's xbox_ima decodes it: blocks of
@@ -368,8 +402,9 @@ struct VorbisSharedInfo {
 
 bool vorbis_shared_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("RADICAL_AUDIO_VORBIS_SHARED");
-        return !(v && v[0] == '0' && v[1] == 0);
+        const bool v = env_switch("RADICAL_AUDIO_VORBIS_SHARED", true);
+        if (!v) AUDIO_LOG(Info, "Vorbis setups built per decoder (RADICAL_AUDIO_VORBIS_SHARED=0)");
+        return v;
     }();
     return on;
 }
@@ -619,6 +654,12 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
                channels, rate, (now_seconds() - t0) * 1000);
     cache[key] = found;
     return found;
+}
+
+std::unique_ptr<Decoder> make_pcm16_decoder(int channels, int rate, int64_t frames, std::shared_ptr<Bytes> data,
+                                            float scale) {
+    if (!data || !data->data() || channels < 1 || channels > kMaxChannels) return nullptr;
+    return std::make_unique<ScaledPcm16Decoder>(channels, rate, frames, std::move(data), scale);
 }
 
 std::unique_ptr<Decoder> make_decoder(const Fsb5Sound& s, std::shared_ptr<Bytes> data, std::string* error) {

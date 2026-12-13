@@ -41,6 +41,20 @@ Stream::Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop_,
     loop.store(loop_);
 }
 
+DecodeTally& decode_tally() {
+    static DecodeTally* t = new DecodeTally();  // never destroyed: workers may still fill while statics go
+    return *t;
+}
+
+Stream::~Stream() {
+    if (state_.load(std::memory_order_relaxed) == kOpened && !mixer_decodable_) {
+        DecodeTally& t = decode_tally();
+        const uint64_t frames = write_.load(std::memory_order_relaxed) - read_.load(std::memory_order_relaxed);
+        t.unplayed.fetch_add(frames * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
+        t.streams.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* times, bool from_memory) {
     const double t0 = now_seconds();
     if (!decoder_) {
@@ -138,6 +152,18 @@ bool Stream::wants_fill() const {
 
 size_t Stream::fill(int64_t max_frames) {
     if (error_.load()) return 0;
+    const bool tally = !mixer_decodable_;
+    const double t0 = tally ? now_seconds() : 0.0;
+    const size_t total = fill_frames(max_frames);
+    if (tally && total > 0) {
+        DecodeTally& t = decode_tally();
+        t.frames.fetch_add(uint64_t(total) * 1000000 / uint64_t(std::max(1, clip_->rate())), std::memory_order_relaxed);
+        t.ns.fetch_add(int64_t((now_seconds() - t0) * 1e9), std::memory_order_relaxed);
+    }
+    return total;
+}
+
+size_t Stream::fill_frames(int64_t max_frames) {
     const int64_t length = clip_->length();
     size_t w = write_.load(std::memory_order_relaxed);
     size_t room = capacity_ - (w - read_.load(std::memory_order_acquire));
@@ -609,6 +635,7 @@ void Mixer::stop_workers() {
         std::lock_guard<std::mutex> lock(load_mutex_);
         for (const auto& clip : upgrade_queue_) clip->release_upgrade_claim();
         upgrade_queue_.clear();
+        decode_queue_.clear();
     }
 }
 
@@ -767,7 +794,8 @@ size_t Mixer::capacity_for(const ClipAudio& clip) const {
     if (clip.mixer_decodable()) return size_t(std::max(4096, config_.block * 4));
     const int safe_rate = std::clamp(clip.rate(), 1, kMaxSampleRate);
     const int64_t floor_frames = std::max<int64_t>(safe_rate / 2, int64_t(config_.block) * 8);
-    const int buf_ms = std::max(500, config_.stream_buffer_ms);
+    const int want_ms = clip.in_memory() && config_.memory_buffer_ms > 0 ? config_.memory_buffer_ms : config_.stream_buffer_ms;
+    const int buf_ms = std::max(250, want_ms);
     constexpr int64_t kMaxRingFrames = 16 * 1024 * 1024;
     const int64_t target_frames = std::min<int64_t>(
         kMaxRingFrames, std::max<int64_t>(floor_frames, int64_t(safe_rate) * buf_ms / 1000));
@@ -886,10 +914,19 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         if (loader_running_) {
             if (clip->state() == ClipAudio::State::Pending) load_clip(clip);
             else if (clip->needs_play_upgrade()) upgrade_clip(clip);
+            else if (clip->wants_decode() && clip->claim_decode()) {
+                // This voice decodes as before; the clip's next ones read what the loader decodes.
+                {
+                    std::lock_guard<std::mutex> lock(load_mutex_);
+                    decode_queue_.push_back(clip);
+                }
+                load_wake_.notify();
+            }
         }
         return s;
     }
     if (!clip->read() || bad_channels()) return nullptr;
+    if (clip->wants_decode() && clip->claim_decode()) clip->decode_once();
     frame = std::clamp<int64_t>(frame, 0, std::max<int64_t>(0, clip->length() - 1));
     const double t0 = now_seconds();
     bool mixer_dec = false;
@@ -2656,7 +2693,8 @@ void Mixer::loader_main() {
     // A play's read, full-cache upgrade, or creation-time preload (or the end) is waiting: it goes before
     // any streaming prime, and wakes the loader.
     const auto urgent = [this] {
-        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !preload_queue_.empty();
+        return quit_.load() || !load_queue_.empty() || !upgrade_queue_.empty() || !decode_queue_.empty() ||
+               !preload_queue_.empty();
     };
     // What a prime gives way to: a stream that plays below half, a read the frame waits for in progress or ended in
     // the last kPrimeQuietMs.
@@ -2667,6 +2705,7 @@ void Mixer::loader_main() {
         std::shared_ptr<const ClipAudio> clip;
         bool prime = false;
         bool upgrade = false;
+        bool decode = false;
         {
             std::unique_lock<std::mutex> lock(load_mutex_);
             // Waits on load_wake_ outside the lock; whatever a queue got meanwhile was notified and wakes it.
@@ -2686,8 +2725,8 @@ void Mixer::loader_main() {
                 }
                 return true;
             };
-            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && preload_queue_.empty() &&
-                   prime_queue_.empty())
+            while (!quit_.load() && load_queue_.empty() && upgrade_queue_.empty() && decode_queue_.empty() &&
+                   preload_queue_.empty() && prime_queue_.empty())
                 wait_for_wake(-1);
             if (quit_.load()) return;
             if (!load_queue_.empty()) {
@@ -2698,6 +2737,10 @@ void Mixer::loader_main() {
                 clip = std::move(upgrade_queue_.front());
                 upgrade_queue_.erase(upgrade_queue_.begin());
                 upgrade = true;
+            } else if (!decode_queue_.empty()) {
+                clip = std::move(decode_queue_.front());
+                decode_queue_.erase(decode_queue_.begin());
+                decode = true;
             } else if (!preload_queue_.empty()) {
                 clip = preload_queue_.front().lock();
                 preload_queue_.erase(preload_queue_.begin());
@@ -2725,6 +2768,10 @@ void Mixer::loader_main() {
         if (upgrade) {
             give_way();
             clip->upgrade_read_ahead(give_way);
+            continue;
+        }
+        if (decode) {
+            clip->decode_once();  // from memory: no read of the card to give way to
             continue;
         }
         if (!prime) give_way();

@@ -145,6 +145,10 @@ protected:
 // `data`. Null for codecs we don't decode; *error says why.
 std::unique_ptr<Decoder> make_decoder(const Fsb5Sound& sound, std::shared_ptr<Bytes> data, std::string* error);
 
+// Interleaved little-endian 16-bit samples in `data` (in memory), each worth `scale`: ClipAudio's decoded-once samples.
+std::unique_ptr<Decoder> make_pcm16_decoder(int channels, int rate, int64_t frames, std::shared_ptr<Bytes> data,
+                                            float scale);
+
 // True for the codecs make_decoder handles.
 bool can_decode(Codec c);
 
