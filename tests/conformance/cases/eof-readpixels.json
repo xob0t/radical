@@ -1,0 +1,5 @@
+{
+  "probe": "eof-readpixels",
+  "fps": 50,
+  "graphics": true
+}

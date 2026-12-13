@@ -815,7 +815,7 @@ Rect pixel_viewport() { return g_pixel_viewport; }
 
 void set_render_probe_hooks(const RenderProbeHooks& hooks) { g_render_probe_hooks = hooks; }
 
-void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
+void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
     static int64_t g_render_frame_stamp = 0;
     const int64_t particle_bounds_stamp = ++g_render_frame_stamp;
     gfx::Device* dev = device();
@@ -1193,6 +1193,15 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     capture_render_shots(cams);
     write_requested_screenshots();
     if (g_render_probe_hooks.after_cameras) g_render_probe_hooks.after_cameras(cams, hooks);
+    // Items for no particular camera live for the frame's camera pass; clear them now so anything
+    // queued in WaitForEndOfFrame survives to the next frame.
+    g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
+                  g_queue.end());
+    (void)where;
+}
+
+void present_frame() {
+    gfx::Device* dev = device();
     if (dev) {
         static profile::Counter* const c_present = profile::counter("render: present");
         profile::Scope sc_pres(c_present);
@@ -1201,9 +1210,6 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
     }
     rings_end_frame(dev);
     geometry::end_frame(g_frame);
-    // Items for no particular camera live for the frame.
-    g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [](const Queued& q) { return q.camera == nullptr; }),
-                  g_queue.end());
     drop_destroyed_references();
     // Temporaries unused for a while give back their memory when idle pool exceeds its budget.
     trim_temporary_pool();
@@ -1216,7 +1222,11 @@ void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks,
         }
     }
     g_frame++;
-    (void)where;
+}
+
+void render_frame(const std::vector<Camera*>& cameras, const CameraHooks& hooks, const std::string& where) {
+    render_frame_cameras(cameras, hooks, where);
+    present_frame();
 }
 
 // --- immediate drawing -----------------------------------------------------------------------

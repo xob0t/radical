@@ -1,0 +1,23 @@
+BEGIN eof-readpixels destroy
+fixed 0.0
+target fixed
+fixed 0.1
+target fixed
+update 0
+target update
+late 0
+target late
+eof 0 begin
+target disable
+after destroy null=0 activeSelf=1 enabled=0
+eof 0 end
+target eof
+fixed 1.0
+target destroy
+update 1
+gone
+late 1
+nested eof 1
+fixed 2.0
+update 2
+END

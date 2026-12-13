@@ -1,0 +1,7 @@
+BEGIN eof-readpixels default
+postrender 0
+eof0 frame=0 active_null=1 screen=FF0000 after_blit=0000FF
+update 1
+postrender 1
+eof1 frame=1 screen=00FF00 after_cam=00FFFF
+END
