@@ -1,0 +1,11 @@
+BEGIN physics2d-query default
+overlap_box when=before l0_8=B0,B4,B18,B22,B12,B16,B6,B10 l0_8_solid=B0,B4,B18,B22,B12,B16,B6,B10 l4_9_all=B21,B11,B15,B5,B9,B23,B3,B17
+overlap_other when=before l1_2_no_triggers=B14,B1,B8,B2,B13,B20 circle_l2=B8 collider_l0_4=B15,B12,B9,B6 collider_l0_4_solid=B12,B9,B6 point_hit=yes point_miss=no
+ray when=before all_l1_8=B1@p:26000,B4@p:56000,B7@p:86000,B10@p:116000,B13@p:146000,B16@p:176000,B19@p:206000,B22@p:236000 all_l1_8_solid=B1@p:26000,B4@p:56000,B10@p:116000,B13@p:146000,B16@p:176000,B22@p:236000 first_l9=B5@p:66000 box_l0_9=B0,B5,B6,B11,B12,B17,B18,B23 circle_l4_solid=B9,B21
+overlap_box when=changed l0_8=B0,B4,B18,B22,B12,B16,B6,B13,B10 l0_8_solid=B0,B4,B18,B22,B12,B16,B6,B13,B10 l4_9_all=B21,B11,B15,B5,B9,B23,B3,B17
+overlap_other when=changed l1_2_no_triggers=B14,B8,B2,B20 circle_l2=B8 collider_l0_4=B15,B12,B9 collider_l0_4_solid=B12,B9 point_hit=yes point_miss=no
+ray when=changed all_l1_8=B0@p:16000,B1@p:26000,B4@p:56000,B6@p:76000,B7@p:86000,B10@p:116000,B13@p:146000,B16@p:176000,B19@p:206000,B22@p:236000 all_l1_8_solid=B0@p:16000,B4@p:56000,B6@p:76000,B10@p:116000,B13@p:146000,B16@p:176000,B22@p:236000 first_l9=B5@p:66000 box_l0_9=B5,B11,B12,B17,B18,B23 circle_l4_solid=B3,B9,B21
+overlap_box when=stepped l0_8=B0,B4,B18,B22,B12,B16,B6,B13,B10 l0_8_solid=B0,B4,B18,B22,B12,B16,B6,B13,B10 l4_9_all=B21,B11,B15,B5,B9,B23,B3,B17
+overlap_other when=stepped l1_2_no_triggers=B14,B8,B2,B20 circle_l2=B8 collider_l0_4=B15,B12,B9 collider_l0_4_solid=B12,B9 point_hit=yes point_miss=no
+ray when=stepped all_l1_8=B0@p:16000,B1@p:26000,B4@p:56000,B6@p:76000,B7@p:86000,B10@p:116000,B13@p:146000,B16@p:176000,B19@p:206000,B22@p:236000 all_l1_8_solid=B0@p:16000,B4@p:56000,B6@p:76000,B10@p:116000,B13@p:146000,B16@p:176000,B22@p:236000 first_l9=B5@p:66000 box_l0_9=B5,B11,B12,B17,B18,B23 circle_l4_solid=B3,B9,B21
+END

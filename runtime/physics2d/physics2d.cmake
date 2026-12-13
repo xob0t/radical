@@ -57,7 +57,7 @@ function(radical_box2d_write rel text)
 endfunction()
 
 set(RADICAL_B2_EDITED_HEADERS include/box2d/b2_broad_phase.h include/box2d/b2_distance_joint.h
-  include/box2d/b2_dynamic_tree.h include/box2d/b2_math.h include/box2d/b2_world.h)
+  include/box2d/b2_dynamic_tree.h include/box2d/b2_fixture.h include/box2d/b2_math.h include/box2d/b2_world.h)
 file(GLOB RADICAL_B2_HEADERS RELATIVE ${box2d_SOURCE_DIR} ${box2d_SOURCE_DIR}/include/box2d/*.h)
 list(REMOVE_ITEM RADICAL_B2_HEADERS ${RADICAL_B2_EDITED_HEADERS})
 foreach(h ${RADICAL_B2_HEADERS})
@@ -130,11 +130,54 @@ radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree
 radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
   "inline const b2AABB& b2DynamicTree::GetFatAABB(int32 proxyId) const"
   "inline bool b2DynamicTree::IsNoPairs(int32 proxyId) const\n{\n\treturn m_nodes[proxyId].noPairs;\n}\n\ninline void b2DynamicTree::SetNoPairs(int32 proxyId, bool flag)\n{\n\tm_nodes[proxyId].noPairs = flag;\n}\n\ninline const b2AABB& b2DynamicTree::GetFatAABB(int32 proxyId) const")
+# Layer-pruned queries: each tree node keeps the layers (GameObject.layer, which Radical keeps in a fixture's filter
+# groupIndex) of the solid and of the sensor fixtures below it, and a query callback that has
+# LayersPass(solidLayers, sensorLayers) skips every subtree none of whose fixtures it can take. A Physics2D query's
+# box is often arena-wide while most fixtures in it are on layers its ContactFilter2D leaves out; without this each
+# of them is reached and rejected one by one, a chain of dependent loads (tree leaf, proxy, fixture) that costs the
+# PS Vita's CPU a cache miss or more apiece. Box2D's own queries (pair finding, b2World's) have no LayersPass and walk
+# the tree as before.
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "\tb2AABB aabb;\n\n\tvoid* userData;"
+  "\tb2AABB aabb;\n\n\t// Radical: bit n set when a solid (sensor) fixture on layer n is at or below this node (b2DynamicTree::SetQueryLayers).\n\tuint32 solidLayers;\n\tuint32 sensorLayers;\n\n\tvoid* userData;")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "\tvoid SetNoPairs(int32 proxyId, bool flag);"
+  "\tvoid SetNoPairs(int32 proxyId, bool flag);\n\n\t/// Radical: a leaf's layer bits (a solid fixture's or a sensor's), carried up to the root.\n\tvoid SetQueryLayers(int32 proxyId, uint32 solidLayers, uint32 sensorLayers);")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "inline bool b2DynamicTree::IsNoPairs(int32 proxyId) const"
+  "/// Radical: whether a query callback can take anything below `node`: its LayersPass(solidLayers, sensorLayers) when\n/// it has one, else always.\ntemplate <typename T>\ninline auto b2QueryLayersPass(T* callback, const b2TreeNode* node, int)\n\t-> decltype(bool(callback->LayersPass(node->solidLayers, node->sensorLayers)))\n{\n\treturn callback->LayersPass(node->solidLayers, node->sensorLayers);\n}\n\ntemplate <typename T>\ninline bool b2QueryLayersPass(T*, const b2TreeNode*, long)\n{\n\treturn true;\n}\n\ninline void b2DynamicTree::SetQueryLayers(int32 proxyId, uint32 solidLayers, uint32 sensorLayers)\n{\n\tb2TreeNode* leaf = m_nodes + proxyId;\n\tif (leaf->solidLayers == solidLayers && leaf->sensorLayers == sensorLayers)\n\t{\n\t\treturn;\n\t}\n\n\tleaf->solidLayers = solidLayers;\n\tleaf->sensorLayers = sensorLayers;\n\tfor (int32 index = leaf->parent; index != b2_nullNode; index = m_nodes[index].parent)\n\t{\n\t\tconst b2TreeNode* child1 = m_nodes + m_nodes[index].child1;\n\t\tconst b2TreeNode* child2 = m_nodes + m_nodes[index].child2;\n\t\tm_nodes[index].solidLayers = child1->solidLayers | child2->solidLayers;\n\t\tm_nodes[index].sensorLayers = child1->sensorLayers | child2->sensorLayers;\n\t}\n}\n\ninline bool b2DynamicTree::IsNoPairs(int32 proxyId) const")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "\t\tif (b2TestOverlap(node->aabb, aabb))"
+  "\t\tif (b2TestOverlap(node->aabb, aabb) && b2QueryLayersPass(callback, node, 0))")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_H include/box2d/b2_dynamic_tree.h
+  "\t\tif (b2TestOverlap(node->aabb, segmentAABB) == false)"
+  "\t\tif (b2TestOverlap(node->aabb, segmentAABB) == false || b2QueryLayersPass(callback, node, 0) == false)")
 radical_box2d_write(include/box2d/b2_dynamic_tree.h "${RADICAL_B2_B2_DYNAMIC_TREE_H}")
 radical_box2d_read(RADICAL_B2_B2_DYNAMIC_TREE_CPP src/collision/b2_dynamic_tree.cpp)
 radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_CPP src/collision/b2_dynamic_tree.cpp
   "\tm_nodes[nodeId].moved = false;"
   "\tm_nodes[nodeId].moved = false;\n\tm_nodes[nodeId].noPairs = false;")
+# A new node can be taken by every query until its layers are set; an inner node's layers are its children's, made
+# again wherever Box2D makes its box from theirs.
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_CPP src/collision/b2_dynamic_tree.cpp
+  "\tm_nodes[nodeId].noPairs = false;"
+  "\tm_nodes[nodeId].noPairs = false;\n\tm_nodes[nodeId].solidLayers = ~0u;\n\tm_nodes[nodeId].sensorLayers = ~0u;")
+radical_box2d_replace(RADICAL_B2_B2_DYNAMIC_TREE_CPP src/collision/b2_dynamic_tree.cpp
+  "\tm_nodes[newParent].aabb.Combine(leafAABB, m_nodes[sibling].aabb);"
+  "\tm_nodes[newParent].aabb.Combine(leafAABB, m_nodes[sibling].aabb);\n\tm_nodes[newParent].solidLayers = m_nodes[leaf].solidLayers | m_nodes[sibling].solidLayers;\n\tm_nodes[newParent].sensorLayers = m_nodes[leaf].sensorLayers | m_nodes[sibling].sensorLayers;")
+set(RADICAL_B2_NODE "([A-Za-z0-9_]+->|m_nodes\\[[A-Za-z0-9_]+\\]\\.)")
+set(RADICAL_B2_COMBINE "${RADICAL_B2_NODE}aabb\\.Combine\\(${RADICAL_B2_NODE}aabb, ${RADICAL_B2_NODE}aabb\\);")
+# (Counted without the statement's semicolon, which would split a match in two as a CMake list.)
+string(REGEX MATCHALL "${RADICAL_B2_NODE}aabb\\.Combine\\(${RADICAL_B2_NODE}aabb, ${RADICAL_B2_NODE}aabb\\)" RADICAL_B2_COMBINES
+  "${RADICAL_B2_B2_DYNAMIC_TREE_CPP}")
+list(LENGTH RADICAL_B2_COMBINES RADICAL_B2_COMBINE_COUNT)
+# InsertLeaf's and RemoveLeaf's walks up, Balance's two rotations (four boxes each), RebuildBottomUp.
+if(NOT RADICAL_B2_COMBINE_COUNT EQUAL 11)
+  message(FATAL_ERROR "Box2D's b2_dynamic_tree.cpp changed (${RADICAL_B2_COMBINE_COUNT} node box combines, not 11): update runtime/physics2d/physics2d.cmake")
+endif()
+string(REGEX REPLACE "${RADICAL_B2_COMBINE}"
+  "\\1aabb.Combine(\\2aabb, \\3aabb); \\1solidLayers = \\2solidLayers | \\3solidLayers; \\1sensorLayers = \\2sensorLayers | \\3sensorLayers;"
+  RADICAL_B2_B2_DYNAMIC_TREE_CPP "${RADICAL_B2_B2_DYNAMIC_TREE_CPP}")
 radical_box2d_write(src/collision/b2_dynamic_tree.cpp "${RADICAL_B2_B2_DYNAMIC_TREE_CPP}")
 list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/collision/b2_dynamic_tree.cpp)
 radical_box2d_read(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h)
@@ -147,6 +190,9 @@ radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h
 radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h
   "\t\tif (m_queryProxyId == e_nullProxy)"
   "\t\tif (m_queryProxyId == e_nullProxy || m_tree.IsNoPairs(m_queryProxyId))")
+radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_H include/box2d/b2_broad_phase.h
+  "\tbool GetSensorPairs() const { return m_sensorPairs; }"
+  "\tbool GetSensorPairs() const { return m_sensorPairs; }\n\n\t/// Radical: a proxy's layer bits for layer-pruned queries (b2DynamicTree::SetQueryLayers).\n\tvoid SetProxyQueryLayers(int32 proxyId, uint32 solidLayers, uint32 sensorLayers) { m_tree.SetQueryLayers(proxyId, solidLayers, sensorLayers); }")
 radical_box2d_write(include/box2d/b2_broad_phase.h "${RADICAL_B2_B2_BROAD_PHASE_H}")
 radical_box2d_read(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp)
 radical_box2d_replace(RADICAL_B2_B2_BROAD_PHASE_CPP src/collision/b2_broad_phase.cpp
@@ -170,6 +216,22 @@ radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
 radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
   "\t\tm_isSensor = sensor;"
   "\t\tm_isSensor = sensor;\n\n\t\tb2BroadPhase* broadPhase = &m_body->GetWorld()->m_contactManager.m_broadPhase;\n\t\tconst bool noPairs = m_isSensor && broadPhase->GetSensorPairs() == false;\n\t\tfor (int32 i = 0; i < m_proxyCount; ++i)\n\t\t{\n\t\t\tbroadPhase->SetProxyNoPairs(m_proxies[i].proxyId, noPairs);\n\t\t}")
+# A fixture's proxies get its layer bits when they are made (a body enabled again makes them again) and when its
+# sensor flag or filter changes; b2Fixture::RefreshQueryLayers after groupIndex is written in place.
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
+  "\t\tproxy->childIndex = i;"
+  "\t\tproxy->childIndex = i;\n\t\tconst uint32 layerBit = 1u << (uint32(m_filter.groupIndex) & 31u);\n\t\tbroadPhase->SetProxyQueryLayers(proxy->proxyId, m_isSensor ? 0u : layerBit, m_isSensor ? layerBit : 0u);")
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
+  "\t\t\tbroadPhase->SetProxyNoPairs(m_proxies[i].proxyId, noPairs);\n\t\t}"
+  "\t\t\tbroadPhase->SetProxyNoPairs(m_proxies[i].proxyId, noPairs);\n\t\t}\n\t\tRefreshQueryLayers();")
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
+  "\tm_filter = filter;\n\n\tRefilter();\n}"
+  "\tm_filter = filter;\n\n\tRefilter();\n\tRefreshQueryLayers();\n}\n\nvoid b2Fixture::RefreshQueryLayers()\n{\n\tif (m_body == nullptr)\n\t{\n\t\treturn;\n\t}\n\n\tb2BroadPhase* broadPhase = &m_body->GetWorld()->m_contactManager.m_broadPhase;\n\tconst uint32 layerBit = 1u << (uint32(m_filter.groupIndex) & 31u);\n\tfor (int32 i = 0; i < m_proxyCount; ++i)\n\t{\n\t\tbroadPhase->SetProxyQueryLayers(m_proxies[i].proxyId, m_isSensor ? 0u : layerBit, m_isSensor ? layerBit : 0u);\n\t}\n}")
+radical_box2d_read(RADICAL_B2_B2_FIXTURE_H include/box2d/b2_fixture.h)
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_H include/box2d/b2_fixture.h
+  "\tvoid Refilter();"
+  "\tvoid Refilter();\n\n\t/// Radical: give this fixture's proxies its layer (the filter's groupIndex) and sensor flag again, for\n\t/// layer-pruned queries (b2DynamicTree::SetQueryLayers). Call after writing groupIndex in place.\n\tvoid RefreshQueryLayers();")
+radical_box2d_write(include/box2d/b2_fixture.h "${RADICAL_B2_B2_FIXTURE_H}")
 radical_box2d_write(src/dynamics/b2_fixture.cpp "${RADICAL_B2_B2_FIXTURE_CPP}")
 list(APPEND RADICAL_BOX2D_SOURCES ${RADICAL_B2_COPY}/src/dynamics/b2_fixture.cpp)
 radical_box2d_read(RADICAL_B2_B2_WORLD_H include/box2d/b2_world.h)

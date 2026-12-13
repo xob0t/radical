@@ -3827,7 +3827,11 @@ void sync_fixture_layers() {
     g_fixture_layer_gen = gen;
     for (Collider2D* c : g_colliders) {
         const int16 layer = int16(layer_of(c) & 31);
-        for (b2Fixture* f : c->fixtures) const_cast<b2Filter&>(f->GetFilterData()).groupIndex = layer;
+        for (b2Fixture* f : c->fixtures) {
+            if (f->GetFilterData().groupIndex == layer) continue;
+            const_cast<b2Filter&>(f->GetFilterData()).groupIndex = layer;
+            f->RefreshQueryLayers();  // the tree's layer bits, for the queries' pruned walks (physics2d.cmake)
+        }
     }
 }
 const std::vector<Rigidbody2D*>& bodies() { return g_bodies; }

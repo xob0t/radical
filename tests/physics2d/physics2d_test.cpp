@@ -15,12 +15,16 @@
 // - layerOverridePriority settles conflicting include/exclude; simulationLayers hold bodies still;
 // - overlaps by increasing z, the distance normal from B to A, a capsule's mass, SetActive leaving queries at once;
 // - Box2D's no-pair sensor proxies (physics2d.cmake): no sensor contacts, queries still find sensors.
+// - layer-pruned query walks (physics2d.cmake): overlaps, raycasts and points on a crowd of colliders on every layer,
+//   solid and trigger, find what a brute-force test finds while colliders move, change layer, turn trigger, leave and
+//   come back.
 // - joints: enableCollision off keeps the joined bodies (or, with no connected body, the body and every collider
 //   without a Rigidbody2D) apart, solid and trigger; auto-configured connected anchor and distance; anchors under a
 //   mirrored, scaled Transform; the spring from each step's effective mass; in-place changes; breaking.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -2351,6 +2355,137 @@ int main() {
         const auto opt = run(true);
         expect(!opt.empty() && opt == ref && opt.back() == 1u,
                "pose sync: a body turning under a non-uniform scale gets the uncached sync's fixtures");
+    }
+
+    // 27. Layer-pruned query walks: the tree's layer bits stay right through moves (proxies taken out and put back),
+    // layer changes, trigger changes and bodies leaving the world and coming back, and every query finds what a
+    // brute-force test finds. A grid of unit boxes 2 apart, queries with integer bounds (every edge 0.5 from a box's).
+    {
+        begin();
+        uint32_t seed = 12345;
+        auto rnd = [&seed](uint32_t n) {
+            seed = seed * 1664525u + 1013904223u;
+            return (seed >> 8) % n;
+        };
+        struct Cell {
+            GameObject* go;
+            Collider2D* c;
+            int x, y;  // grid slot (world 2x, 2y)
+        };
+        constexpr int kSide = 14;
+        std::vector<Cell> cells;
+        std::vector<int> used(kSide * kSide, 0);
+        for (int i = 0; i < 150; i++) {
+            int x, y;
+            do {
+                x = int(rnd(kSide));
+                y = int(rnd(kSide));
+            } while (used[y * kSide + x]);
+            used[y * kSide + x] = 1;
+            GameObject* go = make_go("crowd", {2.0f * x, 2.0f * y, 0}, int32_t(rnd(32)));
+            Collider2D* c = add_box(go, {1, 1}, rnd(3) == 0);
+            if (rnd(4) == 0) add_body(go, 1);  // kinematic: a body of its own (a few share none)
+            cells.push_back({go, c, x, y});
+        }
+        steps(1);
+        auto filter_of = [&](uint32_t mask, bool masked, bool triggers) {
+            ContactFilter f;
+            f.use_layer_mask = masked;
+            f.layer_mask = int32_t(mask);
+            f.use_triggers = triggers;
+            return f;
+        };
+        auto takes = [](const Cell& cell, const ContactFilter& f) {
+            if (!cell.go->active_self() || !cell.c->enabled) return false;
+            if (!f.use_triggers && cell.c->is_trigger) return false;
+            return !f.use_layer_mask || ((uint32_t(f.layer_mask) >> (cell.go->layer & 31)) & 1u);
+        };
+        int mismatches = 0, checked = 0, nonempty = 0;
+        auto check = [&](const std::set<Collider2D*>& got, const std::set<Collider2D*>& want) {
+            checked++;
+            if (!want.empty()) nonempty++;
+            if (got != want) mismatches++;
+        };
+        for (int round = 0; round < 40; round++) {
+            // Change things: move (to a free slot), relayer, flip trigger, deactivate or reactivate.
+            for (int k = 0; k < 12; k++) {
+                Cell& cell = cells[rnd(uint32_t(cells.size()))];
+                switch (rnd(4)) {
+                    case 0: {
+                        int x, y;
+                        do {
+                            x = int(rnd(kSide));
+                            y = int(rnd(kSide));
+                        } while (used[y * kSide + x]);
+                        used[cell.y * kSide + cell.x] = 0;
+                        used[y * kSide + x] = 1;
+                        cell.x = x;
+                        cell.y = y;
+                        cell.go->transform()->set_position({2.0f * x, 2.0f * y, 0});
+                        break;
+                    }
+                    case 1:
+                        cell.go->layer = int32_t(rnd(32));
+                        bump_layer_generation();
+                        break;
+                    case 2:
+                        cell.c->is_trigger = !cell.c->is_trigger;
+                        collider_changed(cell.c, true);
+                        break;
+                    default:
+                        player::set_active(cell.go, !cell.go->active_self());
+                        break;
+                }
+            }
+            // Moves reach the bodies at the step (autoSyncTransforms off); odd rounds also change layers and triggers
+            // after it, which the queries see before any step.
+            steps(1);
+            if (round % 2 == 1)
+                for (int k = 0; k < 6; k++) {
+                    Cell& cell = cells[rnd(uint32_t(cells.size()))];
+                    if (rnd(2) == 0) {
+                        cell.go->layer = int32_t(rnd(32));
+                        bump_layer_generation();
+                    } else {
+                        cell.c->is_trigger = !cell.c->is_trigger;
+                        collider_changed(cell.c, true);
+                    }
+                }
+            for (int q = 0; q < 30; q++) {
+                const uint32_t mask = rnd(4) == 0 ? ~0u : (1u << rnd(32)) | (1u << rnd(32)) | (1u << rnd(32));
+                const ContactFilter f = filter_of(mask, rnd(5) != 0, rnd(2) == 0);
+                // OverlapBox with integer bounds.
+                const int cx = int(rnd(2 * kSide)), cy = int(rnd(2 * kSide)), hx = 1 + int(rnd(6)), hy = 1 + int(rnd(6));
+                std::vector<Collider2D*> found;
+                overlap_shape(1, {float(cx), float(cy)}, {2.0f * hx, 2.0f * hy}, 0, 0, f, found);
+                std::set<Collider2D*> want;
+                for (const Cell& cell : cells)
+                    if (takes(cell, f) && std::abs(2 * cell.x - cx) < hx + 1 && std::abs(2 * cell.y - cy) < hy + 1)
+                        want.insert(cell.c);
+                check(std::set<Collider2D*>(found.begin(), found.end()), want);
+                // A ray along a row, from left of the grid, of an even length.
+                const int row = int(rnd(kSide)), len = 2 * int(rnd(kSide + 1));
+                std::vector<Hit> hits;
+                raycast({-1.0f, 2.0f * row}, {1, 0}, float(len), f, hits);
+                std::set<Collider2D*> got_ray;
+                for (const Hit& h : hits) got_ray.insert(h.collider);
+                want.clear();
+                for (const Cell& cell : cells)
+                    if (takes(cell, f) && cell.y == row && 2 * cell.x - 1 < len - 1) want.insert(cell.c);
+                check(got_ray, want);
+                // A point in a slot.
+                const int px = int(rnd(kSide)), py = int(rnd(kSide));
+                found = overlap_point({2.0f * px, 2.0f * py}, f);
+                want.clear();
+                for (const Cell& cell : cells)
+                    if (takes(cell, f) && cell.x == px && cell.y == py) want.insert(cell.c);
+                check(std::set<Collider2D*>(found.begin(), found.end()), want);
+            }
+        }
+        expect(mismatches == 0 && nonempty > checked / 4,
+               ("layer-pruned queries find what brute force finds (" + std::to_string(mismatches) + " of " +
+                std::to_string(checked) + " differ, " + std::to_string(nonempty) + " non-empty)").c_str());
+        for (Cell& cell : cells) destroy(cell.go);
     }
 
     if (g_failures) {
