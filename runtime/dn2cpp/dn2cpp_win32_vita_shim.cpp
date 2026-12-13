@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "win32_shim_logic.h"
@@ -33,6 +34,7 @@ extern "C" int radical_profile_is_enabled() __attribute__((weak));
 extern "C" void* radical_profile_get_counter(const char* name) __attribute__((weak));
 extern "C" void radical_profile_scope_enter(void* counter, void* token, size_t token_size) __attribute__((weak));
 extern "C" void radical_profile_scope_leave(void* token) __attribute__((weak));
+extern "C" const uint16_t* radical_dn2cpp_get_command_line_utf16() __attribute__((weak));
 #endif
 
 namespace {
@@ -344,6 +346,28 @@ std::shared_ptr<DirEnumHandle> find_dir_handle(intptr_t h) {
 bool close_dir_handle(intptr_t h) {
     std::lock_guard<radical::platform::Mutex> lk(g_dir_mu);
     return g_dir_handles.erase(h) > 0;
+}
+
+constexpr intptr_t kMutexHandleBase = 0x7E000000;
+radical::platform::Mutex g_mutex_mu;
+std::unordered_set<intptr_t> g_mutex_handles;
+intptr_t g_next_mutex_handle = 1;
+
+intptr_t alloc_mutex_handle() {
+    std::lock_guard<radical::platform::Mutex> lk(g_mutex_mu);
+    intptr_t h = kMutexHandleBase + (g_next_mutex_handle++);
+    g_mutex_handles.insert(h);
+    return h;
+}
+
+bool is_mutex_handle(intptr_t h) {
+    std::lock_guard<radical::platform::Mutex> lk(g_mutex_mu);
+    return g_mutex_handles.find(h) != g_mutex_handles.end();
+}
+
+bool close_mutex_handle(intptr_t h) {
+    std::lock_guard<radical::platform::Mutex> lk(g_mutex_mu);
+    return g_mutex_handles.erase(h) > 0;
 }
 
 #ifdef __vita__
@@ -943,6 +967,11 @@ int32_t CloseHandle(intptr_t handle) {
             set_win_err(kErrInvalidHandle);
             return 0;
         }
+        set_win_err(kErrSuccess);
+        return 1;
+    }
+    if (is_mutex_handle(handle)) {
+        close_mutex_handle(handle);
         set_win_err(kErrSuccess);
         return 1;
     }
@@ -1743,6 +1772,248 @@ uint32_t BCryptDecrypt(intptr_t key, void* input, int32_t input_len, intptr_t pa
     (void)result_len;
     (void)flags;
     return kStatusNotSupported;
+}
+
+uint32_t BCryptCreateHash(intptr_t algorithm, void* hash_handle, intptr_t hash_object, int32_t hash_object_len,
+                          void* secret, int32_t secret_len, int32_t flags) {
+    (void)algorithm;
+    (void)hash_object;
+    (void)hash_object_len;
+    (void)secret;
+    (void)secret_len;
+    (void)flags;
+    if (hash_handle) *static_cast<intptr_t*>(hash_handle) = 0;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptHashData(intptr_t hash_handle, void* input, int32_t input_len, int32_t flags) {
+    (void)hash_handle;
+    (void)input;
+    (void)input_len;
+    (void)flags;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptFinishHash(intptr_t hash_handle, void* output, int32_t output_len, int32_t flags) {
+    (void)hash_handle;
+    (void)output;
+    (void)output_len;
+    (void)flags;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptGetProperty(intptr_t obj, void* prop, void* output, int32_t output_len, void* result_len,
+                           int32_t flags) {
+    (void)obj;
+    (void)prop;
+    (void)output;
+    (void)output_len;
+    (void)flags;
+    if (result_len) *static_cast<int32_t*>(result_len) = 0;
+    return kStatusNotSupported;
+}
+
+uint32_t BCryptDestroyHash(intptr_t hash_handle) {
+    (void)hash_handle;
+    return kStatusSuccess;
+}
+
+void* GetCommandLineW() {
+#ifdef __vita__
+    if (radical_dn2cpp_get_command_line_utf16) {
+        const uint16_t* cmd = radical_dn2cpp_get_command_line_utf16();
+        if (cmd && cmd[0] != 0) return const_cast<uint16_t*>(cmd);
+    }
+#endif
+    static const uint16_t kDefaultCmdLine[] = {'r', 'a', 'd', 'i', 'c', 'a', 'l', 0};
+    return const_cast<uint16_t*>(kDefaultCmdLine);
+}
+
+intptr_t CreateMutexExW(intptr_t mutex_attrs, void* name, uint32_t flags, uint32_t desired_access) {
+    (void)mutex_attrs;
+    (void)name;
+    (void)flags;
+    (void)desired_access;
+    set_win_err(kErrSuccess);
+    return alloc_mutex_handle();
+}
+
+int32_t ReleaseMutex(intptr_t handle) {
+    if (!is_mutex_handle(handle)) {
+        set_win_err(kErrInvalidHandle);
+        return 0;
+    }
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+uint32_t ExpandEnvironmentStringsW(void* src, void* dst, uint32_t dst_size) {
+    if (!src) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    const auto* s = static_cast<const uint16_t*>(src);
+    uint32_t len = 0;
+    while (s[len] != 0) ++len;
+    const uint32_t needed = len + 1;
+    if (dst && dst_size >= needed) {
+        std::memcpy(dst, s, static_cast<size_t>(needed) * sizeof(uint16_t));
+    } else if (dst && dst_size > 0) {
+        static_cast<uint16_t*>(dst)[0] = 0;
+    }
+    set_win_err(kErrSuccess);
+    return needed;
+}
+
+uint32_t GetDynamicTimeZoneInformation(void* tz_info) {
+    if (!tz_info) {
+        set_win_err(kErrInvalidParam);
+        return 0xFFFFFFFFu;  // TIME_ZONE_ID_INVALID
+    }
+    struct WinDynamicTimeZoneInfo {
+        int32_t bias;
+        uint16_t standard_name[32];
+        uint16_t standard_date[8];
+        int32_t standard_bias;
+        uint16_t daylight_name[32];
+        uint16_t daylight_date[8];
+        int32_t daylight_bias;
+        uint16_t time_zone_key_name[128];
+        uint8_t dynamic_daylight_time_disabled;
+        uint8_t pad[3];
+    };
+    static_assert(sizeof(WinDynamicTimeZoneInfo) == 432, "WinDynamicTimeZoneInfo size mismatch");
+    auto* tz = static_cast<WinDynamicTimeZoneInfo*>(tz_info);
+    std::memset(tz, 0, sizeof(*tz));
+    tz->standard_name[0] = 'U';
+    tz->standard_name[1] = 'T';
+    tz->standard_name[2] = 'C';
+    tz->time_zone_key_name[0] = 'U';
+    tz->time_zone_key_name[1] = 'T';
+    tz->time_zone_key_name[2] = 'C';
+    tz->dynamic_daylight_time_disabled = 1;
+    set_win_err(kErrSuccess);
+    return 0;  // TIME_ZONE_ID_UNKNOWN (UTC, no DST)
+}
+
+int32_t RegOpenKeyExW(intptr_t hkey, void* sub_key, int32_t options, int32_t sam, void* result) {
+    (void)hkey;
+    (void)sub_key;
+    (void)options;
+    (void)sam;
+    if (result) *static_cast<intptr_t*>(result) = 0;
+    return static_cast<int32_t>(kErrFileNotFound);
+}
+
+int32_t RegEnumKeyExW(intptr_t hkey, int32_t index, void* name, void* name_len, void* reserved, void* cls,
+                      void* cls_len, void* last_write) {
+    (void)hkey;
+    (void)index;
+    (void)name;
+    (void)name_len;
+    (void)reserved;
+    (void)cls;
+    (void)cls_len;
+    (void)last_write;
+    return 259;  // ERROR_NO_MORE_ITEMS
+}
+
+int32_t RegQueryValueExW(intptr_t hkey, void* value_name, void* reserved, void* type, void* data, void* data_len) {
+    (void)hkey;
+    (void)value_name;
+    (void)reserved;
+    (void)type;
+    (void)data;
+    (void)data_len;
+    return static_cast<int32_t>(kErrFileNotFound);
+}
+
+int32_t RegCloseKey(intptr_t hkey) {
+    (void)hkey;
+    return static_cast<int32_t>(kErrSuccess);
+}
+
+int32_t CryptAcquireContextW(void* prov, void* container, void* provider, int32_t prov_type, uint32_t flags) {
+    (void)container;
+    (void)provider;
+    (void)prov_type;
+    (void)flags;
+    if (prov) *static_cast<intptr_t*>(prov) = 0;
+    set_win_err(kErrNotSupported);
+    return 0;
+}
+
+int32_t CryptReleaseContext(intptr_t prov, int32_t flags) {
+    (void)prov;
+    (void)flags;
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+int32_t CryptGetDefaultProviderW(int32_t prov_type, intptr_t reserved, int32_t flags, void* name, void* name_len) {
+    (void)prov_type;
+    (void)reserved;
+    (void)flags;
+    (void)name;
+    (void)name_len;
+    set_win_err(kErrNotSupported);
+    return 0;
+}
+
+int32_t CryptImportKey(intptr_t prov, void* data, int32_t data_len, intptr_t pub_key, int32_t flags, void* key) {
+    (void)prov;
+    (void)data;
+    (void)data_len;
+    (void)pub_key;
+    (void)flags;
+    if (key) *static_cast<intptr_t*>(key) = 0;
+    set_win_err(kErrNotSupported);
+    return 0;
+}
+
+int32_t CryptDestroyKey(intptr_t key) {
+    (void)key;
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+int32_t CryptDestroyHash(intptr_t hash) {
+    (void)hash;
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+int32_t CryptSetKeyParam(intptr_t key, int32_t param, void* data, int32_t flags) {
+    (void)key;
+    (void)param;
+    (void)data;
+    (void)flags;
+    set_win_err(kErrNotSupported);
+    return 0;
+}
+
+int32_t CryptEncrypt(intptr_t key, intptr_t hash, int32_t final_block, int32_t flags, void* data, void* data_len,
+                     int32_t buf_len) {
+    (void)key;
+    (void)hash;
+    (void)final_block;
+    (void)flags;
+    (void)data;
+    (void)data_len;
+    (void)buf_len;
+    set_win_err(kErrNotSupported);
+    return 0;
+}
+
+int32_t CryptDecrypt(intptr_t key, intptr_t hash, int32_t final_block, int32_t flags, void* data, void* data_len) {
+    (void)key;
+    (void)hash;
+    (void)final_block;
+    (void)flags;
+    (void)data;
+    (void)data_len;
+    set_win_err(kErrNotSupported);
+    return 0;
 }
 
 // Startup sweep for a save directory tree: recovers missing targets from interrupted

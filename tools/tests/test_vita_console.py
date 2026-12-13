@@ -1204,6 +1204,36 @@ class RunValidation(Quick):
         self.assertIn("env RADICAL_BENCH_ENTRY=RubCompat.RubBench::Run\n", text)
         self.assertNotIn("RADICAL_TEXTURE_PACK_SHA256", text)
 
+    def test_run_game_emits_arg_lines_and_rejects_newlines(self):
+        """run_game writes repeatable --arg values as `arg <value>` lines in run.txt and rejects newlines."""
+        vpk = self.dir / "game-args.vpk"
+        make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data", "texture_pack none"])
+        c = FakeConsole()
+        c.files["ux0:radical-data/demo/Data/globalgamemanagers"] = b"ggm"
+        c.size = lambda p: len(c.files[p]) if p in c.files else None
+        c.get = lambda p: c.files[p]
+        c.install = lambda p: "Installed"
+        seen = {}
+
+        def fake_launch(*args, **kwargs):
+            seen["run.txt"] = c.files.get("ux0:data/radical-game/DEMO00001/run.txt")
+            return (b"", 1.0, "ended")
+
+        args = self._game_args(vpk)
+        args.arg = ["-diag", "-route", "Menu@60;Level 1-1@120"]
+        with mock.patch.object(run, "launch_and_wait", side_effect=fake_launch), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run.run_game(c, args)
+        text = seen["run.txt"].decode("utf-8")
+        self.assertIn("arg -diag\n", text)
+        self.assertIn("arg -route\n", text)
+        self.assertIn("arg Menu@60;Level 1-1@120\n", text)
+
+        bad = self._game_args(vpk)
+        bad.arg = ["ok", "bad\nline"]
+        with self.assertRaises(SystemExit):
+            run.run_game(c, bad)
+
 
 class Screen(Quick):
     """--screen off (the default): run.txt asks the game host for a black screen, and the display goes off after the

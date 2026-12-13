@@ -314,6 +314,7 @@ Il2CppSetFindPlugInCallback g_plugin_cb = nullptr;
 std::string g_data_dir;
 std::string g_config_dir;
 std::string g_config_exe;
+std::vector<uint16_t> g_command_line_u16;
 int64_t g_max_time_slice_ns = 3000000;
 bool g_stop_limit_pinned = false;  // true when RADICAL_GC_STOP_LIMIT_MS explicitly pins Boehm's stop limit
 #ifdef __vita__
@@ -1124,9 +1125,47 @@ RADICAL_DN2CPP_EXPORT void il2cpp_set_data_dir(const char* data_path) { g_data_d
 RADICAL_DN2CPP_EXPORT void il2cpp_set_config_dir(const char* config_path) { g_config_dir = config_path ? config_path : ""; }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_config(const char* executable_path) { g_config_exe = executable_path ? executable_path : ""; }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_commandline_arguments(int argc, const char* const argv[], const char* basedir) {
-    (void)argc;
-    (void)argv;
     (void)basedir;
+    // Build a Windows CommandLineToArgvW-compatible UTF-16 command line so Environment.GetCommandLineArgs()
+    // returns the host-configured arguments on targets without an OS command line (PS Vita).
+    std::string joined;
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) joined.push_back(' ');
+        const char* s = (argv && argv[i]) ? argv[i] : "";
+        const bool need_quotes = (*s == '\0') || (std::strpbrk(s, " \t\n\v\"") != nullptr);
+        if (!need_quotes) {
+            joined.append(s);
+            continue;
+        }
+        joined.push_back('"');
+        size_t backslashes = 0;
+        for (const char* p = s; *p; ++p) {
+            if (*p == '\\') {
+                ++backslashes;
+            } else if (*p == '"') {
+                joined.append(backslashes * 2 + 1, '\\');
+                joined.push_back('"');
+                backslashes = 0;
+            } else {
+                if (backslashes) {
+                    joined.append(backslashes, '\\');
+                    backslashes = 0;
+                }
+                joined.push_back(*p);
+            }
+        }
+        if (backslashes) joined.append(backslashes * 2, '\\');
+        joined.push_back('"');
+    }
+    std::vector<char16_t> u16 = utf8_to_utf16(joined.c_str(), joined.size());
+    g_command_line_u16.clear();
+    g_command_line_u16.reserve(u16.size() + 1);
+    for (char16_t c : u16) g_command_line_u16.push_back(static_cast<uint16_t>(c));
+    g_command_line_u16.push_back(0);
+}
+extern "C" const uint16_t* radical_dn2cpp_get_command_line_utf16() {
+    if (g_command_line_u16.size() <= 1) return nullptr;
+    return g_command_line_u16.data();
 }
 RADICAL_DN2CPP_EXPORT void il2cpp_set_find_plugin_callback(Il2CppSetFindPlugInCallback method) { g_plugin_cb = method; }
 RADICAL_DN2CPP_EXPORT void il2cpp_register_log_callback(Il2CppLogCallback method) { g_log_cb = method; }

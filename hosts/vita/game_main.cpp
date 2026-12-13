@@ -56,6 +56,8 @@
 //     clear_saves 1           empty the game's resolved save folder (<save_root>/<product>, or ux0:data/radical/<product>
 //                             when unsandboxed) before the game starts; only that folder, never another game's. It logs
 //                             "saves cleared: <folder> ..." or fails the run.
+//     arg <value>             append one command-line argument to Environment.GetCommandLineArgs (test runs only,
+//                             read from run.txt, never from app0:radical-game.txt).
 //     env NAME=VALUE          set before the engine starts (overrides any pack default of the same name from
 //                             app0:radical-game.txt): RADICAL_RENDER_SHOT, RADICAL_FIXED_DT, RADICAL_VSYNC,
 //                             RADICAL_INPUT_SCRIPT, RADICAL_AUDIO and the other engine variables (RADICAL_VITA_SCREEN=off,
@@ -199,6 +201,7 @@ struct Config {
     bool clear_saves = false;
     std::string save_root;
     std::vector<std::string> env;
+    std::vector<std::string> args;
 };
 
 Config g_config;
@@ -244,6 +247,7 @@ bool read_config(const char* path, Config& c, bool is_run_txt = false) {
         else if (key == "frames") c.frames = std::atoi(value.c_str());
         else if (is_run_txt && key == "clear_saves") c.clear_saves = value == "1";
         else if (is_run_txt && key == "save_root") c.save_root = value;
+        else if (is_run_txt && key == "arg") c.args.push_back(value);
         else if (key == "env") c.env.push_back(value);
         else sceClibPrintf("radical_vita_game: %s: unknown key '%s'\n", path, key.c_str());
     }
@@ -1428,6 +1432,7 @@ int run_game() {
     }
     RLOG("host", "data %s; schemas %s; frames %d", g_config.data.c_str(), g_config.schemas.c_str(), g_config.frames);
     for (const std::string& e : g_config.env) RLOG("host", "env %s", e.c_str());
+    for (const std::string& a : g_config.args) RLOG("host", "arg %s", a.c_str());
     {
         const uintptr_t self_pc = reinterpret_cast<uintptr_t>(&run_game) & ~uintptr_t(1);
         SceUID modules[64];
@@ -1570,8 +1575,11 @@ int run_game() {
     if (!il2cpp::load(radical_il2cpp_static_resolve, nullptr)) return 1;
     il2cpp::il2cpp_set_data_dir("app0:/il2cpp_data");
     il2cpp::il2cpp_set_config_dir("app0:/il2cpp_data/etc");
-    const char* game_argv[] = {"app0:/eboot.bin"};
-    il2cpp::il2cpp_set_commandline_arguments(1, game_argv, nullptr);
+    std::vector<const char*> game_argv;
+    game_argv.reserve(1 + g_config.args.size());
+    game_argv.push_back("app0:/eboot.bin");
+    for (const std::string& a : g_config.args) game_argv.push_back(a.c_str());
+    il2cpp::il2cpp_set_commandline_arguments(int(game_argv.size()), game_argv.data(), nullptr);
 
     icalls::set_phase("il2cpp_init");
     t0 = platform::now();
