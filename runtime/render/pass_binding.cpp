@@ -110,6 +110,8 @@ const LightBlock* g_lit_block = nullptr;
 const LightBlock kNoLights{};
 // True while drawing a ForwardAdd pass clipped to its light's projected screen-space scissor rect.
 bool g_light_scissor_active = false;
+// True while draw_pass is binding a ForwardAdd pass for a spot light with a custom cookie texture.
+bool g_lit_spot_cookie = false;
 
 gfx::Viewport active_device_viewport(const CamEnv& cam) {
     const Rect r = pixel_viewport();
@@ -1010,7 +1012,7 @@ void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
     const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
     const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
     if (!vs || !ps) return;
-    PairPrograms programs = pair_programs(*vs, *ps);
+    PairPrograms programs = pair_programs(*vs, *ps, g_lit_spot_cookie);
     if (!programs.vs || !programs.ps) return;
     draw_pass_resolved(dev, pass, *vs, *ps, programs, props, env, geometry);
 }
@@ -1094,6 +1096,15 @@ bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& 
     return lighting_matters(uint8_t(reads & ~kHasAddPass));
 }
 
+bool variant_reads_vertex_lights(const ProgramVariant* vs) {
+    if (!vs) return false;
+    ensure_param_meta(*vs);
+    for (const CBLayout& cb : vs->cbs)
+        for (const CBParam& cp : cb.params)
+            if (cp.light_kind == LightIds::PosX) return true;
+    return false;
+}
+
 // Draws a ForwardBase pass as Unity's forward path does: the base pass with the object's ambient, main directional
 // light and vertex lights, then the shader's ForwardAdd pass once per further per-pixel light, each with that light's
 // keyword. The slow path (no compiled plan); the plans' is draw_lit.
@@ -1104,15 +1115,26 @@ void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
         draw_pass(sd, base, props, keywords, env, call);
         return;
     }
-    const ObjectLights& ol = object_lights();
+    static std::vector<std::string> kw;
+    OnePassLightMode op_mode = OnePassLightMode::Off;
+    if (sprite_onepass_lights_enabled()) {
+        kw.assign(keywords.begin(), keywords.end());
+        add_base_keywords(kw, true);
+        const ProgramVariant* vl_vs = select_variant(sd, base.vs, kw);
+        const ProgramVariant* vl_ps = select_variant(sd, base.ps, kw);
+        if (vl_vs && vl_ps && variant_reads_vertex_lights(vl_vs)) {
+            op_mode = OnePassLightMode::Enabled;
+        }
+    }
+    const ObjectLights& ol = object_lights(op_mode);
     gfx::DrawCall nc;
     gfx::VertexAttrib na[18];
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
-    static std::vector<std::string> kw;
     kw.assign(keywords.begin(), keywords.end());
     add_base_keywords(kw, ol.vertex_lights);
     g_lit_block = ol.base;
     g_light_scissor_active = false;
+    g_lit_spot_cookie = false;
     draw_pass(sd, base, props, kw, env, c);
     if (const ShaderPass* add = ol.add_count ? add_pass_of(sub) : nullptr) {
         const CamEnv& cam = env.cam ? *env.cam : current_cam_env();
@@ -1121,9 +1143,11 @@ void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
             kw.assign(keywords.begin(), keywords.end());
             kw.emplace_back(add_kind_keyword(ol.add_kind[i]));
             g_lit_block = ol.add[i];
+            g_lit_spot_cookie = (ol.add_kind[i] == AddKind::SpotCookie);
             draw_pass(sd, *add, props, kw, env, c);
         }
     }
+    g_lit_spot_cookie = false;
     g_light_scissor_active = false;
     g_lit_block = nullptr;
 }
@@ -2915,6 +2939,9 @@ struct Material::LitPasses {
     static constexpr int kEntries = 2 + int(AddKind::Count);
     Material::PassCache entries[kEntries];
     bool resolved[kEntries] = {};
+    bool onepass_checked = false;
+    OnePassLightMode onepass_mode = OnePassLightMode::Off;
+    bool allows_lit_sprite_batch = false;
 };
 
 void Material::LitPassesDeleter::operator()(Material::LitPasses* p) const { delete p; }
@@ -2945,6 +2972,9 @@ Material::LitPasses& lit_passes(const Material* mat, const ShaderData& sd, const
             l.entries[i] = Material::PassCache{};
             l.resolved[i] = false;
         }
+        l.onepass_checked = false;
+        l.onepass_mode = OnePassLightMode::Off;
+        l.allows_lit_sprite_batch = false;
     }
     return l;
 }
@@ -2968,7 +2998,8 @@ Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, cons
             const ProgramVariant* vs = select_variant(sd, pass.vs, kw);
             const ProgramVariant* ps = select_variant(sd, pass.ps, kw);
             if (vs && ps) {
-                const PairPrograms pp = pair_programs(*vs, *ps);
+                const bool spot_cookie = (entry == 2 + int(AddKind::SpotCookie));
+                const PairPrograms pp = pair_programs(*vs, *ps, spot_cookie);
                 if (pp.vs && pp.ps) {
                     pc.vs = vs;
                     pc.ps = ps;
@@ -2980,6 +3011,37 @@ Material::PassCache* lit_entry(Material::LitPasses& l, const Material* mat, cons
         }
     }
     return pc.valid_single_pass ? &pc : nullptr;
+}
+
+OnePassLightMode resolve_lit_onepass(Material::LitPasses& l, const Material* mat, const ShaderData& sd,
+                                     const SubShader* sub) {
+    if (!l.onepass_checked) {
+        l.onepass_checked = true;
+        l.onepass_mode = OnePassLightMode::Off;
+        l.allows_lit_sprite_batch = false;
+        const Material::PassCache* vl = lit_entry(l, mat, sd, sub, 1);
+        if (vl && vl->vs && vl->ps && variant_reads_vertex_lights(vl->vs)) {
+            l.onepass_mode = OnePassLightMode::Enabled;
+        }
+        if (l.onepass_mode != OnePassLightMode::Off) {
+            const Material::PassCache* b0 = lit_entry(l, mat, sd, sub, 0);
+            if (b0 && b0->vs && b0->ps) {
+                const CgProgram* cg0 = pick_cg_pair_program(b0->vs->cg, b0->ps->cg, b0->vs->key.shader,
+                                                            b0->vs->key.pass, b0->vs->key.keywords,
+                                                            b0->ps->key.keywords);
+                const CgProgram* cg_vl = pick_cg_pair_program(vl->vs->cg, vl->ps->cg, vl->vs->key.shader,
+                                                              vl->vs->key.pass, vl->vs->key.keywords,
+                                                              vl->ps->key.keywords);
+                if (cg0 && cg0->allows_lit_sprite_batch && cg_vl && cg_vl->allows_lit_sprite_batch &&
+                    !subshader_disables_batching(*sub) &&
+                    programs_allow_batching(b0->programs.vs, b0->programs.ps) &&
+                    programs_allow_batching(vl->programs.vs, vl->programs.ps)) {
+                    l.allows_lit_sprite_batch = true;
+                }
+            }
+        }
+    }
+    return l.onepass_mode;
 }
 
 // Draws a lit material (its camera pass is ForwardBase, `base_index`) for the current light target: the base pass,
@@ -2995,7 +3057,9 @@ void draw_lit(const Material* material, const ShaderData& sd, const SubShader* s
         return;
     }
     Material::LitPasses& lp = lit_passes(material, sd, sub, base_index);
-    const ObjectLights& ol = object_lights();
+    const OnePassLightMode op_mode =
+        sprite_onepass_lights_enabled() ? resolve_lit_onepass(lp, material, sd, sub) : OnePassLightMode::Off;
+    const ObjectLights& ol = object_lights(op_mode);
     gfx::DrawCall nc;
     gfx::VertexAttrib na[18];
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
@@ -3019,6 +3083,22 @@ void draw_lit(const Material* material, const ShaderData& sd, const SubShader* s
 }
 
 }  // namespace
+
+bool material_allows_onepass_lit_sprite_batching(const Material* mat, OnePassLightMode& out_mode) {
+    out_mode = OnePassLightMode::Off;
+    if (!batching_enabled() || !sprite_onepass_lights_enabled() || !mat || mat->is_destroyed() || !mat->shader ||
+        mat->shader->is_destroyed() || !mat->shader->data)
+        return false;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, true, false);
+    if (!pc || !pc->valid_single_pass || !pc->lit_base || pc->grab_pass_index >= 0) return false;
+    if (!lighting_matters(pc->light_reads)) return false;
+    Material::LitPasses& lp = lit_passes(mat, sd, sub, pc->single_pass_index);
+    out_mode = resolve_lit_onepass(lp, mat, sd, sub);
+    return lp.allows_lit_sprite_batch && out_mode != OnePassLightMode::Off;
+}
 
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,

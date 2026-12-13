@@ -50,6 +50,15 @@ struct CgProgram {
     // GrabPass". The PC runs the game's own DXBC with the pass's state and its grabs, so it applies to Cg programs only.
     bool has_blend = false;
     gfx::BlendState blend;
+    // True when consecutive XY-planar SpriteRenderers sharing the same single-pass LightBlock can batch by
+    // CPU-transforming vertices into world space (world = identity, fixed (0, 0, -1) sprite normal).
+    bool allows_lit_sprite_batch = false;
+    // True when a ForwardAdd fragment program supports an alternate custom-cookie spot variant compiled with
+    // RADICAL_SPOT_COOKIE (Unity selects the SPOT variant for both default and custom spot cookies).
+    bool has_spot_cookie_variant = false;
+    // True when a ForwardAdd vertex program mirrors light-type keywords and HAS__LightMatrix0 from its paired
+    // fragment variant (needed for pre-5.4 shaders where _LightMatrix0 or light keywords appear only in the FS).
+    bool cross_stage_light_defines = false;
 };
 
 // Parses a manifest's seventh field into `out` (has_blend set); false with `error` when it isn't
@@ -96,8 +105,15 @@ bool parse_cg_programs(const std::string& text, bool (*read)(void* ctx, const st
 // Drops the game's programs (tests).
 void clear_game_cg_programs();
 
-// The defines a variant's Cg program is compiled with: its keywords, then HAS_<name> for each constant of the layout.
-std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout);
+// The defines a variant's Cg program is compiled with: its keywords, then HAS_<name> for each constant of the layout,
+// then any extra defines (deduplicated).
+std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout,
+                                    const std::vector<std::string>& extra = {});
+
+// Extra defines needed on a ForwardAdd vertex variant so its varyings and world-to-light uniform match its paired
+// fragment variant (for older Unity shaders where light keywords or _LightMatrix0 only exist in the fragment stage).
+std::vector<std::string> forward_add_vs_extra_defines(const ProgramKey& vs_key, const gfx::ProgramLayout& vs_layout,
+                                                      const ProgramKey& ps_key, const gfx::ProgramLayout& ps_layout);
 
 // The options SceShaccCg compiles every program with, as text (gfx/gxm/shader_compiler.cpp sets exactly these and
 // refuses to compile if its own text differs).
@@ -110,12 +126,14 @@ extern const char* const kCgCompileOptions;
 // game's) is not part of it. A texture pack's pass declaration names it for GXM (render/texture_pack_manifest.h). False
 // if the shader pass has no program.
 bool cg_program_digest(const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]);
-// The same for a given program's stage `key.stage`, compiled with the defines of `key` and `layout`.
-void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32]);
+// The same for a given program's stage `key.stage`, compiled with the defines of `key`, `layout` and `extra`.
+void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout, uint8_t out[32],
+                       const std::vector<std::string>& extra = {});
 
-// Compiles a given program's stage `key.stage` for the device, with the defines of `key` and `layout` (the Vita; null
-// on a device that doesn't run Cg, or if it fails, which the log says).
+// Compiles a given program's stage `key.stage` for the device, with the defines of `key`, `layout` and `extra` (the
+// Vita; null on a device that doesn't run Cg, or if it fails, which the log says).
 std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram& program, const ProgramKey& key,
-                                              const gfx::ProgramLayout& layout);
+                                              const gfx::ProgramLayout& layout,
+                                              const std::vector<std::string>& extra = {});
 
 }  // namespace radical::render

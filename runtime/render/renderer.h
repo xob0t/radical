@@ -196,6 +196,11 @@ bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps);
 // bind _Flip = (1, 1)), shaders with a leading UnityFlipSprite(position.xy * _Flip.xy) also qualify.
 bool material_allows_cpu_transform_batching(const Material* mat, bool camera_pass_only = true,
                                             bool flip_is_identity = false, uint8_t out_order[3] = nullptr);
+// When RADICAL_SPRITE_ONEPASS_LIGHTS is active and `mat` is a lit sprite material whose ForwardBase pass
+// supports world-space CPU batching of XY-planar SpriteRenderers sharing the same LightBlock, writes its
+// OnePassLightMode into `out_mode` and returns true.
+enum class OnePassLightMode : uint8_t;
+bool material_allows_onepass_lit_sprite_batching(const Material* mat, OnePassLightMode& out_mode);
 // Whether a material's single drawable pass allows merging consecutive transient draws that
 // already share the same world matrix (e.g. uGUI CanvasRenderers transformed into root Canvas space).
 bool material_allows_geometry_batching(const Material* mat, const std::vector<std::string>* extra_keywords = nullptr,

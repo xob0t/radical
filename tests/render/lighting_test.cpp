@@ -2,8 +2,21 @@
 // reads them, a spot light's unity_WorldToLight, and which lights a renderer gets per pixel, per vertex and in SH.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <vector>
 
+#include "core/object.h"
+#include "gfx/device.h"
+#include "render/camera.h"
 #include "render/lighting.h"
+#include "render/material.h"
+#include "render/objects.h"
+#include "render/program_source.h"
+#include "render/renderer.h"
+#include "render/shader.h"
+#include "render/sprite.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -278,6 +291,583 @@ int main() {
             project_spot_light_scissor({0, 0, 2}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, 10.0f, 40.0f, vp_mat, vp, W, H);
         expect(sp_beh.kind == LightScissorKind::Empty,
                "persp spot scissor: spotlight behind camera pointing away is Empty");
+    }
+
+    // Analytic soft spot cookie attenuation (matches g_tex.spot: smoothstep(1.0, 0.5, r)).
+    {
+        const Vector3 apex{0, 0, 0}, right{1, 0, 0}, up{0, 1, 0}, fwd{0, 0, 1};
+        const float angle = 90.0f;  // half-angle 45 deg, tan = 1.0 -> cone radius at z=4 is 4.0
+        expect(near(spot_cookie_at(apex, right, up, fwd, angle, {0, 0, 4}), 1.0f),
+               "spot cookie: 1.0 on cone axis");
+        expect(near(spot_cookie_at(apex, right, up, fwd, angle, {1.5f, 0, 4}), 1.0f),
+               "spot cookie: 1.0 inside inner half of cone (r <= 0.5)");
+        const float mid = spot_cookie_at(apex, right, up, fwd, angle, {3.0f, 0, 4});  // r = 0.75 -> a = 0.5 -> 0.5
+        expect(near(mid, 0.5f), "spot cookie: 0.5 at r = 0.75 (smoothstep midpoint)");
+        expect(spot_cookie_at(apex, right, up, fwd, angle, {4.0f, 0, 4}) == 0.0f,
+               "spot cookie: 0.0 at cone edge (r = 1.0)");
+        expect(spot_cookie_at(apex, right, up, fwd, angle, {0, 0, -2}) == 0.0f,
+               "spot cookie: 0.0 behind spot apex");
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        expect(spot_cookie_at(apex, right, up, fwd, nan_v, {0, 0, 4}) == 0.0f,
+               "spot cookie: NaN angle returns 0");
+    }
+
+    // Hardening edge cases (#619): negative custom Renderer.localBounds extents & NaN spot angle.
+    {
+        const Vector3 apex{0, 0, 0}, right{1, 0, 0}, up{0, 1, 0}, fwd{0, 0, 1};
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, 10.0f, 60.0f, false, {0, 0, 4}, {-1, -1, -1}),
+               "spot cull: negative extents inside cone stay intersecting");
+        expect(!spot_cone_intersects_aabb(apex, right, up, fwd, 10.0f, 30.0f, false, {8, 0, 4}, {-0.5f, -0.5f, -0.5f}),
+               "spot cull: negative extents outside cone still cull cleanly");
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        expect(spot_cone_intersects_aabb(apex, right, up, fwd, 10.0f, nan_v, false, {50, 0, 50}, {1, 1, 1}),
+               "spot cull: NaN spot angle conservatively returns true");
+        const gfx::Viewport vp{0, 0, 960, 544};
+        const Matrix4 proj_gpu = gpu_projection(Matrix4::ortho(-10, 10, -5.6f, 5.6f, 0.1f, 50.0f), false);
+        const LightScissorResult sc_nan =
+            project_spot_light_scissor(apex, right, up, fwd, 10.0f, nan_v, proj_gpu, vp, 960, 544);
+        expect(sc_nan.kind == LightScissorKind::Full,
+               "spot scissor: NaN spot angle conservatively falls back to Full");
+    }
+
+    // Wide point-light Gouraud guard (can_fold_wide_point_light).
+    {
+        expect(!can_fold_wide_point_light({0, 0, 0}, 20.0f, {0, 0, 0}, {5, 5, 0}),
+               "wide point guard: range < 25 never folds on large quad");
+        expect(!can_fold_wide_point_light({0, 0, 0}, 25.0f, {0, 0, 0}, {20, 20, 0}),
+               "wide point guard: quad extent > 0.5*range stays in ForwardAdd");
+        expect(!can_fold_wide_point_light({0, 0, 0}, 25.0f, {15, 0, 0}, {10, 10, 0}),
+               "wide point guard: quad with corner outside 0.85*range stays in ForwardAdd");
+        expect(can_fold_wide_point_light({0, 0, 0}, 100.0f, {15, 0, 0}, {20, 10, 0}),
+               "wide point guard: room-spanning range=100 point light folds cleanly");
+    }
+
+    // object_lights(OnePassLightMode::Enabled): 4-light packing, >4 SH overflow, custom cookies, cullingMask,
+    // renderMode, be.z check, wide-point large-quad guard, assign.sh large-quad spot retention, and intern_base eviction.
+    {
+        struct BoxCtx {
+            Vector3 c, e;
+        };
+        auto box_bounds = [](const void* p, Vector3& c, Vector3& e) {
+            const auto* b = static_cast<const BoxCtx*>(p);
+            c = b->c;
+            e = b->e;
+        };
+        std::vector<Object*> created;
+        auto make_light = [&](Light::Type type, Vector3 pos, float range, float intensity,
+                              Light::RenderMode mode = Light::Auto, uint32_t mask = 0xffffffffu,
+                              float angle = 60.0f) -> Light* {
+            auto* go = new GameObject();
+            auto* tr = new Transform();
+            tr->local_position = pos;
+            go->add_component(tr);
+            auto* l = new Light();
+            l->type = type;
+            l->range = range;
+            l->intensity = intensity;
+            l->color = {1, 1, 1, 1};
+            l->render_mode = mode;
+            l->culling_mask = mask;
+            l->spot_angle = angle;
+            go->add_component(l);
+            created.push_back(l);
+            created.push_back(tr);
+            created.push_back(go);
+            return l;
+        };
+        auto clear_created = [&]() {
+            for (Object* o : created) retire_object(o);
+            created.clear();
+            flush_graveyard();
+            note_light_changed();
+            begin_camera_lighting();
+        };
+
+        const int32_t saved_plc = pixel_light_count();
+        set_pixel_light_count(8);
+        active_render_settings().spot_cookie_id = 0;
+        active_render_settings().ambient_mode = 3;
+        active_render_settings().ambient_sky = {0, 0, 0, 1};
+        active_render_settings().changed();
+
+        // 1. 6 point lights on a small sprite -> 4 packed in vertex lights + 2 folded into SH, 0 ForwardAdd.
+        {
+            for (int k = 0; k < 6; k++) {
+                make_light(Light::Point, {float(k) * 0.2f, 0.0f, -2.0f}, 12.0f, 1.0f + float(k) * 0.5f);
+            }
+            begin_camera_lighting();
+            BoxCtx small{{0, 0, 0}, {1.0f, 1.0f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &small};
+            ScopedLightTarget slt(&lt);
+
+            const ObjectLights ol_off = object_lights(OnePassLightMode::Off);
+            expect(ol_off.add_count == 6 && !ol_off.vertex_lights,
+                   "onepass Off: 6 point lights stay in ForwardAdd");
+
+            const ObjectLights ol_on = object_lights(OnePassLightMode::Enabled);
+            expect(ol_on.add_count == 0 && ol_on.vertex_lights && ol_on.base != nullptr,
+                   "onepass Enabled: 6 point lights on small box fold to 0 ForwardAdd + VERTEXLIGHT_ON");
+            const LightBlock b = *ol_on.base;
+            bool all4_lit = true;
+            for (int k = 0; k < 4; k++)
+                all4_lit = all4_lit && (b.vertex_colors[k][0] > 0.0f && b.atten4[k] > 0.0f);
+            expect(all4_lit, "onepass Enabled: 4 brightest point lights packed into vertex_colors/atten4");
+            const bool sh_nonzero = (b.sh[0][3] > 0.0f || b.sh[0][2] != 0.0f);
+            expect(sh_nonzero, "onepass Enabled: >4 point lights overflow into SH");
+
+            // 2. be.z > kOnePassSmallExtent (3D mesh bounds) is NOT small -> keeps ForwardAdd.
+            BoxCtx deep{{0, 0, 0}, {1.0f, 1.0f, 4.0f}};
+            lt.ctx = &deep;
+            const ObjectLights ol_deep = object_lights(OnePassLightMode::Enabled);
+            expect(ol_deep.add_count == 6 && !ol_deep.vertex_lights,
+                   "onepass Enabled: be.z > 2.5 is not treated as small (keeps ForwardAdd)");
+            clear_created();
+        }
+
+        // 3. Wide-point large-quad guard in object_lights.
+        {
+            make_light(Light::Point, {0, 0, -2}, 30.0f, 2.0f);
+            make_light(Light::Point, {0, 0, -2}, 100.0f, 1.5f);
+            begin_camera_lighting();
+            BoxCtx giant{{0, 0, 0}, {20.0f, 20.0f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &giant};
+            ScopedLightTarget slt(&lt);
+            const ObjectLights ol = object_lights(OnePassLightMode::Enabled);
+            // range=30 fails extent > 0.5*30 so stays in ForwardAdd; range=100 fits well inside range so folds!
+            expect(ol.add_count == 1 && ol.add_kind[0] == AddKind::Point && ol.vertex_lights,
+                   "onepass Enabled: range=30 stays ForwardAdd on 40x40 quad while range=100 folds");
+            clear_created();
+        }
+
+        // 4. Custom spot cookies (Light.cookie & RenderSettings.m_SpotCookie) keep ForwardAdd + AddKind::SpotCookie.
+        {
+            auto* cookie_tex = new Texture2D();
+            created.push_back(cookie_tex);
+            Light* sp = make_light(Light::Spot, {0, 0, -4}, 12.0f, 2.0f, Light::Auto, 0xffffffffu, 60.0f);
+            begin_camera_lighting();
+            BoxCtx small{{0, 0, 0}, {1.0f, 1.0f, 0.0f}};
+            BoxCtx large{{0, 0, 0}, {6.0f, 6.0f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &small};
+            ScopedLightTarget slt(&lt);
+
+            // Default spot on small box -> folded.
+            const ObjectLights ol_def_small = object_lights(OnePassLightMode::Enabled);
+            expect(ol_def_small.add_count == 0 && ol_def_small.vertex_lights,
+                   "onepass Enabled: default spot on small box folds into ForwardBase");
+
+            // Default spot on large box -> AddKind::Spot (keyword "SPOT").
+            lt.ctx = &large;
+            const ObjectLights ol_def_large = object_lights(OnePassLightMode::Enabled);
+            expect(ol_def_large.add_count == 1 && ol_def_large.add_kind[0] == AddKind::Spot &&
+                       std::string(add_kind_keyword(ol_def_large.add_kind[0])) == "SPOT",
+                   "onepass Enabled: default spot on large box uses AddKind::Spot");
+
+            // Light.cookie set -> NOT folded even on small box, uses AddKind::SpotCookie (keyword "SPOT").
+            sp->cookie_id = cookie_tex->instance_id;
+            note_light_changed();
+            begin_camera_lighting();
+            lt.ctx = &small;
+            const ObjectLights ol_lcookie = object_lights(OnePassLightMode::Enabled);
+            expect(ol_lcookie.add_count == 1 && ol_lcookie.add_kind[0] == AddKind::SpotCookie &&
+                       std::string(add_kind_keyword(ol_lcookie.add_kind[0])) == "SPOT",
+                   "onepass Enabled: Light.cookie spot stays ForwardAdd with AddKind::SpotCookie");
+
+            // Light.cookie cleared, RenderSettings.spot_cookie_id set to a custom cookie -> ForwardAdd + SpotCookie!
+            sp->cookie_id = 0;
+            active_render_settings().default_spot_cookie_id = 0;
+            active_render_settings().spot_cookie_id = cookie_tex->instance_id;
+            active_render_settings().changed();
+            note_light_changed();
+            begin_camera_lighting();
+            const ObjectLights ol_rscookie = object_lights(OnePassLightMode::Enabled);
+            expect(ol_rscookie.add_count == 1 && ol_rscookie.add_kind[0] == AddKind::SpotCookie,
+                   "onepass Enabled: custom RenderSettings.m_SpotCookie spot stays ForwardAdd with AddKind::SpotCookie");
+
+            // When RenderSettings.spot_cookie_id is Unity's built-in default "Soft" cookie, treat it as analytic default!
+            active_render_settings().default_spot_cookie_id = cookie_tex->instance_id;
+            active_render_settings().changed();
+            note_light_changed();
+            begin_camera_lighting();
+            const ObjectLights ol_rsdef_small = object_lights(OnePassLightMode::Enabled);
+            expect(ol_rsdef_small.add_count == 0 && ol_rsdef_small.vertex_lights,
+                   "onepass Enabled: Unity default Soft m_SpotCookie folds cleanly on small box");
+            lt.ctx = &large;
+            const ObjectLights ol_rsdef_large = object_lights(OnePassLightMode::Enabled);
+            expect(ol_rsdef_large.add_count == 1 && ol_rsdef_large.add_kind[0] == AddKind::Spot,
+                   "onepass Enabled: Unity default Soft m_SpotCookie uses analytic AddKind::Spot on large box");
+
+            active_render_settings().spot_cookie_id = 0;
+            active_render_settings().default_spot_cookie_id = 0;
+            active_render_settings().changed();
+            clear_created();
+        }
+
+        // 5. cullingMask & ForceVertex spot in assign.sh on large quad (interior hit, center outside cone).
+        {
+            // Spotlight at (4, 0, -4) pointing +Z with narrow 20 deg cone: hits right half of large quad at (0,0,0),
+            // ext=(6,6,0), while center (0,0,0) and all 4 corners are outside the cone.
+            make_light(Light::Spot, {4, 0, -4}, 12.0f, 3.0f, Light::ForceVertex, 1u << 3, 20.0f);
+            begin_camera_lighting();
+            BoxCtx large{{0, 0, 0}, {6.0f, 6.0f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &large};
+            ScopedLightTarget slt(&lt);
+            const ObjectLights ol_wrong_layer = object_lights(OnePassLightMode::Enabled);
+            expect(ol_wrong_layer.base && ol_wrong_layer.base->sh[0][3] == 0.0f && ol_wrong_layer.add_count == 0,
+                   "onepass Enabled: cullingMask excludes mismatched layer");
+
+            lt.layer = 3;
+            const ObjectLights ol_hit_layer = object_lights(OnePassLightMode::Enabled);
+            expect(ol_hit_layer.base && ol_hit_layer.base->sh[0][3] > 0.0f,
+                   "onepass Enabled: ForceVertex spot on large quad keeps SH contribution even when center is outside cone");
+            clear_created();
+        }
+
+        // 6. intern_base 32-slot FIFO eviction bumps LightBlock::version even when slot pointer aliases.
+        {
+            Light* pt = make_light(Light::Point, {0, 0, -2}, 10.0f, 1.0f);
+            begin_camera_lighting();
+            BoxCtx small{{0, 0, 0}, {0.5f, 0.5f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &small};
+            ScopedLightTarget slt(&lt);
+
+            const ObjectLights ol0 = object_lights(OnePassLightMode::Enabled);
+            const LightBlock* ptr0 = ol0.base;
+            const uint64_t ver0 = ptr0->version;
+            const LightBlock* ptr32 = nullptr;
+            uint64_t ver32 = 0;
+            for (int k = 1; k <= 32; k++) {
+                pt->intensity = 1.0f + float(k) * 0.25f;
+                note_light_changed();
+                begin_camera_lighting();
+                const ObjectLights olk = object_lights(OnePassLightMode::Enabled);
+                if (k == 32) {
+                    ptr32 = olk.base;
+                    ver32 = olk.base->version;
+                }
+            }
+            expect(ptr32 == ptr0 && ver32 != ver0,
+                   "intern_base: 32-slot FIFO wrap reuses slot pointer with a distinct version");
+            clear_created();
+        }
+
+        set_pixel_light_count(saved_plc);
+    }
+
+    // RADICAL_SPRITE_ONEPASS_LIGHTS test hook.
+    {
+        set_sprite_onepass_lights_for_test(1);
+        expect(sprite_onepass_lights_enabled(), "one-pass sprite lights test hook on");
+        set_sprite_onepass_lights_for_test(0);
+        expect(!sprite_onepass_lights_enabled(), "one-pass sprite lights test hook off");
+        set_sprite_onepass_lights_for_test(-1);
+    }
+
+    // One-pass lit sprite dynamic batching & break conditions + draw_pass_lit VERTEXLIGHT_ON guard.
+    {
+        struct DummyBuf final : gfx::Buffer {
+            std::vector<uint8_t> data;
+        };
+        struct CountingDev final : gfx::Device {
+            int draw_calls = 0;
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<gfx::Texture>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind k, size_t sz, const void* data,
+                                                       gfx::BufferUsage u) override {
+                auto b = std::make_unique<DummyBuf>();
+                b->kind = k;
+                b->usage = u;
+                b->size = (std::max<size_t>(sz, 16) + 15) & ~size_t(15);
+                b->data.assign(b->size, 0);
+                if (data && sz) std::memcpy(b->data.data(), data, sz);
+                return b;
+            }
+            bool update_buffer(gfx::Buffer* buf, const void* data, size_t sz) override {
+                if (!buf || !data || !sz || sz > buf->size) return false;
+                std::memcpy(static_cast<DummyBuf*>(buf)->data.data(), data, sz);
+                return true;
+            }
+            bool write_buffer(gfx::Buffer* buf, size_t off, const void* data, size_t sz) override {
+                if (!buf || !data || !sz || off >= buf->size || sz > buf->size - off) return false;
+                std::memcpy(static_cast<DummyBuf*>(buf)->data.data() + off, data, sz);
+                return true;
+            }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage st, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<gfx::Program>();
+                p->stage = st;
+                return p;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void target_size(int& w, int& h) const override { w = 960; h = 544; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall&) override { ++draw_calls; }
+            void backbuffer_size(int& w, int& h) const override { w = 960; h = 544; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        CountingDev dev;
+        set_device_for_test(&dev);
+        set_sprite_onepass_lights_for_test(1);
+        const int32_t saved_plc = pixel_light_count();
+        set_pixel_light_count(4);
+        active_render_settings().spot_cookie_id = 0;
+        active_render_settings().ambient_mode = 3;
+        active_render_settings().ambient_sky = {0.1f, 0.1f, 0.1f, 1.0f};
+        active_render_settings().changed();
+
+        auto make_lit_shader = [&](const char* name, bool has_vertex_lights) {
+            auto* sh = new Shader();
+            sh->data = std::make_shared<ShaderData>();
+            sh->data->name = name;
+            sh->data->ok = true;
+            sh->data->keyword_names = {"DIRECTIONAL", "VERTEXLIGHT_ON", "POINT", "SPOT"};
+            SubShader sub;
+
+            auto make_cb0 = [&](bool with_4light, bool with_light_col) {
+                CBLayout cb0;
+                cb0.name = "UnityPerDraw";
+                cb0.slot = 0;
+                cb0.size = 192;
+                CBParam o2w;
+                o2w.prop = property_id("unity_ObjectToWorld");
+                o2w.name = "unity_ObjectToWorld";
+                o2w.offset = 0;
+                o2w.rows = 4;
+                o2w.columns = 4;
+                o2w.matrix = true;
+                cb0.params.push_back(o2w);
+                CBParam vp;
+                vp.prop = property_id("unity_MatrixVP");
+                vp.name = "unity_MatrixVP";
+                vp.offset = 64;
+                vp.rows = 4;
+                vp.columns = 4;
+                vp.matrix = true;
+                cb0.params.push_back(vp);
+                if (with_4light) {
+                    CBParam px;
+                    px.prop = property_id("unity_4LightPosX0");
+                    px.name = "unity_4LightPosX0";
+                    px.offset = 128;
+                    px.rows = 4;
+                    px.columns = 1;
+                    cb0.params.push_back(px);
+                }
+                if (with_light_col) {
+                    CBParam lc;
+                    lc.prop = property_id("_LightColor0");
+                    lc.name = "_LightColor0";
+                    lc.offset = 144;
+                    lc.rows = 4;
+                    lc.columns = 1;
+                    cb0.params.push_back(lc);
+                }
+                return cb0;
+            };
+
+            ShaderPass p0;
+            p0.type = 0;
+            p0.tags["LightMode"] = "ForwardBase";
+            const CgProgram* cg0 = find_cg_program(name, 0, {});
+            {
+                ProgramVariant vs0;
+                vs0.materialized = true;
+                vs0.keywords = {0};
+                vs0.key = {name, 0, gfx::Stage::Vertex, {"DIRECTIONAL"}};
+                vs0.cg = cg0;
+                vs0.canonical_object_transform = true;
+                vs0.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                vs0.cbs.push_back(make_cb0(false, true));
+                p0.vs.variants.push_back(std::move(vs0));
+
+                ProgramVariant vs1;
+                vs1.materialized = true;
+                vs1.keywords = {0, 1};
+                vs1.key = {name, 0, gfx::Stage::Vertex, {"DIRECTIONAL", "VERTEXLIGHT_ON"}};
+                vs1.cg = cg0;
+                vs1.canonical_object_transform = true;
+                vs1.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                vs1.cbs.push_back(make_cb0(has_vertex_lights, true));
+                p0.vs.variants.push_back(std::move(vs1));
+
+                ProgramVariant ps0;
+                ps0.materialized = true;
+                ps0.keywords = {0};
+                ps0.key = {name, 0, gfx::Stage::Fragment, {"DIRECTIONAL"}};
+                ps0.cg = cg0;
+                ps0.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                ps0.cbs.push_back(make_cb0(false, true));
+                TexBinding tb;
+                tb.prop = property_id("_MainTex");
+                tb.name = "_MainTex";
+                tb.slot = 0;
+                tb.sampler_slot = 0;
+                ps0.textures.push_back(tb);
+                p0.ps.variants.push_back(std::move(ps0));
+            }
+            sub.passes.push_back(std::move(p0));
+
+            ShaderPass p1;
+            p1.type = 0;
+            p1.tags["LightMode"] = "ForwardAdd";
+            const CgProgram* cg1 = find_cg_program(name, 1, {});
+            {
+                for (uint16_t k : {uint16_t(2), uint16_t(3)}) {
+                    const char* kname = k == 2 ? "POINT" : "SPOT";
+                    ProgramVariant vsa;
+                    vsa.materialized = true;
+                    vsa.keywords = {k};
+                    vsa.key = {name, 1, gfx::Stage::Vertex, {kname}};
+                    vsa.cg = cg1;
+                    vsa.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+                    vsa.cbs.push_back(make_cb0(false, true));
+                    p1.vs.variants.push_back(std::move(vsa));
+
+                    ProgramVariant psa;
+                    psa.materialized = true;
+                    psa.keywords = {k};
+                    psa.key = {name, 1, gfx::Stage::Fragment, {kname}};
+                    psa.cg = cg1;
+                    psa.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                    psa.cbs.push_back(make_cb0(false, true));
+                    p1.ps.variants.push_back(std::move(psa));
+                }
+            }
+            sub.passes.push_back(std::move(p1));
+            sh->data->subshaders.push_back(std::move(sub));
+            return sh;
+        };
+
+        Shader* sh_diff = make_lit_shader("Sprites/Diffuse", true);
+        Shader* sh_novl = make_lit_shader("Custom/NoVertexLights", false);
+        auto* mat_diff = new Material();
+        mat_diff->shader = sh_diff;
+        auto* mat_novl = new Material();
+        mat_novl->shader = sh_novl;
+
+        auto* tex = new Texture2D();
+        tex->width = 4;
+        tex->height = 4;
+        tex->texture_format = 4;
+        tex->pixels.assign(4 * 4 * 4, 255);
+        auto* sp = new Sprite();
+        sp->texture = tex;
+        sp->positions = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+        sp->uvs = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        sp->indices = {0, 1, 2, 0, 2, 3};
+        sp->recompute_bounds();
+
+        auto* cam_go = new GameObject();
+        auto* cam_tr = new Transform();
+        cam_tr->local_position = {0, 0, -10};
+        cam_go->add_component(cam_tr);
+        auto* cam = new Camera();
+        cam->orthographic = true;
+        cam->orthographic_size = 10.0f;
+        cam->near_clip = 0.1f;
+        cam->far_clip = 100.0f;
+        cam->culling_mask = 1u << 0;
+        cam_go->add_component(cam);
+        set_render_matrices(camera_world_to_camera(cam), camera_projection(cam), Matrix4::identity());
+
+        auto* l_go = new GameObject();
+        auto* l_tr = new Transform();
+        l_tr->local_position = {0, 0, -2};
+        l_go->add_component(l_tr);
+        auto* pt = new Light();
+        pt->type = Light::Point;
+        pt->range = 6.0f;
+        pt->intensity = 2.0f;
+        l_go->add_component(pt);
+
+        auto* g0 = new GameObject();
+        auto* t0 = new Transform();
+        t0->local_position = {-1, 0, 0};
+        g0->add_component(t0);
+        auto* sr0 = new SpriteRenderer();
+        g0->add_component(sr0);
+        sr0->sprite = sp;
+        sr0->set_shared_material(0, mat_diff);
+        sr0->sorting_order = 0;
+
+        auto* g1 = new GameObject();
+        auto* t1 = new Transform();
+        t1->local_position = {1, 0, 0};
+        g1->add_component(t1);
+        auto* sr1 = new SpriteRenderer();
+        g1->add_component(sr1);
+        sr1->sprite = sp;
+        sr1->set_shared_material(0, mat_diff);
+        sr1->sorting_order = 1;
+
+        note_light_changed();
+        begin_camera_lighting();
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 1);
+        expect(dev.draw_calls == 1, "lit sprite batch: two matching one-pass Sprites/Diffuse merge into 1 draw");
+
+        t1->local_position = {9.0f, 0, 0};
+        t1->mark_transform_changed();
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 2);
+        expect(dev.draw_calls == 2, "lit sprite batch: differing LightBlocks break batch (2 draws)");
+
+        t1->local_position = {1.0f, 0, 0};
+        t1->local_rotation = {std::sin(3.14159265f / 8.0f), 0.0f, 0.0f, std::cos(3.14159265f / 8.0f)};
+        t1->mark_transform_changed();
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 3);
+        expect(dev.draw_calls == 2, "lit sprite batch: 3D X-tilt breaks XY-planar batch (2 draws)");
+        t1->local_rotation = {0, 0, 0, 1};
+        t1->mark_transform_changed();
+
+        auto* cookie_tex = new Texture2D();
+        pt->type = Light::Spot;
+        pt->spot_angle = 90.0f;
+        pt->range = 10.0f;
+        pt->cookie_id = cookie_tex->instance_id;
+        note_light_changed();
+        begin_camera_lighting();
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 4);
+        expect(dev.draw_calls == 4, "lit sprite batch: custom spot cookie (add_count > 0) breaks batch (2 base + 2 add)");
+
+        pt->type = Light::Point;
+        pt->cookie_id = 0;
+        pt->range = 6.0f;
+        note_light_changed();
+        begin_camera_lighting();
+        g1->set_active_self(false);
+        sr0->set_shared_material(0, mat_novl);
+        sr0->edit_property_block().set_float(property_id("_ExtraOverride"), 1.0f);
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 5);
+        expect(dev.draw_calls == 2,
+               "draw_pass_lit: shader without VERTEXLIGHT_ON keeps ForwardAdd pass (1 base + 1 add)");
+
+        for (Object* o : std::vector<Object*>{sr0, t0, g0, sr1, t1, g1, pt, l_tr, l_go, cam, cam_tr, cam_go, sp, tex,
+                                              cookie_tex, mat_diff, mat_novl, sh_diff, sh_novl})
+            retire_object(o);
+        flush_graveyard();
+        set_pixel_light_count(saved_plc);
+        set_sprite_onepass_lights_for_test(-1);
+        set_device_for_test(nullptr);
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");

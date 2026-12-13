@@ -74,6 +74,7 @@ public:
     float fog_start = 0.0f;
     float fog_end = 300.0f;
     int32_t spot_cookie_id = 0;
+    int32_t default_spot_cookie_id = 0;  // Unity's built-in "Soft" spot cookie (analytic cone matches it)
     void changed();  // after a script changes the ambient
 };
 
@@ -108,8 +109,9 @@ enum class LightMode : int8_t { Unlit, ForwardBase, ForwardAdd, NotDrawn };
 struct ShaderPass;
 LightMode light_mode_of(const ShaderPass& pass);
 
-// The keyword a ForwardAdd pass is drawn with for one light.
-enum class AddKind : uint8_t { Directional, Point, Spot, Count };
+// The keyword a ForwardAdd pass is drawn with for one light. SpotCookie selects Unity's SPOT variant while
+// instructing built-in Cg ForwardAdd shaders to sample _LightTexture0 instead of the analytic default spot cone.
+enum class AddKind : uint8_t { Directional, Point, Spot, SpotCookie, Count };
 const char* add_kind_keyword(AddKind k);
 
 // The lights one renderer is drawn with.
@@ -144,8 +146,16 @@ private:
     const LightTarget* saved_;
 };
 
+// Single-pass multi-light ForwardBase packing mode (RADICAL_SPRITE_ONEPASS_LIGHTS).
+enum class OnePassLightMode : uint8_t {
+    Off,     // Standard Unity multi-pass ForwardBase + ForwardAdd
+    Enabled, // Fold up to 4 lights on small sprites (and wide room-spanning point lights on large quads)
+             // into ForwardBase VERTEXLIGHT_ON (8i FS) + SH overflow, keeping localized floor/wall pools
+             // in scissored analytic ForwardAdd
+};
+
 // The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
-const ObjectLights& object_lights();
+const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::Off);
 
 // A Light or the RenderSettings changed in a way the frame's light list must see at once (scripts' setters).
 void note_light_changed();
@@ -175,6 +185,11 @@ struct LightScissorResult {
 bool light_scissor_enabled();
 void set_light_scissor_for_test(int mode);
 
+// Env toggle for single-pass multi-light sprite ForwardBase + lit sprite batching
+// (RADICAL_SPRITE_ONEPASS_LIGHTS, default on on PS Vita, off on PC).
+bool sprite_onepass_lights_enabled();
+void set_sprite_onepass_lights_for_test(int mode);
+
 // Cached screen-space scissor rect for one ForwardAdd light (`light_index` from ObjectLights::add_light_index).
 LightScissorResult forward_add_light_scissor(uint32_t light_index, const Matrix4& view, const Matrix4& proj_gpu,
                                              const Matrix4& vp, const gfx::Viewport& viewport, int target_w,
@@ -201,6 +216,15 @@ LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3
 
 // Unity's point-light falloff for a squared distance over range squared: 1 / (1 + 25 d2), faded to 0 from 0.8 to 1.
 float light_attenuation(float dist2_norm);
+
+// True when a wide point light can safely fold into ForwardBase VERTEXLIGHT_ON on an AABB (the box fits well
+// inside the light's range so per-vertex Gouraud interpolation does not drop to black at the corners).
+bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vector3& box_center,
+                               const Vector3& box_extents);
+
+// Analytic soft spot-cone cookie attenuation [0, 1] at world point `p` (matching Unity's Soft spot cookie).
+float spot_cookie_at(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                     float spot_angle_deg, const Vector3& p);
 
 // Spherical harmonics as ShadeSH9 evaluates them, per channel (linear colour):
 //   E(n) = c[0] + c[1] x + c[2] y + c[3] z + c[4] xy + c[5] yz + c[6] z^2 + c[7] zx + c[8] (x^2 - y^2),
