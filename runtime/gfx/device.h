@@ -531,13 +531,15 @@ extern bool g_grabs_disabled_for_test;
 // bytes that came back. It isn't called from inside itself. One handler; null removes it.
 using ReclaimHandler = std::function<size_t(size_t bytes)>;
 void set_reclaim_handler(ReclaimHandler handler);
-// Secondary reclaim handlers invoked in priority order under device-memory pressure before the
-// texture-pack handler or spilling to slower memory (sceGxm: LPDDR):
+// Secondary reclaim handlers invoked in priority order under device-memory pressure before
+// spilling to slower memory (sceGxm: LPDDR):
 //   1. prewarm reclaim: drops never-drawn prewarmed textures (zero GPU wait, reloadable from disk);
 //   2. temp RT reclaim: drops idle pooled temporary render targets;
-//   3. main reclaim (`set_reclaim_handler`): evicts texture-pack pages.
+//   3. main reclaim (`set_reclaim_handler`): evicts texture-pack pages;
+//   4. cold texture reclaim: LRU-evicts idle, GPU-finished, reloadable non-readable Texture2Ds.
 void set_prewarm_reclaim_handler(ReclaimHandler handler);
 void set_temp_rt_reclaim_handler(ReclaimHandler handler);
+void set_cold_texture_reclaim_handler(ReclaimHandler handler);
 // For backends: what the handlers gave back (0 without any, or from inside one).
 size_t reclaim_memory(size_t bytes);
 // RADICAL_WINDOW: "normal" (shown and activated), "noactivate" (shown behind other windows,

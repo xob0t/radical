@@ -19,6 +19,7 @@
 #include "render/image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/scene_prewarm.h"
 #include "render/sprite.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
@@ -232,6 +233,8 @@ void Texture2D::on_retire() {
     }
     forget_texture(this);
     tex.reset();
+    last_used_frame = 0;
+    cold_evicted = false;
     std::vector<uint8_t>().swap(pixels);
 }
 
@@ -257,6 +260,7 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     pixels_have_mips = false;
     pixels_level = 0;
     tex.reset();
+    last_used_frame = 0;
     dirty = true;
     bump_texture_state_generation();
 }
@@ -288,6 +292,7 @@ void Texture2D::set_loaded_image(int w, int h, std::vector<uint8_t> rgba) {
     texture_format = fmt::tex::RGBA32;
     graphics_format = fmt::R8G8B8A8_UNorm;
     tex.reset();
+    last_used_frame = 0;
     dirty = true;
     readable = true;
     bump_texture_state_generation();
@@ -691,13 +696,31 @@ bool Texture2D::unload_asset_data() {
     upload_origin = UploadOrigin::Game;
     prewarm_from_inactive = false;
     prewarm_scene_handle = 0;
+    last_used_frame = 0;
+    cold_evicted = false;
     bump_texture_state_generation();
     return true;
 }
 
-gfx::Texture* Texture2D::gpu() { return gpu_upload(false, false); }
+gfx::Texture* Texture2D::gpu() {
+    const bool was_cold_evicted = cold_evicted;
+    gfx::Texture* g = gpu_upload(false, false);
+    if (g) {
+        if (was_cold_evicted && !dirty) {
+            cold_evicted = false;
+            note_cold_texture_reupload(*this, g);
+        }
+        const uint32_t stamp = uint32_t(frame_number()) + 1u;
+        if (last_used_frame != stamp) last_used_frame = stamp;
+    }
+    return g;
+}
 
-gfx::Texture* Texture2D::prewarm_gpu() { return gpu_upload(true, true); }
+gfx::Texture* Texture2D::prewarm_gpu() {
+    gfx::Texture* g = gpu_upload(true, true);
+    if (g && !dirty) cold_evicted = false;
+    return g;
+}
 
 namespace {
 // A texture's first upload (its source read, substituted, decoded and put on the device) is lazy work that lands in
@@ -725,7 +748,10 @@ struct FirstUploadTimer {
 gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     const bool optional_prewarm = fast_memory_only || no_reclaim;
     std::optional<FirstUploadTimer> first_upload;
-    if (pack_source >= 0 || (source && !source_loaded) || dirty) first_upload.emplace(*this, optional_prewarm);
+    if (pack_source >= 0 || (source && !source_loaded) || dirty) {
+        first_upload.emplace(*this, optional_prewarm);
+        ensure_cold_texture_reclaim_installed();
+    }
     if (pack_source >= 0) texture_pack::materialize(this);
     if (source && !source_loaded) {
         if (gfx::Device* dev = device(); dev && !readable) {

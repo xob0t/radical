@@ -39,9 +39,26 @@ namespace {
 
 int64_t (*g_c_heap_probe)() = nullptr;
 bool g_prewarm_reclaim_installed = false;
+bool g_cold_reclaim_installed = false;
+uint32_t g_cold_idle_frames_override = 0;
+ColdTextureReclaimStats g_cold_stats{};
 
 bool prewarm_enabled() {
     return env_switch("RADICAL_SCENE_PREWARM", true);
+}
+
+bool cold_lru_evict_enabled() {
+    static bool logged_off = false;
+    const bool on = env_switch("RADICAL_CDRAM_LRU_EVICT", true);
+    if (!on && !logged_off) {
+        logged_off = true;
+        RLOG("texture", "cold-texture CDRAM LRU eviction disabled (RADICAL_CDRAM_LRU_EVICT=0)");
+    }
+    return on;
+}
+
+uint32_t cold_idle_frames() {
+    return g_cold_idle_frames_override > 0 ? g_cold_idle_frames_override : kDefaultColdTextureIdleFrames;
 }
 
 bool is_renderer_class(ClassID id) {
@@ -680,12 +697,122 @@ size_t reclaim_unused_prewarmed_textures(size_t bytes_needed) {
     return freed;
 }
 
-void ensure_prewarm_reclaim_installed() {
-    if (g_prewarm_reclaim_installed) return;
-    g_prewarm_reclaim_installed = true;
-    gfx::set_prewarm_reclaim_handler([](size_t bytes) { return reclaim_unused_prewarmed_textures(bytes); });
+size_t reclaim_cold_textures(size_t bytes_needed) {
+    if (!cold_lru_evict_enabled()) return 0;
+    gfx::Device* dev = device();
+    if (!dev) return 0;
+    const uint32_t idle_frames = cold_idle_frames();
+    const uint32_t cur_frame = uint32_t(frame_number()) + 1u;
+    if (cur_frame <= idle_frames) return 0;
+
+    struct ColdCandidate {
+        Texture2D* tex = nullptr;
+        size_t bytes = 0;
+        uint32_t last_used_frame = 0;
+        int32_t instance_id = 0;
+    };
+    std::vector<ColdCandidate> candidates;
+    {
+        ObjectSnapshot texs = objects_of_class_raw(ClassID::Texture2D);
+        candidates.reserve(64);
+        for (Object* o : texs) {
+            auto* t = static_cast<Texture2D*>(o);
+            if (!t || t->is_destroyed() || !t->tex || t->dirty || t->pack_source >= 0) continue;
+            // Strictly conservative: only non-readable, unmodified serialized/substituted assets
+            // that can reload cleanly from disk (never runtime-created, SetPixels/Apply, LoadImage,
+            // ReadPixels, font atlases, or RenderTextures).
+            if (t->readable || !t->source || !t->source_loaded || !t->pixels.empty()) continue;
+            if (t->last_used_frame == 0) continue;
+            if (cur_frame < t->last_used_frame || cur_frame - t->last_used_frame < idle_frames) continue;
+            if (!dev->texture_in_fast_memory(t->tex.get())) continue;
+            if (texture_pending_draw(t->tex.get())) continue;
+            // GPU-sync safety: only evict textures whose last GPU scene fence has already completed
+            // so destroying `t->tex` frees CDRAM immediately without stalling on sceGxmFinish.
+            const uint64_t fence = dev->texture_fence(t->tex.get());
+            if (fence != 0 && !dev->fence_done(fence)) continue;
+            const size_t b = dev->texture_memory(t->tex.get());
+            candidates.push_back({t, b, t->last_used_frame, t->instance_id});
+        }
+    }
+    if (candidates.empty()) return 0;
+
+    // Evict oldest last_used_frame first; tie-break largest byte size first (reclaims multi-MiB
+    // cutscene sheets before small sprites), then deterministic instance_id.
+    std::sort(candidates.begin(), candidates.end(), [](const ColdCandidate& a, const ColdCandidate& b) {
+        if (a.last_used_frame != b.last_used_frame) return a.last_used_frame < b.last_used_frame;
+        if (a.bytes != b.bytes) return a.bytes > b.bytes;
+        return a.instance_id < b.instance_id;
+    });
+
+    size_t freed = 0;
+    size_t evicted = 0;
+    for (const ColdCandidate& c : candidates) {
+        Texture2D* t = c.tex;
+        // ~GxmTexture() / ~D3DTexture() unbinds any stale device texture slots and (since the GPU
+        // fence is already complete) immediately returns fast memory to the heap.
+        t->tex.reset();
+        t->dirty = true;
+        t->source_loaded = false;
+        t->clear_stored();
+        t->pixels_level = 0;
+        t->pixels_have_mips = false;
+        t->upload_failed_frame = INT64_MIN;
+        t->upload_origin = Texture2D::UploadOrigin::Game;
+        t->prewarm_from_inactive = false;
+        t->prewarm_scene_handle = 0;
+        t->last_used_frame = 0;
+        t->cold_evicted = true;
+        freed += c.bytes;
+        evicted++;
+        if (bytes_needed > 0 && freed >= bytes_needed) break;
+    }
+    if (evicted > 0) {
+        bump_texture_state_generation();
+        g_cold_stats.evictions += evicted;
+        g_cold_stats.bytes_reclaimed += freed;
+        RLOG("texture",
+             "reclaimed %zu cold texture(s) (%.2f MiB; requested %.2f MiB; total evicted %llu / %.2f MiB, "
+             "re-uploaded %llu)",
+             evicted, double(freed) / (1024.0 * 1024.0), double(bytes_needed) / (1024.0 * 1024.0),
+             (unsigned long long)g_cold_stats.evictions,
+             double(g_cold_stats.bytes_reclaimed) / (1024.0 * 1024.0),
+             (unsigned long long)g_cold_stats.reuploads);
+    }
+    return freed;
 }
 
+void ensure_cold_texture_reclaim_installed() {
+    if (g_cold_reclaim_installed) return;
+    g_cold_reclaim_installed = true;
+    gfx::set_cold_texture_reclaim_handler([](size_t bytes) { return reclaim_cold_textures(bytes); });
+}
+
+void ensure_prewarm_reclaim_installed() {
+    if (!g_prewarm_reclaim_installed) {
+        g_prewarm_reclaim_installed = true;
+        gfx::set_prewarm_reclaim_handler([](size_t bytes) { return reclaim_unused_prewarmed_textures(bytes); });
+    }
+    ensure_cold_texture_reclaim_installed();
+}
+
+void note_cold_texture_reupload(const Texture2D& tex, const gfx::Texture* gpu_tex) {
+    gfx::Device* dev = device();
+    const size_t bytes = (dev && gpu_tex) ? dev->texture_memory(gpu_tex) : 0;
+    g_cold_stats.reuploads++;
+    g_cold_stats.bytes_reuploaded += bytes;
+    if (g_cold_stats.reuploads <= 32 || (g_cold_stats.reuploads & 63u) == 0) {
+        RLOG("texture", "re-uploaded cold-evicted texture '%s' (%dx%d, %.2f MiB; total re-uploads %llu)",
+             tex.name.c_str(), tex.width, tex.height, double(bytes) / (1024.0 * 1024.0),
+             (unsigned long long)g_cold_stats.reuploads);
+    }
+}
+
+ColdTextureReclaimStats cold_texture_reclaim_stats() { return g_cold_stats; }
+
 void set_prewarm_c_heap_probe_for_test(int64_t (*probe)()) { g_c_heap_probe = probe; }
+
+void set_cold_lru_idle_frames_for_test(uint32_t frames) { g_cold_idle_frames_override = frames; }
+
+void reset_cold_texture_reclaim_stats_for_test() { g_cold_stats = ColdTextureReclaimStats{}; }
 
 }  // namespace radical::render

@@ -97,7 +97,11 @@ public:
     enum class UploadOrigin : uint8_t { Game = 0, ScenePrewarm = 1, TilemapPrewarm = 2 };
     UploadOrigin upload_origin = UploadOrigin::Game;
     bool prewarm_from_inactive = false;
+    bool cold_evicted = false;  // set by cold-LRU CDRAM reclaim; cleared on next successful upload
     int32_t prewarm_scene_handle = 0;
+    // 1-based render frame (render::frame_number() + 1) when gpu() last returned a resident GPU
+    // texture for sampling; 0 means never drawn since creation or last eviction.
+    uint32_t last_used_frame = 0;
 
     // Revokes optional-prewarm eviction eligibility whenever script/runtime code mutates this
     // texture's contents (Apply, SetPixels*, LoadImage, ReadPixels, GetWritableImageData,
@@ -110,6 +114,7 @@ public:
         if (content_mutated) {
             source = {};
             source_loaded = true;
+            cold_evicted = false;
         }
     }
 
