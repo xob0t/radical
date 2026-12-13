@@ -16,8 +16,8 @@ Either side can seed a later baseline. Candidates run fresh unless another concu
 The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
 RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
 the route's frames byte for byte, and the boss's death frame. The report (report.md, report.json in the run folder)
-gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed, or left a
-state record or a requested shot out: missing_evidence). Exit 0 only when every route passes.
+gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed, left a
+state record or a requested shot out: missing_evidence, or lacked an expected trace substring: missing_expected). Exit 0 only when every route passes.
 
 Two checks run no game (docs/gate.md, "Checks without game runs"): each game's Vita code path (its registry entry's
 `vita` build, up to the dn2cpp armv7 transpile) and Radical's Python tool tests, on the candidate, each cached on a
@@ -60,7 +60,7 @@ sys.path.insert(0, str(HERE))
 # gate.compare, gate.report_md ... stay where callers and tests find them.
 from verdict import (COLAB_COVERAGE, FRAME, GPU_BUDGET_MS, SHOT, colab_result, compare,  # noqa: E402,F401
                      gpu_cost_compare, gpu_cost_summary, missing_evidence, missing_expected, replay_result, report_md,
-                     shot_frame)
+                     shot_frame, validate_expect)
 
 IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW
 EXE = "radical.exe" if os.name == "nt" else "radical"
@@ -124,6 +124,13 @@ def load_registry(cfg):
         reg[name] = {**reg.get(name, {}), **entry}
     for game, entry in reg.items():
         routes = {n: dict(r) for n, r in entry.get("routes", {}).items()}
+        for rname, r in routes.items():
+            try:
+                expected = validate_expect(r.get("expect"), where=f"{game}/{rname}")
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
+            if expected and not entry.get("traces"):
+                raise SystemExit(f"{game}/{rname}: expect requires non-empty game traces prefixes")
         reg[game] = {**entry, "routes": routes}
         if routes and not any("smoke" in r["tier"].split() for r in routes.values()):
             # Older local registries still get one representative route, without truncating their scripts.
@@ -1552,6 +1559,12 @@ def colab_route(job):
     return colab_result(json.loads(rep_p.read_text(encoding="utf-8")), r)
 
 
+def compare_cache_entry(cached_facts, fresh_facts, route):
+    """Compare a fresh run against its cached observation for determinism only (strip `expect` so two identically
+    failing runs are not misreported as a cache determinism mismatch)."""
+    return compare(cached_facts, fresh_facts, {k: v for k, v in route.items() if k != "expect"})
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--candidate", default="WORKTREE", help="WORKTREE (this checkout, uncommitted included), a ref, "
@@ -1824,7 +1837,7 @@ def main(argv=None):
         if res.get("rc") != 0 or missing_evidence(res, j["route"]):  # its row FAILs; the entry may still be right
             return
         # Check whether the fresh run reproduces the cached run (determinism), not whether it meets expect.
-        c = compare(hit["facts"], res, {k: v for k, v in j["route"].items() if k != "expect"})
+        c = compare_cache_entry(hit["facts"], res, j["route"])
         key = (j["game"], j["name"])
         if c["status"] == "PASS":
             if j["side"] != "candidate":

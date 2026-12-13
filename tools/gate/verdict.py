@@ -41,10 +41,23 @@ def missing_evidence(f, route):
     return out
 
 
+def validate_expect(expect, where="route"):
+    """Validate a route's `expect` value: None/absent, or a list of non-empty strings.
+
+    Guards against writing a scalar string (which would iterate character-by-character and falsely pass) or an empty
+    substring (which matches every trace line)."""
+    if expect is None:
+        return []
+    if not isinstance(expect, list) or any(not isinstance(e, str) or not e for e in expect):
+        raise ValueError(f"{where}: expect must be a list of non-empty strings, got {expect!r}")
+    return expect
+
+
 def missing_expected(f, route):
     """The route's `expect` lines that a run's traces lack: each entry must be a substring of one trace line (the
     lines the game's `traces` prefixes pick). A route that two broken sides play alike still fails on them."""
-    return [e for e in route.get("expect") or [] if not any(e in t for t in f.get("traces", []))]
+    expected = validate_expect(route.get("expect"))
+    return [e for e in expected if not any(e in t for t in f.get("traces", []))]
 
 
 def compare(base, cand, route, sides=("base", "candidate")):
@@ -170,7 +183,7 @@ def colab_result(rep, r):
     if r.get("death") and death[0] != r["death"]:
         notes.append(f"base death {death[0]} ≠ baseline {r['death']}")
     notes.append(COLAB_NOTE)
-    if r.get("expect"):
+    if validate_expect(r.get("expect")):
         notes.append("expect not checked on Colab")
     if status == "PASS" and (bad or not rep.get("traces_identical", True) or death[0] != death[1]):
         status = "DIFF"
@@ -204,7 +217,7 @@ def report_md(rows, meta):
         death = "" if d == (None, None) else (f"{d[0]}" if d[0] == d[1] else f"{d[0]} → {d[1]}")
         result = f"**{r['status']}**" + (" (reduced)" if r.get("coverage") == COLAB_COVERAGE else "")
         out.append(f"| {r['game']} | {r['route']} | {r['frames']} | {result} | {'' if r['first'] is None else r['first']} | {death} | "
-                   f"{'; '.join(r['notes'])} |")
+                   f"{'; '.join(n.replace('|', '\\|') for n in r['notes'])} |")
     if not rows:
         out[2:4] = ["No game runs."]
     checks = meta.get("checks") or []

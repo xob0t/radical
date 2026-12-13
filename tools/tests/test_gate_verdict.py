@@ -28,8 +28,8 @@ verdict = sys.modules["verdict"]  # the module gate.py imported
 
 class ModuleTest(unittest.TestCase):
     def test_gate_reexports_the_verdict_code(self):
-        for name in ("compare", "missing_evidence", "missing_expected", "replay_result", "report_md", "colab_result",
-                     "shot_frame", "FRAME", "SHOT"):
+        for name in ("compare", "missing_evidence", "missing_expected", "validate_expect", "replay_result", "report_md",
+                     "colab_result", "shot_frame", "FRAME", "SHOT"):
             self.assertIs(getattr(gate, name), getattr(verdict, name), name)
 
     def test_verdict_needs_no_gate_machinery(self):

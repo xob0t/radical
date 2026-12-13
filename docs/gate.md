@@ -178,9 +178,13 @@ merge clients the integration owner must enforce the same pause. This local chec
    (`RADICAL_STATE_HASH_DETAIL=<frame>` dumps per-object values). It covers the engine's objects: for a game that
    keeps its state in managed code (T2D), screenshots and exceptions are what count. A route's `death` is the expected baseline death frame:
    when the base side doesn't reach it, the row says so (the baseline in the port's docs is stale, or main moved).
-   A route's `expect` is an absolute check: lines its runs must log. A/B alone only says the two sides agree, so a
-   route that broke in one PR passes every later gate, both sides stuck alike; with `expect`, each such gate fails it
-   instead (`base lacks expected ...`), until main is fixed.
+   A route's `expect` is an absolute check: a list of non-empty substrings that must appear in the run's trace lines
+   (the lines picked by the game's `traces` prefixes; `load_registry` rejects scalar strings, empty entries, or a game
+   with no `traces` prefixes). A/B alone only says the two sides agree, so a route that broke in one PR passes every
+   later gate, both sides stuck alike; with `expect`, each such gate fails it instead (`base lacks expected ...`),
+   until main is fixed. Because an `expect` failure is a `FAIL` rather than a `DIFF`, `batch.py` fails closed and
+   refuses `--accept` without bisecting; enable `expect` in `local.json` only once the current port and engine already
+   satisfy it (otherwise `batch.py --retry` stays blocked on `base lacks expected`).
 
 ### Cached base runs
 
@@ -277,8 +281,8 @@ Any number of agents can run `gate.py` on one PC at the same time:
 
 `--colab` A/Bs the games whose entry has `"colab": true` on Colab, through the Colab tool's `run --ab` (its README is
 beside it in the local config folder), and runs the rest here. Colab runs Linux with the null renderer
-(`--no-dxvk`), so its rows compare traces, death frames and exit codes only: no state hash, no screenshots, and none
-of a local row's completeness checks. Such a row says `**PASS** (reduced)` and its notes start `reduced coverage`,
+(`--no-dxvk`), so its rows compare traces, death frames and exit codes only: no state hash, no screenshots, none
+of a local row's completeness checks, and `expect` is not checked (`expect not checked on Colab`). Such a row says `**PASS** (reduced)` and its notes start `reduced coverage`,
 and the report's last line counts them: a reduced PASS is weaker evidence than a local one. Its screenshots and state
 hash are never compared with Windows runs, but its traces and death frames can be: a Linux run and a Windows run of the same commit
 play the same, line for line (all fourteen Rubinite win routes, checked for the PR that added `core/det_math.h`). A
