@@ -31,12 +31,17 @@ struct SimSurface {
     int begin_count = 0;
     int load_count = 0;
     int store_count = 0;
+    bool hw_force_store = false;
+    bool hw_force_load = false;
     int clear_depth_quads = 0;
     int lost_tests = 0;
 
     void begin() {
         if (in_scene) return;
         SceneKeepModes m = begin_scene_modes(&keep);
+        hw_force_store = m.stores;
+        hw_force_load = m.loads;
+        on_begin_scene(&keep, m);
         in_scene = true;
         scene_stores = m.stores;
         begin_count++;
@@ -180,19 +185,150 @@ void test_discard_while_active_then_reuse_and_clear_zero() {
 
 void test_cross_frame_discard_avoids_force_load() {
     SimSurface s;
-    // Frame 1: stencil push + end + present discard.
+    // Frame 1: stencil push + end + present discard (no mid-frame split/reload).
     s.stencil_push(1);
     s.end();
     s.discard();
     expect(!s.keep.stencil_live && !s.keep.depth_live, "present discard clears live flags");
-    expect(s.keep.keep, "keep flag stays true so next frame stencil splits remain safe");
+    expect(!s.keep.keep && !s.keep.keep_confirmed,
+           "unloaded speculative stencil probe demotes keep on discard instead of latching ForceStore");
 
-    // Frame 2: next scene starts with ForceLoad=DISABLED (loads=false) and clear(0,0) is a no-op.
+    // Frame 2: next scene starts with ForceStore=DISABLED & ForceLoad=DISABLED and clear(0,0) is a no-op.
     const int loads_before = s.load_count;
+    const int stores_before = s.store_count;
     s.clear(true, 0.0f, true, 0);
     s.begin();
     expect(s.load_count == loads_before, "next frame after present discard does not ForceLoad stale DS");
+    expect(s.store_count == stores_before && !s.hw_force_store && !s.hw_force_load,
+           "next frame after unloaded probe resets hardware ForceStore/ForceLoad to DISABLED");
     expect(s.on_chip_depth == 0.0f && s.on_chip_stencil == 0, "next frame starts at hardware background 0");
+}
+
+// Steady-state single-scene stencil use across many frames (e.g. SpriteMask / UI.Mask without splits):
+// frame 1 probes once, then frames 2..N run with ds=-- (zero ForceStore, zero extra splits, zero lost tests).
+void test_speculative_stencil_demotes_after_discard_no_resplit() {
+    SimSurface s;
+    // Frame 1: plain draw, then stencil push + masked draw in the same scene, then present discard.
+    s.begin();
+    s.stencil_push(1);
+    s.masked_draw(1);
+    s.end();
+    s.discard();
+    expect(s.store_count == 1 && s.load_count == 0, "frame 1 ran one speculative store and zero loads");
+    expect(!s.keep.keep && s.keep.stencil_probed, "frame 1 demoted keep while remembering probe ran");
+
+    // Frames 2..5: plain draw + stencil push + masked draw each frame without splits.
+    const int begins_after_f1 = s.begin_count;
+    for (int f = 0; f < 4; f++) {
+        s.clear(true, 0.0f, true, 0);
+        s.begin();
+        s.stencil_push(1);
+        s.masked_draw(1);
+        s.end();
+        s.discard();
+    }
+    expect(s.store_count == 1, "frames 2..5 run zero ForceStore scenes");
+    expect(s.load_count == 0, "frames 2..5 run zero ForceLoad scenes");
+    expect(s.begin_count == begins_after_f1 + 4, "frames 2..5 do not re-split mid-scene on stencil push");
+    expect(s.lost_tests == 0, "zero lost stencil tests when stencil stays within one scene");
+}
+
+// Persistent RT without discard_depth_stencil: frame 2 clears depth+stencil outside a scene, so frame 1's
+// stored DS is never loaded and frame 2+ stop ForceStore.
+void test_speculative_stencil_demotes_after_persistent_clear() {
+    SimSurface s;
+    // Frame 1: stencil push + end (no discard).
+    s.stencil_push(1);
+    s.end();
+    expect(s.store_count == 1 && s.keep.stored_unloaded && s.keep.stencil_live, "frame 1 stored live stencil");
+
+    // Frame 2: outside-scene clear replaces stencil before begin(), so nothing is loaded -> demotes.
+    s.clear(true, 0.0f, true, 0);
+    expect(s.store_count == 1 && !s.scene_stores && !s.keep.keep && !s.hw_force_store,
+           "persistent RT clear without prior load demotes ForceStore on frame 2");
+    s.stencil_push(1);
+    s.masked_draw(1);
+    s.end();
+    expect(s.store_count == 1 && s.load_count == 0 && s.lost_tests == 0,
+           "persistent RT stays ds=-- on subsequent frames with zero lost tests");
+}
+
+// True multi-scene stencil-preserving frame: scene 2 loads scene 1's stencil without clearing, confirming
+// cross-scene retention across subsequent frames even after present discard.
+void test_scene_split_reload_confirms_keep_across_frames() {
+    SimSurface s;
+    // Frame 1: stencil push -> split -> masked draw loads stored stencil -> present discard.
+    s.stencil_push(2);
+    s.end();
+    s.masked_draw(2);
+    s.end();
+    s.discard();
+    expect(s.keep.keep && s.keep.keep_confirmed, "cross-scene reload confirms keep across future frames");
+    expect(s.load_count == 1 && s.lost_tests == 0, "frame 1 reloaded stencil with zero lost tests");
+
+    // Frame 2: fresh frame after discard still stores and preserves stencil across a mid-frame split.
+    s.clear(true, 0.0f, true, 0);
+    s.begin();  // starts storing without needing a mid-scene split
+    s.stencil_push(3);
+    s.end();
+    s.masked_draw(3);
+    s.end();
+    s.discard();
+    expect(s.load_count == 2 && s.lost_tests == 0, "frame 2 preserves stencil across split with zero lost tests");
+}
+
+// A surface that demoted after single-scene frames later encounters a real mid-frame split:
+// check_lost_keep catches it, promotes keep_confirmed=true, and every subsequent frame stays preserved.
+void test_late_split_after_demotion_recovers_via_lost_check() {
+    SimSurface s;
+    // Frame 1: single-scene stencil -> demotes.
+    s.stencil_push(1);
+    s.end();
+    s.discard();
+    expect(!s.keep.keep, "demoted after single-scene frame 1");
+
+    // Frame 2: sudden mid-frame split while ds=--.
+    s.stencil_push(1);
+    s.end();  // drops stencil (stencil_lost = true)
+    expect(s.keep.stencil_lost, "non-storing split marks stencil_lost");
+    s.begin();
+    LostCheck lc = check_lost_keep(&s.keep, false, s.has_stencil);
+    expect(lc.lost_stencil && lc.first_report && s.keep.keep && s.keep.keep_confirmed,
+           "late split promotes keep_confirmed via check_lost_keep");
+    s.end();
+    s.discard();
+
+    // Frame 3: now confirmed, so mid-frame split preserves stencil cleanly.
+    s.stencil_push(4);
+    s.end();
+    s.masked_draw(4);
+    s.end();
+    expect(s.load_count == 1 && s.lost_tests == 0, "frame 3 reloads preserved stencil with zero lost tests");
+}
+
+// Depth live before first stencil push (no split in frame 1): frame 2 probes once and demotes on discard,
+// so frames 3+ run ds=--.
+void test_depth_live_before_first_stencil_then_no_split_demotes() {
+    SimSurface s;
+    // Frame 1: depth write prevents mid-scene split on first stencil push.
+    s.draw_depth(0.5f);
+    s.stencil_push(1);
+    expect(!s.scene_stores && s.keep.keep && s.keep.stencil_probed, "frame 1 kept open scene with depth live");
+    s.end();
+    s.discard();
+    // Frame 2: runs one probe store, then demotes on discard.
+    s.stencil_push(1);
+    expect(s.scene_stores, "frame 2 runs speculative probe store");
+    s.end();
+    s.discard();
+    expect(!s.keep.keep && !s.keep.keep_confirmed, "frame 2 discard demotes unconfirmed keep");
+    // Frame 3: ds=--.
+    const int stores_before = s.store_count;
+    s.draw_depth(0.5f);
+    s.stencil_push(1);
+    s.end();
+    s.discard();
+    expect(s.store_count == stores_before, "frame 3 runs with zero ForceStore");
 }
 
 void test_live_and_nonzero_clears_never_skipped() {
@@ -289,6 +425,11 @@ int main() {
     test_stencil_push_forced_split_masked_draw();
     test_discard_while_active_then_reuse_and_clear_zero();
     test_cross_frame_discard_avoids_force_load();
+    test_speculative_stencil_demotes_after_discard_no_resplit();
+    test_speculative_stencil_demotes_after_persistent_clear();
+    test_scene_split_reload_confirms_keep_across_frames();
+    test_late_split_after_demotion_recovers_via_lost_check();
+    test_depth_live_before_first_stencil_then_no_split_demotes();
     test_live_and_nonzero_clears_never_skipped();
     if (g_failures > 0) {
         std::fprintf(stderr, "gxm_surface_keep_test: %d failure(s)\n", g_failures);
