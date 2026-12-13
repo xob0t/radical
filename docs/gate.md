@@ -136,6 +136,15 @@ merge clients the integration owner must enforce the same pause. This local chec
   `python -I tools/gate/batch.py --accept <exact-blocked-sha>` only after review. Errors cannot be accepted.
 - For a regression, land the corrective change, fetch main, then run `python -I tools/gate/batch.py --retry`.
   It compares from the previous verified commit through the fix. Retry infrastructure failures after repair too.
+- If a paired port change bumps a game-pack format before the engine batch runs, the old engine baseline may fail
+  to build with the current port. Retry with a port commit from before that bump, compatible with both engine sides:
+  `python -I tools/gate/batch.py --retry --port-ref <game>=<pre-bump-sha>`.
+  `--port-ref GAME=REF` requires `--retry` and can be repeated for multiple games; it is rejected with
+  `--status`, `--init` and `--accept`. Each ref resolves to a full commit SHA in that port's checkout and applies
+  to both sides, confirmation runs and bisection. Other ports keep their configured ref or checkout HEAD.
+  Reports and the checkpoint record the tested SHAs in `ports`, including after a complete pass. Overrides apply
+  only to that invocation; later batches resolve the ports afresh. This clears a format mismatch by running the
+  comparisons, without accepting an untested engine tip or editing the checkpoint manually.
 - After history rewrites, reconcile the verified history before restarting. The tool refuses to guess a new baseline.
 
 ## What it does
