@@ -127,9 +127,46 @@ void test_spiky_concave() {
     check(covered(out, {0.1f, 2.5f}), "a tooth covered");
 }
 
+// An elliptic ring as one path, the way a script builds one every frame (Rubinite's EllipsePolygonCollider): the
+// outer ellipse in +theta steps, then the inner one in -theta steps, 1 / theta + 1 points each, so both run one step
+// past a full turn and cross themselves. Its triangles share a directed edge at the seam, which the convex merge
+// takes the last polygon's for, as it always has.
+Path ellipse_ring(float theta, float rx, float ry, float width) {
+    const int n = int(1.0f / theta + 1.0f);
+    const float step = 2 * 3.14159265f * theta;
+    Path p;
+    float a = 0;
+    for (int i = 0; i < n; i++) {
+        a += step;
+        p.push_back({(rx + width / 2) * std::cos(a), (ry + width / 2) * std::sin(a)});
+    }
+    a = 0;
+    for (int i = 0; i < n; i++) {
+        a -= step;
+        p.push_back({(rx - width / 2) * std::cos(a), (ry - width / 2) * std::sin(a)});
+    }
+    return p;
+}
+
+void test_ellipse_ring() {
+    for (float theta : {0.04f, 0.01f}) {
+        const std::vector<Path> out = decompose({ellipse_ring(theta, 3, 1.5f, 0.6f)}, 8, kWeld, kMinArea);
+        check(all_valid(out, 8), "ring pieces valid");
+        // The band between ellipses (3.3, 1.8) and (2.7, 1.2), less what the polygon's chords cut off.
+        const float band = 3.14159265f * (3.3f * 1.8f - 2.7f * 1.2f);
+        check(std::fabs(total_area(out) - band) < band * (theta > 0.02f ? 0.03f : 0.005f), "ring area kept");
+        check(!covered(out, {0, 0}) && !covered(out, {2, 0}), "ring's middle empty");
+        check(covered(out, {3, 0}) && covered(out, {0, 1.5f}) && covered(out, {-3, 0}) && covered(out, {0, -1.5f}),
+              "ring covered all round");
+    }
+    // The merge's pieces for the 52-point ring: merging in a different order would change them.
+    check(decompose({ellipse_ring(0.04f, 3, 1.5f, 0.6f)}, 8, kWeld, kMinArea).size() == 29, "52-point ring: 29 pieces");
+}
+
 }  // namespace
 
 int main() {
+    test_ellipse_ring();
     test_convex_square();
     test_clockwise_concave_l();
     test_many_vertices_split();

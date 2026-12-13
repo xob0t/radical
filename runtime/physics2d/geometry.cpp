@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
-#include <map>
 #include <utility>
 
 namespace radical::physics2d::geom {
@@ -237,39 +236,113 @@ bool convex(const Path& poly, const std::vector<int>& ids) {
     return true;
 }
 
+// a (whose edge e is u->v) and b (whose edge f is v->u) joined across that edge: v ... u of a, then b's points
+// after u and before v.
+std::vector<int> join_across(const std::vector<int>& a, size_t e, const std::vector<int>& b, size_t f) {
+    std::vector<int> m;
+    m.reserve(a.size() + b.size() - 2);
+    for (size_t k = 0; k < a.size(); k++) m.push_back(a[(e + 1 + k) % a.size()]);  // v ... u
+    for (size_t k = 2; k < b.size(); k++) m.push_back(b[(f + k) % b.size()]);      // after u, before v
+    return m;
+}
+
 // Hertel-Mehlhorn: triangles sharing an edge merged while the result stays convex and small enough.
+//
+// Each polygon in turn, each of its edges in turn: the first edge whose neighbour across it can be merged with it is
+// merged, and the merged polygon is scanned again from its first edge. That neighbour is the polygon with the
+// reverse edge, the last one in the list when several have it (an outline whose bridges or seams overlap gives a
+// few). A polygon scanned without a merge is not scanned again while its neighbours only grow: a merge adds points
+// and makes the angles at the shared edge's ends larger, so in exact arithmetic it is no more convex. Rescanning
+// from the first polygon happens only when a merge changes which polygon owns an edge that another polygon has
+// too. With float tolerance a near-collinear vertex can flip that test, so in rare cases (~0.08% of fuzzed
+// outlines) the pieces or their order differ from rescanning every polygon after each merge; both are valid. The table of edge owners is made once and updated in place,
+// not rebuilt for each merge: EllipsePolygonCollider sets a 52-point ring every frame, 50 triangles and 21 merges.
 std::vector<std::vector<int>> merge_convex(const Path& poly, const std::vector<Tri>& tris, int max_vertices) {
     std::vector<std::vector<int>> polys;
     polys.reserve(tris.size());
     for (const Tri& t : tris) polys.push_back({t[0], t[1], t[2]});
-    for (bool merged_any = true; merged_any;) {
-        merged_any = false;
-        std::map<std::pair<int, int>, std::pair<size_t, size_t>> owner;
+
+    // One slot per edge of a polygon, by start point: start[u] .. start[u + 1] hold the edges from u, with the
+    // polygon that has each (-1 once merged away). A merge makes no edge, so the table is sized once.
+    const size_t np = poly.size();
+    std::vector<int> start(np + 1, 0);
+    for (const Tri& t : tris)
+        for (int u : t) start[size_t(u) + 1]++;
+    for (size_t i = 0; i < np; i++) start[i + 1] += start[i];
+    const size_t edges = size_t(start[np]);
+    std::vector<int> edge_to(edges), edge_owner(edges);
+    {
+        std::vector<int> fill(start.begin(), start.end() - 1);
         for (size_t p = 0; p < polys.size(); p++)
-            for (size_t e = 0; e < polys[p].size(); e++)
-                owner[{polys[p][e], polys[p][(e + 1) % polys[p].size()]}] = {p, e};
-        for (size_t p = 0; p < polys.size() && !merged_any; p++) {
+            for (size_t e = 0; e < 3; e++) {
+                const int s = fill[size_t(polys[p][e])]++;
+                edge_to[size_t(s)] = polys[p][(e + 1) % 3];
+                edge_owner[size_t(s)] = int(p);
+            }
+    }
+    // The last polygon with edge u->v (-1: none), and how many have it.
+    auto owner_of = [&](int u, int v, int* count) {
+        int best = -1, n = 0;
+        for (int s = start[size_t(u)]; s < start[size_t(u) + 1]; s++)
+            if (edge_to[size_t(s)] == v && edge_owner[size_t(s)] >= 0) {
+                best = std::max(best, edge_owner[size_t(s)]);
+                n++;
+            }
+        if (count) *count = n;
+        return best;
+    };
+    // Gives polygon `from`'s edge u->v to `to` (-1: drops it); true if another polygon has that edge too.
+    auto move_edge = [&](int u, int v, int from, int to) {
+        bool shared = false, moved = false;
+        for (int s = start[size_t(u)]; s < start[size_t(u) + 1]; s++) {
+            if (edge_to[size_t(s)] != v || edge_owner[size_t(s)] < 0) continue;
+            if (!moved && edge_owner[size_t(s)] == from) {
+                edge_owner[size_t(s)] = to;
+                moved = true;
+            } else {
+                shared = true;
+            }
+        }
+        return shared;
+    };
+
+    for (size_t p = 0; p < polys.size(); p++) {
+        for (size_t e = 0; e < polys[p].size();) {
             const std::vector<int>& a = polys[p];
-            if (a.empty()) continue;
-            for (size_t e = 0; e < a.size() && !merged_any; e++) {
-                const int u = a[e], v = a[(e + 1) % a.size()];
-                auto it = owner.find({v, u});
-                if (it == owner.end() || it->second.first == p) continue;
-                const size_t q = it->second.first, f = it->second.second;
-                const std::vector<int>& b = polys[q];
-                if (b.empty() || a.size() + b.size() - 2 > size_t(max_vertices)) continue;
-                std::vector<int> m;
-                m.reserve(a.size() + b.size() - 2);
-                for (size_t k = 0; k < a.size(); k++) m.push_back(a[(e + 1 + k) % a.size()]);  // v ... u
-                for (size_t k = 2; k < b.size(); k++) m.push_back(b[(f + k) % b.size()]);      // after u, before v
-                if (!convex(poly, m)) continue;
-                polys[p] = std::move(m);
-                polys[q].clear();
-                merged_any = true;
+            const int u = a[e], v = a[(e + 1) % a.size()];
+            const int owner = owner_of(v, u, nullptr);
+            if (owner < 0 || size_t(owner) == p) {
+                e++;
+                continue;
+            }
+            const size_t q = size_t(owner);
+            const std::vector<int>& b = polys[q];
+            if (a.size() + b.size() - 2 > size_t(max_vertices)) {
+                e++;
+                continue;
+            }
+            size_t f = b.size();  // the last v->u in b, as the first form's table kept
+            for (size_t k = 0; k < b.size(); k++)
+                if (b[k] == v && b[(k + 1) % b.size()] == u) f = k;
+            std::vector<int> m = join_across(a, e, b, f);
+            if (!convex(poly, m)) {
+                e++;
+                continue;
+            }
+            bool restart = move_edge(u, v, int(p), -1);
+            restart |= move_edge(v, u, int(q), -1);
+            for (size_t k = 0; k < b.size(); k++)
+                if (k != f) restart |= move_edge(b[k], b[(k + 1) % b.size()], int(q), int(p));
+            polys[p] = std::move(m);
+            polys[q].clear();
+            e = 0;
+            if (restart) {  // an edge's owner may now be another polygon: scan everything again
+                p = size_t(-1);
+                break;
             }
         }
     }
-    polys.erase(std::remove_if(polys.begin(), polys.end(), [](const std::vector<int>& v) { return v.empty(); }),
+    polys.erase(std::remove_if(polys.begin(), polys.end(), [](const std::vector<int>& x) { return x.empty(); }),
                 polys.end());
     return polys;
 }
