@@ -251,7 +251,7 @@ Settings read_settings(ser::AssetDatabase& d) {
     return s;
 }
 
-int32_t name_to_layer(const Settings& s, const std::string& name) {
+int32_t name_to_layer(const Settings& s, std::string_view name) {
     if (name.empty()) return -1;
     for (size_t i = 0; i < s.layers.size() && i < 32; i++)
         if (s.layers[i] == name) return int32_t(i);

@@ -24,7 +24,11 @@ using managed::ManagedSpanWrapper;
 
 namespace {
 
-int32_t hash_of(ManagedSpanWrapper* name) { return int32_t(anim::crc32(managed::to_utf8(name))); }
+int32_t hash_of(ManagedSpanWrapper* name) {
+    static_assert(sizeof(Il2CppChar) == sizeof(uint16_t), "Il2CppChar must be 16-bit UTF-16");
+    if (!name || !name->begin || name->length <= 0) return 0;
+    return int32_t(anim::crc32_utf16(static_cast<const uint16_t*>(name->begin), size_t(name->length)));
+}
 
 Animator* animator(intptr_t self) { return object_cast<Animator>(self); }
 
