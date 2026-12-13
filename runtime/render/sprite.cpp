@@ -1385,6 +1385,20 @@ bool sprite_extended_batch_enabled() {
     return on != 0;
 }
 
+static int g_sprite_pb_batch_override = -1;
+
+void set_sprite_property_block_batch_for_test(int mode) { g_sprite_pb_batch_override = mode; }
+
+bool sprite_property_block_batch_enabled() {
+    if (g_sprite_pb_batch_override >= 0) return g_sprite_pb_batch_override != 0;
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_SPRITE_BATCH_PROPERTY_BLOCKS", true);
+        if (!on) RLOG("render", "sprites with property blocks drawn one at a time (RADICAL_SPRITE_BATCH_PROPERTY_BLOCKS=0)");
+    }
+    return on != 0;
+}
+
 void set_sprite_static_batch_for_test(int mode) { g_sprite_static_batch_override = mode; }
 
 bool sprite_static_batch_enabled() {
@@ -1399,8 +1413,55 @@ bool sprite_static_batch_enabled() {
 
 namespace {
 
+// A property a merged draw can't take from a block: _Flip (the merged vertices are flipped on the CPU and drawn with
+// _Flip = 1) and Unity's built-in uniforms (unity_*: transforms and the like, per draw).
+bool block_prop_breaks_batch(int32_t id) {
+    static std::unordered_map<int32_t, bool> known;
+    auto it = known.find(id);
+    if (it != known.end()) return it->second;
+    const std::string& n = property_name(id);
+    const bool breaks = n == "_Flip" || n.rfind("unity_", 0) == 0;
+    known.emplace(id, breaks);
+    return breaks;
+}
+
+bool block_batchable(const PropertySheet& pb) {
+    for (const auto& kv : pb.all())
+        if (block_prop_breaks_batch(kv.first)) return false;
+    return true;
+}
+
+bool prop_values_equal(const PropValue& a, const PropValue& b) {
+    if (a.type() != b.type()) return false;
+    switch (a.type()) {
+        case PropValue::Type::Texture: {
+            if (a.texture() != b.texture()) return false;
+            float x[4], y[4];
+            a.copy_st(x);
+            b.copy_st(y);
+            return std::memcmp(x, y, sizeof x) == 0;
+        }
+        case PropValue::Type::Matrix: {
+            float x[16], y[16];
+            a.copy_matrix(x);
+            b.copy_matrix(y);
+            return std::memcmp(x, y, sizeof x) == 0;
+        }
+        case PropValue::Type::Array:
+            return a.array_size() == b.array_size() &&
+                   (a.array_size() == 0 || std::memcmp(a.array_data(), b.array_data(), a.array_size() * 4) == 0);
+        default: {
+            float x[4], y[4];
+            a.copy_vec4(x);
+            b.copy_vec4(y);
+            return std::memcmp(x, y, sizeof x) == 0;
+        }
+    }
+}
+
 SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, const Matrix4& world, bool allow_high_vertex,
-                                     Material* resolved_mat = nullptr, bool allow_masked = false) {
+                                     Material* resolved_mat = nullptr, bool allow_masked = false,
+                                     bool allow_pb = false) {
     SpriteBatchKey k;
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return k;
     if (!allow_masked && (sr->mask_interaction == 1 || sr->mask_interaction == 2)) return k;
@@ -1408,7 +1469,10 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, const Matrix4& wo
     if (!sp || sp->is_destroyed() || !sr->game_object || !sp->secondary_textures.empty()) return k;
     const bool high_vert = (sr->draw_mode == 0 && sp->positions.size() > kMaxSpriteBatchVertices);
     if (high_vert && !allow_high_vertex) return k;
-    if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return k;
+    const PropertySheet* pb = sr->property_block_if_any();
+    if (pb && pb->all().empty()) pb = nullptr;
+    // A sprite with a block is merged only on the dynamic path (the static batch cache keeps no block values).
+    if (pb && (!allow_pb || high_vert || !sprite_property_block_batch_enabled() || !block_batchable(*pb))) return k;
     // High-vertex static sprites require an exact axis-aligned matrix so CPU-baked positions are
     // bit-identical to single-draw GPU vertex transforms (no rotated FMA rounding drift on dense meshes).
     const bool ok_mat = (!high_vert && sprite_extended_batch_enabled()) ? is_cpu_affine_matrix(world)
@@ -1421,8 +1485,44 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, const Matrix4& wo
     k.main_tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
                                                               : static_cast<Texture*>(white_texture());
     k.alpha_tex = (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) ? sp->alpha_texture : nullptr;
+    k.pb = pb;
     k.ok = true;
     return k;
+}
+
+// Whether sprite `b` can join a merged draw that started with `a` (same material and textures) as far as their
+// property blocks go: neither has one, or both hold the same properties with the same values, except for the material's
+// vertex_props (`vp`), floats in every block, whose values may differ: `varies` is set when one does.
+bool blocks_mergeable(const SpriteBatchKey& a, const SpriteBatchKey& b, const VertexProps& vp, bool& varies) {
+    if (a.pb == b.pb) return true;
+    if (!a.pb || !b.pb) return false;
+    const auto& x = a.pb->all();
+    const auto& y = b.pb->all();
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i) {
+        if (x[i].first != y[i].first) return false;
+        if (prop_values_equal(x[i].second, y[i].second)) continue;
+        bool per_vertex = false;
+        for (uint8_t c = 0; c < vp.count; ++c)
+            if (vp.ids[c] == x[i].first) per_vertex = true;
+        if (!per_vertex || x[i].second.type() != PropValue::Type::Float || y[i].second.type() != PropValue::Type::Float)
+            return false;
+        varies = true;
+    }
+    return true;
+}
+
+// The material's vertex_props a run of blocks like `pb` can carry per vertex: all of them must be floats in the block
+// (the per-vertex program reads every one from the vertices). count 0 otherwise.
+VertexProps run_vertex_props(const Material* mat, const PropertySheet* pb) {
+    VertexProps vp;
+    if (!pb || !draw_plan_enabled()) return vp;
+    vp = material_vertex_props(mat);
+    for (uint8_t c = 0; c < vp.count; ++c) {
+        const PropValue* v = pb->find(vp.ids[c]);
+        if (!v || v->type() != PropValue::Type::Float) return VertexProps{};
+    }
+    return vp;
 }
 
 }  // namespace
@@ -1685,9 +1785,16 @@ bool append_sprite_to_pos_uv_batch(const SpriteRenderer* sr, const Matrix4& worl
                                               [](SpritePosUv&, const Color&) {});
 }
 
+// A merged draw's per-vertex property values (material_vertex_props): four floats a vertex, TEXCOORD7.
+struct VertexPropsStream {
+    gfx::Buffer* vb = nullptr;
+    uint32_t off = 0;
+};
+
 bool submit_sprite_batch_buffers(const SpriteBatchKey& key, SpriteBatchVertexLayout layout, const Color& uniform_color,
                                  gfx::Buffer* vb, uint32_t vb_off, gfx::Buffer* ib, uint32_t ib_off,
-                                 uint32_t index_count, const StencilOverride* stencil_ovr = nullptr) {
+                                 uint32_t index_count, const StencilOverride* stencil_ovr = nullptr,
+                                 const VertexPropsStream* vprops = nullptr) {
     if (!vb || !ib || index_count == 0) return false;
     static const gfx::VertexAttrib kWhiteAttribs[2] = {
         {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
@@ -1731,44 +1838,71 @@ bool submit_sprite_batch_buffers(const SpriteBatchKey& key, SpriteBatchVertexLay
         call.attrib_count = 3;
     }
 
+    gfx::VertexAttrib with_props[4];
+    if (vprops) {
+        if (!vprops->vb || call.stream_count >= 16) return false;
+        for (int a = 0; a < call.attrib_count; ++a) with_props[a] = call.attribs[a];
+        with_props[call.attrib_count] = {gfx::Semantic::TexCoord, uint8_t(kVertexPropsTexcoord),
+                                         gfx::AttribFormat::Float32, 4, uint8_t(call.stream_count), 0};
+        call.streams[call.stream_count] = {vprops->vb, 4 * sizeof(float), vprops->off};
+        call.stream_count++;
+        call.attribs = with_props;
+        call.attrib_count++;
+    }
+
     const bool has_stencil = stencil_ovr && stencil_ovr->stencil.enabled;
     if (has_stencil) set_stencil_override(stencil_ovr);
-    if (!key.alpha_tex) {
+    if (!key.alpha_tex && !key.pb) {
         submit_plain_sprite_draw(key.mat, key.main_tex, Matrix4::identity(), call, true);
     } else {
-        submit_sprite_draw_with_overrides(key.mat, key.main_tex, key.alpha_tex, nullptr, 0, nullptr,
-                                          Matrix4::identity(), call, true);
+        // The run's blocks hold the same values but for the vertex_props, which the vertices carry: the first
+        // sprite's block gives the uniforms.
+        submit_sprite_draw_with_overrides(key.mat, key.main_tex, key.alpha_tex, nullptr, 0, key.pb,
+                                          Matrix4::identity(), call, true, vprops != nullptr);
     }
     if (has_stencil) set_stencil_override(nullptr);
     return true;
 }
 
-void submit_sprite_batch(const SpriteBatchKey& key, const std::vector<SpriteBatchVert>& verts,
-                         const std::vector<uint16_t>& idx, const StencilOverride* stencil_ovr = nullptr) {
-    if (verts.empty() || idx.empty()) return;
-    gfx::Buffer* vb = nullptr;
-    gfx::Buffer* ib = nullptr;
-    uint32_t vb_off = 0, ib_off = 0;
-    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpriteBatchVert), vb, vb_off) ||
-        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off)) {
-        return;
-    }
-    submit_sprite_batch_buffers(key, SpriteBatchVertexLayout::PerVertColor, {1, 1, 1, 1}, vb, vb_off, ib, ib_off,
-                                uint32_t(idx.size()), stencil_ovr);
+bool upload_vertex_props(const std::vector<float>& values, VertexPropsStream& out) {
+    return !values.empty() &&
+           upload_transient_bytes(gfx::BufferKind::Vertex, values.data(), values.size() * sizeof(float), out.vb, out.off);
 }
 
-void submit_sprite_pos_uv_batch(const SpriteBatchKey& key, SpriteBatchVertexLayout layout, const Color& uniform_color,
-                                const std::vector<SpritePosUv>& verts, const std::vector<uint16_t>& idx,
-                                const StencilOverride* stencil_ovr = nullptr) {
-    if (verts.empty() || idx.empty()) return;
+// `vprops`: four floats a vertex (null: the run carries no values per vertex). False when nothing was drawn.
+bool submit_sprite_batch(const SpriteBatchKey& key, const std::vector<SpriteBatchVert>& verts,
+                         const std::vector<uint16_t>& idx, const StencilOverride* stencil_ovr = nullptr,
+                         const std::vector<float>* vprops = nullptr) {
+    if (verts.empty() || idx.empty()) return false;
     gfx::Buffer* vb = nullptr;
     gfx::Buffer* ib = nullptr;
     uint32_t vb_off = 0, ib_off = 0;
-    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpritePosUv), vb, vb_off) ||
-        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off)) {
-        return;
+    VertexPropsStream vp;
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpriteBatchVert), vb, vb_off) ||
+        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off) ||
+        (vprops && !upload_vertex_props(*vprops, vp))) {
+        return false;
     }
-    submit_sprite_batch_buffers(key, layout, uniform_color, vb, vb_off, ib, ib_off, uint32_t(idx.size()), stencil_ovr);
+    return submit_sprite_batch_buffers(key, SpriteBatchVertexLayout::PerVertColor, {1, 1, 1, 1}, vb, vb_off, ib, ib_off,
+                                       uint32_t(idx.size()), stencil_ovr, vprops ? &vp : nullptr);
+}
+
+bool submit_sprite_pos_uv_batch(const SpriteBatchKey& key, SpriteBatchVertexLayout layout, const Color& uniform_color,
+                                const std::vector<SpritePosUv>& verts, const std::vector<uint16_t>& idx,
+                                const StencilOverride* stencil_ovr = nullptr,
+                                const std::vector<float>* vprops = nullptr) {
+    if (verts.empty() || idx.empty()) return false;
+    gfx::Buffer* vb = nullptr;
+    gfx::Buffer* ib = nullptr;
+    uint32_t vb_off = 0, ib_off = 0;
+    VertexPropsStream vp;
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(SpritePosUv), vb, vb_off) ||
+        !upload_transient_bytes(gfx::BufferKind::Index, idx.data(), idx.size() * sizeof(uint16_t), ib, ib_off) ||
+        (vprops && !upload_vertex_props(*vprops, vp))) {
+        return false;
+    }
+    return submit_sprite_batch_buffers(key, layout, uniform_color, vb, vb_off, ib, ib_off, uint32_t(idx.size()),
+                                       stencil_ovr, vprops ? &vp : nullptr);
 }
 
 // Persistent GPU cache for consecutive static SpriteRenderer runs (including axis-aligned high-vertex runs
@@ -2572,8 +2706,9 @@ struct SceneDraw {
     size_t pf_obj = 0, pf_ref = 0;
 
     SpriteBatchVertexLayout classify_run_layout(size_t lo, size_t hi, Color& out_color);
+    // `vp`: the run's blocks differ in these vertex_props, carried per vertex (null: the blocks, if any, are equal).
     void draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t lo, size_t hi,
-                                 const StencilOverride* stencil_ovr);
+                                 const StencilOverride* stencil_ovr, const VertexProps* vp = nullptr);
     // Draws sprites [i, end) from their cached static batch when it is promoted, promoting it once it held still;
     // false when the caller draws them (dynamic batching).
     bool draw_static_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t i, size_t end,
@@ -2608,7 +2743,17 @@ SpriteBatchVertexLayout SceneDraw::classify_run_layout(size_t lo, size_t hi, Col
 }
 
 void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t xform_order[3], size_t lo, size_t hi,
-                                        const StencilOverride* stencil_ovr) {
+                                        const StencilOverride* stencil_ovr, const VertexProps* vp) {
+    static std::vector<float> batch_props;
+    // Each sprite's vertex_props values on each of its vertices (four floats a vertex, unused ones 0).
+    auto add_props = [&](size_t r, size_t vertices) {
+        const PropertySheet* pb = static_cast<SpriteRenderer*>(list[r].obj)->property_block_if_any();
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint8_t c = 0; c < vp->count; ++c) v[c] = pb->find(vp->ids[c])->as_float();
+        const size_t at = batch_props.size();
+        batch_props.resize(at + vertices * 4);
+        for (size_t k = 0; k < vertices; ++k) std::memcpy(&batch_props[at + k * 4], v, sizeof v);
+    };
     for (size_t p = lo; p < hi;) {
         auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
         if (srp->draw_mode == 0 && srp->sprite->positions.size() > kMaxSpriteBatchVertices) {
@@ -2630,18 +2775,22 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
         Color uniform_col{1, 1, 1, 1};
         const SpriteBatchVertexLayout layout = classify_run_layout(p, sub_end, uniform_col);
         size_t built_end = p;
+        batch_props.clear();
         if (layout != SpriteBatchVertexLayout::PerVertColor) {
             batch_pos_uv.clear();
             batch_idx.clear();
             while (built_end < sub_end) {
                 auto* srn = static_cast<SpriteRenderer*>(list[built_end].obj);
+                const size_t before = batch_pos_uv.size();
                 if (!append_sprite_to_pos_uv_batch(srn, tcache.world_at(list[built_end].world_idx), xform_order,
                                                    kMaxSpriteBatchVertices, batch_pos_uv, batch_idx))
                     break;
+                if (vp) add_props(built_end, batch_pos_uv.size() - before);
                 ++built_end;
             }
             if (built_end > p + 1) {
-                submit_sprite_pos_uv_batch(k0, layout, uniform_col, batch_pos_uv, batch_idx, stencil_ovr);
+                submit_sprite_pos_uv_batch(k0, layout, uniform_col, batch_pos_uv, batch_idx, stencil_ovr,
+                                           vp ? &batch_props : nullptr);
                 p = built_end;
                 continue;
             }
@@ -2650,13 +2799,15 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
             batch_idx.clear();
             while (built_end < sub_end) {
                 auto* srn = static_cast<SpriteRenderer*>(list[built_end].obj);
+                const size_t before = batch_verts.size();
                 if (!append_sprite_to_interleaved_batch(srn, tcache.world_at(list[built_end].world_idx), xform_order,
                                                         kMaxSpriteBatchVertices, batch_verts, batch_idx))
                     break;
+                if (vp) add_props(built_end, batch_verts.size() - before);
                 ++built_end;
             }
             if (built_end > p + 1) {
-                submit_sprite_batch(k0, batch_verts, batch_idx, stencil_ovr);
+                submit_sprite_batch(k0, batch_verts, batch_idx, stencil_ovr, vp ? &batch_props : nullptr);
                 p = built_end;
                 continue;
             }
@@ -2998,12 +3149,15 @@ void SceneDraw::draw_sprite_item(size_t& i) {
             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
                                                    xform_order)) {
             const SpriteBatchKey k0 = sprite_batch_key_impl(sr0, tcache.world_at(d.world_idx),
-                                                            allow_static_batch, mat0, true);
+                                                            allow_static_batch, mat0, true, true);
             if (k0.ok) {
                 const SpriteBatchKey k1 = sprite_batch_key_impl(
-                    sr1, tcache.world_at(list[i + 1].world_idx), allow_static_batch, mat1, true);
+                    sr1, tcache.world_at(list[i + 1].world_idx), allow_static_batch, mat1, true, true);
+                // Blocks: the same values, or values that differ only in the vertex_props the vertices carry.
+                const VertexProps vp = k0.pb ? run_vertex_props(k0.mat, k0.pb) : VertexProps{};
+                bool pb_varies = false;
                 if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex &&
-                    k1.alpha_tex == k0.alpha_tex) {
+                    k1.alpha_tex == k0.alpha_tex && blocks_mergeable(k0, k1, vp, pb_varies)) {
                     // Scan maximal consecutive compatible run (capping total simple vertices at 65535,
                     // and chunking static-eligible runs below geometry_pool::kDedicated so promoted
                     // high-vertex runs share pooled GPU pages instead of allocating dedicated buffers).
@@ -3039,8 +3193,9 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             if (matn != k0.mat) break;
                             const SpriteBatchKey kn = sprite_batch_key_impl(
                                 sr, tcache.world_at(list[end].world_idx), allow_static_batch, matn,
-                                true);
-                            if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex)
+                                true, true);
+                            if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex ||
+                                !blocks_mergeable(k0, kn, vp, pb_varies))
                                 break;
                             const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
                             const size_t si = (sr->draw_mode == 0) ? sr->sprite->indices.size() : 0;
@@ -3065,13 +3220,15 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                         }
 
                         bool handled = false;
-                        if (allow_static_batch && run_verts <= 65535u) {
+                        // Runs with blocks stay dynamic: the static cache keys members, not block values.
+                        if (allow_static_batch && run_verts <= 65535u && !k0.pb) {
                             handled = draw_static_sprite_run(k0, xform_order, i, end, run_non_simple,
                                                              run_has_high_vert, stencil_ovr);
                         }
 
                         if (!handled) {
-                            draw_dynamic_sprite_run(k0, xform_order, i, end, stencil_ovr);
+                            draw_dynamic_sprite_run(k0, xform_order, i, end, stencil_ovr,
+                                                    pb_varies ? &vp : nullptr);
                         }
                         i = end - 1;
                         return;

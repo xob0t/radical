@@ -367,10 +367,18 @@ struct SpriteBatchKey {
     Material* mat = nullptr;
     Texture* main_tex = nullptr;
     Texture* alpha_tex = nullptr;
+    // The sprite's MaterialPropertyBlock when it has values (the scene draw's runs only; sprite_batch_key refuses
+    // sprites with one).
+    const PropertySheet* pb = nullptr;
     bool ok = false;
 };
 bool sprite_extended_batch_enabled();
 void set_sprite_extended_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
+// Whether the scene draw merges neighbouring sprites with MaterialPropertyBlocks: blocks with the same values, and
+// blocks that differ only in the values of the material's vertex_props (one value per sprite on its vertices, where
+// the device has the vertex program for it). RADICAL_SPRITE_BATCH_PROPERTY_BLOCKS=0 turns it off (A/B).
+bool sprite_property_block_batch_enabled();
+void set_sprite_property_block_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
 bool sprite_static_batch_enabled();
 void set_sprite_static_batch_for_test(int mode);  // -1: env default, 0: off, 1: on
 void clear_static_sprite_batches();

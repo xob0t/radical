@@ -1439,6 +1439,9 @@ Material::PassCache* resolve_material_pass_cache(const Material* mat, const Shad
         pc.lit_base = false;
         pc.light_reads = 0;
         pc.vs_channel_mask = 0xffffu;
+        pc.vertex_props_checked = false;
+        pc.vertex_props_count = 0;
+        pc.vertex_props_vs = nullptr;
         pc.plan_direct.reset();
         pc.plan_sprite.reset();
         pc.plan_particle.reset();
@@ -1575,6 +1578,29 @@ bool material_allows_geometry_batching(const Material* mat, const std::vector<st
         ++drawn_passes;
     }
     return drawn_passes == 1;
+}
+
+VertexProps material_vertex_props(const Material* mat) {
+    VertexProps out;
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return out;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return out;
+    Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, true, false);
+    // A lit pass draws through its LitPasses entries, whose caches don't carry the program.
+    if (!pc || !pc->valid_single_pass || pc->lit_base || !pc->vs || !pc->ps || !pc->programs.vs) return out;
+    if (!pc->vertex_props_checked) {
+        pc->vertex_props_checked = true;
+        const CgProgram* cg = pair_cg_program(*pc->vs, *pc->ps);
+        if (gfx::Program* vs = vertex_props_program(*pc->vs, cg)) {
+            pc->vertex_props_vs = vs;
+            pc->vertex_props_count = uint8_t(std::min<size_t>(cg->vertex_props.size(), 4));
+            for (size_t i = 0; i < pc->vertex_props_count; ++i) pc->vertex_props_ids[i] = property_id(cg->vertex_props[i]);
+        }
+    }
+    out.count = pc->vertex_props_count;
+    for (size_t i = 0; i < out.count; ++i) out.ids[i] = pc->vertex_props_ids[i];
+    return out;
 }
 
 uint16_t material_vs_channel_mask(const Material* mat, const std::vector<std::string>* extra_keywords,
@@ -1917,12 +1943,12 @@ struct Material::PassDrawPlan {
 
 void Material::PassDrawPlanDeleter::operator()(Material::PassDrawPlan* p) const { delete p; }
 
-namespace {
-
 bool draw_plan_enabled() {
     static const bool on = env_switch("RADICAL_DRAW_PLAN", true);
     return on;
 }
+
+namespace {
 
 struct PlainSpriteIds {
     int32_t main_tex;
@@ -2563,7 +2589,8 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                                                   const ShaderPass& pass, Material::PassCache& pc, Texture* main_tex,
                                                   Texture* alpha_tex, const SpriteSecondaryTexRef* sec_tex,
                                                   size_t sec_count, const PropertySheet* mpb, const Matrix4& world,
-                                                  const gfx::DrawCall& call, bool world_is_identity) {
+                                                  const gfx::DrawCall& call, bool world_is_identity,
+                                                  bool vertex_props = false) {
     const CamEnv* cam_ptr = nullptr;
     Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
         material, sd, pass, pc, DrawPlanKind::PlainSprite, world, world_is_identity, cam_ptr);
@@ -2636,7 +2663,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
         if (plan.reads_state_prop(pid)) any_state_ovr = true;
     }
 
-    if (ovr_count == 0) {
+    if (ovr_count == 0 && !vertex_props) {
         submit_pass_draw_plan_body(dev, material, sd, pc, plan, cam, main_tex, call);
         return;
     }
@@ -2825,7 +2852,9 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                plan.textures.size(), plan.vs_smp_count, plan.inline_samplers.size());
 
     static gfx::DrawCall geometry;
-    geometry.vs = pc.programs.vs;
+    // Merged sprites with properties per vertex: the vertex program that reads them from TEXCOORD7 (the caller
+    // checked material_vertex_props, which set it).
+    geometry.vs = vertex_props && pc.vertex_props_vs ? pc.vertex_props_vs : pc.programs.vs;
     geometry.ps = pc.programs.ps;
     if (any_state_ovr) {
         static PropertySheet state_ovr_sheet;
@@ -3073,7 +3102,7 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
 bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Texture* alpha_tex,
                                        const SpriteSecondaryTexRef* sec_tex, size_t sec_count,
                                        const PropertySheet* mpb, const Matrix4& world, const gfx::DrawCall& call,
-                                       bool world_is_identity) {
+                                       bool world_is_identity, bool vertex_props) {
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -3097,11 +3126,13 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
             if (pc->programs.vs && pc->programs.ps) {
                 execute_pass_draw_plan_with_sprite_overrides(dev, material, sd, sub->passes[size_t(pc->single_pass_index)],
                                                              *pc, main_tex, alpha_tex, sec_tex, sec_count, mpb, world,
-                                                             call, world_is_identity);
+                                                             call, world_is_identity, vertex_props && !pc->lit_base);
             }
             return true;
         }
     }
+    // Properties per vertex need the draw plan (the batcher checks draw_plan_enabled before merging such sprites).
+    if (vertex_props) return false;
     static PropertySheet fallback_overrides;
     build_sprite_override_sheet(fallback_overrides, main_tex, alpha_tex, sec_tex, sec_count, mpb);
     const bool ok = submit_draw_call(material, &fallback_overrides, nullptr, world, true, call);
