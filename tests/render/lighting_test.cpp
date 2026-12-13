@@ -553,6 +553,70 @@ int main() {
         set_pixel_light_count(saved_plc);
     }
 
+    // Keep every potentially lit sample of a rotating cone, including a flipped offset viewport.
+    {
+        Sprite sp;
+        sp.positions = {{-12, -6, 0}, {12, -6, 0}, {12, 6, 0}, {-12, 6, 0}};
+        SpriteRenderer sr;
+        sr.sprite = &sp;
+        sr.flip_x = true;
+        const auto world = Matrix4::trs({0, 0, -5}, {0, 0, 0, 1}, {1, 1, 1});
+        const Matrix4 proj = Matrix4::ortho(-10, 10, -5, 5, 0.1f, 100);
+        const gfx::Viewport v{40, 32, 800, 400};
+        SpriteSpotPlane plane{};
+        for (bool rt : {false, true}) {
+            expect(sprite_spot_plane(sr, world, gpu_projection(proj, rt), v, 960, 544, plane),
+                   "sprite plane: ordinary orthographic projection");
+            bool contains = true;
+            int clipped = 0, samples = 0;
+            for (int step = -6; step <= 6; step++) {
+                const float a = step * 0.08f;
+                const Matrix4 local = Matrix4::trs({1, 2, -8}, {0, std::sin(a), 0, std::cos(a)}, {1, 1, 1});
+                const Matrix4 spot = spot_world_to_light(local.inverse(), 50, 52);
+                LightBlock light;
+                std::memcpy(light.world_to_light, spot.m, sizeof spot.m);
+                const auto sc = sprite_spot_scissor(plane, light);
+                if (sc.kind == LightScissorKind::Full) continue;
+                if (sc.kind == LightScissorKind::Clipped) clipped++;
+                for (int y = 0; y < v.height; y += 3)
+                    for (int x = 0; x < v.width; x += 3) {
+                        auto q = spot.point({(x + 0.5f) / 40 - 10, (rt ? 1 : -1) * ((y + 0.5f) / 40 - 5), -5});
+                        const float z = std::max(q.z, 1e-4f);
+                        if (q.z <= 0 || 4 * (q.x * q.x + q.y * q.y) >= z * z) continue;
+                        samples++;
+                        const auto& r = sc.rect;
+                        contains &= sc.kind == LightScissorKind::Clipped && x + v.x >= r.x && y + v.y >= r.y &&
+                                    x + v.x < r.x + r.width && y + v.y < r.y + r.height;
+                    }
+            }
+            expect(contains && clipped >= 6 && samples > 500, "sprite plane: clipped spot contains all lit samples");
+        }
+        LightBlock light;
+        const Matrix4 outside = spot_world_to_light(Matrix4::trs({-20, 0, 8}, {0, 0, 0, 1}, {1, 1, 1}), 50, 30);
+        std::memcpy(light.world_to_light, outside.m, sizeof outside.m);
+        expect(sprite_spot_scissor(plane, light).kind == LightScissorKind::Empty, "sprite plane: cone misses");
+        light.world_to_light[1] = std::numeric_limits<float>::infinity();
+        expect(sprite_spot_scissor(plane, light).kind == LightScissorKind::Full, "sprite plane: invalid light");
+        const Matrix4 broad = spot_world_to_light(Matrix4::trs({0, 0, 35}, {0, 0, 0, 1}, {1, 1, 1}), 50, 90);
+        std::memcpy(light.world_to_light, broad.m, sizeof broad.m);
+        expect(sprite_spot_scissor(plane, light).kind == LightScissorKind::Full, "sprite plane: broad cone");
+        auto rejected = [&](const Matrix4& w, const Matrix4& p) {
+            return !sprite_spot_plane(sr, w, gpu_projection(p, false), v, 960, 544, plane);
+        };
+        Matrix4 invalid = world;
+        invalid.m[0] = std::numeric_limits<float>::quiet_NaN();
+        Matrix4 oblique = proj;
+        oblique.m[2] = 0.01f;
+        expect(rejected(invalid, proj) && rejected(world, oblique) &&
+                   rejected(world, Matrix4::perspective(60, 2, 1, 100)) && rejected(Matrix4::identity(), proj),
+               "sprite plane: invalid, oblique, perspective or behind near");
+        Matrix4 tilted = world;
+        tilted.m[2] = 0.1f;
+        expect(rejected(tilted, proj), "sprite plane: tilted transform");
+        sp.positions[1].z = 0.01f;
+        expect(rejected(world, proj), "sprite plane: non-planar geometry keeps original pass");
+    }
+
     // RADICAL_SPRITE_ONEPASS_LIGHTS test hook.
     {
         set_sprite_onepass_lights_for_test(1);
@@ -569,6 +633,8 @@ int main() {
         };
         struct CountingDev final : gfx::Device {
             int draw_calls = 0;
+            gfx::PipelineState states[3]{};
+            gfx::Program* programs[3]{};
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
                 auto t = std::make_unique<gfx::Texture>();
                 t->desc = d;
@@ -612,7 +678,13 @@ int main() {
             void set_constants(gfx::Stage, int, const void*, size_t) override {}
             void set_texture(gfx::Stage, int, gfx::Texture*) override {}
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
-            void draw(const gfx::DrawCall&) override { ++draw_calls; }
+            void draw(const gfx::DrawCall& c) override {
+                if (draw_calls < 3) {
+                    states[draw_calls] = c.state;
+                    programs[draw_calls] = c.ps;
+                }
+                ++draw_calls;
+            }
             void backbuffer_size(int& w, int& h) const override { w = 960; h = 544; }
             void resize(int, int) override {}
             void present(int) override {}
@@ -860,6 +932,94 @@ int main() {
         render_camera_scene_components(cam, 5);
         expect(dev.draw_calls == 2,
                "draw_pass_lit: shader without VERTEXLIGHT_ON keeps ForwardAdd pass (1 base + 1 add)");
+
+        // A large plain sprite under a long-range spot. The volume covers the viewport but the cone
+        // intersects only a small part of its plane. Exercise the actual pass selection and blend masks.
+        set_active_target(nullptr);
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
+        pt->type = Light::Spot;
+        pt->spot_angle = 60;
+        pt->range = 80;
+        note_light_changed();
+        begin_camera_lighting();
+        auto& passes = sh_diff->data->subshaders[0].passes;
+        auto& add = passes[1];
+        add.state.dst.value = add.state.dst_alpha.value = 1;
+        add.state.zwrite.value = 0;
+        auto& vs = add.vs.variants[1];
+        auto& ps = add.ps.variants[1];
+        for (auto* v : {&passes[0].vs.variants[0], &vs}) {
+            v->layout.constants.push_back({"unity_ObjectToWorld"});
+            v->layout.constants.push_back({"unity_MatrixVP"});
+        }
+        vs.layout.constants.push_back({"unity_WorldToLight"});
+        passes[0].ps.variants[0].layout.textures.push_back({"_MainTex"});
+        ps.layout.textures.push_back({"_MainTex"});
+        t0->local_scale = {8, 5, 1};
+        t0->mark_transform_changed();
+        LightTarget target{sr0};
+        ScopedLightTarget active(&target);
+        gfx::DrawCall draw;
+        draw.index_count = 6;
+        auto run = [&]() {
+            mat_diff->pass_cache_.reset();
+            dev.draw_calls = 0;
+            submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0}, {0, 0, 0, 1}, {8, 5, 1}), draw);
+        };
+        auto original = [&]() {
+            run();
+            return dev.draw_calls == 2 && dev.programs[1] == ps.program.get() && !dev.states[1].scissor;
+        };
+        expect(original(), "sprite spot: disabled by default on PC");
+        set_sprite_spot_scissor_for_test(1);
+        run();
+        expect(dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] && dev.states[1].blend.write_mask == 1 &&
+                   dev.states[1].blend.dst_alpha == 1 && !dev.states[1].scissor && dev.programs[2] == ps.program.get() &&
+                   dev.states[2].blend.write_mask == 14 && dev.states[2].scissor,
+               "sprite spot: full additive alpha replay and scissored RGB");
+        add.state.col_mask.value = 12;
+        run();
+        expect(dev.draw_calls == 2 && dev.states[1].scissor && dev.states[1].blend.write_mask == 12,
+               "sprite spot: RGB-only subset needs no alpha replay");
+        add.state.col_mask.value = 15;
+        add.state.dst_alpha.value = 0;
+        expect(original(), "sprite spot: incompatible alpha");
+        add.state.dst_alpha.value = 1;
+        add.state.dst.value = 10;
+        expect(original(), "sprite spot: incompatible blend");
+        add.state.dst.value = 1;
+        add.state.zwrite.value = 1;
+        expect(original(), "sprite spot: depth writes");
+        add.state.zwrite.value = 0;
+        add.state.has_stencil = true;
+        add.state.stencil_op.pass.value = 2;
+        expect(original(), "sprite spot: stencil");
+        add.state.has_stencil = false;
+        ps.program->blend_override = true;
+        expect(original(), "sprite spot: program blend override");
+        ps.program->blend_override = false;
+        pt->cookie_id = cookie_tex->instance_id;
+        note_light_changed();
+        expect(original(), "sprite spot: custom cookie");
+        pt->cookie_id = 0;
+        note_light_changed();
+        vs.key.keywords.emplace_back("PIXELSNAP_ON");
+        expect(original(), "sprite spot: pixel snap");
+        vs.key.keywords.pop_back();
+        ps.key.keywords.emplace_back("ETC1_EXTERNAL_ALPHA");
+        expect(original(), "sprite spot: external alpha");
+        ps.key.keywords.pop_back();
+        vs.layout.constants.push_back({"_MainTex_ST"});
+        expect(original(), "sprite spot: different UV transforms");
+        vs.layout.constants.pop_back();
+        CgProgram port;
+        port.shader = vs.key.shader;
+        port.pass = 1;
+        port.game = true;
+        vs.cg = ps.cg = &port;
+        expect(original(), "sprite spot: same-name port override");
+        set_sprite_spot_scissor_for_test(-1);
 
         for (Object* o : std::vector<Object*>{sr0, t0, g0, sr1, t1, g1, pt, l_tr, l_go, cam, cam_tr, cam_go, sp, tex,
                                               cookie_tex, mat_diff, mat_novl, sh_diff, sh_novl})
