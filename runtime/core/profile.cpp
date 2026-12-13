@@ -1,4 +1,5 @@
 #include "core/profile.h"
+#include "core/mutex.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -36,7 +37,7 @@ uintptr_t g_main_stack_size = 0;
 namespace {
 
 std::atomic<Counter*> g_counters{nullptr};
-std::mutex g_names;  // counter() by name
+platform::Mutex g_names;  // counter() by name
 // The thread whose scopes are timed (set_main_thread): one thread, so the scope stack needs no
 // thread-local storage. Scopes on other threads time nothing.
 // Avoid thread_local on hot paths (MinGW and vitasdk emit slow __emutls_get_address calls).
@@ -147,7 +148,7 @@ void set_main_thread() {
 }
 
 Counter* counter(const char* name) {
-    std::lock_guard<std::mutex> lock(g_names);
+    std::lock_guard<platform::Mutex> lock(g_names);
     for (Counter* c = g_counters.load(); c; c = c->next)
         if (std::strcmp(c->name, name) == 0) return c;
     return new Counter(strdup(name));  // kept to the end, as every counter is

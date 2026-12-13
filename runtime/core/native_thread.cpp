@@ -1,5 +1,6 @@
 // Engine threads outside the garbage collector (native_thread.h).
 #include "core/native_thread.h"
+#include "core/mutex.h"
 #include "core/cond_var.h"
 
 #include <algorithm>
@@ -150,21 +151,21 @@ WakeSignal::~WakeSignal() = default;
 
 void WakeSignal::notify() {
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<platform::Mutex> lock(mutex_);
         set_ = true;
     }
     cv_.notify_one();
 }
 
 bool WakeSignal::wait() {
-    std::unique_lock<std::mutex> lock(mutex_);
+    std::unique_lock<platform::Mutex> lock(mutex_);
     cv_.wait(lock, [this] { return set_; });
     set_ = false;
     return true;
 }
 
 bool WakeSignal::wait_for(double seconds) {
-    std::unique_lock<std::mutex> lock(mutex_);
+    std::unique_lock<platform::Mutex> lock(mutex_);
     if (seconds > 0)
         cv_.wait_for(lock, std::chrono::duration<double>(std::min(seconds, 3600.0)), [this] { return set_; });
     const bool was = set_;

@@ -12,6 +12,7 @@
 #include "audio/worker_log.h"
 #include "core/foreground_io.h"
 #include "core/log.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
@@ -568,7 +569,7 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
 bool Mixer::ensure_mem_worker() {
     if (config_.frame_driven) return false;
     if (mem_running_.load(std::memory_order_acquire)) return true;
-    std::lock_guard<std::mutex> lock(mem_start_mutex_);
+    std::lock_guard<platform::Mutex> lock(mem_start_mutex_);
     if (quit_.load() || mem_running_.load(std::memory_order_relaxed))
         return mem_running_.load(std::memory_order_relaxed);
     auto warn_once = [&] {
@@ -595,7 +596,7 @@ bool Mixer::ensure_mem_worker() {
 
 void Mixer::stop_workers() {
     {
-        std::lock_guard<std::mutex> lock(mem_start_mutex_);
+        std::lock_guard<platform::Mutex> lock(mem_start_mutex_);
         quit_.store(true);
     }
     // A notify made before a worker waits is kept, so none can miss this one.
@@ -606,7 +607,7 @@ void Mixer::stop_workers() {
     streamer_.join();
     mem_worker_.join();
     {
-        std::lock_guard<std::mutex> lock(load_mutex_);
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
         for (const auto& clip : upgrade_queue_) clip->release_upgrade_claim();
         upgrade_queue_.clear();
     }
@@ -652,7 +653,7 @@ void Mixer::push(Command&& c) {
 }
 
 void Mixer::push_now(Command&& c) {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::lock_guard<platform::Mutex> lock(queue_mutex_);
     if (!pending_) {
         if (free_batches_) {
             pending_ = free_batches_;
@@ -708,7 +709,7 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority
     if (priority == LoadPriority::Urgent) {
         if (!clip->claim_load()) return;  // already queued urgently
         {
-            std::lock_guard<std::mutex> lock(load_mutex_);
+            std::lock_guard<platform::Mutex> lock(load_mutex_);
             preload_queue_.erase(
                 std::remove_if(preload_queue_.begin(), preload_queue_.end(),
                                [&clip](const std::weak_ptr<const ClipAudio>& w) {
@@ -723,7 +724,7 @@ void Mixer::load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority
     }
     if (clip->load_claimed() || !clip->claim_preload()) return;  // already queued urgently or for preload
     {
-        std::lock_guard<std::mutex> lock(load_mutex_);
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
         if (clip->load_claimed()) return;  // promoted concurrently
         preload_queue_.emplace_back(clip);
     }
@@ -734,7 +735,7 @@ void Mixer::upgrade_clip(const std::shared_ptr<const ClipAudio>& clip) {
     if (!clip || config_.frame_driven || !loader_running_ || !clip->needs_play_upgrade()) return;
     if (!clip->claim_upgrade()) return;
     {
-        std::lock_guard<std::mutex> lock(load_mutex_);
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
         upgrade_queue_.push_back(clip);
     }
     load_wake_.notify();
@@ -744,7 +745,7 @@ bool Mixer::prime_clip(const std::shared_ptr<const ClipAudio>& clip) {
     if (!clip || config_.frame_driven || !loader_running_ || clip->state() != ClipAudio::State::Pending) return false;
     if (!clip->claim_prime()) return false;
     {
-        std::lock_guard<std::mutex> lock(load_mutex_);
+        std::lock_guard<platform::Mutex> lock(load_mutex_);
         prime_queue_.push_back(Prime{clip->length(), prime_order_++, clip});
         std::push_heap(prime_queue_.begin(), prime_queue_.end(), [](const Prime& a, const Prime& b) {
             return a.length != b.length ? a.length > b.length : a.order > b.order;
@@ -756,7 +757,7 @@ bool Mixer::prime_clip(const std::shared_ptr<const ClipAudio>& clip) {
 }
 
 Mixer::PrimeStats Mixer::prime_stats() {
-    std::lock_guard<std::mutex> lock(load_mutex_);
+    std::lock_guard<platform::Mutex> lock(load_mutex_);
     return prime_stats_;
 }
 
@@ -795,7 +796,7 @@ void Mixer::collect() {
     Voice* dead = nullptr;
     CommandBatch* retired = nullptr;
     {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
+        std::lock_guard<platform::Mutex> lock(queue_mutex_);
         dead = graveyard_head_;
         graveyard_head_ = graveyard_tail_ = nullptr;
         retired = retired_head_;
@@ -823,7 +824,7 @@ void Mixer::collect() {
         retired = next;
     }
     if (recycle) {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
+        std::lock_guard<platform::Mutex> lock(queue_mutex_);
         while (recycle && free_batch_count_ < kMaxFreeBatches) {
             CommandBatch* b = recycle;
             recycle = b->next;
@@ -839,7 +840,7 @@ void Mixer::collect() {
     }
     std::vector<std::shared_ptr<Stream>> reports;
     {
-        std::lock_guard<std::mutex> lock(streams_mutex_);
+        std::lock_guard<platform::Mutex> lock(streams_mutex_);
         for (const auto& s : streams_)
             if (s->has_report()) reports.push_back(s);
         // With worker threads, each worker frees the streams it owns once nothing else holds them
@@ -873,7 +874,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         const Stream::Owner owner = (want_mem && ensure_mem_worker()) ? Stream::Owner::MemWorker : Stream::Owner::Streamer;
         auto s = std::make_shared<Stream>(clip, frame, loop, owner);
         {
-            std::lock_guard<std::mutex> lock(streams_mutex_);
+            std::lock_guard<platform::Mutex> lock(streams_mutex_);
             streams_.push_back(s);
             // Set cached_pending_ after inserting s under streams_mutex_ so streamer_main cannot consume the flag
             // and scan streams_ before s is visible.
@@ -915,7 +916,7 @@ std::shared_ptr<Stream> Mixer::open_stream(const std::shared_ptr<const ClipAudio
         open_hook_(o);
     }
     {
-        std::lock_guard<std::mutex> lock(streams_mutex_);
+        std::lock_guard<platform::Mutex> lock(streams_mutex_);
         streams_.push_back(s);
     }
     return s;
@@ -1640,7 +1641,7 @@ void Mixer::mix_block(float* out) {
     const int64_t now = clock_.load(std::memory_order_relaxed);
     CommandBatch* batch = nullptr;
     {
-        std::unique_lock<std::mutex> lock(queue_mutex_, std::defer_lock);
+        std::unique_lock<platform::Mutex> lock(queue_mutex_, std::defer_lock);
         if (config_.frame_driven) lock.lock();
         else (void)lock.try_lock();  // never wait on the main thread; take the queue next block instead
         if (lock.owns_lock()) {
@@ -1740,7 +1741,7 @@ void Mixer::mix_block(float* out) {
     }
     done_in_voices_ = 0;
     if (config_.frame_driven && (dead_head_ || done_head_)) {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
+        std::lock_guard<platform::Mutex> lock(queue_mutex_);
         flush_to_main_locked();
     }
 
@@ -2466,7 +2467,7 @@ void Mixer::mem_worker_main() {
         opening.clear();
         fills.clear();
         {
-            std::lock_guard<std::mutex> lock(streams_mutex_);
+            std::lock_guard<platform::Mutex> lock(streams_mutex_);
             take_unreferenced_locked(Stream::Owner::MemWorker, dead);
             for (const auto& s : streams_) {
                 if (s.use_count() <= 1 || s->released.load()) continue;
@@ -2482,7 +2483,7 @@ void Mixer::mem_worker_main() {
         if (!opening.empty() && has_mem_worker_open_hook_.load(std::memory_order_relaxed)) {
             std::function<void()> hook;
             {
-                std::lock_guard<std::mutex> lock(test_hook_mutex_);
+                std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
                 hook = mem_worker_open_hook_;
             }
             if (hook) hook();
@@ -2531,7 +2532,7 @@ void Mixer::streamer_main() {
         if (!has_streamer_scan_hook_.load(std::memory_order_relaxed)) return;
         std::function<void(bool)> hook;
         {
-            std::lock_guard<std::mutex> lock(test_hook_mutex_);
+            std::lock_guard<platform::Mutex> lock(test_hook_mutex_);
             hook = streamer_scan_hook_;
         }
         if (hook) hook(cached_scan);
@@ -2540,7 +2541,7 @@ void Mixer::streamer_main() {
         cached.clear();
         run_scan_hook(true);
         {
-            std::lock_guard<std::mutex> lock(streams_mutex_);
+            std::lock_guard<platform::Mutex> lock(streams_mutex_);
             for (const auto& s : streams_)
                 if (s.use_count() > 1 && !s->released.load() && !s->settled() && !s->cancelled.load() &&
                     s->owner() == Stream::Owner::Streamer && !s->needs_file() &&
@@ -2565,7 +2566,7 @@ void Mixer::streamer_main() {
         size_t done = open_cached();
         run_scan_hook(false);
         {
-            std::lock_guard<std::mutex> lock(streams_mutex_);
+            std::lock_guard<platform::Mutex> lock(streams_mutex_);
             take_unreferenced_locked(Stream::Owner::Streamer, dead);
             for (const auto& s : streams_) {
                 // Released (the mixer is done with it) or no longer referenced: freed by take_unreferenced_locked.
@@ -2668,7 +2669,7 @@ void Mixer::loader_main() {
         bool prime = false;
         bool upgrade = false;
         {
-            std::unique_lock<std::mutex> lock(load_mutex_);
+            std::unique_lock<platform::Mutex> lock(load_mutex_);
             // Waits on load_wake_ outside the lock; whatever a queue got meanwhile was notified and wakes it.
             const auto wait_for_wake = [&](double seconds) {
                 lock.unlock();
@@ -2731,7 +2732,7 @@ void Mixer::loader_main() {
         ClipAudio::ReadTimes t;
         const bool ok = clip->read(&t, give_way, prime ? prefill() : 0);
         if (prime) {
-            std::lock_guard<std::mutex> lock(load_mutex_);
+            std::lock_guard<platform::Mutex> lock(load_mutex_);
             if (t.no_room) {
                 prime_stats_.no_room++;
                 prime_stats_.no_room_reads += t.read;
@@ -2761,7 +2762,7 @@ void Mixer::loader_main() {
         bool wake_mem = false;
         bool wake_streamer = false;
         {
-            std::lock_guard<std::mutex> lock(streams_mutex_);
+            std::lock_guard<platform::Mutex> lock(streams_mutex_);
             for (const auto& s : streams_) {
                 if (s.use_count() <= 1 || s->released.load() || s->settled() || s->cancelled.load() ||
                     s->clip() != clip)

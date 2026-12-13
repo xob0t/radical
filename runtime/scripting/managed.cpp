@@ -14,6 +14,7 @@
 #include "core/profile.h"
 #include "scripting/icalls.h"
 #include "scripting/worker_log_queue.h"
+#include "core/mutex.h"
 
 namespace radical::managed {
 
@@ -30,12 +31,12 @@ size_t g_cached_ptr_offset = 0;
 ExceptionTable g_exceptions;
 // Any thread may record an exception (a managed callback on a worker, a finalizer): the table is changed under this
 // lock, on the slow path only. Exactly one caller sees a record as new, so each distinct exception is logged once.
-std::mutex g_exceptions_mutex;
+platform::Mutex g_exceptions_mutex;
 
 // Adds the exception under the lock; true for the caller that made the record, with its first phase.
 bool add_exception(const void* method, const std::string& method_name, const std::string& text, const std::string& trace,
                    const char* what, std::string* first_phase) {
-    std::lock_guard<std::mutex> lock(g_exceptions_mutex);
+    std::lock_guard<platform::Mutex> lock(g_exceptions_mutex);
     bool is_new = false;
     ExceptionRecord& rec = g_exceptions.add(method, method_name, text, trace, what ? what : "", icalls::current_phase(),
                                             &is_new);
@@ -135,10 +136,10 @@ AttrLookup engine_default_execution_order(Il2CppClass* klass, int32_t& order) {
 
 int32_t default_execution_order(Il2CppClass* klass) {
     if (!klass) return 0;
-    static std::mutex mu;
+    static platform::Mutex mu;
     static std::unordered_map<Il2CppClass*, int32_t> cache;
     {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<platform::Mutex> lock(mu);
         auto it = cache.find(klass);
         if (it != cache.end()) return it->second;
     }
@@ -165,7 +166,7 @@ int32_t default_execution_order(Il2CppClass* klass) {
                   class_full_name(klass).c_str());
         }
     }
-    std::lock_guard<std::mutex> lock(mu);
+    std::lock_guard<platform::Mutex> lock(mu);
     cache.emplace(klass, order);
     if (order != 0) RLOG("managed", "%s has [DefaultExecutionOrder(%d)]", class_full_name(klass).c_str(), order);
     return order;
@@ -444,7 +445,7 @@ constexpr uint32_t kKeepChunk = 503;
 constexpr uint32_t kKeepChunkWords = kKeepChunk + 1;
 constexpr uint32_t kKeepChunks = 16384;  // ~8.24 million wrappers; past that, a native object holds a strong handle
 std::atomic<Il2CppObject**> g_keep[kKeepChunks];
-std::mutex g_bind_mutex;
+platform::Mutex g_bind_mutex;
 // Under g_bind_mutex:
 uint32_t g_keep_made = 0;                          // slots handed out at least once (the table's high-water mark)
 uint32_t g_keep_limit = kKeepChunk * kKeepChunks;  // slots in use at most (set_wrapper_table_limit, for tests)
@@ -549,7 +550,7 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
         bool need_chunk = false;
         bool need_handle = false;
         {
-            std::lock_guard<std::mutex> lock(g_bind_mutex);
+            std::lock_guard<platform::Mutex> lock(g_bind_mutex);
             Il2CppObject* old_wrapper = bound_locked(native);
             if (only_if_unbound && old_wrapper) {
                 result = old_wrapper;
@@ -622,7 +623,7 @@ Il2CppObject* bind_impl(Object* native, Il2CppObject* wrapper, Il2CppClass* klas
             void* mem = il2cpp::il2cpp_gc_alloc_fixed(kKeepChunkWords * sizeof(Il2CppObject*));
             if (mem) {
                 std::memset(mem, 0, kKeepChunkWords * sizeof(Il2CppObject*));
-                std::lock_guard<std::mutex> lock(g_bind_mutex);
+                std::lock_guard<platform::Mutex> lock(g_bind_mutex);
                 g_spare_chunks.push_back(static_cast<Il2CppObject**>(mem));
             } else {
                 chunk_alloc_failed = true;
@@ -688,7 +689,7 @@ struct WeakProbe {
         }
         bool demoted = false;
         {
-            std::lock_guard<std::mutex> lock(g_bind_mutex);
+            std::lock_guard<platform::Mutex> lock(g_bind_mutex);
             if (bound_locked(native) == w) {
                 const bool was_full = held_by_handle(native);
                 if (const uint32_t slot = native->wrapper_slot.exchange(0, std::memory_order_acq_rel)) {
@@ -774,7 +775,7 @@ Il2CppObject* bound_wrapper(const Object* native) {
     }
     // Rare table-full fallback: read g_full_wrappers under g_bind_mutex rather than dereferencing wrapper_handle
     // lock-free with il2cpp_gchandle_get_target().
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
+    std::lock_guard<platform::Mutex> lock(g_bind_mutex);
     return bound_locked(native);
 }
 
@@ -814,7 +815,7 @@ intptr_t return_object(Object* native) {
         Il2CppObject* current = nullptr;
         bool committed = false;
         {
-            std::lock_guard<std::mutex> lock(g_bind_mutex);
+            std::lock_guard<platform::Mutex> lock(g_bind_mutex);
             existing = native->wrapper_handle.load(std::memory_order_relaxed);
             if (!existing) {
                 current = bound_locked(native);
@@ -842,7 +843,7 @@ void release_wrapper(Object* native) {
         return;
     std::vector<void*> to_free;
     {
-        std::lock_guard<std::mutex> lock(g_bind_mutex);
+        std::lock_guard<platform::Mutex> lock(g_bind_mutex);
         const bool was_full = held_by_handle(native);
         // As Unity does for a destroyed object: its wrapper no longer points at it, so `== null` holds and a later object
         // at the same address isn't reached through it.
@@ -870,12 +871,12 @@ void release_wrapper(Object* native) {
 }
 
 void set_wrapper_table_limit(uint32_t slots) {
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
+    std::lock_guard<platform::Mutex> lock(g_bind_mutex);
     g_keep_limit = std::min<uint32_t>(slots, kKeepChunk * kKeepChunks);
 }
 
 WrapperCounts wrapper_counts() {
-    std::lock_guard<std::mutex> lock(g_bind_mutex);
+    std::lock_guard<platform::Mutex> lock(g_bind_mutex);
     WrapperCounts c;
     c.kept = slots_in_use();
     c.slots = g_keep_made;

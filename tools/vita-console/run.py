@@ -2,7 +2,7 @@
 tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine probes).
 
     python -I tools/vita-console/run.py --host <ip> game --vpk <file> --out <dir> [--frames N] [--seconds S]
-        [--env RADICAL_NAME=value]... [--input <script>] [--system-language LANG | --no-system-language]
+        [--env RADICAL_NAME=value]... [--input <script>] [--calls <file>] [--system-language LANG | --no-system-language]
         [--clear-saves] [--real-saves] [--clear-real-saves] [--save-backup-dir <dir>] [--keep-cache]
         [--deploy auto|full|none] [--no-install] [--window FIRST-LAST] [--stall-ms 50]
         [--expect-build-id ID] [--expect-data-sha HEX] [--expect-shader-sha HEX] [--screen off|on]
@@ -1440,6 +1440,8 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         if a.input:
             c.put(a.input, f"{out}/input.txt")
             lines.append(f"env RADICAL_INPUT_SCRIPT={out}/input.txt")
+        if getattr(a, "calls", None):
+            c.put(a.calls, f"{out}/calls.txt")  # RADICAL_TEST_CALLS names it (run_game)
         lines.append(f"env RADICAL_RUN_ID={run_id}")
         c.put_bytes(("\n".join(lines) + "\n").encode(), f"{out}/run.txt")
         (dest / "run.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1462,6 +1464,8 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         remove_if_present(c, f"{out}/run.txt")
         if a.input:
             remove_if_present(c, f"{out}/input.txt")
+        if getattr(a, "calls", None):
+            remove_if_present(c, f"{out}/calls.txt")
         c.rest()  # the display off until the next run or button press (--screen off)
 
     if how == "aborted":
@@ -1473,7 +1477,7 @@ def _execute_game_once(c, meta, a, dest, pack_digest, deploy_info=None, verify_i
         return 1, "aborted", None
 
     t_fetch = time.monotonic()
-    fetch_folder(c, out, dest, skip=("shader-cache", "input.txt", "sandbox"))
+    fetch_folder(c, out, dest, skip=("shader-cache", "input.txt", "calls.txt", "sandbox"))
     log = dest / "radical.log"
     saves = saves_folder(log.read_text(encoding="utf-8", errors="replace")) if log.is_file() else None
     if saves and c.listing(saves) is not None:
@@ -1599,6 +1603,10 @@ def _validate_game_prereqs(c, meta, env_list, input_path=None):
 
 def run_game(c, a):
     meta = inspect_vpk(a.vpk)
+    if getattr(a, "calls", None):
+        if not Path(a.calls).is_file():
+            sys.exit(f"no test-calls file: {a.calls}")
+        a.env = list(a.env) + [f"RADICAL_TEST_CALLS=ux0:data/radical-game/{meta.title_id}/calls.txt"]
     resolve_save_mode(
         meta.title_id,
         list(meta.cfg_envs) + list(a.env),
@@ -2442,6 +2450,8 @@ def main(argv=None):
     g.add_argument("--frames", type=int)
     g.add_argument("--env", action="append", default=[])
     g.add_argument("--input")
+    g.add_argument("--calls", help="a RADICAL_TEST_CALLS file, put beside run.txt (needs a --vita-test-controls VPK; "
+                   "saves go to the harness's sandbox)")
     g.add_argument("--system-language", default=DEFAULT_SYSTEM_LANGUAGE,
                    help="pin Application.systemLanguage via RADICAL_SYSTEM_LANGUAGE (default: English; "
                         "pass 'none' or 'system' to use the console's own language)")

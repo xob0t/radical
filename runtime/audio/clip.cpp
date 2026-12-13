@@ -8,6 +8,7 @@
 
 #include "audio/worker_log.h"
 #include "core/log.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
@@ -75,7 +76,7 @@ struct PrimeMissEntry {
     int64_t frames = INT64_MAX;
 };
 struct PrimeMissTable {
-    std::mutex mutex;
+    platform::Mutex mutex;
     bool any_miss = false;
     PrimeMissEntry by_bpf[kMaxPcmBytesPerFrame + 1];
 };
@@ -154,7 +155,7 @@ void ClipAudio::set_read_ahead(size_t bytes, uint64_t budget, uint64_t prime_bud
     g_read_ahead_budget.store(int64_t(budget));
     g_prime_budget.store(int64_t(std::min(budget, prime_budget == kHalf ? budget / 2 : prime_budget)));
     PrimeMissTable& t = prime_miss_table();
-    std::lock_guard<std::mutex> lock(t.mutex);
+    std::lock_guard<platform::Mutex> lock(t.mutex);
     t.any_miss = false;
     for (PrimeMissEntry& e : t.by_bpf) e = PrimeMissEntry{};
 }
@@ -245,7 +246,7 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
                 const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
                 const int64_t missed_frames = s.samples > 0 ? std::min<int64_t>(s.samples, int64_t(prime_frames)) : 0;
                 PrimeMissTable& t = prime_miss_table();
-                std::lock_guard<std::mutex> lock(t.mutex);
+                std::lock_guard<platform::Mutex> lock(t.mutex);
                 t.any_miss = true;
                 if (bpf > 0 && missed_frames > 0) {
                     const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
@@ -388,7 +389,7 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
                 const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
                 const int64_t missed_frames = s.samples > 0 ? std::min<int64_t>(s.samples, int64_t(prime_frames)) : 0;
                 PrimeMissTable& t = prime_miss_table();
-                std::lock_guard<std::mutex> lock(t.mutex);
+                std::lock_guard<platform::Mutex> lock(t.mutex);
                 t.any_miss = true;
                 if (bpf > 0 && missed_frames > 0) {
                     const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
@@ -551,7 +552,7 @@ std::shared_ptr<ClipAudio> ClipAudio::deferred_sound(const std::string& name, co
 }
 
 bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_frames) const {
-    std::lock_guard<std::mutex> lock(read_mutex_);
+    std::lock_guard<platform::Mutex> lock(read_mutex_);
     if (state() != State::Pending) return ready();
     if (prime_frames > 0 && load_type_ == LoadType::Streaming) {
         const int64_t room = std::min(g_read_ahead_budget.load() - g_read_ahead_used.load(),
@@ -561,7 +562,7 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
         PrimeMissEntry miss;
         {
             PrimeMissTable& t = prime_miss_table();
-            std::lock_guard<std::mutex> tlock(t.mutex);
+            std::lock_guard<platform::Mutex> tlock(t.mutex);
             any_miss = t.any_miss;
             if (bpf > 0) miss = t.by_bpf[bpf];
         }
@@ -671,7 +672,7 @@ bool ClipAudio::needs_play_upgrade() const {
 
 bool ClipAudio::upgrade_read_ahead(const Yield& between_reads) const {
     constexpr double kUpgradeRetryBackoffSeconds = 0.1;
-    std::lock_guard<std::mutex> rlock(read_mutex_);
+    std::lock_guard<platform::Mutex> rlock(read_mutex_);
     struct ReleaseOnFailure {
         const ClipAudio* self;
         bool succeeded = false;
@@ -708,7 +709,7 @@ bool ClipAudio::upgrade_read_ahead(const Yield& between_reads) const {
     }
     std::shared_ptr<Bytes> cur;
     {
-        std::lock_guard<std::mutex> dlock(data_mutex_);
+        std::lock_guard<platform::Mutex> dlock(data_mutex_);
         cur = data_;
     }
     std::shared_ptr<HeadBytes> upgraded;
@@ -729,7 +730,7 @@ bool ClipAudio::upgrade_read_ahead(const Yield& between_reads) const {
     }
     std::shared_ptr<Bytes> old_data;
     {
-        std::lock_guard<std::mutex> dlock(data_mutex_);
+        std::lock_guard<platform::Mutex> dlock(data_mutex_);
         old_data = std::move(data_);
         data_ = std::move(upgraded);
         head_bytes_.store(want, std::memory_order_release);
@@ -758,7 +759,7 @@ std::unique_ptr<Decoder> ClipAudio::open(int64_t frame, bool* mixer_decodable_ou
     std::shared_ptr<Bytes> data;
     bool fully = false;
     {
-        std::lock_guard<std::mutex> lock(data_mutex_);
+        std::lock_guard<platform::Mutex> lock(data_mutex_);
         data = data_;
         fully = in_memory_ || fully_cached_.load(std::memory_order_acquire);
     }

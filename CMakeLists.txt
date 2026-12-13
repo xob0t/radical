@@ -268,11 +268,23 @@ if(WIN32)
 elseif(VITA)
   # 32-bit ARM icall thunks that carry the icall's index (no trace: trace.cpp reads Win64 registers).
   target_sources(radical_runtime PRIVATE runtime/core/platform_vita.cpp runtime/core/trophy_vita.cpp
+                 runtime/core/kernel_objects_vita.cpp
                  runtime/scripting/stubs_arm.cpp runtime/scripting/stubs_arm.S)
   if(RADICAL_VITA_LTO)
     # stubs_arm.S branches directly to radical_arm_stub_called / radical_arm_icall_entered.
-    set_source_files_properties(runtime/scripting/stubs_arm.cpp PROPERTIES COMPILE_OPTIONS -fno-lto)
+    # kernel_objects_vita.cpp defines --wrap symbols, which LTO objects don't take reliably.
+    set_source_files_properties(runtime/scripting/stubs_arm.cpp runtime/core/kernel_objects_vita.cpp
+                                PROPERTIES COMPILE_OPTIONS -fno-lto)
   endif()
+  # Every Vita link of the engine counts the kernel objects the process makes (core/kernel_objects.h).
+  set(_RADICAL_KERNEL_OBJECT_WRAPS)
+  foreach(fn sceKernelCreateSema sceKernelDeleteSema sceKernelCreateMutex sceKernelDeleteMutex
+             sceKernelCreateEventFlag sceKernelDeleteEventFlag pthread_mutex_init pthread_mutex_destroy
+             pthread_mutex_lock pthread_mutex_trylock pthread_mutex_timedlock pthread_mutex_unlock
+             pthread_cond_init pthread_cond_destroy sem_init sem_destroy)
+    list(APPEND _RADICAL_KERNEL_OBJECT_WRAPS "-Wl,--wrap=${fn}")
+  endforeach()
+  target_link_options(radical_runtime INTERFACE ${_RADICAL_KERNEL_OBJECT_WRAPS})
 elseif(RADICAL_LINUX_X64)
   # Linux x86-64: POSIX platform layer, PC trophy stub, and System V AMD64 icall thunks.
   target_sources(radical_runtime PRIVATE runtime/core/platform_posix.cpp runtime/core/trophy_win32.cpp
@@ -542,6 +554,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
     LIBS radical_native_thread)
   radical_add_test(wake_signal SOURCES tests/core/wake_signal_test.cpp LIBS radical_native_thread)
   radical_add_test(cond_var SOURCES tests/core/cond_var_test.cpp LIBS radical_native_thread)
+  radical_add_test(mutex SOURCES tests/core/mutex_test.cpp LIBS radical_native_thread)
   radical_add_test(ring_space SOURCES tests/core/ring_space_test.cpp runtime/render/ring_space.cpp)
   if(WIN32)
     radical_add_test(pc_unwind SOURCES tests/core/pc_unwind_test.cpp INCLUDES hosts)
@@ -768,6 +781,7 @@ radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTI
   if(RADICAL_TEST_PYTHON)
     add_test(NAME state_diff COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/player/state_diff_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
+    add_test(NAME vita_sync_primitives COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_sync_primitives_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME gate_tool COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/gate_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME scene_cuts_tool COMMAND ${RADICAL_TEST_PYTHON} -I -B ${CMAKE_SOURCE_DIR}/tools/scene-cuts/tests/test_scene_cuts.py)
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py

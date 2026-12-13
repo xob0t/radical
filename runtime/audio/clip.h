@@ -18,6 +18,7 @@
 
 #include "audio/decoder.h"
 #include "audio/fsb5.h"
+#include "core/mutex.h"
 
 namespace radical::audio {
 
@@ -174,12 +175,12 @@ private:
     mutable Codec original_codec_ = Codec::None;
     mutable std::shared_ptr<Bytes> data_;       // the sound's data range only (may be HeadBytes)
     mutable std::shared_ptr<Bytes> raw_slice_;  // underlying SliceBytes for streaming clips (upgrade_read_ahead)
-    mutable std::mutex data_mutex_;             // guards streaming data_ swap vs open()
+    mutable platform::Mutex data_mutex_;             // guards streaming data_ swap vs open()
     mutable bool in_memory_ = false;
     mutable std::atomic<uint64_t> head_bytes_{0};
     mutable std::atomic<bool> fully_cached_{false};
     mutable std::atomic<int> state_{int(State::Pending)};
-    mutable std::mutex read_mutex_;
+    mutable platform::Mutex read_mutex_;
     mutable std::atomic<bool> load_claimed_{false};
     mutable std::atomic<bool> preload_claimed_{false};
     mutable std::atomic<bool> prime_claimed_{false};

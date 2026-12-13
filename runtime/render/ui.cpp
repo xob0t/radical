@@ -26,6 +26,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
+#include "core/mutex.h"
 
 namespace radical::render {
 
@@ -250,7 +251,7 @@ bool live_active_canvas(Canvas* c) {
 // (modeled on animator.cpp's ActiveAnimatorTable). Keeps prepare_canvases(), sorted_overlay_canvases(),
 // and canvases_for_camera() O(active canvases) instead of scanning hundreds of inactive scene/pooled canvases.
 struct ActiveCanvasTable {
-    std::mutex mutex;
+    platform::Mutex mutex;
     std::vector<Canvas*> entries;
     std::shared_ptr<const std::vector<Canvas*>> sorted_cache = std::make_shared<std::vector<Canvas*>>();
     std::atomic<uint64_t> version{0};
@@ -286,12 +287,12 @@ struct ActiveCanvasTable {
     }
 
     void sync(Canvas* c, bool active) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         sync_locked(c, active);
     }
 
     void remove(Canvas* c) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         remove_locked(c);
     }
 
@@ -312,7 +313,7 @@ struct ActiveCanvasTable {
     }
 
     std::shared_ptr<const std::vector<Canvas*>> snapshot() {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         const uint64_t v = version.load(std::memory_order_relaxed);
         const uint64_t lg = layer_generation();
         const bool need_sort = (sorted_version != v);

@@ -66,6 +66,7 @@
 #include "core/cond_var.h"
 #include "core/native_thread.h"
 #include "render/texture_pack_file.h"
+#include "core/mutex.h"
 
 namespace radical::render::texture_pack {
 
@@ -204,7 +205,7 @@ public:
 
     private:
         Preloader& p_;
-        std::unique_lock<std::mutex> lk_;
+        std::unique_lock<platform::Mutex> lk_;
         bool notify_ = false;
     };
     // Whether a page is queued, being read or prepared; `serial` gets its trigger's serial.
@@ -362,7 +363,7 @@ private:
 
     const PackFolder& folder_;
     const size_t cap_;
-    mutable std::mutex mu_;
+    mutable platform::Mutex mu_;
     platform::CondVar work_cv_, done_cv_, io_cv_;
     Gate gate_;
     bool main_io_ = false;    // the main thread is reading (begin_main_io)

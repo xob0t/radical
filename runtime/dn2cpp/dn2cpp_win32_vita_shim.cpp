@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "win32_shim_logic.h"
+#include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
 
 #ifdef __vita__
 #include <psp2/io/dirent.h>
@@ -70,60 +71,60 @@ using namespace radical::win32shim;
 thread_local uint32_t g_last_error = 0;
 
 struct FdEntry {
-    std::mutex mu;
+    radical::platform::Mutex mu;
     bool writable = false;
     std::string path;
 
     explicit FdEntry(bool is_writable = false, std::string p = {}) : writable(is_writable), path(std::move(p)) {}
 };
 
-std::mutex g_fd_table_mu;
+radical::platform::Mutex g_fd_table_mu;
 std::unordered_map<int, std::shared_ptr<FdEntry>> g_fd_entries;
 
 // Leaf lock guarding g_stat_cache: never calls sceIo* or acquires any other lock while held.
-std::mutex g_stat_cache_mu;
+radical::platform::Mutex g_stat_cache_mu;
 StatCache g_stat_cache;
 
 uint64_t stat_cache_generation() {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return g_stat_cache.generation();
 }
 
 bool stat_cache_get(const std::string& path, CachedStat& out) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return g_stat_cache.get(path, out);
 }
 
 bool stat_cache_is_known_file(const std::string& path) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return g_stat_cache.is_known_file(path);
 }
 
 bool stat_cache_is_known_dir(const std::string& path) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return g_stat_cache.is_known_dir(path);
 }
 
 void stat_cache_put_stat(uint64_t expected_gen, const std::string& path, const CachedStat& st) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     g_stat_cache.put_stat_if_unchanged(expected_gen, path, st);
 }
 
 
 uint64_t stat_cache_invalidate(const std::string& path) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return g_stat_cache.invalidate(path);
 }
 
 uint64_t stat_cache_invalidate_two(const std::string& a, const std::string& b) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     g_stat_cache.invalidate(a);
     return g_stat_cache.invalidate(b);
 }
 
 uint64_t stat_cache_invalidate_many(const std::string& a, const std::string& b, const std::string& c = {},
                                     const std::string& d = {}) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     g_stat_cache.invalidate(a);
     g_stat_cache.invalidate(b);
     if (!c.empty()) g_stat_cache.invalidate(c);
@@ -132,19 +133,19 @@ uint64_t stat_cache_invalidate_many(const std::string& a, const std::string& b, 
 }
 
 uint64_t stat_cache_invalidate_tree(const std::string& dir) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return g_stat_cache.invalidate_tree(dir);
 }
 
 void stat_cache_commit_kind(uint64_t expected_gen, const std::string& path, CachedPathKind kind) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     g_stat_cache.commit_kind(expected_gen, path, kind);
 }
 
 void stat_cache_commit_move_or_replace(uint64_t expected_gen, const std::string& removed_src,
                                        const std::string& written_dst, const std::string& backup_dst = {},
                                        const std::string& aside_used = {}) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     const bool match = (expected_gen == g_stat_cache.generation());
     // Always invalidate all affected paths (source, target, backup, and any parked aside) on
     // completion, and only repopulate when the generation token still matches.
@@ -161,20 +162,20 @@ void stat_cache_commit_move_or_replace(uint64_t expected_gen, const std::string&
 
 std::shared_ptr<FdEntry> register_fd_entry(int fd, bool is_writable, std::string path) {
     auto e = std::make_shared<FdEntry>(is_writable, std::move(path));
-    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_fd_table_mu);
     g_fd_entries[fd] = e;
     return e;
 }
 
 std::shared_ptr<FdEntry> get_fd_entry(int fd) {
-    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_fd_table_mu);
     auto& e = g_fd_entries[fd];
     if (!e) e = std::make_shared<FdEntry>(false);
     return e;
 }
 
 void erase_fd_entry(int fd) {
-    std::lock_guard<std::mutex> lk(g_fd_table_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_fd_table_mu);
     g_fd_entries.erase(fd);
 }
 
@@ -316,32 +317,32 @@ struct DirEnumHandle {
 // Directory handles (CreateFileW with FILE_FLAG_BACKUP_SEMANTICS, NtCreateFile) live in their
 // own table; every fd-based API checks it first so a directory handle never reaches sceIo*.
 constexpr intptr_t kDirHandleBase = 0x7F000000;
-std::mutex g_dir_mu;
+radical::platform::Mutex g_dir_mu;
 std::unordered_map<intptr_t, std::shared_ptr<DirEnumHandle>> g_dir_handles;
 intptr_t g_next_dir_handle = 1;
 
 bool is_dir_handle(intptr_t h) {
-    std::lock_guard<std::mutex> lk(g_dir_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_dir_mu);
     return g_dir_handles.find(h) != g_dir_handles.end();
 }
 
 intptr_t alloc_dir_handle(std::string path) {
     auto d = std::make_shared<DirEnumHandle>();
     d->path = std::move(path);
-    std::lock_guard<std::mutex> lk(g_dir_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_dir_mu);
     intptr_t h = kDirHandleBase + (g_next_dir_handle++);
     g_dir_handles[h] = std::move(d);
     return h;
 }
 
 std::shared_ptr<DirEnumHandle> find_dir_handle(intptr_t h) {
-    std::lock_guard<std::mutex> lk(g_dir_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_dir_mu);
     auto it = g_dir_handles.find(h);
     return (it != g_dir_handles.end()) ? it->second : nullptr;
 }
 
 bool close_dir_handle(intptr_t h) {
-    std::lock_guard<std::mutex> lk(g_dir_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_dir_mu);
     return g_dir_handles.erase(h) > 0;
 }
 
@@ -356,13 +357,13 @@ void fill_dir_entry_times(DirEntry& de, const SceIoStat& st) {
 // ENOENT recovery in CreateFileW / GetFileAttributesExW so a recovery on one thread cannot restore
 // a parked `.radical-replace*` file while another thread is mid-replace. Leaf lock: only calls
 // sceIo* while held (never acquires g_fd_table_mu, g_dir_mu, g_find_mu, or fd_pool locks).
-std::mutex g_replace_mu;
+radical::platform::Mutex g_replace_mu;
 CleanReplaceDirTracker g_clean_dirs;  // guarded by g_replace_mu
 
 // Caller holds g_replace_mu (it guards the clean-folder tracker this marks).
 bool stat_cache_seed_listing(uint64_t expected_gen, const std::string& dir, const std::vector<DirEntry>& entries,
                              ws::DirListResult result) {
-    std::lock_guard<std::mutex> lk(g_stat_cache_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_stat_cache_mu);
     return ws::seed_from_listing(g_stat_cache, expected_gen, dir, entries, result, &g_clean_dirs);
 }
 // Monotonic seqlock counter around MoveFileExW / ReplaceFileW: odd while a replace is in flight,
@@ -490,7 +491,7 @@ bool try_seed_parent_dir_for_probe(const std::string& path) {
     const std::string parent = parent_dir(path);
     if (parent.empty() || normalize_dir_key(parent) == "ux0:/") return false;
     constexpr size_t kMaxProbeDirEntries = 64;
-    std::lock_guard<std::mutex> lk(g_replace_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
     CachedStat already;
     // A cached file or folder needs no listing; a cached miss in a folder not known clean of `.radical-replace*`
     // parking files is listed again, which recovers a parked file as a stat's ENOENT path would.
@@ -528,7 +529,7 @@ bool try_seed_parent_dir_for_probe(const std::string& path) {
 bool populate_dir_entries(const std::string& path, std::vector<DirEntry>& out, int* sce_rc = nullptr) {
     out.clear();
 #ifdef __vita__
-    std::lock_guard<std::mutex> lk(g_replace_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
     uint64_t gen = stat_cache_generation();
     ws::DirListResult listed = ws::DirListResult::Ok;
     if (!read_dir_entries_raw(path, out, sce_rc, &listed)) return false;
@@ -554,7 +555,7 @@ struct FindHandle {
     size_t cursor = 0;
 };
 
-std::mutex g_find_mu;
+radical::platform::Mutex g_find_mu;
 std::unordered_map<intptr_t, std::shared_ptr<FindHandle>> g_find_handles;
 intptr_t g_next_find_handle = 1;
 
@@ -578,7 +579,7 @@ void fill_win_find_data(WinFindData* dst, const DirEntry& de) {
     dst->file_name[n] = 0;
 }
 
-std::mutex g_rng_mu;
+radical::platform::Mutex g_rng_mu;
 uint64_t g_rng_state = 0x9E3779B97F4A7C15ULL;
 
 void fill_random_bytes(uint8_t* out, size_t len) {
@@ -596,7 +597,7 @@ void fill_random_bytes(uint8_t* out, size_t len) {
     }
     if (hw_ok) return;
 #endif
-    std::lock_guard<std::mutex> lk(g_rng_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_rng_mu);
 #ifdef __vita__
     g_rng_state ^= static_cast<uint64_t>(sceKernelGetProcessTimeWide()) * 0xBF58476D1CE4E5B9ULL;
 #endif
@@ -885,7 +886,7 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
         const bool replace_raced = ((seq_before & 1u) != 0) || (seq_before != seq_after);
         bool retry = false;
         {
-            std::lock_guard<std::mutex> lk(g_replace_mu);
+            std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
             const std::string parent = parent_dir(path);
             if (replace_raced || !g_clean_dirs.is_clean(parent)) {
                 WIN32_PROFILE_SCOPE(prof_rec, "win32io: CreateFileW.recover");
@@ -919,7 +920,7 @@ intptr_t CreateFileW(void* file_name, int32_t desired_access, int32_t share_mode
     if (want_w) {
         std::string dummy_base;
         if (ws::parse_replace_aside(path, dummy_base)) {
-            std::lock_guard<std::mutex> lk(g_replace_mu);
+            std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
             g_clean_dirs.invalidate(parent_dir(path));
         }
     }
@@ -951,7 +952,7 @@ int32_t CloseHandle(intptr_t handle) {
         return 0;
     }
     auto entry = get_fd_entry(fd);
-    std::lock_guard<std::mutex> lk(entry->mu);
+    std::lock_guard<radical::platform::Mutex> lk(entry->mu);
 #ifdef __vita__
     int rc = radical_io_close ? radical_io_close(fd, 1) : sceIoClose(fd);
     if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
@@ -977,7 +978,7 @@ int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_r
     }
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
-    std::lock_guard<std::mutex> lk(entry->mu);
+    std::lock_guard<radical::platform::Mutex> lk(entry->mu);
     int rc = 0;
     if (overlapped) {
         const auto* ov = static_cast<const WinOverlapped*>(overlapped);
@@ -1017,7 +1018,7 @@ int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_
     }
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
-    std::lock_guard<std::mutex> lk(entry->mu);
+    std::lock_guard<radical::platform::Mutex> lk(entry->mu);
     if (entry->writable && !entry->path.empty()) stat_cache_invalidate(entry->path);
     int rc = 0;
     if (overlapped) {
@@ -1057,7 +1058,7 @@ int32_t FlushFileBuffers(intptr_t handle) {
     if (fd < 0) return 0;
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
-    std::lock_guard<std::mutex> lk(entry->mu);
+    std::lock_guard<radical::platform::Mutex> lk(entry->mu);
     int rc = sceIoSyncByFd(fd, 0);
     if (rc < 0) {
         set_win_err(sce_err_to_win32(rc));
@@ -1079,7 +1080,7 @@ int32_t DeleteFileW(void* file_name) {
         return 0;
     }
 #ifdef __vita__
-    std::lock_guard<std::mutex> lk(g_replace_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
     VitaFs fs;
     const bool skip_aside_scan = g_clean_dirs.is_clean(parent_dir(path));
     const bool known_file = stat_cache_is_known_file(path);
@@ -1130,7 +1131,7 @@ int32_t GetFileInformationByHandleEx(intptr_t handle, int32_t info_class, void* 
     if (fd < 0) return 0;
 #ifdef __vita__
     auto entry = get_fd_entry(fd);
-    std::lock_guard<std::mutex> lk(entry->mu);
+    std::lock_guard<radical::platform::Mutex> lk(entry->mu);
     SceIoStat io_st{};
     int rc = sceIoGetstatByFd(fd, &io_st);
     if (rc < 0) {
@@ -1169,7 +1170,7 @@ int32_t SetFileInformationByHandle(intptr_t handle, int32_t info_class, void* in
             return 0;
         }
         auto entry = get_fd_entry(fd);
-        std::lock_guard<std::mutex> lk(entry->mu);
+        std::lock_guard<radical::platform::Mutex> lk(entry->mu);
         SceIoStat io_st{};
         io_st.st_size = static_cast<SceOff>(new_len);
         if (!entry->path.empty()) stat_cache_invalidate(entry->path);
@@ -1236,7 +1237,7 @@ int32_t CreateDirectoryW(void* path_name, void* sec_attrs) {
     }
     stat_cache_commit_kind(gen, path, CachedPathKind::Dir);
     {
-        std::lock_guard<std::mutex> lk(g_replace_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
         g_clean_dirs.mark_clean(path);
     }
     set_win_err(kErrSuccess);
@@ -1269,7 +1270,7 @@ int32_t RemoveDirectoryW(void* path_name) {
     }
     stat_cache_commit_kind(gen, path, CachedPathKind::Missing);
     {
-        std::lock_guard<std::mutex> lk(g_replace_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
         g_clean_dirs.invalidate(path);
     }
     set_win_err(kErrSuccess);
@@ -1323,7 +1324,7 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
         const bool replace_raced = ((seq_before & 1u) != 0) || (seq_before != seq_after);
         bool clean = false;
         if (!replace_raced) {
-            std::lock_guard<std::mutex> lk(g_replace_mu);
+            std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
             clean = g_clean_dirs.is_clean(parent_dir(path));
         }
         if (clean) {
@@ -1349,7 +1350,7 @@ int32_t GetFileAttributesExW(void* file_name, uint32_t info_level, void* file_in
     if (rc < 0 && sce_errno(rc) == kSceEnoent) {
         const uint64_t seq_after = g_replace_seq.load(std::memory_order_acquire);
         const bool replace_raced = ((seq_before & 1u) != 0) || (seq_before != seq_after);
-        std::lock_guard<std::mutex> lk(g_replace_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
         const std::string parent = parent_dir(path);
         if (replace_raced || !g_clean_dirs.is_clean(parent)) {
             WIN32_PROFILE_SCOPE(prof_rec, "win32io: GetFileAttributesExW.recover");
@@ -1392,7 +1393,7 @@ int32_t MoveFileExW(void* existing_name, void* new_name, uint32_t flags) {
     std::string src = utf16_path_to_vita_utf8(existing_name);
     std::string dst = utf16_path_to_vita_utf8(new_name);
 #ifdef __vita__
-    std::lock_guard<std::mutex> lk(g_replace_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
     ReplaceSeqGuard seq_guard;
     VitaFs fs;
     const bool known_src_file = stat_cache_is_known_file(src);
@@ -1441,7 +1442,7 @@ int32_t ReplaceFileW(void* replaced_name, void* replacement_name, void* backup_n
     std::string repl = utf16_path_to_vita_utf8(replacement_name);
     std::string backup = utf16_path_to_vita_utf8(backup_name);
 #ifdef __vita__
-    std::lock_guard<std::mutex> lk(g_replace_mu);
+    std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
     ReplaceSeqGuard seq_guard;
     VitaFs fs;
     const bool known_target_file = stat_cache_is_known_file(target);
@@ -1503,7 +1504,7 @@ intptr_t FindFirstFileExW(void* file_name, uint32_t info_level, void* find_data,
     fh->cursor = 1;
     intptr_t handle;
     {
-        std::lock_guard<std::mutex> lk(g_find_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_find_mu);
         handle = g_next_find_handle++;
         g_find_handles[handle] = std::move(fh);
     }
@@ -1518,7 +1519,7 @@ int32_t FindNextFileW(intptr_t find_handle, void* find_data) {
     }
     std::shared_ptr<FindHandle> fh;
     {
-        std::lock_guard<std::mutex> lk(g_find_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_find_mu);
         auto it = g_find_handles.find(find_handle);
         if (it != g_find_handles.end()) fh = it->second;
     }
@@ -1538,7 +1539,7 @@ int32_t FindNextFileW(intptr_t find_handle, void* find_data) {
 int32_t FindClose(intptr_t find_handle) {
     bool erased;
     {
-        std::lock_guard<std::mutex> lk(g_find_mu);
+        std::lock_guard<radical::platform::Mutex> lk(g_find_mu);
         erased = g_find_handles.erase(find_handle) != 0;
     }
     set_win_err(erased ? kErrSuccess : kErrInvalidHandle);
@@ -1765,7 +1766,7 @@ size_t radical_win32_recover_replace_tree(const char* root) {
         std::vector<DirEntry> entries;
         RecoverStats rs;
         {
-            std::lock_guard<std::mutex> lk(g_replace_mu);
+            std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
             uint64_t gen = stat_cache_generation();
             ws::DirListResult listed = ws::DirListResult::Ok;
             if (!read_dir_entries_raw(cur.dir, entries, nullptr, &listed)) continue;

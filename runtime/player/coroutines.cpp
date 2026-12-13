@@ -16,6 +16,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 namespace radical::player {
 
@@ -52,7 +53,7 @@ std::deque<std::vector<intptr_t>> g_coro_snapshots;  // one scratch list per tic
                                                       // tick adding one keeps the outer ticks' lists in place)
 
 // Finalizers on IL2CPP's GC thread only enqueue released coroutine ids here; drained on the player thread.
-std::mutex g_coro_release_mutex;
+platform::Mutex g_coro_release_mutex;
 std::vector<intptr_t> g_released_coro_ids;
 
 CoroutineState* find_coroutine(intptr_t id) {
@@ -63,7 +64,7 @@ CoroutineState* find_coroutine(intptr_t id) {
 void drain_released_coroutines() {
     std::vector<intptr_t> released;
     {
-        std::lock_guard<std::mutex> lock(g_coro_release_mutex);
+        std::lock_guard<platform::Mutex> lock(g_coro_release_mutex);
         if (g_released_coro_ids.empty()) return;
         released.swap(g_released_coro_ids);
     }
@@ -633,7 +634,7 @@ void stop_all_coroutines(MonoBehaviour* owner) {
 void release_coroutine_ptr(intptr_t coroutine_id) {
     // May be called on IL2CPP's GC finalizer thread: never touch player-thread coroutine containers here.
     if (!coroutine_id) return;
-    std::lock_guard<std::mutex> lock(g_coro_release_mutex);
+    std::lock_guard<platform::Mutex> lock(g_coro_release_mutex);
     g_released_coro_ids.push_back(coroutine_id);
 }
 

@@ -27,10 +27,8 @@ WRAPPER_FILES = {
     "runtime/core/native_thread.cpp",
 }
 
-# Frozen subsystem per AGENTS.md (untimed wait only; timed waits are STILL forbidden here).
-FROZEN_UNTIMED_CV_FILES = {
-    "runtime/core/trophy_vita.cpp",
-}
+# Files allowed an untimed std::condition_variable wait (none: trophy_vita.cpp uses platform::CondVar now).
+FROZEN_UNTIMED_CV_FILES: set[str] = set()
 
 # Forbidden tokens everywhere in Vita-reachable code.
 FORBIDDEN_PATTERNS = [

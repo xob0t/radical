@@ -20,6 +20,7 @@
 #include "render/program_source.h"
 #include "serialize/io.h"
 #include "serialize/pooled_fs.h"
+#include "core/mutex.h"
 
 namespace radical::gfx::gxm {
 
@@ -27,7 +28,7 @@ namespace {
 
 const char* const kModulePaths[] = {"ur0:data/libshacccg.suprx", "ur0:data/external/libshacccg.suprx"};
 
-std::mutex g_mutex;
+platform::Mutex g_mutex;
 int g_state = 0;  // 0 not tried, 1 loaded, -1 missing
 std::string g_why;
 std::string g_cache_dir = "ux0:data/radical/shader-cache";
@@ -79,7 +80,7 @@ bool write_file(const std::string& path, const std::vector<uint8_t>& data) {
 // The installed compiler, without loading it: the module file's path, size and modification
 // time. Cheap enough for every cache read, and it changes when the module is replaced.
 std::string compiler_identity() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     if (!g_identity_known) {
         g_identity_known = true;
         for (const char* path : kModulePaths) {
@@ -117,7 +118,7 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
     bool is_pack = false;
     bool need_load = false;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::lock_guard<platform::Mutex> lock(g_mutex);
         path = g_precompiled_dir;
         is_pack = g_precompiled_is_pack;
         need_load = is_pack && !g_precompiled_loaded;
@@ -132,7 +133,7 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
         std::vector<CachePackEntry> idx;
         std::string why;
         if (read_file(path, whole) && parse_cache_pack_index(whole.data(), whole.size(), whole.size(), idx, why)) {
-            std::lock_guard<std::mutex> lock(g_mutex);
+            std::lock_guard<platform::Mutex> lock(g_mutex);
             if (!g_precompiled_loaded) {
                 g_pack_index = std::move(idx);
                 g_pack_bytes = std::move(whole);
@@ -141,7 +142,7 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
                      unsigned(g_pack_index.size()), double(g_pack_bytes.size()) / 1048576.0);
             }
         } else {
-            std::lock_guard<std::mutex> lock(g_mutex);
+            std::lock_guard<platform::Mutex> lock(g_mutex);
             g_precompiled_loaded = true;
             RWARN("shacccg", "failed to load pre-compiled shader pack %s%s%s", path.c_str(),
                   why.empty() ? "" : ": ", why.c_str());
@@ -149,7 +150,7 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
     }
     // Keep g_pack_bytes (~0.4 MiB) resident for the whole run so post-frame-0 scene loads resolve straight from
     // memory without paying a PFS open on the main thread.
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
     if (!e || uint64_t(e->offset) + e->size > g_pack_bytes.size()) return false;
     out.assign(g_pack_bytes.begin() + ptrdiff_t(e->offset),
@@ -159,19 +160,19 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
 }
 
 std::string cache_file(uint64_t key) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     return join_cache_file(g_cache_dir, key);
 }
 
 }  // namespace
 
 bool compiler_loaded() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     return g_state > 0;
 }
 
 bool compiler_available(std::string* why) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     if (g_state == 0) {
         g_state = -1;
         for (const char* path : kModulePaths) {
@@ -204,12 +205,12 @@ bool compiler_available(std::string* why) {
 }
 
 void set_cache_dir(const std::string& dir) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     g_cache_dir = dir;
 }
 
 void set_precompiled_cache_dir(const std::string& dir) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     g_precompiled_dir = dir;
     g_precompiled_is_pack = dir.size() >= 4 && dir.compare(dir.size() - 4, 4, ".bin") == 0;
     g_precompiled_loaded = false;
@@ -218,7 +219,7 @@ void set_precompiled_cache_dir(const std::string& dir) {
 }
 
 ShaderCacheStats shader_cache_stats() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     ShaderCacheStats s = g_stats;
     s.compiler_loaded = g_state > 0;
     return s;
@@ -231,7 +232,7 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
     bool is_pack = false;
     bool need_load = false;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::lock_guard<platform::Mutex> lock(g_mutex);
         path = g_precompiled_dir;
         is_pack = g_precompiled_is_pack;
         need_load = is_pack && !g_precompiled_loaded;
@@ -247,7 +248,7 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
         std::string label;
         return read_precompiled_entry(key, dummy, label);
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
     return e && uint64_t(e->offset) + e->size <= g_pack_bytes.size();
 }
@@ -259,7 +260,7 @@ std::string cache_path(Stage stage, const std::string& source, const std::vector
 // The compiler on `source`, with the given fastmath and fastprecision; no cache. The caller has loaded it.
 bool run_compiler(Stage stage, const std::string& source, const std::vector<std::string>& defines, int fastmath,
                   int fastprecision, CompileResult& out) {
-    std::lock_guard<std::mutex> lock(g_mutex);  // the compiler isn't known to be reentrant
+    std::lock_guard<platform::Mutex> lock(g_mutex);  // the compiler isn't known to be reentrant
     g_source.fileName = "<radical>";
     g_source.text = source.c_str();
     g_source.size = SceUInt32(source.size());
@@ -332,7 +333,7 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
             std::string why;
             if (unwrap_entry(file, key, std::string(), /*check_identity=*/false, out.gxp, why)) {
                 {
-                    std::lock_guard<std::mutex> lock(g_mutex);
+                    std::lock_guard<platform::Mutex> lock(g_mutex);
                     g_stats.precompiled_hits++;
                 }
                 out.from_cache = true;
@@ -348,7 +349,7 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
             std::string why;
             if (unwrap_entry(file, key, identity, /*check_identity=*/true, out.gxp, why)) {
                 {
-                    std::lock_guard<std::mutex> lock(g_mutex);
+                    std::lock_guard<platform::Mutex> lock(g_mutex);
                     g_stats.runtime_cache_hits++;
                 }
                 out.from_cache = true;
@@ -360,7 +361,7 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
         }
     }
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::lock_guard<platform::Mutex> lock(g_mutex);
         g_stats.misses++;
     }
     out.gxp.clear();
@@ -372,7 +373,7 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
     const std::string identity = compiler_identity();
     if (!run_compiler(stage, source, defines, kCompileFastmath, kCompileFastprecision, out)) return false;
     out.seconds = platform::now() - t0;
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
     g_stats.runtime_compiles++;
     make_dirs(g_cache_dir);
     if (!write_file(path, wrap_entry(key, identity, out.gxp))) RWARN("shacccg", "could not write %s", path.c_str());

@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "core/mutex.h"
 
 namespace radical::managed {
 
@@ -24,7 +25,7 @@ public:
 
     // Any thread. False when the queue is full (the message is dropped and counted).
     bool push(Message m) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<platform::Mutex> lock(mutex_);
         if (queue_.size() >= capacity_) {
             dropped_++;
             return false;
@@ -37,7 +38,7 @@ public:
     // dropped since the last take.
     uint64_t take(std::vector<Message>& out) {
         out.clear();
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<platform::Mutex> lock(mutex_);
         out.swap(queue_);
         const uint64_t d = dropped_;
         dropped_ = 0;
@@ -45,7 +46,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    platform::Mutex mutex_;
     std::vector<Message> queue_;
     size_t capacity_;
     uint64_t dropped_ = 0;

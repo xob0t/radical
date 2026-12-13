@@ -108,6 +108,7 @@
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/data_pack_check.h"
+#include "core/kernel_objects.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/platform.h"
@@ -1451,6 +1452,10 @@ int run_game() {
     }
     profile::set_main_thread();
     set_clocks();
+    platform::log_mutex_bench();
+    RLOG("mem", "start: std::mutex %s; %s",
+         platform::std_mutexes_are_words() ? "word locks (core/mutex.h)" : "pthread-embedded (RADICAL_VITA_STD_MUTEX)",
+         platform::kernel_object_summary().c_str());
     // TEST-ONLY: RADICAL_VITA_CDRAM_BALLAST_MIB=<n> takes n MiB of kernel CDRAM for the whole run before GXM starts, so
     // Vita3K (90 MiB free for an app) runs with a console's 74 MiB: the texture budget and the kernel blocks the pages
     // and render targets can get are then the console's.
@@ -1779,6 +1784,7 @@ int main() {
     }
     // RADICAL_VITA_SCREEN=off (a black screen while the game runs; gfx/gxm) is for test runs only: a player's launch,
     // without run.txt, always shows the game, whatever the pack's defaults say.
+    platform::configure_kernel_objects();  // before any thread starts
     const char* screen_env = std::getenv("RADICAL_VITA_SCREEN");
     const bool screen_dropped = !g_has_run_txt && screen_env && *screen_env;
     if (screen_dropped) unsetenv("RADICAL_VITA_SCREEN");

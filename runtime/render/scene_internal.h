@@ -16,6 +16,7 @@
 #include "render/matrix.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
+#include "core/mutex.h"
 
 namespace radical::render::detail {
 
@@ -95,7 +96,7 @@ struct CachedLayerList {
 // O(1)-maintained layer buckets of active, non-prefab scene Renderers of one ClassID.
 // Updated via hooks on GameObject activity flips, component attach/unlink, and Renderer teardown.
 struct ActiveRendererTable {
-    std::mutex mutex;
+    platform::Mutex mutex;
     std::vector<Renderer*> by_layer[32];
     std::atomic<uint32_t> non_empty_mask{0};
     std::atomic<uint64_t> synced_layer_gen{0};
@@ -179,7 +180,7 @@ struct ActiveRendererTable {
     void collect_in_mask(uint32_t mask, std::vector<Renderer*>& out) {
         out.clear();
         if (empty_in_mask(mask)) return;
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<platform::Mutex> lock(mutex);
         sync_layers_locked();
         uint32_t m = mask & non_empty_mask.load(std::memory_order_relaxed);
         while (m) {

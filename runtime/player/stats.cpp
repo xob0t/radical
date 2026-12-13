@@ -18,6 +18,7 @@
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "core/frame_counts.h"
+#include "core/kernel_objects.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/object.h"
@@ -654,7 +655,13 @@ bool periodic_full_memory_log() {
     return on;
 }
 
+void log_kernel_objects(const char* when) {
+    const std::string k = platform::kernel_object_summary();
+    if (!k.empty()) RLOG("mem", "%s: %s", when, k.c_str());
+}
+
 void log_memory(const char* when) {
+    log_kernel_objects(when);
     // A figure that can't be read is logged as "unavailable", never as 0 MiB.
     auto figure = [](bool ok, double bytes) {
         if (!ok) return std::string("unavailable");
@@ -958,6 +965,7 @@ void log_memory_light(const char* when) {
          mib(double(gv.capacity + gi.capacity)), (long long)gfx::counters().buffers_live[0],
          (long long)gfx::counters().buffers_live[1],
          mib(double(gfx::counters().buffer_bytes_live[0] + gfx::counters().buffer_bytes_live[1])));
+    log_kernel_objects(when);
 }
 
 void log_draws(int first, int last) {

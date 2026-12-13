@@ -31,6 +31,7 @@
 #include "render/ui.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "core/mutex.h"
 
 namespace radical::render {
 
@@ -374,7 +375,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
                     Object* resolved = nullptr;
                     bool already_resolved = false;
                     {
-                        std::lock_guard<std::mutex> lock(d.resolve_mutex);
+                        std::lock_guard<platform::Mutex> lock(d.resolve_mutex);
                         if (i < d.pptr_resolved.size() && d.pptr_resolved[i]) {
                             already_resolved = true;
                             if (i < d.pptr_ids.size() && d.pptr_ids[i]) resolved = find_object(d.pptr_ids[i]);

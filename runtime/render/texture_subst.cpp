@@ -25,6 +25,7 @@
 #include "render/texture_subst_manifest.h"
 #include "serialize/pooled_fs.h"
 #include "serialize/prefetch.h"
+#include "core/mutex.h"
 
 namespace radical::render::texture_subst {
 
@@ -51,7 +52,7 @@ struct State {
         Kind kind = Kind::Stored;
         size_t size() const { return image ? image->size() : bytes.size(); }
     };
-    std::mutex ahead_mu;
+    platform::Mutex ahead_mu;
     std::unordered_map<long, Ahead> ahead;
     uint64_t ahead_used = 0;
     uint64_t staged = 0, staged_used = 0, staged_dropped = 0;  // staged entries made, taken by load(), dropped
@@ -309,7 +310,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     bool checked = false;  // read ahead: prefetch_stored checked their SHA-256
     State::Kind kind = State::Kind::Stored;
     for (int waits = 0;; waits++) {
-        std::unique_lock<std::mutex> lk(g->ahead_mu);
+        std::unique_lock<platform::Mutex> lk(g->ahead_mu);
         auto it = g->ahead.find(i);
         if (it == g->ahead.end()) break;
         if (it->second.kind == State::Kind::Busy) {
@@ -467,7 +468,7 @@ bool stage_stored(const Texture& t, std::vector<uint8_t>& stored, State::Ahead& 
         }
     }
     out.bytes = std::move(texels);
-    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    std::lock_guard<platform::Mutex> lk(g->ahead_mu);
     g->stage_ms += (platform::now() - t0) * 1000.0;
     return true;
 }
@@ -489,7 +490,7 @@ Room stage_room(uint64_t bytes) {
 bool prefetch_stored(long index, uint64_t gen, bool* stage_open) {
     if (!g || index < 0 || size_t(index) >= g->manifest.textures.size()) return false;
     {
-        std::lock_guard<std::mutex> lk(g->ahead_mu);
+        std::lock_guard<platform::Mutex> lk(g->ahead_mu);
         if (g->ahead.count(index)) return true;
     }
     const Texture& t = g->manifest.textures[size_t(index)];
@@ -514,7 +515,7 @@ bool prefetch_stored(long index, uint64_t gen, bool* stage_open) {
     } else {
         entry.bytes = std::move(stored);
     }
-    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    std::lock_guard<platform::Mutex> lk(g->ahead_mu);
     if (serialize::prefetch::generation().load() != gen) return false;  // cancelled: drop_prefetched may have run
     const size_t n = entry.size();
     const bool staged = entry.kind != State::Kind::Stored;
@@ -534,7 +535,7 @@ Stage stage_held(long index, uint64_t gen) {
     const Texture& t = g->manifest.textures[size_t(index)];
     std::vector<uint8_t> stored;
     {
-        std::lock_guard<std::mutex> lk(g->ahead_mu);
+        std::lock_guard<platform::Mutex> lk(g->ahead_mu);
         auto it = g->ahead.find(index);
         if (it == g->ahead.end() || it->second.kind != State::Kind::Stored) return Stage::Skip;
         const Room room = stage_room(t.texel_bytes);
@@ -547,7 +548,7 @@ Stage stage_held(long index, uint64_t gen) {
     }
     State::Ahead staged;
     const bool ok = stage_stored(t, stored, staged);
-    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    std::lock_guard<platform::Mutex> lk(g->ahead_mu);
     g_staged_bytes -= t.texel_bytes;
     auto it = g->ahead.find(index);
     if (it == g->ahead.end() || it->second.kind != State::Kind::Busy) return Stage::Done;  // dropped meanwhile
@@ -569,7 +570,7 @@ size_t staged_bytes() { return g_staged_bytes.load(); }
 namespace {
 size_t drop_where(const std::unordered_set<long>* keep, bool staged_only) {
     if (!g) return 0;
-    std::lock_guard<std::mutex> lk(g->ahead_mu);
+    std::lock_guard<platform::Mutex> lk(g->ahead_mu);
     size_t n = 0;
     for (auto it = g->ahead.begin(); it != g->ahead.end();) {
         const State::Kind k = it->second.kind;

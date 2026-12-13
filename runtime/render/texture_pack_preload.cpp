@@ -12,6 +12,7 @@
 
 #include "core/foreground_io.h"
 #include "core/sha256.h"
+#include "core/mutex.h"
 
 namespace radical::render::texture_pack {
 
@@ -152,7 +153,7 @@ Preloader::Preloader(const PackFolder& folder, std::vector<PreloadPage> pages, s
 Preloader::~Preloader() { stop(); }
 
 bool Preloader::start() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     if (started_) return true;
     if (stop_) return false;
     // The worker waits for this lock before it looks at anything.
@@ -162,7 +163,7 @@ bool Preloader::start() {
 
 void Preloader::stop() {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         stop_ = true;
         main_io_ = false;
         c_.cancelled += queue_.size();
@@ -173,7 +174,7 @@ void Preloader::stop() {
     work_cv_.notify_all();
     io_cv_.notify_all();
     thread_.join();
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     while (!ready_.empty()) drop(ready_.back());
     free_pool();
     done_cv_.notify_all();
@@ -217,7 +218,7 @@ void Preloader::free_pool() {
 
 void Preloader::returned(std::vector<uint8_t>&& buf, size_t charge) {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         c_.leased -= charge;
         give_back(std::move(buf), charge);
     }
@@ -309,7 +310,7 @@ bool Preloader::room_for(size_t need, size_t extra, uint64_t serial, std::vector
 }
 
 void Preloader::begin_main_read(size_t bytes) {
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock<platform::Mutex> lk(mu_);
     main_held_ = bytes;
     c_.main_held = bytes;
     c_.main_reads++;
@@ -349,7 +350,7 @@ void Preloader::begin_main_read(size_t bytes) {
 
 void Preloader::end_main_read() {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         main_held_ = 0;
         c_.main_held = 0;
     }
@@ -357,7 +358,7 @@ void Preloader::end_main_read() {
 }
 
 void Preloader::begin_main_io() {
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock<platform::Mutex> lk(mu_);
     main_io_ = true;
     c_.main_io++;
     // From now the worker starts no call (Gate::enter). One it started before, perhaps preempted
@@ -372,7 +373,7 @@ void Preloader::begin_main_io() {
 
 void Preloader::end_main_io() {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         main_io_ = false;
     }
     io_cv_.notify_all();
@@ -380,7 +381,7 @@ void Preloader::end_main_io() {
 
 void Preloader::set_yield(bool on) {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         yield_ = on;
     }
     io_cv_.notify_all();
@@ -390,7 +391,7 @@ void Preloader::Gate::enter() const {
     Preloader& p = *owner;
     void (*hook)() = nullptr;
     {
-        std::unique_lock<std::mutex> lk(p.mu_);
+        std::unique_lock<platform::Mutex> lk(p.mu_);
         if (p.yield_ && p.main_io_ && !p.stop_) {
             const double t0 = now_seconds();
             p.io_cv_.wait(lk, [&] { return !p.yield_ || !p.main_io_ || p.stop_; });
@@ -408,7 +409,7 @@ void Preloader::Gate::enter() const {
 void Preloader::Gate::leave() const {
     Preloader& p = *owner;
     {
-        std::lock_guard<std::mutex> lk(p.mu_);
+        std::lock_guard<platform::Mutex> lk(p.mu_);
         p.worker_io_ = false;
     }
     p.io_cv_.notify_all();
@@ -497,17 +498,17 @@ bool Preloader::pending_locked(int page, uint64_t* serial, uint64_t* ready_frame
 }
 
 bool Preloader::pending(int page, uint64_t* serial, uint64_t* ready_frame) const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     return pending_locked(page, serial, ready_frame);
 }
 
 bool Preloader::idle() const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     return queue_.empty() && working_ < 0;
 }
 
 bool Preloader::has_work() const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     return !queue_.empty() || working_ >= 0 || !ready_.empty() || !pool_.empty();
 }
 
@@ -522,7 +523,7 @@ void Preloader::pending_pages_locked(std::vector<int>& out, uint64_t min_serial,
 }
 
 void Preloader::pending_pages(std::vector<int>& out, uint64_t min_serial, uint64_t min_ready_frame) const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     pending_pages_locked(out, min_serial, min_ready_frame);
 }
 
@@ -530,7 +531,7 @@ Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds)
     if (waited_seconds) *waited_seconds = 0;
     out.reset();
     if (page < 0 || size_t(page) >= slots_.size()) return Take::Absent;
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock<platform::Mutex> lk(mu_);
     Slot& s = slots_[size_t(page)];
     auto hand_out = [&] {
         out.buf_ = std::move(s.texels);
@@ -577,7 +578,7 @@ Preloader::Take Preloader::take(int page, Prepared& out, double* waited_seconds)
 
 void Preloader::cancel_all(int keep) {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         auto end = std::remove_if(queue_.begin(), queue_.end(), [&](int q) {
             if (q == keep) return false;
             slots_[size_t(q)].state = State::Idle;
@@ -596,7 +597,7 @@ void Preloader::cancel_all(int keep) {
 void Preloader::tick(uint64_t frame, uint64_t stale_after, uint64_t pool_after) {
     bool freed = false;
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         frame_ = frame;
         for (size_t k = ready_.size(); k-- > 0;) {
             const int r = ready_[k];
@@ -617,45 +618,45 @@ void Preloader::tick(uint64_t frame, uint64_t stale_after, uint64_t pool_after) 
 }
 
 Preloader::Counters Preloader::counters() const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     return c_;
 }
 
 void Preloader::set_test_paused(bool paused) {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<platform::Mutex> lk(mu_);
         test_paused_ = paused;
     }
     work_cv_.notify_all();
 }
 
 void Preloader::set_test_delay_ms(int ms) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     test_delay_ms_ = ms;
 }
 
 void Preloader::set_test_read_hook(void (*hook)(int page)) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     test_read_hook_ = hook;
 }
 
 int Preloader::test_claimed() const {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     return claimed_;
 }
 
 void Preloader::set_test_publish_hook(void (*hook)(bool before)) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     test_publish_hook_ = hook;
 }
 
 void Preloader::set_test_io_hook(void (*hook)()) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<platform::Mutex> lk(mu_);
     test_io_hook_ = hook;
 }
 
 void Preloader::run() {
-    std::unique_lock<std::mutex> lk(mu_);
+    std::unique_lock<platform::Mutex> lk(mu_);
     for (;;) {
         // The next page, once there is a buffer for it under the cap (a pooled one, or room made by
         // freeing pooled buffers and older triggers' pages).

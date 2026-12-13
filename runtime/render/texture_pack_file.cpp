@@ -1,5 +1,6 @@
 // Texture pack files (texture_pack_file.h).
 #include "render/texture_pack_file.h"
+#include "core/mutex.h"
 
 #include <algorithm>
 #include <atomic>
@@ -126,7 +127,7 @@ private:
 // concurrent positional reads on one handle (used on the Vita, where SceIofilemgr's reentrancy
 // for concurrent sceIoPread on one SceUID isn't documented; with yielding on it is uncontended).
 bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const ReadGate* gate, ReadTimes* times, std::string& why,
-                std::mutex* io_mu = nullptr) {
+                platform::Mutex* io_mu = nullptr) {
     size_t got = 0;
     while (got < out.size()) {
         long n;
@@ -134,7 +135,7 @@ bool read_range(Handle h, uint64_t offset, std::vector<uint8_t>& out, const Read
             GateCall call(gate, times);
             const double t0 = now_seconds();
             if (io_mu) {
-                std::lock_guard<std::mutex> lk(*io_mu);
+                std::lock_guard<platform::Mutex> lk(*io_mu);
                 n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
             } else {
                 n = read_piece(h, out.data() + got, std::min(out.size() - got, kReadChunk), offset + got);
@@ -271,7 +272,7 @@ struct PackFolder::Container {
     Handle h{};
 #ifdef __vita__
     // Serialises concurrent sceIoPread calls on this SceUID (e.g. RADICAL_TEXTURE_PACK_YIELD=0).
-    mutable std::mutex io_mu;
+    mutable platform::Mutex io_mu;
 #endif
 };
 
@@ -479,9 +480,9 @@ ReadResult PackFolder::read_at(int c, uint64_t offset, uint64_t bytes, std::vect
     }
     if (!make_room(out, bytes, why)) return ReadResult::NoMemory;
 #ifdef __vita__
-    std::mutex* io_mu = &k.io_mu;
+    platform::Mutex* io_mu = &k.io_mu;
 #else
-    std::mutex* io_mu = nullptr;
+    platform::Mutex* io_mu = nullptr;
 #endif
     if (!read_range(k.h, offset, out, gate, times, why, io_mu)) {
         why = k.name + ": " + why;

@@ -17,6 +17,7 @@
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "core/mutex.h"
 
 using namespace radical;
 using managed::ManagedSpanWrapper;
@@ -273,13 +274,13 @@ ClipInfoListLayout resolve_clip_info_list_layout(Il2CppClass* list_class) {
 ClipInfoListLayout clip_info_list_layout(Il2CppClass* list_class) {
     static std::atomic<Il2CppClass*> cached_class{nullptr};
     static ClipInfoListLayout cached_layout;
-    static std::mutex cache_mutex;
+    static platform::Mutex cache_mutex;
 
     if (list_class && cached_class.load(std::memory_order_acquire) == list_class) return cached_layout;
 
     ClipInfoListLayout fresh = resolve_clip_info_list_layout(list_class);
     if (list_class) {
-        std::lock_guard<std::mutex> lock(cache_mutex);
+        std::lock_guard<platform::Mutex> lock(cache_mutex);
         if (!cached_class.load(std::memory_order_relaxed)) {
             cached_layout = fresh;
             cached_class.store(list_class, std::memory_order_release);

@@ -64,6 +64,7 @@
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/block_cache.h"
+#include "core/mutex.h"
 
 namespace radical::player {
 
@@ -1948,11 +1949,11 @@ managed::AttrLookup engine_required_components(Il2CppClass* klass, const std::fu
 // instances, so it runs with no lock held, and only a complete answer is cached: a failed lookup is logged once and
 // tried again on the next AddComponent of that class.
 std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
-    static std::mutex mu;
+    static platform::Mutex mu;
     static std::unordered_map<Il2CppClass*, std::vector<Il2CppClass*>> cache;
     static std::unordered_set<Il2CppClass*> failed;
     {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<platform::Mutex> lock(mu);
         auto it = cache.find(klass);
         if (it != cache.end()) return it->second;
     }
@@ -1988,7 +1989,7 @@ std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
         (il2cpp::il2cpp_array_data_ptr || engine_required_components(klass, add) == managed::AttrLookup::failed))
         failed_at = klass;
     if (failed_at) {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<platform::Mutex> lock(mu);
         if (failed.insert(klass).second)
             RWARN("player", "can't read the [RequireComponent] attributes of %s; AddComponent<%s> adds only the ones"
                   " it could read%s", managed::class_full_name(failed_at).c_str(), managed::class_full_name(klass).c_str(),
@@ -1996,7 +1997,7 @@ std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
                       ? " (this dn2cpp build predates radical_custom_attrs_of_type: rebuild it)" : "");
         return out;
     }
-    std::lock_guard<std::mutex> lock(mu);
+    std::lock_guard<platform::Mutex> lock(mu);
     if (cache.try_emplace(klass, out).second && !out.empty()) {
         std::string names;
         for (Il2CppClass* r : out) names += (names.empty() ? "" : ", ") + managed::class_full_name(r);
@@ -3187,7 +3188,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* clip = static_cast<AnimationClip*>(o);
             if (clip->data) {
                 const anim::ClipData& d = *clip->data;
-                std::lock_guard<std::mutex> lock(d.resolve_mutex);
+                std::lock_guard<platform::Mutex> lock(d.resolve_mutex);
                 for (size_t i = 0; i < d.pptrs.size(); i++) {
                     if (i < d.pptr_resolved.size() && d.pptr_resolved[i]) {
                         by_id(d.pptr_ids[i]);

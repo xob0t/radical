@@ -40,7 +40,7 @@ python -I tools/vita-console/lock.py run vita-device "<you>: probes" --wait 1800
         --out work/vita-console/probes [--keep-cache] [--texture-pack <manifest on the console> --texture-pack-sha256 <hex>]
 python -I tools/vita-console/lock.py run vita-device "<you>: game" --wait 1800 -- \
     python -I tools/vita-console/run.py --host <console> game --vpk <game vpk> --out <dir> \
-        --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 [--input <script>] [--system-language English | --no-system-language] [--keep-cache] [--clear-saves] [--real-saves | --clear-real-saves] [--save-backup-dir <dir>] [--deploy auto|full|none] [--screen off|on]
+        --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 [--input <script>] [--calls <test-calls file>] [--system-language English | --no-system-language] [--keep-cache] [--clear-saves] [--real-saves | --clear-real-saves] [--save-backup-dir <dir>] [--deploy auto|full|none] [--screen off|on]
 python -I tools/vita-console/run.py --host <console-a>,<console-b> ab --vpk <game vpk> --out <dir> \
     --env RADICAL_FIXED_DT=50 --env-a RADICAL_OPT=0 --env-b RADICAL_OPT=1 --label-a off --label-b on \
     [--pairs 2] [--order auto] [--window FIRST-LAST] [--stall-ms 50] [--deploy auto|full|none] \

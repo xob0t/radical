@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/math.h"
+#include "core/mutex.h"
 
 struct Il2CppClass;
 
@@ -105,7 +106,7 @@ struct ClipData {
         int64_t path_id = 0;
     };
     std::vector<PPtrRef> pptrs;
-    mutable std::mutex resolve_mutex;
+    mutable platform::Mutex resolve_mutex;
     mutable std::vector<int32_t> pptr_ids;       // instance ids once resolved (0: names nothing)
     mutable std::vector<uint8_t> pptr_resolved;  // whether pptr_ids[i] has been looked up
     mutable std::vector<Object*> pptr_ptrs;      // main-thread cached Object* validated by pptr_flush_epoch

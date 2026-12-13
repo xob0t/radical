@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
 
 namespace {
 
@@ -476,7 +477,7 @@ struct SerialFieldInfo {
 };
 
 struct NrbfMetaIndex {
-    std::mutex mu;
+    radical::platform::Mutex mu;
     const RadicalModuleRegistration* built_for = nullptr;
     std::unordered_map<const Dn2CppTypeInfo*, const RadicalClassDesc*> by_ti;
     std::unordered_map<std::string, const RadicalClassDesc*> by_norm_name;
@@ -484,7 +485,7 @@ struct NrbfMetaIndex {
 
     void ensure_built() {
         const RadicalModuleRegistration* reg = dn2cpp_radical_get_module_reg();
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<radical::platform::Mutex> lk(mu);
         if (!reg || built_for == reg) return;
         by_ti.clear();
         by_norm_name.clear();
@@ -511,7 +512,7 @@ struct NrbfMetaIndex {
     const RadicalClassDesc* find_by_ti(const Dn2CppTypeInfo* ti) {
         if (!ti) return nullptr;
         ensure_built();
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<radical::platform::Mutex> lk(mu);
         auto it = by_ti.find(ti);
         return (it != by_ti.end()) ? it->second : nullptr;
     }
@@ -520,7 +521,7 @@ struct NrbfMetaIndex {
         ensure_built();
         std::string norm = normalize_nrbf_type_name(raw_name);
         std::string sasm = normalize_short_asm(raw_asm);
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<radical::platform::Mutex> lk(mu);
         if (!sasm.empty()) {
             auto it = by_asm_and_name.find(sasm + "|" + norm);
             if (it != by_asm_and_name.end()) return it->second;

@@ -1,4 +1,6 @@
 #include "core/log.h"
+#include "core/mutex.h"
+#include "core/cond_var.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,7 +18,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/cond_var.h"
 #include "core/native_thread.h"
 
 #ifdef __vita__
@@ -89,7 +90,7 @@ std::atomic<LogInflightHookForTest> g_inflight_hook{nullptr};
 std::atomic<uint32_t> g_once_epoch{1};
 
 struct OnceKeyTable {
-    std::mutex mu;
+    platform::Mutex mu;
     uint32_t epoch = 0;
     bool cap_notified = false;
     std::unordered_set<uint64_t> u64_keys;
@@ -266,7 +267,7 @@ void console_raw(const char* text, size_t n) {
 // slow or stuck console never holds up the file. Made at the first log_open and kept to the end.
 struct Console {
     static constexpr size_t kCap = size_t(128) << 10;
-    std::mutex m;
+    platform::Mutex m;
     platform::CondVar cv;    // the console thread: something to write
     platform::CondVar idle;  // waiters: everything written
     std::unique_ptr<char[]> ring, out;
@@ -279,7 +280,7 @@ struct Console {
     platform::NativeThread thread;
 
     void run() {
-        std::unique_lock<std::mutex> lock(m);
+        std::unique_lock<platform::Mutex> lock(m);
         for (;;) {
             while ((!used && !dropped_unreported && !stop_req) || busy) cv.wait(lock);
             if (stop_req && !used && !dropped_unreported) break;
@@ -315,7 +316,7 @@ struct Console {
         out.reset(new (std::nothrow) char[kLogBatchBytes + 1]);
         if (!ring || !out) return false;
         {
-            std::lock_guard<std::mutex> lock(m);
+            std::lock_guard<platform::Mutex> lock(m);
             stop_req = false;
         }
         if (!thread.start("radical_console", [this] { run(); }, size_t(16) << 10,
@@ -326,26 +327,26 @@ struct Console {
     void stop() {
         if (!started.load()) return;
         {
-            std::lock_guard<std::mutex> lock(m);
+            std::lock_guard<platform::Mutex> lock(m);
             stop_req = true;
             cv.notify_one();
         }
         thread.join();
         {
-            std::lock_guard<std::mutex> lock(m);
+            std::lock_guard<platform::Mutex> lock(m);
             stop_req = false;
             started.store(false);
         }
     }
     // Copies whole lines in; never waits for the console itself. The lines that don't fit are dropped.
     void give(const char* text, size_t n) {
-        std::lock_guard<std::mutex> lock(m);
+        std::lock_guard<platform::Mutex> lock(m);
         give_locked(text, n);
     }
     // A direct write's lines (no writer): written on the caller's thread when nothing is ahead of them,
     // else after what is (never waiting for a console that is stuck).
     void direct(char* text, size_t n) {
-        std::unique_lock<std::mutex> lock(m);
+        std::unique_lock<platform::Mutex> lock(m);
         if (used || busy || dropped_unreported) {
             give_locked(text, n);
             return;
@@ -377,7 +378,7 @@ struct Console {
         cv.notify_one();
     }
     bool wait_idle(double seconds) {
-        std::unique_lock<std::mutex> lock(m);
+        std::unique_lock<platform::Mutex> lock(m);
         if (!started.load()) return true;
         const double end = now_seconds() + seconds;
         while (used || busy || dropped_unreported) {
@@ -393,17 +394,17 @@ struct Console {
 // Lock order: close_mutex, then io, then q; the console's lock is taken alone, or last.
 struct Log {
     // Serializes log_open and normal log_close so two threads never join the writer thread concurrently.
-    std::mutex close_mutex;
+    platform::Mutex close_mutex;
     // Direct writes (no writer: before log_open, after log_close, RADICAL_LOG_SYNC): one at a time,
     // so lines are never interleaved.
-    std::mutex io;
+    platform::Mutex io;
     File file;  // the writer and the emergency route write it without io
     bool sync_failed = false;
 
     // The queue: a ring of whole lines, and one sequence for admission and writing.
-    std::mutex q;
+    platform::Mutex q;
     std::atomic<ThreadToken> q_owner{kNoThread};  // q's holder, so the emergency route never claims its own ring
-    // Atomic ring-ownership state so emergency_drain() never touches std::mutex q:
+    // Atomic ring-ownership state so emergency_drain() never touches platform::Mutex q:
     //   0 = free, 1 = normal holder inside QLock, 2 = claimed by emergency_drain() (until next log_open).
     std::atomic<int> q_state{0};
     platform::CondVar wake;      // the writer: something queued, or stop
@@ -450,7 +451,7 @@ Log& g() {
 // both around a short timed wait so threads poll s.emergency without emergency_drain calling CV notify.
 struct QLock {
     Log& s;
-    std::unique_lock<std::mutex> lock;
+    std::unique_lock<platform::Mutex> lock;
     bool owns_q_state = false;
     static constexpr int kNoWaitSpinAttempts = 64;
 
@@ -694,7 +695,7 @@ void emergency_drain(Log& s) {
             }
         }
     }
-    // Claim ring ownership purely atomically (0 -> 2): never touch std::mutex q.
+    // Claim ring ownership purely atomically (0 -> 2): never touch platform::Mutex q.
     bool claimed_ring = false;
     if (s.q_owner.load(std::memory_order_acquire) != me) {
         const double ring_deadline = now_seconds() + 0.05;
@@ -773,11 +774,11 @@ bool submit(LogLevel level, char* line, size_t n, bool result, bool may_wait) {
             // lock and never writes to a stderr pipe. Not through direct_out: its io mutex may be held, and its
             // stderr fwrite can block. A direct write in progress is given a short spin to finish, so lines aren't
             // interleaved; if it doesn't, the line is written anyway (whole, in one write when the device takes it).
-            std::unique_lock<std::mutex> io(s.io, std::defer_lock);
+            std::unique_lock<platform::Mutex> io(s.io, std::defer_lock);
             for (int i = 0; i < QLock::kNoWaitSpinAttempts && !io.try_lock(); i++) cpu_relax();
             return raw_out(s, line, n);
         }
-        std::lock_guard<std::mutex> io(s.io);
+        std::lock_guard<platform::Mutex> io(s.io);
         return direct_out(s, line, n);
     }
     if (!may_wait) {
@@ -900,7 +901,7 @@ bool close_locked(Log& s) {
         longest = s.longest_write;
         s.lines = 0;
     }
-    std::lock_guard<std::mutex> io(s.io);
+    std::lock_guard<platform::Mutex> io(s.io);
     if (s.emergency.load(std::memory_order_acquire)) return close_emergency(s);
     const uint64_t dropped = s.dropped.exchange(0);
     const bool failed = s.file_failed.load();
@@ -939,10 +940,10 @@ bool close_locked(Log& s) {
 
 void log_open(const char* path) {
     Log& s = g();
-    std::lock_guard<std::mutex> cl(s.close_mutex);
+    std::lock_guard<platform::Mutex> cl(s.close_mutex);
     close_locked(s);
     {
-        std::lock_guard<std::mutex> io(s.io);
+        std::lock_guard<platform::Mutex> io(s.io);
         s.sync_failed = false;
         s.file_failed.store(false);
         s.dropped.store(0);
@@ -1066,7 +1067,7 @@ bool log_close() {
         return !s.file_failed.load();
     }
     if (s.emergency.load()) return close_emergency(s);
-    std::lock_guard<std::mutex> cl(s.close_mutex);
+    std::lock_guard<platform::Mutex> cl(s.close_mutex);
     return close_locked(s);
 }
 
@@ -1117,7 +1118,7 @@ bool log_once_claim_key(LogOnceKeySite& site, uint64_t key, const char* tag, siz
     OnceKeyTable& t = once_key_table(site);
     bool notify_cap = false;
     {
-        std::lock_guard<std::mutex> lock(t.mu);
+        std::lock_guard<platform::Mutex> lock(t.mu);
         const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
         if (t.epoch != cur) {
             t.u64_keys.clear();
@@ -1145,7 +1146,7 @@ bool log_once_claim_key(LogOnceKeySite& site, const char* key, size_t key_len, c
     OnceKeyTable& t = once_key_table(site);
     bool notify_cap = false;
     {
-        std::lock_guard<std::mutex> lock(t.mu);
+        std::lock_guard<platform::Mutex> lock(t.mu);
         const uint32_t cur = g_once_epoch.load(std::memory_order_acquire);
         if (t.epoch != cur) {
             t.u64_keys.clear();

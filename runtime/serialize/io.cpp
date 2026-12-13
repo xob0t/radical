@@ -10,6 +10,7 @@
 
 #include "core/log.h"
 #include "serialize/pooled_fs.h"
+#include "core/mutex.h"
 
 namespace radical::serialize {
 
@@ -80,7 +81,7 @@ public:
     int open(const std::string& path) {
         std::FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return errno == EMFILE || errno == ENFILE ? kTooMany : kNotFound;
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         for (size_t i = 0; i < files_.size(); i++)
             if (!files_[i]->f) {
                 files_[i]->f = f;
@@ -92,20 +93,20 @@ public:
     }
     void close(int fd) {
         Entry* e = entry(fd);
-        std::lock_guard<std::mutex> lk(e->io);
+        std::lock_guard<platform::Mutex> lk(e->io);
         std::fclose(e->f);
-        std::lock_guard<std::mutex> lk2(m_);
+        std::lock_guard<platform::Mutex> lk2(m_);
         e->f = nullptr;
     }
     int64_t size(int fd) {
         Entry* e = entry(fd);
-        std::lock_guard<std::mutex> lk(e->io);
+        std::lock_guard<platform::Mutex> lk(e->io);
         if (!StdFile::seek_file(e->f, 0, SEEK_END)) return -1;
         return StdFile::tell_file(e->f);
     }
     int64_t pread(int fd, void* dst, size_t len, uint64_t offset) {
         Entry* e = entry(fd);
-        std::lock_guard<std::mutex> lk(e->io);
+        std::lock_guard<platform::Mutex> lk(e->io);
         if (!StdFile::seek_file(e->f, offset, SEEK_SET)) return -1;
         size_t n = std::fread(dst, 1, len, e->f);
         return n ? int64_t(n) : -1;
@@ -114,13 +115,13 @@ public:
 private:
     struct Entry {
         std::FILE* f = nullptr;
-        std::mutex io;  // a seek and its read
+        platform::Mutex io;  // a seek and its read
     };
     Entry* entry(int fd) {
-        std::lock_guard<std::mutex> lk(m_);
+        std::lock_guard<platform::Mutex> lk(m_);
         return files_[size_t(fd)].get();
     }
-    std::mutex m_;
+    platform::Mutex m_;
     std::vector<std::unique_ptr<Entry>> files_;  // stable addresses
 };
 
