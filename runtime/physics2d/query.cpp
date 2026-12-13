@@ -6,6 +6,7 @@
 #include "box2d/b2_distance.h"
 #include "box2d/box2d.h"
 #include "core/det_math.h"
+#include "core/profile.h"
 #include "core/unity_math.h"
 #include "physics2d/physics2d.h"
 #include "physics2d/world_internal.h"
@@ -108,17 +109,47 @@ b2Transform make_xf(Vector2 p, float angle_rad) {
     return xf;
 }
 
+// The layers a query can take (b2DynamicTree::SetQueryLayers, physics2d.cmake): bit n of `solid` for a solid fixture on
+// layer n, of `sensor` for a trigger's. The tree walk skips every subtree with neither, so the fixtures on layers the
+// filter leaves out (most of an arena-wide box's, often) are never reached one by one. RADICAL_PHYSICS2D_QUERY_LAYERS=0
+// takes every layer (the walk as before, for A/B).
+struct QueryLayers {
+    uint32_t solid = ~0u, sensor = ~0u;
+};
+
+bool layer_pruning() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADICAL_PHYSICS2D_QUERY_LAYERS");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+
+QueryLayers layers_of(uint32_t mask, bool triggers) {
+    if (!layer_pruning()) return {};
+    return {mask, triggers ? mask : 0u};
+}
+
+QueryLayers layers_of(const ContactFilter& f) {
+    return layers_of(f.use_layer_mask ? uint32_t(f.layer_mask) : ~0u, f.use_triggers);
+}
+
+// Every fixture whose fattened box touches `box`, on a layer `layers` takes, to `fn` (b2World::QueryAABB's walk).
 template <class Fn>
-void query_aabb(const b2AABB& box, Fn&& fn) {
-    struct Cb final : b2QueryCallback {
+void query_aabb(const b2AABB& box, QueryLayers layers, Fn&& fn) {
+    struct Cb {
+        const b2BroadPhase* bp;
         Fn* fn;
-        bool ReportFixture(b2Fixture* f) override {
-            (*fn)(f);
+        QueryLayers layers;
+        bool QueryCallback(int32 proxy_id) {
+            (*fn)(static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id))->fixture);
             return true;
         }
-    } cb;
-    cb.fn = &fn;
-    detail::world()->QueryAABB(&cb, box);
+        bool LayersPass(uint32 solid, uint32 sensor) const {
+            return ((solid & layers.solid) | (sensor & layers.sensor)) != 0;
+        }
+    } cb{&detail::world()->GetContactManager().m_broadPhase, &fn, layers};
+    cb.bp->Query(&cb, box);
 }
 
 b2AABB point_box(b2Vec2 p) {
@@ -130,9 +161,10 @@ b2AABB point_box(b2Vec2 p) {
 
 bool fixture_test_point(b2Fixture* f, b2Vec2 p) { return f->TestPoint(p); }
 
-// What the filter can say from the fixture alone (sensor, layer), before its collider is read: a query's candidates are
-// every fixture whose fattened box is in the way, often arena-wide triggers on other layers, and on the Vita reading
-// each one's collider and GameObject costs more than the rest of the test. filter_collider still decides the rest.
+// What the filter can say from the fixture alone (sensor, layer), before its collider is read (the tree walk's layer
+// pruning already left out most of what this rejects; with RADICAL_PHYSICS2D_QUERY_LAYERS=0, all of it). On the Vita
+// reading each candidate's collider and GameObject costs more than the rest of the test. filter_collider decides the
+// rest.
 bool fixture_may_pass(const b2Fixture* fx, const ContactFilter& f) {
     if (!f.use_triggers && fx->IsSensor()) return false;
     if (f.use_layer_mask && !((uint32_t(f.layer_mask) >> detail::fixture_layer(fx)) & 1u)) return false;
@@ -195,7 +227,7 @@ void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t
             a1.upperBound += translation;
             b2AABB swept;
             swept.Combine(a0, a1);
-            query_aabb(swept, [&](b2Fixture* fx) {
+            query_aabb(swept, layers_of(f), [&](b2Fixture* fx) {
                 if (!fixture_may_pass(fx, f)) return;
                 Collider2D* c = collider_of(fx);
                 if (!c || (skip_mark && c->skip_mark == skip_mark) || !filter_collider(c, f)) return;
@@ -290,7 +322,7 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
     const uint32_t mark = next_mark();
     const b2Vec2 p1 = to_b2(origin);
     if (settings().queries_start_in_colliders) {
-        query_aabb(point_box(p1), [&](b2Fixture* fx) {
+        query_aabb(point_box(p1), layers_of(f), [&](b2Fixture* fx) {
             if (!fixture_may_pass(fx, f)) return;
             Collider2D* c = collider_of(fx);
             if (!c || !filter_collider(c, f) || !fixture_test_point(fx, p1)) return;
@@ -339,6 +371,10 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
         const b2BroadPhase* bp;
         const ContactFilter* f;
         Cb* cb;
+        QueryLayers layers;
+        bool LayersPass(uint32 solid, uint32 sensor) const {
+            return ((solid & layers.solid) | (sensor & layers.sensor)) != 0;
+        }
         float RayCastCallback(const b2RayCastInput& input, int32 proxy_id) {
             const auto* proxy = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id));
             b2Fixture* fx = proxy->fixture;
@@ -352,6 +388,7 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
     walk.bp = &detail::world()->GetContactManager().m_broadPhase;
     walk.f = &f;
     walk.cb = &cb;
+    walk.layers = layers_of(f);
     b2RayCastInput input;
     input.maxFraction = 1.0f;
     input.p1 = p1;
@@ -468,7 +505,7 @@ std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, i
     box.upperBound = {std::max(origin.x, end.x) + b2_linearSlop, std::max(origin.y, end.y) + b2_linearSlop};
     std::vector<Hit> out;
     const uint32_t mark = next_mark();
-    query_aabb(box, [&](b2Fixture* fx) {
+    query_aabb(box, layers_of(uint32_t(layer_mask), true), [&](b2Fixture* fx) {
         if (!((uint32_t(layer_mask) >> detail::fixture_layer(fx)) & 1u)) return;
         Collider2D* c = collider_of(fx);
         if (!c || !detail::in_world(c) || !((uint32_t(layer_mask) >> (detail::layer_of(c) & 31)) & 1u)) return;
@@ -500,7 +537,7 @@ void overlap_point(Vector2 p, const ContactFilter& f, std::vector<Collider2D*>& 
     prepare_query();
     if (!detail::world()) return;
     const uint32_t mark = next_mark();
-    query_aabb(point_box(to_b2(p)), [&](b2Fixture* fx) {
+    query_aabb(point_box(to_b2(p)), layers_of(f), [&](b2Fixture* fx) {
         if (!fixture_may_pass(fx, f)) return;
         Collider2D* c = collider_of(fx);
         if (!c || c->query_mark == mark || !filter_collider(c, f) || !fx->TestPoint(to_b2(p))) return;
@@ -529,7 +566,7 @@ void overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int caps
         for (int32 cs = 0; cs < s->GetChildCount(); cs++) {
             b2AABB box;
             s->ComputeAABB(&box, xf, cs);
-            query_aabb(box, [&](b2Fixture* fx) {
+            query_aabb(box, layers_of(f), [&](b2Fixture* fx) {
                 if (!fixture_may_pass(fx, f)) return;
                 Collider2D* c = collider_of(fx);
                 if (!c || c->query_mark == mark || !filter_collider(c, f) || !overlaps(s, cs, box, xf, fx)) return;
@@ -547,16 +584,29 @@ std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, f
     return out;
 }
 
+// Profile counters of a query's parts (RADICAL_PROFILE=1), null otherwise.
+static profile::Counter* query_counter(profile::Counter*& slot, const char* name) {
+    if (!profile::enabled()) return nullptr;
+    if (!slot) slot = profile::counter(name);
+    return slot;
+}
+
 void overlap_collider(const Collider2D* self, const ContactFilter& f, std::vector<Collider2D*>& out) {
     out.clear();
-    prepare_query();
+    {
+        static profile::Counter* p_prepare = nullptr;
+        profile::Scope timed(query_counter(p_prepare, "physics2d: query prepare"));
+        prepare_query();
+    }
     if (!detail::world() || !detail::in_world(self)) return;
+    static profile::Counter* p_overlap = nullptr;
+    profile::Scope timed(query_counter(p_overlap, "physics2d: overlap_collider"));
     const uint32_t mark = next_mark();
     for (b2Fixture* mine : self->fixtures) {
         const b2Transform& xf = mine->GetBody()->GetTransform();
         for (int32 cs = 0; cs < mine->GetShape()->GetChildCount(); cs++) {
             const b2AABB& box = mine->GetAABB(cs);
-            query_aabb(box, [&](b2Fixture* fx) {
+            query_aabb(box, layers_of(f), [&](b2Fixture* fx) {
                 // Unity leaves out the colliders on the caller's own Rigidbody2D (they never contact each other);
                 // a collider without one has a static body of its own, shared with nothing. (A collider's fixtures
                 // are on its host body, so the fixture's body tells it.)
