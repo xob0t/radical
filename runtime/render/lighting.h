@@ -206,7 +206,9 @@ struct SpriteSpotScissor {
     gfx::Viewport rect{};
     bool requires_alpha_program = false;
 };
-SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light);
+// An optional ForwardAdd volume is already clipped to the active device viewport.
+SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light,
+                                       const gfx::Viewport* volume = nullptr);
 
 // Env toggle for single-pass multi-light sprite ForwardBase + lit sprite batching
 // (RADICAL_SPRITE_ONEPASS_LIGHTS, default on on PS Vita, off on PC).
