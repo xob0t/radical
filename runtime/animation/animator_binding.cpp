@@ -743,6 +743,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
             for (size_t mi = 0; mi < std::max<size_t>(1, r->shared_material_count()) && id < 0; mi++) {
                 render::Material* m = r->active_material(mi);
                 if (!m) continue;
+                s.index = uint32_t(m->instance_id);
                 if (m->shader && m->shader->data)
                     for (const render::ShaderProperty& p : m->shader->data->properties)
                         if ((crc32(p.name) & 0x0fffffffu) == crc28) {
@@ -1086,6 +1087,25 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
     return plan;
 }
 
+
+// A new child or material can require resolving paths again while the controller is kept.
+// Retain defaults only for the same property on the same object. Material properties depend
+// on the current material, which can change independently of its renderer.
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) {
+    previous.swap(rt.slots);
+    bind(a, rt);
+    ensure_slot_keys_built(rt);
+    for (const Slot& old : previous) {
+        const int32_t i = rt.slot_keys.find({old.target, old.key_attr, uint8_t(old.kind), old.key_custom_type, 0});
+        if (i < 0) continue;
+        Slot& s = rt.slots[size_t(i)];
+        if (s.kind == Kind::Material && (s.index != old.index || s.prop_id != old.prop_id || s.comp != old.comp))
+            continue;
+        std::memcpy(s.def, old.def, sizeof s.def);
+        s.def_obj = old.def_obj;
+    }
+    previous.clear();
+}
 
 void bind(Animator* a, AnimatorRuntime& rt) {
     rt.bound = true;

@@ -1,0 +1,5 @@
+{
+  "probe": "animator-keep-defaults",
+  "case": "hierarchy-edit",
+  "fps": 50
+}

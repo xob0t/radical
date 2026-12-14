@@ -107,7 +107,7 @@ struct Slot {
     Il2CppClass* field_class = nullptr;   // ManagedObject: the field's declared class
     int32_t prop_id = -1;                 // Material
     uint32_t offset = 0;                  // FloatField / ManagedValue / ManagedObject
-    uint32_t index = 0;                   // MaterialRef
+    uint32_t index = 0;                   // MaterialRef slot, or Material source instance ID
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
     bool last_write_was_def = false;
@@ -445,6 +445,7 @@ struct EvalScratch {
     std::vector<PendingEvent> events;
     std::vector<int32_t> touched;
     std::vector<int32_t> applied_scripts;
+    std::vector<Slot> previous_slots;
 };
 
 constexpr size_t kMaxPooledEvalScratch = 4;
@@ -486,6 +487,7 @@ int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t 
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
 
 // animator_state_machine.cpp
 const StateMachine* machine_of(const AnimatorRuntime& rt, int32_t layer);
