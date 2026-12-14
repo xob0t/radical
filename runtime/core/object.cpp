@@ -260,16 +260,26 @@ PointerSet g_live;
 //   via assets::adopt() on the main thread, so main-thread cache hits are single-threaded with respect
 //   to frees and re-IDs. flush_graveyard() refuses off-main execution (deferring to the main thread),
 //   and off-main begin_destroy() / set_instance_id() log a one-time warning and bump g_main_*_epoch.
-// - Main-thread lookups match the entry in g_main_cache first and then compare its stored epoch
-//   against g_main_*_epoch.load(acquire), closing the pause-before-lookup invalidation window without
-//   an extra atomic load on the hot path.
+// - Main-thread lookups match the entry in g_main_cache first and then compare its stored 32-bit epoch
+//   against g_main_*_epoch.load(relaxed): on a hit we only return the already-cached main-thread pointer
+//   (no off-main side effects to acquire), and on a miss we immediately acquire g_objects_mutex. Using a
+//   32-bit relaxed atomic avoids ARMv7's 64-bit ldrexd/clrex + dmb ish on every object_from_ptr().
 // - Worker threads bypass g_main_cache (no worker TLS epoch cache) and validate directly under
 //   g_objects_mutex so a paused worker can never return a stale epoch-cached object after a main-thread
 //   destroy or re-ID.
-std::atomic<uint64_t> g_main_destroy_epoch{1};
-std::atomic<uint64_t> g_main_id_epoch{1};
+std::atomic<uint32_t> g_main_destroy_epoch{1};
+std::atomic<uint32_t> g_main_id_epoch{1};
+
+// Under g_objects_mutex: bumps a 32-bit invalidation epoch, skipping 0 (the empty-entry sentinel).
+void bump_epoch32_locked(std::atomic<uint32_t>& ep) noexcept {
+    uint32_t next = ep.load(std::memory_order_relaxed) + 1u;
+    if (next == 0) next = 1u;
+    ep.store(next, std::memory_order_release);
+}
 std::atomic<uint64_t> g_object_retire_epoch{1};
 std::atomic<uint64_t> g_anim_retire_epoch{1};
+std::atomic<uint64_t> g_anim_asset_retire_epoch{1};
+std::atomic<uint64_t> g_sprite_retire_epoch{1};
 std::atomic<uint64_t> g_instance_id_change_epoch{1};
 std::atomic<uint64_t> g_compact_name_rename_epoch{1};
 std::atomic<uint64_t> g_compact_name_any_write_epoch{1};
@@ -288,25 +298,26 @@ size_t hash_ptr_bits(const Object* p) {
     }
 }
 
-// Main-thread object validation and instance-id cache: set-associative so hundreds to thousands
-// of hot objects touched per frame do not thrash into g_objects_mutex + g_live on conflict misses.
-// Each set fits in one L1D cache line (32 B on 32-bit ARMv7, 64 B on 64-bit x86_64).
+// Main-thread object validation and instance-id cache: compact set-associative tables sized to stay a
+// small fraction of Vita's 32 KiB L1D cache (live: 128 sets x 32 B = 4 KiB holding 768 live pointers;
+// ids: 128 sets x 32 B = 4 KiB holding 256 id entries). Each set fits in one L1D cache line (32 B on
+// 32-bit ARMv7, 64 B on 64-bit x86_64).
 struct MainObjectCache {
-    static constexpr size_t kLiveBits = 10;
-    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 1024 sets x 4 ways = 4096 live entries
-    static constexpr size_t kLiveWays = 4;
-    static constexpr size_t kIdBits = 9;
-    static constexpr size_t kIdSets = size_t(1) << kIdBits;  // 512 sets x 2 ways = 1024 id entries
+    static constexpr size_t kLiveBits = 7;
+    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 128 sets x 6 ways = 768 live entries (4 KiB on Vita)
+    static constexpr size_t kLiveWays = 6;
+    static constexpr size_t kIdBits = 7;
+    static constexpr size_t kIdSets = size_t(1) << kIdBits;  // 128 sets x 2 ways = 256 id entries (4 KiB on Vita)
     static constexpr size_t kIdWays = 2;
     static constexpr size_t kSetAlign = sizeof(void*) == 4 ? 32 : 64;
 
     struct alignas(kSetAlign) LiveSet {
         Object* ptr[kLiveWays] = {};
-        uint64_t epoch = 0;
+        uint32_t epoch = 0;
         uint8_t next_way = 0;
     };
     struct alignas(kSetAlign) IdSet {
-        uint64_t epoch = 0;
+        uint32_t epoch = 0;
         Object* ptr[kIdWays] = {};
         int32_t id[kIdWays] = {};
         uint8_t next_way = 0;
@@ -318,22 +329,20 @@ struct MainObjectCache {
     static size_t live_index(const Object* p) { return hash_ptr_bits<kLiveBits>(p); }
     static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> (32 - kIdBits)); }
 
-    bool find_live_entry(const Object* o, uint64_t& out_epoch) const {
+    bool find_live_entry(const Object* o, uint32_t& out_epoch) const {
         const LiveSet& s = live[live_index(o)];
-        if (s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o) {
+        if (s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o || s.ptr[4] == o || s.ptr[5] == o) {
             out_epoch = s.epoch;
             return true;
         }
         return false;
     }
 
-    void insert_live(Object* o, uint64_t ep) {
+    void insert_live(Object* o, uint32_t ep) {
         LiveSet& s = live[live_index(o)];
         if (s.epoch != ep) {
             s.ptr[0] = o;
-            s.ptr[1] = nullptr;
-            s.ptr[2] = nullptr;
-            s.ptr[3] = nullptr;
+            for (size_t w = 1; w < kLiveWays; w++) s.ptr[w] = nullptr;
             s.epoch = ep;
             s.next_way = 1;
             return;
@@ -347,9 +356,9 @@ struct MainObjectCache {
             s.ptr[empty] = o;
             return;
         }
-        const uint8_t victim = s.next_way & 3u;
+        const uint8_t victim = s.next_way;
         s.ptr[victim] = o;
-        s.next_way = uint8_t((victim + 1u) & 3u);
+        s.next_way = uint8_t(victim + 1u < kLiveWays ? victim + 1u : 0u);
     }
 
     void evict_live(const Object* o) {
@@ -359,7 +368,7 @@ struct MainObjectCache {
         }
     }
 
-    Object* lookup_id_entry(int32_t id, uint64_t& out_epoch) const {
+    Object* lookup_id_entry(int32_t id, uint32_t& out_epoch) const {
         const IdSet& s = ids[id_index(id)];
         if (s.id[0] == id) {
             out_epoch = s.epoch;
@@ -372,7 +381,7 @@ struct MainObjectCache {
         return nullptr;
     }
 
-    void insert_id(int32_t id, Object* o, uint64_t ep) {
+    void insert_id(int32_t id, Object* o, uint32_t ep) {
         IdSet& s = ids[id_index(id)];
         if (s.epoch != ep) {
             s.epoch = ep;
@@ -481,7 +490,7 @@ void notify_component_attach(Component* c) {
 platform::Mutex g_graveyard_mutex;
 std::vector<Object*> g_graveyard;
 std::atomic<size_t> g_graveyard_count{0};
-std::atomic<uint64_t> g_graveyard_flush_epoch{0};
+std::atomic<uint64_t> g_graveyard_flush_epoch{1};
 std::atomic<GraveyardFlushHook> g_graveyard_flush_hook{nullptr};
 
 int32_t slot_id(uint32_t s) { return -int32_t(s) - 1; }
@@ -884,7 +893,7 @@ void remove_from_tag_bucket_locked(GameObject* go) noexcept;
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
     const bool on_main = profile::on_main();
-    if (profile::main_thread_set() && !on_main) {
+    if (__builtin_expect(!on_main && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "Object::begin_destroy() called off the main thread (%s %d)", class_id_name(class_id),
@@ -915,12 +924,18 @@ void Object::begin_destroy() {
         g_live.erase(this);
         g_object_retire_epoch.fetch_add(1, std::memory_order_release);
         if (anim_bound || class_id == ClassID::Sprite) g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
+        if (class_id == ClassID::AnimationClip || class_id == ClassID::AnimatorController ||
+            class_id == ClassID::AnimatorOverrideController) {
+            g_anim_asset_retire_epoch.fetch_add(1, std::memory_order_release);
+        } else if (class_id == ClassID::Sprite) {
+            g_sprite_retire_epoch.fetch_add(1, std::memory_order_release);
+        }
         if (on_main) {
             evict_main_live(this);
             evict_main_id(instance_id);
         } else {
-            g_main_destroy_epoch.fetch_add(1, std::memory_order_release);
-            g_main_id_epoch.fetch_add(1, std::memory_order_release);
+            bump_epoch32_locked(g_main_destroy_epoch);
+            bump_epoch32_locked(g_main_id_epoch);
         }
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
         const uint32_t idx = class_index;
@@ -1053,7 +1068,7 @@ void set_graveyard_flush_hook(GraveyardFlushHook hook) {
 }
 
 void flush_graveyard() {
-    if (profile::main_thread_set() && !profile::on_main()) {
+    if (__builtin_expect(!profile::on_main() && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "flush_graveyard() called off the main thread; deferring flush to main thread");
@@ -1322,6 +1337,7 @@ void Transform::unlink_transform() {
         if (child->game_object) child->game_object->refresh_active_in_hierarchy(false);
         else propagate_active_to_children(child, false, false);
     }
+    clear_physics_dirty();
 }
 
 void Transform::on_retire() {
@@ -1333,6 +1349,7 @@ void Transform::on_retire() {
 Transform::~Transform() {
     begin_destroy();
     if (!retired_) unlink_transform();
+    clear_physics_dirty();
 }
 
 void remove_from_tag_bucket_locked(GameObject* go) noexcept {
@@ -1456,9 +1473,7 @@ void detach_animation_clip(AnimationClip* clip) {
             auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
             for (AnimationClip*& c : ctrl->clips)
                 if (c == clip) c = nullptr;
-            ctrl->overrides.erase(std::remove_if(ctrl->overrides.begin(), ctrl->overrides.end(),
-                                                 [clip](const auto& p) { return p.first == clip || p.second == clip; }),
-                                  ctrl->overrides.end());
+            ctrl->overrides.erase_if([clip](const auto& p) { return p.first == clip || p.second == clip; });
         }
     }
 }
@@ -1508,10 +1523,7 @@ void end_animation_forget_batch() {
                 for (AnimationClip*& c : ctrl->clips)
                     if (gone(c)) c = nullptr;
                 if (!ctrl->overrides.empty()) {
-                    ctrl->overrides.erase(
-                        std::remove_if(ctrl->overrides.begin(), ctrl->overrides.end(),
-                                       [&](const auto& p) { return gone(p.first) || gone(p.second); }),
-                        ctrl->overrides.end());
+                    ctrl->overrides.erase_if([&](const auto& p) { return gone(p.first) || gone(p.second); });
                 }
             }
         }
@@ -1590,20 +1602,32 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     c->game_object = this;
     components.push_back(c);
     if (is_physics2d_component(c->class_id)) {
-        if (Transform* tr = transform()) tr->adjust_physics_subtree_count(1);
-        bump_physics_transform_change_generation();
+        if (Transform* tr = transform()) {
+            tr->adjust_physics_subtree_count(1);
+            tr->mark_physics_dirty();
+        } else {
+            bump_physics_transform_change_generation();
+        }
+        if (old_go) {
+            bump_transform_reparent_generation();
+            bump_physics_component_move_generation();
+        }
     } else if (is_transform_component(c) && transform() == c) {
         int32_t own_phys = 0;
         for (const Component* comp : components)
             if (comp && comp != c && is_physics2d_component(comp->class_id)) own_phys++;
         auto* tr = static_cast<Transform*>(c);
         if (own_phys > 0) tr->adjust_physics_subtree_count(own_phys);
-        if (tr->physics_subtree_count > 0 || was_old_primary_tr) bump_physics_transform_change_generation();
+        if (tr->physics_subtree_count > 0) tr->mark_physics_dirty();
+        else if (was_old_primary_tr) bump_physics_transform_change_generation();
     }
     if (old_go) {
         if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
     }
     if (Transform* tr = transform()) tr->bump_subtree_structure();
+    if (c->class_id == ClassID::Canvas || c->class_id == ClassID::Camera || c->class_id == ClassID::RectTransform) {
+        bump_canvas_drive_generation();
+    }
     if (c->class_id == ClassID::Canvas) {
         if ((activity_observer_mask_ & kObserverUi) || (old_go && old_go->has_activity_observer(kObserverUi)))
             notify_ui_structure_changed();
@@ -1838,35 +1862,103 @@ void RectTransform::set_local_position(const Vector3& lp) {
     mark_transform_changed();
 }
 
+// Transform/physics/reparent/anim-write generations are read on the main thread; relaxed atomics keep
+// any concurrent off-main writes race-free and tear-free on ARMv7 without emitting dmb ish barriers.
 static std::atomic<uint64_t> g_transform_change_gen{1};
 static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
+static std::atomic<uint64_t> g_canvas_drive_gen{1};
 static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
+// Main-thread dirty list of Transforms with physics_subtree_count > 0 (O(1) swap-and-pop via physics_dirty_slot).
+static std::vector<Transform*> g_physics_dirty_transforms;
+static std::atomic<bool> g_physics_dirty_overflow{false};
 
 uint64_t anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
-    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx].load(std::memory_order_acquire) : 0;
+    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx].load(std::memory_order_relaxed) : 0;
 }
 
 void bump_anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
-    if (idx < kAnimWriteDomainCount) g_anim_write_epochs[idx].fetch_add(1, std::memory_order_acq_rel);
+    if (idx < kAnimWriteDomainCount) g_anim_write_epochs[idx].fetch_add(1, std::memory_order_relaxed);
 }
 
 uint64_t anim_retire_epoch() noexcept { return g_anim_retire_epoch.load(std::memory_order_acquire); }
 
-uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_acquire); }
+uint64_t anim_asset_retire_epoch() noexcept { return g_anim_asset_retire_epoch.load(std::memory_order_acquire); }
+
+uint64_t sprite_retire_epoch() noexcept { return g_sprite_retire_epoch.load(std::memory_order_acquire); }
+
+uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_relaxed); }
 
 uint64_t bump_transform_change_generation() noexcept {
-    return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return g_transform_change_gen.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 uint64_t physics_transform_change_generation() noexcept {
-    return g_physics_transform_change_gen.load(std::memory_order_acquire);
+    return g_physics_transform_change_gen.load(std::memory_order_relaxed);
 }
 
 uint64_t bump_physics_transform_change_generation() noexcept {
-    return g_physics_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return g_physics_transform_change_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+bool has_physics_dirty_transforms() noexcept {
+    return !g_physics_dirty_transforms.empty() || g_physics_dirty_overflow.load(std::memory_order_acquire);
+}
+
+bool take_physics_dirty_transforms(std::vector<Transform*>& out) noexcept {
+    out.clear();
+    out.swap(g_physics_dirty_transforms);
+    return g_physics_dirty_overflow.exchange(false, std::memory_order_acq_rel);
+}
+
+void clear_physics_dirty_flags(std::vector<Transform*>& list) noexcept {
+    for (Transform* t : list)
+        if (t) t->physics_dirty_slot = ~uint32_t(0);
+    list.clear();
+}
+
+void clear_physics_dirty_transforms() noexcept {
+    g_physics_dirty_overflow.store(false, std::memory_order_release);
+    for (Transform* t : g_physics_dirty_transforms)
+        if (t) t->physics_dirty_slot = ~uint32_t(0);
+    g_physics_dirty_transforms.clear();
+}
+
+void Transform::mark_physics_dirty() noexcept {
+    if (!destroyed && !destroying) {
+        if (profile::main_thread_set() && !profile::on_main()) {
+            g_physics_dirty_overflow.store(true, std::memory_order_release);
+        } else if (physics_dirty_slot == ~uint32_t(0)) {
+            try {
+                physics_dirty_slot = uint32_t(g_physics_dirty_transforms.size());
+                g_physics_dirty_transforms.push_back(this);
+            } catch (...) {
+                physics_dirty_slot = ~uint32_t(0);
+                g_physics_dirty_overflow.store(true, std::memory_order_release);
+            }
+        }
+    }
+    bump_physics_transform_change_generation();
+}
+
+void Transform::clear_physics_dirty() noexcept {
+    if (profile::main_thread_set() && !profile::on_main()) {
+        g_physics_dirty_overflow.store(true, std::memory_order_release);
+        return;
+    }
+    const uint32_t idx = physics_dirty_slot;
+    if (idx == ~uint32_t(0)) return;
+    physics_dirty_slot = ~uint32_t(0);
+    if (idx < g_physics_dirty_transforms.size() && g_physics_dirty_transforms[idx] == this) {
+        Transform* last = g_physics_dirty_transforms.back();
+        if (last != this) {
+            g_physics_dirty_transforms[idx] = last;
+            last->physics_dirty_slot = idx;
+        }
+        g_physics_dirty_transforms.pop_back();
+    }
 }
 
 void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
@@ -1888,11 +1980,27 @@ void Transform::attach_parent_direct(Transform* new_parent) noexcept {
 }
 
 uint64_t transform_reparent_generation() noexcept {
-    return g_transform_reparent_gen.load(std::memory_order_acquire);
+    return g_transform_reparent_gen.load(std::memory_order_relaxed);
 }
 
 uint64_t bump_transform_reparent_generation() noexcept {
-    return g_transform_reparent_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return g_transform_reparent_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+uint64_t canvas_drive_generation() noexcept { return g_canvas_drive_gen.load(std::memory_order_acquire); }
+
+uint64_t bump_canvas_drive_generation() noexcept {
+    return g_canvas_drive_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+static std::atomic<uint64_t> g_physics_component_move_gen{1};
+
+uint64_t physics_component_move_generation() noexcept {
+    return g_physics_component_move_gen.load(std::memory_order_acquire);
+}
+
+uint64_t bump_physics_component_move_generation() noexcept {
+    return g_physics_component_move_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};
@@ -2121,9 +2229,9 @@ void note_compact_name_write(bool was_nonempty) noexcept {
 Object* find_object(int32_t instance_id) {
     if (instance_id == 0) return nullptr;
     if (profile::on_main()) {
-        uint64_t entry_ep = 0;
+        uint32_t entry_ep = 0;
         if (Object* hit = g_main_cache.lookup_id_entry(instance_id, entry_ep);
-            hit && entry_ep == g_main_id_epoch.load(std::memory_order_acquire))
+            hit && entry_ep == g_main_id_epoch.load(std::memory_order_relaxed))
             return hit;
         std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         Object* o = find_object_locked(instance_id);
@@ -2139,7 +2247,7 @@ Object* find_object(int32_t instance_id) {
 bool set_instance_id(Object* o, int32_t instance_id) {
     if (!o || instance_id == 0) return false;
     const bool on_main = profile::on_main();
-    if (profile::main_thread_set() && !on_main) {
+    if (__builtin_expect(!on_main && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "set_instance_id(%d) called off the main thread (%s %d)", instance_id,
@@ -2161,13 +2269,19 @@ bool set_instance_id(Object* o, int32_t instance_id) {
     o->instance_id = instance_id;
     g_object_retire_epoch.fetch_add(1, std::memory_order_release);
     g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
+    if (o->class_id == ClassID::AnimationClip || o->class_id == ClassID::AnimatorController ||
+        o->class_id == ClassID::AnimatorOverrideController) {
+        g_anim_asset_retire_epoch.fetch_add(1, std::memory_order_release);
+    } else if (o->class_id == ClassID::Sprite) {
+        g_sprite_retire_epoch.fetch_add(1, std::memory_order_release);
+    }
     g_instance_id_change_epoch.fetch_add(1, std::memory_order_release);
     if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
     if (on_main) {
         evict_main_id(old_id);
         g_main_cache.insert_id(instance_id, o, g_main_id_epoch.load(std::memory_order_relaxed));
     } else {
-        g_main_id_epoch.fetch_add(1, std::memory_order_release);
+        bump_epoch32_locked(g_main_id_epoch);
     }
     return true;
 }
@@ -2176,9 +2290,9 @@ Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     Object* o = reinterpret_cast<Object*>(ptr);
     if (profile::on_main()) {
-        uint64_t entry_ep = 0;
+        uint32_t entry_ep = 0;
         if (g_main_cache.find_live_entry(o, entry_ep) &&
-            entry_ep == g_main_destroy_epoch.load(std::memory_order_acquire))
+            entry_ep == g_main_destroy_epoch.load(std::memory_order_relaxed))
             return o;
         std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         if (!g_live.contains(o)) return nullptr;

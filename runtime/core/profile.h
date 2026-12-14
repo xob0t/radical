@@ -32,8 +32,8 @@ namespace detail {
 extern std::atomic<bool> g_main_set;
 extern std::atomic<bool> g_enabled;
 #if defined(__vita__)
-extern uintptr_t g_main_stack_lo;
-extern uintptr_t g_main_stack_size;
+extern std::atomic<uintptr_t> g_main_stack_lo;
+extern std::atomic<uintptr_t> g_main_stack_size;
 #endif
 bool read_env_enabled();
 bool on_main_slow();
@@ -57,17 +57,19 @@ inline bool enabled() {
 // RADICAL_PROFILE=1, scopes on this thread are timed from here. Scopes on other threads aren't timed.
 void set_main_thread();
 // True if set_main_thread() has been called and the calling thread is that main thread.
-// Inlined on hot paths: on PS Vita, checks the calling thread's stack pointer against the main
-// thread's disjoint kernel stack bounds (zero syscalls, falling back to sceKernelGetThreadId only
-// if stack bounds were unavailable).
+// Inlined on hot paths: set_main_thread() runs at startup before workers spawn, so relaxed loads
+// avoid dmb ish barriers on every icall. On PS Vita, checks the calling thread's stack pointer
+// against the main thread's disjoint kernel stack bounds (zero syscalls, falling back to
+// sceKernelGetThreadId only if stack bounds were unavailable).
 inline bool on_main() {
-    if (!detail::g_main_set.load(std::memory_order_acquire)) return false;
 #if defined(__vita__)
-    if (detail::g_main_stack_size != 0) {
+    const uintptr_t sz = detail::g_main_stack_size.load(std::memory_order_relaxed);
+    if (__builtin_expect(sz != 0, 1)) {
         char anchor;
-        return (reinterpret_cast<uintptr_t>(&anchor) - detail::g_main_stack_lo) < detail::g_main_stack_size;
+        return (reinterpret_cast<uintptr_t>(&anchor) - detail::g_main_stack_lo.load(std::memory_order_relaxed)) < sz;
     }
 #endif
+    if (!detail::g_main_set.load(std::memory_order_relaxed)) return false;
     return detail::on_main_slow();
 }
 // True once set_main_thread() has been called.

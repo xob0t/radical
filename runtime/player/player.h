@@ -99,6 +99,30 @@ using ComponentAdded = void (*)(Component* c);
 void register_component_maker(const char* class_full_name, ComponentMaker make, ComponentCloner clone = nullptr,
                               ComponentAdded added = nullptr);
 
+// Stack-buffered Component* sink for GetComponents* icalls (zero heap allocations for <= 16 matches,
+// seamless std::vector fallback for larger results).
+struct ComponentBuffer {
+    static constexpr size_t kInlineCap = 16;
+    Component* inline_buf[kInlineCap];
+    size_t inline_count = 0;
+    std::vector<Component*> heap;
+
+    void push_back(Component* c) {
+        if (heap.empty() && inline_count < kInlineCap) {
+            inline_buf[inline_count++] = c;
+            return;
+        }
+        if (heap.empty()) {
+            heap.reserve(kInlineCap * 2);
+            heap.assign(inline_buf, inline_buf + inline_count);
+        }
+        heap.push_back(c);
+    }
+    Component* const* data() const noexcept { return heap.empty() ? inline_buf : heap.data(); }
+    size_t size() const noexcept { return heap.empty() ? inline_count : heap.size(); }
+    bool empty() const noexcept { return size() == 0; }
+};
+
 // First component of `go` whose managed class is `klass` or derives from it.
 Component* get_component(GameObject* go, Il2CppClass* klass);
 Component* get_component_by_name(GameObject* go, const std::string& name);
@@ -106,6 +130,8 @@ Component* get_component_in_children(GameObject* go, Il2CppClass* klass, bool in
 Component* get_component_in_parent(GameObject* go, Il2CppClass* klass, bool include_inactive);
 void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
                     std::vector<Component*>& out);
+void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
+                    ComponentBuffer& out);
 
 // GameObject.SetActive / Behaviour.enabled / Transform.SetParent lifecycle transitions (Awake, OnEnable, OnDisable).
 void set_active(GameObject* go, bool active, bool from_animator = false);

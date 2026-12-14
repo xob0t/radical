@@ -2174,6 +2174,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             go->components[0] = rt;
             old->game_object = nullptr;
             rt->bump_subtree_structure();
+            bump_canvas_drive_generation();
             if (go->has_activity_observer(GameObject::kObserverUi) ||
                 (rt->parent && rt->parent->game_object &&
                  rt->parent->game_object->has_activity_observer(GameObject::kObserverUi))) {
@@ -2187,6 +2188,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components.insert(go->components.begin(), rt);
             rt->bump_subtree_structure();
+            bump_canvas_drive_generation();
             go->refresh_active_in_hierarchy(true);
         }
         return rt;
@@ -2209,11 +2211,317 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
     return c;
 }
 
+namespace {
+
+// Component ClassID prefilter for GetComponent(s)*: maps every modeled native component ClassID into a
+// 64-bit bitmask bucket so non-matching native components reject in one integer/bit check without loading
+// managed_class (atomic acquire) or calling il2cpp_class_is_subclass_of.
+enum ComponentBucket : uint8_t {
+    kBucketMonoBehaviour = 0,
+    kBucketPlaceholder = 1,
+    kBucketTransform = 2,
+    kBucketRectTransform = 3,
+    kBucketCamera = 4,
+    kBucketSpriteRenderer = 5,
+    kBucketMeshRenderer = 6,
+    kBucketMeshFilter = 7,
+    kBucketCanvasRenderer = 8,
+    kBucketCanvas = 9,
+    kBucketCanvasGroup = 10,
+    kBucketAnimator = 11,
+    kBucketAudioSource = 12,
+    kBucketAudioListener = 13,
+    kBucketRigidbody2D = 14,
+    kBucketBoxCollider2D = 15,
+    kBucketCircleCollider2D = 16,
+    kBucketPolygonCollider2D = 17,
+    kBucketEdgeCollider2D = 18,
+    kBucketCapsuleCollider2D = 19,
+    kBucketCompositeCollider2D = 20,
+    kBucketPlatformEffector2D = 21,
+    kBucketSpringJoint2D = 22,
+    kBucketLight = 23,
+    kBucketParticleSystem = 24,
+    kBucketParticleSystemRenderer = 25,
+    kBucketSpriteMask = 26,
+    kBucketGrid = 27,
+    kBucketTilemap = 28,
+    kBucketTilemapRenderer = 29,
+    kBucketSpriteShapeRenderer = 30,
+    kBucketLineRenderer = 31,
+    kBucketTrailRenderer = 32,
+    kBucketPlayableDirector = 33,
+    kBucketBoxCollider = 34,
+    kBucketFallback = 35,
+};
+static_assert(kBucketFallback < 64, "ComponentBucket must fit in uint64_t");
+
+struct NativeBucketEntry {
+    ClassID class_id;
+    uint8_t bucket;
+};
+
+constexpr NativeBucketEntry kNativeComponentBuckets[] = {
+    {ClassID::Transform, kBucketTransform},
+    {ClassID::RectTransform, kBucketRectTransform},
+    {ClassID::Camera, kBucketCamera},
+    {ClassID::SpriteRenderer, kBucketSpriteRenderer},
+    {ClassID::MeshRenderer, kBucketMeshRenderer},
+    {ClassID::MeshFilter, kBucketMeshFilter},
+    {ClassID::CanvasRenderer, kBucketCanvasRenderer},
+    {ClassID::Canvas, kBucketCanvas},
+    {ClassID::CanvasGroup, kBucketCanvasGroup},
+    {ClassID::Animator, kBucketAnimator},
+    {ClassID::AudioSource, kBucketAudioSource},
+    {ClassID::AudioListener, kBucketAudioListener},
+    {ClassID::Rigidbody2D, kBucketRigidbody2D},
+    {ClassID::BoxCollider2D, kBucketBoxCollider2D},
+    {ClassID::CircleCollider2D, kBucketCircleCollider2D},
+    {ClassID::PolygonCollider2D, kBucketPolygonCollider2D},
+    {ClassID::EdgeCollider2D, kBucketEdgeCollider2D},
+    {ClassID::CapsuleCollider2D, kBucketCapsuleCollider2D},
+    {ClassID::CompositeCollider2D, kBucketCompositeCollider2D},
+    {ClassID::PlatformEffector2D, kBucketPlatformEffector2D},
+    {ClassID::SpringJoint2D, kBucketSpringJoint2D},
+    {ClassID::Light, kBucketLight},
+    {ClassID::ParticleSystem, kBucketParticleSystem},
+    {ClassID::ParticleSystemRenderer, kBucketParticleSystemRenderer},
+    {ClassID::SpriteMask, kBucketSpriteMask},
+    {ClassID::Grid, kBucketGrid},
+    {ClassID::Tilemap, kBucketTilemap},
+    {ClassID::TilemapRenderer, kBucketTilemapRenderer},
+    {ClassID::SpriteShapeRenderer, kBucketSpriteShapeRenderer},
+    {ClassID::LineRenderer, kBucketLineRenderer},
+    {ClassID::TrailRenderer, kBucketTrailRenderer},
+    {ClassID::PlayableDirector, kBucketPlayableDirector},
+    {ClassID::BoxCollider, kBucketBoxCollider},
+};
+
+constexpr size_t kSmallBucketSize = 332;
+struct SmallBucketTable {
+    uint8_t table[kSmallBucketSize];
+    constexpr SmallBucketTable() : table{} {
+        for (size_t i = 0; i < kSmallBucketSize; i++) table[i] = kBucketFallback;
+        table[size_t(int32_t(ClassID::MonoBehaviour))] = kBucketMonoBehaviour;
+        for (const NativeBucketEntry& e : kNativeComponentBuckets) {
+            const int32_t id = int32_t(e.class_id);
+            if (id >= 0 && size_t(id) < kSmallBucketSize) table[size_t(id)] = e.bucket;
+        }
+    }
+};
+constexpr SmallBucketTable kSmallBucket{};
+
+inline uint8_t component_class_bucket(ClassID id) noexcept {
+    const uint32_t u = static_cast<uint32_t>(int32_t(id));
+    if (__builtin_expect(u < kSmallBucketSize, 1)) return kSmallBucket.table[u];
+    switch (id) {
+        case ClassID::Placeholder: return kBucketPlaceholder;
+        case ClassID::Grid: return kBucketGrid;
+        case ClassID::Tilemap: return kBucketTilemap;
+        case ClassID::TilemapRenderer: return kBucketTilemapRenderer;
+        case ClassID::SpriteShapeRenderer: return kBucketSpriteShapeRenderer;
+        default: return kBucketFallback;
+    }
+}
+
+Il2CppClass* engine_class_for_component(ClassID id) {
+    if (il2cpp::il2cpp_domain_get && il2cpp::il2cpp_domain_get_assemblies && managed::classes.object) {
+        Il2CppClass* e = assets::engine_class(int32_t(id));
+        if (e && e != managed::classes.object) return e;
+    }
+    switch (id) {
+        case ClassID::Transform: return managed::classes.transform;
+        case ClassID::RectTransform: return managed::classes.rect_transform;
+        case ClassID::Camera: return managed::classes.camera;
+        case ClassID::AudioListener: return managed::classes.audio_listener;
+        default: return nullptr;
+    }
+}
+
+struct ComponentQueryPlan {
+    Il2CppClass* query = nullptr;
+    uint64_t allowed_mask = ~uint64_t(0);
+    bool mono_only = false;
+};
+
+ComponentQueryPlan build_component_query_plan(Il2CppClass* klass) {
+    ComponentQueryPlan plan;
+    plan.query = klass;
+    if (!klass || !il2cpp::il2cpp_class_is_subclass_of) {
+        plan.allowed_mask = ~uint64_t(0);
+        plan.mono_only = false;
+        return plan;
+    }
+    Il2CppClass* mb_cls = managed::classes.mono_behaviour;
+    const bool k_is_mb_sub = mb_cls && (klass == mb_cls || il2cpp::il2cpp_class_is_subclass_of(klass, mb_cls, true));
+    if (k_is_mb_sub) {
+        plan.allowed_mask = (uint64_t(1) << kBucketMonoBehaviour) | (uint64_t(1) << kBucketPlaceholder) |
+                            (uint64_t(1) << kBucketFallback);
+        plan.mono_only = true;
+        return plan;
+    }
+    // Native class, base class (Component, Behaviour, Renderer, Collider2D, ...), or interface.
+    uint64_t mask = (uint64_t(1) << kBucketPlaceholder) | (uint64_t(1) << kBucketFallback);
+    // ECMA-335 TypeAttributes.Interface (0x00000020). Treat flags == 0 conservatively too because dn2cpp
+    // synthesized/descriptorless classes (e.g. BCL interfaces like IDisposable) return 0 from il2cpp_class_get_flags.
+    const uint32_t kflags = il2cpp::il2cpp_class_get_flags ? il2cpp::il2cpp_class_get_flags(klass) : 0u;
+    const bool k_is_iface = (kflags == 0u) || ((kflags & 0x20u) != 0u);
+    if (k_is_iface || !mb_cls || mb_cls == klass || il2cpp::il2cpp_class_is_subclass_of(mb_cls, klass, true))
+        mask |= (uint64_t(1) << kBucketMonoBehaviour);
+    for (const NativeBucketEntry& e : kNativeComponentBuckets) {
+        Il2CppClass* ec = engine_class_for_component(e.class_id);
+        // Unknown/stripped engine class: conservatively allow so we never false-reject.
+        if (!ec || ec == klass || il2cpp::il2cpp_class_is_subclass_of(ec, klass, true))
+            mask |= (uint64_t(1) << e.bucket);
+    }
+    plan.allowed_mask = mask;
+    plan.mono_only = false;
+    return plan;
+}
+
+const ComponentQueryPlan& component_query_plan_main(Il2CppClass* klass) {
+    constexpr size_t kCacheSize = 64;
+    constexpr size_t kCacheMask = kCacheSize - 1;
+    static ComponentQueryPlan cache[kCacheSize];
+    static decltype(il2cpp::il2cpp_class_is_subclass_of) s_is_sub = nullptr;
+    static decltype(il2cpp::il2cpp_class_get_flags) s_get_flags = nullptr;
+    static Il2CppClass* s_mb = nullptr;
+    static Il2CppClass* s_obj = nullptr;
+    static Il2CppClass* s_comp = nullptr;
+    static Il2CppClass* s_tr = nullptr;
+    static Il2CppClass* s_rt = nullptr;
+    static Il2CppClass* s_cam = nullptr;
+    static Il2CppClass* s_al = nullptr;
+    if (__builtin_expect(s_is_sub != il2cpp::il2cpp_class_is_subclass_of ||
+                             s_get_flags != il2cpp::il2cpp_class_get_flags || s_mb != managed::classes.mono_behaviour ||
+                             s_obj != managed::classes.object || s_comp != managed::classes.component ||
+                             s_tr != managed::classes.transform || s_rt != managed::classes.rect_transform ||
+                             s_cam != managed::classes.camera || s_al != managed::classes.audio_listener,
+                         0)) {
+        for (ComponentQueryPlan& e : cache) e.query = nullptr;
+        s_is_sub = il2cpp::il2cpp_class_is_subclass_of;
+        s_get_flags = il2cpp::il2cpp_class_get_flags;
+        s_mb = managed::classes.mono_behaviour;
+        s_obj = managed::classes.object;
+        s_comp = managed::classes.component;
+        s_tr = managed::classes.transform;
+        s_rt = managed::classes.rect_transform;
+        s_cam = managed::classes.camera;
+        s_al = managed::classes.audio_listener;
+    }
+    const uintptr_t h = reinterpret_cast<uintptr_t>(klass);
+    ComponentQueryPlan& slot = cache[((h >> 4) ^ (h >> 10)) & kCacheMask];
+    if (__builtin_expect(slot.query != klass, 0)) slot = build_component_query_plan(klass);
+    return slot;
+}
+
+inline bool component_matches_plan(const Component* c, Il2CppClass* klass, const ComponentQueryPlan& plan) {
+    if (plan.mono_only) {
+        if (c->class_id != ClassID::MonoBehaviour && __builtin_expect(c->class_id != ClassID::Placeholder, 1) &&
+            __builtin_expect(c->class_id != ClassID::Component, 1))
+            return false;
+    } else {
+        if ((plan.allowed_mask & (uint64_t(1) << component_class_bucket(c->class_id))) == 0) return false;
+    }
+    Il2CppClass* ck = c->managed_class.load(std::memory_order_acquire);
+    return ck &&
+           (ck == klass || (il2cpp::il2cpp_class_is_subclass_of && il2cpp::il2cpp_class_is_subclass_of(ck, klass, true)));
+}
+
+inline bool component_matches_unplanned(const Component* c, Il2CppClass* klass) {
+    Il2CppClass* ck = c->managed_class.load(std::memory_order_acquire);
+    return ck &&
+           (ck == klass || (il2cpp::il2cpp_class_is_subclass_of && il2cpp::il2cpp_class_is_subclass_of(ck, klass, true)));
+}
+
+Component* find_component_on_go(GameObject* go, Il2CppClass* klass, const ComponentQueryPlan* plan) {
+    if (plan) {
+        for (Component* c : go->components)
+            if (component_matches_plan(c, klass, *plan)) return c;
+    } else {
+        for (Component* c : go->components)
+            if (component_matches_unplanned(c, klass)) return c;
+    }
+    return nullptr;
+}
+
+// GetComponent(s)InChildren without includeInactive: the GameObject it is called on is searched whatever its state
+// (active or not, in the hierarchy or not), and below it the search goes into each child that is active itself
+// (activeSelf) and stops at one that isn't, as Unity does: a script may fill a child's sprites while the GameObject it
+// asks, or that one's parents, are off (Rubinite's TreeRootLine sets its parts' SpriteRenderers before it turns the
+// line and its parts back on).
+template <class Sink>
+void collect_components_children(GameObject* go, Il2CppClass* klass, const ComponentQueryPlan* plan,
+                                 bool include_inactive, bool is_root, Sink& out) {
+    if (!go) return;
+    if (!is_root && !include_inactive && !go->active_self()) return;
+    if (plan) {
+        for (Component* c : go->components)
+            if (component_matches_plan(c, klass, *plan)) out.push_back(c);
+    } else {
+        for (Component* c : go->components)
+            if (component_matches_unplanned(c, klass)) out.push_back(c);
+    }
+    if (Transform* t = go->transform()) {
+        for (Transform* ch : t->children)
+            if (ch && ch->game_object)
+                collect_components_children(ch->game_object, klass, plan, include_inactive, false, out);
+    }
+}
+
+Component* find_component_children(GameObject* go, Il2CppClass* klass, const ComponentQueryPlan* plan,
+                                   bool include_inactive, bool is_root) {
+    if (!go) return nullptr;
+    if (!is_root && !include_inactive && !go->active_self()) return nullptr;
+    if (Component* found = find_component_on_go(go, klass, plan)) return found;
+    if (Transform* t = go->transform()) {
+        for (Transform* ch : t->children)
+            if (ch && ch->game_object)
+                if (Component* found = find_component_children(ch->game_object, klass, plan, include_inactive, false))
+                    return found;
+    }
+    return nullptr;
+}
+
+template <class Sink>
+void get_components_impl(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
+                         Sink& out) {
+    if (!go || !klass) return;
+    const ComponentQueryPlan* plan = profile::on_main() ? &component_query_plan_main(klass) : nullptr;
+    if (!recursive) {
+        if (plan) {
+            for (Component* c : go->components)
+                if (component_matches_plan(c, klass, *plan)) out.push_back(c);
+        } else {
+            for (Component* c : go->components)
+                if (component_matches_unplanned(c, klass)) out.push_back(c);
+        }
+        return;
+    }
+    if (!reverse) {
+        collect_components_children(go, klass, plan, include_inactive, true, out);
+    } else {
+        for (Transform* t = go->transform(); t; t = t->parent) {
+            GameObject* cur = t->game_object;
+            if (!cur) continue;
+            if (cur != go && !include_inactive && !active_in_hierarchy(cur)) continue;
+            if (plan) {
+                for (Component* c : cur->components)
+                    if (component_matches_plan(c, klass, *plan)) out.push_back(c);
+            } else {
+                for (Component* c : cur->components)
+                    if (component_matches_unplanned(c, klass)) out.push_back(c);
+            }
+        }
+    }
+}
+
+}  // namespace
+
 Component* get_component(GameObject* go, Il2CppClass* klass) {
     if (!go || !klass) return nullptr;
-    for (Component* c : go->components)
-        if (c->managed_class && managed::is_subclass(c->managed_class, klass)) return c;
-    return nullptr;
+    const ComponentQueryPlan* plan = profile::on_main() ? &component_query_plan_main(klass) : nullptr;
+    return find_component_on_go(go, klass, plan);
 }
 
 Component* get_component_by_name(GameObject* go, const std::string& name) {
@@ -2227,77 +2535,32 @@ Component* get_component_by_name(GameObject* go, const std::string& name) {
     return nullptr;
 }
 
-namespace {
-
-// GetComponent(s)InChildren without includeInactive: the GameObject it is called on is searched whatever its state
-// (active or not, in the hierarchy or not), and below it the search goes into each child that is active itself
-// (activeSelf) and stops at one that isn't, as Unity does: a script may fill a child's sprites while the GameObject it
-// asks, or that one's parents, are off (Rubinite's TreeRootLine sets its parts' SpriteRenderers before it turns the
-// line and its parts back on).
-void collect_components_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root,
-                                 std::vector<Component*>& out) {
-    if (!go) return;
-    if (!is_root && !include_inactive && !go->active_self()) return;
-    for (Component* c : go->components)
-        if (c->managed_class && managed::is_subclass(c->managed_class, klass)) out.push_back(c);
-    if (Transform* t = go->transform()) {
-        for (Transform* ch : t->children)
-            if (ch && ch->game_object)
-                collect_components_children(ch->game_object, klass, include_inactive, false, out);
-    }
-}
-
-Component* find_component_children(GameObject* go, Il2CppClass* klass, bool include_inactive, bool is_root) {
-    if (!go) return nullptr;
-    if (!is_root && !include_inactive && !go->active_self()) return nullptr;
-    for (Component* c : go->components)
-        if (c->managed_class && managed::is_subclass(c->managed_class, klass)) return c;
-    if (Transform* t = go->transform()) {
-        for (Transform* ch : t->children)
-            if (ch && ch->game_object)
-                if (Component* found = find_component_children(ch->game_object, klass, include_inactive, false))
-                    return found;
-    }
-    return nullptr;
-}
-
-}  // namespace
-
 Component* get_component_in_children(GameObject* go, Il2CppClass* klass, bool include_inactive) {
     if (!go || !klass) return nullptr;
-    return find_component_children(go, klass, include_inactive, true);
+    const ComponentQueryPlan* plan = profile::on_main() ? &component_query_plan_main(klass) : nullptr;
+    return find_component_children(go, klass, plan, include_inactive, true);
 }
 
 Component* get_component_in_parent(GameObject* go, Il2CppClass* klass, bool include_inactive) {
     if (!go || !klass) return nullptr;
+    const ComponentQueryPlan* plan = profile::on_main() ? &component_query_plan_main(klass) : nullptr;
     for (Transform* t = go->transform(); t; t = t->parent) {
         GameObject* cur = t->game_object;
         if (!cur) continue;
         if (cur != go && !include_inactive && !active_in_hierarchy(cur)) continue;
-        if (Component* c = get_component(cur, klass)) return c;
+        if (Component* c = find_component_on_go(cur, klass, plan)) return c;
     }
     return nullptr;
 }
 
 void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
                     std::vector<Component*>& out) {
-    if (!go || !klass) return;
-    if (!recursive) {
-        for (Component* c : go->components)
-            if (c->managed_class && managed::is_subclass(c->managed_class, klass)) out.push_back(c);
-        return;
-    }
-    if (!reverse) {
-        collect_components_children(go, klass, include_inactive, true, out);
-    } else {
-        for (Transform* t = go->transform(); t; t = t->parent) {
-            GameObject* cur = t->game_object;
-            if (!cur) continue;
-            if (cur != go && !include_inactive && !active_in_hierarchy(cur)) continue;
-            for (Component* c : cur->components)
-                if (c->managed_class && managed::is_subclass(c->managed_class, klass)) out.push_back(c);
-        }
-    }
+    get_components_impl(go, klass, recursive, include_inactive, reverse, out);
+}
+
+void get_components(GameObject* go, Il2CppClass* klass, bool recursive, bool include_inactive, bool reverse,
+                    ComponentBuffer& out) {
+    get_components_impl(go, klass, recursive, include_inactive, reverse, out);
 }
 
 namespace {

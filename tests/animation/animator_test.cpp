@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -37,6 +38,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #endif
 
 #include "animation/animation.h"
+#include "render/visibility.h"
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "animation/timeline.h"
@@ -4430,6 +4432,726 @@ int main() {
         expect(tid != 0 && find_tag_id(tag_sv.view()) == int32_t(tid) &&
                    find_tag_id(managed::to_utf8(&tag_span)) == int32_t(tid),
                "intern_tag / find_tag_id via SpanUtf8 matches managed::to_utf8");
+    }
+
+    // 32. Fast icalls, dedicated anim_asset_retire_epoch, override_version, cached state_length,
+    //     hashed parameter_index, multi-layer zero-weight fast path, direct PPtr writes, and curve cursor hint.
+    {
+        auto pos_binding = [&](const char* path) {
+            anim::Binding b;
+            b.path = path && *path ? h(path) : 0;
+            b.attribute = anim::kTransformPosition;
+            b.type_id = 4;
+            b.curves = 3;
+            return b;
+        };
+        auto prop_binding = [&](const char* path, int32_t type_id, const char* attr) {
+            anim::Binding b;
+            b.path = path && *path ? h(path) : 0;
+            b.attribute = h(attr);
+            b.type_id = type_id;
+            b.curves = 1;
+            return b;
+        };
+        auto finalize_ctrl = [](RuntimeAnimatorController* c) {
+            std::const_pointer_cast<anim::ControllerData>(c->data)->finalize();
+        };
+
+        // 32a. Dedicated anim_asset_retire_epoch & sprite_retire_epoch isolation + live override swap mid-playback.
+        {
+            auto d_base = std::make_shared<anim::ClipData>();
+            d_base->bindings = {pos_binding("sub")};
+            d_base->constants = {1.0f, 0.0f, 0.0f};
+            auto* c_base = make_clip("ov32-base", 1.0f, true, d_base);
+
+            auto d_a = std::make_shared<anim::ClipData>();
+            d_a->bindings = {pos_binding("sub")};
+            d_a->constants = {5.0f, 0.0f, 0.0f};
+            auto* c_a = make_clip("ov32-a", 2.0f, true, d_a);
+
+            auto d_b = std::make_shared<anim::ClipData>();
+            d_b->bindings = {pos_binding("sub")};
+            d_b->constants = {9.0f, 0.0f, 0.0f};
+            auto* c_b = make_clip("ov32-b", 4.0f, false, d_b);
+
+            anim::StateMachine sm;
+            sm.states = {state("Main", 0)};
+            auto* base_c = make_ctrl({c_base}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(base_c);
+
+            auto* ov_c = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            ov_c->base_controller = base_c;
+            const uint64_t ov_ver0 = ov_c->override_version();
+            ov_c->overrides.set_override(c_base, c_a);
+            expect(ov_c->override_version() > ov_ver0, "32a: set_override bumps override_version");
+
+            auto* root32 = make_go("root32a", nullptr);
+            auto* sub32 = make_go("sub", root32->transform())->transform();
+            auto* anim32 = new Animator();
+            anim32->controller = ov_c;
+            root32->add_component(anim32);
+            anim32->ensure_initialized();
+
+            anim::update_one(anim32, 0.1f);
+            anim::StateInfo si{};
+            expect(anim::state_info(anim32, 0, false, &si) && near(si.length, 2.0f) && si.loop == 1 &&
+                       near(sub32->local_position.x, 5.0f),
+                   "32a: override controller plays initial override and caches state_length");
+
+            // Unrelated GameObject retirement must NOT bump anim_asset_retire_epoch or sprite_retire_epoch.
+            const uint64_t asset_ep0 = anim_asset_retire_epoch();
+            const uint64_t sprite_ep0 = sprite_retire_epoch();
+            auto* unrelated = make_go("particle-vfx", nullptr);
+            retire_object(unrelated);
+            flush_graveyard();
+            expect(anim_asset_retire_epoch() == asset_ep0 && sprite_retire_epoch() == sprite_ep0,
+                   "32a: unrelated GameObject destroy does not bump anim_asset_retire_epoch or sprite_retire_epoch");
+
+            // Live swap mid-playback via set_override must invalidate override & state_length caches immediately.
+            const uint64_t ov_ver1 = ov_c->override_version();
+            ov_c->overrides.set_override(c_base, c_b);
+            expect(ov_c->override_version() > ov_ver1, "32a: second set_override bumps override_version");
+            expect(anim::state_info(anim32, 0, false, &si) && near(si.length, 4.0f) && si.loop == 0,
+                   "32a: state_info reflects live override swap immediately before next tick");
+            anim::update_one(anim32, 0.1f);
+            expect(near(sub32->local_position.x, 9.0f),
+                   "32a: pose reflects live override swap immediately on next tick");
+
+            // Clearing override reverts immediately to base clip.
+            ov_c->overrides.set_override(c_base, nullptr);
+            expect(anim::state_info(anim32, 0, false, &si) && near(si.length, 1.0f) && si.loop == 1,
+                   "32a: clearing override reverts state_info length and loop immediately");
+            anim::update_one(anim32, 0.1f);
+            expect(near(sub32->local_position.x, 1.0f),
+                   "32a: clearing override reverts pose to base clip immediately");
+
+            retire_object(anim32);
+            retire_object(sub32->game_object);
+            retire_object(root32);
+            retire_object(ov_c);
+            retire_object(base_c);
+            retire_object(c_b);
+            retire_object(c_a);
+            retire_object(c_base);
+            flush_graveyard();
+        }
+
+        // 32b. Cached state_length() updates immediately after BlendTree parameter mutations.
+        {
+            auto d_short = std::make_shared<anim::ClipData>();
+            d_short->bindings = {pos_binding("sub")};
+            d_short->constants = {0.0f, 0.0f, 0.0f};
+            auto* c_short = make_clip("bt32-short", 1.0f, false, d_short);
+
+            auto d_long = std::make_shared<anim::ClipData>();
+            d_long->bindings = {pos_binding("sub")};
+            d_long->constants = {10.0f, 0.0f, 0.0f};
+            auto* c_long = make_clip("bt32-long", 3.0f, true, d_long);
+
+            anim::BlendTree bt;
+            anim::BlendNode root_n;
+            root_n.type = anim::kBlend1D;
+            root_n.param_x = h("Blend");
+            root_n.children = {1, 2};
+            root_n.thresholds = {0.0f, 1.0f};
+            anim::BlendNode leaf0;
+            leaf0.clip_index = 0;
+            anim::BlendNode leaf1;
+            leaf1.clip_index = 1;
+            bt.nodes = {root_n, leaf0, leaf1};
+
+            anim::State st_bt;
+            st_bt.name_hash = st_bt.path_hash = st_bt.full_path_hash = h("Move");
+            st_bt.blend_tree_index = {0};
+            st_bt.blend_trees = {bt};
+
+            anim::StateMachine sm;
+            sm.states = {st_bt};
+            auto* bt_ctrl = make_ctrl({c_short, c_long}, {param("Blend", anim::kParamFloat)}, {sm}, {anim::Layer{}});
+            finalize_ctrl(bt_ctrl);
+
+            auto* r32b = make_go("root32b", nullptr);
+            auto* s32b = make_go("sub", r32b->transform())->transform();
+            auto* a32b = new Animator();
+            a32b->controller = bt_ctrl;
+            r32b->add_component(a32b);
+            a32b->ensure_initialized();
+
+            anim::StateInfo si{};
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, 1.0f) && si.loop == 0,
+                   "32b: initial BlendTree state_info length is 1.0");
+            // Repeated query hits cache cleanly.
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, 1.0f),
+                   "32b: repeated BlendTree state_info hit returns exact length");
+
+            // Mutate Blend parameter without stepping: state_info length must update immediately!
+            anim::set_float(a32b, int32_t(h("Blend")), 0.5f);
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, 2.0f) && si.loop == 1,
+                   "32b: BlendTree state_info length updates immediately after set_float(0.5)");
+
+            anim::set_float(a32b, int32_t(h("Blend")), 1.0f);
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, 3.0f) && si.loop == 1,
+                   "32b: BlendTree state_info length updates immediately after set_float(1.0)");
+
+            // set_float_damp must also bump param_version and update state_info length immediately.
+            anim::set_float_damp(a32b, int32_t(h("Blend")), 0.0f, 0.1f, 0.1f);
+            const float expected_blend = 1.0f - (1.0f - std::exp(-1.0f));
+            const float expected_len = (1.0f - expected_blend) * 1.0f + expected_blend * 3.0f;
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, expected_len, 2e-3f),
+                   "32b: BlendTree state_info length updates immediately after set_float_damp");
+
+            retire_object(a32b);
+            retire_object(s32b->game_object);
+            retire_object(r32b);
+            retire_object(bt_ctrl);
+            retire_object(c_long);
+            retire_object(c_short);
+            flush_graveyard();
+        }
+
+        // 32c. Multi-layer Animator where layer 1 weight toggles 0 -> 1 -> 0:
+        //      layer 1 state machine still advances at weight 0, pose/events compose at weight 1,
+        //      and returns cleanly to layer 0 single-clip fast path at weight 0.
+        {
+            auto d_l0 = std::make_shared<anim::ClipData>();
+            d_l0->bindings = {pos_binding("sub")};
+            d_l0->constants = {2.0f, 0.0f, 0.0f};
+            auto* c_l0 = make_clip("ml32-l0", 1.0f, true, d_l0);
+
+            auto d_l1a = std::make_shared<anim::ClipData>();
+            d_l1a->bindings = {prop_binding("sub", 212, "m_Color.a")};
+            d_l1a->constants = {0.25f};
+            anim::Event ev_l1a;
+            ev_l1a.time = 0.2f;
+            ev_l1a.function = "L1A_Event";
+            d_l1a->events = {ev_l1a};
+            auto* c_l1a = make_clip("ml32-l1a", 1.0f, false, d_l1a);
+
+            auto d_l1b = std::make_shared<anim::ClipData>();
+            d_l1b->bindings = {prop_binding("sub", 212, "m_Color.a")};
+            d_l1b->constants = {0.1f};
+            anim::Event ev_l1b;
+            ev_l1b.time = 0.2f;
+            ev_l1b.function = "L1B_Event";
+            d_l1b->events = {ev_l1b};
+            auto* c_l1b = make_clip("ml32-l1b", 1.0f, true, d_l1b);
+
+            anim::StateMachine sm0;
+            sm0.states = {state("BaseIdle", 0)};
+
+            anim::StateMachine sm1;
+            auto st1a = state("OverlayA", 1);
+            st1a.transitions = {go_to(1, {when("SwapL1")})};
+            auto st1b = state("OverlayB", 2);
+            sm1.states = {st1a, st1b};
+
+            anim::Layer layer0;
+            layer0.state_machine = 0;
+            layer0.default_weight = 1.0f;
+            anim::Layer layer1;
+            layer1.state_machine = 1;
+            layer1.default_weight = 0.0f;
+            layer1.blending = anim::kLayerOverride;
+
+            auto* ml_ctrl = make_ctrl({c_l0, c_l1a, c_l1b}, {param("SwapL1", anim::kParamTrigger)}, {sm0, sm1},
+                                      {layer0, layer1});
+            finalize_ctrl(ml_ctrl);
+
+            auto run_ml = [&](int skip_mode) {
+                anim::set_skip_unchanged_for_test(skip_mode);
+                g_event_log.clear();
+                auto* r = make_go("ml32-root", nullptr);
+                auto* s = make_go("sub", r->transform());
+                auto* sr = new render::SpriteRenderer();
+                sr->color = {1.0f, 1.0f, 1.0f, 0.9f};
+                s->add_component(sr);
+                auto* an = new Animator();
+                an->controller = ml_ctrl;
+                r->add_component(an);
+                an->ensure_initialized();
+                g_log_target = r;
+
+                // Phase 1: Layer 1 weight == 0. Layer 0 runs single-clip fast path; layer 1 still advances SM,
+                // does NOT modify color.a (stays default 0.9), and does NOT fire L1A_Event.
+                anim::update_one(an, 0.3f);
+                anim::update_one(an, 0.1f);
+                anim::StateInfo si1_p1{};
+                anim::state_info(an, 1, false, &si1_p1);
+                const float x_p1 = s->transform()->local_position.x;
+                const float a_p1 = sr->color.a;
+                const size_t ev_p1 = g_event_log.size();
+
+                // Trigger transition on layer 1 while layer 1 weight is STILL 0: SM must transition to OverlayB!
+                anim::set_trigger(an, int32_t(h("SwapL1")), true);
+                anim::update_one(an, 0.05f);
+                anim::StateInfo si1_p1b{};
+                anim::state_info(an, 1, false, &si1_p1b);
+
+                // Phase 2: Toggle layer 1 weight 0 -> 1. OverlayB composes color.a = 0.1 and fires L1B_Event at 0.2.
+                anim::set_layer_weight(an, 1, 1.0f);
+                anim::update_one(an, 0.25f);
+                const float x_p2 = s->transform()->local_position.x;
+                const float a_p2 = sr->color.a;
+                const bool got_l1b_event =
+                    std::find(g_event_log.begin(), g_event_log.end(), "L1B_Event") != g_event_log.end();
+
+                // Phase 3: Toggle layer 1 weight 1 -> 0. Layer 0 restores default color.a = 0.9 cleanly.
+                anim::set_layer_weight(an, 1, 0.0f);
+                anim::update_one(an, 0.1f);
+                const float x_p3 = s->transform()->local_position.x;
+                const float a_p3 = sr->color.a;
+                anim::StateInfo si1_p3{};
+                anim::state_info(an, 1, false, &si1_p3);
+
+                g_log_target = nullptr;
+                retire_object(an);
+                retire_object(sr);
+                retire_object(s);
+                retire_object(r);
+                flush_graveyard();
+                return std::make_tuple(si1_p1.normalized_time, x_p1, a_p1, ev_p1, si1_p1b.short_name_hash, x_p2, a_p2,
+                                       got_l1b_event, x_p3, a_p3, si1_p3.normalized_time);
+            };
+
+            auto res_off = run_ml(0);
+            auto res_on = run_ml(1);
+            anim::set_skip_unchanged_for_test(-1);
+
+            expect(near(std::get<0>(res_on), 0.4f) && near(std::get<1>(res_on), 2.0f) &&
+                       near(std::get<2>(res_on), 0.9f) && std::get<3>(res_on) == 0,
+                   "32c: at layer 1 weight 0, layer 1 SM advances without composing pose or firing events");
+            expect(std::get<4>(res_on) == int32_t(h("OverlayB")),
+                   "32c: layer 1 transitions fire while layer 1 weight is 0");
+            expect(near(std::get<5>(res_on), 2.0f) && near(std::get<6>(res_on), 0.1f) && std::get<7>(res_on),
+                   "32c: toggling layer 1 weight 0 -> 1 composes OverlayB pose and fires events");
+            expect(near(std::get<8>(res_on), 2.0f) && near(std::get<9>(res_on), 0.9f) &&
+                       std::get<10>(res_on) > 0.3f,
+                   "32c: toggling layer 1 weight 1 -> 0 restores layer 0 defaults cleanly and keeps advancing SM");
+            expect(res_on == res_off, "32c: multi-layer 0->1->0 fast path matches skip=off bit-for-bit");
+
+            retire_object(ml_ctrl);
+            retire_object(c_l1b);
+            retire_object(c_l1a);
+            retire_object(c_l0);
+            flush_graveyard();
+        }
+
+        // 32d. ControllerData::parameter_index hashed lookup (collisions, hash 0, duplicates, missing, unfinalized).
+        {
+            anim::ControllerData cd;
+            // Construct parameters including hash == 0, duplicate hash (first must win), and 20 distinct hashes
+            // plus deliberate modular collisions (multiples of 64/inverse Knuth step).
+            cd.parameters.push_back({0u, anim::kParamBool, 0, 0, false});
+            cd.parameters.push_back({100u, anim::kParamFloat, 1.0f, 0, false});
+            cd.parameters.push_back({100u, anim::kParamFloat, 2.0f, 0, false});  // duplicate: index 1 must win
+            for (uint32_t k = 0; k < 24; k++) {
+                // Force many keys to share high/low bits to exercise linear probing chains.
+                cd.parameters.push_back({(k << 26) | 0x12345u, anim::kParamInt, 0, int32_t(k), false});
+            }
+            for (uint32_t k = 0; k < 16; k++) {
+                const std::string nm = "Param_" + std::to_string(k);
+                cd.parameters.push_back({anim::crc32(nm), anim::kParamFloat, float(k), 0, false});
+            }
+
+            // Unfinalized fallback check:
+            expect(cd.parameter_index(0u) == 0 && cd.parameter_index(100u) == 1 && cd.parameter_index(999999u) == -1,
+                   "32d: unfinalized parameter_index falls back cleanly");
+
+            // Finalized O(1) hash table check:
+            cd.finalize();
+            bool all_ok = !cd.param_hash_table.empty();
+            if (cd.parameter_index(0u) != 0) all_ok = false;
+            if (cd.parameter_index(100u) != 1) all_ok = false;
+            for (size_t i = 3; i < cd.parameters.size(); i++) {
+                if (cd.parameter_index(cd.parameters[i].hash) != int32_t(i)) all_ok = false;
+                if (cd.parameter(cd.parameters[i].hash) != &cd.parameters[i]) all_ok = false;
+            }
+            // Missing hashes (including ones colliding on the same home buckets):
+            for (uint32_t miss : {1u, 2u, 99u, 101u, 0xffffffffu, 0x12346u, anim::crc32("MissingParam")}) {
+                if (cd.parameter_index(miss) != -1 || cd.parameter(miss) != nullptr) all_ok = false;
+            }
+            expect(all_ok, "32d: finalized hashed parameter_index handles hash 0, duplicates, collisions, and misses");
+
+            // Empty parameter list stays safe.
+            anim::ControllerData empty_cd;
+            empty_cd.finalize();
+            expect(empty_cd.parameter_index(0u) == -1 && empty_cd.parameter_index(h("X")) == -1,
+                   "32d: empty ControllerData parameter_index returns -1");
+        }
+
+        // 32e. Destroying an AnimationClip or RuntimeAnimatorController invalidates cached pointers safely.
+        {
+            auto d_c = std::make_shared<anim::ClipData>();
+            d_c->bindings = {pos_binding("sub")};
+            d_c->constants = {3.0f, 0.0f, 0.0f};
+            auto* c32 = make_clip("retire32-clip", 2.5f, true, d_c);
+
+            anim::StateMachine sm;
+            sm.states = {state("Run", 0)};
+            auto* base32 = make_ctrl({c32}, {param("Flag", anim::kParamBool)}, {sm}, {anim::Layer{}});
+            finalize_ctrl(base32);
+
+            auto* ov32 = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+            ov32->base_controller = base32;
+
+            auto* r32e = make_go("root32e", nullptr);
+            auto* s32e = make_go("sub", r32e->transform())->transform();
+            auto* a32e = new Animator();
+            a32e->controller = ov32;
+            r32e->add_component(a32e);
+            a32e->ensure_initialized();
+
+            anim::update_one(a32e, 0.1f);
+            anim::set_bool(a32e, int32_t(h("Flag")), true);
+            anim::StateInfo si{};
+            expect(anim::state_info(a32e, 0, false, &si) && near(si.length, 2.5f) &&
+                       anim::get_bool(a32e, int32_t(h("Flag"))),
+                   "32e: warm controller/clip caches before retirement");
+
+            // Retire the AnimationClip (without flushing graveyard first): asset epoch must bump and length falls back to 1.0.
+            const uint64_t ep_before_clip = anim_asset_retire_epoch();
+            retire_object(c32);
+            expect(anim_asset_retire_epoch() > ep_before_clip,
+                   "32e: retiring AnimationClip bumps anim_asset_retire_epoch");
+            expect(anim::state_info(a32e, 0, false, &si) && near(si.length, 1.0f) && si.loop == 0,
+                   "32e: state_info safely drops cached AnimationClip length immediately on retire");
+            anim::update_one(a32e, 0.1f);
+            flush_graveyard();
+
+            // Retire the base RuntimeAnimatorController: asset epoch must bump and icalls must safely drop runtime.
+            const uint64_t ep_before_base = anim_asset_retire_epoch();
+            retire_object(base32);
+            expect(anim_asset_retire_epoch() > ep_before_base,
+                   "32e: retiring base RuntimeAnimatorController bumps anim_asset_retire_epoch");
+            expect(!anim::state_info(a32e, 0, false, &si) && !anim::is_in_transition(a32e, 0) &&
+                       !anim::set_bool(a32e, int32_t(h("Flag")), false),
+                   "32e: icalls safely handle retired base controller before graveyard flush");
+            flush_graveyard();
+            expect(!anim::state_info(a32e, 0, false, &si),
+                   "32e: icalls stay safe after base controller graveyard flush");
+
+            // Test retiring an Animator's direct controller too.
+            auto* base32b = make_ctrl({}, {param("Flag", anim::kParamBool)}, {sm}, {anim::Layer{}});
+            finalize_ctrl(base32b);
+            anim::set_controller(a32e, base32b);
+            expect(anim::set_bool(a32e, int32_t(h("Flag")), true) && anim::get_bool(a32e, int32_t(h("Flag"))),
+                   "32e: direct controller runtime warm");
+            retire_object(base32b);
+            expect(!anim::state_info(a32e, 0, false, &si) && !anim::get_bool(a32e, int32_t(h("Flag"))),
+                   "32e: retiring direct RuntimeAnimatorController invalidates cached runtime safely");
+
+            retire_object(a32e);
+            retire_object(s32e->game_object);
+            retire_object(r32e);
+            retire_object(ov32);
+            flush_graveyard();
+        }
+
+        // 32f. Direct PPtr Sprite writes + unrelated destroy isolation + streamed curve cursor hint bit-exactness.
+        {
+            auto* sp0 = new render::Sprite();
+            auto* sp1 = new render::Sprite();
+            auto d_sp = std::make_shared<anim::ClipData>();
+            auto b_sp = prop_binding("viz", 212, "m_Sprite");
+            b_sp.custom_type = anim::kCustomSpriteRenderer;
+            b_sp.is_pptr = true;
+            b_sp.first_curve = 0;
+            d_sp->bindings = {b_sp};
+            add_streamed_curve(*d_sp, {{0.0f, 0.0f}, {0.2f, 1.0f}, {0.4f, 0.0f}, {0.6f, 1.0f}}, false);
+            d_sp->continuous_streamed_count = 0;  // discrete streamed curve
+            d_sp->pptrs.resize(2);
+            d_sp->pptr_ids = {sp0->instance_id, sp1->instance_id};
+            d_sp->pptr_resolved = {1, 1};
+            auto* c_sp = make_clip("sp32-flip", 0.8f, false, d_sp);
+
+            anim::StateMachine sm;
+            sm.states = {state("Flip", 0)};
+            auto* sp_ctrl = make_ctrl({c_sp}, {}, {sm}, {anim::Layer{}});
+            finalize_ctrl(sp_ctrl);
+
+            auto* r32f = make_go("root32f", nullptr);
+            auto* v32f = make_go("viz", r32f->transform());
+            auto* sr32f = new render::SpriteRenderer();
+            v32f->add_component(sr32f);
+            auto* a32f = new Animator();
+            a32f->controller = sp_ctrl;
+            r32f->add_component(a32f);
+            a32f->ensure_initialized();
+
+            anim::update_one(a32f, 0.05f);  // t=0.05 -> sp0
+            const bool got_sp0 = (sr32f->sprite == sp0);
+            anim::update_one(a32f, 0.20f);  // t=0.25 -> sp1 (direct Object* write)
+            const bool got_sp1 = (sr32f->sprite == sp1);
+            anim::update_one(a32f, 0.80f);  // t=0.80 (clamped) -> sp1
+            // Unrelated GameObject destroy keeps Sprite PPtr single-clip cache intact.
+            auto* dummy = make_go("dummy32f", nullptr);
+            retire_object(dummy);
+            flush_graveyard();
+            anim::update_one(a32f, 0.05f);
+            const bool kept_sp1 = (sr32f->sprite == sp1);
+            // Retiring sp1 clears sprite immediately.
+            retire_object(sp1);
+            anim::update_one(a32f, 0.05f);
+            const bool cleared_sp1 = (sr32f->sprite == nullptr);
+            expect(got_sp0 && got_sp1 && kept_sp1 && cleared_sp1,
+                   "32f: direct PPtr Sprite writes work, survive unrelated destroy, and clear on Sprite retire");
+
+            // Curve segment cursor hint bit-exactness vs binary search (sample_curve) across forward, reverse,
+            // jumps, boundaries, duplicate key times, and NaN.
+            anim::ClipData cur_d;
+            add_streamed_curve(cur_d, {{0.0f, 1.0f}, {0.1f, 2.0f}, {0.2f, 5.0f}, {0.2f, 8.0f}, {0.5f, -3.0f}, {1.0f, 4.0f}},
+                               true);
+            add_streamed_curve(cur_d, {{0.0f, 0.0f}, {0.25f, 1.0f}, {0.5f, 2.0f}, {0.75f, 3.0f}}, false);
+            cur_d.continuous_streamed_count = 1;
+            const float probe_ts[] = {-1.0f, 0.0f, 0.05f, 0.1f, 0.15f, 0.2f, 0.25f, 0.3f, 0.5f, 0.75f, 1.0f, 2.0f,
+                                      0.5f,  0.2f, 0.0f,  0.9f, 0.1f,  0.6f, std::numeric_limits<float>::quiet_NaN(),
+                                      0.2f,  0.25f};
+            bool exact = true;
+            float buf[2] = {};
+            for (float t : probe_ts) {
+                cur_d.sample(t, buf);
+                for (uint32_t ci = 0; ci < 2; ci++) {
+                    const float ref = cur_d.sample_curve(ci, t);
+                    uint32_t b_got = 0, b_ref = 0;
+                    std::memcpy(&b_got, &buf[ci], 4);
+                    std::memcpy(&b_ref, &ref, 4);
+                    if (b_got != b_ref) exact = false;
+                }
+            }
+            expect(exact, "32f: streamed curve cursor hint is bit-exact with binary search across all query patterns");
+
+            retire_object(a32f);
+            retire_object(sr32f);
+            retire_object(v32f);
+            retire_object(r32f);
+            retire_object(sp_ctrl);
+            retire_object(c_sp);
+            retire_object(sp0);
+            flush_graveyard();
+        }
+
+        // 32g. Regressions: BlendTree clip replacement invalidates LayerLengthCache; synchronous OnBecameInvisible
+        //      from RendererEnabled refreshes asset_epoch for later Animators in the same update pass; and Euler
+        //      rotations match bit-for-bit between zero-weight single-clip fast paths and general blending.
+        {
+            // (1) BlendTree clip replacement in controller->clips after retire + cache warm (24f BlendTree variant).
+            auto d_empty = std::make_shared<anim::ClipData>();
+            auto* bt_c1 = make_clip("bt32g-1s", 1.0f, false, d_empty);
+            auto* bt_c3 = make_clip("bt32g-3s", 3.0f, true, d_empty);
+
+            anim::BlendTree bt;
+            anim::BlendNode root_n;
+            root_n.type = 0;  // 1D
+            root_n.param_x = h("Blend");
+            root_n.children = {1, 2};
+            root_n.thresholds = {0.0f, 1.0f};
+            anim::BlendNode leaf0;
+            leaf0.clip_index = 0;
+            anim::BlendNode leaf1;
+            leaf1.clip_index = 1;
+            bt.nodes = {root_n, leaf0, leaf1};
+
+            anim::State st_bt;
+            st_bt.name_hash = st_bt.path_hash = st_bt.full_path_hash = h("Blend");
+            st_bt.speed = 1.0f;
+            st_bt.blend_tree_index = {0};
+            st_bt.blend_trees = {bt};
+            anim::StateMachine sm_bt;
+            sm_bt.states = {st_bt};
+            auto p_blend = param("Blend", anim::kParamFloat);
+            p_blend.default_float = 0.5f;
+            auto* bt_ctrl = make_ctrl({bt_c1, bt_c3}, {p_blend}, {sm_bt}, {anim::Layer{}});
+            finalize_ctrl(bt_ctrl);
+
+            auto* r_bt = make_go("root32g-bt", nullptr);
+            auto* a_bt = new Animator();
+            a_bt->controller = bt_ctrl;
+            r_bt->add_component(a_bt);
+            a_bt->ensure_initialized();
+
+            anim::StateInfo si{};
+            expect(anim::state_info(a_bt, 0, false, &si) && near(si.length, 2.0f) && si.loop == 1,
+                   "32g: equal-weight BlendTree starts at length 2.0s, loop=1");
+
+            retire_object(bt_c3);
+            flush_graveyard();
+            expect(bt_ctrl->clips[1] == nullptr, "32g: retiring second BlendTree clip clears controller slot");
+            expect(anim::state_info(a_bt, 0, false, &si) && near(si.length, 1.0f) && si.loop == 0,
+                   "32g: state_info caches remaining 1.0s non-looping clip after retire");
+
+            auto* bt_c5 = make_clip("bt32g-5s", 5.0f, true, d_empty);
+            bt_ctrl->clips[1] = bt_c5;  // repopulate empty slot without changing parameters or retiring anything
+            expect(anim::state_info(a_bt, 0, false, &si) && near(si.length, 3.0f) && si.loop == 1,
+                   "32g: repopulating BlendTree clip slot immediately updates cached length to 3.0s and loop=1");
+
+            // (2) Synchronous OnBecameInvisible callback from Animator A's RendererEnabled write retiring Animator B's
+            //     clip in the same anim::update() pass must refresh asset_epoch before Animator B evaluates.
+            auto* bt_b1 = make_clip("bt32g-b1", 1.0f, false, d_empty);
+            auto* bt_b3 = make_clip("bt32g-b3", 3.0f, false, d_empty);
+            auto* ctrl_b = make_ctrl({bt_b1, bt_b3}, {p_blend}, {sm_bt}, {anim::Layer{}});
+            finalize_ctrl(ctrl_b);
+
+            auto d_vis = std::make_shared<anim::ClipData>();
+            auto b_en = prop_binding("", 212, "m_Enabled");
+            b_en.custom_type = 0;
+            d_vis->bindings = {b_en};
+            d_vis->constants = {0.0f};  // disables SpriteRenderer
+            auto* c_vis = make_clip("vis32g-off", 1.0f, true, d_vis);
+            anim::StateMachine sm_vis;
+            sm_vis.states = {state("Off", 0)};
+            auto* ctrl_a = make_ctrl({c_vis}, {}, {sm_vis}, {anim::Layer{}});
+            finalize_ctrl(ctrl_a);
+
+            // Create A before B so A evaluates first in creation order during anim::update().
+            auto* go_a = make_go("root32g-a", nullptr);
+            auto* sr_a = new render::SpriteRenderer();
+            sr_a->enabled = true;
+            go_a->add_component(sr_a);
+            auto* anim_a = new Animator();
+            anim_a->controller = ctrl_a;
+            go_a->add_component(anim_a);
+            anim_a->ensure_initialized();
+
+            auto* go_b = make_go("root32g-b", nullptr);
+            auto* anim_b = new Animator();
+            anim_b->controller = ctrl_b;
+            go_b->add_component(anim_b);
+            anim_b->ensure_initialized();
+
+            // Pre-bind Animator B (so evaluate() won't refresh asset_epoch via lazy binding) and warm its
+            // LayerLengthCache at 2.0s (equal weight of 1s and 3s) without stepping A yet.
+            anim::update_one(anim_b, 0.0f);
+            expect(anim::state_info(anim_b, 0, false, &si) && near(si.length, 2.0f),
+                   "32g: Animator B bound and warmed at 2.0s before update pass");
+
+            // Mark sr_a visible and hook OnBecameInvisible to retire bt_b3 synchronously.
+            // Use AnimationForgetBatch around anim::update() so controller->clips[1] stays intact during the pass,
+            // strictly isolating the callback asset_epoch refresh!
+            static AnimationClip* g_clip_to_retire = nullptr;
+            static int g_invis_fired = 0;
+            g_clip_to_retire = bt_b3;
+            g_invis_fired = 0;
+            render::visibility_track_became_messages();
+            sr_a->seen_frame = render::detail::g_visibility.frame;
+            render::detail::visibility_entered(sr_a);
+            render::visibility_after_cull();
+            render::set_visibility_message_hook([](GameObject*, render::VisibilityMessage msg) {
+                if (msg == render::VisibilityMessage::BecameInvisible && g_clip_to_retire) {
+                    ++g_invis_fired;
+                    retire_object(g_clip_to_retire);
+                    g_clip_to_retire = nullptr;
+                }
+            });
+            {
+                AnimationForgetBatch forget_batch(true);
+                anim::update(0.5f, 1.0f, 0.5f);
+            }
+            render::set_visibility_message_hook(nullptr);
+            // If B refreshed asset_epoch, dt=0.5f over remaining 1.0s clip advances normalized_time to 0.50 (not 0.25!).
+            expect(g_invis_fired == 1 && anim::state_info(anim_b, 0, false, &si) && near(si.length, 1.0f) &&
+                       near(si.normalized_time, 0.5f),
+                   "32g: synchronous OnBecameInvisible clip retirement refreshes asset_epoch for later Animator B");
+
+            // (3) Constant Euler (0, 0, 90) and raw Quaternion (0, 0, 0.5, 0.5) on base layer + color-only upper
+            //     layer: bit-identical quat across weight 0/1.
+            auto d_euler = std::make_shared<anim::ClipData>();
+            anim::Binding b_eul;
+            b_eul.path = 0;
+            b_eul.attribute = anim::kTransformEuler;
+            b_eul.type_id = 4;
+            b_eul.curves = 3;
+            d_euler->bindings = {b_eul};
+            d_euler->constants = {0.0f, 0.0f, 90.0f};
+            auto* c_euler = make_clip("euler32g-90", 1.0f, true, d_euler);
+
+            auto d_quat = std::make_shared<anim::ClipData>();
+            anim::Binding b_quat;
+            b_quat.path = 0;
+            b_quat.attribute = anim::kTransformRotation;
+            b_quat.type_id = 4;
+            b_quat.curves = 4;
+            d_quat->bindings = {b_quat};
+            d_quat->constants = {0.0f, 0.0f, 0.5f, 0.5f};
+            auto* c_quat = make_clip("quat32g-half", 1.0f, true, d_quat);
+
+            auto d_col = std::make_shared<anim::ClipData>();
+            d_col->bindings = {prop_binding("", 212, "m_Color.r")};
+            d_col->constants = {0.25f};
+            auto* c_col = make_clip("col32g", 1.0f, true, d_col);
+
+            anim::StateMachine sm_e0, sm_e1;
+            sm_e0.states = {state("Rot", 0)};
+            sm_e1.states = {state("Tint", 1)};
+            anim::Layer l_e0, l_e1;
+            l_e0.state_machine = 0;
+            l_e1.state_machine = 1;
+            l_e1.default_weight = 0.0f;
+            auto* ctrl_e = make_ctrl({c_euler, c_col}, {}, {sm_e0, sm_e1}, {l_e0, l_e1});
+            finalize_ctrl(ctrl_e);
+
+            auto* go_e = make_go("root32g-euler", nullptr);
+            auto* sr_e = new render::SpriteRenderer();
+            go_e->add_component(sr_e);
+            auto* anim_e = new Animator();
+            anim_e->controller = ctrl_e;
+            go_e->add_component(anim_e);
+            anim_e->ensure_initialized();
+
+            anim::set_layer_weight(anim_e, 1, 0.0f);
+            anim::update_one(anim_e, 0.1f);
+            const Quaternion q_w0 = go_e->transform()->local_rotation;
+            anim::set_layer_weight(anim_e, 1, 1.0f);
+            anim::update_one(anim_e, 0.1f);
+            const Quaternion q_w1 = go_e->transform()->local_rotation;
+            expect(std::memcmp(&q_w0, &q_w1, sizeof(Quaternion)) == 0,
+                   "32g: Euler (0,0,90) quaternion is bit-identical between zero-weight fast path and general blending");
+
+            auto* ctrl_q = make_ctrl({c_quat, c_col}, {}, {sm_e0, sm_e1}, {l_e0, l_e1});
+            finalize_ctrl(ctrl_q);
+            auto* go_q = make_go("root32g-quat", nullptr);
+            auto* sr_q = new render::SpriteRenderer();
+            go_q->add_component(sr_q);
+            auto* anim_q = new Animator();
+            anim_q->controller = ctrl_q;
+            go_q->add_component(anim_q);
+            anim_q->ensure_initialized();
+
+            anim::set_layer_weight(anim_q, 1, 0.0f);
+            anim::update_one(anim_q, 0.1f);
+            const Quaternion rq_w0 = go_q->transform()->local_rotation;
+            anim::set_layer_weight(anim_q, 1, 1.0f);
+            anim::update_one(anim_q, 0.1f);
+            const Quaternion rq_w1 = go_q->transform()->local_rotation;
+            expect(std::memcmp(&rq_w0, &rq_w1, sizeof(Quaternion)) == 0,
+                   "32g: raw kTransformRotation (0,0,0.5,0.5) is bit-identical between zero-weight fast path and general blending");
+
+            retire_object(anim_q);
+            retire_object(sr_q);
+            retire_object(go_q);
+            retire_object(ctrl_q);
+            retire_object(c_quat);
+            retire_object(anim_e);
+            retire_object(sr_e);
+            retire_object(go_e);
+            retire_object(ctrl_e);
+            retire_object(c_col);
+            retire_object(c_euler);
+            retire_object(anim_b);
+            retire_object(go_b);
+            retire_object(ctrl_b);
+            retire_object(bt_b1);
+            retire_object(anim_a);
+            retire_object(sr_a);
+            retire_object(go_a);
+            retire_object(ctrl_a);
+            retire_object(c_vis);
+            retire_object(a_bt);
+            retire_object(r_bt);
+            retire_object(bt_ctrl);
+            retire_object(bt_c5);
+            retire_object(bt_c1);
+            flush_graveyard();
+        }
     }
 
     delete move;

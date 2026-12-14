@@ -804,9 +804,7 @@ RADICAL_ICALL("UnityEngine.AnimatorOverrideController::SetClip_Injected(System.I
     auto* o = object_cast<AnimationClip>(original);
     if (!c || !o) return;
     auto* r = object_cast<AnimationClip>(replacement);
-    auto& ovs = c->overrides;
-    ovs.erase(std::remove_if(ovs.begin(), ovs.end(), [o](const auto& p) { return p.first == o; }), ovs.end());
-    if (r) ovs.push_back({o, r});
+    c->overrides.set_override(o, r);
 }
 
 RADICAL_ICALL("UnityEngine.AnimatorOverrideController::Internal_GetClipByName_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean)",
@@ -833,9 +831,7 @@ RADICAL_ICALL("UnityEngine.AnimatorOverrideController::Internal_SetClipByName_In
     auto* r = object_cast<AnimationClip>(replacement);
     for (AnimationClip* o : base->all_clips()) {
         if (o->name != n) continue;
-        auto& ovs = c->overrides;
-        ovs.erase(std::remove_if(ovs.begin(), ovs.end(), [o](const auto& p) { return p.first == o; }), ovs.end());
-        if (r) ovs.push_back({o, r});
+        c->overrides.set_override(o, r);
         return;
     }
 }

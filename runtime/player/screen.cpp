@@ -10,6 +10,7 @@
 #include "assets/assets.h"
 #include "assets/settings.h"
 #include "core/log.h"
+#include "core/object.h"
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "player/player.h"
@@ -110,6 +111,7 @@ void apply_size(int w, int h, const char* why) {
     RLOG("screen", "screen %dx%d -> %dx%d (%s)", player::state.screen_width, player::state.screen_height, fw, fh, why);
     player::state.screen_width = fw;
     player::state.screen_height = fh;
+    bump_canvas_drive_generation();
     if (gfx::Device* dev = gfx::existing_device()) dev->resize(fw, fh);
     else gfx::set_window_size(fw, fh);
 }

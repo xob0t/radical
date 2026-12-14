@@ -905,6 +905,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                    cam_pos,     fwd,         ortho_z_fwd, raw_items, sort_keys,            full_sort, tcache,
                    active_buf};
 
+    const uint64_t cull_tgen = transform_change_generation();
+    const uint64_t cull_ui_tgen = ui_transform_change_generation();
     cull.cull_sprites();
     cull.cull_meshes();
     cull.cull_shapes();
@@ -946,6 +948,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         }
     }
 
+    const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
+    detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared);
 }
 

@@ -330,6 +330,11 @@ void bump_anim_write_epoch(AnimWriteDomain d) noexcept;
 // Monotonic counter bumped only when an anim_bound object or a Sprite asset is retired/destroyed
 // (unrelated GameObject/bullet/VFX destroys do not invalidate Animator unchanged-write caches).
 uint64_t anim_retire_epoch() noexcept;
+// Monotonic counter bumped only when an AnimationClip, AnimatorController, or AnimatorOverrideController
+// is retired/destroyed or changes instance_id (unrelated scene destroys never invalidate controller/clip caches).
+uint64_t anim_asset_retire_epoch() noexcept;
+// Monotonic counter bumped only when a Sprite asset is retired/destroyed or changes instance_id.
+uint64_t sprite_retire_epoch() noexcept;
 inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from_animator = false) noexcept {
     if (!o) return;
     if (from_animator ? o->anim_shared : o->anim_bound) bump_anim_write_epoch(d);
@@ -343,9 +348,27 @@ uint64_t bump_transform_change_generation() noexcept;
 // non-physics Transforms (UI, sprites, cameras) moved.
 uint64_t physics_transform_change_generation() noexcept;
 uint64_t bump_physics_transform_change_generation() noexcept;
+// Main-thread dirty list of Transforms with physics_subtree_count > 0 modified since the last Physics2D pose sync.
+// Retired/destroyed Transforms unlink themselves in O(1), so entries are always live until drained.
+bool has_physics_dirty_transforms() noexcept;
+// Swaps all pending dirty Transforms into `out` (caller's vector should be empty) and returns true if any off-main
+// write or allocation failure overflowed (caller must fall back to a full scan). Leaves each returned Transform's
+// physics_dirty() flag set so the caller can deduplicate overlapping ancestor/descendant subtrees in O(depth),
+// then release the flags via clear_physics_dirty_flags(out).
+bool take_physics_dirty_transforms(std::vector<Transform*>& out) noexcept;
+void clear_physics_dirty_flags(std::vector<Transform*>& list) noexcept;
+// Clears all pending dirty flags and empties the dirty list (used by full-scan pose sync and world reset).
+void clear_physics_dirty_transforms() noexcept;
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
+// Incremented when an existing Physics2D component is moved from one GameObject to another via add_component().
+uint64_t physics_component_move_generation() noexcept;
+uint64_t bump_physics_component_move_generation() noexcept;
+// Incremented whenever an input that drives root Canvas RectTransforms changes:
+// Canvas/Camera driving properties, screen dimensions, or any Transform marked canvas_drive_watched.
+uint64_t canvas_drive_generation() noexcept;
+uint64_t bump_canvas_drive_generation() noexcept;
 // Scoped transform invalidation for uGUI CanvasDrawCache::transforms: notifies the owning Canvas(es)
 // when a watched UI Transform changes, or bumps a global UI transform generation as a conservative
 // fallback when the owning Canvas cannot be determined. Unrelated world Transform writes bypass this.
@@ -392,15 +415,20 @@ public:
     void mark_transform_changed() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
-        if (physics_subtree_count != 0) bump_physics_transform_change_generation();
+        if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
+        if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
     }
     void mark_transform_changed_from_animator() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
-        if (physics_subtree_count != 0) bump_physics_transform_change_generation();
+        if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
+        if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
     }
+    void mark_physics_dirty() noexcept;
+    void clear_physics_dirty() noexcept;
+    bool physics_dirty() const noexcept { return physics_dirty_slot != ~uint32_t(0); }
     void adjust_physics_subtree_count(int32_t delta) noexcept;
     void attach_parent_direct(Transform* new_parent) noexcept;
 
@@ -427,6 +455,11 @@ public:
     // Monotonic per-subtree structural version bumped when children, components, sibling order,
     // or descendant names/destroying flags change under this Transform.
     uint32_t subtree_structure_version = 1;
+    // Direct slot index in the main-thread Physics2D dirty-transform list (~0u when clean).
+    uint32_t physics_dirty_slot = ~uint32_t(0);
+    // True while this Transform is a driven root Canvas RectTransform, one of its ancestors, or a
+    // ScreenSpace-Camera Canvas's worldCamera Transform (or one of its ancestors). Fits in tail padding.
+    bool canvas_drive_watched = false;
     void bump_subtree_structure() noexcept {
         for (Transform* cur = this; cur; cur = cur->parent) {
             if (++cur->subtree_structure_version == 0) cur->subtree_structure_version = 1;

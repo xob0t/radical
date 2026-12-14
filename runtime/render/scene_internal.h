@@ -346,8 +346,12 @@ struct TransformWorldCache {
     }
 
     uint32_t bump_ver() {
-        uint32_t v = ++next_world_ver;
-        if (v == 0) v = ++next_world_ver;
+        // Monotonic across all TransformWorldCache instances (including nested non-shared cameras) so a fresh
+        // nested cache cannot assign a world_ver that collides with a SpriteRenderer::CullCache entry.
+        static uint32_t g_next_world_ver = 1;
+        uint32_t v = ++g_next_world_ver;
+        if (v == 0) v = ++g_next_world_ver;
+        next_world_ver = v;
         return v;
     }
 
@@ -493,5 +497,22 @@ struct Drawable {
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
                      const Vector3& cam_forward, bool use_fast, bool use_shared);
+
+// Active sprite cull-bounds cache during draw_scene_list(): lets object_lights() reuse
+// SpriteRenderer::cull_cache.(wc, we) validated by cull_sprites() without recomputing transforms.
+struct SpriteBoundsCacheContext {
+    const TransformWorldCache* tcache = nullptr;
+    uint64_t tgen = 0;
+    uint64_t ui_tgen = 0;
+};
+struct ScopedSpriteBoundsCache {
+    explicit ScopedSpriteBoundsCache(const SpriteBoundsCacheContext* ctx);
+    ~ScopedSpriteBoundsCache();
+    ScopedSpriteBoundsCache(const ScopedSpriteBoundsCache&) = delete;
+    ScopedSpriteBoundsCache& operator=(const ScopedSpriteBoundsCache&) = delete;
+
+private:
+    const SpriteBoundsCacheContext* saved_ = nullptr;
+};
 
 }  // namespace radical::render::detail

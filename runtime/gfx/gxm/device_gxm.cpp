@@ -50,6 +50,7 @@
 #include "core/profile.h"
 #include "core/trophy.h"
 #include "gfx/device.h"
+#include "gfx/transient_pool.h"
 #include "gfx/gxm/gxm.h"
 #include "gfx/gxm/gxm_image.h"
 #include "gfx/gxm/gxm_memory.h"
@@ -250,6 +251,20 @@ public:
     uint64_t last_use = 0;  // the scene number of the last draw that read or wrote it
     bool ever_used = false;
 };
+
+struct GridTexture final : GxmTexture {
+    ~GridTexture() override { mem = {}; }
+    static void operator delete(void* p) noexcept;
+    static void operator delete(void* p, size_t) noexcept;
+};
+
+inline void GridTexture::operator delete(void* p) noexcept {
+    TransientObjectPool<GridTexture>::deallocate(p);
+}
+
+inline void GridTexture::operator delete(void* p, size_t) noexcept {
+    TransientObjectPool<GridTexture>::deallocate(p);
+}
 
 class GxmBuffer : public Buffer {
 public:
@@ -1108,6 +1123,7 @@ private:
     uint16_t* linear_indices_ = nullptr;  // 0..65535 for non-indexed draws
     float* default_attribs_ = nullptr;    // (0,0,0,0) then (1,1,1,1): missing vertex channels
     std::unique_ptr<GxmTexture> fallback_texture_;
+    TransientObjectPool<GridTexture> grid_tex_pool_;
 
     // Transient memory for update_buffer and generated indices, fenced per frame.
     Allocation transient_mem_;
@@ -1503,6 +1519,7 @@ void GxmDevice::shutdown() {
         if (rt) sceGxmDestroyRenderTarget(rt);
     targets_.clear();
     fallback_texture_.reset();  // its memory goes with the heaps
+    grid_tex_pool_.reset();
     for (SceGxmSyncObject*& s : display_sync_)
         if (s) {
             sceGxmSyncObjectDestroy(s);
@@ -2804,11 +2821,12 @@ std::unique_ptr<Texture> GxmDevice::sprite_grid_texture(int w, int h, const uint
         if (entry.first.first < lo + size && entry.first.second > lo && !fence_done(entry.second)) return {};
     auto* data = transient(size);
     if (!data || !in_scene_) return {};
-    for (int j = 0; j < h; ++j) std::memcpy(data + j * stride, pixels + j * w * 4, w * 4);
-    struct GridTexture final : GxmTexture {
-        ~GridTexture() override { mem = {}; }
-    };
-    auto t = std::make_unique<GridTexture>();
+    if (stride == size_t(w) * 4) {
+        std::memcpy(data, pixels, size);
+    } else {
+        for (int j = 0; j < h; ++j) std::memcpy(data + j * stride, pixels + j * w * 4, w * 4);
+    }
+    auto t = grid_tex_pool_.create();
     if (sceGxmTextureInitLinear(&t->tex, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, w, h, 0) < 0) return {};
     t->desc.width = w;
     t->desc.height = h;

@@ -49,6 +49,11 @@ public:
     // allowing unchanged canvases to skip walking CanvasDrawCache::transforms when unrelated world
     // objects or other canvases move.
     uint64_t transform_gen = 1;
+    // Small list of recently mutated watched Transforms for O(dirty) transform validation on larger
+    // canvases (> WatchedTransformSet::kInlineMax nodes). Values > kMaxDirtyTransforms mean overflow.
+    static constexpr uint8_t kMaxDirtyTransforms = 4;
+    const Transform* dirty_transforms[kMaxDirtyTransforms]{};
+    uint8_t dirty_transform_count = 0;
     // Slot index in ActiveCanvasTable (-1 when not indexed).
     int32_t active_slot = -1;
     // Slot index in the active draw-cache registry (-1 when no draw_cache is allocated).
@@ -67,7 +72,8 @@ public:
     const Transform* driven_parent = nullptr;
     const Camera* driven_cam = nullptr;
     uint64_t driven_rt_ver = 0;
-    uint64_t driven_global_t_gen = 0;
+    uint64_t driven_drive_gen = 0;
+    uint64_t driven_reparent_gen = 0;
     Rect driven_pr{0.0f, 0.0f, 0.0f, 0.0f};
     float driven_sf = -1.0f;
     float driven_plane_distance = 0.0f;
@@ -298,12 +304,19 @@ struct CanvasCacheStats {
     uint64_t empty_fast_skips = 0;
     uint64_t xform_gen_skips = 0;
     uint64_t xform_version_skips = 0;
+    uint64_t xform_sparse_skips = 0;
     uint64_t skipped_renderers_watched = 0;
     uint64_t rect_drive_fast_skips = 0;
+    uint64_t prepare_pass_skips = 0;
+    uint64_t mvp_env_skips = 0;
 };
 void set_canvas_cache_for_test(int mode);
 CanvasCacheStats canvas_cache_stats_for_test();
 void reset_canvas_cache_stats_for_test();
+// TEST-ONLY: called from prepare_canvases() right after preWillRenderCanvases (stage 0) and
+// willRenderCanvases (stage 1) so headless tests without a managed runtime can exercise mid-prepare mutations.
+using PrepareCanvasCallbackForTest = void (*)(int stage);
+void set_prepare_canvas_callback_for_test(PrepareCanvasCallbackForTest cb);
 
 }  // namespace radical::render
 

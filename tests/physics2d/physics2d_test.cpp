@@ -2730,25 +2730,357 @@ int main() {
                    ov.empty(),
                "query after moving former parent skips both pose_sync and sync_joints");
 
-        // Moving joint_go itself DOES trigger joint anchor sync on the next query/step.
+        // Moving joint_go itself marks joint anchors dirty so queries/SyncTransforms immediately update it (preserving
+        // Unity anchor/wake-up semantics), while unrelated object moves above skipped sync_joints entirely.
         joint_go->transform()->set_position({1, 5, 0});
         raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
         expect(joint_sync_calls_for_test() == jcalls_after_destroy + 1,
-               "moving joint_go triggers joint anchor check on next sync");
+               "moving a joint-bearing body runs joint anchor check on the next sync");
+        const uint64_t jcalls_after_joint_move = joint_sync_calls_for_test();
+        sync_transforms();
+        expect(joint_sync_calls_for_test() == jcalls_after_joint_move,
+               "subsequent SyncTransforms with no joint-body move skips sync_joints");
+        simulate(1.0f / 60.0f);
+        expect(joint_sync_calls_for_test() == jcalls_after_joint_move,
+               "subsequent simulate() with already-synced joint body skips redundant anchor recomputation");
 
-        // Disabling substep cache reverts to uncached sync (both pose_sync and sync_joints run on query).
+        // Disabling substep cache reverts to uncached full-scan pose_sync and sync_joints on query and simulate().
         set_substep_cache_enabled_for_test(false);
         const uint64_t walks_uncached = pose_sync_walks_for_test();
+        const uint64_t full_uncached = pose_sync_full_walks_for_test();
         const uint64_t jcalls_uncached = joint_sync_calls_for_test();
         raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
-        expect(pose_sync_walks_for_test() == walks_uncached + 1 && joint_sync_calls_for_test() == jcalls_uncached + 1,
-               "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs both pose_sync and sync_joints on query");
+        expect(pose_sync_walks_for_test() == walks_uncached + 1 &&
+                   pose_sync_full_walks_for_test() == full_uncached + 1 &&
+                   joint_sync_calls_for_test() == jcalls_uncached + 1,
+               "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs full pose_sync and sync_joints on query");
+        simulate(1.0f / 60.0f);
+        expect(joint_sync_calls_for_test() == jcalls_uncached + 2,
+               "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs sync_joints on simulate()");
         set_substep_cache_enabled_for_test(true);
 
         destroy(joint_go);
         destroy(parent_b);
         destroy(parent_a);
         destroy(ui_go);
+    }
+
+    // Incremental dirty-transform pose_sync: ancestor moves above child Collider2D + Rigidbody2D, overlapping
+    // parent+child moves (no double-visit), retiring dirty Transforms before sync, SyncTransforms + no-op fast path,
+    // write_pose incremental path, SpringJoint2D selective anchor updates, and world reset / scene unload cleanup.
+    {
+        begin();
+        settings().auto_sync_transforms = true;
+        settings().gravity = {0, 0};
+        set_substep_cache_enabled_for_test(true);
+        const ContactFilter all_filter{};
+
+        // Populate 40 stationary background colliders so a full scan would touch >= 40 colliders.
+        std::vector<GameObject*> bg;
+        for (int i = 0; i < 40; i++) {
+            GameObject* g = make_go("bg", {100.0f + 3.0f * float(i), 100.0f, 0.0f});
+            add_box(g, {1, 1});
+            bg.push_back(g);
+        }
+
+        // Hierarchy: ancestor -> body_go (Rigidbody2D + BoxCollider2D) -> child_col_go (BoxCollider2D).
+        GameObject* ancestor = make_go("ancestor", {0, 0, 0});
+        GameObject* body_go = make_go("body_go", {0, 0, 0});
+        Rigidbody2D* rb = add_body(body_go, 0);
+        Collider2D* body_col = add_box(body_go, {1, 1});
+        body_go->transform()->set_parent(ancestor->transform(), false);
+
+        GameObject* child_col_go = make_go("child_col", {2, 0, 0});
+        Collider2D* child_col = add_box(child_col_go, {1, 1});
+        child_col_go->transform()->set_parent(body_go->transform(), false);
+
+        // Initial simulate populates and settles everything with a full scan.
+        simulate(1.0f / 60.0f);
+        sync_transforms();
+        const uint64_t full0 = pose_sync_full_walks_for_test();
+        const uint64_t visits0 = pose_sync_dirty_visits_for_test();
+
+        // 1. Move ancestor above child Rigidbody2D + Collider2D, then query immediately (Linecast/Raycast + OverlapPoint).
+        ancestor->transform()->set_position({10, 5, 0});
+        Hit line_hit;
+        const bool hit_new = raycast_first({8, 5}, {1, 0}, 6, all_filter, line_hit);
+        auto ov_body = overlap_point({10, 5}, all_filter);
+        auto ov_child = overlap_point({12, 5}, all_filter);
+        auto ov_old = overlap_point({0, 0}, all_filter);
+        expect(hit_new && line_hit.collider == body_col && ov_body.size() == 1 && ov_body[0] == body_col &&
+                   ov_child.size() == 1 && ov_child[0] == child_col && ov_old.empty(),
+               "moving ancestor updates both child Rigidbody2D and child Collider2D for immediate Linecast/OverlapPoint");
+        expect(pose_sync_full_walks_for_test() == full0 && pose_sync_dirty_visits_for_test() == visits0 + 3,
+               "ancestor move uses incremental pose_sync visiting only the 1 body + 2 colliders (zero full walks)");
+
+        // 2. Move BOTH ancestor, body_go, and child_col_go (including scale) before one sync: no double-visit.
+        const uint64_t visits_before_overlap = pose_sync_dirty_visits_for_test();
+        ancestor->transform()->set_position({20, 0, 0});
+        body_go->transform()->set_local_position({1, 0, 0});
+        child_col_go->transform()->set_local_position({3, 0, 0});
+        set_scale(child_col_go, {2, 2, 1});
+        auto ov_body2 = overlap_point({21, 0}, all_filter);
+        auto ov_child2_edge = overlap_point({24.8f, 0.8f}, all_filter);  // inside scaled 2x2 box centered at x=24
+        expect(ov_body2.size() == 1 && ov_body2[0] == body_col && ov_child2_edge.size() == 1 &&
+                   ov_child2_edge[0] == child_col,
+               "moving parent + child + scale before one sync computes exact world poses and scaled shape");
+        expect(pose_sync_full_walks_for_test() == full0 &&
+                   pose_sync_dirty_visits_for_test() == visits_before_overlap + 3,
+               "overlapping ancestor/descendant dirty transforms deduplicate to a single visit per component");
+
+        // 3. Repeated queries after SyncTransforms hit the no-op fast path (zero walks, zero joint syncs).
+        sync_transforms();
+        const uint64_t walks_noop = pose_sync_walks_for_test();
+        const uint64_t full_noop = pose_sync_full_walks_for_test();
+        const uint64_t jcalls_noop = joint_sync_calls_for_test();
+        for (int i = 0; i < 10; i++) {
+            auto r = overlap_point({21, 0}, all_filter);
+            expect(r.size() == 1 && r[0] == body_col, "repeated no-op query still finds body_col");
+        }
+        expect(pose_sync_walks_for_test() == walks_noop && pose_sync_full_walks_for_test() == full_noop &&
+                   joint_sync_calls_for_test() == jcalls_noop,
+               "SyncTransforms followed by repeated queries hits zero-work no-op fast path");
+
+        // 4. auto_sync_transforms = false preserves dirty transforms across queries until SyncTransforms runs.
+        settings().auto_sync_transforms = false;
+        ancestor->transform()->set_position({30, 0, 0});
+        expect(overlap_point({21, 0}, all_filter).size() == 1 && overlap_point({31, 0}, all_filter).empty(),
+               "query with autoSyncTransforms=false does not consume pending dirty transforms");
+        sync_transforms();
+        expect(overlap_point({31, 0}, all_filter).size() == 1 && overlap_point({21, 0}, all_filter).empty() &&
+                   pose_sync_full_walks_for_test() == full_noop,
+               "SyncTransforms incrementally syncs pending dirty transforms after autoSyncTransforms=false queries");
+        settings().auto_sync_transforms = true;
+
+        // 5. Moving dynamic body via simulate() (write_pose) stays on incremental pose_sync (no full scan).
+        set_body_velocity(rb, {6.0f, 0.0f});
+        simulate(1.0f / 60.0f);
+        const uint64_t full_after_step = pose_sync_full_walks_for_test();
+        auto ov_moved = overlap_point({31.1f, 0}, all_filter);
+        expect(!ov_moved.empty() && ov_moved[0] == body_col && pose_sync_full_walks_for_test() == full_after_step,
+               "write_pose after simulate() uses incremental pose_sync on subsequent query (no full scan)");
+        simulate(1.0f / 60.0f);
+        expect(pose_sync_full_walks_for_test() == full_after_step,
+               "consecutive simulate() steps with moving dynamic body trigger zero full-world pose scans");
+
+        // 6. Destroy/retire a dirty Transform (and flush graveyard) before sync() runs: no UAF, survivor updates.
+        GameObject* doomed_a = make_go("doomed_a", {-20, 0, 0});
+        add_box(doomed_a, {1, 1});
+        GameObject* survivor = make_go("survivor", {-30, 0, 0});
+        Collider2D* survivor_col = add_box(survivor, {1, 1});
+        sync_transforms();
+        doomed_a->transform()->set_position({-25, 0, 0});
+        survivor->transform()->set_position({-35, 0, 0});
+        destroy(doomed_a);
+        flush_graveyard();
+        auto ov_surv = overlap_point({-35, 0}, all_filter);
+        auto ov_dead = overlap_point({-25, 0}, all_filter);
+        expect(ov_surv.size() == 1 && ov_surv[0] == survivor_col && ov_dead.empty(),
+               "retiring and freeing a dirty Transform before sync() causes no UAF and still syncs surviving transforms");
+
+        // 7. SpringJoint2D: moving unrelated bodies skips sync_joints, while scaling a sleeping spring body
+        //    immediately updates its anchor and wakes the body on SyncTransforms() (preserving Unity wake-up
+        //    semantics), updating only the moved joint (1 check, not 2).
+        GameObject* j1_go = make_go("j1_body", {0, -20, 0});
+        Rigidbody2D* j1_rb = add_body(j1_go, 0);
+        add_box(j1_go, {1, 1});
+        Joint2D* j1 = add_spring(j1_go, nullptr, {0.5f, 0}, {0.5f, -18}, 2.0f, 4.0f, true);
+        j1->auto_configure_connected_anchor = false;
+        j1->auto_configure_distance = false;
+        GameObject* j2_go = make_go("j2_body", {10, -20, 0});
+        add_body(j2_go, 0);
+        add_box(j2_go, {1, 1});
+        Joint2D* j2 = add_spring(j2_go, nullptr, {0.5f, 0}, {10.5f, -18}, 2.0f, 4.0f, true);
+        j2->auto_configure_connected_anchor = false;
+        j2->auto_configure_distance = false;
+        set_body_velocity(rb, {0, 0});
+        auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        simulate(1.0f / 60.0f);  // builds j1 and j2 at exact equilibrium (distance 2.0, zero gravity)
+        expect(near(j1->built_anchor_a.x, 0.5f) && near(j2->built_anchor_a.x, 0.5f),
+               "both SpringJoint2Ds start with expected local anchor");
+        const uint64_t jcalls_steady = joint_sync_calls_for_test();
+        // Stationary equilibrium step: neither joint body moves -> zero joint anchor recomputations.
+        simulate(1.0f / 60.0f);
+        expect(joint_sync_calls_for_test() == jcalls_steady,
+               "simulate() with stationary joint bodies skips joint anchor recomputation");
+        // Moving an unrelated body (ancestor/body_go) skips sync_joints during SyncTransforms and queries.
+        ancestor->transform()->set_position({32, 0, 0});
+        sync_transforms();
+        (void)overlap_point({33, 0}, all_filter);
+        expect(joint_sync_calls_for_test() == jcalls_steady,
+               "moving unrelated physics body skips sync_joints during SyncTransforms and queries");
+        // Put j1_rb to sleep, then scale j1_go and call SyncTransforms(): anchor must update and wake j1_rb immediately.
+        j1_rb->body->SetAwake(false);
+        expect(!j1_rb->body->IsAwake(), "j1_rb starts asleep before scale + SyncTransforms");
+        const uint64_t jcalls_before_scale = joint_sync_calls_for_test();
+        set_scale(j1_go, {2, 1, 1});  // scales j1's anchor in body space from 0.5 -> 1.0
+        sync_transforms();
+        expect(joint_sync_calls_for_test() == jcalls_before_scale + 1 && near(j1->built_anchor_a.x, 1.0f) &&
+                   near(j2->built_anchor_a.x, 0.5f) && j1_rb->body->IsAwake(),
+               "scaling a sleeping SpringJoint2D body + SyncTransforms updates only j1's anchor and wakes the body immediately");
+
+        // Queries with autoSyncTransforms=false must also update scaled sleeping spring anchors and wake the body.
+        settings().auto_sync_transforms = false;
+        j1_rb->body->SetAwake(false);
+        set_scale(j1_go, {3, 1, 1});  // scales anchor from 1.0 -> 1.5
+        (void)overlap_point({0, -20}, all_filter);
+        expect(near(j1->built_anchor_a.x, 1.5f) && j1_rb->body->IsAwake(),
+               "query with autoSyncTransforms=false still updates scaled sleeping SpringJoint2D anchor and wakes body");
+        settings().auto_sync_transforms = true;
+        sync_transforms();
+
+        // Structural joint changes (e.g. disabling a joint) still sync on SyncTransforms so the Box2D
+        // joint is destroyed immediately (preventing stale reactionForce reads).
+        j1_go->transform()->set_position({0, -25, 0});  // stretch spring so reactionForce is non-zero
+        simulate(1.0f / 60.0f);
+        expect(j1->joint != nullptr, "stretched SpringJoint2D has a live Box2D joint");
+        j1->enabled = false;
+        behaviour_enabled_changed(j1);
+        sync_transforms();
+        expect(j1->joint == nullptr,
+               "disabling a SpringJoint2D + SyncTransforms destroys the Box2D joint immediately");
+
+        // Moving an existing Collider2D between sibling GameObjects under a newer ancestor version (where both
+        // siblings share the ancestor's transform version) must still resync pose, MUST NOT wake unrelated sleeping
+        // bodies or clobber pending Rigidbody2D.position writes, and moving a Collider2D between two Rigidbody2D
+        // hosts must structurally reattach it to the destination Rigidbody2D.
+        GameObject* sleeper_go = make_go("sleeper_go", {-60, -10, 0});
+        Rigidbody2D* sleeper_rb = add_body(sleeper_go, 0);
+        add_box(sleeper_go, {1, 1});
+        GameObject* pending_pos_go = make_go("pending_pos_go", {-70, -10, 0});
+        Rigidbody2D* pending_pos_rb = add_body(pending_pos_go, 0);
+        add_box(pending_pos_go, {1, 1});
+        sync_transforms();
+        sleeper_rb->body->SetAwake(false);
+        set_body_position(pending_pos_rb, {-75, -10});  // direct Box2D write awaiting write-back
+
+        GameObject* sib_parent = make_go("sib_parent", {40, -10, 0});
+        GameObject* sib_a = make_go("sib_a", {0, 0, 0});
+        GameObject* sib_b = make_go("sib_b", {20, 0, 0});
+        sib_a->transform()->set_parent(sib_parent->transform(), false);
+        sib_b->transform()->set_parent(sib_parent->transform(), false);
+        Collider2D* mover_col = add_box(sib_a, {1, 1});
+        // Move parent so sib_parent's transform version exceeds both sib_a and sib_b (giving them equal effective wv).
+        sib_parent->transform()->set_position({41, -10, 0});
+        expect(overlap_point({41, -10}, all_filter).size() == 1 && overlap_point({41, -10}, all_filter)[0] == mover_col,
+               "standalone collider initially found at source sibling under newer ancestor version");
+        sib_b->add_component(mover_col);
+        auto ov_moved_dst = overlap_point({61, -10}, all_filter);
+        auto ov_moved_src = overlap_point({41, -10}, all_filter);
+        expect(ov_moved_dst.size() == 1 && ov_moved_dst[0] == mover_col && ov_moved_src.empty(),
+               "moving Collider2D between siblings sharing a newer ancestor version syncs to destination pose");
+        expect(!sleeper_rb->body->IsAwake() && near(body_pose(pending_pos_rb).x, -75.0f),
+               "moving a collider via add_component() does not wake unrelated sleeping bodies or clobber pending body position");
+
+        // Moving a connected Rigidbody2D between differently scaled siblings under a newer shared ancestor must
+        // recompute the joint's connected local anchor even when Box2D body pointer and effective wv are unchanged.
+        GameObject* jconn_parent = make_go("jconn_parent", {120, -10, 0});
+        GameObject* jconn_a = make_go("jconn_a", {0, 0, 0});
+        GameObject* jconn_b = make_go("jconn_b", {0, 0, 0});
+        jconn_a->transform()->set_parent(jconn_parent->transform(), false);
+        jconn_b->transform()->set_parent(jconn_parent->transform(), false);
+        set_scale(jconn_b, {4, 1, 1});
+        Rigidbody2D* conn_rb = add_body(jconn_a, 2);  // static
+        GameObject* jconn_owner = make_go("jconn_owner", {120, -15, 0});
+        add_body(jconn_owner, 0);
+        Joint2D* jconn = add_spring(jconn_owner, conn_rb, {0, 0}, {0.5f, 0}, 5.0f, 4.0f, true);
+        jconn->auto_configure_connected_anchor = false;
+        jconn->auto_configure_distance = false;
+        jconn_parent->transform()->set_position({121, -10, 0});  // newer ancestor version shared by jconn_a & jconn_b
+        sync_transforms();
+        expect(near(jconn->built_anchor_b.x, 0.5f), "connected joint starts with unscaled anchor_b (0.5)");
+        jconn_b->add_component(conn_rb);
+        sync_transforms();
+        expect(near(jconn->built_anchor_b.x, 2.0f),
+               "moving connected Rigidbody2D to 4x-scaled sibling under newer ancestor updates joint anchor_b to 2.0");
+
+        // Move a Collider2D between two Rigidbody2D hosts via add_component().
+        GameObject* rb_host_a = make_go("rb_host_a", {80, -10, 0});
+        GameObject* rb_host_b = make_go("rb_host_b", {95, -10, 0});
+        Rigidbody2D* rb_a = add_body(rb_host_a, 2);  // static
+        Rigidbody2D* rb_b = add_body(rb_host_b, 2);  // static
+        Collider2D* host_mover = add_box(rb_host_a, {1, 1});
+        sync_transforms();
+        expect(host_mover->attached_id == rb_a->instance_id && host_mover->host == rb_a->body,
+               "collider initially attached to rb_host_a");
+        rb_host_b->add_component(host_mover);
+        auto ov_rb_dst = overlap_point({95, -10}, all_filter);
+        auto ov_rb_src = overlap_point({80, -10}, all_filter);
+        expect(host_mover->attached_id == rb_b->instance_id && host_mover->host == rb_b->body &&
+                   ov_rb_dst.size() == 1 && ov_rb_dst[0] == host_mover && ov_rb_src.empty(),
+               "moving Collider2D between Rigidbody2D hosts via add_component() structurally reattaches it");
+
+        // Moving a Collider2D or Rigidbody2D from an inactive GameObject (no Box2D host/body yet) onto an active
+        // GameObject after syncing must structurally create its fixtures/body on the next sync/query.
+        GameObject* inactive_src = make_go("inactive_src", {140, -10, 0});
+        inactive_src->set_active_self(false);
+        Collider2D* dormant_col = add_box(inactive_src, {1, 1});
+        Rigidbody2D* dormant_rb = add_body(inactive_src, 0);
+        GameObject* active_col_dst = make_go("active_col_dst", {150, -10, 0});
+        GameObject* active_rb_dst = make_go("active_rb_dst", {160, -10, 0});
+        sync_transforms();
+        expect(dormant_col->host == nullptr && dormant_rb->body == nullptr,
+               "components on inactive GameObject start out of Box2D");
+        active_col_dst->add_component(dormant_col);
+        auto ov_dormant = overlap_point({150, -10}, all_filter);
+        expect(dormant_col->host != nullptr && ov_dormant.size() == 1 && ov_dormant[0] == dormant_col,
+               "moving Collider2D from inactive to active GameObject enters Box2D on next query");
+        active_rb_dst->add_component(dormant_rb);
+        sync_transforms();
+        expect(dormant_rb->body != nullptr && near(body_pose(dormant_rb).x, 160.0f),
+               "moving Rigidbody2D from inactive to active GameObject creates Box2D body at destination");
+        // Round-trip: active A -> inactive B -> sync (destroys fixtures, must clear synced_go_id) -> back to active A.
+        inactive_src->add_component(dormant_col);
+        sync_transforms();
+        expect(dormant_col->host == nullptr, "moving Collider2D from active A to inactive B removes its fixtures");
+        active_col_dst->add_component(dormant_col);
+        auto ov_roundtrip = overlap_point({150, -10}, all_filter);
+        expect(dormant_col->host != nullptr && ov_roundtrip.size() == 1 && ov_roundtrip[0] == dormant_col,
+               "moving Collider2D active A -> inactive B -> sync -> active A rebuilds its fixtures");
+        destroy(active_rb_dst);
+        destroy(active_col_dst);
+        destroy(inactive_src);
+        destroy(rb_host_b);
+        destroy(rb_host_a);
+        destroy(jconn_owner);
+        destroy(jconn_b);
+        destroy(jconn_a);
+        destroy(jconn_parent);
+        destroy(pending_pos_go);
+        destroy(sleeper_go);
+        destroy(sib_b);
+        destroy(sib_a);
+        destroy(sib_parent);
+
+        // 8. Scene unload / world reset with pending dirty transforms clears dirty state cleanly.
+        settings().auto_sync_transforms = false;
+        survivor->transform()->set_position({-40, 0, 0});
+        ancestor->transform()->set_position({50, 0, 0});
+        expect(has_physics_dirty_transforms(), "pending dirty transforms queued before reset/unload");
+        reset_for_test();
+        expect(!has_physics_dirty_transforms() && !survivor->transform()->physics_dirty() &&
+                   !ancestor->transform()->physics_dirty(),
+               "world reset with pending dirty transforms clears dirty list and flags cleanly");
+
+        destroy(j2_go);
+        destroy(j1_go);
+        destroy(survivor);
+        destroy(child_col_go);
+        destroy(body_go);
+        destroy(ancestor);
+        for (GameObject* g : bg) destroy(g);
+        flush_graveyard();
+        expect(!has_physics_dirty_transforms(), "scene unload / retiring all objects leaves dirty list empty");
+
+        // Fresh world after reset + unload works cleanly.
+        begin();
+        settings().auto_sync_transforms = true;
+        GameObject* fresh = make_go("fresh", {3, 4, 0});
+        Collider2D* fresh_col = add_box(fresh, {2, 2});
+        expect(overlap_point({3, 4}, all_filter).size() == 1 && overlap_point({3, 4}, all_filter)[0] == fresh_col,
+               "fresh world after reset/unload syncs and queries cleanly");
+        destroy(fresh);
+        flush_graveyard();
     }
 
     if (g_failures) {
