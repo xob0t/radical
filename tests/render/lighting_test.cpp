@@ -1039,6 +1039,21 @@ int main() {
                    dev.states[2].blend.write_mask == 14 && dev.states[2].scissor;
         };
         expect(split(), "sprite spot: dedicated fragment replaces only the alpha replay");
+        // The cone hits the sprite at x=0, outside this camera's visible portion of the sprite.
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(3, 23, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
+        begin_camera_lighting();
+        run();
+        expect(dev.replay_requests == 1 && dev.draw_calls == 2 && dev.vertices[1] == dev.vertices[0] &&
+                   dev.programs[1] == replay.get() && dev.states[1].blend.write_mask == 1 && !dev.states[1].scissor,
+               "sprite spot: empty visible cone still adds alpha across the sprite");
+        add.state.col_mask.value = 14;
+        run();
+        expect(!dev.replay_requests && dev.draw_calls == 1 && dev.programs[0] == base_ps.program.get(),
+               "sprite spot: empty RGB-only cone leaves just the base draw");
+        add.state.col_mask.value = 15;
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
         auto set_angle = [&](float angle) {
             pt->spot_angle = angle;
             note_light_changed();
