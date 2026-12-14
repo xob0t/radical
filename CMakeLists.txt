@@ -454,9 +454,9 @@ if(WIN32 OR RADICAL_LINUX_X64)
   set(RADICAL_TEST_DN2CPP_ROOT "${CMAKE_SOURCE_DIR}/work/dn2cpp" CACHE PATH "dn2cpp checkout for the GC tests")
   if(EXISTS "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream/extra/gc.c")
     find_package(Python3 COMPONENTS Interpreter)
-    set(_bdwgc "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream")
     if(Python3_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/dn2cpp-radical.patch")
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/tools/recovered/vita.py"
         "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/dn2cpp-radical.patch"
         "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/stage_bdwgc.py")
       set(_staged_bdwgc_root "${CMAKE_BINARY_DIR}/test-bdwgc")
@@ -466,11 +466,16 @@ if(WIN32 OR RADICAL_LINUX_X64)
           --patch "${CMAKE_SOURCE_DIR}/tools/dn2cpp-radical/dn2cpp-radical.patch"
           --out "${_staged_bdwgc_root}"
         RESULT_VARIABLE _stage_bdwgc_rc)
-      if(_stage_bdwgc_rc EQUAL 0 AND EXISTS "${_staged_bdwgc_root}/third_party/bdwgc-upstream/extra/gc.c")
-        set(_bdwgc "${_staged_bdwgc_root}/third_party/bdwgc-upstream")
-      else()
-        message(WARNING "stage_bdwgc.py failed (${_stage_bdwgc_rc}); using ${RADICAL_TEST_DN2CPP_ROOT} as-is")
+      # A failed restage can leave an older gc.c in the build directory.
+      if(NOT _stage_bdwgc_rc STREQUAL "0")
+        message(FATAL_ERROR "stage_bdwgc.py failed (${_stage_bdwgc_rc}) for ${RADICAL_TEST_DN2CPP_ROOT}")
       endif()
+      set(_bdwgc "${_staged_bdwgc_root}/third_party/bdwgc-upstream")
+      if(NOT EXISTS "${_bdwgc}/extra/gc.c")
+        message(FATAL_ERROR "stage_bdwgc.py did not produce ${_bdwgc}/extra/gc.c")
+      endif()
+    else()
+      set(_bdwgc "${RADICAL_TEST_DN2CPP_ROOT}/third_party/bdwgc-upstream")
     endif()
     radical_add_test(gc_verify
       SOURCES tests/dn2cpp/gc_verify_test.c runtime/dn2cpp/dn2cpp_gc_pc.c
