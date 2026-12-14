@@ -82,6 +82,37 @@ struct Matrix4 {
             }
         return o;
     }
+    // Fast (*this) * b when b is affine (bottom row [0, 0, 0, 1]), with an axis-aligned
+    // (diagonal + translation) sub-path and affine-LHS row-3 elision. Falls back to (*this) * b.
+    Matrix4 mul_affine(const Matrix4& b) const {
+        if (b.m[3] != 0.0f || b.m[7] != 0.0f || b.m[11] != 0.0f || b.m[15] != 1.0f) return (*this) * b;
+        const float* a = m;
+        const bool lhs_affine = (a[3] == 0.0f && a[7] == 0.0f && a[11] == 0.0f && a[15] == 1.0f);
+        const int rows = lhs_affine ? 3 : 4;
+        Matrix4 o{};
+        if (b.m[1] == 0.0f && b.m[2] == 0.0f && b.m[4] == 0.0f && b.m[6] == 0.0f && b.m[8] == 0.0f &&
+            b.m[9] == 0.0f) {
+            const float sx = b.m[0], sy = b.m[5], sz = b.m[10];
+            const float tx = b.m[12], ty = b.m[13], tz = b.m[14];
+            for (int r = 0; r < rows; ++r) {
+                const float a0 = a[r], a1 = a[4 + r], a2 = a[8 + r], a3 = a[12 + r];
+                o.m[r] = a0 * sx;
+                o.m[4 + r] = a1 * sy;
+                o.m[8 + r] = a2 * sz;
+                o.m[12 + r] = a0 * tx + a1 * ty + a2 * tz + a3;
+            }
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                const float a0 = a[r], a1 = a[4 + r], a2 = a[8 + r], a3 = a[12 + r];
+                o.m[r] = a0 * b.m[0] + a1 * b.m[1] + a2 * b.m[2];
+                o.m[4 + r] = a0 * b.m[4] + a1 * b.m[5] + a2 * b.m[6];
+                o.m[8 + r] = a0 * b.m[8] + a1 * b.m[9] + a2 * b.m[10];
+                o.m[12 + r] = a0 * b.m[12] + a1 * b.m[13] + a2 * b.m[14] + a3;
+            }
+        }
+        if (lhs_affine) o.m[15] = 1.0f;
+        return o;
+    }
     Vector3 point(const Vector3& p) const {  // affine transform of a point
         return {at(0, 0) * p.x + at(0, 1) * p.y + at(0, 2) * p.z + at(0, 3),
                 at(1, 0) * p.x + at(1, 1) * p.y + at(1, 2) * p.z + at(1, 3),
@@ -94,6 +125,22 @@ struct Matrix4 {
     }
     Matrix4 inverse() const {
         const float* a = m;
+        // Bit-exact unit-scale axis-aligned fast path (translation + optional ±1 axis flips; covers ~95% of 2D
+        // sprite/tile/UI transforms with det = ±1, zero division, and zero rounding divergence from 4x4 cofactor).
+        if (a[3] == 0.0f && a[7] == 0.0f && a[11] == 0.0f && a[15] == 1.0f && a[1] == 0.0f && a[2] == 0.0f &&
+            a[4] == 0.0f && a[6] == 0.0f && a[8] == 0.0f && a[9] == 0.0f &&
+            (a[0] == 1.0f || a[0] == -1.0f) && (a[5] == 1.0f || a[5] == -1.0f) &&
+            (a[10] == 1.0f || a[10] == -1.0f)) {
+            Matrix4 o{};
+            o.m[0] = a[0];
+            o.m[5] = a[5];
+            o.m[10] = a[10];
+            o.m[12] = -a[12] * a[0];
+            o.m[13] = -a[13] * a[5];
+            o.m[14] = -a[14] * a[10];
+            o.m[15] = 1.0f;
+            return o;
+        }
         float inv[16];
         inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
         inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];

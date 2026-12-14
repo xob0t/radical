@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,6 +43,27 @@ struct PropValue {
     const float* array_data() const { return type_ == Type::Array ? u_.arr.data : nullptr; }
     size_t array_size() const { return type_ == Type::Array ? size_t(u_.arr.count) : 0; }
     size_t heap_bytes() const;
+    bool bit_equals(const PropValue& o) const {
+        if (type_ != o.type_) return false;
+        switch (type_) {
+            case Type::Float:
+            case Type::Int:
+            case Type::Vector:
+                return std::memcmp(u_.vec, o.u_.vec, sizeof u_.vec) == 0;
+            case Type::Texture:
+                return u_.tex.ptr == o.u_.tex.ptr && std::memcmp(u_.tex.st, o.u_.tex.st, sizeof u_.tex.st) == 0;
+            case Type::Matrix:
+                if (u_.mat == o.u_.mat) return true;
+                if (!u_.mat || !o.u_.mat) return false;
+                return std::memcmp(u_.mat, o.u_.mat, 16 * sizeof(float)) == 0;
+            case Type::Array:
+                if (u_.arr.count != o.u_.arr.count) return false;
+                if (u_.arr.count == 0 || u_.arr.data == o.u_.arr.data) return true;
+                if (!u_.arr.data || !o.u_.arr.data) return false;
+                return std::memcmp(u_.arr.data, o.u_.arr.data, size_t(u_.arr.count) * sizeof(float)) == 0;
+        }
+        return false;
+    }
 
     void set_float(float f);
     void set_vector(const float v[4]);

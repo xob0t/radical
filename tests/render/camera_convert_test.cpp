@@ -6,12 +6,15 @@
 // - a camera with a target texture covers the whole texture whatever its rect;
 // - screen to world and back is the identity;
 // - a camera's transform scale (its own or a parent canvas's) changes nothing: not the view, not the far plane.
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <thread>
 
 #include "core/object.h"
+#include "core/profile.h"
 #include "render/camera.h"
 #include "test_env.h"
 #include "player/player.h"
@@ -144,6 +147,155 @@ int main() {
     expect(near3(render::camera_screen_to_world(persp, s), p, 1e-2f), "perspective: screen to world inverts world to screen");
     expect(near3(render::camera_screen_to_world(ortho, to_screen(ortho, p)), p, 1e-2f),
            "ortho: screen to world inverts world to screen");
+
+    // WorldToViewportPoint cache invalidation: every input that affects projection or view invalidates
+    // Camera::geo_cache immediately and matches an uncached reference computation.
+    {
+        auto ref_w2v = [](const Camera* c, const Vector3& wp) -> Vector3 {
+            Transform* tr = c->game_object->transform();
+            const render::Matrix4 w2l = render::Matrix4::trs(tr->position(), tr->rotation(), {1, 1, 1}).inverse();
+            const render::Matrix4 w2c = render::Matrix4::scale(1, 1, -1) * w2l;
+            const Vector3 local = w2c.point(wp);
+            const float depth = -local.z;
+            int tw = player::state.screen_width, th = player::state.screen_height;
+            bool to_tex = false;
+            if (c->target_texture && !c->target_texture->is_destroyed()) {
+                if (auto* r = fast_object_cast<render::RenderTexture>(c->target_texture)) {
+                    tw = r->width;
+                    th = r->height;
+                    to_tex = true;
+                }
+            }
+            const Rect r = to_tex ? Rect{0, 0, 1, 1} : c->rect;
+            const float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
+            const float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
+            const float pw = float(std::max(0, int(std::lround(x1 * tw)) - int(std::lround(x0 * tw))));
+            const float ph = float(std::max(0, int(std::lround(y1 * th)) - int(std::lround(y0 * th))));
+            const float asp = c->aspect > 0 ? c->aspect : (ph > 0 ? pw / ph : 1.0f);
+            render::Matrix4 proj;
+            if (c->orthographic) {
+                proj = render::Matrix4::ortho(-c->orthographic_size * asp, c->orthographic_size * asp,
+                                              -c->orthographic_size, c->orthographic_size, c->near_clip, c->far_clip);
+            } else {
+                const float fov = c->field_of_view > 0.0f ? c->field_of_view : 60.0f;
+                proj = render::Matrix4::perspective(fov, asp, c->near_clip, c->far_clip);
+                if (c->use_physical_properties && (c->lens_shift.x != 0 || c->lens_shift.y != 0)) {
+                    proj.at(0, 2) += 2 * c->lens_shift.x;
+                    proj.at(1, 2) += 2 * c->lens_shift.y;
+                }
+            }
+            const float x = proj.at(0, 0) * local.x + proj.at(0, 1) * local.y + proj.at(0, 2) * local.z + proj.at(0, 3);
+            const float y = proj.at(1, 0) * local.x + proj.at(1, 1) * local.y + proj.at(1, 2) * local.z + proj.at(1, 3);
+            const float w = proj.at(3, 0) * local.x + proj.at(3, 1) * local.y + proj.at(3, 2) * local.z + proj.at(3, 3);
+            return w == 0 ? Vector3{0.5f, 0.5f, depth} : Vector3{(x / w + 1) * 0.5f, (y / w + 1) * 0.5f, depth};
+        };
+
+        Camera* cam = new_camera({0, 0, -10});
+        cam->orthographic = true;
+        cam->orthographic_size = 5;
+        const Vector3 wp{2.0f, 1.5f, 0.0f};
+        auto check_match = [&](const char* label) {
+            const Vector3 got = render::camera_world_to_viewport(cam, wp);
+            const Vector3 want = ref_w2v(cam, wp);
+            expect(near3(got, want, 1e-4f), label);
+        };
+
+        check_match("cache: initial ortho warm-up");
+        check_match("cache: repeated ortho hit");
+
+        cam->game_object->transform()->set_local_position({3.0f, -1.0f, -12.0f});
+        check_match("cache: invalidates on camera transform move");
+
+        cam->game_object->transform()->local_rotation = {0, 0, 0.3826834f, 0.9238795f};  // 45 deg Z
+        check_match("cache: invalidates on camera transform rotation");
+        cam->game_object->transform()->local_rotation = {0, 0, 0, 1};
+
+        cam->orthographic_size = 10.0f;
+        check_match("cache: invalidates on orthographicSize change");
+
+        cam->aspect = 1.25f;
+        check_match("cache: invalidates on explicit aspect change");
+
+        cam->aspect = 0.0f;
+        check_match("cache: invalidates on ResetAspect (aspect=0)");
+
+        cam->rect = {0.25f, 0.1f, 0.5f, 0.8f};
+        check_match("cache: invalidates on camera rect/pixelRect change");
+
+        player::state.screen_width = 960;
+        player::state.screen_height = 544;
+        check_match("cache: invalidates on screen resize");
+
+        cam->orthographic = false;
+        cam->field_of_view = 45.0f;
+        check_match("cache: invalidates on switching to perspective + FOV");
+
+        cam->field_of_view = 75.0f;
+        check_match("cache: invalidates on FOV change");
+
+        cam->use_physical_properties = true;
+        cam->lens_shift = {0.15f, -0.1f};
+        check_match("cache: invalidates on physical lensShift change");
+
+        auto* rtt = new render::RenderTexture();
+        rtt->width = 512;
+        rtt->height = 256;
+        cam->target_texture = rtt;
+        check_match("cache: invalidates on attaching targetTexture");
+
+        rtt->width = 256;
+        rtt->height = 256;
+        check_match("cache: invalidates on resizing targetTexture");
+
+        cam->target_texture = nullptr;
+        check_match("cache: invalidates on detaching targetTexture");
+
+        // Regression: large-coordinate camera-space precision (separate world_to_camera + projection).
+        auto* hi_go = new GameObject();
+        auto* hi_t = new Transform();
+        hi_t->local_position = {10000.001953125f, 0.0f, 0.0f};
+        hi_go->add_component(hi_t, false);
+        auto* hi_cam = new Camera();
+        hi_cam->orthographic = true;
+        hi_cam->orthographic_size = 0.1f;
+        hi_cam->aspect = 1.0f;
+        hi_cam->near_clip = 0.1f;
+        hi_cam->far_clip = 100.0f;
+        hi_go->add_component(hi_cam, false);
+        const Vector3 hi_vp = render::camera_world_to_viewport(hi_cam, {10000.0f, 0.0f, 5.0f});
+        expect(std::fabs(hi_vp.x - 0.490234375f) < 1e-6f,
+               "large-coordinate WorldToViewportPoint preserves camera-space subtraction precision");
+
+        // Regression: concurrent worker readers on a cold immutable Camera must not data-race.
+        profile::set_main_thread();
+        auto* conc_go = new GameObject();
+        auto* conc_t = new Transform();
+        conc_t->local_position = {12.0f, -4.0f, -10.0f};
+        conc_go->add_component(conc_t, false);
+        auto* conc_cam = new Camera();
+        conc_cam->orthographic = true;
+        conc_cam->orthographic_size = 6.0f;
+        conc_go->add_component(conc_cam, false);
+        std::atomic<bool> conc_ok{true};
+        std::thread w1([&] {
+            for (int i = 0; i < 200; ++i) {
+                const Vector3 v = render::camera_world_to_viewport(conc_cam, {12.0f, -4.0f, 0.0f});
+                if (std::fabs(v.x - 0.5f) > 1e-4f || std::fabs(v.y - 0.5f) > 1e-4f) conc_ok.store(false);
+            }
+        });
+        std::thread w2([&] {
+            for (int i = 0; i < 200; ++i) {
+                const Vector3 v = render::camera_world_to_viewport(conc_cam, {12.0f, -4.0f, 0.0f});
+                if (std::fabs(v.x - 0.5f) > 1e-4f || std::fabs(v.y - 0.5f) > 1e-4f) conc_ok.store(false);
+            }
+        });
+        w1.join();
+        w2.join();
+        expect(conc_ok.load(), "concurrent worker queries on a cold Camera stay race-free and accurate");
+
+        player::state.screen_width = 1920;
+        player::state.screen_height = 1080;
+    }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

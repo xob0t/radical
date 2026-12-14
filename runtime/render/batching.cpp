@@ -84,31 +84,51 @@ bool programs_allow_batching(const gfx::Program* vs, const gfx::Program* ps) {
 
 namespace detail {
 
-// Bit 0: pure canonical_object_transform (no _Flip).
-// Bit 1: canonical_object_transform or canonical_object_transform_with_flip (safe when _Flip == (1, 1)).
+// Bit 0: pure canonical_object_transform (no _Flip, bit-exact unity_ObjectToWorld).
+// Bit 1: sprite extended CPU-transform batching: canonical_object_transform[_with_flip] (safe when
+//        _Flip == (1, 1)) or canonical_mvp_transform[_with_flip] (glstate_matrix_mvp / unity_MatrixMVP
+//        sole object-matrix dependency, drawn with identity world so MVP == VP).
 // Not cached in a static pointer map because ProgramVariant addresses can be reused across Shader
 // retirement/reload; Material::PassCache caches the result per material, validated by shader_id.
 uint8_t programs_cpu_transform_flags(const ProgramVariant* vs, const ProgramVariant* ps) {
-    if (!vs->canonical_object_transform && !vs->canonical_object_transform_with_flip) return 0;
+    if (!vs || !ps) return 0;
+    const bool has_o2w_canon = vs->canonical_object_transform || vs->canonical_object_transform_with_flip;
+    const bool has_mvp_canon = vs->canonical_mvp_transform || vs->canonical_mvp_transform_with_flip;
+    if (!has_o2w_canon && !has_mvp_canon) return 0;
     const Builtins& b = builtins();
-    auto reads = [](const ProgramVariant* v, int32_t prop) {
+    auto read_count = [](const ProgramVariant* v, int32_t prop) {
+        int n = 0;
         for (const CBLayout& cb : v->cbs)
             for (const CBParam& cp : cb.params)
-                if (cp.prop == prop) return true;
-        return false;
+                if (cp.prop == prop) ++n;
+        return n;
     };
-    bool ok = reads(vs, b.object_to_world);
-    for (int32_t id : {b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mvp, b.glstate_mv})
-        ok = ok && !reads(vs, id) && !reads(ps, id);
-    ok = ok && !reads(ps, b.object_to_world);
-    for (const gfx::ProgramInput& in : pair_programs(*vs, *ps).vs->inputs)
-        if (in.semantic == gfx::Semantic::Normal || in.semantic == gfx::Semantic::Tangent) ok = false;
-    uint8_t flags = 0;
-    if (ok) {
-        if (vs->canonical_object_transform) flags |= 3u;
-        else if (vs->canonical_object_transform_with_flip) flags |= 2u;
+    auto reads = [&](const ProgramVariant* v, int32_t prop) { return read_count(v, prop) > 0; };
+    const PairPrograms pp = pair_programs(*vs, *ps);
+    if (!pp.vs) return 0;
+    for (const gfx::ProgramInput& in : pp.vs->inputs)
+        if (in.semantic == gfx::Semantic::Normal || in.semantic == gfx::Semantic::Tangent) return 0;
+
+    if (has_o2w_canon) {
+        bool ok = read_count(vs, b.object_to_world) == 1 && !reads(ps, b.object_to_world);
+        for (int32_t id : {b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mvp, b.glstate_mv})
+            ok = ok && !reads(vs, id) && !reads(ps, id);
+        if (ok) {
+            if (vs->canonical_object_transform) return 3u;
+            if (vs->canonical_object_transform_with_flip) return 2u;
+        }
     }
-    return flags;
+    if (has_mvp_canon) {
+        // Opt-in switch for pixel-snapped MVP shaders (reads _ScreenParams): reassociating
+        // (VP * M) * p into VP * (M * p) can shift a vertex near a half-pixel boundary by 1 px.
+        static const bool allow_mvp_snap = env_switch("RADICAL_SPRITE_BATCH_MVP_SNAP", false);
+        bool ok = read_count(vs, b.glstate_mvp) == 1 && !reads(ps, b.glstate_mvp);
+        if (!allow_mvp_snap && reads(vs, b.screen_params)) ok = false;
+        for (int32_t id : {b.object_to_world, b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mv})
+            ok = ok && !reads(vs, id) && !reads(ps, id);
+        if (ok) return 2u;
+    }
+    return 0;
 }
 
 bool programs_allow_cpu_transform(const ProgramVariant* vs, const ProgramVariant* ps) {

@@ -360,6 +360,10 @@ uint64_t bump_transform_reparent_generation() noexcept;
 // Incremented when an existing Physics2D component is moved from one GameObject to another via add_component().
 uint64_t physics_component_move_generation() noexcept;
 uint64_t bump_physics_component_move_generation() noexcept;
+// Incremented whenever an input that drives root Canvas RectTransforms changes:
+// Canvas/Camera driving properties, screen dimensions, or any Transform marked canvas_drive_watched.
+uint64_t canvas_drive_generation() noexcept;
+uint64_t bump_canvas_drive_generation() noexcept;
 // Scoped transform invalidation for uGUI CanvasDrawCache::transforms: notifies the owning Canvas(es)
 // when a watched UI Transform changes, or bumps a global UI transform generation as a conservative
 // fallback when the owning Canvas cannot be determined. Unrelated world Transform writes bypass this.
@@ -408,12 +412,14 @@ public:
         if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
+        if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
     }
     void mark_transform_changed_from_animator() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
+        if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
     }
     void mark_physics_dirty() noexcept;
     void clear_physics_dirty() noexcept;
@@ -446,6 +452,9 @@ public:
     uint32_t subtree_structure_version = 1;
     // Direct slot index in the main-thread Physics2D dirty-transform list (~0u when clean).
     uint32_t physics_dirty_slot = ~uint32_t(0);
+    // True while this Transform is a driven root Canvas RectTransform, one of its ancestors, or a
+    // ScreenSpace-Camera Canvas's worldCamera Transform (or one of its ancestors). Fits in tail padding.
+    bool canvas_drive_watched = false;
     void bump_subtree_structure() noexcept {
         for (Transform* cur = this; cur; cur = cur->parent) {
             if (++cur->subtree_structure_version == 0) cur->subtree_structure_version = 1;

@@ -1340,6 +1340,82 @@ int main() {
             delete plain;
             clear_physics_dirty_transforms();
         }
+
+        // object_from_ptr() and find_object() cache eviction across >1000 live objects (exceeding the compact
+        // 128-set x 6-way live cache and 128-set x 2-way id cache) + same-thread and cross-thread destroy invalidation.
+        {
+            constexpr size_t kMany = 1024;
+            std::vector<Placeholder*> objs;
+            objs.reserve(kMany);
+            for (size_t i = 0; i < kMany; i++) objs.push_back(new Placeholder());
+
+            bool all_found = true;
+            for (size_t pass = 0; pass < 2; pass++) {
+                for (Placeholder* p : objs) {
+                    if (object_from_ptr(reinterpret_cast<intptr_t>(p)) != p || find_object(p->instance_id) != p) {
+                        all_found = false;
+                        break;
+                    }
+                }
+            }
+            expect(all_found, "object_from_ptr/find_object resolve all 1024 live objects across cache eviction");
+
+            // Same-thread destroy of every even object must invalidate both caches immediately while preserving odd objects.
+            std::vector<intptr_t> dead_ptrs;
+            std::vector<int32_t> dead_ids;
+            for (size_t i = 0; i < kMany; i += 2) {
+                dead_ptrs.push_back(reinterpret_cast<intptr_t>(objs[i]));
+                dead_ids.push_back(objs[i]->instance_id);
+                delete objs[i];
+                objs[i] = nullptr;
+            }
+            bool half_ok = true;
+            for (size_t i = 0; i < dead_ptrs.size(); i++) {
+                if (object_from_ptr(dead_ptrs[i]) != nullptr || find_object(dead_ids[i]) != nullptr) {
+                    half_ok = false;
+                    break;
+                }
+            }
+            for (size_t i = 1; i < kMany; i += 2) {
+                if (object_from_ptr(reinterpret_cast<intptr_t>(objs[i])) != objs[i] ||
+                    find_object(objs[i]->instance_id) != objs[i]) {
+                    half_ok = false;
+                    break;
+                }
+            }
+            expect(half_ok, "same-thread destroys invalidate evicted/cached entries while keeping survivors live");
+
+            // Warm remaining entries, then destroy half of the survivors off-main to exercise 32-bit epoch invalidation.
+            std::vector<Placeholder*> worker_victims;
+            std::vector<intptr_t> worker_ptrs;
+            std::vector<int32_t> worker_ids;
+            for (size_t i = 1; i < kMany; i += 4) {
+                worker_victims.push_back(objs[i]);
+                worker_ptrs.push_back(reinterpret_cast<intptr_t>(objs[i]));
+                worker_ids.push_back(objs[i]->instance_id);
+                objs[i] = nullptr;
+            }
+            std::thread killer([&] {
+                for (Placeholder* v : worker_victims) delete v;
+            });
+            killer.join();
+            bool epoch_ok = true;
+            for (size_t i = 0; i < worker_ptrs.size(); i++) {
+                if (object_from_ptr(worker_ptrs[i]) != nullptr || find_object(worker_ids[i]) != nullptr) {
+                    epoch_ok = false;
+                    break;
+                }
+            }
+            for (Placeholder* p : objs) {
+                if (!p) continue;
+                if (object_from_ptr(reinterpret_cast<intptr_t>(p)) != p || find_object(p->instance_id) != p) {
+                    epoch_ok = false;
+                    break;
+                }
+            }
+            expect(epoch_ok, "cross-thread destroys invalidate 32-bit epoch cache while keeping survivors live");
+            for (Placeholder* p : objs) delete p;
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);
