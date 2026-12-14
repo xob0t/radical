@@ -6,12 +6,15 @@
 // - a camera with a target texture covers the whole texture whatever its rect;
 // - screen to world and back is the identity;
 // - a camera's transform scale (its own or a parent canvas's) changes nothing: not the view, not the far plane.
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <thread>
 
 #include "core/object.h"
+#include "core/profile.h"
 #include "render/camera.h"
 #include "test_env.h"
 #include "player/player.h"
@@ -246,6 +249,49 @@ int main() {
 
         cam->target_texture = nullptr;
         check_match("cache: invalidates on detaching targetTexture");
+
+        // Regression: large-coordinate camera-space precision (separate world_to_camera + projection).
+        auto* hi_go = new GameObject();
+        auto* hi_t = new Transform();
+        hi_t->local_position = {10000.001953125f, 0.0f, 0.0f};
+        hi_go->add_component(hi_t, false);
+        auto* hi_cam = new Camera();
+        hi_cam->orthographic = true;
+        hi_cam->orthographic_size = 0.1f;
+        hi_cam->aspect = 1.0f;
+        hi_cam->near_clip = 0.1f;
+        hi_cam->far_clip = 100.0f;
+        hi_go->add_component(hi_cam, false);
+        const Vector3 hi_vp = render::camera_world_to_viewport(hi_cam, {10000.0f, 0.0f, 5.0f});
+        expect(std::fabs(hi_vp.x - 0.490234375f) < 1e-6f,
+               "large-coordinate WorldToViewportPoint preserves camera-space subtraction precision");
+
+        // Regression: concurrent worker readers on a cold immutable Camera must not data-race.
+        profile::set_main_thread();
+        auto* conc_go = new GameObject();
+        auto* conc_t = new Transform();
+        conc_t->local_position = {12.0f, -4.0f, -10.0f};
+        conc_go->add_component(conc_t, false);
+        auto* conc_cam = new Camera();
+        conc_cam->orthographic = true;
+        conc_cam->orthographic_size = 6.0f;
+        conc_go->add_component(conc_cam, false);
+        std::atomic<bool> conc_ok{true};
+        std::thread w1([&] {
+            for (int i = 0; i < 200; ++i) {
+                const Vector3 v = render::camera_world_to_viewport(conc_cam, {12.0f, -4.0f, 0.0f});
+                if (std::fabs(v.x - 0.5f) > 1e-4f || std::fabs(v.y - 0.5f) > 1e-4f) conc_ok.store(false);
+            }
+        });
+        std::thread w2([&] {
+            for (int i = 0; i < 200; ++i) {
+                const Vector3 v = render::camera_world_to_viewport(conc_cam, {12.0f, -4.0f, 0.0f});
+                if (std::fabs(v.x - 0.5f) > 1e-4f || std::fabs(v.y - 0.5f) > 1e-4f) conc_ok.store(false);
+            }
+        });
+        w1.join();
+        w2.join();
+        expect(conc_ok.load(), "concurrent worker queries on a cold Camera stay race-free and accurate");
 
         player::state.screen_width = 1920;
         player::state.screen_height = 1080;

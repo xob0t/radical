@@ -65,9 +65,6 @@ public:
         Rect pixel_rect{0, 0, 0, 0};
         float computed_aspect = 1.0f;
         render::Matrix4 projection = render::Matrix4::identity();
-
-        bool w2clip_valid = false;
-        render::Matrix4 world_to_clip = render::Matrix4::identity();
     };
     mutable GeoCache geo_cache;
 };

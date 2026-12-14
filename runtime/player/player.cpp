@@ -2270,14 +2270,17 @@ ComponentQueryPlan build_component_query_plan(Il2CppClass* klass) {
     Il2CppClass* mb_cls = managed::classes.mono_behaviour;
     const bool k_is_mb_sub = mb_cls && (klass == mb_cls || il2cpp::il2cpp_class_is_subclass_of(klass, mb_cls, true));
     if (k_is_mb_sub) {
-        plan.allowed_mask = (uint64_t(1) << kBucketMonoBehaviour) | (uint64_t(1) << kBucketFallback);
+        plan.allowed_mask = (uint64_t(1) << kBucketMonoBehaviour) | (uint64_t(1) << kBucketPlaceholder) |
+                            (uint64_t(1) << kBucketFallback);
         plan.mono_only = true;
         return plan;
     }
     // Native class, base class (Component, Behaviour, Renderer, Collider2D, ...), or interface.
     uint64_t mask = (uint64_t(1) << kBucketPlaceholder) | (uint64_t(1) << kBucketFallback);
-    // ECMA-335 TypeAttributes.Interface (0x00000020); treat conservatively when il2cpp_class_get_flags is absent.
-    const bool k_is_iface = !il2cpp::il2cpp_class_get_flags || (il2cpp::il2cpp_class_get_flags(klass) & 0x20) != 0;
+    // ECMA-335 TypeAttributes.Interface (0x00000020). Treat flags == 0 conservatively too because dn2cpp
+    // synthesized/descriptorless classes (e.g. BCL interfaces like IDisposable) return 0 from il2cpp_class_get_flags.
+    const uint32_t kflags = il2cpp::il2cpp_class_get_flags ? il2cpp::il2cpp_class_get_flags(klass) : 0u;
+    const bool k_is_iface = (kflags == 0u) || ((kflags & 0x20u) != 0u);
     if (k_is_iface || !mb_cls || mb_cls == klass || il2cpp::il2cpp_class_is_subclass_of(mb_cls, klass, true))
         mask |= (uint64_t(1) << kBucketMonoBehaviour);
     for (const NativeBucketEntry& e : kNativeComponentBuckets) {
@@ -2329,7 +2332,8 @@ const ComponentQueryPlan& component_query_plan_main(Il2CppClass* klass) {
 
 inline bool component_matches_plan(const Component* c, Il2CppClass* klass, const ComponentQueryPlan& plan) {
     if (plan.mono_only) {
-        if (c->class_id != ClassID::MonoBehaviour && __builtin_expect(c->class_id != ClassID::Component, 1))
+        if (c->class_id != ClassID::MonoBehaviour && __builtin_expect(c->class_id != ClassID::Placeholder, 1) &&
+            __builtin_expect(c->class_id != ClassID::Component, 1))
             return false;
     } else {
         if ((plan.allowed_mask & (uint64_t(1) << component_class_bucket(c->class_id))) == 0) return false;

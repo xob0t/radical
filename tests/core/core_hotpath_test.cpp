@@ -61,6 +61,7 @@ struct FakeClass {
     const char* name = "";
     FakeClass* parent = nullptr;
     bool is_interface = false;
+    bool hide_flags = false;
     std::vector<FakeClass*> interfaces;
     FakeClass* element_class = nullptr;
     std::vector<FakeField> fields;
@@ -197,7 +198,8 @@ void install_fake_il2cpp() {
         return k ? as_il2cpp(as_fake(k)->parent) : nullptr;
     };
     il2cpp::il2cpp_class_get_flags = [](const Il2CppClass* k) -> int {
-        return (k && reinterpret_cast<const FakeClass*>(k)->is_interface) ? 0x20 : 0;
+        const auto* fk = reinterpret_cast<const FakeClass*>(k);
+        return (fk && fk->is_interface && !fk->hide_flags) ? 0x20 : 0;
     };
     il2cpp::il2cpp_class_is_subclass_of = fake_is_subclass;
     il2cpp::il2cpp_class_from_system_type = [](Il2CppReflectionType* rt) -> Il2CppClass* {
@@ -378,8 +380,66 @@ int main() {
     {
         g_subclass_calls = 0;
         const auto got = run_query(g_script_derived);
-        expect(got == std::vector<Component*>({mb_derived}) && g_subclass_calls == 2,
-               "ClassID prefilter skips il2cpp_class_is_subclass_of on all native components (only 2 non-exact MBs checked)");
+        expect(got == std::vector<Component*>({mb_derived}) && g_subclass_calls == 3,
+               "ClassID prefilter skips il2cpp_class_is_subclass_of on all native components (only Placeholder + 2 non-exact MBs checked)");
+    }
+
+    // Regression: missing-script Placeholder carrying managed MonoBehaviour class must be returned by MB queries,
+    // and descriptorless interfaces (flags == 0, e.g. dn2cpp synthesized BCL IDisposable) must match scripts.
+    {
+        auto* reg_go = new GameObject();
+        reg_go->managed_class = as_il2cpp(&g_go);
+        auto* reg_t = new Transform();
+        reg_t->managed_class = as_il2cpp(&g_transform);
+        reg_go->add_component(reg_t);
+        auto* missing_ph = new Placeholder();
+        missing_ph->component = true;
+        missing_ph->managed_class = as_il2cpp(&g_mono_behaviour);
+        reg_go->add_component(missing_ph);
+        auto* reg_mb = new MonoBehaviour();
+        reg_mb->managed_class = as_il2cpp(&g_script_derived);
+        reg_go->add_component(reg_mb);
+
+        FakeList reg_list{};
+        reg_list.klass = &g_list_class;
+        g_obj_classes[reinterpret_cast<Il2CppObject*>(&reg_list)] = &g_list_class;
+        auto* reg_list_obj = reinterpret_cast<Il2CppObject*>(&reg_list);
+        const intptr_t reg_self = reinterpret_cast<intptr_t>(reg_t);
+
+        get_comps_for_list(reg_self, rtype(g_mono_behaviour), reg_list_obj);
+        const auto mbs = list_contents(reg_list);
+        expect(mbs == std::vector<Component*>({missing_ph, reg_mb}),
+               "MonoBehaviour query includes missing-script Placeholder alongside real MonoBehaviour");
+
+        FakeClass g_desc_less_iface{"System", "IDisposable", nullptr, true};
+        g_desc_less_iface.hide_flags = true;  // flags == 0 (dn2cpp synthesized interface without descriptor)
+        g_desc_less_iface.self_type.klass = &g_desc_less_iface;
+        g_desc_less_iface.reflection_type.type = &g_desc_less_iface.self_type;
+        g_script_derived.interfaces.push_back(&g_desc_less_iface);
+        get_comps_for_list(reg_self, rtype(g_desc_less_iface), reg_list_obj);
+        const auto disp = list_contents(reg_list);
+        expect(disp == std::vector<Component*>{reg_mb},
+               "descriptorless interface (flags == 0) still matches implementing MonoBehaviour");
+        g_script_derived.interfaces.pop_back();
+
+        // Also exercise GameObject::GetComponentsInternal_Injected directly (both array return and list return).
+        using GetGoCompsF = Il2CppArray* (*)(intptr_t, Il2CppReflectionType*, bool, bool, bool, bool, Il2CppObject*);
+        auto get_go_comps = reinterpret_cast<GetGoCompsF>(icalls::registered_for_test(
+            "UnityEngine.GameObject::GetComponentsInternal_Injected(System.IntPtr,System.Type,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Object)"));
+        expect(get_go_comps != nullptr, "GameObject::GetComponentsInternal_Injected is registered");
+        if (get_go_comps) {
+            Il2CppArray* arr = get_go_comps(reinterpret_cast<intptr_t>(reg_go), rtype(g_mono_behaviour), false, false,
+                                            true, false, nullptr);
+            auto* fa = reinterpret_cast<FakeArray*>(arr);
+            expect(fa && fa->length == 2 &&
+                       reinterpret_cast<Object*>(managed::cached_ptr(fa->items[0])) == missing_ph &&
+                       reinterpret_cast<Object*>(managed::cached_ptr(fa->items[1])) == reg_mb,
+                   "GameObject::GetComponentsInternal_Injected returns matching components array");
+            get_go_comps(reinterpret_cast<intptr_t>(reg_go), rtype(g_script_derived), false, false, true, false,
+                         reg_list_obj);
+            expect(list_contents(reg_list) == std::vector<Component*>{reg_mb},
+                   "GameObject::GetComponentsInternal_Injected populates target List<T>");
+        }
     }
 
     // Interfaces: MonoBehaviour-only interface (ILayoutElement) & native+MB interface (ICanvasRaycastFilter)

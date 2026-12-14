@@ -1845,23 +1845,21 @@ void RectTransform::set_local_position(const Vector3& lp) {
     mark_transform_changed();
 }
 
-// Transform/physics/reparent generations are read only on the main thread (particles, physics2d, UI, scene);
-// relaxed atomics keep off-main Transform construction race-free without emitting ARMv7 dmb ish barriers.
-// g_anim_write_epochs is strictly main-thread-only (only written for anim_bound/anim_shared targets and read
-// inside main-thread Animator ticks), so plain uint64_t avoids 64-bit ldrexd/strexd loops entirely.
+// Transform/physics/reparent/anim-write generations are read on the main thread; relaxed atomics keep
+// any concurrent off-main writes race-free and tear-free on ARMv7 without emitting dmb ish barriers.
 static std::atomic<uint64_t> g_transform_change_gen{1};
 static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
-static uint64_t g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
+static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
 
 uint64_t anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
-    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx] : 0;
+    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx].load(std::memory_order_relaxed) : 0;
 }
 
 void bump_anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
-    if (idx < kAnimWriteDomainCount) ++g_anim_write_epochs[idx];
+    if (idx < kAnimWriteDomainCount) g_anim_write_epochs[idx].fetch_add(1, std::memory_order_relaxed);
 }
 
 uint64_t anim_retire_epoch() noexcept { return g_anim_retire_epoch.load(std::memory_order_acquire); }

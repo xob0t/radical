@@ -579,12 +579,13 @@ Rect compute_pixel_rect(int w, int h, const Rect& r) {
     return {float(px0), float(py0), float(std::max(0, px1 - px0)), float(std::max(0, py1 - py0))};
 }
 
-void ensure_camera_view_cache(const Camera* c) {
-    Camera::GeoCache& gc = c->geo_cache;
+const Camera::GeoCache& get_camera_view_cache(const Camera* c, Camera::GeoCache& scratch) {
+    const bool use_cache = !profile::main_thread_set() || profile::on_main();
+    Camera::GeoCache& gc = use_cache ? c->geo_cache : scratch;
     Transform* t = c->game_object ? c->game_object->transform() : nullptr;
     const Camera::GeoCache::Pose pose =
         t ? Camera::GeoCache::Pose{t->position(), t->rotation()} : Camera::GeoCache::Pose{{0, 0, 0}, {0, 0, 0, 1}};
-    if (!gc.view_valid || std::memcmp(&gc.pose, &pose, sizeof pose) != 0) {
+    if (!use_cache || !gc.view_valid || std::memcmp(&gc.pose, &pose, sizeof pose) != 0) {
         gc.pose = pose;
         gc.world_to_local = t ? Matrix4::trs(pose.position, pose.rotation, {1, 1, 1}).inverse() : Matrix4::identity();
         // scale(1, 1, -1) * world_to_local simply negates row 2.
@@ -594,11 +595,12 @@ void ensure_camera_view_cache(const Camera* c) {
         gc.world_to_camera.m[10] = -gc.world_to_camera.m[10];
         gc.world_to_camera.m[14] = -gc.world_to_camera.m[14];
         gc.view_valid = true;
-        gc.w2clip_valid = false;
     }
+    return gc;
 }
 
-void ensure_camera_proj_cache(const Camera* c) {
+const Camera::GeoCache& get_camera_proj_cache(const Camera* c, Camera::GeoCache& scratch) {
+    const bool use_cache = !profile::main_thread_set() || profile::on_main();
     int w = 0, h = 0;
     bool to_texture = false;
     if (!c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed()) {
@@ -618,17 +620,17 @@ void ensure_camera_proj_cache(const Camera* c) {
     const Rect eff_rect = to_texture ? Rect{0, 0, 1, 1} : c->rect;
     const uint8_t flags = uint8_t((c->orthographic ? 1u : 0u) | (c->use_physical_properties ? 2u : 0u) |
                                   (to_texture ? 4u : 0u));
-    Camera::GeoCache& gc = c->geo_cache;
+    Camera::GeoCache& gc = use_cache ? c->geo_cache : scratch;
     const bool mode_match =
         c->orthographic
             ? (gc.ortho_size == c->orthographic_size)
             : (gc.fov == c->field_of_view &&
                (!c->use_physical_properties || (gc.lens_shift.x == c->lens_shift.x && gc.lens_shift.y == c->lens_shift.y)));
-    if (gc.proj_valid && gc.target_w == w && gc.target_h == h && gc.proj_flags == flags &&
+    if (use_cache && gc.proj_valid && gc.target_w == w && gc.target_h == h && gc.proj_flags == flags &&
         gc.rect.x == eff_rect.x && gc.rect.y == eff_rect.y && gc.rect.width == eff_rect.width &&
         gc.rect.height == eff_rect.height && gc.aspect_setting == c->aspect && gc.near_clip == c->near_clip &&
         gc.far_clip == c->far_clip && mode_match) {
-        return;
+        return gc;
     }
     gc.target_w = w;
     gc.target_h = h;
@@ -657,25 +659,15 @@ void ensure_camera_proj_cache(const Camera* c) {
         gc.projection = p;
     }
     gc.proj_valid = true;
-    gc.w2clip_valid = false;
-}
-
-void ensure_camera_w2clip_cache(const Camera* c) {
-    ensure_camera_view_cache(c);
-    ensure_camera_proj_cache(c);
-    Camera::GeoCache& gc = c->geo_cache;
-    if (!gc.w2clip_valid) {
-        gc.world_to_clip = gc.projection * gc.world_to_camera;
-        gc.w2clip_valid = true;
-    }
+    return gc;
 }
 
 }  // namespace
 
 Rect camera_pixel_rect(const Camera* c) {
     if (c) {
-        ensure_camera_proj_cache(c);
-        return c->geo_cache.pixel_rect;
+        Camera::GeoCache scratch;
+        return get_camera_proj_cache(c, scratch).pixel_rect;
     }
     int w, h;
     camera_target_size(nullptr, w, h);
@@ -687,20 +679,20 @@ Rect camera_pixel_rect(const Camera* c) {
 // planes stay at their distances.
 Matrix4 camera_world_to_local(const Camera* c) {
     if (!c) return Matrix4::identity();
-    ensure_camera_view_cache(c);
-    return c->geo_cache.world_to_local;
+    Camera::GeoCache scratch;
+    return get_camera_view_cache(c, scratch).world_to_local;
 }
 
 Matrix4 camera_world_to_camera(const Camera* c) {
     if (!c) return Matrix4::scale(1, 1, -1);
-    ensure_camera_view_cache(c);
-    return c->geo_cache.world_to_camera;
+    Camera::GeoCache scratch;
+    return get_camera_view_cache(c, scratch).world_to_camera;
 }
 
 float camera_aspect(const Camera* c) {
     if (c) {
-        ensure_camera_proj_cache(c);
-        return c->geo_cache.computed_aspect;
+        Camera::GeoCache scratch;
+        return get_camera_proj_cache(c, scratch).computed_aspect;
     }
     Rect pr = camera_pixel_rect(nullptr);
     return pr.height > 0 ? pr.width / pr.height : 1;
@@ -708,25 +700,25 @@ float camera_aspect(const Camera* c) {
 
 Matrix4 camera_projection(const Camera* c) {
     if (!c) return Matrix4::identity();
-    ensure_camera_proj_cache(c);
-    return c->geo_cache.projection;
+    Camera::GeoCache scratch;
+    return get_camera_proj_cache(c, scratch).projection;
 }
 
 // A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.
 Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
     if (!c) return p;
-    ensure_camera_view_cache(c);
-    ensure_camera_proj_cache(c);
-    const Camera::GeoCache& gc = c->geo_cache;
-    const Rect& pr = gc.pixel_rect;
+    Camera::GeoCache scratch_v, scratch_p;
+    const Camera::GeoCache& gcv = get_camera_view_cache(c, scratch_v);
+    const Camera::GeoCache& gcp = get_camera_proj_cache(c, scratch_p);
+    const Rect& pr = gcp.pixel_rect;
     float nx = pr.width > 0 ? (p.x - pr.x) / pr.width * 2 - 1 : 0;
     float ny = pr.height > 0 ? (p.y - pr.y) / pr.height * 2 - 1 : 0;
-    Matrix4 cam_to_world = gc.world_to_camera.inverse();
+    Matrix4 cam_to_world = gcv.world_to_camera.inverse();
     Vector3 local;
     if (c->orthographic) {
-        local = {nx * c->orthographic_size * gc.computed_aspect, ny * c->orthographic_size, -p.z};
+        local = {nx * c->orthographic_size * gcp.computed_aspect, ny * c->orthographic_size, -p.z};
     } else {
-        Matrix4 inv = gc.projection.inverse();
+        Matrix4 inv = gcp.projection.inverse();
         // A point on the ray through (nx, ny), then scaled to depth z.
         float x = inv.at(0, 0) * nx + inv.at(0, 1) * ny + inv.at(0, 2) * -1 + inv.at(0, 3);
         float y = inv.at(1, 0) * nx + inv.at(1, 1) * ny + inv.at(1, 2) * -1 + inv.at(1, 3);
@@ -745,15 +737,19 @@ Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
 
 Vector3 camera_world_to_viewport(const Camera* c, const Vector3& p) {
     if (!c) return {(p.x + 1.0f) * 0.5f, (p.y + 1.0f) * 0.5f, p.z};
-    ensure_camera_w2clip_cache(c);
-    const Camera::GeoCache& gc = c->geo_cache;
-    // world_to_local row 2 is -world_to_camera row 2, giving depth along the camera's forward axis.
-    const Matrix4& w2l = gc.world_to_local;
-    const float depth = w2l.m[2] * p.x + w2l.m[6] * p.y + w2l.m[10] * p.z + w2l.m[14];
-    const Matrix4& vp = gc.world_to_clip;
-    const float x = vp.m[0] * p.x + vp.m[4] * p.y + vp.m[8] * p.z + vp.m[12];
-    const float y = vp.m[1] * p.x + vp.m[5] * p.y + vp.m[9] * p.z + vp.m[13];
-    const float w = vp.m[3] * p.x + vp.m[7] * p.y + vp.m[11] * p.z + vp.m[15];
+    Camera::GeoCache scratch_v, scratch_p;
+    const Camera::GeoCache& gcv = get_camera_view_cache(c, scratch_v);
+    const Camera::GeoCache& gcp = get_camera_proj_cache(c, scratch_p);
+    // Apply world_to_camera first so camera-space subtraction retains full float32 precision at large coordinates.
+    const Matrix4& w2c = gcv.world_to_camera;
+    const float cx = w2c.m[0] * p.x + w2c.m[4] * p.y + w2c.m[8] * p.z + w2c.m[12];
+    const float cy = w2c.m[1] * p.x + w2c.m[5] * p.y + w2c.m[9] * p.z + w2c.m[13];
+    const float cz = w2c.m[2] * p.x + w2c.m[6] * p.y + w2c.m[10] * p.z + w2c.m[14];
+    const float depth = -cz;
+    const Matrix4& prj = gcp.projection;
+    const float x = prj.m[0] * cx + prj.m[4] * cy + prj.m[8] * cz + prj.m[12];
+    const float y = prj.m[1] * cx + prj.m[5] * cy + prj.m[9] * cz + prj.m[13];
+    const float w = prj.m[3] * cx + prj.m[7] * cy + prj.m[11] * cz + prj.m[15];
     if (w == 0) return {0.5f, 0.5f, depth};
     const float inv_w = 1.0f / w;
     return {(x * inv_w + 1.0f) * 0.5f, (y * inv_w + 1.0f) * 0.5f, depth};
