@@ -26,6 +26,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "box2d/b2_distance_joint.h"
@@ -705,6 +706,56 @@ int main() {
         destroy(pooled);
         destroy(z1);
         destroy(z2);
+    }
+
+    // 11c. Both Stays keep the contacts from the step even when a handler removes a fixture, queries the
+    // world and tries to step again. Disabling the other collider from the deferred Exit queues another Exit.
+    {
+        begin();
+        settings().auto_sync_transforms = true;
+        settings().callbacks_on_disable = true;
+        GameObject* floor = make_go("floor", {0, 0, 0});
+        add_box(floor, {12, 1});
+        GameObject* left = make_go("left", {-2, 1, 0});
+        GameObject* right = make_go("right", {2, 1, 0});
+        static Collider2D* a;
+        static Collider2D* b;
+        a = add_box(left, {1, 1});
+        b = add_box(right, {1, 1});
+        add_body(left);
+        add_body(right);
+        steps(1);
+        g_seen.clear();
+        set_event_sink([](const Event& e) {
+            if (g_seen.empty()) {
+                if (e.collider_a == b->instance_id || e.collider_b == b->instance_id) std::swap(a, b);
+                player::set_behaviour_enabled(a, false);
+                const float x = a->game_object->transform()->position().x;
+                expect(overlap_point({x, 1}, {}).empty(), "a query in CollisionStay sees the disabled collider leave");
+                expect(!simulate(0.02f), "no nested step from CollisionStay");
+            } else if (g_seen.size() == 2 && e.kind == EventKind::CollisionExit) {
+                player::set_behaviour_enabled(b, false);
+            }
+            sink(e);
+        });
+        steps(1);
+        set_event_sink(sink);
+        const auto& events = last_events();
+        expect(g_seen.size() == 4 &&
+                   g_seen[0].kind == EventKind::CollisionStay && g_seen[1].kind == EventKind::CollisionStay &&
+                   g_seen[2].kind == EventKind::CollisionExit && g_seen[3].kind == EventKind::CollisionExit &&
+                   g_seen[2].collider_a == g_seen[0].collider_a && g_seen[2].collider_b == g_seen[0].collider_b &&
+                   g_seen[3].collider_a == g_seen[1].collider_a && g_seen[3].collider_b == g_seen[1].collider_b,
+               "both Stays before their deferred Exits, including an Exit queued by the first Exit");
+        expect(events.size() == 2 && g_seen.size() >= 2 && events[0].contacts.size() == 2 &&
+                   events[1].contacts.size() == 2 && g_seen[0].contacts.size() == 2 && g_seen[1].contacts.size() == 2 &&
+                   events[0].contacts[0].point.x * events[1].contacts[0].point.x < 0 &&
+                   events[0].contacts[0].point.x == g_seen[0].contacts[0].point.x &&
+                   events[1].contacts[0].point.x == g_seen[1].contacts[0].point.x,
+               "the step and its handlers keep each box's contact points after fixture removal");
+        destroy(left);
+        destroy(right);
+        destroy(floor);
     }
 
     // 12. Collision2D.relativeVelocity is the impact's; no collision Stay while both bodies sleep.

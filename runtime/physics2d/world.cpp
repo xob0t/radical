@@ -98,7 +98,7 @@ struct Pair {
     // hasn't reached the Enter, the scripts haven't seen the contact begin, so ending it sends no Exit.
     int32_t enter_event = -1;
     bool trigger = false;
-    Event info;            // contacts etc. of this step (collisions)
+    size_t first_contact = 0;  // collisions only: index in this step's g_coll_refs until make_events
 };
 std::vector<Pair> g_pairs;
 std::vector<Pair> g_pairs_next;
@@ -241,7 +241,6 @@ uint64_t effective_world_version(const Transform* t, uint64_t epoch) {
     return acc;
 }
 
-std::vector<Event> g_dispatch_events;
 std::vector<std::pair<int, Rigidbody2D*>> g_write_order;
 // g_write_order holds every live body, sorted by depth, for this live list and these parents: it is made again only
 // when either changes (refresh_live, a reparent), not on every step. Filtering it keeps the stable sort's order, so
@@ -2845,49 +2844,50 @@ void find_collision_pairs(std::vector<Pair>& out) {
                       return x.key != y.key ? x.key < y.key : x.seq < y.seq;
                   });
     }
-    uint64_t cur_key = 0;
-    bool has_cur = false;
-    for (const CollisionContactRef& ref : g_coll_refs) {
+    for (size_t i = 0; i < g_coll_refs.size(); i++) {
+        const CollisionContactRef& ref = g_coll_refs[i];
+        if (i && g_coll_refs[i - 1].key == ref.key) continue;
+        const bool a_first = ref.ca->instance_id < ref.cb->instance_id;
+        Pair& p = out.emplace_back();
+        p.key = ref.key;
+        p.col_a = a_first ? ref.ca : ref.cb;
+        p.col_b = a_first ? ref.cb : ref.ca;
+        p.a = p.col_a->instance_id;
+        p.b = p.col_b->instance_id;
+        p.step_idx_a = p.col_a->step_idx;
+        p.step_idx_b = p.col_b->step_idx;
+        p.epoch_a = p.col_a->epoch;
+        p.epoch_b = p.col_b->epoch;
+        p.first_contact = i;
+    }
+}
+
+// Build contacts only for an Enter or awake Stay, directly in its event. The sorted Box2D contacts are
+// unchanged between find_collision_pairs and make_events. No callback runs until all events are complete.
+void fill_collision(Event& e, const Pair& p) {
+    for (size_t j = p.first_contact; j < g_coll_refs.size() && g_coll_refs[j].key == p.key; j++) {
+        const CollisionContactRef& ref = g_coll_refs[j];
         b2Contact* ct = ref.ct;
-        Collider2D* ca = ref.ca;
-        Collider2D* cb = ref.cb;
-        if (!has_cur || ref.key != cur_key) {
-            cur_key = ref.key;
-            has_cur = true;
-            out.emplace_back();
-            Pair& p = out.back();
-            p.key = ref.key;
-            const bool a_first = ca->instance_id < cb->instance_id;
-            p.a = a_first ? ca->instance_id : cb->instance_id;
-            p.b = a_first ? cb->instance_id : ca->instance_id;
-            p.col_a = a_first ? ca : cb;
-            p.col_b = a_first ? cb : ca;
-            p.step_idx_a = a_first ? ca->step_idx : cb->step_idx;
-            p.step_idx_b = a_first ? cb->step_idx : ca->step_idx;
-            p.epoch_a = a_first ? ca->epoch : cb->epoch;
-            p.epoch_b = a_first ? cb->epoch : ca->epoch;
-            p.trigger = false;
-        }
-        Pair& p = out.back();
-        const bool a_first = ca->instance_id == p.a;
-        if (!p.info.presolve_velocity) {
+        const bool a_first = ref.ca->instance_id == p.a;
+        if (!e.presolve_velocity) {
             auto pv = g_presolve.find(ct);
             if (pv != g_presolve.end()) {
                 const b2Vec2 va = a_first ? pv->second.first : pv->second.second;
                 const b2Vec2 vb = a_first ? pv->second.second : pv->second.first;
-                p.info.velocity_a = {va.x, va.y};
-                p.info.velocity_b = {vb.x, vb.y};
-                p.info.presolve_velocity = true;
+                e.velocity_a = {va.x, va.y};
+                e.velocity_b = {vb.x, vb.y};
+                e.presolve_velocity = true;
             }
         }
-        p.info.friction = ct->GetFriction();
-        p.info.bounciness = ct->GetRestitution();
+        e.friction = ct->GetFriction();
+        e.bounciness = ct->GetRestitution();
         const b2Manifold* m = ct->GetManifold();
         if (m->pointCount <= 0) continue;
+        if (e.contacts.empty()) e.contacts.reserve(m->pointCount);
         b2WorldManifold wm{};
         ct->GetWorldManifold(&wm);
         // Box2D's normal points from fixture A to fixture B; ours from collider b (higher id) to collider a.
-        const b2Vec2 n = ca->instance_id == p.a ? -wm.normal : wm.normal;
+        const b2Vec2 n = a_first ? -wm.normal : wm.normal;
         for (int32 i = 0; i < m->pointCount; i++) {
             ContactPoint cp;
             cp.point = {wm.points[i].x, wm.points[i].y};
@@ -2895,7 +2895,7 @@ void find_collision_pairs(std::vector<Pair>& out) {
             cp.separation = wm.separations[i];
             cp.normal_impulse = m->points[i].normalImpulse;
             cp.tangent_impulse = m->points[i].tangentImpulse;
-            p.info.contacts.push_back(cp);
+            e.contacts.push_back(cp);
         }
     }
 }
@@ -2935,6 +2935,15 @@ bool same_contact(const Pair& before, const Pair& now) {
     return before.trigger == now.trigger && before.epoch_a == now.epoch_a && before.epoch_b == now.epoch_b;
 }
 
+// Enter and Stay share the same snapshot. Read the contact velocities before filling in any missing ones.
+void append_contact_event(const Pair& p, const StepCol* sa, const StepCol* sb, EventKind kind) {
+    Event& e = g_events.emplace_back();
+    e.kind = kind;
+    if (!p.trigger) fill_collision(e, p);
+    if (sa && sb) fill_event_from_step(e, p, sa, sb);
+    else fill_event_from_live(e, p, live_collider(p.a), live_collider(p.b));
+}
+
 // A snapshot entry's physics messages (StepCol::msg_mask), read on first use: what build_step_cols read for every
 // collider, only for the colliders of the pairs make_events asks about.
 uint8_t step_msg_mask(StepCol& sc) {
@@ -2950,9 +2959,9 @@ uint8_t step_msg_mask(StepCol& sc) {
 bool asleep(const Collider2D* c) { return !c || !c->host || !c->host->IsAwake() || c->host->GetType() == b2_staticBody; }
 
 // `now` by key. The pairs found this step come mostly in order already (the carried ones in last step's order, then
-// the new trigger pairs, then the collision pairs by key), and a Pair is large (its Event's contacts): the keys are
-// sorted with their places, and the pairs moved once. Pairs with one key are identical (one pair reached through two
-// of a collider's fixtures), so their order among themselves doesn't matter.
+// the new trigger pairs, then the collision pairs by key). Sort just the keys with their indices and move each pair
+// once. Pairs with one key are identical (one pair reached through two of a collider's fixtures), so their order
+// among themselves doesn't matter.
 std::vector<std::pair<uint64_t, uint32_t>> g_sort_keys;
 std::vector<Pair> g_pairs_sorted;
 void sort_pairs(std::vector<Pair>& now) {
@@ -3059,11 +3068,7 @@ void make_events(std::vector<Pair>& now) {
                 const uint8_t mask = (!sa || !sb) ? 0xffu : uint8_t(step_msg_mask(*sa) | step_msg_mask(*sb));
                 if (mask & enter_bit) any_early_callback = true;
             }
-            Event e = p.info;
-            e.kind = triggers ? EventKind::TriggerEnter : EventKind::CollisionEnter;
-            if (sa && sb) fill_event_from_step(e, p, sa, sb);
-            else fill_event_from_live(e, p, live_collider(p.a), live_collider(p.b));
-            g_events.push_back(std::move(e));
+            append_contact_event(p, sa, sb, triggers ? EventKind::TriggerEnter : EventKind::CollisionEnter);
         }
     }
     const bool may_skip_trigger_stay = use_default_only && !log_all_events();
@@ -3092,11 +3097,7 @@ void make_events(std::vector<Pair>& now) {
                 const bool b_sleep = sb ? sb->asleep : asleep(live_collider(p.b));
                 if (a_sleep && b_sleep) continue;
             }
-            Event e = p.info;
-            e.kind = triggers ? EventKind::TriggerStay : EventKind::CollisionStay;
-            if (sa && sb) fill_event_from_step(e, p, sa, sb);
-            else fill_event_from_live(e, p, live_collider(p.a), live_collider(p.b));
-            g_events.push_back(std::move(e));
+            append_contact_event(p, sa, sb, triggers ? EventKind::TriggerStay : EventKind::CollisionStay);
         }
     }
 }
@@ -3286,13 +3287,14 @@ void dispatch() {
     log_summary();
     EventSink sink = g_sink ? g_sink : g_default_sink;
     if (sink && !g_events.empty()) {
-        g_dispatch_events = g_events;  // a handler may query, or try to step (refused)
+        // Only make_events replaces this snapshot. simulate refuses a nested step, queries leave it alone,
+        // and contacts ended by callbacks queue their Exits separately in g_deferred_exits.
         g_dispatching = true;
         g_dispatch_pairs_ended = false;
-        for (size_t i = 0; i < g_dispatch_events.size(); i++) {
-            const Event& e = g_dispatch_events[i];
+        for (size_t i = 0; i < g_events.size(); i++) {
+            const Event& e = g_events[i];
             // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order).
-            if (i > 0 && e.kind != g_dispatch_events[i - 1].kind && !g_deferred_exits.empty())
+            if (i > 0 && e.kind != g_events[i - 1].kind && !g_deferred_exits.empty())
                 deliver_deferred_exits();
             g_dispatch_pos = i;
             // An earlier handler may have destroyed or disabled a collider of this pair: never deliver a gone side.
@@ -3922,7 +3924,6 @@ void reset_for_test() {
     g_dirty_trig_todo.clear();
     g_dirty_solid_todo.clear();
     g_coll_refs.clear();
-    g_dispatch_events.clear();
     g_saved_bodies.clear();
     g_write_order.clear();
     g_write_order_valid = false;
