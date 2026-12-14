@@ -339,6 +339,8 @@ public:
         bool tried_alpha = false, logged_alpha = false;
         // Released with the base PS, before release_program walks the patch maps. The replay's own
         // registration and patched variants go through the same fence-delayed retirement as any PS.
+        bool tried_grid = false;
+        std::unique_ptr<Program> sprite_grid;
         std::unique_ptr<Program> sprite_alpha;
     };
     // 1-entry inline MRU avoids a pointer chase on vp_cache/fp_cache on consecutive or steady draws.
@@ -695,6 +697,9 @@ public:
         return in_scene_ && !lost_ && !color_pending_ && !scene_color_ && !scene_depth_ && !color_ && !depth_ &&
                opaque_.covers(viewport_, v);
     }
+    int sprite_grid_spacing() const override { return grid_spacing_; }
+    Program* sprite_grid_program(Program*, Program*, const ProgramLayout&, const BlendState&) override;
+    std::unique_ptr<Texture> sprite_grid_texture(int, int, const uint8_t*) override;
     Program* sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,
                                   const BlendState& blend) override;
 
@@ -892,6 +897,7 @@ private:
     void draw_pending_clear();
     gxm::OpaqueViewport opaque_;
     bool track_alpha_ = false;
+    int grid_spacing_ = 0;
     // A full-target colour clear of the open scene's target not drawn yet (lazy clears): a later full clear replaces
     // it, and the scene's first draw, a partial colour clear or the scene's end draws it first.
     bool color_pending_ = false;
@@ -1207,6 +1213,10 @@ void* GxmDevice::usse_alloc(bool vertex, size_t size, unsigned& offset) {
 
 bool GxmDevice::init() {
     track_alpha_ = env_switch("RADICAL_SPRITE_SPOT_OPAQUE", false);
+    if (const char* step = std::getenv("RADICAL_SPRITE_LIGHT_GRID"); track_alpha_ && step) {
+        if (!std::strcmp(step, "16")) grid_spacing_ = 16;
+        if (!std::strcmp(step, "24")) grid_spacing_ = 24;
+    }
     if (track_alpha_) RLOG("gxm", "tracking backbuffer alpha for sprite spotlights");
     SceGxmInitializeParams ip;
     std::memset(&ip, 0, sizeof ip);
@@ -2737,6 +2747,50 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
     out_stream_of = fallback_stream_of;
     out_stream_count = uint8_t(ns);
     return vp;
+}
+
+Program* GxmDevice::sprite_grid_program(Program* vs, Program* base, const ProgramLayout& layout, const BlendState& blend) {
+    if (!vs || !base || lost_) return nullptr;
+    auto& cache = static_cast<GxmProgram*>(base)->fp_cache;
+    if (!cache) return nullptr;
+    if (!cache->tried_grid) {
+        cache->tried_grid = true;
+        std::vector<uint8_t> blob;
+        if (!gxm::load_precompiled(gxm::sprite_grid_job(), blob)) return nullptr;
+        auto extended = layout;
+        extended.constants.push_back({"_GridST", 7, 0, 16});
+        extended.textures.push_back({"_Grid", 15, 15});
+        cache->sprite_grid = create_program(Stage::Fragment, blob.data(), blob.size(), &extended);
+        if (cache->sprite_grid) cache->sprite_grid->debug_name = "sprite-grid";
+    }
+    auto* ps = static_cast<GxmProgram*>(cache->sprite_grid.get());
+    if (!ps || !fragment_program(ps, static_cast<GxmProgram*>(vs), blend)) return nullptr;
+    RLOG_ONCE("gxm", "patched sprite light grid");
+    return ps;
+}
+
+std::unique_ptr<Texture> GxmDevice::sprite_grid_texture(int w, int h, const uint8_t* pixels) {
+    if (!in_scene_ || lost_ || !pixels || w < 2 || h < 2 || w > 64 || h > 36 || !transient_mem_) return {};
+    // The scene fence on the transient ring owns this span. Never wait for a previous frame.
+    const size_t stride = align_up(size_t(w), 8) * 4, size = stride * h;
+    const size_t lo = transient_head_ + size > transient_mem_.size ? 0 : transient_head_;
+    if (lo == 0 && transient_head_ > transient_frame_start_ && transient_frame_start_ < size) return {};
+    for (const auto& entry : transient_frames_)
+        if (entry.first.first < lo + size && entry.first.second > lo && !fence_done(entry.second)) return {};
+    auto* data = transient(size);
+    if (!data || !in_scene_) return {};
+    for (int j = 0; j < h; ++j) std::memcpy(data + j * stride, pixels + j * w * 4, w * 4);
+    struct GridTexture final : GxmTexture {
+        ~GridTexture() override { mem = {}; }
+    };
+    auto t = std::make_unique<GridTexture>();
+    if (sceGxmTextureInitLinear(&t->tex, data, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, w, h, 0) < 0) return {};
+    t->desc.width = w;
+    t->desc.height = h;
+    t->stride = stride;
+    t->mem.ptr = data;
+    t->mem.size = size;
+    return t;
 }
 
 Program* GxmDevice::sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,

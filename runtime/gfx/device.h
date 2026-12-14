@@ -379,6 +379,11 @@ public:
                                                     const ProgramLayout* layout = nullptr) = 0;
     // Only true when alpha is known to be one throughout the current backbuffer viewport.
     virtual bool backbuffer_opaque(const Viewport&) const { return false; }
+    // Optional approximate sprite lighting. The base program owns the fragment.
+    // Consume the temporary texture in the current scene. Null keeps the original passes.
+    virtual int sprite_grid_spacing() const { return 0; }
+    virtual Program* sprite_grid_program(Program*, Program*, const ProgramLayout&, const BlendState&) { return nullptr; }
+    virtual std::unique_ptr<Texture> sprite_grid_texture(int, int, const uint8_t*) { return {}; }
     // Optional tinted-sample fragment for a compatible built-in sprite's alpha-only replay.
     // Call after drawing the base pass. The base program owns the result. Return null unless
     // the fragment is ready to draw with this vertex program and blend state.

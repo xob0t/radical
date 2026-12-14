@@ -682,14 +682,14 @@ LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3
 }
 
 bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
-                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out) {
+                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out, bool wide_grid) {
     // Keep perspective, oblique projections, tilted sprites, generated geometry and uncertain bounds on
     // the original volume scissor. A sprite's culling bounds include artificial Z thickness, so use the
     // vertices that the plain sprite actually submits, with the same CPU flip.
     const Sprite* sp = sr.sprite;
     if (!sp || sp->is_destroyed() || sr.draw_mode || sr.has_custom_bounds || sp->positions.size() < 3 ||
-        sp->positions.size() > 32 || viewport.x < 0 || viewport.y < 0 || viewport.width <= 0 || viewport.height <= 0 ||
-        target_w <= 0 || target_h <= 0 || target_w > 16384 || target_h > 16384 ||
+        sp->positions.size() > (wide_grid ? 128u : 32u) || viewport.x < 0 || viewport.y < 0 ||
+        viewport.width <= 0 || viewport.height <= 0 || target_w <= 0 || target_h <= 0 || target_w > 16384 || target_h > 16384 ||
         viewport.width > target_w - viewport.x || viewport.height > target_h - viewport.y)
         return false;
     for (float f : world.m)
@@ -739,6 +739,67 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     out.visible = {viewport.x + x0, viewport.y + y0, x1 - x0, y1 - y0};
     out.lo = {(x0 / w - 1 - vp.m[12]) / vp.m[0], (1 - y0 / h - vp.m[13]) / vp.m[5], z};
     out.hi = {(x1 / w - 1 - vp.m[12]) / vp.m[0], (1 - y1 / h - vp.m[13]) / vp.m[5], z};
+    return true;
+}
+
+// The caller establishes an orthographic, constant-Z sprite. Sample the built-in point
+// and spot attenuation at grid nodes in world space, encoding [0, 4] in each RGB byte.
+bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, const gfx::Viewport& view,
+                              const ObjectLights& ol, int spacing) {
+    if ((spacing != 16 && spacing != 24) || view.width <= 0 || view.height <= 0 ||
+        !vp.m[0] || !vp.m[5] || !ol.add || !ol.add_kind || ol.add_count < 3 || ol.add_count > 32)
+        return false;
+    for (unsigned i = 0; i < ol.add_count; ++i)
+        if (!ol.add[i] || (ol.add_kind[i] != AddKind::Point && ol.add_kind[i] != AddKind::Spot)) return false;
+    step = spacing;
+    const auto& v = plane.visible;
+    if (v.x < 0 || v.y < 0 || v.width <= 0 || v.height <= 0 || v.width > 960 - v.x || v.height > 544 - v.y)
+        return false;
+    x = v.x / step * step;
+    y = v.y / step * step;
+    w = (v.width + v.x - x + step - 1) / step + 1;
+    h = (v.height + v.y - y + step - 1) / step + 1;
+    if (w > 64 || h > 36) return false;
+    bytes.resize(w * h * 4);
+    const float z = plane.lo.z;
+    float xs[64];
+    for (int i = 0; i < w; ++i) xs[i] = ((x + i * step - view.x) * 2.f / view.width - 1 - vp.m[12]) / vp.m[0];
+    for (int j = 0; j < h; ++j) {
+        const float py = (1 - (y + j * step - view.y) * 2.f / view.height - vp.m[13]) / vp.m[5];
+        float row[64][3]{};
+        for (unsigned i = 0; i < ol.add_count; ++i) {
+            const auto& l = *ol.add[i];
+            const float dz = z - l.light_pos[2];
+            if (!(dz > 0)) continue;
+            const float dy = py - l.light_pos[1];
+            const float* m = l.world_to_light;
+            const float bx = m[4] * py + m[8] * z + m[12];
+            const float by = m[5] * py + m[9] * z + m[13];
+            const float bz = m[6] * py + m[10] * z + m[14];
+            const bool spot = ol.add_kind[i] == AddKind::Spot;
+            for (int k = 0; k < w; ++k) {
+                const float px = xs[k];
+                const float lz = m[2] * px + bz;
+                if (spot && lz <= 0) continue;
+                const float lx = m[0] * px + bx, ly = m[1] * px + by;
+                const float xy = lx * lx + ly * ly, zz = lz * lz, d2 = xy + zz;
+                if (!(d2 < 1) || (spot && xy * 4 >= zz)) continue;
+                float f = std::min(1.f, (1.f - d2) * 2.7777778f) / (1.f + 25 * d2);
+                if (spot) {
+                    const float u = std::min(1.f, (1 - 4 * xy / std::max(1e-8f, zz)) * 1.33333333f);
+                    f *= u * u * (3 - 2 * u);
+                }
+                const float dx = px - l.light_pos[0];
+                f *= dz / std::sqrt(std::max(1e-12f, dx * dx + dy * dy + dz * dz));
+                for (int q = 0; q < 3; ++q) row[k][q] += l.light_color[q] * f;
+            }
+        }
+        for (int k = 0; k < w; ++k) {
+            bytes[4 * (j * w + k) + 3] = 255;
+            for (int q = 0; q < 3; ++q)
+                bytes[4 * (j * w + k) + q] = uint8_t(std::min(255.f, std::max(0.f, row[k][q] * 63.75f + .5f)));
+        }
+    }
     return true;
 }
 

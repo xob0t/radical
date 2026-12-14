@@ -198,7 +198,16 @@ struct SpriteSpotPlane {
     gfx::Viewport visible;
 };
 bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
-                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out);
+                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out,
+                       bool wide_grid = false);
+
+// One additive pass interpolates the sum of the lights at these screen-space nodes.
+// The base sprite texture, tint and geometry still use the original pixel resolution.
+struct SpriteLightGrid {
+    int x = 0, y = 0, w = 0, h = 0, step = 0;
+    std::vector<uint8_t> bytes;
+    bool compute(const SpriteSpotPlane&, const Matrix4&, const gfx::Viewport&, const ObjectLights&, int spacing);
+};
 // Full keeps the original pass. Empty means no RGB contribution (the pass can still contribute alpha).
 // When alpha needs replay, wider clips require a dedicated, ready-to-draw alpha program.
 struct SpriteSpotScissor {
