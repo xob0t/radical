@@ -104,7 +104,12 @@ struct ProgramVariant {
     // Same as canonical_object_transform, preceded by UnityFlipSprite(position.xy * _Flip.xy).
     // Safe for CPU-transform batching whenever _Flip is bound to (1, 1) (e.g. plain SpriteRenderer draws).
     bool canonical_object_transform_with_flip = false;
-    // Component evaluation order (c0, c1, c2) of the four unity_ObjectToWorld instructions (default y, x, z).
+    // Same as canonical_object_transform[_with_flip] applied to glstate_matrix_mvp / unity_MatrixMVP
+    // instead of unity_ObjectToWorld (Unity 5.x-origin sprite shaders). Safe for SpriteRenderer extended
+    // CPU-transform batching (drawn with identity world so MVP == VP) when no other object matrix is read.
+    bool canonical_mvp_transform = false;
+    bool canonical_mvp_transform_with_flip = false;
+    // Component evaluation order (c0, c1, c2) of the four matrix instructions (default y, x, z).
     uint8_t canonical_transform_order[3] = {1, 0, 2};
     // SHA-256 of the game's own program bytes (DXBC), whatever the device runs: how a texture pack
     // names the passes its game port declares (render/texture_pack_manifest.h).
