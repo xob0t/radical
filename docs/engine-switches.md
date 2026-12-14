@@ -1,16 +1,24 @@
 # Engine A/B and cache switches
 
-Some environment variables turn off one of the engine's caches, fast paths or prewarms. The engine then takes the older path that the cache replaced. They exist for A/B runs, which measure a cache's cost or check that it changes nothing, and for bisecting a rendering or physics difference. Every one is on by default, and a normal run sets none of them. The run inputs a script sets (input scripts, screenshots, traces, state hashes) are in [run-harness.md](run-harness.md).
+Use these environment variables to measure a cache or fast path, or to isolate a rendering or physics difference. Unless a row says otherwise, the optimization defaults to on and the table describes what happens when you turn it off. For input scripts, screenshots, traces and state hashes, see [run-harness.md](run-harness.md).
 
-Every switch on this page is read by one helper, `env_switch` in `runtime/core/env_switch.h`, with one rule:
+`env_switch` and `env_switch_value` in `runtime/core/env_switch.h` interpret boolean values as follows.
 
-- unset, or set to an empty value: the switch's default (on for every cache and fast path below);
-- `0`, `off`, `false` or `no`, in any case: off;
-- anything else (`1`, `on`, `yes`, ...): on.
+- An unset or empty variable uses the switch's default.
+- `0`, `off`, `false` or `no` in any case turns the switch off.
+- Any other nonempty value turns the switch on.
 
-"Read" says when the engine reads the variable. **Once** means the first time the path runs; the value is then kept in a static for the rest of the process, so changing the environment later has no effect. **Each call** means every time the operation runs.
+"Read" says when the engine reads the variable. **Once** means the first time the path runs. The reader keeps that value for the rest of the process. **Each call** means every time the operation runs.
 
 Some switches also have a test hook (`set_..._for_test`) that overrides the environment in unit tests.
+
+## Sprite spotlights on Vita
+
+On Vita, set `RADICAL_SPRITE_SPOT_SCISSOR=1` to clip additive RGB to the spotlight on large, planar, unbatched `Sprites/Diffuse` sprites. This requires `RADICAL_LIGHT_SCISSOR`. The switch defaults to off. `sprite_spot_scissor_enabled` in `runtime/render/lighting.cpp` reads it once and provides a test hook.
+
+The renderer measures the visible sprite rectangle inside the light's original scissor. It leaves footprints below 16,384 pixels alone. Passes that write alpha still add tinted texture alpha across the original footprint, even if the spotlight misses the visible part of the sprite. Only the RGB draw uses the narrower intersection with the spotlight.
+
+When the precompiled alpha fragment patches successfully, the renderer clips RGB if the intersection covers less than 60% of the visible rectangle. If the fragment is missing, invalid or fails to patch, the renderer replays the base fragment below 50% and draws the original pass otherwise. It never compiles the optional fragment at runtime. RGB-only passes keep the 50% limit and skip the alpha replay.
 
 ## Rendering
 

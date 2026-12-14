@@ -84,6 +84,12 @@ void test_wrap_unwrap_and_identity() {
 
 void test_cg_jobs_roundtrip() {
     std::vector<CgCompileJob> jobs;
+    const auto& replay = sprite_alpha_job();
+    expect(replay.stage == Stage::Fragment && replay.defines.empty() &&
+               replay.key == cache_key(replay.stage, replay.source, replay.defines) &&
+               replay.key == 0x36551f9c67554d63ull,
+           "export and optional sprite alpha lookup use the verified no-defines fragment key");
+    jobs.push_back(replay);
     {
         CgCompileJob j;
         j.stage = Stage::Vertex;
@@ -154,6 +160,30 @@ void test_cache_pack_roundtrip() {
     expect(!parse_cache_pack_index(pack.data(), 10, pack.size(), index, why), "truncated RGXP header rejected");
 }
 
+void test_sprite_alpha_pack() {
+    const auto key = sprite_alpha_job().key;
+    const auto gxp = minimal_valid_gxp();
+    const auto clear = cache_key(Stage::Fragment, kClearFragmentCg, {});
+    const auto clear_entry = wrap_entry(clear, "offline", gxp);
+    const auto old = encode_cache_pack({{clear, clear_entry}});
+    std::vector<CachePackEntry> index;
+    std::string why;
+    expect(parse_cache_pack_index(old.data(), old.size(), old.size(), index, why) &&
+               !find_in_cache_pack(index, key) && find_in_cache_pack(index, clear),
+           "a pack without the optional sprite alpha job still provides the clear shader");
+    const auto pack = encode_cache_pack({{clear, clear_entry}, {key, wrap_entry(key, "offline", gxp)}});
+    expect(parse_cache_pack_index(pack.data(), pack.size(), pack.size(), index, why), "sprite alpha pack parses");
+    const auto* entry = find_in_cache_pack(index, key);
+    expect(entry != nullptr, "sprite alpha job can be found by its exported key");
+    if (!entry) return;
+    std::vector<uint8_t> bytes(pack.begin() + entry->offset, pack.begin() + entry->offset + entry->size);
+    std::vector<uint8_t> out;
+    expect(unwrap_entry(bytes, key, {}, false, out, why) && out == gxp, "sprite alpha program survives RGXP roundtrip");
+    bytes.back() ^= 1;
+    expect(!unwrap_entry(bytes, key, {}, false, out, why) && !why.empty(),
+           "corrupt sprite alpha entry reports a reason");
+}
+
 }  // namespace
 
 int main() {
@@ -161,6 +191,7 @@ int main() {
     test_wrap_unwrap_and_identity();
     test_cg_jobs_roundtrip();
     test_cache_pack_roundtrip();
+    test_sprite_alpha_pack();
     std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

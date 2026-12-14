@@ -553,6 +553,40 @@ int main() {
         set_pixel_light_count(saved_plc);
     }
 
+    // A cone centered on the left edge spans the full height of this thin world-space strip.
+    // Put its right edge halfway between pixels, accounting for the two-pixel pad.
+    {
+        SpriteSpotPlane plane{{0, -0.01f, 0}, {1, 0.01f, 0}, {1, 1}, {7, 11, 100, 200}};
+        auto clip = [&](int width, const gfx::Viewport* volume = nullptr) {
+            LightBlock light{};
+            auto* m = light.world_to_light;
+            m[11] = 1;
+            m[14] = m[15] = 2 * (width - 2.5f) / 100;
+            return sprite_spot_scissor(plane, light, volume);
+        };
+        const auto small = clip(49), half = clip(50), wide = clip(59);
+        expect(small.kind == LightScissorKind::Clipped && small.rect.width == 49 && !small.requires_alpha_program,
+               "sprite plane: below 50% allows the base replay");
+        expect(half.kind == LightScissorKind::Clipped && half.rect.width == 50 && half.requires_alpha_program &&
+                   wide.kind == LightScissorKind::Clipped && wide.rect.width == 59 && wide.requires_alpha_program,
+               "sprite plane: 50% through just below 60% requires the dedicated replay");
+        expect(clip(60).kind == LightScissorKind::Full, "sprite plane: exactly 60% keeps the original draw");
+
+        // The effective footprint is the padded visible sprite intersected with the volume.
+        const gfx::Viewport left{0, 0, 97, 256};  // [7, 97) on the sprite
+        expect(clip(45, &left).requires_alpha_program && clip(54, &left).kind == LightScissorKind::Full,
+               "sprite volume: apply both thresholds to the original clipped footprint");
+        const gfx::Viewport edge{21, 12, 90, 199}, adjacent{22, 12, 90, 199}, small_volume{26, 11, 90, 200};
+        const auto pixel = clip(15, &edge);
+        expect(pixel.kind == LightScissorKind::Clipped && pixel.rect.x == 21 && pixel.rect.width == 1 &&
+                   pixel.rect.y == 12 && pixel.rect.height == 199,
+               "sprite volume: a one-column intersection survives both pads and the offset viewport");
+        expect(clip(15, &adjacent).kind == LightScissorKind::Empty,
+               "sprite volume: touching half-open edges have no RGB overlap");
+        expect(clip(15, &small_volume).kind == LightScissorKind::Full,
+               "sprite volume: keep the original pass when the overlap falls below the area floor");
+    }
+
     // Keep every potentially lit sample of a rotating cone, including a flipped offset viewport.
     {
         Sprite sp;
@@ -643,8 +677,20 @@ int main() {
         };
         struct CountingDev final : gfx::Device {
             int draw_calls = 0;
-            gfx::PipelineState states[3]{};
-            gfx::Program* programs[3]{};
+            gfx::PipelineState states[4]{};
+            gfx::Program* programs[4]{};
+            gfx::Program* vertices[4]{};
+            gfx::Program* replay = nullptr;
+            int replay_requests = 0;
+            gfx::Program* sprite_alpha_program(gfx::Program* vs, gfx::Program* base, const gfx::ProgramLayout& layout,
+                                                const gfx::BlendState& blend) override {
+                ++replay_requests;
+                expect(draw_calls == 1 && vs == vertices[0] && base == programs[0] && layout.textures.size() == 1 &&
+                           layout.textures[0].name == "_MainTex" && layout.textures[0].sampler_slot == 0 &&
+                           blend.write_mask == 1 && blend.src_alpha == 1 && blend.dst_alpha == 1 && !blend.op_alpha,
+                       "sprite spot: patch against the base pair, sampler layout and additive alpha mask");
+                return replay;
+            }
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
                 auto t = std::make_unique<gfx::Texture>();
                 t->desc = d;
@@ -683,15 +729,18 @@ int main() {
             void set_render_target(gfx::Texture*, gfx::Texture*) override {}
             void target_size(int& w, int& h) const override { w = 960; h = 544; }
             void set_viewport(const gfx::Viewport&) override {}
-            void set_scissor(const gfx::Viewport&) override {}
+            gfx::Viewport current_clip{}, clips[4]{};
+            void set_scissor(const gfx::Viewport& v) override { current_clip = v; }
             void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
             void set_constants(gfx::Stage, int, const void*, size_t) override {}
             void set_texture(gfx::Stage, int, gfx::Texture*) override {}
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override {
-                if (draw_calls < 3) {
+                if (draw_calls < 4) {
                     states[draw_calls] = c.state;
                     programs[draw_calls] = c.ps;
+                    vertices[draw_calls] = c.vs;
+                    clips[draw_calls] = current_clip;
                 }
                 ++draw_calls;
             }
@@ -981,22 +1030,167 @@ int main() {
         auto run = [&]() {
             mat_diff->pass_cache_.reset();
             dev.draw_calls = 0;
+            dev.replay_requests = 0;
             submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0}, {0, 0, 0, 1}, {8, 5, 1}), draw);
         };
         auto original = [&]() {
             run();
             return dev.draw_calls == 2 && dev.programs[1] == ps.program.get() && !dev.states[1].scissor;
         };
-        expect(original(), "sprite spot: disabled by default on PC");
+        expect(original() && !dev.replay_requests, "sprite spot: disabled by default on PC");
         set_sprite_spot_scissor_for_test(1);
         run();
-        expect(dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] && dev.states[1].blend.write_mask == 1 &&
-                   dev.states[1].blend.dst_alpha == 1 && !dev.states[1].scissor && dev.programs[2] == ps.program.get() &&
-                   dev.states[2].blend.write_mask == 14 && dev.states[2].scissor,
-               "sprite spot: full additive alpha replay and scissored RGB");
+        expect(dev.replay_requests == 1 && dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] &&
+                   dev.states[1].blend.write_mask == 1 && dev.states[1].blend.dst_alpha == 1 &&
+                   !dev.states[1].scissor && dev.programs[2] == ps.program.get() && dev.states[2].blend.write_mask == 14 &&
+                   dev.states[2].scissor,
+               "sprite spot: missing program falls back to full base replay and scissored RGB");
+        auto replay = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+        dev.replay = replay.get();
+        auto split = [&]() {
+            run();
+            return dev.replay_requests == 1 && dev.draw_calls == 3 && dev.vertices[1] == dev.vertices[0] &&
+                   dev.programs[1] == replay.get() && dev.states[1].blend.write_mask == 1 && !dev.states[1].scissor &&
+                   dev.vertices[2] == vs.program.get() && dev.programs[2] == ps.program.get() &&
+                   dev.states[2].blend.write_mask == 14 && dev.states[2].scissor;
+        };
+        expect(split(), "sprite spot: dedicated fragment replaces only the alpha replay");
+
+        // Shorten the range so the device already has a nontrivial ForwardAdd volume scissor.
+        auto set_range = [&](float range) {
+            pt->range = range;
+            note_light_changed();
+            begin_camera_lighting();
+        };
+        auto equal_clip = [](const gfx::Viewport& a, const gfx::Viewport& b) {
+            return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+        };
+        set_range(8);
+        set_sprite_spot_scissor_for_test(0);
+        run();
+        const auto volume = dev.clips[1];
+        expect(dev.draw_calls == 2 && dev.states[1].scissor && volume.x > 0 && volume.y > 0,
+               "sprite volume: original ForwardAdd is clipped");
+        set_sprite_spot_scissor_for_test(1);
+        run();
+        const auto rgb = dev.clips[2];
+        expect(dev.draw_calls == 3 && dev.states[1].scissor && equal_clip(dev.clips[1], volume) &&
+                   dev.states[1].blend.write_mask == 1 && dev.programs[1] == replay.get() &&
+                   dev.states[2].scissor && dev.states[2].blend.write_mask == 14 &&
+                   rgb.x > volume.x && rgb.y > volume.y && rgb.x + rgb.width < volume.x + volume.width &&
+                   rgb.y + rgb.height < volume.y + volume.height && equal_clip(dev.current_clip, volume),
+               "sprite volume: replay keeps the original clip, RGB narrows it and restores it");
+        // A dimmer, broad spot follows the split in the same ForwardAdd loop.
+        auto* wide_go = new GameObject();
+        auto* wide_tr = new Transform();
+        wide_tr->local_position = l_tr->local_position;
+        wide_go->add_component(wide_tr);
+        auto* wide_spot = new Light();
+        wide_spot->type = Light::Spot;
+        wide_spot->range = 80;
+        wide_spot->spot_angle = 136;
+        wide_spot->intensity = 0.1f;
+        wide_go->add_component(wide_spot);
+        note_light_changed();
+        begin_camera_lighting();
+        run();
+        expect(dev.draw_calls == 4 && dev.replay_requests == 1 && equal_clip(dev.clips[1], volume) &&
+                   equal_clip(dev.clips[2], rgb) && dev.states[2].scissor && !dev.states[3].scissor &&
+                   dev.states[3].blend.write_mask == 15 && dev.programs[3] == ps.program.get(),
+               "sprite volume: the next light draws without the prior scissor or channel mask");
+        wide_go->set_active_self(false);
+        note_light_changed();
+        begin_camera_lighting();
         add.state.col_mask.value = 12;
         run();
-        expect(dev.draw_calls == 2 && dev.states[1].scissor && dev.states[1].blend.write_mask == 12,
+        expect(dev.draw_calls == 2 && !dev.replay_requests && dev.states[1].scissor &&
+                   dev.states[1].blend.write_mask == 12 && equal_clip(dev.clips[1], rgb) &&
+                   equal_clip(dev.current_clip, volume),
+               "sprite volume: RGB-only subset restores the original clip");
+        add.state.col_mask.value = 15;
+        dev.replay = nullptr;
+        run();
+        expect(dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] && dev.states[1].scissor &&
+                   equal_clip(dev.clips[1], volume) && equal_clip(dev.clips[2], rgb) &&
+                   equal_clip(dev.current_clip, volume),
+               "sprite volume: base fallback replays the same clipped alpha");
+        set_range(3.2f);
+        run();
+        expect(dev.draw_calls == 2 && dev.replay_requests == 1 && dev.states[1].scissor &&
+                   dev.programs[1] == ps.program.get() && dev.states[1].blend.write_mask == 15,
+               "sprite volume: a wider clip stays unsplit after a failed patch");
+        const auto wide_volume = dev.clips[1];
+        dev.replay = replay.get();
+        run();
+        const auto wide_rgb = dev.clips[2];
+        expect(dev.draw_calls == 3 && dev.programs[1] == replay.get() && dev.states[1].scissor &&
+                   equal_clip(dev.clips[1], wide_volume) && dev.states[2].scissor &&
+                   wide_rgb.x >= wide_volume.x && wide_rgb.y >= wide_volume.y &&
+                   wide_rgb.x + wide_rgb.width <= wide_volume.x + wide_volume.width &&
+                   wide_rgb.y + wide_rgb.height <= wide_volume.y + wide_volume.height &&
+                   wide_rgb.width * wide_rgb.height * 2 >= wide_volume.width * wide_volume.height &&
+                   !equal_clip(wide_rgb, wide_volume) &&
+                   equal_clip(dev.current_clip, wide_volume),
+               "sprite volume: a wider clip uses the patched replay");
+        add.state.col_mask.value = 14;
+        run();
+        expect(dev.draw_calls == 2 && !dev.replay_requests && dev.states[1].scissor &&
+                   dev.states[1].blend.write_mask == 14 && equal_clip(dev.clips[1], wide_volume),
+               "sprite volume: wider RGB-only cone keeps the original volume");
+        add.state.col_mask.value = 15;
+        set_range(80);
+        // The cone hits the sprite at x=0, outside this camera's visible portion of the sprite.
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(3, 23, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
+        begin_camera_lighting();
+        run();
+        expect(dev.replay_requests == 1 && dev.draw_calls == 2 && dev.vertices[1] == dev.vertices[0] &&
+                   dev.programs[1] == replay.get() && dev.states[1].blend.write_mask == 1 && !dev.states[1].scissor,
+               "sprite spot: empty visible cone still adds alpha across the sprite");
+        set_range(8);
+        set_sprite_spot_scissor_for_test(0);
+        run();
+        const auto shifted_volume = dev.clips[1];
+        expect(dev.draw_calls == 2 && dev.states[1].scissor && !equal_clip(shifted_volume, volume),
+               "sprite volume: the shifted camera changes the original volume");
+        set_sprite_spot_scissor_for_test(1);
+        run();
+        expect(dev.draw_calls == 2 && dev.states[1].scissor && dev.programs[1] == replay.get() &&
+                   dev.states[1].blend.write_mask == 1 && equal_clip(dev.clips[1], shifted_volume) &&
+                   equal_clip(dev.current_clip, shifted_volume),
+               "sprite volume: offscreen cone still replays alpha inside the volume");
+        add.state.col_mask.value = 14;
+        dev.current_clip = {};
+        run();
+        expect(dev.draw_calls == 1 && !dev.replay_requests && equal_clip(dev.current_clip, shifted_volume),
+               "sprite volume: an empty RGB-only cone skips the add draw and preserves the volume");
+        set_range(80);
+        run();
+        expect(!dev.replay_requests && dev.draw_calls == 1 && dev.programs[0] == base_ps.program.get(),
+               "sprite spot: empty RGB-only cone leaves just the base draw");
+        add.state.col_mask.value = 15;
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
+        auto set_angle = [&](float angle) {
+            pt->spot_angle = angle;
+            note_light_changed();
+            begin_camera_lighting();
+        };
+        set_angle(130);  // About 54% of the visible sprite.
+        expect(split(), "sprite spot: a patched replay allows a wider clip");
+        dev.replay = nullptr;
+        expect(original() && dev.replay_requests == 1, "sprite spot: failed patch keeps the wider draw unsplit");
+        dev.replay = replay.get();
+        add.state.col_mask.value = 14;
+        expect(original() && !dev.replay_requests, "sprite spot: wider clips do not apply to RGB-only draws");
+        add.state.col_mask.value = 15;
+        set_angle(136);
+        expect(original() && !dev.replay_requests, "sprite spot: broad cone never requests a replay");
+        set_angle(60);
+        add.state.col_mask.value = 12;
+        run();
+        expect(!dev.replay_requests && dev.draw_calls == 2 && dev.states[1].scissor &&
+                   dev.states[1].blend.write_mask == 12,
                "sprite spot: RGB-only subset needs no alpha replay");
         add.state.col_mask.value = 15;
         add.state.dst_alpha.value = 0;
@@ -1066,7 +1260,7 @@ int main() {
         set_sprite_spot_scissor_for_test(-1);
 
         for (Object* o : std::vector<Object*>{sr0, t0, g0, sr1, t1, g1, pt, l_tr, l_go, cam, cam_tr, cam_go, sp, tex,
-                                              cookie_tex, mat_diff, mat_novl, sh_diff, sh_novl})
+                                              wide_spot, wide_tr, wide_go, cookie_tex, mat_diff, mat_novl, sh_diff, sh_novl})
             retire_object(o);
         flush_graveyard();
         set_pixel_light_count(saved_plc);

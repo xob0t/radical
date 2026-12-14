@@ -172,6 +172,8 @@ void set_cache_dir(const std::string& dir);
 void set_precompiled_cache_dir(const std::string& dir);
 // Counters of pre-compiled hits, runtime cache hits, runtime compiles, and compiler module load state.
 ShaderCacheStats shader_cache_stats();
+// Only read the shipped cache. Never invoke SceShaccCg or consult the writable cache for optional jobs.
+bool load_precompiled(const CgCompileJob& job, std::vector<uint8_t>& gxp);
 // True when the pre-compiled GXP cache (app0:shader-cache.bin / dir) already holds a valid entry for these inputs,
 // without touching the runtime cache or loading SceShaccCg. Used by scene-load speculative warmup so unshipped
 // variants never trigger runtime compilation.

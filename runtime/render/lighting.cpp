@@ -301,6 +301,7 @@ constexpr float kTwoOverSqrt5 = 0.89442719099991588f;   // 2 / sqrt(5)
 constexpr float kCapRadiusRatio = 0.47213595499957939f; // 2*sqrt(5) - 4
 constexpr float kInvSqrt2 = 0.70710678118654752f;
 constexpr int kScissorPadPx = 2;
+constexpr int kMinSpriteSpotPixels = 16384;
 
 struct ClipVert {
     float x, y, z, w;
@@ -734,14 +735,27 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     const int x1 = std::min(viewport.width, int(std::ceil((1 + right) * w)) + kScissorPadPx);
     const int y1 = std::min(viewport.height, int(std::ceil((1 - bottom) * h)) + kScissorPadPx);
     // Avoid another draw and texture sample on small footprints.
-    if (float(x1 - x0) * (y1 - y0) < 16384) return false;
+    if ((x1 - x0) * (y1 - y0) < kMinSpriteSpotPixels) return false;
     out.visible = {viewport.x + x0, viewport.y + y0, x1 - x0, y1 - y0};
     out.lo = {(x0 / w - 1 - vp.m[12]) / vp.m[0], (1 - y0 / h - vp.m[13]) / vp.m[5], z};
     out.hi = {(x1 / w - 1 - vp.m[12]) / vp.m[0], (1 - y1 / h - vp.m[13]) / vp.m[5], z};
     return true;
 }
 
-LightScissorResult sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light) {
+SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light,
+                                       const gfx::Viewport* volume) {
+    // All rectangles are half-open device pixels. Keep the original plane mapping for the cone math.
+    auto intersect = [](const gfx::Viewport& a, const gfx::Viewport& b) {
+        const int x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+        const int right = std::min(a.x + a.width, b.x + b.width);
+        const int bottom = std::min(a.y + a.height, b.y + b.height);
+        return gfx::Viewport{x, y, std::max(0, right - x), std::max(0, bottom - y)};
+    };
+    const auto& v = plane.visible;
+    const auto footprint = volume ? intersect(v, *volume) : v;
+    const int visible = footprint.width * footprint.height;
+    if (visible < kMinSpriteSpotPixels) return {};
+
     // In the built-in SPOT shader, cookie > 0 implies 2*length(lightCoord.xy) < max(z, 1e-4)
     // and z > 0. Bound that disc by eight tangent planes. The range fade can only shrink it.
     // Evaluate the same affine light coordinates at the visible rectangle's origin and along its axes.
@@ -777,14 +791,18 @@ LightScissorResult sprite_spot_scissor(const SpriteSpotPlane& plane, const Light
         if (y < 0) b = std::min(b, -cy / y);
         if (l > r || t > b) return {LightScissorKind::Empty, {}};
     }
-    const auto& v = plane.visible;
     const int x0 = std::max(0, int(std::floor(l * v.width)) - kScissorPadPx);
     const int y0 = std::max(0, int(std::floor(t * v.height)) - kScissorPadPx);
     const int x1 = std::min(v.width, int(std::ceil(r * v.width)) + kScissorPadPx);
     const int y1 = std::min(v.height, int(std::ceil(b * v.height)) + kScissorPadPx);
-    // Replaying alpha costs a full base shader plus submission and blending. Require a substantial margin.
-    if (float(x1 - x0) * (y1 - y0) >= 0.5f * v.width * v.height) return {};
-    return {LightScissorKind::Clipped, {v.x + x0, v.y + y0, x1 - x0, y1 - y0}};
+    // Keep a margin for the extra sample, blend and submission even with the two-instruction replay.
+    // The 16384 side limit keeps both products in range. Reject exactly 60%, require the replay at 50%.
+    gfx::Viewport rgb{v.x + x0, v.y + y0, x1 - x0, y1 - y0};
+    if (volume) rgb = intersect(rgb, *volume);
+    const int area = rgb.width * rgb.height;
+    if (!area) return {LightScissorKind::Empty, {}};
+    if (5 * area >= 3 * visible) return {};
+    return {LightScissorKind::Clipped, rgb, 2 * area >= visible};
 }
 
 // --- per camera: the scene's lights --------------------------------------------------------------------------------
