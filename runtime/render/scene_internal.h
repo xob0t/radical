@@ -219,8 +219,10 @@ extern std::atomic<uint64_t> g_sprite_bounds_epoch;
 // validated entries across cameras within the same render_frame() when no Transform changed.
 struct TransformWorldCache {
     static constexpr uint32_t kInvalid = ~uint32_t(0);
+    // NotExact leaves the affine test pending. Exact is also affine.
+    enum class SpriteMatrix : uint8_t { Unknown, Exact, NotExact, Affine, Invalid };
     struct HotEntry {
-        // First 28 bytes (32B ARMv7 cache line 0): touched on same-pass & parent-hit fast paths.
+        // The slot metadata and sprite classification fit in the first 32 bytes on ARMv7.
         const Transform* key = nullptr;
         const Transform* parent = nullptr;
         uint32_t creation = 0;
@@ -228,6 +230,7 @@ struct TransformWorldCache {
         uint32_t world_ver = 0;
         uint32_t parent_ver = 0;
         uint32_t parent_slot = kInvalid;
+        SpriteMatrix sprite_matrix = SpriteMatrix::Unknown;  // classified lazily by the sprite batcher
         // Local TRS snapshot (touched when validating a new pass).
         Vector3 pos{0, 0, 0};
         Quaternion rot{0, 0, 0, 1};
@@ -370,6 +373,7 @@ struct TransformWorldCache {
         e.scale = t->local_scale;
         if (!same_mat) {
             worlds[idx] = new_world;
+            e.sprite_matrix = SpriteMatrix::Unknown;
             e.world_ver = bump_ver();
         }
         e.checked_stamp = pass_stamp;

@@ -834,8 +834,28 @@ int main() {
         dev.draw_calls = 0;
         render_camera_scene_components(cam, 3);
         expect(dev.draw_calls == 2, "lit sprite batch: 3D X-tilt breaks XY-planar batch (2 draws)");
-        t1->local_rotation = {0, 0, 0, 1};
+
+        // The planar check can cache an affine result before the batch key requests an exact one.
+        t1->local_rotation = {0, 0, std::sin(3.14159265f / 8.0f), std::cos(3.14159265f / 8.0f)};
         t1->mark_transform_changed();
+        set_sprite_extended_batch_for_test(0);
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 4);
+        expect(dev.draw_calls == 2, "lit sprite batch: exact-only batching rejects a planar Z rotation");
+        set_sprite_extended_batch_for_test(1);
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 5);
+        expect(dev.draw_calls == 1, "lit sprite batch: extended batching accepts the same Z rotation");
+
+        t1->local_rotation = {0, 0, 0, 1};
+        t1->local_scale = {1, 1, -1};
+        t1->mark_transform_changed();
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 6);
+        expect(dev.draw_calls == 2, "lit sprite batch: an exact matrix with negative Z scale reverses the normal");
+        t1->local_scale = {1, 1, 1};
+        t1->mark_transform_changed();
+        set_sprite_extended_batch_for_test(-1);
 
         auto* cookie_tex = new Texture2D();
         pt->type = Light::Spot;
@@ -845,7 +865,7 @@ int main() {
         note_light_changed();
         begin_camera_lighting();
         dev.draw_calls = 0;
-        render_camera_scene_components(cam, 4);
+        render_camera_scene_components(cam, 7);
         expect(dev.draw_calls == 4, "lit sprite batch: custom spot cookie (add_count > 0) breaks batch (2 base + 2 add)");
 
         pt->type = Light::Point;
@@ -857,7 +877,7 @@ int main() {
         sr0->set_shared_material(0, mat_novl);
         sr0->edit_property_block().set_float(property_id("_ExtraOverride"), 1.0f);
         dev.draw_calls = 0;
-        render_camera_scene_components(cam, 5);
+        render_camera_scene_components(cam, 8);
         expect(dev.draw_calls == 2,
                "draw_pass_lit: shader without VERTEXLIGHT_ON keeps ForwardAdd pass (1 base + 1 add)");
 
