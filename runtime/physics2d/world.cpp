@@ -1351,12 +1351,12 @@ void apply_joint_params(Joint2D* j, b2DistanceJoint* dj) {
 // Each joint is in the world exactly when it is enabled and active and both its bodies are. A joint whose bodies
 // changed (a body left and came back, connectedBody set) or whose enableCollision changed is made again, and auto
 // configured again as Unity does when it makes a joint; anchors, distance and spring change in place.
-void sync_joints() {
+void sync_joints(bool check_anchors) {
     if (g_joints.empty()) return;
     const bool cache_on = substep_cache_enabled();
     const uint64_t tgen = cache_on ? physics_transform_change_generation() : transform_change_generation();
     const bool transforms_moved = !cache_on || (tgen != g_joint_transform_gen);
-    if (cache_on && !g_joints_dirty && !transforms_moved) return;
+    if (!g_joints_dirty && (!check_anchors || (cache_on && !transforms_moved))) return;
     g_joint_transform_gen = tgen;
     if (cache_on && !g_joints_dirty) {
         // Structural state is clean: no inactive joint can become wanted and no live joint's bodies or params changed.
@@ -1792,9 +1792,10 @@ void sync(bool poses, bool for_step) {
     const bool need_structural = g_dirty_all || !g_dirty_roots.empty() || !g_pending.empty();
     const bool need_shapes = !g_shape_pending.empty();
     const bool need_joints =
-        for_step && !g_joints.empty() &&
-        (!cache_on || g_joints_dirty ||
-         (!g_live_joints.empty() && physics_transform_change_generation() != g_joint_transform_gen));
+        !g_joints.empty() &&
+        (g_joints_dirty ||
+         (for_step &&
+          (!cache_on || (!g_live_joints.empty() && physics_transform_change_generation() != g_joint_transform_gen))));
     const bool need_poses =
         poses && (!cache_on || g_pose_full_dirty ||
                   physics_transform_change_generation() != g_last_pose_transform_gen ||
@@ -1807,7 +1808,7 @@ void sync(bool poses, bool for_step) {
         profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
         if (need_structural) structural();
         if (need_shapes) apply_pending_shapes();
-        if (for_step) sync_joints();
+        if (need_joints || g_joints_dirty) sync_joints(for_step);
     }
     if (poses && (need_poses || need_structural || need_shapes)) pose_sync();
 }
@@ -3931,7 +3932,7 @@ void set_substep_cache_enabled_for_test(bool enabled) {
     g_substep_cache_override = enabled ? 1 : 0;
     g_certs.clear();
     g_joint_transform_gen = 0;
-    g_joints_dirty = true;
+    if (enabled) g_joints_dirty = true;
     g_pose_full_dirty = true;
     g_last_pose_reparent_gen = 0;
     g_trigger_cache_dirty = true;

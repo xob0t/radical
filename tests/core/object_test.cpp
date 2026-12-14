@@ -1316,6 +1316,26 @@ int main() {
             expect(!parent->physics_dirty() && !has_physics_dirty_transforms(),
                    "clear_physics_dirty_flags resets dirty bit and empties list");
 
+            // Off-main retire_object() must preserve physics_dirty_slot so main-thread flush_graveyard()
+            // unlinks the Transform before freeing memory (preventing dangling pointers in the dirty list).
+            auto* worker_tr = new Transform();
+            worker_tr->adjust_physics_subtree_count(1);
+            parent->adjust_physics_subtree_count(1);
+            worker_tr->set_local_position({5, 0, 0});
+            parent->set_local_position({6, 0, 0});
+            expect(worker_tr->physics_dirty() && parent->physics_dirty(),
+                   "dirty Transforms queued before off-main retire_object()");
+            std::thread off_main_retire([worker_tr] { retire_object(worker_tr); });
+            off_main_retire.join();
+            expect(worker_tr->physics_dirty(),
+                   "off-main retire_object() preserves physics_dirty_slot until main-thread cleanup");
+            flush_graveyard();
+            std::vector<Transform*> after_worker_flush;
+            const bool overflow_after_worker = take_physics_dirty_transforms(after_worker_flush);
+            expect(overflow_after_worker && after_worker_flush.size() == 1 && after_worker_flush[0] == parent,
+                   "main-thread flush_graveyard() unlinks off-main retired Transform without dangling entries");
+            clear_physics_dirty_flags(after_worker_flush);
+
             delete parent;
             delete plain;
             clear_physics_dirty_transforms();

@@ -2912,6 +2912,32 @@ int main() {
                    near(j2->built_anchor_a.x, 0.5f),
                "simulate() updates only the moved SpringJoint2D's anchor (1 joint check, not 2)");
 
+        // Structural joint changes (e.g. disabling a joint) still sync on SyncTransforms so the Box2D
+        // joint is destroyed immediately (preventing stale reactionForce reads).
+        j1_go->transform()->set_position({0, -25, 0});  // stretch spring so reactionForce is non-zero
+        simulate(1.0f / 60.0f);
+        expect(j1->joint != nullptr, "stretched SpringJoint2D has a live Box2D joint");
+        j1->enabled = false;
+        behaviour_enabled_changed(j1);
+        sync_transforms();
+        expect(j1->joint == nullptr,
+               "disabling a SpringJoint2D + SyncTransforms destroys the Box2D joint immediately");
+
+        // Moving an already-synced standalone Collider2D to another existing GameObject via add_component()
+        // must sync its pose to the destination Transform on the next query.
+        GameObject* host_src = make_go("host_src", {40, -10, 0});
+        GameObject* host_dst = make_go("host_dst", {60, -10, 0});
+        Collider2D* mover_col = add_box(host_src, {1, 1});
+        expect(overlap_point({40, -10}, all_filter).size() == 1 && overlap_point({40, -10}, all_filter)[0] == mover_col,
+               "standalone collider initially found at source GameObject");
+        host_dst->add_component(mover_col);
+        auto ov_moved_dst = overlap_point({60, -10}, all_filter);
+        auto ov_moved_src = overlap_point({40, -10}, all_filter);
+        expect(ov_moved_dst.size() == 1 && ov_moved_dst[0] == mover_col && ov_moved_src.empty(),
+               "moving an existing Collider2D between GameObjects via add_component() syncs to the destination pose");
+        destroy(host_dst);
+        destroy(host_src);
+
         // 8. Scene unload / world reset with pending dirty transforms clears dirty state cleanly.
         settings().auto_sync_transforms = false;
         survivor->transform()->set_position({-40, 0, 0});

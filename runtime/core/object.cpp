@@ -1592,8 +1592,13 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     c->game_object = this;
     components.push_back(c);
     if (is_physics2d_component(c->class_id)) {
-        if (Transform* tr = transform()) tr->adjust_physics_subtree_count(1);
-        bump_physics_transform_change_generation();
+        if (Transform* tr = transform()) {
+            tr->adjust_physics_subtree_count(1);
+            tr->mark_physics_dirty();
+        } else {
+            bump_physics_transform_change_generation();
+        }
+        if (old_go) bump_transform_reparent_generation();
     } else if (is_transform_component(c) && transform() == c) {
         int32_t own_phys = 0;
         for (const Component* comp : components)
@@ -1918,11 +1923,11 @@ void Transform::mark_physics_dirty() noexcept {
 void Transform::clear_physics_dirty() noexcept {
     const uint32_t idx = physics_dirty_slot;
     if (idx == ~uint32_t(0)) return;
-    physics_dirty_slot = ~uint32_t(0);
     if (profile::main_thread_set() && !profile::on_main()) {
         g_physics_dirty_overflow.store(true, std::memory_order_release);
         return;
     }
+    physics_dirty_slot = ~uint32_t(0);
     if (idx < g_physics_dirty_transforms.size() && g_physics_dirty_transforms[idx] == this) {
         Transform* last = g_physics_dirty_transforms.back();
         if (last != this) {
