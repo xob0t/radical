@@ -19,6 +19,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/texture_pack.h"
+#include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "scripting/gc.h"
 #include "scripting/icalls.h"
@@ -828,23 +829,39 @@ int32_t scene_get_root_count_impl(int32_t handle) { return int32_t(player::scene
 
 void scene_get_root_game_objects_impl(int32_t handle, Il2CppObject* result_list) {
     if (!result_list) return;
-    std::vector<GameObject*> roots = player::scene_root_game_objects(handle);
-    Il2CppClass* list_class = il2cpp::il2cpp_object_get_class(result_list);
-    FieldInfo* items_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_items");
-    FieldInfo* size_f = il2cpp::il2cpp_class_get_field_from_name(list_class, "_size");
-    if (!items_f || !size_f) return;
-    std::vector<Il2CppObject*> wrappers;
-    wrappers.reserve(roots.size());
-    for (GameObject* go : roots)
-        if (Il2CppObject* w = managed::wrapper_of(go)) wrappers.push_back(w);
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(managed::classes.game_object, wrappers.size());
+    const auto* layout = bindings::list_layout(il2cpp::il2cpp_object_get_class(result_list));
+    if (!layout || layout->elem != managed::classes.game_object) return;
+
+    // Scene.GetRootGameObjects reserves rootCount, clears the list and skips this call for an empty scene.
+    // Reuse its array, growing only if the roots changed since the count.
+    const auto roots = player::scene_root_game_objects(handle);
+    auto* base = reinterpret_cast<uint8_t*>(result_list);
+    auto* arr = *reinterpret_cast<Il2CppArray**>(base + layout->items);
+    const size_t capacity = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+    int32_t old_size;
+    std::memcpy(&old_size, base + layout->size, sizeof old_size);
+    if (roots.size() > capacity) {
+        arr = il2cpp::il2cpp_array_new(layout->elem, roots.size());
+        if (!arr) return;
+        managed::store_ref(result_list, base + layout->items, reinterpret_cast<Il2CppObject*>(arr));
+        old_size = 0;
+    }
+
+    auto* holder = reinterpret_cast<Il2CppObject*>(arr);
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    for (size_t i = 0; i < wrappers.size(); i++)
-        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wrappers[i]);
-    auto* lb = reinterpret_cast<uint8_t*>(result_list);
-    managed::store_ref(result_list, lb + il2cpp::il2cpp_field_get_offset(items_f), reinterpret_cast<Il2CppObject*>(arr));
-    int32_t sz = int32_t(wrappers.size());
-    std::memcpy(lb + il2cpp::il2cpp_field_get_offset(size_f), &sz, sizeof sz);
+    int32_t count = 0;
+    for (GameObject* go : roots)
+        if (Il2CppObject* w = managed::wrapper_of(go)) managed::store_ref(holder, &slots[count++], w);
+    for (int32_t i = count; i < old_size && size_t(i) < capacity; i++)
+        managed::store_ref(holder, &slots[i], nullptr);
+    std::memcpy(base + layout->size, &count, sizeof count);
+    // Unity increments once for the native fill in addition to List.Clear's increment.
+    if (layout->has_version) {
+        uint32_t version;
+        std::memcpy(&version, base + layout->version, sizeof version);
+        ++version;
+        std::memcpy(base + layout->version, &version, sizeof version);
+    }
 }
 
 }  // namespace

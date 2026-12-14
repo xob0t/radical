@@ -1,0 +1,8 @@
+BEGIN scene-roots default
+grow count=1 capacity=1 same=0 version=2 invalidated=1 stale=0 root=ExtraRoot
+reserved count=2 capacity=8 same=1 version=2 invalidated=1 stale=0 root=ExtraRoot root=Other
+repeat count=2 capacity=8 same=1 version=2 invalidated=1 stale=0 root=ExtraRoot root=Other
+shrink count=1 capacity=8 same=1 version=2 invalidated=1 stale=0 root=Other
+empty count=0 capacity=8 same=1 version=1 invalidated=1 stale=0
+still-empty count=0 capacity=8 same=1 version=1 invalidated=1 stale=0
+END
