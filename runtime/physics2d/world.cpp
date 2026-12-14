@@ -935,6 +935,7 @@ void destroy_fixtures(Collider2D* c) {
     c->error_state = ColliderErrorState::None;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
+    c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
     g_pose_full_dirty = true;

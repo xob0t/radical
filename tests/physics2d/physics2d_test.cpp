@@ -3029,6 +3029,14 @@ int main() {
         sync_transforms();
         expect(dormant_rb->body != nullptr && near(body_pose(dormant_rb).x, 160.0f),
                "moving Rigidbody2D from inactive to active GameObject creates Box2D body at destination");
+        // Round-trip: active A -> inactive B -> sync (destroys fixtures, must clear synced_go_id) -> back to active A.
+        inactive_src->add_component(dormant_col);
+        sync_transforms();
+        expect(dormant_col->host == nullptr, "moving Collider2D from active A to inactive B removes its fixtures");
+        active_col_dst->add_component(dormant_col);
+        auto ov_roundtrip = overlap_point({150, -10}, all_filter);
+        expect(dormant_col->host != nullptr && ov_roundtrip.size() == 1 && ov_roundtrip[0] == dormant_col,
+               "moving Collider2D active A -> inactive B -> sync -> active A rebuilds its fixtures");
         destroy(active_rb_dst);
         destroy(active_col_dst);
         destroy(inactive_src);
