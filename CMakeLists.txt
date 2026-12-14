@@ -761,6 +761,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
 radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTIME BUILD_DIR)
 radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(sprite_tiled SOURCES tests/render/sprite_tiled_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
   radical_add_test(texture_subst SOURCES tests/render/texture_subst_test.cpp RUNTIME BUILD_DIR)
   # Lazy Texture2D pixel load from a scene file after load_scene() releases its object table (#289).

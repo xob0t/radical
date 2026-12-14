@@ -3070,19 +3070,22 @@ void SceneDraw::draw_sprite_item(size_t& i) {
         }
         Material* mat1 = sr1_vis ? sr1->active_material_0() : nullptr;
         if (sr1_vis && !mat1) mat1 = default_sprite_material();
+        const bool mat01_same_ptr = (mat1 == mat0);
+        const bool mat01_equiv = sr1_vis && (mat01_same_ptr || materials_draw_equivalent(mat1, mat0));
         uint8_t xform_order[3] = {1, 0, 2};
-        if (sr1_vis && mat1 == mat0 && stencil_state_equal(st0.stencil, st1.stencil) &&
+        if (mat01_equiv && stencil_state_equal(st0.stencil, st1.stencil) &&
             sr0->sprite && sr1->sprite &&
             (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
              !sr1->sprite->texture) &&
             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
                                                    xform_order)) {
+            const bool allow_static_pair = allow_static_batch && mat01_same_ptr;
             const SpriteBatchKey k0 = sprite_batch_key_impl(sr0, batch_transform(i),
-                                                            allow_static_batch, mat0, true);
+                                                            allow_static_pair, mat0, true);
             if (k0.ok) {
                 const SpriteBatchKey k1 = sprite_batch_key_impl(
-                    sr1, batch_transform(i + 1), allow_static_batch, mat1, true);
-                if (k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex &&
+                    sr1, batch_transform(i + 1), allow_static_pair, mat1, true);
+                if (k1.ok && k1.main_tex == k0.main_tex &&
                     k1.alpha_tex == k0.alpha_tex) {
                     // Scan maximal consecutive compatible run (capping total simple vertices at 65535,
                     // and chunking static-eligible runs below geometry_pool::kDedicated so promoted
@@ -3098,10 +3101,11 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                     bool run_non_simple = (sr0->draw_mode != 0 || sr1->draw_mode != 0);
                     bool run_has_high_vert =
                         (sv0 > kMaxSpriteBatchVertices) || (sv1 > kMaxSpriteBatchVertices);
+                    bool run_same_mat_ptr = mat01_same_ptr;
                     const size_t pair_stride =
                         run_uniform_color ? sizeof(SpritePosUv) : sizeof(SpriteBatchVert);
                     const bool pair_too_large =
-                        allow_static_batch && run_has_high_vert &&
+                        allow_static_pair && run_has_high_vert &&
                         (run_verts * pair_stride > StaticSpriteBatchCache::kMaxChunkVbBytes ||
                          run_indices * sizeof(uint16_t) > StaticSpriteBatchCache::kMaxChunkVbBytes);
                     if (!pair_too_large && run_verts <= 65535u) {
@@ -3116,9 +3120,15 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             if (!stencil_state_equal(st0.stencil, stn.stencil)) break;
                             Material* matn = sr->active_material_0();
                             if (!matn) matn = default_sprite_material();
-                            if (matn != k0.mat) break;
+                            const bool next_same_mat_ptr = run_same_mat_ptr && (matn == k0.mat);
+                            if (matn != k0.mat) {
+                                // Keep high-vertex static runs strictly pointer-equal so StaticSpriteBatchCache
+                                // remains eligible for them rather than demoting to unbatched dynamic draws.
+                                if (run_has_high_vert || !materials_draw_equivalent(matn, k0.mat)) break;
+                            }
+                            const bool allow_static_next = allow_static_batch && next_same_mat_ptr;
                             const SpriteBatchKey kn = sprite_batch_key_impl(
-                                sr, batch_transform(end), allow_static_batch, matn, true);
+                                sr, batch_transform(end), allow_static_next, matn, true);
                             if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex)
                                 break;
                             const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
@@ -3128,7 +3138,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                 run_uniform_color && color_bits_equal(c0, sr->color);
                             const size_t next_stride =
                                 next_uniform ? sizeof(SpritePosUv) : sizeof(SpriteBatchVert);
-                            if (allow_static_batch &&
+                            if (allow_static_next &&
                                 ((run_verts + sv) * next_stride >
                                      StaticSpriteBatchCache::kMaxChunkVbBytes ||
                                  (run_indices + si) * sizeof(uint16_t) >
@@ -3138,13 +3148,14 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             run_verts += sv;
                             run_indices += si;
                             run_uniform_color = next_uniform;
+                            run_same_mat_ptr = next_same_mat_ptr;
                             if (sv > kMaxSpriteBatchVertices) run_has_high_vert = true;
                             if (sr->draw_mode != 0) run_non_simple = true;
                             ++end;
                         }
 
                         bool handled = false;
-                        if (allow_static_batch && run_verts <= 65535u) {
+                        if (allow_static_batch && run_same_mat_ptr && run_verts <= 65535u) {
                             handled = draw_static_sprite_run(k0, xform_order, i, end, run_non_simple,
                                                              run_has_high_vert, stencil_ovr);
                         }
@@ -3157,7 +3168,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                     }
                 }
             }
-        } else if (sr1_vis && mat1 == mat0 && stencil_state_equal(st0.stencil, st1.stencil) &&
+        } else if (mat01_equiv && stencil_state_equal(st0.stencil, st1.stencil) &&
                    sr0->sprite && sr1->sprite &&
                    (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
                     !sr1->sprite->texture)) {
@@ -3169,7 +3180,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                     const SpriteBatchKey k0 = sprite_batch_key_impl(sr0, w0, false, mat0, true);
                     const SpriteBatchKey k1 = k0.ok ? sprite_batch_key_impl(sr1, w1, false, mat1, true)
                                                     : SpriteBatchKey{};
-                    if (k0.ok && k1.ok && k1.mat == k0.mat && k1.main_tex == k0.main_tex &&
+                    if (k0.ok && k1.ok && k1.main_tex == k0.main_tex &&
                         k1.alpha_tex == k0.alpha_tex) {
                         LightTarget lt0;
                         lt0.renderer = sr0;
@@ -3198,7 +3209,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                         if (!stencil_state_equal(st0.stencil, stn.stencil)) break;
                                         Material* matn = sr->active_material_0();
                                         if (!matn) matn = default_sprite_material();
-                                        if (matn != k0.mat) break;
+                                        if (matn != k0.mat && !materials_draw_equivalent(matn, k0.mat)) break;
                                         const BatchTransform wn = batch_transform(end);
                                         if (!is_xy_planar_affine(wn)) break;
                                         const SpriteBatchKey kn = sprite_batch_key_impl(sr, wn, false, matn, true);

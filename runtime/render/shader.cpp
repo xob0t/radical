@@ -718,6 +718,8 @@ const ProgramVariant* select_variant_impl(const ShaderData& s, const StageProgra
 
 void scan_canonical_object_transform(ProgramVariant& pv, const uint8_t* dxbc, uint32_t dxbc_size) {
     static const int32_t o2w = property_id("unity_ObjectToWorld");
+    static const int32_t mvp_id = property_id("unity_MatrixMVP");
+    static const int32_t gl_mvp_id = property_id("glstate_matrix_mvp");
     static const int32_t flip_id = property_id("_Flip");
     int pos_reg = dxbc_input_register(dxbc, dxbc_size, "POSITION", 0);
     if (pos_reg < 0) return;
@@ -731,8 +733,9 @@ void scan_canonical_object_transform(ProgramVariant& pv, const uint8_t* dxbc, ui
                 flip_comp = (cp.offset % 16) / 4;
             }
     for (const CBLayout& cb : pv.cbs)
-        for (const CBParam& cp : cb.params)
-            if (cp.prop == o2w && cp.matrix && !cp.row_major && cp.columns == 4 && cp.offset % 16 == 0 && cb.slot >= 0) {
+        for (const CBParam& cp : cb.params) {
+            if (!cp.matrix || cp.columns != 4 || cp.offset % 16 != 0 || cb.slot < 0) continue;
+            if (cp.prop == o2w && !cp.row_major) {
                 uint8_t order[3] = {1, 0, 2};
                 if (canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16, order)) {
                     pv.canonical_object_transform = true;
@@ -743,7 +746,30 @@ void scan_canonical_object_transform(ProgramVariant& pv, const uint8_t* dxbc, ui
                     pv.canonical_object_transform_with_flip = true;
                     std::memcpy(pv.canonical_transform_order, order, 3);
                 }
+            } else if (cp.prop == mvp_id || cp.prop == gl_mvp_id) {
+                uint8_t order[3] = {1, 0, 2};
+                const bool have_o2w = pv.canonical_object_transform || pv.canonical_object_transform_with_flip;
+                if (!cp.row_major) {
+                    if (canonical_object_transform(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16, order)) {
+                        pv.canonical_mvp_transform = true;
+                        if (!have_o2w) std::memcpy(pv.canonical_transform_order, order, 3);
+                    } else if (flip_slot >= 0 &&
+                               canonical_object_transform_with_flip(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16,
+                                                                    flip_slot, flip_reg, flip_comp, order)) {
+                        pv.canonical_mvp_transform_with_flip = true;
+                        if (!have_o2w) std::memcpy(pv.canonical_transform_order, order, 3);
+                    }
+                } else if (cp.rows == 4 &&
+                           canonical_object_transform_row_major(dxbc, dxbc_size, pos_reg, cb.slot, cp.offset / 16)) {
+                    pv.canonical_mvp_transform = true;
+                    if (!have_o2w) {
+                        pv.canonical_transform_order[0] = 0;
+                        pv.canonical_transform_order[1] = 1;
+                        pv.canonical_transform_order[2] = 2;
+                    }
+                }
             }
+        }
 }
 
 void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool only_if_precompiled) {

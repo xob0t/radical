@@ -398,7 +398,7 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
             if (world_is_identity) {
                 write_fast_mat(cp, cam.vp.m, buf, size);
             } else {
-                const Matrix4 mvp = cam.vp * world;
+                const Matrix4 mvp = cam.vp.mul_affine(world);
                 write_fast_mat(cp, mvp.m, buf, size);
             }
             return true;
@@ -407,7 +407,7 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
             if (world_is_identity) {
                 write_fast_mat(cp, cam.view.m, buf, size);
             } else {
-                const Matrix4 mv = cam.view * world;
+                const Matrix4 mv = cam.view.mul_affine(world);
                 write_fast_mat(cp, mv.m, buf, size);
             }
             return true;
@@ -540,8 +540,8 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
         case Builtins::MatrixV: return mat(cam.view);
         case Builtins::MatrixInvV: return mat(cam.view_inverse());
         case Builtins::MatrixP: return mat(cam.proj_gpu);
-        case Builtins::MatrixMVP: return mat(cam.vp * e.world);
-        case Builtins::MatrixMV: return mat(cam.view * e.world);
+        case Builtins::MatrixMVP: return mat(cam.vp.mul_affine(e.world));
+        case Builtins::MatrixMV: return mat(cam.view.mul_affine(e.world));
         case Builtins::CameraProjection: return mat(cam.proj_gl);
         case Builtins::CameraInvProjection: return mat(cam.proj_gl_inverse());
         case Builtins::WorldTransformParams: return vec(0, 0, 0, 1);

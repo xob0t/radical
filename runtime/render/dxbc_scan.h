@@ -9,32 +9,36 @@
 namespace radical::render {
 
 // True when a shader model 4 vertex program (DXBC) uses its POSITION input register v<pos_reg>
-// and the four constant registers cb<cb_slot>[cb_reg .. cb_reg + 3] (unity_ObjectToWorld, one
-// column each) only in mul(unity_ObjectToWorld, float4(position, 1)) as FXC compiles it:
+// and the four constant registers cb<cb_slot>[cb_reg .. cb_reg + 3] (a column-major 4x4 matrix
+// such as unity_ObjectToWorld, glstate_matrix_mvp, or unity_MatrixMVP, one column each) only in
+// mul(M, float4(position, 1)) as FXC compiles it:
 //
 //   mul rT, v.a, cb[reg + a]          (a, b, c: x, y and z in some order; operands either way)
 //   mad rT, cb[reg + b], v.b, rT
 //   mad rT, cb[reg + c], v.c, rT
-//   add rT, rT, cb[reg + 3]           (or mad rT, cb[reg + 3], v.w, rT)
+//   add dst, rT, cb[reg + 3]          (or mad dst, cb[reg + 3], v.w, rT; dst is rT, a temp, or o#)
 //
 // with no modifiers or saturation, the same write mask on all four, the four consecutive (no
-// instruction between them), the last writing rT itself (rU = rT, so no partial sum outlives
-// them), and no other instruction reading the input or those constants (nor any relative
-// indexing into that constant buffer). The world position is then a pure function of
-// the position and the matrix, and for an axis-aligned matrix (zeros off the diagonal, bottom
-// row 0 0 0 1) each coordinate is round(round(p * s) + t) whether mad is fused or not.
+// instruction between them), no surviving partial sum read by any later instruction (requiring
+// straight-line code whenever a partial-sum temp is not overwritten in place), and no other
+// instruction reading the input or those constants (nor any relative indexing into that constant
+// buffer).
 bool canonical_object_transform(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg,
                                 uint8_t out_order[3] = nullptr);
 
 // Same as canonical_object_transform, except the shader first scales position.xy by a 2+ component
 // float/half vector constant `_Flip` at cb<flip_cb_slot>[flip_cb_reg].<flip_comp, flip_comp+1>
 // (Unity's UnityFlipSprite(IN.vertex, _Flip) used by Sprites/Default and similar shaders) into a
-// temporary register whose flipped lanes are read only by the four unity_ObjectToWorld instructions.
+// temporary register whose flipped lanes are read only by the four matrix instructions.
 // Safe for CPU-transform batching whenever the draw binds _Flip = (1, 1) (e.g. plain SpriteRenderer
 // draws, which apply flipX/flipY on the CPU).
 bool canonical_object_transform_with_flip(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg,
                                           int flip_cb_slot, int flip_cb_reg, int flip_comp,
                                           uint8_t out_order[3] = nullptr);
+
+// Same contract as canonical_object_transform for a row-major 4x4 matrix compiled to four
+// consecutive dp4 instructions (one per output lane x/y/z/w into a single temp or output register).
+bool canonical_object_transform_row_major(const uint8_t* dxbc, size_t size, int pos_reg, int cb_slot, int cb_reg);
 
 // The input register of a vertex program's attribute (semantic name, case-insensitive, and
 // index) from its input signature; -1 if it has none.
