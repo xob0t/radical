@@ -812,6 +812,10 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
     set_tests_properties(native_invokers PROPERTIES SKIP_RETURN_CODE 77 LABELS contract)
+    # Build and load a Windows GameAssembly.dll, then check GC barriers and .NET Framework interop.
+    add_test(NAME dn2cpp_bridge COMMAND ${RADICAL_TEST_PYTHON} -I -B ${CMAKE_SOURCE_DIR}/tests/dn2cpp/test_dn2cpp_bridge.py
+             --work ${CMAKE_BINARY_DIR}/dn2cpp-bridge)
+    set_tests_properties(dn2cpp_bridge PROPERTIES SKIP_RETURN_CODE 77 LABELS contract TIMEOUT 3600 PROCESSORS 2)
     # dn2cpp's --float-semantics mono against values measured in Unity's Mono player; skipped (77) like native_invokers.
     add_test(NAME float_semantics COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/float_semantics_test.py
              --work ${CMAKE_BINARY_DIR}/float-semantics)
