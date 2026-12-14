@@ -12,6 +12,12 @@ Use these environment variables to measure a cache or fast path, or to isolate a
 
 Some switches also have a test hook (`set_..._for_test`) that overrides the environment in unit tests.
 
+## Default spotlight cookie
+
+`RADICAL_DEFER_SPOT_COOKIE=1` delays uploading the scene’s built-in spotlight texture until a pass samples it. The switch defaults to off. `add_block` in `runtime/render/lighting.cpp` reads it once when building the first additive spotlight.
+
+GXM checks the compiled program’s sampler bindings. Analytic lighting and light grids can leave the texture unused for the entire scene. A later pass that reads the slot still gets the texture. Backends without sampler reflection assume every declared slot is read. Custom scene cookies and textures assigned directly to a light keep their usual upload timing.
+
 ## Sprite spotlights on Vita
 
 On Vita, set `RADICAL_SPRITE_SPOT_SCISSOR=1` to clip additive RGB to the spotlight on large, planar, unbatched `Sprites/Diffuse` sprites. This requires `RADICAL_LIGHT_SCISSOR`. The switch defaults to off. `sprite_spot_scissor_enabled` in `runtime/render/lighting.cpp` reads it once and provides a test hook.

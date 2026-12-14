@@ -146,11 +146,12 @@ bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv&
 }
 
 // _LightTexture0 / _LightTextureB0 of the lit pass being drawn, or null for any other texture.
-bool light_texture(int32_t prop, const LightBlock& b, gfx::Texture*& tex, gfx::Sampler& smp) {
+bool light_texture(int32_t prop, const LightBlock& b, const gfx::Program* program, int slot,
+                   gfx::Texture*& tex, gfx::Sampler& smp) {
     const LightIds& ids = light_ids();
     if (prop < 0) return false;
     if (prop == ids.tex0) {
-        tex = b.tex0;
+        tex = b.texture0(program, slot);
         smp = b.sampler0;
         return true;
     }
@@ -809,7 +810,8 @@ void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, 
     for (const TexBinding& tb : v.textures) {
         gfx::Texture* lt = nullptr;
         gfx::Sampler ls;
-        if (g_lit_block && light_texture(tb.prop, *g_lit_block, lt, ls)) {
+        if (g_lit_block && light_texture(tb.prop, *g_lit_block,
+                                         stage == gfx::Stage::Vertex ? out.programs.vs : out.programs.ps, tb.slot, lt, ls)) {
             out.textures.push_back({stage, tb.slot, lt ? lt : default_for(p.shader, tb.prop), tb.sampler_slot, ls});
             continue;
         }
@@ -939,7 +941,8 @@ void grab(const ShaderPass& pass) {
     global_properties().set_texture(id, g.rt);
 }
 
-void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, const Props& p) {
+void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant& v, const gfx::Program* program,
+                       const DrawEnv& e, const Props& p) {
     ensure_param_meta(v);
     alignas(16) uint8_t stack_cb[4096];
     static std::vector<uint8_t> heap_cb;
@@ -959,7 +962,7 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
     for (const TexBinding& tb : v.textures) {
         gfx::Texture* lt = nullptr;
         gfx::Sampler ls;
-        if (g_lit_block && light_texture(tb.prop, *g_lit_block, lt, ls)) {
+        if (g_lit_block && light_texture(tb.prop, *g_lit_block, program, tb.slot, lt, ls)) {
             dev->set_texture(stage, tb.slot, lt ? lt : default_for(p.shader, tb.prop));
             if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, ls);
             continue;
@@ -988,8 +991,8 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
 
 void draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
                         const PairPrograms& programs, const Props& props, const DrawEnv& env, gfx::DrawCall geometry) {
-    bind_stage_direct(dev, gfx::Stage::Vertex, vs, env, props);
-    bind_stage_direct(dev, gfx::Stage::Fragment, ps, env, props);
+    bind_stage_direct(dev, gfx::Stage::Vertex, vs, programs.vs, env, props);
+    bind_stage_direct(dev, gfx::Stage::Fragment, ps, programs.ps, env, props);
     geometry.vs = programs.vs;
     geometry.ps = programs.ps;
     geometry.state = resolve_state(pass.state, props, env.into_texture);
@@ -2464,10 +2467,12 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
 }
 
 // A lit plan's _LightTexture0 / _LightTextureB0, from the light block being drawn.
-void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp) {
+void bind_plan_light_texture(gfx::Device* dev, const ShaderData& sd, Material::PassDrawPlan::TexPlan& tp,
+                             const PairPrograms& programs, gfx::Program* replay_ps = nullptr) {
     const LightBlock& lb = g_lit_block ? *g_lit_block : kNoLights;
     const bool b0 = tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0;
-    gfx::Texture* g = b0 ? lb.tex_b0 : lb.tex0;
+    const auto* program = tp.stage == gfx::Stage::Vertex ? programs.vs : (replay_ps ? replay_ps : programs.ps);
+    gfx::Texture* g = b0 ? lb.tex_b0 : lb.texture0(program, tp.slot);
     if (!g) {
         if (!tp.default_gpu) tp.default_gpu = default_for(&sd, tp.prop);
         g = tp.default_gpu;
@@ -2534,7 +2539,7 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
             auto& tp = plan.textures[i];
             if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
                 tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
-                bind_plan_light_texture(dev, sd, tp);
+                bind_plan_light_texture(dev, sd, tp, pc.programs, replay_ps);
                 continue;
             }
             Texture* t = nullptr;
@@ -2847,7 +2852,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
             auto& tp = plan.textures[i];
             if (tp.kind == Material::PassDrawPlan::TexPlan::LightTex0 ||
                 tp.kind == Material::PassDrawPlan::TexPlan::LightTexB0) {
-                bind_plan_light_texture(dev, sd, tp);
+                bind_plan_light_texture(dev, sd, tp, pc.programs);
                 continue;
             }
             Texture* t = nullptr;

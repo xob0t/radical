@@ -303,6 +303,12 @@ public:
     uint64_t cross_ps_serial = 0;
     std::vector<int> cross_found;
     std::vector<Sampler> samplers;
+    bool reads_texture_slot(int slot) const override {
+        // draw_bound indexes textures by the mapped source slot, not the GXP texture unit.
+        for (const auto& s : samplers)
+            if (s.slot == slot) return true;
+        return false;
+    }
     std::vector<Attribute> attributes;
     unsigned default_uniform_bytes = 0;
     uint32_t uniform_slot_mask = 0;

@@ -1248,8 +1248,14 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
             const Matrix4 m = spot_world_to_light(fl.world_to_local, fl.range, fl.spot_angle);
             std::memcpy(b.world_to_light, m.m, sizeof b.world_to_light);
             Texture* cookie = fl.cookie ? fl.cookie : f.spot_cookie;
-            gfx::Texture* g = cookie ? cookie->gpu() : nullptr;
-            b.tex0 = g ? g : g_tex.spot.get();
+            static const bool defer = env_switch("RADICAL_DEFER_SPOT_COOKIE", false);
+            b.tex0 = g_tex.spot.get();
+            if (defer && cookie && !fl.cookie && !f.spot_cookie_custom) {
+                // Analytic spots and light grids can draw without ever sampling the scene's default cookie.
+                b.pending_cookie = cookie->instance_id;
+            } else if (cookie) {
+                if (auto* g = cookie->gpu()) b.tex0 = g;
+            }
             b.sampler0 = clamp_bilinear();
             b.tex_b0 = g_tex.attenuation.get();
             b.sampler_b0 = clamp_bilinear();
@@ -1305,6 +1311,14 @@ float dist2_point_aabb(const Vector3& p, const Vector3& c, const Vector3& e) {
 }
 
 }  // namespace
+
+void LightBlock::resolve_cookie() const {
+    // A later pass can still need the cookie even if the first program did not sample it.
+    auto* cookie = fast_object_cast<Texture>(find_object(pending_cookie));
+    pending_cookie = 0;
+    if (!cookie || cookie->is_destroyed()) return;
+    if (auto* g = cookie->gpu()) tex0 = g;
+}
 
 void set_light_target(const LightTarget* t) { g_target = t; }
 

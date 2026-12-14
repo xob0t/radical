@@ -190,6 +190,8 @@ struct BlendState {
 class Program {
 public:
     virtual ~Program() = default;
+    // A backend without compiled sampler reflection must assume every declared texture is read.
+    virtual bool reads_texture_slot(int) const { return true; }
     Stage stage = Stage::Vertex;
     std::string debug_name;
     std::vector<ProgramInput> inputs;  // vertex programs: the attributes they read
