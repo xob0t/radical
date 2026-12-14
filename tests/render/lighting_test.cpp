@@ -553,6 +553,26 @@ int main() {
         set_pixel_light_count(saved_plc);
     }
 
+    // A cone centered on the left edge spans the full height of this thin world-space strip.
+    // Put its right edge halfway between pixels, accounting for the two-pixel pad.
+    {
+        SpriteSpotPlane plane{{0, -0.01f, 0}, {1, 0.01f, 0}, {1, 1}, {7, 11, 100, 200}};
+        auto clip = [&](int width) {
+            LightBlock light{};
+            auto* m = light.world_to_light;
+            m[11] = 1;
+            m[14] = m[15] = 2 * (width - 2.5f) / 100;
+            return sprite_spot_scissor(plane, light);
+        };
+        const auto small = clip(49), half = clip(50), wide = clip(59);
+        expect(small.kind == LightScissorKind::Clipped && small.rect.width == 49 && !small.requires_alpha_program,
+               "sprite plane: below 50% allows the base replay");
+        expect(half.kind == LightScissorKind::Clipped && half.rect.width == 50 && half.requires_alpha_program &&
+                   wide.kind == LightScissorKind::Clipped && wide.rect.width == 59 && wide.requires_alpha_program,
+               "sprite plane: 50% through just below 60% requires the dedicated replay");
+        expect(clip(60).kind == LightScissorKind::Full, "sprite plane: exactly 60% keeps the original draw");
+    }
+
     // Keep every potentially lit sample of a rotating cone, including a flipped offset viewport.
     {
         Sprite sp;
@@ -645,6 +665,18 @@ int main() {
             int draw_calls = 0;
             gfx::PipelineState states[3]{};
             gfx::Program* programs[3]{};
+            gfx::Program* vertices[3]{};
+            gfx::Program* replay = nullptr;
+            int replay_requests = 0;
+            gfx::Program* sprite_alpha_program(gfx::Program* vs, gfx::Program* base, const gfx::ProgramLayout& layout,
+                                                const gfx::BlendState& blend) override {
+                ++replay_requests;
+                expect(draw_calls == 1 && vs == vertices[0] && base == programs[0] && layout.textures.size() == 1 &&
+                           layout.textures[0].name == "_MainTex" && layout.textures[0].sampler_slot == 0 &&
+                           blend.write_mask == 1 && blend.src_alpha == 1 && blend.dst_alpha == 1 && !blend.op_alpha,
+                       "sprite spot: patch against the base pair, sampler layout and additive alpha mask");
+                return replay;
+            }
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
                 auto t = std::make_unique<gfx::Texture>();
                 t->desc = d;
@@ -692,6 +724,7 @@ int main() {
                 if (draw_calls < 3) {
                     states[draw_calls] = c.state;
                     programs[draw_calls] = c.ps;
+                    vertices[draw_calls] = c.vs;
                 }
                 ++draw_calls;
             }
@@ -981,22 +1014,51 @@ int main() {
         auto run = [&]() {
             mat_diff->pass_cache_.reset();
             dev.draw_calls = 0;
+            dev.replay_requests = 0;
             submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0}, {0, 0, 0, 1}, {8, 5, 1}), draw);
         };
         auto original = [&]() {
             run();
             return dev.draw_calls == 2 && dev.programs[1] == ps.program.get() && !dev.states[1].scissor;
         };
-        expect(original(), "sprite spot: disabled by default on PC");
+        expect(original() && !dev.replay_requests, "sprite spot: disabled by default on PC");
         set_sprite_spot_scissor_for_test(1);
         run();
-        expect(dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] && dev.states[1].blend.write_mask == 1 &&
-                   dev.states[1].blend.dst_alpha == 1 && !dev.states[1].scissor && dev.programs[2] == ps.program.get() &&
-                   dev.states[2].blend.write_mask == 14 && dev.states[2].scissor,
-               "sprite spot: full additive alpha replay and scissored RGB");
+        expect(dev.replay_requests == 1 && dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] &&
+                   dev.states[1].blend.write_mask == 1 && dev.states[1].blend.dst_alpha == 1 &&
+                   !dev.states[1].scissor && dev.programs[2] == ps.program.get() && dev.states[2].blend.write_mask == 14 &&
+                   dev.states[2].scissor,
+               "sprite spot: missing program falls back to full base replay and scissored RGB");
+        auto replay = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+        dev.replay = replay.get();
+        auto split = [&]() {
+            run();
+            return dev.replay_requests == 1 && dev.draw_calls == 3 && dev.vertices[1] == dev.vertices[0] &&
+                   dev.programs[1] == replay.get() && dev.states[1].blend.write_mask == 1 && !dev.states[1].scissor &&
+                   dev.vertices[2] == vs.program.get() && dev.programs[2] == ps.program.get() &&
+                   dev.states[2].blend.write_mask == 14 && dev.states[2].scissor;
+        };
+        expect(split(), "sprite spot: dedicated fragment replaces only the alpha replay");
+        auto set_angle = [&](float angle) {
+            pt->spot_angle = angle;
+            note_light_changed();
+            begin_camera_lighting();
+        };
+        set_angle(130);  // About 54% of the visible sprite.
+        expect(split(), "sprite spot: a patched replay allows a wider clip");
+        dev.replay = nullptr;
+        expect(original() && dev.replay_requests == 1, "sprite spot: failed patch keeps the wider draw unsplit");
+        dev.replay = replay.get();
+        add.state.col_mask.value = 14;
+        expect(original() && !dev.replay_requests, "sprite spot: wider clips do not apply to RGB-only draws");
+        add.state.col_mask.value = 15;
+        set_angle(136);
+        expect(original() && !dev.replay_requests, "sprite spot: broad cone never requests a replay");
+        set_angle(60);
         add.state.col_mask.value = 12;
         run();
-        expect(dev.draw_calls == 2 && dev.states[1].scissor && dev.states[1].blend.write_mask == 12,
+        expect(!dev.replay_requests && dev.draw_calls == 2 && dev.states[1].scissor &&
+                   dev.states[1].blend.write_mask == 12,
                "sprite spot: RGB-only subset needs no alpha replay");
         add.state.col_mask.value = 15;
         add.state.dst_alpha.value = 0;

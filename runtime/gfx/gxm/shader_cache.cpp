@@ -16,6 +16,24 @@ const char* const kClearFragmentCg = R"(
 float4 main(uniform float4 color) : COLOR { return color; }
 )";
 
+const CgCompileJob& sprite_alpha_job() {
+    // Only the alpha channel is enabled. Keep the base pass's full half4 sample and tint multiply.
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<sprite-alpha> fragment";
+        j.source = R"(
+uniform sampler2D _MainTex;
+half4 main(float2 uv : TEXCOORD0, half4 color : COLOR0) : COLOR {
+    return (half4)tex2D(_MainTex, uv) * color;
+}
+)";
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
 namespace {
 
 constexpr uint64_t kFnvBasis = 1469598103934665603ull;

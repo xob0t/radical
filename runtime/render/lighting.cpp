@@ -741,7 +741,7 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     return true;
 }
 
-LightScissorResult sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light) {
+SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light) {
     // In the built-in SPOT shader, cookie > 0 implies 2*length(lightCoord.xy) < max(z, 1e-4)
     // and z > 0. Bound that disc by eight tangent planes. The range fade can only shrink it.
     // Evaluate the same affine light coordinates at the visible rectangle's origin and along its axes.
@@ -782,9 +782,11 @@ LightScissorResult sprite_spot_scissor(const SpriteSpotPlane& plane, const Light
     const int y0 = std::max(0, int(std::floor(t * v.height)) - kScissorPadPx);
     const int x1 = std::min(v.width, int(std::ceil(r * v.width)) + kScissorPadPx);
     const int y1 = std::min(v.height, int(std::ceil(b * v.height)) + kScissorPadPx);
-    // Replaying alpha costs a full base shader plus submission and blending. Require a substantial margin.
-    if (float(x1 - x0) * (y1 - y0) >= 0.5f * v.width * v.height) return {};
-    return {LightScissorKind::Clipped, {v.x + x0, v.y + y0, x1 - x0, y1 - y0}};
+    // Keep a margin for the extra sample, blend and submission even with the two-instruction replay.
+    // The 16384 side limit keeps both products in range. Reject exactly 60%, require the replay at 50%.
+    const int area = (x1 - x0) * (y1 - y0), visible = v.width * v.height;
+    if (5 * area >= 3 * visible) return {};
+    return {LightScissorKind::Clipped, {v.x + x0, v.y + y0, x1 - x0, y1 - y0}, 2 * area >= visible};
 }
 
 // --- per camera: the scene's lights --------------------------------------------------------------------------------

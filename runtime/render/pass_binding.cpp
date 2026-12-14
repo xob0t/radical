@@ -2495,7 +2495,8 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
 
 void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
                                 Material::PassDrawPlan& plan, const CamEnv& cam, Texture* sprite_main_tex,
-                                const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr) {
+                                const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
+                                gfx::Program* replay_ps = nullptr) {
     const auto& mall = material->props.all();
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
                           size_t smp_lo, size_t smp_hi) {
@@ -2574,7 +2575,7 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
 
     static gfx::DrawCall geometry;
     geometry.vs = pc.programs.vs;
-    geometry.ps = pc.programs.ps;
+    geometry.ps = replay_ps ? replay_ps : pc.programs.ps;
     geometry.state = state ? *state : plan.base_state;
     geometry.state.front_ccw = cam.into_texture;
     if (g_light_scissor_active) geometry.state.scissor = true;
@@ -3134,12 +3135,15 @@ struct SpriteSpotDraw {
             return false;
 
         // Even where the cone is black the additive shader returns the tinted texture alpha. Replay that
-        // channel once with the cheaper base plan, using the add pass's depth, cull and blend.
+        // channel once with the base vertex program and bindings, using the add pass's depth, cull and blend.
         // One/One RGB is independent of destination alpha, including where sprite triangles overlap.
         gfx::Device* dev = device();
+        if (sc.requires_alpha_program && !replay_alpha) return false;
         if (replay_alpha) {
             state.blend.write_mask = 1;
-            submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, main_tex, call, &state);
+            auto* alpha = dev->sprite_alpha_program(base.programs.vs, base.programs.ps, base.ps->layout, state.blend);
+            if (sc.requires_alpha_program && !alpha) return false;
+            submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, main_tex, call, &state, alpha);
         }
         if (sc.kind == LightScissorKind::Clipped) {
             state.blend.write_mask = blend.write_mask & 14;

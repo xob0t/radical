@@ -1,10 +1,10 @@
 # Engine A/B and cache switches
 
-Some environment variables turn off one of the engine's caches, fast paths or prewarms. The engine then takes the older path that the cache replaced. They exist for A/B runs, which measure a cache's cost or check that it changes nothing, and for bisecting a rendering or physics difference. Every one is on by default, and a normal run sets none of them. The run inputs a script sets (input scripts, screenshots, traces, state hashes) are in [run-harness.md](run-harness.md).
+Some environment variables turn off one of the engine's caches, fast paths or prewarms. The engine then takes the older path that the cache replaced. They exist for A/B runs, which measure a cache's cost or check that it changes nothing, and for bisecting a rendering or physics difference. Switches default to on unless noted, and a normal run sets none of them. The run inputs a script sets (input scripts, screenshots, traces, state hashes) are in [run-harness.md](run-harness.md).
 
 Every switch on this page is read by one helper, `env_switch` in `runtime/core/env_switch.h`, with one rule:
 
-- unset, or set to an empty value: the switch's default (on for every cache and fast path below);
+- unset, or set to an empty value: the switch's default;
 - `0`, `off`, `false` or `no`, in any case: off;
 - anything else (`1`, `on`, `yes`, ...): on.
 
@@ -20,6 +20,7 @@ Some switches also have a test hook (`set_..._for_test`) that overrides the envi
 | `RADICAL_DRAW_PLAN` | once | Material draws without overridden properties stop using the per-material pass draw plan (`execute_pass_draw_plan`). They bind every pass through the general path (`draw_pass_resolved`). | `runtime/render/pass_binding.cpp:1922` |
 | `RADICAL_FRUSTUM_CULL` | once | Cameras stop culling renderers against their frustum (`Frustum{}`), and every renderer on a visible layer is collected. | `runtime/render/scene_collect.cpp:45` |
 | `RADICAL_LIGHT_SCISSOR` | once (test hook) | ForwardAdd point and spot light passes stop clipping to the light's projected screen-space scissor rect and draw across the full viewport. | `runtime/render/lighting.cpp` (`light_scissor_enabled`) |
+| `RADICAL_SPRITE_SPOT_SCISSOR` | once (test hook) | **Off by default, Vita only.** With `RADICAL_LIGHT_SCISSOR` enabled, set this to `1` to clip additive RGB to the spotlight on large, planar, unbatched built-in `Sprites/Diffuse` sprites. Each pass that writes alpha still adds the tinted texture alpha across the original footprint. A successfully patched precompiled alpha fragment allows clips below 60% of the visible sprite area. If the entry is missing, invalid or fails to patch, clips below 50% replay the base fragment and wider draws stay unsplit. No runtime compilation is attempted for the replay. RGB-only passes keep the 50% limit and skip the replay. | `runtime/render/lighting.cpp` (`sprite_spot_scissor_enabled`) |
 | `RADICAL_SPRITE_ONEPASS_LIGHTS` | once (test hook) | Default on on PS Vita, off on PC. For any ForwardBase material whose `VERTEXLIGHT_ON` vertex variant reads `unity_4LightPosX0`, evaluates up to 4 vertex lights in ForwardBase — non-cookie point and cone-weighted spot lights on small renderers, plus wide room-spanning point lights whose renderers fit well inside range — folding overflow into SH and enabling dynamic batching of consecutive `Sprites/Diffuse` sprites sharing the same light set, while keeping localized lights on large quads and custom-cookie lights in scissored ForwardAdd. Turning it off falls back to standard multi-pass ForwardAdd draws. | `runtime/render/lighting.cpp` (`sprite_onepass_lights_enabled`) |
 | `RADICAL_CULL_CACHE` | once | The scene collector and the mask pass stop using the per-layer active-renderer indices and their culling-mask early-outs (`use_fast`). They collect from the class-wide renderer lists, refreshed every frame. This also turns off the static sprite batch cache and scan prefetching, which only run on the cached path. | `runtime/render/sprite.cpp:508` |
 | `RADICAL_CULL_PREFETCH` | once | The cull and batching scans stop prefetching the next renderers' data. | `runtime/render/scene_collect.cpp:803` |

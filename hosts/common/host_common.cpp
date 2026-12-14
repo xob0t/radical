@@ -184,7 +184,7 @@ bool absolutize_env(const Platform& os, const char* name, const char* prefix = "
 
 // Exports every Vita Cg -> GXP compile job needed by the game's serialized shaders (all variants of every
 // shader that matches a built-in or game Cg program, all vertex/fragment cross-variant pair alternates, plus
-// GXM's two internal clear programs) without loading GameAssembly or creating a GPU device.
+// GXM's internal programs) without loading GameAssembly or creating a GPU device.
 int export_cg_jobs(const std::string& out_dir, const Platform& os) {
     os.make_dirs(out_dir);
     serialize::AssetDatabase& db = assets::db();
@@ -257,6 +257,10 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                                             const std::vector<std::string>& extra = {}) {
                         if (!cg) return;
                         had_cg = true;
+                        if (cg->sprite_spot_scissor && !cg->game && cg->pass == 0) {
+                            const auto& replay = gfx::gxm::sprite_alpha_job();
+                            jobs.try_emplace(replay.key, replay);
+                        }
                         const bool vert = v.key.stage == gfx::Stage::Vertex;
                         const std::vector<std::string> defs = render::cg_defines(v.key, v.layout, extra);
                         std::string label = sd->name + " pass " + std::to_string(pi) + (vert ? " vs" : " fs");
