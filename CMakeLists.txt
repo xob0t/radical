@@ -803,6 +803,11 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     add_test(NAME vita_timed_waits COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_timed_waits_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME vita_sync_primitives COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/core/vita_sync_primitives_test.py ${CMAKE_SOURCE_DIR})
     add_test(NAME gate_tool COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/gate_test.py ${CMAKE_SOURCE_DIR})
+    if(WIN32)
+      add_test(NAME host_refusal COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/tools/host_refusal_test.py
+               $<TARGET_FILE:radical>)
+      set_tests_properties(host_refusal PROPERTIES LABELS contract)
+    endif()
     add_test(NAME scene_cuts_tool COMMAND ${RADICAL_TEST_PYTHON} -I -B ${CMAKE_SOURCE_DIR}/tools/scene-cuts/tests/test_scene_cuts.py)
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)
