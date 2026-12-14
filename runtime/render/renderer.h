@@ -349,9 +349,12 @@ struct CachedDrawBinding {
     bool valid = false;
 
     bool reads_camera_params = false;
+    bool reads_world_or_view = false;
+    bool reads_mvp = false;
     Matrix4 world = Matrix4::identity();
     Matrix4 view = Matrix4::identity();
     Matrix4 proj = Matrix4::identity();
+    Matrix4 mvp = Matrix4::identity();
     int target_w = 0;
     int target_h = 0;
     const Camera* camera = nullptr;
@@ -378,6 +381,8 @@ struct CachedDrawBinding {
     void clear() {
         valid = false;
         reads_camera_params = false;
+        reads_world_or_view = false;
+        reads_mvp = false;
         tex_state_gen = 0;
         dev = nullptr;
         mat = nullptr;
@@ -411,15 +416,24 @@ bool submit_draw_call_cached(CachedDrawBinding& binding, Material* material, con
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
                              bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated = false,
                              bool env_unchanged = false);
-// Snapshots and compares the current GL view/projection matrices and render target dimensions.
+// Snapshots and compares the current GL view/projection matrices, target dimensions, and MVP product.
 struct RenderEnvKey {
     Matrix4 view = Matrix4::identity();
     Matrix4 proj = Matrix4::identity();
+    Matrix4 mvp = Matrix4::identity();
     int target_w = 0;
     int target_h = 0;
+    bool into_texture = false;
     bool valid = false;
+    bool mvp_valid = false;
+};
+struct RenderEnvDelta {
+    bool full_same = false;      // view, proj, target_w/h, into_texture, and world all bit-identical
+    bool mvp_proj_same = false;  // proj, target_w/h, into_texture, and (cam.vp * world) all bit-identical
 };
 bool check_and_update_render_env_key(RenderEnvKey& key);
+RenderEnvDelta check_and_update_render_env_key(RenderEnvKey& key, Matrix4& last_world, bool& last_world_valid,
+                                               const Matrix4& world);
 // Uploads raw bytes into the transient vertex or index ring buffer (16-byte aligned).
 bool upload_transient_bytes(gfx::BufferKind kind, const void* data, size_t bytes,
                             gfx::Buffer*& out_buf, uint32_t& out_offset);

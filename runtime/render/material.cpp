@@ -115,6 +115,23 @@ int32_t Material::compute_crc() const {
     return cached_crc_;
 }
 
+bool materials_draw_equivalent(const Material* a, const Material* b) {
+    if (!a || !b || a->is_destroyed() || b->is_destroyed()) return false;
+    if (a == b) return true;
+    if (a->shader != b->shader || a->render_queue != b->render_queue) return false;
+    if (a->keywords.size() != b->keywords.size()) return false;
+    const auto& pa = a->props.all();
+    const auto& pb = b->props.all();
+    if (pa.size() != pb.size()) return false;
+    // Fast O(1) cached property-sheet digest rejection; never used to prove equality alone.
+    if (a->compute_crc() != b->compute_crc()) return false;
+    if (a->keywords != b->keywords) return false;
+    for (size_t i = 0, n = pa.size(); i < n; ++i) {
+        if (pa[i].first != pb[i].first || !pa[i].second.bit_equals(pb[i].second)) return false;
+    }
+    return true;
+}
+
 namespace {
 
 std::vector<Shader*>& loaded_shaders() {

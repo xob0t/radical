@@ -707,6 +707,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
   # Canvas dirty-skip, SkippedRenderer classification, camera-move cache hits, and invalidation.
   radical_add_test(canvas_dirty_skip SOURCES tests/render/canvas_dirty_skip_test.cpp RUNTIME BUILD_DIR)
+  # UI/Canvas CPU fast paths: RectTransform no-op setters, prepare_canvases pass skipping, MVP invariance, sparse xforms.
+  radical_add_test(ui_canvas_fastpath SOURCES tests/render/ui_canvas_fastpath_test.cpp RUNTIME BUILD_DIR)
   # Camera lens icalls (clip planes, physical properties, lens shift) and the projection.
   radical_add_test(camera_lens SOURCES tests/render/camera_lens_test.cpp RUNTIME BUILD_DIR)
   # SystemInfo capability icalls, Camera.depthTextureMode, and scoped _CameraDepthTexture lifecycle.
@@ -752,6 +754,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(deep_transform SOURCES tests/render/deep_transform_test.cpp RUNTIME BUILD_DIR)
   # Transform.LookAt (bindings/core.cpp).
   radical_add_test(transform_look_at SOURCES tests/core/transform_look_at_test.cpp RUNTIME BUILD_DIR)
+  # Hot-path core icalls: GetComponentsForListInternal, Transform::Find, wrapper table chunks.
+  radical_add_test(core_hotpath SOURCES tests/core/core_hotpath_test.cpp RUNTIME BUILD_DIR)
   # LineRenderer's strip and icalls (render/line.h).
   radical_add_test(line_renderer TARGET radical_line_test SOURCES tests/render/line_test.cpp RUNTIME BUILD_DIR)
   # Mesh assets from a synthetic serialized mesh (render/mesh_decode.h).
@@ -761,6 +765,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
 radical_add_test(scene_prewarm SOURCES tests/render/scene_prewarm_test.cpp RUNTIME BUILD_DIR)
 radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(sprite_tiled SOURCES tests/render/sprite_tiled_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
   radical_add_test(texture_subst SOURCES tests/render/texture_subst_test.cpp RUNTIME BUILD_DIR)
   # Lazy Texture2D pixel load from a scene file after load_scene() releases its object table (#289).
