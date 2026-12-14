@@ -500,12 +500,12 @@ void test_mvp_dxbc_and_flags(TestDevice& dev) {
         // (e.g. `mov o1, cb2[r3.x]` reading a flipped lane through dynamic indexing).
         auto rel_cb = [](uint32_t slot, uint32_t idx_reg, uint8_t idx_lane) {
             std::vector<uint32_t> op;
-            // 2D operand (CB), type=8 (kConstBuf), rep0=0 (imm32 slot), rep1=2 (relative index -> temp).
-            uint32_t tok = 2u | (2u << 2) | (0xE4u << 4) | (8u << 12) | (2u << 20) | (0u << 22) | (2u << 25);
+            // 2D operand (CB), type=8 (kConstBuf), sel=1 (swizzle 0xE4), rep0=0 (imm32 slot), rep1=2 (relative).
+            uint32_t tok = 2u | (1u << 2) | (0xE4u << 4) | (8u << 12) | (2u << 20) | (0u << 22) | (2u << 25);
             op.push_back(tok);
             op.push_back(slot);
-            // Relative index sub-operand: 1D temp r[idx_reg].(idx_lane)
-            uint32_t sub = 2u | (1u << 2) | (uint32_t(idx_lane) << 4) | (0u << 12) | (1u << 20) | (0u << 22);
+            // Relative index sub-operand: 1D temp r[idx_reg].(idx_lane) (sel=2 scalar select)
+            uint32_t sub = 2u | (2u << 2) | (uint32_t(idx_lane) << 4) | (0u << 12) | (1u << 20) | (0u << 22);
             op.push_back(sub);
             op.push_back(idx_reg);
             return op;
