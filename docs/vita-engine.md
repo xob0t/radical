@@ -121,6 +121,49 @@ Shipped PC games carry D3D11 DXBC, so every PS Vita pass runs Cg compiled to GXP
 
 Per-game probe runs, screenshots, shader timings, and memory plans live in each game port repository's `docs/` (for example, `t2d-radical/docs/` and `rubinite-radical/docs/`).
 
+## Unity 2018 and Radical CPU benchmark
+
+On one PS Vita (2026-12-14), running 2,000 `Update` callbacks and updating 1,536 transforms took **7.47 ms on Radical
+and 11.24 ms on Unity 2018** at the median. In that combined workload, Radical spent 50.0% less time in the callbacks
+and 23.6% more in the transform loop. Together the two operations took **33.6% less time**.
+
+The benchmark built a blank scene with a black camera and created the objects at runtime. It ran each workload alone,
+then both in the same frame.
+
+- **Callbacks.** Each of 2,000 components ran 96 xorshift steps per `Update`. The timer spanned the first callback's
+  entry through the last callback's checksum, including dispatch between calls.
+- **Transforms.** In `LateUpdate`, the script wrote `localPosition` and immediately read world `position` on each
+  of 1,536 children under 48 parents. The timer included the world-coordinate checksum.
+
+Times in milliseconds. The combined total adds the two timers **per sample** before taking percentiles.
+
+| Workload | Timer | Player | Median | p95 | p99 | Max |
+|---|---|---|---:|---:|---:|---:|
+| Combined | Total | Unity 2018 | 11.2365 | 11.420 | 11.579 | 11.850 |
+| Combined | Total | Radical | 7.4660 | 8.363 | 8.712 | 8.887 |
+| Combined | Callbacks | Unity 2018 | 8.7300 | 8.907 | 8.993 | 9.225 |
+| Combined | Callbacks | Radical | 4.3665 | 4.774 | 4.985 | 5.181 |
+| Combined | Transforms | Unity 2018 | 2.4870 | 2.602 | 2.688 | 2.775 |
+| Combined | Transforms | Radical | 3.0730 | 3.573 | 3.772 | 3.941 |
+| Callbacks alone | Callbacks | Unity 2018 | 8.6350 | 8.797 | 8.834 | 9.204 |
+| Callbacks alone | Callbacks | Radical | 4.3350 | 4.540 | 4.895 | 5.195 |
+| Transforms alone | Transforms | Unity 2018 | 2.3780 | 2.521 | 2.585 | 2.636 |
+| Transforms alone | Transforms | Radical | 3.0480 | 3.285 | 3.595 | 4.168 |
+
+**Setup.** A was Unity 2018.2.19f1's Vita IL2CPP player. B was Radical `894bb8af` running Unity 6000.3.23f1 Mono
+assemblies compiled by dn2cpp. The scripts differed only in the output path. Runs followed A B B A at 333 MHz CPU
+and 222 MHz bus. The reported stopwatch frequencies were 10 MHz for A and 1 MHz for B.
+
+Each run had four phases (idle, callbacks, transforms, combined), each with 90 warmup frames and 360 measured frames.
+All 5,760 samples matched an independent model of the callback count, random state checksum and world-coordinate sum.
+Each row pools 720 samples from two runs, with nearest-rank percentiles and no trimming. The combined medians for
+the individual runs were 11.239 and 11.2305 ms on Unity, 7.537 and 7.389 ms on Radical.
+
+**Frame pacing.** Both players requested 60 fps with `vSyncCount = 0`. Unity used its native display loop and Radical
+used the screen-off black buffer. Even at idle the median interval between successive ends of `LateUpdate` was
+3.236 ms on Unity and 16.668 ms on Radical. The table excludes display waits and the rest of the frame.
+These timings cannot predict gameplay fps or isolate the compiler's contribution.
+
 ## Where a sprite's CPU time goes on the console
 
 Measured 2026-12-11 on a real console in Rubinite's `EyesTreeLevel`, the fight whose rendering costs the most CPU (`RubFightBench`, `RADICAL_FIXED_DT=50`, VPK with `--precompile-shaders`, 0 shaders compiled at run time). Window f300–950, `RADICAL_PROFILE=1 RADICAL_PROFILE_ICALLS=0`, with temporary counters inside `render_camera_scene_components` (`runtime/render/sprite.cpp`). In bench #5's profile (port `docs/vita.md`), `scene_sprites` and `cull_and_sort` together cost 4.1 ms a frame.

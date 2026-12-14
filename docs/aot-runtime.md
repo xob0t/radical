@@ -2,6 +2,8 @@
 
 `dn2cpp` is Radical's only PS Vita AOT backend (it replaced the retired Unity `il2cpp` + `libil2cpp` Vita track; `build.py --arch armv7` refuses `--backend il2cpp`) and also builds `GameAssembly.dll` for Windows x64 and [`GameAssembly.so` for Linux x64](linux.md) (`--arch linux-x64`). It is an open-source MIT replacement for Unity's proprietary `il2cpp.exe`, `libil2cpp`, and `UnityLinker.exe`, built on [`takuma-komatsu/dn2cpp`](https://github.com/takuma-komatsu/dn2cpp) (MIT) and upstream MIT Boehm GC (`bdwgc 8.2.8`) with a dedicated Radical backend (`tools/dn2cpp-radical/`), C ABI bridge (`runtime/dn2cpp/`), and PS Vita PAL + CMake module (`runtime/dn2cpp/dn2cpp_pal_vita.cpp`, `dn2cpp_vita.cmake`).
 
+The [Vita CPU benchmark](vita-engine.md#unity-2018-and-radical-cpu-benchmark) compares scripted `Update` callbacks and transform reads and writes on the same handheld under Unity 2018 IL2CPP and Radical with dn2cpp.
+
 ## Architecture
 
 ### 1. Radical Engine Hooks
