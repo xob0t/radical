@@ -3743,15 +3743,46 @@ bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* mater
 
 bool check_and_update_render_env_key(RenderEnvKey& key) {
     if (key.valid && key.target_w == g_target_w && key.target_h == g_target_h &&
-        mat4_bits_equal(key.view, g_gl.view) && mat4_bits_equal(key.proj, g_gl.proj)) {
+        key.into_texture == g_target_is_texture && mat4_bits_equal(key.view, g_gl.view) &&
+        mat4_bits_equal(key.proj, g_gl.proj)) {
         return true;
     }
     key.view = g_gl.view;
     key.proj = g_gl.proj;
     key.target_w = g_target_w;
     key.target_h = g_target_h;
+    key.into_texture = g_target_is_texture;
     key.valid = true;
+    key.mvp_valid = false;
     return false;
+}
+
+RenderEnvDelta check_and_update_render_env_key(RenderEnvKey& key, Matrix4& last_world, bool& last_world_valid,
+                                               const Matrix4& world) {
+    RenderEnvDelta out{};
+    const bool proj_target_same = key.valid && key.target_w == g_target_w && key.target_h == g_target_h &&
+                                  key.into_texture == g_target_is_texture && mat4_bits_equal(key.proj, g_gl.proj);
+    if (proj_target_same && mat4_bits_equal(key.view, g_gl.view) && last_world_valid &&
+        mat4_bits_equal(last_world, world)) {
+        out.full_same = true;
+        out.mvp_proj_same = true;
+        return out;
+    }
+    const Matrix4 cur_mvp = current_cam_env().vp * world;
+    if (proj_target_same && key.mvp_valid && mat4_bits_equal(key.mvp, cur_mvp)) {
+        out.mvp_proj_same = true;
+    }
+    key.view = g_gl.view;
+    key.proj = g_gl.proj;
+    key.mvp = cur_mvp;
+    key.target_w = g_target_w;
+    key.target_h = g_target_h;
+    key.into_texture = g_target_is_texture;
+    key.valid = true;
+    key.mvp_valid = true;
+    last_world = world;
+    last_world_valid = true;
+    return out;
 }
 
 bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const PropertySheet* override_props,
@@ -3766,44 +3797,83 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     const bool ready = prevalidated ? true : cached_draw_binding_ready(b, material, extra_keywords, camera_pass_only);
     if (ready) {
         if (!b.env_params.empty() && !(env_unchanged && !b.reads_camera_params)) {
-            bool need_env_update = false;
-            if (b.target_w != g_target_w || b.target_h != g_target_h ||
-                !mat4_bits_equal(b.world, world) || !mat4_bits_equal(b.view, g_gl.view) ||
-                !mat4_bits_equal(b.proj, g_gl.proj)) {
-                need_env_update = true;
-            } else if (b.reads_camera_params) {
-                const Camera* cam = g_current;
-                const float cn = cam ? cam->near_clip : 0.3f;
-                const float cf = cam ? cam->far_clip : 1000.0f;
-                const float co = cam ? cam->orthographic_size : 1.0f;
-                const bool cor = cam ? cam->orthographic : false;
-                if (b.camera != cam || b.cam_near != cn || b.cam_far != cf || b.cam_ortho_size != co ||
-                    b.cam_ortho != cor) {
-                    need_env_update = true;
-                }
+            const bool target_changed = (b.target_w != g_target_w || b.target_h != g_target_h);
+            const bool proj_changed = !mat4_bits_equal(b.proj, g_gl.proj);
+            const bool world_changed = !mat4_bits_equal(b.world, world);
+            const bool view_changed = !mat4_bits_equal(b.view, g_gl.view);
+            const Camera* cam = g_current;
+            const float cn = cam ? cam->near_clip : 0.3f;
+            const float cf = cam ? cam->far_clip : 1000.0f;
+            const float co = cam ? cam->orthographic_size : 1.0f;
+            const bool cor = cam ? cam->orthographic : false;
+            bool cam_params_changed = false;
+            if (b.reads_camera_params) {
+                cam_params_changed = (b.camera != cam || b.cam_near != cn || b.cam_far != cf ||
+                                      b.cam_ortho_size != co || b.cam_ortho != cor);
             }
+            bool mvp_changed = false;
+            Matrix4 cur_mvp;
+            if (b.reads_mvp && (world_changed || view_changed || proj_changed)) {
+                cur_mvp = current_cam_env().vp * world;
+                mvp_changed = !mat4_bits_equal(b.mvp, cur_mvp);
+            }
+            const bool need_env_update = target_changed || proj_changed || cam_params_changed || mvp_changed ||
+                                         (b.reads_world_or_view && (world_changed || view_changed));
             if (need_env_update) {
-                DrawEnv env = make_env(world);
+                const DrawEnv env = make_env(world);
+                uint64_t dirty_cb_mask = 0;
+                bool dirty_cb_overflow = false;
                 for (const auto& ep : b.env_params) {
+                    bool param_dirty = false;
+                    switch (ep.kind) {
+                        case Builtins::ObjectToWorld:
+                        case Builtins::WorldToObject: param_dirty = world_changed; break;
+                        case Builtins::MatrixV:
+                        case Builtins::MatrixInvV: param_dirty = view_changed; break;
+                        case Builtins::MatrixVP: param_dirty = view_changed || proj_changed; break;
+                        case Builtins::MatrixMV: param_dirty = world_changed || view_changed; break;
+                        case Builtins::MatrixMVP: param_dirty = mvp_changed; break;
+                        case Builtins::MatrixP:
+                        case Builtins::CameraProjection:
+                        case Builtins::CameraInvProjection: param_dirty = proj_changed; break;
+                        case Builtins::ScreenParams: param_dirty = target_changed; break;
+                        case Builtins::ProjectionParams:
+                        case Builtins::ZBufferParams:
+                        case Builtins::OrthoParams: param_dirty = cam_params_changed || target_changed; break;
+                        default: param_dirty = true; break;
+                    }
+                    if (!param_dirty) continue;
                     auto& cb = b.cbs[ep.cb_index];
                     const CBParam& cp = *ep.param;
                     if (cp.offset < 0 || size_t(cp.offset) >= cb.bytes.size()) continue;
-                    float v[16] = {};
-                    if (builtin_value(cp.prop, env, v)) {
-                        pack_param(cp, v, 1, cb.bytes.data() + cp.offset, cb.bytes.size() - size_t(cp.offset));
-                        cb.version = next_cb_version();
+                    if (ep.kind == Builtins::MatrixMVP) {
+                        write_fast_mat(cp, cur_mvp.m, cb.bytes.data(), cb.bytes.size());
+                    } else {
+                        write_builtin_param(ep.kind, cp, world, *env.cam, cb.bytes.data(), cb.bytes.size());
+                    }
+                    if (ep.cb_index < 64) dirty_cb_mask |= (uint64_t(1) << ep.cb_index);
+                    else dirty_cb_overflow = true;
+                }
+                if (dirty_cb_overflow) {
+                    for (auto& cb : b.cbs) cb.version = next_cb_version();
+                } else {
+                    while (dirty_cb_mask != 0) {
+                        const unsigned idx = unsigned(__builtin_ctzll(dirty_cb_mask));
+                        b.cbs[idx].version = next_cb_version();
+                        dirty_cb_mask &= dirty_cb_mask - 1;
                     }
                 }
                 b.world = world;
                 b.view = g_gl.view;
                 b.proj = g_gl.proj;
+                if (b.reads_mvp && (world_changed || view_changed || proj_changed)) b.mvp = cur_mvp;
                 b.target_w = g_target_w;
                 b.target_h = g_target_h;
-                b.camera = g_current;
-                b.cam_near = g_current ? g_current->near_clip : 0.3f;
-                b.cam_far = g_current ? g_current->far_clip : 1000.0f;
-                b.cam_ortho_size = g_current ? g_current->orthographic_size : 1.0f;
-                b.cam_ortho = g_current ? g_current->orthographic : false;
+                b.camera = cam;
+                b.cam_near = cn;
+                b.cam_far = cf;
+                b.cam_ortho_size = co;
+                b.cam_ortho = cor;
             }
         }
         if (!b.time_params.empty()) {
@@ -3928,6 +3998,12 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                         if (kind == Builtins::ProjectionParams || kind == Builtins::ZBufferParams ||
                             kind == Builtins::OrthoParams) {
                             b.reads_camera_params = true;
+                        } else if (kind == Builtins::MatrixMVP) {
+                            b.reads_mvp = true;
+                        } else if (kind == Builtins::ObjectToWorld || kind == Builtins::WorldToObject ||
+                                   kind == Builtins::MatrixVP || kind == Builtins::MatrixV ||
+                                   kind == Builtins::MatrixInvV || kind == Builtins::MatrixMV) {
+                            b.reads_world_or_view = true;
                         }
                     }
                 } else if (kind == Builtins::None) {
@@ -4004,6 +4080,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     b.world = world;
     b.view = g_gl.view;
     b.proj = g_gl.proj;
+    if (b.reads_mvp) b.mvp = env.cam->vp * world;
     b.target_w = g_target_w;
     b.target_h = g_target_h;
     b.camera = g_current;

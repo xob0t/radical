@@ -1604,6 +1604,9 @@ void GameObject::add_component(Component* c, bool refresh_active) {
         if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
     }
     if (Transform* tr = transform()) tr->bump_subtree_structure();
+    if (c->class_id == ClassID::Canvas || c->class_id == ClassID::Camera || c->class_id == ClassID::RectTransform) {
+        bump_canvas_drive_generation();
+    }
     if (c->class_id == ClassID::Canvas) {
         if ((activity_observer_mask_ & kObserverUi) || (old_go && old_go->has_activity_observer(kObserverUi)))
             notify_ui_structure_changed();
@@ -1841,6 +1844,7 @@ void RectTransform::set_local_position(const Vector3& lp) {
 static std::atomic<uint64_t> g_transform_change_gen{1};
 static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
+static std::atomic<uint64_t> g_canvas_drive_gen{1};
 static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
 
 uint64_t anim_write_epoch(AnimWriteDomain d) noexcept {
@@ -1893,6 +1897,12 @@ uint64_t transform_reparent_generation() noexcept {
 
 uint64_t bump_transform_reparent_generation() noexcept {
     return g_transform_reparent_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+uint64_t canvas_drive_generation() noexcept { return g_canvas_drive_gen.load(std::memory_order_acquire); }
+
+uint64_t bump_canvas_drive_generation() noexcept {
+    return g_canvas_drive_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};

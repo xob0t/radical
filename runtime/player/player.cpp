@@ -2091,6 +2091,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             go->components[0] = rt;
             old->game_object = nullptr;
             rt->bump_subtree_structure();
+            bump_canvas_drive_generation();
             if (go->has_activity_observer(GameObject::kObserverUi) ||
                 (rt->parent && rt->parent->game_object &&
                  rt->parent->game_object->has_activity_observer(GameObject::kObserverUi))) {
@@ -2104,6 +2105,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->game_object = go;
             go->components.insert(go->components.begin(), rt);
             rt->bump_subtree_structure();
+            bump_canvas_drive_generation();
             go->refresh_active_in_hierarchy(true);
         }
         return rt;
