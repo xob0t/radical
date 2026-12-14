@@ -663,6 +663,7 @@ Object::Object(ClassID id, DeferRegister)
       has_asset_origin(false),
       anim_bound(false),
       anim_shared(false),
+      ui_transform_watched(false),
       deferred_register_(true) {}
 
 Object::Object(ClassID id)
@@ -674,6 +675,7 @@ Object::Object(ClassID id)
       has_asset_origin(false),
       anim_bound(false),
       anim_shared(false),
+      ui_transform_watched(false),
       deferred_register_(false) {
     register_object();
 }
@@ -1140,9 +1142,24 @@ void notify_persistent_asset_changed(Object* o) {
 
 namespace {
 std::atomic<UiStructureHook> g_ui_structure_hook{nullptr};
+std::atomic<UiTransformHook> g_ui_transform_hook{nullptr};
+std::atomic<uint64_t> g_ui_transform_gen{1};
 }
 
 void set_ui_structure_hook(UiStructureHook hook) { g_ui_structure_hook.store(hook, std::memory_order_release); }
+
+void set_ui_transform_hook(UiTransformHook hook) { g_ui_transform_hook.store(hook, std::memory_order_release); }
+
+uint64_t ui_transform_change_generation() noexcept { return g_ui_transform_gen.load(std::memory_order_acquire); }
+
+void notify_ui_transform_changed(Transform* t) noexcept {
+    if (t) {
+        if (UiTransformHook hook = g_ui_transform_hook.load(std::memory_order_acquire)) {
+            if (hook(t)) return;
+        }
+    }
+    g_ui_transform_gen.fetch_add(1, std::memory_order_acq_rel);
+}
 
 uint64_t ui_structure_generation() { return g_ui_structure_gen.load(std::memory_order_acquire); }
 
