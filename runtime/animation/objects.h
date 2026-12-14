@@ -2,7 +2,9 @@
 // Animator. Their data and playing state are animation/data.h's and animation/animator.cpp's.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -48,8 +50,97 @@ public:
     mutable std::shared_ptr<anim::CompiledControllerBindings> binding_plan;
 
     // For AnimatorOverrideController (ClassID 221):
+    // Versioned override list so O(1) version checks replace O(N) vector comparisons whenever
+    // AnimatorOverrideController clips are mutated (through icalls, asset load, retire detach, or direct edits).
+    class OverrideList {
+    public:
+        using Value = std::pair<AnimationClip*, AnimationClip*>;
+        using Vec = std::vector<Value>;
+
+        OverrideList() = default;
+        OverrideList& operator=(std::initializer_list<Value> il) {
+            vec_.assign(il);
+            ++version_;
+            return *this;
+        }
+        OverrideList& operator=(const Vec& v) {
+            vec_ = v;
+            ++version_;
+            return *this;
+        }
+        OverrideList& operator=(Vec&& v) {
+            vec_ = std::move(v);
+            ++version_;
+            return *this;
+        }
+        OverrideList& operator=(const OverrideList& o) {
+            if (this != &o) {
+                vec_ = o.vec_;
+                ++version_;
+            }
+            return *this;
+        }
+
+        uint64_t version() const noexcept { return version_; }
+        void bump_version() noexcept { ++version_; }
+
+        bool empty() const noexcept { return vec_.empty(); }
+        size_t size() const noexcept { return vec_.size(); }
+        size_t capacity() const noexcept { return vec_.capacity(); }
+        void reserve(size_t n) { vec_.reserve(n); }
+
+        const Value& operator[](size_t i) const { return vec_[i]; }
+        Vec::const_iterator begin() const noexcept { return vec_.begin(); }
+        Vec::const_iterator end() const noexcept { return vec_.end(); }
+        Vec::const_iterator cbegin() const noexcept { return vec_.cbegin(); }
+        Vec::const_iterator cend() const noexcept { return vec_.cend(); }
+        const Vec& vec() const noexcept { return vec_; }
+
+        void push_back(const Value& v) {
+            vec_.push_back(v);
+            ++version_;
+        }
+        void push_back(Value&& v) {
+            vec_.push_back(std::move(v));
+            ++version_;
+        }
+        template <class... Args>
+        void emplace_back(Args&&... args) {
+            vec_.emplace_back(std::forward<Args>(args)...);
+            ++version_;
+        }
+        void clear() {
+            if (!vec_.empty()) {
+                vec_.clear();
+                ++version_;
+            }
+        }
+        template <class Pred>
+        size_t erase_if(Pred&& pred) {
+            auto it = std::remove_if(vec_.begin(), vec_.end(), std::forward<Pred>(pred));
+            const size_t removed = size_t(vec_.end() - it);
+            if (removed > 0) {
+                vec_.erase(it, vec_.end());
+                ++version_;
+            }
+            return removed;
+        }
+        void set_override(AnimationClip* orig, AnimationClip* repl) {
+            erase_if([orig](const Value& p) { return p.first == orig; });
+            if (repl) push_back({orig, repl});
+        }
+
+        bool operator==(const OverrideList& o) const { return vec_ == o.vec_; }
+        bool operator!=(const OverrideList& o) const { return vec_ != o.vec_; }
+
+    private:
+        Vec vec_;
+        uint64_t version_ = 1;
+    };
+
     RuntimeAnimatorController* base_controller = nullptr;
-    std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+    OverrideList overrides;
+    uint64_t override_version() const noexcept { return overrides.version(); }
 
     // The state machines this controller plays: its own, or its base controller's (override controllers). Null when
     // there are none.

@@ -225,31 +225,32 @@ void collect_leaves(const AnimatorRuntime& rt, const BlendTree& tree, uint32_t n
 
 
 AnimationClip* resolve_clip_fast(const RuntimeAnimatorController* ctrl, AnimatorRuntime* rt, uint32_t clip_index,
-                                 uint64_t flush_epoch) {
+                                 uint64_t asset_epoch) {
     if (!ctrl) return nullptr;
     if (ctrl->data && ctrl->overrides.empty()) {
         if (clip_index >= ctrl->clips.size()) return nullptr;
         AnimationClip* raw = ctrl->clips[clip_index];
         if (!raw) return nullptr;
-        if (rt && flush_epoch != 0) {
+        if (rt) {
+            if (asset_epoch == 0) asset_epoch = anim_asset_retire_epoch();
             if (clip_index < rt->clip_cache.size()) {
                 const auto& ce = rt->clip_cache[clip_index];
-                if (ce.clip == raw && ce.epoch == flush_epoch)
+                if (ce.clip == raw && ce.epoch == asset_epoch)
                     return (!raw->destroyed && !raw->destroying) ? raw : nullptr;
             }
             if (object_from_ptr(reinterpret_cast<intptr_t>(raw))) {
                 if (rt->clip_cache.size() <= clip_index) rt->clip_cache.resize(ctrl->clips.size());
-                rt->clip_cache[clip_index] = {raw, flush_epoch};
+                rt->clip_cache[clip_index] = {raw, asset_epoch};
                 return raw;
             }
             return nullptr;
         }
-    } else if (rt && rt->compiled_plan && ctrl->binding_plan.get() == rt->compiled_plan.get()) {
-        const CompiledControllerBindings* plan = rt->compiled_plan.get();
-        if (plan->is_override && plan->clip_gen == class_generation(ClassID::AnimationClip) &&
-            plan->ctrl_retire_epoch == object_retire_epoch() && plan->chain_sigs.size() == 2 &&
-            plan->chain_sigs[0].ctrl == ctrl && ctrl->base_controller == plan->chain_sigs[1].ctrl &&
-            ctrl->overrides == plan->chain_sigs[0].overrides && plan->owner == ctrl->base_controller &&
+    } else if (const CompiledControllerBindings* plan = ctrl->binding_plan.get()) {
+        if (asset_epoch == 0) asset_epoch = anim_asset_retire_epoch();
+        if (plan->is_override && plan->anim_asset_epoch == asset_epoch && plan->chain_sigs.size() == 2 &&
+            plan->chain_sigs[0].ctrl == ctrl &&
+            ctrl->overrides.version() == plan->chain_sigs[0].override_version &&
+            ctrl->base_controller == plan->chain_sigs[1].ctrl && plan->owner == ctrl->base_controller &&
             plan->owner->overrides.empty() && clip_index < plan->resolved_clips.size() &&
             clip_index < plan->owner->clips.size() &&
             plan->owner->clips[clip_index] == plan->clip_sigs[clip_index].base_raw_clip) {
@@ -259,10 +260,52 @@ AnimationClip* resolve_clip_fast(const RuntimeAnimatorController* ctrl, Animator
     return ctrl->resolve_clip(clip_index);
 }
 
+namespace {
+
+// Main-thread reusable scratch vector for BlendTree leaf collection outside evaluate()
+// (avoids thread_local on MinGW/vitasdk and avoids heap allocation on state_info cache misses).
+struct StateInfoLeavesLease {
+    std::vector<Leaf> local;
+    std::vector<Leaf>& vec;
+    bool leased;
+
+    StateInfoLeavesLease() : vec(acquire(leased, local)) { vec.clear(); }
+    ~StateInfoLeavesLease() {
+        vec.clear();
+        if (leased) main_busy() = false;
+    }
+    StateInfoLeavesLease(const StateInfoLeavesLease&) = delete;
+    StateInfoLeavesLease& operator=(const StateInfoLeavesLease&) = delete;
+
+private:
+    static bool& main_busy() {
+        static bool busy = false;
+        return busy;
+    }
+    static std::vector<Leaf>& main_buf() {
+        static auto* buf = new std::vector<Leaf>();
+        return *buf;
+    }
+    static std::vector<Leaf>& acquire(bool& out_leased, std::vector<Leaf>& fallback) {
+        if (!profile::main_thread_set() || profile::on_main()) {
+            bool& busy = main_busy();
+            if (!busy) {
+                busy = true;
+                out_leased = true;
+                return main_buf();
+            }
+        }
+        out_leased = false;
+        return fallback;
+    }
+};
+
+}  // namespace
+
 // A state's length in seconds at speed 1: its clip's, or the weighted lengths of its blend tree's clips. Clips of
 // length 0 (one pose) count as 1 s, so normalized time still runs.
 float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st, uint32_t motion_set,
-                   bool* loop, uint64_t flush_epoch, std::vector<Leaf>* leaves_scratch,
+                   bool* loop, uint64_t asset_epoch, std::vector<Leaf>* leaves_scratch,
                    AnimatorRuntime* rt_mut) {
     const BlendTree* t = st.tree(motion_set);
     if (!t || t->nodes.empty()) {
@@ -270,7 +313,7 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
         return 1.0f;
     }
     if (t->nodes[0].children.empty()) {
-        AnimationClip* c = a->controller ? resolve_clip_fast(a->controller, rt_mut, t->nodes[0].clip_index, flush_epoch)
+        AnimationClip* c = a->controller ? resolve_clip_fast(a->controller, rt_mut, t->nodes[0].clip_index, asset_epoch)
                                          : nullptr;
         if (loop) *loop = c ? c->loop_time : false;
         return (c && c->length > 1e-6f) ? c->length : 1.0f;
@@ -283,7 +326,7 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
     bool any_loop = false;
     for (const Leaf& l : leaves) {
         AnimationClip* c =
-            a->controller ? resolve_clip_fast(a->controller, rt_mut, l.clip_index, flush_epoch) : nullptr;
+            a->controller ? resolve_clip_fast(a->controller, rt_mut, l.clip_index, asset_epoch) : nullptr;
         if (!c) continue;
         len += l.weight * c->length;
         wsum += l.weight;
@@ -292,6 +335,70 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
     if (loop) *loop = any_loop;
     if (wsum > 0) len /= wsum;
     return len > 1e-6f ? len : 1.0f;
+}
+
+float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
+                          const State& st, uint32_t motion_set, bool* loop, uint64_t asset_epoch,
+                          std::vector<Leaf>* leaves_scratch) {
+    if (asset_epoch == 0) asset_epoch = anim_asset_retire_epoch();
+    const RuntimeAnimatorController* ctrl = a ? a->controller : nullptr;
+    const bool cacheable =
+        slot_idx >= 0 && slot_idx < 2 && layer >= 0 && size_t(layer) < rt.layer_len_cache.size() && ctrl &&
+        ((ctrl->data && ctrl->overrides.empty()) ||
+         (!ctrl->data && ctrl->base_controller && ctrl->base_controller->data &&
+          ctrl->base_controller->overrides.empty()));
+    if (cacheable) {
+        const RuntimeAnimatorController* owner = ctrl->data ? ctrl : ctrl->base_controller;
+        const uint64_t ov_ver = ctrl->overrides.version();
+        AnimatorRuntime::StateLengthCacheEntry& e = rt.layer_len_cache[size_t(layer)].slot[slot_idx];
+        if (e.state == state_idx && e.controller == ctrl && e.base_controller == ctrl->base_controller &&
+            e.override_version == ov_ver && e.asset_epoch == asset_epoch &&
+            (!e.is_blend_tree || e.param_version == rt.param_version)) {
+            if (e.is_blend_tree || e.single_clip_index == 0xffffffffu ||
+                ((e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr) ==
+                 e.single_base_raw_clip)) {
+                if (loop) *loop = e.clip_loop;
+                return e.length;
+            }
+        }
+        const BlendTree* t = st.tree(motion_set);
+        const bool is_bt = t && !t->nodes.empty() && !t->nodes[0].children.empty();
+        bool clip_loop = false;
+        float len = 1.0f;
+        if (is_bt && !leaves_scratch) {
+            StateInfoLeavesLease lease;
+            len = state_length(a, rt, st, motion_set, &clip_loop, asset_epoch, &lease.vec, &rt);
+        } else {
+            len = state_length(a, rt, st, motion_set, &clip_loop, asset_epoch, leaves_scratch, &rt);
+        }
+        e.state = state_idx;
+        e.controller = ctrl;
+        e.base_controller = ctrl->base_controller;
+        e.override_version = ov_ver;
+        e.asset_epoch = asset_epoch;
+        e.param_version = rt.param_version;
+        e.length = len;
+        e.clip_loop = clip_loop;
+        e.is_blend_tree = is_bt;
+        if (!is_bt && t && !t->nodes.empty()) {
+            e.single_clip_index = t->nodes[0].clip_index;
+            e.single_base_raw_clip =
+                e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr;
+        } else {
+            e.single_clip_index = 0xffffffffu;
+            e.single_base_raw_clip = nullptr;
+        }
+        if (loop) *loop = clip_loop;
+        return len;
+    }
+    if (!leaves_scratch) {
+        const BlendTree* t = st.tree(motion_set);
+        if (t && !t->nodes.empty() && !t->nodes[0].children.empty()) {
+            StateInfoLeavesLease lease;
+            return state_length(a, rt, st, motion_set, loop, asset_epoch, &lease.vec, &rt);
+        }
+    }
+    return state_length(a, rt, st, motion_set, loop, asset_epoch, leaves_scratch, &rt);
 }
 
 namespace {
@@ -412,8 +519,8 @@ void drop(MachineRuntime& m, const Playing& p) {
     if (p.state >= 0) m.dropped.push_back(p);
 }
 
-bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
-                     Playing& p, float dt, bool* out_loops = nullptr, uint64_t flush_epoch = 0,
+bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine& sm, int32_t layer, int slot_idx,
+                     uint32_t motion_set, Playing& p, float dt, bool* out_loops = nullptr, uint64_t asset_epoch = 0,
                      std::vector<Leaf>* leaves_scratch = nullptr);
 
 // The source state's step, cut at the fraction `f` (0..1) of it: what it played before the machine left it.
@@ -428,8 +535,8 @@ Playing cut_step(const Playing& p, float f) {
 // step crossed its exit time (`exit_at`), not at the step's end: the rest of the step already counts towards the blend
 // (and plays the destination), so the blend spans exactly the source's [exit time, exit time + duration].
 void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const StateMachine& sm,
-                      const Transition& t, bool any_state, int32_t index, uint32_t motion_set, float dt,
-                      float exit_at, uint64_t flush_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr) {
+                      const Transition& t, bool any_state, int32_t index, int32_t layer, uint32_t motion_set, float dt,
+                      float exit_at, uint64_t asset_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr) {
     const int32_t dest = resolve_destination(rt, sm, t.destination, m.cur.time, 0, true);
     consume_triggers(rt, t.conditions);
     if (dest < 0) {
@@ -443,7 +550,8 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
     if (t.has_exit_time && span != 0.0f) rest = std::clamp((m.cur.time - exit_at) / span, 0.0f, 1.0f);
     Playing next = make_playing(dest, t.offset);
     if (rest > 0) {
-        advance_playing(a, rt, sm, motion_set, next, dt * rest, nullptr, flush_epoch, leaves_scratch);
+        advance_playing(a, rt, sm, layer, t.duration <= 0.0f ? 0 : 1, motion_set, next, dt * rest, nullptr, asset_epoch,
+                        leaves_scratch);
         next.prev = t.offset;  // fresh: its events from the offset on fire
     }
     if (t.duration <= 0.0f) {
@@ -486,8 +594,9 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
     m.user_name = t.user_name_hash;
 }
 
-bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine& sm, uint32_t motion_set,
-                     Playing& p, float dt, bool* out_loops, uint64_t flush_epoch, std::vector<Leaf>* leaves_scratch) {
+bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine& sm, int32_t layer, int slot_idx,
+                     uint32_t motion_set, Playing& p, float dt, bool* out_loops, uint64_t asset_epoch,
+                     std::vector<Leaf>* leaves_scratch) {
     p.prev = p.time;
     const bool hold = p.hold_entry;
     p.hold_entry = false;
@@ -501,8 +610,8 @@ bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine&
         return false;
     }
     bool clip_loop = false;
-    const float len = state_length(a, rt, *st, motion_set, out_loops ? &clip_loop : nullptr, flush_epoch,
-                                   leaves_scratch, &rt);
+    const float len = state_length_cached(a, rt, layer, slot_idx, p.state, *st, motion_set,
+                                          out_loops ? &clip_loop : nullptr, asset_epoch, leaves_scratch);
     if (out_loops) *out_loops = clip_loop || st->loop;
     if (hold) return true;  // a script entry's first step samples the entry time (Playing::hold_entry)
     const float rate = std::fabs(st->speed) * state_speed_multiplier(rt, *st);
@@ -512,7 +621,7 @@ bool advance_playing(const Animator* a, AnimatorRuntime& rt, const StateMachine&
 
 }  // namespace
 
-void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t flush_epoch,
+void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t asset_epoch,
                   std::vector<Leaf>* leaves_scratch) {
     const StateMachine* smp = machine_of(rt, layer);
     MachineRuntime* mp = machine_rt(rt, layer);
@@ -530,10 +639,10 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
     }
     if (m.cur.state < 0) return;
 
-    advance_playing(a, rt, sm, motion_set, m.cur, dt, nullptr, flush_epoch, leaves_scratch);
+    advance_playing(a, rt, sm, layer, 0, motion_set, m.cur, dt, nullptr, asset_epoch, leaves_scratch);
     const float progress_before = m.progress;
     if (m.in_transition) {
-        advance_playing(a, rt, sm, motion_set, m.next, dt, nullptr, flush_epoch, leaves_scratch);
+        advance_playing(a, rt, sm, layer, 1, motion_set, m.next, dt, nullptr, asset_epoch, leaves_scratch);
         if (m.fixed) {
             m.elapsed += std::fabs(dt);
             m.progress = m.duration > 0 ? m.elapsed / m.duration : 1.0f;
@@ -547,11 +656,11 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
         float exit_at = m.cur.time;
         int32_t i = pick_transition(rt, sm, sm.any_state, m.cur, m.cur.state, &exit_at);
         if (i >= 0) {
-            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i, motion_set, dt, exit_at, flush_epoch,
-                             leaves_scratch);
+            begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i, layer, motion_set, dt, exit_at,
+                             asset_epoch, leaves_scratch);
         } else if (st && (i = pick_transition(rt, sm, st->transitions, m.cur, -1, &exit_at)) >= 0) {
-            begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, motion_set, dt, exit_at, flush_epoch,
-                             leaves_scratch);
+            begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, layer, motion_set, dt, exit_at,
+                             asset_epoch, leaves_scratch);
         }
         return;
     }
@@ -590,8 +699,8 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
                     m.next = Playing{};
                     m.in_transition = false;
                 }
-                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i), motion_set, dt, exit_at, flush_epoch,
-                                 leaves_scratch);
+                begin_transition(a, rt, m, sm, list[i], src == kAny, int32_t(i), layer, motion_set, dt, exit_at,
+                                 asset_epoch, leaves_scratch);
                 return;
             }
             if (active && m.ordered) {
