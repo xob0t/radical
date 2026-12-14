@@ -505,6 +505,27 @@ int main() {
             clear_created();
         }
 
+        // A gathered spot shares its cone across renderers, but a change must invalidate that cone.
+        {
+            Light* spot = make_light(Light::Spot, {0, 0, -4}, 12.0f, 2.0f, Light::Auto, 0xffffffffu, 20.0f);
+            begin_camera_lighting();
+            BoxCtx center{{0, 0, 0}, {0.1f, 0.1f, 0.0f}};
+            BoxCtx side{{3, 0, 0}, {0.1f, 0.1f, 0.0f}};
+            LightTarget lt{nullptr, 0, box_bounds, &center};
+            ScopedLightTarget slt(&lt);
+            expect(object_lights(OnePassLightMode::Off).add_count == 1, "narrow spot reaches the center");
+            lt.ctx = &side;
+            expect(!object_lights(OnePassLightMode::Off).add_count, "same narrow spot misses a second renderer");
+            spot->spot_angle = 90.0f;
+            note_light_changed();
+            expect(object_lights(OnePassLightMode::Off).add_count == 1, "widening a spot refreshes its bounds");
+            expect(object_lights(OnePassLightMode::Enabled).vertex_lights, "folding uses the widened cone");
+            spot->spot_angle = 20.0f;
+            begin_camera_lighting();
+            expect(!object_lights(OnePassLightMode::Off).add_count, "the next camera gathers a fresh cone");
+            clear_created();
+        }
+
         // 5. cullingMask & ForceVertex spot in assign.sh on large quad (interior hit, center outside cone).
         {
             // Spotlight at (4, 0, -4) pointing +Z with narrow 20 deg cone: hits right half of large quad at (0,0,0),
