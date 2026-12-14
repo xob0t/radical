@@ -106,6 +106,7 @@ struct FakeCollision2D {
     int32_t m_Enabled = 0;
     int32_t m_ContactCount = 0;
     Il2CppArray* m_ReusedContacts = nullptr;
+    Il2CppArray* m_LegacyContacts = nullptr;
 };
 
 struct FakeArrayHeader {
@@ -232,6 +233,7 @@ void install_fake_il2cpp() {
     add_field(g_ue_collision2d, "m_Enabled", offsetof(FakeCollision2D, m_Enabled));
     add_field(g_ue_collision2d, "m_ContactCount", offsetof(FakeCollision2D, m_ContactCount));
     add_field(g_ue_collision2d, "m_ReusedContacts", offsetof(FakeCollision2D, m_ReusedContacts));
+    add_field(g_ue_collision2d, "m_LegacyContacts", offsetof(FakeCollision2D, m_LegacyContacts));
 
     register_class(g_ue_contact_point2d, "UnityEngine", "ContactPoint2D", "UnityEngine.Physics2DModule.dll",
                    &g_sys_object, int32_t(sizeof(FakeContactPoint2D)), int32_t(sizeof(FakeContactPoint2D)));
@@ -1221,6 +1223,337 @@ void test_single_walk_and_zero_alloc_queries() {
     for (GameObject* go : gos) destroy_go(go);
 }
 
+void test_review_regressions() {
+    // R1: Reused Collision2D clears m_LegacyContacts on every reuse.
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0, 0};
+        settings().reuse_collision_callbacks = true;
+
+        static int calls = 0;
+        static FakeCollision2D* first_ptr = nullptr;
+        static bool second_legacy_cleared = false;
+        static bool second_same_obj = false;
+        static Il2CppArray* dummy_legacy =
+            il2cpp::il2cpp_array_new(as_il2cpp(&g_ue_contact_point2d), 1);
+        calls = 0;
+        first_ptr = nullptr;
+        second_legacy_cleared = false;
+        second_same_obj = false;
+
+        static FakeClass cls_legacy;
+        if (cls_legacy.methods.empty()) {
+            register_class(cls_legacy, "Game", "LegacyContactScript", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_legacy, "OnCollisionEnter2D", {&g_type_collision2d}, nullptr,
+                       [](void*, void** args) -> Il2CppObject* {
+                           auto* c = reinterpret_cast<FakeCollision2D*>(args[0]);
+                           calls++;
+                           if (calls == 1) {
+                               first_ptr = c;
+                               // Simulate Unity's Collision2D.contacts lazily caching m_LegacyContacts.
+                               c->m_LegacyContacts = dummy_legacy;
+                           } else if (calls == 2) {
+                               second_same_obj = (c == first_ptr);
+                               second_legacy_cleared = (c->m_LegacyContacts == nullptr);
+                           }
+                           return nullptr;
+                       });
+        }
+
+        GameObject* a1 = make_go("leg_a1", {0, 0, 0});
+        add_box(a1, {2, 2}, false);
+        add_script(a1, &cls_legacy);
+        GameObject* b1 = make_go("leg_b1", {0, 0, 0});
+        add_box(b1, {1, 1}, false);
+        add_body(b1, 0)->sleep_mode = 0;
+
+        GameObject* a2 = make_go("leg_a2", {10, 0, 0});
+        add_box(a2, {2, 2}, false);
+        add_script(a2, &cls_legacy);
+        GameObject* b2 = make_go("leg_b2", {10, 0, 0});
+        add_box(b2, {1, 1}, false);
+        add_body(b2, 0)->sleep_mode = 0;
+
+        fixed_update(0.02f);
+        expect(calls == 2 && second_same_obj && second_legacy_cleared,
+               "reused Collision2D clears m_LegacyContacts on subsequent callbacks");
+
+        destroy_go(a1);
+        destroy_go(b1);
+        destroy_go(a2);
+        destroy_go(b2);
+    }
+
+    // R2: Deferred Exits flush BEFORE evaluating skipped Stay listeners (both installing a Stay listener and
+    //     disabling a continuing pair).
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0, 0};
+
+        static std::function<void()> on_enter_fn;
+        static std::function<void()> on_exit_fn;
+        static int exit_hits = 0;
+        static int stay_hits = 0;
+        static int stay_disabled_hits = 0;
+        exit_hits = 0;
+        stay_hits = 0;
+        stay_disabled_hits = 0;
+
+        static FakeClass cls_en, cls_ex, cls_st, cls_st_dis;
+        if (cls_en.methods.empty()) {
+            register_class(cls_en, "Game", "R2Enter", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_en, "OnTriggerEnter2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                if (on_enter_fn) on_enter_fn();
+                return nullptr;
+            });
+            register_class(cls_ex, "Game", "R2Exit", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_ex, "OnTriggerExit2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                exit_hits++;
+                if (on_exit_fn) on_exit_fn();
+                return nullptr;
+            });
+            register_class(cls_st, "Game", "R2Stay", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_st, "OnTriggerStay2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                stay_hits++;
+                return nullptr;
+            });
+            register_class(cls_st_dis, "Game", "R2StayDis", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_st_dis, "OnTriggerStay2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                stay_disabled_hits++;
+                return nullptr;
+            });
+        }
+
+        // Two continuing trigger pairs with no Stay listeners initially.
+        GameObject* cont_a = make_go("r2_ca", {0, 0, 0});
+        add_box(cont_a, {2, 2}, true);
+        GameObject* cont_b = make_go("r2_cb", {0, 0, 0});
+        add_box(cont_b, {1, 1}, false);
+        add_body(cont_b, 1);
+
+        GameObject* kill_a = make_go("r2_ka", {10, 0, 0});
+        add_box(kill_a, {2, 2}, true);
+        GameObject* kill_b = make_go("r2_kb", {10, 0, 0});
+        add_box(kill_b, {1, 1}, false);
+        add_body(kill_b, 1);
+
+        fixed_update(0.02f);  // establish continuing pairs
+
+        // New trigger pair whose Enter disables its own collider, queuing a deferred Exit that installs R2Stay on
+        // cont_a and installs R2StayDis + disables kill_a.
+        GameObject* trig_a = make_go("r2_ta", {20, 0, 0});
+        add_box(trig_a, {2, 2}, true);
+        add_script(trig_a, &cls_en);
+        add_script(trig_a, &cls_ex);
+        GameObject* trig_b = make_go("r2_tb", {20, 0, 0});
+        add_box(trig_b, {1, 1}, false);
+        add_body(trig_b, 1);
+
+        on_enter_fn = [&]() {
+            player::set_active(trig_b, false);  // queues deferred TriggerExit delivered to trig_a
+        };
+        on_exit_fn = [&]() {
+            add_script(cont_a, &cls_st);
+            add_script(kill_a, &cls_st_dis);
+            player::set_active(kill_b, false);
+        };
+
+        fixed_update(0.02f);
+        on_enter_fn = nullptr;
+        on_exit_fn = nullptr;
+
+        expect(exit_hits == 1 && stay_hits == 1 && stay_disabled_hits == 0,
+               "deferred Exit installs Stay listener on continuing pair and suppresses disabled pair before Stay delivery");
+
+        destroy_go(cont_a);
+        destroy_go(cont_b);
+        destroy_go(kill_a);
+        destroy_go(kill_b);
+        destroy_go(trig_a);
+        destroy_go(trig_b);
+    }
+
+    // R3: Reconstructed CollisionStay preserves step-end pre-callback contact snapshot even if an earlier callback
+    //     moves the continuing Rigidbody2D before adding OnCollisionStay2D.
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0, 0};
+
+        static float observed_pt_x = -999.0f;
+        static int observed_contacts = 0;
+        static std::function<void()> on_r3_enter;
+        observed_pt_x = -999.0f;
+        observed_contacts = 0;
+
+        static FakeClass cls_r3_en, cls_r3_st;
+        if (cls_r3_en.methods.empty()) {
+            register_class(cls_r3_en, "Game", "R3Enter", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r3_en, "OnTriggerEnter2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                if (on_r3_enter) on_r3_enter();
+                return nullptr;
+            });
+            register_class(cls_r3_st, "Game", "R3CollStay", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r3_st, "OnCollisionStay2D", {&g_type_collision2d}, nullptr,
+                       [](void*, void** args) -> Il2CppObject* {
+                           auto* c = reinterpret_cast<FakeCollision2D*>(args[0]);
+                           observed_contacts = c->m_ContactCount;
+                           if (c->m_ReusedContacts && c->m_ContactCount > 0) {
+                               auto* cps = reinterpret_cast<FakeContactPoint2D*>(
+                                   reinterpret_cast<uint8_t*>(c->m_ReusedContacts) + sizeof(FakeArrayHeader));
+                               observed_pt_x = cps[0].m_Point.x;
+                           }
+                           return nullptr;
+                       });
+        }
+
+        GameObject* floor_go = make_go("r3_floor", {0, 0, 0});
+        add_box(floor_go, {2, 2}, false);
+        GameObject* body_go = make_go("r3_body", {0, 1.4f, 0});
+        add_box(body_go, {1, 1}, false);
+        Rigidbody2D* rb = add_body(body_go, 0);
+        rb->sleep_mode = 0;
+
+        fixed_update(0.02f);  // establish continuing collision near x = 0
+
+        GameObject* tr_a = make_go("r3_ta", {20, 0, 0});
+        add_box(tr_a, {2, 2}, true);
+        add_script(tr_a, &cls_r3_en);
+        GameObject* tr_b = make_go("r3_tb", {20, 0, 0});
+        add_box(tr_b, {1, 1}, false);
+        add_body(tr_b, 1);
+
+        on_r3_enter = [&]() {
+            set_body_position(rb, {50.0f, 1.4f});
+            add_script(body_go, &cls_r3_st);
+        };
+
+        fixed_update(0.02f);
+        on_r3_enter = nullptr;
+
+        expect(observed_contacts > 0 && std::fabs(observed_pt_x) < 2.0f,
+               "reconstructed CollisionStay preserves pre-callback contact point despite mid-dispatch body move");
+
+        destroy_go(floor_go);
+        destroy_go(body_go);
+        destroy_go(tr_a);
+        destroy_go(tr_b);
+    }
+
+    // R4: Deferred TriggerExit at TriggerEnter -> CollisionEnter boundary does NOT emit CollisionExit for an unseen
+    //     CollisionEnter when it disables the upcoming CollisionEnter pair.
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0, 0};
+
+        static std::function<void()> r4_trig_enter_fn;
+        static std::function<void()> r4_trig_exit_fn;
+        static int r4_trig_exits = 0;
+        static int r4_coll_enters = 0;
+        static int r4_coll_exits = 0;
+        r4_trig_exits = 0;
+        r4_coll_enters = 0;
+        r4_coll_exits = 0;
+
+        static FakeClass cls_r4_te, cls_r4_tx, cls_r4_ce, cls_r4_cx;
+        if (cls_r4_te.methods.empty()) {
+            register_class(cls_r4_te, "Game", "R4TrigEnter", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r4_te, "OnTriggerEnter2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                if (r4_trig_enter_fn) r4_trig_enter_fn();
+                return nullptr;
+            });
+            register_class(cls_r4_tx, "Game", "R4TrigExit", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r4_tx, "OnTriggerExit2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                r4_trig_exits++;
+                if (r4_trig_exit_fn) r4_trig_exit_fn();
+                return nullptr;
+            });
+            register_class(cls_r4_ce, "Game", "R4CollEnter", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r4_ce, "OnCollisionEnter2D", {&g_type_collision2d}, nullptr,
+                       [](void*, void**) -> Il2CppObject* {
+                           r4_coll_enters++;
+                           return nullptr;
+                       });
+            register_class(cls_r4_cx, "Game", "R4CollExit", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r4_cx, "OnCollisionExit2D", {&g_type_collision2d}, nullptr,
+                       [](void*, void**) -> Il2CppObject* {
+                           r4_coll_exits++;
+                           return nullptr;
+                       });
+        }
+
+        GameObject* ta = make_go("r4_ta", {0, 0, 0});
+        add_box(ta, {2, 2}, true);
+        add_script(ta, &cls_r4_te);
+        add_script(ta, &cls_r4_tx);
+        GameObject* tb = make_go("r4_tb", {0, 0, 0});
+        add_box(tb, {1, 1}, false);
+        add_body(tb, 1);
+
+        GameObject* ca = make_go("r4_ca", {10, 0, 0});
+        add_box(ca, {2, 2}, false);
+        add_script(ca, &cls_r4_ce);
+        add_script(ca, &cls_r4_cx);
+        GameObject* cb = make_go("r4_cb", {10, 0, 0});
+        add_box(cb, {1, 1}, false);
+        add_body(cb, 0)->sleep_mode = 0;
+
+        r4_trig_enter_fn = [&]() {
+            player::set_active(tb, false);  // queues deferred TriggerExit delivered to ta
+        };
+        r4_trig_exit_fn = [&]() {
+            player::set_active(cb, false);  // disables upcoming CollisionEnter pair before its Enter ran
+        };
+
+        fixed_update(0.02f);
+        r4_trig_enter_fn = nullptr;
+        r4_trig_exit_fn = nullptr;
+
+        expect(r4_trig_exits == 1 && r4_coll_enters == 0 && r4_coll_exits == 0,
+               "deferred TriggerExit disabling upcoming CollisionEnter emits neither CollisionEnter nor CollisionExit");
+
+        destroy_go(ta);
+        destroy_go(tb);
+        destroy_go(ca);
+        destroy_go(cb);
+    }
+
+    // R5: Single-walk raycast/linecast finds start-in circle resting on a stale fat-AABB boundary (float32 pruning).
+    {
+        reset_for_test();
+        settings().queries_start_in_colliders = true;
+
+        GameObject* go = make_go("r5_circle", {0.0f, 0.35f, 0.0f});
+        Collider2D* cc = add_circle(go, 0.1f, false);
+        Rigidbody2D* rb = add_body(go, 1);  // kinematic
+        sync_transforms();
+
+        // Move within the retained fat AABB (lower.y == 0.15f) so the shape touches y = 0.15f on the fat-AABB edge.
+        set_body_position(rb, {0.0f, 0.25f});
+        sync_transforms();
+
+        ContactFilter f;
+        f.use_triggers = true;
+        SmallBuf<Hit, 32> r_all, l_all;
+        raycast({0.0f, 0.15f}, {1.0f, 0.0f}, 5.0f, f, r_all);
+        linecast({0.0f, 0.15f}, {5.0f, 0.15f}, f, l_all);
+        Hit r_first{}, l_first{};
+        const bool rf = raycast_first({0.0f, 0.15f}, {1.0f, 0.0f}, 5.0f, f, r_first);
+        const bool lf = linecast_first({0.0f, 0.15f}, {5.0f, 0.15f}, f, l_first);
+
+        expect(r_all.size() == 1 && r_all[0].collider == cc && r_all[0].distance == 0.0f &&
+                   l_all.size() == 1 && l_all[0].collider == cc && l_all[0].distance == 0.0f &&
+                   rf && r_first.collider == cc && r_first.distance == 0.0f &&
+                   lf && l_first.collider == cc && l_first.distance == 0.0f,
+               "single-walk raycast/linecast (all & first) finds start-in circle on fat-AABB boundary");
+
+        destroy_go(go);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1229,6 +1562,7 @@ int main() {
     test_listener_mask_skipping();
     test_send_physics_message_and_reuse_callbacks();
     test_single_walk_and_zero_alloc_queries();
+    test_review_regressions();
     std::printf("\n%d failure(s)\n", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

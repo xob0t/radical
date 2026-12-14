@@ -91,9 +91,14 @@ std::vector<Event> g_deferred_exits;
 struct SkippedStay {
     uint64_t key = 0;
     int32_t a = 0, b = 0;
+    int32_t body_a = 0, body_b = 0;
+    Vector2 velocity_a{}, velocity_b{};
+    float friction = 0, bounciness = 0;
+    uint32_t contact_begin = 0, contact_count = 0;
     bool trigger = false;
 };
 std::vector<SkippedStay> g_skipped_stays;
+std::vector<ContactPoint> g_skipped_contacts;
 size_t g_skipped_trigger_count = 0;
 int g_event_hash_override = -1;  // -1: env, 0/1/2: test override
 std::unordered_set<uint64_t> g_ignored;  // IgnoreCollision pairs, by instance ids
@@ -2874,28 +2879,29 @@ void find_collision_pairs(std::vector<Pair>& out) {
     }
 }
 
-// Build contacts only for an Enter or awake Stay, directly in its event. The sorted Box2D contacts are
-// unchanged between find_collision_pairs and make_events. No callback runs until all events are complete.
-void fill_collision(Event& e, const Pair& p) {
+// Build contacts only for an Enter or awake Stay. The sorted Box2D contacts are unchanged between
+// find_collision_pairs and make_events. No callback runs until all events are complete.
+void fill_collision_into(std::vector<ContactPoint>& contacts, Vector2& velocity_a, Vector2& velocity_b,
+                         bool& presolve_velocity, float& friction, float& bounciness, const Pair& p) {
     for (size_t j = p.first_contact; j < g_coll_refs.size() && g_coll_refs[j].key == p.key; j++) {
         const CollisionContactRef& ref = g_coll_refs[j];
         b2Contact* ct = ref.ct;
         const bool a_first = ref.ca->instance_id == p.a;
-        if (!e.presolve_velocity) {
+        if (!presolve_velocity) {
             auto pv = g_presolve.find(ct);
             if (pv != g_presolve.end()) {
                 const b2Vec2 va = a_first ? pv->second.first : pv->second.second;
                 const b2Vec2 vb = a_first ? pv->second.second : pv->second.first;
-                e.velocity_a = {va.x, va.y};
-                e.velocity_b = {vb.x, vb.y};
-                e.presolve_velocity = true;
+                velocity_a = {va.x, va.y};
+                velocity_b = {vb.x, vb.y};
+                presolve_velocity = true;
             }
         }
-        e.friction = ct->GetFriction();
-        e.bounciness = ct->GetRestitution();
+        friction = ct->GetFriction();
+        bounciness = ct->GetRestitution();
         const b2Manifold* m = ct->GetManifold();
         if (m->pointCount <= 0) continue;
-        if (e.contacts.empty()) e.contacts.reserve(m->pointCount);
+        if (contacts.empty()) contacts.reserve(m->pointCount);
         b2WorldManifold wm{};
         ct->GetWorldManifold(&wm);
         // Box2D's normal points from fixture A to fixture B; ours from collider b (higher id) to collider a.
@@ -2907,9 +2913,13 @@ void fill_collision(Event& e, const Pair& p) {
             cp.separation = wm.separations[i];
             cp.normal_impulse = m->points[i].normalImpulse;
             cp.tangent_impulse = m->points[i].tangentImpulse;
-            e.contacts.push_back(cp);
+            contacts.push_back(cp);
         }
     }
+}
+
+void fill_collision(Event& e, const Pair& p) {
+    fill_collision_into(e.contacts, e.velocity_a, e.velocity_b, e.presolve_velocity, e.friction, e.bounciness, p);
 }
 
 Collider2D* live_collider(int32_t id) {
@@ -2995,6 +3005,7 @@ void make_events(std::vector<Pair>& now) {
     profile::Scope timed(physics_counter(p_ev, "physics2d: make_events"));
     g_events.clear();
     g_skipped_stays.clear();
+    g_skipped_contacts.clear();
     g_skipped_trigger_count = 0;
     sort_pairs(now);
     if (g_trigger_used_tree_query && now.size() > 1) {
@@ -3127,9 +3138,43 @@ void make_events(std::vector<Pair>& now) {
                 const bool has_stay = !sa || !sb || (((step_msg_mask(*sa) | step_msg_mask(*sb)) & stay_bit) != 0);
                 if (!has_stay) {
                     if (any_prior_callback) {
-                        // Defer to dispatch's zero-cost epoch check so a dynamic AddComponent mid-step still fires,
-                        // while avoiding Event + fill_collision + manifold work in the common case.
-                        g_skipped_stays.push_back({p.key, p.a, p.b, triggers});
+                        // Snapshot step-end contact state into flat reusable storage (zero per-pair heap allocation)
+                        // so a dynamic AddComponent mid-dispatch observes exact pre-callback contacts and velocities
+                        // even if an earlier callback moves a body.
+                        SkippedStay s;
+                        s.key = p.key;
+                        s.a = p.a;
+                        s.b = p.b;
+                        s.trigger = triggers;
+                        bool presolve = false;
+                        if (!triggers) {
+                            s.contact_begin = uint32_t(g_skipped_contacts.size());
+                            fill_collision_into(g_skipped_contacts, s.velocity_a, s.velocity_b, presolve, s.friction,
+                                                s.bounciness, p);
+                            s.contact_count = uint32_t(g_skipped_contacts.size()) - s.contact_begin;
+                        }
+                        if (sa && sb) {
+                            s.body_a = sa->attached_id;
+                            s.body_b = sb->attached_id;
+                            if (!presolve) {
+                                s.velocity_a = (!sa->own_body && sa->host)
+                                                   ? Vector2{sa->host->GetLinearVelocity().x, sa->host->GetLinearVelocity().y}
+                                                   : Vector2{0, 0};
+                                s.velocity_b = (!sb->own_body && sb->host)
+                                                   ? Vector2{sb->host->GetLinearVelocity().x, sb->host->GetLinearVelocity().y}
+                                                   : Vector2{0, 0};
+                            }
+                        } else {
+                            Collider2D* ca = live_collider(p.a);
+                            Collider2D* cb = live_collider(p.b);
+                            s.body_a = ca ? ca->attached_id : 0;
+                            s.body_b = cb ? cb->attached_id : 0;
+                            if (!presolve) {
+                                s.velocity_a = velocity_of(ca);
+                                s.velocity_b = velocity_of(cb);
+                            }
+                        }
+                        g_skipped_stays.push_back(s);
                     }
                     continue;
                 }
@@ -3330,46 +3375,6 @@ bool collider_has_physics_bit(Collider2D* c, uint8_t bit) {
     return false;
 }
 
-// Cold path: constructs a CollisionStay's contacts from the live Box2D contact list when a script dynamically added
-// an OnCollisionStay2D listener mid-dispatch to a continuing pair whose Stay was initially skipped.
-void fill_collision_live(Event& e, int32_t a_id, uint64_t key) {
-    if (!g_world) return;
-    for (b2Contact* ct = g_world->GetContactList(); ct; ct = ct->GetNext()) {
-        if (!ct->IsTouching() || !ct->IsEnabled()) continue;
-        Collider2D* ca = detail::collider_of(ct->GetFixtureA());
-        Collider2D* cb = detail::collider_of(ct->GetFixtureB());
-        if (!ca || !cb || ca == cb || pair_key(ca->instance_id, cb->instance_id) != key) continue;
-        const bool a_first = ca->instance_id == a_id;
-        if (!e.presolve_velocity) {
-            auto pv = g_presolve.find(ct);
-            if (pv != g_presolve.end()) {
-                const b2Vec2 va = a_first ? pv->second.first : pv->second.second;
-                const b2Vec2 vb = a_first ? pv->second.second : pv->second.first;
-                e.velocity_a = {va.x, va.y};
-                e.velocity_b = {vb.x, vb.y};
-                e.presolve_velocity = true;
-            }
-        }
-        e.friction = ct->GetFriction();
-        e.bounciness = ct->GetRestitution();
-        const b2Manifold* m = ct->GetManifold();
-        if (m->pointCount <= 0) continue;
-        if (e.contacts.empty()) e.contacts.reserve(m->pointCount);
-        b2WorldManifold wm{};
-        ct->GetWorldManifold(&wm);
-        const b2Vec2 n = a_first ? -wm.normal : wm.normal;
-        for (int32 i = 0; i < m->pointCount; i++) {
-            ContactPoint cp;
-            cp.point = {wm.points[i].x, wm.points[i].y};
-            cp.normal = {n.x, n.y};
-            cp.separation = wm.separations[i];
-            cp.normal_impulse = m->points[i].normalImpulse;
-            cp.tangent_impulse = m->points[i].tangentImpulse;
-            e.contacts.push_back(cp);
-        }
-    }
-}
-
 void dispatch() {
     static profile::Counter* p_disp = nullptr;
     profile::Scope timed(physics_counter(p_disp, "physics2d: dispatch"));
@@ -3397,21 +3402,23 @@ void dispatch() {
         bool any_delivered = false;
         EventKind last_kind = EventKind::TriggerExit;
 
-        auto flush_if_kind_changed = [&](EventKind next_kind) {
+        auto flush_before_kind = [&](EventKind next_kind) {
             if (any_delivered && next_kind != last_kind && !g_deferred_exits.empty()) deliver_deferred_exits();
-            last_kind = next_kind;
-            any_delivered = true;
         };
 
         auto deliver_skipped = [&](bool triggers, uint64_t max_key, bool inclusive) {
             if (g_skipped_stays.empty()) return;
             size_t& pos = triggers ? skip_trig_pos : skip_coll_pos;
             const size_t end = triggers ? g_skipped_trigger_count : g_skipped_stays.size();
-            if (pos >= end || physics_listener_epoch() == listener_epoch_start) return;
+            if (pos >= end) return;
+            const EventKind kind = triggers ? EventKind::TriggerStay : EventKind::CollisionStay;
+            // Flush deferred Exits from any earlier EventKind BEFORE checking physics_listener_epoch() or pair
+            // validity: a deferred Exit may install a Stay listener or disable a continuing pair.
+            flush_before_kind(kind);
+            if (physics_listener_epoch() == listener_epoch_start) return;
             const bool has_passed = triggers ? has_passed_trig : has_passed_coll;
             const uint64_t passed_key = triggers ? passed_trig_key : passed_coll_key;
             const uint8_t stay_bit = triggers ? player::kPhysicsTriggerStay2D : player::kPhysicsCollisionStay2D;
-            const EventKind kind = triggers ? EventKind::TriggerStay : EventKind::CollisionStay;
             while (pos < end) {
                 const SkippedStay& s = g_skipped_stays[pos];
                 if (inclusive ? (s.key > max_key) : (s.key >= max_key)) break;
@@ -3422,21 +3429,28 @@ void dispatch() {
                 if (!a || !b || !detail::in_world(a) || !detail::in_world(b)) continue;
                 if (g_dispatch_pairs_ended && !has_pair(s.key)) continue;
                 if (!collider_has_physics_bit(a, stay_bit) && !collider_has_physics_bit(b, stay_bit)) continue;
-                flush_if_kind_changed(kind);
+                last_kind = kind;
+                any_delivered = true;
                 Event ev;
                 ev.kind = kind;
-                if (!triggers) fill_collision_live(ev, s.a, s.key);
-                Pair tmp;
-                tmp.a = s.a;
-                tmp.b = s.b;
-                fill_event_from_live(ev, tmp, a, b);
+                ev.collider_a = s.a;
+                ev.collider_b = s.b;
+                ev.body_a = s.body_a;
+                ev.body_b = s.body_b;
+                ev.velocity_a = s.velocity_a;
+                ev.velocity_b = s.velocity_b;
+                ev.friction = s.friction;
+                ev.bounciness = s.bounciness;
+                if (s.contact_count > 0) {
+                    const auto* base = g_skipped_contacts.data() + s.contact_begin;
+                    ev.contacts.assign(base, base + s.contact_count);
+                }
                 sink(ev);
             }
         };
 
         for (size_t i = 0; i < g_events.size(); i++) {
             const Event& e = g_events[i];
-            g_dispatch_pos = i;
             if (e.kind == EventKind::TriggerStay) {
                 const uint64_t key = pair_key(e.collider_a, e.collider_b);
                 deliver_skipped(true, key, false);
@@ -3450,8 +3464,12 @@ void dispatch() {
                 passed_coll_key = key;
                 has_passed_coll = true;
             }
-            // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order).
-            flush_if_kind_changed(e.kind);
+            // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order),
+            // BEFORE advancing g_dispatch_pos so an Exit cannot treat the upcoming Enter at index `i` as already seen.
+            flush_before_kind(e.kind);
+            g_dispatch_pos = i;
+            last_kind = e.kind;
+            any_delivered = true;
             // An earlier handler may have destroyed or disabled a collider of this pair: never deliver a gone side.
             Collider2D* a = live_collider(e.collider_a);
             Collider2D* b = live_collider(e.collider_b);
@@ -4008,6 +4026,7 @@ void reset_for_test() {
     g_substep_cache_override = -1;
     g_event_hash_override = -1;
     g_skipped_stays.clear();
+    g_skipped_contacts.clear();
     g_skipped_trigger_count = 0;
     g_certs.clear();
     g_certs_pruned_at = 0;
@@ -4142,6 +4161,7 @@ HeapBytes step_cache_memory() {
     h.add(vector_heap_bytes(g_pairs_sorted));
     h.add(vector_heap_bytes(g_deferred_exits));
     h.add(vector_heap_bytes(g_skipped_stays));
+    h.add(vector_heap_bytes(g_skipped_contacts));
     return h;
 }
 

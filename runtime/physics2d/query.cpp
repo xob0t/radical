@@ -402,6 +402,11 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
         bool LayersPass(uint32 solid, uint32 sensor) const {
             return ((solid & layers.solid) | (sensor & layers.sensor)) != 0;
         }
+        bool StartBox(b2AABB& box) const {
+            if (!start_in_ok) return false;
+            box = point_box(p1);
+            return true;
+        }
         float RayCastCallback(const b2RayCastInput& input, int32 proxy_id) {
             const auto* proxy = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id));
             b2Fixture* fx = proxy->fixture;
@@ -488,6 +493,11 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
         Hit* best;
         bool LayersPass(uint32 solid, uint32 sensor) const {
             return ((solid & layers.solid) | (sensor & layers.sensor)) != 0;
+        }
+        bool StartBox(b2AABB& box) const {
+            if (!start_in_ok) return false;
+            box = point_box(p1);
+            return true;
         }
         float RayCastCallback(const b2RayCastInput& input, int32 proxy_id) {
             const auto* proxy = static_cast<const b2FixtureProxy*>(bp->GetUserData(proxy_id));

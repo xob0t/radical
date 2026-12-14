@@ -275,7 +275,7 @@ struct Collision2DLayout {
     Il2CppClass* collision = nullptr;
     Il2CppClass* contact = nullptr;
     int32_t collider = -1, other_collider = -1, rigidbody = -1, other_rigidbody = -1, relative_velocity = -1;
-    int32_t enabled = -1, contact_count = -1, reused_contacts = -1;
+    int32_t enabled = -1, contact_count = -1, reused_contacts = -1, legacy_contacts = -1;
     // ContactPoint2D, offsets in the unboxed value.
     int32_t cp_point = -1, cp_normal = -1, cp_rel = -1, cp_friction = -1, cp_bounciness = -1, cp_separation = -1;
     int32_t cp_normal_impulse = -1, cp_tangent_impulse = -1, cp_collider = -1, cp_other_collider = -1;
@@ -318,6 +318,7 @@ const Collision2DLayout& collision_layout() {
     l.enabled = field_offset(l.collision, "m_Enabled");
     l.contact_count = field_offset(l.collision, "m_ContactCount");
     l.reused_contacts = field_offset(l.collision, "m_ReusedContacts");
+    l.legacy_contacts = field_offset(l.collision, "m_LegacyContacts");
     if (l.contact) {
         struct F {
             int32_t* dst;
@@ -376,6 +377,11 @@ Il2CppObject* make_collision(const Event& e, int side, bool reuse) {
             slot.contact_klass = l.contact;
         }
         obj = slot.obj;
+        // Unity's Collision2D.contacts lazily caches into m_LegacyContacts, which GetContact/GetContacts then prefer
+        // over m_ReusedContacts; clear it on every reuse so stale contacts from an earlier callback are never observed.
+        if (l.legacy_contacts >= 0) {
+            managed::store_ref(obj, reinterpret_cast<uint8_t*>(obj) + l.legacy_contacts, nullptr);
+        }
         if (want_contacts) {
             const size_t needed = e.contacts.size();
             if (!slot.contacts || slot.contacts_cap < needed) {
