@@ -624,6 +624,18 @@ int main() {
         plane.visible = {0, 2, 960, 540};
         expect(compute(16) && grid.w == 61 && grid.h == 35 && !grid.y &&
                    compute(24) && grid.w == 41 && grid.h == 24, "sprite grid covers the full letterboxed viewport");
+        const gfx::Viewport view = plane.visible;
+        lights.add_count = 2;
+        plane.visible = {120, 2, 720, 540};
+        expect(plane.covers_three_quarters(view) && grid.compute(plane, vp, view, lights, 24),
+               "two-light grid accepts exactly three quarters of an offset viewport");
+        --plane.visible.width;
+        expect(!plane.covers_three_quarters(view), "two-light grid rejects one column below the cutoff");
+        plane.visible = {0, 2, 960, 404};
+        expect(!plane.covers_three_quarters(view), "two-light grid checks height as well as width");
+        lights.add_count = 1;
+        expect(!grid.compute(plane, vp, view, lights, 24), "a single light never needs a grid");
+        lights.add_count = 3;
         plane.visible = {7, 5, 954, 539};
         expect(!compute(16), "sprite grid rejects out-of-bounds footprints");
         plane.visible = {0, 0, 960, 544};
@@ -702,13 +714,30 @@ int main() {
         Matrix4 tilted = world;
         tilted.m[2] = 0.1f;
         expect(rejected(tilted, proj), "sprite plane: tilted transform");
+        auto accepts = [&](SpritePlaneLimit limit) {
+            return sprite_spot_plane(sr, world, gpu_projection(proj, false), v, 960, 544, plane, limit);
+        };
+        sp.indices = {0, 1, 2, 0, 2, 3};
+        expect(accepts(SpritePlaneLimit::QuadGrid), "two-light grid accepts a four-vertex sprite");
+        sp.indices.resize(3);
+        expect(!accepts(SpritePlaneLimit::QuadGrid), "two-light grid needs six indices");
+        sp.indices.resize(6);
+        sp.positions.resize(5);
+        expect(!accepts(SpritePlaneLimit::QuadGrid) && accepts(SpritePlaneLimit::Grid),
+               "two-light grid rejects detailed sprites before the bounds scan");
         sp.positions.resize(128);
-        expect(rejected(world, proj) &&
-                   sprite_spot_plane(sr, world, gpu_projection(proj, false), v, 960, 544, plane, true),
+        expect(rejected(world, proj) && accepts(SpritePlaneLimit::Grid),
                "sprite grid accepts larger planar sprites without widening the ordinary scissor path");
         sp.positions.resize(129);
-        expect(!sprite_spot_plane(sr, world, gpu_projection(proj, false), v, 960, 544, plane, true),
-               "sprite grid limits the number of vertices it inspects");
+        expect(!accepts(SpritePlaneLimit::Grid) && accepts(SpritePlaneLimit::ComplexGrid),
+               "only the extended grid accepts more than 128 vertices");
+        sp.positions.resize(1024);
+        expect(accepts(SpritePlaneLimit::ComplexGrid), "extended grid accepts 1024 vertices");
+        sp.positions.back().z = 1;
+        expect(!accepts(SpritePlaneLimit::ComplexGrid), "extended grid checks the final vertex for planarity");
+        sp.positions.back().z = 0;
+        sp.positions.resize(1025);
+        expect(!accepts(SpritePlaneLimit::ComplexGrid), "extended grid stops at 1024 vertices");
         sp.positions.resize(4);
         sp.positions[1].z = 0.01f;
         expect(rejected(world, proj), "sprite plane: non-planar geometry keeps original pass");

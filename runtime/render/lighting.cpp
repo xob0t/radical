@@ -686,13 +686,16 @@ LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3
 }
 
 bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
-                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out, bool wide_grid) {
+                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out,
+                       SpritePlaneLimit limit) {
     // Keep perspective, oblique projections, tilted sprites, generated geometry and uncertain bounds on
     // the original volume scissor. A sprite's culling bounds include artificial Z thickness, so use the
     // vertices that the plain sprite actually submits, with the same CPU flip.
     const Sprite* sp = sr.sprite;
     if (!sp || sp->is_destroyed() || sr.draw_mode || sr.has_custom_bounds || sp->positions.size() < 3 ||
-        sp->positions.size() > (wide_grid ? 128u : 32u) || viewport.x < 0 || viewport.y < 0 ||
+        sp->positions.size() > static_cast<unsigned>(limit) ||
+        (limit == SpritePlaneLimit::QuadGrid && (sp->positions.size() != 4 || sp->indices.size() != 6)) ||
+        viewport.x < 0 || viewport.y < 0 ||
         viewport.width <= 0 || viewport.height <= 0 || target_w <= 0 || target_h <= 0 || target_w > 16384 || target_h > 16384 ||
         viewport.width > target_w - viewport.x || viewport.height > target_h - viewport.y)
         return false;
@@ -859,7 +862,7 @@ __attribute__((noinline, noclone, optimize("O3"))) static void run(const Inputs&
 bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, const gfx::Viewport& view,
                               const ObjectLights& ol, int spacing) {
     if ((spacing != 16 && spacing != 24) || view.width <= 0 || view.height <= 0 ||
-        !vp.m[0] || !vp.m[5] || !ol.add || !ol.add_kind || ol.add_count < 3 || ol.add_count > 32)
+        !vp.m[0] || !vp.m[5] || !ol.add || !ol.add_kind || ol.add_count < 2 || ol.add_count > 32)
         return false;
     for (unsigned i = 0; i < ol.add_count; ++i)
         if (!ol.add[i] || (ol.add_kind[i] != AddKind::Point && ol.add_kind[i] != AddKind::Spot)) return false;

@@ -196,10 +196,16 @@ struct SpriteSpotPlane {
     Vector3 lo, hi;
     float magnitude[2];  // upper bounds on absolute X/Y terms before cancellation and viewport clipping
     gfx::Viewport visible;
+
+    // Both rectangles have already been clipped and validated by sprite_spot_plane.
+    bool covers_three_quarters(const gfx::Viewport& view) const {
+        return 4 * visible.width * visible.height >= 3 * view.width * view.height;
+    }
 };
+enum class SpritePlaneLimit : unsigned { QuadGrid = 4, Scissor = 32, Grid = 128, ComplexGrid = 1024 };
 bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
                        const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out,
-                       bool wide_grid = false);
+                       SpritePlaneLimit limit = SpritePlaneLimit::Scissor);
 
 // One additive pass interpolates the sum of the lights at these screen-space nodes.
 // The base sprite texture, tint and geometry still use the original pixel resolution.
