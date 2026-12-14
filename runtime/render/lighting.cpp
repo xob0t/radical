@@ -315,6 +315,11 @@ struct PolyEdge {
     uint8_t a, b;
 };
 
+float spot_slope(float spot_angle_deg) {
+    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
+    return std::tan(half);
+}
+
 // Builds the 9-vertex conservative convex hull of a Unity spot light's illuminated volume in world space:
 //   - apex at 0
 //   - 4 corners at z1 = (2/sqrt(5)) * R with |x|,|y| = r1 = z1 * tan(half)
@@ -323,9 +328,7 @@ struct PolyEdge {
 // The ellipsoid's tangent planes at (x = ±r1, z = z1) meet z = R at |x| = r2, so every point with atten > 0
 // (for circular or square cookies) lies strictly inside this hull.
 void build_spot_hull(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
-                     float range, float spot_angle_deg, Vector3 out[9]) {
-    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
-    const float tan_h = std::tan(half);
+                     float range, float tan_h, Vector3 out[9]) {
     const float r_pad = range * 1.001f;
     const float z1 = kTwoOverSqrt5 * r_pad;
     const float r1 = z1 * tan_h;
@@ -530,14 +533,14 @@ bool sprite_onepass_lights_enabled() {
     return on != 0;
 }
 
-float spot_cookie_at(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
-                     float spot_angle_deg, const Vector3& p) {
-    if (!std::isfinite(spot_angle_deg)) return 0.0f;
+namespace {
+
+float sample_spot(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                  float slope, const Vector3& p) {
     const Vector3 d{p.x - apex.x, p.y - apex.y, p.z - apex.z};
     const float z = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
     if (z <= 0.0f) return 0.0f;
-    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
-    const float max_r = z * std::tan(half);
+    const float max_r = z * slope;
     if (max_r <= 1e-6f) return 0.0f;
     const float x = d.x * right.x + d.y * right.y + d.z * right.z;
     const float y = d.x * up.x + d.y * up.y + d.z * up.z;
@@ -547,9 +550,31 @@ float spot_cookie_at(const Vector3& apex, const Vector3& right, const Vector3& u
     return a * a * (3.0f - 2.0f * a);
 }
 
-bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
-                               float range, float spot_angle_deg, bool square_cookie, const Vector3& box_center,
-                               const Vector3& box_extents) {
+// The cone stays fixed for a gathered light. Many renderers test their own bounds against it.
+struct SpotCone {
+    float slope = 0;
+    Vector3 lo{}, hi{};
+
+    void prepare(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                 float range, float angle) {
+        slope = spot_slope(angle);
+        Vector3 hull[9];
+        build_spot_hull(apex, right, up, fwd, range, slope, hull);
+        lo = hi = hull[0];
+        for (int i = 1; i < 9; i++) {
+            lo.x = std::min(lo.x, hull[i].x);
+            lo.y = std::min(lo.y, hull[i].y);
+            lo.z = std::min(lo.z, hull[i].z);
+            hi.x = std::max(hi.x, hull[i].x);
+            hi.y = std::max(hi.y, hull[i].y);
+            hi.z = std::max(hi.z, hull[i].z);
+        }
+    }
+};
+
+bool intersects_spot(SpotCone& cone, const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                     float range, float spot_angle_deg, bool square_cookie, const Vector3& box_center,
+                     const Vector3& box_extents) {
     if (!(range > 0.0f)) return false;
     if (!std::isfinite(spot_angle_deg)) return true;
     const Vector3 ext{std::fabs(box_extents.x), std::fabs(box_extents.y), std::fabs(box_extents.z)};
@@ -561,8 +586,9 @@ bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const 
     if (s + reach <= 0.0f) return false;
     if (s - reach >= range * 1.001f) return false;
 
-    const float half = std::clamp(spot_angle_deg, 1.0f, 179.0f) * 0.5f * kPi / 180.0f;
-    const float tan_h = std::tan(half) * 1.0005f + 1e-5f;
+    // Every finite angle clamps to a strictly positive slope. Skip setup until a box reaches the slab.
+    if (cone.slope == 0) cone.prepare(apex, right, up, fwd, range, spot_angle_deg);
+    const float tan_h = cone.slope * 1.0005f + 1e-5f;
 
     auto separated_by_dir = [&](const Vector3& u) -> bool {
         // Outward normal to the cone boundary along orthogonal unit direction `u`: n = u - tan_h * fwd.
@@ -619,24 +645,30 @@ bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const 
         }
     }
 
-    // 6. Conservative world-space AABB of the spot light's illuminated hull.
-    Vector3 hull[9];
-    build_spot_hull(apex, right, up, fwd, range, spot_angle_deg, hull);
-    Vector3 hmin = hull[0], hmax = hull[0];
-    for (int i = 1; i < 9; i++) {
-        hmin.x = std::min(hmin.x, hull[i].x);
-        hmin.y = std::min(hmin.y, hull[i].y);
-        hmin.z = std::min(hmin.z, hull[i].z);
-        hmax.x = std::max(hmax.x, hull[i].x);
-        hmax.y = std::max(hmax.y, hull[i].y);
-        hmax.z = std::max(hmax.z, hull[i].z);
-    }
+    // 6. Conservative world-space AABB of the illuminated hull.
+    const Vector3& hmin = cone.lo;
+    const Vector3& hmax = cone.hi;
     if (box_center.x + ext.x < hmin.x || box_center.x - ext.x > hmax.x ||
         box_center.y + ext.y < hmin.y || box_center.y - ext.y > hmax.y ||
         box_center.z + ext.z < hmin.z || box_center.z - ext.z > hmax.z)
         return false;
 
     return true;
+}
+
+}  // namespace
+
+float spot_cookie_at(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                     float spot_angle_deg, const Vector3& p) {
+    if (!std::isfinite(spot_angle_deg)) return 0.0f;
+    return sample_spot(apex, right, up, fwd, spot_slope(spot_angle_deg), p);
+}
+
+bool spot_cone_intersects_aabb(const Vector3& apex, const Vector3& right, const Vector3& up, const Vector3& fwd,
+                               float range, float spot_angle_deg, bool square_cookie, const Vector3& box_center,
+                               const Vector3& box_extents) {
+    SpotCone cone;
+    return intersects_spot(cone, apex, right, up, fwd, range, spot_angle_deg, square_cookie, box_center, box_extents);
 }
 
 LightScissorResult project_point_light_scissor(const Vector3& world_pos, float range, const Matrix4& view,
@@ -673,7 +705,7 @@ LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3
     if (!(range > 0.0f)) return {LightScissorKind::Empty, {}};
     if (!std::isfinite(spot_angle_deg)) return {LightScissorKind::Full, {}};
     Vector3 hull[9];
-    build_spot_hull(apex, right, up, fwd, range, spot_angle_deg, hull);
+    build_spot_hull(apex, right, up, fwd, range, spot_slope(spot_angle_deg), hull);
     ClipVert cv[9];
     for (int i = 0; i < 9; i++) cv[i] = mul_mat4_pt(vp, hull[i]);
     static constexpr PolyEdge kSpotEdges[16] = {
@@ -1029,6 +1061,7 @@ struct FrameLight {
     float luminance = 0.0f;
     Matrix4 world_to_local = Matrix4::identity();
     float spot_angle = 30.0f;
+    SpotCone cone;
     Texture* cookie = nullptr;
     bool add_ready = false;
     LightBlock add;
@@ -1372,14 +1405,19 @@ constexpr float kOnePassSmallExtent = 2.5f;
 constexpr float kOnePassWidePointRange = 25.0f;
 
 float spot_cookie_for_small_aabb(const FrameLight& fl, const Vector3& bc, const Vector3& be) {
-    float c = spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, bc);
+    // A non-finite angle passes the conservative cull but has no analytic cookie.
+    if (fl.cone.slope == 0) return 0.0f;
+    const auto sample = [&](const Vector3& p) {
+        return sample_spot(fl.pos, fl.right, fl.up, fl.fwd, fl.cone.slope, p);
+    };
+    const float c = sample(bc);
     if (c >= 0.99f) return c;
     // Also sample the 4 XY corners at half weight so a sprite entering a spotlight cone ramps in smoothly.
     const float corners[4] = {
-        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x - be.x, bc.y - be.y, bc.z}),
-        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x + be.x, bc.y - be.y, bc.z}),
-        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x - be.x, bc.y + be.y, bc.z}),
-        spot_cookie_at(fl.pos, fl.right, fl.up, fl.fwd, fl.spot_angle, {bc.x + be.x, bc.y + be.y, bc.z}),
+        sample({bc.x - be.x, bc.y - be.y, bc.z}),
+        sample({bc.x + be.x, bc.y - be.y, bc.z}),
+        sample({bc.x - be.x, bc.y + be.y, bc.z}),
+        sample({bc.x + be.x, bc.y + be.y, bc.z}),
     };
     const float max_corner = std::max(std::max(corners[0], corners[1]), std::max(corners[2], corners[3]));
     return std::max(c, 0.5f * max_corner);
@@ -1424,7 +1462,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     bool bounds_known = false;
     for (uint32_t i = 0; i < f.lights.size(); i++) {
-        const FrameLight& fl = f.lights[i];
+        FrameLight& fl = f.lights[i];
         if (!(fl.mask & layer_bit)) continue;
         float importance = fl.luminance;
         if (fl.type != Light::Directional) {
@@ -1443,8 +1481,8 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             const float r2 = fl.range * fl.range;
             if (d2 > r2) continue;
             if (fl.type == Light::Spot) {
-                if (!spot_cone_intersects_aabb(fl.pos, fl.right, fl.up, fl.fwd, fl.range, fl.spot_angle,
-                                               fl.cookie != nullptr || f.spot_cookie_custom, bc, be))
+                if (!intersects_spot(fl.cone, fl.pos, fl.right, fl.up, fl.fwd, fl.range, fl.spot_angle,
+                                     fl.cookie != nullptr || f.spot_cookie_custom, bc, be))
                     continue;
             }
             // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
