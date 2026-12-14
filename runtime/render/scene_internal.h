@@ -346,8 +346,12 @@ struct TransformWorldCache {
     }
 
     uint32_t bump_ver() {
-        uint32_t v = ++next_world_ver;
-        if (v == 0) v = ++next_world_ver;
+        // Monotonic across all TransformWorldCache instances (including nested non-shared cameras) so a fresh
+        // nested cache cannot assign a world_ver that collides with a SpriteRenderer::CullCache entry.
+        static uint32_t g_next_world_ver = 1;
+        uint32_t v = ++g_next_world_ver;
+        if (v == 0) v = ++g_next_world_ver;
+        next_world_ver = v;
         return v;
     }
 

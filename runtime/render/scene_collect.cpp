@@ -949,7 +949,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     }
 
     const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
-    detail::ScopedSpriteBoundsCache scoped_bounds(use_fast ? &bounds_ctx : nullptr);
+    detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
     draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared);
 }
 

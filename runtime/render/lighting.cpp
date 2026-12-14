@@ -923,14 +923,18 @@ bool light_grid_cell_bounds(const Vector3& origin, const Vector3& du, const Vect
         const double D = dot3(a, c);
         const double E = dot3(b, c);
         const double det = A * B - C * C;
-        if (!(A > 1e-24) || !(B > 1e-24) || !(det > 1e-12 * A * B) || !(det > 1e-24) ||
+        if (!(A > 1e-24) || !(B > 1e-24) || !(det > 1e-6 * A * B) || !(det > 1e-24) ||
             !std::isfinite(det) || !std::isfinite(D) || !std::isfinite(E))
             return full();
         const double uc = (C * E - B * D) / det;
         const double vc = (C * D - A * E) / det;
         if (!std::isfinite(uc) || !std::isfinite(vc)) return full();
         const D3 lc{c.x + a.x * uc + b.x * vc, c.y + a.y * uc + b.y * vc, c.z + a.z * uc + b.z * vc};
-        const double rem = r2_bound - dot3(lc, lc);
+        const double mag = std::fabs(c.x) + std::fabs(c.y) + std::fabs(c.z) +
+                           (std::fabs(a.x) + std::fabs(a.y) + std::fabs(a.z)) * std::fabs(uc) +
+                           (std::fabs(b.x) + std::fabs(b.y) + std::fabs(b.z)) * std::fabs(vc);
+        const double dist_lc = std::max(0.0, std::sqrt(dot3(lc, lc)) - 1e-9 * mag);
+        const double rem = r2_bound - dist_lc * dist_lc;
         if (!(rem > 0.0)) return false;
         const double hu = std::sqrt(rem * B / det);
         const double hv = std::sqrt(rem * A / det);
@@ -1085,11 +1089,10 @@ __attribute__((noinline, noclone, optimize("O3"))) static void run(const Inputs&
                 const F dx = vsubq_f32(px, v_lx0);
                 const F length2 = vmlaq_f32(v_dy2_dz2, dx, dx);
                 f = vmulq_f32(f, vmulq_n_f32(inverse_sqrt(vmaxq_f32(v_eps12, length2)), dz));
-                f = vbslq_f32(valid, f, v_zero);
                 F* dst = row[k >> 2];
-                dst[0] = vmlaq_n_f32(dst[0], f, cr);
-                dst[1] = vmlaq_n_f32(dst[1], f, cg);
-                dst[2] = vmlaq_n_f32(dst[2], f, cb);
+                dst[0] = vbslq_f32(valid, vmlaq_n_f32(dst[0], f, cr), dst[0]);
+                dst[1] = vbslq_f32(valid, vmlaq_n_f32(dst[1], f, cg), dst[1]);
+                dst[2] = vbslq_f32(valid, vmlaq_n_f32(dst[2], f, cb), dst[2]);
             }
         };
 

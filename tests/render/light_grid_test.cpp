@@ -221,8 +221,10 @@ std::vector<uint8_t> eval_clamped_4wide_sim(const SpriteSpotPlane& plane, const 
                     const float dx = px - lb.light_pos[0];
                     const float length2 = dy2_dz2 + dx * dx;
                     f *= dz / std::sqrt(std::max(1e-12f, length2));
-                    f = valid ? f : 0.f;
-                    for (int q = 0; q < 3; ++q) row[k >> 2][q][lane] += lb.light_color[q] * f;
+                    for (int q = 0; q < 3; ++q) {
+                        const float cand = row[k >> 2][q][lane] + lb.light_color[q] * f;
+                        row[k >> 2][q][lane] = valid ? cand : row[k >> 2][q][lane];
+                    }
                 }
             }
         }
@@ -444,6 +446,13 @@ void test_cell_bounds() {
             make_spot_world_to_light({0.f, 0.f, -6.f}, quat_from_euler(80.f, 0.f, 0.f), 12.f, 12.f);
         verify_bounds_conservative(origin, du, dv, 64, 36, grazing_spot.m, true,
                                    "cell_bounds: grazing narrow spot light", true);
+
+        // Regression: near-collinear ill-conditioned 2x2 grid basis must safely fall back rather than exclude
+        // illuminated cell (1,1) at (0, 0, 0.25) under an identity point-light matrix.
+        const Matrix4 id_pt = Matrix4::identity();
+        verify_bounds_conservative({-30000.f, -0.0202f, 0.25f}, {10000.f, 0.f, 0.f}, {20000.f, 0.0202f, 0.f}, 2, 2,
+                                   id_pt.m, false,
+                                   "cell_bounds: near-collinear ill-conditioned 2x2 basis never drops illuminated cell");
     }
 
     // 3. Flipped X and flipped Y bases.
@@ -590,6 +599,34 @@ void test_sprite_light_grid_parity() {
                 all_black = false;
         }
         expect(all_black, "all-culled grid fills opaque black (0,0,0,255)");
+    }
+
+    // Regression: invalid NEON lane with infinite light color must NOT contaminate another light's contribution
+    // via 0 * Inf = NaN (9x9 grid spanning [-4,4], light 1 inf red r=4.1 + light 2 finite red illuminating corner).
+    {
+        const float inf_rgb[3] = {std::numeric_limits<float>::infinity(), 0.f, 0.f};
+        const float fin_rgb[3] = {2.0f, 0.f, 0.f};
+        LightBlock inf_pt = make_point_block({0.f, 0.f, -0.5f}, 4.1f, inf_rgb);
+        LightBlock fin_pt = make_point_block({-4.f, 4.f, -0.5f}, 5.0f, fin_rgb);
+        const LightBlock* p2[2] = {&fin_pt, &inf_pt};
+        const AddKind k2[2] = {AddKind::Point, AddKind::Point};
+        ObjectLights ol2{};
+        ol2.add_count = 2;
+        ol2.add = p2;
+        ol2.add_kind = k2;
+        SpriteSpotPlane plane{};
+        plane.lo = {-4.f, 4.f, 0.f};
+        plane.hi = {4.f, -4.f, 0.f};
+        plane.visible = {0, 0, 128, 128};
+        const Matrix4 vp9 = Matrix4::ortho(-4.f, 4.f, -4.f, 4.f, 0.1f, 100.f);
+        const gfx::Viewport view9{0, 0, 128, 128};
+        SpriteLightGrid grid;
+        expect(grid.compute(plane, vp9, view9, ol2, 16), "inf-color regression grid computes");
+        const std::vector<uint8_t> sim4 =
+            eval_clamped_4wide_sim(plane, vp9, view9, ol2, 0, 0, grid.w, grid.h, 16);
+        // Corner texel (0,0) at (-4, 4, 0) is outside inf_pt (dist^2=32.25 > 4.1^2) and directly under fin_pt!
+        expect(grid.bytes[0] > 50 && sim4[0] == grid.bytes[0],
+               "invalid NEON lane with Inf light color preserves finite light contribution (no 0*Inf NaN)");
     }
 }
 
@@ -891,6 +928,66 @@ void test_cull_cache_object_lights_reuse() {
         const ObjectLights& ol = object_lights();
         expect(sprite_bounds_cache_hits_for_test() == h0 && ol.base != nullptr,
                "CullCache scope: outside render_camera_scene_components falls back cleanly");
+    }
+    // 3g. Nested camera render inside after_cull after moving sprite: must NOT reuse stale CullCache bounds!
+    {
+        auto* short_lgo = new GameObject();
+        auto* short_ltr = new Transform();
+        short_lgo->add_component(short_ltr);
+        short_ltr->local_position = {10.f, 0.f, -0.5f};
+        short_ltr->mark_transform_changed();
+        auto* short_pt = new Light();
+        short_lgo->add_component(short_pt);
+        short_pt->type = 2;  // Point
+        short_pt->range = 2.0f;
+        short_pt->intensity = 3.0f;
+        short_pt->color = {0.f, 1.f, 0.f, 1.f};
+        note_light_changed();
+        begin_camera_lighting();
+
+        auto* nested_go = new GameObject();
+        auto* nested_tr = new Transform();
+        nested_go->add_component(nested_tr);
+        nested_tr->local_position = {0.f, 0.f, 0.f};
+        nested_tr->mark_transform_changed();
+        auto* nested_sr = new SpriteRenderer();
+        nested_go->add_component(nested_sr);
+        nested_sr->sprite = sp;
+        nested_sr->set_material(0, mat);
+
+        // First outer cull populates nested_sr->cull_cache at x=0 (outside short_pt range at x=10).
+        // In after_cull, move nested_sr to x=10 and invoke a nested render_camera_scene_components().
+        bool nested_saw_short_light = false;
+        uint64_t nested_hits = 0;
+        Vector3 ref_c{}, ref_e{};
+        const std::function<bool()> nested_cb = [&]() {
+            nested_tr->local_position.x = 10.f;
+            nested_tr->mark_transform_changed();
+            const uint64_t nh0 = sprite_bounds_cache_hits_for_test();
+            render_camera_scene_components(cam);
+            nested_hits = sprite_bounds_cache_hits_for_test() - nh0;
+            nested_sr->compute_world_bounds(ref_c, ref_e);
+            // After the nested cull/draw, nested_sr's CullCache bounds must reflect x=10, and object_lights sees short_pt!
+            LightTarget lt{nested_sr};
+            ScopedLightTarget slt(&lt);
+            const ObjectLights& ol = object_lights();
+            for (unsigned i = 0; i < ol.add_count; ++i)
+                if (ol.add[i] && ol.add[i]->light_pos[0] > 9.f) nested_saw_short_light = true;
+            if (ol.base && ol.base->light_pos[0] > 9.f) nested_saw_short_light = true;
+            return true;
+        };
+        render_camera_scene_components(cam, -1, &nested_cb);
+        expect(nested_hits == 0 && nested_saw_short_light && nested_sr->cull_cache.wc.x == ref_c.x &&
+                   nested_sr->cull_cache.wc.y == ref_c.y,
+               "CullCache nested camera: moving sprite in after_cull + nested render never reuses stale bounds");
+
+        retire_object(nested_sr);
+        retire_object(nested_tr);
+        retire_object(nested_go);
+        retire_object(short_pt);
+        retire_object(short_ltr);
+        retire_object(short_lgo);
+        note_light_changed();
     }
 
     Object* objs[] = {sr, tr, go, parent_tr, parent_go, pt, l_tr, l_go, cam, cam_tr, cam_go, sp, sp2, tex, mat, sh};
