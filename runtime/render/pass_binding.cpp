@@ -3106,7 +3106,7 @@ bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material
 }
 
 // Only unbatched plain sprites have a known vertex source, identity shader flip and no overrides.
-// Keep the original volume scissor for alpha. Only the RGB draw may narrow it further.
+// Keep the original volume scissor for alpha unless a saturated destination makes the addition a no-op.
 struct SpriteSpotDraw {
     const Matrix4& world;
     Texture* main_tex;
@@ -3124,7 +3124,9 @@ struct SpriteSpotDraw {
                     sprite_spot_plane(*sr, world, cam.vp, active_device_viewport(cam), cam.target_w, cam.target_h, plane);
         }
         if (!ready) return false;
-        const auto sc = sprite_spot_scissor(plane, *g_lit_block, volume);
+        // Recheck for every light. A draw can invalidate the proof or split the scene.
+        const bool opaque = !cam.into_texture && device()->backbuffer_opaque(active_device_viewport(cam));
+        const auto sc = sprite_spot_scissor(plane, *g_lit_block, volume, opaque);
         if (sc.kind == LightScissorKind::Full) return false;
 
         const CamEnv* current;
@@ -3137,21 +3139,21 @@ struct SpriteSpotDraw {
             !(blend.write_mask & 14) || (replay_alpha && (blend.src_alpha != 1 || blend.dst_alpha != 1 || blend.op_alpha)))
             return false;
 
-        // Even where the cone is black the additive shader returns the tinted texture alpha. Replay that
+        // The shader adds tinted alpha even outside the cone. Unless saturated, replay that
         // channel once with the base vertex program and bindings, using the add pass's depth, cull and blend.
         // One/One RGB is independent of destination alpha, including where sprite triangles overlap.
         gfx::Device* dev = device();
         // submit_pass_draw_plan_body inherits the volume installed by begin_forward_add_scissor.
         // Leave it in place for alpha and restore it after the narrower RGB draw.
         if (sc.requires_alpha_program && !replay_alpha) return false;
-        if (replay_alpha) {
+        if (replay_alpha && !opaque) {
             state.blend.write_mask = 1;
             auto* alpha = dev->sprite_alpha_program(base.programs.vs, base.programs.ps, base.ps->layout, state.blend);
             if (sc.requires_alpha_program && !alpha) return false;
             submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, main_tex, call, &state, alpha);
         }
         if (sc.kind == LightScissorKind::Clipped) {
-            state.blend.write_mask = blend.write_mask & 14;
+            if (!opaque) state.blend.write_mask = blend.write_mask & 14;
             state.scissor = true;
             dev->set_scissor(sc.rect);
             submit_pass_draw_plan_body(dev, material, sd, add, plan, cam, main_tex, call, &state);

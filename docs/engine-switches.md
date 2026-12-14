@@ -18,7 +18,11 @@ On Vita, set `RADICAL_SPRITE_SPOT_SCISSOR=1` to clip additive RGB to the spotlig
 
 The renderer measures the visible sprite rectangle inside the light's original scissor. It leaves footprints below 16,384 pixels alone. Passes that write alpha still add tinted texture alpha across the original footprint, even if the spotlight misses the visible part of the sprite. Only the RGB draw uses the narrower intersection with the spotlight.
 
-When the precompiled alpha fragment patches successfully, the renderer clips RGB if the intersection covers less than 60% of the visible rectangle. If the fragment is missing, invalid or fails to patch, the renderer replays the base fragment below 50% and draws the original pass otherwise. It never compiles the optional fragment at runtime. RGB-only passes keep the 50% limit and skip the alpha replay.
+When the precompiled alpha fragment patches successfully, the renderer clips RGB if the intersection covers less than 60% of the visible rectangle. If the fragment is missing, invalid or fails to patch, the renderer replays the base fragment below 50% and draws the original pass otherwise. It never compiles the optional fragment at runtime. RGB-only passes skip the alpha replay and normally use the 50% limit.
+
+With `RADICAL_SPRITE_SPOT_OPAQUE=1`, GXM can skip the alpha replay when the destination alpha is already one. This switch defaults to off. `GxmDevice::init` in `runtime/gfx/gxm/device_gxm.cpp` reads it at device creation. Enable both scissor switches above to use it.
+
+Tracking starts with a successful opaque colour clear of the backbuffer viewport. Draws that mask alpha or preserve it with additive or premultiplied source-over blending keep the viewport opaque. The renderer checks that the scene and viewport still qualify for each light. It can omit a missed cone or submit one clipped draw with the original write mask if the estimated saving is at least 8,192 pixels before tile rounding. This threshold also applies to RGB-only passes on a confirmed opaque viewport. Render textures and scenes without a matching opaque clear use the usual replay rules.
 
 ## Rendering
 

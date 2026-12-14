@@ -44,6 +44,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/env_switch.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profile.h"
@@ -53,6 +54,7 @@
 #include "gfx/gxm/gxm_image.h"
 #include "gfx/gxm/gxm_memory.h"
 #include "gfx/gxm/gxm_mips.h"
+#include "gfx/gxm/gxm_opaque_viewport.h"
 #include "gfx/gxm/gxm_surface_keep.h"
 #include "gfx/gxm/gxm_swizzle.h"
 #include "gfx/gxm/gxm_uniform_cache.h"
@@ -689,6 +691,10 @@ public:
     }
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
+    bool backbuffer_opaque(const Viewport& v) const override {
+        return in_scene_ && !lost_ && !color_pending_ && !scene_color_ && !scene_depth_ && !color_ && !depth_ &&
+               opaque_.covers(viewport_, v);
+    }
     Program* sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,
                                   const BlendState& blend) override;
 
@@ -884,6 +890,8 @@ private:
     bool scene_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, const float rgba[4]);
     // Draws the scene surface's pending background clear (gxm_surface_keep.h) before a draw that needs it.
     void draw_pending_clear();
+    gxm::OpaqueViewport opaque_;
+    bool track_alpha_ = false;
     // A full-target colour clear of the open scene's target not drawn yet (lazy clears): a later full clear replaces
     // it, and the scene's first draw, a partial colour clear or the scene's end draws it first.
     bool color_pending_ = false;
@@ -1198,6 +1206,8 @@ void* GxmDevice::usse_alloc(bool vertex, size_t size, unsigned& offset) {
 }
 
 bool GxmDevice::init() {
+    track_alpha_ = env_switch("RADICAL_SPRITE_SPOT_OPAQUE", false);
+    if (track_alpha_) RLOG("gxm", "tracking backbuffer alpha for sprite spotlights");
     SceGxmInitializeParams ip;
     std::memset(&ip, 0, sizeof ip);
     ip.flags = 0;
@@ -2987,6 +2997,7 @@ void GxmDevice::begin_scene(bool readback_sync) {
     }
     if (stores) kept_scenes_++;
     if (loads) loaded_scenes_++;
+    opaque_.reset();
     scene_draws_ = scene_clears_ = 0;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
     if (scene_color_) scene_color_->last_use = scene_number_;
@@ -3104,12 +3115,15 @@ void GxmDevice::apply_viewport() {
     if (!in_scene_) return;
     const Viewport& v = viewport_;
     int x0 = std::max(0, v.x), y0 = std::max(0, v.y);
-    int x1 = std::min(target_w_, v.x + v.width), y1 = std::min(target_h_, v.y + v.height);
+    auto clip_end = [](int origin, int extent, int limit) {
+        return int(std::clamp<int64_t>(int64_t(origin) + extent, 0, limit));
+    };
+    int x1 = clip_end(v.x, v.width, target_w_), y1 = clip_end(v.y, v.height, target_h_);
     if (scissor_on_) {
         x0 = std::max(x0, scissor_.x);
         y0 = std::max(y0, scissor_.y);
-        x1 = std::min(x1, scissor_.x + scissor_.width);
-        y1 = std::min(y1, scissor_.y + scissor_.height);
+        x1 = clip_end(scissor_.x, scissor_.width, x1);
+        y1 = clip_end(scissor_.y, scissor_.height, y1);
     }
     const bool clip_all = (x1 <= x0 || y1 <= y0);
     const unsigned cx0 = clip_all ? 0u : unsigned(x0);
@@ -3265,6 +3279,8 @@ void GxmDevice::set_stencil(const StencilState* s, bool front_ccw, SceGxmDepthFu
 
 bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool write_stencil, float z, uint8_t s,
                            const float rgba[4]) {
+    // A failed colour clear must not leave an earlier proof usable.
+    if (fp == clear_fp_color_) opaque_.reset();
     // Each stage's default uniform buffer is reserved and checked on its own; a failed reservation abandons this clear
     // before anything is drawn. True when the triangle was submitted.
     StencilState replace;  // the stencil clear: every pixel the quad covers gets s
@@ -3289,20 +3305,23 @@ bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool wri
         return false;
     }
     float d = z;
-    sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
+    const int vset = sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
     r = sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &fub);
     if (r < 0 || !fub) {
         RERROR("gxm", "clear: reserving the fragment uniforms failed: 0x%08x", unsigned(r));
         return false;
     }
     static const float kZero[4] = {0, 0, 0, 0};
-    sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba ? rgba : kZero);
-    sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
+    const int fset = sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba ? rgba : kZero);
+    const int stream = sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
     r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 3);
     if (r < 0) {
         RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
         return false;
     }
+    if (track_alpha_ && fp == clear_fp_color_ && !scene_color_ && !scene_depth_ && !scissor_on_ &&
+        stream >= 0 && vset >= 0 && fset >= 0 && rgba)
+        opaque_.clear(viewport_, target_w_, target_h_, d, rgba[3]);
     scene_clears_++;
     if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
     if (scene_depth_ && (write_depth || write_stencil)) scene_depth_->last_use = scene_number_;
@@ -3398,6 +3417,7 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
             begin_scene();
             if (!in_scene_) return;
             if (color_pending_) replaced_clears_++;
+            opaque_.reset();
             color_pending_ = true;
             std::memcpy(pending_rgba_, rgba, sizeof pending_rgba_);
             if (scene_color_) scene_color_->clear_known = false;
@@ -4006,9 +4026,11 @@ void GxmDevice::draw(const DrawCall& c) {
     }
     if (r < 0) {
         static int errors = 0;
+        opaque_.reset();
         if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
         return;
     }
+    opaque_.draw(blend);  // draw_blend includes the program override and the draw's write mask.
     if (color_) {
         if (color_->last_use != scene_number_) color_->last_use = scene_number_;
         if (!color_->ever_used) color_->ever_used = true;

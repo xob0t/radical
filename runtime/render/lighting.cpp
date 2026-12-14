@@ -743,7 +743,7 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
 }
 
 SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light,
-                                       const gfx::Viewport* volume) {
+                                       const gfx::Viewport* volume, bool opaque) {
     // All rectangles are half-open device pixels. Keep the original plane mapping for the cone math.
     auto intersect = [](const gfx::Viewport& a, const gfx::Viewport& b) {
         const int x = std::max(a.x, b.x), y = std::max(a.y, b.y);
@@ -795,12 +795,18 @@ SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightB
     const int y0 = std::max(0, int(std::floor(t * v.height)) - kScissorPadPx);
     const int x1 = std::min(v.width, int(std::ceil(r * v.width)) + kScissorPadPx);
     const int y1 = std::min(v.height, int(std::ceil(b * v.height)) + kScissorPadPx);
-    // Keep a margin for the extra sample, blend and submission even with the two-instruction replay.
-    // The 16384 side limit keeps both products in range. Reject exactly 60%, require the replay at 50%.
     gfx::Viewport rgb{v.x + x0, v.y + y0, x1 - x0, y1 - y0};
     if (volume) rgb = intersect(rgb, *volume);
     const int area = rgb.width * rgb.height;
     if (!area) return {LightScissorKind::Empty, {}};
+    // If the destination alpha is already one, a single clipped RGBA draw suffices.
+    if (opaque) {
+        // Estimate the reduction in viewport pixels before GXM rounds the region out to tiles.
+        if (visible - area < 8192) return {};
+        return {LightScissorKind::Clipped, rgb, false};
+    }
+    // Keep a margin for the extra sample, blend and submission even with the two-instruction replay.
+    // The 16384 side limit keeps both products in range. Reject exactly 60%, require the replay at 50%.
     if (5 * area >= 3 * visible) return {};
     return {LightScissorKind::Clipped, rgb, 2 * area >= visible};
 }

@@ -200,7 +200,7 @@ struct SpriteSpotPlane {
 bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
                        const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out);
 // Full keeps the original pass. Empty means no RGB contribution (the pass can still contribute alpha).
-// A wider clip is only profitable with the dedicated, ready-to-draw alpha program.
+// When alpha needs replay, wider clips require a dedicated, ready-to-draw alpha program.
 struct SpriteSpotScissor {
     LightScissorKind kind = LightScissorKind::Full;
     gfx::Viewport rect{};
@@ -208,7 +208,7 @@ struct SpriteSpotScissor {
 };
 // An optional ForwardAdd volume is already clipped to the active device viewport.
 SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light,
-                                       const gfx::Viewport* volume = nullptr);
+                                       const gfx::Viewport* volume = nullptr, bool opaque = false);
 
 // Env toggle for single-pass multi-light sprite ForwardBase + lit sprite batching
 // (RADICAL_SPRITE_ONEPASS_LIGHTS, default on on PS Vita, off on PC).
