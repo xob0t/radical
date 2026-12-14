@@ -2,6 +2,10 @@
 // which lights each renderer is drawn with.
 #include "render/lighting.h"
 
+#if defined(__vita__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -742,6 +746,114 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     return true;
 }
 
+#if defined(__vita__) && defined(__ARM_NEON)
+namespace grid_neon {
+
+// Copy only the inputs needed by the inner loop. This keeps the row traversal contiguous
+// even when light blocks come from different materials or have large uniform payloads.
+struct Light {
+    int spot;
+    float pos[3], m[16], color[3];
+};
+
+struct Inputs {
+    int x, y, w, h, step;
+    int vx, vy, vw, vh;
+    int n;
+    float z, sx, sy, tx, ty;
+    Light lights[32];
+};
+
+using F = float32x4_t;
+static inline F splat(float v) { return vdupq_n_f32(v); }
+
+// Two Newton steps refine the hardware estimates before rounding to 8-bit light samples.
+static inline F reciprocal(F v) {
+    F r = vrecpeq_f32(v);
+    r = vmulq_f32(r, vrecpsq_f32(v, r));
+    return vmulq_f32(r, vrecpsq_f32(v, r));
+}
+
+static inline F inverse_sqrt(F v) {
+    F r = vrsqrteq_f32(v);
+    r = vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(v, r), r));
+    return vmulq_f32(r, vrsqrtsq_f32(vmulq_f32(v, r), r));
+}
+
+// Keep the vector scratch and optimization level local to this kernel. The caller bounds
+// w to 64, including any padding needed for the final group of four horizontal samples.
+__attribute__((noinline, noclone, optimize("O3"))) static void run(const Inputs& a, uint8_t* out) {
+    const int w = a.w, h = a.h;
+    const float z = a.z;
+    alignas(16) float xs[64];
+    for (int i = 0; i < ((w + 3) & ~3); ++i)
+        xs[i] = ((a.x + i * a.step - a.vx) * 2.f / a.vw - 1 - a.tx) / a.sx;
+    for (int j = 0; j < h; ++j) {
+        const float py = (1 - (a.y + j * a.step - a.vy) * 2.f / a.vh - a.ty) / a.sy;
+        alignas(16) F row[16][3];
+        for (int k = 0; k < w; k += 4)
+            for (int q = 0; q < 3; ++q) row[k / 4][q] = splat(0);
+
+        for (int i = 0; i < a.n; ++i) {
+            const auto& l = a.lights[i];
+            const float dz = z - l.pos[2];
+            if (!(dz > 0)) continue;
+            const float dy = py - l.pos[1], *m = l.m;
+            const float bx = m[4] * py + m[8] * z + m[12];
+            const float by = m[5] * py + m[9] * z + m[13];
+            const float bz = m[6] * py + m[10] * z + m[14];
+            for (int k = 0; k < w; k += 4) {
+                const F px = vld1q_f32(xs + k);
+                const F lz = vmlaq_n_f32(splat(bz), px, m[2]);
+                const F lx = vmlaq_n_f32(splat(bx), px, m[0]);
+                const F ly = vmlaq_n_f32(splat(by), px, m[1]);
+                const F xy = vmlaq_f32(vmulq_f32(lx, lx), ly, ly);
+                const F zz = vmulq_f32(lz, lz), d2 = vaddq_f32(xy, zz);
+                uint32x4_t valid = vcltq_f32(d2, splat(1));
+                if (l.spot) valid = valid & vcgtq_f32(lz, splat(0)) & vcltq_f32(vmulq_n_f32(xy, 4), zz);
+                const auto any = vpmax_u32(vget_low_u32(valid), vget_high_u32(valid));
+                if (!vget_lane_u32(any, 0) && !vget_lane_u32(any, 1)) continue;
+
+                const F fade = vminq_f32(splat(1), vmulq_n_f32(vsubq_f32(splat(1), d2), 2.7777778f));
+                F f = vmulq_f32(fade, reciprocal(vmlaq_n_f32(splat(1), d2, 25)));
+                if (l.spot) {
+                    const F radius = vmulq_f32(vmulq_n_f32(xy, 4), reciprocal(vmaxq_f32(splat(1e-8f), zz)));
+                    const F u = vminq_f32(splat(1), vmulq_n_f32(vsubq_f32(splat(1), radius), 1.33333333f));
+                    f = vmulq_f32(f, vmulq_f32(vmulq_f32(u, u), vmlsq_n_f32(splat(3), u, 2)));
+                }
+                const F dx = vsubq_f32(px, splat(l.pos[0]));
+                const F length2 = vaddq_f32(vmlaq_f32(splat(dy * dy), dx, dx), splat(dz * dz));
+                f = vmulq_f32(f, vmulq_n_f32(inverse_sqrt(vmaxq_f32(splat(1e-12f), length2)), dz));
+                f = vbslq_f32(valid, f, splat(0));
+                for (int q = 0; q < 3; ++q) row[k / 4][q] = vmlaq_n_f32(row[k / 4][q], f, l.color[q]);
+            }
+        }
+
+        // Each lane is one little-endian RGBA texel. Rows are tightly packed.
+        for (int k = 0; k < w; k += 4) {
+            uint32x4_t pack = vdupq_n_u32(0xff000000u);
+            for (int q = 0; q < 3; ++q) {
+                const F col = vminq_f32(splat(255), vmaxq_f32(splat(0),
+                                         vmlaq_n_f32(splat(.5f), row[k / 4][q], 63.75f)));
+                pack = pack | vshlq_u32(vcvtq_u32_f32(col), vdupq_n_s32(8 * q));
+            }
+            if (k + 4 <= w) {
+                vst1q_u8(out + 4 * k, vreinterpretq_u8_u32(pack));
+            } else {
+                uint32_t tail[4];
+                vst1q_u32(tail, pack);
+                std::memcpy(out + k * 4, tail, 4);
+                if (w - k >= 2) std::memcpy(out + k * 4 + 4, tail + 1, 4);
+                if (w - k >= 3) std::memcpy(out + k * 4 + 8, tail + 2, 4);
+            }
+        }
+        out += 4 * w;
+    }
+}
+
+}  // namespace grid_neon
+#endif
+
 // The caller establishes an orthographic, constant-Z sprite. Sample the built-in point
 // and spot attenuation at grid nodes in world space, encoding [0, 4] in each RGB byte.
 bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, const gfx::Viewport& view,
@@ -761,6 +873,28 @@ bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, c
     h = (v.height + v.y - y + step - 1) / step + 1;
     if (w > 64 || h > 36) return false;
     bytes.resize(w * h * 4);
+#if defined(__vita__) && defined(__ARM_NEON)
+    static const bool neon = env_switch("RADICAL_GRID_NEON", false);
+    if (neon) {
+        // Shared scratch follows the renderer's single-threaded grid lifetime.
+        static grid_neon::Inputs a;
+        a.x = x; a.y = y; a.w = w; a.h = h; a.step = step;
+        a.vx = view.x; a.vy = view.y; a.vw = view.width; a.vh = view.height;
+        a.sx = vp.m[0]; a.sy = vp.m[5]; a.tx = vp.m[12]; a.ty = vp.m[13]; a.z = plane.lo.z;
+        a.n = int(ol.add_count);
+        for (int i = 0; i < a.n; ++i) {
+            const auto& src = *ol.add[i];
+            auto& dst = a.lights[i];
+            dst.spot = ol.add_kind[i] == AddKind::Spot;
+            std::memcpy(dst.pos, src.light_pos, sizeof dst.pos);
+            std::memcpy(dst.m, src.world_to_light, sizeof dst.m);
+            std::memcpy(dst.color, src.light_color, sizeof dst.color);
+        }
+        grid_neon::run(a, bytes.data());
+        RLOG_ONCE("render", "NEON sprite light grid");
+        return true;
+    }
+#endif
     const float z = plane.lo.z;
     float xs[64];
     for (int i = 0; i < w; ++i) xs[i] = ((x + i * step - view.x) * 2.f / view.width - 1 - vp.m[12]) / vp.m[0];
