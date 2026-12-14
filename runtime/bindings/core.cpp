@@ -1006,11 +1006,10 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMin_Injected(System.IntPtr,U
 RADICAL_ICALL("UnityEngine.RectTransform::set_anchorMin_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_anchor_min, (intptr_t self, Vector2* value)) {
     if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        if (rt->anchor_min.x == value->x && rt->anchor_min.y == value->y) return;
         const Rect before = rt->rect();
-        if (rt->anchor_min.x != value->x || rt->anchor_min.y != value->y) {
-            rt->anchor_min = *value;
-            rt->mark_transform_changed();
-        }
+        rt->anchor_min = *value;
+        rt->mark_transform_changed();
         render::rect_transform_resized(rt, before);
     }
 }
@@ -1024,11 +1023,10 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMax_Injected(System.IntPtr,U
 RADICAL_ICALL("UnityEngine.RectTransform::set_anchorMax_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_anchor_max, (intptr_t self, Vector2* value)) {
     if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        if (rt->anchor_max.x == value->x && rt->anchor_max.y == value->y) return;
         const Rect before = rt->rect();
-        if (rt->anchor_max.x != value->x || rt->anchor_max.y != value->y) {
-            rt->anchor_max = *value;
-            rt->mark_transform_changed();
-        }
+        rt->anchor_max = *value;
+        rt->mark_transform_changed();
         render::rect_transform_resized(rt, before);
     }
 }
@@ -1057,11 +1055,10 @@ RADICAL_ICALL("UnityEngine.RectTransform::get_sizeDelta_Injected(System.IntPtr,U
 RADICAL_ICALL("UnityEngine.RectTransform::set_sizeDelta_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
               rect_transform_set_size_delta, (intptr_t self, Vector2* value)) {
     if (RectTransform* rt = object_cast<RectTransform>(self)) {
+        if (rt->size_delta.x == value->x && rt->size_delta.y == value->y) return;
         const Rect before = rt->rect();
-        if (rt->size_delta.x != value->x || rt->size_delta.y != value->y) {
-            rt->size_delta = *value;
-            rt->mark_transform_changed();
-        }
+        rt->size_delta = *value;
+        rt->mark_transform_changed();
         render::rect_transform_resized(rt, before);
     }
 }

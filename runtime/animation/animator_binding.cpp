@@ -534,6 +534,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             if (f == v[0]) return false;
             f = v[0];
             note_anim_target_write(o, AnimWriteDomain::FloatField, from_animator);
+            if (o->class_id == ClassID::Camera) bump_canvas_drive_generation();
             return true;
         }
         case Kind::Registered: {

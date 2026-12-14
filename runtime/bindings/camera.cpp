@@ -95,6 +95,7 @@ RADICAL_ICALL("UnityEngine.Camera::set_orthographicSize_Injected(System.IntPtr,S
     if (Camera* c = object_cast<Camera>(self); c && c->orthographic_size != v) {
         c->orthographic_size = v;
         note_anim_target_write(c, AnimWriteDomain::FloatField);
+        bump_canvas_drive_generation();
     }
 }
 
@@ -164,7 +165,10 @@ RADICAL_ICALL("UnityEngine.Camera::get_orthographic_Injected(System.IntPtr)", bo
 
 RADICAL_ICALL("UnityEngine.Camera::set_orthographic_Injected(System.IntPtr,System.Boolean)", void, camera_set_orthographic,
               (intptr_t self, bool v)) {
-    if (Camera* c = object_cast<Camera>(self)) c->orthographic = v;
+    if (Camera* c = object_cast<Camera>(self); c && c->orthographic != v) {
+        c->orthographic = v;
+        bump_canvas_drive_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_fieldOfView_Injected(System.IntPtr)", float, camera_get_fov, (intptr_t self)) {
@@ -177,6 +181,7 @@ RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView_Injected(System.IntPtr,System
     if (Camera* c = object_cast<Camera>(self); c && c->field_of_view != v) {
         c->field_of_view = v;
         note_anim_target_write(c, AnimWriteDomain::FloatField);
+        bump_canvas_drive_generation();
     }
 }
 
@@ -186,11 +191,20 @@ RADICAL_ICALL("UnityEngine.Camera::get_aspect_Injected(System.IntPtr)", float, c
 
 RADICAL_ICALL("UnityEngine.Camera::set_aspect_Injected(System.IntPtr,System.Single)", void, camera_set_aspect,
               (intptr_t self, float v)) {
-    if (Camera* c = object_cast<Camera>(self)) c->aspect = v > 0 ? v : 0;
+    if (Camera* c = object_cast<Camera>(self)) {
+        const float next = v > 0 ? v : 0;
+        if (c->aspect != next) {
+            c->aspect = next;
+            bump_canvas_drive_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::ResetAspect_Injected(System.IntPtr)", void, camera_reset_aspect, (intptr_t self)) {
-    if (Camera* c = object_cast<Camera>(self)) c->aspect = 0;
+    if (Camera* c = object_cast<Camera>(self); c && c->aspect != 0) {
+        c->aspect = 0;
+        bump_canvas_drive_generation();
+    }
 }
 
 // Physical camera properties: kept; the lens shift moves a physical perspective camera's projection
@@ -296,7 +310,13 @@ RADICAL_ICALL("UnityEngine.Camera::get_rect_Injected(System.IntPtr,UnityEngine.R
 
 RADICAL_ICALL("UnityEngine.Camera::set_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void, camera_set_rect,
               (intptr_t self, Rect* value)) {
-    if (Camera* c = object_cast<Camera>(self)) c->rect = *value;
+    if (Camera* c = object_cast<Camera>(self)) {
+        if (c->rect.x != value->x || c->rect.y != value->y || c->rect.width != value->width ||
+            c->rect.height != value->height) {
+            c->rect = *value;
+            bump_canvas_drive_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_targetTexture_Injected(System.IntPtr)", intptr_t, camera_get_target_texture,
@@ -307,7 +327,13 @@ RADICAL_ICALL("UnityEngine.Camera::get_targetTexture_Injected(System.IntPtr)", i
 
 RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,System.IntPtr)", void,
               camera_set_target_texture, (intptr_t self, intptr_t texture)) {
-    if (Camera* c = object_cast<Camera>(self)) c->target_texture = object_from_ptr(texture);
+    if (Camera* c = object_cast<Camera>(self)) {
+        Object* next = object_from_ptr(texture);
+        if (c->target_texture != next) {
+            c->target_texture = next;
+            bump_canvas_drive_generation();
+        }
+    }
 }
 
 // Camera.Render: the camera draws now, into its targetTexture (the screen when none), enabled or not, as Unity's does.

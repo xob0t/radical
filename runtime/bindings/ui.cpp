@@ -28,7 +28,10 @@ RADICAL_ICALL("UnityEngine.Canvas::get_renderMode_Injected(System.IntPtr)", int3
 
 RADICAL_ICALL("UnityEngine.Canvas::set_renderMode_Injected(System.IntPtr,UnityEngine.RenderMode)", void,
               canvas_set_render_mode, (intptr_t self, int32_t v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->render_mode = v;
+    if (auto* c = object_cast<Canvas>(self); c && c->render_mode != v) {
+        c->render_mode = v;
+        bump_canvas_drive_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_isRootCanvas_Injected(System.IntPtr)", bool, canvas_get_is_root,
@@ -64,7 +67,11 @@ RADICAL_ICALL("UnityEngine.Canvas::get_scaleFactor_Injected(System.IntPtr)", flo
 RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor_Injected(System.IntPtr,System.Single)", void,
               canvas_set_scale_factor, (intptr_t self, float v)) {
     if (auto* c = object_cast<Canvas>(self)) {
-        c->scale_factor = v > 1e-5f ? v : 1.0f;
+        const float next = v > 1e-5f ? v : 1.0f;
+        if (c->scale_factor != next) {
+            c->scale_factor = next;
+            bump_canvas_drive_generation();
+        }
         // The canvas's rect changes size with its scale: its subtree hears of it (OnRectTransformDimensionsChange).
         if (c->is_root_canvas()) c->update_rect_transform(true);
     }
@@ -89,7 +96,10 @@ RADICAL_ICALL("UnityEngine.Canvas::get_overridePixelPerfect_Injected(System.IntP
 
 RADICAL_ICALL("UnityEngine.Canvas::set_overridePixelPerfect_Injected(System.IntPtr,System.Boolean)", void,
               canvas_set_override_pixel_perfect, (intptr_t self, bool v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->override_pixel_perfect = v;
+    if (auto* c = object_cast<Canvas>(self); c && c->override_pixel_perfect != v) {
+        c->override_pixel_perfect = v;
+        bump_canvas_drive_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_vertexColorAlwaysGammaSpace_Injected(System.IntPtr)", bool,
@@ -115,7 +125,10 @@ RADICAL_ICALL("UnityEngine.Canvas::get_pixelPerfect_Injected(System.IntPtr)", bo
 
 RADICAL_ICALL("UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,System.Boolean)", void,
               canvas_set_pixel_perfect, (intptr_t self, bool v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->pixel_perfect = v;
+    if (auto* c = object_cast<Canvas>(self); c && c->pixel_perfect != v) {
+        c->pixel_perfect = v;
+        bump_canvas_drive_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_planeDistance_Injected(System.IntPtr)", float, canvas_get_plane_distance,
@@ -126,7 +139,10 @@ RADICAL_ICALL("UnityEngine.Canvas::get_planeDistance_Injected(System.IntPtr)", f
 
 RADICAL_ICALL("UnityEngine.Canvas::set_planeDistance_Injected(System.IntPtr,System.Single)", void,
               canvas_set_plane_distance, (intptr_t self, float v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->plane_distance = v;
+    if (auto* c = object_cast<Canvas>(self); c && c->plane_distance != v) {
+        c->plane_distance = v;
+        bump_canvas_drive_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_renderOrder_Injected(System.IntPtr)", int32_t, canvas_get_render_order,
@@ -154,7 +170,10 @@ RADICAL_ICALL("UnityEngine.Canvas::get_sortingOrder_Injected(System.IntPtr)", in
 
 RADICAL_ICALL("UnityEngine.Canvas::set_sortingOrder_Injected(System.IntPtr,System.Int32)", void,
               canvas_set_sorting_order, (intptr_t self, int32_t v)) {
-    if (auto* c = object_cast<Canvas>(self)) c->sorting_order = v;
+    if (auto* c = object_cast<Canvas>(self); c && c->sorting_order != v) {
+        c->sorting_order = v;
+        bump_canvas_drive_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_targetDisplay_Injected(System.IntPtr)", int32_t, canvas_get_target_display,
@@ -215,7 +234,13 @@ RADICAL_ICALL("UnityEngine.Canvas::get_worldCamera_Injected(System.IntPtr)", int
 
 RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera_Injected(System.IntPtr,System.IntPtr)", void,
               canvas_set_world_camera, (intptr_t self, intptr_t cam)) {
-    if (auto* c = object_cast<Canvas>(self)) c->world_camera = object_cast<Camera>(cam);
+    if (auto* c = object_cast<Canvas>(self)) {
+        Camera* next = object_cast<Camera>(cam);
+        if (c->world_camera != next) {
+            c->world_camera = next;
+            bump_canvas_drive_generation();
+        }
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::get_updateRectTransformForStandalone_Injected(System.IntPtr)", int32_t,
