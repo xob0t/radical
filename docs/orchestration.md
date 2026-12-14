@@ -71,8 +71,8 @@ Each port keeps its own route files and supplies a JSON config pointing to them 
 {
   "base_dir": "..",
   "game_env": "MY_GAME_DIR",
-  "game_assembly": "work/recovered/x64/GameAssembly.dll",
-  "il2cpp_data": "work/recovered/x64/il2cpp_data",
+  "game_assembly": "work/recovered-build/x64/GameAssembly.dll",
+  "il2cpp_data": "work/recovered-build/x64/Data/il2cpp_data",
   "fixed_dt": 50,
   "env": {
     "RADICAL_TEST_CALLS_ALLOW": "MyCompat.Trace.LoadLevel(i)"
