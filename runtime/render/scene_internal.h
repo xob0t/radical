@@ -494,4 +494,21 @@ struct Drawable {
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
                      const Vector3& cam_forward, bool use_fast, bool use_shared);
 
+// Active sprite cull-bounds cache during draw_scene_list(): lets object_lights() reuse
+// SpriteRenderer::cull_cache.(wc, we) validated by cull_sprites() without recomputing transforms.
+struct SpriteBoundsCacheContext {
+    const TransformWorldCache* tcache = nullptr;
+    uint64_t tgen = 0;
+    uint64_t ui_tgen = 0;
+};
+struct ScopedSpriteBoundsCache {
+    explicit ScopedSpriteBoundsCache(const SpriteBoundsCacheContext* ctx);
+    ~ScopedSpriteBoundsCache();
+    ScopedSpriteBoundsCache(const ScopedSpriteBoundsCache&) = delete;
+    ScopedSpriteBoundsCache& operator=(const ScopedSpriteBoundsCache&) = delete;
+
+private:
+    const SpriteBoundsCacheContext* saved_ = nullptr;
+};
+
 }  // namespace radical::render::detail
