@@ -1754,22 +1754,11 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
                 rt->was_active = true;
                 // A director holds it: Timeline's output replaces the controller, which keeps its state meanwhile.
                 if (!a->timeline) {
-                    bool ok = true;
-                    bool rt_valid = true;
-                    if (a->released_timeline) {
-                        write_released_defaults(a);
+                    const bool unscaled = a->update_mode == 2;
+                    if (evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &s_culling, true,
+                                 flush_epoch)) {
                         s_culling.valid = false;
                         flush_epoch = graveyard_flush_epoch();
-                        ok = !a->destroyed && !a->destroying && a->runtime != nullptr;
-                        rt_valid = false;
-                    }
-                    if (ok) {
-                        const bool unscaled = a->update_mode == 2;
-                        if (evaluate(a, unscaled ? unscaled_dt : dt, time_scale, unscaled, &s_culling, rt_valid,
-                                     flush_epoch)) {
-                            s_culling.valid = false;
-                            flush_epoch = graveyard_flush_epoch();
-                        }
                     }
                 }
             }
@@ -2292,7 +2281,6 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
     };
     if (a->runtime) visit_rt(*a->runtime);
     if (a->timeline) visit_tl(*a->timeline);
-    if (a->released_timeline) visit_tl(*a->released_timeline);
 }
 
 void set_skip_unchanged_for_test(int override_mode) { g_skip_unchanged_override = override_mode; }

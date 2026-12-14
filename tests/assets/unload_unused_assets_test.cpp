@@ -969,7 +969,7 @@ int main() {
         il2cpp::il2cpp_gc_is_incremental = nullptr;
     }
 
-    // 8. Animator saved asset references (def_obj in runtime and released_timeline slots) survive UnloadUnusedAssets
+    // 8. Animator saved asset references (def_obj in runtime and active Timeline slots) survive UnloadUnusedAssets
     //    even after an animation swaps the renderer's sprite away from A to B and A appears nowhere else.
     {
         const int32_t s_anim = player::add_empty_scene_for_test("SceneAnimSavedRefs");
@@ -1056,7 +1056,7 @@ int main() {
         anim::update_one(animator, 0.1f);
         expect(sr->sprite == sprite_b, "Animator swapped SpriteRenderer.sprite from A to B");
 
-        // Also exercise a released Timeline slot holding a saved sprite on a second Animator.
+        // Also exercise an active Timeline slot holding a saved sprite on a second Animator.
         auto* tl_root = new GameObject();
         tl_root->name = "TlRoot";
         tl_root->scene_handle = s_anim;
@@ -1081,8 +1081,6 @@ int main() {
         anim::set_timeline_pose(tl_anim, fake_director_id, {{smp}});
         anim::apply_timeline_now(tl_anim);
         expect(tl_sr->sprite == sprite_b, "Timeline swapped tl_sr->sprite from tl_a to B");
-        anim::release_timeline(tl_anim, fake_director_id);
-        expect(tl_anim->released_timeline != nullptr, "release_timeline moved TimelineRuntime to released_timeline");
 
         const int32_t sprite_a_id = sprite_a->instance_id;
         const int32_t tex_a_id = tex_a->instance_id;
@@ -1093,7 +1091,11 @@ int main() {
         expect(find_object(sprite_a_id) == sprite_a && find_object(tex_a_id) == tex_a,
                "Animator runtime Slot::def_obj keeps sprite A and its Texture2D alive");
         expect(find_object(sprite_tl_a_id) == sprite_tl_a && find_object(tex_tl_a_id) == tex_tl_a,
-               "Animator released_timeline Slot::def_obj keeps timeline default sprite and Texture2D alive");
+               "Animator timeline Slot::def_obj keeps timeline default sprite and Texture2D alive");
+        anim::release_timeline(tl_anim, fake_director_id);
+        player::unload_unused_assets("test-released-timeline");
+        expect(find_object(sprite_tl_a_id) == nullptr && find_object(tex_tl_a_id) == nullptr,
+               "releasing the track drops its saved sprite and texture");
 
         anim::write_defaults(animator);
         expect(sr->sprite == sprite_a, "write_defaults restores SpriteRenderer.sprite back to surviving sprite A");

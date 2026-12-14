@@ -180,14 +180,12 @@ void set_timeline_pose(Animator* a, int32_t director_id, std::vector<std::vector
 void apply_timeline_now(Animator* a);
 // The director whose tracks hold the Animator now (0: none).
 int32_t timeline_director(const Animator* a);
-// The director let go of the Animator (it stopped, re-parsed its tracks or was rebound): what its tracks animated
-// keeps its last value, as in Unity, whose AnimationTracks don't revert. Without a controller it stays; with one, the
-// controller's next update writes the defaults of what only the tracks animated, then its own output. A director
-// that is destroyed lets go at the next animation update.
+// Release the tracks without reverting their last pose. The controller resumes writing its own
+// bindings on its next update. A destroyed director lets go at the next animation update.
 void release_timeline(Animator* a, int32_t director_id);
 
 // Calls `visit(instance_id, ctx)` for every non-zero saved object/asset instance_id retained inside an Animator's
-// runtime, timeline, and released-timeline slots (def_obj, hold_obj, controller_id, timeline sample clip_id).
+// runtime and active Timeline slots (def_obj, hold_obj, controller_id, timeline sample clip_id).
 void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), void* ctx);
 
 // ---- extension points ----

@@ -14,10 +14,7 @@
 // - AnimationTrack root curves and root offsets: a clip's root position curve sets the bound Transform's position as
 //   recorded (including on an Animator with applyRootMotion), and TransformOffset tracks compose track and clip
 //   position/Euler offsets (Z-X-Y order), removeStartOffset, override-track inheritance, and unkeyed root channels;
-// - where a released Animator's Transform ends up: AnimationTracks don't revert, so an Animator without a controller
-//   keeps the last pose after Stop, RebuildGraph, None's end and the director's scene unloading; one with a controller
-//   keeps it until its controller next runs, which writes back what only the tracks animated (Unity's Timeline team on
-//   the forums: "Timeline interrupts the state machine, but returns to it when the timeline completes").
+// - release leaves the last pose in place until another animation or script writes that property.
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -109,7 +106,7 @@ float x_of(Animator* a) { return a->game_object->transform()->local_position.x; 
 // The director let go of the Animator (no pose of its own any more).
 bool released(Animator* a) { return !a->timeline; }
 
-// A controller with one state whose clip drives nothing, so whatever it writes after a release is its defaults.
+// A controller whose sole state has no curves for the track target.
 RuntimeAnimatorController* idle_controller() {
     auto d = std::make_shared<anim::ClipData>();
     d->start = 0;
@@ -459,7 +456,7 @@ int main() {
         }
     }
 
-    // 6. An Animator with a controller: the last pose until the controller next runs, then its defaults.
+    // 6. A controller that does not bind the property leaves the last pose alone.
     {
         GameObject* owner = make_go("cutscene");
         Animator* a = actor("controlled");
@@ -475,9 +472,29 @@ int main() {
         expect(posed && released(a) && near(x_of(a), 1.0),
                "controller: right after Stop the last pose stays (a stopped handler or OnDisable reads it)");
         animate();
-        expect(near(x_of(a), 5.0), "controller: its next update writes back what only the track animated");
+        expect(near(x_of(a), 1.0), "controller: the next update retains the track-only position");
         animate();
-        expect(near(x_of(a), 5.0), "controller: and keeps it");
+        expect(near(x_of(a), 1.0), "controller: and keeps it");
+    }
+
+    // Repeating the controller's previous pose still requires a write after the track moved it.
+    {
+        Animator* a = actor("resume");
+        a->controller = idle_controller();
+        a->controller->clips[0] = walk;
+        a->runtime.reset();
+        a->ensure_initialized();
+        a->speed = 0.0f;
+        animate();
+        const bool initial = near(x_of(a), 0.0);
+        PlayableDirector* pd = director(2.0, make_go("takeover"), nullptr, 0, 0, 0, a, walk);
+        player::director_play(pd);
+        player::director_advance(pd, 1.0);
+        animate();
+        const bool posed = near(x_of(a), 1.0);
+        player::director_stop(pd);
+        animate();
+        expect(initial && posed && near(x_of(a), 0.0), "controller: a bound curve takes back the track target");
     }
 
     flush_graveyard();
