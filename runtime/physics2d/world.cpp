@@ -155,8 +155,10 @@ uint64_t g_last_pose_transform_gen = 0;
 uint64_t g_last_pose_reparent_gen = 0;
 uint64_t g_last_pose_layer_gen = 0;
 uint64_t g_last_pose_shape_gen = 0;
+uint64_t g_last_component_move_gen = 0;
 uint64_t g_world_version_epoch = 0;
 bool g_pose_full_dirty = true;
+bool g_joint_anchors_dirty = false;
 // True when a live collider's Transform is outside its host Rigidbody2D's Transform subtree (e.g. reparented without
 // a structural re-host yet): walking the host body's dirty subtree wouldn't reach it, so pose_sync falls back to a
 // full scan until a full scan observes every attached collider back under its host body.
@@ -1116,6 +1118,7 @@ void destroy_body(Rigidbody2D* rb) {
         if (j->joint && (j->joint_a == b || j->joint_b == b)) destroy_joint(j);
     g_world->DestroyBody(b);
     rb->body = nullptr;
+    rb->has_live_joint = false;
     g_live_dirty = true;
     g_joints_dirty = true;
     rb->interp_valid = false;  // as write_pose leaves a body out of the world
@@ -1394,6 +1397,8 @@ void sync_joints(bool check_anchors) {
     }
     g_joint_sync_calls_for_test++;
     g_joints_dirty = false;
+    g_joint_anchors_dirty = false;
+    for (Rigidbody2D* rb_clear : g_bodies) rb_clear->has_live_joint = false;
     g_live_joints.clear();
     const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     for (Joint2D* j : g_joints) {
@@ -1420,6 +1425,8 @@ void sync_joints(bool check_anchors) {
         const uint64_t wvb = cache_on && tb ? effective_world_version(tb, epoch) : 0;
         if (j->joint) {
             g_live_joints.push_back(j);
+            rb->has_live_joint = true;
+            if (other) other->has_live_joint = true;
             // In place: what a script set (params_changed), or anchors a Transform's scale changed.
             const bool need_anchor_check =
                 transforms_moved && (!cache_on || wva != j->synced_ver_a || wvb != j->synced_ver_b);
@@ -1473,6 +1480,8 @@ void sync_joints(bool check_anchors) {
             j->synced_ver_b = wvb;
         }
         g_live_joints.push_back(j);
+        rb->has_live_joint = true;
+        if (other) other->has_live_joint = true;
         apply_joint_params(j, static_cast<b2DistanceJoint*>(j->joint));
         if (!j->enable_collision) {
             // Box2D drops the two bodies' contacts itself; the ground's are colliders without a body (joint_separates).
@@ -1607,6 +1616,7 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         rb->synced_transform_version = wv;
         return;
     }
+    if (cache_on && rb->has_live_joint) g_joint_anchors_dirty = true;
     const Pose p = transform_pose(t);
     if (!rb->has_synced || pose_differs(p, rb->synced)) {
         rb->body->SetTransform({p.x, p.y}, p.angle);
@@ -1788,14 +1798,30 @@ void sync(bool poses, bool for_step) {
         if (g_bodies.empty() && g_colliders.empty()) return;
         ensure_world();
     }
+    const uint64_t cmgen = physics_component_move_generation();
+    if (cmgen != g_last_component_move_gen) {
+        g_last_component_move_gen = cmgen;
+        g_dirty_all = true;
+        g_joints_dirty = true;
+        g_pose_full_dirty = true;
+        for (Collider2D* c : g_colliders) {
+            c->synced_transform_version = 0;
+            c->synced_host_pose_seq = 0;
+        }
+        for (Rigidbody2D* rb : g_bodies) {
+            rb->synced_transform_version = 0;
+            rb->has_synced = false;
+        }
+    }
     const bool cache_on = substep_cache_enabled();
     const bool need_structural = g_dirty_all || !g_dirty_roots.empty() || !g_pending.empty();
     const bool need_shapes = !g_shape_pending.empty();
     const bool need_joints =
         !g_joints.empty() &&
-        (g_joints_dirty ||
+        (g_joints_dirty || g_joint_anchors_dirty ||
          (for_step &&
-          (!cache_on || (!g_live_joints.empty() && physics_transform_change_generation() != g_joint_transform_gen))));
+          (!cache_on || (!g_live_joints.empty() && physics_transform_change_generation() != g_joint_transform_gen))) ||
+         (!cache_on && poses));
     const bool need_poses =
         poses && (!cache_on || g_pose_full_dirty ||
                   physics_transform_change_generation() != g_last_pose_transform_gen ||
@@ -1808,9 +1834,21 @@ void sync(bool poses, bool for_step) {
         profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
         if (need_structural) structural();
         if (need_shapes) apply_pending_shapes();
-        if (need_joints || g_joints_dirty) sync_joints(for_step);
+        if (need_joints || g_joints_dirty) {
+            const bool check_anchors = for_step || g_joint_anchors_dirty || !cache_on;
+            g_joint_anchors_dirty = false;
+            sync_joints(check_anchors);
+        }
     }
-    if (poses && (need_poses || need_structural || need_shapes)) pose_sync();
+    if (poses && (need_poses || need_structural || need_shapes)) {
+        pose_sync();
+        if (g_joint_anchors_dirty && !g_joints.empty()) {
+            static profile::Counter* p_struct = nullptr;
+            profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
+            g_joint_anchors_dirty = false;
+            sync_joints(true);
+        }
+    }
 }
 
 // --- Contacts ---------------------------------------------------------------------------------------------------
@@ -3973,7 +4011,9 @@ void reset_for_test() {
     g_last_pose_reparent_gen = 0;
     g_last_pose_layer_gen = 0;
     g_last_pose_shape_gen = 0;
+    g_last_component_move_gen = 0;
     g_pose_full_dirty = true;
+    g_joint_anchors_dirty = false;
     g_has_detached_host_collider = false;
     g_trigger_cache_dirty = true;
     g_layer_matrix_cached = false;
@@ -4012,6 +4052,7 @@ void reset_for_test() {
     }
     for (Rigidbody2D* rb : g_bodies) {
         rb->body = nullptr;
+        rb->has_live_joint = false;
         rb->has_synced = false;
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;

@@ -1598,7 +1598,10 @@ void GameObject::add_component(Component* c, bool refresh_active) {
         } else {
             bump_physics_transform_change_generation();
         }
-        if (old_go) bump_transform_reparent_generation();
+        if (old_go) {
+            bump_transform_reparent_generation();
+            bump_physics_component_move_generation();
+        }
     } else if (is_transform_component(c) && transform() == c) {
         int32_t own_phys = 0;
         for (const Component* comp : components)
@@ -1921,12 +1924,12 @@ void Transform::mark_physics_dirty() noexcept {
 }
 
 void Transform::clear_physics_dirty() noexcept {
-    const uint32_t idx = physics_dirty_slot;
-    if (idx == ~uint32_t(0)) return;
     if (profile::main_thread_set() && !profile::on_main()) {
         g_physics_dirty_overflow.store(true, std::memory_order_release);
         return;
     }
+    const uint32_t idx = physics_dirty_slot;
+    if (idx == ~uint32_t(0)) return;
     physics_dirty_slot = ~uint32_t(0);
     if (idx < g_physics_dirty_transforms.size() && g_physics_dirty_transforms[idx] == this) {
         Transform* last = g_physics_dirty_transforms.back();
@@ -1962,6 +1965,16 @@ uint64_t transform_reparent_generation() noexcept {
 
 uint64_t bump_transform_reparent_generation() noexcept {
     return g_transform_reparent_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+static std::atomic<uint64_t> g_physics_component_move_gen{1};
+
+uint64_t physics_component_move_generation() noexcept {
+    return g_physics_component_move_gen.load(std::memory_order_acquire);
+}
+
+uint64_t bump_physics_component_move_generation() noexcept {
+    return g_physics_component_move_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};

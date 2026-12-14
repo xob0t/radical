@@ -357,6 +357,9 @@ void clear_physics_dirty_transforms() noexcept;
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
+// Incremented when an existing Physics2D component is moved from one GameObject to another via add_component().
+uint64_t physics_component_move_generation() noexcept;
+uint64_t bump_physics_component_move_generation() noexcept;
 // Scoped transform invalidation for uGUI CanvasDrawCache::transforms: notifies the owning Canvas(es)
 // when a watched UI Transform changes, or bumps a global UI transform generation as a conservative
 // fallback when the owning Canvas cannot be determined. Unrelated world Transform writes bypass this.

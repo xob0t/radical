@@ -127,6 +127,7 @@ public:
     float inertia_override = -1;  // Rigidbody2D.inertia set by script (-1: from the shapes)
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
+    bool has_live_joint = false;  // attached to >= 1 joint in g_live_joints
     size_t registry_index = SIZE_MAX;
 };
 

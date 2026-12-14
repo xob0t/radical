@@ -2730,18 +2730,21 @@ int main() {
                    ov.empty(),
                "query after moving former parent skips both pose_sync and sync_joints");
 
-        // Moving joint_go itself defers joint anchor sync out of queries and SyncTransforms until simulate().
+        // Moving joint_go itself marks joint anchors dirty so queries/SyncTransforms immediately update it (preserving
+        // Unity anchor/wake-up semantics), while unrelated object moves above skipped sync_joints entirely.
         joint_go->transform()->set_position({1, 5, 0});
         raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
-        sync_transforms();
-        expect(joint_sync_calls_for_test() == jcalls_after_destroy,
-               "moving joint_go skips sync_joints during queries and SyncTransforms");
-        simulate(1.0f / 60.0f);
         expect(joint_sync_calls_for_test() == jcalls_after_destroy + 1,
-               "moving joint_go runs joint anchor check on the next simulate()");
+               "moving a joint-bearing body runs joint anchor check on the next sync");
+        const uint64_t jcalls_after_joint_move = joint_sync_calls_for_test();
+        sync_transforms();
+        expect(joint_sync_calls_for_test() == jcalls_after_joint_move,
+               "subsequent SyncTransforms with no joint-body move skips sync_joints");
+        simulate(1.0f / 60.0f);
+        expect(joint_sync_calls_for_test() == jcalls_after_joint_move,
+               "subsequent simulate() with already-synced joint body skips redundant anchor recomputation");
 
-        // Disabling substep cache reverts to uncached full-scan pose_sync on query (still skipping sync_joints)
-        // and runs both uncached pose_sync and sync_joints on simulate().
+        // Disabling substep cache reverts to uncached full-scan pose_sync and sync_joints on query and simulate().
         set_substep_cache_enabled_for_test(false);
         const uint64_t walks_uncached = pose_sync_walks_for_test();
         const uint64_t full_uncached = pose_sync_full_walks_for_test();
@@ -2749,10 +2752,10 @@ int main() {
         raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
         expect(pose_sync_walks_for_test() == walks_uncached + 1 &&
                    pose_sync_full_walks_for_test() == full_uncached + 1 &&
-                   joint_sync_calls_for_test() == jcalls_uncached,
-               "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs full pose_sync and skips sync_joints on query");
+                   joint_sync_calls_for_test() == jcalls_uncached + 1,
+               "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs full pose_sync and sync_joints on query");
         simulate(1.0f / 60.0f);
-        expect(joint_sync_calls_for_test() == jcalls_uncached + 1,
+        expect(joint_sync_calls_for_test() == jcalls_uncached + 2,
                "RADICAL_PHYSICS2D_SUBSTEP_CACHE=0 runs sync_joints on simulate()");
         set_substep_cache_enabled_for_test(true);
 
@@ -2875,10 +2878,11 @@ int main() {
         expect(ov_surv.size() == 1 && ov_surv[0] == survivor_col && ov_dead.empty(),
                "retiring and freeing a dirty Transform before sync() causes no UAF and still syncs surviving transforms");
 
-        // 7. SpringJoint2D: anchor/body update deferred from queries/SyncTransforms until simulate(), and only
-        //    joints whose bodies moved recompute anchors inside sync_joints().
+        // 7. SpringJoint2D: moving unrelated bodies skips sync_joints, while scaling a sleeping spring body
+        //    immediately updates its anchor and wakes the body on SyncTransforms() (preserving Unity wake-up
+        //    semantics), updating only the moved joint (1 check, not 2).
         GameObject* j1_go = make_go("j1_body", {0, -20, 0});
-        add_body(j1_go, 0);
+        Rigidbody2D* j1_rb = add_body(j1_go, 0);
         add_box(j1_go, {1, 1});
         Joint2D* j1 = add_spring(j1_go, nullptr, {0.5f, 0}, {0.5f, -18}, 2.0f, 4.0f, true);
         j1->auto_configure_connected_anchor = false;
@@ -2899,18 +2903,21 @@ int main() {
         simulate(1.0f / 60.0f);
         expect(joint_sync_calls_for_test() == jcalls_steady,
                "simulate() with stationary joint bodies skips joint anchor recomputation");
-        // Update j1's body scale and test joint property reads + deferred sync_joints().
+        // Moving an unrelated body (ancestor/body_go) skips sync_joints during SyncTransforms and queries.
+        ancestor->transform()->set_position({32, 0, 0});
+        sync_transforms();
+        (void)overlap_point({33, 0}, all_filter);
+        expect(joint_sync_calls_for_test() == jcalls_steady,
+               "moving unrelated physics body skips sync_joints during SyncTransforms and queries");
+        // Put j1_rb to sleep, then scale j1_go and call SyncTransforms(): anchor must update and wake j1_rb immediately.
+        j1_rb->body->SetAwake(false);
+        expect(!j1_rb->body->IsAwake(), "j1_rb starts asleep before scale + SyncTransforms");
         const uint64_t jcalls_before_scale = joint_sync_calls_for_test();
         set_scale(j1_go, {2, 1, 1});  // scales j1's anchor in body space from 0.5 -> 1.0
         sync_transforms();
-        (void)overlap_point({0, -20}, all_filter);
-        expect(joint_sync_calls_for_test() == jcalls_before_scale && near(j1->anchor.x, 0.5f) &&
-                   near(j1->connected_anchor.x, 0.5f) && near(j1->distance, 2.0f),
-               "scaling a SpringJoint2D body defers sync_joints() past SyncTransforms and queries while preserving joint properties");
-        simulate(1.0f / 60.0f);
         expect(joint_sync_calls_for_test() == jcalls_before_scale + 1 && near(j1->built_anchor_a.x, 1.0f) &&
-                   near(j2->built_anchor_a.x, 0.5f),
-               "simulate() updates only the moved SpringJoint2D's anchor (1 joint check, not 2)");
+                   near(j2->built_anchor_a.x, 0.5f) && j1_rb->body->IsAwake(),
+               "scaling a sleeping SpringJoint2D body + SyncTransforms updates only j1's anchor and wakes the body immediately");
 
         // Structural joint changes (e.g. disabling a joint) still sync on SyncTransforms so the Box2D
         // joint is destroyed immediately (preventing stale reactionForce reads).
@@ -2923,20 +2930,44 @@ int main() {
         expect(j1->joint == nullptr,
                "disabling a SpringJoint2D + SyncTransforms destroys the Box2D joint immediately");
 
-        // Moving an already-synced standalone Collider2D to another existing GameObject via add_component()
-        // must sync its pose to the destination Transform on the next query.
-        GameObject* host_src = make_go("host_src", {40, -10, 0});
-        GameObject* host_dst = make_go("host_dst", {60, -10, 0});
-        Collider2D* mover_col = add_box(host_src, {1, 1});
-        expect(overlap_point({40, -10}, all_filter).size() == 1 && overlap_point({40, -10}, all_filter)[0] == mover_col,
-               "standalone collider initially found at source GameObject");
-        host_dst->add_component(mover_col);
-        auto ov_moved_dst = overlap_point({60, -10}, all_filter);
-        auto ov_moved_src = overlap_point({40, -10}, all_filter);
+        // Moving an existing Collider2D between sibling GameObjects under a newer ancestor version (where both
+        // siblings share the ancestor's transform version) must still resync pose, and moving a Collider2D between
+        // two Rigidbody2D hosts must structurally reattach it to the destination Rigidbody2D.
+        GameObject* sib_parent = make_go("sib_parent", {40, -10, 0});
+        GameObject* sib_a = make_go("sib_a", {0, 0, 0});
+        GameObject* sib_b = make_go("sib_b", {20, 0, 0});
+        sib_a->transform()->set_parent(sib_parent->transform(), false);
+        sib_b->transform()->set_parent(sib_parent->transform(), false);
+        Collider2D* mover_col = add_box(sib_a, {1, 1});
+        // Move parent so sib_parent's transform version exceeds both sib_a and sib_b (giving them equal effective wv).
+        sib_parent->transform()->set_position({41, -10, 0});
+        expect(overlap_point({41, -10}, all_filter).size() == 1 && overlap_point({41, -10}, all_filter)[0] == mover_col,
+               "standalone collider initially found at source sibling under newer ancestor version");
+        sib_b->add_component(mover_col);
+        auto ov_moved_dst = overlap_point({61, -10}, all_filter);
+        auto ov_moved_src = overlap_point({41, -10}, all_filter);
         expect(ov_moved_dst.size() == 1 && ov_moved_dst[0] == mover_col && ov_moved_src.empty(),
-               "moving an existing Collider2D between GameObjects via add_component() syncs to the destination pose");
-        destroy(host_dst);
-        destroy(host_src);
+               "moving Collider2D between siblings sharing a newer ancestor version syncs to destination pose");
+        // Move a Collider2D between two Rigidbody2D hosts via add_component().
+        GameObject* rb_host_a = make_go("rb_host_a", {80, -10, 0});
+        GameObject* rb_host_b = make_go("rb_host_b", {95, -10, 0});
+        Rigidbody2D* rb_a = add_body(rb_host_a, 2);  // static
+        Rigidbody2D* rb_b = add_body(rb_host_b, 2);  // static
+        Collider2D* host_mover = add_box(rb_host_a, {1, 1});
+        sync_transforms();
+        expect(host_mover->attached_id == rb_a->instance_id && host_mover->host == rb_a->body,
+               "collider initially attached to rb_host_a");
+        rb_host_b->add_component(host_mover);
+        auto ov_rb_dst = overlap_point({95, -10}, all_filter);
+        auto ov_rb_src = overlap_point({80, -10}, all_filter);
+        expect(host_mover->attached_id == rb_b->instance_id && host_mover->host == rb_b->body &&
+                   ov_rb_dst.size() == 1 && ov_rb_dst[0] == host_mover && ov_rb_src.empty(),
+               "moving Collider2D between Rigidbody2D hosts via add_component() structurally reattaches it");
+        destroy(rb_host_b);
+        destroy(rb_host_a);
+        destroy(sib_b);
+        destroy(sib_a);
+        destroy(sib_parent);
 
         // 8. Scene unload / world reset with pending dirty transforms clears dirty state cleanly.
         settings().auto_sync_transforms = false;
