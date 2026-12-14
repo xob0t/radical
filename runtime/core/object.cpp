@@ -260,14 +260,22 @@ PointerSet g_live;
 //   via assets::adopt() on the main thread, so main-thread cache hits are single-threaded with respect
 //   to frees and re-IDs. flush_graveyard() refuses off-main execution (deferring to the main thread),
 //   and off-main begin_destroy() / set_instance_id() log a one-time warning and bump g_main_*_epoch.
-// - Main-thread lookups match the entry in g_main_cache first and then compare its stored epoch
-//   against g_main_*_epoch.load(acquire), closing the pause-before-lookup invalidation window without
-//   an extra atomic load on the hot path.
+// - Main-thread lookups match the entry in g_main_cache first and then compare its stored 32-bit epoch
+//   against g_main_*_epoch.load(relaxed): on a hit we only return the already-cached main-thread pointer
+//   (no off-main side effects to acquire), and on a miss we immediately acquire g_objects_mutex. Using a
+//   32-bit relaxed atomic avoids ARMv7's 64-bit ldrexd/clrex + dmb ish on every object_from_ptr().
 // - Worker threads bypass g_main_cache (no worker TLS epoch cache) and validate directly under
 //   g_objects_mutex so a paused worker can never return a stale epoch-cached object after a main-thread
 //   destroy or re-ID.
-std::atomic<uint64_t> g_main_destroy_epoch{1};
-std::atomic<uint64_t> g_main_id_epoch{1};
+std::atomic<uint32_t> g_main_destroy_epoch{1};
+std::atomic<uint32_t> g_main_id_epoch{1};
+
+// Under g_objects_mutex: bumps a 32-bit invalidation epoch, skipping 0 (the empty-entry sentinel).
+void bump_epoch32_locked(std::atomic<uint32_t>& ep) noexcept {
+    uint32_t next = ep.load(std::memory_order_relaxed) + 1u;
+    if (next == 0) next = 1u;
+    ep.store(next, std::memory_order_release);
+}
 std::atomic<uint64_t> g_object_retire_epoch{1};
 std::atomic<uint64_t> g_anim_retire_epoch{1};
 std::atomic<uint64_t> g_instance_id_change_epoch{1};
@@ -288,25 +296,26 @@ size_t hash_ptr_bits(const Object* p) {
     }
 }
 
-// Main-thread object validation and instance-id cache: set-associative so hundreds to thousands
-// of hot objects touched per frame do not thrash into g_objects_mutex + g_live on conflict misses.
-// Each set fits in one L1D cache line (32 B on 32-bit ARMv7, 64 B on 64-bit x86_64).
+// Main-thread object validation and instance-id cache: compact set-associative tables sized to stay a
+// small fraction of Vita's 32 KiB L1D cache (live: 128 sets x 32 B = 4 KiB holding 768 live pointers;
+// ids: 128 sets x 32 B = 4 KiB holding 256 id entries). Each set fits in one L1D cache line (32 B on
+// 32-bit ARMv7, 64 B on 64-bit x86_64).
 struct MainObjectCache {
-    static constexpr size_t kLiveBits = 10;
-    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 1024 sets x 4 ways = 4096 live entries
-    static constexpr size_t kLiveWays = 4;
-    static constexpr size_t kIdBits = 9;
-    static constexpr size_t kIdSets = size_t(1) << kIdBits;  // 512 sets x 2 ways = 1024 id entries
+    static constexpr size_t kLiveBits = 7;
+    static constexpr size_t kLiveSets = size_t(1) << kLiveBits;  // 128 sets x 6 ways = 768 live entries (4 KiB on Vita)
+    static constexpr size_t kLiveWays = 6;
+    static constexpr size_t kIdBits = 7;
+    static constexpr size_t kIdSets = size_t(1) << kIdBits;  // 128 sets x 2 ways = 256 id entries (4 KiB on Vita)
     static constexpr size_t kIdWays = 2;
     static constexpr size_t kSetAlign = sizeof(void*) == 4 ? 32 : 64;
 
     struct alignas(kSetAlign) LiveSet {
         Object* ptr[kLiveWays] = {};
-        uint64_t epoch = 0;
+        uint32_t epoch = 0;
         uint8_t next_way = 0;
     };
     struct alignas(kSetAlign) IdSet {
-        uint64_t epoch = 0;
+        uint32_t epoch = 0;
         Object* ptr[kIdWays] = {};
         int32_t id[kIdWays] = {};
         uint8_t next_way = 0;
@@ -318,22 +327,20 @@ struct MainObjectCache {
     static size_t live_index(const Object* p) { return hash_ptr_bits<kLiveBits>(p); }
     static size_t id_index(int32_t id) { return size_t((uint32_t(id) * 2654435761u) >> (32 - kIdBits)); }
 
-    bool find_live_entry(const Object* o, uint64_t& out_epoch) const {
+    bool find_live_entry(const Object* o, uint32_t& out_epoch) const {
         const LiveSet& s = live[live_index(o)];
-        if (s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o) {
+        if (s.ptr[0] == o || s.ptr[1] == o || s.ptr[2] == o || s.ptr[3] == o || s.ptr[4] == o || s.ptr[5] == o) {
             out_epoch = s.epoch;
             return true;
         }
         return false;
     }
 
-    void insert_live(Object* o, uint64_t ep) {
+    void insert_live(Object* o, uint32_t ep) {
         LiveSet& s = live[live_index(o)];
         if (s.epoch != ep) {
             s.ptr[0] = o;
-            s.ptr[1] = nullptr;
-            s.ptr[2] = nullptr;
-            s.ptr[3] = nullptr;
+            for (size_t w = 1; w < kLiveWays; w++) s.ptr[w] = nullptr;
             s.epoch = ep;
             s.next_way = 1;
             return;
@@ -347,9 +354,9 @@ struct MainObjectCache {
             s.ptr[empty] = o;
             return;
         }
-        const uint8_t victim = s.next_way & 3u;
+        const uint8_t victim = s.next_way;
         s.ptr[victim] = o;
-        s.next_way = uint8_t((victim + 1u) & 3u);
+        s.next_way = uint8_t(victim + 1u < kLiveWays ? victim + 1u : 0u);
     }
 
     void evict_live(const Object* o) {
@@ -359,7 +366,7 @@ struct MainObjectCache {
         }
     }
 
-    Object* lookup_id_entry(int32_t id, uint64_t& out_epoch) const {
+    Object* lookup_id_entry(int32_t id, uint32_t& out_epoch) const {
         const IdSet& s = ids[id_index(id)];
         if (s.id[0] == id) {
             out_epoch = s.epoch;
@@ -372,7 +379,7 @@ struct MainObjectCache {
         return nullptr;
     }
 
-    void insert_id(int32_t id, Object* o, uint64_t ep) {
+    void insert_id(int32_t id, Object* o, uint32_t ep) {
         IdSet& s = ids[id_index(id)];
         if (s.epoch != ep) {
             s.epoch = ep;
@@ -884,7 +891,7 @@ void remove_from_tag_bucket_locked(GameObject* go) noexcept;
 void Object::begin_destroy() {
     if (!registered_.exchange(false, std::memory_order_acq_rel)) return;
     const bool on_main = profile::on_main();
-    if (profile::main_thread_set() && !on_main) {
+    if (__builtin_expect(!on_main && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "Object::begin_destroy() called off the main thread (%s %d)", class_id_name(class_id),
@@ -919,8 +926,8 @@ void Object::begin_destroy() {
             evict_main_live(this);
             evict_main_id(instance_id);
         } else {
-            g_main_destroy_epoch.fetch_add(1, std::memory_order_release);
-            g_main_id_epoch.fetch_add(1, std::memory_order_release);
+            bump_epoch32_locked(g_main_destroy_epoch);
+            bump_epoch32_locked(g_main_id_epoch);
         }
         std::vector<Object*>& c = g_classes[int32_t(class_id)];
         const uint32_t idx = class_index;
@@ -1053,7 +1060,7 @@ void set_graveyard_flush_hook(GraveyardFlushHook hook) {
 }
 
 void flush_graveyard() {
-    if (profile::main_thread_set() && !profile::on_main()) {
+    if (__builtin_expect(!profile::on_main() && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "flush_graveyard() called off the main thread; deferring flush to main thread");
@@ -1838,35 +1845,39 @@ void RectTransform::set_local_position(const Vector3& lp) {
     mark_transform_changed();
 }
 
+// Transform/physics/reparent generations are read only on the main thread (particles, physics2d, UI, scene);
+// relaxed atomics keep off-main Transform construction race-free without emitting ARMv7 dmb ish barriers.
+// g_anim_write_epochs is strictly main-thread-only (only written for anim_bound/anim_shared targets and read
+// inside main-thread Animator ticks), so plain uint64_t avoids 64-bit ldrexd/strexd loops entirely.
 static std::atomic<uint64_t> g_transform_change_gen{1};
 static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
-static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
+static uint64_t g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
 
 uint64_t anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
-    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx].load(std::memory_order_acquire) : 0;
+    return idx < kAnimWriteDomainCount ? g_anim_write_epochs[idx] : 0;
 }
 
 void bump_anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
-    if (idx < kAnimWriteDomainCount) g_anim_write_epochs[idx].fetch_add(1, std::memory_order_acq_rel);
+    if (idx < kAnimWriteDomainCount) ++g_anim_write_epochs[idx];
 }
 
 uint64_t anim_retire_epoch() noexcept { return g_anim_retire_epoch.load(std::memory_order_acquire); }
 
-uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_acquire); }
+uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_relaxed); }
 
 uint64_t bump_transform_change_generation() noexcept {
-    return g_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return g_transform_change_gen.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 uint64_t physics_transform_change_generation() noexcept {
-    return g_physics_transform_change_gen.load(std::memory_order_acquire);
+    return g_physics_transform_change_gen.load(std::memory_order_relaxed);
 }
 
 uint64_t bump_physics_transform_change_generation() noexcept {
-    return g_physics_transform_change_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return g_physics_transform_change_gen.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
@@ -1888,11 +1899,11 @@ void Transform::attach_parent_direct(Transform* new_parent) noexcept {
 }
 
 uint64_t transform_reparent_generation() noexcept {
-    return g_transform_reparent_gen.load(std::memory_order_acquire);
+    return g_transform_reparent_gen.load(std::memory_order_relaxed);
 }
 
 uint64_t bump_transform_reparent_generation() noexcept {
-    return g_transform_reparent_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return g_transform_reparent_gen.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};
@@ -2121,9 +2132,9 @@ void note_compact_name_write(bool was_nonempty) noexcept {
 Object* find_object(int32_t instance_id) {
     if (instance_id == 0) return nullptr;
     if (profile::on_main()) {
-        uint64_t entry_ep = 0;
+        uint32_t entry_ep = 0;
         if (Object* hit = g_main_cache.lookup_id_entry(instance_id, entry_ep);
-            hit && entry_ep == g_main_id_epoch.load(std::memory_order_acquire))
+            hit && entry_ep == g_main_id_epoch.load(std::memory_order_relaxed))
             return hit;
         std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         Object* o = find_object_locked(instance_id);
@@ -2139,7 +2150,7 @@ Object* find_object(int32_t instance_id) {
 bool set_instance_id(Object* o, int32_t instance_id) {
     if (!o || instance_id == 0) return false;
     const bool on_main = profile::on_main();
-    if (profile::main_thread_set() && !on_main) {
+    if (__builtin_expect(!on_main && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("object", "set_instance_id(%d) called off the main thread (%s %d)", instance_id,
@@ -2167,7 +2178,7 @@ bool set_instance_id(Object* o, int32_t instance_id) {
         evict_main_id(old_id);
         g_main_cache.insert_id(instance_id, o, g_main_id_epoch.load(std::memory_order_relaxed));
     } else {
-        g_main_id_epoch.fetch_add(1, std::memory_order_release);
+        bump_epoch32_locked(g_main_id_epoch);
     }
     return true;
 }
@@ -2176,9 +2187,9 @@ Object* object_from_ptr(intptr_t ptr) {
     if (!ptr) return nullptr;
     Object* o = reinterpret_cast<Object*>(ptr);
     if (profile::on_main()) {
-        uint64_t entry_ep = 0;
+        uint32_t entry_ep = 0;
         if (g_main_cache.find_live_entry(o, entry_ep) &&
-            entry_ep == g_main_destroy_epoch.load(std::memory_order_acquire))
+            entry_ep == g_main_destroy_epoch.load(std::memory_order_relaxed))
             return o;
         std::lock_guard<platform::Mutex> lock(g_objects_mutex);
         if (!g_live.contains(o)) return nullptr;

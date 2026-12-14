@@ -5,6 +5,7 @@
 
 #include "core/math.h"
 #include "core/object.h"
+#include "render/matrix.h"
 
 namespace radical {
 
@@ -32,6 +33,43 @@ public:
     // Depth sets _CameraDepthTexture before the camera draws (render::camera_depth_texture).
     int32_t depth_texture_mode = 0;
     Vector2 lens_shift{0, 0};  // a physical perspective camera's, in sensor sizes
+
+    // Main-thread geometry cache for camera_world_to_local / camera_world_to_camera /
+    // camera_pixel_rect / camera_aspect / camera_projection / camera_world_to_viewport /
+    // camera_screen_to_world. Validated against live transform pose, projection settings,
+    // rect, target texture dimensions, and screen size (avoids __emutls_get_address and
+    // per-call tan()/inverse()/matmul recomputation).
+    struct GeoCache {
+        struct Pose {
+            Vector3 position{0, 0, 0};
+            Quaternion rotation{0, 0, 0, 1};
+        };
+        static_assert(sizeof(Pose) == 7 * sizeof(float), "Pose must have no padding");
+
+        bool view_valid = false;
+        Pose pose{};
+        render::Matrix4 world_to_local = render::Matrix4::identity();
+        render::Matrix4 world_to_camera = render::Matrix4::identity();
+
+        bool proj_valid = false;
+        int target_w = 0;
+        int target_h = 0;
+        Rect rect{0, 0, 1, 1};
+        float aspect_setting = 0;
+        float fov = 0;
+        float ortho_size = 0;
+        float near_clip = 0;
+        float far_clip = 0;
+        Vector2 lens_shift{0, 0};
+        uint8_t proj_flags = 0;  // bit 0: orthographic, bit 1: use_physical_properties, bit 2: to_texture
+        Rect pixel_rect{0, 0, 0, 0};
+        float computed_aspect = 1.0f;
+        render::Matrix4 projection = render::Matrix4::identity();
+
+        bool w2clip_valid = false;
+        render::Matrix4 world_to_clip = render::Matrix4::identity();
+    };
+    mutable GeoCache geo_cache;
 };
 
 RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);

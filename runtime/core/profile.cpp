@@ -29,8 +29,8 @@ namespace detail {
 std::atomic<bool> g_main_set{false};
 std::atomic<bool> g_enabled{false};
 #if defined(__vita__)
-uintptr_t g_main_stack_lo = 0;
-uintptr_t g_main_stack_size = 0;
+std::atomic<uintptr_t> g_main_stack_lo{0};
+std::atomic<uintptr_t> g_main_stack_size{0};
 #endif
 }  // namespace detail
 
@@ -42,9 +42,9 @@ platform::Mutex g_names;  // counter() by name
 // thread-local storage. Scopes on other threads time nothing.
 // Avoid thread_local on hot paths (MinGW and vitasdk emit slow __emutls_get_address calls).
 #ifdef _WIN32
-DWORD g_main_tid = 0;
+std::atomic<DWORD> g_main_tid{0};
 #elif defined(__vita__)
-SceUID g_main_tid = -1;
+std::atomic<SceUID> g_main_tid{-1};
 #else
 std::thread::id g_main;
 #endif
@@ -97,10 +97,11 @@ bool read_env_enabled() {
 
 bool on_main_slow() {
 #ifdef _WIN32
-    return GetCurrentThreadId() == g_main_tid;
+    return GetCurrentThreadId() == g_main_tid.load(std::memory_order_relaxed);
 #elif defined(__vita__)
-    return sceKernelGetThreadId() == g_main_tid;
+    return sceKernelGetThreadId() == g_main_tid.load(std::memory_order_relaxed);
 #else
+    if (!detail::g_main_set.load(std::memory_order_acquire)) return false;
     return std::this_thread::get_id() == g_main;
 #endif
 }
@@ -117,22 +118,32 @@ void set_main_thread() {
     const bool on = detail::read_env_enabled();
     detail::g_main_set.store(false, std::memory_order_release);
 #ifdef _WIN32
-    g_main_tid = GetCurrentThreadId();
+    g_main_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
 #elif defined(__vita__)
-    g_main_tid = sceKernelGetThreadId();
-    detail::g_main_stack_lo = 0;
-    detail::g_main_stack_size = 0;
+    const SceUID tid = sceKernelGetThreadId();
+    g_main_tid.store(tid, std::memory_order_relaxed);
+    uintptr_t new_lo = 0;
+    uintptr_t new_sz = 0;
     SceKernelThreadInfo info{};
     info.size = sizeof(info);
-    if (sceKernelGetThreadInfo(g_main_tid, &info) >= 0 && info.stack && info.stackSize > 0) {
+    if (sceKernelGetThreadInfo(tid, &info) >= 0 && info.stack && info.stackSize > 0) {
         char anchor;
         const uintptr_t sp = reinterpret_cast<uintptr_t>(&anchor);
         const uintptr_t lo = reinterpret_cast<uintptr_t>(info.stack);
         const uintptr_t sz = static_cast<uintptr_t>(info.stackSize);
         if ((sp - lo) < sz) {
-            detail::g_main_stack_lo = lo;
-            detail::g_main_stack_size = sz;
+            new_lo = lo;
+            new_sz = sz;
         }
+    }
+    if (new_sz == 0) {
+        detail::g_main_stack_size.store(0, std::memory_order_release);
+        detail::g_main_stack_lo.store(0, std::memory_order_relaxed);
+    } else if (detail::g_main_stack_lo.load(std::memory_order_relaxed) != new_lo ||
+               detail::g_main_stack_size.load(std::memory_order_relaxed) != new_sz) {
+        detail::g_main_stack_size.store(0, std::memory_order_release);
+        detail::g_main_stack_lo.store(new_lo, std::memory_order_relaxed);
+        detail::g_main_stack_size.store(new_sz, std::memory_order_release);
     }
 #else
     g_main = std::this_thread::get_id();
@@ -196,7 +207,7 @@ Scope::~Scope() {
 }
 
 Excluded::Excluded() {
-    if (detail::g_main_set.load(std::memory_order_acquire) && !on_main()) return;
+    if (!on_main() && detail::g_main_set.load(std::memory_order_acquire)) return;
     active_ = true;
     start_ns_ = now_ns();
     if (g_excluding.fetch_add(1, std::memory_order_relaxed) == 0) g_excluded_open_ns = start_ns_;
@@ -211,7 +222,7 @@ Excluded::~Excluded() {
 }
 
 bool excluding() {
-    if (detail::g_main_set.load(std::memory_order_acquire) && !on_main()) return false;
+    if (!on_main() && detail::g_main_set.load(std::memory_order_acquire)) return false;
     return g_excluding.load(std::memory_order_relaxed) > 0;
 }
 

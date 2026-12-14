@@ -91,21 +91,21 @@ const ListLayoutCacheEntry& list_layout_for(Il2CppClass* list_class) {
     return e;
 }
 
-// Fill a managed List<T> (`result_list`) with `comps`, or allocate and return a new array.
-Il2CppArray* return_components(const std::vector<Component*>& comps, Il2CppClass* type, bool use_search_type_for_array,
-                               Il2CppObject* result_list) {
+// Fill a managed List<T> (`result_list`) with `comps[0..count)`, or allocate and return a new array.
+Il2CppArray* return_components(Component* const* comps, size_t count, Il2CppClass* type,
+                               bool use_search_type_for_array, Il2CppObject* result_list) {
     constexpr size_t kInlineCap = 32;
     Il2CppObject* stack_wrappers[kInlineCap];
     std::vector<Il2CppObject*> heap_wrappers;
     Il2CppObject** wdata = stack_wrappers;
     size_t wcount = 0;
-    if (comps.size() <= kInlineCap) {
-        for (Component* c : comps)
-            if (Il2CppObject* w = managed::wrapper_of(c)) stack_wrappers[wcount++] = w;
+    if (count <= kInlineCap) {
+        for (size_t i = 0; i < count; i++)
+            if (Il2CppObject* w = managed::wrapper_of(comps[i])) stack_wrappers[wcount++] = w;
     } else {
-        heap_wrappers.reserve(comps.size());
-        for (Component* c : comps)
-            if (Il2CppObject* w = managed::wrapper_of(c)) heap_wrappers.push_back(w);
+        heap_wrappers.reserve(count);
+        for (size_t i = 0; i < count; i++)
+            if (Il2CppObject* w = managed::wrapper_of(comps[i])) heap_wrappers.push_back(w);
         wdata = heap_wrappers.data();
         wcount = heap_wrappers.size();
     }
@@ -118,17 +118,21 @@ Il2CppArray* return_components(const std::vector<Component*>& comps, Il2CppClass
         Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + layout.items_off);
         int32_t old_size = 0;
         std::memcpy(&old_size, lb + layout.size_off, sizeof old_size);
-        uintptr_t arr_len = arr ? il2cpp::il2cpp_array_length(arr) : 0;
-        if (!arr || arr_len < wcount) {
-            arr = il2cpp::il2cpp_array_new(layout.elem_class, wcount);
-            managed::store_ref(result_list, lb + layout.items_off, reinterpret_cast<Il2CppObject*>(arr));
-            arr_len = wcount;
+        if (wcount > 0 || old_size > 0 || !arr) {
+            uintptr_t arr_len = arr ? il2cpp::il2cpp_array_length(arr) : 0;
+            if (!arr || arr_len < wcount) {
+                arr = il2cpp::il2cpp_array_new(layout.elem_class, wcount);
+                managed::store_ref(result_list, lb + layout.items_off, reinterpret_cast<Il2CppObject*>(arr));
+                arr_len = wcount;
+            }
+            if (wcount > 0 || old_size > 0) {
+                auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+                for (size_t i = 0; i < wcount; i++)
+                    managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wdata[i]);
+                for (size_t i = wcount; i < size_t(old_size) && i < arr_len; i++)
+                    managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], nullptr);
+            }
         }
-        auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-        for (size_t i = 0; i < wcount; i++)
-            managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], wdata[i]);
-        for (size_t i = wcount; i < size_t(old_size) && i < arr_len; i++)
-            managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], nullptr);
         int32_t new_size = int32_t(wcount);
         std::memcpy(lb + layout.size_off, &new_size, sizeof new_size);
         if (layout.has_version) {
@@ -345,9 +349,9 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponentsInternal_Injected(System.Int
               (intptr_t self, Il2CppReflectionType* type, bool use_search_type_as_array_return_type, bool recursive,
                bool include_inactive, bool reverse, Il2CppObject* result_list)) {
     Il2CppClass* k = class_of(type);
-    std::vector<Component*> out;
+    player::ComponentBuffer out;
     player::get_components(game_object_of(self), k, recursive, include_inactive, reverse, out);
-    return return_components(out, k, use_search_type_as_array_return_type, result_list);
+    return return_components(out.data(), out.size(), k, use_search_type_as_array_return_type, result_list);
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::SetActive_Injected(System.IntPtr,System.Boolean)", void, game_object_set_active,
@@ -565,9 +569,9 @@ RADICAL_ICALL("UnityEngine.Component::GetComponentsForListInternal_Injected(Syst
               void, component_get_components_for_list,
               (intptr_t self, Il2CppReflectionType* search_type, Il2CppObject* result_list)) {
     Il2CppClass* k = class_of(search_type);
-    std::vector<Component*> out;
+    player::ComponentBuffer out;
     player::get_components(game_object_of(self), k, false, true, false, out);
-    return_components(out, k, false, result_list);
+    return_components(out.data(), out.size(), k, false, result_list);
 }
 
 // A Behaviour's enabled state: Behaviour::enabled, or for an engine Behaviour Radical doesn't model, its Placeholder's
@@ -874,13 +878,14 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
               intptr_t, transform_find_relative, (intptr_t self, ManagedSpanWrapper* path_span, bool is_active_only)) {
     Transform* cur = object_cast<Transform>(self);
     if (!cur) return 0;
-    std::string path = managed::to_utf8(path_span);
+    const managed::SpanUtf8 path_buf(path_span);
+    const std::string_view path = path_buf.view();
     if (path.empty()) return managed::return_object(cur);
     size_t pos = 0;
     while (pos < path.size() && cur) {
-        size_t slash = path.find('/', pos);
-        std::string part = slash == std::string::npos ? path.substr(pos) : path.substr(pos, slash - pos);
-        pos = slash == std::string::npos ? path.size() : slash + 1;
+        const size_t slash = path.find('/', pos);
+        const std::string_view part = slash == std::string_view::npos ? path.substr(pos) : path.substr(pos, slash - pos);
+        pos = slash == std::string_view::npos ? path.size() : slash + 1;
         if (part.empty()) continue;
         Transform* next = nullptr;
         for (Transform* ch : cur->children) {
