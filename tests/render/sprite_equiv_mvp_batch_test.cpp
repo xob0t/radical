@@ -495,6 +495,33 @@ void test_mvp_dxbc_and_flags(TestDevice& dev) {
         expect(!canonical_object_transform_with_flip(blob.data(), blob.size(), 0, 1, 0, 0, 0, 0),
                "mvp_dxbc: DeadTempSet tracks >=5 dead regs and rejects subsequent read of 5th flipped temp");
     }
+    {
+        // Relative-indexed operand between `_Flip` mul and first matrix op must be conservatively rejected
+        // (e.g. `mov o1, cb2[r3.x]` reading a flipped lane through dynamic indexing).
+        auto rel_cb = [](uint32_t slot, uint32_t idx_reg, uint8_t idx_lane) {
+            std::vector<uint32_t> op;
+            // 2D operand (CB), type=8 (kConstBuf), rep0=0 (imm32 slot), rep1=2 (relative index -> temp).
+            uint32_t tok = 2u | (2u << 2) | (0xE4u << 4) | (8u << 12) | (2u << 20) | (0u << 22) | (2u << 25);
+            op.push_back(tok);
+            op.push_back(slot);
+            // Relative index sub-operand: 1D temp r[idx_reg].(idx_lane)
+            uint32_t sub = 2u | (1u << 2) | (uint32_t(idx_lane) << 4) | (0u << 12) | (1u << 20) | (0u << 22);
+            op.push_back(sub);
+            op.push_back(idx_reg);
+            return op;
+        };
+        DxbcAsm a;
+        a.op(kMul, {DxbcAsm::dst(0, 3, 0x1), DxbcAsm::src(1, 0, 0x00), DxbcAsm::cb(0, 0, 0x00)});
+        a.op(kMul, {DxbcAsm::dst(0, 3, 0x2), DxbcAsm::src(1, 0, 0x55), DxbcAsm::cb(0, 0, 0x55)});
+        a.op(kMov, {DxbcAsm::dst(2, 1), rel_cb(2, 3, 0)});
+        a.op(kMul, {DxbcAsm::dst(0, 0), DxbcAsm::src(0, 3, 0x55), DxbcAsm::cb(1, 1)});
+        a.op(kMad, {DxbcAsm::dst(0, 0), DxbcAsm::src(0, 3, 0x00), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0)});
+        a.op(kMad, {DxbcAsm::dst(0, 0), DxbcAsm::src(1, 0, 0xAA), DxbcAsm::cb(1, 2), DxbcAsm::src(0, 0)});
+        a.op(kAdd, {DxbcAsm::dst(2, 0), DxbcAsm::src(0, 0), DxbcAsm::cb(1, 3)});
+        auto blob = a.dxbc();
+        expect(!canonical_object_transform_with_flip(blob.data(), blob.size(), 0, 1, 0, 0, 0, 0),
+               "mvp_dxbc: rejects relative-indexed operand between _Flip and first matrix op");
+    }
 
     // 6. programs_cpu_transform_flags acceptance & rejection matrix for MVP shaders.
     auto make_param = [](const char* name, int offset = 0) {

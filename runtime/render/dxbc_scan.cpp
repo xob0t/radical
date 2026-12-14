@@ -491,6 +491,8 @@ bool canonical_object_transform_with_flip(const uint8_t* dxbc, size_t size, int 
     for (int pc = 0; pc < 2; ++pc) {
         const uint32_t lane_bit = 1u << flip_dst_lane[pc];
         for (size_t idx = flip_instr_idx[pc] + 1; idx < mat_at[0]; ++idx) {
+            for (const Operand& o : all[idx].ops)
+                if (o.relative) return false;
             if (temp_read_mask(all[idx], flip_dst_reg[pc]) & lane_bit) return false;
             if (temp_write_mask(all[idx], flip_dst_reg[pc]) & lane_bit) return false;
         }
