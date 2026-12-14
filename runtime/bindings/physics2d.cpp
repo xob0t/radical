@@ -71,28 +71,53 @@ int32_t fill_list(BlittableListWrapper* w, const std::vector<T>& items) {
     return bindings::fill_blittable_list(w, items);
 }
 
-std::vector<RaycastHit2D> to_managed(const std::vector<Hit>& hits) {
-    std::vector<RaycastHit2D> out;
-    out.reserve(hits.size());
-    for (const Hit& h : hits) out.push_back(to_managed(h));
-    return out;
+int32_t fill_hit_span(ManagedSpanWrapper* span, const Hit* hits, size_t count) {
+    if (!span || !span->begin || span->length <= 0) return 0;
+    const int32_t n = std::min<int32_t>(span->length, int32_t(count));
+    auto* dst = static_cast<RaycastHit2D*>(span->begin);
+    for (int32_t i = 0; i < n; i++) dst[i] = to_managed(hits[i]);
+    return n;
 }
 
-// The hot queries' results, kept between calls so a query allocates nothing once they have grown (queries run on the
-// main thread and no script runs inside one).
-std::vector<Hit>& hit_scratch() {
-    static std::vector<Hit> v;
-    return v;
+void fill_hit_array(BlittableArrayWrapper* ret, const Hit* hits, size_t count) {
+    if (!ret) return;
+    ret->data = nullptr;
+    ret->size = 0;
+    ret->update_flags = bindings::BlittableUpdateFlags::kDataIsEmpty;
+    if (!hits || count == 0) return;
+    auto* block = static_cast<uint8_t*>(
+        managed::bindings_malloc(sizeof(bindings::NativeOwnedMemory) + count * sizeof(RaycastHit2D)));
+    auto* payload = reinterpret_cast<RaycastHit2D*>(block + sizeof(bindings::NativeOwnedMemory));
+    for (size_t i = 0; i < count; i++) payload[i] = to_managed(hits[i]);
+    reinterpret_cast<bindings::NativeOwnedMemory*>(block)->data = payload;
+    ret->data = block;
+    ret->size = int32_t(count);
+    ret->update_flags = bindings::BlittableUpdateFlags::kDataIsNativeOwnedMemory;
 }
-const std::vector<RaycastHit2D>& managed_scratch(const std::vector<Hit>& hits) {
-    static std::vector<RaycastHit2D> v;
-    v.clear();
-    for (const Hit& h : hits) v.push_back(to_managed(h));
-    return v;
+
+int32_t fill_hit_list(BlittableListWrapper* w, const Hit* hits, size_t count) {
+    if (!w) return 0;
+    const int32_t n = int32_t(count);
+    if (w->array.data && w->array.size >= n) {
+        auto* dst = static_cast<RaycastHit2D*>(w->array.data);
+        for (int32_t i = 0; i < n; i++) dst[i] = to_managed(hits[i]);
+        w->list_size = n;
+        w->array.update_flags = bindings::BlittableUpdateFlags::kSizeChanged;
+        return n;
+    }
+    fill_hit_array(&w->array, hits, count);
+    w->list_size = n;
+    return n;
 }
-std::vector<Collider2D*>& collider_scratch() {
-    static std::vector<Collider2D*> v;
-    return v;
+
+int32_t fill_hit_span(ManagedSpanWrapper* span, const SmallBuf<Hit, 32>& hits) {
+    return fill_hit_span(span, hits.data(), hits.size());
+}
+void fill_hit_array(BlittableArrayWrapper* ret, const SmallBuf<Hit, 32>& hits) {
+    fill_hit_array(ret, hits.data(), hits.size());
+}
+int32_t fill_hit_list(BlittableListWrapper* w, const SmallBuf<Hit, 32>& hits) {
+    return fill_hit_list(w, hits.data(), hits.size());
 }
 
 std::vector<Vector2> span_points(const ManagedSpanWrapper* span) {
@@ -119,26 +144,38 @@ Il2CppClass* collider2d_class() {
 }
 
 // Collider2D[] results: as many as fit.
-int32_t fill_collider_array(Il2CppArray* arr, const std::vector<Collider2D*>& items) {
+int32_t fill_collider_array(Il2CppArray* arr, Collider2D* const* items, size_t count) {
     if (!arr) return 0;
     const size_t len = il2cpp::il2cpp_array_length(arr);
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    const size_t n = std::min(len, items.size());
+    const size_t n = std::min(len, count);
     for (size_t i = 0; i < n; i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(items[i]));
     return int32_t(n);
 }
 
-Il2CppArray* new_collider_array(const std::vector<Collider2D*>& items) {
+int32_t fill_collider_array(Il2CppArray* arr, const SmallBuf<Collider2D*, 32>& items) {
+    return fill_collider_array(arr, items.data(), items.size());
+}
+
+int32_t fill_collider_array(Il2CppArray* arr, const std::vector<Collider2D*>& items) {
+    return fill_collider_array(arr, items.data(), items.size());
+}
+
+Il2CppArray* new_collider_array(Collider2D* const* items, size_t count) {
     Il2CppClass* k = collider2d_class();
     if (!k) return nullptr;
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(k, items.size());
-    fill_collider_array(arr, items);
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(k, count);
+    fill_collider_array(arr, items, count);
     return arr;
 }
 
+Il2CppArray* new_collider_array(const SmallBuf<Collider2D*, 32>& items) {
+    return new_collider_array(items.data(), items.size());
+}
+
 // List<Collider2D> results: the list's contents replaced, its array grown when it is too small.
-int32_t fill_collider_list(Il2CppObject* list, const std::vector<Collider2D*>& items) {
+int32_t fill_collider_list(Il2CppObject* list, Collider2D* const* items, size_t count) {
     if (!list) return 0;
     // List<Collider2D>'s fields, looked up once per class (a query a frame per trigger otherwise pays three lookups by
     // name).
@@ -169,18 +206,18 @@ int32_t fill_collider_list(Il2CppObject* list, const std::vector<Collider2D*>& i
     Il2CppArray* arr = *reinterpret_cast<Il2CppArray**>(lb + items_off);
     int32_t old_size = 0;
     std::memcpy(&old_size, lb + size_off, sizeof old_size);
-    if (!arr || il2cpp::il2cpp_array_length(arr) < items.size()) {
+    if (!arr || il2cpp::il2cpp_array_length(arr) < count) {
         Il2CppClass* arr_class = il2cpp::il2cpp_class_from_type(il2cpp::il2cpp_field_get_type(items_f));
         Il2CppClass* elem = arr_class ? il2cpp::il2cpp_class_get_element_class(arr_class) : collider2d_class();
-        arr = il2cpp::il2cpp_array_new(elem, std::max<size_t>(items.size(), 4));
+        arr = il2cpp::il2cpp_array_new(elem, std::max<size_t>(count, 4));
         managed::store_ref(list, lb + items_off, reinterpret_cast<Il2CppObject*>(arr));
     }
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    for (size_t i = 0; i < items.size(); i++)
+    for (size_t i = 0; i < count; i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(items[i]));
-    for (size_t i = items.size(); i < size_t(std::max(old_size, 0)) && i < il2cpp::il2cpp_array_length(arr); i++)
+    for (size_t i = count; i < size_t(std::max(old_size, 0)) && i < il2cpp::il2cpp_array_length(arr); i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], nullptr);
-    const int32_t n = int32_t(items.size());
+    const int32_t n = int32_t(count);
     std::memcpy(lb + size_off, &n, sizeof n);
     if (layout.has_version) {
         int32_t v = 0;
@@ -191,16 +228,32 @@ int32_t fill_collider_list(Il2CppObject* list, const std::vector<Collider2D*>& i
     return n;
 }
 
-std::vector<Collider2D*> attached_colliders(Rigidbody2D* rb, bool triggers) {
-    std::vector<Collider2D*> out;
-    if (!rb) return out;
+int32_t fill_collider_list(Il2CppObject* list, const SmallBuf<Collider2D*, 32>& items) {
+    return fill_collider_list(list, items.data(), items.size());
+}
+
+int32_t fill_collider_list(Il2CppObject* list, const std::vector<Collider2D*>& items) {
+    return fill_collider_list(list, items.data(), items.size());
+}
+
+void attached_colliders(Rigidbody2D* rb, bool triggers, SmallBuf<Collider2D*, 32>& out) {
+    out.clear();
+    if (!rb) return;
     prepare_query();
     for (ClassID id : {ClassID::BoxCollider2D, ClassID::CircleCollider2D, ClassID::CapsuleCollider2D,
                        ClassID::PolygonCollider2D, ClassID::EdgeCollider2D, ClassID::CompositeCollider2D})
         for (Collider2D* c : objects_of_class<Collider2D>(id))
             if (c->attached_id == rb->instance_id && c->host && (triggers || !c->is_trigger)) out.push_back(c);
-    std::sort(out.begin(), out.end(), [](const Collider2D* a, const Collider2D* b) { return a->creation < b->creation; });
-    return out;
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const Collider2D* a, const Collider2D* b) { return a->creation < b->creation; });
+    }
+}
+
+std::vector<Collider2D*> attached_colliders(Rigidbody2D* rb, bool triggers) {
+    SmallBuf<Collider2D*, 32> buf;
+    attached_colliders(rb, triggers, buf);
+    return std::vector<Collider2D*>(buf.begin(), buf.end());
 }
 
 Vector2 rotate(Vector2 v, float a) {
@@ -230,14 +283,29 @@ struct Collision2DLayout {
     size_t cp_size = 0;
 };
 
+Collision2DLayout g_collision_layout;
+
+struct ReusedCollisionSlot {
+    Il2CppClass* collision_klass = nullptr;
+    Il2CppClass* contact_klass = nullptr;
+    Il2CppGCHandle handle = nullptr;
+    Il2CppObject* obj = nullptr;
+    Il2CppArray* contacts = nullptr;
+    size_t contacts_cap = 0;
+};
+constexpr int kMaxReusedCollisionDepth = 4;
+ReusedCollisionSlot g_reused_collisions[kMaxReusedCollisionDepth];
+int g_reused_collision_depth = 0;
+
 int32_t field_offset(Il2CppClass* k, const char* name) {
     FieldInfo* f = k ? il2cpp::il2cpp_class_get_field_from_name(k, name) : nullptr;
     return f ? int32_t(il2cpp::il2cpp_field_get_offset(f)) : -1;
 }
 
 const Collision2DLayout& collision_layout() {
-    static Collision2DLayout l;
+    Collision2DLayout& l = g_collision_layout;
     if (l.ready) return l;
+    if (!il2cpp::il2cpp_domain_get) return l;
     l.ready = true;
     l.collision = managed::find_class("UnityEngine", "Collision2D");
     l.contact = managed::find_class("UnityEngine", "ContactPoint2D");
@@ -286,11 +354,48 @@ void put(uint8_t* base, int32_t off, const T& v) {
 }
 
 // The Collision2D `self` (side 0: the event's collider a, 1: b) receives.
-Il2CppObject* make_collision(const Event& e, int side) {
+// When `reuse` (Physics2D.reuseCollisionCallbacks) is true, reuses a GC-rooted Collision2D + ContactPoint2D[] per
+// reentrancy depth (growing the array only when a collision has more contacts than seen before). When false, allocates
+// a fresh Collision2D and ContactPoint2D[] every time so previously delivered instances are never mutated.
+Il2CppObject* make_collision(const Event& e, int side, bool reuse) {
     const Collision2DLayout& l = collision_layout();
     if (!l.ok) return nullptr;
-    Il2CppObject* obj = il2cpp::il2cpp_object_new(l.collision);
-    if (!obj) return nullptr;
+    Il2CppObject* obj = nullptr;
+    Il2CppArray* arr = nullptr;
+    const bool want_contacts = l.contact && l.reused_contacts >= 0 && l.cp_size;
+    if (reuse && g_reused_collision_depth >= 0 && g_reused_collision_depth < kMaxReusedCollisionDepth &&
+        il2cpp::il2cpp_gchandle_new) {
+        ReusedCollisionSlot& slot = g_reused_collisions[g_reused_collision_depth];
+        if (!slot.obj || slot.collision_klass != l.collision || slot.contact_klass != l.contact) {
+            if (slot.handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(slot.handle);
+            slot = {};
+            slot.obj = il2cpp::il2cpp_object_new(l.collision);
+            if (!slot.obj) return nullptr;
+            slot.handle = il2cpp::il2cpp_gchandle_new(slot.obj, false);
+            slot.collision_klass = l.collision;
+            slot.contact_klass = l.contact;
+        }
+        obj = slot.obj;
+        if (want_contacts) {
+            const size_t needed = e.contacts.size();
+            if (!slot.contacts || slot.contacts_cap < needed) {
+                const size_t cap = std::max<size_t>(needed, 4);
+                slot.contacts = il2cpp::il2cpp_array_new(l.contact, cap);
+                slot.contacts_cap = slot.contacts ? cap : 0;
+                managed::store_ref(obj, reinterpret_cast<uint8_t*>(obj) + l.reused_contacts,
+                                   reinterpret_cast<Il2CppObject*>(slot.contacts));
+            }
+            arr = slot.contacts;
+        }
+    } else {
+        obj = il2cpp::il2cpp_object_new(l.collision);
+        if (!obj) return nullptr;
+        if (want_contacts) {
+            arr = il2cpp::il2cpp_array_new(l.contact, e.contacts.size());
+            managed::store_ref(obj, reinterpret_cast<uint8_t*>(obj) + l.reused_contacts,
+                               reinterpret_cast<Il2CppObject*>(arr));
+        }
+    }
     auto* b = reinterpret_cast<uint8_t*>(obj);
     const int32_t self = side ? e.collider_b : e.collider_a, other = side ? e.collider_a : e.collider_b;
     const int32_t self_body = side ? e.body_b : e.body_a, other_body = side ? e.body_a : e.body_b;
@@ -303,8 +408,7 @@ Il2CppObject* make_collision(const Event& e, int side) {
     put(b, l.relative_velocity, rel);
     put(b, l.enabled, int32_t(e.enabled ? 1 : 0));
     put(b, l.contact_count, int32_t(e.contacts.size()));
-    if (l.contact && l.reused_contacts >= 0 && l.cp_size) {
-        Il2CppArray* arr = il2cpp::il2cpp_array_new(l.contact, e.contacts.size());
+    if (arr && !e.contacts.empty()) {
         auto* data = static_cast<uint8_t*>(managed::array_data(arr));
         for (size_t i = 0; i < e.contacts.size(); i++) {
             const ContactPoint& cp = e.contacts[i];
@@ -325,21 +429,20 @@ Il2CppObject* make_collision(const Event& e, int side) {
             put(p, l.cp_other_rigidbody, self_body);
             put(p, l.cp_enabled, int32_t(e.enabled ? 1 : 0));
         }
-        managed::store_ref(obj, b + l.reused_contacts, reinterpret_cast<Il2CppObject*>(arr));
     }
     return obj;
 }
 
-const char* message_name(EventKind k) {
+player::Physics2DMessage physics_msg_kind(EventKind k) {
     switch (k) {
-        case EventKind::TriggerEnter: return "OnTriggerEnter2D";
-        case EventKind::TriggerStay: return "OnTriggerStay2D";
-        case EventKind::TriggerExit: return "OnTriggerExit2D";
-        case EventKind::CollisionEnter: return "OnCollisionEnter2D";
-        case EventKind::CollisionStay: return "OnCollisionStay2D";
-        case EventKind::CollisionExit: return "OnCollisionExit2D";
+        case EventKind::TriggerEnter: return player::Physics2DMessage::TriggerEnter2D;
+        case EventKind::TriggerStay: return player::Physics2DMessage::TriggerStay2D;
+        case EventKind::TriggerExit: return player::Physics2DMessage::TriggerExit2D;
+        case EventKind::CollisionEnter: return player::Physics2DMessage::CollisionEnter2D;
+        case EventKind::CollisionStay: return player::Physics2DMessage::CollisionStay2D;
+        case EventKind::CollisionExit: return player::Physics2DMessage::CollisionExit2D;
     }
-    return "";
+    return player::Physics2DMessage::TriggerEnter2D;
 }
 
 bool is_trigger_event(EventKind k) {
@@ -372,11 +475,30 @@ uint8_t message_bit(EventKind k) {
 }
 
 void send_event(const Event& e) {
-    const char* name = message_name(e.kind);
+    const player::Physics2DMessage msg = physics_msg_kind(e.kind);
     const uint8_t bit = message_bit(e.kind);
+    const bool trigger = is_trigger_event(e.kind);
+    const bool reuse = !trigger && settings().reuse_collision_callbacks;
+    managed::DispatchScope dispatch_scope;
+    const uint64_t epoch0 = graveyard_flush_epoch();
+    Collider2D* col_a = receiving_collider(e.collider_a);
+    Collider2D* col_b = receiving_collider(e.collider_b);
+    if (!col_a || !col_b) return;
+    auto resolve_col = [epoch0](Collider2D* cached, int32_t id) -> Collider2D* {
+        if (graveyard_flush_epoch() != epoch0) return receiving_collider(id);
+        return (cached && !cached->destroyed && !cached->destroying && cached->game_object) ? cached : nullptr;
+    };
+    auto resolve_go = [epoch0](GameObject* cached, int32_t id) -> GameObject* {
+        if (graveyard_flush_epoch() != epoch0) {
+            Object* g = find_object(id);
+            return (g && g->class_id == ClassID::GameObject) ? static_cast<GameObject*>(g) : nullptr;
+        }
+        return (cached && !cached->destroyed) ? cached : nullptr;
+    };
+
     for (int side = 0; side < 2; side++) {
-        Collider2D* self = receiving_collider(side ? e.collider_b : e.collider_a);
-        Collider2D* other = receiving_collider(side ? e.collider_a : e.collider_b);
+        Collider2D* self = side ? resolve_col(col_b, e.collider_b) : col_a;
+        Collider2D* other = side ? resolve_col(col_a, e.collider_a) : col_b;
         if (!self || !other) return;  // never a message with a gone collider on either side
         GameObject* go = self->game_object;
         GameObject* body_go = nullptr;
@@ -395,24 +517,46 @@ void send_event(const Event& e) {
         if (!to_go && !to_body) continue;
         const int32_t self_id = self->instance_id, other_id = other->instance_id;
         const int32_t go_id = go->instance_id, body_go_id = to_body ? body_go->instance_id : 0;
-        Il2CppObject* arg = is_trigger_event(e.kind) ? managed::wrapper_of(other) : make_collision(e, side);
-        static const bool hash_on = event_hash_enabled();
-        if (to_go)
-            if (Object* g = find_object(go_id); g && g->class_id == ClassID::GameObject) {
+        Il2CppObject* arg = trigger ? managed::wrapper_of(other) : make_collision(e, side, reuse);
+        struct ReusedDepthGuard {
+            bool active;
+            explicit ReusedDepthGuard(bool on) : active(on) {
+                if (active) g_reused_collision_depth++;
+            }
+            ~ReusedDepthGuard() {
+                if (active) g_reused_collision_depth--;
+            }
+        } depth_guard(reuse && arg != nullptr);
+        const bool hash_on = event_hash_enabled();
+        if (to_go) {
+            if (GameObject* g = resolve_go(go, go_id)) {
                 if (hash_on) note_delivered_callback(e.kind, self_id, other_id, go_id);
-                player::send_physics_message(static_cast<GameObject*>(g), name, arg);
+                player::send_physics_message(g, msg, arg);
             }
-        if (body_go_id)
-            if (Object* g = find_object(body_go_id); g && g->class_id == ClassID::GameObject) {
+        }
+        if (body_go_id) {
+            if (GameObject* g = resolve_go(body_go, body_go_id)) {
                 if (hash_on) note_delivered_callback(e.kind, self_id, other_id, body_go_id);
-                player::send_physics_message(static_cast<GameObject*>(g), name, arg);
+                player::send_physics_message(g, msg, arg);
             }
+        }
     }
 }
 
 const bool g_sink_registered = (set_default_event_sink(send_event), true);
 
 }  // namespace
+
+namespace physics2d {
+void reset_collision_cache_for_test() {
+    g_collision_layout = {};
+    for (ReusedCollisionSlot& slot : g_reused_collisions) {
+        if (slot.handle && il2cpp::il2cpp_gchandle_free) il2cpp::il2cpp_gchandle_free(slot.handle);
+        slot = {};
+    }
+    g_reused_collision_depth = 0;
+}
+}  // namespace physics2d
 
 // --- Physics2D: settings ----------------------------------------------------------------------------------------
 
@@ -572,80 +716,87 @@ RADICAL_ICALL("UnityEngine.PhysicsScene2D::RaycastArray_Internal_Injected(UnityE
               int32_t, physics_scene2d_raycast_array,
               (int32_t * scene, Vector2* origin, Vector2* dir, float distance, ContactFilter* f, ManagedSpanWrapper* out)) {
     if (!origin || !dir) return 0;
-    raycast(*origin, *dir, distance, legacy_filter(f), hit_scratch());
-    return fill_span(out, managed_scratch(hit_scratch()));
+    if (out && out->begin && out->length == 1) {
+        Hit h;
+        if (!raycast_first(*origin, *dir, distance, legacy_filter(f), h)) return 0;
+        *static_cast<RaycastHit2D*>(out->begin) = to_managed(h);
+        return 1;
+    }
+    SmallBuf<Hit, 32> hits;
+    raycast(*origin, *dir, distance, legacy_filter(f), hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::RaycastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, physics_scene2d_raycast_list,
               (int32_t * scene, Vector2* origin, Vector2* dir, float distance, ContactFilter* f, BlittableListWrapper* out)) {
-    if (!origin || !dir) return fill_list(out, std::vector<RaycastHit2D>());
-    raycast(*origin, *dir, distance, legacy_filter(f), hit_scratch());
-    return fill_list(out, managed_scratch(hit_scratch()));
+    SmallBuf<Hit, 32> hits;
+    if (origin && dir) raycast(*origin, *dir, distance, legacy_filter(f), hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::RaycastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, physics2d_raycast_all,
               (int32_t * scene, Vector2* origin, Vector2* dir, float distance, ContactFilter* f, BlittableArrayWrapper* ret)) {
-    hit_scratch().clear();
-    if (origin && dir) raycast(*origin, *dir, distance, legacy_filter(f), hit_scratch());
-    fill_array_wrapper(ret, managed_scratch(hit_scratch()));
+    SmallBuf<Hit, 32> hits;
+    if (origin && dir) raycast(*origin, *dir, distance, legacy_filter(f), hits);
+    fill_hit_array(ret, hits);
 }
 
-// Linecasts: a raycast from start to end.
-namespace {
-std::vector<Hit> linecast(const Vector2* a, const Vector2* b, const ContactFilter* f) {
-    if (!a || !b) return {};
-    const Vector2 d{b->x - a->x, b->y - a->y};
-    return raycast(*a, d, detmath::hypot(d.x, d.y), legacy_filter(f));
-}
-}  // namespace
+// Linecasts: a raycast from start to end (single hypot, single BVH walk, stack buffer).
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::Linecast_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D&)",
               void, physics_scene2d_linecast, (int32_t * scene, Vector2* a, Vector2* b, ContactFilter* f, RaycastHit2D* ret)) {
     if (!ret) return;
     *ret = {};
     if (!a || !b) return;
-    const Vector2 d{b->x - a->x, b->y - a->y};
     Hit h;
-    if (raycast_first(*a, d, detmath::hypot(d.x, d.y), legacy_filter(f), h)) *ret = to_managed(h);
+    if (linecast_first(*a, *b, legacy_filter(f), h)) *ret = to_managed(h);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::LinecastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, physics_scene2d_linecast_array,
               (int32_t * scene, Vector2* a, Vector2* b, ContactFilter* f, ManagedSpanWrapper* out)) {
-    return fill_span(out, to_managed(linecast(a, b, f)));
+    if (!a || !b) return 0;
+    if (out && out->begin && out->length == 1) {
+        Hit h;
+        if (!linecast_first(*a, *b, legacy_filter(f), h)) return 0;
+        *static_cast<RaycastHit2D*>(out->begin) = to_managed(h);
+        return 1;
+    }
+    SmallBuf<Hit, 32> hits;
+    linecast(*a, *b, legacy_filter(f), hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::LinecastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, physics_scene2d_linecast_list,
               (int32_t * scene, Vector2* a, Vector2* b, ContactFilter* f, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(linecast(a, b, f)));
+    SmallBuf<Hit, 32> hits;
+    if (a && b) linecast(*a, *b, legacy_filter(f), hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::LinecastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, physics2d_linecast_all,
               (int32_t * scene, Vector2* a, Vector2* b, ContactFilter* f, BlittableArrayWrapper* ret)) {
-    fill_array_wrapper(ret, to_managed(linecast(a, b, f)));
+    SmallBuf<Hit, 32> hits;
+    if (a && b) linecast(*a, *b, legacy_filter(f), hits);
+    fill_hit_array(ret, hits);
 }
 
 // Shape casts.
 namespace {
-const std::vector<Hit>& circle_cast(const Vector2* o, float r, const Vector2* d, float dist, const ContactFilter* f) {
-    std::vector<Hit>& out = hit_scratch();
+void circle_cast_into(const Vector2* o, float r, const Vector2* d, float dist, const ContactFilter* f,
+                      SmallBuf<Hit, 32>& out) {
     out.clear();
     if (o && d) shape_cast(0, *o, {r, r}, 0, 0, *d, dist, legacy_filter(f), out);
-    return out;
 }
-const std::vector<Hit>& box_cast(const Vector2* o, const Vector2* size, float angle, const Vector2* d, float dist,
-                                 const ContactFilter* f) {
-    std::vector<Hit>& out = hit_scratch();
+void box_cast_into(const Vector2* o, const Vector2* size, float angle, const Vector2* d, float dist,
+                   const ContactFilter* f, SmallBuf<Hit, 32>& out) {
     out.clear();
     if (o && d && size) shape_cast(1, *o, *size, angle, 0, *d, dist, legacy_filter(f), out);
-    return out;
 }
-const std::vector<Hit>& capsule_cast(const Vector2* o, const Vector2* size, int32_t dir_kind, float angle,
-                                     const Vector2* d, float dist, const ContactFilter* f) {
-    std::vector<Hit>& out = hit_scratch();
+void capsule_cast_into(const Vector2* o, const Vector2* size, int32_t dir_kind, float angle, const Vector2* d,
+                       float dist, const ContactFilter* f, SmallBuf<Hit, 32>& out) {
     out.clear();
     if (o && d && size) shape_cast(2, *o, *size, angle, dir_kind, *d, dist, legacy_filter(f), out);
-    return out;
 }
-void first(const std::vector<Hit>& hits, RaycastHit2D* ret) {
+void first(const SmallBuf<Hit, 32>& hits, RaycastHit2D* ret) {
     if (!ret) return;
     *ret = hits.empty() ? RaycastHit2D{} : to_managed(hits.front());
 }
@@ -654,216 +805,270 @@ void first(const std::vector<Hit>& hits, RaycastHit2D* ret) {
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::CircleCast_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D&)",
               void, physics_scene2d_circle_cast,
               (int32_t * s, Vector2* o, float r, Vector2* d, float dist, ContactFilter* f, RaycastHit2D* ret)) {
-    first(circle_cast(o, r, d, dist, f), ret);
+    SmallBuf<Hit, 32> hits;
+    circle_cast_into(o, r, d, dist, f, hits);
+    first(hits, ret);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::CircleCastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, physics_scene2d_circle_cast_array,
               (int32_t * s, Vector2* o, float r, Vector2* d, float dist, ContactFilter* f, ManagedSpanWrapper* out)) {
-    return fill_span(out, managed_scratch(circle_cast(o, r, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    circle_cast_into(o, r, d, dist, f, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::CircleCastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, physics_scene2d_circle_cast_list,
               (int32_t * s, Vector2* o, float r, Vector2* d, float dist, ContactFilter* f, BlittableListWrapper* out)) {
-    return fill_list(out, managed_scratch(circle_cast(o, r, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    circle_cast_into(o, r, d, dist, f, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::CircleCastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, physics2d_circle_cast_all,
               (int32_t * s, Vector2* o, float r, Vector2* d, float dist, ContactFilter* f, BlittableArrayWrapper* ret)) {
-    fill_array_wrapper(ret, managed_scratch(circle_cast(o, r, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    circle_cast_into(o, r, d, dist, f, hits);
+    fill_hit_array(ret, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::BoxCast_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D&)",
               void, physics_scene2d_box_cast,
               (int32_t * s, Vector2* o, Vector2* size, float angle, Vector2* d, float dist, ContactFilter* f,
                RaycastHit2D* ret)) {
-    first(box_cast(o, size, angle, d, dist, f), ret);
+    SmallBuf<Hit, 32> hits;
+    box_cast_into(o, size, angle, d, dist, f, hits);
+    first(hits, ret);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::BoxCastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, physics_scene2d_box_cast_array,
               (int32_t * s, Vector2* o, Vector2* size, float angle, Vector2* d, float dist, ContactFilter* f,
                ManagedSpanWrapper* out)) {
-    return fill_span(out, managed_scratch(box_cast(o, size, angle, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    box_cast_into(o, size, angle, d, dist, f, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::BoxCastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, physics_scene2d_box_cast_list,
               (int32_t * s, Vector2* o, Vector2* size, float angle, Vector2* d, float dist, ContactFilter* f,
                BlittableListWrapper* out)) {
-    return fill_list(out, managed_scratch(box_cast(o, size, angle, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    box_cast_into(o, size, angle, d, dist, f, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::BoxCastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, physics2d_box_cast_all,
               (int32_t * s, Vector2* o, Vector2* size, float angle, Vector2* d, float dist, ContactFilter* f,
                BlittableArrayWrapper* ret)) {
-    fill_array_wrapper(ret, managed_scratch(box_cast(o, size, angle, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    box_cast_into(o, size, angle, d, dist, f, hits);
+    fill_hit_array(ret, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::CapsuleCast_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D&)",
               void, physics_scene2d_capsule_cast,
               (int32_t * s, Vector2* o, Vector2* size, int32_t dk, float angle, Vector2* d, float dist, ContactFilter* f,
                RaycastHit2D* ret)) {
-    first(capsule_cast(o, size, dk, angle, d, dist, f), ret);
+    SmallBuf<Hit, 32> hits;
+    capsule_cast_into(o, size, dk, angle, d, dist, f, hits);
+    first(hits, ret);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::CapsuleCastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, physics_scene2d_capsule_cast_array,
               (int32_t * s, Vector2* o, Vector2* size, int32_t dk, float angle, Vector2* d, float dist, ContactFilter* f,
                ManagedSpanWrapper* out)) {
-    return fill_span(out, managed_scratch(capsule_cast(o, size, dk, angle, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    capsule_cast_into(o, size, dk, angle, d, dist, f, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::CapsuleCastList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, physics_scene2d_capsule_cast_list,
               (int32_t * s, Vector2* o, Vector2* size, int32_t dk, float angle, Vector2* d, float dist, ContactFilter* f,
                BlittableListWrapper* out)) {
-    return fill_list(out, managed_scratch(capsule_cast(o, size, dk, angle, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    capsule_cast_into(o, size, dk, angle, d, dist, f, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::CapsuleCastAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, physics2d_capsule_cast_all,
               (int32_t * s, Vector2* o, Vector2* size, int32_t dk, float angle, Vector2* d, float dist, ContactFilter* f,
                BlittableArrayWrapper* ret)) {
-    fill_array_wrapper(ret, managed_scratch(capsule_cast(o, size, dk, angle, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    capsule_cast_into(o, size, dk, angle, d, dist, f, hits);
+    fill_hit_array(ret, hits);
 }
 
 // GetRayIntersection: a 3D ray against colliders at their Transform's z.
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::GetRayIntersection_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.RaycastHit2D&)",
               void, physics_scene2d_ray_intersection,
               (int32_t * s, Vector3* o, Vector3* d, float dist, int32_t mask, RaycastHit2D* ret)) {
-    first(o && d ? ray_intersection(*o, *d, dist, mask) : std::vector<Hit>(), ret);
+    SmallBuf<Hit, 32> hits;
+    if (o && d) ray_intersection(*o, *d, dist, mask, hits);
+    first(hits, ret);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::GetRayIntersectionArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, physics_scene2d_ray_intersection_array,
               (int32_t * s, Vector3* o, Vector3* d, float dist, int32_t mask, ManagedSpanWrapper* out)) {
-    return fill_span(out, to_managed(o && d ? ray_intersection(*o, *d, dist, mask) : std::vector<Hit>()));
+    SmallBuf<Hit, 32> hits;
+    if (o && d) ray_intersection(*o, *d, dist, mask, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::GetRayIntersectionList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, physics_scene2d_ray_intersection_list,
               (int32_t * s, Vector3* o, Vector3* d, float dist, int32_t mask, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(o && d ? ray_intersection(*o, *d, dist, mask) : std::vector<Hit>()));
+    SmallBuf<Hit, 32> hits;
+    if (o && d) ray_intersection(*o, *d, dist, mask, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::GetRayIntersectionAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.Bindings.BlittableArrayWrapper&)",
               void, physics2d_ray_intersection_all,
               (int32_t * s, Vector3* o, Vector3* d, float dist, int32_t mask, BlittableArrayWrapper* ret)) {
-    fill_array_wrapper(ret, to_managed(o && d ? ray_intersection(*o, *d, dist, mask) : std::vector<Hit>()));
+    SmallBuf<Hit, 32> hits;
+    if (o && d) ray_intersection(*o, *d, dist, mask, hits);
+    fill_hit_array(ret, hits);
 }
 
 // Overlaps.
 namespace {
-const std::vector<Collider2D*>& point_overlap(const Vector2* p, const ContactFilter* f) {
-    std::vector<Collider2D*>& out = collider_scratch();
+void point_overlap_into(const Vector2* p, const ContactFilter* f, SmallBuf<Collider2D*, 32>& out) {
     out.clear();
     if (p) overlap_point(*p, legacy_filter(f), out);
-    return out;
 }
-const std::vector<Collider2D*>& circle_overlap(const Vector2* p, float r, const ContactFilter* f) {
-    std::vector<Collider2D*>& out = collider_scratch();
+void circle_overlap_into(const Vector2* p, float r, const ContactFilter* f, SmallBuf<Collider2D*, 32>& out) {
     out.clear();
     if (p) overlap_shape(0, *p, {r, r}, 0, 0, legacy_filter(f), out);
-    return out;
 }
-const std::vector<Collider2D*>& box_overlap(const Vector2* p, const Vector2* size, float angle, const ContactFilter* f) {
-    std::vector<Collider2D*>& out = collider_scratch();
+void box_overlap_into(const Vector2* p, const Vector2* size, float angle, const ContactFilter* f,
+                      SmallBuf<Collider2D*, 32>& out) {
     out.clear();
     if (p && size) overlap_shape(1, *p, *size, angle, 0, legacy_filter(f), out);
-    return out;
 }
-const std::vector<Collider2D*>& capsule_overlap(const Vector2* p, const Vector2* size, int32_t dk, float angle,
-                                                const ContactFilter* f) {
-    std::vector<Collider2D*>& out = collider_scratch();
+void capsule_overlap_into(const Vector2* p, const Vector2* size, int32_t dk, float angle, const ContactFilter* f,
+                          SmallBuf<Collider2D*, 32>& out) {
     out.clear();
     if (p && size) overlap_shape(2, *p, *size, angle, dk, legacy_filter(f), out);
-    return out;
 }
-const std::vector<Collider2D*>& collider_overlap(intptr_t c, const ContactFilter& f) {
-    std::vector<Collider2D*>& out = collider_scratch();
+void collider_overlap_into(intptr_t c, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out) {
     overlap_collider(col(c), f, out);
-    return out;
-}
-intptr_t first_collider(const std::vector<Collider2D*>& v) {
-    return v.empty() ? 0 : managed::return_object(v.front());
 }
 }  // namespace
 
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapPoint_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&)",
               intptr_t, physics_scene2d_overlap_point, (int32_t * s, Vector2* p, ContactFilter* f)) {
-    return first_collider(point_overlap(p, f));
+    Collider2D* c = p ? overlap_point_first(*p, legacy_filter(f)) : nullptr;
+    return c ? managed::return_object(c) : 0;
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapPointArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
               int32_t, physics_scene2d_overlap_point_array, (int32_t * s, Vector2* p, ContactFilter* f, Il2CppArray* out)) {
-    return fill_collider_array(out, point_overlap(p, f));
+    SmallBuf<Collider2D*, 32> cols;
+    point_overlap_into(p, f, cols);
+    return fill_collider_array(out, cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapPointList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
               int32_t, physics_scene2d_overlap_point_list, (int32_t * s, Vector2* p, ContactFilter* f, Il2CppObject* out)) {
-    return fill_collider_list(out, point_overlap(p, f));
+    SmallBuf<Collider2D*, 32> cols;
+    point_overlap_into(p, f, cols);
+    return fill_collider_list(out, cols);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::OverlapPointAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.ContactFilter2D&)",
               Il2CppArray*, physics2d_overlap_point_all, (int32_t * s, Vector2* p, ContactFilter* f)) {
-    return new_collider_array(point_overlap(p, f));
+    SmallBuf<Collider2D*, 32> cols;
+    point_overlap_into(p, f, cols);
+    return new_collider_array(cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapCircle_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&)",
               intptr_t, physics_scene2d_overlap_circle, (int32_t * s, Vector2* p, float r, ContactFilter* f)) {
-    return first_collider(circle_overlap(p, r, f));
+    Collider2D* c = p ? overlap_shape_first(0, *p, {r, r}, 0, 0, legacy_filter(f)) : nullptr;
+    return c ? managed::return_object(c) : 0;
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapCircleArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
               int32_t, physics_scene2d_overlap_circle_array,
               (int32_t * s, Vector2* p, float r, ContactFilter* f, Il2CppArray* out)) {
-    return fill_collider_array(out, circle_overlap(p, r, f));
+    SmallBuf<Collider2D*, 32> cols;
+    circle_overlap_into(p, r, f, cols);
+    return fill_collider_array(out, cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapCircleList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
               int32_t, physics_scene2d_overlap_circle_list,
               (int32_t * s, Vector2* p, float r, ContactFilter* f, Il2CppObject* out)) {
-    return fill_collider_list(out, circle_overlap(p, r, f));
+    SmallBuf<Collider2D*, 32> cols;
+    circle_overlap_into(p, r, f, cols);
+    return fill_collider_list(out, cols);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::OverlapCircleAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&)",
               Il2CppArray*, physics2d_overlap_circle_all, (int32_t * s, Vector2* p, float r, ContactFilter* f)) {
-    return new_collider_array(circle_overlap(p, r, f));
+    SmallBuf<Collider2D*, 32> cols;
+    circle_overlap_into(p, r, f, cols);
+    return new_collider_array(cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapBox_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&)",
               intptr_t, physics_scene2d_overlap_box, (int32_t * s, Vector2* p, Vector2* size, float angle, ContactFilter* f)) {
-    return first_collider(box_overlap(p, size, angle, f));
+    Collider2D* c = (p && size) ? overlap_shape_first(1, *p, *size, angle, 0, legacy_filter(f)) : nullptr;
+    return c ? managed::return_object(c) : 0;
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapBoxArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
               int32_t, physics_scene2d_overlap_box_array,
               (int32_t * s, Vector2* p, Vector2* size, float angle, ContactFilter* f, Il2CppArray* out)) {
-    return fill_collider_array(out, box_overlap(p, size, angle, f));
+    SmallBuf<Collider2D*, 32> cols;
+    box_overlap_into(p, size, angle, f, cols);
+    return fill_collider_array(out, cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapBoxList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
               int32_t, physics_scene2d_overlap_box_list,
               (int32_t * s, Vector2* p, Vector2* size, float angle, ContactFilter* f, Il2CppObject* out)) {
-    return fill_collider_list(out, box_overlap(p, size, angle, f));
+    SmallBuf<Collider2D*, 32> cols;
+    box_overlap_into(p, size, angle, f, cols);
+    return fill_collider_list(out, cols);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::OverlapBoxAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&)",
               Il2CppArray*, physics2d_overlap_box_all, (int32_t * s, Vector2* p, Vector2* size, float angle, ContactFilter* f)) {
-    return new_collider_array(box_overlap(p, size, angle, f));
+    SmallBuf<Collider2D*, 32> cols;
+    box_overlap_into(p, size, angle, f, cols);
+    return new_collider_array(cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapCapsule_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.ContactFilter2D&)",
               intptr_t, physics_scene2d_overlap_capsule,
               (int32_t * s, Vector2* p, Vector2* size, int32_t dk, float angle, ContactFilter* f)) {
-    return first_collider(capsule_overlap(p, size, dk, angle, f));
+    Collider2D* c = (p && size) ? overlap_shape_first(2, *p, *size, angle, dk, legacy_filter(f)) : nullptr;
+    return c ? managed::return_object(c) : 0;
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapCapsuleArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
               int32_t, physics_scene2d_overlap_capsule_array,
               (int32_t * s, Vector2* p, Vector2* size, int32_t dk, float angle, ContactFilter* f, Il2CppArray* out)) {
-    return fill_collider_array(out, capsule_overlap(p, size, dk, angle, f));
+    SmallBuf<Collider2D*, 32> cols;
+    capsule_overlap_into(p, size, dk, angle, f, cols);
+    return fill_collider_array(out, cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapCapsuleList_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
               int32_t, physics_scene2d_overlap_capsule_list,
               (int32_t * s, Vector2* p, Vector2* size, int32_t dk, float angle, ContactFilter* f, Il2CppObject* out)) {
-    return fill_collider_list(out, capsule_overlap(p, size, dk, angle, f));
+    SmallBuf<Collider2D*, 32> cols;
+    capsule_overlap_into(p, size, dk, angle, f, cols);
+    return fill_collider_list(out, cols);
 }
 RADICAL_ICALL("UnityEngine.Physics2D::OverlapCapsuleAll_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,UnityEngine.CapsuleDirection2D,System.Single,UnityEngine.ContactFilter2D&)",
               Il2CppArray*, physics2d_overlap_capsule_all,
               (int32_t * s, Vector2* p, Vector2* size, int32_t dk, float angle, ContactFilter* f)) {
-    return new_collider_array(capsule_overlap(p, size, dk, angle, f));
+    SmallBuf<Collider2D*, 32> cols;
+    capsule_overlap_into(p, size, dk, angle, f, cols);
+    return new_collider_array(cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapColliderFilteredArray_Internal_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
               int32_t, physics_scene2d_overlap_collider_array, (intptr_t c, ContactFilter* f, Il2CppArray* out)) {
-    return fill_collider_array(out, collider_overlap(c, legacy_filter(f)));
+    SmallBuf<Collider2D*, 32> cols;
+    collider_overlap_into(c, legacy_filter(f), cols);
+    return fill_collider_array(out, cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapColliderList_Internal_Injected(System.IntPtr,System.Collections.Generic.List_UnityEngine_Collider2D)",
               int32_t, physics_scene2d_overlap_collider_list, (intptr_t c, Il2CppObject* out)) {
     ContactFilter f;
     f.use_triggers = settings().queries_hit_triggers;
-    return fill_collider_list(out, collider_overlap(c, f));
+    SmallBuf<Collider2D*, 32> cols;
+    collider_overlap_into(c, f, cols);
+    return fill_collider_list(out, cols);
 }
 RADICAL_ICALL("UnityEngine.PhysicsScene2D::OverlapColliderFilteredList_Internal_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,System.Collections.Generic.List_UnityEngine_Collider2D)",
               int32_t, physics_scene2d_overlap_collider_filtered_list, (intptr_t c, ContactFilter* f, Il2CppObject* out)) {
-    return fill_collider_list(out, collider_overlap(c, legacy_filter(f)));
+    SmallBuf<Collider2D*, 32> cols;
+    collider_overlap_into(c, legacy_filter(f), cols);
+    return fill_collider_list(out, cols);
 }
 
 // Touching, distance, closest point.
@@ -1337,39 +1542,55 @@ RADICAL_ICALL("UnityEngine.Rigidbody2D::OverlapPoint_Injected(System.IntPtr,Unit
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::OverlapArray_Internal_Injected(System.IntPtr,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])",
               int32_t, rigidbody2d_overlap_array, (intptr_t self, ContactFilter* f, Il2CppArray* out)) {
-    std::vector<Collider2D*> all;
-    const std::vector<Collider2D*> mine = attached_colliders(body(self), true);
-    for (Collider2D* c : mine)
-        for (Collider2D* o : overlap_collider(c, legacy_filter(f)))
+    SmallBuf<Collider2D*, 32> all;
+    SmallBuf<Collider2D*, 32> mine;
+    SmallBuf<Collider2D*, 32> one;
+    attached_colliders(body(self), true, mine);
+    const ContactFilter filter = legacy_filter(f);
+    for (Collider2D* c : mine) {
+        overlap_collider(c, filter, one);
+        for (Collider2D* o : one)
             if (std::find(all.begin(), all.end(), o) == all.end() && std::find(mine.begin(), mine.end(), o) == mine.end())
                 all.push_back(o);
+    }
     return fill_collider_array(out, all);
 }
 namespace {
-std::vector<Hit> body_cast(intptr_t self, const Vector2* d, float dist, const ContactFilter* f) {
-    if (!d) return {};
+void body_cast_into(intptr_t self, const Vector2* d, float dist, const ContactFilter* f, SmallBuf<Hit, 32>& out) {
+    out.clear();
+    if (!d) return;
     ContactFilter filter = f ? *f : ContactFilter{};
     if (!f) filter.use_triggers = settings().queries_hit_triggers;
-    return collider_cast(attached_colliders(body(self), true), *d, dist, filter, true);
+    SmallBuf<Collider2D*, 32> mine;
+    attached_colliders(body(self), true, mine);
+    collider_cast(mine.data(), mine.size(), *d, dist, filter, true, out);
 }
 }  // namespace
 RADICAL_ICALL("UnityEngine.Rigidbody2D::CastArray_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,System.Boolean,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, rigidbody2d_cast_array, (intptr_t self, Vector2* d, float dist, bool, ManagedSpanWrapper* out)) {
-    return fill_span(out, to_managed(body_cast(self, d, dist, nullptr)));
+    SmallBuf<Hit, 32> hits;
+    body_cast_into(self, d, dist, nullptr, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::CastList_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,System.Boolean,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, rigidbody2d_cast_list, (intptr_t self, Vector2* d, float dist, bool, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(body_cast(self, d, dist, nullptr)));
+    SmallBuf<Hit, 32> hits;
+    body_cast_into(self, d, dist, nullptr, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::CastFilteredArray_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,System.Boolean,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, rigidbody2d_cast_filtered_array,
               (intptr_t self, Vector2* d, float dist, bool, ContactFilter* f, ManagedSpanWrapper* out)) {
-    return fill_span(out, to_managed(body_cast(self, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    body_cast_into(self, d, dist, f, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Rigidbody2D::CastFilteredList_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,System.Boolean,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, rigidbody2d_cast_filtered_list,
               (intptr_t self, Vector2* d, float dist, bool, ContactFilter* f, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(body_cast(self, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    body_cast_into(self, d, dist, f, hits);
+    return fill_hit_list(out, hits);
 }
 
 // --- Collider2D -------------------------------------------------------------------------------------------------
@@ -1553,48 +1774,66 @@ RADICAL_ICALL("UnityEngine.Collider2D::OverlapPoint_Injected(System.IntPtr,Unity
     return p && collider_overlap_point(col(self), *p);
 }
 namespace {
-std::vector<Hit> self_cast(intptr_t self, const Vector2* d, float dist, const ContactFilter* f, bool ignore_siblings) {
+void self_cast_into(intptr_t self, const Vector2* d, float dist, const ContactFilter* f, bool ignore_siblings,
+                    SmallBuf<Hit, 32>& out) {
+    out.clear();
     Collider2D* c = col(self);
-    if (!c || !d) return {};
+    if (!c || !d) return;
     ContactFilter filter = f ? *f : ContactFilter{};
     if (!f) filter.use_triggers = settings().queries_hit_triggers;
-    return collider_cast({c}, *d, dist, filter, ignore_siblings);
+    collider_cast(&c, 1, *d, dist, filter, ignore_siblings, out);
 }
-std::vector<Hit> self_raycast(intptr_t self, const Vector2* d, float dist, const ContactFilter* f) {
+void self_raycast_into(intptr_t self, const Vector2* d, float dist, const ContactFilter* f, SmallBuf<Hit, 32>& out) {
+    out.clear();
     Collider2D* c = col(self);
-    if (!c || !d || !c->game_object || !c->game_object->transform()) return {};
+    if (!c || !d || !c->game_object || !c->game_object->transform()) return;
     // Collider2D.Raycast: from the collider's offset position, ignoring the collider itself.
     const Affine w = world_affine(c->game_object->transform());
     const Vector2 origin = w.apply(c->offset);
-    std::vector<Hit> hits = raycast(origin, *d, dist, legacy_filter(f));
-    hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const Hit& h) { return h.collider == c; }), hits.end());
-    return hits;
+    raycast(origin, *d, dist, legacy_filter(f), out);
+    size_t write = 0;
+    for (size_t i = 0; i < out.size(); i++) {
+        if (out[i].collider == c) continue;
+        if (write != i) out[write] = out[i];
+        write++;
+    }
+    out.truncate(write);
 }
 }  // namespace
 RADICAL_ICALL("UnityEngine.Collider2D::CastArray_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,System.Boolean,System.Boolean,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, collider2d_cast_array,
               (intptr_t self, Vector2* d, float dist, ContactFilter* f, bool siblings, bool, ManagedSpanWrapper* out)) {
-    return fill_span(out, to_managed(self_cast(self, d, dist, f, siblings)));
+    SmallBuf<Hit, 32> hits;
+    self_cast_into(self, d, dist, f, siblings, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Collider2D::CastList_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,System.Boolean,System.Boolean,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, collider2d_cast_list,
               (intptr_t self, Vector2* d, float dist, bool siblings, bool, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(self_cast(self, d, dist, nullptr, siblings)));
+    SmallBuf<Hit, 32> hits;
+    self_cast_into(self, d, dist, nullptr, siblings, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Collider2D::CastListFiltered_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,System.Boolean,System.Boolean,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, collider2d_cast_list_filtered,
               (intptr_t self, Vector2* d, float dist, ContactFilter* f, bool siblings, bool, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(self_cast(self, d, dist, f, siblings)));
+    SmallBuf<Hit, 32> hits;
+    self_cast_into(self, d, dist, f, siblings, hits);
+    return fill_hit_list(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Collider2D::RaycastArray_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.ManagedSpanWrapper&)",
               int32_t, collider2d_raycast_array,
               (intptr_t self, Vector2* d, float dist, ContactFilter* f, ManagedSpanWrapper* out)) {
-    return fill_span(out, to_managed(self_raycast(self, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    self_raycast_into(self, d, dist, f, hits);
+    return fill_hit_span(out, hits);
 }
 RADICAL_ICALL("UnityEngine.Collider2D::RaycastList_Internal_Injected(System.IntPtr,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.Bindings.BlittableListWrapper&)",
               int32_t, collider2d_raycast_list,
               (intptr_t self, Vector2* d, float dist, ContactFilter* f, BlittableListWrapper* out)) {
-    return fill_list(out, to_managed(self_raycast(self, d, dist, f)));
+    SmallBuf<Hit, 32> hits;
+    self_raycast_into(self, d, dist, f, hits);
+    return fill_hit_list(out, hits);
 }
 
 // --- Collider shapes --------------------------------------------------------------------------------------------

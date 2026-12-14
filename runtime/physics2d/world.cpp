@@ -24,6 +24,7 @@
 #include "physics2d/world_internal.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "scripting/il2cpp_api.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
@@ -84,6 +85,17 @@ size_t g_dispatch_pos = 0;
 // A handler of the current dispatch ended contacts (end_contacts): an Enter or Stay still to come must find its pair.
 bool g_dispatch_pairs_ended = false;
 std::vector<Event> g_deferred_exits;
+// Continuing pairs whose Stay event was skipped in make_events because neither side listened yet, kept only when an
+// earlier callback can run in the same step (so if a callback dynamically AddComponents a Stay listener mid-dispatch,
+// dispatch still delivers it in exact key order without paying fill_collision in the 99.99% common case).
+struct SkippedStay {
+    uint64_t key = 0;
+    int32_t a = 0, b = 0;
+    bool trigger = false;
+};
+std::vector<SkippedStay> g_skipped_stays;
+size_t g_skipped_trigger_count = 0;
+int g_event_hash_override = -1;  // -1: env, 0/1/2: test override
 std::unordered_set<uint64_t> g_ignored;  // IgnoreCollision pairs, by instance ids
 
 // Pairs touching at the last step, sorted by key = (lower id, higher id).
@@ -2976,10 +2988,14 @@ void sort_pairs(std::vector<Pair>& now) {
 
 // Exits, then Enters, then Stays; triggers before collisions in each. A pair whose kind or epochs changed is an Exit
 // of the old contact and an Enter of the new one. Sorts `now` by key in place so g_pairs stays sorted after swap.
+int event_hash_mode();
+
 void make_events(std::vector<Pair>& now) {
     static profile::Counter* p_ev = nullptr;
     profile::Scope timed(physics_counter(p_ev, "physics2d: make_events"));
     g_events.clear();
+    g_skipped_stays.clear();
+    g_skipped_trigger_count = 0;
     sort_pairs(now);
     if (g_trigger_used_tree_query && now.size() > 1) {
         size_t w = 1;
@@ -3014,9 +3030,18 @@ void make_events(std::vector<Pair>& now) {
     auto step_col = [](int32_t idx) -> StepCol* {
         return (idx >= 0 && size_t(idx) < g_step_cols.size()) ? &g_step_cols[size_t(idx)] : nullptr;
     };
-    const bool use_default_only = !g_sink && g_default_sink != nullptr;
-    // If any Exit or Enter callback can execute managed code before Stay in this step, it could add an
-    // OnTriggerStay2D handler mid-step; in that rare case keep TriggerStay events so dispatch sees the new handler.
+    const int hash_mode = event_hash_mode();
+    const bool log_all = log_all_events();
+    // Skip building Events / contact manifolds for unlistened contacts only when delivering through the managed
+    // default sink (never when a test installs a custom sink, when no managed runtime is loaded, when event hashing
+    // observes the full stream, or when RADICAL_PHYSICS2D_LOG=1 logs all events).
+    const bool use_default_only = !g_sink && g_default_sink != nullptr && il2cpp::il2cpp_runtime_invoke != nullptr;
+    const bool may_skip_enter_exit = use_default_only && !log_all && hash_mode == 0;
+    // TriggerStay without a receiver is already ignored by record_event_hash, so it can skip even under event_hash.
+    const bool may_skip_trigger_stay = use_default_only && !log_all;
+    const bool may_skip_collision_stay = use_default_only && !log_all && hash_mode == 0;
+    // True once any earlier Exit/Enter/Stay event in this step can execute managed code (which could dynamically
+    // AddComponent a listener onto a later pair mid-dispatch).
     bool any_early_callback = false;
 
     for (int pass = 0; pass < 2; pass++) {  // Exit
@@ -3045,7 +3070,11 @@ void make_events(std::vector<Pair>& now) {
                             return true;
                     return false;
                 };
-                if (has_bit(a) || has_bit(b)) any_early_callback = true;
+                if (has_bit(a) || has_bit(b)) {
+                    any_early_callback = true;
+                } else if (may_skip_enter_exit) {
+                    continue;
+                }
             }
             Event e;
             e.kind = triggers ? EventKind::TriggerExit : EventKind::CollisionExit;
@@ -3061,41 +3090,50 @@ void make_events(std::vector<Pair>& now) {
             if (p.trigger != triggers) continue;
             p.enter_event = -1;
             if (g_now_continued[i]) continue;
+            // Recorded before any skip: even if this unlistened Enter is omitted from g_events, its position relative
+            // to every emitted event stays exact for end_contacts()'s `enter_event <= g_dispatch_pos` check.
             p.enter_event = int32_t(g_events.size());
             StepCol* sa = step_col(p.step_idx_a);
             StepCol* sb = step_col(p.step_idx_b);
             if (use_default_only && !any_early_callback) {
                 const uint8_t mask = (!sa || !sb) ? 0xffu : uint8_t(step_msg_mask(*sa) | step_msg_mask(*sb));
-                if (mask & enter_bit) any_early_callback = true;
+                if (mask & enter_bit) {
+                    any_early_callback = true;
+                } else if (may_skip_enter_exit) {
+                    continue;
+                }
             }
             append_contact_event(p, sa, sb, triggers ? EventKind::TriggerEnter : EventKind::CollisionEnter);
         }
     }
-    const bool may_skip_trigger_stay = use_default_only && !log_all_events();
-    // Once any earlier handler (Exit, Enter, or an earlier TriggerStay) can execute managed code in this step, it
-    // could install an OnTriggerStay2D receiver on a later continuing pair; keep all later TriggerStays so dispatch
-    // resolves them live.
     bool any_prior_callback = any_early_callback;
     for (int pass = 0; pass < 2; pass++) {  // Stay
         const bool triggers = pass == 0;
+        const uint8_t stay_bit = triggers ? player::kPhysicsTriggerStay2D : player::kPhysicsCollisionStay2D;
+        const bool may_skip = triggers ? may_skip_trigger_stay : may_skip_collision_stay;
+        if (!triggers) g_skipped_trigger_count = g_skipped_stays.size();
         for (size_t i = 0; i < now.size(); i++) {
             const Pair& p = now[i];
             if (p.trigger != triggers || !g_now_continued[i]) continue;
             StepCol* sa = step_col(p.step_idx_a);
             StepCol* sb = step_col(p.step_idx_b);
-            if (triggers) {
-                const bool has_stay =
-                    !sa || !sb || (((step_msg_mask(*sa) | step_msg_mask(*sb)) & player::kPhysicsTriggerStay2D) != 0);
-                if (!has_stay) {
-                    if (may_skip_trigger_stay && !any_prior_callback) continue;
-                } else {
-                    any_prior_callback = true;
-                }
-            } else {
+            if (!triggers) {
                 // As Unity: no collision Stay while both bodies sleep.
                 const bool a_sleep = sa ? sa->asleep : asleep(live_collider(p.a));
                 const bool b_sleep = sb ? sb->asleep : asleep(live_collider(p.b));
                 if (a_sleep && b_sleep) continue;
+            }
+            if (may_skip) {
+                const bool has_stay = !sa || !sb || (((step_msg_mask(*sa) | step_msg_mask(*sb)) & stay_bit) != 0);
+                if (!has_stay) {
+                    if (any_prior_callback) {
+                        // Defer to dispatch's zero-cost epoch check so a dynamic AddComponent mid-step still fires,
+                        // while avoiding Event + fill_collision + manifold work in the common case.
+                        g_skipped_stays.push_back({p.key, p.a, p.b, triggers});
+                    }
+                    continue;
+                }
+                any_prior_callback = true;
             }
             append_contact_event(p, sa, sb, triggers ? EventKind::TriggerStay : EventKind::CollisionStay);
         }
@@ -3124,8 +3162,13 @@ std::string collider_label(int32_t id) {
 
 // Enter and Exit events go to the log: the first 64, or all with RADICAL_PHYSICS2D_LOG=1 (Stay too).
 void log_events() {
+    if (g_events.empty()) return;
     const bool all = log_all_events();
     static LogOnceLimit logged;
+    if (!all) {
+        const uint64_t p = logged.packed.load(std::memory_order_relaxed);
+        if (uint32_t(p >> 32) == log_once_epoch() && uint32_t(p) >= 64u) return;
+    }
     for (const Event& e : g_events) {
         const bool stay = e.kind == EventKind::TriggerStay || e.kind == EventKind::CollisionStay;
         if (stay && !all) continue;
@@ -3164,6 +3207,7 @@ void log_summary() {
 
 // Debug-only per-step hash of active pairs and observable event stream (RADICAL_PHYSICS2D_EVENT_HASH=1|2, off by default).
 int event_hash_mode() {
+    if (g_event_hash_override >= 0) return g_event_hash_override;
     static const int mode = [] {
         const char* v = std::getenv("RADICAL_PHYSICS2D_EVENT_HASH");
         if (!env_switch_value(v, false)) return 0;
@@ -3274,6 +3318,58 @@ void deliver_deferred_exits() {
     g_deferred_exits.clear();
 }
 
+inline uint64_t physics_listener_epoch() {
+    return class_generation(ClassID::MonoBehaviour) + managed_class_epoch();
+}
+
+bool collider_has_physics_bit(Collider2D* c, uint8_t bit) {
+    if (!c) return false;
+    if (player::physics_message_mask(c->game_object) & bit) return true;
+    if (Rigidbody2D* rb = rigidbody_of(c))
+        if (rb->game_object != c->game_object && (player::physics_message_mask(rb->game_object) & bit)) return true;
+    return false;
+}
+
+// Cold path: constructs a CollisionStay's contacts from the live Box2D contact list when a script dynamically added
+// an OnCollisionStay2D listener mid-dispatch to a continuing pair whose Stay was initially skipped.
+void fill_collision_live(Event& e, int32_t a_id, uint64_t key) {
+    if (!g_world) return;
+    for (b2Contact* ct = g_world->GetContactList(); ct; ct = ct->GetNext()) {
+        if (!ct->IsTouching() || !ct->IsEnabled()) continue;
+        Collider2D* ca = detail::collider_of(ct->GetFixtureA());
+        Collider2D* cb = detail::collider_of(ct->GetFixtureB());
+        if (!ca || !cb || ca == cb || pair_key(ca->instance_id, cb->instance_id) != key) continue;
+        const bool a_first = ca->instance_id == a_id;
+        if (!e.presolve_velocity) {
+            auto pv = g_presolve.find(ct);
+            if (pv != g_presolve.end()) {
+                const b2Vec2 va = a_first ? pv->second.first : pv->second.second;
+                const b2Vec2 vb = a_first ? pv->second.second : pv->second.first;
+                e.velocity_a = {va.x, va.y};
+                e.velocity_b = {vb.x, vb.y};
+                e.presolve_velocity = true;
+            }
+        }
+        e.friction = ct->GetFriction();
+        e.bounciness = ct->GetRestitution();
+        const b2Manifold* m = ct->GetManifold();
+        if (m->pointCount <= 0) continue;
+        if (e.contacts.empty()) e.contacts.reserve(m->pointCount);
+        b2WorldManifold wm{};
+        ct->GetWorldManifold(&wm);
+        const b2Vec2 n = a_first ? -wm.normal : wm.normal;
+        for (int32 i = 0; i < m->pointCount; i++) {
+            ContactPoint cp;
+            cp.point = {wm.points[i].x, wm.points[i].y};
+            cp.normal = {n.x, n.y};
+            cp.separation = wm.separations[i];
+            cp.normal_impulse = m->points[i].normalImpulse;
+            cp.tangent_impulse = m->points[i].tangentImpulse;
+            e.contacts.push_back(cp);
+        }
+    }
+}
+
 void dispatch() {
     static profile::Counter* p_disp = nullptr;
     profile::Scope timed(physics_counter(p_disp, "physics2d: dispatch"));
@@ -3291,12 +3387,71 @@ void dispatch() {
         // and contacts ended by callbacks queue their Exits separately in g_deferred_exits.
         g_dispatching = true;
         g_dispatch_pairs_ended = false;
+        const uint64_t listener_epoch_start = g_skipped_stays.empty() ? 0 : physics_listener_epoch();
+        size_t skip_trig_pos = 0;
+        size_t skip_coll_pos = g_skipped_trigger_count;
+        uint64_t passed_trig_key = 0;
+        uint64_t passed_coll_key = 0;
+        bool has_passed_trig = false;
+        bool has_passed_coll = false;
+        bool any_delivered = false;
+        EventKind last_kind = EventKind::TriggerExit;
+
+        auto flush_if_kind_changed = [&](EventKind next_kind) {
+            if (any_delivered && next_kind != last_kind && !g_deferred_exits.empty()) deliver_deferred_exits();
+            last_kind = next_kind;
+            any_delivered = true;
+        };
+
+        auto deliver_skipped = [&](bool triggers, uint64_t max_key, bool inclusive) {
+            if (g_skipped_stays.empty()) return;
+            size_t& pos = triggers ? skip_trig_pos : skip_coll_pos;
+            const size_t end = triggers ? g_skipped_trigger_count : g_skipped_stays.size();
+            if (pos >= end || physics_listener_epoch() == listener_epoch_start) return;
+            const bool has_passed = triggers ? has_passed_trig : has_passed_coll;
+            const uint64_t passed_key = triggers ? passed_trig_key : passed_coll_key;
+            const uint8_t stay_bit = triggers ? player::kPhysicsTriggerStay2D : player::kPhysicsCollisionStay2D;
+            const EventKind kind = triggers ? EventKind::TriggerStay : EventKind::CollisionStay;
+            while (pos < end) {
+                const SkippedStay& s = g_skipped_stays[pos];
+                if (inclusive ? (s.key > max_key) : (s.key >= max_key)) break;
+                pos++;
+                if (has_passed && s.key <= passed_key) continue;
+                Collider2D* a = live_collider(s.a);
+                Collider2D* b = live_collider(s.b);
+                if (!a || !b || !detail::in_world(a) || !detail::in_world(b)) continue;
+                if (g_dispatch_pairs_ended && !has_pair(s.key)) continue;
+                if (!collider_has_physics_bit(a, stay_bit) && !collider_has_physics_bit(b, stay_bit)) continue;
+                flush_if_kind_changed(kind);
+                Event ev;
+                ev.kind = kind;
+                if (!triggers) fill_collision_live(ev, s.a, s.key);
+                Pair tmp;
+                tmp.a = s.a;
+                tmp.b = s.b;
+                fill_event_from_live(ev, tmp, a, b);
+                sink(ev);
+            }
+        };
+
         for (size_t i = 0; i < g_events.size(); i++) {
             const Event& e = g_events[i];
-            // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order).
-            if (i > 0 && e.kind != g_events[i - 1].kind && !g_deferred_exits.empty())
-                deliver_deferred_exits();
             g_dispatch_pos = i;
+            if (e.kind == EventKind::TriggerStay) {
+                const uint64_t key = pair_key(e.collider_a, e.collider_b);
+                deliver_skipped(true, key, false);
+                passed_trig_key = key;
+                has_passed_trig = true;
+            } else if (e.kind == EventKind::CollisionStay) {
+                deliver_skipped(true, UINT64_MAX, true);
+                skip_trig_pos = g_skipped_trigger_count;
+                const uint64_t key = pair_key(e.collider_a, e.collider_b);
+                deliver_skipped(false, key, false);
+                passed_coll_key = key;
+                has_passed_coll = true;
+            }
+            // Contacts a handler ended get their Exits once the messages of that kind are out (Unity's order).
+            flush_if_kind_changed(e.kind);
             // An earlier handler may have destroyed or disabled a collider of this pair: never deliver a gone side.
             Collider2D* a = live_collider(e.collider_a);
             Collider2D* b = live_collider(e.collider_b);
@@ -3309,6 +3464,9 @@ void dispatch() {
             if (!exit && g_dispatch_pairs_ended && !has_pair(pair_key(e.collider_a, e.collider_b))) continue;
             sink(e);
         }
+        g_dispatch_pos = g_events.size();
+        deliver_skipped(true, UINT64_MAX, true);
+        deliver_skipped(false, UINT64_MAX, true);
         if (!g_deferred_exits.empty()) deliver_deferred_exits();
         g_dispatching = false;
         g_dispatch_pairs_ended = false;
@@ -3820,6 +3978,8 @@ void log_event_hash_summary() {
          static_cast<unsigned long long>(g_total_delivered_callbacks));
 }
 
+void set_event_hash_mode_for_test(int mode) { g_event_hash_override = mode; }
+
 void set_substep_cache_enabled_for_test(bool enabled) {
     g_substep_cache_override = enabled ? 1 : 0;
     g_certs.clear();
@@ -3846,6 +4006,9 @@ void reset_for_test() {
     g_cum_delivered_hash = 14695981039346656037ULL;
     g_total_delivered_callbacks = 0;
     g_substep_cache_override = -1;
+    g_event_hash_override = -1;
+    g_skipped_stays.clear();
+    g_skipped_trigger_count = 0;
     g_certs.clear();
     g_certs_pruned_at = 0;
     g_last_pose_transform_gen = 0;
@@ -3978,6 +4141,7 @@ HeapBytes step_cache_memory() {
     h.add(vector_heap_bytes(g_sort_keys));
     h.add(vector_heap_bytes(g_pairs_sorted));
     h.add(vector_heap_bytes(g_deferred_exits));
+    h.add(vector_heap_bytes(g_skipped_stays));
     return h;
 }
 

@@ -319,10 +319,21 @@ enum PhysicsMsgBit : uint8_t {
     kPhysicsCollisionStay2D  = 1u << 4,
     kPhysicsCollisionExit2D  = 1u << 5,
 };
+enum class Physics2DMessage : uint8_t {
+    TriggerEnter2D = 0,
+    TriggerStay2D = 1,
+    TriggerExit2D = 2,
+    CollisionEnter2D = 3,
+    CollisionStay2D = 4,
+    CollisionExit2D = 5,
+};
 void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg);
+void send_physics_message(GameObject* go, Physics2DMessage message, Il2CppObject* arg);
 bool has_physics_message(const GameObject* go, const char* message);
 // Bitmask of PhysicsMsgBit for the 6 standard 2D physics callbacks implemented by any script on `go` (active or not).
 uint8_t physics_message_mask(const GameObject* go);
+// TEST-ONLY: clears cached Physics2D method/mask tables (when unit tests swap fake IL2CPP tables).
+void reset_physics_message_cache_for_test();
 
 // Copies the project settings of the open game data (assets/settings.h) into `state`.
 void apply_settings();

@@ -784,6 +784,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(physics2d_fast_dispatch SOURCES tests/physics2d/physics2d_fast_dispatch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(particles SOURCES tests/particles/particles_test.cpp RUNTIME BUILD_DIR)
   # Unity behaviour contracts that games' parity work depends on (each one broke silently once): the tracks of a
   # playing director, uGUI's hierarchy messages, unsupported paths logging once, and the invokers dn2cpp emits for
