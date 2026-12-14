@@ -127,6 +127,8 @@ public:
     float inertia_override = -1;  // Rigidbody2D.inertia set by script (-1: from the shapes)
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
+    bool has_live_joint = false;  // attached to >= 1 joint in g_live_joints
+    int32_t synced_go_id = 0;     // game_object->instance_id at last body sync (detects add_component moves)
     size_t registry_index = SIZE_MAX;
 };
 
@@ -172,6 +174,7 @@ public:
     b2Body* host = nullptr;          // the body its fixtures are on
     bool own_body = false;           // host is a static body of its own (no Rigidbody2D)
     int32_t attached_id = 0;         // its Rigidbody2D, by instance id (0: none)
+    int32_t synced_go_id = 0;        // game_object->instance_id at last sync (detects add_component moves)
     std::vector<b2Fixture*> fixtures;
     // More than one fixture, or one whose shape has several children (an edge chain): set with the fixtures, so the
     // step's snapshot doesn't read every fixture's shape.
@@ -529,8 +532,10 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 // TEST-ONLY: override RADICAL_PHYSICS2D_SUBSTEP_CACHE at runtime (tests/physics2d/physics2d_test.cpp).
 void set_substep_cache_enabled_for_test(bool enabled);
-// TEST-ONLY: counters for pose_sync() full walks and sync_joints() calls (tests/physics2d/physics2d_test.cpp).
+// TEST-ONLY: counters for pose_sync() walks/full-walks/dirty-visits and sync_joints() calls (tests/physics2d/physics2d_test.cpp).
 uint64_t pose_sync_walks_for_test();
+uint64_t pose_sync_full_walks_for_test();
+uint64_t pose_sync_dirty_visits_for_test();
 uint64_t joint_sync_calls_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();

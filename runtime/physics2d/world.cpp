@@ -152,12 +152,26 @@ bool substep_cache_enabled() {
 }
 uint64_t g_shape_change_gen = 1;
 uint64_t g_last_pose_transform_gen = 0;
+uint64_t g_last_pose_reparent_gen = 0;
 uint64_t g_last_pose_layer_gen = 0;
 uint64_t g_last_pose_shape_gen = 0;
+uint64_t g_last_component_move_gen = 0;
 uint64_t g_world_version_epoch = 0;
-bool g_pose_sync_dirty = true;
+bool g_pose_full_dirty = true;
+bool g_joint_anchors_dirty = false;
+// True when a live collider's Transform is outside its host Rigidbody2D's Transform subtree (e.g. reparented without
+// a structural re-host yet): walking the host body's dirty subtree wouldn't reach it, so pose_sync falls back to a
+// full scan until a full scan observes every attached collider back under its host body.
+bool g_has_detached_host_collider = false;
 uint64_t g_pose_sync_walks_for_test = 0;
+uint64_t g_pose_sync_full_walks_for_test = 0;
+uint64_t g_pose_sync_dirty_visits_for_test = 0;
 uint64_t g_joint_sync_calls_for_test = 0;
+std::vector<Transform*> g_pose_dirty_buf;
+std::vector<Transform*> g_pose_root_buf;
+std::vector<Transform*> g_pose_walk_stack;
+std::vector<Rigidbody2D*> g_pose_dirty_bodies;
+std::vector<Collider2D*> g_pose_dirty_colliders;
 
 bool g_trigger_cache_dirty = true;
 bool g_layer_matrix_cached = false;
@@ -523,7 +537,7 @@ void Collider2D::on_retire() {
     step_idx = -1;
     epoch++;
     trigger_cache.valid = false;
-    g_pose_sync_dirty = true;
+    g_pose_full_dirty = true;
     registry_remove(g_colliders, this);
     g_pending.erase(this);
     Behaviour::on_retire();
@@ -721,7 +735,6 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     if (synced_changed) {
         rb->synced_transform_version = 0;
         rb->synced_pose_seq++;
-        g_pose_sync_dirty = true;
     }
     // The Transform now shows the synced pose (to within write tolerance, well inside pose_differs'). If nothing but
     // this write changed its chain since pose_sync looked, the chain's version after it is the body's own: while it
@@ -730,6 +743,9 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     const uint64_t after = std::max(before, t->transform_version);
     rb->written_version = own ? after : 0;
     rb->accounted_version = own ? after : 0;
+    // Mark only this body's Transform dirty (avoiding a full-world pose scan): handles sub-tolerance pose updates
+    // where set_position/set_rotation were skipped, and non-rigid/external-edit writes (`!own`).
+    if (synced_changed || !own) t->mark_physics_dirty();
 }
 
 // How deep a Transform sits (parents are written before their children's bodies).
@@ -919,9 +935,10 @@ void destroy_fixtures(Collider2D* c) {
     c->error_state = ColliderErrorState::None;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
+    c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
-    g_pose_sync_dirty = true;
+    g_pose_full_dirty = true;
     c->multi_fixture = false;
     c->reach = -1.0f;
     c->all_polygons = false;
@@ -992,11 +1009,12 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     c->built_version = c->shape_version;
     c->built_layer = c->game_object->layer;
     c->attached_id = rb ? rb->instance_id : 0;
+    c->synced_go_id = c->game_object ? c->game_object->instance_id : 0;
     c->build_seq++;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
     c->trigger_cache.valid = false;
-    g_pose_sync_dirty = true;
+    g_pose_full_dirty = true;
     resolve_material(c, rb);
     bool any_dropped = false;
     std::vector<Shape> shapes;
@@ -1074,13 +1092,14 @@ void create_body(Rigidbody2D* rb) {
     g_live_dirty = true;
     g_joints_dirty = true;
     rb->synced = p;
+    rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
     rb->has_synced = true;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
     rb->written_version = 0;
     rb->accounted_version = 0;
     rb->collider_pose_seq++;
-    g_pose_sync_dirty = true;
+    g_pose_full_dirty = true;
     rb->interp_valid = false;
     apply_mass(rb);
 }
@@ -1102,6 +1121,8 @@ void destroy_body(Rigidbody2D* rb) {
         if (j->joint && (j->joint_a == b || j->joint_b == b)) destroy_joint(j);
     g_world->DestroyBody(b);
     rb->body = nullptr;
+    rb->has_live_joint = false;
+    rb->synced_go_id = 0;
     g_live_dirty = true;
     g_joints_dirty = true;
     rb->interp_valid = false;  // as write_pose leaves a body out of the world
@@ -1111,7 +1132,7 @@ void destroy_body(Rigidbody2D* rb) {
     rb->written_version = 0;
     rb->accounted_version = 0;
     rb->collider_pose_seq++;
-    g_pose_sync_dirty = true;
+    g_pose_full_dirty = true;
 }
 
 bool body_wanted(const Rigidbody2D* rb) {
@@ -1175,6 +1196,7 @@ void structural() {
     if (g_dirty_all) {
         g_dirty_all = false;
         g_joints_dirty = true;
+        g_pose_full_dirty = true;
         g_dirty_roots.clear();
         g_pending.clear();
         for (Rigidbody2D* rb : std::vector<Rigidbody2D*>(g_bodies)) update_body(rb);
@@ -1336,12 +1358,12 @@ void apply_joint_params(Joint2D* j, b2DistanceJoint* dj) {
 // Each joint is in the world exactly when it is enabled and active and both its bodies are. A joint whose bodies
 // changed (a body left and came back, connectedBody set) or whose enableCollision changed is made again, and auto
 // configured again as Unity does when it makes a joint; anchors, distance and spring change in place.
-void sync_joints() {
+void sync_joints(bool check_anchors) {
     if (g_joints.empty()) return;
     const bool cache_on = substep_cache_enabled();
     const uint64_t tgen = cache_on ? physics_transform_change_generation() : transform_change_generation();
     const bool transforms_moved = !cache_on || (tgen != g_joint_transform_gen);
-    if (cache_on && !g_joints_dirty && !transforms_moved) return;
+    if (!g_joints_dirty && (!check_anchors || (cache_on && !transforms_moved))) return;
     g_joint_transform_gen = tgen;
     if (cache_on && !g_joints_dirty) {
         // Structural state is clean: no inactive joint can become wanted and no live joint's bodies or params changed.
@@ -1379,6 +1401,8 @@ void sync_joints() {
     }
     g_joint_sync_calls_for_test++;
     g_joints_dirty = false;
+    g_joint_anchors_dirty = false;
+    for (Rigidbody2D* rb_clear : g_bodies) rb_clear->has_live_joint = false;
     g_live_joints.clear();
     const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     for (Joint2D* j : g_joints) {
@@ -1405,6 +1429,8 @@ void sync_joints() {
         const uint64_t wvb = cache_on && tb ? effective_world_version(tb, epoch) : 0;
         if (j->joint) {
             g_live_joints.push_back(j);
+            rb->has_live_joint = true;
+            if (other) other->has_live_joint = true;
             // In place: what a script set (params_changed), or anchors a Transform's scale changed.
             const bool need_anchor_check =
                 transforms_moved && (!cache_on || wva != j->synced_ver_a || wvb != j->synced_ver_b);
@@ -1458,6 +1484,8 @@ void sync_joints() {
             j->synced_ver_b = wvb;
         }
         g_live_joints.push_back(j);
+        rb->has_live_joint = true;
+        if (other) other->has_live_joint = true;
         apply_joint_params(j, static_cast<b2DistanceJoint*>(j->joint));
         if (!j->enable_collision) {
             // Box2D drops the two bodies' contacts itself; the ground's are colliders without a body (joint_separates).
@@ -1575,134 +1603,272 @@ void rebuild_shape(Collider2D* c) {
 // Colliders whose shape changed without a rebuild yet (an animated hitbox), by instance id.
 std::vector<int32_t> g_shape_pending;
 
-void pose_sync() {
-    static profile::Counter* p_pose = nullptr;
-    profile::Scope timed(physics_counter(p_pose, "physics2d: sync (pose)"));
-    const bool cache_on = substep_cache_enabled();
-    const uint64_t tgen = cache_on ? physics_transform_change_generation() : 0;
-    const uint64_t lgen = cache_on ? layer_generation() : 0;
-    const uint64_t sgen = cache_on ? g_shape_change_gen : 0;
-    if (cache_on && !g_pose_sync_dirty && tgen == g_last_pose_transform_gen && lgen == g_last_pose_layer_gen &&
-        sgen == g_last_pose_shape_gen) {
+void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
+    if (!rb || !rb->body) return;
+    Transform* t = transform_of(rb);
+    if (!t) return;
+    const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
+    if (cache_on) rb->collider_version_epoch = epoch;
+    if (cache_on && rb->has_synced && rb->synced_transform_version == wv) {
+        rb->accounted_version = wv;
         return;
     }
-    g_pose_sync_walks_for_test++;
-    const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
-    refresh_live();
-    for (Rigidbody2D* rb : g_live_bodies) {
-        if (!rb->body) continue;
-        Transform* t = transform_of(rb);
-        if (!t) continue;
-        const uint64_t wv = cache_on ? effective_world_version(t, epoch) : 0;
-        if (cache_on) rb->collider_version_epoch = epoch;
-        if (cache_on && rb->has_synced && rb->synced_transform_version == wv) {
-            rb->accounted_version = wv;
-            continue;
-        }
-        // Moved only by the body's own writes since (write_pose): the Transform shows the synced pose, so there is
-        // nothing to set. Its colliders keep comparing the version from before the writes (collider_version) and
-        // collider_pose_seq: the body and its Transforms moved together, so where they sit on the body is the same.
-        if (cache_on && rb->has_synced && rb->written_version != 0 && rb->written_version == wv) {
-            rb->synced_transform_version = wv;
-            continue;
-        }
-        const Pose p = transform_pose(t);
-        if (!rb->has_synced || pose_differs(p, rb->synced)) {
-            rb->body->SetTransform({p.x, p.y}, p.angle);
-            if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
-            rb->synced = p;
-            rb->has_synced = true;
-            rb->synced_pose_seq++;
-        }
-        rb->collider_pose_seq++;
-        if (cache_on) {
-            rb->synced_transform_version = wv;
-            rb->accounted_version = wv;
-            rb->collider_version = wv;
-        }
+    // Moved only by the body's own writes since (write_pose): the Transform shows the synced pose, so there is
+    // nothing to set. Its colliders keep comparing the version from before the writes (collider_version) and
+    // collider_pose_seq: the body and its Transforms moved together, so where they sit on the body is the same.
+    if (cache_on && rb->has_synced && rb->written_version != 0 && rb->written_version == wv) {
+        rb->synced_transform_version = wv;
+        return;
     }
-    for (Collider2D* c : g_live_colliders) {
-        if (!c->host) continue;
-        Transform* t = transform_of(c);
-        if (!t) continue;
-        Rigidbody2D* rb = nullptr;
-        if (!c->own_body) {
-            rb = rigidbody_of(c);
-            if (!rb) continue;
-        }
-        // Under a body, the world version is the greater of the Transforms' below the body (walked once here, for the
-        // kept walk too) and the body's Transform's (already worked out this pass, by the loop over the bodies).
-        const Transform* body_t = rb ? transform_of(rb) : nullptr;
-        uint64_t below_version = 0;
-        const bool below = cache_on && below_body_version(t, body_t, below_version);
-        // The body's version as its colliders see it: its own writes left out, when the loop above saw it this pass.
-        const bool body_seen = cache_on && rb && rb->collider_version_epoch == epoch;
-        const uint64_t wv = !cache_on                   ? 0
-                            : below && body_seen        ? std::max(below_version, rb->collider_version)
-                            : below                     ? std::max(below_version, effective_world_version(body_t, epoch))
-                            : body_seen && t == body_t ? rb->collider_version
-                                                        : effective_world_version(t, epoch);
-        // Only a collider on the body (its Transform or one below it) moves with the body's own writes: one whose body
-        // is no longer above it (until the structural pass moves it) is checked whenever the body moves.
-        const bool rides_body = body_seen && (below || t == body_t);
-        const uint32_t host_seq = !rb ? 0 : rides_body ? rb->collider_pose_seq : rb->synced_pose_seq;
-        if (cache_on && c->built_version == c->shape_version && c->game_object->layer == c->built_layer &&
-            c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
-            continue;
-        }
-        const Affine w = below ? collider_world_affine(c, t, body_t, below_version) : world_affine(t);
-        Pose host_pose;
-        if (c->own_body) {
-            host_pose = transform_pose(t);
-            const b2Vec2 bp = c->host->GetPosition();
-            if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()}))
-                c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
-        } else {
-            host_pose = rb->synced;
-        }
-        const bool reshaped = c->built_version != c->shape_version;
-        if (reshaped || affine_differs(relative_to(host_pose, w), c->built_relative)) {
-            // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
-            static profile::Counter* p_rebuild = nullptr;
-            profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
-            if (reshaped) {
-                rebuild_shape(c);
-            } else {
-                // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
-                const KnownPose known{w, host_pose, c->own_body};
-                destroy_fixtures(c);
-                build_fixtures(c, rb, &known);
-            }
-        } else if (c->game_object->layer != c->built_layer) {
-            c->built_layer = c->game_object->layer;
-            for (b2Fixture* f : c->fixtures) f->Refilter();
-        }
-        if (cache_on && c->host) {
-            c->synced_transform_version = wv;
-            c->synced_host_pose_seq = host_seq;
-        }
+    if (cache_on && rb->has_live_joint) g_joint_anchors_dirty = true;
+    const Pose p = transform_pose(t);
+    if (!rb->has_synced || pose_differs(p, rb->synced)) {
+        rb->body->SetTransform({p.x, p.y}, p.angle);
+        if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
+        rb->synced = p;
+        rb->has_synced = true;
+        rb->synced_pose_seq++;
     }
+    rb->collider_pose_seq++;
     if (cache_on) {
-        g_last_pose_transform_gen = tgen;
-        g_last_pose_layer_gen = lgen;
-        g_last_pose_shape_gen = sgen;
-        g_pose_sync_dirty = false;
+        rb->synced_transform_version = wv;
+        rb->accounted_version = wv;
+        rb->collider_version = wv;
+    }
+    rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
+}
+
+void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incremental) {
+    if (!c || !c->host) return;
+    Transform* t = transform_of(c);
+    if (!t) return;
+    Rigidbody2D* rb = nullptr;
+    if (!c->own_body) {
+        rb = rigidbody_of(c);
+        if (!rb) return;
+        // In an incremental pass, a child collider can be dirtied without its ancestor Rigidbody2D moving;
+        // refresh the host body's collider_version_epoch so `body_seen` matches a full scan.
+        if (incremental && cache_on && rb->collider_version_epoch != epoch) sync_body_pose(rb, epoch, cache_on);
+    }
+    // Under a body, the world version is the greater of the Transforms' below the body (walked once here, for the
+    // kept walk too) and the body's Transform's (already worked out this pass, by the loop over the bodies).
+    const Transform* body_t = rb ? transform_of(rb) : nullptr;
+    uint64_t below_version = 0;
+    const bool below = cache_on && below_body_version(t, body_t, below_version);
+    // The body's version as its colliders see it: its own writes left out, when the loop above saw it this pass.
+    const bool body_seen = cache_on && rb && rb->collider_version_epoch == epoch;
+    const uint64_t wv = !cache_on                   ? 0
+                        : below && body_seen        ? std::max(below_version, rb->collider_version)
+                        : below                     ? std::max(below_version, effective_world_version(body_t, epoch))
+                        : body_seen && t == body_t ? rb->collider_version
+                                                    : effective_world_version(t, epoch);
+    // Only a collider on the body (its Transform or one below it) moves with the body's own writes: one whose body
+    // is no longer above it (until the structural pass moves it) is checked whenever the body moves.
+    const bool rides_body = body_seen && (below || t == body_t);
+    if (!incremental && rb && body_t && !below && t != body_t && !t->is_child_of(body_t))
+        g_has_detached_host_collider = true;
+    const uint32_t host_seq = !rb ? 0 : rides_body ? rb->collider_pose_seq : rb->synced_pose_seq;
+    if (cache_on && c->built_version == c->shape_version && c->game_object->layer == c->built_layer &&
+        c->synced_transform_version == wv && (c->own_body || c->synced_host_pose_seq == host_seq)) {
+        return;
+    }
+    const Affine w = below ? collider_world_affine(c, t, body_t, below_version) : world_affine(t);
+    Pose host_pose;
+    if (c->own_body) {
+        host_pose = transform_pose(t);
+        const b2Vec2 bp = c->host->GetPosition();
+        if (pose_differs(host_pose, {bp.x, bp.y, c->host->GetAngle()}))
+            c->host->SetTransform({host_pose.x, host_pose.y}, host_pose.angle);
+    } else {
+        host_pose = rb->synced;
+    }
+    const bool reshaped = c->built_version != c->shape_version;
+    if (reshaped || affine_differs(relative_to(host_pose, w), c->built_relative)) {
+        // Its own counter: these rebuilds are what an animated hitbox costs (Box2D's fixtures and proxies made again).
+        static profile::Counter* p_rebuild = nullptr;
+        profile::Scope rebuilding(physics_counter(p_rebuild, "physics2d: sync (pose) rebuilds"));
+        if (reshaped) {
+            rebuild_shape(c);
+        } else {
+            // Nothing between here and the build moves a Transform: what was just computed is what it would compute.
+            const KnownPose known{w, host_pose, c->own_body};
+            destroy_fixtures(c);
+            build_fixtures(c, rb, &known);
+        }
+    } else if (c->game_object->layer != c->built_layer) {
+        c->built_layer = c->game_object->layer;
+        for (b2Fixture* f : c->fixtures) f->Refilter();
+    }
+    if (cache_on && c->host) {
+        c->synced_transform_version = wv;
+        c->synced_host_pose_seq = host_seq;
+        c->synced_go_id = c->game_object ? c->game_object->instance_id : 0;
     }
 }
 
-void sync(bool poses) {
+void pose_sync() {
+    const bool cache_on = substep_cache_enabled();
+    const uint64_t tgen = cache_on ? physics_transform_change_generation() : 0;
+    const uint64_t rgen = cache_on ? transform_reparent_generation() : 0;
+    const uint64_t lgen = cache_on ? layer_generation() : 0;
+    const uint64_t sgen = cache_on ? g_shape_change_gen : 0;
+    if (cache_on && !g_pose_full_dirty && tgen == g_last_pose_transform_gen && rgen == g_last_pose_reparent_gen &&
+        lgen == g_last_pose_layer_gen && sgen == g_last_pose_shape_gen && !has_physics_dirty_transforms()) {
+        return;
+    }
+    static profile::Counter* p_pose = nullptr;
+    profile::Scope timed(physics_counter(p_pose, "physics2d: sync (pose)"));
+    g_pose_sync_walks_for_test++;
+    const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
+    bool full_scan = !cache_on || g_pose_full_dirty || g_has_detached_host_collider ||
+                     rgen != g_last_pose_reparent_gen || lgen != g_last_pose_layer_gen ||
+                     sgen != g_last_pose_shape_gen;
+    if (!full_scan) {
+        const bool overflow = take_physics_dirty_transforms(g_pose_dirty_buf);
+        if (overflow) {
+            clear_physics_dirty_flags(g_pose_dirty_buf);
+            full_scan = true;
+        }
+    }
+    if (full_scan) {
+        clear_physics_dirty_transforms();
+        g_has_detached_host_collider = false;
+        g_pose_sync_full_walks_for_test++;
+        refresh_live();
+        for (Rigidbody2D* rb : g_live_bodies) sync_body_pose(rb, epoch, cache_on);
+        for (Collider2D* c : g_live_colliders) sync_collider_pose(c, epoch, cache_on, false);
+    } else if (!g_pose_dirty_buf.empty()) {
+        // Deduplicate overlapping ancestor/descendant dirty subtrees: keep only dirty Transforms with no dirty
+        // ancestor (all entries in g_pose_dirty_buf still have physics_dirty() == true here).
+        g_pose_root_buf.clear();
+        for (Transform* t : g_pose_dirty_buf) {
+            if (!t || !alive(t) || t->physics_subtree_count == 0) continue;
+            bool covered = false;
+            for (Transform* p = t->parent; p; p = p->parent) {
+                if (p->physics_dirty() && alive(p)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) g_pose_root_buf.push_back(t);
+        }
+        clear_physics_dirty_flags(g_pose_dirty_buf);
+
+        g_pose_dirty_bodies.clear();
+        g_pose_dirty_colliders.clear();
+        g_pose_walk_stack.clear();
+        for (Transform* root : g_pose_root_buf) g_pose_walk_stack.push_back(root);
+        while (!g_pose_walk_stack.empty()) {
+            Transform* node = g_pose_walk_stack.back();
+            g_pose_walk_stack.pop_back();
+            if (!node || !alive(node) || node->physics_subtree_count == 0) continue;
+            if (GameObject* go = node->game_object; go && alive(go)) {
+                for (Component* comp : go->components) {
+                    if (!comp || !alive(comp)) continue;
+                    if (comp->class_id == ClassID::Rigidbody2D) {
+                        auto* rb = static_cast<Rigidbody2D*>(comp);
+                        if (rb->body) g_pose_dirty_bodies.push_back(rb);
+                    } else if (is_collider(comp->class_id)) {
+                        auto* c = static_cast<Collider2D*>(comp);
+                        if (c->host) g_pose_dirty_colliders.push_back(c);
+                    }
+                }
+            }
+            for (Transform* ch : node->children)
+                if (ch && ch->physics_subtree_count > 0) g_pose_walk_stack.push_back(ch);
+        }
+        g_pose_sync_dirty_visits_for_test += g_pose_dirty_bodies.size() + g_pose_dirty_colliders.size();
+        // Match full-scan registry order so Box2D SetTransform / fixture rebuild order is identical.
+        if (g_pose_dirty_bodies.size() > 1) {
+            std::sort(g_pose_dirty_bodies.begin(), g_pose_dirty_bodies.end(),
+                      [](const Rigidbody2D* a, const Rigidbody2D* b) { return a->registry_index < b->registry_index; });
+        }
+        if (g_pose_dirty_colliders.size() > 1) {
+            std::sort(g_pose_dirty_colliders.begin(), g_pose_dirty_colliders.end(),
+                      [](const Collider2D* a, const Collider2D* b) { return a->registry_index < b->registry_index; });
+        }
+        for (Rigidbody2D* rb : g_pose_dirty_bodies) sync_body_pose(rb, epoch, cache_on);
+        for (Collider2D* c : g_pose_dirty_colliders) sync_collider_pose(c, epoch, cache_on, true);
+    }
+    if (cache_on) {
+        g_last_pose_transform_gen = tgen;
+        g_last_pose_reparent_gen = rgen;
+        g_last_pose_layer_gen = lgen;
+        g_last_pose_shape_gen = sgen;
+        g_pose_full_dirty = false;
+    }
+}
+
+void sync(bool poses, bool for_step) {
     if (!g_world) {
         if (g_bodies.empty() && g_colliders.empty()) return;
         ensure_world();
     }
-    {
+    const uint64_t cmgen = physics_component_move_generation();
+    if (cmgen != g_last_component_move_gen) {
+        g_last_component_move_gen = cmgen;
+        for (Collider2D* c : g_colliders) {
+            const int32_t go_id = c->game_object ? c->game_object->instance_id : 0;
+            if ((c->host || collider_wanted(c)) && c->synced_go_id != go_id) {
+                c->synced_transform_version = 0;
+                c->synced_host_pose_seq = 0;
+                g_pending.insert(c);
+                g_pose_full_dirty = true;
+            }
+        }
+        for (Rigidbody2D* rb : g_bodies) {
+            const int32_t go_id = rb->game_object ? rb->game_object->instance_id : 0;
+            if ((rb->body || body_wanted(rb)) && rb->synced_go_id != go_id) {
+                rb->synced_transform_version = 0;
+                rb->written_version = 0;
+                rb->has_synced = false;
+                g_dirty_all = true;  // colliders on old/new GameObject may change host
+                g_pose_full_dirty = true;
+            }
+        }
+        if (!g_joints.empty()) {
+            g_joints_dirty = true;
+            for (Joint2D* j : g_joints) {
+                j->synced_ver_a = 0;
+                j->synced_ver_b = 0;
+            }
+        }
+    }
+    const bool cache_on = substep_cache_enabled();
+    const bool need_structural = g_dirty_all || !g_dirty_roots.empty() || !g_pending.empty();
+    const bool need_shapes = !g_shape_pending.empty();
+    const bool need_joints =
+        !g_joints.empty() &&
+        (g_joints_dirty || g_joint_anchors_dirty || !cache_on ||
+         ((for_step || !poses) && !g_live_joints.empty() &&
+          physics_transform_change_generation() != g_joint_transform_gen));
+    const bool need_poses =
+        poses && (!cache_on || g_pose_full_dirty ||
+                  physics_transform_change_generation() != g_last_pose_transform_gen ||
+                  transform_reparent_generation() != g_last_pose_reparent_gen ||
+                  layer_generation() != g_last_pose_layer_gen || g_shape_change_gen != g_last_pose_shape_gen ||
+                  has_physics_dirty_transforms());
+    if (!need_structural && !need_shapes && !need_joints && !need_poses) return;
+    if (need_structural || need_shapes || need_joints) {
         static profile::Counter* p_struct = nullptr;
         profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
-        structural();
-        apply_pending_shapes();
-        sync_joints();
+        if (need_structural) structural();
+        if (need_shapes) apply_pending_shapes();
+        if (need_joints || g_joints_dirty) {
+            const bool check_anchors = for_step || !poses || g_joint_anchors_dirty || !cache_on;
+            g_joint_anchors_dirty = false;
+            sync_joints(check_anchors);
+        }
     }
-    if (poses) pose_sync();
+    if (poses && (need_poses || need_structural || need_shapes)) {
+        pose_sync();
+        if (g_joint_anchors_dirty && !g_joints.empty()) {
+            static profile::Counter* p_struct = nullptr;
+            profile::Scope timed(physics_counter(p_struct, "physics2d: sync (structural)"));
+            g_joint_anchors_dirty = false;
+            sync_joints(true);
+        }
+    }
 }
 
 // --- Contacts ---------------------------------------------------------------------------------------------------
@@ -3470,7 +3636,7 @@ bool simulate(float dt, uint32_t layers) {
     if (!(dt > 0)) return false;
     ensure_world();
     g_stepping = true;
-    sync(true);
+    sync(true, true);
     step(dt, layers);
     dispatch();
     g_stepping = false;
@@ -3512,10 +3678,10 @@ void frame_update(float dt, double time) {
     else if (settings().simulation_mode == 0 && g_world) interpolate(time);
 }
 
-void sync_transforms() { sync(true); }
+void sync_transforms() { sync(true, false); }
 
 void prepare_query() {
-    sync(settings().auto_sync_transforms);
+    sync(settings().auto_sync_transforms, false);
     detail::sync_fixture_layers();
 }
 
@@ -3824,18 +3990,25 @@ void set_substep_cache_enabled_for_test(bool enabled) {
     g_substep_cache_override = enabled ? 1 : 0;
     g_certs.clear();
     g_joint_transform_gen = 0;
-    g_joints_dirty = true;
-    g_pose_sync_dirty = true;
+    if (enabled) g_joints_dirty = true;
+    g_pose_full_dirty = true;
+    g_last_pose_reparent_gen = 0;
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
 }
 
 uint64_t pose_sync_walks_for_test() { return g_pose_sync_walks_for_test; }
 
+uint64_t pose_sync_full_walks_for_test() { return g_pose_sync_full_walks_for_test; }
+
+uint64_t pose_sync_dirty_visits_for_test() { return g_pose_sync_dirty_visits_for_test; }
+
 uint64_t joint_sync_calls_for_test() { return g_joint_sync_calls_for_test; }
 
 void reset_for_test() {
     g_pose_sync_walks_for_test = 0;
+    g_pose_sync_full_walks_for_test = 0;
+    g_pose_sync_dirty_visits_for_test = 0;
     g_joint_sync_calls_for_test = 0;
     g_hash_steps = 0;
     g_cum_pairs_hash = 14695981039346656037ULL;
@@ -3848,10 +4021,20 @@ void reset_for_test() {
     g_substep_cache_override = -1;
     g_certs.clear();
     g_certs_pruned_at = 0;
+    clear_physics_dirty_transforms();
+    g_pose_dirty_buf.clear();
+    g_pose_root_buf.clear();
+    g_pose_walk_stack.clear();
+    g_pose_dirty_bodies.clear();
+    g_pose_dirty_colliders.clear();
     g_last_pose_transform_gen = 0;
+    g_last_pose_reparent_gen = 0;
     g_last_pose_layer_gen = 0;
     g_last_pose_shape_gen = 0;
-    g_pose_sync_dirty = true;
+    g_last_component_move_gen = 0;
+    g_pose_full_dirty = true;
+    g_joint_anchors_dirty = false;
+    g_has_detached_host_collider = false;
     g_trigger_cache_dirty = true;
     g_layer_matrix_cached = false;
     g_layer_matrix_symmetric = true;
@@ -3884,11 +4067,14 @@ void reset_for_test() {
         c->step_idx = -1;
         c->synced_transform_version = 0;
         c->synced_host_pose_seq = 0;
+        c->synced_go_id = 0;
         c->build_seq = 0;
         c->trigger_cache = {};
     }
     for (Rigidbody2D* rb : g_bodies) {
         rb->body = nullptr;
+        rb->has_live_joint = false;
+        rb->synced_go_id = 0;
         rb->has_synced = false;
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;

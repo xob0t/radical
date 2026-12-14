@@ -1329,6 +1329,7 @@ void Transform::unlink_transform() {
         if (child->game_object) child->game_object->refresh_active_in_hierarchy(false);
         else propagate_active_to_children(child, false, false);
     }
+    clear_physics_dirty();
 }
 
 void Transform::on_retire() {
@@ -1340,6 +1341,7 @@ void Transform::on_retire() {
 Transform::~Transform() {
     begin_destroy();
     if (!retired_) unlink_transform();
+    clear_physics_dirty();
 }
 
 void remove_from_tag_bucket_locked(GameObject* go) noexcept {
@@ -1597,15 +1599,24 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     c->game_object = this;
     components.push_back(c);
     if (is_physics2d_component(c->class_id)) {
-        if (Transform* tr = transform()) tr->adjust_physics_subtree_count(1);
-        bump_physics_transform_change_generation();
+        if (Transform* tr = transform()) {
+            tr->adjust_physics_subtree_count(1);
+            tr->mark_physics_dirty();
+        } else {
+            bump_physics_transform_change_generation();
+        }
+        if (old_go) {
+            bump_transform_reparent_generation();
+            bump_physics_component_move_generation();
+        }
     } else if (is_transform_component(c) && transform() == c) {
         int32_t own_phys = 0;
         for (const Component* comp : components)
             if (comp && comp != c && is_physics2d_component(comp->class_id)) own_phys++;
         auto* tr = static_cast<Transform*>(c);
         if (own_phys > 0) tr->adjust_physics_subtree_count(own_phys);
-        if (tr->physics_subtree_count > 0 || was_old_primary_tr) bump_physics_transform_change_generation();
+        if (tr->physics_subtree_count > 0) tr->mark_physics_dirty();
+        else if (was_old_primary_tr) bump_physics_transform_change_generation();
     }
     if (old_go) {
         if (Transform* tr = old_go->transform()) tr->bump_subtree_structure();
@@ -1855,6 +1866,9 @@ static std::atomic<uint64_t> g_physics_transform_change_gen{1};
 static std::atomic<uint64_t> g_transform_reparent_gen{1};
 static std::atomic<uint64_t> g_canvas_drive_gen{1};
 static std::atomic<uint64_t> g_anim_write_epochs[kAnimWriteDomainCount] = {1, 1, 1, 1, 1, 1, 1, 1};
+// Main-thread dirty list of Transforms with physics_subtree_count > 0 (O(1) swap-and-pop via physics_dirty_slot).
+static std::vector<Transform*> g_physics_dirty_transforms;
+static std::atomic<bool> g_physics_dirty_overflow{false};
 
 uint64_t anim_write_epoch(AnimWriteDomain d) noexcept {
     const uint8_t idx = uint8_t(d);
@@ -1880,6 +1894,64 @@ uint64_t physics_transform_change_generation() noexcept {
 
 uint64_t bump_physics_transform_change_generation() noexcept {
     return g_physics_transform_change_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+bool has_physics_dirty_transforms() noexcept {
+    return !g_physics_dirty_transforms.empty() || g_physics_dirty_overflow.load(std::memory_order_acquire);
+}
+
+bool take_physics_dirty_transforms(std::vector<Transform*>& out) noexcept {
+    out.clear();
+    out.swap(g_physics_dirty_transforms);
+    return g_physics_dirty_overflow.exchange(false, std::memory_order_acq_rel);
+}
+
+void clear_physics_dirty_flags(std::vector<Transform*>& list) noexcept {
+    for (Transform* t : list)
+        if (t) t->physics_dirty_slot = ~uint32_t(0);
+    list.clear();
+}
+
+void clear_physics_dirty_transforms() noexcept {
+    g_physics_dirty_overflow.store(false, std::memory_order_release);
+    for (Transform* t : g_physics_dirty_transforms)
+        if (t) t->physics_dirty_slot = ~uint32_t(0);
+    g_physics_dirty_transforms.clear();
+}
+
+void Transform::mark_physics_dirty() noexcept {
+    if (!destroyed && !destroying) {
+        if (profile::main_thread_set() && !profile::on_main()) {
+            g_physics_dirty_overflow.store(true, std::memory_order_release);
+        } else if (physics_dirty_slot == ~uint32_t(0)) {
+            try {
+                physics_dirty_slot = uint32_t(g_physics_dirty_transforms.size());
+                g_physics_dirty_transforms.push_back(this);
+            } catch (...) {
+                physics_dirty_slot = ~uint32_t(0);
+                g_physics_dirty_overflow.store(true, std::memory_order_release);
+            }
+        }
+    }
+    bump_physics_transform_change_generation();
+}
+
+void Transform::clear_physics_dirty() noexcept {
+    if (profile::main_thread_set() && !profile::on_main()) {
+        g_physics_dirty_overflow.store(true, std::memory_order_release);
+        return;
+    }
+    const uint32_t idx = physics_dirty_slot;
+    if (idx == ~uint32_t(0)) return;
+    physics_dirty_slot = ~uint32_t(0);
+    if (idx < g_physics_dirty_transforms.size() && g_physics_dirty_transforms[idx] == this) {
+        Transform* last = g_physics_dirty_transforms.back();
+        if (last != this) {
+            g_physics_dirty_transforms[idx] = last;
+            last->physics_dirty_slot = idx;
+        }
+        g_physics_dirty_transforms.pop_back();
+    }
 }
 
 void Transform::adjust_physics_subtree_count(int32_t delta) noexcept {
@@ -1912,6 +1984,16 @@ uint64_t canvas_drive_generation() noexcept { return g_canvas_drive_gen.load(std
 
 uint64_t bump_canvas_drive_generation() noexcept {
     return g_canvas_drive_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+static std::atomic<uint64_t> g_physics_component_move_gen{1};
+
+uint64_t physics_component_move_generation() noexcept {
+    return g_physics_component_move_gen.load(std::memory_order_acquire);
+}
+
+uint64_t bump_physics_component_move_generation() noexcept {
+    return g_physics_component_move_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};
