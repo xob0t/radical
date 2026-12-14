@@ -565,13 +565,9 @@ void camera_target_size(const Camera* c, int& w, int& h) {
     if (gfx::Device* dev = gfx::existing_device()) dev->backbuffer_size(w, h);
 }
 
-Rect camera_pixel_rect(const Camera* c) {
-    int w, h;
-    camera_target_size(c, w, h);
-    // A camera that renders into a texture always covers all of it: rect is ignored (Camera.targetTexture).
-    const bool to_texture = c && !c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed() &&
-                            fast_object_cast<RenderTexture>(c->target_texture);
-    Rect r = c && !to_texture ? c->rect : Rect{0, 0, 1, 1};
+namespace {
+
+Rect compute_pixel_rect(int w, int h, const Rect& r) {
     const float x0 = std::clamp(r.x, 0.0f, 1.0f), y0 = std::clamp(r.y, 0.0f, 1.0f);
     const float x1 = std::clamp(r.x + r.width, 0.0f, 1.0f), y1 = std::clamp(r.y + r.height, 0.0f, 1.0f);
     // Snap clamped normalized edges once so adjacent cameras sharing a normalized edge share the exact boundary pixel,
@@ -583,70 +579,146 @@ Rect camera_pixel_rect(const Camera* c) {
     return {float(px0), float(py0), float(std::max(0, px1 - px0)), float(std::max(0, py1 - py0))};
 }
 
+const Camera::GeoCache& get_camera_view_cache(const Camera* c, Camera::GeoCache& scratch) {
+    const bool use_cache = !profile::main_thread_set() || profile::on_main();
+    Camera::GeoCache& gc = use_cache ? c->geo_cache : scratch;
+    Transform* t = c->game_object ? c->game_object->transform() : nullptr;
+    const Camera::GeoCache::Pose pose =
+        t ? Camera::GeoCache::Pose{t->position(), t->rotation()} : Camera::GeoCache::Pose{{0, 0, 0}, {0, 0, 0, 1}};
+    if (!use_cache || !gc.view_valid || std::memcmp(&gc.pose, &pose, sizeof pose) != 0) {
+        gc.pose = pose;
+        gc.world_to_local = t ? Matrix4::trs(pose.position, pose.rotation, {1, 1, 1}).inverse() : Matrix4::identity();
+        // scale(1, 1, -1) * world_to_local simply negates row 2.
+        gc.world_to_camera = gc.world_to_local;
+        gc.world_to_camera.m[2] = -gc.world_to_camera.m[2];
+        gc.world_to_camera.m[6] = -gc.world_to_camera.m[6];
+        gc.world_to_camera.m[10] = -gc.world_to_camera.m[10];
+        gc.world_to_camera.m[14] = -gc.world_to_camera.m[14];
+        gc.view_valid = true;
+    }
+    return gc;
+}
+
+const Camera::GeoCache& get_camera_proj_cache(const Camera* c, Camera::GeoCache& scratch) {
+    const bool use_cache = !profile::main_thread_set() || profile::on_main();
+    int w = 0, h = 0;
+    bool to_texture = false;
+    if (!c->is_destroyed() && c->target_texture && !c->target_texture->is_destroyed()) {
+        if (auto* rt = fast_object_cast<RenderTexture>(c->target_texture)) {
+            w = rt->width;
+            h = rt->height;
+            to_texture = true;
+        }
+    }
+    if (!to_texture) {
+        w = player::state.screen_width;
+        h = player::state.screen_height;
+        // A query never creates the device (and its window).
+        if (gfx::Device* dev = gfx::existing_device()) dev->backbuffer_size(w, h);
+    }
+    // A camera that renders into a texture always covers all of it: rect is ignored (Camera.targetTexture).
+    const Rect eff_rect = to_texture ? Rect{0, 0, 1, 1} : c->rect;
+    const uint8_t flags = uint8_t((c->orthographic ? 1u : 0u) | (c->use_physical_properties ? 2u : 0u) |
+                                  (to_texture ? 4u : 0u));
+    Camera::GeoCache& gc = use_cache ? c->geo_cache : scratch;
+    const bool mode_match =
+        c->orthographic
+            ? (gc.ortho_size == c->orthographic_size)
+            : (gc.fov == c->field_of_view &&
+               (!c->use_physical_properties || (gc.lens_shift.x == c->lens_shift.x && gc.lens_shift.y == c->lens_shift.y)));
+    if (use_cache && gc.proj_valid && gc.target_w == w && gc.target_h == h && gc.proj_flags == flags &&
+        gc.rect.x == eff_rect.x && gc.rect.y == eff_rect.y && gc.rect.width == eff_rect.width &&
+        gc.rect.height == eff_rect.height && gc.aspect_setting == c->aspect && gc.near_clip == c->near_clip &&
+        gc.far_clip == c->far_clip && mode_match) {
+        return gc;
+    }
+    gc.target_w = w;
+    gc.target_h = h;
+    gc.rect = eff_rect;
+    gc.aspect_setting = c->aspect;
+    gc.fov = c->field_of_view;
+    gc.ortho_size = c->orthographic_size;
+    gc.near_clip = c->near_clip;
+    gc.far_clip = c->far_clip;
+    gc.lens_shift = c->lens_shift;
+    gc.proj_flags = flags;
+    gc.pixel_rect = compute_pixel_rect(w, h, eff_rect);
+    gc.computed_aspect =
+        c->aspect > 0 ? c->aspect : (gc.pixel_rect.height > 0 ? gc.pixel_rect.width / gc.pixel_rect.height : 1.0f);
+    if (c->orthographic) {
+        const float s = c->orthographic_size;
+        gc.projection = Matrix4::ortho(-s * gc.computed_aspect, s * gc.computed_aspect, -s, s, c->near_clip, c->far_clip);
+    } else {
+        const float fov = c->field_of_view > 0.0f ? c->field_of_view : 60.0f;
+        Matrix4 p = Matrix4::perspective(fov, gc.computed_aspect, c->near_clip, c->far_clip);
+        // A physical camera's lens shift, in sensor sizes: the view moves by twice it in clip space (Unity's).
+        if (c->use_physical_properties && (c->lens_shift.x != 0 || c->lens_shift.y != 0)) {
+            p.at(0, 2) += 2 * c->lens_shift.x;
+            p.at(1, 2) += 2 * c->lens_shift.y;
+        }
+        gc.projection = p;
+    }
+    gc.proj_valid = true;
+    return gc;
+}
+
+}  // namespace
+
+Rect camera_pixel_rect(const Camera* c) {
+    if (c) {
+        Camera::GeoCache scratch;
+        return get_camera_proj_cache(c, scratch).pixel_rect;
+    }
+    int w, h;
+    camera_target_size(nullptr, w, h);
+    return compute_pixel_rect(w, h, Rect{0, 0, 1, 1});
+}
+
 // A camera's view ignores its transform's scale, its own and its parents' (Unity's worldToCameraMatrix is the transform's
 // world-to-local without scale): a camera under a scaled canvas sees the world at its real size, and its near and far
 // planes stay at their distances.
 Matrix4 camera_world_to_local(const Camera* c) {
-    Transform* t = c && c->game_object ? c->game_object->transform() : nullptr;
-    if (!t) return Matrix4::identity();
-    // Scripts can project many points between camera moves. Key the inverse by the actual world pose,
-    // including parent motion and changes within a frame. No camera or transform is kept alive.
-    struct Pose {
-        Vector3 position;
-        Quaternion rotation;
-    };
-    const Pose pose{t->position(), t->rotation()};
-    struct CachedView {
-        Pose pose;
-        Matrix4 inverse;
-        bool valid;
-    };
-    static thread_local CachedView last{};
-    if (!last.valid || std::memcmp(&last.pose, &pose, sizeof pose) != 0) {
-        last.pose = pose;
-        last.inverse = Matrix4::trs(pose.position, pose.rotation, {1, 1, 1}).inverse();
-        last.valid = true;
-    }
-    return last.inverse;
+    if (!c) return Matrix4::identity();
+    Camera::GeoCache scratch;
+    return get_camera_view_cache(c, scratch).world_to_local;
 }
 
-Matrix4 camera_world_to_camera(const Camera* c) { return Matrix4::scale(1, 1, -1) * camera_world_to_local(c); }
+Matrix4 camera_world_to_camera(const Camera* c) {
+    if (!c) return Matrix4::scale(1, 1, -1);
+    Camera::GeoCache scratch;
+    return get_camera_view_cache(c, scratch).world_to_camera;
+}
 
 float camera_aspect(const Camera* c) {
-    if (c && c->aspect > 0) return c->aspect;
-    Rect pr = camera_pixel_rect(c);
+    if (c) {
+        Camera::GeoCache scratch;
+        return get_camera_proj_cache(c, scratch).computed_aspect;
+    }
+    Rect pr = camera_pixel_rect(nullptr);
     return pr.height > 0 ? pr.width / pr.height : 1;
 }
 
 Matrix4 camera_projection(const Camera* c) {
-    float aspect = camera_aspect(c);
     if (!c) return Matrix4::identity();
-    if (c->orthographic) {
-        float s = c->orthographic_size;
-        return Matrix4::ortho(-s * aspect, s * aspect, -s, s, c->near_clip, c->far_clip);
-    }
-    float fov = c->field_of_view > 0.0f ? c->field_of_view : 60.0f;
-    Matrix4 p = Matrix4::perspective(fov, aspect, c->near_clip, c->far_clip);
-    // A physical camera's lens shift, in sensor sizes: the view moves by twice it in clip space (Unity's).
-    if (c->use_physical_properties && (c->lens_shift.x != 0 || c->lens_shift.y != 0)) {
-        p.at(0, 2) += 2 * c->lens_shift.x;
-        p.at(1, 2) += 2 * c->lens_shift.y;
-    }
-    return p;
+    Camera::GeoCache scratch;
+    return get_camera_proj_cache(c, scratch).projection;
 }
 
 // A screen point (pixels, origin bottom-left; z the distance from the camera) to world space.
 Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
-    Rect pr = camera_pixel_rect(c);
+    if (!c) return p;
+    Camera::GeoCache scratch_v, scratch_p;
+    const Camera::GeoCache& gcv = get_camera_view_cache(c, scratch_v);
+    const Camera::GeoCache& gcp = get_camera_proj_cache(c, scratch_p);
+    const Rect& pr = gcp.pixel_rect;
     float nx = pr.width > 0 ? (p.x - pr.x) / pr.width * 2 - 1 : 0;
     float ny = pr.height > 0 ? (p.y - pr.y) / pr.height * 2 - 1 : 0;
-    Matrix4 cam_to_world = camera_world_to_camera(c).inverse();
+    Matrix4 cam_to_world = gcv.world_to_camera.inverse();
     Vector3 local;
     if (c->orthographic) {
-        float aspect = camera_aspect(c);
-        local = {nx * c->orthographic_size * aspect, ny * c->orthographic_size, -p.z};
+        local = {nx * c->orthographic_size * gcp.computed_aspect, ny * c->orthographic_size, -p.z};
     } else {
-        Matrix4 inv = camera_projection(c).inverse();
+        Matrix4 inv = gcp.projection.inverse();
         // A point on the ray through (nx, ny), then scaled to depth z.
         float x = inv.at(0, 0) * nx + inv.at(0, 1) * ny + inv.at(0, 2) * -1 + inv.at(0, 3);
         float y = inv.at(1, 0) * nx + inv.at(1, 1) * ny + inv.at(1, 2) * -1 + inv.at(1, 3);
@@ -664,14 +736,23 @@ Vector3 camera_screen_to_world(const Camera* c, const Vector3& p) {
 }
 
 Vector3 camera_world_to_viewport(const Camera* c, const Vector3& p) {
-    Vector3 local = camera_world_to_camera(c).point(p);  // camera space: looks down -z
-    float depth = -local.z;
-    Matrix4 proj = camera_projection(c);
-    float x = proj.at(0, 0) * local.x + proj.at(0, 1) * local.y + proj.at(0, 2) * local.z + proj.at(0, 3);
-    float y = proj.at(1, 0) * local.x + proj.at(1, 1) * local.y + proj.at(1, 2) * local.z + proj.at(1, 3);
-    float w = proj.at(3, 0) * local.x + proj.at(3, 1) * local.y + proj.at(3, 2) * local.z + proj.at(3, 3);
+    if (!c) return {(p.x + 1.0f) * 0.5f, (p.y + 1.0f) * 0.5f, p.z};
+    Camera::GeoCache scratch_v, scratch_p;
+    const Camera::GeoCache& gcv = get_camera_view_cache(c, scratch_v);
+    const Camera::GeoCache& gcp = get_camera_proj_cache(c, scratch_p);
+    // Apply world_to_camera first so camera-space subtraction retains full float32 precision at large coordinates.
+    const Matrix4& w2c = gcv.world_to_camera;
+    const float cx = w2c.m[0] * p.x + w2c.m[4] * p.y + w2c.m[8] * p.z + w2c.m[12];
+    const float cy = w2c.m[1] * p.x + w2c.m[5] * p.y + w2c.m[9] * p.z + w2c.m[13];
+    const float cz = w2c.m[2] * p.x + w2c.m[6] * p.y + w2c.m[10] * p.z + w2c.m[14];
+    const float depth = -cz;
+    const Matrix4& prj = gcp.projection;
+    const float x = prj.m[0] * cx + prj.m[4] * cy + prj.m[8] * cz + prj.m[12];
+    const float y = prj.m[1] * cx + prj.m[5] * cy + prj.m[9] * cz + prj.m[13];
+    const float w = prj.m[3] * cx + prj.m[7] * cy + prj.m[11] * cz + prj.m[15];
     if (w == 0) return {0.5f, 0.5f, depth};
-    return {(x / w + 1) * 0.5f, (y / w + 1) * 0.5f, depth};
+    const float inv_w = 1.0f / w;
+    return {(x * inv_w + 1.0f) * 0.5f, (y * inv_w + 1.0f) * 0.5f, depth};
 }
 
 Vector3 camera_viewport_to_screen(const Camera* c, const Vector3& v) {

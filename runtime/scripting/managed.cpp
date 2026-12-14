@@ -437,13 +437,19 @@ void set_cached_ptr(Il2CppObject* obj, const Object* native) {
 //   on a free list for the next bind.
 namespace {
 
-// 503 usable slots plus 1 dedicated write-barrier scratch word = 504 words per chunk: 2016 bytes on 32-bit ARM
-// (two to a 4 KiB heap block) and 4032 bytes on 64-bit PC (one HBLK-aligned 4 KiB block). Every slot and the
-// chunk's barrier scratch word live in the same 4 KiB HBLK, so write_slot stores to the slot atomically and
-// notifies Boehm's page write barrier via the scratch word without a non-atomic store to the slot itself.
-constexpr uint32_t kKeepChunk = 503;
+// 256 usable slots plus 1 dedicated write-barrier scratch word = 257 words per chunk: 1028 bytes on 32-bit ARM
+// (3 chunks per 4 KiB heap block) and 2056 bytes on 64-bit PC (1 chunk per 4 KiB heap block). Power-of-2 kKeepChunk
+// compiles slot lookup to shift/mask (no __aeabi_uidivmod on Cortex-A9), while keeping every slot and the chunk's
+// barrier scratch word in the exact same 4 KiB HBLK on both 32-bit and 64-bit so write_slot stores to the slot
+// atomically and notifies Boehm's page write barrier via the scratch word without a non-atomic store to the slot.
+constexpr uint32_t kKeepChunkShift = 8;
+constexpr uint32_t kKeepChunk = uint32_t(1) << kKeepChunkShift;  // 256
+constexpr uint32_t kKeepChunkMask = kKeepChunk - 1;
 constexpr uint32_t kKeepChunkWords = kKeepChunk + 1;
-constexpr uint32_t kKeepChunks = 16384;  // ~8.24 million wrappers; past that, a native object holds a strong handle
+constexpr uint32_t kKeepChunks = 32768;  // ~8.39 million wrappers; past that, a native object holds a strong handle
+static_assert((kKeepChunk & (kKeepChunk - 1)) == 0, "kKeepChunk must be a power of two");
+static_assert(kKeepChunkWords * sizeof(Il2CppObject*) <= 4096 - 16,
+              "keep chunk + write-barrier scratch word must fit in one 4 KiB Boehm HBLK");
 std::atomic<Il2CppObject**> g_keep[kKeepChunks];
 platform::Mutex g_bind_mutex;
 // Under g_bind_mutex:
@@ -459,9 +465,11 @@ uint32_t g_keep_full = 0;                          // native objects whose wrapp
 uint64_t g_handles_made = 0;                       // wrapper handles committed, all time
 uint64_t g_wrappers_made = 0;                      // wrappers wrapper_of made and bound, all time
 
+// Callers either hold g_bind_mutex or already synchronized-with wrapper_slot.store(slot, release) (which happens-after
+// the write-once g_keep[chunk] publication), so g_keep[] can be loaded relaxed without a redundant dmb ish.
 Il2CppObject** keep_slot(uint32_t slot) {
     const uint32_t i = slot - 1;
-    return g_keep[i / kKeepChunk].load(std::memory_order_acquire) + i % kKeepChunk;
+    return g_keep[i >> kKeepChunkShift].load(std::memory_order_relaxed) + (i & kKeepChunkMask);
 }
 
 Il2CppObject* read_slot(uint32_t slot) { return __atomic_load_n(keep_slot(slot), __ATOMIC_ACQUIRE); }
@@ -469,8 +477,8 @@ Il2CppObject* read_slot(uint32_t slot) { return __atomic_load_n(keep_slot(slot),
 // Under g_bind_mutex: publishes a slot's new value atomically (after m_CachedPtr) and notifies the GC write barrier.
 void write_slot(uint32_t slot, Il2CppObject* wrapper) {
     const uint32_t i = slot - 1;
-    Il2CppObject** chunk = g_keep[i / kKeepChunk].load(std::memory_order_acquire);
-    Il2CppObject** cell = chunk + (i % kKeepChunk);
+    Il2CppObject** chunk = g_keep[i >> kKeepChunkShift].load(std::memory_order_relaxed);
+    Il2CppObject** cell = chunk + (i & kKeepChunkMask);
     __atomic_store_n(cell, wrapper, __ATOMIC_RELEASE);
     if (wrapper) {
         // il2cpp_gc_wbarrier_set_field writes non-atomically to its target and marks that HBLK dirty via GC_dirty.
@@ -798,7 +806,7 @@ Il2CppObject* wrapper_of(Object* native) {
 
 intptr_t return_object(Object* native) {
     if (!native || native->is_destroyed()) return 0;
-    if (profile::main_thread_set() && !profile::on_main()) {
+    if (__builtin_expect(!profile::on_main() && profile::main_thread_set(), 0)) {
         static std::atomic<bool> warned_off_main{false};
         if (!warned_off_main.exchange(true, std::memory_order_relaxed))
             RWARN("managed", "return_object() called off the main thread (%s %d)", class_id_name(native->class_id),
