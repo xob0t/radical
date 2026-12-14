@@ -7,6 +7,7 @@
 #include <memory>
 #include <vector>
 
+#include "core/env_switch.h"
 #include "core/object.h"
 #include "gfx/device.h"
 #include "render/camera.h"
@@ -468,7 +469,8 @@ int main() {
             begin_camera_lighting();
             lt.ctx = &small;
             const ObjectLights ol_lcookie = object_lights(OnePassLightMode::Enabled);
-            expect(ol_lcookie.add_count == 1 && ol_lcookie.add_kind[0] == AddKind::SpotCookie &&
+            expect(ol_lcookie.add_count == 1 && !ol_lcookie.add[0]->pending_cookie &&
+                       ol_lcookie.add_kind[0] == AddKind::SpotCookie &&
                        std::string(add_kind_keyword(ol_lcookie.add_kind[0])) == "SPOT",
                    "onepass Enabled: Light.cookie spot stays ForwardAdd with AddKind::SpotCookie");
 
@@ -480,7 +482,8 @@ int main() {
             note_light_changed();
             begin_camera_lighting();
             const ObjectLights ol_rscookie = object_lights(OnePassLightMode::Enabled);
-            expect(ol_rscookie.add_count == 1 && ol_rscookie.add_kind[0] == AddKind::SpotCookie,
+            expect(ol_rscookie.add_count == 1 && !ol_rscookie.add[0]->pending_cookie &&
+                       ol_rscookie.add_kind[0] == AddKind::SpotCookie,
                    "onepass Enabled: custom RenderSettings.m_SpotCookie spot stays ForwardAdd with AddKind::SpotCookie");
 
             // When RenderSettings.spot_cookie_id is Unity's built-in default "Soft" cookie, treat it as analytic default!
@@ -838,7 +841,10 @@ int main() {
             void set_scissor(const gfx::Viewport& v) override { current_clip = v; }
             void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
             void set_constants(gfx::Stage, int, const void*, size_t) override {}
-            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            gfx::Texture* spot_texture = nullptr;
+            void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
+                if (stage == gfx::Stage::Fragment && slot == 1) spot_texture = t;
+            }
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override {
                 if (draw_calls < 4) {
@@ -1094,6 +1100,32 @@ int main() {
         set_sprite_extended_batch_for_test(-1);
 
         auto* cookie_tex = new Texture2D();
+        cookie_tex->reinitialize(2, 2, false, 0xffffffffu);
+        {
+            struct Reflected final : gfx::Program {
+                bool reads_texture_slot(int slot) const override { return slot == 3; }
+            } reflected;
+            gfx::Texture fallback;
+            LightBlock block{};
+            block.tex0 = &fallback;
+            block.pending_cookie = cookie_tex->instance_id;
+            expect(block.texture0(&reflected, 2) == &fallback && !cookie_tex->tex && block.pending_cookie,
+                   "an unused light slot leaves the cookie cold for later passes");
+            gfx::Texture* actual = block.texture0(&reflected, 3);
+            expect(actual && actual == cookie_tex->tex.get() && !block.pending_cookie,
+                   "a later pass reading the light slot uploads the cookie");
+            gfx::Program unknown;
+            block.tex0 = &fallback;
+            block.pending_cookie = cookie_tex->instance_id;
+            expect(block.texture0(&unknown, 2) == actual && !block.pending_cookie,
+                   "a backend without sampler reflection assumes the cookie is needed");
+            block.tex0 = &fallback;
+            auto* expired = new Texture2D();
+            block.pending_cookie = expired->instance_id;
+            delete expired;
+            expect(block.texture0(&reflected, 3) == &fallback && !block.pending_cookie,
+                   "a cookie destroyed before its first reader uses the fallback");
+        }
         pt->type = Light::Spot;
         pt->spot_angle = 90.0f;
         pt->range = 10.0f;
@@ -1163,6 +1195,33 @@ int main() {
             return dev.draw_calls == 2 && dev.programs[1] == ps.program.get() && !dev.states[1].scissor;
         };
         expect(original() && !dev.replay_requests, "sprite spot: disabled by default on PC");
+        {
+            struct SpotProgram final : gfx::Program {
+                bool sample = false;
+                bool reads_texture_slot(int slot) const override { return slot == 0 || (sample && slot == 1); }
+            };
+            auto saved = ps.program;
+            auto reflected = std::make_shared<SpotProgram>();
+            reflected->stage = gfx::Stage::Fragment;
+            ps.program = reflected;
+            Texture2D scene_cookie;
+            scene_cookie.reinitialize(2, 2, false, 0xffffffffu);
+            auto& settings = active_render_settings();
+            settings.spot_cookie_id = settings.default_spot_cookie_id = scene_cookie.instance_id;
+            settings.changed();
+            begin_camera_lighting();
+            const bool defer = env_switch("RADICAL_DEFER_SPOT_COOKIE", false);
+            expect(original() && bool(scene_cookie.tex) == !defer,
+                   "sprite spot: only the deferred analytic pass leaves the default cookie cold");
+            reflected->sample = true;
+            dev.spot_texture = nullptr;
+            expect(original() && scene_cookie.tex && dev.spot_texture == scene_cookie.tex.get(),
+                   "sprite spot: a subsequent sampler in the same camera binds the real default cookie");
+            settings.spot_cookie_id = settings.default_spot_cookie_id = 0;
+            settings.changed();
+            begin_camera_lighting();
+            ps.program = saved;
+        }
         set_sprite_spot_scissor_for_test(1);
         run();
         expect(dev.replay_requests == 1 && dev.draw_calls == 3 && dev.programs[1] == dev.programs[0] &&
