@@ -597,6 +597,41 @@ int main() {
                "opaque sprite: respect the existing volume and minimum footprint");
     }
 
+    // Use a small offset viewport so that the middle node lies exactly under each light.
+    {
+        SpriteLightGrid grid;
+        SpriteSpotPlane plane{{0, 0, 0}, {}, {}, {16, 32, 32, 32}};
+        const auto vp = Matrix4::identity();
+        LightBlock point{}, spot{}, behind{};
+        point.light_pos[2] = spot.light_pos[2] = -1;
+        point.light_color[0] = 1;
+        spot.light_color[1] = 8;
+        spot.world_to_light[14] = 0.125f;
+        behind.light_color[2] = 1;
+        const LightBlock* blocks[] = {&point, &spot, &behind};
+        AddKind kinds[] = {AddKind::Point, AddKind::Spot, AddKind::Point};
+        ObjectLights lights{};
+        lights.add_count = 3;
+        lights.add = blocks;
+        lights.add_kind = kinds;
+        auto compute = [&](int step) { return grid.compute(plane, vp, plane.visible, lights, step); };
+        expect(compute(16) && grid.w == 3 && grid.h == 3 && grid.x == 16 && grid.y == 32 &&
+                   grid.bytes.size() == 36 && grid.bytes[16] == 64 && grid.bytes[17] == 255 &&
+                   grid.bytes[18] == 0 && grid.bytes[19] == 255 && !grid.bytes[0] && !grid.bytes[1],
+               "sprite grid samples point and spot attenuation, saturates RGB and rejects back lights");
+        spot.world_to_light[14] = -0.125f;
+        expect(compute(16) && !grid.bytes[17], "sprite grid rejects the opposite half of the cone");
+        plane.visible = {0, 2, 960, 540};
+        expect(compute(16) && grid.w == 61 && grid.h == 35 && !grid.y &&
+                   compute(24) && grid.w == 41 && grid.h == 24, "sprite grid covers the full letterboxed viewport");
+        plane.visible = {7, 5, 954, 539};
+        expect(!compute(16), "sprite grid rejects out-of-bounds footprints");
+        plane.visible = {0, 0, 960, 544};
+        expect(!compute(0) && !compute(8) && !compute(32), "sprite grid rejects unsupported spacings");
+        kinds[1] = AddKind::SpotCookie;
+        expect(!compute(16), "sprite grid keeps custom cookies on the original passes");
+    }
+
     // Keep every potentially lit sample of a rotating cone, including a flipped offset viewport.
     {
         Sprite sp;
@@ -667,6 +702,14 @@ int main() {
         Matrix4 tilted = world;
         tilted.m[2] = 0.1f;
         expect(rejected(tilted, proj), "sprite plane: tilted transform");
+        sp.positions.resize(128);
+        expect(rejected(world, proj) &&
+                   sprite_spot_plane(sr, world, gpu_projection(proj, false), v, 960, 544, plane, true),
+               "sprite grid accepts larger planar sprites without widening the ordinary scissor path");
+        sp.positions.resize(129);
+        expect(!sprite_spot_plane(sr, world, gpu_projection(proj, false), v, 960, 544, plane, true),
+               "sprite grid limits the number of vertices it inspects");
+        sp.positions.resize(4);
         sp.positions[1].z = 0.01f;
         expect(rejected(world, proj), "sprite plane: non-planar geometry keeps original pass");
     }
@@ -693,6 +736,22 @@ int main() {
             gfx::Program* replay = nullptr;
             int replay_requests = 0;
             bool opaque = false, split_scene = false;
+            int spacing = 0, grid_requests = 0;
+            gfx::Program* grid_program = nullptr;
+            bool upload = false;
+            int sprite_grid_spacing() const override { return spacing; }
+            gfx::Program* sprite_grid_program(gfx::Program* v, gfx::Program* base, const gfx::ProgramLayout&,
+                                             const gfx::BlendState& blend) override {
+                ++grid_requests;
+                expect(draw_calls == 1 && v == vertices[0] && base == programs[0] &&
+                           blend.src == 1 && blend.dst == 1 && blend.write_mask == 15,
+                       "sprite grid patches against the base pair with additive blending");
+                return grid_program;
+            }
+            std::unique_ptr<gfx::Texture> sprite_grid_texture(int w, int h, const uint8_t* data) override {
+                expect(w > 1 && w <= 61 && h > 1 && h <= 35 && data, "sprite grid upload dimensions");
+                return upload ? std::make_unique<gfx::Texture>() : nullptr;
+            }
             mutable gfx::Viewport queried{};
             bool backbuffer_opaque(const gfx::Viewport& v) const override {
                 queried = v;
@@ -701,7 +760,8 @@ int main() {
             gfx::Program* sprite_alpha_program(gfx::Program* vs, gfx::Program* base, const gfx::ProgramLayout& layout,
                                                 const gfx::BlendState& blend) override {
                 ++replay_requests;
-                expect(draw_calls == (split_scene ? 2 : 1) && vs == vertices[0] && base == programs[0] &&
+                // In the three-light case the broad spot can precede the narrow one.
+                expect(draw_calls == (split_scene || spacing ? 2 : 1) && vs == vertices[0] && base == programs[0] &&
                            layout.textures.size() == 1 && layout.textures[0].name == "_MainTex" && layout.textures[0].sampler_slot == 0 &&
                            blend.write_mask == 1 && blend.src_alpha == 1 && blend.dst_alpha == 1 && !blend.op_alpha,
                        "sprite spot: patch against the base pair, sampler layout and additive alpha mask");
@@ -1183,6 +1243,39 @@ int main() {
         expect(dev.draw_calls == 3 && !dev.replay_requests && dev.states[1].scissor && !dev.states[2].scissor &&
                    dev.states[2].blend.write_mask == 15,
                "opaque sprite: a full cone does not inherit the previous clip");
+        dev.spacing = 16;
+        run();
+        expect(!dev.grid_requests && dev.draw_calls == 3, "sprite grid skips small light sets");
+        auto* third = new Light();
+        third->type = Light::Spot;
+        third->range = 80;
+        third->spot_angle = 136;
+        wide_go->add_component(third);
+        note_light_changed();
+        begin_camera_lighting();
+        run();
+        expect(dev.grid_requests == 1 && dev.draw_calls == 4, "missing grid shader preserves all three passes");
+        dev.grid_program = replay.get();
+        run();
+        expect(dev.grid_requests == 2 && dev.draw_calls == 4, "busy grid upload preserves all three passes");
+        dev.upload = true;
+        run();
+        expect(dev.draw_calls == 2 && dev.programs[1] == dev.grid_program && dev.vertices[1] == dev.vertices[0] &&
+                   !dev.replay_requests && !dev.states[1].scissor, "one grid replaces three additive lights");
+        dev.spacing = 24;
+        run();
+        expect(dev.draw_calls == 2 && dev.programs[1] == dev.grid_program, "coarser grid preserves the sprite draw");
+        base_ps.layout.textures.push_back({"_Other", 15, 15});
+        dev.grid_requests = 0;
+        run();
+        expect(!dev.grid_requests && dev.draw_calls == 4, "sprite grid respects existing texture bindings");
+        base_ps.layout.textures.pop_back();
+        dev.opaque = false;
+        dev.grid_requests = 0;
+        run();
+        expect(!dev.grid_requests && dev.draw_calls >= 4, "sprite grid requires an opaque destination");
+        dev.opaque = true;
+        dev.spacing = 0;
         wide_go->set_active_self(false);
         note_light_changed();
         begin_camera_lighting();
@@ -1361,7 +1454,7 @@ int main() {
         set_sprite_spot_scissor_for_test(-1);
 
         for (Object* o : std::vector<Object*>{sr0, t0, g0, sr1, t1, g1, pt, l_tr, l_go, cam, cam_tr, cam_go, sp, tex,
-                                              wide_spot, wide_tr, wide_go, cookie_tex, mat_diff, mat_novl, sh_diff, sh_novl})
+                                              third, wide_spot, wide_tr, wide_go, cookie_tex, mat_diff, mat_novl, sh_diff, sh_novl})
             retire_object(o);
         flush_graveyard();
         set_pixel_light_count(saved_plc);

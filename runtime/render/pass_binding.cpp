@@ -3076,7 +3076,8 @@ bool sprite_spot_main_sampler(const ProgramVariant& ps) {
 
 // A Cg program registered by a port can replace either stage pair, even for a built-in shader name.
 // Check the actual selected variants, including defines derived from their constant layouts.
-bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material::PassCache& add) {
+bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material::PassCache& add,
+                                 bool point = false, bool wide_grid = false) {
     auto keyword = [](const ProgramVariant& v, const char* k) {
         return std::find(v.key.keywords.begin(), v.key.keywords.end(), k) != v.key.keywords.end();
     };
@@ -3092,14 +3093,17 @@ bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material
         const int pass = pc == &base ? 0 : 1;
         if (!cg || cg->game || !cg->sprite_spot_scissor || cg->pass != pass || pc->single_pass_index != pass ||
             vs.key.pass != pass || ps.key.pass != pass || cg->shader != vs.key.shader || cg->shader != ps.key.shader ||
-            pc->programs.ps->blend_override || keyword(vs, "PIXELSNAP_ON") || keyword(ps, "ETC1_EXTERNAL_ALPHA") ||
-            !sprite_spot_main_sampler(ps) ||
+            pc->programs.ps->blend_override || (!wide_grid && keyword(vs, "PIXELSNAP_ON")) ||
+            keyword(ps, "ETC1_EXTERNAL_ALPHA") || !sprite_spot_main_sampler(ps) ||
             !has(vs, "unity_ObjectToWorld") || (!has(vs, "glstate_matrix_mvp") && !has(vs, "unity_MatrixVP")))
             return false;
     }
     for (const char* k : {"_MainTex_ST", "_Color", "_RendererColor", "_Flip", "glstate_matrix_mvp"})
         if (has(*base.vs, k) != has(*add.vs, k)) return false;
-    return keyword(*add.ps, "SPOT") && !keyword(*add.ps, "POINT") && !keyword(*add.vs, "POINT") &&
+    if (wide_grid && keyword(*base.vs, "PIXELSNAP_ON") != keyword(*add.vs, "PIXELSNAP_ON")) return false;
+    const char* required = point ? "POINT" : "SPOT";
+    const char* forbidden = point ? "SPOT" : "POINT";
+    return keyword(*add.ps, required) && !keyword(*add.ps, forbidden) && !keyword(*add.vs, forbidden) &&
            !keyword(*add.ps, "RADICAL_SPOT_COOKIE") &&
            (has(*add.vs, "unity_WorldToLight") || has(*add.ps, "unity_WorldToLight") ||
             has(*add.vs, "_LightMatrix0") || has(*add.ps, "_LightMatrix0"));
@@ -3163,6 +3167,74 @@ struct SpriteSpotDraw {
     }
 };
 
+bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderData& sd, const SubShader* sub,
+                     Material::LitPasses& lp, Material::PassCache& base, const ObjectLights& ol,
+                     const CamEnv& cam, const gfx::DrawCall& c) {
+    auto* dev = device();
+    const int step = dev->sprite_grid_spacing();
+    if (!step || cam.into_texture || ol.add_count < 3 || ol.add_count > 32 || g_stencil_override ||
+        g_reserved_stencil_bits || !(sprite.world.m[10] > 0) || cam.target_w > 960 || cam.target_h > 544)
+        return false;
+    const auto vp = active_device_viewport(cam);
+    if (!dev->backbuffer_opaque(vp)) return false;
+    const auto* sr = light_target() ? fast_object_cast<SpriteRenderer>(light_target()->renderer) : nullptr;
+    // Snapping shifts the lighting sample by at most half a pixel per axis. The existing two-pixel
+    // bounds pad covers it. Draw the original geometry with its original snapped base vertex program.
+    SpriteSpotPlane plane{};
+    if (!sr || sr->is_destroyed() ||
+        !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, true))
+        return false;
+    gfx::PipelineState state{};
+    bool seen[2]{};
+    for (unsigned i = 0; i < ol.add_count; ++i) {
+        const auto kind = ol.add_kind[i];
+        if (kind != AddKind::Point && kind != AddKind::Spot) return false;
+        const bool point = kind == AddKind::Point;
+        if (seen[point]) continue;
+        seen[point] = true;
+        auto* a = lit_entry(lp, material, sd, sub, 2 + int(kind));
+        if (!a || !compatible_sprite_spot_pair(base, *a, point, true)) return false;
+        const CamEnv* current;
+        auto& plan = ensure_and_update_pass_draw_plan(material, sd, sub->passes[size_t(lp.add_index)], *a,
+                                                     DrawPlanKind::PlainSprite, sprite.world, false, current);
+        const auto& st = plan.base_state;
+        const auto& blend = st.blend;
+        if (st.zwrite || st.stencil.enabled || st.scissor || blend.src != 1 || blend.dst != 1 || blend.op ||
+            blend.src_alpha != 1 || blend.dst_alpha != 1 || blend.op_alpha || blend.write_mask != 15) return false;
+        if (i && (st.ztest != state.ztest || st.cull != state.cull || st.depth_clip != state.depth_clip ||
+                  st.offset_factor != state.offset_factor || st.offset_units != state.offset_units)) return false;
+        state = st;
+    }
+    // The base draw plan will bind its own resources again after the grid bindings.
+    for (const auto& t : base.ps->layout.textures)
+        if (t.slot == 15 || t.sampler_slot == 15 || t.name == "_Grid") return false;
+    for (const auto& t : base.ps->textures)
+        if (t.slot == 15 || t.sampler_slot == 15) return false;
+    for (const auto& s : base.ps->samplers)
+        if (s.slot == 15) return false;
+    for (const auto& k : base.ps->layout.constants)
+        if (k.slot == 7 || k.name == "_GridST") return false;
+    for (const auto& s : base.plan_sprite->inline_samplers)
+        if (s.stage == gfx::Stage::Fragment && s.slot == 15) return false;
+    auto* ps = dev->sprite_grid_program(base.programs.vs, base.programs.ps, base.ps->layout, state.blend);
+    if (!ps) return false;
+    static SpriteLightGrid grid;
+    if (!grid.compute(plane, cam.vp, vp, ol, step)) return false;
+    auto tex = dev->sprite_grid_texture(grid.w, grid.h, grid.bytes.data());
+    if (!tex || !dev->backbuffer_opaque(vp)) return false;
+    // WPOS is in device pixels. Map each screen-space node to the centre of its texel.
+    const float tr[] = {1.f / (grid.w * step), 1.f / (grid.h * step),
+                        (.5f - float(grid.x) / step) / grid.w, (.5f - float(grid.y) / step) / grid.h};
+    dev->set_texture(gfx::Stage::Fragment, 15, tex.get());
+    dev->set_sampler(gfx::Stage::Fragment, 15, {gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp});
+    dev->set_constants(gfx::Stage::Fragment, 7, tr, 16);
+    g_lit_block = ol.base;
+    g_light_scissor_active = false;
+    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, sprite.main_tex, c, &state, ps);
+    dev->set_texture(gfx::Stage::Fragment, 15, nullptr);
+    return true;
+}
+
 // Draws a lit material (its camera pass is ForwardBase, `base_index`) for the current light target: the base pass,
 // then one ForwardAdd pass per further per-pixel light. `exec(pass, pass_cache, call)` draws one of them the way the
 // caller's fast path draws its single pass.
@@ -3190,6 +3262,10 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     }
     if (ol.add_count && lp.add_index >= 0) {
         const CamEnv& cam = current_cam_env();
+        if (sprite && b && b->plan_sprite && draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, cam, c)) {
+            g_lit_block = nullptr;
+            return;
+        }
         for (uint32_t i = 0; i < ol.add_count; i++) {
             gfx::Viewport volume;
             if (!begin_forward_add_scissor(ol, i, cam, &volume)) continue;
