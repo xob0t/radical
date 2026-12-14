@@ -128,6 +128,7 @@ public:
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
     bool has_live_joint = false;  // attached to >= 1 joint in g_live_joints
+    int32_t synced_go_id = 0;     // game_object->instance_id at last body sync (detects add_component moves)
     size_t registry_index = SIZE_MAX;
 };
 
@@ -173,6 +174,7 @@ public:
     b2Body* host = nullptr;          // the body its fixtures are on
     bool own_body = false;           // host is a static body of its own (no Rigidbody2D)
     int32_t attached_id = 0;         // its Rigidbody2D, by instance id (0: none)
+    int32_t synced_go_id = 0;        // game_object->instance_id at last sync (detects add_component moves)
     std::vector<b2Fixture*> fixtures;
     // More than one fixture, or one whose shape has several children (an edge chain): set with the fixtures, so the
     // step's snapshot doesn't read every fixture's shape.

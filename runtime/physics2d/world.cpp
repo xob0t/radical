@@ -935,6 +935,7 @@ void destroy_fixtures(Collider2D* c) {
     c->error_state = ColliderErrorState::None;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
+    c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
     g_pose_full_dirty = true;
@@ -1008,9 +1009,11 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     c->built_version = c->shape_version;
     c->built_layer = c->game_object->layer;
     c->attached_id = rb ? rb->instance_id : 0;
+    c->synced_go_id = c->game_object ? c->game_object->instance_id : 0;
     c->build_seq++;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
+    c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     g_pose_full_dirty = true;
     resolve_material(c, rb);
@@ -1090,6 +1093,7 @@ void create_body(Rigidbody2D* rb) {
     g_live_dirty = true;
     g_joints_dirty = true;
     rb->synced = p;
+    rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
     rb->has_synced = true;
     rb->synced_transform_version = 0;
     rb->synced_pose_seq++;
@@ -1119,6 +1123,7 @@ void destroy_body(Rigidbody2D* rb) {
     g_world->DestroyBody(b);
     rb->body = nullptr;
     rb->has_live_joint = false;
+    rb->synced_go_id = 0;
     g_live_dirty = true;
     g_joints_dirty = true;
     rb->interp_valid = false;  // as write_pose leaves a body out of the world
@@ -1631,6 +1636,7 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         rb->accounted_version = wv;
         rb->collider_version = wv;
     }
+    rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
 }
 
 void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incremental) {
@@ -1697,6 +1703,7 @@ void sync_collider_pose(Collider2D* c, uint64_t epoch, bool cache_on, bool incre
     if (cache_on && c->host) {
         c->synced_transform_version = wv;
         c->synced_host_pose_seq = host_seq;
+        c->synced_go_id = c->game_object ? c->game_object->instance_id : 0;
     }
 }
 
@@ -1801,16 +1808,31 @@ void sync(bool poses, bool for_step) {
     const uint64_t cmgen = physics_component_move_generation();
     if (cmgen != g_last_component_move_gen) {
         g_last_component_move_gen = cmgen;
-        g_dirty_all = true;
-        g_joints_dirty = true;
-        g_pose_full_dirty = true;
         for (Collider2D* c : g_colliders) {
-            c->synced_transform_version = 0;
-            c->synced_host_pose_seq = 0;
+            const int32_t go_id = c->game_object ? c->game_object->instance_id : 0;
+            if (c->host && c->synced_go_id != go_id) {
+                c->synced_transform_version = 0;
+                c->synced_host_pose_seq = 0;
+                g_pending.insert(c);
+                g_pose_full_dirty = true;
+            }
         }
         for (Rigidbody2D* rb : g_bodies) {
-            rb->synced_transform_version = 0;
-            rb->has_synced = false;
+            const int32_t go_id = rb->game_object ? rb->game_object->instance_id : 0;
+            if (rb->body && rb->synced_go_id != go_id) {
+                rb->synced_transform_version = 0;
+                rb->written_version = 0;
+                rb->has_synced = false;
+                g_dirty_all = true;  // colliders on old/new GameObject may change host
+                g_pose_full_dirty = true;
+            }
+        }
+        if (!g_joints.empty()) {
+            g_joints_dirty = true;
+            for (Joint2D* j : g_joints) {
+                j->synced_ver_a = 0;
+                j->synced_ver_b = 0;
+            }
         }
     }
     const bool cache_on = substep_cache_enabled();
@@ -1818,10 +1840,9 @@ void sync(bool poses, bool for_step) {
     const bool need_shapes = !g_shape_pending.empty();
     const bool need_joints =
         !g_joints.empty() &&
-        (g_joints_dirty || g_joint_anchors_dirty ||
-         (for_step &&
-          (!cache_on || (!g_live_joints.empty() && physics_transform_change_generation() != g_joint_transform_gen))) ||
-         (!cache_on && poses));
+        (g_joints_dirty || g_joint_anchors_dirty || !cache_on ||
+         ((for_step || !poses) && !g_live_joints.empty() &&
+          physics_transform_change_generation() != g_joint_transform_gen));
     const bool need_poses =
         poses && (!cache_on || g_pose_full_dirty ||
                   physics_transform_change_generation() != g_last_pose_transform_gen ||
@@ -1835,7 +1856,7 @@ void sync(bool poses, bool for_step) {
         if (need_structural) structural();
         if (need_shapes) apply_pending_shapes();
         if (need_joints || g_joints_dirty) {
-            const bool check_anchors = for_step || g_joint_anchors_dirty || !cache_on;
+            const bool check_anchors = for_step || !poses || g_joint_anchors_dirty || !cache_on;
             g_joint_anchors_dirty = false;
             sync_joints(check_anchors);
         }
@@ -4047,12 +4068,14 @@ void reset_for_test() {
         c->step_idx = -1;
         c->synced_transform_version = 0;
         c->synced_host_pose_seq = 0;
+        c->synced_go_id = 0;
         c->build_seq = 0;
         c->trigger_cache = {};
     }
     for (Rigidbody2D* rb : g_bodies) {
         rb->body = nullptr;
         rb->has_live_joint = false;
+        rb->synced_go_id = 0;
         rb->has_synced = false;
         rb->synced_transform_version = 0;
         rb->synced_pose_seq = 0;

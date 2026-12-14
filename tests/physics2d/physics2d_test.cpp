@@ -2919,6 +2919,16 @@ int main() {
                    near(j2->built_anchor_a.x, 0.5f) && j1_rb->body->IsAwake(),
                "scaling a sleeping SpringJoint2D body + SyncTransforms updates only j1's anchor and wakes the body immediately");
 
+        // Queries with autoSyncTransforms=false must also update scaled sleeping spring anchors and wake the body.
+        settings().auto_sync_transforms = false;
+        j1_rb->body->SetAwake(false);
+        set_scale(j1_go, {3, 1, 1});  // scales anchor from 1.0 -> 1.5
+        (void)overlap_point({0, -20}, all_filter);
+        expect(near(j1->built_anchor_a.x, 1.5f) && j1_rb->body->IsAwake(),
+               "query with autoSyncTransforms=false still updates scaled sleeping SpringJoint2D anchor and wakes body");
+        settings().auto_sync_transforms = true;
+        sync_transforms();
+
         // Structural joint changes (e.g. disabling a joint) still sync on SyncTransforms so the Box2D
         // joint is destroyed immediately (preventing stale reactionForce reads).
         j1_go->transform()->set_position({0, -25, 0});  // stretch spring so reactionForce is non-zero
@@ -2931,8 +2941,19 @@ int main() {
                "disabling a SpringJoint2D + SyncTransforms destroys the Box2D joint immediately");
 
         // Moving an existing Collider2D between sibling GameObjects under a newer ancestor version (where both
-        // siblings share the ancestor's transform version) must still resync pose, and moving a Collider2D between
-        // two Rigidbody2D hosts must structurally reattach it to the destination Rigidbody2D.
+        // siblings share the ancestor's transform version) must still resync pose, MUST NOT wake unrelated sleeping
+        // bodies or clobber pending Rigidbody2D.position writes, and moving a Collider2D between two Rigidbody2D
+        // hosts must structurally reattach it to the destination Rigidbody2D.
+        GameObject* sleeper_go = make_go("sleeper_go", {-60, -10, 0});
+        Rigidbody2D* sleeper_rb = add_body(sleeper_go, 0);
+        add_box(sleeper_go, {1, 1});
+        GameObject* pending_pos_go = make_go("pending_pos_go", {-70, -10, 0});
+        Rigidbody2D* pending_pos_rb = add_body(pending_pos_go, 0);
+        add_box(pending_pos_go, {1, 1});
+        sync_transforms();
+        sleeper_rb->body->SetAwake(false);
+        set_body_position(pending_pos_rb, {-75, -10});  // direct Box2D write awaiting write-back
+
         GameObject* sib_parent = make_go("sib_parent", {40, -10, 0});
         GameObject* sib_a = make_go("sib_a", {0, 0, 0});
         GameObject* sib_b = make_go("sib_b", {20, 0, 0});
@@ -2948,6 +2969,31 @@ int main() {
         auto ov_moved_src = overlap_point({41, -10}, all_filter);
         expect(ov_moved_dst.size() == 1 && ov_moved_dst[0] == mover_col && ov_moved_src.empty(),
                "moving Collider2D between siblings sharing a newer ancestor version syncs to destination pose");
+        expect(!sleeper_rb->body->IsAwake() && near(body_pose(pending_pos_rb).x, -75.0f),
+               "moving a collider via add_component() does not wake unrelated sleeping bodies or clobber pending body position");
+
+        // Moving a connected Rigidbody2D between differently scaled siblings under a newer shared ancestor must
+        // recompute the joint's connected local anchor even when Box2D body pointer and effective wv are unchanged.
+        GameObject* jconn_parent = make_go("jconn_parent", {120, -10, 0});
+        GameObject* jconn_a = make_go("jconn_a", {0, 0, 0});
+        GameObject* jconn_b = make_go("jconn_b", {0, 0, 0});
+        jconn_a->transform()->set_parent(jconn_parent->transform(), false);
+        jconn_b->transform()->set_parent(jconn_parent->transform(), false);
+        set_scale(jconn_b, {4, 1, 1});
+        Rigidbody2D* conn_rb = add_body(jconn_a, 2);  // static
+        GameObject* jconn_owner = make_go("jconn_owner", {120, -15, 0});
+        add_body(jconn_owner, 0);
+        Joint2D* jconn = add_spring(jconn_owner, conn_rb, {0, 0}, {0.5f, 0}, 5.0f, 4.0f, true);
+        jconn->auto_configure_connected_anchor = false;
+        jconn->auto_configure_distance = false;
+        jconn_parent->transform()->set_position({121, -10, 0});  // newer ancestor version shared by jconn_a & jconn_b
+        sync_transforms();
+        expect(near(jconn->built_anchor_b.x, 0.5f), "connected joint starts with unscaled anchor_b (0.5)");
+        jconn_b->add_component(conn_rb);
+        sync_transforms();
+        expect(near(jconn->built_anchor_b.x, 2.0f),
+               "moving connected Rigidbody2D to 4x-scaled sibling under newer ancestor updates joint anchor_b to 2.0");
+
         // Move a Collider2D between two Rigidbody2D hosts via add_component().
         GameObject* rb_host_a = make_go("rb_host_a", {80, -10, 0});
         GameObject* rb_host_b = make_go("rb_host_b", {95, -10, 0});
@@ -2965,6 +3011,12 @@ int main() {
                "moving Collider2D between Rigidbody2D hosts via add_component() structurally reattaches it");
         destroy(rb_host_b);
         destroy(rb_host_a);
+        destroy(jconn_owner);
+        destroy(jconn_b);
+        destroy(jconn_a);
+        destroy(jconn_parent);
+        destroy(pending_pos_go);
+        destroy(sleeper_go);
         destroy(sib_b);
         destroy(sib_a);
         destroy(sib_parent);
