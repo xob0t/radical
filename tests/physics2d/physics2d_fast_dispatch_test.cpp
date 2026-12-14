@@ -1552,6 +1552,71 @@ void test_review_regressions() {
 
         destroy_go(go);
     }
+
+    // R6: Skipped Stay delivery resolves listeners through the snapshotted body IDs even if an earlier callback
+    //     adds a Stay listener to the original Rigidbody2D, reparents its child collider under another active
+    //     Rigidbody2D, and calls SyncTransforms().
+    {
+        reset_for_test();
+        set_event_sink(nullptr);
+        settings().gravity = {0, 0};
+
+        static std::function<void()> r6_enter_fn;
+        static int r6_rb_stay_hits = 0;
+        r6_rb_stay_hits = 0;
+
+        static FakeClass cls_r6_en, cls_r6_st;
+        if (cls_r6_en.methods.empty()) {
+            register_class(cls_r6_en, "Game", "R6Enter", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r6_en, "OnTriggerEnter2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                if (r6_enter_fn) r6_enter_fn();
+                return nullptr;
+            });
+            register_class(cls_r6_st, "Game", "R6RbStay", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
+            add_method(cls_r6_st, "OnTriggerStay2D", {&g_type_collider2d}, nullptr, [](void*, void**) -> Il2CppObject* {
+                r6_rb_stay_hits++;
+                return nullptr;
+            });
+        }
+
+        GameObject* rb_orig = make_go("r6_rb_orig", {0, 0, 0});
+        add_body(rb_orig, 1);  // kinematic
+        GameObject* rb_other = make_go("r6_rb_other", {0, 0, 0});
+        add_body(rb_other, 1);  // kinematic
+        GameObject* child = make_go("r6_child", {0, 0, 0});
+        child->transform()->set_parent(rb_orig->transform(), false);
+        add_box(child, {1, 1}, false);
+        GameObject* zone = make_go("r6_zone", {0, 0, 0});
+        add_box(zone, {2, 2}, true);
+
+        fixed_update(0.02f);  // establish continuing trigger pair with no Stay listener
+
+        GameObject* tr_a = make_go("r6_ta", {20, 0, 0});
+        add_box(tr_a, {2, 2}, true);
+        add_script(tr_a, &cls_r6_en);
+        GameObject* tr_b = make_go("r6_tb", {20, 0, 0});
+        add_box(tr_b, {1, 1}, false);
+        add_body(tr_b, 1);
+
+        r6_enter_fn = [&]() {
+            add_script(rb_orig, &cls_r6_st);
+            child->transform()->set_parent(rb_other->transform(), false);
+            sync_transforms();
+        };
+
+        fixed_update(0.02f);
+        r6_enter_fn = nullptr;
+
+        expect(r6_rb_stay_hits == 1,
+               "skipped Stay still delivers to snapshotted Rigidbody2D after child collider is reparented mid-dispatch");
+
+        destroy_go(child);
+        destroy_go(rb_orig);
+        destroy_go(rb_other);
+        destroy_go(zone);
+        destroy_go(tr_a);
+        destroy_go(tr_b);
+    }
 }
 
 }  // namespace

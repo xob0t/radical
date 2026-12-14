@@ -3367,11 +3367,13 @@ inline uint64_t physics_listener_epoch() {
     return class_generation(ClassID::MonoBehaviour) + managed_class_epoch();
 }
 
-bool collider_has_physics_bit(Collider2D* c, uint8_t bit) {
-    if (!c) return false;
-    if (player::physics_message_mask(c->game_object) & bit) return true;
-    if (Rigidbody2D* rb = rigidbody_of(c))
-        if (rb->game_object != c->game_object && (player::physics_message_mask(rb->game_object) & bit)) return true;
+bool stay_side_has_physics_bit(Collider2D* c, int32_t body_id, uint8_t bit) {
+    if (c && (player::physics_message_mask(c->game_object) & bit)) return true;
+    if (body_id) {
+        if (Object* o = find_object(body_id); o && o->class_id == ClassID::Rigidbody2D && alive(o)) {
+            if (player::physics_message_mask(static_cast<Rigidbody2D*>(o)->game_object) & bit) return true;
+        }
+    }
     return false;
 }
 
@@ -3428,7 +3430,9 @@ void dispatch() {
                 Collider2D* b = live_collider(s.b);
                 if (!a || !b || !detail::in_world(a) || !detail::in_world(b)) continue;
                 if (g_dispatch_pairs_ended && !has_pair(s.key)) continue;
-                if (!collider_has_physics_bit(a, stay_bit) && !collider_has_physics_bit(b, stay_bit)) continue;
+                if (!stay_side_has_physics_bit(a, s.body_a, stay_bit) &&
+                    !stay_side_has_physics_bit(b, s.body_b, stay_bit))
+                    continue;
                 last_kind = kind;
                 any_delivered = true;
                 Event ev;
