@@ -75,6 +75,23 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
         (self.pack_dir / "game-pack.json").write_text(json.dumps(manifest), encoding="utf-8")
         self.pack = packs.load(self.pack_dir)
 
+    def test_runtime_provenance_tracks_included_files(self):
+        p = mock.Mock(dn2cpp=self.dir / "dn2cpp")
+        runtime = self.dir / "runtime"
+        inputs = [runtime / name for name in ("dn2cpp/gc/barrier_verify.inc", "core/mutex.h", "core/thread_sema.h")]
+        for path in inputs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"original")
+        with mock.patch.object(build, "REPO", self.dir), \
+             mock.patch.object(vita, "dn2cpp_digest", return_value="pinned"), \
+             mock.patch.object(build, "_pc_cxx_identity", return_value="cc"):
+            original = build.toolchain(p, ("dn2cpp_runtime",))
+            for path in inputs:
+                with self.subTest(path=path):
+                    path.write_bytes(b"edited")
+                    self.assertNotEqual(build.toolchain(p, ("dn2cpp_runtime",)), original)
+                path.write_bytes(b"original")
+
     def test_pc_dn2cpp_package_manifest_and_provenance(self):
         work = self.dir / "work"
         tc = {
