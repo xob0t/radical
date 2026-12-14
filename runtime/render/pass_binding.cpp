@@ -3172,7 +3172,11 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
                      const CamEnv& cam, const gfx::DrawCall& c) {
     auto* dev = device();
     const int step = dev->sprite_grid_spacing();
-    if (!step || cam.into_texture || ol.add_count < 3 || ol.add_count > 32 || g_stencil_override ||
+    if (!step) return false;
+    static const auto grid_limit =
+        env_switch("RADICAL_GRID_COMPLEX", false) ? SpritePlaneLimit::ComplexGrid : SpritePlaneLimit::Grid;
+    static const unsigned min_lights = env_switch("RADICAL_GRID_TWO", false) ? 2u : 3u;
+    if (cam.into_texture || ol.add_count < min_lights || ol.add_count > 32 || g_stencil_override ||
         g_reserved_stencil_bits || !(sprite.world.m[10] > 0) || cam.target_w > 960 || cam.target_h > 544)
         return false;
     const auto vp = active_device_viewport(cam);
@@ -3180,10 +3184,14 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     const auto* sr = light_target() ? fast_object_cast<SpriteRenderer>(light_target()->renderer) : nullptr;
     // Snapping shifts the lighting sample by at most half a pixel per axis. The existing two-pixel
     // bounds pad covers it. Draw the original geometry with its original snapped base vertex program.
+    // Two lights can save just one draw. Reject detailed meshes before inspecting their vertices.
+    const auto limit = ol.add_count == 2 ? SpritePlaneLimit::QuadGrid : grid_limit;
     SpriteSpotPlane plane{};
     if (!sr || sr->is_destroyed() ||
-        !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, true))
+        !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, limit))
         return false;
+    // For just two lights, building a grid on smaller sprites can cost more than the saved draw.
+    if (ol.add_count == 2 && !plane.covers_three_quarters(vp)) return false;
     gfx::PipelineState state{};
     bool seen[2]{};
     for (unsigned i = 0; i < ol.add_count; ++i) {
