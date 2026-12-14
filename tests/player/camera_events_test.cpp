@@ -257,6 +257,9 @@ void dn2cpp_pre_cull_sub2(void* /*target*/, Il2CppObject* cam_wrapper) {
 
 void dn2cpp_pre_render_sub1(void* /*target*/, Il2CppObject* cam_wrapper) {
     record(cam_name_of_wrapper(cam_wrapper) + ":dn.onPreRender");
+    // Direct dn2cpp delegates throw through C++. Both cameras on frame 2 and CamB on frame 3
+    // must contribute to the same report entry without preventing the next camera message.
+    throw 1;
 }
 
 void dn2cpp_post_render_sub1(void* /*target*/, Il2CppObject* cam_wrapper) {
@@ -599,5 +602,8 @@ int main() {
               std::string("CamB:cb.onPreCull,CamB:mb.OnPreCull,CamB:cb.onPreRender"),
               "frame 4 destroying CamB's GameObject in Camera.onPreRender stops remaining dispatch for CamB");
 
+    const auto& errors = managed::exceptions();
+    expect(errors.size() == 1 && errors[0].first_where == "Camera.FireOnPreRender" && errors[0].count == 3,
+           "direct delegate exceptions are counted by callback across cameras and frames");
     return radical::test::summary("camera_events");
 }

@@ -233,7 +233,7 @@ void invoke_canvas_static_event(int slot, const char* method_name, const char* f
         try {
             invoke_dn2cpp_void_delegate(del);
         } catch (...) {
-            RERROR("ui", "exception while invoking Canvas.%s", field_name);
+            managed::record_delegate_exception(phase_name);
         }
     }
     icalls::set_phase(prev_phase);

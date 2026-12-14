@@ -65,7 +65,7 @@ void send_director_event(PlayableDirector* pd, const char* method_name, const ch
             try {
                 invoke_dn2cpp_action1(del, w);
             } catch (...) {
-                RERROR("director", "exception while invoking PlayableDirector.%s", field_name);
+                managed::record_delegate_exception(what.c_str());
             }
         }
     } else if (const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(k, method_name, 0)) {

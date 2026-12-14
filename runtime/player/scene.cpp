@@ -113,7 +113,7 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
                 try {
                     invoke_dn2cpp_action1(del, self);
                 } catch (...) {
-                    RERROR("scene", "exception while invoking AsyncOperation.completed");
+                    managed::record_delegate_exception("AsyncOperation.completed");
                 }
                 managed::store_ref(self, slot, nullptr);
             }
@@ -356,7 +356,7 @@ void fire_scene_loaded_event(int32_t scene_handle, int32_t load_mode) {
                 try {
                     invoke_dn2cpp_scene_cb2(del, scene_handle, load_mode);
                 } catch (...) {
-                    RERROR("scene", "exception while invoking SceneManager.sceneLoaded");
+                    managed::record_delegate_exception("SceneManager.sceneLoaded");
                 }
             }
             return;
@@ -381,7 +381,7 @@ void fire_scene_unloaded_event(int32_t scene_handle) {
                 try {
                     invoke_dn2cpp_scene_cb1(del, scene_handle);
                 } catch (...) {
-                    RERROR("scene", "exception while invoking SceneManager.sceneUnloaded");
+                    managed::record_delegate_exception("SceneManager.sceneUnloaded");
                 }
             }
             return;
@@ -408,7 +408,7 @@ void fire_active_scene_changed_event(int32_t prev_handle, int32_t next_handle) {
                 try {
                     invoke_dn2cpp_scene_cb2(del, prev_handle, next_handle);
                 } catch (...) {
-                    RERROR("scene", "exception while invoking SceneManager.activeSceneChanged");
+                    managed::record_delegate_exception("SceneManager.activeSceneChanged");
                 }
             }
             return;

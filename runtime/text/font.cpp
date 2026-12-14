@@ -546,7 +546,7 @@ void notify_texture_rebuilt(Font* font) {
         try {
             reinterpret_cast<void (*)(void*, Il2CppObject*)>(it->second)(it->first, wrapper);
         } catch (...) {
-            RERROR("text", "exception in a Font.textureRebuilt handler");
+            managed::record_delegate_exception("Font.textureRebuilt");
         }
     }
 }
