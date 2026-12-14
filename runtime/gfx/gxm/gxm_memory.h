@@ -108,12 +108,14 @@ public:
 
     // Whether a shared suballocation (< block_size / 2) of `size` bytes aligned to `align` fits
     // into an existing shared block without allocating a new kernel block.
-    bool can_fit_shared(size_t size, size_t align) const {
+    bool can_fit_shared(size_t size, size_t align, bool include_reserve = true) const {
         size = align_up_size(std::max<size_t>(size, 16), 16);
         if (size >= block_size_ / 2) return false;
         if (limit_ && uint64_t(stats_.used) + uint64_t(size) > uint64_t(limit_)) return false;
         for (const Block* b : blocks_) {
             if (b->own) continue;
+            // alloc() uses the first fit. Until the first ordinary use, this block is empty.
+            if (!include_reserve && b->upload_reserve) return false;
             for (const auto& [off, len] : b->free) {
                 const size_t start = align_up_size(off, align);
                 const size_t pad = start - off;
@@ -129,6 +131,9 @@ public:
         const size_t limit_need = own_only ? align_up_size(size, granule_) : size;
         if (limit_ && uint64_t(stats_.used) + uint64_t(limit_need) > uint64_t(limit_)) return nullptr;
         if (own_only) {
+            // Give back only the unused speculative block before a dedicated allocation.
+            // Otherwise a failed first attempt could return unrelated empty blocks too.
+            drop_upload_reserve();
             Block* b = new_block_with_retry(align_up_size(size, granule_), true);
             if (!b) return nullptr;
             got = b->size;
@@ -208,11 +213,39 @@ public:
     // stalls mid-frame. Requests >= block_size / 2 bypass the shared heap into dedicated blocks.
     // Empty prewarmed blocks stay reclaimable via release_empty_shared(). Returns stats_.reserved.
     size_t prewarm(size_t target_reserved) {
+        // An ordinary prewarm reaching the reserve would itself have opened that block.
+        if (!blocks_.empty() && blocks_.back()->upload_reserve && target_reserved > stats_.reserved - block_size_)
+            blocks_.back()->upload_reserve = false;
         while (stats_.reserved < target_reserved) {
             if (limit_ && uint64_t(stats_.reserved) + uint64_t(block_size_) > uint64_t(limit_)) break;
             if (!new_block(block_size_, false, true)) break;
         }
         return stats_.reserved;
+    }
+
+    // The unused reserve is always last. A new dedicated block releases it, an ordinary
+    // prewarm reaching it adopts it, and the first allocation into it clears the mark.
+    void drop_upload_reserve() {
+        if (!blocks_.empty() && blocks_.back()->upload_reserve) release_block(blocks_.size() - 1);
+    }
+
+    // Move only the last whole shared block into a load. Keep half a block in the kernel,
+    // refuse lists with dedicated allocations or more demand than one extra block could cover,
+    // and never evict to make room. Like prewarm(), an unused block can be returned on pressure.
+    bool reserve_upload_block(uint64_t bytes, size_t largest, size_t kernel_free) {
+        if (!largest || largest > bytes || needs_own_block(largest) || has_empty_shared()) return false;
+        const size_t available = stats_.reserved - stats_.used;
+        if (kernel_free / block_size_ != 1 || available >= block_size_ ||
+            bytes > uint64_t(available) + block_size_) return false;
+        // The list omits dynamic allocations and the heap may be fragmented. Allow at most
+        // one more upload of the largest listed size, capped at 1/16 of a block.
+        const size_t slack = std::min(largest, block_size_ / 16);
+        if (bytes <= available && available - bytes >= slack && can_fit_shared(largest, 16)) return false;
+        const size_t before = stats_.reserved;
+        const size_t target = prewarm_target(before + 1, before, kernel_free, block_size_ / 2, block_size_);
+        if (target == before || prewarm(target) == before) return false;
+        blocks_.back()->upload_reserve = true;
+        return true;
     }
 
     struct BlockInfo {
@@ -255,6 +288,7 @@ private:
         size_t size = 0;
         std::map<size_t, size_t> free;  // offset -> size, coalesced
         bool own = false;               // one allocation's own block
+        bool upload_reserve = false;     // ordinary allocations may take it, optional renames may not
     };
 
     static bool is_empty_shared(const Block& b) {
@@ -270,6 +304,7 @@ private:
             b.free.erase(it);
             if (pad) b.free.emplace(off, pad);
             if (pad + size < len) b.free.emplace(start + size, len - pad - size);
+            b.upload_reserve = false;
             return b.base + start;
         }
         return nullptr;

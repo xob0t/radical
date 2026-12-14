@@ -181,7 +181,13 @@ public:
     void free(uint8_t* p, size_t size) { heap_.free(p, size); }
     size_t release_empty_shared() { return heap_.release_empty_shared(); }
     bool needs_own_block(size_t size) const { return heap_.needs_own_block(size); }
-    bool can_fit_shared(size_t size, size_t align) const { return heap_.can_fit_shared(size, align); }
+    bool can_fit_shared(size_t size, size_t align, bool include_reserve = true) const {
+        return heap_.can_fit_shared(size, align, include_reserve);
+    }
+    void drop_upload_reserve() { heap_.drop_upload_reserve(); }
+    bool reserve_upload_block(uint64_t bytes, size_t largest, size_t kernel_free) {
+        return heap_.reserve_upload_block(bytes, largest, kernel_free);
+    }
     const gxm::HeapStats& stats() const { return heap_.stats(); }
     std::vector<gxm::GxmHeap::BlockInfo> block_infos() const { return heap_.block_infos(); }
     const char* name() const { return heap_.name(); }
@@ -765,6 +771,19 @@ public:
             gxm::prewarm_target(need, st.reserved, fm.kernel_cdram, kPrewarmMinUsableCdramActive, kCdramBlock);
         if (target <= st.reserved) return st.reserved;
         return heaps_[0]->prewarm(target);
+    }
+    void reserve_texture_uploads(uint64_t total_bytes, size_t largest_bytes) override {
+        if (lost_ || !heaps_[0]) return;
+        if (!total_bytes) {
+            heaps_[0]->drop_upload_reserve();
+            return;
+        }
+        if (lpddr_tex_bytes_) return;
+        const gxm::FreeMemory fm = gxm::free_memory();
+        const bool made = heaps_[0]->reserve_upload_block(total_bytes, largest_bytes, fm.kernel_cdram);
+        RLOG("gxm", "upload reserve: %zu KiB listed, %zu KiB largest, %zu KiB heap and %zu KiB kernel free before, "
+             "added %d block", size_t(total_bytes >> 10), largest_bytes >> 10, fm.heap_cdram >> 10, fm.kernel_cdram >> 10,
+             int(made));
     }
     bool can_prewarm_textures(size_t next_bytes = 0, bool speculative_inactive = false) const override {
         if (!heaps_[0]) return false;
@@ -2001,7 +2020,7 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
         const bool target = t->is_color_target || t->is_depth_target || t->tiled || t->levels > 1;
         const size_t align = t->texel_offset ? SCE_GXM_PALETTE_ALIGNMENT : SCE_GXM_TEXTURE_ALIGNMENT;
         if (gxm::may_rename_upload(target, t->mem.size, renamed_frame_bytes_, kRenameFrameBytes,
-                                   heaps_[0]->can_fit_shared(t->mem.size, align))) {
+                                   heaps_[0]->can_fit_shared(t->mem.size, align, /*include_reserve=*/false))) {
             Allocation fresh = alloc(0, t->mem.size, align, false, AllocKind::Texture, false);
             if (fresh) {
                 sceGxmTextureSetData(&t->tex, fresh.ptr + t->texel_offset);
