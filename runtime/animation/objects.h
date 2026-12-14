@@ -68,11 +68,6 @@ public:
             ++version_;
             return *this;
         }
-        OverrideList& operator=(Vec&& v) {
-            vec_ = std::move(v);
-            ++version_;
-            return *this;
-        }
         OverrideList& operator=(const OverrideList& o) {
             if (this != &o) {
                 vec_ = o.vec_;

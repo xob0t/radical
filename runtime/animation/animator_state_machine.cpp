@@ -354,9 +354,21 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
         if (e.state == state_idx && e.controller == ctrl && e.base_controller == ctrl->base_controller &&
             e.override_version == ov_ver && e.asset_epoch == asset_epoch &&
             (!e.is_blend_tree || e.param_version == rt.param_version)) {
-            if (e.is_blend_tree || e.single_clip_index == 0xffffffffu ||
-                ((e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr) ==
-                 e.single_base_raw_clip)) {
+            bool clips_match = true;
+            if (e.is_blend_tree) {
+                for (const auto& [cidx, raw] : e.bt_raw_clips) {
+                    const AnimationClip* cur = cidx < owner->clips.size() ? owner->clips[cidx] : nullptr;
+                    if (cur != raw) {
+                        clips_match = false;
+                        break;
+                    }
+                }
+            } else if (e.single_clip_index != 0xffffffffu) {
+                const AnimationClip* cur =
+                    e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr;
+                if (cur != e.single_base_raw_clip) clips_match = false;
+            }
+            if (clips_match) {
                 if (loop) *loop = e.clip_loop;
                 return e.length;
             }
@@ -380,6 +392,7 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
         e.length = len;
         e.clip_loop = clip_loop;
         e.is_blend_tree = is_bt;
+        e.bt_raw_clips.clear();
         if (!is_bt && t && !t->nodes.empty()) {
             e.single_clip_index = t->nodes[0].clip_index;
             e.single_base_raw_clip =
@@ -387,6 +400,15 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
         } else {
             e.single_clip_index = 0xffffffffu;
             e.single_base_raw_clip = nullptr;
+            if (is_bt && t) {
+                for (const auto& node : t->nodes) {
+                    if (node.children.empty()) {
+                        const AnimationClip* raw =
+                            node.clip_index < owner->clips.size() ? owner->clips[node.clip_index] : nullptr;
+                        e.bt_raw_clips.push_back({node.clip_index, raw});
+                    }
+                }
+            }
         }
         if (loop) *loop = clip_loop;
         return len;

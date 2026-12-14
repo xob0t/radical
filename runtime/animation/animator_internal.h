@@ -372,6 +372,7 @@ struct AnimatorRuntime {
         const RuntimeAnimatorController* base_controller = nullptr;
         const AnimationClip* single_base_raw_clip = nullptr;
         uint32_t single_clip_index = 0xffffffffu;
+        std::vector<std::pair<uint32_t, const AnimationClip*>> bt_raw_clips;
         uint64_t override_version = 0;
         uint64_t asset_epoch = 0;
         uint64_t param_version = 0;

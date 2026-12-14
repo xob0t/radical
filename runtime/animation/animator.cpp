@@ -885,6 +885,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                     const Quaternion q = euler_to_quat(vals[b.first_curve], vals[b.first_curve + 1],
                                                                        vals[b.first_curve + 2]);
                                     sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
+                                    normalize_quat(sb.out);
                                 } else {
                                     sb.out[0] = vals[b.first_curve];
                                     if (b.curves == 3) {
@@ -989,6 +990,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             const Quaternion q = euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
                                                                values[b.first_curve + 2]);
                             v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
+                            normalize_quat(v);
                         } else {
                             for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
                             if (s.kind == Kind::Rotation) normalize_quat(v);
@@ -1405,8 +1407,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 // Non-pure registered getters/setters may invoke arbitrary callbacks even when the value compares equal.
                 if (kind == Kind::Registered && (!prop || !prop->pure)) {
                     write_ran_scripts = true;
+                    ran_scripts = true;
                     clean_domains = 0;
                     rt->written_valid = false;
+                    if (!still_ours()) return true;
                     flush_epoch = graveyard_flush_epoch();
                     last_wrap_obj = nullptr;
                     last_wrap = nullptr;
@@ -1414,15 +1418,12 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (changed) {
                     if (kind == Kind::ManagedValue || kind == Kind::ManagedObject) applied_scripts.push_back(target);
                     // Active, BehaviourEnabled, RendererEnabled (OnBecameInvisible), and non-pure Registered writes
-                    // may invoke scripts that mutate scene properties written earlier in this pass.
+                    // may invoke scripts that mutate scene properties or retire animation assets mid-pass.
                     if (slot_may_run_scripts(kind, prop) || kind == Kind::RendererEnabled) {
                         write_ran_scripts = true;
+                        ran_scripts = true;
                         clean_domains = 0;
                         rt->written_valid = false;
-                    }
-                    // Only Active/BehaviourEnabled/non-pure Registered writes can run scripts (OnEnable, OnDisable).
-                    if (slot_may_run_scripts(kind, prop)) {
-                        ran_scripts = true;
                         if (!still_ours()) return true;
                         flush_epoch = graveyard_flush_epoch();
                         last_wrap_obj = nullptr;

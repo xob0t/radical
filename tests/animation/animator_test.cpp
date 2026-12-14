@@ -38,6 +38,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #endif
 
 #include "animation/animation.h"
+#include "render/visibility.h"
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "animation/timeline.h"
@@ -4926,6 +4927,187 @@ int main() {
             retire_object(sp_ctrl);
             retire_object(c_sp);
             retire_object(sp0);
+            flush_graveyard();
+        }
+
+        // 32g. Regressions: BlendTree clip replacement invalidates LayerLengthCache; synchronous OnBecameInvisible
+        //      from RendererEnabled refreshes asset_epoch for later Animators in the same update pass; and Euler
+        //      rotations match bit-for-bit between zero-weight single-clip fast paths and general blending.
+        {
+            // (1) BlendTree clip replacement in controller->clips after retire + cache warm (24f BlendTree variant).
+            auto d_empty = std::make_shared<anim::ClipData>();
+            auto* bt_c1 = make_clip("bt32g-1s", 1.0f, false, d_empty);
+            auto* bt_c3 = make_clip("bt32g-3s", 3.0f, true, d_empty);
+
+            anim::BlendTree bt;
+            anim::BlendNode root_n;
+            root_n.type = 0;  // 1D
+            root_n.param_x = h("Blend");
+            root_n.children = {1, 2};
+            root_n.thresholds = {0.0f, 1.0f};
+            anim::BlendNode leaf0;
+            leaf0.clip_index = 0;
+            anim::BlendNode leaf1;
+            leaf1.clip_index = 1;
+            bt.nodes = {root_n, leaf0, leaf1};
+
+            anim::State st_bt;
+            st_bt.name_hash = st_bt.path_hash = st_bt.full_path_hash = h("Blend");
+            st_bt.speed = 1.0f;
+            st_bt.blend_tree_index = {0};
+            st_bt.blend_trees = {bt};
+            anim::StateMachine sm_bt;
+            sm_bt.states = {st_bt};
+            auto p_blend = param("Blend", anim::kParamFloat);
+            p_blend.default_float = 0.5f;
+            auto* bt_ctrl = make_ctrl({bt_c1, bt_c3}, {p_blend}, {sm_bt}, {anim::Layer{}});
+            finalize_ctrl(bt_ctrl);
+
+            auto* r_bt = make_go("root32g-bt", nullptr);
+            auto* a_bt = new Animator();
+            a_bt->controller = bt_ctrl;
+            r_bt->add_component(a_bt);
+            a_bt->ensure_initialized();
+
+            anim::StateInfo si{};
+            expect(anim::state_info(a_bt, 0, false, &si) && near(si.length, 2.0f) && si.loop == 1,
+                   "32g: equal-weight BlendTree starts at length 2.0s, loop=1");
+
+            retire_object(bt_c3);
+            flush_graveyard();
+            expect(bt_ctrl->clips[1] == nullptr, "32g: retiring second BlendTree clip clears controller slot");
+            expect(anim::state_info(a_bt, 0, false, &si) && near(si.length, 1.0f) && si.loop == 0,
+                   "32g: state_info caches remaining 1.0s non-looping clip after retire");
+
+            auto* bt_c5 = make_clip("bt32g-5s", 5.0f, true, d_empty);
+            bt_ctrl->clips[1] = bt_c5;  // repopulate empty slot without changing parameters or retiring anything
+            expect(anim::state_info(a_bt, 0, false, &si) && near(si.length, 3.0f) && si.loop == 1,
+                   "32g: repopulating BlendTree clip slot immediately updates cached length to 3.0s and loop=1");
+
+            // (2) Synchronous OnBecameInvisible callback from Animator A's RendererEnabled write retiring Animator B's
+            //     clip in the same anim::update() pass must refresh asset_epoch before Animator B evaluates.
+            auto* bt_b1 = make_clip("bt32g-b1", 1.0f, false, d_empty);
+            auto* bt_b3 = make_clip("bt32g-b3", 3.0f, false, d_empty);
+            auto* ctrl_b = make_ctrl({bt_b1, bt_b3}, {p_blend}, {sm_bt}, {anim::Layer{}});
+            finalize_ctrl(ctrl_b);
+
+            auto d_vis = std::make_shared<anim::ClipData>();
+            auto b_en = prop_binding("", 212, "m_Enabled");
+            b_en.custom_type = 0;
+            d_vis->bindings = {b_en};
+            d_vis->constants = {0.0f};  // disables SpriteRenderer
+            auto* c_vis = make_clip("vis32g-off", 1.0f, true, d_vis);
+            anim::StateMachine sm_vis;
+            sm_vis.states = {state("Off", 0)};
+            auto* ctrl_a = make_ctrl({c_vis}, {}, {sm_vis}, {anim::Layer{}});
+            finalize_ctrl(ctrl_a);
+
+            // Create A before B so A evaluates first in creation order during anim::update().
+            auto* go_a = make_go("root32g-a", nullptr);
+            auto* sr_a = new render::SpriteRenderer();
+            sr_a->enabled = true;
+            go_a->add_component(sr_a);
+            auto* anim_a = new Animator();
+            anim_a->controller = ctrl_a;
+            go_a->add_component(anim_a);
+            anim_a->ensure_initialized();
+
+            auto* go_b = make_go("root32g-b", nullptr);
+            auto* anim_b = new Animator();
+            anim_b->controller = ctrl_b;
+            go_b->add_component(anim_b);
+            anim_b->ensure_initialized();
+
+            // Warm Animator B's LayerLengthCache at 2.0s (equal weight of 1s and 3s) without stepping A yet.
+            expect(anim::state_info(anim_b, 0, false, &si) && near(si.length, 2.0f),
+                   "32g: Animator B warmed at 2.0s before update pass");
+
+            // Mark sr_a visible and hook OnBecameInvisible to retire bt_b3 synchronously.
+            static AnimationClip* g_clip_to_retire = nullptr;
+            static int g_invis_fired = 0;
+            g_clip_to_retire = bt_b3;
+            g_invis_fired = 0;
+            render::visibility_track_became_messages();
+            sr_a->seen_frame = render::detail::g_visibility.frame;
+            render::detail::visibility_entered(sr_a);
+            render::visibility_after_cull();
+            render::set_visibility_message_hook([](GameObject*, render::VisibilityMessage msg) {
+                if (msg == render::VisibilityMessage::BecameInvisible && g_clip_to_retire) {
+                    ++g_invis_fired;
+                    retire_object(g_clip_to_retire);
+                    g_clip_to_retire = nullptr;
+                }
+            });
+            anim::update(0.5f, 1.0f, 0.5f);
+            render::set_visibility_message_hook(nullptr);
+            // If B refreshed asset_epoch, dt=0.5f over remaining 1.0s clip advances normalized_time to 0.50 (not 0.25!).
+            expect(g_invis_fired == 1 && anim::state_info(anim_b, 0, false, &si) && near(si.length, 1.0f) &&
+                       near(si.normalized_time, 0.5f),
+                   "32g: synchronous OnBecameInvisible clip retirement refreshes asset_epoch for later Animator B");
+
+            // (3) Constant Euler (0, 0, 90) on base layer + color-only upper layer: bit-identical quat across weight 0/1.
+            auto d_euler = std::make_shared<anim::ClipData>();
+            anim::Binding b_eul;
+            b_eul.path = 0;
+            b_eul.attribute = anim::kTransformEuler;
+            b_eul.type_id = 4;
+            b_eul.curves = 3;
+            d_euler->bindings = {b_eul};
+            d_euler->constants = {0.0f, 0.0f, 90.0f};
+            auto* c_euler = make_clip("euler32g-90", 1.0f, true, d_euler);
+
+            auto d_col = std::make_shared<anim::ClipData>();
+            d_col->bindings = {prop_binding("", 212, "m_Color.r")};
+            d_col->constants = {0.25f};
+            auto* c_col = make_clip("col32g", 1.0f, true, d_col);
+
+            anim::StateMachine sm_e0, sm_e1;
+            sm_e0.states = {state("Rot", 0)};
+            sm_e1.states = {state("Tint", 1)};
+            anim::Layer l_e0, l_e1;
+            l_e0.state_machine = 0;
+            l_e1.state_machine = 1;
+            l_e1.default_weight = 0.0f;
+            auto* ctrl_e = make_ctrl({c_euler, c_col}, {}, {sm_e0, sm_e1}, {l_e0, l_e1});
+            finalize_ctrl(ctrl_e);
+
+            auto* go_e = make_go("root32g-euler", nullptr);
+            auto* sr_e = new render::SpriteRenderer();
+            go_e->add_component(sr_e);
+            auto* anim_e = new Animator();
+            anim_e->controller = ctrl_e;
+            go_e->add_component(anim_e);
+            anim_e->ensure_initialized();
+
+            anim::set_layer_weight(anim_e, 1, 0.0f);
+            anim::update_one(anim_e, 0.1f);
+            const Quaternion q_w0 = go_e->transform()->local_rotation;
+            anim::set_layer_weight(anim_e, 1, 1.0f);
+            anim::update_one(anim_e, 0.1f);
+            const Quaternion q_w1 = go_e->transform()->local_rotation;
+            expect(std::memcmp(&q_w0, &q_w1, sizeof(Quaternion)) == 0,
+                   "32g: Euler (0,0,90) quaternion is bit-identical between zero-weight fast path and general blending");
+
+            retire_object(anim_e);
+            retire_object(sr_e);
+            retire_object(go_e);
+            retire_object(ctrl_e);
+            retire_object(c_col);
+            retire_object(c_euler);
+            retire_object(anim_b);
+            retire_object(go_b);
+            retire_object(ctrl_b);
+            retire_object(bt_b1);
+            retire_object(anim_a);
+            retire_object(sr_a);
+            retire_object(go_a);
+            retire_object(ctrl_a);
+            retire_object(c_vis);
+            retire_object(a_bt);
+            retire_object(r_bt);
+            retire_object(bt_ctrl);
+            retire_object(bt_c5);
+            retire_object(bt_c1);
             flush_graveyard();
         }
     }
