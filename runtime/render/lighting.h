@@ -163,6 +163,8 @@ enum class OnePassLightMode : uint8_t {
 
 // The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
 const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::Off);
+// Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
+uint64_t sprite_bounds_cache_hits_for_test();
 
 // A Light or the RenderSettings changed in a way the frame's light list must see at once (scripts' setters).
 void note_light_changed();
@@ -220,6 +222,17 @@ struct SpriteLightGrid {
     std::vector<uint8_t> bytes;
     bool compute(const SpriteSpotPlane&, const Matrix4&, const gfx::Viewport&, const ObjectLights&, int spacing);
 };
+
+// Conservative inclusive integer cell bounds [col0..col1] x [row0..row1] for one point or spot light
+// on a w x h grid whose cell (k, j) sits at world position origin + du * k + dv * j.
+// Returns false when no grid cell can receive non-zero illumination (col0 > col1 || row0 > row1).
+// Falls back conservatively to [0..w-1] x [0..h-1] for degenerate/zero-length basis or non-finite inputs.
+struct LightGridBounds {
+    int col0 = 0, col1 = -1;
+    int row0 = 0, row1 = -1;
+};
+bool light_grid_cell_bounds(const Vector3& origin, const Vector3& du, const Vector3& dv, int w, int h,
+                            const float world_to_light[16], bool spot, LightGridBounds& out);
 // Full keeps the original pass. Empty means no RGB contribution (the pass can still contribute alpha).
 // When alpha needs replay, wider clips require a dedicated, ready-to-draw alpha program.
 struct SpriteSpotScissor {

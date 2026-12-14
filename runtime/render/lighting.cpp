@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstring>
 #include <strings.h>
+#include <type_traits>
 
 #include "assets/assets.h"
 #include "assets/settings.h"
@@ -19,6 +20,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/scene_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "serialize/asset_db.h"
@@ -37,6 +39,44 @@ std::vector<RenderSettings*>& g_render_settings = *new std::vector<RenderSetting
 uint64_t g_lights_generation = 1;              // bumped when a light is made or destroyed
 
 const LightTarget* g_target = nullptr;
+const detail::SpriteBoundsCacheContext* g_sprite_bounds_ctx = nullptr;
+uint64_t g_sprite_bounds_cache_hits = 0;
+
+bool try_cached_sprite_world_bounds(const SpriteRenderer* sr, Vector3& center, Vector3& extents) {
+    const detail::SpriteBoundsCacheContext* ctx = g_sprite_bounds_ctx;
+    if (!ctx || !ctx->tcache || !sr || sr->has_custom_bounds) return false;
+    const Sprite* sp = sr->sprite;
+    const GameObject* go = sr->game_object;
+    if (!sp || !go) return false;
+    if (transform_change_generation() != ctx->tgen || ui_transform_change_generation() != ctx->ui_tgen) return false;
+    const SpriteRenderer::CullCache& cc = sr->cull_cache;
+    const uint64_t gy_epoch = graveyard_flush_epoch();
+    const uint64_t sb_epoch = detail::g_sprite_bounds_epoch.load(std::memory_order_relaxed);
+    const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
+    const Transform* t = nullptr;
+    if (fast_epoch && cc.transform && cc.transform->game_object == go) {
+        t = cc.transform;
+    } else {
+        t = go->transform();
+        if (!t || cc.transform != t || cc.transform_creation != t->creation) return false;
+    }
+    const uint32_t slot = ctx->tcache->lookup_slot(t);
+    if (slot == detail::TransformWorldCache::kInvalid) return false;
+    const auto& he = ctx->tcache->hot[slot];
+    if (he.checked_stamp != ctx->tcache->pass_stamp || he.world_ver != cc.world_ver) return false;
+    if (cc.sprite != sp) return false;
+    const bool sprite_ok =
+        (fast_epoch && cc.sprite_bounds_epoch == sb_epoch) ||
+        (!sp->is_destroyed() && cc.sprite_creation == sp->creation && cc.sprite_bounds_ver == sp->bounds_ver);
+    if (!sprite_ok) return false;
+    const uint8_t flip_bits = uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u));
+    if (cc.draw_mode != sr->draw_mode || cc.flip_bits != flip_bits) return false;
+    if (sr->draw_mode != 0 && (cc.cached_size.x != sr->size.x || cc.cached_size.y != sr->size.y)) return false;
+    center = cc.wc;
+    extents = cc.we;
+    ++g_sprite_bounds_cache_hits;
+    return true;
+}
 
 uint64_t next_block_version() {
     // Disjoint from the renderer's constant-buffer versions: these only key the light patches of a draw plan.
@@ -781,21 +821,204 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     return true;
 }
 
+bool light_grid_cell_bounds(const Vector3& origin, const Vector3& du, const Vector3& dv, int w, int h,
+                            const float m[16], bool spot, LightGridBounds& out) {
+    out = {1, 0, 1, 0};
+    if (w <= 0 || h <= 0) return false;
+    auto full = [&]() {
+        out = {0, w - 1, 0, h - 1};
+        return true;
+    };
+    if (!m) return full();
+    auto finite3 = [](const Vector3& v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    if (!finite3(origin) || !finite3(du) || !finite3(dv)) return full();
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 3; ++row) {
+            if (!std::isfinite(m[col * 4 + row])) return full();
+        }
+    }
+
+    struct D3 {
+        double x, y, z;
+    };
+    auto dot3 = [](D3 p, D3 q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
+    auto xform_pt = [&](const Vector3& p) -> D3 {
+        return {
+            double(m[0]) * p.x + double(m[4]) * p.y + double(m[8]) * p.z + double(m[12]),
+            double(m[1]) * p.x + double(m[5]) * p.y + double(m[9]) * p.z + double(m[13]),
+            double(m[2]) * p.x + double(m[6]) * p.y + double(m[10]) * p.z + double(m[14]),
+        };
+    };
+    auto xform_vec = [&](const Vector3& v) -> D3 {
+        return {
+            double(m[0]) * v.x + double(m[4]) * v.y + double(m[8]) * v.z,
+            double(m[1]) * v.x + double(m[5]) * v.y + double(m[9]) * v.z,
+            double(m[2]) * v.x + double(m[6]) * v.y + double(m[10]) * v.z,
+        };
+    };
+
+    const D3 c = xform_pt(origin);
+    const D3 a = xform_vec(du);
+    const D3 b = xform_vec(dv);
+
+    // Conservative upper bound on float-vs-double light-space coordinate error across all grid cells.
+    const double wm1 = double(w - 1);
+    const double hm1 = double(h - 1);
+    const double max_x = std::fabs(double(origin.x)) + std::fabs(double(du.x)) * wm1 + std::fabs(double(dv.x)) * hm1;
+    const double max_y = std::fabs(double(origin.y)) + std::fabs(double(du.y)) * wm1 + std::fabs(double(dv.y)) * hm1;
+    const double max_z = std::fabs(double(origin.z)) + std::fabs(double(du.z)) * wm1 + std::fabs(double(dv.z)) * hm1;
+    double max_mag = 0.0;
+    for (int row = 0; row < 3; ++row) {
+        const double mag = std::fabs(double(m[0 + row])) * max_x + std::fabs(double(m[4 + row])) * max_y +
+                           std::fabs(double(m[8 + row])) * max_z + std::fabs(double(m[12 + row]));
+        if (mag > max_mag) max_mag = mag;
+    }
+    const double err_l = 1e-5 * max_mag + 1e-4;
+    if (!std::isfinite(err_l)) return full();
+    const double r_bound = 1.0 + err_l;
+    const double r2_bound = r_bound * r_bound;
+    if (!std::isfinite(r2_bound)) return full();
+
+    double u0 = 0.0, u1 = wm1;
+    double v0 = 0.0, v1 = hm1;
+    double pad_u = 1e-4, pad_v = 1e-4;
+
+    // Solve |c + a*u + b*v|^2 < r_bound^2 analytically for the tightest axis-aligned box in grid coords.
+    if (w == 1 && h == 1) {
+        if (!(dot3(c, c) < r2_bound)) return false;
+    } else if (w == 1) {
+        const double B = dot3(b, b);
+        const double E = dot3(b, c);
+        if (!(B > 1e-24) || !std::isfinite(B) || !std::isfinite(E)) return full();
+        const double vc = -E / B;
+        const D3 lc{c.x + b.x * vc, c.y + b.y * vc, c.z + b.z * vc};
+        const double rem = r2_bound - dot3(lc, lc);
+        if (!(rem > 0.0)) return false;
+        const double hv = std::sqrt(rem / B);
+        if (!std::isfinite(vc) || !std::isfinite(hv)) return full();
+        pad_v = std::max(1e-4, 1e-12 * (std::fabs(vc) + hv));
+        v0 = std::max(0.0, vc - hv - pad_v);
+        v1 = std::min(hm1, vc + hv + pad_v);
+        if (v0 > v1) return false;
+    } else if (h == 1) {
+        const double A = dot3(a, a);
+        const double D = dot3(a, c);
+        if (!(A > 1e-24) || !std::isfinite(A) || !std::isfinite(D)) return full();
+        const double uc = -D / A;
+        const D3 lc{c.x + a.x * uc, c.y + a.y * uc, c.z + a.z * uc};
+        const double rem = r2_bound - dot3(lc, lc);
+        if (!(rem > 0.0)) return false;
+        const double hu = std::sqrt(rem / A);
+        if (!std::isfinite(uc) || !std::isfinite(hu)) return full();
+        pad_u = std::max(1e-4, 1e-12 * (std::fabs(uc) + hu));
+        u0 = std::max(0.0, uc - hu - pad_u);
+        u1 = std::min(wm1, uc + hu + pad_u);
+        if (u0 > u1) return false;
+    } else {
+        const double A = dot3(a, a);
+        const double B = dot3(b, b);
+        const double C = dot3(a, b);
+        const double D = dot3(a, c);
+        const double E = dot3(b, c);
+        const double det = A * B - C * C;
+        if (!(A > 1e-24) || !(B > 1e-24) || !(det > 1e-6 * A * B) || !(det > 1e-24) ||
+            !std::isfinite(det) || !std::isfinite(D) || !std::isfinite(E))
+            return full();
+        const double uc = (C * E - B * D) / det;
+        const double vc = (C * D - A * E) / det;
+        if (!std::isfinite(uc) || !std::isfinite(vc)) return full();
+        const D3 lc{c.x + a.x * uc + b.x * vc, c.y + a.y * uc + b.y * vc, c.z + a.z * uc + b.z * vc};
+        const double mag = std::fabs(c.x) + std::fabs(c.y) + std::fabs(c.z) +
+                           (std::fabs(a.x) + std::fabs(a.y) + std::fabs(a.z)) * std::fabs(uc) +
+                           (std::fabs(b.x) + std::fabs(b.y) + std::fabs(b.z)) * std::fabs(vc);
+        const double dist_lc = std::max(0.0, std::sqrt(dot3(lc, lc)) - 1e-9 * mag);
+        const double rem = r2_bound - dist_lc * dist_lc;
+        if (!(rem > 0.0)) return false;
+        const double hu = std::sqrt(rem * B / det);
+        const double hv = std::sqrt(rem * A / det);
+        if (!std::isfinite(hu) || !std::isfinite(hv)) return full();
+        pad_u = std::max(1e-4, 1e-12 * (std::fabs(uc) + hu));
+        pad_v = std::max(1e-4, 1e-12 * (std::fabs(vc) + hv));
+        u0 = std::max(0.0, uc - hu - pad_u);
+        u1 = std::min(wm1, uc + hu + pad_u);
+        v0 = std::max(0.0, vc - hv - pad_v);
+        v1 = std::min(hm1, vc + hv + pad_v);
+        if (u0 > u1 || v0 > v1) return false;
+    }
+
+    if (spot) {
+        // Active spot cells satisfy lz > 0 and 4*(lx^2 + ly^2) < lz^2, which implies
+        // lz + 2*(nx*lx + ny*ly) > 0 for every unit 2D normal (nx, ny).
+        auto clip_halfspace = [&](double k0, double ku, double kv) -> bool {
+            if (!std::isfinite(k0) || !std::isfinite(ku) || !std::isfinite(kv)) return true;
+            const double ku_best = k0 + kv * (kv > 0.0 ? v1 : v0);
+            if (ku > 0.0) {
+                u0 = std::max(u0, -ku_best / ku);
+            } else if (ku < 0.0) {
+                u1 = std::min(u1, -ku_best / ku);
+            } else if (ku_best < 0.0) {
+                return false;
+            }
+            if (u0 > u1) return false;
+            const double kv_best = k0 + ku * (ku > 0.0 ? u1 : u0);
+            if (kv > 0.0) {
+                v0 = std::max(v0, -kv_best / kv);
+            } else if (kv < 0.0) {
+                v1 = std::min(v1, -kv_best / kv);
+            } else if (kv_best < 0.0) {
+                return false;
+            }
+            return v0 <= v1;
+        };
+        const double spot_slack = 4.0 * err_l;
+        static constexpr double kInvSqrt2D = 0.70710678118654752440;
+        static constexpr double kNormals[8][2] = {
+            {1.0, 0.0},           {-1.0, 0.0},          {0.0, 1.0},           {0.0, -1.0},
+            {kInvSqrt2D, kInvSqrt2D},  {-kInvSqrt2D, kInvSqrt2D},
+            {kInvSqrt2D, -kInvSqrt2D}, {-kInvSqrt2D, -kInvSqrt2D},
+        };
+        for (int pass = 0; pass < 2; ++pass) {
+            if (!clip_halfspace(c.z + err_l, a.z, b.z)) return false;
+            for (const auto& n : kNormals) {
+                const double k0 = c.z + 2.0 * (n[0] * c.x + n[1] * c.y) + spot_slack;
+                const double ku = a.z + 2.0 * (n[0] * a.x + n[1] * a.y);
+                const double kv = b.z + 2.0 * (n[0] * b.x + n[1] * b.y);
+                if (!clip_halfspace(k0, ku, kv)) return false;
+            }
+        }
+    }
+
+    const int col0 = std::max(0, int(std::ceil(u0 - 1e-4)));
+    const int col1 = std::min(w - 1, int(std::floor(u1 + 1e-4)));
+    const int row0 = std::max(0, int(std::ceil(v0 - 1e-4)));
+    const int row1 = std::min(h - 1, int(std::floor(v1 + 1e-4)));
+    if (col0 > col1 || row0 > row1) return false;
+    out = {col0, col1, row0, row1};
+    return true;
+}
+
 #if defined(__vita__) && defined(__ARM_NEON)
 namespace grid_neon {
 
-// Copy only the inputs needed by the inner loop. This keeps the row traversal contiguous
-// even when light blocks come from different materials or have large uniform payloads.
+// Copy only the active lights and their clamped grid bounds. Keeping each light's clamped
+// [j0..j1] x [k0..k1_end) lets the inner 4-wide NEON loop run completely branchless with
+// zero NEON-to-ARM (vget_lane_u32) pipeline stalls.
 struct Light {
     int spot;
+    int j0, j1;      // inclusive row bounds [j0..j1]
+    int k0, k1_end;  // 4-aligned column chunk bounds [k0, k1_end)
+    float dz;
     float pos[3], m[16], color[3];
 };
 
 struct Inputs {
-    int x, y, w, h, step;
-    int vx, vy, vw, vh;
+    int w, h;
     int n;
-    float z, sx, sy, tx, ty;
+    float z;
+    alignas(16) float xs[64];
+    float ys[36];
     Light lights[32];
 };
 
@@ -820,66 +1043,101 @@ static inline F inverse_sqrt(F v) {
 __attribute__((noinline, noclone, optimize("O3"))) static void run(const Inputs& a, uint8_t* out) {
     const int w = a.w, h = a.h;
     const float z = a.z;
-    alignas(16) float xs[64];
-    for (int i = 0; i < ((w + 3) & ~3); ++i)
-        xs[i] = ((a.x + i * a.step - a.vx) * 2.f / a.vw - 1 - a.tx) / a.sx;
+    const uint32x4_t black = vdupq_n_u32(0xff000000u);
+    const F v_zero = splat(0.f), v_one = splat(1.f), v_half = splat(.5f), v_255 = splat(255.f);
+    const F v_eps8 = splat(1e-8f), v_eps12 = splat(1e-12f), v_three = splat(3.f);
     for (int j = 0; j < h; ++j) {
-        const float py = (1 - (a.y + j * a.step - a.vy) * 2.f / a.vh - a.ty) / a.sy;
+        const float py = a.ys[j];
         alignas(16) F row[16][3];
-        for (int k = 0; k < w; k += 4)
-            for (int q = 0; q < 3; ++q) row[k / 4][q] = splat(0);
+        bool touched = false;
+
+        auto accum = [&](const Light& l, auto is_spot) {
+            constexpr bool Spot = decltype(is_spot)::value;
+            const float dz = l.dz;
+            const float dy = py - l.pos[1];
+            const float* m = l.m;
+            const F v_bx = splat(m[4] * py + m[8] * z + m[12]);
+            const F v_by = splat(m[5] * py + m[9] * z + m[13]);
+            const F v_bz = splat(m[6] * py + m[10] * z + m[14]);
+            const F v_lx0 = splat(l.pos[0]);
+            const F v_dy2_dz2 = splat(dy * dy + dz * dz);
+            const float m0 = m[0], m1 = m[1], m2 = m[2];
+            const float cr = l.color[0], cg = l.color[1], cb = l.color[2];
+            for (int k = l.k0; k < l.k1_end; k += 4) {
+                const F px = vld1q_f32(a.xs + k);
+                const F lx = vmlaq_n_f32(v_bx, px, m0);
+                const F ly = vmlaq_n_f32(v_by, px, m1);
+                const F lz = vmlaq_n_f32(v_bz, px, m2);
+                const F xy = vmlaq_f32(vmulq_f32(lx, lx), ly, ly);
+                const F zz = vmulq_f32(lz, lz);
+                const F d2 = vaddq_f32(xy, zz);
+                uint32x4_t valid = vcltq_f32(d2, v_one);
+                F xy4;
+                if constexpr (Spot) {
+                    xy4 = vmulq_n_f32(xy, 4.f);
+                    valid = vandq_u32(valid, vcgtq_f32(lz, v_zero));
+                    valid = vandq_u32(valid, vcltq_f32(xy4, zz));
+                }
+
+                const F fade = vminq_f32(v_one, vmulq_n_f32(vsubq_f32(v_one, d2), 2.7777778f));
+                F f = vmulq_f32(fade, reciprocal(vmlaq_n_f32(v_one, d2, 25.f)));
+                if constexpr (Spot) {
+                    const F radius = vmulq_f32(xy4, reciprocal(vmaxq_f32(v_eps8, zz)));
+                    const F u = vminq_f32(v_one, vmulq_n_f32(vsubq_f32(v_one, radius), 1.33333333f));
+                    f = vmulq_f32(f, vmulq_f32(vmulq_f32(u, u), vmlsq_n_f32(v_three, u, 2.f)));
+                }
+                const F dx = vsubq_f32(px, v_lx0);
+                const F length2 = vmlaq_f32(v_dy2_dz2, dx, dx);
+                f = vmulq_f32(f, vmulq_n_f32(inverse_sqrt(vmaxq_f32(v_eps12, length2)), dz));
+                F* dst = row[k >> 2];
+                dst[0] = vbslq_f32(valid, vmlaq_n_f32(dst[0], f, cr), dst[0]);
+                dst[1] = vbslq_f32(valid, vmlaq_n_f32(dst[1], f, cg), dst[1]);
+                dst[2] = vbslq_f32(valid, vmlaq_n_f32(dst[2], f, cb), dst[2]);
+            }
+        };
 
         for (int i = 0; i < a.n; ++i) {
             const auto& l = a.lights[i];
-            const float dz = z - l.pos[2];
-            if (!(dz > 0)) continue;
-            const float dy = py - l.pos[1], *m = l.m;
-            const float bx = m[4] * py + m[8] * z + m[12];
-            const float by = m[5] * py + m[9] * z + m[13];
-            const float bz = m[6] * py + m[10] * z + m[14];
-            for (int k = 0; k < w; k += 4) {
-                const F px = vld1q_f32(xs + k);
-                const F lz = vmlaq_n_f32(splat(bz), px, m[2]);
-                const F lx = vmlaq_n_f32(splat(bx), px, m[0]);
-                const F ly = vmlaq_n_f32(splat(by), px, m[1]);
-                const F xy = vmlaq_f32(vmulq_f32(lx, lx), ly, ly);
-                const F zz = vmulq_f32(lz, lz), d2 = vaddq_f32(xy, zz);
-                uint32x4_t valid = vcltq_f32(d2, splat(1));
-                if (l.spot) valid = valid & vcgtq_f32(lz, splat(0)) & vcltq_f32(vmulq_n_f32(xy, 4), zz);
-                const auto any = vpmax_u32(vget_low_u32(valid), vget_high_u32(valid));
-                if (!vget_lane_u32(any, 0) && !vget_lane_u32(any, 1)) continue;
-
-                const F fade = vminq_f32(splat(1), vmulq_n_f32(vsubq_f32(splat(1), d2), 2.7777778f));
-                F f = vmulq_f32(fade, reciprocal(vmlaq_n_f32(splat(1), d2, 25)));
-                if (l.spot) {
-                    const F radius = vmulq_f32(vmulq_n_f32(xy, 4), reciprocal(vmaxq_f32(splat(1e-8f), zz)));
-                    const F u = vminq_f32(splat(1), vmulq_n_f32(vsubq_f32(splat(1), radius), 1.33333333f));
-                    f = vmulq_f32(f, vmulq_f32(vmulq_f32(u, u), vmlsq_n_f32(splat(3), u, 2)));
+            if (j < l.j0 || j > l.j1) continue;
+            if (!touched) {
+                touched = true;
+                for (int k = 0; k < w; k += 4) {
+                    row[k >> 2][0] = v_zero;
+                    row[k >> 2][1] = v_zero;
+                    row[k >> 2][2] = v_zero;
                 }
-                const F dx = vsubq_f32(px, splat(l.pos[0]));
-                const F length2 = vaddq_f32(vmlaq_f32(splat(dy * dy), dx, dx), splat(dz * dz));
-                f = vmulq_f32(f, vmulq_n_f32(inverse_sqrt(vmaxq_f32(splat(1e-12f), length2)), dz));
-                f = vbslq_f32(valid, f, splat(0));
-                for (int q = 0; q < 3; ++q) row[k / 4][q] = vmlaq_n_f32(row[k / 4][q], f, l.color[q]);
             }
+            if (l.spot) accum(l, std::true_type{});
+            else accum(l, std::false_type{});
+        }
+
+        if (!touched) {
+            for (int k = 0; k < w; k += 4) {
+                if (k + 4 <= w) {
+                    vst1q_u8(out + 4 * k, vreinterpretq_u8_u32(black));
+                } else {
+                    static constexpr uint32_t kBlackTail[4] = {0xff000000u, 0xff000000u, 0xff000000u, 0xff000000u};
+                    std::memcpy(out + 4 * k, kBlackTail, size_t(w - k) * 4);
+                }
+            }
+            out += 4 * w;
+            continue;
         }
 
         // Each lane is one little-endian RGBA texel. Rows are tightly packed.
         for (int k = 0; k < w; k += 4) {
-            uint32x4_t pack = vdupq_n_u32(0xff000000u);
-            for (int q = 0; q < 3; ++q) {
-                const F col = vminq_f32(splat(255), vmaxq_f32(splat(0),
-                                         vmlaq_n_f32(splat(.5f), row[k / 4][q], 63.75f)));
-                pack = pack | vshlq_u32(vcvtq_u32_f32(col), vdupq_n_s32(8 * q));
-            }
+            const F r = vminq_f32(v_255, vmaxq_f32(v_zero, vmlaq_n_f32(v_half, row[k >> 2][0], 63.75f)));
+            const F g = vminq_f32(v_255, vmaxq_f32(v_zero, vmlaq_n_f32(v_half, row[k >> 2][1], 63.75f)));
+            const F b = vminq_f32(v_255, vmaxq_f32(v_zero, vmlaq_n_f32(v_half, row[k >> 2][2], 63.75f)));
+            uint32x4_t pack = vorrq_u32(black, vcvtq_u32_f32(r));
+            pack = vorrq_u32(pack, vshlq_n_u32(vcvtq_u32_f32(g), 8));
+            pack = vorrq_u32(pack, vshlq_n_u32(vcvtq_u32_f32(b), 16));
             if (k + 4 <= w) {
                 vst1q_u8(out + 4 * k, vreinterpretq_u8_u32(pack));
             } else {
                 uint32_t tail[4];
                 vst1q_u32(tail, pack);
-                std::memcpy(out + k * 4, tail, 4);
-                if (w - k >= 2) std::memcpy(out + k * 4 + 4, tail + 1, 4);
-                if (w - k >= 3) std::memcpy(out + k * 4 + 8, tail + 2, 4);
+                std::memcpy(out + 4 * k, tail, size_t(w - k) * 4);
             }
         }
         out += 4 * w;
@@ -908,19 +1166,38 @@ bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, c
     h = (v.height + v.y - y + step - 1) / step + 1;
     if (w > 64 || h > 36) return false;
     bytes.resize(w * h * 4);
+    const float z = plane.lo.z;
+    const int w_pad = (w + 3) & ~3;
+    alignas(16) float xs[64];
+    for (int i = 0; i < w_pad; ++i) xs[i] = ((x + i * step - view.x) * 2.f / view.width - 1 - vp.m[12]) / vp.m[0];
+    float ys[36];
+    for (int j = 0; j < h; ++j) ys[j] = (1 - (y + j * step - view.y) * 2.f / view.height - vp.m[13]) / vp.m[5];
+    const Vector3 origin{xs[0], ys[0], z};
+    const Vector3 du{float((double(step) * 2.0 / view.width) / vp.m[0]), 0.f, 0.f};
+    const Vector3 dv{0.f, float((-double(step) * 2.0 / view.height) / vp.m[5]), 0.f};
 #if defined(__vita__) && defined(__ARM_NEON)
     static const bool neon = env_switch("RADICAL_GRID_NEON", false);
     if (neon) {
         // Shared scratch follows the renderer's single-threaded grid lifetime.
         static grid_neon::Inputs a;
-        a.x = x; a.y = y; a.w = w; a.h = h; a.step = step;
-        a.vx = view.x; a.vy = view.y; a.vw = view.width; a.vh = view.height;
-        a.sx = vp.m[0]; a.sy = vp.m[5]; a.tx = vp.m[12]; a.ty = vp.m[13]; a.z = plane.lo.z;
-        a.n = int(ol.add_count);
-        for (int i = 0; i < a.n; ++i) {
+        a.w = w; a.h = h; a.z = z;
+        std::memcpy(a.xs, xs, size_t(w_pad) * sizeof(float));
+        std::memcpy(a.ys, ys, size_t(h) * sizeof(float));
+        a.n = 0;
+        for (unsigned i = 0; i < ol.add_count; ++i) {
             const auto& src = *ol.add[i];
-            auto& dst = a.lights[i];
-            dst.spot = ol.add_kind[i] == AddKind::Spot;
+            const float dz = z - src.light_pos[2];
+            if (!(dz > 0)) continue;
+            const bool spot = ol.add_kind[i] == AddKind::Spot;
+            LightGridBounds b;
+            if (!light_grid_cell_bounds(origin, du, dv, w, h, src.world_to_light, spot, b)) continue;
+            auto& dst = a.lights[a.n++];
+            dst.spot = spot;
+            dst.j0 = b.row0;
+            dst.j1 = b.row1;
+            dst.k0 = b.col0 & ~3;
+            dst.k1_end = (b.col1 + 4) & ~3;
+            dst.dz = dz;
             std::memcpy(dst.pos, src.light_pos, sizeof dst.pos);
             std::memcpy(dst.m, src.world_to_light, sizeof dst.m);
             std::memcpy(dst.color, src.light_color, sizeof dst.color);
@@ -930,23 +1207,43 @@ bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, c
         return true;
     }
 #endif
-    const float z = plane.lo.z;
-    float xs[64];
-    for (int i = 0; i < w; ++i) xs[i] = ((x + i * step - view.x) * 2.f / view.width - 1 - vp.m[12]) / vp.m[0];
+    struct ClampedLight {
+        const LightBlock* block;
+        LightGridBounds bounds;
+        float dz;
+        bool spot;
+    };
+    ClampedLight active[32];
+    unsigned active_count = 0;
+    for (unsigned i = 0; i < ol.add_count; ++i) {
+        const auto& l = *ol.add[i];
+        const float dz = z - l.light_pos[2];
+        if (!(dz > 0)) continue;
+        const bool spot = ol.add_kind[i] == AddKind::Spot;
+        LightGridBounds b;
+        if (!light_grid_cell_bounds(origin, du, dv, w, h, l.world_to_light, spot, b)) continue;
+        active[active_count++] = {&l, b, dz, spot};
+    }
     for (int j = 0; j < h; ++j) {
-        const float py = (1 - (y + j * step - view.y) * 2.f / view.height - vp.m[13]) / vp.m[5];
-        float row[64][3]{};
-        for (unsigned i = 0; i < ol.add_count; ++i) {
-            const auto& l = *ol.add[i];
-            const float dz = z - l.light_pos[2];
-            if (!(dz > 0)) continue;
+        const float py = ys[j];
+        float row[64][3];
+        bool touched = false;
+        for (unsigned i = 0; i < active_count; ++i) {
+            const auto& cl = active[i];
+            if (j < cl.bounds.row0 || j > cl.bounds.row1) continue;
+            if (!touched) {
+                touched = true;
+                std::memset(row, 0, size_t(w) * sizeof(row[0]));
+            }
+            const auto& l = *cl.block;
+            const float dz = cl.dz;
             const float dy = py - l.light_pos[1];
             const float* m = l.world_to_light;
             const float bx = m[4] * py + m[8] * z + m[12];
             const float by = m[5] * py + m[9] * z + m[13];
             const float bz = m[6] * py + m[10] * z + m[14];
-            const bool spot = ol.add_kind[i] == AddKind::Spot;
-            for (int k = 0; k < w; ++k) {
+            const bool spot = cl.spot;
+            for (int k = cl.bounds.col0; k <= cl.bounds.col1; ++k) {
                 const float px = xs[k];
                 const float lz = m[2] * px + bz;
                 if (spot && lz <= 0) continue;
@@ -963,10 +1260,20 @@ bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, c
                 for (int q = 0; q < 3; ++q) row[k][q] += l.light_color[q] * f;
             }
         }
+        uint8_t* dst = bytes.data() + 4 * j * w;
+        if (!touched) {
+            for (int k = 0; k < w; ++k) {
+                dst[4 * k + 0] = 0;
+                dst[4 * k + 1] = 0;
+                dst[4 * k + 2] = 0;
+                dst[4 * k + 3] = 255;
+            }
+            continue;
+        }
         for (int k = 0; k < w; ++k) {
-            bytes[4 * (j * w + k) + 3] = 255;
+            dst[4 * k + 3] = 255;
             for (int q = 0; q < 3; ++q)
-                bytes[4 * (j * w + k) + q] = uint8_t(std::min(255.f, std::max(0.f, row[k][q] * 63.75f + .5f)));
+                dst[4 * k + q] = uint8_t(std::min(255.f, std::max(0.f, row[k][q] * 63.75f + .5f)));
         }
     }
     return true;
@@ -1364,6 +1671,18 @@ bool lighting_matters(uint8_t reads) {
     return ((reads & 2) && !f.sh_zero) || ((reads & 8) && !f.colors_zero);
 }
 const LightTarget* light_target() { return g_target; }
+uint64_t sprite_bounds_cache_hits_for_test() { return g_sprite_bounds_cache_hits; }
+
+namespace detail {
+
+ScopedSpriteBoundsCache::ScopedSpriteBoundsCache(const SpriteBoundsCacheContext* ctx)
+    : saved_(g_sprite_bounds_ctx) {
+    g_sprite_bounds_ctx = ctx;
+}
+
+ScopedSpriteBoundsCache::~ScopedSpriteBoundsCache() { g_sprite_bounds_ctx = saved_; }
+
+}  // namespace detail
 
 void forget_lighting_textures() {
     g_tex = DeviceTextures{};
@@ -1469,7 +1788,10 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             if (!bounds_known) {
                 bounds_known = true;
                 if (r && !r->is_destroyed()) {
-                    r->compute_world_bounds(bc, be);
+                    const auto* sr = fast_object_cast<SpriteRenderer>(r);
+                    if (!sr || !try_cached_sprite_world_bounds(sr, bc, be)) {
+                        r->compute_world_bounds(bc, be);
+                    }
                     have_bounds = true;
                 } else if (t && t->bounds) {
                     t->bounds(t->ctx, bc, be);
