@@ -119,9 +119,12 @@ uint8_t programs_cpu_transform_flags(const ProgramVariant* vs, const ProgramVari
         }
     }
     if (has_mvp_canon) {
-        const int mvp_reads = read_count(vs, b.matrix_mvp) + read_count(vs, b.glstate_mvp);
-        bool ok = (mvp_reads == 1) && !reads(ps, b.matrix_mvp) && !reads(ps, b.glstate_mvp);
-        for (int32_t id : {b.object_to_world, b.world_to_object, b.matrix_mv, b.glstate_mv})
+        // Opt-in switch for pixel-snapped MVP shaders (reads _ScreenParams): reassociating
+        // (VP * M) * p into VP * (M * p) can shift a vertex near a half-pixel boundary by 1 px.
+        static const bool allow_mvp_snap = env_switch("RADICAL_SPRITE_BATCH_MVP_SNAP", false);
+        bool ok = read_count(vs, b.glstate_mvp) == 1 && !reads(ps, b.glstate_mvp);
+        if (!allow_mvp_snap && reads(vs, b.screen_params)) ok = false;
+        for (int32_t id : {b.object_to_world, b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mv})
             ok = ok && !reads(vs, id) && !reads(ps, id);
         if (ok) return 2u;
     }

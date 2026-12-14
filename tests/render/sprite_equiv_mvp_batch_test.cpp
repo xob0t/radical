@@ -203,7 +203,7 @@ Matrix4 reference_cofactor_inverse(const Matrix4& mat) {
 void expect_mat_near(const Matrix4& a, const Matrix4& b, float tol, const char* label) {
     bool ok = true;
     for (int i = 0; i < 16; ++i) {
-        if (std::fabs(a.m[i] - b.m[i]) > tol) {
+        if (!std::isfinite(a.m[i]) || !std::isfinite(b.m[i]) || std::fabs(a.m[i] - b.m[i]) > tol) {
             ok = false;
             break;
         }
@@ -463,6 +463,37 @@ void test_mvp_dxbc_and_flags(TestDevice& dev) {
                "mvp_dxbc: row-major 4x dp4 rejects extra POSITION read");
     }
 
+    // 5b. Non-component-wise read (sample_l writing .x consuming .xy) must reject partial-sum leak in .y,
+    //     and 5+ distinct dead temp registers must still be tracked without dropping the 5th register.
+    {
+        // sample_l (opcode 72) writing r5.x reading r0.xy (where r0.y holds a surviving partial sum).
+        DxbcAsm a;
+        a.op(kMul, {DxbcAsm::dst(0, 0), DxbcAsm::src(1, 0, 0x55), DxbcAsm::cb(1, 1)});
+        a.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::src(1, 0, 0x00), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0)});
+        a.op(kMad, {DxbcAsm::dst(0, 2), DxbcAsm::src(1, 0, 0xAA), DxbcAsm::cb(1, 2), DxbcAsm::src(0, 1)});
+        a.op(kAdd, {DxbcAsm::dst(2, 0), DxbcAsm::src(0, 2), DxbcAsm::cb(1, 3)});
+        // Non-component-wise opcode (72 = sample_l) writing .x only, reading r0.xyzw (touches r0.y!).
+        a.op(72u, {DxbcAsm::dst(0, 5, 0x1), DxbcAsm::src(0, 0)});
+        auto blob = a.dxbc();
+        expect(!canonical_object_transform(blob.data(), blob.size(), 0, 1, 0),
+               "mvp_dxbc: rejects cross-lane sample_l reading surviving partial sum in non-dst-mask lane");
+    }
+    {
+        // 3 distinct partial accumulators (r0, r1, r2) -> o0 plus 2 separate surviving _Flip temps (r3.x, r4.y) = 5 regs.
+        DxbcAsm a;
+        a.op(kMul, {DxbcAsm::dst(0, 3, 0x1), DxbcAsm::src(1, 0, 0x00), DxbcAsm::cb(0, 0, 0x00)});
+        a.op(kMul, {DxbcAsm::dst(0, 4, 0x2), DxbcAsm::src(1, 0, 0x55), DxbcAsm::cb(0, 0, 0x55)});
+        a.op(kMul, {DxbcAsm::dst(0, 0), DxbcAsm::src(0, 4, 0x55), DxbcAsm::cb(1, 1)});
+        a.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::src(0, 3, 0x00), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0)});
+        a.op(kMad, {DxbcAsm::dst(0, 2), DxbcAsm::src(1, 0, 0xAA), DxbcAsm::cb(1, 2), DxbcAsm::src(0, 1)});
+        a.op(kAdd, {DxbcAsm::dst(2, 0), DxbcAsm::src(0, 2), DxbcAsm::cb(1, 3)});
+        // Subsequent read of the 5th dead temp (r4.y) must be caught and rejected!
+        a.op(kMov, {DxbcAsm::dst(2, 1, 0x2), DxbcAsm::src(0, 4, 0x55)});
+        auto blob = a.dxbc();
+        expect(!canonical_object_transform_with_flip(blob.data(), blob.size(), 0, 1, 0, 0, 0, 0),
+               "mvp_dxbc: DeadTempSet tracks >=5 dead regs and rejects subsequent read of 5th flipped temp");
+    }
+
     // 6. programs_cpu_transform_flags acceptance & rejection matrix for MVP shaders.
     auto make_param = [](const char* name, int offset = 0) {
         CBParam cp;
@@ -513,8 +544,14 @@ void test_mvp_dxbc_and_flags(TestDevice& dev) {
     }
     {
         auto [vs, ps] = make_mvp_pair("unity_MatrixMVP", false);
-        expect_eq(detail::programs_cpu_transform_flags(&vs, &ps), uint8_t(2u),
-                  "mvp_flags: canonical unity_MatrixMVP sets sprite bit (2) only");
+        expect_eq(detail::programs_cpu_transform_flags(&vs, &ps), uint8_t(0u),
+                  "mvp_flags: rejects unity_MatrixMVP (only column-major glstate_matrix_mvp is Vita-Cg-proven)");
+    }
+    {
+        // Pixel-snapped MVP variant (reads _ScreenParams) must be rejected by default to avoid 1-px snap drift.
+        auto [vs, ps] = make_mvp_pair("glstate_matrix_mvp", false, "_ScreenParams");
+        expect_eq(detail::programs_cpu_transform_flags(&vs, &ps), uint8_t(0u),
+                  "mvp_flags: rejects pixel-snapped glstate_matrix_mvp reading _ScreenParams by default");
     }
     for (const char* forbidden : {"unity_ObjectToWorld", "unity_WorldToObject", "unity_MatrixMV",
                                   "glstate_matrix_modelview0", "unity_MatrixMVP"}) {
@@ -928,6 +965,22 @@ void test_matrix_fast_paths() {
         expect_mat_near(got, ref, c.tol, c.name);
         expect_mat_near(c.m * got, Matrix4::identity(), 1e-4f, c.name);
         expect_mat_near(got * c.m, Matrix4::identity(), 1e-4f, c.name);
+    }
+
+    // Extreme-scale 2D affine matrix where 1/det2 overflows float32 despite finite full 4x4 inverse:
+    // must fall back cleanly to the general 4x4 cofactor inverse without producing inf/NaN.
+    {
+        Matrix4 extreme = Matrix4::identity();
+        const float s = std::ldexp(1.0f, -64);
+        const float z = std::ldexp(1.0f, 64);
+        extreme.at(0, 0) = s;
+        extreme.at(0, 1) = s;
+        extreme.at(1, 0) = 0.0f;
+        extreme.at(1, 1) = s;
+        extreme.at(2, 2) = z;
+        const Matrix4 got = extreme.inverse();
+        const Matrix4 ref = reference_cofactor_inverse(extreme);
+        expect_mat_near(got, ref, 1e-4f, "matrix_inverse: extreme-scale 2D affine falls back to finite 4x4 inverse");
     }
 
     // Singular matrices must return exact identity().

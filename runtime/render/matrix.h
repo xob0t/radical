@@ -130,60 +130,80 @@ struct Matrix4 {
                 if (a[1] == 0.0f && a[4] == 0.0f) {
                     if (a[0] == 0.0f || a[5] == 0.0f || a[10] == 0.0f) return identity();
                     const float ix = 1.0f / a[0], iy = 1.0f / a[5], iz = 1.0f / a[10];
-                    Matrix4 o{};
-                    o.m[0] = ix;
-                    o.m[5] = iy;
-                    o.m[10] = iz;
-                    o.m[12] = -a[12] * ix;
-                    o.m[13] = -a[13] * iy;
-                    o.m[14] = -a[14] * iz;
-                    o.m[15] = 1.0f;
-                    return o;
+                    if (std::isfinite(ix) && std::isfinite(iy) && std::isfinite(iz)) {
+                        Matrix4 o{};
+                        o.m[0] = ix;
+                        o.m[5] = iy;
+                        o.m[10] = iz;
+                        o.m[12] = -a[12] * ix;
+                        o.m[13] = -a[13] * iy;
+                        o.m[14] = -a[14] * iz;
+                        o.m[15] = 1.0f;
+                        if (std::isfinite(o.m[12]) && std::isfinite(o.m[13]) && std::isfinite(o.m[14])) return o;
+                    }
+                } else {
+                    const float det2 = a[0] * a[5] - a[4] * a[1];
+                    if (det2 != 0.0f && a[10] != 0.0f) {
+                        const float idet2 = 1.0f / det2;
+                        const float iz = 1.0f / a[10];
+                        if (std::isfinite(idet2) && std::isfinite(iz)) {
+                            Matrix4 o{};
+                            o.m[0] = a[5] * idet2;
+                            o.m[1] = -a[1] * idet2;
+                            o.m[4] = -a[4] * idet2;
+                            o.m[5] = a[0] * idet2;
+                            o.m[10] = iz;
+                            o.m[12] = -(o.m[0] * a[12] + o.m[4] * a[13]);
+                            o.m[13] = -(o.m[1] * a[12] + o.m[5] * a[13]);
+                            o.m[14] = -a[14] * iz;
+                            o.m[15] = 1.0f;
+                            if (std::isfinite(o.m[0]) && std::isfinite(o.m[1]) && std::isfinite(o.m[4]) &&
+                                std::isfinite(o.m[5]) && std::isfinite(o.m[12]) && std::isfinite(o.m[13]) &&
+                                std::isfinite(o.m[14])) {
+                                return o;
+                            }
+                        }
+                    }
                 }
-                const float det2 = a[0] * a[5] - a[4] * a[1];
-                if (det2 == 0.0f || a[10] == 0.0f) return identity();
-                const float idet2 = 1.0f / det2;
-                const float iz = 1.0f / a[10];
-                Matrix4 o{};
-                o.m[0] = a[5] * idet2;
-                o.m[1] = -a[1] * idet2;
-                o.m[4] = -a[4] * idet2;
-                o.m[5] = a[0] * idet2;
-                o.m[10] = iz;
-                o.m[12] = -(o.m[0] * a[12] + o.m[4] * a[13]);
-                o.m[13] = -(o.m[1] * a[12] + o.m[5] * a[13]);
-                o.m[14] = -a[14] * iz;
-                o.m[15] = 1.0f;
-                return o;
+            } else {
+                const float c00 = a[5] * a[10] - a[9] * a[6];
+                const float c01 = a[8] * a[6] - a[4] * a[10];
+                const float c02 = a[4] * a[9] - a[8] * a[5];
+                const float det = a[0] * c00 + a[1] * c01 + a[2] * c02;
+                if (det != 0.0f) {
+                    const float inv_det = 1.0f / det;
+                    if (std::isfinite(inv_det)) {
+                        const float c10 = a[9] * a[2] - a[1] * a[10];
+                        const float c11 = a[0] * a[10] - a[8] * a[2];
+                        const float c12 = a[8] * a[1] - a[0] * a[9];
+                        const float c20 = a[1] * a[6] - a[5] * a[2];
+                        const float c21 = a[4] * a[2] - a[0] * a[6];
+                        const float c22 = a[0] * a[5] - a[4] * a[1];
+                        Matrix4 o{};
+                        o.m[0] = c00 * inv_det;
+                        o.m[1] = c10 * inv_det;
+                        o.m[2] = c20 * inv_det;
+                        o.m[4] = c01 * inv_det;
+                        o.m[5] = c11 * inv_det;
+                        o.m[6] = c21 * inv_det;
+                        o.m[8] = c02 * inv_det;
+                        o.m[9] = c12 * inv_det;
+                        o.m[10] = c22 * inv_det;
+                        const float tx = a[12], ty = a[13], tz = a[14];
+                        o.m[12] = -(o.m[0] * tx + o.m[4] * ty + o.m[8] * tz);
+                        o.m[13] = -(o.m[1] * tx + o.m[5] * ty + o.m[9] * tz);
+                        o.m[14] = -(o.m[2] * tx + o.m[6] * ty + o.m[10] * tz);
+                        o.m[15] = 1.0f;
+                        bool all_finite = true;
+                        for (int i = 0; i < 16; ++i)
+                            if (!std::isfinite(o.m[i])) {
+                                all_finite = false;
+                                break;
+                            }
+                        if (all_finite) return o;
+                    }
+                }
             }
-            const float c00 = a[5] * a[10] - a[9] * a[6];
-            const float c01 = a[8] * a[6] - a[4] * a[10];
-            const float c02 = a[4] * a[9] - a[8] * a[5];
-            const float det = a[0] * c00 + a[1] * c01 + a[2] * c02;
-            if (det == 0.0f) return identity();
-            const float inv_det = 1.0f / det;
-            const float c10 = a[9] * a[2] - a[1] * a[10];
-            const float c11 = a[0] * a[10] - a[8] * a[2];
-            const float c12 = a[8] * a[1] - a[0] * a[9];
-            const float c20 = a[1] * a[6] - a[5] * a[2];
-            const float c21 = a[4] * a[2] - a[0] * a[6];
-            const float c22 = a[0] * a[5] - a[4] * a[1];
-            Matrix4 o{};
-            o.m[0] = c00 * inv_det;
-            o.m[1] = c10 * inv_det;
-            o.m[2] = c20 * inv_det;
-            o.m[4] = c01 * inv_det;
-            o.m[5] = c11 * inv_det;
-            o.m[6] = c21 * inv_det;
-            o.m[8] = c02 * inv_det;
-            o.m[9] = c12 * inv_det;
-            o.m[10] = c22 * inv_det;
-            const float tx = a[12], ty = a[13], tz = a[14];
-            o.m[12] = -(o.m[0] * tx + o.m[4] * ty + o.m[8] * tz);
-            o.m[13] = -(o.m[1] * tx + o.m[5] * ty + o.m[9] * tz);
-            o.m[14] = -(o.m[2] * tx + o.m[6] * ty + o.m[10] * tz);
-            o.m[15] = 1.0f;
-            return o;
         }
         float inv[16];
         inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
