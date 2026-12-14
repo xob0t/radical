@@ -589,7 +589,25 @@ Rect camera_pixel_rect(const Camera* c) {
 Matrix4 camera_world_to_local(const Camera* c) {
     Transform* t = c && c->game_object ? c->game_object->transform() : nullptr;
     if (!t) return Matrix4::identity();
-    return Matrix4::trs(t->position(), t->rotation(), {1, 1, 1}).inverse();
+    // Scripts can project many points between camera moves. Key the inverse by the actual world pose,
+    // including parent motion and changes within a frame. No camera or transform is kept alive.
+    struct Pose {
+        Vector3 position;
+        Quaternion rotation;
+    };
+    const Pose pose{t->position(), t->rotation()};
+    struct CachedView {
+        Pose pose;
+        Matrix4 inverse;
+        bool valid;
+    };
+    static thread_local CachedView last{};
+    if (!last.valid || std::memcmp(&last.pose, &pose, sizeof pose) != 0) {
+        last.pose = pose;
+        last.inverse = Matrix4::trs(pose.position, pose.rotation, {1, 1, 1}).inverse();
+        last.valid = true;
+    }
+    return last.inverse;
 }
 
 Matrix4 camera_world_to_camera(const Camera* c) { return Matrix4::scale(1, 1, -1) * camera_world_to_local(c); }

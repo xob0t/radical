@@ -8,6 +8,7 @@
 // - a camera's transform scale (its own or a parent canvas's) changes nothing: not the view, not the far plane.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #include "core/object.h"
@@ -110,6 +111,27 @@ int main() {
     expect(near3(to_screen(ortho, {0, 0, 0}), {128, 64, 10}), "a target texture: the centre is the texture's");
     ortho->target_texture = nullptr;
     ortho->rect = {0, 0, 1, 1};
+
+    // A script can move the camera, or one of its ancestors, between projections in a single frame.
+    {
+        Camera* child = new_camera({2, 0, -5});
+        Transform* t = child->game_object->transform();
+        Transform* parent = ortho->game_object->transform();
+        t->set_parent(parent, false);
+        auto exact_view = [&]() {
+            const auto expected = render::Matrix4::trs(t->position(), t->rotation(), {1, 1, 1}).inverse();
+            const auto actual = render::camera_world_to_local(child);
+            return std::memcmp(expected.m, actual.m, sizeof expected.m) == 0;
+        };
+        expect(exact_view() && exact_view(), "an unchanged pose gives the exact inverse");
+        parent->local_position.x += 1;
+        expect(exact_view(), "a parent translation updates the view immediately");
+        t->local_rotation = {0, 0, 0.6f, 0.8f};
+        expect(exact_view(), "a rotation in place updates the view immediately");
+        render::camera_world_to_local(ortho);
+        expect(exact_view(), "switching cameras preserves the correct inverse");
+        parent->local_position.x -= 1;
+    }
 
     Camera* persp = new_camera({0, 0, -10});
     persp->orthographic = false;
