@@ -3009,6 +3009,29 @@ int main() {
         expect(host_mover->attached_id == rb_b->instance_id && host_mover->host == rb_b->body &&
                    ov_rb_dst.size() == 1 && ov_rb_dst[0] == host_mover && ov_rb_src.empty(),
                "moving Collider2D between Rigidbody2D hosts via add_component() structurally reattaches it");
+
+        // Moving a Collider2D or Rigidbody2D from an inactive GameObject (no Box2D host/body yet) onto an active
+        // GameObject after syncing must structurally create its fixtures/body on the next sync/query.
+        GameObject* inactive_src = make_go("inactive_src", {140, -10, 0});
+        inactive_src->set_active_self(false);
+        Collider2D* dormant_col = add_box(inactive_src, {1, 1});
+        Rigidbody2D* dormant_rb = add_body(inactive_src, 0);
+        GameObject* active_col_dst = make_go("active_col_dst", {150, -10, 0});
+        GameObject* active_rb_dst = make_go("active_rb_dst", {160, -10, 0});
+        sync_transforms();
+        expect(dormant_col->host == nullptr && dormant_rb->body == nullptr,
+               "components on inactive GameObject start out of Box2D");
+        active_col_dst->add_component(dormant_col);
+        auto ov_dormant = overlap_point({150, -10}, all_filter);
+        expect(dormant_col->host != nullptr && ov_dormant.size() == 1 && ov_dormant[0] == dormant_col,
+               "moving Collider2D from inactive to active GameObject enters Box2D on next query");
+        active_rb_dst->add_component(dormant_rb);
+        sync_transforms();
+        expect(dormant_rb->body != nullptr && near(body_pose(dormant_rb).x, 160.0f),
+               "moving Rigidbody2D from inactive to active GameObject creates Box2D body at destination");
+        destroy(active_rb_dst);
+        destroy(active_col_dst);
+        destroy(inactive_src);
         destroy(rb_host_b);
         destroy(rb_host_a);
         destroy(jconn_owner);

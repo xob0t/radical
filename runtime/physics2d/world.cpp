@@ -935,7 +935,6 @@ void destroy_fixtures(Collider2D* c) {
     c->error_state = ColliderErrorState::None;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
-    c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     c->trigger_cache.aabb_valid = false;  // as build_step_cols leaves a collider out of the world
     g_pose_full_dirty = true;
@@ -1013,7 +1012,6 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
     c->build_seq++;
     c->synced_transform_version = 0;
     c->synced_host_pose_seq = 0;
-    c->synced_go_id = 0;
     c->trigger_cache.valid = false;
     g_pose_full_dirty = true;
     resolve_material(c, rb);
@@ -1810,7 +1808,7 @@ void sync(bool poses, bool for_step) {
         g_last_component_move_gen = cmgen;
         for (Collider2D* c : g_colliders) {
             const int32_t go_id = c->game_object ? c->game_object->instance_id : 0;
-            if (c->host && c->synced_go_id != go_id) {
+            if ((c->host || collider_wanted(c)) && c->synced_go_id != go_id) {
                 c->synced_transform_version = 0;
                 c->synced_host_pose_seq = 0;
                 g_pending.insert(c);
@@ -1819,7 +1817,7 @@ void sync(bool poses, bool for_step) {
         }
         for (Rigidbody2D* rb : g_bodies) {
             const int32_t go_id = rb->game_object ? rb->game_object->instance_id : 0;
-            if (rb->body && rb->synced_go_id != go_id) {
+            if ((rb->body || body_wanted(rb)) && rb->synced_go_id != go_id) {
                 rb->synced_transform_version = 0;
                 rb->written_version = 0;
                 rb->has_synced = false;
