@@ -66,8 +66,19 @@ IDLE = 0x00000040 | 0x08000000 if os.name == "nt" else 0  # IDLE_PRIORITY_CLASS 
 EXE = "radical.exe" if os.name == "nt" else "radical"
 # Radical's trees a radical.exe is built from, and the ones a port's dn2cpp GameAssembly is built from.
 EXE_INPUTS = ("CMakeLists.txt", "runtime", "hosts")
-GA_INPUTS = ("runtime/dn2cpp", "runtime/scripting/il2cpp_api.h", "tools/recovered", "tools/dn2cpp-radical",
+# The bridge includes mutex.h (which includes thread_sema.h) and the dn2cpp patch includes cond_var.h.
+BRIDGE_INPUTS = ("runtime/dn2cpp", "runtime/core/mutex.h", "runtime/core/thread_sema.h", "runtime/core/cond_var.h")
+GA_INPUTS = (*BRIDGE_INPUTS, "runtime/scripting/il2cpp_api.h", "tools/recovered", "tools/dn2cpp-radical",
              "tools/api.json", "tools/port_locate.py")
+# The tool suites also check the engine class table, configure Vita CMake fragments, exercise the bridge build
+# and package shader caches against precompile_shaders.SHADER_SOURCE_FILES.
+TOOL_TEST_INPUTS = (
+    "tools", "CMakeLists.txt", "runtime/assets/assets.cpp", "hosts/vita/game.cmake", "hosts/vita/relpack.cmake",
+    *BRIDGE_INPUTS,
+    "runtime/gfx/gxm/shader_cache.h", "runtime/gfx/gxm/shader_cache.cpp", "runtime/gfx/gxm/shader_compiler.cpp",
+    "runtime/render/builtin_cg.cpp", "runtime/render/program_source.h", "runtime/render/program_source.cpp",
+    "runtime/render/shader.h", "runtime/render/shader.cpp", "hosts/common/host_common.cpp",
+)
 EXC = re.compile(r"^E .*(exception|Exception)")
 STATE = re.compile(r"\bf=(\d+)\s+h=(\S+)")
 DONE = re.compile(r"Frames completed: (\d+)")
@@ -77,7 +88,8 @@ RUN_ENV = {"RADICAL_WINDOW": "hidden", "RADICAL_AUDIO": "null", "RADICAL_STATE_H
 # fields (run_route's command line or environment), or when collect() reads a file a cached entry doesn't hold.
 RUN_CACHE_VERSION = 3  # 2: facts gzipped; 3: the Vita GPU time estimate (gpu_cost)
 VITA_CHECK_VERSION = 1  # bump when what the Vita check runs or reads changes outside the registry entry
-TOOL_TESTS_VERSION = 1
+TOOL_TESTS_VERSION = 2  # isolate tool tests from previous builds, including when checking older commits
+EXE_CACHE_VERSION = 2  # older entries could contain a different build type than the key requested
 
 
 def log(msg):
@@ -617,9 +629,15 @@ def side_commit(spec, repo):
 
 
 def subtree_key(repo, commit, paths, *extra):
+    # Resolve all files and directories in one Git call. An absent path has the same marker across commits.
+    entries = git(repo, "ls-tree", commit, "--", *paths)
+    oids = {}
+    for line in entries.splitlines():
+        meta, path = line.split("\t", 1)
+        oids[path] = meta.split()[2]
     h = hashlib.sha256()
     for p in paths:
-        oid = git(repo, "rev-parse", f"{commit}:{p}", check=False) or "-"
+        oid = oids.get(p, "-")
         h.update(f"{p}={oid}\n".encode())
     for e in extra:
         h.update(f"{e}\n".encode())
@@ -692,6 +710,16 @@ def first_error(text):
     return (errs[-1] if errs else lines[-1] if lines else "no output")[:400]
 
 
+def configured_build_type(bdir):
+    """The single-config Ninja generator stores its build type in the build directory across checkouts."""
+    try:
+        cache = (bdir / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    match = re.search(r"^CMAKE_BUILD_TYPE:[^=\n]+=(.*)$", cache, re.M)
+    return match[1] if match else None
+
+
 class Builder:
     """Builds and caches each side's radical.exe and GameAssemblies. Lookups take no lock; a build takes the cache's
     build lock (one build at a time on a PC: every gate builds in the same gate-src worktrees, at its own commits),
@@ -722,7 +750,7 @@ class Builder:
         return self._toolchain
 
     def exe(self, commit):
-        key = subtree_key(REPO, commit, EXE_INPUTS, "exe", self.args.build_type, self.toolchain())
+        key = subtree_key(REPO, commit, EXE_INPUTS, f"exe {EXE_CACHE_VERSION}", self.args.build_type, self.toolchain())
         out = self.cache / "radical" / key[:16]
         self.exe_keys[str(out / EXE)] = key
         self.leases.lease(out)  # before the lookup: prune() never evicts a leased entry
@@ -737,7 +765,7 @@ class Builder:
             ensure_worktree(REPO, self.src, commit)
             bdir = self.src / "build"
             log(f"building radical.exe at {commit[:10]} in {self.src} (log {self.build_log})")
-            if not (bdir / "build.ninja").is_file():
+            if not (bdir / "build.ninja").is_file() or configured_build_type(bdir) != self.args.build_type:
                 if run_logged(["cmake", "-G", "Ninja", "-B", "build", f"-DCMAKE_BUILD_TYPE={self.args.build_type}"],
                               self.src, self.build_log):
                     raise SystemExit(f"cmake configure failed; see {self.build_log}")
@@ -745,6 +773,10 @@ class Builder:
                           self.src, self.build_log):
                 raise SystemExit(f"radical.exe build at {commit[:10]} failed; see {self.build_log}")
             check_still_at(self.src, commit, "radical.exe")
+            actual = configured_build_type(bdir)
+            if actual != self.args.build_type:
+                raise SystemExit(f"{bdir}: expected CMAKE_BUILD_TYPE={self.args.build_type}, got {actual!r}; "
+                                 "refusing to cache radical.exe")
             tmp = private_name(out)
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.mkdir(parents=True)
@@ -943,10 +975,10 @@ class Builder:
 
     def tool_tests(self, commit, logdir):
         """Runs Radical's Python tool tests (every tools/**/tests folder, and tools/tests) at `commit`, in the gate's
-        Radical worktree under the build lock, with the dn2cpp checkout pinned for it. A pass is cached by the `tools`
-        tree, the dn2cpp pin and patch and the Python, so an unchanged input costs nothing. Returns {"status", "key",
+        Radical worktree under the build lock, with the dn2cpp checkout pinned for it. A pass is cached by the tools
+        and engine inputs, the dn2cpp pin and patch and the Python version. Returns {"status", "key",
         "seconds", "suites": [{"dir", "status", "ran", "seconds", "error"}], "cached"}."""
-        key = subtree_key(REPO, commit, ("tools",), "tool-tests", sys.version, f"dn2cpp {dn2cpp_pin(commit)}",
+        key = subtree_key(REPO, commit, TOOL_TEST_INPUTS, "tool-tests", sys.version, f"dn2cpp {dn2cpp_pin(commit)}",
                           f"check {TOOL_TESTS_VERSION}")
         f = self.cache / "tool-tests" / f"{key[:16]}.json"
 
@@ -963,7 +995,8 @@ class Builder:
         with self.lock.unless(lambda: hit() is not None) as held:
             if hit() or not held:
                 return hit()
-            ensure_worktree(REPO, self.src, commit)
+            # Older tests auto-detect build/radical.exe. Never let a previous build decide a cached test result.
+            src = ensure_worktree(REPO, self.src.with_name("gate-tools"), commit)
             dirs = sorted({str(Path(p).parent.as_posix()) for p in git(REPO, "ls-tree", "-r", "--name-only", commit,
                                                                          "--", "tools").splitlines()
                            if re.fullmatch(r"tools/(.+/)?tests/test_[^/]*\.py", p)})
@@ -974,7 +1007,7 @@ class Builder:
                 logfile = logdir / f"tool-tests-{d.replace('/', '-')}.log"
                 t0 = time.time()
                 log(f"tool tests {d} at {commit[:10]} (log {logfile})")
-                rc = run_logged([sys.executable, "-I", "-m", "unittest", "discover", "-s", d, "-t", d], self.src,
+                rc = run_logged([sys.executable, "-I", "-m", "unittest", "discover", "-s", d, "-t", d], src,
                                 logfile, env=env)
                 text = logfile.read_text(encoding="utf-8", errors="replace")
                 ran = re.findall(r"^Ran (\d+) tests?", text, re.M)
@@ -985,7 +1018,7 @@ class Builder:
                                                             + (" ..." if len(bad) > 3 else "")
                                                             if bad else first_error(text))})
                 log(f"  {d}: {suites[-1]['status']}, {suites[-1]['ran']} tests, {suites[-1]['seconds']} s")
-            check_still_at(self.src, commit, "the tool tests")
+            check_still_at(src, commit, "the tool tests")
             res = {"status": "PASS" if all(s["status"] == "PASS" for s in suites) else "FAIL", "key": key[:16],
                    "seconds": round(time.time() - t_all), "suites": suites, "commit": commit,
                    "when": dt.datetime.now().isoformat(timespec="seconds")}

@@ -2,6 +2,8 @@
 import concurrent.futures as cf
 import io
 import json
+import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,11 +12,107 @@ import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gate"))
 import batch
 import gate
+
+
+class InputKeyTest(unittest.TestCase):
+    def test_tool_and_gameassembly_dependencies(self):
+        # Use real Git trees so the test covers nested inputs, absent files and directory object IDs.
+        shaders = runpy.run_path(str(gate.REPO / "tools/recovered/precompile_shaders.py"))["SHADER_SOURCE_FILES"]
+        tools_only = ("tools/tests/test_gate.py", "runtime/assets/assets.cpp", "CMakeLists.txt",
+                      "hosts/vita/game.cmake", "hosts/vita/relpack.cmake", *shaders)
+        both = ("tools/recovered/build.py", "runtime/dn2cpp/dn2cpp_vita.cmake", "runtime/core/mutex.h",
+                "runtime/core/thread_sema.h", "runtime/core/cond_var.h")
+        unrelated = ("docs/gate.md", "runtime/player/player.cpp", "runtime/core/log.h", "hosts/pc/main.cpp")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gate.git(repo, "init")
+
+            def keys():
+                gate.git(repo, "add", "-A")
+                tree = gate.git(repo, "write-tree")
+                return (gate.subtree_key(repo, tree, gate.TOOL_TEST_INPUTS),
+                        gate.subtree_key(repo, tree, gate.GA_INPUTS))
+
+            for name in (*tools_only, *both, *unrelated):
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            before = keys()
+            for name in (*tools_only, *both, *unrelated):
+                with self.subTest(name=name):
+                    (repo / name).write_bytes(b"changed")
+                    after = keys()
+                    self.assertEqual(before[0] != after[0], name not in unrelated)
+                    self.assertEqual(before[1] != after[1], name in both)
+                    before = after
+
+
+class BuilderTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo = root / "repo"
+        (repo / "tools/tests").mkdir(parents=True)
+        # A real Ninja build with no compiler. Its output records the configured build type.
+        (repo / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\nadd_custom_target(radical)\n'
+            'file(WRITE "${CMAKE_BINARY_DIR}/' + gate.EXE + '" "${CMAKE_BUILD_TYPE}")\n')
+        (repo / "tools/tests/test_host.py").write_text(
+            'import unittest\nfrom pathlib import Path\nclass Test(unittest.TestCase):\n'
+            f'    def test_clean(self): self.assertFalse(Path("build/{gate.EXE}").exists())\n')
+        gate.git(repo, "init")
+        gate.git(repo, "add", "-A")
+        gate.git(repo, "-c", "user.name=Gate", "-c", "user.email=gate@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+        self.commit = gate.git(repo, "rev-parse", "HEAD")
+        checkout = patch.object(gate, "REPO", repo)
+        checkout.start()
+        self.addCleanup(checkout.stop)
+        cfg = {"gate": {"cache": str(root / "cache"), "worktrees": str(root / "wt")}}
+        self.b = gate.Builder(cfg, SimpleNamespace(build_type="Debug", build_jobs=1), {}, repo)
+        self.addCleanup(self.b.leases.release)
+        self.b.build_log = root / "build.log"
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake and Ninja")
+    def test_build_type_switch_and_legacy_cache(self):
+        b = self.b
+        debug = b.exe(self.commit)
+        self.assertEqual(debug.read_text(), "Debug")
+        b.args.build_type = "Release"
+        release = b.exe(self.commit)
+        self.assertEqual(release.read_text(), "Release")
+        self.assertEqual(debug.read_text(), "Debug")
+        old = gate.subtree_key(gate.REPO, self.commit, gate.EXE_INPUTS, "exe", "Release", b.toolchain())
+        self.assertNotEqual(release.parent.name, old[:16])
+        (b.src / "build/CMakeCache.txt").unlink()
+        self.assertEqual(b.exe(self.commit), release)  # immutable entry needs no build tree
+        b.args.build_type = "MinSizeRel"
+        self.assertEqual(b.exe(self.commit).read_text(), "MinSizeRel")
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake and Ninja")
+    def test_mismatched_build_is_never_published(self):
+        with patch.object(gate, "configured_build_type", return_value="Release"):
+            with self.assertRaisesRegex(SystemExit, "refusing to cache"):
+                self.b.exe(self.commit)
+        self.assertFalse(list((self.b.cache / "radical").glob(f"*/{gate.EXE}")))
+
+    def test_cached_tool_suite_cannot_pick_up_a_previous_host(self):
+        b = self.b
+        gate.ensure_worktree(gate.REPO, b.src, self.commit)
+        (b.src / "build").mkdir(parents=True)
+        (b.src / "build" / gate.EXE).write_bytes(b"stale")
+        with patch.object(gate, "dn2cpp_pin", return_value="pin"), patch.object(b, "dn2cpp", return_value="unused"):
+            result = b.tool_tests(self.commit, b.build_log.parent)
+            self.assertEqual(result["status"], "PASS", result)
+            self.assertEqual(result["suites"][0]["ran"], 1)
+            self.assertTrue(b.tool_tests(self.commit, b.build_log.parent)["cached"])
 
 
 class QueueTest(unittest.TestCase):
