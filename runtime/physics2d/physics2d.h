@@ -529,8 +529,10 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 // TEST-ONLY: override RADICAL_PHYSICS2D_SUBSTEP_CACHE at runtime (tests/physics2d/physics2d_test.cpp).
 void set_substep_cache_enabled_for_test(bool enabled);
-// TEST-ONLY: counters for pose_sync() full walks and sync_joints() calls (tests/physics2d/physics2d_test.cpp).
+// TEST-ONLY: counters for pose_sync() walks/full-walks/dirty-visits and sync_joints() calls (tests/physics2d/physics2d_test.cpp).
 uint64_t pose_sync_walks_for_test();
+uint64_t pose_sync_full_walks_for_test();
+uint64_t pose_sync_dirty_visits_for_test();
 uint64_t joint_sync_calls_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();

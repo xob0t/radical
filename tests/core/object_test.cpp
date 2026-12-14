@@ -1274,6 +1274,52 @@ int main() {
                    "set_instance_id() bad_alloc from moved id preserves old moved mapping and cache");
             delete o;
         }
+
+        // Physics2D dirty-transform list: tracks only Transforms with physics_subtree_count > 0, deduplicates
+        // repeated writes, unlinks in O(1) on retire_object() and raw delete without leaving dangling pointers.
+        {
+            clear_physics_dirty_transforms();
+            auto* plain = new Transform();
+            plain->set_local_position({1, 2, 3});
+            expect(!plain->physics_dirty() && !has_physics_dirty_transforms(),
+                   "Transform without physics_subtree_count stays out of physics dirty list");
+
+            auto* parent = new Transform();
+            auto* child_a = new Transform();
+            auto* child_b = new Transform();
+            child_a->set_parent(parent, false);
+            child_b->set_parent(parent, false);
+            child_a->adjust_physics_subtree_count(1);
+            child_b->adjust_physics_subtree_count(1);
+            clear_physics_dirty_transforms();
+
+            parent->set_local_position({1, 0, 0});
+            child_a->set_local_position({2, 0, 0});
+            child_a->set_local_position({3, 0, 0});  // repeated write must not duplicate
+            child_b->set_local_position({4, 0, 0});
+            expect(parent->physics_dirty() && child_a->physics_dirty() && child_b->physics_dirty() &&
+                       has_physics_dirty_transforms(),
+                   "Transforms with physics_subtree_count > 0 enter physics dirty list");
+
+            // Retire child_a (middle slot) and raw-delete child_b (last/swapped slot) before draining.
+            retire_object(child_a);
+            flush_graveyard();
+            delete child_b;
+            expect(!parent->destroyed && parent->physics_dirty(),
+                   "retiring/deleting sibling dirty Transforms keeps remaining dirty Transform valid");
+
+            std::vector<Transform*> drained;
+            const bool overflow = take_physics_dirty_transforms(drained);
+            expect(!overflow && drained.size() == 1 && drained[0] == parent,
+                   "draining physics dirty list returns only surviving dirty Transforms");
+            clear_physics_dirty_flags(drained);
+            expect(!parent->physics_dirty() && !has_physics_dirty_transforms(),
+                   "clear_physics_dirty_flags resets dirty bit and empties list");
+
+            delete parent;
+            delete plain;
+            clear_physics_dirty_transforms();
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

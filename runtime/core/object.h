@@ -343,6 +343,17 @@ uint64_t bump_transform_change_generation() noexcept;
 // non-physics Transforms (UI, sprites, cameras) moved.
 uint64_t physics_transform_change_generation() noexcept;
 uint64_t bump_physics_transform_change_generation() noexcept;
+// Main-thread dirty list of Transforms with physics_subtree_count > 0 modified since the last Physics2D pose sync.
+// Retired/destroyed Transforms unlink themselves in O(1), so entries are always live until drained.
+bool has_physics_dirty_transforms() noexcept;
+// Swaps all pending dirty Transforms into `out` (caller's vector should be empty) and returns true if any off-main
+// write or allocation failure overflowed (caller must fall back to a full scan). Leaves each returned Transform's
+// physics_dirty() flag set so the caller can deduplicate overlapping ancestor/descendant subtrees in O(depth),
+// then release the flags via clear_physics_dirty_flags(out).
+bool take_physics_dirty_transforms(std::vector<Transform*>& out) noexcept;
+void clear_physics_dirty_flags(std::vector<Transform*>& list) noexcept;
+// Clears all pending dirty flags and empties the dirty list (used by full-scan pose sync and world reset).
+void clear_physics_dirty_transforms() noexcept;
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
@@ -392,15 +403,18 @@ public:
     void mark_transform_changed() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
-        if (physics_subtree_count != 0) bump_physics_transform_change_generation();
+        if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
     }
     void mark_transform_changed_from_animator() noexcept {
         transform_version = bump_transform_change_generation();
         if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
-        if (physics_subtree_count != 0) bump_physics_transform_change_generation();
+        if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
     }
+    void mark_physics_dirty() noexcept;
+    void clear_physics_dirty() noexcept;
+    bool physics_dirty() const noexcept { return physics_dirty_slot != ~uint32_t(0); }
     void adjust_physics_subtree_count(int32_t delta) noexcept;
     void attach_parent_direct(Transform* new_parent) noexcept;
 
@@ -427,6 +441,8 @@ public:
     // Monotonic per-subtree structural version bumped when children, components, sibling order,
     // or descendant names/destroying flags change under this Transform.
     uint32_t subtree_structure_version = 1;
+    // Direct slot index in the main-thread Physics2D dirty-transform list (~0u when clean).
+    uint32_t physics_dirty_slot = ~uint32_t(0);
     void bump_subtree_structure() noexcept {
         for (Transform* cur = this; cur; cur = cur->parent) {
             if (++cur->subtree_structure_version == 0) cur->subtree_structure_version = 1;
