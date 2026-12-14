@@ -439,6 +439,13 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
     serialize::AssetDatabase& db = assets::db();
     ScopedObjectTable table(db, source.file);
     serialize::ObjectHandle h = db.find(source.file, source.path_id);
+    const auto cached = bound_header.generation && h && h.class_id() == int32_t(ClassID::Texture2D)
+                            ? texture_subst::load_bound_header(*this) : texture_subst::Load::NotListed;
+    if (cached == texture_subst::Load::Loaded) {
+        source_loaded = true;
+        dirty = true;
+        return false;
+    }
     serialize::unity::Texture2D t;
     if (!db.load(h, t)) {
         source_loaded = true;
@@ -447,7 +454,8 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
         return true;
     }
     auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-    if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded) {
+    if (cached == texture_subst::Load::NotListed &&
+        texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded) {
         source_loaded = true;
         dirty = true;
         return false;  // caller uploads the substituted texels through upload_stored(dev)
@@ -1132,6 +1140,8 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     serialize::unity::Texture2D t;
     if (!assets::db().load(h, t)) return nullptr;
     auto* tex = new Texture2D();
+    tex->source = serialize::ObjectRef::from(h);
+    texture_subst::remember_bound_header(*tex, t);
     tex->name = std::move(t.name);
     tex->width = t.width;
     tex->height = t.height;
@@ -1146,7 +1156,6 @@ Object* load_texture2d(serialize::ObjectHandle h) {
     tex->mip_bias = t.mip_bias;
     tex->wrap_u = t.wrap_u;
     tex->wrap_v = t.wrap_v;
-    tex->source = serialize::ObjectRef::from(h);
     tex->managed_class = render_classes().texture2d;
     return tex;
 }

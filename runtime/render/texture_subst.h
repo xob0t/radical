@@ -86,6 +86,11 @@ enum class Load {
                 // fail their checks
 };
 
+// Reuse the factory's validation of an immutable non-readable asset in a bound pack. On
+// NotListed, run normal header validation. Failed means the stored read was already tried.
+void remember_bound_header(Texture2D& tex, const serialize::unity::Texture2D& asset);
+Load load_bound_header(Texture2D& tex);
+
 // Computes the SHA-256 of the asset's own texel bytes (its stream range or inline image data) without buffering
 // them all at once; false if they can't be read.
 using SourceHasher = std::function<bool(uint8_t out_sha256[32])>;

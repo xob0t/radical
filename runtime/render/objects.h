@@ -80,6 +80,13 @@ public:
     // never leaves a dangling ObjectInfo*.
     serialize::ObjectRef source;
     bool source_loaded = false;
+    // Header checked at first deserialize against one open bound pack. Never keep an ObjectInfo*
+    // here, as the source's object table may be released between uploads.
+    struct {
+        const serialize::SerializedFile* file = nullptr;
+        uint32_t generation = 0;
+        uint32_t index = 0;
+    } bound_header;
     // A texture pack's stand-in (render/texture_pack.h): the source's index, or -1. It has no
     // pixels; equivalent draws go to its pages, and anything else decodes the source.
     int32_t pack_source = -1;
@@ -113,6 +120,7 @@ public:
         prewarm_scene_handle = 0;
         if (content_mutated) {
             source = {};
+            bound_header = {};
             source_loaded = true;
             cold_evicted = false;
         }
