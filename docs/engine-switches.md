@@ -28,6 +28,8 @@ Tracking starts with a successful opaque colour clear of the backbuffer viewport
 
 `RADICAL_SPRITE_LIGHT_GRID` accepts `16` or `24` for the distance in screen pixels between lighting samples. Other values, including `0` and unset, disable the grid. GXM reads this at device creation. It requires `RADICAL_LIGHT_SCISSOR=1`, `RADICAL_SPRITE_SPOT_SCISSOR=1` and `RADICAL_SPRITE_SPOT_OPAQUE=1`.
 
+`RADICAL_GRID_NEON=1` evaluates four grid samples at a time on Vita. Default off, read on the first supported grid. The spacing, eligible sprites and shader stay the same. Reciprocal and inverse square root estimates can change rounding of the 8-bit light samples.
+
 On an opaque backbuffer, eligible plain orthographic sprites with three to 32 additive point or ordinary spot lights can draw one additive pass. The CPU evaluates those lights at grid nodes and the GPU interpolates their sum. Sprite texture, tint, silhouette and base pass retain their original resolution. The grid accepts pixel snapping and up to 128 vertices. Custom cookies, render textures, unsupported state, a busy upload buffer or a missing precompiled grid fragment keep the ordinary lighting path.
 
 Use `16` for finer highlights or `24` to reduce CPU work. Both can soften narrow lights, change rounding or cause small changes as the camera moves. The sum saturates at four per channel before tinting. Rebuild the offline shader cache to include the optional fragment. GXM never compiles it during play.
