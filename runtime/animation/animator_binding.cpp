@@ -473,7 +473,8 @@ void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWri
 }
 
 // Writes a slot's value to the scene when it differs. True when something changed.
-bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper, bool from_animator) {
+bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper, bool from_animator,
+                Object* pre_obj) {
     switch (s.kind) {
         case Kind::Position: {
             auto* t = static_cast<Transform*>(o);
@@ -568,7 +569,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             auto* sr = static_cast<render::SpriteRenderer*>(o);
             const int32_t cur_obj = sr->sprite && !sr->sprite->destroyed ? sr->sprite->instance_id : 0;
             if (cur_obj == obj) return false;
-            Object* n = obj ? find_object(obj) : nullptr;
+            Object* n = pre_obj ? pre_obj : (obj ? find_object(obj) : nullptr);
             sr->sprite = (n && n->class_id == ClassID::Sprite) ? static_cast<render::Sprite*>(n) : nullptr;
             note_anim_target_write(sr, AnimWriteDomain::Sprite, from_animator);
             return true;
@@ -578,7 +579,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             render::Material* m = r->shared_material(s.index);
             const int32_t cur_obj = m && !m->destroyed ? m->instance_id : 0;
             if (cur_obj == obj) return false;
-            Object* n = obj ? find_object(obj) : nullptr;
+            Object* n = pre_obj ? pre_obj : (obj ? find_object(obj) : nullptr);
             r->set_shared_material(s.index, (n && n->class_id == ClassID::Material) ? static_cast<render::Material*>(n)
                                                                                     : nullptr);
             return true;
@@ -665,7 +666,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             Object* cur_n = cur_ref ? object_from_ptr(managed::cached_ptr(cur_ref)) : nullptr;
             const int32_t cur_obj = cur_n ? cur_n->instance_id : 0;
             if (cur_obj == obj) return false;
-            Object* n = obj ? find_object(obj) : nullptr;
+            Object* n = pre_obj ? pre_obj : (obj ? find_object(obj) : nullptr);
             Il2CppObject* ref = n ? managed::wrapper_of(n) : nullptr;
             if (ref && !assignable(s, ref, o)) return false;
             managed::store_ref(w, reinterpret_cast<uint8_t*>(w) + s.offset, ref);
@@ -947,7 +948,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
     }
     const bool is_override = (owner != ctrl) || !ctrl->overrides.empty();
     const uint64_t cur_clip_gen = class_generation(ClassID::AnimationClip);
-    const uint64_t cur_retire_epoch = object_retire_epoch();
+    const uint64_t cur_anim_asset_epoch = anim_asset_retire_epoch();
 
     auto apply_overrides = [&](AnimationClip* raw) -> AnimationClip* {
         if (!raw || !is_override) return raw;
@@ -971,7 +972,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             } else {
                 for (int i = 0; i < chain_len; i++) {
                     if (cached->chain_sigs[size_t(i)].ctrl != chain[i] ||
-                        cached->chain_sigs[size_t(i)].overrides != chain[i]->overrides) {
+                        cached->chain_sigs[size_t(i)].override_version != chain[i]->overrides.version()) {
                         match = false;
                         break;
                     }
@@ -1014,7 +1015,7 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             }
             if (match) {
                 if (gen_changed) cached->clip_gen = cur_clip_gen;
-                cached->ctrl_retire_epoch = cur_retire_epoch;
+                cached->anim_asset_epoch = cur_anim_asset_epoch;
                 return ctrl->binding_plan;
             }
         }
@@ -1025,10 +1026,10 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
     plan->owner = owner;
     plan->is_override = is_override;
     plan->clip_gen = cur_clip_gen;
-    plan->ctrl_retire_epoch = cur_retire_epoch;
+    plan->anim_asset_epoch = cur_anim_asset_epoch;
     if (is_override) {
         plan->chain_sigs.reserve(size_t(chain_len));
-        for (int i = 0; i < chain_len; i++) plan->chain_sigs.push_back({chain[i], chain[i]->overrides});
+        for (int i = 0; i < chain_len; i++) plan->chain_sigs.push_back({chain[i], chain[i]->overrides.version()});
     }
     const size_t nclips = owner->clips.size();
     plan->clip_sigs.reserve(nclips);

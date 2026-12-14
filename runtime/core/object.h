@@ -330,6 +330,11 @@ void bump_anim_write_epoch(AnimWriteDomain d) noexcept;
 // Monotonic counter bumped only when an anim_bound object or a Sprite asset is retired/destroyed
 // (unrelated GameObject/bullet/VFX destroys do not invalidate Animator unchanged-write caches).
 uint64_t anim_retire_epoch() noexcept;
+// Monotonic counter bumped only when an AnimationClip, AnimatorController, or AnimatorOverrideController
+// is retired/destroyed or changes instance_id (unrelated scene destroys never invalidate controller/clip caches).
+uint64_t anim_asset_retire_epoch() noexcept;
+// Monotonic counter bumped only when a Sprite asset is retired/destroyed or changes instance_id.
+uint64_t sprite_retire_epoch() noexcept;
 inline void note_anim_target_write(const Object* o, AnimWriteDomain d, bool from_animator = false) noexcept {
     if (!o) return;
     if (from_animator ? o->anim_shared : o->anim_bound) bump_anim_write_epoch(d);

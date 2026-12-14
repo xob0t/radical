@@ -278,6 +278,8 @@ void bump_epoch32_locked(std::atomic<uint32_t>& ep) noexcept {
 }
 std::atomic<uint64_t> g_object_retire_epoch{1};
 std::atomic<uint64_t> g_anim_retire_epoch{1};
+std::atomic<uint64_t> g_anim_asset_retire_epoch{1};
+std::atomic<uint64_t> g_sprite_retire_epoch{1};
 std::atomic<uint64_t> g_instance_id_change_epoch{1};
 std::atomic<uint64_t> g_compact_name_rename_epoch{1};
 std::atomic<uint64_t> g_compact_name_any_write_epoch{1};
@@ -488,7 +490,7 @@ void notify_component_attach(Component* c) {
 platform::Mutex g_graveyard_mutex;
 std::vector<Object*> g_graveyard;
 std::atomic<size_t> g_graveyard_count{0};
-std::atomic<uint64_t> g_graveyard_flush_epoch{0};
+std::atomic<uint64_t> g_graveyard_flush_epoch{1};
 std::atomic<GraveyardFlushHook> g_graveyard_flush_hook{nullptr};
 
 int32_t slot_id(uint32_t s) { return -int32_t(s) - 1; }
@@ -922,6 +924,12 @@ void Object::begin_destroy() {
         g_live.erase(this);
         g_object_retire_epoch.fetch_add(1, std::memory_order_release);
         if (anim_bound || class_id == ClassID::Sprite) g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
+        if (class_id == ClassID::AnimationClip || class_id == ClassID::AnimatorController ||
+            class_id == ClassID::AnimatorOverrideController) {
+            g_anim_asset_retire_epoch.fetch_add(1, std::memory_order_release);
+        } else if (class_id == ClassID::Sprite) {
+            g_sprite_retire_epoch.fetch_add(1, std::memory_order_release);
+        }
         if (on_main) {
             evict_main_live(this);
             evict_main_id(instance_id);
@@ -1465,9 +1473,7 @@ void detach_animation_clip(AnimationClip* clip) {
             auto* ctrl = static_cast<RuntimeAnimatorController*>(o);
             for (AnimationClip*& c : ctrl->clips)
                 if (c == clip) c = nullptr;
-            ctrl->overrides.erase(std::remove_if(ctrl->overrides.begin(), ctrl->overrides.end(),
-                                                 [clip](const auto& p) { return p.first == clip || p.second == clip; }),
-                                  ctrl->overrides.end());
+            ctrl->overrides.erase_if([clip](const auto& p) { return p.first == clip || p.second == clip; });
         }
     }
 }
@@ -1517,10 +1523,7 @@ void end_animation_forget_batch() {
                 for (AnimationClip*& c : ctrl->clips)
                     if (gone(c)) c = nullptr;
                 if (!ctrl->overrides.empty()) {
-                    ctrl->overrides.erase(
-                        std::remove_if(ctrl->overrides.begin(), ctrl->overrides.end(),
-                                       [&](const auto& p) { return gone(p.first) || gone(p.second); }),
-                        ctrl->overrides.end());
+                    ctrl->overrides.erase_if([&](const auto& p) { return gone(p.first) || gone(p.second); });
                 }
             }
         }
@@ -1881,6 +1884,10 @@ void bump_anim_write_epoch(AnimWriteDomain d) noexcept {
 }
 
 uint64_t anim_retire_epoch() noexcept { return g_anim_retire_epoch.load(std::memory_order_acquire); }
+
+uint64_t anim_asset_retire_epoch() noexcept { return g_anim_asset_retire_epoch.load(std::memory_order_acquire); }
+
+uint64_t sprite_retire_epoch() noexcept { return g_sprite_retire_epoch.load(std::memory_order_acquire); }
 
 uint64_t transform_change_generation() noexcept { return g_transform_change_gen.load(std::memory_order_relaxed); }
 
@@ -2262,6 +2269,12 @@ bool set_instance_id(Object* o, int32_t instance_id) {
     o->instance_id = instance_id;
     g_object_retire_epoch.fetch_add(1, std::memory_order_release);
     g_anim_retire_epoch.fetch_add(1, std::memory_order_release);
+    if (o->class_id == ClassID::AnimationClip || o->class_id == ClassID::AnimatorController ||
+        o->class_id == ClassID::AnimatorOverrideController) {
+        g_anim_asset_retire_epoch.fetch_add(1, std::memory_order_release);
+    } else if (o->class_id == ClassID::Sprite) {
+        g_sprite_retire_epoch.fetch_add(1, std::memory_order_release);
+    }
     g_instance_id_change_epoch.fetch_add(1, std::memory_order_release);
     if (old_id != slot_id(o->slot)) erase_moved_locked(old_id, o);
     if (on_main) {

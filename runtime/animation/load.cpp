@@ -718,6 +718,32 @@ const bool g_registered =
 }  // namespace
 
 void ControllerData::finalize() {
+    param_hash_table.clear();
+    param_hash_built_count = parameters.size();
+    param_hash_mask = 0;
+    param_hash_shift = 0;
+    if (!parameters.empty()) {
+        uint32_t bits = 2;  // min capacity 4
+        while ((size_t(1) << bits) < parameters.size() * 2) bits++;
+        const size_t cap = size_t(1) << bits;
+        param_hash_table.assign(cap, ParamHashEntry{0, -1});
+        param_hash_mask = uint32_t(cap - 1);
+        param_hash_shift = uint8_t(32u - bits);
+        for (size_t i = 0; i < parameters.size(); i++) {
+            const uint32_t h = parameters[i].hash;
+            uint32_t slot = uint32_t((uint32_t(h * 2654435761u)) >> param_hash_shift) & param_hash_mask;
+            for (;;) {
+                ParamHashEntry& e = param_hash_table[slot];
+                if (e.index < 0) {
+                    e.hash = h;
+                    e.index = int32_t(i);
+                    break;
+                }
+                if (e.hash == h) break;  // preserve first-match semantics on duplicate hash
+                slot = (slot + 1u) & param_hash_mask;
+            }
+        }
+    }
     auto resolve_conds = [&](std::vector<Condition>& cs) {
         for (Condition& c : cs) {
             c.param_index = (c.mode == kExitTime) ? -1 : parameter_index(c.param);
@@ -791,28 +817,39 @@ Object* ClipData::resolve_pptr(int32_t index) const {
     return o;
 }
 
-int32_t ClipData::resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const {
-    if (index < 0 || size_t(index) >= pptrs.size()) return 0;
+Object* ClipData::resolve_pptr_fast(int32_t index, uint64_t flush_epoch, int32_t* out_id) const {
+    if (out_id) *out_id = 0;
+    if (index < 0 || size_t(index) >= pptrs.size()) return nullptr;
     const size_t idx = size_t(index);
-    if (idx < pptr_ptrs.size()) {
+    if (flush_epoch != 0 && idx < pptr_ptrs.size()) {
         Object* o = pptr_ptrs[idx];
         if (o && pptr_epochs[idx] == flush_epoch && !o->destroyed && !o->destroying &&
             idx < pptr_ids.size() && o->instance_id == pptr_ids[idx]) {
-            return pptr_ids[idx];
+            if (out_id) *out_id = pptr_ids[idx];
+            return o;
         }
     }
     Object* o = resolve_pptr(index);
     if (!o || o->destroying) {
         if (idx < pptr_ptrs.size()) pptr_ptrs[idx] = nullptr;
-        return 0;
+        return nullptr;
     }
-    if (pptr_ptrs.size() < pptrs.size()) {
-        pptr_ptrs.resize(pptrs.size(), nullptr);
-        pptr_epochs.resize(pptrs.size(), 0);
+    if (flush_epoch != 0) {
+        if (pptr_ptrs.size() < pptrs.size()) {
+            pptr_ptrs.resize(pptrs.size(), nullptr);
+            pptr_epochs.resize(pptrs.size(), 0);
+        }
+        pptr_ptrs[idx] = o;
+        pptr_epochs[idx] = flush_epoch;
     }
-    pptr_ptrs[idx] = o;
-    pptr_epochs[idx] = flush_epoch;
-    return o->instance_id;
+    if (out_id) *out_id = o->instance_id;
+    return o;
+}
+
+int32_t ClipData::resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const {
+    int32_t id = 0;
+    resolve_pptr_fast(index, flush_epoch, &id);
+    return id;
 }
 
 Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
@@ -875,31 +912,61 @@ float ClipData::sample_curve(uint32_t curve, float t) const {
     return curve < constants.size() ? constants[curve] : 0.0f;
 }
 
+namespace {
+
+// Returns the last segment index in [b, e) with seg_data[idx].time <= t (or b if none).
+// Uses a 16-bit per-curve last-segment cursor hint for O(1) steady/forward playback, falling back
+// to exact binary search on [b, e) so results are bit-exact for all timestamps (including duplicates and NaN).
+inline uint32_t find_streamed_segment(const Segment* seg_data, uint32_t b, uint32_t e, float t, uint16_t* cursor) {
+    const uint32_t count = e - b;
+    if (count <= 1) return b;
+    if (count == 2) return seg_data[b + 1].time <= t ? (b + 1) : b;
+    if (cursor) {
+        const uint32_t h = *cursor;
+        if (h < count) {
+            const uint32_t c = b + h;
+            if (c == b || seg_data[c].time <= t) {
+                if (c + 1 == e || !(seg_data[c + 1].time <= t)) return c;
+                if (c + 2 == e || !(seg_data[c + 2].time <= t)) {
+                    const uint32_t next = h + 1;
+                    if (next <= 0xffffu) *cursor = uint16_t(next);
+                    return c + 1;
+                }
+            }
+        }
+    }
+    uint32_t lo = b, hi = e;
+    while (hi - lo > 1) {
+        const uint32_t mid = (lo + hi) >> 1;
+        if (seg_data[mid].time <= t) lo = mid;
+        else hi = mid;
+    }
+    if (cursor) {
+        const uint32_t off = lo - b;
+        *cursor = uint16_t(off <= 0xffffu ? off : 0xffffu);
+    }
+    return lo;
+}
+
+}  // namespace
+
 void ClipData::sample(float t, float* out) const {
     // 1. Streamed curves: continuous [0, cont_end), then discrete [cont_end, streamed_count).
     const Segment* seg_data = segs.data();
     const uint32_t* sb = seg_begin.data();
     const uint32_t cont_end = continuous_streamed_count < streamed_count ? continuous_streamed_count : streamed_count;
+    uint16_t* cursors = nullptr;
+    if (streamed_count > 0) {
+        if (seg_cursor.size() != streamed_count) seg_cursor.assign(streamed_count, 0);
+        cursors = seg_cursor.data();
+    }
     for (uint32_t i = 0; i < cont_end; i++) {
         const uint32_t b = sb[i], e = sb[i + 1];
         if (b == e) {
             out[i] = 0.0f;
             continue;
         }
-        uint32_t lo = b;
-        const uint32_t count = e - b;
-        if (count > 1) {
-            if (count == 2) {
-                if (seg_data[b + 1].time <= t) lo = b + 1;
-            } else {
-                uint32_t hi = e;
-                while (hi - lo > 1) {
-                    const uint32_t mid = (lo + hi) >> 1;
-                    if (seg_data[mid].time <= t) lo = mid;
-                    else hi = mid;
-                }
-            }
-        }
+        const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
         const Segment& s = seg_data[lo];
         if (!(s.time > -1e30f) || s.time > 1e30f) {
             out[i] = s.d;
@@ -914,20 +981,7 @@ void ClipData::sample(float t, float* out) const {
             out[i] = 0.0f;
             continue;
         }
-        uint32_t lo = b;
-        const uint32_t count = e - b;
-        if (count > 1) {
-            if (count == 2) {
-                if (seg_data[b + 1].time <= t) lo = b + 1;
-            } else {
-                uint32_t hi = e;
-                while (hi - lo > 1) {
-                    const uint32_t mid = (lo + hi) >> 1;
-                    if (seg_data[mid].time <= t) lo = mid;
-                    else hi = mid;
-                }
-            }
-        }
+        const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
         out[i] = seg_data[lo].d;
     }
     // 2. Dense curves: compute frame indices and blend weight once for all curves.

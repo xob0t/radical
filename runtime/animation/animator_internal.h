@@ -134,10 +134,13 @@ struct SlotBlend {
     float last_v[4] = {0, 0, 0, 0};
     int32_t last_obj = 0;
     int32_t obj = 0;
+    Object* obj_ptr = nullptr;
     float obj_w = -1;
     uint32_t layer_stamp = 0;
     float out[4] = {0, 0, 0, 0};
     int32_t out_obj = 0;
+    Object* out_obj_ptr = nullptr;
+    uint64_t out_obj_flush_epoch = 0;
 };
 
 struct Contribution {
@@ -264,7 +267,7 @@ struct SlotKeyTable {
 struct CompiledControllerBindings {
     struct OverrideChainSig {
         const RuntimeAnimatorController* ctrl = nullptr;
-        std::vector<std::pair<AnimationClip*, AnimationClip*>> overrides;
+        uint64_t override_version = 0;
     };
     struct ClipSig {
         AnimationClip* base_raw_clip = nullptr;  // pre-override slot in owner->clips
@@ -285,7 +288,7 @@ struct CompiledControllerBindings {
     bool is_override = false;
     bool has_material_bindings = false;
     uint64_t clip_gen = 0;
-    uint64_t ctrl_retire_epoch = 0;
+    uint64_t anim_asset_epoch = 0;
     std::vector<OverrideChainSig> chain_sigs;
     std::vector<ClipSig> clip_sigs;
     std::vector<AnimationClip*> resolved_clips;              // indexed by clip_index (live clip or null)
@@ -359,7 +362,28 @@ struct AnimatorRuntime {
     std::vector<float> fval;
     std::vector<int32_t> ival;
     std::vector<uint8_t> bval;
+    uint64_t param_version = 1;
     std::vector<int32_t> fired_triggers;  // consumed once every layer has been stepped
+
+    // Per-layer cached state_length() for current (slot[0]) and next (slot[1]) states.
+    struct StateLengthCacheEntry {
+        int32_t state = -1;
+        const RuntimeAnimatorController* controller = nullptr;
+        const RuntimeAnimatorController* base_controller = nullptr;
+        const AnimationClip* single_base_raw_clip = nullptr;
+        uint32_t single_clip_index = 0xffffffffu;
+        std::vector<std::pair<uint32_t, const AnimationClip*>> bt_raw_clips;
+        uint64_t override_version = 0;
+        uint64_t asset_epoch = 0;
+        uint64_t param_version = 0;
+        float length = 1.0f;
+        bool clip_loop = false;
+        bool is_blend_tree = false;
+    };
+    struct LayerLengthCache {
+        StateLengthCacheEntry slot[2];
+    };
+    std::vector<LayerLengthCache> layer_len_cache;
 
     bool bound = false;
     bool paths_full = false;
@@ -384,7 +408,7 @@ struct AnimatorRuntime {
     int32_t last_clip_id = 0;
     const std::vector<int32_t>* last_compiled_map = nullptr;
     const std::vector<int32_t>* last_direct_slots = nullptr;
-    // Cached live controller & clip pointers validated against graveyard_flush_epoch() (main thread only).
+    // Cached live controller & clip pointers validated against anim_asset_retire_epoch() (main thread only).
     RuntimeAnimatorController* cached_controller = nullptr;
     RuntimeAnimatorController* cached_data_owner = nullptr;
     uint64_t cached_controller_epoch = 0;
@@ -410,14 +434,17 @@ struct AnimatorRuntime {
     uint64_t renderer_ptrs_epoch = 0;
     uint32_t stamp = 0;
 
-    // Single-layer, single-clip same-(clip, t) evaluation cache (skips sample + binding loop when unchanged).
+    // Single-layer (or layer-0-only active), single-clip same-(clip, t) evaluation cache (skips sample + binding loop when unchanged).
+    static constexpr uint8_t kSinglePptrNone = 0;
+    static constexpr uint8_t kSinglePptrSprite = 1;
+    static constexpr uint8_t kSinglePptrAny = 2;
     const AnimationClip* last_single_clip = nullptr;
     const ClipData* last_single_data = nullptr;
     float last_single_t = -1e30f;
     float last_single_wd = -1.0f;
     uint32_t last_single_out_stamp = 0;
     uint64_t last_single_pptr_epoch = 0;
-    bool last_single_has_pptr = false;
+    uint8_t last_single_pptr_kind = kSinglePptrNone;
 
     // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
     uint8_t skippable_domain_mask = 0;
@@ -467,7 +494,7 @@ struct TimelineRuntime {
 // animator.cpp
 Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
-                bool discrete_obj, int32_t obj, uint8_t state);
+                bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
 
 // animator_binding.cpp
@@ -479,7 +506,7 @@ const MethodInfo* cached_on_did_apply(Il2CppClass* k);
 bool go_has_on_animator_move(GameObject* go);
 void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj);
 bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObject* pre_wrapper = nullptr,
-                bool from_animator = false);
+                bool from_animator = false, Object* pre_obj = nullptr);
 void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain);
 int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
                           uint32_t owner_anim_creation);
@@ -495,12 +522,15 @@ MachineRuntime* machine_rt(AnimatorRuntime& rt, int32_t layer);
 void collect_leaves(const AnimatorRuntime& rt, const BlendTree& tree, uint32_t node, float weight, int depth,
                     std::vector<Leaf>& out);
 AnimationClip* resolve_clip_fast(const RuntimeAnimatorController* ctrl, AnimatorRuntime* rt, uint32_t clip_index,
-                                 uint64_t flush_epoch);
+                                 uint64_t asset_epoch = 0);
 float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st, uint32_t motion_set,
-                   bool* loop = nullptr, uint64_t flush_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr,
+                   bool* loop = nullptr, uint64_t asset_epoch = 0, std::vector<Leaf>* leaves_scratch = nullptr,
                    AnimatorRuntime* rt_mut = nullptr);
+float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
+                          const State& st, uint32_t motion_set, bool* loop = nullptr, uint64_t asset_epoch = 0,
+                          std::vector<Leaf>* leaves_scratch = nullptr);
 int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume);
-void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t flush_epoch = 0,
+void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t asset_epoch = 0,
                   std::vector<Leaf>* leaves_scratch = nullptr);
 
 // animator_timeline.cpp
@@ -545,8 +575,10 @@ inline float param_float(const AnimatorRuntime& rt, uint32_t hash) {
 }
 
 inline void flush_triggers(AnimatorRuntime& rt) {
+    if (rt.fired_triggers.empty()) return;
     for (int32_t i : rt.fired_triggers) rt.bval[size_t(i)] = 0;
     rt.fired_triggers.clear();
+    rt.param_version++;
 }
 
 inline const State* state_at(const StateMachine& sm, int32_t i) {
@@ -567,7 +599,10 @@ inline bool controller_live(const Animator* a) {
     return a->controller && object_from_ptr(reinterpret_cast<intptr_t>(a->controller));
 }
 
-inline void invalidate_single_cache(AnimatorRuntime& rt) { rt.last_single_clip = nullptr; }
+inline void invalidate_single_cache(AnimatorRuntime& rt) {
+    rt.last_single_clip = nullptr;
+    rt.last_single_pptr_kind = AnimatorRuntime::kSinglePptrNone;
+}
 
 inline Object* slot_target(const Slot& s) {
     Object* o = s.target ? find_object(s.target) : nullptr;

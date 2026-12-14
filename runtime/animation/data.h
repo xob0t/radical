@@ -92,6 +92,7 @@ struct ClipData {
     uint32_t continuous_streamed_count = 0xffffffffu;  // 0xffffffffu: treat all streamed_count as continuous
     std::vector<uint32_t> seg_begin;  // per streamed curve, into segs; seg_begin[streamed_count] = segs.size()
     std::vector<Segment> segs;
+    mutable std::vector<uint16_t> seg_cursor;  // per streamed curve last-segment offset hint (main thread)
     uint32_t dense_count = 0;
     int32_t dense_frames = 0;
     float dense_rate = 0, dense_begin = 0;
@@ -124,6 +125,8 @@ struct ClipData {
     float sample_curve(uint32_t curve, float t) const;
     // The object pptrCurveMapping[index] names (loaded on first use), or null.
     Object* resolve_pptr(int32_t index) const;
+    // Fast main-thread PPtr Object* (and optional instance_id) lookup validated against `flush_epoch` (graveyard_flush_epoch()).
+    Object* resolve_pptr_fast(int32_t index, uint64_t flush_epoch, int32_t* out_id = nullptr) const;
     // Fast main-thread PPtr instance_id lookup validated against `flush_epoch` (graveyard_flush_epoch()).
     int32_t resolve_pptr_id_fast(int32_t index, uint64_t flush_epoch) const;
     // The Il2CppClass* of bindings[binding_index]'s MonoScript (cached on first use), or null.
@@ -250,23 +253,43 @@ struct Layer {
 };
 
 struct ControllerData {
+    struct ParamHashEntry {
+        uint32_t hash = 0;
+        int32_t index = -1;
+    };
     std::vector<Layer> layers;
     std::vector<StateMachine> state_machines;
     std::vector<Parameter> parameters;
     std::unordered_map<uint32_t, std::string> names;  // m_TOS: hash -> name (state paths, layers, parameters)
+    std::vector<ParamHashEntry> param_hash_table;     // flat open-addressed lookup table built in finalize()
+    size_t param_hash_built_count = 0;
+    uint32_t param_hash_mask = 0;
+    uint8_t param_hash_shift = 0;
     bool needs_hold_tracking = true;  // false iff single-layer and every state has write_defaults == true
 
     void finalize();
 
-    const Parameter* parameter(uint32_t hash) const {
-        for (const Parameter& p : parameters)
-            if (p.hash == hash) return &p;
-        return nullptr;
-    }
     int32_t parameter_index(uint32_t hash) const {
-        for (size_t i = 0; i < parameters.size(); i++)
+        const size_t n = parameters.size();
+        if (n == 0) return -1;
+        if (!param_hash_table.empty() && param_hash_built_count == n) {
+            const uint32_t mask = param_hash_mask;
+            uint32_t slot = uint32_t((uint32_t(hash * 2654435761u)) >> param_hash_shift) & mask;
+            const ParamHashEntry* tbl = param_hash_table.data();
+            for (;;) {
+                const ParamHashEntry& e = tbl[slot];
+                if (e.index < 0) return -1;
+                if (e.hash == hash) return e.index;
+                slot = (slot + 1u) & mask;
+            }
+        }
+        for (size_t i = 0; i < n; i++)
             if (parameters[i].hash == hash) return int32_t(i);
         return -1;
+    }
+    const Parameter* parameter(uint32_t hash) const {
+        const int32_t i = parameter_index(hash);
+        return i >= 0 ? &parameters[size_t(i)] : nullptr;
     }
 };
 
