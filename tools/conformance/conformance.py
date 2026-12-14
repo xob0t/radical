@@ -513,7 +513,18 @@ def cmd_test(a):
                                     creationflags=flags(IDLE)).returncode
             except subprocess.TimeoutExpired:
                 rc = "timeout"
+        # The probe flushes END before shutdown. Even a matching file can precede a crash.
+        if rc != 0:
+            print(f"  {rid}: FAIL (exit {rc}, {run_dir})")
+            results["fail"].append(rid)
+            continue
         got = out.read_text(encoding="utf-8") if out.is_file() else ""
+        bad = check_output(got)
+        if bad:
+            print(f"  {rid}: FAIL ({run_dir})")
+            print("\n".join(bad[:12]))
+            results["fail"].append(rid)
+            continue
         n, lines = differences(golden, got, r.get("ulps", 0))
         if "xfail" in r:
             if n:
@@ -527,7 +538,7 @@ def cmd_test(a):
             print(f"  {rid}: pass")
             results["pass"].append(rid)
         else:
-            print(f"  {rid}: FAIL ({n} lines differ; exit {rc}; {run_dir})")
+            print(f"  {rid}: FAIL ({n} lines differ, {run_dir})")
             print("\n".join(lines))
             results["fail"].append(rid)
     summary = ", ".join(f"{len(v)} {k}" for k, v in results.items() if v)

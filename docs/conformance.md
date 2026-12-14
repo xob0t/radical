@@ -77,6 +77,9 @@ table of every probe with its runs, and the known differences: each `xfail` run 
 it. The table isn't checked in. A generated block here would change in every probe PR, and two probe PRs would then
 conflict over it again; the per-probe files never do, and `conformance.py check` keeps them in step with the cases.
 
+Every probe must exit successfully and finish its output with `END`. A crash, timeout, incomplete output or logged
+exception fails the run even for a known difference.
+
 A known difference (`xfail`) stays until its fix lands; the fix removes the mark (the run reports `XPASS` until it
 does). `float-ieee32` is the exception: Radical's default float semantics are IEEE float32 on purpose (the Vita's), and
 the `mono` build, which matches Unity, is checked by `float`.
