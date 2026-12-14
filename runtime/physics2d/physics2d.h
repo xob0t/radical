@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/heap_bytes.h"
@@ -479,34 +480,104 @@ struct Hit {
     float distance = 0, fraction = 0;
 };
 
+// Stack-allocated buffer with transparent heap spillover past N elements: zero heap allocations for typical
+// Physics2D queries (<= N hits/colliders) while staying reentrant and safe across any call depth or overflow.
+template <class T, size_t N = 32>
+class SmallBuf {
+    static_assert(std::is_trivially_copyable_v<T>, "SmallBuf requires trivially copyable elements");
+
+public:
+    SmallBuf() = default;
+    SmallBuf(const SmallBuf&) = delete;
+    SmallBuf& operator=(const SmallBuf&) = delete;
+
+    void clear() noexcept {
+        size_ = 0;
+        if (!heap_.empty()) heap_.clear();
+        data_ = inline_;
+    }
+    void push_back(const T& v) {
+        if (data_ == inline_) {
+            if (size_ < N) {
+                inline_[size_++] = v;
+                return;
+            }
+            heap_.reserve(N * 2);
+            heap_.assign(inline_, inline_ + N);
+        }
+        heap_.push_back(v);
+        data_ = heap_.data();
+        size_ = heap_.size();
+    }
+    void truncate(size_t n) noexcept {
+        if (n >= size_) return;
+        size_ = n;
+        if (data_ != inline_) heap_.resize(n);
+    }
+    T* data() noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    T& operator[](size_t i) noexcept { return data_[i]; }
+    const T& operator[](size_t i) const noexcept { return data_[i]; }
+    T& front() noexcept { return data_[0]; }
+    const T& front() const noexcept { return data_[0]; }
+    T* begin() noexcept { return data_; }
+    T* end() noexcept { return data_ + size_; }
+    const T* begin() const noexcept { return data_; }
+    const T* end() const noexcept { return data_ + size_; }
+
+private:
+    T inline_[N];
+    std::vector<T> heap_;
+    T* data_ = inline_;
+    size_t size_ = 0;
+};
+
 // Collider passes the filter (triggers, layer mask, depth); normals are filtered with filter_normal.
 bool filter_collider(const Collider2D* c, const ContactFilter& f);
 bool filter_normal(Vector2 n, const ContactFilter& f);
 
-// Each query also comes as one that fills `out` (cleared first), so a caller can keep its vector between queries.
+// Each query also comes as one that fills `out` (cleared first), either a std::vector or a stack SmallBuf<..., 32>.
 std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f);
 void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, std::vector<Hit>& out);
+void raycast(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, SmallBuf<Hit, 32>& out);
 // The first hit of raycast() (false: none), the ray clipped at the nearest hit so far.
 bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit);
+// Linecast from `a` to `b` (computes segment length once, single BVH walk).
+void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& out);
+bool linecast_first(Vector2 a, Vector2 b, const ContactFilter& f, Hit& hit);
 // Shapes cast along dir: kind 0 circle (size.x radius), 1 box (size, angle degrees), 2 capsule (size, direction).
 std::vector<Hit> shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir,
                             float distance, const ContactFilter& f);
 void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir, float distance,
                 const ContactFilter& f, std::vector<Hit>& out);
+void shape_cast(int kind, Vector2 origin, Vector2 size, float angle, int capsule_direction, Vector2 dir, float distance,
+                const ContactFilter& f, SmallBuf<Hit, 32>& out);
 // A collider's (or a body's colliders') shapes cast from where they are; `ignore_siblings` skips the colliders on
 // the same body.
 std::vector<Hit> collider_cast(const std::vector<Collider2D*>& casters, Vector2 dir, float distance,
                                const ContactFilter& f, bool ignore_siblings);
+void collider_cast(Collider2D* const* casters, size_t caster_count, Vector2 dir, float distance,
+                   const ContactFilter& f, bool ignore_siblings, SmallBuf<Hit, 32>& out);
 // 3D ray against colliders at their Transform's z (Physics2D.GetRayIntersection).
 std::vector<Hit> ray_intersection(Vector3 origin, Vector3 dir, float distance, int32_t layer_mask);
+void ray_intersection(Vector3 origin, Vector3 dir, float distance, int32_t layer_mask, SmallBuf<Hit, 32>& out);
 std::vector<Collider2D*> overlap_point(Vector2 p, const ContactFilter& f);
 void overlap_point(Vector2 p, const ContactFilter& f, std::vector<Collider2D*>& out);
+void overlap_point(Vector2 p, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out);
+Collider2D* overlap_point_first(Vector2 p, const ContactFilter& f);
 std::vector<Collider2D*> overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
                                        const ContactFilter& f);
 void overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction, const ContactFilter& f,
                    std::vector<Collider2D*>& out);
+void overlap_shape(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction, const ContactFilter& f,
+                   SmallBuf<Collider2D*, 32>& out);
+Collider2D* overlap_shape_first(int kind, Vector2 center, Vector2 size, float angle, int capsule_direction,
+                                const ContactFilter& f);
 std::vector<Collider2D*> overlap_collider(const Collider2D* c, const ContactFilter& f);
 void overlap_collider(const Collider2D* c, const ContactFilter& f, std::vector<Collider2D*>& out);
+void overlap_collider(const Collider2D* c, const ContactFilter& f, SmallBuf<Collider2D*, 32>& out);
 bool collider_overlap_point(const Collider2D* c, Vector2 p);
 // The collider's world AABB (false when it has no shapes in the world).
 bool collider_bounds(const Collider2D* c, Vector2& lo, Vector2& hi);
@@ -532,6 +603,10 @@ Component* clone_component(const Component* src);
 void reset_for_test();
 // TEST-ONLY: override RADICAL_PHYSICS2D_SUBSTEP_CACHE at runtime (tests/physics2d/physics2d_test.cpp).
 void set_substep_cache_enabled_for_test(bool enabled);
+// TEST-ONLY: override RADICAL_PHYSICS2D_EVENT_HASH mode (-1: env, 0/1/2: forced mode).
+void set_event_hash_mode_for_test(int mode);
+// TEST-ONLY: resets cached Collision2D layout and reused Collision2D pool (when unit tests swap fake IL2CPP tables).
+void reset_collision_cache_for_test();
 // TEST-ONLY: counters for pose_sync() walks/full-walks/dirty-visits and sync_joints() calls (tests/physics2d/physics2d_test.cpp).
 uint64_t pose_sync_walks_for_test();
 uint64_t pose_sync_full_walks_for_test();
