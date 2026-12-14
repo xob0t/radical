@@ -1333,6 +1333,12 @@ class VitaBuild(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0, out)
                     self.assertIn(expect_text, out)
 
+    def test_shell_game_build_uses_same_source_paths(self):
+        script = vita.REPO / "tools" / "dn2cpp-radical" / "build_vita_game.sh"
+        line = next(line.strip() for line in script.read_text(encoding="utf-8").splitlines()
+                    if line.strip().startswith("local -a sources=("))
+        self.assertCountEqual(line.partition("(")[2].rstrip(")").split(), vita.SOURCE_PATHS)
+
     def test_source_files_excludes_docs_and_tools(self):
         """Finding 10d: source_files() includes only what the Vita VPK build compiles, not docs/ or tools/."""
         names = [name for _, name in vita.source_files()]

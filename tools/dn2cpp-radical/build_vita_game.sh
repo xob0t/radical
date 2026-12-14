@@ -64,10 +64,12 @@ sync_dir() {
 sync_radical_src() {
   local dst="$1"
   local sum
-  sum=$(cd "$ROOT" && find CMakeLists.txt runtime hosts/vita -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-40)
+  # Keep the digest and the archive on the same inputs as tools/recovered/vita.py.
+  local -a sources=(CMakeLists.txt runtime hosts/vita tools/vita/relpack/relpack.py)
+  sum=$(cd "$ROOT" && find "${sources[@]}" -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-40)
   if [ "$(ssh "$HOST" "cat $dst/.sha1 2>/dev/null || true")" != "$sum" ]; then
     echo "syncing Radical engine sources -> $HOST:$dst"
-    (cd "$ROOT" && tar -cf - CMakeLists.txt runtime hosts/vita) | \
+    (cd "$ROOT" && tar -cf - "${sources[@]}") | \
       ssh "$HOST" "rm -rf $dst && mkdir -p $dst && cd $dst && tar xf - && echo $sum > .sha1"
   fi
 }
