@@ -61,6 +61,7 @@ public:
     int vs_cb_version_changes = 0;
     std::vector<uint8_t> last_vs_cb;
     std::vector<uint8_t> last_vb_bytes;
+    std::vector<std::vector<uint8_t>> all_vb_bytes;
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& desc, const void*, size_t) override {
         auto t = std::make_unique<DummyTex>();
@@ -130,6 +131,7 @@ public:
             const size_t avail = off < vb->bytes.size() ? vb->bytes.size() - off : 0;
             const size_t take = std::min<size_t>(avail, size_t(call.streams[0].stride) * 4u);
             last_vb_bytes.assign(vb->bytes.data() + off, vb->bytes.data() + off + take);
+            all_vb_bytes.push_back(last_vb_bytes);
         }
     }
     void backbuffer_size(int& w, int& h) const override {
@@ -518,6 +520,33 @@ void test_prepare_canvases_skip_and_invalidation(FastPathTrackingDevice& dev) {
     expect(st.prepare_pass_skips == 1, "Camera.rect mutation in willRenderCanvases runs pass 3");
     expect(std::fabs(cv_rt->size_delta.x - 240.0f) < 1e-2f, "Camera.rect half-width halves root RT width in pass 3");
 
+    // Regression: a synchronous OnRectTransformDimensionsChange callback firing during pass 1 that moves
+    // the camera must NOT be swallowed into last_key; pass 2 must re-drive to pick up the new camera pose!
+    {
+        static Transform* s_dim_move_cam_t = nullptr;
+        static bool s_dim_moved = false;
+        s_dim_move_cam_t = cam2_t;
+        s_dim_moved = false;
+        set_dimensions_change_observer_for_test([](int32_t, DimensionMessage) {
+            if (!s_dim_moved && s_dim_move_cam_t) {
+                s_dim_moved = true;
+                s_dim_move_cam_t->set_local_position({77.0f, -12.0f, -10.0f});
+            }
+        });
+        g_mid_action = {};
+        // Trigger a resize in pass 1 (restore full Camera.rect) so OnRectTransformDimensionsChange fires in pass 1.
+        Rect full_rect{0.0f, 0.0f, 1.0f, 1.0f};
+        set_cam_rect(reinterpret_cast<intptr_t>(cam2), &full_rect);
+        reset_canvas_cache_stats_for_test();
+        prepare_canvases();
+        st = canvas_cache_stats_for_test();
+        set_dimensions_change_observer_for_test(nullptr);
+        expect(s_dim_moved, "pass 1 resize invoked OnRectTransformDimensionsChange callback");
+        expect(std::fabs(cv_rt->local_position.x - 77.0f) < 1e-2f && std::fabs(cv_rt->local_position.y + 12.0f) < 1e-2f,
+               "camera move inside pass 1 OnRectTransformDimensionsChange is re-driven in pass 2 (not swallowed)");
+        expect(st.prepare_pass_skips == 1, "pass 2 ran after dimensions callback, and pass 3 skipped cleanly");
+    }
+
     set_prepare_canvas_callback_for_test(nullptr);
     g_mid_action = {};
     retire_object(unrel_go);
@@ -772,12 +801,16 @@ void test_screenspace_camera_mvp_invariance_and_sparse_xforms(FastPathTrackingDe
     auto draw_overlay = [&](Canvas* c) {
         dev.draw_calls = 0;
         dev.total_indices = 0;
+        dev.all_vb_bytes.clear();
         set_render_matrices(Matrix4::identity(), Matrix4::ortho(-100, 100, -100, 100, -100, 100), Matrix4::identity());
         draw_canvas_tree(c, true, 0xffffffffu);
     };
 
     draw_overlay(big_cv);
     const float leaf19_vx0 = read_f32(dev.last_vb_bytes, 0);
+    // big_nested uses mv_mat (draw index 1: items 0..5 share mvp_mat, big_nested is mv_mat, items 6..18 share mvp_mat, item 19 is world_mat).
+    expect(dev.all_vb_bytes.size() == 4, "big_cv produces 4 material batches");
+    const float nested_vx0 = dev.all_vb_bytes.size() >= 2 ? read_f32(dev.all_vb_bytes[1], 0) : 0.0f;
 
     // Move only node 19 (1 dirty transform out of 21): sparse path skips scanning the other 20 transforms!
     big_nodes[19].rt->anchored_position.x = 64.0f;
@@ -791,7 +824,7 @@ void test_screenspace_camera_mvp_invariance_and_sparse_xforms(FastPathTrackingDe
     expect(std::fabs((leaf19_vx1 - leaf19_vx0) - 64.0f) < 1e-2f,
            "sparse dirty-transform fast path updates moved child vertex position");
 
-    // Move parent node 5 AND its child big_nested together: parent subtree propagation updates child cleanly.
+    // Move parent node 5 AND its child big_nested together: parent subtree propagation updates child geometry cleanly.
     big_nodes[5].rt->anchored_position.x = 15.0f;
     big_nodes[5].rt->mark_transform_changed();
     big_nested.rt->anchored_position.x = 10.0f;
@@ -799,8 +832,22 @@ void test_screenspace_camera_mvp_invariance_and_sparse_xforms(FastPathTrackingDe
     reset_canvas_cache_stats_for_test();
     draw_overlay(big_cv);
     st = canvas_cache_stats_for_test();
+    const float nested_vx1 = dev.all_vb_bytes.size() >= 2 ? read_f32(dev.all_vb_bytes[1], 0) : 0.0f;
     expect(st.hits == 1 && st.xform_sparse_skips == 1 && st.xform_version_skips == 0,
            "moving parent + child together takes sparse dirty-transform fast path without duplicate walk");
+    expect(std::fabs((nested_vx1 - nested_vx0) - 25.0f) < 1e-2f,
+           "parent+child sparse update moves nested child vertices by parent(15) + child(10)");
+
+    // Dirty a child transform and retire + flush it before validation: no UAF, cache rebuilds cleanly.
+    big_nodes[18].rt->anchored_position.x = 33.0f;
+    big_nodes[18].rt->mark_transform_changed();
+    retire_object(big_nodes[18].go);
+    retire_object(big_nodes[18].rt);
+    retire_object(big_nodes[18].cr);
+    big_nodes[18] = {};
+    flush_graveyard();
+    draw_overlay(big_cv);
+    expect(dev.draw_calls > 0, "dirty-then-retire+flush before canvas validation runs without UAF");
 
     // Move 6 transforms (> kMaxDirtyTransforms=4): cleanly overflows to full scan and updates node 19 too.
     for (int i = 0; i < 5; ++i) {

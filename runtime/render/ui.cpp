@@ -3815,7 +3815,8 @@ int32_t Canvas::effective_sorting_order() const {
 
 namespace {
 
-void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, const Rect* cached_screen_rect) {
+void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, const Rect* cached_screen_rect,
+                                  bool* out_notified = nullptr) {
     if (!c->is_root_canvas() || c->render_mode == 2 || !c->game_object || c->game_object->is_destroyed()) return;
     Transform* t = c->game_object->transform();
     auto* rt = (t && t->class_id == ClassID::RectTransform) ? static_cast<RectTransform*>(t) : nullptr;
@@ -3985,7 +3986,20 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
     Transform* ct = (cam && cam->game_object) ? cam->game_object->transform() : nullptr;
     c->driven_cam_depth = cam ? capture_chain(ct, c->driven_cam_chain) : 0;
     c->driven_valid = true;
-    if (changed && notify_dimensions_change) notify_subtree_dimensions_change(c->game_object);
+    if (changed && notify_dimensions_change) {
+        const uint64_t g0 = canvas_drive_generation();
+        const uint64_t a0 = g_active_canvases.current_version();
+        const uint64_t r0 = transform_reparent_generation();
+        const uint64_t c0 = class_generation(ClassID::Canvas);
+        const uint64_t m0 = class_generation(ClassID::Camera);
+        const uint64_t t0 = texture_state_generation();
+        notify_subtree_dimensions_change(c->game_object);
+        if (out_notified && (canvas_drive_generation() != g0 || g_active_canvases.current_version() != a0 ||
+                             transform_reparent_generation() != r0 || class_generation(ClassID::Canvas) != c0 ||
+                             class_generation(ClassID::Camera) != m0 || texture_state_generation() != t0)) {
+            *out_notified = true;
+        }
+    }
 }
 
 }  // namespace
@@ -4331,8 +4345,9 @@ void prepare_canvases() {
             for (Canvas* c : *active) {
                 if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
                     last_root_count++;
-                    update_canvas_rect_transform(c, notify_dims, &screen_rect);
-                    if (!c->driven_valid) all_driven = false;
+                    bool notified = false;
+                    update_canvas_rect_transform(c, notify_dims, &screen_rect, &notified);
+                    if (!c->driven_valid || notified) all_driven = false;
                 }
             }
         }
