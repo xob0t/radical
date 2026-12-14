@@ -885,7 +885,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                     const Quaternion q = euler_to_quat(vals[b.first_curve], vals[b.first_curve + 1],
                                                                        vals[b.first_curve + 2]);
                                     sb.out[0] = q.x, sb.out[1] = q.y, sb.out[2] = q.z, sb.out[3] = q.w;
-                                    normalize_quat(sb.out);
+                                    if (nlayers > 1) normalize_quat(sb.out);
                                 } else {
                                     sb.out[0] = vals[b.first_curve];
                                     if (b.curves == 3) {
@@ -896,7 +896,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                         sb.out[1] = vals[b.first_curve + 1];
                                         sb.out[2] = vals[b.first_curve + 2];
                                         sb.out[3] = vals[b.first_curve + 3];
-                                        if (s.kind == Kind::Rotation) normalize_quat(sb.out);
+                                        if (s.kind == Kind::Rotation) {
+                                            normalize_quat(sb.out);
+                                            if (nlayers > 1) normalize_quat(sb.out);
+                                        }
                                     } else {
                                         sb.out[1] = sb.out[2] = sb.out[3] = 0.0f;
                                     }
@@ -990,10 +993,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             const Quaternion q = euler_to_quat(values[b.first_curve], values[b.first_curve + 1],
                                                                values[b.first_curve + 2]);
                             v[0] = q.x, v[1] = q.y, v[2] = q.z, v[3] = q.w;
-                            normalize_quat(v);
+                            if (nlayers > 1) normalize_quat(v);
                         } else {
                             for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
-                            if (s.kind == Kind::Rotation) normalize_quat(v);
+                            if (s.kind == Kind::Rotation) {
+                                normalize_quat(v);
+                                if (nlayers > 1) normalize_quat(v);
+                            }
                         }
                         std::memcpy(sb.out, v, sizeof sb.out);
                         sb.out_obj = obj;

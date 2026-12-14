@@ -5018,11 +5018,15 @@ int main() {
             go_b->add_component(anim_b);
             anim_b->ensure_initialized();
 
-            // Warm Animator B's LayerLengthCache at 2.0s (equal weight of 1s and 3s) without stepping A yet.
+            // Pre-bind Animator B (so evaluate() won't refresh asset_epoch via lazy binding) and warm its
+            // LayerLengthCache at 2.0s (equal weight of 1s and 3s) without stepping A yet.
+            anim::update_one(anim_b, 0.0f);
             expect(anim::state_info(anim_b, 0, false, &si) && near(si.length, 2.0f),
-                   "32g: Animator B warmed at 2.0s before update pass");
+                   "32g: Animator B bound and warmed at 2.0s before update pass");
 
             // Mark sr_a visible and hook OnBecameInvisible to retire bt_b3 synchronously.
+            // Use AnimationForgetBatch around anim::update() so controller->clips[1] stays intact during the pass,
+            // strictly isolating the callback asset_epoch refresh!
             static AnimationClip* g_clip_to_retire = nullptr;
             static int g_invis_fired = 0;
             g_clip_to_retire = bt_b3;
@@ -5038,14 +5042,18 @@ int main() {
                     g_clip_to_retire = nullptr;
                 }
             });
-            anim::update(0.5f, 1.0f, 0.5f);
+            {
+                AnimationForgetBatch forget_batch(true);
+                anim::update(0.5f, 1.0f, 0.5f);
+            }
             render::set_visibility_message_hook(nullptr);
             // If B refreshed asset_epoch, dt=0.5f over remaining 1.0s clip advances normalized_time to 0.50 (not 0.25!).
             expect(g_invis_fired == 1 && anim::state_info(anim_b, 0, false, &si) && near(si.length, 1.0f) &&
                        near(si.normalized_time, 0.5f),
                    "32g: synchronous OnBecameInvisible clip retirement refreshes asset_epoch for later Animator B");
 
-            // (3) Constant Euler (0, 0, 90) on base layer + color-only upper layer: bit-identical quat across weight 0/1.
+            // (3) Constant Euler (0, 0, 90) and raw Quaternion (0, 0, 0.5, 0.5) on base layer + color-only upper
+            //     layer: bit-identical quat across weight 0/1.
             auto d_euler = std::make_shared<anim::ClipData>();
             anim::Binding b_eul;
             b_eul.path = 0;
@@ -5055,6 +5063,16 @@ int main() {
             d_euler->bindings = {b_eul};
             d_euler->constants = {0.0f, 0.0f, 90.0f};
             auto* c_euler = make_clip("euler32g-90", 1.0f, true, d_euler);
+
+            auto d_quat = std::make_shared<anim::ClipData>();
+            anim::Binding b_quat;
+            b_quat.path = 0;
+            b_quat.attribute = anim::kTransformRotation;
+            b_quat.type_id = 4;
+            b_quat.curves = 4;
+            d_quat->bindings = {b_quat};
+            d_quat->constants = {0.0f, 0.0f, 0.5f, 0.5f};
+            auto* c_quat = make_clip("quat32g-half", 1.0f, true, d_quat);
 
             auto d_col = std::make_shared<anim::ClipData>();
             d_col->bindings = {prop_binding("", 212, "m_Color.r")};
@@ -5088,6 +5106,30 @@ int main() {
             expect(std::memcmp(&q_w0, &q_w1, sizeof(Quaternion)) == 0,
                    "32g: Euler (0,0,90) quaternion is bit-identical between zero-weight fast path and general blending");
 
+            auto* ctrl_q = make_ctrl({c_quat, c_col}, {}, {sm_e0, sm_e1}, {l_e0, l_e1});
+            finalize_ctrl(ctrl_q);
+            auto* go_q = make_go("root32g-quat", nullptr);
+            auto* sr_q = new render::SpriteRenderer();
+            go_q->add_component(sr_q);
+            auto* anim_q = new Animator();
+            anim_q->controller = ctrl_q;
+            go_q->add_component(anim_q);
+            anim_q->ensure_initialized();
+
+            anim::set_layer_weight(anim_q, 1, 0.0f);
+            anim::update_one(anim_q, 0.1f);
+            const Quaternion rq_w0 = go_q->transform()->local_rotation;
+            anim::set_layer_weight(anim_q, 1, 1.0f);
+            anim::update_one(anim_q, 0.1f);
+            const Quaternion rq_w1 = go_q->transform()->local_rotation;
+            expect(std::memcmp(&rq_w0, &rq_w1, sizeof(Quaternion)) == 0,
+                   "32g: raw kTransformRotation (0,0,0.5,0.5) is bit-identical between zero-weight fast path and general blending");
+
+            retire_object(anim_q);
+            retire_object(sr_q);
+            retire_object(go_q);
+            retire_object(ctrl_q);
+            retire_object(c_quat);
             retire_object(anim_e);
             retire_object(sr_e);
             retire_object(go_e);
