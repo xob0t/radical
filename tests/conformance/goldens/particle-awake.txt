@@ -1,0 +1,9 @@
+BEGIN particle-awake default
+inactive playing=0 emitting=0 paused=0 stopped=1 alive=0 tree=0 count=0 time=f:00000000
+activated playing=1 emitting=1 paused=0 stopped=0 alive=1 tree=1 count=0 time=f:00000000
+read sheet=0 awake=1 emission=1 auto=0
+clone playing=1 emitting=1 paused=0 stopped=0 alive=1 tree=1 count=0 time=f:00000000
+fixed a=1 b=1 offset=1 sameSeed=1 samePosition=1
+noPlayOnAwake playing=0 emitting=0 paused=0 stopped=1 alive=0 tree=0 count=0 time=f:00000000
+withChild playing=0 emitting=0 paused=0 stopped=1 alive=0 tree=1 count=0 time=f:00000000
+END

@@ -1,0 +1,7 @@
+BEGIN particle-exit-callback stop-parent
+before inCall=0 active=1 playing=1 alive=1 count=7 paused=0 loop=1
+trigger-root inCall=1 active=0 playing=1 alive=1 count=7 paused=0 loop=1
+written inCall=1 active=0 playing=1 alive=1 count=7 paused=0 loop=1
+after inCall=0 active=0 playing=0 alive=0 count=0 paused=0 loop=1
+later inCall=0 active=0 playing=0 alive=0 count=0 paused=0 loop=1
+END

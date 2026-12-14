@@ -3590,7 +3590,7 @@ void end_contacts(const std::vector<int32_t>& ids, std::vector<Event>& exits) {
 
 }  // namespace
 
-void colliders_leaving(Object* o, bool destroyed) {
+void colliders_leaving(Object* o, bool destroyed, const ExitBatch& batch) {
     if (o && !g_joints.empty()) g_joints_dirty = true;
     // No Collider2D anywhere (registered ones include inactive and pooled): nothing to walk for.
     if (!o || g_colliders.empty() || !alive(o)) return;
@@ -3624,6 +3624,7 @@ void colliders_leaving(Object* o, bool destroyed) {
         for (Event& e : exits) g_deferred_exits.push_back(std::move(e));
         return;
     }
+    if (batch) return batch(exits, deliver_exit);
     for (const Event& e : exits) deliver_exit(e);
 }
 

@@ -483,6 +483,7 @@ public:
     bool needs_prewarm = false;  // deferred from play() to the first update() so pooled objects can move first
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
+    uint8_t deactivation_depth = 0;  // the activity transition owns reconciliation during synchronous callbacks
     bool stop_pending = false;   // stopAction to run when the last particle dies
     uint32_t generation = 0;     // bumped by every Play and (de)activation: a stop action queued before is stale
     int32_t active_slot = -1;    // place in the active-systems list (simulate.cpp), -1 when not in it
@@ -548,8 +549,10 @@ public:
 std::vector<ParticleSystem*> hierarchy(ParticleSystem* ps, bool with_children);
 
 // Play On Awake and deactivation: called when the GameObject's activeInHierarchy may have changed (SetActive,
-// SetParent) and before any script call on a system, so a script sees what Unity's Awake-time play left.
+// SetParent), on update and before script mutations.
 void reconcile(ParticleSystem* ps);
+// State queries in Awake see the pending start without consuming a seed or changing the active list.
+bool play_on_awake_pending(const ParticleSystem* ps);
 // SetActive / SetParent changed activeInHierarchy for the GameObjects of `tree_ids` (player.cpp).
 void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids);
 // True when at least one ParticleSystem has been created but not yet reconciled.

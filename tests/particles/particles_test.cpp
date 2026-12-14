@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "assets/assets.h"
@@ -34,6 +35,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "scripting/il2cpp_api.h"
 #include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
@@ -596,6 +598,145 @@ int main() {
             }
             flush_graveyard();
         };
+        // Same-named roots share a seed identity. Reading the second in Awake must leave the first update
+        // to start both in creation order. A clone can also change its hierarchy before the first Play.
+        auto sample = [&](ParticleSystem* ps) {
+            expect(!ps->particles.empty(), "Awake: system emitted");
+            return std::make_tuple(ps->seed_identity, ps->particles.empty() ? 0u : ps->particles.front().seed,
+                                   dump(ps));
+        };
+        auto awake_pair = [&](auto before_update) {
+            reset_auto_seed(83);
+            auto make = [&]() {
+                auto* ps = new ParticleSystem();
+                make_go("Twin")->add_component(ps);
+                random_sphere(ps->edit());
+                ps->edit().shape.radius.value = 1;
+                ps->edit().emission.rate_over_time = MinMaxCurve(100.0f);
+                return ps;
+            };
+            auto* a = make();
+            auto* b = make();
+            before_update(reinterpret_cast<intptr_t>(b));
+            update(0.02f, 0.02f, 0.03f);
+            auto result = std::make_pair(sample(a), sample(b));
+            drop({a->game_object, b->game_object});
+            return result;
+        };
+        // An active clone runs Awake before its caller parents it. SetParent starts it at the pooled path,
+        // and a later reactivation uses that same identity with the next play index.
+        auto pooled_clone = [&](auto awake) {
+            reset_auto_seed(83);
+            auto* source = make_system("Source");
+            random_sphere(source->edit());
+            source->edit().shape.radius.value = 1;
+            source->edit().main.play_on_awake = true;
+            source->edit().emission.rate_over_time = MinMaxCurve(100.0f);
+            auto* pool = make_go("Pool");
+            auto* go = make_go("Source(Clone)");
+            auto* clone = static_cast<ParticleSystem*>(clone_component(source));
+            go->add_component(clone);
+            awake(reinterpret_cast<intptr_t>(clone));
+            expect(!clone->seed_identity, "Awake: no seed identity before parenting");
+            player::set_parent(go->transform(), pool->transform(), false);
+            expect(clone->playing && clone->seed_identity, "SetParent starts the active clone");
+            update(0.02f, 0.02f, 0.03f);
+            auto first = sample(clone);
+            player::set_active(go, false);
+            player::set_active(go, true);
+            update(0.02f, 0.02f, 0.03f);
+            auto result = std::make_pair(first, sample(clone));
+            drop({go, pool, source->game_object});
+            return result;
+        };
+        auto no_read = [](intptr_t) {};
+        const auto untouched = awake_pair(no_read);
+        const auto parented = pooled_clone(no_read);
+        expect(std::get<0>(parented.first) == std::get<0>(parented.second) &&
+                   std::get<1>(parented.first) != std::get<1>(parented.second),
+               "Reactivation keeps the clone identity and advances the seed");
+        expect(untouched.first != untouched.second, "Awake: same-named roots get distinct streams");
+        using ModuleFlag = bool (*)(Il2CppObject**);
+        for (const char* name : {"UnityEngine.ParticleSystem/TextureSheetAnimationModule::get_enabled()",
+                                 "UnityEngine.ParticleSystem/MainModule::get_playOnAwake()",
+                                 "UnityEngine.ParticleSystem/EmissionModule::get_enabled()",
+                                 "UnityEngine.ParticleSystem/ShapeModule::get_enabled()"}) {
+            const auto get = test::test_icall<ModuleFlag>(name);
+            auto read = [&](intptr_t self) {
+                // Module's only field is a wrapper. Without managed::init its cached pointer is at offset zero.
+                auto* wrapper = reinterpret_cast<Il2CppObject*>(&self);
+                get(&wrapper);
+            };
+            expect(get && awake_pair(read) == untouched, name);
+            expect(get && pooled_clone(read) == parented, "Awake: module read preserves both pooled plays");
+        }
+        for (const char* name : {"UnityEngine.ParticleSystem::get_useAutoRandomSeed_Injected(System.IntPtr)",
+                                 "UnityEngine.ParticleSystem::get_isPlaying_Injected(System.IntPtr)",
+                                 "UnityEngine.ParticleSystem::get_isEmitting_Injected(System.IntPtr)",
+                                 "UnityEngine.ParticleSystem::get_isStopped_Injected(System.IntPtr)",
+                                 "UnityEngine.ParticleSystem::get_isPaused_Injected(System.IntPtr)"}) {
+            const auto get = test::test_icall<bool (*)(intptr_t)>(name);
+            expect(get && awake_pair(get) == untouched && pooled_clone(get) == parented, name);
+        }
+        const auto seed = test::test_icall<uint32_t (*)(intptr_t)>(
+            "UnityEngine.ParticleSystem::get_randomSeed_Injected(System.IntPtr)");
+        expect(seed && awake_pair(seed) == untouched, "Awake: randomSeed preserves both streams");
+        const auto alive = test::test_icall<bool (*)(intptr_t, bool)>(
+            "UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System.Boolean)");
+        auto read_alive = [&](intptr_t self) {
+            expect(alive(self, false) && alive(self, true), "Awake: pending Play On Awake is alive");
+        };
+        expect(alive && awake_pair(read_alive) == untouched && pooled_clone(read_alive) == parented,
+               "Awake: IsAlive preserves both streams and the pooled identity");
+        // Query the pending flags directly, including a child that has never been reconciled.
+        using Flag = bool (*)(intptr_t);
+        const auto playing = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isPlaying_Injected(System.IntPtr)");
+        const auto emitting = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isEmitting_Injected(System.IntPtr)");
+        const auto stopped = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isStopped_Injected(System.IntPtr)");
+        const auto paused = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isPaused_Injected(System.IntPtr)");
+        auto check_flags = [&](ParticleSystem* ps, bool pending, bool with_children, const char* label) {
+            const auto self = reinterpret_cast<intptr_t>(ps);
+            expect(playing && emitting && stopped && paused && alive &&
+                       playing(self) == pending && emitting(self) == pending && stopped(self) == !pending &&
+                       !paused(self) && alive(self, false) == pending && alive(self, true) == with_children,
+                   label);
+        };
+        auto* parent = make_go("Parent");
+        auto* child = make_go("Child");
+        auto* inactive = make_go("Inactive");
+        player::set_parent(child->transform(), parent->transform(), false);
+        player::set_active(inactive, false);
+        auto pending_system = [](GameObject* go, bool play) {
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            ps->edit().main.play_on_awake = play;
+            return ps;
+        };
+        auto* root_ps = pending_system(parent, false);
+        auto* child_ps = pending_system(child, true);
+        auto* inactive_ps = pending_system(inactive, true);
+        check_flags(nullptr, false, false, "Awake: null system is stopped");
+        check_flags(inactive_ps, false, false, "Awake: inactive system is stopped");
+        check_flags(root_ps, false, true, "Awake: stopped parent sees a pending child only with children");
+        check_flags(child_ps, true, true, "Awake: active pending system reports playing and emitting");
+        expect(!root_ps->reconciled && !child_ps->reconciled && !inactive_ps->reconciled &&
+                   !root_ps->seed_identity && !child_ps->seed_identity && !inactive_ps->seed_identity,
+               "Awake: playback queries leave the entire hierarchy untouched");
+        retire_object(inactive_ps);
+        check_flags(inactive_ps, false, false, "Awake: retired system is stopped");
+        drop({child, parent, inactive});
+        const auto reversed = std::make_pair(untouched.second, untouched.first);
+        const auto start = test::test_icall<void (*)(intptr_t, bool)>(
+            "UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Boolean)");
+        expect(start && awake_pair([&](intptr_t self) { start(self, false); }) == reversed,
+               "Awake: explicitly playing the second system first still reverses the streams");
+        const auto set = test::test_icall<void (*)(Il2CppObject**, bool)>(
+            "UnityEngine.ParticleSystem/MainModule::set_playOnAwake(System.Boolean)");
+        expect(set && awake_pair([&](intptr_t self) {
+            auto* wrapper = reinterpret_cast<Il2CppObject*>(&self);
+            set(&wrapper, false);
+        }) == reversed, "Awake: a setter still reconciles before changing the configuration");
+
         // A door whose particles die into a death sub-emitter that emits 1/s over 0.1 s: whether a death emits one
         // particle or none is the schedule's phase, which comes from the seed (Mother Russia Bleeds' SubExplosionDoor).
         // A scene load makes the systems in its data's order and plays them (Play On Awake) at the next update.

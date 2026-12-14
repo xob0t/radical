@@ -1749,6 +1749,11 @@ uint8_t listed_sub_depth(const ParticleSystem* ps, int guard = 0) {
 
 }  // namespace
 
+bool play_on_awake_pending(const ParticleSystem* ps) {
+    return ps && !ps->reconciled && simulated(ps) && ps->cfg().main.play_on_awake &&
+           player::active_in_hierarchy(ps->game_object);
+}
+
 void reconcile(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     const bool now = player::active_in_hierarchy(ps->game_object);
@@ -1809,9 +1814,11 @@ void hierarchy_activity_changed(const std::vector<int32_t>& tree_ids) {
 void play(ParticleSystem* ps) {
     if (!simulated(ps)) return;
     if (ps->paused) {
+        // A pause after the component stopped has no cycle to resume. Play leaves it paused while
+        // inactive and starts a fresh cycle once active, including Play On Awake on a pooled object.
+        if (!ps->playing && !ps->was_active) return;
         ps->paused = false;
-        ps->playing = true;
-        return;
+        if (ps->playing) return;
     }
     if (ps->playing && ps->emitting) return;
     restart_cycle(ps);
@@ -1840,7 +1847,7 @@ void stop(ParticleSystem* ps, int32_t behavior) {
 
 void pause(ParticleSystem* ps) {
     if (!simulated(ps)) return;
-    if (ps->playing) ps->paused = true;
+    if (ps->playing || (ps->deactivation_depth && !ps->was_active)) ps->paused = true;
 }
 
 void clear(ParticleSystem* ps) {
@@ -1853,7 +1860,7 @@ void clear(ParticleSystem* ps) {
 
 bool is_alive(const ParticleSystem* ps) {
     if (!ps || ps->is_destroyed()) return false;
-    return (ps->playing && (ps->emitting || ps->paused)) || !ps->particles.empty();
+    return ps->paused || (ps->playing && ps->emitting) || !ps->particles.empty() || play_on_awake_pending(ps);
 }
 
 void emit(ParticleSystem* ps, int32_t count) {

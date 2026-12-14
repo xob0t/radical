@@ -13,6 +13,7 @@
 
 #include "core/log.h"
 #include "particles/particles.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/objects.h"
@@ -28,16 +29,22 @@ using namespace particles;
 using managed::BlittableArrayWrapper;
 
 // A module struct: { ParticleSystem m_ParticleSystem; }.
-struct ModuleRef {
-    Il2CppObject* system;
-};
+using ModuleRef = Il2CppObject*;
 
-ParticleSystem* sys(intptr_t self) {
-    auto* ps = object_cast<ParticleSystem>(self);
-    if (ps) reconcile(ps);
+// Reads in Awake must leave pending systems in their original play order. Only a mutation needs playback
+// initialized here, before it changes the system or its configuration.
+ParticleSystem* sys(intptr_t self) { return object_cast<ParticleSystem>(self); }
+ParticleSystem* sys(const ModuleRef* m) { return m && *m ? sys(managed::cached_ptr(*m)) : nullptr; }
+
+ParticleSystem* prepare_write(ParticleSystem* ps) {
+    if (ps && !ps->deactivation_depth) reconcile(ps);
     return ps;
 }
-ParticleSystem* sys(const ModuleRef* m) { return m && m->system ? sys(managed::cached_ptr(m->system)) : nullptr; }
+
+template <class T>
+ParticleSystem* for_write(T self) {
+    return prepare_write(sys(self));
+}
 
 // UnityEngine.ParticleSystem.MinMaxCurveBlittable.
 struct MinMaxCurveBlittable {
@@ -140,18 +147,18 @@ void set_multiplier(MinMaxCurve& c, float v) {
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isPlaying_Injected(System.IntPtr)", bool, ps_is_playing, (intptr_t self)) {
     ParticleSystem* ps = sys(self);
-    return ps && ps->playing && !ps->paused;
+    return ps && ((ps->playing && !ps->paused) || play_on_awake_pending(ps));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isEmitting_Injected(System.IntPtr)", bool, ps_is_emitting,
               (intptr_t self)) {
     ParticleSystem* ps = sys(self);
-    return ps && ps->playing && ps->emitting && !ps->paused;
+    return ps && ((ps->playing && ps->emitting && !ps->paused) || play_on_awake_pending(ps));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isStopped_Injected(System.IntPtr)", bool, ps_is_stopped, (intptr_t self)) {
     ParticleSystem* ps = sys(self);
-    return !ps || (!ps->playing && !ps->paused);
+    return !ps || (!ps->playing && !ps->paused && !play_on_awake_pending(ps));
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_isPaused_Injected(System.IntPtr)", bool, ps_is_paused, (intptr_t self)) {
@@ -172,7 +179,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_time_Injected(System.IntPtr)", fl
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::set_time_Injected(System.IntPtr,System.Single)", void, ps_set_time,
               (intptr_t self, float t)) {
-    if (ParticleSystem* ps = sys(self)) set_time(ps, t);
+    if (ParticleSystem* ps = for_write(self)) set_time(ps, t);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_totalTime_Injected(System.IntPtr)", float, ps_get_total_time,
@@ -189,7 +196,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_randomSeed_Injected(System.IntPtr
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::set_randomSeed_Injected(System.IntPtr,System.UInt32)", void, ps_set_seed,
               (intptr_t self, uint32_t v)) {
-    if (ParticleSystem* ps = sys(self)) ps->edit().main.random_seed = v;
+    if (ParticleSystem* ps = for_write(self)) ps->edit().main.random_seed = v;
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_useAutoRandomSeed_Injected(System.IntPtr)", bool, ps_get_auto_seed,
@@ -200,7 +207,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_useAutoRandomSeed_Injected(System
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::set_useAutoRandomSeed_Injected(System.IntPtr,System.Boolean)", void,
               ps_set_auto_seed, (intptr_t self, bool v)) {
-    if (ParticleSystem* ps = sys(self)) ps->edit().main.auto_random_seed = v;
+    if (ParticleSystem* ps = for_write(self)) ps->edit().main.auto_random_seed = v;
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_has3DParticleRotations_Injected(System.IntPtr)", bool, ps_has_3d_rot,
@@ -223,7 +230,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_proceduralSimulationSupported_Inj
 RADICAL_ICALL("UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Boolean)", void, ps_play,
               (intptr_t self, bool with_children)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         play(ps);
     }
 }
@@ -231,7 +238,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Bo
 RADICAL_ICALL("UnityEngine.ParticleSystem::Stop_Injected(System.IntPtr,System.Boolean,UnityEngine.ParticleSystemStopBehavior)",
               void, ps_stop, (intptr_t self, bool with_children, int32_t behavior)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         stop(ps, behavior);
     }
 }
@@ -239,36 +246,39 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::Stop_Injected(System.IntPtr,System.Bo
 RADICAL_ICALL("UnityEngine.ParticleSystem::Pause_Injected(System.IntPtr,System.Boolean)", void, ps_pause,
               (intptr_t self, bool with_children)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         pause(ps);
     }
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::Clear_Injected(System.IntPtr,System.Boolean)", void, ps_clear,
               (intptr_t self, bool with_children)) {
-    for (ParticleSystem* ps : hierarchy(sys(self), with_children)) clear(ps);
+    for (ParticleSystem* ps : hierarchy(for_write(self), with_children)) clear(ps);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive_Injected(System.IntPtr,System.Boolean)", bool, ps_is_alive,
               (intptr_t self, bool with_children)) {
-    for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
-        if (is_alive(ps)) return true;
-    }
+    ParticleSystem* root = sys(self);
+    const bool alive = is_alive(root);
+    if (alive || !with_children) return alive;
+    for (const ParticleSystem* ps : hierarchy(root, true))
+        if (ps != root && is_alive(ps)) return true;
     return false;
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::Simulate_Injected(System.IntPtr,System.Single,System.Boolean,System.Boolean,System.Boolean)",
               void, ps_simulate, (intptr_t self, float t, bool with_children, bool restart, bool fixed_time_step)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
-        reconcile(ps);
+        prepare_write(ps);
         simulate(ps, t, restart, fixed_time_step);
     }
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::Emit_Internal_Injected(System.IntPtr,System.Int32)", void, ps_emit,
               (intptr_t self, int32_t count)) {
-    if (ParticleSystem* ps = sys(self)) emit(ps, count);
+    // A nested activation can already be running OnEnable while the outer transition unwinds.
+    ParticleSystem* ps = for_write(self);
+    if (ps && (!ps->deactivation_depth || player::active_in_hierarchy(ps->game_object))) emit(ps, count);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",
@@ -302,7 +312,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&,System.Int32,System.Int32)",
               void, ps_set_particles, (intptr_t self, BlittableArrayWrapper* w, int32_t size, int32_t offset)) {
-    ParticleSystem* ps = sys(self);
+    ParticleSystem* ps = for_write(self);
     if (!ps || !w) return;
     const int32_t avail = w->data ? w->size : 0;
     int32_t n = size < 0 ? avail : std::min(size, avail);
@@ -345,7 +355,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
 #define PS_MAIN_SET(prop, arg, type, stmt)                                                                         \
     RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_" #prop "(" arg ")", void, main_set_##prop,          \
                   (ModuleRef * m, type x)) {                                                                       \
-        if (ParticleSystem* ps = sys(m)) {                                                                         \
+        if (ParticleSystem* ps = for_write(m)) {                                                                   \
             MainModule& v = ps->edit().main;                                                                       \
             stmt;                                                                                                  \
         }                                                                                                          \
@@ -404,7 +414,7 @@ PS_MAIN_SET(stopAction, "UnityEngine.ParticleSystemStopAction", int32_t, v.stop_
                   "Blittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/"         \
                   "MinMaxCurveBlittable&)",                                                                         \
                   void, main_set_##prop, (ModuleRef * m, MinMaxCurveBlittable * in)) {                             \
-        if (ParticleSystem* ps = sys(m)) from_blittable(in, ps->edit().main.field);                                 \
+        if (ParticleSystem* ps = for_write(m)) from_blittable(in, ps->edit().main.field);                           \
     }
 
 PS_MAIN_CURVE(startDelay, start_delay)
@@ -431,7 +441,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_startColorBlittable_In
 
 RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_startColorBlittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxGradientBlittable&)",
               void, main_set_start_color, (ModuleRef * m, MinMaxGradientBlittable* in)) {
-    ParticleSystem* ps = sys(m);
+    ParticleSystem* ps = for_write(m);
     if (!ps || !in) return;
     MinMaxGradient& g = ps->edit().main.start_color;
     g.gradients.reset();
@@ -454,7 +464,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_enabled()", bool, 
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_enabled(System.Boolean)", void, emission_set_enabled,
               (ModuleRef * m, bool v)) {
-    if (ParticleSystem* ps = sys(m)) ps->edit().emission.enabled = v;
+    if (ParticleSystem* ps = for_write(m)) ps->edit().emission.enabled = v;
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeMultiplier()", float, emission_get_rate_mul,
               (ModuleRef * m)) {
@@ -463,7 +473,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeMultip
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverTimeMultiplier(System.Single)", void,
               emission_set_rate_mul, (ModuleRef * m, float v)) {
-    if (ParticleSystem* ps = sys(m)) set_multiplier(ps->edit().emission.rate_over_time, v);
+    if (ParticleSystem* ps = for_write(m)) set_multiplier(ps->edit().emission.rate_over_time, v);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverDistanceMultiplier()", float,
               emission_get_dist_mul, (ModuleRef * m)) {
@@ -472,7 +482,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverDistanceMu
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverDistanceMultiplier(System.Single)", void,
               emission_set_dist_mul, (ModuleRef * m, float v)) {
-    if (ParticleSystem* ps = sys(m)) set_multiplier(ps->edit().emission.rate_over_distance, v);
+    if (ParticleSystem* ps = for_write(m)) set_multiplier(ps->edit().emission.rate_over_distance, v);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_get_rate, (ModuleRef * m, MinMaxCurveBlittable* out)) {
@@ -482,7 +492,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeBlitta
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverTimeBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_set_rate, (ModuleRef * m, MinMaxCurveBlittable* in)) {
-    if (ParticleSystem* ps = sys(m)) from_blittable(in, ps->edit().emission.rate_over_time);
+    if (ParticleSystem* ps = for_write(m)) from_blittable(in, ps->edit().emission.rate_over_time);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverDistanceBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_get_dist, (ModuleRef * m, MinMaxCurveBlittable* out)) {
@@ -492,7 +502,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverDistanceBl
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverDistanceBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_set_dist, (ModuleRef * m, MinMaxCurveBlittable* in)) {
-    if (ParticleSystem* ps = sys(m)) from_blittable(in, ps->edit().emission.rate_over_distance);
+    if (ParticleSystem* ps = for_write(m)) from_blittable(in, ps->edit().emission.rate_over_distance);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_burstCount()", int32_t, emission_get_burst_count,
               (ModuleRef * m)) {
@@ -501,7 +511,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_burstCount()", int
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_burstCount(System.Int32)", void, emission_set_burst_count,
               (ModuleRef * m, int32_t n)) {
-    if (ParticleSystem* ps = sys(m)) ps->edit().emission.bursts.resize(size_t(std::clamp(n, 0, 64)));
+    if (ParticleSystem* ps = for_write(m)) ps->edit().emission.bursts.resize(size_t(std::clamp(n, 0, 64)));
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Int32,UnityEngine.ParticleSystem/Burst&)",
               void, emission_get_burst, (ModuleRef * m, int32_t i, ManagedBurst* out)) {
@@ -518,7 +528,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected(Unit
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::SetBurst_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Int32,UnityEngine.ParticleSystem/Burst&)",
               void, emission_set_burst, (ModuleRef * m, int32_t i, ManagedBurst* in)) {
-    ParticleSystem* ps = sys(m);
+    ParticleSystem* ps = for_write(m);
     if (!ps || !in || i < 0 || size_t(i) >= ps->cfg().emission.bursts.size()) return;
     Burst& b = ps->edit().emission.bursts[size_t(i)];
     b.time = in->time;
@@ -540,7 +550,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::SetBurst_Injected(Unit
     }                                                                                                             \
     RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop "(" arg ")", void, module##_set_##prop,    \
                   (ModuleRef * m, getter_type x)) {                                                               \
-        if (ParticleSystem* ps = sys(m)) {                                                                        \
+        if (ParticleSystem* ps = for_write(m)) {                                                                  \
             auto& v = ps->edit().member;                                                                          \
             stmt_set;                                                                                             \
         }                                                                                                         \
@@ -579,7 +589,7 @@ PS_MODULE_PROP(ShapeModule, shape, arcSpread, float, "System.Single", v.arc.spre
     RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_" #prop                                            \
                   "_Injected(UnityEngine.ParticleSystem/ShapeModule&,UnityEngine.Vector3&)",                      \
                   void, shape_set_##prop, (ModuleRef * m, Vector3 * in)) {                                        \
-        if (ParticleSystem* ps = sys(m); ps && in) ps->edit().shape.field = *in;                                  \
+        if (ParticleSystem* ps = for_write(m); ps && in) ps->edit().shape.field = *in;                            \
     }
 
 PS_SHAPE_VEC(position, position)
@@ -595,7 +605,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_spriteRenderer_Inject
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_spriteRenderer_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)",
               void, shape_set_sprite_renderer, (ModuleRef * m, intptr_t r)) {
-    if (ParticleSystem* ps = sys(m)) {
+    if (ParticleSystem* ps = for_write(m)) {
         auto* sr = object_cast<render::SpriteRenderer>(r);
         ps->edit().shape.sprite_renderer_id = sr ? sr->instance_id : 0;
     }
@@ -607,7 +617,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_sprite_Injected(Unity
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_sprite_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)",
               void, shape_set_sprite, (ModuleRef * m, intptr_t s)) {
-    if (ParticleSystem* ps = sys(m)) {
+    if (ParticleSystem* ps = for_write(m)) {
         auto* sp = object_cast<render::Sprite>(s);
         ps->edit().shape.sprite_id = sp ? sp->instance_id : 0;
     }
@@ -620,7 +630,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::get_texture_Injected(Unit
 RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_texture_Injected(UnityEngine.ParticleSystem/ShapeModule&,System.IntPtr)",
               void, shape_set_texture, (ModuleRef * m, intptr_t t)) {
     // Texture-clipped emission is not simulated; the texture is kept for its getter.
-    if (ParticleSystem* ps = sys(m)) {
+    if (ParticleSystem* ps = for_write(m)) {
         Object* o = object_from_ptr(t);
         ps->edit().shape.texture_id = o ? o->instance_id : 0;
     }
@@ -638,7 +648,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/ShapeModule::set_texture_Injected(Unit
     }                                                                                                             \
     RADICAL_ICALL("UnityEngine.ParticleSystem/" #module "::set_" #prop "(" arg ")", void, module##_set_##prop,    \
                   (ModuleRef * m, getter_type x)) {                                                               \
-        if (ParticleSystem* ps = sys(m)) {                                                                        \
+        if (ParticleSystem* ps = for_write(m)) {                                                                  \
             auto& v = ps->edit().member.ensure();                                                                 \
             stmt_set;                                                                                             \
         }                                                                                                         \

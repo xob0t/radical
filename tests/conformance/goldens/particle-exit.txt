@@ -1,0 +1,18 @@
+BEGIN particle-exit default
+SetActive particles-first
+before inCall=0 active=1 playing=1 alive=1 count=7
+exit inCall=1 active=0 playing=0 alive=0 count=0
+after inCall=0 active=0 playing=0 alive=0 count=0
+SetActive physics-first
+before inCall=0 active=1 playing=1 alive=1 count=7
+exit inCall=1 active=0 playing=1 alive=1 count=7
+after inCall=0 active=0 playing=0 alive=0 count=0
+SetParent particles-first
+before inCall=0 active=1 playing=1 alive=1 count=7
+exit inCall=1 active=0 playing=0 alive=0 count=0
+after inCall=0 active=0 playing=0 alive=0 count=0
+SetParent physics-first
+before inCall=0 active=1 playing=1 alive=1 count=7
+exit inCall=1 active=0 playing=1 alive=1 count=7
+after inCall=0 active=0 playing=0 alive=0 count=0
+END

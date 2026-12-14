@@ -32,8 +32,11 @@
 #include "box2d/b2_distance_joint.h"
 #include "box2d/box2d.h"
 #include "core/object.h"
+#include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#include "player/director.h"
 #include "player/player.h"
+#include "test_assert.h"
 
 using namespace radical;
 using namespace radical::physics2d;
@@ -629,6 +632,95 @@ int main() {
         settings().callbacks_on_disable = true;
         destroy(visitor);
         destroy(zone);
+    }
+
+    // Unity rejects these mutations inside an Exit. Native sinks can do both, even flushing the graveyard
+    // before the activity transition resumes. A surviving system still has to finish its own deactivation.
+    for (int mode = 0; mode < 4; ++mode) {
+        begin();
+        settings().gravity = {0, 0};
+        static GameObject *root, *pool, *later, *removed;
+        static bool destroy_root;
+        destroy_root = (mode & 1) != 0;
+        root = new GameObject();
+        root->add_component(new RectTransform());
+        root->scene_handle = 1;
+        const int32_t root_id = root->instance_id;
+        pool = make_go("pool", {});
+        player::set_active(pool, false);
+        auto* zone = make_go("zone", {});
+        zone->transform()->set_parent(root->transform(), false);
+        add_box(zone, {1, 1}, true);
+        auto* visitor = make_go("visitor", {});
+        add_body(visitor);
+        add_box(visitor, {1, 1});
+        later = make_go("later", {});
+        later->transform()->set_parent(root->transform(), false);
+        auto* ps = new particles::ParticleSystem();
+        later->add_component(ps);
+        particles::reconcile(ps);
+        particles::emit(ps, 7);
+        removed = make_go("removed", {});
+        removed->transform()->set_parent(root->transform(), false);
+        auto* mb = new MonoBehaviour();
+        mb->enabled_active = true;
+        removed->add_component(mb);
+        removed->add_component(new PlayableDirector());
+        removed->add_component(new particles::ParticleSystem());
+        steps(1);
+        const uint64_t epoch = graveyard_flush_epoch();
+        set_event_sink([](const Event& e) {
+            if (e.kind != EventKind::TriggerExit) return;
+            player::set_parent(later->transform(), pool->transform(), false);
+            player::destroy_immediate(destroy_root ? root : removed);
+            flush_graveyard();
+        });
+        if (mode & 2) player::set_parent(root->transform(), pool->transform(), false);
+        else player::set_active(root, false);
+        set_event_sink(sink);
+        expect(graveyard_flush_epoch() != epoch && (find_object(root_id) == nullptr) == destroy_root,
+               "native Exit flushed the original hierarchy during deactivation");
+        expect(later->transform()->parent == pool->transform() && !ps->playing && !ps->particle_count() &&
+                   !ps->deactivation_depth && !ps->was_active,
+               "surviving particle system completes deactivation after a native Exit flush");
+        if (!destroy_root) player::destroy_immediate(root);
+        player::destroy_immediate(pool);
+        player::destroy_immediate(visitor);
+        flush_graveyard();
+    }
+
+    // Unity rejects reactivation inside Exit. A native sink can still reactivate the object and call
+    // the same Emit binding that an OnEnable would use, before the outer transition unwinds.
+    {
+        begin();
+        settings().gravity = {0, 0};
+        auto* zone = make_go("zone", {});
+        static particles::ParticleSystem* ps;
+        ps = new particles::ParticleSystem();
+        zone->add_component(ps);
+        particles::reconcile(ps);
+        add_box(zone, {1, 1}, true);
+        auto* visitor = make_go("visitor", {});
+        add_body(visitor);
+        add_box(visitor, {1, 1});
+        steps(1);
+        set_event_sink([](const Event& e) {
+            if (e.kind != EventKind::TriggerExit) return;
+            const auto emit = test::test_icall<void (*)(intptr_t, int32_t)>(
+                "UnityEngine.ParticleSystem::Emit_Internal_Injected(System.IntPtr,System.Int32)");
+            if (!emit) return;
+            emit(reinterpret_cast<intptr_t>(ps), 1);
+            expect(!ps->particle_count(), "Emit during deactivation ignores the inactive object");
+            player::set_active(ps->game_object, true);
+            emit(reinterpret_cast<intptr_t>(ps), 1);
+        });
+        player::set_active(zone, false);
+        set_event_sink(sink);
+        expect(zone->active_in_hierarchy() && !ps->deactivation_depth && ps->particle_count() == 1,
+               "Emit on the reactivated object survives the outer deactivation");
+        player::destroy_immediate(zone);
+        player::destroy_immediate(visitor);
+        flush_graveyard();
     }
 
     // 11. A handler that destroys a collider: the later Enter about it in the same batch is dropped.

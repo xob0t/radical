@@ -34,6 +34,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -388,7 +389,12 @@ void behaviour_enabled_changed(Behaviour* b);
 // DestroyImmediate). `destroyed`: a Destroy, which keeps them out until the object is retired. Their contacts end, and
 // with Physics2D.callbacksOnDisable each contact the scripts saw begin gets its Exit, to both sides, before this
 // returns (during a dispatch, after the messages of the current kind). Other objects are ignored.
-void colliders_leaving(Object* o, bool destroyed);
+// Only synchronous Exits can interleave with other native components in an activity transition.
+// The caller may schedule this batch, using the same delivery function and liveness checks for each Exit.
+struct Event;
+using EventSink = void (*)(const Event& e);
+using ExitBatch = std::function<void(const std::vector<Event>&, EventSink)>;
+void colliders_leaving(Object* o, bool destroyed, const ExitBatch& batch = {});
 // The physics world, made on first use; null before (no physics object yet).
 bool has_world();
 
@@ -437,7 +443,6 @@ struct Event {
 // The events of the last step, before dispatch (tests).
 const std::vector<Event>& last_events();
 // What dispatches events: player::send_physics_message by default; a test replaces it.
-using EventSink = void (*)(const Event& e);
 void set_event_sink(EventSink sink);
 // Default dispatch: each event to the scripts of both sides' GameObjects (and their Rigidbody2Ds' GameObjects),
 // Unity's message names, a Collider2D or Collision2D argument (bindings/physics2d.cpp sets it).
