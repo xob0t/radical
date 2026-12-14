@@ -17,6 +17,8 @@
 #include "render/texture_subst.h"
 #include "render/texture_subst_manifest.h"
 #include "serialize/asset_db.h"
+#include "serialize/io.h"
+#include "serialize/prefetch.h"
 #include "test_assert.h"
 #include "test_env.h"
 
@@ -159,6 +161,82 @@ texture_subst::Load load(int64_t id, const serialize::unity::Texture2D& a, std::
 }
 
 void write_text(const fs::path& p, const std::string& s) { std::ofstream(p, std::ios::binary) << s; }
+
+// Only the file identity and name are needed. Use a format 17 file with empty metadata tables.
+std::unique_ptr<serialize::SerializedFile> source_file() {
+    std::vector<uint8_t> bytes(64);
+    bytes[3] = 44;   // metadata size, excluding the 20-byte header
+    bytes[7] = 64;   // file size
+    bytes[11] = 17;  // format
+    bytes[15] = 64;  // data offset
+    return serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(bytes)),
+                                           "sharedassets0.assets", nullptr);
+}
+
+void test_header_reuse(const fs::path& data) {
+    using namespace texture_subst;
+    auto file = source_file();
+    auto other = source_file();
+    expect(file && other, "source files open");
+    if (!file || !other) return;
+    Texture2D tex;
+    tex.source = {file.get(), 1};
+    tex.name = "a";
+    tex.width = 4;
+    tex.height = 2;
+    tex.mip_count = 1;
+    tex.readable = false;
+    auto header = asset(1, "a");
+    auto check = [&] { remember_bound_header(tex, header); };
+    auto miss = [&] { return load_bound_header(tex) == Load::NotListed; };
+    check();
+    expect(miss(), "bound header reuse defaults off");
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "1");
+    const auto manifest = data / "radical-textures" / "manifest.bin";
+    expect(open_for_data(data.parent_path().generic_string(), manifest.generic_string()), "unbound explicit pack opens");
+    check();
+    expect(miss(), "unbound pack must still check the source bytes");
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "1");
+    expect(open_for_data(data.generic_string(), ""), "enable header reuse and stored verification");
+    check();
+    header.stream_data.offset++;
+    check();
+    expect(miss(), "a stale stream range invalidates an earlier match");
+    header.stream_data.offset--;
+    header.is_readable = true;
+    check();
+    expect(miss(), "readable textures require normal validation");
+    header.is_readable = false;
+    check();
+    tex.source.file = other.get();
+    expect(miss(), "different source file with the same name");
+    tex.source.file = file.get();
+    tex.source.path_id = 2;
+    expect(miss(), "different source path ID");
+    tex.source.path_id = 1;
+    tex.width++;
+    expect(miss(), "changed logical dimensions");
+    tex.width--;
+    tex.source_loaded = true;
+    expect(miss(), "already loaded");
+    tex.source_loaded = false;
+    expect(container_reads_for_test() == 0, "no speculative reads on header checks");
+    const long index = find_listed(file->name(), 1, nullptr);
+    expect(index >= 0 && prefetch_stored(index, serialize::prefetch::generation().load()), "prefetch matching entry");
+    expect(load_bound_header(tex) == Load::Loaded && tex.pixels == std::vector<uint8_t>(16, 0x40) &&
+               tex.stored_width == 2 && tex.width == 4 && prefetched_bytes() == 0,
+           "cached header consumes the exact prefetched texels");
+    expect(container_reads_for_test() == 1 && stored_hashes_for_test() == 1, "prefetch verifies once");
+    expect(open_for_data(data.generic_string(), "") && miss(), "same manifest reopened invalidates prior headers");
+    check();
+    expect(load_bound_header(tex) == Load::Loaded && stored_hashes_for_test() == 1,
+           "cached header still verifies a direct stored read");
+    log_run_end();
+    tex.revoke_prewarm_eviction();
+    expect(!tex.source && !tex.bound_header.generation && miss(), "content mutation drops the source and header");
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "");
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
+}
 
 // Minimal mock gfx::Device to verify GXM-like passthrough vs D3D11-like CPU expansion on P4/P8.
 class MockPalettedDevice final : public gfx::Device {
@@ -321,6 +399,7 @@ int main() {
     using texture_subst::Load;
 
     // No pack, no marker: nothing to open.
+    radical::test::set_env("RADICAL_TEXTURE_SUBST_REUSE_HEADER", "");
     expect(texture_subst::open_for_data(data.generic_string(), ""), "a data folder without a pack opens none");
     int w = 0, h = 0;
     expect(!texture_subst::stored_size("sharedassets0.assets", 1, w, h), "no pack, no stored size");
@@ -392,6 +471,8 @@ int main() {
                texture_subst::approved_readable("sharedassets0.assets", 4, inline_asset(0)),
            "bound: inline texels the stager cut to 0 bytes");
     expect(texture_subst::stored_hashes_for_test() == 0, "bound: still 0 stored-byte SHA-256 hashes after second load");
+
+    test_header_reuse(data);
 
     // SequentialReadScope coalesces adjacent/nearby entries into a single container read.
     {

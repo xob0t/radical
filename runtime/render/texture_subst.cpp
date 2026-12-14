@@ -34,6 +34,8 @@ namespace {
 
 struct State {
     Manifest manifest;
+    uint32_t header_generation = 0;
+    uint64_t headers_validated = 0, headers_reused = 0;
     texture_pack::PackFolder folder;
     std::vector<int> containers;  // PackFolder indices, by manifest container
     std::string digest;           // the manifest's SHA-256, hex
@@ -235,6 +237,12 @@ bool open_for_data(const std::string& data_dir, const std::string& explicit_path
             return false;
         }
         g->bound = true;
+        // Never reuse a stamp across a close/reopen, even for the same manifest.
+        static uint32_t generation = 0;
+        if (env_switch("RADICAL_TEXTURE_SUBST_REUSE_HEADER", false) && generation != UINT32_MAX) {
+            g->header_generation = ++generation;
+            RLOG("texture-subst", "reusing validated headers for non-readable textures in this bound pack");
+        }
     }
     g->verify_stored = env_switch("RADICAL_TEXTURE_SUBST_VERIFY", !g->bound);
     if (!g->verify_stored) {
@@ -376,6 +384,34 @@ texture_pack::ReadResult read_stored_bytes(State& s, uint32_t container, uint64_
 }
 }  // namespace
 
+static Load load_stored(Texture2D& tex, long i, const Texture& t);
+
+void remember_bound_header(Texture2D& tex, const serialize::unity::Texture2D& asset) {
+    tex.bound_header = {};
+    if (!g || !g->header_generation || asset.is_readable || !tex.source) return;
+    const long i = g->manifest.find(tex.source.file->name(), tex.source.path_id);
+    if (i < 0) return;
+    const Texture& t = g->manifest.textures[size_t(i)];
+    const std::string stream_name = t.stream_file < g->manifest.names.size() ? g->manifest.names[t.stream_file] : "";
+    if (!mismatch(t, stream_name, asset).empty()) return;
+    tex.bound_header = {tex.source.file, g->header_generation, uint32_t(i)};
+    g->headers_validated++;
+}
+
+Load load_bound_header(Texture2D& tex) {
+    const auto& h = tex.bound_header;
+    if (!h.generation || !g || h.generation != g->header_generation || h.index >= g->manifest.textures.size() ||
+        h.file != tex.source.file || tex.readable || tex.source_loaded || tex.pack_source >= 0)
+        return Load::NotListed;
+    const Texture& t = g->manifest.textures[h.index];
+    if (tex.source.path_id != t.path_id || tex.name != t.asset_name || uint32_t(tex.width) != t.width ||
+        uint32_t(tex.height) != t.height || tex.texture_format != t.texture_format || tex.mip_count != t.mip_count)
+        return Load::NotListed;
+    const Load result = load_stored(tex, long(h.index), t);
+    if (result == Load::Loaded) g->headers_reused++;
+    return result;
+}
+
 Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serialize::unity::Texture2D& asset,
           const SourceHasher& hash_source) {
     if (!g) return Load::NotListed;
@@ -414,6 +450,10 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
         g->failed++;
         return Load::Failed;
     }
+    return load_stored(tex, i, t);
+}
+
+static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     const double t0 = platform::now();
     std::vector<uint8_t> stored;
     std::unique_ptr<gfx::DeviceImage> image;
@@ -470,7 +510,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     if (!checked &&
         read_stored_bytes(*g, t.container, t.offset, t.stored_size, stored, why, did_io) !=
             texture_pack::ReadResult::Ok) {
-        RERROR("texture-subst", "%s: stored bytes can't be read (%s)", asset.name.c_str(), why.c_str());
+        RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(), why.c_str());
         g->failed++;
         return Load::Failed;
     }
@@ -484,7 +524,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
     }
     const double t2 = platform::now();
     if (do_verify && std::memcmp(digest, t.sha256, 32) != 0) {
-        RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", asset.name.c_str(), hex(digest, 32).c_str());
+        RERROR("texture-subst", "%s: stored bytes' SHA-256 %s isn't the manifest's", t.asset_name.c_str(), hex(digest, 32).c_str());
         g->failed++;
         return Load::Failed;
     }
@@ -496,7 +536,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
         const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()), reinterpret_cast<char*>(texels.data()),
                                           int(stored.size()), int(texels.size()));
         if (n < 0 || uint64_t(n) != t.texel_bytes) {
-            RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", asset.name.c_str(), n,
+            RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
                    (unsigned long long)t.texel_bytes);
             g->failed++;
             return Load::Failed;
@@ -536,7 +576,7 @@ Load load(Texture2D& tex, const std::string& file, int64_t path_id, const serial
             std::vector<uint8_t> out;
             if (!expand_paletted_to_rgba8(f, t.stored_width, t.stored_height, texels.data(), texels.size(), out)) {
                 RERROR("texture-subst", "%s: invalid paletted texel payload (%zu bytes for %ux%u format %u)",
-                       asset.name.c_str(), texels.size(), unsigned(t.stored_width), unsigned(t.stored_height),
+                       t.asset_name.c_str(), texels.size(), unsigned(t.stored_width), unsigned(t.stored_height),
                        unsigned(t.format));
                 g->failed++;
                 return Load::Failed;
@@ -771,6 +811,9 @@ bool expand_paletted_to_rgba8(gfx::Format format, int width, int height, const u
 
 void log_run_end() {
     if (!g) return;
+    if (g->header_generation)
+        RLOG("texture-subst", "run: validated %llu texture headers, skipped %llu header reads on upload",
+             (unsigned long long)g->headers_validated, (unsigned long long)g->headers_reused);
     if (g->ahead_used) RLOG("texture-subst", "run: %llu textures' stored bytes were read ahead (first-use list)",
                             (unsigned long long)g->ahead_used);
     if (g->staged)
