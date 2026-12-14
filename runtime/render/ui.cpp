@@ -3834,7 +3834,10 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
         if (gfx::Device* dev = gfx::existing_device()) dev->backbuffer_size(bw, bh);
         pr = {0.0f, 0.0f, float(bw), float(bh)};
     }
-    if (pr.width <= 0.0f || pr.height <= 0.0f) return;
+    if (pr.width <= 0.0f || pr.height <= 0.0f) {
+        c->driven_valid = false;
+        return;
+    }
 
     // Fast no-op skip: prepare_canvases() drives root canvases and >98% of calls see identical
     // inputs, RectTransform state, and ancestor/camera transforms. Scoped canvas_drive_generation()
@@ -4358,18 +4361,31 @@ void prepare_canvases() {
             // root canvas's camera or parent chain was invalidated by that move (e.g., canvas A's camera parented
             // under canvas B). Only checks when >1 root and at least one moved (~2-7 roots, O(depth)).
             if (all_driven && any_rt_moved && last_root_count > 1) {
-                auto chain_stale = [](const Canvas::DrivenAncestor* chain, int8_t depth) {
+                // Walk from the live Transform pointer (matching chain_unchanged) so we never dereference a
+                // potentially freed cached ancestor pointer.
+                auto chain_stale = [](const Transform* start, const Canvas::DrivenAncestor* chain, int8_t depth) {
                     if (depth < 0) return true;
+                    const Transform* p = start;
                     for (int8_t i = 0; i < depth; ++i) {
-                        const Transform* p = chain[i].t;
-                        if (!p || p->is_destroyed() || p->transform_version != chain[i].transform_version) return true;
+                        if (!p || p != chain[i].t || p->is_destroyed() ||
+                            p->transform_version != chain[i].transform_version)
+                            return true;
+                        p = p->parent;
                     }
-                    return false;
+                    return p != nullptr;
                 };
                 for (Canvas* c : *active) {
                     if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
-                        if (chain_stale(c->driven_cam_chain, c->driven_cam_depth) ||
-                            chain_stale(c->driven_parent_chain, c->driven_parent_depth)) {
+                        if (!c->driven_valid) {
+                            all_driven = false;
+                            break;
+                        }
+                        const Transform* rt = c->game_object ? c->game_object->transform() : nullptr;
+                        const Camera* cam = (c->render_mode == 1) ? c->live_world_camera() : nullptr;
+                        const Transform* ct = (cam && cam->game_object) ? cam->game_object->transform() : nullptr;
+                        if (rt != c->driven_rt || cam != c->driven_cam ||
+                            chain_stale(rt ? rt->parent : nullptr, c->driven_parent_chain, c->driven_parent_depth) ||
+                            (cam && chain_stale(ct, c->driven_cam_chain, c->driven_cam_depth))) {
                             all_driven = false;
                             break;
                         }
