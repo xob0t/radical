@@ -245,11 +245,8 @@ enum Salt : uint32_t {
 
 // --- Auto random seeds ----------------------------------------------------------------------------------------------
 //
-// Unity seeds a useAutoRandomSeed system from a fresh random at every Play. Radical keeps runs reproducible instead:
-// the seed comes from the run's base seed, the system's place in the hierarchy (seed_identity) and how many times a
-// system with that place has played. Nothing in it follows load order, instance ids or addresses, so the same data
-// plays the same particles whatever order its objects loaded in, on every platform; and another system playing (or
-// not) elsewhere doesn't move this one's particles.
+// Each hierarchy hash has its own sequence of automatic seeds. Starting a system with another hash leaves this
+// sequence unchanged. Systems sharing a hash take seeds in playback order.
 
 uint32_t g_auto_base = 0x5eed1234u;
 std::unordered_map<uint32_t, uint32_t> g_identity_plays;  // plays so far per seed_identity
@@ -261,7 +258,7 @@ uint32_t hash_bytes(uint32_t h, std::string_view s) {
 
 // The system's place in the hierarchy: its GameObject's name and each ancestor's, and, below a parent, how many
 // earlier siblings have the same name (Transform children keep their serialized order; roots have none Radical
-// keeps, and same-named roots or clones are told apart by their play count instead). Computed at its first Play.
+// keeps, and same-named roots or clones are told apart by their play count instead). Cached at first auto-seeding.
 uint32_t seed_identity(ParticleSystem* ps) {
     if (ps->seed_identity) return ps->seed_identity;
     uint32_t h = 2166136261u;
@@ -590,7 +587,7 @@ void sample_shape(ParticleSystem* ps, const PreparedShape& ps_shape, Rand& r, in
             dir = {0, 0, 1};
             break;
         }
-        default: break;  // mesh shapes: the emitter's origin
+        default: break;  // Mesh shapes start at the shape origin before the transform and random offset.
     }
     // The shape's own transform.
     if (ps_shape.has_scale) pos = mul(pos, s.scale);

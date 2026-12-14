@@ -794,7 +794,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_trailMaterial_Injected(Sy
               psr_get_trail_material, (intptr_t self)) {
     return 0;
 }
-// BakeMesh(mesh, camera, options): the quads the renderer draws, into the mesh (particles/particles.h bake_mesh).
+// BakeMesh includes billboard and mesh particles even when the renderer is disabled (particles/particles.h).
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::BakeMesh_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.ParticleSystemBakeMeshOptions)",
               void, psr_bake_mesh, (intptr_t self, intptr_t mesh, intptr_t camera, int32_t options)) {
     bake_mesh(object_cast<ParticleSystemRenderer>(self), object_cast<Camera>(camera), options,

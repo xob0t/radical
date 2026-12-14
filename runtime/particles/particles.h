@@ -1,26 +1,23 @@
-// ParticleSystem: Unity's Shuriken particle system, simulated on the CPU, drawn through the transient-draw path the
-// SpriteRenderer uses (render/renderer.h), one draw per system.
+// ParticleSystem simulates Unity's Shuriken particles on the CPU. Consecutive compatible billboard renderers can
+// share a transient draw. Each renderer in Mesh mode draws separately, repeating its mesh's submesh 0 per particle.
 //
 // The model follows Unity's:
 // - A ParticleSystem holds its modules (SystemConfig) and its playback state; a ParticleSystemRenderer on the same
 //   GameObject draws it. The config is shared, copy-on-write, between a prefab's instances: a script setter
 //   (MainModule.duration, ...) gives the system its own copy first.
 // - Systems update once per frame at PreLateUpdate.ParticleSystemBeginUpdateAll (after Animators, before LateUpdate),
-//   in steps no longer than TimeManager's maximum particle timestep. Only systems on active GameObjects are looked at
+//   using TimeManager's maximum particle timestep to choose up to eight substeps. Only active GameObjects are checked
 //   (a list kept on activation changes; new systems wait in a pending list until the next update). A frame's sub-steps
 //   share the emitter's velocity over the whole frame; outside local space, new particles start where the emitter was
 //   at their birth within the step.
 // - Play On Awake plays a system when its GameObject becomes active (scene load, SetActive, Instantiate); deactivating
 //   it stops and clears it. Play, Stop, Pause, Clear, IsAlive and Simulate act on the system and, with children, on
 //   every ParticleSystem below it, as Unity's do.
-// - Every random value comes from the system's xorshift128 generator, seeded at Play from main.randomSeed or, with
-//   useAutoRandomSeed, from a hash of a fixed run seed, the system's place in the hierarchy (GameObject names, and
-//   the rank among same-named siblings) and how many times a system in that place has played. Unity picks a fresh
-//   random seed per Play there; Radical stays reproducible instead, and nothing in the seed follows load order,
-//   instance ids or addresses, so the same data plays the same particles on every platform. A particle's
-//   over-lifetime randoms (random between two curves) come from its own seed, so they stay fixed for its life; a
-//   sub-emission's from its parent particle's seed and the entry's place in the sub-emitters list. Sub-systems step
-//   after the systems that emit into them.
+// - Fresh playback seeds the system's xorshift128 generator from main.randomSeed or, with useAutoRandomSeed,
+//   from a fixed run seed, a cached hierarchy hash (names and ranks among same-named siblings) and a counter
+//   shared by systems with that hash. Resuming keeps the generator state. Random blends between curves over
+//   a particle's lifetime use its own seed. Sub-emission schedules use the parent particle's seed and the
+//   sub-emitter entry index. Sub-systems step after the systems that emit into them.
 // - Particles live in a per-system pool that grows (doubling) up to main.maxParticles and is never shrunk: no heap
 //   allocation per particle. Dead particles are swap-removed, as Unity's are.
 //
@@ -35,8 +32,9 @@
 // rotation over lifetime and by speed, noise (a value-noise field, not Unity's exact one), texture sheet animation
 // (grid and sprites), sub-emitters (birth: the sub-system's rate and bursts over the parent particle's age, along its
 // path; death: the same schedule run from where it died, for one duration).
-// Not simulated (ignored): collision, triggers, external forces, lights, trails, custom data, lifetime by emitter
-// speed, ring buffer mode, mesh shapes, mesh render mode, custom vertex streams. See docs/plan.md.
+// Mesh emission shapes start at the shape origin without sampling the mesh. Unsupported features include collision,
+// triggers, external forces, lights, trails, custom data, lifetime by emitter speed, ring buffer mode and custom
+// vertex streams. See docs/plan.md.
 #pragma once
 
 #include <cstdint>
@@ -481,7 +479,7 @@ public:
     uint32_t emitted_total = 0;  // particles emitted since Play (arc Loop/PingPong modes)
     bool sub_emitter = false;    // driven by a parent's sub-emitters module: emits nothing on its own
     uint8_t sub_depth = 0;       // sub-emitter nesting (0: not one): update() steps parents before their sub-systems
-    uint32_t seed_identity = 0;  // its place in the hierarchy, for auto random seeds (0 until its first Play)
+    uint32_t seed_identity = 0;  // hierarchy hash, cached on first automatic seed
     bool needs_prewarm = false;  // deferred from play() to the first update() so pooled objects can move first
     bool was_active = false;     // activeInHierarchy the last time it was reconciled
     bool reconciled = false;     // seen at least once (Play On Awake handled)
@@ -516,8 +514,7 @@ public:
     void unlink_cached_system();
 
     int32_t render_mode = 0;       // ParticleSystemRenderMode: 0 Billboard, 1 Stretch, 2 HorizontalBillboard,
-                                   // 3 VerticalBillboard, 4 Mesh (submesh 0's triangles per
-                                   // particle, ParticleSystemRenderer.mesh), 5 None
+                                   // 3 VerticalBillboard, 4 Mesh (submesh 0, triangles or quads), 5 None
     int32_t sort_mode = 0;         // ParticleSystemSortMode: 0 None, 1 Distance, 2 OldestInFront, 3 YoungestInFront,
                                    // 4 Depth
     int32_t render_alignment = 0;  // ParticleSystemRenderSpace: 0 View, 1 World, 2 Local, 3 Facing, 4 Velocity
@@ -574,15 +571,14 @@ void set_time(ParticleSystem* ps, float t);
 // --- Per frame ----------------------------------------------------------------------------------------------------
 
 // PreLateUpdate.ParticleSystemBeginUpdateAll: every active system advances by its delta time (scaled or unscaled,
-// times simulationSpeed) in steps of at most max_step seconds; stop actions run afterwards.
+// times simulationSpeed) in up to eight equal substeps targeting max_step. Stop actions run afterwards.
 void update(float delta_time, float unscaled_delta_time, float max_step);
 // Advances one system by dt seconds (one step, no stop actions): tests, prewarm and Simulate.
 void step(ParticleSystem* ps, float dt);
 
-// The run seed useAutoRandomSeed systems' seeds are made from, and forgets how many times each has played (tests
-// reset it).
+// Sets the run seed and clears the automatic seed counters for all hierarchy hashes.
 void reset_auto_seed(uint32_t seed = 0x5eed1234u);
-// The plays counted per hierarchy place for the auto seeds (for the stats log's breakdown).
+// Memory used by the automatic seed counters (for the stats log).
 HeapBytes identity_plays_memory();
 
 // Systems that currently have at least one live particle (O(1) maintained in simulate.cpp).
@@ -596,7 +592,7 @@ void sync_nonempty(ParticleSystem* ps);
 ParticleSystem* system_of(const ParticleSystemRenderer* r);
 // The ParticleSystemRenderer that draws a ParticleSystem (same GameObject), or null.
 ParticleSystemRenderer* renderer_of(const ParticleSystem* ps);
-// Whether a renderer draws anything for this camera (enabled, active, has particles, a material).
+// Basic draw eligibility (active, enabled, has particles and a material). Camera, pass and mesh checks are separate.
 bool renderer_visible(const ParticleSystemRenderer* r);
 // Where the renderer sorts among scene renderers (its system's world position).
 Vector3 renderer_sort_position(const ParticleSystemRenderer* r);
@@ -611,7 +607,7 @@ bool renderer_sample_world_points(const ParticleSystemRenderer* r, Vector3 out[3
                                   int64_t cache_stamp = -1);
 // Draws a renderer's particles for the current camera (render::current_camera()).
 void draw_renderer(const ParticleSystemRenderer* r);
-// Batch key for merging consecutive compatible ParticleSystemRenderers into one transient draw call.
+// Billboard batch key. Nonempty property blocks rule out batching. The scene also checks material and stencil state.
 struct ParticleBatchKey {
     render::Material* mat = nullptr;
     render::Texture* override_tex = nullptr;
@@ -619,8 +615,7 @@ struct ParticleBatchKey {
     bool ok = false;
 };
 ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r);
-// Draws a run of consecutive compatible ParticleSystemRenderers (same ParticleBatchKey) in as few
-// transient draw calls as 16-bit indexing allows (up to 16,383 quads per draw).
+// Draws consecutive compatible billboard renderers in order, up to 16,383 quads per draw.
 void draw_renderer_batch(const ParticleSystemRenderer* const* list, size_t count,
                          const ParticleBatchKey* precomputed_key = nullptr);
 // Same-frame multi-camera particle geometry cache statistics (render.cpp).
@@ -645,10 +640,10 @@ ParticleCullStats particle_cull_stats();
 void reset_particle_cull_stats();
 // Override RADICAL_PARTICLE_FRUSTUM_CULL in unit tests (-1: use env, 0: force off, 1: force on).
 void set_particle_frustum_cull_for_test(int mode);
-// ParticleSystemRenderer.BakeMesh: the quads draw_renderer would draw for `camera` (null: facing down +z) into `out`
-// (positions, Color32 colours, uv0, one triangle list), whether or not the renderer is enabled. options is
-// ParticleSystemBakeMeshOptions: 1 BakeRotationAndScale, 2 BakePosition; without both the vertices are in the
-// transform's local space. Mesh render mode and None bake an empty mesh. False only without a mesh.
+// BakeMesh writes billboard or mesh particles as one triangle list (positions, Color32, UV0), even when disabled.
+// The camera supplies the view (null defaults to orthographic along +Z) without frustum culling. Options are
+// BakeRotationAndScale (1) and BakePosition (2). No flags give local space. Both flags give world space.
+// None mode and Mesh mode without a usable mesh bake an empty mesh. Returns false only if `out` is null.
 bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out);
 
 // Components for AddComponent and Instantiate.

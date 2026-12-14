@@ -1,8 +1,5 @@
-// Drawing a ParticleSystemRenderer: one quad per particle, built on the CPU in world space and sent as one transient
-// draw (render/renderer.h), the path SpriteRenderer uses. Billboard (view, world, local and facing alignment),
-// stretched, horizontal and vertical billboards, and meshes (the renderer's mesh per particle); sort modes; texture
-// sheet animation (grid and sprites); size, colour and rotation over lifetime and by speed; renderer flip, pivot and
-// min/max particle size.
+// ParticleSystemRenderer builds world-space vertices on the CPU for drawing and BakeMesh. Compatible billboard
+// renderers can batch together. Mesh mode repeats the renderer's mesh in a separate indexed draw.
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -223,11 +220,9 @@ ScratchBuf<SortedParticlePrep> g_sorted_prep;
 ScratchBuf<ParticleVert> g_verts;
 ScratchBuf<ParticleVert24> g_verts24;
 
-// Mesh render mode: the renderer's mesh, read once per mesh state (instance id and revision). Each particle draws
-// its triangles (submesh 0) in the particle's billboard basis, as Unity does: a vertex at (x, y, z) sits at the
-// particle centre + x * size.x along the basis' right, y * size.y along its up and z * size.z towards the camera, so
-// a mesh whose vertices span -0.5..0.5 covers what a billboard of that size covers. Its UV0 is mapped into the
-// particle's texture sheet frame. Mesh vertex colours are not applied (the particle's colour is).
+// Cache the mesh by instance id and revision. Submesh 0 supplies triangles or quads, split into triangles.
+// Each particle scales the vertices along its right, up and cross(right, up) axes and maps UV0 into its texture
+// sheet frame. The particle supplies the colour. Mesh vertex colours are ignored.
 struct MeshTemplate {
     int32_t mesh_id = 0;
     uint64_t revision = 0;
@@ -1028,8 +1023,7 @@ struct OrthoSizeBounds {
     float max_raw_size = 0.0f;
 };
 
-// Appends one quad per particle (4 interleaved vertices) in world space to `out_verts`, facing `cam`; with `mt`
-// (Mesh render mode), the mesh's vertices per particle instead (MeshTemplate). Returns the first sprite of a
+// Appends world-space vertices for a quad or, with `mt`, a mesh per particle. Returns the first sprite of a
 // Sprites-mode texture sheet (its texture draws), or null.
 template <typename VertT>
 const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, const Frame& f,
@@ -2047,8 +2041,7 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
     e.override_tex = override_tex;
 }
 
-// Mesh render mode: the renderer's mesh per particle, as many particles as 16-bit indices reach in one draw (the
-// first ones in draw order; a mesh of 4 vertices reaches 16,383, as quads do).
+// Mesh mode caps the input at 65,532 vertices per renderer before culling and sorting, as BakeMesh does.
 template <typename VertT>
 void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
                               const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
