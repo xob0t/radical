@@ -12,7 +12,6 @@ namespace {
 // Shader model 4 token formats (d3d10tokenizedprogramformat.hpp).
 enum Opcode : uint32_t {
     kAdd = 0,
-    kAnd = 1,
     kBreak = 2,
     kBreakC = 3,
     kCall = 4,
@@ -21,7 +20,6 @@ enum Opcode : uint32_t {
     kContinue = 7,
     kContinueC = 8,
     kDefault = 10,
-    kDiv = 14,
     kDp2 = 15,
     kDp3 = 16,
     kDp4 = 17,
@@ -29,70 +27,17 @@ enum Opcode : uint32_t {
     kEndIf = 21,
     kEndLoop = 22,
     kEndSwitch = 23,
-    kEq = 24,
-    kExp = 25,
-    kFrc = 28,
-    kGe = 29,
     kIf = 31,
-    kLog = 47,
     kLoop = 48,
-    kLt = 49,
     kMad = 50,
-    kMax = 51,
-    kMin = 52,
     kCustomData = 53,
-    kMov = 54,
-    kMovc = 55,
     kMul = 56,
-    kNe = 57,
-    kOr = 60,
     kRet = 62,
     kRetC = 63,
-    kRoundNe = 64,
-    kRoundNi = 65,
-    kRoundPi = 66,
-    kRoundZ = 67,
-    kRsq = 68,
-    kRcp = 70,
-    kSqrt = 76,
     kSwitch = 83,
-    kXor = 85,
     kFirstDcl = 88,
     kLastDcl = 106,
 };
-
-bool is_componentwise_opcode(uint32_t op) {
-    switch (op) {
-        case kAdd:
-        case kAnd:
-        case kDiv:
-        case kEq:
-        case kExp:
-        case kFrc:
-        case kGe:
-        case kLog:
-        case kLt:
-        case kMad:
-        case kMax:
-        case kMin:
-        case kMov:
-        case kMovc:
-        case kMul:
-        case kNe:
-        case kOr:
-        case kRoundNe:
-        case kRoundNi:
-        case kRoundPi:
-        case kRoundZ:
-        case kRsq:
-        case kRcp:
-        case kSqrt:
-        case kXor:
-            return true;
-        default:
-            return false;
-    }
-}
 enum OperandType : uint32_t { kTemp = 0, kInput = 1, kOutput = 2, kImm32 = 4, kImm64 = 5, kConstantBuffer = 8 };
 
 bool is_control_flow_opcode(uint32_t op) {
@@ -267,14 +212,11 @@ uint32_t temp_read_mask(const Instr& ins, uint32_t reg) {
         if (o.comps == 1) {
             m |= 1u;
         } else if (o.comps == 4) {
-            // Only narrow by the destination write mask for strictly component-wise opcodes.
-            // Cross-lane instructions (dot products, texture samples such as sample_l, loads, etc.)
-            // may consume lanes outside the destination write mask, so treat all 4 swizzled lanes as read.
-            const uint32_t dmask =
-                (is_componentwise_opcode(ins.opcode) && !ins.ops.empty() && ins.ops[0].comps == 4) ? ins.ops[0].mask
-                                                                                                   : 0xfu;
+            // Conservatively treat all 4 swizzled lanes as read regardless of opcode or destination write mask,
+            // so cross-lane instructions (dot products, texture samples such as sample_l, loads, etc.) can never
+            // consume a surviving partial sum undetected.
             for (int k = 0; k < 4; ++k) {
-                if (dmask & (1u << k)) m |= (1u << o.swz[k]);
+                m |= (1u << o.swz[k]);
             }
         } else {
             m |= 0xfu;
@@ -327,6 +269,11 @@ struct DeadTempSet {
         if (overflow) return false;
         for (size_t idx = start_idx; idx < all.size() && any_live(); ++idx) {
             const Instr& ins = all[idx];
+            // Relative-indexed operands (e.g. cb2[r0.y]) discard their inner index register during decode;
+            // fail closed conservatively whenever any live dead temp still exists.
+            for (const Operand& o : ins.ops) {
+                if (o.relative) return false;
+            }
             for (int i = 0; i < count; ++i) {
                 if (!mask[i]) continue;
                 if (temp_read_mask(ins, reg[i]) & mask[i]) return false;

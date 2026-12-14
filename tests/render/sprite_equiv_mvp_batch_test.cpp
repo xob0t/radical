@@ -463,20 +463,22 @@ void test_mvp_dxbc_and_flags(TestDevice& dev) {
                "mvp_dxbc: row-major 4x dp4 rejects extra POSITION read");
     }
 
-    // 5b. Non-component-wise read (sample_l writing .x consuming .xy) must reject partial-sum leak in .y,
-    //     and 5+ distinct dead temp registers must still be tracked without dropping the 5th register.
+    // 5b. Non-component-wise read (sample_l writing .x consuming .xy after r0.x is overwritten) must reject
+    //     partial-sum leak in .y, and 5+ distinct dead temp registers must still be tracked without dropping the 5th.
     {
-        // sample_l (opcode 72) writing r5.x reading r0.xy (where r0.y holds a surviving partial sum).
+        // sample_l (opcode 72) writing r5.x reading r0.xyzw after r0.x is overwritten so ONLY r0.yzw are dead.
         DxbcAsm a;
         a.op(kMul, {DxbcAsm::dst(0, 0), DxbcAsm::src(1, 0, 0x55), DxbcAsm::cb(1, 1)});
         a.op(kMad, {DxbcAsm::dst(0, 1), DxbcAsm::src(1, 0, 0x00), DxbcAsm::cb(1, 0), DxbcAsm::src(0, 0)});
         a.op(kMad, {DxbcAsm::dst(0, 2), DxbcAsm::src(1, 0, 0xAA), DxbcAsm::cb(1, 2), DxbcAsm::src(0, 1)});
         a.op(kAdd, {DxbcAsm::dst(2, 0), DxbcAsm::src(0, 2), DxbcAsm::cb(1, 3)});
-        // Non-component-wise opcode (72 = sample_l) writing .x only, reading r0.xyzw (touches r0.y!).
+        // Overwrite r0.x with a clean input (v1.x) so only r0.yzw remain dead partial-sum lanes.
+        a.op(kMov, {DxbcAsm::dst(0, 0, 0x1), DxbcAsm::src(1, 1, 0x00)});
+        // Cross-lane opcode (sample_l = 72) writing .x only, reading r0.xyzw (must catch surviving r0.y!).
         a.op(72u, {DxbcAsm::dst(0, 5, 0x1), DxbcAsm::src(0, 0)});
         auto blob = a.dxbc();
         expect(!canonical_object_transform(blob.data(), blob.size(), 0, 1, 0),
-               "mvp_dxbc: rejects cross-lane sample_l reading surviving partial sum in non-dst-mask lane");
+               "mvp_dxbc: rejects cross-lane sample_l reading surviving partial sum in non-dst-mask lane .y");
     }
     {
         // 3 distinct partial accumulators (r0, r1, r2) -> o0 plus 2 separate surviving _Flip temps (r3.x, r4.y) = 5 regs.
