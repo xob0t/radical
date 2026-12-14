@@ -14,6 +14,7 @@
 
 #include "assets/assets.h"
 #include "audio/audio.h"
+#include "core/env_switch.h"
 #include "core/heap_bytes.h"
 #include "core/log.h"
 #include "core/native_thread.h"
@@ -511,6 +512,10 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
     std::vector<Item> items;
     items.reserve(list.size());
     std::unordered_set<long> texels;
+    gfx::Device* reserve =
+        complement && env_switch("RADICAL_FIRST_USE_RESERVE_BLOCK", false) ? render::device() : nullptr;
+    uint64_t upload_bytes = 0;
+    size_t largest = 0;
     for (const Entry& e : list) {
         if (e.var || e.bank) continue;  // made or opened at the end of the load (their reads are then)
         Item it;
@@ -526,6 +531,18 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
                 // Uploaded (or its texels read) already: nothing left to read.
                 if (o && o->class_id == ClassID::Texture2D && static_cast<render::Texture2D*>(o)->source_loaded)
                     continue;
+                // Count each remaining pack entry once, using its device layout, not compressed storage.
+                if (reserve && h && h.class_id() == int32_t(ClassID::Texture2D)) {
+                    const auto* t = o && o->class_id == ClassID::Texture2D ? static_cast<render::Texture2D*>(o) : nullptr;
+                    gfx::TextureDesc d;
+                    if ((!o || (t && !t->tex && t->pack_source < 0)) &&
+                        render::texture_subst::stored_desc(file_of(e), e.path_id, d.width, d.height, d.format, d.mips) &&
+                        reserve->texture_supported(d)) {
+                        const size_t size = reserve->texture_memory_for(d);
+                        upload_bytes += size;
+                        largest = std::max(largest, size);
+                    }
+                }
             }
             texels.insert(it.tex_index);
             it.bytes = bytes;
@@ -556,6 +573,7 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
         w->job_in_load = !complement;
     }
     if (count) w->wake.notify();
+    if (reserve && upload_bytes) reserve->reserve_texture_uploads(upload_bytes, largest);
     RLOG("first-use", "'%s': reading ahead %zu of %zu listed objects and textures (%.2f MiB)%s", scene.c_str(), count,
          list.size(), bytes / 1048576.0, complement ? " for their first use" : " during the load");
 }
@@ -569,6 +587,10 @@ std::unordered_map<std::string, double> g_load_began;       // scene -> when its
 }  // namespace
 
 void scene_load_begin(const std::string& scene) {
+    // A new load, even one without a list, replaces the previous prediction.
+    if (g_worker && env_switch("RADICAL_FIRST_USE_RESERVE_BLOCK", false)) {
+        if (gfx::Device* dev = render::device()) dev->reserve_texture_uploads(0, 0);
+    }
     g_load_began[scene] = platform::now();
     if (tracing()) {
         g_trace.scene = scene;

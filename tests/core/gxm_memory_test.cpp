@@ -51,6 +51,52 @@ public:
     void log_bad_free(const char* /*name*/, void* /*ptr*/) override { bad_frees++; }
 };
 
+void test_upload_reserve() {
+    constexpr size_t unit = 1024, block = 16 * unit;
+    FakeBackend be;
+    GxmHeap heap(be, block, 256, "CDRAM");
+    size_t got = 0;
+    std::vector<uint8_t*> held;
+    for (int i = 0; i < 8; ++i) held.push_back(heap.alloc(unit, 16, got));
+    expect(heap.stats().used == block / 2 && be.alloc_calls == 1, "upload reserve setup");
+
+    // Half a shared block is free. The forecast includes slack for one more upload.
+    expect(!heap.reserve_upload_block(7 * unit, unit, 26 * unit), "listed uploads already fit with slack");
+    expect(!heap.reserve_upload_block(8 * unit, unit, 24 * unit - 1), "preserve kernel headroom");
+    expect(!heap.reserve_upload_block(8 * unit, unit, 32 * unit), "only predict the last shared block");
+    expect(!heap.reserve_upload_block(8 * unit, block / 2, 26 * unit), "dedicated texture in list");
+    expect(!heap.reserve_upload_block(24 * unit + 1, unit, 26 * unit), "one more block cannot cover list");
+    expect(be.alloc_calls == 1, "rejected forecasts never allocate");
+
+    be.max_bytes = block;
+    expect(!heap.reserve_upload_block(8 * unit, unit, 26 * unit) && be.alloc_calls == 2 && !be.free_calls,
+           "kernel refusal does not evict or retry");
+    be.max_bytes = 3 * block;
+    expect(heap.reserve_upload_block(8 * unit, unit, 24 * unit) && heap.stats().used == block / 2,
+           "forecast within slack creates one empty block");
+    expect(!heap.reserve_upload_block(8 * unit, unit, 26 * unit), "do not stack reserves");
+    heap.drop_upload_reserve();
+    expect(be.live_bytes == block, "a new scene releases an unused reserve");
+
+    expect(heap.reserve_upload_block(8 * unit, unit, 26 * unit), "reserve before a dedicated allocation");
+    size_t own_size = 0;
+    auto* own = heap.alloc(block / 2, 16, own_size);
+    expect(own && be.live_bytes == block + own_size, "dedicated allocation supersedes the reserve");
+    heap.free(own, own_size);
+
+    expect(heap.reserve_upload_block(8 * unit, unit, 26 * unit), "reserve before the listed uploads");
+    const int calls = be.alloc_calls;
+    for (int i = 0; i < 8; ++i) held.push_back(heap.alloc(unit, 16, got));
+    expect(heap.can_fit_shared(unit, 16) && !heap.can_fit_shared(unit, 16, false),
+           "an empty reserve permits uploads but cannot unlock optional renames");
+    held.push_back(heap.alloc(unit, 16, got));
+    heap.drop_upload_reserve();
+    expect(held.back() && heap.stats().blocks == 2 && be.alloc_calls == calls && heap.can_fit_shared(unit, 16, false),
+           "first normal use adopts the reserve without another kernel allocation");
+    for (auto* p : held) heap.free(p, unit);
+    expect(heap.release_empty_shared() == 2 * block && !be.live_bytes && !be.bad_frees, "all storage reclaimable");
+}
+
 void test_prewarm_and_zero_midframe_blocks() {
     constexpr size_t kBlock = 16 * 1024 * 1024;
     constexpr size_t kGranule = 256 * 1024;
@@ -375,6 +421,7 @@ void test_may_rename_upload() {
 }  // namespace
 
 int main() {
+    test_upload_reserve();
     test_prewarm_and_zero_midframe_blocks();
     test_prewarm_reclaimable_for_dedicated_alloc();
     test_prewarm_respects_backend_and_limit();

@@ -356,6 +356,9 @@ public:
         (void)additional_bytes;
         return 0;
     }
+    // Reserve empty shared memory for upcoming uploads. A zero request drops an unused reserve.
+    // No texture is made or kept alive here.
+    virtual void reserve_texture_uploads(uint64_t /*total_bytes*/, size_t /*largest_bytes*/) {}
     // Whether the device has enough fast texture memory headroom to admit an optional prewarm
     // upload of `next_bytes` without spilling to slower memory or starving render targets (true
     // by default on PC). `speculative_inactive` marks textures only reachable from currently
