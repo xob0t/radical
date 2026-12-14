@@ -1412,6 +1412,7 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         {
             CgProgram sd0 = builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseVertex, kDiffuseSprite + kDiffuseFragment, 0);
             sd0.allows_lit_sprite_batch = true;
+            sd0.sprite_spot_scissor = true;
             v.push_back(std::move(sd0));
         }
         {
@@ -1419,6 +1420,7 @@ const std::vector<CgProgram>& builtin_cg_programs() {
                                     kDiffuseSprite + kDiffuseAdd + kDiffuseFragment, 1);
             sd1.has_spot_cookie_variant = true;
             sd1.cross_stage_light_defines = true;
+            sd1.sprite_spot_scissor = true;
             v.push_back(std::move(sd1));
         }
         v.push_back(builtin("Legacy Shaders/Diffuse", kDiffuseVertex, kDiffuseFragment, 0));

@@ -26,6 +26,7 @@ namespace radical::render {
 
 class Texture;
 class Renderer;
+class SpriteRenderer;
 
 class Light final : public Behaviour {
 public:
@@ -184,6 +185,30 @@ struct LightScissorResult {
 // Env toggle for ForwardAdd screen-space light scissor rects (RADICAL_LIGHT_SCISSOR, default on).
 bool light_scissor_enabled();
 void set_light_scissor_for_test(int mode);
+
+// Experimental on GXM (RADICAL_SPRITE_SPOT_SCISSOR=1). The PC's own DXBC has no Cg coverage guarantee.
+bool sprite_spot_scissor_enabled();
+void set_sprite_spot_scissor_for_test(int mode);
+
+// An orthographic view of a constant-Z sprite, clipped to the viewport. The visible world rectangle maps
+// from lo to hi in device order (left to right, top to bottom), including render-to-texture Y inversion.
+struct SpriteSpotPlane {
+    Vector3 lo, hi;
+    float magnitude[2];  // upper bounds on absolute X/Y terms before cancellation and viewport clipping
+    gfx::Viewport visible;
+};
+bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
+                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out);
+// Full keeps the original pass. Empty means no RGB contribution (the pass can still contribute alpha).
+// A wider clip is only profitable with the dedicated, ready-to-draw alpha program.
+struct SpriteSpotScissor {
+    LightScissorKind kind = LightScissorKind::Full;
+    gfx::Viewport rect{};
+    bool requires_alpha_program = false;
+};
+// An optional ForwardAdd volume is already clipped to the active device viewport.
+SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light,
+                                       const gfx::Viewport* volume = nullptr);
 
 // Env toggle for single-pass multi-light sprite ForwardBase + lit sprite batching
 // (RADICAL_SPRITE_ONEPASS_LIGHTS, default on on PS Vita, off on PC).

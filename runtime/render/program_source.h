@@ -59,6 +59,9 @@ struct CgProgram {
     // True when a ForwardAdd vertex program mirrors light-type keywords and HAS__LightMatrix0 from its paired
     // fragment variant (needed for pre-5.4 shaders where _LightMatrix0 or light keywords appear only in the FS).
     bool cross_stage_light_defines = false;
+    // The built-in diffuse sprite pair uses identical positions, UVs and tinted texture alpha in base and add.
+    // Its default SPOT variant has zero RGB outside the analytic cone. Port programs do not inherit this.
+    bool sprite_spot_scissor = false;
 };
 
 // Parses a manifest's seventh field into `out` (has_blend set); false with `error` when it isn't

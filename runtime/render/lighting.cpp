@@ -301,6 +301,7 @@ constexpr float kTwoOverSqrt5 = 0.89442719099991588f;   // 2 / sqrt(5)
 constexpr float kCapRadiusRatio = 0.47213595499957939f; // 2*sqrt(5) - 4
 constexpr float kInvSqrt2 = 0.70710678118654752f;
 constexpr int kScissorPadPx = 2;
+constexpr int kMinSpriteSpotPixels = 16384;
 
 struct ClipVert {
     float x, y, z, w;
@@ -478,11 +479,24 @@ LightScissorResult project_clip_polyhedron(const ClipVert* verts, size_t vcount,
 }
 
 int g_light_scissor_override = -1;
+int g_sprite_spot_override = -1;
 int g_sprite_onepass_override = -1;
 
 }  // namespace
 
 void set_light_scissor_for_test(int mode) { g_light_scissor_override = mode; }
+
+void set_sprite_spot_scissor_for_test(int mode) { g_sprite_spot_override = mode; }
+
+bool sprite_spot_scissor_enabled() {
+    if (g_sprite_spot_override >= 0) return g_sprite_spot_override != 0;
+#ifdef __vita__
+    static const bool on = env_switch("RADICAL_SPRITE_SPOT_SCISSOR", false);
+    return on;
+#else
+    return false;
+#endif
+}
 
 bool light_scissor_enabled() {
     if (g_light_scissor_override >= 0) return g_light_scissor_override != 0;
@@ -665,6 +679,130 @@ LightScissorResult project_spot_light_scissor(const Vector3& apex, const Vector3
         {5, 6}, {6, 7}, {7, 8}, {8, 5},
     };
     return project_clip_polyhedron(cv, 9, kSpotEdges, 16, viewport, target_w, target_h);
+}
+
+bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Matrix4& vp,
+                       const gfx::Viewport& viewport, int target_w, int target_h, SpriteSpotPlane& out) {
+    // Keep perspective, oblique projections, tilted sprites, generated geometry and uncertain bounds on
+    // the original volume scissor. A sprite's culling bounds include artificial Z thickness, so use the
+    // vertices that the plain sprite actually submits, with the same CPU flip.
+    const Sprite* sp = sr.sprite;
+    if (!sp || sp->is_destroyed() || sr.draw_mode || sr.has_custom_bounds || sp->positions.size() < 3 ||
+        sp->positions.size() > 32 || viewport.x < 0 || viewport.y < 0 || viewport.width <= 0 || viewport.height <= 0 ||
+        target_w <= 0 || target_h <= 0 || target_w > 16384 || target_h > 16384 ||
+        viewport.width > target_w - viewport.x || viewport.height > target_h - viewport.y)
+        return false;
+    for (float f : world.m)
+        if (!std::isfinite(f)) return false;
+    for (float f : vp.m)
+        if (!std::isfinite(f)) return false;
+    if (world.m[2] || world.m[6] || world.m[3] || world.m[7] || world.m[11] || world.m[15] != 1 ||
+        vp.m[1] || vp.m[2] || vp.m[3] || vp.m[4] || vp.m[6] || vp.m[7] || vp.m[8] || vp.m[9] ||
+        vp.m[11] || vp.m[15] != 1 || !vp.m[0] || !vp.m[5] || !vp.m[10] || !world.m[10] ||
+        world.m[0] * world.m[5] == world.m[1] * world.m[4])
+        return false;
+    const float z = world.m[14];
+    const float depth = vp.m[10] * z + vp.m[14];
+    if (!(depth > 0 && depth < 1)) return false;
+    for (int i = 0; i < 2; i++)
+        out.magnitude[i] = (1 + std::fabs(vp.at(i, 3))) / std::fabs(vp.at(i, i));
+    float left = 1, right = -1, bottom = 1, top = -1;
+    for (Vector3 p : sp->positions) {
+        if (p.z != 0) return false;
+        if (sr.flip_x) p.x = -p.x;
+        if (sr.flip_y) p.y = -p.y;
+        // Reject large cancelling terms where the shader's separate VP / MVP paths could consume the
+        // two-pixel rounding guard. Even at 16K, 64 NDC units times 8 float epsilons is half a pixel.
+        for (int i = 0; i < 2; i++) {
+            const float mag = std::fabs(world.at(i, 0) * p.x) + std::fabs(world.at(i, 1) * p.y) +
+                              std::fabs(world.at(i, 3));
+            if (!(mag * std::fabs(vp.at(i, i)) + std::fabs(vp.at(i, 3)) < 64)) return false;
+            out.magnitude[i] = std::max(out.magnitude[i], mag);
+        }
+        const Vector3 q = world.point(p);
+        const float x = vp.m[0] * q.x + vp.m[12], y = vp.m[5] * q.y + vp.m[13];
+        if (!std::isfinite(x) || !std::isfinite(y)) return false;
+        left = std::min(left, x);
+        right = std::max(right, x);
+        bottom = std::min(bottom, y);
+        top = std::max(top, y);
+    }
+    // Reject disjoint bounds before the rounding pad can turn a viewport edge into a visible strip.
+    if (left >= right || bottom >= top || left >= 1 || right <= -1 || bottom >= 1 || top <= -1) return false;
+    const float w = viewport.width * 0.5f, h = viewport.height * 0.5f;
+    const int x0 = std::max(0, int(std::floor((1 + left) * w)) - kScissorPadPx);
+    const int y0 = std::max(0, int(std::floor((1 - top) * h)) - kScissorPadPx);
+    const int x1 = std::min(viewport.width, int(std::ceil((1 + right) * w)) + kScissorPadPx);
+    const int y1 = std::min(viewport.height, int(std::ceil((1 - bottom) * h)) + kScissorPadPx);
+    // Avoid another draw and texture sample on small footprints.
+    if ((x1 - x0) * (y1 - y0) < kMinSpriteSpotPixels) return false;
+    out.visible = {viewport.x + x0, viewport.y + y0, x1 - x0, y1 - y0};
+    out.lo = {(x0 / w - 1 - vp.m[12]) / vp.m[0], (1 - y0 / h - vp.m[13]) / vp.m[5], z};
+    out.hi = {(x1 / w - 1 - vp.m[12]) / vp.m[0], (1 - y1 / h - vp.m[13]) / vp.m[5], z};
+    return true;
+}
+
+SpriteSpotScissor sprite_spot_scissor(const SpriteSpotPlane& plane, const LightBlock& light,
+                                       const gfx::Viewport* volume) {
+    // All rectangles are half-open device pixels. Keep the original plane mapping for the cone math.
+    auto intersect = [](const gfx::Viewport& a, const gfx::Viewport& b) {
+        const int x = std::max(a.x, b.x), y = std::max(a.y, b.y);
+        const int right = std::min(a.x + a.width, b.x + b.width);
+        const int bottom = std::min(a.y + a.height, b.y + b.height);
+        return gfx::Viewport{x, y, std::max(0, right - x), std::max(0, bottom - y)};
+    };
+    const auto& v = plane.visible;
+    const auto footprint = volume ? intersect(v, *volume) : v;
+    const int visible = footprint.width * footprint.height;
+    if (visible < kMinSpriteSpotPixels) return {};
+
+    // In the built-in SPOT shader, cookie > 0 implies 2*length(lightCoord.xy) < max(z, 1e-4)
+    // and z > 0. Bound that disc by eight tangent planes. The range fade can only shrink it.
+    // Evaluate the same affine light coordinates at the visible rectangle's origin and along its axes.
+    Matrix4 m;
+    std::memcpy(m.m, light.world_to_light, sizeof m.m);
+    // A spot matrix has w == z. Avoid ill-conditioned coordinates and non-finite inputs before
+    // returning Empty on any one half-space.
+    for (int col = 0; col < 4; col++)
+        if (m.at(3, col) != m.at(2, col)) return {};
+    for (int i = 0; i < 3; i++) {
+        const float mag = std::fabs(m.at(i, 0)) * plane.magnitude[0] + std::fabs(m.at(i, 1)) * plane.magnitude[1] +
+                          std::fabs(m.at(i, 2) * plane.lo.z) + std::fabs(m.at(i, 3));
+        if (!(mag < 64)) return {};
+    }
+    const Vector3 a = m.point(plane.lo);
+    const Vector3 dx = m.vector({plane.hi.x - plane.lo.x, 0, 0});
+    const Vector3 dy = m.vector({0, plane.hi.y - plane.lo.y, 0});
+    float l = 0, r = 1, t = 0, b = 1;
+    static constexpr Vector2 normals[] = {
+        {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+        {kInvSqrt2, kInvSqrt2}, {-kInvSqrt2, kInvSqrt2}, {kInvSqrt2, -kInvSqrt2}, {-kInvSqrt2, -kInvSqrt2},
+    };
+    for (Vector2 n : normals) {
+        auto distance = [n](Vector3 p) { return p.z + 2 * (n.x * p.x + n.y * p.y); };
+        // Leave slack for the shader's reciprocal clamp, interpolation and half precision.
+        const float c = distance(a) + 0.002f, x = distance(dx), y = distance(dy);
+        if (!std::isfinite(c) || !std::isfinite(x) || !std::isfinite(y)) return {};
+        // For c + x*u + y*v >= 0, keep every u that can pass at the best v and vice versa.
+        const float cx = c + y * (y > 0 ? b : t), cy = c + x * (x > 0 ? r : l);
+        if (x > 0) l = std::max(l, -cx / x);
+        if (x < 0) r = std::min(r, -cx / x);
+        if (y > 0) t = std::max(t, -cy / y);
+        if (y < 0) b = std::min(b, -cy / y);
+        if (l > r || t > b) return {LightScissorKind::Empty, {}};
+    }
+    const int x0 = std::max(0, int(std::floor(l * v.width)) - kScissorPadPx);
+    const int y0 = std::max(0, int(std::floor(t * v.height)) - kScissorPadPx);
+    const int x1 = std::min(v.width, int(std::ceil(r * v.width)) + kScissorPadPx);
+    const int y1 = std::min(v.height, int(std::ceil(b * v.height)) + kScissorPadPx);
+    // Keep a margin for the extra sample, blend and submission even with the two-instruction replay.
+    // The 16384 side limit keeps both products in range. Reject exactly 60%, require the replay at 50%.
+    gfx::Viewport rgb{v.x + x0, v.y + y0, x1 - x0, y1 - y0};
+    if (volume) rgb = intersect(rgb, *volume);
+    const int area = rgb.width * rgb.height;
+    if (!area) return {LightScissorKind::Empty, {}};
+    if (5 * area >= 3 * visible) return {};
+    return {LightScissorKind::Clipped, rgb, 2 * area >= visible};
 }
 
 // --- per camera: the scene's lights --------------------------------------------------------------------------------

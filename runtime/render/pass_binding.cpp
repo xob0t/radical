@@ -127,7 +127,8 @@ gfx::Viewport active_device_viewport(const CamEnv& cam) {
 
 // Applies the screen-space scissor rect for one ForwardAdd light pass; returns false if the light projects
 // wholly outside the active viewport so the caller can skip the draw.
-bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam) {
+bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv& cam,
+                               gfx::Viewport* volume = nullptr) {
     g_light_scissor_active = false;
     if (!light_scissor_enabled() || !ol.add_light_index || ol.add_kind[i] == AddKind::Directional) return true;
     gfx::Device* dev = device();
@@ -139,6 +140,7 @@ bool begin_forward_add_scissor(const ObjectLights& ol, uint32_t i, const CamEnv&
     if (sc.kind == LightScissorKind::Clipped) {
         dev->set_scissor(sc.rect);
         g_light_scissor_active = true;
+        if (volume) *volume = sc.rect;
     }
     return true;
 }
@@ -2495,7 +2497,8 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
 
 void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
                                 Material::PassDrawPlan& plan, const CamEnv& cam, Texture* sprite_main_tex,
-                                const gfx::DrawCall& call) {
+                                const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
+                                gfx::Program* replay_ps = nullptr) {
     const auto& mall = material->props.all();
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
                           size_t smp_lo, size_t smp_hi) {
@@ -2574,8 +2577,8 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
 
     static gfx::DrawCall geometry;
     geometry.vs = pc.programs.vs;
-    geometry.ps = pc.programs.ps;
-    geometry.state = plan.base_state;
+    geometry.ps = replay_ps ? replay_ps : pc.programs.ps;
+    geometry.state = state ? *state : plan.base_state;
     geometry.state.front_ccw = cam.into_texture;
     if (g_light_scissor_active) geometry.state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
@@ -2942,6 +2945,7 @@ struct Material::LitPasses {
     bool onepass_checked = false;
     OnePassLightMode onepass_mode = OnePassLightMode::Off;
     bool allows_lit_sprite_batch = false;
+    std::optional<bool> sprite_spot_pair[2];  // base without/with vertex lights paired with SPOT
 };
 
 void Material::LitPassesDeleter::operator()(Material::LitPasses* p) const { delete p; }
@@ -2973,6 +2977,7 @@ Material::LitPasses& lit_passes(const Material* mat, const ShaderData& sd, const
             l.resolved[i] = false;
         }
         l.onepass_checked = false;
+        for (auto& pair : l.sprite_spot_pair) pair.reset();
         l.onepass_mode = OnePassLightMode::Off;
         l.allows_lit_sprite_batch = false;
     }
@@ -3044,12 +3049,124 @@ OnePassLightMode resolve_lit_onepass(Material::LitPasses& l, const Material* mat
     return l.onepass_mode;
 }
 
+// Each pass may use different registers. GXM resolves _MainTex by name, while the draw plan sets
+// its texture and sampler by property. Both must refer exclusively to the sprite's own binding.
+bool sprite_spot_main_sampler(const ProgramVariant& ps) {
+    const gfx::ProgramLayout::TextureSlot* main = nullptr;
+    for (const auto& t : ps.layout.textures) {
+        if (t.name != "_MainTex") continue;
+        if (main) return false;
+        main = &t;
+    }
+    // GXM has 16 slots per stage. An implicit sampler could retain state from another draw.
+    if (!main || main->slot < 0 || main->slot >= 16 || main->sampler_slot < 0 || main->sampler_slot >= 16)
+        return false;
+    bool bound = false;
+    for (const auto& t : ps.textures) {
+        if (t.slot != main->slot && t.sampler_slot != main->sampler_slot) continue;
+        if (bound || t.slot != main->slot || t.sampler_slot != main->sampler_slot ||
+            t.prop != builtins().main_tex || t.dim != 2)
+            return false;
+        bound = true;
+    }
+    for (const auto& s : ps.samplers)
+        if (s.slot == main->sampler_slot) return false;
+    return bound;
+}
+
+// A Cg program registered by a port can replace either stage pair, even for a built-in shader name.
+// Check the actual selected variants, including defines derived from their constant layouts.
+bool compatible_sprite_spot_pair(const Material::PassCache& base, const Material::PassCache& add) {
+    auto keyword = [](const ProgramVariant& v, const char* k) {
+        return std::find(v.key.keywords.begin(), v.key.keywords.end(), k) != v.key.keywords.end();
+    };
+    auto has = [](const ProgramVariant& v, const char* name) {
+        for (const auto& c : v.layout.constants)
+            if (c.name == name) return true;
+        return false;
+    };
+    for (auto* pc : {&base, &add}) {
+        const auto& vs = *pc->vs;
+        const auto& ps = *pc->ps;
+        const auto* cg = pick_cg_pair_program(vs.cg, ps.cg, vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
+        const int pass = pc == &base ? 0 : 1;
+        if (!cg || cg->game || !cg->sprite_spot_scissor || cg->pass != pass || pc->single_pass_index != pass ||
+            vs.key.pass != pass || ps.key.pass != pass || cg->shader != vs.key.shader || cg->shader != ps.key.shader ||
+            pc->programs.ps->blend_override || keyword(vs, "PIXELSNAP_ON") || keyword(ps, "ETC1_EXTERNAL_ALPHA") ||
+            !sprite_spot_main_sampler(ps) ||
+            !has(vs, "unity_ObjectToWorld") || (!has(vs, "glstate_matrix_mvp") && !has(vs, "unity_MatrixVP")))
+            return false;
+    }
+    for (const char* k : {"_MainTex_ST", "_Color", "_RendererColor", "_Flip", "glstate_matrix_mvp"})
+        if (has(*base.vs, k) != has(*add.vs, k)) return false;
+    return keyword(*add.ps, "SPOT") && !keyword(*add.ps, "POINT") && !keyword(*add.vs, "POINT") &&
+           !keyword(*add.ps, "RADICAL_SPOT_COOKIE") &&
+           (has(*add.vs, "unity_WorldToLight") || has(*add.ps, "unity_WorldToLight") ||
+            has(*add.vs, "_LightMatrix0") || has(*add.ps, "_LightMatrix0"));
+}
+
+// Only unbatched plain sprites have a known vertex source, identity shader flip and no overrides.
+// Keep the original volume scissor for alpha. Only the RGB draw may narrow it further.
+struct SpriteSpotDraw {
+    const Matrix4& world;
+    Texture* main_tex;
+    SpriteSpotPlane plane{};
+    bool checked = false, ready = false;
+
+    bool submit(Material* material, const ShaderData& sd, const ShaderPass& pass, Material::PassCache& base,
+                Material::PassCache& add, std::optional<bool>& compatible, const CamEnv& cam, const gfx::DrawCall& call,
+                const gfx::Viewport* volume) {
+        if (!checked) {
+            checked = true;
+            if (!compatible) compatible = compatible_sprite_spot_pair(base, add);
+            const auto* sr = light_target() ? fast_object_cast<SpriteRenderer>(light_target()->renderer) : nullptr;
+            ready = *compatible && sr && !sr->is_destroyed() && !g_stencil_override && !g_reserved_stencil_bits &&
+                    sprite_spot_plane(*sr, world, cam.vp, active_device_viewport(cam), cam.target_w, cam.target_h, plane);
+        }
+        if (!ready) return false;
+        const auto sc = sprite_spot_scissor(plane, *g_lit_block, volume);
+        if (sc.kind == LightScissorKind::Full) return false;
+
+        const CamEnv* current;
+        auto& plan = ensure_and_update_pass_draw_plan(material, sd, pass, add, DrawPlanKind::PlainSprite, world,
+                                                     false, current);
+        gfx::PipelineState state = plan.base_state;
+        const gfx::BlendState blend = gfx::draw_blend(add.programs.ps, state.blend);
+        const bool replay_alpha = (blend.write_mask & 1) != 0;
+        if (state.zwrite || state.stencil.enabled || state.scissor || blend.src != 1 || blend.dst != 1 || blend.op ||
+            !(blend.write_mask & 14) || (replay_alpha && (blend.src_alpha != 1 || blend.dst_alpha != 1 || blend.op_alpha)))
+            return false;
+
+        // Even where the cone is black the additive shader returns the tinted texture alpha. Replay that
+        // channel once with the base vertex program and bindings, using the add pass's depth, cull and blend.
+        // One/One RGB is independent of destination alpha, including where sprite triangles overlap.
+        gfx::Device* dev = device();
+        // submit_pass_draw_plan_body inherits the volume installed by begin_forward_add_scissor.
+        // Leave it in place for alpha and restore it after the narrower RGB draw.
+        if (sc.requires_alpha_program && !replay_alpha) return false;
+        if (replay_alpha) {
+            state.blend.write_mask = 1;
+            auto* alpha = dev->sprite_alpha_program(base.programs.vs, base.programs.ps, base.ps->layout, state.blend);
+            if (sc.requires_alpha_program && !alpha) return false;
+            submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, main_tex, call, &state, alpha);
+        }
+        if (sc.kind == LightScissorKind::Clipped) {
+            state.blend.write_mask = blend.write_mask & 14;
+            state.scissor = true;
+            dev->set_scissor(sc.rect);
+            submit_pass_draw_plan_body(dev, material, sd, add, plan, cam, main_tex, call, &state);
+            if (volume) dev->set_scissor(*volume);
+        }
+        return true;
+    }
+};
+
 // Draws a lit material (its camera pass is ForwardBase, `base_index`) for the current light target: the base pass,
 // then one ForwardAdd pass per further per-pixel light. `exec(pass, pass_cache, call)` draws one of them the way the
 // caller's fast path draws its single pass.
 template <class Exec>
-void draw_lit(const Material* material, const ShaderData& sd, const SubShader* sub, Material::PassCache& base_pc,
-              const gfx::DrawCall& call, Exec&& exec) {
+void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Material::PassCache& base_pc,
+              const gfx::DrawCall& call, Exec&& exec, SpriteSpotDraw* sprite = nullptr) {
     const int base_index = base_pc.single_pass_index;
     if (!lighting_matters(base_pc.light_reads)) {
         // No light and no ambient it reads: the unlit draw, as before lights existed.
@@ -3063,7 +3180,8 @@ void draw_lit(const Material* material, const ShaderData& sd, const SubShader* s
     gfx::DrawCall nc;
     gfx::VertexAttrib na[18];
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
-    if (Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0)) {
+    Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0);
+    if (b) {
         g_lit_block = ol.base;
         g_light_scissor_active = false;
         exec(sub->passes[size_t(base_index)], *b, c);
@@ -3071,9 +3189,15 @@ void draw_lit(const Material* material, const ShaderData& sd, const SubShader* s
     if (ol.add_count && lp.add_index >= 0) {
         const CamEnv& cam = current_cam_env();
         for (uint32_t i = 0; i < ol.add_count; i++) {
-            if (!begin_forward_add_scissor(ol, i, cam)) continue;
+            gfx::Viewport volume;
+            if (!begin_forward_add_scissor(ol, i, cam, &volume)) continue;
             if (Material::PassCache* a = lit_entry(lp, material, sd, sub, 2 + int(ol.add_kind[i]))) {
                 g_lit_block = ol.add[i];
+                if (sprite && b && b->plan_sprite && ol.add_kind[i] == AddKind::Spot &&
+                    sprite->submit(material, sd, sub->passes[size_t(lp.add_index)], *b, *a,
+                                   lp.sprite_spot_pair[ol.vertex_lights], cam, c,
+                                   g_light_scissor_active ? &volume : nullptr))
+                    continue;
                 exec(sub->passes[size_t(lp.add_index)], *a, c);
             }
         }
@@ -3168,11 +3292,13 @@ bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matri
             pc && pc->valid_single_pass) {
             if (pc->grab_pass_index >= 0) grab(sub->passes[size_t(pc->grab_pass_index)]);
             if (pc->lit_base) {
+                SpriteSpotDraw spot{world, main_tex};
+                const bool narrow = !world_is_identity && sprite_spot_scissor_enabled() && light_scissor_enabled();
                 draw_lit(material, sd, sub, *pc, call,
                          [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                              execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::PlainSprite, main_tex,
                                                     world, c, world_is_identity);
-                         });
+                         }, narrow ? &spot : nullptr);
                 return true;
             }
             if (pc->programs.vs && pc->programs.ps) {

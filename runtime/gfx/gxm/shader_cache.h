@@ -61,6 +61,9 @@ struct CgCompileJob {
     std::vector<std::string> defines;
 };
 
+// Shared by the job exporter and GXM's optional sprite replay. Its key has no variant defines.
+const CgCompileJob& sprite_alpha_job();
+
 // Binary job bundle (magic "RCGJ", version 1).
 std::vector<uint8_t> encode_cg_jobs(const std::vector<CgCompileJob>& jobs);
 bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>& out, std::string& why);

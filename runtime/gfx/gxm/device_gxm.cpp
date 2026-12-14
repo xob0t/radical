@@ -334,6 +334,10 @@ public:
         Entry entries[kCap]{};
         uint8_t last = 0;
         uint8_t next = 0;
+        bool tried_alpha = false, logged_alpha = false;
+        // Released with the base PS, before release_program walks the patch maps. The replay's own
+        // registration and patched variants go through the same fence-delayed retirement as any PS.
+        std::unique_ptr<Program> sprite_alpha;
     };
     // 1-entry inline MRU avoids a pointer chase on vp_cache/fp_cache on consecutive or steady draws.
     VpCache::Entry last_vp{};
@@ -685,6 +689,8 @@ public:
     }
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
+    Program* sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,
+                                  const BlendState& blend) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
     void target_size(int& width, int& height) const override;
@@ -2721,6 +2727,29 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
     out_stream_of = fallback_stream_of;
     out_stream_count = uint8_t(ns);
     return vp;
+}
+
+Program* GxmDevice::sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,
+                                         const BlendState& blend) {
+    // The base pass has already drawn. Keep its exact sampler and cross-uniform layout.
+    if (!vs || !base || lost_) return nullptr;
+    auto& cache = static_cast<GxmProgram*>(base)->fp_cache;
+    if (!cache) return nullptr;
+    if (!cache->tried_alpha) {
+        cache->tried_alpha = true;
+        std::vector<uint8_t> blob;
+        if (!gxm::load_precompiled(gxm::sprite_alpha_job(), blob)) return nullptr;
+        cache->sprite_alpha = create_program(Stage::Fragment, blob.data(), blob.size(), &layout);
+        if (cache->sprite_alpha) cache->sprite_alpha->debug_name = base->debug_name;
+    }
+    // Probe this VS and write mask before accepting the split. A failed patch must not drop alpha.
+    auto* ps = static_cast<GxmProgram*>(cache->sprite_alpha.get());
+    if (!ps || !fragment_program(ps, static_cast<GxmProgram*>(vs), blend)) return nullptr;
+    if (!cache->logged_alpha) {
+        cache->logged_alpha = true;
+        RLOG("gxm", "patched sprite alpha replay for %s", base->debug_name.c_str());
+    }
+    return ps;
 }
 
 SceGxmFragmentProgram* GxmDevice::fragment_program(GxmProgram* ps, const GxmProgram* vs, const BlendState& b) {

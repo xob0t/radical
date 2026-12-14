@@ -159,6 +159,20 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
     return true;
 }
 
+// A missing entry is normal for on-demand compilation. A rejected entry carries the validation reason.
+bool read_precompiled_gxp(uint64_t key, std::vector<uint8_t>& gxp, std::string& why) {
+    std::vector<uint8_t> file;
+    std::string label;
+    if (!read_precompiled_entry(key, file, label)) return false;
+    if (!unwrap_entry(file, key, {}, /*check_identity=*/false, gxp, why)) {
+        why = label + ": " + why;
+        return false;
+    }
+    std::lock_guard<platform::Mutex> lock(g_mutex);
+    ++g_stats.precompiled_hits;
+    return true;
+}
+
 std::string cache_file(uint64_t key) {
     std::lock_guard<platform::Mutex> lock(g_mutex);
     return join_cache_file(g_cache_dir, key);
@@ -223,6 +237,17 @@ ShaderCacheStats shader_cache_stats() {
     ShaderCacheStats s = g_stats;
     s.compiler_loaded = g_state > 0;
     return s;
+}
+
+bool load_precompiled(const CgCompileJob& job, std::vector<uint8_t>& gxp) {
+    std::string why;
+    if (compile_options_text() != render::kCgCompileOptions)
+        why = "incompatible compiler options";
+    else if (read_precompiled_gxp(job.key, gxp, why))
+        return true;
+    RWARN("shacccg", "%s: optional precompiled %s unavailable (%s)", job.label.c_str(), cache_filename(job.key).c_str(),
+          why.empty() ? "missing or unreadable" : why.c_str());
+    return false;
 }
 
 bool has_precompiled_entry(Stage stage, const std::string& source, const std::vector<std::string>& defines) {
@@ -328,21 +353,14 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
         if (sceIoRemove(path.c_str()) >= 0) RLOG("shacccg", "%s: dropped from the cache, compiling again", path.c_str());
     } else {
         // 1. Pre-compiled cache shipped in the VPK (read-only pack or folder): no local compiler stat or load needed.
-        std::string pre_label;
-        if (read_precompiled_entry(key, file, pre_label)) {
-            std::string why;
-            if (unwrap_entry(file, key, std::string(), /*check_identity=*/false, out.gxp, why)) {
-                {
-                    std::lock_guard<platform::Mutex> lock(g_mutex);
-                    g_stats.precompiled_hits++;
-                }
-                out.from_cache = true;
-                out.from_precompiled = true;
-                out.seconds = platform::now() - t0;
-                return true;
-            }
-            RWARN("shacccg", "%s: pre-compiled entry rejected (%s); falling back", pre_label.c_str(), why.c_str());
+        std::string pre_error;
+        if (read_precompiled_gxp(key, out.gxp, pre_error)) {
+            out.from_cache = true;
+            out.from_precompiled = true;
+            out.seconds = platform::now() - t0;
+            return true;
         }
+        if (!pre_error.empty()) RWARN("shacccg", "pre-compiled entry rejected (%s); falling back", pre_error.c_str());
         // 2. Writable runtime cache on ux0:.
         if (read_file(path, file)) {
             const std::string identity = compiler_identity();

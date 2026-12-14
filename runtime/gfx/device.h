@@ -377,6 +377,12 @@ public:
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
                                                     const ProgramLayout* layout = nullptr) = 0;
+    // Optional tinted-sample fragment for a compatible built-in sprite's alpha-only replay.
+    // Call after drawing the base pass. The base program owns the result. Return null unless
+    // the fragment is ready to draw with this vertex program and blend state.
+    virtual Program* sprite_alpha_program(Program*, Program*, const ProgramLayout&, const BlendState&) {
+        return nullptr;
+    }
 
     // --- state ---
     // color and depth may each be null. Both null: the window's back buffer and its depth.
