@@ -547,6 +547,75 @@ void test_prepare_canvases_skip_and_invalidation(FastPathTrackingDevice& dev) {
         expect(st.prepare_pass_skips == 1, "pass 2 ran after dimensions callback, and pass 3 skipped cleanly");
     }
 
+    // Regression: root canvas A uses a camera parented under later-driven root canvas B; driving B in pass 1
+    // moves A's camera, so pass 2 must NOT skip and A must follow the moved camera within the same prepare_canvases().
+    {
+        auto* cam_b_go = new GameObject();
+        auto* cam_b_t = new Transform();
+        cam_b_go->add_component(cam_b_t, false);
+        auto* cam_b = new Camera();
+        cam_b->orthographic = true;
+        cam_b->orthographic_size = 5.0f;
+        cam_b_go->add_component(cam_b, false);
+
+        auto* cam_a_go = new GameObject();
+        auto* cam_a_t = new Transform();
+        cam_a_go->add_component(cam_a_t, false);
+        auto* cam_a = new Camera();
+        cam_a->orthographic = true;
+        cam_a->orthographic_size = 5.0f;
+        cam_a_go->add_component(cam_a, false);
+
+        // Create root canvas A BEFORE root canvas B so A is driven first.
+        auto* cv_a_go = new GameObject();
+        auto* cv_a_rt = new RectTransform();
+        cv_a_go->add_component(cv_a_rt, false);
+        auto* cv_a = new Canvas();
+        cv_a->render_mode = 1;
+        cv_a->world_camera = cam_a;
+        cv_a->plane_distance = 10.0f;
+        cv_a_go->add_component(cv_a, false);
+
+        auto* cv_b_go = new GameObject();
+        auto* cv_b_rt = new RectTransform();
+        cv_b_go->add_component(cv_b_rt, false);
+        auto* cv_b = new Canvas();
+        cv_b->render_mode = 1;
+        cv_b->world_camera = cam_b;
+        cv_b->plane_distance = 10.0f;
+        cv_b_go->add_component(cv_b, false);
+
+        // Parent A's camera under B's RectTransform.
+        cam_a_t->set_parent(cv_b_rt, false);
+        cam_a_t->set_local_position({0.0f, 0.0f, 0.0f});
+        prepare_canvases();
+
+        // Move cam_b so driving B moves cv_b_rt and therefore moves cam_a!
+        cam_b_t->set_local_position({42.0f, 13.0f, -10.0f});
+        reset_canvas_cache_stats_for_test();
+        prepare_canvases();
+        st = canvas_cache_stats_for_test();
+        const Vector3 cam_a_world = cam_a_t->position();
+        expect(std::fabs(cv_a_rt->local_position.x - cam_a_world.x) < 1e-2f &&
+                   std::fabs(cv_a_rt->local_position.y - cam_a_world.y) < 1e-2f,
+               "root canvas A follows camera parented under later-driven root canvas B within same prepare_canvases()");
+        expect(st.prepare_pass_skips == 1, "pass 2 re-ran to catch up A, then pass 3 skipped cleanly");
+
+        retire_object(cv_b_go);
+        retire_object(cv_b_rt);
+        retire_object(cv_b);
+        retire_object(cv_a_go);
+        retire_object(cv_a_rt);
+        retire_object(cv_a);
+        retire_object(cam_a_go);
+        retire_object(cam_a_t);
+        retire_object(cam_a);
+        retire_object(cam_b_go);
+        retire_object(cam_b_t);
+        retire_object(cam_b);
+        flush_graveyard();
+    }
+
     set_prepare_canvas_callback_for_test(nullptr);
     g_mid_action = {};
     retire_object(unrel_go);

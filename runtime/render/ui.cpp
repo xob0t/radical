@@ -3816,7 +3816,7 @@ int32_t Canvas::effective_sorting_order() const {
 namespace {
 
 void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, const Rect* cached_screen_rect,
-                                  bool* out_notified = nullptr) {
+                                  bool* out_notified = nullptr, bool* out_rt_moved = nullptr) {
     if (!c->is_root_canvas() || c->render_mode == 2 || !c->game_object || c->game_object->is_destroyed()) return;
     Transform* t = c->game_object->transform();
     auto* rt = (t && t->class_id == ClassID::RectTransform) ? static_cast<RectTransform*>(t) : nullptr;
@@ -3947,6 +3947,7 @@ void update_canvas_rect_transform(Canvas* c, bool notify_dimensions_change, cons
         rt->local_rotation.w != prev_local_rot.w || rt->local_scale.x != prev_local_scale.x ||
         rt->local_scale.y != prev_local_scale.y || rt->local_scale.z != prev_local_scale.z) {
         rt->mark_transform_changed();
+        if (out_rt_moved) *out_rt_moved = true;
     }
 
     const bool changed = (std::fabs(w - c->last_driven_w) > 1e-3f || std::fabs(h - c->last_driven_h) > 1e-3f);
@@ -4342,12 +4343,37 @@ void prepare_canvases() {
         last_root_count = 0;
         all_driven = true;
         if (!active->empty()) {
+            bool any_rt_moved = false;
             for (Canvas* c : *active) {
                 if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
                     last_root_count++;
                     bool notified = false;
-                    update_canvas_rect_transform(c, notify_dims, &screen_rect, &notified);
+                    bool rt_moved = false;
+                    update_canvas_rect_transform(c, notify_dims, &screen_rect, &notified, &rt_moved);
+                    if (rt_moved) any_rt_moved = true;
                     if (!c->driven_valid || notified) all_driven = false;
+                }
+            }
+            // If multiple root canvases ran and any later root canvas moved its RectTransform, verify no earlier
+            // root canvas's camera or parent chain was invalidated by that move (e.g., canvas A's camera parented
+            // under canvas B). Only checks when >1 root and at least one moved (~2-7 roots, O(depth)).
+            if (all_driven && any_rt_moved && last_root_count > 1) {
+                auto chain_stale = [](const Canvas::DrivenAncestor* chain, int8_t depth) {
+                    if (depth < 0) return true;
+                    for (int8_t i = 0; i < depth; ++i) {
+                        const Transform* p = chain[i].t;
+                        if (!p || p->is_destroyed() || p->transform_version != chain[i].transform_version) return true;
+                    }
+                    return false;
+                };
+                for (Canvas* c : *active) {
+                    if (c->render_mode != 2 && live_active_canvas(c) && c->is_root_canvas()) {
+                        if (chain_stale(c->driven_cam_chain, c->driven_cam_depth) ||
+                            chain_stale(c->driven_parent_chain, c->driven_parent_depth)) {
+                            all_driven = false;
+                            break;
+                        }
+                    }
                 }
             }
         }
