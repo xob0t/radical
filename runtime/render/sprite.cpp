@@ -263,6 +263,91 @@ void Sprite::build_fallback_quad() {
     recompute_bounds();
 }
 
+bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
+    if (max_verts < 4u || positions.size() <= max_verts || positions.size() != uvs.size()) return false;
+    if (indices.size() < 3u || (indices.size() % 3u) != 0u) return false;
+    // Tight-packed atlases (is_packed() && packing_mode() == 0) may place neighbouring sprites inside this
+    // sprite's bounding box; rotated atlas entries swap/flip U/V axes. Fail closed on both.
+    if ((is_packed() && packing_mode() == 0) || packing_rotation() != 0) return false;
+
+    const size_t n = positions.size();
+    float min_x = positions[0].x, max_x = positions[0].x;
+    float min_y = positions[0].y, max_y = positions[0].y;
+    size_t idx_min_x = 0, idx_max_x = 0, idx_min_y = 0, idx_max_y = 0;
+    for (size_t i = 0; i < n; i++) {
+        const Vector3& p = positions[i];
+        const Vector2& uv = uvs[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            !std::isfinite(uv.x) || !std::isfinite(uv.y))
+            return false;
+        if (std::fabs(p.z) > 1e-5f) return false;
+        if (p.x < min_x) { min_x = p.x; idx_min_x = i; }
+        if (p.x > max_x) { max_x = p.x; idx_max_x = i; }
+        if (p.y < min_y) { min_y = p.y; idx_min_y = i; }
+        if (p.y > max_y) { max_y = p.y; idx_max_y = i; }
+    }
+    const double dx = double(max_x) - double(min_x);
+    const double dy = double(max_y) - double(min_y);
+    if (!(dx > 1e-5) || !(dy > 1e-5)) return false;
+
+    // Fit exact axis-aligned affine UV mapping from the extrema and verify every vertex agrees within 1e-4.
+    const double du_dx = (double(uvs[idx_max_x].x) - double(uvs[idx_min_x].x)) / dx;
+    const double dv_dy = (double(uvs[idx_max_y].y) - double(uvs[idx_min_y].y)) / dy;
+    const double u_off = double(uvs[idx_min_x].x) - du_dx * double(min_x);
+    const double v_off = double(uvs[idx_min_y].y) - dv_dy * double(min_y);
+    if (!std::isfinite(du_dx) || !std::isfinite(dv_dy) || !std::isfinite(u_off) || !std::isfinite(v_off))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        const double eu = du_dx * double(positions[i].x) + u_off;
+        const double ev = dv_dy * double(positions[i].y) + v_off;
+        if (std::fabs(eu - double(uvs[i].x)) > 1e-4 || std::fabs(ev - double(uvs[i].y)) > 1e-4) return false;
+    }
+
+    const double u_lo_d = du_dx * double(min_x) + u_off;
+    const double u_hi_d = du_dx * double(max_x) + u_off;
+    const double v_lo_d = dv_dy * double(min_y) + v_off;
+    const double v_hi_d = dv_dy * double(max_y) + v_off;
+    if (u_lo_d < -1e-4 || u_lo_d > 1.0 + 1e-4 || u_hi_d < -1e-4 || u_hi_d > 1.0 + 1e-4 ||
+        v_lo_d < -1e-4 || v_lo_d > 1.0 + 1e-4 || v_hi_d < -1e-4 || v_hi_d > 1.0 + 1e-4)
+        return false;
+
+    // Preserve triangle winding (signed 2D area in XY: negative = CW matching Unity's standard Sprite quad).
+    double area2 = 0.0;
+    for (size_t i = 0; i < indices.size(); i += 3) {
+        const uint16_t i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
+        if (i0 >= n || i1 >= n || i2 >= n) return false;
+        const Vector3& p0 = positions[i0];
+        const Vector3& p1 = positions[i1];
+        const Vector3& p2 = positions[i2];
+        area2 += (double(p1.x) - double(p0.x)) * (double(p2.y) - double(p0.y)) -
+                 (double(p1.y) - double(p0.y)) * (double(p2.x) - double(p0.x));
+    }
+    if (!std::isfinite(area2) || area2 == 0.0) return false;
+
+    const float u_lo = std::clamp(float(u_lo_d), 0.0f, 1.0f);
+    const float u_hi = std::clamp(float(u_hi_d), 0.0f, 1.0f);
+    const float v_lo = std::clamp(float(v_lo_d), 0.0f, 1.0f);
+    const float v_hi = std::clamp(float(v_hi_d), 0.0f, 1.0f);
+
+    release_gpu_geometry();
+    positions = {
+        {min_x, min_y, 0.0f},
+        {min_x, max_y, 0.0f},
+        {max_x, max_y, 0.0f},
+        {max_x, min_y, 0.0f},
+    };
+    uvs = {
+        {u_lo, v_lo},
+        {u_lo, v_hi},
+        {u_hi, v_hi},
+        {u_hi, v_lo},
+    };
+    if (area2 < 0.0) indices = {0, 1, 2, 0, 2, 3};
+    else indices = {0, 2, 1, 0, 3, 2};
+    recompute_bounds();
+    return true;
+}
+
 void Sprite::recompute_bounds() {
     if (positions.empty()) {
         float ppu = pixels_per_unit > 0.0f ? pixels_per_unit : 100.0f;
@@ -4083,8 +4168,21 @@ Object* load_sprite(ser::ObjectHandle h) {
         }
     }
 
-    if (sp->positions.empty() || sp->indices.empty()) sp->build_fallback_quad();
-    else sp->recompute_bounds();
+    static const uint32_t rect_mesh_over = []() -> uint32_t {
+        const char* v = std::getenv("RADICAL_SPRITE_RECT_MESH_OVER");
+        if (!v || !*v) return 0u;
+        char* end = nullptr;
+        const long parsed = std::strtol(v, &end, 10);
+        if (!end || *end != '\0' || parsed < 4 || parsed > 65536) return 0u;
+        return uint32_t(parsed);
+    }();
+    if (sp->positions.empty() || sp->indices.empty()) {
+        sp->build_fallback_quad();
+    } else if (rect_mesh_over > 0 && sp->simplify_tight_mesh(rect_mesh_over)) {
+        // simplify_tight_mesh already called recompute_bounds().
+    } else {
+        sp->recompute_bounds();
+    }
     return sp;
 }
 

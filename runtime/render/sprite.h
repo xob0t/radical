@@ -63,6 +63,9 @@ public:
     Vector4 padding() const;
     void build_fallback_quad();
     void recompute_bounds();
+    // Replaces a complex (> max_verts) unpacked/rect-packed, unrotated, planar, affine-UV tight sprite mesh
+    // with its exact 4-vertex, 2-triangle bounding quad (preserving winding, bounds, and texel mapping).
+    bool simplify_tight_mesh(uint32_t max_verts);
 
     // Lazily uploads immutable (pos, uv) + index geometry to the shared static geometry pool
     // so unflipped draw_mode==0 sprites and SpriteMasks draw with zero per-frame staging/ring writes.
