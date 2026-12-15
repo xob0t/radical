@@ -332,6 +332,71 @@ RADICAL_ICALL("UnityEngine.Material::GetDefaultMaterial_Injected()", intptr_t, m
     return managed::return_object(default_sprite_material());
 }
 
+// Unity 2020 passes the managed receiver and object arguments directly. The constructors still
+// bind the new native Material to the caller's wrapper, and object getters return that wrapper.
+RADICAL_ICALL("UnityEngine.Material::CreateWithShader(UnityEngine.Material,UnityEngine.Shader)", void,
+              material_create_with_shader_direct, (Il2CppObject* self, Il2CppObject* shader)) {
+    material_create_with_shader(self, managed::cached_ptr(shader));
+}
+
+RADICAL_ICALL("UnityEngine.Material::CreateWithMaterial(UnityEngine.Material,UnityEngine.Material)", void,
+              material_create_with_material_direct, (Il2CppObject* self, Il2CppObject* source)) {
+    material_create_with_material(self, managed::cached_ptr(source));
+}
+
+RADICAL_ICALL("UnityEngine.Material::get_shader()", Il2CppObject*, material_get_shader_direct, (Il2CppObject* self)) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    return managed::wrapper_of(m ? m->shader : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Material::set_shader(UnityEngine.Shader)", void, material_set_shader_direct,
+              (Il2CppObject* self, Il2CppObject* shader)) {
+    material_set_shader(managed::cached_ptr(self), managed::cached_ptr(shader));
+}
+
+RADICAL_ICALL("UnityEngine.Material::HasProperty(System.Int32)", bool, material_has_property_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return material_has_property(managed::cached_ptr(self), name);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetFirstPropertyNameIdByAttribute(UnityEngine.Rendering.ShaderPropertyFlags)",
+              int32_t, material_first_property_by_attribute_direct, (Il2CppObject* self, int32_t flags)) {
+    return material_first_property_by_attribute(managed::cached_ptr(self), flags);
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetFloatImpl(System.Int32,System.Single)", void, material_set_float_direct,
+              (Il2CppObject* self, int32_t name, float value)) {
+    material_set_float(managed::cached_ptr(self), name, value);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetFloatImpl(System.Int32)", float, material_get_float_direct,
+              (Il2CppObject* self, int32_t name)) {
+    return material_get_float(managed::cached_ptr(self), name);
+}
+
+// The Color is still passed by reference in 2020, but the receiver is a managed Material.
+RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
+              material_set_color_direct, (Il2CppObject* self, int32_t name, const Color* color)) {
+    material_set_color(managed::cached_ptr(self), name, color);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
+              material_get_color_direct, (Il2CppObject* self, int32_t name, Color* ret)) {
+    material_get_color(managed::cached_ptr(self), name, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetTextureImpl(System.Int32,UnityEngine.Texture)", void, material_set_texture_direct,
+              (Il2CppObject* self, int32_t name, Il2CppObject* tex)) {
+    material_set_texture(managed::cached_ptr(self), name, managed::cached_ptr(tex));
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetTextureImpl(System.Int32)", Il2CppObject*, material_get_texture_direct,
+              (Il2CppObject* self, int32_t name)) {
+    auto* m = object_cast<Material>(managed::cached_ptr(self));
+    const PropValue* v = m ? m->props.find(name) : nullptr;
+    return managed::wrapper_of(v ? v->texture() : nullptr);
+}
+
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_create, ()) {

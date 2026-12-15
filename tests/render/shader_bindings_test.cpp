@@ -1,0 +1,146 @@
+// Direct Unity 2020 icalls use managed wrappers. The fake runtime keeps m_CachedPtr at offset zero.
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+#include "render/renderer.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+
+using namespace radical;
+using namespace radical::render;
+
+namespace {
+int failures;
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) failures++;
+}
+
+template <class F>
+F icall(const char* name) {
+    void* fn = icalls::registered_for_test(name);
+    if (!fn) {
+        std::printf("FAIL missing %s\n", name);
+        std::exit(1);
+    }
+    return reinterpret_cast<F>(fn);
+}
+
+using Obj = Il2CppObject*;
+Obj wrapper(Object* native = nullptr) {
+    Obj o = static_cast<Obj>(std::calloc(1, sizeof(intptr_t)));
+    if (native) managed::bind_wrapper(native, o);
+    return o;
+}
+
+using Text = std::vector<Il2CppChar>;
+Il2CppString* text(Text& value) { return reinterpret_cast<Il2CppString*>(&value); }
+}  // namespace
+
+int main() {
+    il2cpp::il2cpp_object_get_class = [](Obj) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Obj, void** p, void* v) { *p = v; };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Text*>(s)->data(); };
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(reinterpret_cast<Text*>(s)->size()); };
+    il2cpp::il2cpp_string_new_len = [](const char* s, uint32_t n) {
+        static Text result;
+        result.assign(s, s + n);
+        return text(result);
+    };
+
+    Text gain{'_', 'G', 'a', 'i', 'n'}, tex{'_', 'T', 'e', 'x'}, unicode{'_', 0x3b1};
+    auto id = icall<int32_t (*)(Il2CppString*)>("UnityEngine.Shader::PropertyToID(System.String)");
+    int32_t g = id(text(gain)), t = id(text(tex));
+    expect(g != 0 && g != t && g == property_id("_Gain") && t == property_id("_Tex") &&
+               id(text(unicode)) == property_id("_\xce\xb1"),
+           "managed strings use the renderer's property IDs");
+
+    auto* shader = new Shader();
+    shader->name = "Hidden/BlitCopy";
+    shader->data = std::make_shared<ShaderData>();
+    Obj s = wrapper(shader);
+    Text shader_name(shader->name.c_str(), shader->name.c_str() + shader->name.size());
+    auto find = icall<Obj (*)(Il2CppString*)>("UnityEngine.ResourcesAPIInternal::FindShaderByName(System.String)");
+    auto builtin = icall<Obj (*)(Il2CppString*)>("UnityEngine.Shader::FindBuiltin(System.String)");
+    expect(find(text(shader_name)) == s && builtin(text(shader_name)) == s, "both lookups return the bound shader");
+    auto enabled = icall<bool (*)(Il2CppString*)>("UnityEngine.Shader::IsKeywordEnabled(System.String)");
+    icall<void (*)(Il2CppString*)>("UnityEngine.Shader::EnableKeyword(System.String)")(text(gain));
+    expect(enabled(text(gain)), "enable global shader keyword");
+    icall<void (*)(Il2CppString*)>("UnityEngine.Shader::DisableKeyword(System.String)")(text(gain));
+    expect(!enabled(text(gain)), "disable global shader keyword");
+    auto supported = icall<bool (*)(Obj)>("UnityEngine.Shader::get_isSupported()");
+    expect(!supported(s) && !supported(nullptr), "missing stages are unsupported");
+    auto& pass = shader->data->subshaders.emplace_back().passes.emplace_back();
+    pass.vs.variants.emplace_back();
+    pass.ps.variants.emplace_back();
+    expect(supported(s), "a pass with both stages is supported");
+    auto& prop = shader->data->properties.emplace_back();
+    prop.name = "_Gain";
+    prop.prop = g;
+    prop.type = 2;
+    prop.flags = 1;
+    prop.def[0] = 0.25f;
+    shader->data->build_property_index();
+    auto index = icall<int32_t (*)(Obj, Il2CppString*)>("UnityEngine.Shader::FindPropertyIndex(System.String)");
+    auto name = icall<Il2CppString* (*)(Obj, int32_t)>("UnityEngine.Shader::GetPropertyName(UnityEngine.Shader,System.Int32)");
+    auto name_id = icall<int32_t (*)(Obj, int32_t)>("UnityEngine.Shader::GetPropertyNameId(UnityEngine.Shader,System.Int32)");
+    auto count = icall<int32_t (*)(Obj)>("UnityEngine.Shader::GetPropertyCount()");
+    expect(count(s) == 1 && index(s, text(gain)) == 0 && index(s, text(tex)) == -1 && name_id(s, 0) == g &&
+               id(name(s, 0)) == g && name_id(s, -1) == -1 && !name(s, 1),
+           "shader property names, indices and IDs agree");
+
+    Obj m = wrapper(), src = wrapper(new Texture2D());
+    icall<void (*)(Obj, Obj)>("UnityEngine.Material::CreateWithShader(UnityEngine.Material,UnityEngine.Shader)")(m, s);
+    auto get_shader = icall<Obj (*)(Obj)>("UnityEngine.Material::get_shader()");
+    auto get_float = icall<float (*)(Obj, int32_t)>("UnityEngine.Material::GetFloatImpl(System.Int32)");
+    auto get_tex = icall<Obj (*)(Obj, int32_t)>("UnityEngine.Material::GetTextureImpl(System.Int32)");
+    auto set_global = icall<void (*)(int32_t, Obj)>("UnityEngine.Shader::SetGlobalTextureImpl(System.Int32,UnityEngine.Texture)");
+    auto get_global = icall<Obj (*)(int32_t)>("UnityEngine.Shader::GetGlobalTextureImpl(System.Int32)");
+    expect(get_shader(m) == s && get_float(m, g) == 0.25f, "constructor binds the wrapper and applies defaults");
+    auto has = icall<bool (*)(Obj, int32_t)>("UnityEngine.Material::HasProperty(System.Int32)");
+    auto first = icall<int32_t (*)(Obj, int32_t)>(
+        "UnityEngine.Material::GetFirstPropertyNameIdByAttribute(UnityEngine.Rendering.ShaderPropertyFlags)");
+    expect(has(m, g) && !has(m, t) && first(m, 1) == g && first(m, 2) == -1, "material consults the shader's properties");
+    icall<void (*)(Obj, int32_t, float)>("UnityEngine.Material::SetFloatImpl(System.Int32,System.Single)")(m, g, 2.5f);
+    icall<void (*)(Obj, int32_t, Obj)>("UnityEngine.Material::SetTextureImpl(System.Int32,UnityEngine.Texture)")(m, t, src);
+    set_global(t, src);
+    expect(get_global(t) == src && get_tex(m, t) == src && get_float(m, g) == 2.5f, "wrapper identity and float value");
+    set_global(t, nullptr);
+    expect(!get_global(t) && get_tex(m, t) == src, "clearing a global leaves the material alone");
+    auto set_color = icall<void (*)(Obj, int32_t, const Color*)>(
+        "UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)");
+    auto get_color = icall<void (*)(Obj, int32_t, Color*)>(
+        "UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)");
+    auto read_native = icall<void (*)(intptr_t, int32_t, Color*)>(
+        "UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)");
+    const int32_t tint = property_id("_Tint");
+    Color input{1.5f, -0.25f, 0.75f, 0.125f}, direct{}, native{};
+    set_color(m, tint, &input);
+    get_color(m, tint, &direct);
+    read_native(managed::cached_ptr(m), tint, &native);
+    auto matches = [&](Color c) { return c.r == input.r && c.g == input.g && c.b == input.b && c.a == input.a; };
+    expect(matches(direct) && matches(native), "the managed receiver and native pointer share all four color channels");
+    Obj copy = wrapper();
+    icall<void (*)(Obj, Obj)>("UnityEngine.Material::CreateWithMaterial(UnityEngine.Material,UnityEngine.Material)")(copy, m);
+    expect(get_shader(copy) == s && get_tex(copy, t) == src && get_float(copy, g) == 2.5f, "copy constructor keeps values");
+    icall<void (*)(Obj, Obj)>("UnityEngine.Material::set_shader(UnityEngine.Shader)")(copy, nullptr);
+    expect(!get_shader(copy) && get_shader(m) == s, "a copy has independent shader state");
+
+    if (device()) {
+        auto* rt = new RenderTexture();
+        rt->width = rt->height = 8;
+        Obj dst = wrapper(rt);
+        auto blit = icall<void (*)(Obj, Obj)>("UnityEngine.Graphics::Blit2(UnityEngine.Texture,UnityEngine.RenderTexture)");
+        auto draw = icall<void (*)(Obj, Obj, Obj, int32_t, bool)>(
+            "UnityEngine.Graphics::Internal_BlitMaterial5(UnityEngine.Texture,UnityEngine.RenderTexture,UnityEngine.Material,System.Int32,System.Boolean)");
+        blit(src, dst);
+        expect(active_target() == rt, "copy blit binds the destination");
+        draw(src, nullptr, m, 0, false);
+        expect(active_target() == rt && get_tex(m, property_id("_MainTex")) == src, "material blit restores the target");
+        draw(src, nullptr, m, -1, true);
+        expect(!active_target(), "material blit can leave the screen active");
+    }
+    return failures ? 1 : 0;
+}
