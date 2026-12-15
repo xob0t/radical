@@ -39,6 +39,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import struct
 import sys
 import time
@@ -77,6 +78,8 @@ FORMAT = 1
 CID_GAME_OBJECT = 1
 CID_TRANSFORM = 4
 CID_MATERIAL = 21
+CID_MESH_RENDERER = 23
+CID_RENDERER = 25
 CID_TEXTURE2D = 28
 CID_SHADER = 48
 CID_ANIMATION_CLIP = 74
@@ -167,8 +170,45 @@ def _resolve_contained_path(base_dir: Path, rel_path: str) -> Path:
     return cand_res
 
 
+def _is_reparse_or_symlink(p: Path) -> bool:
+    """Returns True if `p` is a symlink or Windows reparse point/junction (without following it)."""
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def _validate_out_path_safe(out_root: Path, dst_path: Path) -> None:
+    """Rejects symlinks, junctions/reparse points, and path escapes anywhere at or under `out_root`."""
+    if _is_reparse_or_symlink(out_root):
+        raise CompactError(f"output directory is a symlink/reparse point: {out_root}")
+    root_res = out_root.resolve()
+    try:
+        rel = dst_path.relative_to(out_root)
+    except ValueError as e:
+        raise CompactError(f"destination path escapes output dir: {dst_path}") from e
+    if any(part in (".", "..") for part in rel.parts):
+        raise CompactError(f"destination path traversal not allowed: {dst_path}")
+    cur = out_root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise CompactError(f"destination path contains symlink/reparse point: {cur}")
+        if cur.exists():
+            cur_res = cur.resolve()
+            if not cur_res.is_relative_to(root_res):
+                raise CompactError(f"resolved destination path escapes output dir: {cur}")
+
+
 def _check_out_dir_safe(data_dir: Path, out_dir: Path) -> None:
-    """Rejects --out aliasing, containing, or residing inside --data so source assets can never be overwritten."""
+    """Rejects --out aliasing, containing, residing inside --data, or being a symlink/reparse point."""
+    if _is_reparse_or_symlink(out_dir):
+        raise CompactError(f"--out ({out_dir}) must not be a symlink/reparse point")
     data_res = data_dir.resolve()
     out_res = out_dir.resolve()
     if out_res == data_res or data_res.is_relative_to(out_res) or out_res.is_relative_to(data_res):
@@ -299,6 +339,124 @@ def _read_stream_bytes(data_dir: Path, stream_path: str, offset: int, size: int)
     return buf
 
 
+def _decode_bc_color_blocks_bcdec(color_bytes: np.ndarray, only_opaque: bool) -> np.ndarray:
+    """Decodes (N, 8) BC1/BC3 color blocks to (N, 16, 4) uint8 RGBA matching runtime/render/bc_decode.cpp (bcdec.h)."""
+    n = color_bytes.shape[0]
+    c0 = color_bytes[:, 0].astype(np.uint32) | (color_bytes[:, 1].astype(np.uint32) << 8)
+    c1 = color_bytes[:, 2].astype(np.uint32) | (color_bytes[:, 3].astype(np.uint32) << 8)
+    r0 = (c0 >> 11) & 0x1F
+    g0 = (c0 >> 5) & 0x3F
+    b0 = c0 & 0x1F
+    r1 = (c1 >> 11) & 0x1F
+    g1 = (c1 >> 5) & 0x3F
+    b1 = c1 & 0x1F
+
+    pal = np.zeros((n, 4, 4), dtype=np.uint8)
+    pal[:, 0, 0] = (r0 * 527 + 23) >> 6
+    pal[:, 0, 1] = (g0 * 259 + 33) >> 6
+    pal[:, 0, 2] = (b0 * 527 + 23) >> 6
+    pal[:, 0, 3] = 255
+
+    pal[:, 1, 0] = (r1 * 527 + 23) >> 6
+    pal[:, 1, 1] = (g1 * 259 + 33) >> 6
+    pal[:, 1, 2] = (b1 * 527 + 23) >> 6
+    pal[:, 1, 3] = 255
+
+    opaque = np.ones(n, dtype=bool) if only_opaque else (c0 > c1)
+    if opaque.any():
+        ro0, go0, bo0 = r0[opaque], g0[opaque], b0[opaque]
+        ro1, go1, bo1 = r1[opaque], g1[opaque], b1[opaque]
+        pal[opaque, 2, 0] = ((2 * ro0 + ro1) * 351 + 61) >> 7
+        pal[opaque, 2, 1] = ((2 * go0 + go1) * 2763 + 1039) >> 11
+        pal[opaque, 2, 2] = ((2 * bo0 + bo1) * 351 + 61) >> 7
+        pal[opaque, 2, 3] = 255
+        pal[opaque, 3, 0] = ((ro0 + 2 * ro1) * 351 + 61) >> 7
+        pal[opaque, 3, 1] = ((go0 + 2 * go1) * 2763 + 1039) >> 11
+        pal[opaque, 3, 2] = ((bo0 + 2 * bo1) * 351 + 61) >> 7
+        pal[opaque, 3, 3] = 255
+    bc1a = ~opaque
+    if bc1a.any():
+        ra0, ga0, ba0 = r0[bc1a], g0[bc1a], b0[bc1a]
+        ra1, ga1, ba1 = r1[bc1a], g1[bc1a], b1[bc1a]
+        pal[bc1a, 2, 0] = ((ra0 + ra1) * 1053 + 125) >> 8
+        pal[bc1a, 2, 1] = ((ga0 + ga1) * 4145 + 1019) >> 11
+        pal[bc1a, 2, 2] = ((ba0 + ba1) * 1053 + 125) >> 8
+        pal[bc1a, 2, 3] = 255
+        # pal[bc1a, 3, :] remains (0, 0, 0, 0)
+
+    idx_u32 = (
+        color_bytes[:, 4].astype(np.uint32)
+        | (color_bytes[:, 5].astype(np.uint32) << 8)
+        | (color_bytes[:, 6].astype(np.uint32) << 16)
+        | (color_bytes[:, 7].astype(np.uint32) << 24)
+    )
+    shifts = np.arange(0, 32, 2, dtype=np.uint32)
+    idx = (idx_u32[:, None] >> shifts[None, :]) & 3
+    return pal[np.arange(n)[:, None], idx]
+
+
+def _decode_bc3_alpha_blocks_bcdec(alpha_bytes: np.ndarray) -> np.ndarray:
+    """Decodes (N, 8) BC3 alpha blocks to (N, 16) uint8 matching runtime/render/bc_decode.cpp (bcdec.h)."""
+    n = alpha_bytes.shape[0]
+    a0 = alpha_bytes[:, 0].astype(np.uint32)
+    a1 = alpha_bytes[:, 1].astype(np.uint32)
+    apal = np.empty((n, 8), dtype=np.uint8)
+    apal[:, 0] = a0
+    apal[:, 1] = a1
+
+    gt = a0 > a1
+    if gt.any():
+        ag0, ag1 = a0[gt], a1[gt]
+        apal[gt, 2] = (6 * ag0 + ag1) // 7
+        apal[gt, 3] = (5 * ag0 + 2 * ag1) // 7
+        apal[gt, 4] = (4 * ag0 + 3 * ag1) // 7
+        apal[gt, 5] = (3 * ag0 + 4 * ag1) // 7
+        apal[gt, 6] = (2 * ag0 + 5 * ag1) // 7
+        apal[gt, 7] = (ag0 + 6 * ag1) // 7
+    le = ~gt
+    if le.any():
+        al0, al1 = a0[le], a1[le]
+        apal[le, 2] = (4 * al0 + al1) // 5
+        apal[le, 3] = (3 * al0 + 2 * al1) // 5
+        apal[le, 4] = (2 * al0 + 3 * al1) // 5
+        apal[le, 5] = (al0 + 4 * al1) // 5
+        apal[le, 6] = 0
+        apal[le, 7] = 255
+
+    b = alpha_bytes[:, 2:8].astype(np.uint64)
+    bits = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16) | (b[:, 3] << 24) | (b[:, 4] << 32) | (b[:, 5] << 40)
+    shifts = np.arange(0, 48, 3, dtype=np.uint64)
+    aidx = (bits[:, None] >> shifts[None, :]) & 7
+    return apal[np.arange(n)[:, None], aidx]
+
+
+def decode_bc1_bcdec(raw: bytes, w: int, h: int) -> np.ndarray:
+    """Bit-exact BC1 (DXT1) decoder matching runtime/render/bc_decode.cpp (bcdec_bc1)."""
+    bw = (w + 3) // 4
+    bh = (h + 3) // 4
+    need = bw * bh * 8
+    if len(raw) < need:
+        raise CompactError(f"DXT1 truncated: {len(raw)} < {need}")
+    blocks = np.frombuffer(raw, dtype=np.uint8, count=need).reshape(bw * bh, 8)
+    rgba = _decode_bc_color_blocks_bcdec(blocks, only_opaque=False)
+    img = rgba.reshape(bh, bw, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 4)
+    return np.ascontiguousarray(img[:h, :w, :])
+
+
+def decode_bc3_bcdec(raw: bytes, w: int, h: int) -> np.ndarray:
+    """Bit-exact BC3 (DXT5) decoder matching runtime/render/bc_decode.cpp (bcdec_bc3)."""
+    bw = (w + 3) // 4
+    bh = (h + 3) // 4
+    need = bw * bh * 16
+    if len(raw) < need:
+        raise CompactError(f"DXT5 truncated: {len(raw)} < {need}")
+    blocks = np.frombuffer(raw, dtype=np.uint8, count=need).reshape(bw * bh, 16)
+    rgba = _decode_bc_color_blocks_bcdec(blocks[:, 8:16], only_opaque=True)
+    rgba[:, :, 3] = _decode_bc3_alpha_blocks_bcdec(blocks[:, 0:8])
+    img = rgba.reshape(bh, bw, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 4)
+    return np.ascontiguousarray(img[:h, :w, :])
+
+
 def decode_texture_rgba(tex_obj: dict, data_dir: Path, unity_version: str, platform: int) -> np.ndarray:
     """Decodes an allowlisted Texture2D dict into a contiguous (H, W, 4) uint8 RGBA array (Unity bottom-up order)."""
     w = int(tex_obj["m_Width"])
@@ -345,17 +503,38 @@ def decode_texture_rgba(tex_obj: dict, data_dir: Path, unity_version: str, platf
         out[..., :3] = rgb
         out[..., 3] = 255
         return out
+    if fmt == TF_DXT1:
+        return decode_bc1_bcdec(raw, w, h)
+    if fmt == TF_DXT5:
+        return decode_bc3_bcdec(raw, w, h)
+    if fmt in (TF_DXT1_CRUNCHED, TF_DXT5_CRUNCHED):
+        try:
+            import texture2ddecoder
 
-    # Proven Radical-equivalent compressed RGBA8 formats (DXT1, DXT5, BC7, DXT1Crunched, DXT5Crunched).
-    try:
-        from UnityPy.enums import BuildTarget, TextureFormat
-        from UnityPy.export.Texture2DConverter import parse_image_data
+            parts = tuple(int(x) for x in unity_version.split(".")[:2]) if unity_version else (6000, 0)
+            unpacked = (
+                texture2ddecoder.unpack_unity_crunch(raw)
+                if parts >= (2017, 3)
+                else texture2ddecoder.unpack_crunch(raw)
+            )
+            return decode_bc1_bcdec(unpacked, w, h) if fmt == TF_DXT1_CRUNCHED else decode_bc3_bcdec(unpacked, w, h)
+        except Exception as e:  # noqa: BLE001
+            raise CompactError(f"cannot decode crunched TextureFormat {fmt}: {e}") from e
+    if fmt == TF_BC7:
+        try:
+            import texture2ddecoder
 
-        parts = tuple(int(x) for x in unity_version.split(".")[:2]) if unity_version else (6000, 0)
-        img = parse_image_data(raw, w, h, TextureFormat(fmt), parts, BuildTarget(platform), flip=False)
-        return np.ascontiguousarray(np.asarray(img.convert("RGBA"), dtype=np.uint8))
-    except Exception as e:  # noqa: BLE001
-        raise CompactError(f"cannot decode TextureFormat {fmt}: {e}") from e
+            bw = (w + 3) // 4
+            bh = (h + 3) // 4
+            need = bw * bh * 16
+            if len(raw) < need:
+                raise CompactError(f"BC7 truncated: {len(raw)} < {need}")
+            bgra = texture2ddecoder.decode_bc7(raw, w, h)
+            arr = np.frombuffer(bgra, dtype=np.uint8, count=w * h * 4).reshape(h, w, 4)
+            return np.ascontiguousarray(arr[..., [2, 1, 0, 3]])
+        except Exception as e:  # noqa: BLE001
+            raise CompactError(f"cannot decode BC7: {e}") from e
+    raise CompactError(f"unsupported TextureFormat {fmt}")
 
 
 def count_unique_colors(rgba: np.ndarray) -> int:
@@ -422,6 +601,8 @@ class SpriteGeom:
     orig_sy1: int = 0
     orig_tr_x: float = 0.0
     orig_tr_y: float = 0.0
+    orig_tr_w: float = 0.0
+    orig_tr_h: float = 0.0
     orig_tro_x: float = 0.0
     orig_tro_y: float = 0.0
     orig_uvx: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
@@ -472,6 +653,8 @@ def decode_sprite_geometry(
 
     uvx = rd["uvTransform"]
     ux_s, ux_o, uy_s, uy_o = float(uvx["x"]), float(uvx["y"]), float(uvx["z"]), float(uvx["w"])
+    if not all(math.isfinite(v) for v in (ux_s, ux_o, uy_s, uy_o)):
+        return None, "sprite non-finite uvTransform"
     has_uv_xform = (ux_s != 0.0) or (uy_s != 0.0)
 
     if vcount > 0 and len(ib) >= 6:
@@ -564,6 +747,15 @@ def decode_sprite_geometry(
     tr = rd["textureRect"]
     tro = rd["textureRectOffset"]
     r = sp["m_Rect"]
+    if not all(
+        math.isfinite(float(v))
+        for v in (
+            tr["x"], tr["y"], tr["width"], tr["height"],
+            tro["x"], tro["y"],
+            r["x"], r["y"], r["width"], r["height"],
+        )
+    ):
+        return None, "sprite non-finite rect/textureRect/textureRectOffset"
     has_tr = float(tr["width"]) > 0.0 and float(tr["height"]) > 0.0
     use_r = tr if has_tr else r
     rx0, ry0 = float(use_r["x"]), float(use_r["y"])
@@ -614,6 +806,8 @@ def decode_sprite_geometry(
             orig_sy1=sy1,
             orig_tr_x=rx0,
             orig_tr_y=ry0,
+            orig_tr_w=rx1 - rx0,
+            orig_tr_h=ry1 - ry0,
             orig_tro_x=float(tro["x"]) if has_tr else 0.0,
             orig_tro_y=float(tro["y"]) if has_tr else 0.0,
             orig_uvx=(ux_s, ux_o, uy_s, uy_o),
@@ -828,6 +1022,7 @@ def _build_global_audit(
     sprite_pids_by_file: dict[str, set[int]] = defaultdict(set)
     mat_pids_by_file: dict[str, set[int]] = defaultdict(set)
     clip_pids_by_file: dict[str, set[int]] = defaultdict(set)
+    ctrl_pids_by_file: dict[str, set[int]] = defaultdict(set)
     mb_pids_by_file: dict[str, set[int]] = defaultdict(set)
     tex_records: list[tuple[str, ObjectRecord]] = []
 
@@ -850,6 +1045,8 @@ def _build_global_audit(
                 mat_pids_by_file[key].add(rec.path_id)
             elif cid == CID_ANIMATION_CLIP:
                 clip_pids_by_file[key].add(rec.path_id)
+            elif cid in (CID_ANIMATOR_CONTROLLER, CID_ANIMATOR_OVERRIDE_CONTROLLER):
+                ctrl_pids_by_file[key].add(rec.path_id)
             elif cid == MONO_BEHAVIOUR_CID:
                 mb_pids_by_file[key].add(rec.path_id)
         # Transitively discover any nonstandard external serialized files inside data_dir.
@@ -867,7 +1064,9 @@ def _build_global_audit(
     sprite_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in sprite_pids_by_file.items() if v}
     mat_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in mat_pids_by_file.items() if v}
     clip_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in clip_pids_by_file.items() if v}
+    ctrl_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in ctrl_pids_by_file.items() if v}
     mb_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in mb_pids_by_file.items() if v}
+    all_mat_keys: set[tuple[str, int]] = {(fk, pid) for fk, pids in mat_pids_by_file.items() for pid in pids}
 
     # Cache PPtrScanners keyed by structural TypeTree fingerprint so distinct embedded trees never collide.
     scanner_cache: dict[tuple[bytes, frozenset[str]], PPtrScanner] = {}
@@ -1075,8 +1274,13 @@ def _build_global_audit(
     # Per-GameObject component summaries used by AnimationClip tracing.
     # go_sr_info[(fk, go_pid)] = [(list_of_mat_keys, draw_mode, readable_ok)]
     go_sr_info: dict[tuple[str, int], list[tuple[list[tuple[str, int]], int, bool]]] = defaultdict(list)
+    # Static sprites attached to each GameObject via SpriteRenderer / MonoBehaviour (for animated Material swap tainting)
+    go_sr_sprites: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
+    go_mb_sprites: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
     # go_mb_mats[(fk, go_pid)] = set of (mat_fk, mat_pid) found in MonoBehaviours attached to that GO
     go_mb_mats: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
+    # GameObjects that own at least one MonoBehaviour
+    go_has_mb: set[tuple[str, int]] = set()
 
     # 2A. SpriteRenderer audit (fail-closed on unreadable SpriteRenderer + drawMode tracking).
     for sr_fk, sr_rec in sprite_renderers:
@@ -1092,20 +1296,25 @@ def _build_global_audit(
                 sr = None
 
         if sr is None:
+            # Record unreadable SR on its GameObject (m_GameObject is the first 12 bytes of every Component).
+            gpid_raw = 0
+            if len(raw) >= 12:
+                e = ">" if srsf.big_endian else "<"
+                gfid, gpid_raw = struct.unpack_from(e + "iq", raw, 0)
+                if gfid == 0 and gpid_raw != 0:
+                    go_sr_info[(sr_fk, gpid_raw)].append(([], 1, False))
+                else:
+                    gpid_raw = 0
             # Fail closed: scan raw bytes for any referenced Sprite PPtr and taint its texture.
             sp_ids_by_fid = {fid: sprite_arrays[ek] for fid, ek in enumerate(sr_exts) if ek in sprite_arrays}
             for fid, spid in _scan_raw_pptrs(raw, 0, sp_ids_by_fid, srsf.big_endian):
                 sp_key = (sr_exts[fid], spid)
                 no_trim_sprites.add(sp_key)
+                if gpid_raw != 0:
+                    go_sr_sprites[(sr_fk, gpid_raw)].add(sp_key)
                 tex_tgt = sprite_to_tex.get(sp_key)
                 if tex_tgt is not None:
                     non_sprite_refs[tex_tgt].add("SpriteRenderer(unreadable)")
-            # Record unreadable SR on its GameObject (m_GameObject is the first 12 bytes of every Component).
-            if len(raw) >= 12:
-                e = ">" if srsf.big_endian else "<"
-                gfid, gpid = struct.unpack_from(e + "iq", raw, 0)
-                if gfid == 0 and gpid != 0:
-                    go_sr_info[(sr_fk, gpid)].append(([], 1, False))
             continue
 
         go_p = sr.get("m_GameObject") or {}
@@ -1124,6 +1333,8 @@ def _build_global_audit(
         if sp_pid == 0 or sp_fid < 0 or sp_fid >= len(sr_exts):
             continue
         sp_key = (sr_exts[sp_fid], sp_pid)
+        if go_pid != 0:
+            go_sr_sprites[(sr_fk, go_pid)].add(sp_key)
         if draw_mode != 0:
             no_trim_sprites.add(sp_key)
         tex_tgt = sprite_to_tex.get(sp_key)
@@ -1134,7 +1345,7 @@ def _build_global_audit(
                     non_sprite_refs[tex_tgt].add(f"Shader({sname})")
 
     # 2B. MonoBehaviour audit (UI Image & custom scripts holding Sprite + Material PPtrs).
-    # Precompute per-file Sprite & Material fid maps to avoid rebuilding inside the inner loop.
+    # Precompute per-file Sprite, Material, AnimationClip, Controller, and MonoBehaviour fid maps.
     sp_fids_by_file = {
         fk: {fid: sprite_arrays[ek] for fid, ek in enumerate(exts) if ek in sprite_arrays}
         for fk, exts in ext_keys_by_file.items()
@@ -1147,6 +1358,10 @@ def _build_global_audit(
         fk: {fid: clip_arrays[ek] for fid, ek in enumerate(exts) if ek in clip_arrays}
         for fk, exts in ext_keys_by_file.items()
     }
+    ctrl_fids_by_file = {
+        fk: {fid: ctrl_arrays[ek] for fid, ek in enumerate(exts) if ek in ctrl_arrays}
+        for fk, exts in ext_keys_by_file.items()
+    }
     mb_fids_by_file = {
         fk: {fid: mb_arrays[ek] for fid, ek in enumerate(exts) if ek in mb_arrays}
         for fk, exts in ext_keys_by_file.items()
@@ -1154,26 +1369,30 @@ def _build_global_audit(
 
     for mb_fk, mb_rec in monobehaviours:
         _rel, _abs, mbsf, _mbsch = files_by_key[mb_fk]
+        raw = mbsf.read_object_bytes(mb_rec)
+        gpid = 0
+        if len(raw) >= 12:
+            e = ">" if mbsf.big_endian else "<"
+            gfid, gpid_v = struct.unpack_from(e + "iq", raw, 0)
+            if gfid == 0 and gpid_v != 0:
+                gpid = gpid_v
+                go_has_mb.add((mb_fk, gpid))
         sp_fids = sp_fids_by_file[mb_fk]
         mat_fids = mat_fids_by_file[mb_fk]
-        if not sp_fids and not mat_fids:
-            continue
-        raw = mbsf.read_object_bytes(mb_rec)
-        if len(raw) < 40:
+        if (not sp_fids and not mat_fids) or len(raw) < 40:
             continue
         mb_exts = ext_keys_by_file[mb_fk]
         mat_hits = _scan_raw_pptrs(raw, 28, mat_fids, mbsf.big_endian) if mat_fids else set()
-        if mat_hits:
-            e = ">" if mbsf.big_endian else "<"
-            gfid, gpid = struct.unpack_from(e + "iq", raw, 0)
-            if gfid == 0 and gpid != 0:
-                for mfid, mpid in mat_hits:
-                    go_mb_mats[(mb_fk, gpid)].add((mb_exts[mfid], mpid))
+        if mat_hits and gpid != 0:
+            for mfid, mpid in mat_hits:
+                go_mb_mats[(mb_fk, gpid)].add((mb_exts[mfid], mpid))
         sp_hits = _scan_raw_pptrs(raw, 28, sp_fids, mbsf.big_endian) if sp_fids else set()
         if not sp_hits:
             continue
         for sfid, spid in sp_hits:
             sp_key = (mb_exts[sfid], spid)
+            if gpid != 0:
+                go_mb_sprites[(mb_fk, gpid)].add(sp_key)
             # MonoBehaviour (e.g. UI Image) draw mode cannot be verified without script type trees -> never trim.
             no_trim_sprites.add(sp_key)
             if not cfg.allow_any_shader and mat_hits:
@@ -1185,14 +1404,18 @@ def _build_global_audit(
                             non_sprite_refs[tex_tgt].add(f"MonoBehaviour.Shader({sname})")
 
     # 2C. AnimationClip -> Controller / OverrideController / PlayableDirector -> Animator / Animation -> Target audit.
-    # Extract Sprite-animating clips first.
-    # sprite_clips[(cfk, cpid)] = (set_of_sprite_keys, list_of_(path_crc, type_id))
-    sprite_clips: dict[tuple[str, int], tuple[set[tuple[str, int]], list[tuple[int, int]]]] = {}
+    # Audited clips include BOTH Sprite-animating clips AND clips that swap Materials to unsafe/unresolvable shaders.
+    # audited_clips[(cfk, cpid)] = (c_sprites, c_unsafe_mat_shaders, bindings[(path_crc, type_id, custom_type)], is_unreadable)
+    audited_clips: dict[
+        tuple[str, int],
+        tuple[set[tuple[str, int]], set[str], list[tuple[int, int, int]], bool],
+    ] = {}
     for cfk, crec in anim_clips:
         _rel, _abs, csf, csch = files_by_key[cfk]
         cexts = ext_keys_by_file[cfk]
         sp_fids = sp_fids_by_file[cfk]
-        if not sp_fids:
+        mat_fids = mat_fids_by_file[cfk]
+        if not sp_fids and not mat_fids:
             continue
         ctree = csf.type_tree_for(crec, csch)
         raw = csf.read_object_bytes(crec)
@@ -1203,70 +1426,149 @@ def _build_global_audit(
             except SchemaError:
                 clip = None
         if clip is None:
-            # Fail closed on unreadable AnimationClip.
+            # Fail closed on unreadable AnimationClip (for both animated Sprites and animated Materials).
+            c_sprites_raw: set[tuple[str, int]] = set()
             for sfid, spid in _scan_raw_pptrs(raw, 0, sp_fids, csf.big_endian):
                 sp_key = (cexts[sfid], spid)
+                c_sprites_raw.add(sp_key)
                 no_trim_sprites.add(sp_key)
                 tex_tgt = sprite_to_tex.get(sp_key)
                 if tex_tgt is not None and not cfg.allow_any_shader:
                     non_sprite_refs[tex_tgt].add("AnimationClip(unreadable)")
+            c_unsafe_raw: set[str] = set()
+            if not cfg.allow_any_shader and mat_fids:
+                for mfid, mpid in _scan_raw_pptrs(raw, 0, mat_fids, csf.big_endian):
+                    sname = resolve_material_shader(cexts[mfid], mpid)
+                    if sname is not None and sname not in allowed_shaders:
+                        c_unsafe_raw.add(sname)
+            if c_unsafe_raw:
+                audited_clips[(cfk, crec.path_id)] = (c_sprites_raw, c_unsafe_raw, [], True)
             continue
+
         cbc = clip.get("m_ClipBindingConstant") or {}
         pcm = cbc.get("pptrCurveMapping") or ()
-        c_sprites: set[tuple[str, int]] = set()
-        for p in pcm:
-            fid, pid = int(p.get("m_FileID", 0)), int(p.get("m_PathID", 0))
-            if pid != 0 and 0 <= fid < len(cexts):
-                sk = (cexts[fid], pid)
-                if sk in sprite_to_tex:
-                    c_sprites.add(sk)
-        if not c_sprites:
-            continue
-        bindings: list[tuple[int, int]] = []
+        bindings: list[tuple[int, int, int]] = []
+        has_renderer_mat_curve = False
         for gb in cbc.get("genericBindings") or ():
             if gb.get("isPPtrCurve"):
-                bindings.append((int(gb.get("path", 0)) & 0xFFFFFFFF, int(gb.get("typeID", 0))))
-        sprite_clips[(cfk, crec.path_id)] = (c_sprites, bindings)
+                bpath = int(gb.get("path", 0)) & 0xFFFFFFFF
+                btype = int(gb.get("typeID", 0))
+                bcustom = int(gb.get("customType", 0))
+                bindings.append((bpath, btype, bcustom))
+                if btype in (CID_RENDERER, CID_MESH_RENDERER) or bcustom == 21:
+                    has_renderer_mat_curve = True
 
-    if sprite_clips:
+        c_sprites: set[tuple[str, int]] = set()
+        c_unsafe_mats: set[str] = set()
+        for p in pcm:
+            fid, pid = int(p.get("m_FileID", 0)), int(p.get("m_PathID", 0))
+            if pid == 0:
+                continue
+            if fid < 0 or fid >= len(cexts):
+                if has_renderer_mat_curve and not cfg.allow_any_shader:
+                    c_unsafe_mats.add("<unresolved-material>")
+                continue
+            target_key = (cexts[fid], pid)
+            if target_key in sprite_to_tex:
+                c_sprites.add(target_key)
+            elif target_key in all_mat_keys and not cfg.allow_any_shader:
+                sname = resolve_material_shader(target_key[0], target_key[1])
+                if sname is not None and sname not in allowed_shaders:
+                    c_unsafe_mats.add(sname)
+            elif cexts[fid] not in files_by_key and has_renderer_mat_curve and not cfg.allow_any_shader:
+                c_unsafe_mats.add(f"<external-material:{cexts[fid]}>")
+
+        if c_sprites and c_unsafe_mats:
+            no_trim_sprites.update(c_sprites)
+            if not cfg.allow_any_shader:
+                for sk in c_sprites:
+                    tk = sprite_to_tex.get(sk)
+                    if tk is not None:
+                        for sname in c_unsafe_mats:
+                            non_sprite_refs[tk].add(f"AnimationClip.AnimatedMaterial({sname})")
+
+        if c_sprites or (c_unsafe_mats and not cfg.allow_any_shader):
+            audited_clips[(cfk, crec.path_id)] = (c_sprites, c_unsafe_mats, bindings, False)
+
+    if audited_clips:
+        # Track clips / files tainted by unreadable animation controllers or players (NEVER masked by a valid player!).
+        tainted_clips: dict[tuple[str, int], set[str]] = defaultdict(set)
+        unscannable_anim_files: dict[str, set[str]] = defaultdict(set)
+        unreadable_ctrls: dict[tuple[str, int], str] = {}
+
         # Build controller -> set of clip_keys
         ctrl_clips: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
-        override_bases: dict[tuple[str, int], tuple[str, int]] = {}
+        override_bases: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
         for fk, rec in anim_controllers:
             _rel, _abs, sf, sch = files_by_key[fk]
             exts = ext_keys_by_file[fk]
-            tree = sf.type_tree_for(rec, sch)
-            if tree is None:
-                continue
-            try:
-                obj = read_object(tree, sf.read_object_bytes(rec), sf.big_endian)
-            except SchemaError:
-                continue
             ckey = (fk, rec.path_id)
+            cname = "AnimatorController" if rec.class_id == CID_ANIMATOR_CONTROLLER else "AnimatorOverrideController"
+            tree = sf.type_tree_for(rec, sch)
+            raw = sf.read_object_bytes(rec)
+            obj = None
+            if tree is not None:
+                try:
+                    obj = read_object(tree, raw, sf.big_endian)
+                except SchemaError:
+                    obj = None
+            if obj is None:
+                # Fail closed on unreadable controller: raw-scan for referenced clips & base controllers.
+                unreadable_ctrls[ckey] = f"{cname}(unreadable)"
+                found_any = False
+                for fid, pid in _scan_raw_pptrs(raw, 0, clip_fids_by_file[fk], sf.big_endian):
+                    cl = (exts[fid], pid)
+                    if cl in audited_clips:
+                        ctrl_clips[ckey].add(cl)
+                        tainted_clips[cl].add(f"{cname}(unreadable)")
+                        found_any = True
+                for fid, pid in _scan_raw_pptrs(raw, 0, ctrl_fids_by_file[fk], sf.big_endian):
+                    bkey = (exts[fid], pid)
+                    if bkey != ckey:
+                        override_bases[ckey].add(bkey)
+                        found_any = True
+                if not found_any:
+                    for ek in exts:
+                        unscannable_anim_files[ek].add(f"{cname}(unreadable)")
+                continue
+
             if rec.class_id == CID_ANIMATOR_CONTROLLER:
                 for cp in obj.get("m_AnimationClips") or ():
                     fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
                     if pid != 0 and 0 <= fid < len(exts):
                         cl = (exts[fid], pid)
-                        if cl in sprite_clips:
+                        if cl in audited_clips:
                             ctrl_clips[ckey].add(cl)
             elif rec.class_id == CID_ANIMATOR_OVERRIDE_CONTROLLER:
                 base_p = obj.get("m_Controller") or {}
                 bfid, bpid = int(base_p.get("m_FileID", 0)), int(base_p.get("m_PathID", 0))
                 if bpid != 0 and 0 <= bfid < len(exts):
-                    override_bases[ckey] = (exts[bfid], bpid)
+                    override_bases[ckey].add((exts[bfid], bpid))
                 for pair in obj.get("m_Clips") or ():
                     for fld in ("m_OriginalClip", "m_OverrideClip"):
                         cp = pair.get(fld) or {}
                         fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
                         if pid != 0 and 0 <= fid < len(exts):
                             cl = (exts[fid], pid)
-                            if cl in sprite_clips:
+                            if cl in audited_clips:
                                 ctrl_clips[ckey].add(cl)
-        # Propagate base controller clips into override controllers.
-        for ov_key, base_key in override_bases.items():
-            if base_key in ctrl_clips:
-                ctrl_clips[ov_key].update(ctrl_clips[base_key])
+
+        # Propagate base controller clips (and unreadable-controller taint) into override controllers.
+        changed = True
+        while changed:
+            changed = False
+            for ov_key, bases in override_bases.items():
+                for base_key in bases:
+                    bclips = ctrl_clips.get(base_key)
+                    if bclips and not bclips.issubset(ctrl_clips[ov_key]):
+                        ctrl_clips[ov_key].update(bclips)
+                        changed = True
+                    if ov_key in unreadable_ctrls:
+                        for cl in ctrl_clips.get(ov_key, ()):
+                            tainted_clips[cl].add(unreadable_ctrls[ov_key])
+                    if base_key in unreadable_ctrls:
+                        for cl in ctrl_clips.get(ov_key, ()):
+                            tainted_clips[cl].add(unreadable_ctrls[base_key])
 
         # Map clip_key -> set of consumer root (file_key, go_pid)
         clip_consumers: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
@@ -1275,13 +1577,42 @@ def _build_global_audit(
         for fk, rec in animators:
             _rel, _abs, sf, sch = files_by_key[fk]
             exts = ext_keys_by_file[fk]
+            cname = "Animator" if rec.class_id == CID_ANIMATOR else "Animation"
             tree = sf.type_tree_for(rec, sch)
-            if tree is None:
+            raw = sf.read_object_bytes(rec)
+            obj = None
+            if tree is not None:
+                try:
+                    obj = read_object(tree, raw, sf.big_endian)
+                except SchemaError:
+                    obj = None
+            if obj is None:
+                # Fail closed on unreadable Animator / Animation: raw-scan for controllers/clips so another
+                # valid Animator can NEVER mask this unreadable consumer.
+                gpid_raw = 0
+                if len(raw) >= 12:
+                    e = ">" if sf.big_endian else "<"
+                    gf, gp_v = struct.unpack_from(e + "iq", raw, 0)
+                    if gf == 0 and gp_v in sf.objects_by_pid and sf.objects_by_pid[gp_v].class_id == CID_GAME_OBJECT:
+                        gpid_raw = gp_v
+                hit_clips: set[tuple[str, int]] = set()
+                if rec.class_id == CID_ANIMATOR:
+                    for fid, pid in _scan_raw_pptrs(raw, 0, ctrl_fids_by_file[fk], sf.big_endian):
+                        hit_clips.update(ctrl_clips.get((exts[fid], pid), ()))
+                for fid, pid in _scan_raw_pptrs(raw, 0, clip_fids_by_file[fk], sf.big_endian):
+                    cl = (exts[fid], pid)
+                    if cl in audited_clips:
+                        hit_clips.add(cl)
+                if hit_clips:
+                    for cl in hit_clips:
+                        tainted_clips[cl].add(f"{cname}(unreadable)")
+                        if gpid_raw != 0:
+                            clip_consumers[cl].add((fk, gpid_raw))
+                else:
+                    for ek in exts:
+                        unscannable_anim_files[ek].add(f"{cname}(unreadable)")
                 continue
-            try:
-                obj = read_object(tree, sf.read_object_bytes(rec), sf.big_endian)
-            except SchemaError:
-                continue
+
             gp = obj.get("m_GameObject") or {}
             gpid = int(gp.get("m_PathID", 0)) if int(gp.get("m_FileID", 0)) == 0 else 0
             if gpid == 0:
@@ -1302,7 +1633,7 @@ def _build_global_audit(
                     fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
                     if pid != 0 and 0 <= fid < len(exts):
                         cl = (exts[fid], pid)
-                        if cl in sprite_clips:
+                        if cl in audited_clips:
                             clip_consumers[cl].add((fk, gpid))
 
         # PlayableDirector (320): trace timeline MonoBehaviour assets to AnimationClips -> bound scene Animators/GOs.
@@ -1332,7 +1663,7 @@ def _build_global_audit(
                 ex2 = ext_keys_by_file[cfk2]
                 for fid, pid in _scan_raw_pptrs(raw2, 28, clip_fids_by_file[cfk2], s2.big_endian):
                     cl = (ex2[fid], pid)
-                    if cl in sprite_clips:
+                    if cl in audited_clips:
                         found.add(cl)
                 for fid, pid in _scan_raw_pptrs(raw2, 28, mb_fids_by_file[cfk2], s2.big_endian):
                     nxt = (ex2[fid], pid)
@@ -1347,12 +1678,38 @@ def _build_global_audit(
             _rel, _abs, sf, sch = files_by_key[fk]
             exts = ext_keys_by_file[fk]
             tree = sf.type_tree_for(rec, sch)
-            if tree is None:
+            raw = sf.read_object_bytes(rec)
+            obj = None
+            if tree is not None:
+                try:
+                    obj = read_object(tree, raw, sf.big_endian)
+                except SchemaError:
+                    obj = None
+            if obj is None:
+                # Fail closed on unreadable PlayableDirector.
+                gpid_raw = 0
+                if len(raw) >= 12:
+                    e = ">" if sf.big_endian else "<"
+                    gf, gp_v = struct.unpack_from(e + "iq", raw, 0)
+                    if gf == 0 and gp_v in sf.objects_by_pid and sf.objects_by_pid[gp_v].class_id == CID_GAME_OBJECT:
+                        gpid_raw = gp_v
+                hit_clips = set()
+                for fid, pid in _scan_raw_pptrs(raw, 0, mb_fids_by_file[fk], sf.big_endian):
+                    hit_clips.update(clips_from_playable(exts[fid], pid))
+                for fid, pid in _scan_raw_pptrs(raw, 0, clip_fids_by_file[fk], sf.big_endian):
+                    cl = (exts[fid], pid)
+                    if cl in audited_clips:
+                        hit_clips.add(cl)
+                if hit_clips:
+                    for cl in hit_clips:
+                        tainted_clips[cl].add("PlayableDirector(unreadable)")
+                        if gpid_raw != 0:
+                            clip_consumers[cl].add((fk, gpid_raw))
+                else:
+                    for ek in exts:
+                        unscannable_anim_files[ek].add("PlayableDirector(unreadable)")
                 continue
-            try:
-                obj = read_object(tree, sf.read_object_bytes(rec), sf.big_endian)
-            except SchemaError:
-                continue
+
             pa = obj.get("m_PlayableAsset") or {}
             pfid, ppid = int(pa.get("m_FileID", 0)), int(pa.get("m_PathID", 0))
             pa_key = (exts[pfid], ppid) if (ppid != 0 and 0 <= pfid < len(exts)) else None
@@ -1457,9 +1814,58 @@ def _build_global_audit(
             return by_crc
 
         subtree_cache: dict[tuple[str, int], dict[int, list[int]]] = {}
-        for clip_key, (c_sprites, bindings) in sprite_clips.items():
-            consumers = clip_consumers.get(clip_key)
+
+        def get_subtree(cfk2: str, root_go: int) -> dict[int, list[int]]:
+            ck = (cfk2, root_go)
+            if ck not in subtree_cache:
+                subtree_cache[ck] = subtree_by_crc(cfk2, root_go)
+            return subtree_cache[ck]
+
+        # First propagate animated Material swaps to all targeted GameObjects (tainting static & animated Sprites).
+        go_unsafe_anim_mats: dict[tuple[str, int], set[str]] = defaultdict(set)
+        if not cfg.allow_any_shader:
+            for clip_key, (_c_sprites, c_unsafe_mats, bindings, is_unreadable) in audited_clips.items():
+                if not c_unsafe_mats:
+                    continue
+                consumers = clip_consumers.get(clip_key)
+                if not consumers:
+                    continue
+                for cfk2, root_go in consumers:
+                    by_crc = get_subtree(cfk2, root_go)
+                    if is_unreadable or not bindings:
+                        target_gos = [tgo for gos in by_crc.values() for tgo in gos]
+                    else:
+                        target_gos = []
+                        for bpath, btype, _bcustom in bindings:
+                            if btype in (CID_SPRITE_RENDERER, CID_RENDERER, CID_MESH_RENDERER, MONO_BEHAVIOUR_CID):
+                                target_gos.extend(by_crc.get(bpath, ()))
+                    for tgo in target_gos:
+                        go_unsafe_anim_mats[(cfk2, tgo)].update(c_unsafe_mats)
+
+            for (gfk, gpid), bad_shaders in go_unsafe_anim_mats.items():
+                static_sps = go_sr_sprites.get((gfk, gpid), set()) | go_mb_sprites.get((gfk, gpid), set())
+                for sp_key in static_sps:
+                    no_trim_sprites.add(sp_key)
+                    tex_tgt = sprite_to_tex.get(sp_key)
+                    if tex_tgt is not None:
+                        for sname in bad_shaders:
+                            non_sprite_refs[tex_tgt].add(f"AnimationClip.AnimatedMaterial({sname})")
+
+        # Next audit every Sprite-animating clip against all consumers & unreadable-player taints.
+        for clip_key, (c_sprites, _c_unsafe_mats, bindings, is_unreadable) in audited_clips.items():
+            if not c_sprites or is_unreadable:
+                continue
             clip_texs = {sprite_to_tex[sk] for sk in c_sprites if sk in sprite_to_tex}
+
+            # Unconditionally apply unreadable controller/player taints (never masked by another valid player).
+            fail_reasons = set(tainted_clips.get(clip_key, ())) | set(unscannable_anim_files.get(clip_key[0], ()))
+            if fail_reasons:
+                no_trim_sprites.update(c_sprites)
+                if not cfg.allow_any_shader:
+                    for tk in clip_texs:
+                        non_sprite_refs[tk].update(fail_reasons)
+
+            consumers = clip_consumers.get(clip_key)
             if not consumers:
                 # Untraceable Sprite-animating clip: fail closed on shaders and forbid FullRect trim.
                 no_trim_sprites.update(c_sprites)
@@ -1476,18 +1882,19 @@ def _build_global_audit(
                 continue
 
             for cfk2, root_go in consumers:
-                ck = (cfk2, root_go)
-                if ck not in subtree_cache:
-                    subtree_cache[ck] = subtree_by_crc(cfk2, root_go)
-                by_crc = subtree_cache[ck]
-                for bpath, btype in bindings:
+                by_crc = get_subtree(cfk2, root_go)
+                for bpath, btype, _bcustom in bindings:
                     if btype not in (CID_SPRITE_RENDERER, MONO_BEHAVIOUR_CID):
                         continue
                     targets = by_crc.get(bpath, ())
                     if not targets:
-                        # Clip references a path not present on this consumer; fail closed if no consumer matches it.
                         continue
                     for tgo in targets:
+                        if not cfg.allow_any_shader:
+                            for sname in go_unsafe_anim_mats.get((cfk2, tgo), ()):
+                                no_trim_sprites.update(c_sprites)
+                                for tk in clip_texs:
+                                    non_sprite_refs[tk].add(f"AnimationClip.AnimatedMaterial({sname})")
                         if btype == CID_SPRITE_RENDERER:
                             sr_list = go_sr_info.get((cfk2, tgo), ())
                             if not sr_list:
@@ -1510,6 +1917,11 @@ def _build_global_audit(
                                                 non_sprite_refs[tk].add(f"AnimationClip.Shader({sname})")
                         elif btype == MONO_BEHAVIOUR_CID:
                             no_trim_sprites.update(c_sprites)
+                            if (cfk2, tgo) not in go_has_mb:
+                                if not cfg.allow_any_shader:
+                                    for tk in clip_texs:
+                                        non_sprite_refs[tk].add("AnimationClip(missing-MonoBehaviour)")
+                                continue
                             if not cfg.allow_any_shader:
                                 for mfk, mpid in go_mb_mats.get((cfk2, tgo), ()):
                                     sname = resolve_material_shader(mfk, mpid)
@@ -1517,16 +1929,18 @@ def _build_global_audit(
                                         for tk in clip_texs:
                                             non_sprite_refs[tk].add(f"AnimationClip.MonoBehaviour.Shader({sname})")
 
-            # Ensure at least one consumer actually resolved each SpriteRenderer binding target.
-            if not cfg.allow_any_shader:
-                for bpath, btype in bindings:
-                    if btype != CID_SPRITE_RENDERER:
-                        continue
-                    matched_any = any(
-                        bool(subtree_cache[(cfk2, rgo)].get(bpath)) for cfk2, rgo in consumers
-                    )
-                    if not matched_any:
-                        no_trim_sprites.update(c_sprites)
+            # Ensure at least one consumer actually resolved EVERY SpriteRenderer and MonoBehaviour binding target.
+            for bpath, btype, _bcustom in bindings:
+                if btype not in (CID_SPRITE_RENDERER, MONO_BEHAVIOUR_CID):
+                    continue
+                if btype == MONO_BEHAVIOUR_CID:
+                    no_trim_sprites.update(c_sprites)
+                matched_any = any(
+                    bool(subtree_cache[(cfk2, rgo)].get(bpath)) for cfk2, rgo in consumers
+                )
+                if not matched_any:
+                    no_trim_sprites.update(c_sprites)
+                    if not cfg.allow_any_shader:
                         for tk in clip_texs:
                             non_sprite_refs[tk].add("AnimationClip(unresolved-target)")
 
@@ -1576,9 +1990,12 @@ def compact_game_data(
 
     if not dry_run:
         assert out_path is not None
+        _validate_out_path_safe(out_path, out_path)
         out_path.mkdir(parents=True, exist_ok=True)
         stage_dir = out_path / f".atlas-compact-stage-{os.getpid()}-{id(cfg)}"
-        if stage_dir.exists():
+        if stage_dir.exists() or _is_reparse_or_symlink(stage_dir):
+            if _is_reparse_or_symlink(stage_dir):
+                raise CompactError(f"staging path is a symlink/reparse point: {stage_dir}")
             shutil.rmtree(stage_dir)
         stage_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1809,6 +2226,8 @@ def compact_game_data(
                         "orig_uvx": g.orig_uvx,
                         "orig_tr_x": g.orig_tr_x,
                         "orig_tr_y": g.orig_tr_y,
+                        "orig_tr_w": g.orig_tr_w,
+                        "orig_tr_h": g.orig_tr_h,
                         "orig_tro_x": g.orig_tro_x,
                         "orig_tro_y": g.orig_tro_y,
                         "sx0": g.sx0,
@@ -1841,14 +2260,17 @@ def compact_game_data(
         written_files: list[dict] = []
         if not dry_run:
             assert out_path is not None and stage_dir is not None
-            staged_to_final: list[tuple[Path, Path]] = []
+            staged_streams: list[tuple[Path, Path]] = []
+            staged_assets: list[tuple[Path, Path]] = []
             for fk, mods in sorted(modifications_by_file.items()):
                 rel_name, abs_path, sf, _schema = files_by_key[fk]
+                dst_final = out_path / rel_name
+                _validate_out_path_safe(out_path, dst_final)
                 new_bytes = sf.rewrite(mods)
                 staged_dst = stage_dir / rel_name
                 staged_dst.parent.mkdir(parents=True, exist_ok=True)
                 staged_dst.write_bytes(new_bytes)
-                staged_to_final.append((staged_dst, out_path / rel_name))
+                staged_assets.append((staged_dst, dst_final))
                 written_files.append({
                     "name": rel_name,
                     "orig_size": abs_path.stat().st_size,
@@ -1858,11 +2280,13 @@ def compact_game_data(
                 })
             for fk, (spath, sfh, size) in sorted(stream_fhs.items()):
                 sfh.close()
+                dst_final = out_path / spath.name
+                _validate_out_path_safe(out_path, dst_final)
                 h_sha = hashlib.sha256()
                 with open(spath, "rb") as rf:
                     for chunk in iter(lambda: rf.read(1 << 20), b""):
                         h_sha.update(chunk)
-                staged_to_final.append((spath, out_path / spath.name))
+                staged_streams.append((spath, dst_final))
                 written_files.append({
                     "name": spath.name,
                     "orig_size": 0,
@@ -1876,10 +2300,8 @@ def compact_game_data(
             if verify:
                 _verify_written(data_dir, stage_dir, files_by_key, modifications_by_file, verify_plans, loader)
 
-            # Atomically publish staged files into final out_path.
-            for src_staged, dst_final in staged_to_final:
-                dst_final.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(src_staged, dst_final)
+            # Transactionally publish .compact.resS streams BEFORE .assets files, with full backup & rollback on error.
+            _publish_staged_files(out_path, stage_dir, staged_streams + staged_assets)
 
     finally:
         for _spath, sfh, _size in stream_fhs.values():
@@ -1931,6 +2353,58 @@ def compact_game_data(
         "written_files": written_files,
     }
     return report
+
+
+def _publish_staged_files(out_path: Path, stage_dir: Path, staged_to_final: list[tuple[Path, Path]]) -> None:
+    """Publishes staged files into `out_path` transactionally with symlink/junction checks and full rollback."""
+    if not staged_to_final:
+        return
+    for _src, dst in staged_to_final:
+        _validate_out_path_safe(out_path, dst)
+
+    backup_dir = stage_dir / ".rollback-backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backed_up: list[tuple[Path, Path]] = []
+    newly_created: list[Path] = []
+    try:
+        for i, (src_staged, dst_final) in enumerate(staged_to_final):
+            dst_final.parent.mkdir(parents=True, exist_ok=True)
+            _validate_out_path_safe(out_path, dst_final)
+            if _is_reparse_or_symlink(dst_final):
+                raise CompactError(f"refusing to overwrite symlink/reparse point: {dst_final}")
+            if dst_final.exists():
+                bkp = backup_dir / f"{i}_{dst_final.name}"
+                os.replace(dst_final, bkp)
+                backed_up.append((dst_final, bkp))
+            else:
+                newly_created.append(dst_final)
+            os.replace(src_staged, dst_final)
+    except Exception:
+        # Roll back in reverse order: unlink newly created destinations and restore every backed-up destination.
+        for dst_final in reversed(newly_created):
+            try:
+                if dst_final.exists():
+                    dst_final.unlink()
+            except OSError:
+                pass
+        for dst_final, bkp in reversed(backed_up):
+            try:
+                if bkp.exists():
+                    os.replace(bkp, dst_final)
+            except OSError:
+                pass
+        raise
+
+
+def _f32(val: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(val)))[0]
+
+
+def _require_finite(val: float, label: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise CompactError(f"verify {label}: non-finite float {f!r}")
+    return f
 
 
 def _verify_written(
@@ -2008,49 +2482,85 @@ def _verify_written(
                 if orig_patch.shape != new_patch.shape or not np.array_equal(orig_patch, new_patch):
                     raise CompactError(f"verify {tname} Sprite {sv['path_id']} ({sv['name']}): pixel mismatch!")
 
-                # Verify exact textureRectOffset preservation/update independent of uvTransform.
-                new_tro = sobj["m_RD"]["textureRectOffset"]
+                # Verify finite floats across textureRect, textureRectOffset, uvTransform, vertices, and UVs.
+                sp_label = f"{tname} Sprite {sv['path_id']}"
+                new_tr = sobj["m_RD"]["textureRect"]
+                got_tr_x = _require_finite(new_tr["x"], f"{sp_label} textureRect.x")
+                got_tr_y = _require_finite(new_tr["y"], f"{sp_label} textureRect.y")
+                got_tr_w = _require_finite(new_tr["width"], f"{sp_label} textureRect.width")
+                got_tr_h = _require_finite(new_tr["height"], f"{sp_label} textureRect.height")
+                orig_tr_x = _require_finite(sv["orig_tr_x"], f"{sp_label} orig textureRect.x")
+                orig_tr_y = _require_finite(sv["orig_tr_y"], f"{sp_label} orig textureRect.y")
+                orig_tr_w = _require_finite(sv["orig_tr_w"], f"{sp_label} orig textureRect.width")
+                orig_tr_h = _require_finite(sv["orig_tr_h"], f"{sp_label} orig textureRect.height")
                 if sv["trimmed"]:
-                    exp_tro_x = sv["orig_tro_x"] + (float(sx0) - sv["orig_tr_x"])
-                    exp_tro_y = sv["orig_tro_y"] + (float(sy0) - sv["orig_tr_y"])
+                    exp_tr = (_f32(dx0), _f32(dy0), _f32(sx1 - sx0), _f32(sy1 - sy0))
                 else:
-                    exp_tro_x = sv["orig_tro_x"]
-                    exp_tro_y = sv["orig_tro_y"]
-                if abs(float(new_tro["x"]) - exp_tro_x) > 1e-3 or abs(float(new_tro["y"]) - exp_tro_y) > 1e-3:
+                    exp_tr = (_f32(orig_tr_x + shift_x), _f32(orig_tr_y + shift_y), _f32(orig_tr_w), _f32(orig_tr_h))
+                if (_f32(got_tr_x), _f32(got_tr_y), _f32(got_tr_w), _f32(got_tr_h)) != exp_tr:
                     raise CompactError(
-                        f"verify {tname} Sprite {sv['path_id']}: textureRectOffset ({new_tro['x']},{new_tro['y']}) "
-                        f"!= expected ({exp_tro_x},{exp_tro_y})"
+                        f"verify {sp_label}: textureRect ({got_tr_x},{got_tr_y},{got_tr_w},{got_tr_h}) "
+                        f"!= expected float32 {exp_tr}"
                     )
+                new_uvx = sobj["m_RD"]["uvTransform"]
+                for k_uvx in ("x", "y", "z", "w"):
+                    _require_finite(new_uvx[k_uvx], f"{sp_label} uvTransform.{k_uvx}")
+
+                # Verify exact IEEE-754 float32 textureRectOffset preservation/update independent of uvTransform.
+                new_tro = sobj["m_RD"]["textureRectOffset"]
+                got_tro_x = _require_finite(new_tro["x"], f"{sp_label} textureRectOffset.x")
+                got_tro_y = _require_finite(new_tro["y"], f"{sp_label} textureRectOffset.y")
+                orig_tro_x = _require_finite(sv["orig_tro_x"], f"{sp_label} orig textureRectOffset.x")
+                orig_tro_y = _require_finite(sv["orig_tro_y"], f"{sp_label} orig textureRectOffset.y")
+                if sv["trimmed"]:
+                    exp_tro_x = _f32(orig_tro_x + (float(sx0) - orig_tr_x))
+                    exp_tro_y = _f32(orig_tro_y + (float(sy0) - orig_tr_y))
+                else:
+                    exp_tro_x = _f32(orig_tro_x)
+                    exp_tro_y = _f32(orig_tro_y)
+                if _f32(got_tro_x) != exp_tro_x or _f32(got_tro_y) != exp_tro_y:
+                    raise CompactError(
+                        f"verify {sp_label}: textureRectOffset ({got_tro_x},{got_tro_y}) "
+                        f"!= expected float32 ({exp_tro_x},{exp_tro_y})"
+                    )
+
+                for px, py, pz in g_new.positions:
+                    _require_finite(px, f"{sp_label} pos.x")
+                    _require_finite(py, f"{sp_label} pos.y")
+                    _require_finite(pz, f"{sp_label} pos.z")
+                for un, vn in g_new.uvs:
+                    _require_finite(un, f"{sp_label} uv.x")
+                    _require_finite(vn, f"{sp_label} uv.y")
 
                 # Verify vertex positions & UVs independently against original world-space geometry.
                 if not sv["trimmed"]:
                     if g_new.positions != sv["orig_positions"]:
-                        raise CompactError(f"verify {tname} Sprite {sv['path_id']}: vertex positions changed")
+                        raise CompactError(f"verify {sp_label}: vertex positions changed")
                     for (uo, vo), (un, vn) in zip(sv["orig_uvs"], g_new.uvs):
                         if abs(un * new_w - (uo * orig_w + shift_x)) > 1e-3 or abs(vn * new_h - (vo * orig_h + shift_y)) > 1e-3:
-                            raise CompactError(f"verify {tname} Sprite {sv['path_id']}: vertex UV drift")
+                            raise CompactError(f"verify {sp_label}: vertex UV drift")
                 else:
                     # Verify every trimmed-away pixel in the original rect had alpha == 0.
                     osx0, osy0, osx1, osy1 = sv["orig_sx0"], sv["orig_sy0"], sv["orig_sx1"], sv["orig_sy1"]
                     alpha_orig = orig_rgba[osy0:osy1, osx0:osx1, 3].copy()
                     alpha_orig[sy0 - osy0:sy1 - osy0, sx0 - osx0:sx1 - osx0] = 0
                     if (alpha_orig != 0).any():
-                        raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed non-transparent pixel!")
+                        raise CompactError(f"verify {sp_label}: trimmed non-transparent pixel!")
 
                     # Independently compute expected world-space quad vertex positions from original geometry!
                     exp_pos = _expected_trimmed_positions(sv["orig_positions"], sv["orig_uvx"], sx0, sy0, sx1, sy1)
                     if len(g_new.positions) != len(exp_pos):
-                        raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed vertex count changed")
+                        raise CompactError(f"verify {sp_label}: trimmed vertex count changed")
                     ux_s, ux_o, uy_s, uy_o = sv["orig_uvx"]
                     for (px, py, pz), (ex, ey, ez), (un, vn) in zip(g_new.positions, exp_pos, g_new.uvs):
                         if abs(px - ex) > 1e-4 or abs(py - ey) > 1e-4 or abs(pz - ez) > 1e-4:
                             raise CompactError(
-                                f"verify {tname} Sprite {sv['path_id']}: trimmed vertex ({px},{py},{pz}) != expected ({ex},{ey},{ez})"
+                                f"verify {sp_label}: trimmed vertex ({px},{py},{pz}) != expected ({ex},{ey},{ez})"
                             )
                         exp_tx = ex * ux_s + ux_o + shift_x
                         exp_ty = ey * uy_s + uy_o + shift_y
                         if abs(un * new_w - exp_tx) > 1e-3 or abs(vn * new_h - exp_ty) > 1e-3:
-                            raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed vertex UV drift")
+                            raise CompactError(f"verify {sp_label}: trimmed vertex UV drift")
     finally:
         for sf, _ in reopened.values():
             sf.close()

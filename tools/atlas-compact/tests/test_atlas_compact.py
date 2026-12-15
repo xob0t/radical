@@ -9,10 +9,12 @@ external game data.
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -1204,6 +1206,7 @@ class AtlasCompactTests(unittest.TestCase):
                     "file_key": "sharedassets0.assets", "path_id": 2, "name": "TrimVerifySp",
                     "orig_positions": list(g_orig.positions), "orig_uvs": list(g_orig.uvs),
                     "orig_uvx": g_orig.orig_uvx, "orig_tr_x": 0.0, "orig_tr_y": 0.0,
+                    "orig_tr_w": float(w), "orig_tr_h": float(h),
                     "orig_tro_x": 0.0, "orig_tro_y": 0.0,
                     "sx0": 100, "sy0": 100, "sx1": 164, "sy1": 164,
                     "orig_sx0": 0, "orig_sy0": 0, "orig_sx1": w, "orig_sy1": h,
@@ -1238,6 +1241,476 @@ class AtlasCompactTests(unittest.TestCase):
                 (t2_dir / "sharedassets0.assets").write_bytes(good_sf.rewrite({2: self._ser(ac.CID_SPRITE, sp_tamper2)}))
             with self.assertRaisesRegex(ac.CompactError, "textureRectOffset"):
                 ac._verify_written(data_dir, t2_dir, orig_files, mods, plan, loader)
+        finally:
+            orig_sf.close()
+
+    def test_r2_finding1_unresolved_monobehaviour_and_unreadable_animator_unmasked(self):
+        """R2 Finding 1: Unresolved MonoBehaviour animation targets fail closed; unreadable Animator is never masked."""
+        data_dir = self.tmp / "game_r2_f1"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=101)
+
+        objs = [
+            (500, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Sprites/Default", "m_ParsedForm": {"m_Name": "Sprites/Default"}})),
+            (510, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SafeMat", "m_Shader": {"m_FileID": 0, "m_PathID": 500}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            # Case A: Clip with unresolved MonoBehaviour binding on a valid Animator -> REJECTED + no trim!
+            (1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("UnresolvedMBAnimTex", img))),
+            (101, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_unres_mb", 0, 1, w, h, (0, 0, 64, 64)))),
+            (200, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "UIRoot"})),
+            (201, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 200}, "m_Children": []})),
+            (202, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "MissingMBClip",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": zlib.crc32(b"MissingChild"), "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": sf_mod.MONO_BEHAVIOUR_CID, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 101}],
+                },
+            })),
+            (203, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "UICtrl", "m_AnimationClips": [{"m_FileID": 0, "m_PathID": 202}],
+            })),
+            (204, ac.CID_ANIMATOR, self._ser(ac.CID_ANIMATOR, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 200}, "m_Controller": {"m_FileID": 0, "m_PathID": 203},
+            })),
+            # Case B: One valid safe Animator + one unreadable/truncated Animator referencing SAME controller -> REJECTED!
+            (2, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("MaskedUnreadableAnimTex", img))),
+            (102, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_masked", 0, 2, w, h, (0, 0, 64, 64)))),
+            (300, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "SafeBoss"})),
+            (301, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 300}, "m_Children": []})),
+            (302, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 300},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 0},
+                "m_DrawMode": 0,
+            })),
+            (303, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "SharedClip",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": 0, "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_SPRITE_RENDERER, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 102}],
+                },
+            })),
+            (304, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "SharedCtrl", "m_AnimationClips": [{"m_FileID": 0, "m_PathID": 303}],
+            })),
+            # Valid safe Animator referencing SharedCtrl:
+            (305, ac.CID_ANIMATOR, self._ser(ac.CID_ANIMATOR, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 300}, "m_Controller": {"m_FileID": 0, "m_PathID": 304},
+            })),
+            # Unreadable/truncated Animator (16 bytes < 24-byte schema) containing m_Controller=(0, 304) at 4-byte offset:
+            (306, ac.CID_ANIMATOR, b"\0\0\0\0" + struct.pack("<iq", 0, 304)),
+        ]
+        (data_dir / "sharedassets0.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs))
+        rep = ac.compact_game_data(
+            data_dir, schemas_dir=self.schemas_dir,
+            config=ac.CompactConfig(min_pixels=1024, trim_fullrect=True), dry_run=True,
+        )
+        self.assertEqual(rep["summary"]["textures_compacted"], 0)
+        sr = rep["summary"]["skip_reasons"]
+        self.assertIn("non-Sprite refs: AnimationClip(unresolved-target)", sr)
+        self.assertIn("non-Sprite refs: Animator(unreadable)", sr)
+
+        # Case C: Completely truncated 4-byte unreadable Animator (cannot even raw-scan a PPtr) fails closed on file!
+        data_dir_c = self.tmp / "game_r2_f1_c"
+        data_dir_c.mkdir()
+        objs_c = [
+            (500, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Sprites/Default", "m_ParsedForm": {"m_Name": "Sprites/Default"}})),
+            (510, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SafeMat", "m_Shader": {"m_FileID": 0, "m_PathID": 500}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (2, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("SafeTexWithCorruptAnim", img))),
+            (102, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_c", 0, 2, w, h, (0, 0, 64, 64)))),
+            (300, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "SafeBoss"})),
+            (301, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 300}, "m_Children": []})),
+            (302, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 300},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 0}, "m_DrawMode": 0,
+            })),
+            (303, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "SharedClip",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": 0, "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_SPRITE_RENDERER, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 102}],
+                },
+            })),
+            (304, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "SharedCtrl", "m_AnimationClips": [{"m_FileID": 0, "m_PathID": 303}],
+            })),
+            (305, ac.CID_ANIMATOR, self._ser(ac.CID_ANIMATOR, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 300}, "m_Controller": {"m_FileID": 0, "m_PathID": 304},
+            })),
+            (306, ac.CID_ANIMATOR, b"\xDE\xAD\xBE\xEF"),  # totally corrupt 4-byte Animator -> unscannable fail-closed!
+        ]
+        (data_dir_c / "sharedassets0.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs_c))
+        rep_c = ac.compact_game_data(data_dir_c, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), dry_run=True)
+        self.assertEqual(rep_c["summary"]["textures_compacted"], 0)
+        self.assertIn("non-Sprite refs: Animator(unreadable)", rep_c["summary"]["skip_reasons"])
+
+    def test_r2_finding2_animated_material_swaps(self):
+        """R2 Finding 2: AnimationClip Material swaps taint both animated Sprites and static Sprites on targeted GOs."""
+        data_dir = self.tmp / "game_r2_f2"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=102)
+
+        objs = [
+            (500, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Sprites/Default", "m_ParsedForm": {"m_Name": "Sprites/Default"}})),
+            (501, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Custom/SwapFX", "m_ParsedForm": {"m_Name": "Custom/SwapFX"}})),
+            (510, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SafeMat", "m_Shader": {"m_FileID": 0, "m_PathID": 500}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (511, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SwapFXMat", "m_Shader": {"m_FileID": 0, "m_PathID": 501}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            # Case A: Clip swaps BOTH Sprite 101 AND Material 511 on a safe SpriteRenderer -> REJECTED!
+            (1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("AnimBothTex", img))),
+            (101, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_both", 0, 1, w, h, (0, 0, 64, 64)))),
+            (200, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "RootA"})),
+            (201, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 200}, "m_Children": []})),
+            (202, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 200},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 0}, "m_DrawMode": 0,
+            })),
+            (203, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "ClipBoth",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [
+                        {"path": 0, "attribute": 0, "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_SPRITE_RENDERER, "isPPtrCurve": 1},
+                        {"path": 0, "attribute": 0, "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_RENDERER, "isPPtrCurve": 1},
+                    ],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 101}, {"m_FileID": 0, "m_PathID": 511}],
+                },
+            })),
+            (204, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "CtrlA", "m_AnimationClips": [{"m_FileID": 0, "m_PathID": 203}],
+            })),
+            (205, ac.CID_ANIMATOR, self._ser(ac.CID_ANIMATOR, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 200}, "m_Controller": {"m_FileID": 0, "m_PathID": 204},
+            })),
+            # Case B: Static Sprite 102 on SafeMat SR whose GO's Material is swapped dynamically by ClipMatOnly -> REJECTED!
+            (2, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("StaticMatSwappedTex", img))),
+            (102, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_static_swap", 0, 2, w, h, (0, 0, 64, 64)))),
+            (300, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "RootB"})),
+            (301, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "SwappedChild"})),
+            (302, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "UntouchedChild"})),
+            (303, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 300},
+                "m_Children": [{"m_FileID": 0, "m_PathID": 304}, {"m_FileID": 0, "m_PathID": 305}],
+            })),
+            (304, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 301}, "m_Children": []})),
+            (305, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 302}, "m_Children": []})),
+            (306, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 301},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 102}, "m_DrawMode": 0,
+            })),
+            (307, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "ClipMatOnly",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": zlib.crc32(b"SwappedChild"), "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_RENDERER, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 511}],
+                },
+            })),
+            (308, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "CtrlB", "m_AnimationClips": [{"m_FileID": 0, "m_PathID": 307}],
+            })),
+            (309, ac.CID_ANIMATOR, self._ser(ac.CID_ANIMATOR, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 300}, "m_Controller": {"m_FileID": 0, "m_PathID": 308},
+            })),
+            # Case C (Control): UntouchedChild static Sprite 103 with SafeMat -> ACCEPTED!
+            (3, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("ControlSafeTex", img))),
+            (103, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_ctrl_ok", 0, 3, w, h, (0, 0, 64, 64)))),
+            (310, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 302},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 103}, "m_DrawMode": 0,
+            })),
+        ]
+        (data_dir / "sharedassets0.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs))
+        rep = ac.compact_game_data(data_dir, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), dry_run=True)
+        self.assertEqual([c["name"] for c in rep["compacted"]], ["ControlSafeTex"])
+        self.assertEqual(rep["summary"]["skip_reasons"].get("non-Sprite refs: AnimationClip.AnimatedMaterial(Custom/SwapFX)"), 2)
+
+    def test_r2_finding3_transactional_rollback_and_symlink_junction_rejection(self):
+        """R2 Finding 3: Streams publish before assets, mid-publish failure rolls back completely, junctions/symlinks rejected."""
+        import subprocess
+        from unittest.mock import patch
+
+        data_dir = self.tmp / "game_r2_f3"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=103)
+        (data_dir / "sharedassets0.assets").write_bytes(
+            sf_mod.build_synthetic_format22(
+                TEST_UNITY_VERSION,
+                [(1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("RollbackTex", img))),
+                 (2, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_rb", 0, 1, w, h, (0, 0, 64, 64))))],
+            )
+        )
+
+        # 3A: Pre-existing files in out_dir: fail on publishing .assets (after .compact.resS has already replaced) -> full rollback!
+        out_dir = self.tmp / "out_r2_f3_existing"
+        out_dir.mkdir()
+        (out_dir / "sharedassets0.assets").write_bytes(b"SENTINEL_OLD_ASSETS")
+        (out_dir / "sharedassets0.assets.compact.resS").write_bytes(b"SENTINEL_OLD_STREAM")
+
+        real_replace = os.replace
+        publish_dsts: list[str] = []
+
+        def flaky_replace(src, dst):
+            src_p, dst_p = Path(src), Path(dst)
+            # Only intercept forward publishes from stage_dir -> out_dir (not backup moves or rollbacks).
+            if ".atlas-compact-stage-" in str(src_p) and ".rollback-backup" not in str(src_p) and dst_p.parent == out_dir:
+                publish_dsts.append(dst_p.name)
+                if dst_p.name == "sharedassets0.assets":
+                    raise OSError("simulated mid-publish disk error")
+            return real_replace(src, dst)
+
+        with patch("atlas_compact.os.replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "simulated mid-publish"):
+                ac.compact_game_data(
+                    data_dir, out_dir=out_dir, schemas_dir=self.schemas_dir,
+                    config=ac.CompactConfig(min_pixels=1024), verify=True,
+                )
+        # Verify .compact.resS was published BEFORE .assets!
+        self.assertEqual(publish_dsts, ["sharedassets0.assets.compact.resS", "sharedassets0.assets"])
+        # Verify BOTH pre-existing files were restored byte-for-byte and zero staging leftovers remain!
+        self.assertEqual((out_dir / "sharedassets0.assets").read_bytes(), b"SENTINEL_OLD_ASSETS")
+        self.assertEqual((out_dir / "sharedassets0.assets.compact.resS").read_bytes(), b"SENTINEL_OLD_STREAM")
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["sharedassets0.assets", "sharedassets0.assets.compact.resS"])
+
+        # 3B: Empty out_dir: fail on publishing .assets -> newly created .compact.resS is unlinked on rollback!
+        out_empty = self.tmp / "out_r2_f3_empty"
+        out_empty.mkdir()
+
+        def flaky_replace_empty(src, dst):
+            src_p, dst_p = Path(src), Path(dst)
+            if ".atlas-compact-stage-" in str(src_p) and ".rollback-backup" not in str(src_p) and dst_p.parent == out_empty:
+                if dst_p.name == "sharedassets0.assets":
+                    raise OSError("simulated empty-out error")
+            return real_replace(src, dst)
+
+        with patch("atlas_compact.os.replace", side_effect=flaky_replace_empty):
+            with self.assertRaisesRegex(OSError, "simulated empty-out"):
+                ac.compact_game_data(
+                    data_dir, out_dir=out_empty, schemas_dir=self.schemas_dir,
+                    config=ac.CompactConfig(min_pixels=1024), verify=True,
+                )
+        self.assertEqual(list(out_empty.iterdir()), [])
+
+        # 3C: Symlink / Windows NTFS junction inside out_dir must be rejected before staging/publishing!
+        outside = self.tmp / "outside_escape"
+        outside.mkdir()
+        link_out = self.tmp / "out_r2_f3_link"
+        created_link = False
+        if os.name == "nt":
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_out), str(outside)], capture_output=True)
+            created_link = res.returncode == 0
+        else:
+            os.symlink(outside, link_out)
+            created_link = True
+        self.assertTrue(created_link, "failed to create test junction/symlink")
+        try:
+            with self.assertRaisesRegex(ac.CompactError, "symlink/reparse point"):
+                ac.compact_game_data(
+                    data_dir, out_dir=link_out, schemas_dir=self.schemas_dir,
+                    config=ac.CompactConfig(min_pixels=1024), verify=True,
+                )
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "rmdir", str(link_out)], capture_output=True)
+            elif link_out.is_symlink():
+                link_out.unlink()
+
+        # Also test a junction/symlink as a subdirectory inside out_dir (Resources -> outside)!
+        data_sub = self.tmp / "game_r2_f3_sub"
+        (data_sub / "Resources").mkdir(parents=True)
+        (data_sub / "Resources" / "subpack").write_bytes(
+            sf_mod.build_synthetic_format22(
+                TEST_UNITY_VERSION,
+                [(1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("SubTex", img))),
+                 (2, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_sub", 0, 1, w, h, (0, 0, 64, 64))))],
+            )
+        )
+        out_sub = self.tmp / "out_r2_f3_sub"
+        out_sub.mkdir()
+        sub_link = out_sub / "Resources"
+        if os.name == "nt":
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(sub_link), str(outside)], capture_output=True)
+            self.assertEqual(res.returncode, 0)
+        else:
+            os.symlink(outside, sub_link)
+        try:
+            with self.assertRaisesRegex(ac.CompactError, "symlink/reparse point"):
+                ac.compact_game_data(
+                    data_sub, out_dir=out_sub, schemas_dir=self.schemas_dir,
+                    config=ac.CompactConfig(min_pixels=1024), verify=True,
+                )
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "rmdir", str(sub_link)], capture_output=True)
+            elif sub_link.is_symlink():
+                sub_link.unlink()
+
+    def test_r2_finding4_bcdec_exact_dxt1_and_dxt5_decode(self):
+        """R2 Finding 4: DXT1/DXT5 decode matches runtime/render/bc_decode.cpp (bcdec) bit-for-bit (00180000... -> red=25)."""
+        # BC1 block 0018000000000000: c0=0x1800 (r0=3, g0=0, b0=0), c1=0, all indices=0 -> red = (3*527+23)>>6 = 25!
+        bc1_blk = bytes.fromhex("0018000000000000")
+        tex_dxt1 = {
+            "m_Name": "BC1Exact", "m_Width": 4, "m_Height": 4, "m_TextureFormat": ac.TF_DXT1,
+            "m_StreamData": {"offset": 0, "size": 0, "path": ""}, "image data": bc1_blk,
+        }
+        rgba1 = ac.decode_texture_rgba(tex_dxt1, self.tmp, TEST_UNITY_VERSION, 19)
+        self.assertEqual(rgba1.shape, (4, 4, 4))
+        self.assertTrue(np.all(rgba1 == np.array([25, 0, 0, 255], dtype=np.uint8)))
+
+        # BC1A mode (c0 <= c1): c0=0x0000, c1=0x1800 -> idx 2 = 1/2*(0+r1) = ((3)*1053+125)>>8 = 12, idx 3 = transparent (0,0,0,0)
+        bc1a_blk = struct.pack("<HHI", 0x0000, 0x1800, 0b11_10_01_00)
+        rgba1a = ac.decode_bc1_bcdec(bc1a_blk, 4, 4)
+        self.assertEqual(tuple(int(x) for x in rgba1a[0, 0]), (0, 0, 0, 255))
+        self.assertEqual(tuple(int(x) for x in rgba1a[0, 1]), (25, 0, 0, 255))
+        self.assertEqual(tuple(int(x) for x in rgba1a[0, 2]), (12, 0, 0, 255))
+        self.assertEqual(tuple(int(x) for x in rgba1a[0, 3]), (0, 0, 0, 0))
+
+        # BC3 (DXT5): smooth alpha (a0=200, a1=100 -> idx 2 = (6*200+100)//7 = 185) + color block 0018000000000000 (red=25)
+        alpha_blk = struct.pack("<BB", 200, 100) + (2 | (7 << 3)).to_bytes(6, "little")
+        bc3_blk = alpha_blk + bc1_blk
+        tex_dxt5 = {
+            "m_Name": "BC3Exact", "m_Width": 4, "m_Height": 4, "m_TextureFormat": ac.TF_DXT5,
+            "m_StreamData": {"offset": 0, "size": 0, "path": ""}, "image data": bc3_blk,
+        }
+        rgba3 = ac.decode_texture_rgba(tex_dxt5, self.tmp, TEST_UNITY_VERSION, 19)
+        self.assertEqual(tuple(int(x) for x in rgba3[0, 0]), (25, 0, 0, 185))
+        self.assertEqual(tuple(int(x) for x in rgba3[0, 1]), (25, 0, 0, (200 + 6 * 100) // 7))
+
+        # End-to-end compaction + --verify on a sparse 256x256 DXT1 texture preserves red=25!
+        data_dir = self.tmp / "game_r2_f4"
+        data_dir.mkdir()
+        w, h = 256, 256
+        blocks = bytearray((w // 4) * (h // 4) * 8)
+        for by in range(16):
+            for bx in range(16):
+                off = (by * (w // 4) + bx) * 8
+                blocks[off:off + 8] = bc1_blk
+        td = _make_tex_dict("SparseDXT1", np.zeros((4, 4, 4), dtype=np.uint8))
+        td["m_Width"] = w
+        td["m_Height"] = h
+        td["m_TextureFormat"] = ac.TF_DXT1
+        td["m_CompleteImageSize"] = len(blocks)
+        td["image data"] = bytes(blocks)
+        (data_dir / "sharedassets0.assets").write_bytes(
+            sf_mod.build_synthetic_format22(
+                TEST_UNITY_VERSION,
+                [(1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, td)),
+                 (2, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_dxt1", 0, 1, w, h, (0, 0, 64, 64))))],
+            )
+        )
+        out_dir = self.tmp / "out_r2_f4"
+        rep = ac.compact_game_data(
+            data_dir, out_dir=out_dir, schemas_dir=self.schemas_dir,
+            config=ac.CompactConfig(min_pixels=1024), verify=True,
+        )
+        self.assertEqual(rep["summary"]["textures_compacted"], 1)
+        self.assertTrue(rep["verified"])
+        with sf_mod.SerializedFile.open(out_dir / "sharedassets0.assets") as nsf:
+            ntex = self._read(ac.CID_TEXTURE2D, nsf.read_object_bytes(nsf.objects_by_pid[1]))
+            nrgba = ac.decode_texture_rgba(ntex, out_dir, TEST_UNITY_VERSION, 19)
+            self.assertEqual(tuple(int(x) for x in nrgba[0, 0]), (25, 0, 0, 255))
+
+    def test_r2_finding5_strict_float32_and_finite_verify(self):
+        """R2 Finding 5: _verify_written rejects NaN/Inf floats AND sub-millipixel (5e-4) textureRectOffset drift."""
+        data_dir = self.tmp / "game_r2_f5"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[100:164, 100:164] = self._make_pattern(64, 64, seed=105)
+        tex_raw = self._ser(ac.CID_TEXTURE2D, _make_tex_dict("StrictFloatTex", img))
+        sp_raw = self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("StrictFloatSp", 0, 1, w, h, (0, 0, w, h), settings_raw=0))
+        (data_dir / "sharedassets0.assets").write_bytes(
+            sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, [(1, ac.CID_TEXTURE2D, tex_raw), (2, ac.CID_SPRITE, sp_raw)])
+        )
+        out_dir = self.tmp / "out_r2_f5"
+        ac.compact_game_data(
+            data_dir, out_dir=out_dir, schemas_dir=self.schemas_dir,
+            config=ac.CompactConfig(min_pixels=1024, trim_fullrect=True), verify=True,
+        )
+
+        loader = rtts.SchemaLoader(self.schemas_dir)
+        orig_sf = sf_mod.SerializedFile.open(data_dir / "sharedassets0.assets", schema_loader=loader)
+        try:
+            orig_files = {"sharedassets0.assets": ("sharedassets0.assets", data_dir / "sharedassets0.assets", orig_sf, self.schema)}
+            sp_orig = self._read(ac.CID_SPRITE, sp_raw)
+            g_orig, _ = ac.decode_sprite_geometry("sharedassets0.assets", 2, sp_orig, w, h)
+            assert g_orig is not None
+            plan = [{
+                "tex_key": "sharedassets0.assets", "tex_pid": 1, "tex_name": "StrictFloatTex",
+                "orig_w": w, "orig_h": h, "new_w": 64, "new_h": 64,
+                "sprites": [{
+                    "file_key": "sharedassets0.assets", "path_id": 2, "name": "StrictFloatSp",
+                    "orig_positions": list(g_orig.positions), "orig_uvs": list(g_orig.uvs),
+                    "orig_uvx": g_orig.orig_uvx, "orig_tr_x": 0.0, "orig_tr_y": 0.0,
+                    "orig_tr_w": float(w), "orig_tr_h": float(h),
+                    "orig_tro_x": 0.0, "orig_tro_y": 0.0,
+                    "sx0": 100, "sy0": 100, "sx1": 164, "sy1": 164,
+                    "orig_sx0": 0, "orig_sy0": 0, "orig_sx1": w, "orig_sy1": h,
+                    "dx0": 0, "dy0": 0, "trimmed": True,
+                }],
+            }]
+            mods = {"sharedassets0.assets": {1: b"", 2: b""}}
+
+            # Case (i): NaN in textureRectOffset -> rejected!
+            t_nan = self.tmp / "tamper_nan"
+            t_nan.mkdir()
+            (t_nan / "sharedassets0.assets.compact.resS").write_bytes((out_dir / "sharedassets0.assets.compact.resS").read_bytes())
+            with sf_mod.SerializedFile.open(out_dir / "sharedassets0.assets") as good_sf:
+                sp_t = self._read(ac.CID_SPRITE, good_sf.read_object_bytes(good_sf.objects_by_pid[2]))
+                sp_t["m_RD"]["textureRectOffset"]["x"] = float("nan")
+                (t_nan / "sharedassets0.assets").write_bytes(good_sf.rewrite({2: self._ser(ac.CID_SPRITE, sp_t)}))
+            with self.assertRaisesRegex(ac.CompactError, "non-finite"):
+                ac._verify_written(data_dir, t_nan, orig_files, mods, plan, loader)
+
+            # Case (ii): 5e-4 drift in textureRectOffset (smaller than old 1e-3 slack) -> rejected!
+            t_drift = self.tmp / "tamper_drift"
+            t_drift.mkdir()
+            (t_drift / "sharedassets0.assets.compact.resS").write_bytes((out_dir / "sharedassets0.assets.compact.resS").read_bytes())
+            with sf_mod.SerializedFile.open(out_dir / "sharedassets0.assets") as good_sf:
+                sp_t2 = self._read(ac.CID_SPRITE, good_sf.read_object_bytes(good_sf.objects_by_pid[2]))
+                sp_t2["m_RD"]["textureRectOffset"]["x"] += 5e-4
+                (t_drift / "sharedassets0.assets").write_bytes(good_sf.rewrite({2: self._ser(ac.CID_SPRITE, sp_t2)}))
+            with self.assertRaisesRegex(ac.CompactError, "textureRectOffset"):
+                ac._verify_written(data_dir, t_drift, orig_files, mods, plan, loader)
+
+            # Case (iii): Inf in uvTransform -> rejected!
+            t_inf = self.tmp / "tamper_inf"
+            t_inf.mkdir()
+            (t_inf / "sharedassets0.assets.compact.resS").write_bytes((out_dir / "sharedassets0.assets.compact.resS").read_bytes())
+            with sf_mod.SerializedFile.open(out_dir / "sharedassets0.assets") as good_sf:
+                sp_t3 = self._read(ac.CID_SPRITE, good_sf.read_object_bytes(good_sf.objects_by_pid[2]))
+                sp_t3["m_RD"]["uvTransform"]["y"] = float("inf")
+                (t_inf / "sharedassets0.assets").write_bytes(good_sf.rewrite({2: self._ser(ac.CID_SPRITE, sp_t3)}))
+            with self.assertRaisesRegex(ac.CompactError, "non-finite"):
+                ac._verify_written(data_dir, t_inf, orig_files, mods, plan, loader)
         finally:
             orig_sf.close()
 
