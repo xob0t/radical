@@ -1714,6 +1714,292 @@ class AtlasCompactTests(unittest.TestCase):
         finally:
             orig_sf.close()
 
+    def test_r3_finding1_transitive_unscannable_animator(self):
+        """R3 Finding 1: Unscannable Animator in file A transitively taints clip in file C via A -> B -> C externals."""
+        data_dir = self.tmp / "game_r3_f1"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=201)
+
+        # File C (sharedassets2.assets): Texture + Sprite + Sprite-animating Clip
+        objs_c = [
+            (1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("TransitiveClipTex", img))),
+            (10, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_trans", 0, 1, w, h, (0, 0, 64, 64)))),
+            (20, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "ClipInC",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": 0, "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_SPRITE_RENDERER, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 10}],
+                },
+            })),
+        ]
+        (data_dir / "sharedassets2.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs_c))
+
+        # File B (sharedassets1.assets -> external sharedassets2.assets): AnimatorController referencing Clip 20 in file C
+        objs_b = [
+            (30, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "CtrlInB", "m_AnimationClips": [{"m_FileID": 1, "m_PathID": 20}],
+            })),
+        ]
+        (data_dir / "sharedassets1.assets").write_bytes(
+            sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs_b, externals=["sharedassets2.assets"])
+        )
+
+        # File A (level0 -> external sharedassets1.assets ONLY): valid safe Animator + 4-byte unscannable Animator!
+        objs_a = [
+            (500, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Sprites/Default", "m_ParsedForm": {"m_Name": "Sprites/Default"}})),
+            (510, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SafeMat", "m_Shader": {"m_FileID": 0, "m_PathID": 500}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (100, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "Boss"})),
+            (101, ac.CID_TRANSFORM, self._ser(ac.CID_TRANSFORM, {"m_GameObject": {"m_FileID": 0, "m_PathID": 100}, "m_Children": []})),
+            (102, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 100},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 0}, "m_DrawMode": 0,
+            })),
+            (103, ac.CID_ANIMATOR, self._ser(ac.CID_ANIMATOR, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 100}, "m_Controller": {"m_FileID": 1, "m_PathID": 30},
+            })),
+            (104, ac.CID_ANIMATOR, b"\xCA\xFE\xBA\xBE"),  # unscannable Animator in A; C is 2 hops away!
+        ]
+        (data_dir / "level0").write_bytes(
+            sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs_a, externals=["sharedassets1.assets"])
+        )
+
+        rep = ac.compact_game_data(data_dir, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), dry_run=True)
+        self.assertEqual(rep["summary"]["textures_compacted"], 0)
+        self.assertIn("non-Sprite refs: Animator(unreadable)", rep["summary"]["skip_reasons"])
+
+    def test_r3_finding2_truncated_animator_with_material_only_unsafe_clip(self):
+        """R3 Finding 2: Truncated/unscannable Animator + material-only unsafe clip taints static SpriteRenderers."""
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=202)
+
+        # Case A: Single file with static safe SpriteRenderer, material-only unsafe clip, and truncated 16-byte Animator.
+        data_a = self.tmp / "game_r3_f2_a"
+        data_a.mkdir()
+        objs_a = [
+            (500, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Sprites/Default", "m_ParsedForm": {"m_Name": "Sprites/Default"}})),
+            (501, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Custom/SwapFX", "m_ParsedForm": {"m_Name": "Custom/SwapFX"}})),
+            (510, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SafeMat", "m_Shader": {"m_FileID": 0, "m_PathID": 500}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (511, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SwapFXMat", "m_Shader": {"m_FileID": 0, "m_PathID": 501}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("StaticTexUnderTruncAnim", img))),
+            (10, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_static", 0, 1, w, h, (0, 0, 64, 64)))),
+            (100, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "Hero"})),
+            (101, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 100},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 10}, "m_DrawMode": 0,
+            })),
+            # Material-only clip (no Sprite in pptrCurveMapping!)
+            (200, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "MatOnlySwap",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": 0, "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_RENDERER, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 511}],
+                },
+            })),
+            (201, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "MatCtrl", "m_AnimationClips": [{"m_FileID": 0, "m_PathID": 200}],
+            })),
+            # Truncated 16-byte Animator raw-referencing controller 201 (without valid m_GameObject)
+            (202, ac.CID_ANIMATOR, b"\0\0\0\0" + struct.pack("<iq", 0, 201)),
+        ]
+        (data_a / "sharedassets0.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, objs_a))
+        rep_a = ac.compact_game_data(data_a, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), dry_run=True)
+        self.assertEqual(rep_a["summary"]["textures_compacted"], 0)
+        self.assertIn("non-Sprite refs: AnimationClip.AnimatedMaterial(Custom/SwapFX)", rep_a["summary"]["skip_reasons"])
+
+        # Case B: Transitive 3-file unscannable 4-byte Animator in level0 -> sharedassets1 (ctrl) -> sharedassets2 (mat-only clip).
+        data_b = self.tmp / "game_r3_f2_b"
+        data_b.mkdir()
+        (data_b / "sharedassets2.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, [
+            (501, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Custom/SwapFX", "m_ParsedForm": {"m_Name": "Custom/SwapFX"}})),
+            (511, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SwapFXMat", "m_Shader": {"m_FileID": 0, "m_PathID": 501}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (200, ac.CID_ANIMATION_CLIP, self._ser(ac.CID_ANIMATION_CLIP, {
+                "m_Name": "MatOnlySwapC",
+                "m_ClipBindingConstant": {
+                    "genericBindings": [{
+                        "path": 0, "attribute": 0,
+                        "script": {"m_FileID": 0, "m_PathID": 0}, "typeID": ac.CID_RENDERER, "isPPtrCurve": 1,
+                    }],
+                    "pptrCurveMapping": [{"m_FileID": 0, "m_PathID": 511}],
+                },
+            })),
+        ]))
+        (data_b / "sharedassets1.assets").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, [
+            (201, ac.CID_ANIMATOR_CONTROLLER, self._ser(ac.CID_ANIMATOR_CONTROLLER, {
+                "m_Name": "MatCtrlB", "m_AnimationClips": [{"m_FileID": 1, "m_PathID": 200}],
+            })),
+        ], externals=["sharedassets2.assets"]))
+        (data_b / "level0").write_bytes(sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, [
+            (500, ac.CID_SHADER, self._ser(ac.CID_SHADER, {"m_Name": "Sprites/Default", "m_ParsedForm": {"m_Name": "Sprites/Default"}})),
+            (510, ac.CID_MATERIAL, self._ser(ac.CID_MATERIAL, {
+                "m_Name": "SafeMat", "m_Shader": {"m_FileID": 0, "m_PathID": 500}, "m_MainTex": {"m_FileID": 0, "m_PathID": 0},
+            })),
+            (1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("StaticTexTransitiveUnscannable", img))),
+            (10, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_st_b", 0, 1, w, h, (0, 0, 64, 64)))),
+            (100, ac.CID_GAME_OBJECT, self._ser(ac.CID_GAME_OBJECT, {"m_Component": [], "m_Name": "HeroB"})),
+            (101, ac.CID_SPRITE_RENDERER, self._ser(ac.CID_SPRITE_RENDERER, {
+                "m_GameObject": {"m_FileID": 0, "m_PathID": 100},
+                "m_Materials": [{"m_FileID": 0, "m_PathID": 510}],
+                "m_Sprite": {"m_FileID": 0, "m_PathID": 10}, "m_DrawMode": 0,
+            })),
+            (202, ac.CID_ANIMATOR, b"\xDE\xAD\xBE\xEF"),  # unscannable 4-byte Animator in level0
+        ], externals=["sharedassets1.assets"]))
+        rep_b = ac.compact_game_data(data_b, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), dry_run=True)
+        self.assertEqual(rep_b["summary"]["textures_compacted"], 0)
+        self.assertIn("non-Sprite refs: AnimationClip.AnimatedMaterial(Custom/SwapFX)", rep_b["summary"]["skip_reasons"])
+
+    def test_r3_finding3_destination_dir_rejection_and_preserved_rollback_backup(self):
+        """R3 Finding 3: Rejects existing directory at destination path, and preserves .rollback-backup if rollback fails."""
+        from unittest.mock import patch
+
+        data_dir = self.tmp / "game_r3_f3"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=203)
+        (data_dir / "sharedassets0.assets").write_bytes(
+            sf_mod.build_synthetic_format22(
+                TEST_UNITY_VERSION,
+                [(1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("DirGuardTex", img))),
+                 (2, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, _make_quad_sprite_dict("sp_dg", 0, 1, w, h, (0, 0, 64, 64))))],
+            )
+        )
+
+        # 3A: Destination path already exists as a directory -> refuse without touching it!
+        out_dir_coll = self.tmp / "out_r3_f3_dir"
+        bad_dir = out_dir_coll / "sharedassets0.assets"
+        bad_dir.mkdir(parents=True)
+        sentinel = bad_dir / "keep.txt"
+        sentinel.write_text("DO_NOT_DELETE", encoding="utf-8")
+        with self.assertRaisesRegex(ac.CompactError, "existing directory"):
+            ac.compact_game_data(
+                data_dir, out_dir=out_dir_coll, schemas_dir=self.schemas_dir,
+                config=ac.CompactConfig(min_pixels=1024), verify=True,
+            )
+        self.assertTrue(bad_dir.is_dir())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_DELETE")
+
+        # 3B: Mid-publish failure AND rollback restore failure -> PublishRollbackError + .rollback-backup preserved!
+        out_rb_fail = self.tmp / "out_r3_f3_rbfail"
+        out_rb_fail.mkdir()
+        (out_rb_fail / "sharedassets0.assets").write_bytes(b"PRECIOUS_ASSETS")
+        (out_rb_fail / "sharedassets0.assets.compact.resS").write_bytes(b"PRECIOUS_STREAM")
+
+        real_replace = os.replace
+
+        def double_fail_replace(src, dst):
+            src_p, dst_p = Path(src), Path(dst)
+            # Fail forward publish of .assets
+            if ".atlas-compact-stage-" in str(src_p) and ".rollback-backup" not in str(src_p) and dst_p.name == "sharedassets0.assets":
+                raise OSError("simulated publish failure")
+            # Also fail rollback restore of .compact.resS backup!
+            if ".rollback-backup" in str(src_p) and dst_p.name == "sharedassets0.assets.compact.resS":
+                raise OSError("simulated rollback restore failure")
+            return real_replace(src, dst)
+
+        with patch("atlas_compact.os.replace", side_effect=double_fail_replace):
+            with self.assertRaises(ac.PublishRollbackError) as ctx:
+                ac.compact_game_data(
+                    data_dir, out_dir=out_rb_fail, schemas_dir=self.schemas_dir,
+                    config=ac.CompactConfig(min_pixels=1024), verify=True,
+                )
+        err = ctx.exception
+        self.assertIn("preserved backup at", str(err))
+        self.assertTrue(err.backup_dir.is_dir())
+        # Verify the un-restorable stream backup is still safely preserved inside backup_dir!
+        preserved_stream = err.backup_dir / "0_sharedassets0.assets.compact.resS"
+        self.assertTrue(preserved_stream.is_file())
+        self.assertEqual(preserved_stream.read_bytes(), b"PRECIOUS_STREAM")
+        # And the assets file whose rollback DID succeed was restored!
+        self.assertEqual((out_rb_fail / "sharedassets0.assets").read_bytes(), b"PRECIOUS_ASSETS")
+
+    def test_r3_finding4_nan_downscale_multiplier_rejected(self):
+        """R3 Finding 4: NaN/non-finite downscaleMultiplier is rejected by decode_sprite_geometry and _verify_written."""
+        data_dir = self.tmp / "game_r3_f4"
+        data_dir.mkdir()
+        w, h = 512, 512
+        img = np.zeros((h, w, 4), dtype=np.uint8)
+        img[0:64, 0:64] = self._make_pattern(64, 64, seed=204)
+
+        sp_nan = _make_quad_sprite_dict("sp_nan_ds", 0, 1, w, h, (0, 0, 64, 64))
+        sp_nan["m_RD"]["downscaleMultiplier"] = float("nan")
+        g, err = ac.decode_sprite_geometry("sharedassets0.assets", 2, sp_nan, w, h)
+        self.assertIsNone(g)
+        self.assertIn("downscaleMultiplier", err or "")
+
+        (data_dir / "sharedassets0.assets").write_bytes(
+            sf_mod.build_synthetic_format22(
+                TEST_UNITY_VERSION,
+                [(1, ac.CID_TEXTURE2D, self._ser(ac.CID_TEXTURE2D, _make_tex_dict("NaNDownscaleTex", img))),
+                 (2, ac.CID_SPRITE, self._ser(ac.CID_SPRITE, sp_nan))],
+            )
+        )
+        rep = ac.compact_game_data(data_dir, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), dry_run=True)
+        self.assertEqual(rep["summary"]["textures_compacted"], 0)
+        self.assertTrue(any("downscaleMultiplier" in k for k in rep["summary"]["skip_reasons"]))
+
+        # Also prove _verify_written catches a tampered NaN downscaleMultiplier!
+        data_ok = self.tmp / "game_r3_f4_ok"
+        data_ok.mkdir()
+        tex_raw = self._ser(ac.CID_TEXTURE2D, _make_tex_dict("GoodTex", img))
+        sp_ok = _make_quad_sprite_dict("sp_ok_ds", 0, 1, w, h, (0, 0, 64, 64))
+        sp_raw = self._ser(ac.CID_SPRITE, sp_ok)
+        (data_ok / "sharedassets0.assets").write_bytes(
+            sf_mod.build_synthetic_format22(TEST_UNITY_VERSION, [(1, ac.CID_TEXTURE2D, tex_raw), (2, ac.CID_SPRITE, sp_raw)])
+        )
+        out_ok = self.tmp / "out_r3_f4_ok"
+        ac.compact_game_data(data_ok, out_dir=out_ok, schemas_dir=self.schemas_dir, config=ac.CompactConfig(min_pixels=1024), verify=True)
+
+        loader = rtts.SchemaLoader(self.schemas_dir)
+        orig_sf = sf_mod.SerializedFile.open(data_ok / "sharedassets0.assets", schema_loader=loader)
+        try:
+            orig_files = {"sharedassets0.assets": ("sharedassets0.assets", data_ok / "sharedassets0.assets", orig_sf, self.schema)}
+            g_orig, _ = ac.decode_sprite_geometry("sharedassets0.assets", 2, sp_ok, w, h)
+            assert g_orig is not None
+            plan = [{
+                "tex_key": "sharedassets0.assets", "tex_pid": 1, "tex_name": "GoodTex",
+                "orig_w": w, "orig_h": h, "new_w": 64, "new_h": 64,
+                "sprites": [{
+                    "file_key": "sharedassets0.assets", "path_id": 2, "name": "sp_ok_ds",
+                    "orig_positions": list(g_orig.positions), "orig_uvs": list(g_orig.uvs),
+                    "orig_uvx": g_orig.orig_uvx, "orig_tr_x": 0.0, "orig_tr_y": 0.0,
+                    "orig_tr_w": 64.0, "orig_tr_h": 64.0,
+                    "orig_tro_x": 0.0, "orig_tro_y": 0.0,
+                    "sx0": 0, "sy0": 0, "sx1": 64, "sy1": 64,
+                    "orig_sx0": 0, "orig_sy0": 0, "orig_sx1": 64, "orig_sy1": 64,
+                    "dx0": 0, "dy0": 0, "trimmed": False,
+                }],
+            }]
+            t_ds = self.tmp / "tamper_ds_nan"
+            t_ds.mkdir()
+            (t_ds / "sharedassets0.assets.compact.resS").write_bytes((out_ok / "sharedassets0.assets.compact.resS").read_bytes())
+            with sf_mod.SerializedFile.open(out_ok / "sharedassets0.assets") as good_sf:
+                sp_t = self._read(ac.CID_SPRITE, good_sf.read_object_bytes(good_sf.objects_by_pid[2]))
+                sp_t["m_RD"]["downscaleMultiplier"] = float("nan")
+                (t_ds / "sharedassets0.assets").write_bytes(good_sf.rewrite({2: self._ser(ac.CID_SPRITE, sp_t)}))
+            with self.assertRaisesRegex(ac.CompactError, "downscaleMultiplier"):
+                ac._verify_written(data_ok, t_ds, orig_files, {"sharedassets0.assets": {1: b"", 2: b""}}, plan, loader)
+        finally:
+            orig_sf.close()
+
 
 if __name__ == "__main__":
     unittest.main()

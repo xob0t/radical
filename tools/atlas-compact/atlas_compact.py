@@ -136,6 +136,14 @@ class CompactError(Exception):
     pass
 
 
+class PublishRollbackError(CompactError):
+    """Raised when transactional publication fails and rollback cannot restore every backup."""
+
+    def __init__(self, message: str, backup_dir: Path):
+        super().__init__(message)
+        self.backup_dir = backup_dir
+
+
 @dataclass
 class CompactConfig:
     min_savings: float = 0.15
@@ -183,8 +191,8 @@ def _is_reparse_or_symlink(p: Path) -> bool:
     return bool(attrs & reparse_flag)
 
 
-def _validate_out_path_safe(out_root: Path, dst_path: Path) -> None:
-    """Rejects symlinks, junctions/reparse points, and path escapes anywhere at or under `out_root`."""
+def _validate_out_path_safe(out_root: Path, dst_path: Path, expect_file: bool = False) -> None:
+    """Rejects symlinks, junctions/reparse points, path escapes, and directory-vs-file collisions under `out_root`."""
     if _is_reparse_or_symlink(out_root):
         raise CompactError(f"output directory is a symlink/reparse point: {out_root}")
     root_res = out_root.resolve()
@@ -203,6 +211,13 @@ def _validate_out_path_safe(out_root: Path, dst_path: Path) -> None:
             cur_res = cur.resolve()
             if not cur_res.is_relative_to(root_res):
                 raise CompactError(f"resolved destination path escapes output dir: {cur}")
+    if expect_file:
+        try:
+            dst_st = os.lstat(dst_path)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None and stat.S_ISDIR(dst_st.st_mode):
+            raise CompactError(f"refusing to overwrite existing directory with file: {dst_path}")
 
 
 def _check_out_dir_safe(data_dir: Path, out_dir: Path) -> None:
@@ -635,7 +650,7 @@ def decode_sprite_geometry(
     if pack_rot != 0:
         return None, f"sprite has packingRotation={pack_rot}"
     downscale = float(rd.get("downscaleMultiplier", 1.0))
-    if abs(downscale - 1.0) > 1e-5:
+    if not math.isfinite(downscale) or downscale <= 0.0 or abs(downscale - 1.0) > 1e-5:
         return None, f"sprite has downscaleMultiplier={downscale}"
 
     endian = ">" if big_endian else "<"
@@ -1493,6 +1508,8 @@ def _build_global_audit(
     if audited_clips:
         # Track clips / files tainted by unreadable animation controllers or players (NEVER masked by a valid player!).
         tainted_clips: dict[tuple[str, int], set[str]] = defaultdict(set)
+        tainted_clip_files: dict[tuple[str, int], set[str]] = defaultdict(set)
+        unscannable_roots: dict[str, set[str]] = defaultdict(set)
         unscannable_anim_files: dict[str, set[str]] = defaultdict(set)
         unreadable_ctrls: dict[tuple[str, int], str] = {}
 
@@ -1521,6 +1538,7 @@ def _build_global_audit(
                     if cl in audited_clips:
                         ctrl_clips[ckey].add(cl)
                         tainted_clips[cl].add(f"{cname}(unreadable)")
+                        tainted_clip_files[cl].add(fk)
                         found_any = True
                 for fid, pid in _scan_raw_pptrs(raw, 0, ctrl_fids_by_file[fk], sf.big_endian):
                     bkey = (exts[fid], pid)
@@ -1528,8 +1546,7 @@ def _build_global_audit(
                         override_bases[ckey].add(bkey)
                         found_any = True
                 if not found_any:
-                    for ek in exts:
-                        unscannable_anim_files[ek].add(f"{cname}(unreadable)")
+                    unscannable_roots[fk].add(f"{cname}(unreadable)")
                 continue
 
             if rec.class_id == CID_ANIMATOR_CONTROLLER:
@@ -1566,9 +1583,12 @@ def _build_global_audit(
                     if ov_key in unreadable_ctrls:
                         for cl in ctrl_clips.get(ov_key, ()):
                             tainted_clips[cl].add(unreadable_ctrls[ov_key])
+                            tainted_clip_files[cl].add(ov_key[0])
                     if base_key in unreadable_ctrls:
                         for cl in ctrl_clips.get(ov_key, ()):
                             tainted_clips[cl].add(unreadable_ctrls[base_key])
+                            tainted_clip_files[cl].add(ov_key[0])
+                            tainted_clip_files[cl].add(base_key[0])
 
         # Map clip_key -> set of consumer root (file_key, go_pid)
         clip_consumers: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
@@ -1606,11 +1626,11 @@ def _build_global_audit(
                 if hit_clips:
                     for cl in hit_clips:
                         tainted_clips[cl].add(f"{cname}(unreadable)")
+                        tainted_clip_files[cl].add(fk)
                         if gpid_raw != 0:
                             clip_consumers[cl].add((fk, gpid_raw))
                 else:
-                    for ek in exts:
-                        unscannable_anim_files[ek].add(f"{cname}(unreadable)")
+                    unscannable_roots[fk].add(f"{cname}(unreadable)")
                 continue
 
             gp = obj.get("m_GameObject") or {}
@@ -1703,11 +1723,11 @@ def _build_global_audit(
                 if hit_clips:
                     for cl in hit_clips:
                         tainted_clips[cl].add("PlayableDirector(unreadable)")
+                        tainted_clip_files[cl].add(fk)
                         if gpid_raw != 0:
                             clip_consumers[cl].add((fk, gpid_raw))
                 else:
-                    for ek in exts:
-                        unscannable_anim_files[ek].add("PlayableDirector(unreadable)")
+                    unscannable_roots[fk].add("PlayableDirector(unreadable)")
                 continue
 
             pa = obj.get("m_PlayableAsset") or {}
@@ -1821,12 +1841,70 @@ def _build_global_audit(
                 subtree_cache[ck] = subtree_by_crc(cfk2, root_go)
             return subtree_cache[ck]
 
+        # Transitive file-external reachability helpers for unscannable animation players/controllers.
+        reverse_ext_graph: dict[str, set[str]] = defaultdict(set)
+        for src_fk, exts_list in ext_keys_by_file.items():
+            for dst_fk in exts_list:
+                if dst_fk != src_fk:
+                    reverse_ext_graph[dst_fk].add(src_fk)
+
+        def _transitive_externals(start_fk: str) -> set[str]:
+            seen = {start_fk}
+            dq = deque([start_fk])
+            while dq:
+                cur = dq.popleft()
+                for nxt in ext_keys_by_file.get(cur, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        dq.append(nxt)
+            return seen
+
+        def _transitive_importers(start_fk: str) -> set[str]:
+            seen = {start_fk}
+            dq = deque([start_fk])
+            while dq:
+                cur = dq.popleft()
+                for nxt in reverse_ext_graph.get(cur, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        dq.append(nxt)
+            return seen
+
+        unscannable_reachable_by_root: dict[str, set[str]] = {}
+        for root_fk, reasons in unscannable_roots.items():
+            reach = _transitive_externals(root_fk)
+            unscannable_reachable_by_root[root_fk] = reach
+            for rfk in reach:
+                unscannable_anim_files[rfk].update(reasons)
+
         # First propagate animated Material swaps to all targeted GameObjects (tainting static & animated Sprites).
         go_unsafe_anim_mats: dict[tuple[str, int], set[str]] = defaultdict(set)
         if not cfg.allow_any_shader:
+            gos_by_file: dict[str, set[int]] = defaultdict(set)
+            for gfk, gpid in go_sr_sprites:
+                gos_by_file[gfk].add(gpid)
+            for gfk, gpid in go_mb_sprites:
+                gos_by_file[gfk].add(gpid)
+            for gfk, gpid in go_sr_info:
+                gos_by_file[gfk].add(gpid)
+            for gfk, gpid in go_has_mb:
+                gos_by_file[gfk].add(gpid)
+
             for clip_key, (_c_sprites, c_unsafe_mats, bindings, is_unreadable) in audited_clips.items():
                 if not c_unsafe_mats:
                     continue
+                # If any unreadable/truncated player or controller can reach this unsafe-Material clip,
+                # conservatively mark ALL GameObjects in the affected player file(s) and their transitive importers.
+                affected_player_files: set[str] = set()
+                for tfk in tainted_clip_files.get(clip_key, ()):
+                    affected_player_files.update(_transitive_importers(tfk))
+                for root_fk, reach in unscannable_reachable_by_root.items():
+                    if clip_key[0] in reach:
+                        affected_player_files.update(_transitive_importers(root_fk))
+                for pfk in affected_player_files:
+                    for gpid in gos_by_file.get(pfk, ()):
+                        go_unsafe_anim_mats[(pfk, gpid)].update(c_unsafe_mats)
+
                 consumers = clip_consumers.get(clip_key)
                 if not consumers:
                     continue
@@ -1987,6 +2065,7 @@ def compact_game_data(
     stream_fhs: dict[str, tuple[Path, object, int]] = {}  # tex_key -> (staged_path, binary fh, cur_offset)
     verify_plans: list[dict] = []
     stage_dir: Path | None = None
+    keep_backup = False
 
     if not dry_run:
         assert out_path is not None
@@ -2265,7 +2344,7 @@ def compact_game_data(
             for fk, mods in sorted(modifications_by_file.items()):
                 rel_name, abs_path, sf, _schema = files_by_key[fk]
                 dst_final = out_path / rel_name
-                _validate_out_path_safe(out_path, dst_final)
+                _validate_out_path_safe(out_path, dst_final, expect_file=True)
                 new_bytes = sf.rewrite(mods)
                 staged_dst = stage_dir / rel_name
                 staged_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2281,7 +2360,7 @@ def compact_game_data(
             for fk, (spath, sfh, size) in sorted(stream_fhs.items()):
                 sfh.close()
                 dst_final = out_path / spath.name
-                _validate_out_path_safe(out_path, dst_final)
+                _validate_out_path_safe(out_path, dst_final, expect_file=True)
                 h_sha = hashlib.sha256()
                 with open(spath, "rb") as rf:
                     for chunk in iter(lambda: rf.read(1 << 20), b""):
@@ -2301,7 +2380,11 @@ def compact_game_data(
                 _verify_written(data_dir, stage_dir, files_by_key, modifications_by_file, verify_plans, loader)
 
             # Transactionally publish .compact.resS streams BEFORE .assets files, with full backup & rollback on error.
-            _publish_staged_files(out_path, stage_dir, staged_streams + staged_assets)
+            try:
+                _publish_staged_files(out_path, stage_dir, staged_streams + staged_assets)
+            except PublishRollbackError:
+                keep_backup = True
+                raise
 
     finally:
         for _spath, sfh, _size in stream_fhs.values():
@@ -2311,7 +2394,7 @@ def compact_game_data(
                 pass
         for _rel, _abs, sf, _sch in files_by_key.values():
             sf.close()
-        if stage_dir is not None and stage_dir.exists():
+        if stage_dir is not None and stage_dir.exists() and not keep_backup:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
     compacted = [r for r in results if r.status == "compacted"]
@@ -2356,11 +2439,11 @@ def compact_game_data(
 
 
 def _publish_staged_files(out_path: Path, stage_dir: Path, staged_to_final: list[tuple[Path, Path]]) -> None:
-    """Publishes staged files into `out_path` transactionally with symlink/junction checks and full rollback."""
+    """Publishes staged files into `out_path` transactionally with symlink/junction/dir checks and full rollback."""
     if not staged_to_final:
         return
     for _src, dst in staged_to_final:
-        _validate_out_path_safe(out_path, dst)
+        _validate_out_path_safe(out_path, dst, expect_file=True)
 
     backup_dir = stage_dir / ".rollback-backup"
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -2369,7 +2452,7 @@ def _publish_staged_files(out_path: Path, stage_dir: Path, staged_to_final: list
     try:
         for i, (src_staged, dst_final) in enumerate(staged_to_final):
             dst_final.parent.mkdir(parents=True, exist_ok=True)
-            _validate_out_path_safe(out_path, dst_final)
+            _validate_out_path_safe(out_path, dst_final, expect_file=True)
             if _is_reparse_or_symlink(dst_final):
                 raise CompactError(f"refusing to overwrite symlink/reparse point: {dst_final}")
             if dst_final.exists():
@@ -2379,20 +2462,27 @@ def _publish_staged_files(out_path: Path, stage_dir: Path, staged_to_final: list
             else:
                 newly_created.append(dst_final)
             os.replace(src_staged, dst_final)
-    except Exception:
+    except Exception as exc:
         # Roll back in reverse order: unlink newly created destinations and restore every backed-up destination.
+        rollback_errors: list[str] = []
         for dst_final in reversed(newly_created):
             try:
                 if dst_final.exists():
                     dst_final.unlink()
-            except OSError:
-                pass
+            except OSError as re:
+                rollback_errors.append(f"unlink {dst_final}: {re}")
         for dst_final, bkp in reversed(backed_up):
             try:
                 if bkp.exists():
                     os.replace(bkp, dst_final)
-            except OSError:
-                pass
+            except OSError as re:
+                rollback_errors.append(f"restore {bkp} -> {dst_final}: {re}")
+        if rollback_errors:
+            raise PublishRollbackError(
+                f"publish failed ({exc}) and rollback failed ({'; '.join(rollback_errors)}); "
+                f"preserved backup at {backup_dir}",
+                backup_dir=backup_dir,
+            ) from exc
         raise
 
 
@@ -2482,8 +2572,11 @@ def _verify_written(
                 if orig_patch.shape != new_patch.shape or not np.array_equal(orig_patch, new_patch):
                     raise CompactError(f"verify {tname} Sprite {sv['path_id']} ({sv['name']}): pixel mismatch!")
 
-                # Verify finite floats across textureRect, textureRectOffset, uvTransform, vertices, and UVs.
+                # Verify finite floats across downscaleMultiplier, textureRect, textureRectOffset, uvTransform, vertices, and UVs.
                 sp_label = f"{tname} Sprite {sv['path_id']}"
+                downscale = _require_finite(sobj["m_RD"].get("downscaleMultiplier", 1.0), f"{sp_label} downscaleMultiplier")
+                if downscale <= 0.0 or abs(downscale - 1.0) > 1e-5:
+                    raise CompactError(f"verify {sp_label}: downscaleMultiplier={downscale} != 1.0")
                 new_tr = sobj["m_RD"]["textureRect"]
                 got_tr_x = _require_finite(new_tr["x"], f"{sp_label} textureRect.x")
                 got_tr_y = _require_finite(new_tr["y"], f"{sp_label} textureRect.y")
