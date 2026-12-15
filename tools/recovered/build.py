@@ -1774,6 +1774,7 @@ def dn2cpp_build_pc(p, a, after):
         "cc": cc_exe,
         "cxx": cxx_id,
         "gc_source": str(gc_source),
+        "zlib": True,
         "pic": p.linux,
     }
     clean_env = {k: v for k, v in os.environ.items()
@@ -1789,6 +1790,7 @@ def dn2cpp_build_pc(p, a, after):
         or not (rt_build / "CMakeCache.txt").is_file()
         or not (rt_build / "libdn2cpp_runtime.a").is_file()
         or not (rt_build / "libdn2cpp_gc.a").is_file()
+        or not (rt_build / "libdn2cpp_zlib.a").is_file()
     )
     if need_configure:
         fresh(rt_build)
@@ -1801,7 +1803,7 @@ def dn2cpp_build_pc(p, a, after):
             "-DDN2CPP_GC_BACKEND=upstream",
             f"-DDN2CPP_GC_SOURCE={gc_source.as_posix()}",
             "-DDN2CPP_USE_CURL=OFF",
-            "-DDN2CPP_USE_ZLIB=OFF",
+            "-DDN2CPP_USE_ZLIB=ON",
             "-DDN2CPP_USE_BROTLI=OFF",
             "-DDN2CPP_USE_ZSTD=OFF",
             "-DDN2CPP_USE_HIGHWAY=OFF",
@@ -1811,7 +1813,7 @@ def dn2cpp_build_pc(p, a, after):
         if p.linux:
             cmake_cmd.append("-DCMAKE_POSITION_INDEPENDENT_CODE=ON")
         run(cmake_cmd, env=clean_env, out=p.arch_dir / "dn2cpp-rt-config.log")
-    run(["cmake", "--build", rt_build, "--parallel", str(build_jobs()), "--target", "dn2cpp_runtime", "dn2cpp_gc"],
+    run(["cmake", "--build", rt_build, "--parallel", str(build_jobs()), "--target", "dn2cpp_runtime", "dn2cpp_gc", "dn2cpp_zlib"],
         env=clean_env, out=p.arch_dir / "dn2cpp-rt-build.log")
     if need_configure:
         stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
@@ -1980,6 +1982,9 @@ def dn2cpp_build_pc(p, a, after):
     # them from a response file instead (forward slashes: `\` escapes there).
     objs_rsp = p.arch_dir / "dn2cpp-link-objs.rsp"
     objs_rsp.write_text("".join(f'"{Path(o).as_posix()}"\n' for o in objs), encoding="utf-8")
+    # We link outside CMake. Keep the runtime's CompressionNative_* implementation before
+    # its static zlib dependency so the linker pulls in compression only when referenced.
+    runtime_libs = [rt_build / name for name in ("libdn2cpp_runtime.a", "libdn2cpp_gc.a", "libdn2cpp_zlib.a")]
     if p.linux:
         link_cmd = [
             cxx_exe, "-shared", "-Wl,-z,defs",
@@ -1990,8 +1995,7 @@ def dn2cpp_build_pc(p, a, after):
             "-Wl,--wrap=SystemNative_GetCryptographicallySecureRandomBytes",
             "-o", ga_out,
             f"@{objs_rsp}",
-            rt_build / "libdn2cpp_runtime.a",
-            rt_build / "libdn2cpp_gc.a",
+            *runtime_libs,
             "-lpthread", "-ldl", "-lm",
         ]
     else:
@@ -2003,8 +2007,7 @@ def dn2cpp_build_pc(p, a, after):
             "-Wl,--wrap=_Z34dn2cpp_native_library_load_by_nameP12Dn2CppStringiii",
             "-o", ga_out,
             f"@{objs_rsp}",
-            rt_build / "libdn2cpp_runtime.a",
-            rt_build / "libdn2cpp_gc.a",
+            *runtime_libs,
             "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic",
             "-lbcrypt", "-lws2_32", "-liphlpapi", "-lsecur32", "-lsynchronization",
             "-ladvapi32", "-luser32", "-lshell32", "-lole32", "-lntdll",
