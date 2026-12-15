@@ -746,6 +746,54 @@ RADICAL_ICALL("UnityEngine.Coroutine::ReleaseCoroutine(System.IntPtr)", void, co
     player::release_coroutine_ptr(ptr);
 }
 
+// Unity 2020 passes managed wrappers and strings directly. Only the owner is a UnityEngine.Object.
+RADICAL_ICALL("UnityEngine.MonoBehaviour::IsObjectMonoBehaviour(UnityEngine.Object)", bool,
+              mono_behaviour_is_direct, (Il2CppObject* obj)) {
+    return mono_behaviour_is(managed::cached_ptr(obj));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::StartCoroutineManaged2(System.Collections.IEnumerator)", Il2CppObject*,
+              mono_behaviour_start_coroutine2_direct, (Il2CppObject* self, Il2CppObject* enumerator)) {
+    return mono_behaviour_start_coroutine2(managed::cached_ptr(self), enumerator);
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::StartCoroutineManaged(System.String,System.Object)", Il2CppObject*,
+              mono_behaviour_start_coroutine_name_direct,
+              (Il2CppObject* self, Il2CppString* method_name, Il2CppObject* value)) {
+    return player::start_coroutine_by_name(object_cast<MonoBehaviour>(managed::cached_ptr(self)),
+                                           managed::to_utf8(method_name), value);
+}
+
+// A null owner is a wildcard for the scheduler's targeted stops. A dead wrapper must never select another owner.
+RADICAL_ICALL("UnityEngine.MonoBehaviour::StopCoroutineManaged(UnityEngine.Coroutine)", void,
+              mono_behaviour_stop_coroutine_direct, (Il2CppObject* self, Il2CppObject* coroutine)) {
+    auto* owner = object_cast<MonoBehaviour>(managed::cached_ptr(self));
+    if (!owner || !coroutine) return;
+    auto* cls = il2cpp::il2cpp_object_get_class(coroutine);
+    if (auto* field = il2cpp::il2cpp_class_get_field_from_name(cls, "m_Ptr")) {
+        intptr_t id = 0;
+        il2cpp::il2cpp_field_get_value(coroutine, field, &id);
+        player::stop_coroutine_ptr(owner, id);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::StopCoroutineFromEnumeratorManaged(System.Collections.IEnumerator)", void,
+              mono_behaviour_stop_coroutine_enum_direct, (Il2CppObject* self, Il2CppObject* enumerator)) {
+    if (auto* owner = object_cast<MonoBehaviour>(managed::cached_ptr(self)))
+        player::stop_coroutine_enumerator(owner, enumerator);
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::StopCoroutine(System.String)", void,
+              mono_behaviour_stop_coroutine_name_direct, (Il2CppObject* self, Il2CppString* method_name)) {
+    if (auto* owner = object_cast<MonoBehaviour>(managed::cached_ptr(self)))
+        player::stop_coroutine_name(owner, managed::to_utf8(method_name));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::StopAllCoroutines()", void, mono_behaviour_stop_all_coroutines_direct,
+              (Il2CppObject* self)) {
+    mono_behaviour_stop_all_coroutines(managed::cached_ptr(self));
+}
+
 RADICAL_ICALL("UnityEngine.MonoBehaviour::InvokeDelayed_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Single,System.Single)",
               void, mono_behaviour_invoke_delayed,
               (intptr_t self, ManagedSpanWrapper* method_name, float time, float repeat_rate)) {
