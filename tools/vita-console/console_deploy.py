@@ -406,12 +406,100 @@ def ensure_room_for_install(c, vpk, meta):
     return {"free": free, "needed": need}
 
 
+def _expected_livearea_appmeta(meta):
+    """Maps LiveArea entries in `meta.entries` (`sce_sys/icon0.png`, `sce_sys/pic0.png`,
+    `sce_sys/livearea/contents/*`) to `{ur0_rel_lower: (ur0_rel, size)}`."""
+    expected = {}
+    for low, (rel, sz, _sha) in meta.entries.items():
+        if low in ("sce_sys/icon0.png", "sce_sys/pic0.png"):
+            ur0_rel = rel[len("sce_sys/"):]
+            expected[ur0_rel.lower()] = (ur0_rel, int(sz))
+        elif low.startswith("sce_sys/livearea/contents/"):
+            rest = rel[len("sce_sys/livearea/contents/"):]
+            if rest and "/" not in rest:
+                ur0_rel = f"livearea/contents/{rest}"
+                expected[ur0_rel.lower()] = (ur0_rel, int(sz))
+    return expected
+
+
+def verify_livearea_appmeta(c, meta):
+    """Checks that LiveArea files carried in `meta` (`icon0.png`, `pic0.png`, `livearea/contents/*`) were
+    promoted into `ur0:appmeta/<TITLE_ID>/` with matching sizes.
+
+    PS Vita's ScePromoterUtil skips promoting `pic0.png` and `livearea/` into `ur0:appmeta/<TITLE_ID>/` when
+    upgrading in place over a title that was first installed without `sce_sys/livearea/` (app.db `tbl_appinfo`
+    key 1363286379 retains bit 0x1000). Reading `ur0:appmeta/<TITLE_ID>/` over FTP catches that silent drop
+    immediately after deploy without touching `app.db`.
+    """
+    expected = _expected_livearea_appmeta(meta)
+    if not expected:
+        return {"present": False, "ok": True, "missing": [], "mismatched": []}
+
+    root = f"ur0:appmeta/{meta.title_id}"
+    need_contents = any(k.startswith("livearea/contents/") for k in expected)
+    found = {}
+    try:
+        top = c.listing(root)
+        if top is not None:
+            for name, is_dir, sz in plain_entries(root, top):
+                if not is_dir:
+                    found[name.lower()] = int(sz)
+        if need_contents:
+            contents_dir = f"{root}/livearea/contents"
+            sub = c.listing(contents_dir)
+            if sub is not None:
+                for name, is_dir, sz in plain_entries(contents_dir, sub):
+                    if not is_dir:
+                        found[f"livearea/contents/{name.lower()}"] = int(sz)
+    except (*_FTP_ERRORS, device.Failed) as e:
+        return {"present": True, "ok": False, "missing": [], "mismatched": [], "error": str(e)}
+
+    missing = []
+    mismatched = []
+    for low in sorted(expected):
+        rel, want_sz = expected[low]
+        if low not in found:
+            missing.append(rel)
+        elif found[low] != want_sz:
+            mismatched.append(f"{rel} (console {found[low]} != VPK {want_sz})")
+    return {
+        "present": True,
+        "ok": not missing and not mismatched,
+        "missing": missing,
+        "mismatched": mismatched,
+    }
+
+
+def _warn_livearea_appmeta(title_id, la):
+    if not la.get("present") or la.get("ok"):
+        return
+    if la.get("error"):
+        print(f"deploy: WARNING: could not verify ur0:appmeta/{title_id}/ LiveArea ({la['error']})", flush=True)
+        return
+    parts = []
+    if la.get("missing"):
+        parts.append(f"missing: {', '.join(la['missing'])}")
+    if la.get("mismatched"):
+        parts.append(f"size mismatch: {', '.join(la['mismatched'])}")
+    detail = "; ".join(parts)
+    print(
+        f"deploy: WARNING: LiveArea metadata in ur0:appmeta/{title_id}/ is incomplete ({detail}). "
+        f"On PS Vita, ScePromoterUtil skips promoting livearea/ and pic0.png into ur0:appmeta/{title_id}/ when "
+        f"upgrading in place over a title originally installed without LiveArea (app.db tbl_appinfo key 1363286379 "
+        f"retains bit 0x1000). Delete the {title_id} bubble on the Vita home screen (saves in ux0:data/radical/ "
+        f"are unaffected) and reinstall with --deploy full.",
+        flush=True,
+    )
+
+
 def _full_install(c, vpk, meta):
     room = ensure_room_for_install(c, vpk, meta)
     if room is not None:
         _ensure_apps_stopped(c)  # the agent that answered df exits on its own; make sure nothing runs
     reply = c.install(str(vpk))
-    return reply, room
+    la = verify_livearea_appmeta(c, meta)
+    _warn_livearea_appmeta(meta.title_id, la)
+    return reply, room, la
 
 
 def deploy_vpk(c, vpk, meta, mode="auto"):
@@ -430,10 +518,13 @@ def deploy_vpk(c, vpk, meta, mode="auto"):
     app_dir = f"ux0:app/{meta.title_id}"
 
     if mode == "full":
-        reply, room = _full_install(c, vpk, meta)
+        reply, room, la = _full_install(c, vpk, meta)
         elapsed = time.monotonic() - t0
         print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-        return {"method": "full", "reason": "forced", "elapsed_s": elapsed, "room": room}
+        out = {"method": "full", "reason": "forced", "elapsed_s": elapsed, "room": room}
+        if la["present"]:
+            out["livearea"] = la
+        return out
 
     if mode != "auto":
         raise device.Failed(f"unknown deploy mode: {mode!r}")
@@ -449,6 +540,12 @@ def deploy_vpk(c, vpk, meta, mode="auto"):
         else:
             fallback, tree = cmp
 
+    la_auto = None
+    if fallback is None:
+        la_auto = verify_livearea_appmeta(c, meta)
+        if la_auto["present"] and la_auto.get("mismatched"):
+            fallback = f"ur0:appmeta/{meta.title_id} mismatch: {', '.join(la_auto['mismatched'][:3])}"
+
     if fallback is None:
         eboot_info = tree.get("eboot.bin") if tree else None
         live_rel = eboot_info[0] if eboot_info is not None else "eboot.bin"
@@ -456,27 +553,40 @@ def deploy_vpk(c, vpk, meta, mode="auto"):
         if eboot_info is not None and eboot_info[1] == meta.eboot_size:
             res = stream_sha256_or_none(c, eboot_remote, max(meta.eboot_size, 1) + (1 << 20))
             if res is not None and res[1] == meta.eboot_sha256:
+                if la_auto is not None:
+                    _warn_livearea_appmeta(meta.title_id, la_auto)
                 elapsed = time.monotonic() - t0
                 print(f"deploy (up-to-date): {meta.title_id} matches VPK ({elapsed:.1f} s)", flush=True)
-                return {"method": "up-to-date", "reason": "all VPK entries match console", "elapsed_s": elapsed}
+                out = {"method": "up-to-date", "reason": "all VPK entries match console", "elapsed_s": elapsed}
+                if la_auto is not None and la_auto["present"]:
+                    out["livearea"] = la_auto
+                return out
         try:
             _atomic_replace_eboot(c, vpk, meta, app_dir, live_rel=live_rel)
         except _EbootSwapFailed as e:
             c.close()
             fallback = str(e)
         else:
+            if la_auto is not None:
+                _warn_livearea_appmeta(meta.title_id, la_auto)
             elapsed = time.monotonic() - t0
             mib = meta.eboot_size / (1 << 20)
             print(f"deploy (eboot-only): verified & swapped {mib:.1f} MiB eboot.bin at {app_dir}/eboot.bin ({elapsed:.1f} s)",
                   flush=True)
-            return {
+            out = {
                 "method": "eboot-only",
                 "reason": "non-eboot entries matched; verified temp upload & swapped eboot.bin over FTP",
                 "elapsed_s": elapsed,
             }
+            if la_auto is not None and la_auto["present"]:
+                out["livearea"] = la_auto
+            return out
 
     print(f"deploy: eboot-only skipped ({fallback}); running full install", flush=True)
-    reply, room = _full_install(c, vpk, meta)
+    reply, room, la = _full_install(c, vpk, meta)
     elapsed = time.monotonic() - t0
     print(f"deploy (full): {reply} ({elapsed:.1f} s)", flush=True)
-    return {"method": "full", "reason": fallback, "elapsed_s": elapsed, "room": room}
+    out = {"method": "full", "reason": fallback, "elapsed_s": elapsed, "room": room}
+    if la["present"]:
+        out["livearea"] = la
+    return out
