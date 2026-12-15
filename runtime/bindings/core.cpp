@@ -295,14 +295,18 @@ RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject_Injected(UnityE
     RLOG("objects", "new GameObject('%s') -> %d", go->name.c_str(), go->instance_id);
 }
 
-RADICAL_ICALL("UnityEngine.GameObject::Internal_AddComponentWithType_Injected(System.IntPtr,System.Type)", intptr_t,
-              game_object_add_component, (intptr_t self, Il2CppReflectionType* type)) {
+static Component* add_component_with_type(intptr_t self, Il2CppReflectionType* type) {
     GameObject* go = object_cast<GameObject>(self);
     Il2CppClass* klass = class_of(type);
     if (!klass || managed::is_subclass(klass, managed::classes.mono_behaviour))
         RLOG("objects", "AddComponent(%s) on '%s'", klass ? managed::class_full_name(klass).c_str() : "null",
              go ? go->name.c_str() : "?");
-    return managed::return_object(player::add_component(go, klass));
+    return player::add_component(go, klass);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::Internal_AddComponentWithType_Injected(System.IntPtr,System.Type)", intptr_t,
+              game_object_add_component, (intptr_t self, Il2CppReflectionType* type)) {
+    return managed::return_object(add_component_with_type(self, type));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::GetComponentFastPath_Injected(System.IntPtr,System.Type,System.IntPtr)", void,
@@ -618,9 +622,40 @@ RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.Int
 
 // Earlier Unity bindings pass managed objects directly. Only unwrap the receiver. In particular,
 // a returned Component or GameObject must be the wrapper itself, never Unity 6's GCHandle.
+static ManagedSpanWrapper name_span(Il2CppString* name) {
+    if (!name) return {};
+    return {il2cpp::il2cpp_string_chars(name), il2cpp::il2cpp_string_length(name)};
+}
+
+RADICAL_ICALL("UnityEngine.Object::GetName(UnityEngine.Object)", Il2CppString*, object_get_name_direct,
+              (Il2CppObject* self)) {
+    Object* o = object_from_ptr(managed::cached_ptr(self));
+    const auto name = o ? o->effective_name().view() : std::string_view{};
+    return il2cpp::il2cpp_string_new_len(name.empty() ? "" : name.data(), uint32_t(name.size()));
+}
+
+RADICAL_ICALL("UnityEngine.Object::SetName(UnityEngine.Object,System.String)", void, object_set_name_direct,
+              (Il2CppObject* self, Il2CppString* name)) {
+    auto span = name_span(name);
+    object_set_name(managed::cached_ptr(self), &span);
+}
+
 RADICAL_ICALL("UnityEngine.Object::DontDestroyOnLoad(UnityEngine.Object)", void, object_keep_direct,
               (Il2CppObject* self)) {
     object_dont_destroy_on_load(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject(UnityEngine.GameObject,System.String)", void,
+              game_object_create_direct, (Il2CppObject* self, Il2CppString* name)) {
+    // The constructor supplies the unbound wrapper. A null name requests the default, an empty one does not.
+    if (!self || managed::cached_ptr(self)) return;
+    auto span = name_span(name);
+    game_object_create(self, &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::Internal_AddComponentWithType(System.Type)", Il2CppObject*,
+              game_object_add_component_direct, (Il2CppObject* self, Il2CppReflectionType* type)) {
+    return managed::wrapper_of(add_component_with_type(managed::cached_ptr(self), type));
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::SetActive(System.Boolean)", void, game_object_set_active_direct,
