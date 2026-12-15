@@ -42,6 +42,7 @@ import shutil
 import stat
 import struct
 import sys
+import tempfile
 import time
 import zlib
 from collections import Counter, defaultdict, deque
@@ -2071,12 +2072,7 @@ def compact_game_data(
         assert out_path is not None
         _validate_out_path_safe(out_path, out_path)
         out_path.mkdir(parents=True, exist_ok=True)
-        stage_dir = out_path / f".atlas-compact-stage-{os.getpid()}-{id(cfg)}"
-        if stage_dir.exists() or _is_reparse_or_symlink(stage_dir):
-            if _is_reparse_or_symlink(stage_dir):
-                raise CompactError(f"staging path is a symlink/reparse point: {stage_dir}")
-            shutil.rmtree(stage_dir)
-        stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".atlas-compact-stage-{os.getpid()}-", dir=out_path))
 
     try:
         for tex_key, tex_rec in sorted(tex_records, key=lambda x: (x[0], x[1].path_id)):
@@ -2265,8 +2261,10 @@ def compact_game_data(
             tex_obj["m_MipsStripped"] = 0
             if cfg.storage == "stream":
                 assert stage_dir is not None
+                assert out_path is not None
                 stream_name = f"{rel_name.replace('/', '_')}.compact.resS"
                 if tex_key not in stream_fhs:
+                    _validate_out_path_safe(out_path, out_path / stream_name, expect_file=True)
                     spath = stage_dir / stream_name
                     stream_fhs[tex_key] = (spath, open(spath, "wb"), 0)
                 spath, sfh, cur_off = stream_fhs[tex_key]

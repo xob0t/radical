@@ -1931,6 +1931,44 @@ class AtlasCompactTests(unittest.TestCase):
         # And the assets file whose rollback DID succeed was restored!
         self.assertEqual((out_rb_fail / "sharedassets0.assets").read_bytes(), b"PRECIOUS_ASSETS")
 
+        # 3C: Retrying with the EXACT SAME CompactConfig instance uses a fresh staging dir and NEVER deletes
+        # the previously preserved .rollback-backup!
+        same_cfg = ac.CompactConfig(min_pixels=1024)
+        out_retry = self.tmp / "out_r3_f3_retry"
+        out_retry.mkdir()
+        (out_retry / "sharedassets0.assets").write_bytes(b"PRECIOUS_ASSETS_2")
+        (out_retry / "sharedassets0.assets.compact.resS").write_bytes(b"PRECIOUS_STREAM_2")
+        with patch("atlas_compact.os.replace", side_effect=double_fail_replace):
+            with self.assertRaises(ac.PublishRollbackError) as ctx2:
+                ac.compact_game_data(data_dir, out_dir=out_retry, schemas_dir=self.schemas_dir, config=same_cfg, verify=True)
+        first_backup = ctx2.exception.backup_dir
+        self.assertTrue((first_backup / "0_sharedassets0.assets.compact.resS").is_file())
+        # Retry with the exact same `same_cfg` object (succeeds cleanly): first_backup MUST still survive intact!
+        ac.compact_game_data(data_dir, out_dir=out_retry, schemas_dir=self.schemas_dir, config=same_cfg, verify=True)
+        self.assertTrue((first_backup / "0_sharedassets0.assets.compact.resS").is_file())
+        self.assertEqual((first_backup / "0_sharedassets0.assets.compact.resS").read_bytes(), b"PRECIOUS_STREAM_2")
+
+        # 3D: Stream destination directory collision is rejected BEFORE opening any staged stream file!
+        out_stream_dir = self.tmp / "out_r3_f3_stream_dir"
+        out_stream_dir.mkdir()
+        (out_stream_dir / "sharedassets0.assets.compact.resS").mkdir()
+        opened_staged: list[str] = []
+        real_open = open
+
+        def spy_open(file, mode="r", *args, **kwargs):
+            if "w" in str(mode) and ".compact.resS" in str(file):
+                opened_staged.append(str(file))
+            return real_open(file, mode, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=spy_open):
+            with self.assertRaisesRegex(ac.CompactError, "directory"):
+                ac.compact_game_data(
+                    data_dir, out_dir=out_stream_dir, schemas_dir=self.schemas_dir,
+                    config=ac.CompactConfig(min_pixels=1024), verify=True,
+                )
+        self.assertEqual(opened_staged, [])
+        self.assertTrue((out_stream_dir / "sharedassets0.assets.compact.resS").is_dir())
+
     def test_r3_finding4_nan_downscale_multiplier_rejected(self):
         """R3 Finding 4: NaN/non-finite downscaleMultiplier is rejected by decode_sprite_geometry and _verify_written."""
         data_dir = self.tmp / "game_r3_f4"
