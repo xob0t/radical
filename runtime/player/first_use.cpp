@@ -506,7 +506,7 @@ void drop_read_ahead(Worker* w, const std::unordered_set<long>* keep_texels, boo
 // runs. After the preload (`complement` true): only what is still to load, objects the preload held back and textures
 // not uploaded; texels already read for those stay. Main thread: entries resolve here (the asset database isn't the
 // worker's).
-void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, bool complement) {
+void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, bool complement, int32_t handle = 0) {
     Worker* w = worker();
     render::texture_subst::use_device(render::device());
     std::vector<Item> items;
@@ -523,17 +523,16 @@ void start_read_ahead(const std::string& scene, const std::vector<Entry>& list, 
             uint64_t bytes = 0;
             it.tex_index = render::texture_subst::find_listed(file_of(e), e.path_id, &bytes);
             if (it.tex_index < 0 || texels.count(it.tex_index)) continue;
-            // A texture the routes' loads used and this load didn't: not this path's.
-            if (complement && e.in_load) continue;
             if (complement) {
                 ser::ObjectHandle h = resolve(e);
                 Object* o = h && assets::is_loaded(h) ? assets::load(h) : nullptr;
-                // Uploaded (or its texels read) already: nothing left to read.
-                if (o && o->class_id == ClassID::Texture2D && static_cast<render::Texture2D*>(o)->source_loaded)
-                    continue;
+                const auto* t = o && o->class_id == ClassID::Texture2D ? static_cast<render::Texture2D*>(o) : nullptr;
+                // P usually means another route if the load didn't draw it. A prewarm candidate
+                // this scene skipped for memory still needs its texels on the first visible frame.
+                if (e.in_load && (!t || !t->prewarm_deferred_for(handle))) continue;
+                if (t && t->source_loaded) continue;
                 // Count each remaining pack entry once, using its device layout, not compressed storage.
                 if (reserve && h && h.class_id() == int32_t(ClassID::Texture2D)) {
-                    const auto* t = o && o->class_id == ClassID::Texture2D ? static_cast<render::Texture2D*>(o) : nullptr;
                     gfx::TextureDesc d;
                     if ((!o || (t && !t->tex && t->pack_source < 0)) &&
                         render::texture_subst::stored_desc(file_of(e), e.path_id, d.width, d.height, d.format, d.mips) &&
@@ -756,7 +755,7 @@ void scene_load_end(int32_t handle, const std::string& scene) {
         }
         const platform::ProcessMemory mem2 = platform::process_memory();
         g_preloading = true;  // the complement's look at textures isn't a use
-        start_read_ahead(scene, *list, true);
+        start_read_ahead(scene, *list, true, handle);
         g_preloading = false;
         if (g_trace.f) g_trace.phase = was;
         RLOG("first-use", "'%s': loaded %zu listed objects ahead (%zu were loaded, %zu not in the data, %zu held back "

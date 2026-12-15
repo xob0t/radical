@@ -516,6 +516,8 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             total_shared_bytes += est;
             if (!from_inactive) active_shared_bytes += est;
         }
+        // Record the whole queue before any memory check can stop the upload pass.
+        tex->deferred_prewarm_scene = scope_scene_handle;
         to_upload.push_back({tex, est, is_subst, from_inactive, has_pack_loc, pack_container, pack_offset, pack_size});
     }
 
@@ -563,6 +565,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
             if (!had_tex) tex->upload_origin = Texture2D::UploadOrigin::ScenePrewarm;
             if (tex->prewarm_gpu() && !had_tex) {
                 stats.textures_uploaded++;
+                tex->deferred_prewarm_scene = 0;
                 tex->prewarm_scene_handle = scope_scene_handle;
                 tex->prewarm_from_inactive = item.from_inactive;
             } else if (!had_tex) {

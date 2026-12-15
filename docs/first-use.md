@@ -82,7 +82,9 @@ per bank (`L`, path ID and class 0). `io` rows aren't listed. The flags:
 - `P`: a texture every trace first used during the scene's own load. Objects like that aren't listed at all, because
   the load loads them itself and a second reader only queues behind it on the card. The texels of such a texture are
   still read ahead while the load decodes others. The preload leaves such a texture alone: a load that didn't use it
-  isn't on the routes' path, and preloading it would only add to that load's frame.
+  may be on another path. If this scene queued it for prewarm but the upload budget left it out, the worker
+  keeps its read-ahead eligible after the load under the usual memory limits. This avoids dropping the bytes
+  just before an animation first draws the texture.
 
 The engine uses a line only if the data still has, at that file and path ID, an object of the recorded class and
 serialized size (a Texture2D's size isn't compared: data staged with a substitution pack has its inline texels cut). Anything else (a list made for other data) is left to the game's own lazy load. The same traces
