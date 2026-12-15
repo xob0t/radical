@@ -14,6 +14,12 @@ using namespace radical;
 using namespace radical::render;
 using managed::ManagedSpanWrapper;
 
+RADICAL_ICALL("UnityEngine.Shader::PropertyToID(System.String)", int32_t, shader_property_to_id_direct,
+              (Il2CppString* name)) {
+    if (!name) return property_id(std::string_view{});
+    return property_id_utf16(il2cpp::il2cpp_string_chars(name), il2cpp::il2cpp_string_length(name));
+}
+
 RADICAL_ICALL("UnityEngine.Shader::PropertyToID_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", int32_t,
               shader_property_to_id, (ManagedSpanWrapper* name)) {
     if (!name || !name->begin || name->length <= 0) return property_id(std::string_view{});
@@ -34,6 +40,44 @@ RADICAL_ICALL("UnityEngine.Shader::set_globalRenderPipeline_Injected(UnityEngine
 RADICAL_ICALL("UnityEngine.Shader::get_isSupported_Injected(System.IntPtr)", bool, shader_get_is_supported, (intptr_t self)) {
     auto* s = object_cast<Shader>(self);
     return s && s->data && s->data->active() != nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::get_isSupported()", bool, shader_get_is_supported_direct, (Il2CppObject* self)) {
+    return shader_get_is_supported(managed::cached_ptr(self));
+}
+
+static const ShaderData* shader_data(Il2CppObject* self) {
+    auto* s = object_cast<Shader>(managed::cached_ptr(self));
+    return s ? s->data.get() : nullptr;
+}
+
+static const ShaderProperty* shader_property(Il2CppObject* self, int32_t index) {
+    auto* data = shader_data(self);
+    return data && size_t(index) < data->properties.size() ? &data->properties[index] : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::GetPropertyCount()", int32_t, shader_property_count, (Il2CppObject* self)) {
+    auto* data = shader_data(self);
+    return data ? int32_t(data->properties.size()) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::GetPropertyName(UnityEngine.Shader,System.Int32)", Il2CppString*,
+              shader_property_name, (Il2CppObject* self, int32_t index)) {
+    auto* p = shader_property(self, index);
+    return p ? il2cpp::il2cpp_string_new_len(p->name.data(), uint32_t(p->name.size())) : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::GetPropertyNameId(UnityEngine.Shader,System.Int32)", int32_t,
+              shader_property_name_id, (Il2CppObject* self, int32_t index)) {
+    auto* p = shader_property(self, index);
+    return p ? p->prop : -1;
+}
+
+RADICAL_ICALL("UnityEngine.Shader::FindPropertyIndex(System.String)", int32_t, shader_find_property_index,
+              (Il2CppObject* self, Il2CppString* name)) {
+    auto* data = shader_data(self);
+    auto* p = data ? data->property(shader_property_to_id_direct(name)) : nullptr;
+    return p ? int32_t(p - data->properties.data()) : -1;
 }
 
 RADICAL_ICALL("UnityEngine.Shader::get_renderQueue_Injected(System.IntPtr)", int32_t, shader_get_render_queue, (intptr_t self)) {
@@ -75,6 +119,19 @@ RADICAL_ICALL("UnityEngine.Shader::DisableKeyword_Injected(UnityEngine.Bindings.
 
 RADICAL_ICALL("UnityEngine.Shader::IsKeywordEnabled_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", bool,
               shader_is_keyword_enabled, (ManagedSpanWrapper* kw)) {
+    return is_global_keyword_enabled(managed::to_utf8(kw));
+}
+
+RADICAL_ICALL("UnityEngine.Shader::EnableKeyword(System.String)", void, shader_enable_keyword_direct, (Il2CppString* kw)) {
+    enable_global_keyword(managed::to_utf8(kw));
+}
+
+RADICAL_ICALL("UnityEngine.Shader::DisableKeyword(System.String)", void, shader_disable_keyword_direct, (Il2CppString* kw)) {
+    disable_global_keyword(managed::to_utf8(kw));
+}
+
+RADICAL_ICALL("UnityEngine.Shader::IsKeywordEnabled(System.String)", bool, shader_is_keyword_enabled_direct,
+              (Il2CppString* kw)) {
     return is_global_keyword_enabled(managed::to_utf8(kw));
 }
 
@@ -129,6 +186,17 @@ RADICAL_ICALL("UnityEngine.Shader::SetGlobalTextureImpl_Injected(System.Int32,Sy
     global_properties().set_texture(name, object_cast<Texture>(tex));
 }
 
+RADICAL_ICALL("UnityEngine.Shader::SetGlobalTextureImpl(System.Int32,UnityEngine.Texture)", void,
+              shader_set_global_texture_direct, (int32_t name, Il2CppObject* tex)) {
+    shader_set_global_texture(name, managed::cached_ptr(tex));
+}
+
+RADICAL_ICALL("UnityEngine.Shader::GetGlobalTextureImpl(System.Int32)", Il2CppObject*, shader_get_global_texture_direct,
+              (int32_t name)) {
+    const PropValue* v = global_properties().find(name);
+    return managed::wrapper_of(v ? v->texture() : nullptr);
+}
+
 RADICAL_ICALL("UnityEngine.Shader::GetGlobalTextureImpl_Injected(System.Int32)", intptr_t, shader_get_global_texture,
               (int32_t name)) {
     const PropValue* v = global_properties().find(name);
@@ -140,10 +208,23 @@ RADICAL_ICALL("UnityEngine.Shader::FindBuiltin_Injected(UnityEngine.Bindings.Man
     return managed::return_object(find_shader(managed::to_utf8(name)));
 }
 
-RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindShaderByName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", intptr_t,
-              resources_find_shader_by_name, (ManagedSpanWrapper* name)) {
-    std::string n = managed::to_utf8(name);
+RADICAL_ICALL("UnityEngine.Shader::FindBuiltin(System.String)", Il2CppObject*, shader_find_builtin_direct,
+              (Il2CppString* name)) {
+    return managed::wrapper_of(find_shader(managed::to_utf8(name)));
+}
+
+static Shader* lookup_shader(const std::string& n) {
     Shader* s = find_shader(n);
     if (!s) RWARN("shader", "Shader.Find(\"%s\"): not found", n.c_str());
-    return managed::return_object(s);
+    return s;
+}
+
+RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindShaderByName_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", intptr_t,
+              resources_find_shader_by_name, (ManagedSpanWrapper* name)) {
+    return managed::return_object(lookup_shader(managed::to_utf8(name)));
+}
+
+RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindShaderByName(System.String)", Il2CppObject*,
+              resources_find_shader_by_name_direct, (Il2CppString* name)) {
+    return managed::wrapper_of(lookup_shader(managed::to_utf8(name)));
 }

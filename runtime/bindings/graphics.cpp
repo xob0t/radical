@@ -55,6 +55,17 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMaterial5_Injected(System.IntP
     if (!set_rt) set_active_target(saved);
 }
 
+RADICAL_ICALL("UnityEngine.Graphics::Blit2(UnityEngine.Texture,UnityEngine.RenderTexture)", void, graphics_blit2_direct,
+              (Il2CppObject* source, Il2CppObject* dest)) {
+    graphics_blit2(managed::cached_ptr(source), managed::cached_ptr(dest));
+}
+
+RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMaterial5(UnityEngine.Texture,UnityEngine.RenderTexture,UnityEngine.Material,System.Int32,System.Boolean)",
+              void, graphics_blit_material5_direct,
+              (Il2CppObject* source, Il2CppObject* dest, Il2CppObject* mat, int32_t pass, bool set_rt)) {
+    graphics_blit_material5(managed::cached_ptr(source), managed::cached_ptr(dest), managed::cached_ptr(mat), pass, set_rt);
+}
+
 // Graphics.BlitMultiTap (its managed side throws on an empty offsets list). The destination's depth slice of the
 // 5-argument form is ignored, as Radical's other blits do.
 RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMultiTap4_Injected(System.IntPtr,System.IntPtr,System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
