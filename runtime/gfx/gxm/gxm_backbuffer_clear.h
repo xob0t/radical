@@ -11,8 +11,14 @@ class BackbufferClear {
 public:
     bool pending() const { return pending_; }
 
-    // Called when present() advances to the next display buffer.
+    // Called at the end of present() whether queue submission succeeded (advancing to the next ring
+    // buffer) or failed (reusing the same buffer for the next logical frame).
     void on_present() { pending_ = true; }
+
+    // True when a combined colour + depth/stencil clear quad can write colour without being depth-clipped.
+    static bool valid_clear_depth(bool clear_depth, float z) {
+        return !clear_depth || (z >= 0.0f && z <= 1.0f);
+    }
 
     // True when a clear on the backbuffer needs a full-target {0,0,0,0} colour clear first.
     // A full-viewport colour clear already overwrites every pixel and satisfies initialization itself.
@@ -27,8 +33,13 @@ public:
         return pending_ && is_backbuffer;
     }
 
-    // Mark the current frame's backbuffer initialized after a full-target colour clear succeeds
-    // (or is queued as a full-target pending colour clear).
+    // True when present() must open a backbuffer scene (either nothing drew into the backbuffer yet,
+    // or initialization is still pending, e.g., after a failed prior present reused the same buffer).
+    bool needs_present_scene(bool back_drawn) const {
+        return !back_drawn || pending_;
+    }
+
+    // Mark the current frame's backbuffer initialized only after a full-target colour clear succeeds.
     void mark_cleared() { pending_ = false; }
 
 private:
