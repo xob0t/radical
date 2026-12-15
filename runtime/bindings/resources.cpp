@@ -997,6 +997,13 @@ RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetRootGameObjectsInternal_Inj
     if (handle) scene_get_root_game_objects_impl(*handle, result_list);
 }
 
+// Unity 2020 returns a managed string directly, without a span out parameter.
+RADICAL_ICALL("UnityEngine.SceneManagement.Scene::GetNameInternal(System.Int32)", Il2CppString*, scene_get_name_direct,
+              (int32_t handle)) {
+    const player::SceneRecord* s = player::find_scene(handle);
+    return il2cpp::il2cpp_string_new(s ? s->name.c_str() : "");
+}
+
 // Unity 6000.0 Scene icalls (Int32 handle by value).
 RADICAL_ICALL("UnityEngine.SceneManagement.Scene::IsValidInternal(System.Int32)", bool, scene_is_valid_6000_0,
               (int32_t handle)) {
