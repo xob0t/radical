@@ -1,0 +1,5 @@
+{
+  "probe": "render-buffers",
+  "fps": 50,
+  "graphics": true
+}

@@ -2085,6 +2085,7 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
 
 void release_temporary(RenderTexture* rt) {
     if (!rt || !rt->temporary) return;
+    rt->buffer_token = 0;
     if (rt->depth) {
         if (gfx::Device* dev = gfx::existing_device()) dev->discard_depth_stencil(rt->depth.get());
     }

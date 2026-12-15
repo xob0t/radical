@@ -1095,6 +1095,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         d.render_target = true;
         d.fast_memory_only = fast_memory_only;
         d.no_reclaim = no_reclaim;
+        buffer_token = 0;
         color = dev->create_texture(d, nullptr);
         created_color_format = color ? cf : gfx::Format::Unknown;
         created_mips = color ? levels : 0;
@@ -1102,6 +1103,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         if (!color && fast_memory_only) return false;
     }
     if (!want_color) {
+        buffer_token = 0;
         color.reset();
         created_color_format = gfx::Format::Unknown;
         created_mips = 0;
@@ -1112,14 +1114,19 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         d.height = height;
         d.format = df;
         d.render_target = true;
+        buffer_token = 0;
         depth = dev->create_texture(d, nullptr);
     }
-    if (!want_depth) depth.reset();
+    if (!want_depth && depth) {
+        buffer_token = 0;
+        depth.reset();
+    }
     return created();
 }
 
 void RenderTexture::release() {
     unbind_render_target(this);
+    buffer_token = 0;
     color.reset();
     depth.reset();
     created_color_format = gfx::Format::Unknown;

@@ -6,6 +6,7 @@
 
 #include "render/formats.h"
 #include "render/objects.h"
+#include "render/renderer.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -173,6 +174,113 @@ void targets() {
     check(!created(obj) && rt->gpu() && created(obj), "first use brings a released target back");
     delete rt;
 }
+
+struct Buffer {
+    int32_t id;
+    uintptr_t token;
+};
+struct Pair {
+    Buffer color, depth;
+};
+
+Pair buffers(RenderTexture* rt) {
+    intptr_t ptr = intptr_t(rt);
+    Pair result{};
+    if (modern) {
+        using Get = void (*)(intptr_t, Buffer*);
+        icall<Get>("UnityEngine.RenderTexture::GetColorBuffer_Injected(System.IntPtr,UnityEngine.RenderBuffer&)")(
+            ptr, &result.color);
+        icall<Get>("UnityEngine.RenderTexture::GetDepthBuffer_Injected(System.IntPtr,UnityEngine.RenderBuffer&)")(
+            ptr, &result.depth);
+    } else {
+        using Get = void (*)(Il2CppObject*, Buffer*);
+        auto* obj = reinterpret_cast<Il2CppObject*>(&ptr);
+        icall<Get>("UnityEngine.RenderTexture::GetColorBuffer_Injected(UnityEngine.RenderBuffer&)")(obj, &result.color);
+        icall<Get>("UnityEngine.RenderTexture::GetDepthBuffer_Injected(UnityEngine.RenderBuffer&)")(obj, &result.depth);
+    }
+    return result;
+}
+
+void render_buffers() {
+    auto set = icall<void (*)(const Buffer*, const Buffer*, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Graphics::Internal_SetRTSimple_Injected(UnityEngine.RenderBuffer&,UnityEngine.RenderBuffer&,System.Int32,UnityEngine.CubemapFace,System.Int32)");
+    auto screen = icall<void (*)()>("UnityEngine.Graphics::Internal_SetNullRT()");
+    auto clear = icall<void (*)(bool, bool, const Color*, float)>(
+        "UnityEngine.GL::GLClear_Injected(System.Boolean,System.Boolean,UnityEngine.Color&,System.Single)");
+    RenderTexture a;
+    a.width = 8;
+    a.height = 4;
+    a.depth_format = fmt::D24_UNorm_S8_UInt;
+    auto temporary = [] { return get_temporary(4, 8, fmt::R8G8B8A8_UNorm, fmt::None, 1, 1, 0, 2, 1); };
+    auto* b = temporary();
+    Pair first = buffers(&a), second = buffers(b);
+    check(first.color.id == a.instance_id && first.depth.id == a.instance_id &&
+              first.color.token && first.depth.token && first.color.token != first.depth.token,
+          "pair identifies one owner and distinct attachments");
+    const Color red{1, 0, 0, 1}, green{0, 1, 0, 1};
+    set(&first.color, &first.depth, 0, -1, 0);
+    check(active_target() == &a && pixel_viewport().width == 8 && pixel_viewport().height == 4, "first viewport");
+    clear(false, true, &red, 1);
+    set(&second.color, &second.depth, 0, -1, 0);
+    check(active_target() == b && !b->depth && pixel_viewport().width == 4 && pixel_viewport().height == 8,
+          "depthless target and viewport");
+    clear(false, true, &green, 1);
+
+    Pair empty = buffers(nullptr);
+    check(!empty.color.id && !empty.color.token && !empty.depth.id && !empty.depth.token, "missing owner");
+    set(&empty.color, &empty.depth, 0, -1, 0);
+    set(&first.color, &second.depth, 0, -1, 0);
+    set(&first.depth, &first.color, 0, -1, 0);
+    set(&first.color, &first.depth, 1, -1, 0);
+    set(&first.color, &first.depth, 0, 0, 0);
+    set(&first.color, &first.depth, 0, -1, 1);
+    a.dimension = 3;
+    set(&first.color, &first.depth, 0, -1, 0);
+    a.dimension = 2;
+    a.msaa = 4;
+    set(&first.color, &first.depth, 0, -1, 0);
+    a.msaa = 1;
+    check(active_target() == b && pixel_viewport().height == 8, "unsupported selections leave the target unchanged");
+    screen();
+    int w, h;
+    device()->backbuffer_size(w, h);
+    check(!active_target() && pixel_viewport().width == w && pixel_viewport().height == h, "restore screen viewport");
+    std::vector<uint8_t> px;
+    const Color blue{0, 0, 1, 1};
+    clear(false, true, &blue, 1);
+    check(read_back(nullptr, 0, 0, 1, 1, px) && px.size() == 4 && px[2] == 255, "clear reaches screen");
+    check(read_back(&a, 0, 0, 1, 1, px) && px == std::vector<uint8_t>{255, 0, 0, 255}, "first clear survives");
+    check(read_back(b, 0, 0, 1, 1, px) && px == std::vector<uint8_t>{0, 255, 0, 255}, "second clear reaches target");
+
+    icall<void (*)(intptr_t)>("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)")(intptr_t(&a));
+    set(&first.color, &first.depth, 0, -1, 0);
+    check(!active_target() && !a.is_created(), "old pair cannot resurrect a released target");
+    Pair fresh = buffers(&a);
+    set(&first.color, &first.depth, 0, -1, 0);
+    check(!active_target(), "old pair stays invalid after recreation");
+    a.width = 16;
+    check(a.create(), "resize replaces attachments");
+    set(&fresh.color, &fresh.depth, 0, -1, 0);
+    check(!active_target(), "old pair rejected after resize");
+    fresh = buffers(&a);
+    set(&fresh.color, &fresh.depth, 0, -1, 0);
+    check(active_target() == &a && a.is_created(), "new pair can bind again");
+    release_temporary(b);
+    set(&second.color, &second.depth, 0, -1, 0);
+    check(active_target() == &a, "returned temporary rejected");
+    check(temporary() == b, "same temporary checked out again");
+    Pair reused = buffers(b);
+    set(&second.color, &second.depth, 0, -1, 0);
+    check(active_target() == &a, "old pair rejected after pool reuse");
+    set(&reused.color, &reused.depth, 0, -1, 0);
+    check(active_target() == b, "new pair accepted after pool reuse");
+    delete b;
+    set(&reused.color, &reused.depth, 0, -1, 0);
+    check(!active_target(), "destroyed target unbound and stale pair rejected");
+    check(set_instance_id(&a, reused.color.id), "reuse the destroyed target's instance ID");
+    set(&reused.color, &reused.depth, 0, -1, 0);
+    check(!active_target(), "instance ID reuse cannot revive stale buffers");
+}
 }  // namespace
 
 int main(int argc, char**) {
@@ -181,5 +289,6 @@ int main(int argc, char**) {
     formats();
     pixels();
     targets();
+    render_buffers();
     return failures ? 1 : 0;
 }

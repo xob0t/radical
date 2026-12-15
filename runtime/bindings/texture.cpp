@@ -635,8 +635,10 @@ RADICAL_ICALL("UnityEngine.RenderTexture::IsCreated_Injected(System.IntPtr)", bo
 
 RADICAL_ICALL("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)", void, render_texture_release,
               (intptr_t self)) {
-    if (auto* rt = object_cast<RenderTexture>(self))
+    if (auto* rt = object_cast<RenderTexture>(self)) {
+        rt->buffer_token = 0;
         if (rt->created()) rt->released = true;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.RenderTexture::get_width_Injected(System.IntPtr)", int32_t, render_texture_get_width, (intptr_t self)) {
