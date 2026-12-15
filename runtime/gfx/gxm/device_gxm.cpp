@@ -3407,6 +3407,10 @@ bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool wri
     }
     float d = z;
     const int vset = sceGxmSetUniformDataF(vub, clear_depth_param_, 0, 1, &d);
+    if (vset < 0) {
+        RERROR("gxm", "clear: setting vertex depth uniform failed: 0x%08x", unsigned(vset));
+        return false;
+    }
     r = sceGxmReserveFragmentDefaultUniformBuffer(ctx_, &fub);
     if (r < 0 || !fub) {
         RERROR("gxm", "clear: reserving the fragment uniforms failed: 0x%08x", unsigned(r));
@@ -3414,14 +3418,21 @@ bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool wri
     }
     static const float kZero[4] = {0, 0, 0, 0};
     const int fset = sceGxmSetUniformDataF(fub, clear_color_param_, 0, 4, rgba ? rgba : kZero);
+    if (fset < 0) {
+        RERROR("gxm", "clear: setting fragment colour uniform failed: 0x%08x", unsigned(fset));
+        return false;
+    }
     const int stream = sceGxmSetVertexStream(ctx_, 0, clear_vertices_);
+    if (stream < 0) {
+        RERROR("gxm", "clear: setting vertex stream failed: 0x%08x", unsigned(stream));
+        return false;
+    }
     r = sceGxmDraw(ctx_, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, linear_indices_, 6);
     if (r < 0) {
         RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
         return false;
     }
-    if (track_alpha_ && fp == clear_fp_color_ && !scene_color_ && !scene_depth_ && !scissor_on_ &&
-        stream >= 0 && vset >= 0 && fset >= 0 && rgba)
+    if (track_alpha_ && fp == clear_fp_color_ && !scene_color_ && !scene_depth_ && !scissor_on_ && rgba)
         opaque_.clear(viewport_, target_w_, target_h_, d, rgba[3]);
     scene_clears_++;
     if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
@@ -4185,6 +4196,7 @@ void GxmDevice::present(int vsync) {
         bind(nullptr, nullptr);
         begin_scene();
     }
+    if (in_scene_ && color_pending_) draw_pending_color();
     if (in_scene_ && back_clear_.needs_full_clear_for_draw(!scene_color_ && !scene_depth_) && clear_vp_ && clear_fp_color_) {
         static const float kZero[4] = {0, 0, 0, 0};
         if (scene_quad(clear_fp_color_, false, false, kZero)) back_clear_.mark_cleared();
@@ -4196,37 +4208,39 @@ void GxmDevice::present(int vsync) {
     }
     // Frame ended on the back buffer: its depth and stencil never persist across present().
     discard_depth_stencil(nullptr);
-    // CommonDialog must update strictly outside a GXM scene and before queueing the display flip.
-    const bool trophy_dialog = trophy::is_setup_running();
-    if (trophy_dialog || g_common_dialog_active) {
-        SceCommonDialogUpdateParam up{};
-        up.renderTarget.colorFormat = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
-        up.renderTarget.surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
-        up.renderTarget.width = kDisplayWidth;
-        up.renderTarget.height = kDisplayHeight;
-        up.renderTarget.strideInPixels = kDisplayStride;
-        up.renderTarget.colorSurfaceData = display_data_[back_];
-        up.renderTarget.depthSurfaceData = display_depth_data_;
-        up.displaySyncObject = display_sync_[back_];
-        sceCommonDialogUpdate(&up);
-        if (trophy_dialog) trophy::poll_setup();
+    if (!back_clear_.pending()) {
+        // CommonDialog must update strictly outside a GXM scene and before queueing the display flip.
+        const bool trophy_dialog = trophy::is_setup_running();
+        if (trophy_dialog || g_common_dialog_active) {
+            SceCommonDialogUpdateParam up{};
+            up.renderTarget.colorFormat = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
+            up.renderTarget.surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
+            up.renderTarget.width = kDisplayWidth;
+            up.renderTarget.height = kDisplayHeight;
+            up.renderTarget.strideInPixels = kDisplayStride;
+            up.renderTarget.colorSurfaceData = display_data_[back_];
+            up.renderTarget.depthSurfaceData = display_depth_data_;
+            up.displaySyncObject = display_sync_[back_];
+            sceCommonDialogUpdate(&up);
+            if (trophy_dialog) trophy::poll_setup();
+        }
+        sceGxmPadHeartbeat(&display_surface_[back_], display_sync_[back_]);
+        DisplayData dd{display_data_[back_], vsync};
+        // The queue holds two flips; with vsync the third waits here for a vblank.
+        const double t0 = platform::now();
+        int r = sceGxmDisplayQueueAddEntry(display_sync_[front_], display_sync_[back_], &dd);
+        add_gpu_wait(platform::now() - t0);
+        if (r < 0) {
+            // Not queued: the display keeps its buffer, and the next frame draws into this one again.
+            static int errors = 0;
+            if (errors++ < 8) RERROR("gxm", "sceGxmDisplayQueueAddEntry failed: 0x%08x; frame not shown", unsigned(r));
+        } else {
+            back_drawn_ = false;
+            front_ = back_;
+            back_ = (back_ + 1) % kDisplayBuffers;
+        }
     }
-    sceGxmPadHeartbeat(&display_surface_[back_], display_sync_[back_]);
-    DisplayData dd{display_data_[back_], vsync};
-    // The queue holds two flips; with vsync the third waits here for a vblank.
-    const double t0 = platform::now();
-    int r = sceGxmDisplayQueueAddEntry(display_sync_[front_], display_sync_[back_], &dd);
-    add_gpu_wait(platform::now() - t0);
     back_clear_.on_present();
-    if (r < 0) {
-        // Not queued: the display keeps its buffer, and the next frame draws into this one again.
-        static int errors = 0;
-        if (errors++ < 8) RERROR("gxm", "sceGxmDisplayQueueAddEntry failed: 0x%08x; frame not shown", unsigned(r));
-    } else {
-        back_drawn_ = false;
-        front_ = back_;
-        back_ = (back_ + 1) % kDisplayBuffers;
-    }
     // The transient memory this frame used is fenced by its last scene.
     if (transient_head_ != transient_frame_start_) {
         transient_frames_.push_back({{transient_frame_start_, transient_head_}, ended_scenes_});
