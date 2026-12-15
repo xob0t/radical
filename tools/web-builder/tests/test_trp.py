@@ -338,12 +338,14 @@ class TrpUnitTests(unittest.TestCase):
             [pubcmd, 'file_verify', '--iformat', 'psp2_trp', str(trp_path)],
             capture_output=True,
             text=True,
+            timeout=30,
             check=False,
         )
         combined = (proc.stdout or '') + (proc.stderr or '')
+        self.assertIn(proc.returncode, (0, 1), f'unexpected psp2pubcmd exit code {proc.returncode}:\n{combined}')
         self.assertIn('NP Comm ID = TEST00001_00.', combined)
         error_lines = [line.strip() for line in combined.splitlines() if '[Error]' in line]
-        if proc.returncode != 0:
+        if proc.returncode == 1:
             self.assertTrue(error_lines, f'psp2pubcmd failed without [Error] output (rc={proc.returncode}):\n{combined}')
         unexpected_errors = [line for line in error_lines if 'TROPCONF.SFM: Not signed.' not in line]
         self.assertEqual(unexpected_errors, [], f'psp2pubcmd reported unexpected errors:\n{combined}')
