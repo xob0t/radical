@@ -764,9 +764,10 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     // the original volume scissor. A sprite's culling bounds include artificial Z thickness, so use the
     // vertices that the plain sprite actually submits, with the same CPU flip.
     const Sprite* sp = sr.sprite;
-    if (!sp || sp->is_destroyed() || sr.draw_mode || sr.has_custom_bounds || sp->positions.size() < 3 ||
-        sp->positions.size() > static_cast<unsigned>(limit) ||
-        (limit == SpritePlaneLimit::QuadGrid && (sp->positions.size() != 4 || sp->indices.size() != 6)) ||
+    if (!sp || sp->is_destroyed() || sr.draw_mode || sr.has_custom_bounds) return false;
+    const Sprite::MeshView dm = sp->draw_mesh();
+    if (dm.vertex_count < 3 || dm.vertex_count > static_cast<unsigned>(limit) ||
+        (limit == SpritePlaneLimit::QuadGrid && (dm.vertex_count != 4 || dm.index_count != 6)) ||
         viewport.x < 0 || viewport.y < 0 ||
         viewport.width <= 0 || viewport.height <= 0 || target_w <= 0 || target_h <= 0 || target_w > 16384 || target_h > 16384 ||
         viewport.width > target_w - viewport.x || viewport.height > target_h - viewport.y)
@@ -786,7 +787,8 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     for (int i = 0; i < 2; i++)
         out.magnitude[i] = (1 + std::fabs(vp.at(i, 3))) / std::fabs(vp.at(i, i));
     float left = 1, right = -1, bottom = 1, top = -1;
-    for (Vector3 p : sp->positions) {
+    for (uint32_t vi = 0; vi < dm.vertex_count; ++vi) {
+        Vector3 p = dm.positions[vi];
         if (p.z != 0) return false;
         if (sr.flip_x) p.x = -p.x;
         if (sr.flip_y) p.y = -p.y;
