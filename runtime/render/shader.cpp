@@ -356,6 +356,7 @@ struct StageProgram::LazyTable {
     gfx::Stage stage = gfx::Stage::Vertex;
     std::string shader;
     int pass = 0;
+    bool pass_straight_alpha = false;
 
     mutable platform::Mutex lock;
     mutable std::deque<ProgramVariant> materialized;
@@ -605,9 +606,14 @@ gfx::ProgramLayout layout_of(const ProgramVariant& v) {
     return l;
 }
 
+bool pass_uses_straight_alpha(const PassState& st) {
+    // UnityEngine.Rendering.BlendMode.SrcAlpha == 5 (constant pass state, not a material property).
+    return st.src.prop < 0 && st.src.value == 5.0f;
+}
+
 void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                 const std::map<int, std::string>& names, const std::string& shader, int pass, const char* what,
-                const std::vector<std::string>& keyword_names, StageProgram& out) {
+                const std::vector<std::string>& keyword_names, bool pass_straight_alpha, StageProgram& out) {
     V tiers = prog["m_PlayerSubPrograms"];
     V param_tiers = prog["m_ParameterBlobIndices"];
     std::shared_ptr<StageCommonParams> common = parse_common(prog["m_CommonParameters"], names);
@@ -640,6 +646,7 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             def->stage = stage;
             def->shader = shader;
             def->pass = pass;
+            def->pass_straight_alpha = pass_straight_alpha;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
@@ -792,14 +799,14 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
             }
         }
         if (def->common) merge_common_params(*def->common, pv);
-        ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names};
+        ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names, def->pass_straight_alpha};
         gfx::ProgramLayout layout = layout_of(pv);
         const CgProgram* cg = find_cg_program(key);
         if (only_if_precompiled) {
             const bool precompiled =
                 cg && gfx::gxm::has_precompiled_entry(
                           key.stage, key.stage == gfx::Stage::Vertex ? cg->vertex : cg->fragment,
-                          cg_defines(key, layout));
+                          cg_defines(*cg, key, layout));
             // warm_variant also makes a variant no Cg program covers (it draws nothing, and nothing is compiled for
             // it): its first draw then doesn't read the shader's program blob either.
             if (!precompiled && !(g_warm_no_cg_too && !cg)) {
@@ -947,7 +954,7 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 if (def->common) merge_common_params(*def->common, pv);
                 apply_matrix_packing(dxbc, dxbc_size, pv);
                 sha256(dxbc, dxbc_size, pv.sha256);
-                ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names};
+                ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names, def->pass_straight_alpha};
                 const gfx::ProgramLayout layout = layout_of(pv);
                 pv.cg = find_cg_program(key);
                 pv.has_cg = pv.cg != nullptr;
@@ -1031,10 +1038,11 @@ void warm_extra_shader(const ShaderData& sd) {
                 : std::vector<std::string>{};
         if ((pair_cg != vs->cg || !vs_extra.empty()) &&
             !gfx::gxm::has_precompiled_entry(gfx::Stage::Vertex, pair_cg->vertex,
-                                             cg_defines(vs->key, vs->layout, vs_extra)))
+                                             cg_defines(*pair_cg, vs->key, vs->layout, vs_extra)))
             return;
         if (pair_cg != ps->cg &&
-            !gfx::gxm::has_precompiled_entry(gfx::Stage::Fragment, pair_cg->fragment, cg_defines(ps->key, ps->layout)))
+            !gfx::gxm::has_precompiled_entry(gfx::Stage::Fragment, pair_cg->fragment,
+                                             cg_defines(*pair_cg, ps->key, ps->layout)))
             return;
         pair_programs(*vs, *ps);
     };
@@ -1899,7 +1907,7 @@ std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& commo
 void init_stage_lazy(const StageLazyRaw& prog, const SubProgBinaryLayout& lay, bool big_endian, gfx::Stage stage,
                      const BlobRangeSource& src, const std::shared_ptr<const ShaderBlob>& blob,
                      const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
-                     StageProgram& out) {
+                     bool pass_straight_alpha, StageProgram& out) {
     if (!lay.valid || prog.player_subprograms.size == 0 || !src.read) return;
     auto tbl = std::make_shared<StageProgram::LazyTable>();
     tbl->raw_subprogs.resize(prog.player_subprograms.size);
@@ -1921,6 +1929,7 @@ void init_stage_lazy(const StageLazyRaw& prog, const SubProgBinaryLayout& lay, b
     tbl->stage = stage;
     tbl->shader = shader;
     tbl->pass = pass;
+    tbl->pass_straight_alpha = pass_straight_alpha;
     out.lazy = std::move(tbl);
 }
 
@@ -2009,10 +2018,11 @@ std::shared_ptr<ShaderData> build_shader_from_raw_lazy(const BlobRangeSource& sr
                 std::unordered_map<int32_t, std::string> names;
                 names.reserve(p.name_indices.size());
                 for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
+                const bool straight = pass_uses_straight_alpha(pass.state);
                 init_stage_lazy(p.prog_vertex, vs_lay, big_endian, gfx::Stage::Vertex, src, blob, names, data->name,
-                                int(pi), pass.vs);
+                                int(pi), straight, pass.vs);
                 init_stage_lazy(p.prog_fragment, ps_lay, big_endian, gfx::Stage::Fragment, src, blob, names, data->name,
-                                int(pi), pass.ps);
+                                int(pi), straight, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
@@ -2099,7 +2109,8 @@ std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& commo
 
 void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                     const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
-                    const char* what, const std::vector<std::string>& keyword_names, StageProgram& out) {
+                    const char* what, const std::vector<std::string>& keyword_names, bool pass_straight_alpha,
+                    StageProgram& out) {
     std::shared_ptr<StageCommonParams> common = parse_common_raw(prog.common, names);
     std::set<std::vector<uint16_t>> seen_keywords;
     for (size_t t = 0; t < prog.player_subprograms.size(); t++) {
@@ -2127,6 +2138,7 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
             def->stage = stage;
             def->shader = shader;
             def->pass = pass;
+            def->pass_straight_alpha = pass_straight_alpha;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
@@ -2222,10 +2234,11 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_sr
                 names.reserve(p.name_indices.size());
                 for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
                 std::string what = data->name + " pass " + std::to_string(pi);
+                const bool straight = pass_uses_straight_alpha(pass.state);
                 read_stage_raw(p.prog_vertex, gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
-                               data->keyword_names, pass.vs);
+                               data->keyword_names, straight, pass.vs);
                 read_stage_raw(p.prog_fragment, gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
-                               data->keyword_names, pass.ps);
+                               data->keyword_names, straight, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
@@ -2471,10 +2484,11 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
             for (size_t k = 0; k < ni.size(); k++) names[int(ni.at(k)["second"].i())] = ni.at(k)["first"].s();
             if (platform_index >= 0 && pass.type == 0) {
                 std::string what = data->name + " pass " + std::to_string(pi);
+                const bool straight = pass_uses_straight_alpha(pass.state);
                 read_stage(p["progVertex"], gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
-                           data->keyword_names, pass.vs);
+                           data->keyword_names, straight, pass.vs);
                 read_stage(p["progFragment"], gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
-                           data->keyword_names, pass.ps);
+                           data->keyword_names, straight, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
@@ -2588,7 +2602,7 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, b
         if (program)
             gfx::gpu_cost::set_fragment_key(
                 out.ps, gfx::gxm::cache_key(gfx::Stage::Fragment, program->fragment,
-                                            cg_defines(ps.key, ps.layout, ps_extra)));
+                                            cg_defines(*program, ps.key, ps.layout, ps_extra)));
         else
             gfx::gpu_cost::set_fragment_none(out.ps);
     }
@@ -2642,6 +2656,7 @@ void expand_lazy_variants(const ShaderData& s, const StageProgram& cp) {
             def->stage = tbl.stage;
             def->shader = tbl.shader;
             def->pass = tbl.pass;
+            def->pass_straight_alpha = tbl.pass_straight_alpha;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < s.keyword_names.size()) def->keyword_names.push_back(s.keyword_names[k]);
@@ -2820,6 +2835,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
             def->stage = tbl.stage;
             def->shader = tbl.shader;
             def->pass = tbl.pass;
+            def->pass_straight_alpha = tbl.pass_straight_alpha;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < s.keyword_names.size()) def->keyword_names.push_back(s.keyword_names[k]);

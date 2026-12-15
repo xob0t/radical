@@ -149,6 +149,7 @@ struct ProgramVariant {
         std::string shader;
         int pass = 0;
         std::vector<std::string> keyword_names;
+        bool pass_straight_alpha = false;
     };
     mutable std::shared_ptr<const Deferred> deferred;
     // Main-thread only (shader load, scene warm-up, rendering, and probes). True for synthetic test variants.
