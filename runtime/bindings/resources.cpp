@@ -723,8 +723,9 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_length_Injected(System.IntPtr)", float
     return c ? c->length : 0.0f;
 }
 
-// The other AudioClip properties (samples, channels, frequency, loadType, ambisonic) are in the
-// native AudioClip; this binary has no icalls for them.
+RADICAL_ICALL("UnityEngine.AudioClip::get_length()", float, audio_clip_get_length_direct, (Il2CppObject* self)) {
+    return audio_clip_get_length(managed::cached_ptr(self));
+}
 
 // --- SceneManager & Scene --------------------------------------------------------------------------
 

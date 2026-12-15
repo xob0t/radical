@@ -8,8 +8,10 @@
 // - Frame-driven runs (deterministic RADICAL_FIXED_DT null mixer and RADICAL_AUDIO=wav:...) stay 100% synchronous.
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +26,8 @@
 #include "audio/fsb5.h"
 #include "audio/mixer.h"
 #include "player/timing.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
 #include "test_env.h"
 
 namespace fs = std::filesystem;
@@ -169,6 +173,13 @@ struct LoaderBlocker {
     }
 };
 
+template <class F>
+F icall(const char* name) {
+    return reinterpret_cast<F>(icalls::registered_for_test(name));
+}
+
+using Load = bool (*)(Il2CppObject*);
+
 void run_realtime_mode() {
     TempDir tmp("realtime");
     const std::vector<uint8_t> bank = build_pcm16_fsb5(1, 48000);  // 1 s mono PCM16 @ 48 kHz
@@ -197,6 +208,27 @@ void run_realtime_mode() {
         if (o.clip_read && o.clip == watched_clip.load(std::memory_order_acquire))
             watched_reads.fetch_add(1, std::memory_order_relaxed);
     });
+
+    // LoadAudioData should submit background work even without a Play, and wait for foreground data.
+    if (auto load = icall<Load>("UnityEngine.AudioClip::LoadAudioData()")) {
+        const auto f = write_bank("explicit.resource");
+        LoaderBlocker blocker;
+        check(blocker.start(m), "block the loader during explicit loads");
+        std::unique_ptr<AudioClip> bg(make_clip("background", f, bank.size(), 0, false));
+        std::unique_ptr<AudioClip> fg(make_clip("foreground", f, bank.size(), 0, false));
+        bg->load_in_background = true;
+        intptr_t bg_ptr = reinterpret_cast<intptr_t>(bg.get()), fg_ptr = reinterpret_cast<intptr_t>(fg.get());
+        check(load(reinterpret_cast<Il2CppObject*>(&bg_ptr)), "background load accepted");
+        auto pending = audio::clip_audio(bg.get());
+        check(pending && !pending->ready(), "background load returns before the worker reads the data");
+        const bool loaded = load(reinterpret_cast<Il2CppObject*>(&fg_ptr));
+        auto foreground = audio::clip_audio(fg.get());
+        check(loaded && foreground && foreground->ready(), "foreground load finishes with the worker busy");
+        check(blocker.finish() && wait_until([&] { return pending && pending->ready(); }),
+              "the loader completes the background load without playback");
+    } else {
+        check(false, "LoadAudioData registered");
+    }
 
     // 1. Play() on a lazy RADICAL_AUDIO_PRELOAD=0 clip (KEEP_COMPRESSED=1): 0 main-thread reads,
     //    worker loads off main thread and playback starts cleanly.
@@ -422,6 +454,78 @@ void run_realtime_mode() {
     audio::shutdown();
 }
 
+void test_direct_playback(audio::Mixer* m, const fs::path& file, size_t size) {
+    using Obj = Il2CppObject*;
+    auto length = icall<float (*)(Obj)>("UnityEngine.AudioClip::get_length()");
+    auto load = icall<Load>("UnityEngine.AudioClip::LoadAudioData()");
+    auto get_clip = icall<Obj (*)(Obj)>("UnityEngine.AudioSource::get_clip()");
+    auto set_clip = icall<void (*)(Obj, Obj)>("UnityEngine.AudioSource::set_clip(UnityEngine.AudioClip)");
+    auto volume = icall<float (*)(Obj)>("UnityEngine.AudioSource::get_volume()");
+    auto set_volume = icall<void (*)(Obj, float)>("UnityEngine.AudioSource::set_volume(System.Single)");
+    auto priority = icall<int32_t (*)(Obj)>("UnityEngine.AudioSource::get_priority()");
+    auto set_priority = icall<void (*)(Obj, int32_t)>("UnityEngine.AudioSource::set_priority(System.Int32)");
+    auto pitch = icall<float (*)(Obj)>("UnityEngine.AudioSource::GetPitch(UnityEngine.AudioSource)");
+    auto set_pitch =
+        icall<void (*)(Obj, float)>("UnityEngine.AudioSource::SetPitch(UnityEngine.AudioSource,System.Single)");
+    auto loop = icall<bool (*)(Obj)>("UnityEngine.AudioSource::get_loop()");
+    auto set_loop = icall<void (*)(Obj, bool)>("UnityEngine.AudioSource::set_loop(System.Boolean)");
+    auto awake = icall<bool (*)(Obj)>("UnityEngine.AudioSource::get_playOnAwake()");
+    auto set_awake = icall<void (*)(Obj, bool)>("UnityEngine.AudioSource::set_playOnAwake(System.Boolean)");
+    auto play =
+        icall<void (*)(Obj, uint64_t)>("UnityEngine.AudioSource::PlayHelper(UnityEngine.AudioSource,System.UInt64)");
+    auto stop = icall<void (*)(Obj, bool)>("UnityEngine.AudioSource::Stop(System.Boolean)");
+    auto playing = icall<bool (*)(Obj)>("UnityEngine.AudioSource::get_isPlaying()");
+    if (!length || !load || !get_clip || !set_clip || !volume || !set_volume || !priority || !set_priority ||
+        !pitch || !set_pitch || !loop || !set_loop || !awake || !set_awake || !play || !stop || !playing) {
+        check(false, "direct audio icalls registered");
+        return;
+    }
+
+    // The wrapper cache uses m_CachedPtr at offset zero before managed::init.
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Obj, void** slot, void* value) { *slot = value; };
+    il2cpp::il2cpp_object_get_class = [](Obj) -> Il2CppClass* { return nullptr; };
+    intptr_t clip_ptr = 0, source_ptr = 0;
+    Obj clip = reinterpret_cast<Obj>(&clip_ptr), source = reinterpret_cast<Obj>(&source_ptr);
+    std::unique_ptr<AudioClip> c(make_clip("direct", file, size, 0, false, 24000));
+    audio::AudioSourceComponent s;
+    managed::bind_wrapper(c.get(), clip);
+    managed::bind_wrapper(&s, source);
+    set_clip(source, clip);
+    check(get_clip(source) == clip && length(clip) == 0.5f && !audio::clip_audio_read(c.get()),
+          "direct clip assignment, identity and length keep data lazy");
+    const auto reads = audio::clip_audio_reads();
+    check(load(clip) && load(clip) && audio::clip_audio_reads() == reads + 1, "explicit loads reuse the clip data");
+    AudioClip missing;
+    intptr_t missing_ptr = reinterpret_cast<intptr_t>(&missing);
+    check(!load(reinterpret_cast<Obj>(&missing_ptr)) && !load(nullptr), "missing and null clips fail to load");
+
+    set_awake(source, false);
+    set_volume(source, 0.5f);
+    set_priority(source, 300);
+    set_pitch(source, 2.0f);
+    set_loop(source, true);
+    check(!awake(source) && volume(source) == 0.5f && priority(source) == 256 && pitch(source) == 2 && loop(source),
+          "direct source controls share the native state and clamp priority");
+    check(!playing(source), "loading and assigning a clip leaves the source stopped");
+    play(source, 0);
+    check(playing(source), "queued Play counts as playing");
+    std::vector<float> block(size_t(m->config().block) * 2);
+    auto render = [&] { m->render(block.data(), m->config().block); };
+    for (int i = 0; i < m->rate() / m->config().block; ++i) render();
+    check(playing(source) && std::fabs(block.back() - 6000.0f / 32768.0f) < 0.002f,
+          "looping playback mixes the bank's PCM at the requested volume");
+    set_loop(source, false);
+    for (int i = 0; i < m->rate() / m->config().block; ++i) render();
+    check(!playing(source), "isPlaying clears at the clip end");
+    play(source, 0);
+    stop(source, true);
+    check(!playing(source), "Stop clears queued playback");
+    play(source, 0);
+    set_clip(source, nullptr);
+    check(!get_clip(source) && !playing(source), "clearing the clip stops playback and returns null");
+}
+
 void run_deterministic_mode() {
     TempDir tmp("deterministic");
     const std::vector<uint8_t> bank = build_pcm16_fsb5(1, 24000);
@@ -440,6 +544,7 @@ void run_deterministic_mode() {
           "deterministic: null mixer is frame-driven with no loader thread");
     if (!m) return;
 
+    test_direct_playback(m, f, bank.size());
     AudioClip* c = make_clip("det_lazy", f, bank.size(), 0, true, 24000);
     auto* s = new audio::AudioSourceComponent();
     (void)audio::take_frame();

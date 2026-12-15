@@ -7,6 +7,7 @@
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "audio/audio.h"
+#include "audio/clip.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
@@ -344,6 +345,132 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_generatorObject_Injected(System.IntP
     return managed::return_object(s ? s->clip : nullptr);
 }
 
+// Unity 2020 passes managed wrappers to instance calls and to the static pitch and playback helpers.
+// A direct object result is the managed wrapper itself (the injected generator getter returns a handle).
+RADICAL_ICALL("UnityEngine.AudioSource::get_clip()", Il2CppObject*, audio_source_get_clip_direct, (Il2CppObject* self)) {
+    audio::MainCall timed;
+    auto* s = source_of(managed::cached_ptr(self));
+    return managed::wrapper_of(s ? s->clip : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_clip(UnityEngine.AudioClip)", void, audio_source_set_clip_direct,
+              (Il2CppObject* self, Il2CppObject* clip)) {
+    audio_source_set_resource(managed::cached_ptr(self), managed::cached_ptr(clip));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_priority()", int32_t, audio_source_get_priority_direct,
+              (Il2CppObject* self)) {
+    audio::MainCall timed;
+    auto* s = source_of(managed::cached_ptr(self));
+    return s ? s->source.priority : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_priority(System.Int32)", void, audio_source_set_priority_direct,
+              (Il2CppObject* self, int32_t priority)) {
+    audio::MainCall timed;
+    auto* s = source_of(managed::cached_ptr(self));
+    if (!s) return;
+    s->source.priority = std::clamp<int32_t>(priority, 0, 256);
+    if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_volume()", float, audio_source_get_volume_direct, (Il2CppObject* self)) {
+    return audio_source_get_volume(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_volume(System.Single)", void, audio_source_set_volume_direct,
+              (Il2CppObject* self, float volume)) {
+    audio_source_set_volume(managed::cached_ptr(self), volume);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::GetPitch(UnityEngine.AudioSource)", float, audio_source_get_pitch_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_pitch(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::SetPitch(UnityEngine.AudioSource,System.Single)", void,
+              audio_source_set_pitch_direct, (Il2CppObject* self, float pitch)) {
+    audio_source_set_pitch(managed::cached_ptr(self), pitch);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_loop()", bool, audio_source_get_loop_direct, (Il2CppObject* self)) {
+    return audio_source_get_loop(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_loop(System.Boolean)", void, audio_source_set_loop_direct,
+              (Il2CppObject* self, bool loop)) {
+    audio_source_set_loop(managed::cached_ptr(self), loop);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake()", bool, audio_source_get_play_on_awake_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_play_on_awake(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake(System.Boolean)", void, audio_source_set_play_on_awake_direct,
+              (Il2CppObject* self, bool awake)) {
+    audio_source_set_play_on_awake(managed::cached_ptr(self), awake);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_spatialBlend()", float, audio_source_get_spatial_blend_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_spatial_blend(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_spatialBlend(System.Single)", void, audio_source_set_spatial_blend_direct,
+              (Il2CppObject* self, float blend)) {
+    audio_source_set_spatial_blend(managed::cached_ptr(self), blend);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper(UnityEngine.AudioSource,System.UInt64)", void,
+              audio_source_play_helper_direct, (Il2CppObject* self, uint64_t delay)) {
+    audio_source_play_helper(managed::cached_ptr(self), delay);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::Play(System.Double)", void, audio_source_play_direct,
+              (Il2CppObject* self, double delay)) {
+    audio_source_play(managed::cached_ptr(self), delay);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::Stop(System.Boolean)", void, audio_source_stop_direct,
+              (Il2CppObject* self, bool stop_one_shots)) {
+    audio_source_stop(managed::cached_ptr(self), stop_one_shots);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_isPlaying()", bool, audio_source_is_playing_direct, (Il2CppObject* self)) {
+    return audio_source_is_playing(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples()", int32_t, audio_source_get_time_samples_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_time_samples(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_timeSamples(System.Int32)", void, audio_source_set_time_samples_direct,
+              (Il2CppObject* self, int32_t samples)) {
+    audio_source_set_time_samples(managed::cached_ptr(self), samples);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_time(System.Single)", void, audio_source_set_time_direct,
+              (Il2CppObject* self, float seconds)) {
+    audio_source_set_time(managed::cached_ptr(self), seconds);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::SetScheduledStartTime(System.Double)", void,
+              audio_source_set_scheduled_start_time_direct, (Il2CppObject* self, double time)) {
+    audio_source_set_scheduled_start_time(managed::cached_ptr(self), time);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::SetScheduledEndTime(System.Double)", void,
+              audio_source_set_scheduled_end_time_direct, (Il2CppObject* self, double time)) {
+    audio_source_set_scheduled_end_time(managed::cached_ptr(self), time);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper(UnityEngine.AudioSource,UnityEngine.AudioClip,System.Single)",
+              void, audio_source_play_one_shot_direct, (Il2CppObject* self, Il2CppObject* clip, float volume_scale)) {
+    audio_source_play_one_shot(managed::cached_ptr(self), managed::cached_ptr(clip), volume_scale);
+}
+
 // The mixer's sample clock.
 RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings_get_dsp_time, ()) {
     audio::MainCall timed;
@@ -400,6 +527,34 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_frequency_Injected(System.IntPtr)", in
     audio::MainCall timed;
     auto* c = object_cast<AudioClip>(self);
     return c ? c->frequency : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_samples()", int32_t, audio_clip_get_samples_direct, (Il2CppObject* self)) {
+    return audio_clip_get_samples(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_channels()", int32_t, audio_clip_get_channels_direct, (Il2CppObject* self)) {
+    return audio_clip_get_channels(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_frequency()", int32_t, audio_clip_get_frequency_direct, (Il2CppObject* self)) {
+    return audio_clip_get_frequency(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData()", bool, audio_clip_load_data_direct, (Il2CppObject* self)) {
+    audio::MainCall timed;
+    auto* clip = object_cast<AudioClip>(managed::cached_ptr(self));
+    auto data = audio::clip_audio(clip);
+    if (!data || data->state() == audio::ClipAudio::State::Failed) return false;
+    if (data->ready()) return true;
+    // Explicit loads wait even for lazy clips unless the asset requests background loading.
+    if (clip->load_in_background) {
+        if (auto* m = audio::mixer()) {
+            m->load_clip(data, audio::Mixer::LoadPriority::Background);
+            return data->state() != audio::ClipAudio::State::Failed;
+        }
+    }
+    return data->read();
 }
 
 // static extern UnityEngine.AudioClip Radical.Audio.CreateFsb5Clip(string bankPath, int subsoundIndex, bool stream)
