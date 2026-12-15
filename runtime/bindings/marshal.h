@@ -98,4 +98,16 @@ inline Il2CppClass* string_class() {
     return k;
 }
 
+inline Il2CppArray* string_array(const std::vector<std::string>& v) {
+    Il2CppClass* k = string_class();
+    if (!k) return nullptr;
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(k, v.size());
+    if (!arr) return nullptr;
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < v.size(); i++)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i],
+                           reinterpret_cast<Il2CppObject*>(il2cpp::il2cpp_string_new_len(v[i].data(), uint32_t(v[i].size()))));
+    return arr;
+}
+
 }  // namespace radical::bindings

@@ -54,16 +54,7 @@ ManagedCharacterInfo to_managed(const Font::CharacterRect& r, int size, int styl
     return m;
 }
 
-Il2CppArray* string_array(const std::vector<std::string>& v) {
-    Il2CppClass* k = bindings::string_class();
-    if (!k) return nullptr;
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(k, v.size());
-    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    for (size_t i = 0; i < v.size(); i++)
-        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i],
-                           reinterpret_cast<Il2CppObject*>(il2cpp::il2cpp_string_new_len(v[i].data(), uint32_t(v[i].size()))));
-    return arr;
-}
+using bindings::string_array;
 
 std::vector<std::string> strings_of(Il2CppArray* arr) {
     std::vector<std::string> out;

@@ -30,6 +30,7 @@
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
 #include "test_seams.h"
 
 namespace {
@@ -79,6 +80,9 @@ void install_fake_runtime() {
     il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) -> const char* { return "Game"; };
     il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
     il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* { return real(fake(k)->parent); };
+    il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass*, const char*, int) -> const MethodInfo* {
+        return nullptr;  // No constructor in the fake classes.
+    };
     il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
         const uintptr_t i = reinterpret_cast<uintptr_t>(*iter);
         if (i >= fake(k)->methods.size()) return nullptr;
@@ -187,8 +191,29 @@ int main() {
     auto set_blocks = icall<SetBool>("UnityEngine.CanvasGroup::set_blocksRaycasts_Injected(System.IntPtr,System.Boolean)");
     auto set_ignore = icall<SetBool>("UnityEngine.CanvasGroup::set_ignoreParentGroups_Injected(System.IntPtr,System.Boolean)");
     auto set_enabled = icall<SetBool>("UnityEngine.Behaviour::set_enabled_Injected(System.IntPtr,System.Boolean)");
+    using DirectObject = Il2CppObject* (*)(Il2CppObject*);
+    auto owner = icall<DirectObject>("UnityEngine.Component::get_gameObject()");
+    auto transform = icall<DirectObject>("UnityEngine.GameObject::get_transform()");
+    auto enabled = icall<bool (*)(Il2CppObject*)>("UnityEngine.Behaviour::get_isActiveAndEnabled()");
+    auto direct_enable = icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Behaviour::set_enabled(System.Boolean)");
     if (g_failures) return 1;
     auto ptr = [](Object* o) { return reinterpret_cast<intptr_t>(o); };
+
+    // Unity 2020 passes the wrapper directly and expects wrapper identity on return.
+    {
+        Node n = node("direct", nullptr);
+        n.go->managed_class.store(real(&g_plain));
+        n.t->managed_class.store(real(&g_plain));
+        auto* script = managed::wrapper_of(n.mb);
+        auto* go = managed::wrapper_of(n.go);
+        expect(go && owner(script) == go, "direct Component.gameObject returns the existing wrapper");
+        expect(transform(go) == managed::wrapper_of(n.t), "direct GameObject.transform returns the transform wrapper");
+        direct_enable(script, false);
+        expect(!n.mb->enabled && !enabled(script), "direct set_enabled changes the native component");
+        set_enabled(ptr(n.mb), true);
+        expect(enabled(script), "direct and injected accessors see the same behaviour state");
+        reset();
+    }
 
     // 1. OnTransformParentChanged on SetParent.
     {
