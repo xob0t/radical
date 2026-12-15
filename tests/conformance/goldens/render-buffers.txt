@@ -1,0 +1,7 @@
+BEGIN render-buffers default
+clear before=0 color=1 depth=1 active=1
+clear before=0 color=1 depth=1 active=1
+screen 1
+pixel 255 0 0
+pixel 0 255 0
+END

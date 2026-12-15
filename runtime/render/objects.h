@@ -212,6 +212,8 @@ public:
     // RenderTexture.Release(): IsCreated is false from then on, and the device textures go at the frame's end (a
     // draw queued earlier in the frame may still read them), unless Create() or a use brings it back first.
     bool released = false;
+    // Opaque RenderBuffer pair issued for this allocation (or temporary pool checkout).
+    uintptr_t buffer_token = 0;
 
     bool created() const { return color || depth; }
     bool is_created() const { return created() && !released; }  // RenderTexture.IsCreated
