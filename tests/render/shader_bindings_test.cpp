@@ -1,7 +1,7 @@
 // Direct Unity 2020 icalls use managed wrappers. The fake runtime keeps m_CachedPtr at offset zero.
 #include <cstdio>
 #include <cstdlib>
-#include <string>
+#include <vector>
 
 #include "render/renderer.h"
 #include "scripting/icalls.h"
@@ -34,7 +34,7 @@ Obj wrapper(Object* native = nullptr) {
     return o;
 }
 
-using Text = std::basic_string<Il2CppChar>;
+using Text = std::vector<Il2CppChar>;
 Il2CppString* text(Text& value) { return reinterpret_cast<Il2CppString*>(&value); }
 }  // namespace
 
@@ -61,6 +61,15 @@ int main() {
     shader->name = "Hidden/BlitCopy";
     shader->data = std::make_shared<ShaderData>();
     Obj s = wrapper(shader);
+    Text shader_name(shader->name.c_str(), shader->name.c_str() + shader->name.size());
+    auto find = icall<Obj (*)(Il2CppString*)>("UnityEngine.ResourcesAPIInternal::FindShaderByName(System.String)");
+    auto builtin = icall<Obj (*)(Il2CppString*)>("UnityEngine.Shader::FindBuiltin(System.String)");
+    expect(find(text(shader_name)) == s && builtin(text(shader_name)) == s, "both lookups return the bound shader");
+    auto enabled = icall<bool (*)(Il2CppString*)>("UnityEngine.Shader::IsKeywordEnabled(System.String)");
+    icall<void (*)(Il2CppString*)>("UnityEngine.Shader::EnableKeyword(System.String)")(text(gain));
+    expect(enabled(text(gain)), "enable global shader keyword");
+    icall<void (*)(Il2CppString*)>("UnityEngine.Shader::DisableKeyword(System.String)")(text(gain));
+    expect(!enabled(text(gain)), "disable global shader keyword");
     auto supported = icall<bool (*)(Obj)>("UnityEngine.Shader::get_isSupported()");
     expect(!supported(s) && !supported(nullptr), "missing stages are unsupported");
     auto& pass = shader->data->subshaders.emplace_back().passes.emplace_back();
@@ -71,12 +80,15 @@ int main() {
     prop.name = "_Gain";
     prop.prop = g;
     prop.type = 2;
+    prop.flags = 1;
     prop.def[0] = 0.25f;
     shader->data->build_property_index();
     auto index = icall<int32_t (*)(Obj, Il2CppString*)>("UnityEngine.Shader::FindPropertyIndex(System.String)");
     auto name = icall<Il2CppString* (*)(Obj, int32_t)>("UnityEngine.Shader::GetPropertyName(UnityEngine.Shader,System.Int32)");
     auto name_id = icall<int32_t (*)(Obj, int32_t)>("UnityEngine.Shader::GetPropertyNameId(UnityEngine.Shader,System.Int32)");
-    expect(index(s, text(gain)) == 0 && index(s, text(tex)) == -1 && name_id(s, 0) == g && id(name(s, 0)) == g,
+    auto count = icall<int32_t (*)(Obj)>("UnityEngine.Shader::GetPropertyCount()");
+    expect(count(s) == 1 && index(s, text(gain)) == 0 && index(s, text(tex)) == -1 && name_id(s, 0) == g &&
+               id(name(s, 0)) == g && name_id(s, -1) == -1 && !name(s, 1),
            "shader property names, indices and IDs agree");
 
     Obj m = wrapper(), src = wrapper(new Texture2D());
@@ -87,12 +99,21 @@ int main() {
     auto set_global = icall<void (*)(int32_t, Obj)>("UnityEngine.Shader::SetGlobalTextureImpl(System.Int32,UnityEngine.Texture)");
     auto get_global = icall<Obj (*)(int32_t)>("UnityEngine.Shader::GetGlobalTextureImpl(System.Int32)");
     expect(get_shader(m) == s && get_float(m, g) == 0.25f, "constructor binds the wrapper and applies defaults");
+    auto has = icall<bool (*)(Obj, int32_t)>("UnityEngine.Material::HasProperty(System.Int32)");
+    auto first = icall<int32_t (*)(Obj, int32_t)>(
+        "UnityEngine.Material::GetFirstPropertyNameIdByAttribute(UnityEngine.Rendering.ShaderPropertyFlags)");
+    expect(has(m, g) && !has(m, t) && first(m, 1) == g && first(m, 2) == -1, "material consults the shader's properties");
     icall<void (*)(Obj, int32_t, float)>("UnityEngine.Material::SetFloatImpl(System.Int32,System.Single)")(m, g, 2.5f);
     icall<void (*)(Obj, int32_t, Obj)>("UnityEngine.Material::SetTextureImpl(System.Int32,UnityEngine.Texture)")(m, t, src);
     set_global(t, src);
     expect(get_global(t) == src && get_tex(m, t) == src && get_float(m, g) == 2.5f, "wrapper identity and float value");
     set_global(t, nullptr);
     expect(!get_global(t) && get_tex(m, t) == src, "clearing a global leaves the material alone");
+    Obj copy = wrapper();
+    icall<void (*)(Obj, Obj)>("UnityEngine.Material::CreateWithMaterial(UnityEngine.Material,UnityEngine.Material)")(copy, m);
+    expect(get_shader(copy) == s && get_tex(copy, t) == src && get_float(copy, g) == 2.5f, "copy constructor keeps values");
+    icall<void (*)(Obj, Obj)>("UnityEngine.Material::set_shader(UnityEngine.Shader)")(copy, nullptr);
+    expect(!get_shader(copy) && get_shader(m) == s, "a copy has independent shader state");
 
     if (device()) {
         auto* rt = new RenderTexture();
