@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 # RADICAL_AOT_BACKEND names the backend for scripts that still pass it; dn2cpp is the only one.
 set(RADICAL_AOT_BACKEND "dn2cpp" CACHE STRING "AOT runtime backend (dn2cpp only)")
-set(RADICAL_VITA_HEAP_MB "192" CACHE STRING "newlib heap of the game VPK, MiB (runtime and engine malloc)")
+set(RADICAL_VITA_HEAP_MB "192" CACHE STRING "soft C heap budget for speculative work, MiB")
 option(RADICAL_VITA_EXTENDED_MEMORY "ask for the extended user memory mode in the SFO (ATTRIBUTE2=12)" ON)
 # TEST-ONLY controls in run.txt (the call harness, CDRAM ballast and cap; hosts/vita/game_main.cpp): OFF for every VPK a
 # player gets, ON only through tools/recovered/build.py --vita-test-controls.
@@ -136,7 +136,7 @@ endif()
 set(_AOT_LIBS radical_game_code dn2cpp_vita_runtime dn2cpp_vita_gc)
 set(_AOT_LINK_OPTIONS ${RADICAL_DN2CPP_LINK_OPTIONS})
 set(_AOT_SYSTEM_LIBS ${RADICAL_DN2CPP_SYSTEM_LIBS})
-add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp)
+add_executable(radical_vita_game hosts/vita/game_main.cpp hosts/vita/il2cpp_static.cpp hosts/vita/heap.cpp)
 target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_HEAP_MB=${RADICAL_VITA_HEAP_MB})
 if(RADICAL_VITA_TEST_CONTROLS)
   target_compile_definitions(radical_vita_game PRIVATE RADICAL_VITA_TEST_CONTROLS=1)
@@ -153,7 +153,7 @@ if(RADICAL_VITA_LTO)
   target_link_options(radical_vita_game PRIVATE -flto=auto)
 endif()
 target_link_libraries(radical_vita_game PRIVATE
-  radical_runtime
+  radical_runtime radical_tlsf
   -Wl,--start-group ${_AOT_LIBS} -Wl,--end-group
   SceGxm_stub SceDisplay_stub SceCtrl_stub SceTouch_stub SceAudio_stub SceShaccCg_stub SceSysmodule_stub
   SceAppUtil_stub SceAppMgr_stub ScePower_stub SceCommonDialog_stub SceNpTrophy_stub_weak SceNpManager_stub_weak
@@ -210,7 +210,7 @@ add_custom_command(
   VERBATIM
 )
 
-set(_VPK_PACK_ARGS -a "${_G}/radical-game.txt=radical-game.txt")
+set(_VPK_PACK_ARGS -a "${tlsf_SOURCE_DIR}/tlsf.h=tlsf-license.txt" -a "${_G}/radical-game.txt=radical-game.txt")
 set(_VPK_RESOURCES "${_G}/radical-game.txt")
 
 if(EXISTS "${_G}/cg")

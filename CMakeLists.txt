@@ -221,6 +221,17 @@ if(VITA)
   set(RADICAL_VITA_GAME "" CACHE PATH "a game package (cpp/, il2cpp_data/, game.txt) to build into a VPK")
 endif()
 
+if(NOT VITA OR RADICAL_VITA_GAME)
+  include(FetchContent)
+  radical_fetch_declare(tlsf
+    GIT_REPOSITORY https://github.com/mattconte/tlsf.git
+    GIT_TAG 0f69696bfa0b38b4fcb944110e8529dabf66c1cd)
+  FetchContent_MakeAvailable(tlsf)
+  add_library(radical_tlsf STATIC ${tlsf_SOURCE_DIR}/tlsf.c)
+  target_include_directories(radical_tlsf PUBLIC ${tlsf_SOURCE_DIR})
+  target_compile_definitions(radical_tlsf PUBLIC TLSF_USED_SIZE_SUPPORT=1)
+endif()
+
 # The serialized-file loader and its dump tool. Kept in its own file so it can grow on its own.
 include(runtime/serialize/serialize.cmake OPTIONAL)
 
@@ -448,6 +459,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   # Other threads' log messages, queued for the main thread to deliver: under load, with handlers changing.
   radical_add_test(worker_log_queue SOURCES tests/scripting/worker_log_queue_test.cpp)
   # The pure-C pieces of dn2cpp's PS Vita GC platform layer (runtime/dn2cpp/gc): stop-the-world flag and heap arena.
+  radical_add_test(vita_heap SOURCES tests/core/vita_heap_test.cpp LIBS radical_tlsf INCLUDES hosts/vita)
   radical_add_test(vita_gc SOURCES tests/dn2cpp/vita_gc_test.cpp)
   # The missed-barrier check (runtime/dn2cpp/gc/barrier_verify.inc) on upstream bdwgc, built as PC dn2cpp builds
   # build it (runtime/dn2cpp/dn2cpp_gc_pc.c). Needs a dn2cpp checkout for bdwgc (work/dn2cpp by default).

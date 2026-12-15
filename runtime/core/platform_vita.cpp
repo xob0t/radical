@@ -62,7 +62,7 @@ void wait_for_events(int ms) {
 }
 
 ProcessMemory process_memory() {
-    // The C heap: what newlib took from its heap block so far, and what is allocated in it.
+    // The C heap: the blocks held by the allocator, and what is allocated in it.
     // Device memory (CDRAM, the GXM heaps) is counted by the GXM backend.
     ProcessMemory m;
     struct mallinfo mi = mallinfo();
@@ -73,19 +73,15 @@ ProcessMemory process_memory() {
 
 std::string process_memory_error() { return std::string(); }
 
-}  // namespace radical::platform
-
-// newlib's: the C heap's size (a host sets it; weak, so a link without one keeps newlib's default and reads -1
-// here), and the figures malloc keeps without its lock (mallocr.c): `arena` is what it has taken so far.
+// Only the game host replaces newlib's allocator. The standalone probe host retains its fixed heap.
+extern "C" size_t radical_vita_heap_headroom() __attribute__((weak));
 extern "C" unsigned int _newlib_heap_size_user __attribute__((weak));
-extern "C" struct mallinfo __malloc_current_mallinfo;
-
-namespace radical::platform {
 
 int64_t c_heap_free_bytes() {
+    if (radical_vita_heap_headroom) return radical_vita_heap_headroom();
     if (&_newlib_heap_size_user == nullptr) return -1;
-    const int64_t size = int64_t(_newlib_heap_size_user);
-    const int64_t taken = int64_t(__malloc_current_mallinfo.arena);
+    const int64_t size = _newlib_heap_size_user;
+    const int64_t taken = mallinfo().arena;
     return size > taken ? size - taken : 0;
 }
 
