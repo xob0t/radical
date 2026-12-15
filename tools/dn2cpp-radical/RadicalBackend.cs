@@ -2120,8 +2120,9 @@ internal sealed class RadicalBackend : IEmitBackend
         var callArgs = new List<string>();
         if (!m.IsStatic)
         {
-            string declCpp = CppTypes.Of(TypeDesc.MakeClass(m.DeclaringClass));
-            string thisCpp = m.DeclaringClass.IsValueType ? (declCpp + "*") : declCpp;
+            // Match the body's signature. An ordinary parameter can use an erased pointer
+            // even when the instance method takes the managed layout (e.g. System.Exception).
+            string thisCpp = MethodCompiler.ReceiverCppType(m.DeclaringClass);
             if (m.DeclaringClass.IsValueType)
                 callArgs.Add($"reinterpret_cast<{thisCpp}>(reinterpret_cast<uint8_t*>(_self) + sizeof(Dn2CppObject))");
             else
