@@ -145,6 +145,7 @@ struct ProgramVariant {
         std::shared_ptr<const StageCommonParams> common;
         int32_t blob_index = -1;
         int32_t param_blob_index = -1;
+        bool inline_params = false;  // Unity 2020: parameters follow the code in the same entry
         gfx::Stage stage = gfx::Stage::Vertex;
         std::string shader;
         int pass = 0;

@@ -404,10 +404,32 @@ bool read_blob(V root, int platform_index, ShaderBlob& out) {
     return out.ensure_entries();
 }
 
-// The parameter entry of a variant (Unity 2021.2+): constant buffers and bindings.
-void read_params(const uint8_t* p, size_t n, ProgramVariant& v) {
+// A Unity 2020 subprogram has separate global and local keyword lists. Later entries have one.
+int32_t read_code_size(Reader& r, bool inline_params) {
+    for (int k = 0; k < 6; k++) r.i32();  // version, program type and statistics
+    for (int list = 0; list < (inline_params ? 2 : 1); list++) {
+        int32_t kws = r.i32();
+        for (int32_t k = 0; k < kws && r.ok; k++) r.str();
+    }
+    return r.i32();
+}
+
+// In 2020 the constant buffers and bindings follow the code and vertex channel map.
+// 2021.2+ stores them in a separate versioned entry.
+void read_params(const uint8_t* p, size_t n, ProgramVariant& v, bool inline_params = false) {
     Reader r{p, n};
-    r.i32();  // blob version
+    if (inline_params) {
+        int32_t size = read_code_size(r, true);
+        if (!r.ok || size <= 0 || size_t(size) > n - r.pos) return;
+        r.pos += size_t(size);
+        r.align();
+        r.i32();  // source channel mask
+        int32_t channels = r.i32();
+        if (!r.ok || channels < 0 || size_t(channels) > (n - r.pos) / 8) return;
+        r.pos += size_t(channels) * 8;
+    } else {
+        r.i32();  // blob version
+    }
     int32_t cb_count = r.i32();
     for (int32_t c = 0; c < cb_count && r.ok; c++) {
         CBLayout cb;
@@ -611,15 +633,34 @@ bool pass_uses_straight_alpha(const PassState& st) {
     return st.src.prop < 0 && st.src.value == 5.0f;
 }
 
+// In 2020 the keyword indices refer to this pass's name table, not a shader-wide list.
+void read_pass_keywords(V indices, bool local, const std::map<int, std::string>& names, ShaderData& data,
+                        std::vector<uint16_t>& keywords) {
+    for (size_t i = 0; i < indices.size(); i++) {
+        auto name = names.find(int(indices.at(i).i()));
+        if (name == names.end()) continue;
+        auto& keys = data.keyword_names;
+        size_t id = std::find(keys.begin(), keys.end(), name->second) - keys.begin();
+        if (id > UINT16_MAX) continue;
+        if (id == keys.size()) {
+            keys.push_back(name->second);
+            data.keyword_flags.push_back(local ? 1 : 0);
+        }
+        keywords.push_back(uint16_t(id));
+    }
+}
+
 void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                 const std::map<int, std::string>& names, const std::string& shader, int pass, const char* what,
-                const std::vector<std::string>& keyword_names, bool pass_straight_alpha, StageProgram& out) {
+                ShaderData& data, bool pass_straight_alpha, StageProgram& out) {
     V tiers = prog["m_PlayerSubPrograms"];
+    V flat = prog["m_SubPrograms"];
+    const bool inline_params = !tiers && flat.size() && flat.at(0)["m_GlobalKeywordIndices"];
     V param_tiers = prog["m_ParameterBlobIndices"];
     std::shared_ptr<StageCommonParams> common = parse_common(prog["m_CommonParameters"], names);
     std::set<std::vector<uint16_t>> seen_keywords;
-    for (size_t t = 0; t < tiers.size(); t++) {
-        V list = tiers.at(t);
+    for (size_t t = 0; t < (inline_params ? 1 : tiers.size()); t++) {
+        V list = inline_params ? flat : tiers.at(t);
         V params = param_tiers.at(t);
         for (size_t i = 0; i < list.size(); i++) {
             V sp = list.at(i);
@@ -627,9 +668,14 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             if (!is_d3d11_type(type, stage)) continue;
             ProgramVariant pv;
             pv.gpu_program_type = type;
-            V kw = sp["m_KeywordIndices"];
-            pv.keywords.reserve(kw.size());
-            for (size_t k = 0; k < kw.size(); k++) pv.keywords.push_back(uint16_t(kw.at(k).i()));
+            if (inline_params) {
+                read_pass_keywords(sp["m_GlobalKeywordIndices"], false, names, data, pv.keywords);
+                read_pass_keywords(sp["m_LocalKeywordIndices"], true, names, data, pv.keywords);
+            } else {
+                V kw = sp["m_KeywordIndices"];
+                pv.keywords.reserve(kw.size());
+                for (size_t k = 0; k < kw.size(); k++) pv.keywords.push_back(uint16_t(kw.at(k).i()));
+            }
             std::sort(pv.keywords.begin(), pv.keywords.end());
             // The same keyword set can appear once per tier; keep the first.
             if (!seen_keywords.insert(pv.keywords).second) continue;
@@ -642,6 +688,7 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             def->blob = blob;
             def->common = common;
             def->blob_index = blob_idx;
+            def->inline_params = inline_params;
             def->param_blob_index = params.size() > i ? int32_t(params.at(i).i()) : -1;
             def->stage = stage;
             def->shader = shader;
@@ -649,7 +696,7 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             def->pass_straight_alpha = pass_straight_alpha;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
-                if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
+                if (k < data.keyword_names.size()) def->keyword_names.push_back(data.keyword_names[k]);
             pv.deferred = std::move(def);
             pv.materialized = false;
             out.variants.push_back(std::move(pv));
@@ -787,15 +834,16 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
         size_t pn = 0;
         int param_seg = -1;
         const std::vector<uint8_t>* param_buf = nullptr;
-        if (def->param_blob_index >= 0) {
-            if (def->blob->entry(size_t(def->param_blob_index), keep_cache, param_scratch, pp, pn, param_seg,
+        const int param_index = def->inline_params ? def->blob_index : def->param_blob_index;
+        if (param_index >= 0) {
+            if (def->blob->entry(size_t(param_index), keep_cache, param_scratch, pp, pn, param_seg,
                                  param_buf, /*partial=*/true)) {
                 if (keep_cache && g_warmup_peak_cache)
                     *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
-                read_params(pp, pn, pv);
+                read_params(pp, pn, pv, def->inline_params);
             } else {
                 RWARN("shader", "%s pass %d: parameter blob entry %d out of range or failed to decompress",
-                      def->shader.c_str(), def->pass, def->param_blob_index);
+                      def->shader.c_str(), def->pass, param_index);
             }
         }
         if (def->common) merge_common_params(*def->common, pv);
@@ -845,10 +893,7 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                       def->shader.c_str(), def->pass, def->blob_index);
             } else {
                 Reader r{p, n};
-                for (int k = 0; k < 6; k++) r.i32();
-                int32_t kws = r.i32();
-                for (int32_t k = 0; k < kws && r.ok; k++) r.str();
-                int32_t code_size = r.i32();
+                int32_t code_size = read_code_size(r, def->inline_params);
                 if (!r.ok || code_size <= 0 || r.pos + size_t(code_size) > n) {
                     RWARN("shader", "%s pass %d: bad subprogram entry %d", def->shader.c_str(), def->pass,
                           def->blob_index);
@@ -904,12 +949,8 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
     } else {
         if (keep_cache && g_warmup_peak_cache)
             *g_warmup_peak_cache = std::max(*g_warmup_peak_cache, def->blob->cached_data.capacity());
-        // Entry: version, program type, 4 stats, temp registers, keywords, then the code.
         Reader r{p, n};
-        for (int k = 0; k < 6; k++) r.i32();
-        int32_t kws = r.i32();
-        for (int32_t k = 0; k < kws && r.ok; k++) r.str();
-        int32_t code_size = r.i32();
+        int32_t code_size = read_code_size(r, def->inline_params);
         if (!r.ok || code_size <= 0 || r.pos + size_t(code_size) > n) {
             RWARN("shader", "%s pass %d: bad subprogram entry %d", def->shader.c_str(), def->pass, def->blob_index);
         } else {
@@ -927,7 +968,9 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 uint32_t dxbc_size = 0;
                 std::memcpy(&dxbc_size, dxbc + 24, 4);
                 if (dxbc + dxbc_size > code + code_size) dxbc_size = uint32_t(code + code_size - dxbc);
-                if (def->param_blob_index >= 0) {
+                if (def->inline_params) {
+                    read_params(p, n, pv, true);
+                } else if (def->param_blob_index >= 0) {
                     const uint8_t* pp = nullptr;
                     size_t pn = 0;
                     const int param_seg = def->blob->entry_segment(size_t(def->param_blob_index));
@@ -2486,9 +2529,9 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
                 std::string what = data->name + " pass " + std::to_string(pi);
                 const bool straight = pass_uses_straight_alpha(pass.state);
                 read_stage(p["progVertex"], gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
-                           data->keyword_names, straight, pass.vs);
+                           *data, straight, pass.vs);
                 read_stage(p["progFragment"], gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
-                           data->keyword_names, straight, pass.ps);
+                           *data, straight, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
