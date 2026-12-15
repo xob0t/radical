@@ -658,19 +658,32 @@ def pack_vpk_livearea(vpk_path: Path, livearea_dir: Path, out_vpk: Path | None =
 
     livearea_files = collect_livearea_dir(livearea_dir)
     validated_paths = validate_livearea(livearea_files)
+    override_lower = {p.lower() for p in validated_paths}
+    has_override_template = 'sce_sys/livearea/contents/template.xml' in override_lower
 
     dst_vpk.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_vpk.parent / f'.{dst_vpk.name}.tmp-{secrets.token_hex(6)}'
     digests = {}
     try:
         with zipfile.ZipFile(src_vpk, 'r') as src_zf, zipfile.ZipFile(tmp_path, 'w') as dst_zf:
+            src_infos = src_zf.infolist()
+            src_has_template = any(
+                not i.is_dir() and i.filename.lower() == 'sce_sys/livearea/contents/template.xml'
+                for i in src_infos
+            )
+            preserve_existing_livearea = not has_override_template and src_has_template
+
             seen_names = set()
-            for info in src_zf.infolist():
+            for info in src_infos:
                 if info.filename in seen_names:
                     raise ValueError(f'{src_vpk}: duplicate archive member {info.filename!r}')
                 seen_names.add(info.filename)
+                low = info.filename.rstrip('/').lower()
                 if _is_livearea_vpk_entry(info.filename):
-                    continue
+                    if not preserve_existing_livearea:
+                        continue
+                    if low in override_lower:
+                        continue
                 new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
                 new_info.compress_type = info.compress_type
                 new_info.comment = info.comment

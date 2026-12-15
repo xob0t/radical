@@ -1660,7 +1660,7 @@ class DeployAndIntegrity(Quick):
         with contextlib.redirect_stdout(buf0):
             res0 = run.deploy_vpk(c0, v_bare, meta_bare, mode="full")
         self.assertEqual(run.verify_livearea_appmeta(c0, meta_bare), {
-            "present": False, "ok": True, "missing": [], "mismatched": [],
+            "present": False, "ok": True, "missing": [], "mismatched": [], "poisoned_upgrade": False,
         })
         self.assertNotIn("livearea", res0)
         self.assertNotIn("WARNING", buf0.getvalue())
@@ -1678,6 +1678,7 @@ class DeployAndIntegrity(Quick):
             res_p = run.deploy_vpk(c_poison, v_la, meta_la, mode="full")
         self.assertEqual(res_p["method"], "full")
         self.assertFalse(res_p["livearea"]["ok"])
+        self.assertTrue(res_p["livearea"]["poisoned_upgrade"])
         self.assertEqual(res_p["livearea"]["missing"], [
             "livearea/contents/bg0.png",
             "livearea/contents/startup.png",
@@ -1695,7 +1696,36 @@ class DeployAndIntegrity(Quick):
         self.assertEqual(res_auto["method"], "up-to-date")
         self.assertEqual(len(c_poison.installed), 1)
         self.assertFalse(res_auto["livearea"]["ok"])
+        self.assertTrue(res_auto["livearea"]["poisoned_upgrade"])
         self.assertIn("WARNING: LiveArea metadata in ur0:appmeta/DEMO00001/ is incomplete", buf_auto.getvalue())
+
+        # Absent ur0:appmeta/<TID>/ directory -> generic warning only (must NOT recommend deleting the bubble).
+        c_absent = SizedFakeConsole()
+        buf_absent = io.StringIO()
+        with contextlib.redirect_stdout(buf_absent):
+            res_absent = run.deploy_vpk(c_absent, v_la, meta_la, mode="full")
+        self.assertFalse(res_absent["livearea"]["ok"])
+        self.assertFalse(res_absent["livearea"]["poisoned_upgrade"])
+        self.assertIn("WARNING: LiveArea metadata in ur0:appmeta/DEMO00001/ does not match VPK", buf_absent.getvalue())
+        self.assertNotIn("Delete the DEMO00001 bubble", buf_absent.getvalue())
+
+        # Icon-only size mismatch after full install -> generic warning only (no bubble-deletion advice).
+        class IconMismatchFakeConsole(SizedFakeConsole):
+            def install(self, vpk):
+                reply = super().install(vpk)
+                for k, v in la_extra.items():
+                    self.files["ur0:appmeta/DEMO00001/" + k[len("sce_sys/"):]] = v
+                self.files["ur0:appmeta/DEMO00001/icon0.png"] = b"BAD"
+                return reply
+
+        c_icon_mm = IconMismatchFakeConsole()
+        buf_mm = io.StringIO()
+        with contextlib.redirect_stdout(buf_mm):
+            res_mm = run.deploy_vpk(c_icon_mm, v_la, meta_la, mode="full")
+        self.assertFalse(res_mm["livearea"]["ok"])
+        self.assertFalse(res_mm["livearea"]["poisoned_upgrade"])
+        self.assertIn("WARNING: LiveArea metadata in ur0:appmeta/DEMO00001/ does not match VPK", buf_mm.getvalue())
+        self.assertNotIn("Delete the DEMO00001 bubble", buf_mm.getvalue())
 
         # Healthy promotion: all LiveArea files promoted into ur0:appmeta/<TID>/ with matching sizes.
         class HealthyFakeConsole(SizedFakeConsole):
@@ -1710,6 +1740,7 @@ class DeployAndIntegrity(Quick):
         with contextlib.redirect_stdout(buf_ok):
             res_ok = run.deploy_vpk(c_ok, v_la, meta_la, mode="full")
         self.assertTrue(res_ok["livearea"]["ok"])
+        self.assertFalse(res_ok["livearea"]["poisoned_upgrade"])
         self.assertEqual(res_ok["livearea"]["missing"], [])
         self.assertEqual(res_ok["livearea"]["mismatched"], [])
         self.assertNotIn("WARNING", buf_ok.getvalue())

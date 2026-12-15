@@ -754,6 +754,53 @@ class WebBuilderEngineTests(unittest.TestCase):
         self.assertEqual(list(out_base.rglob('*.png')), [])
         self.assertFalse((out_base / 'sce_sys').exists())
 
+    def test_pack_vpk_livearea_icon_only_preserves_existing_livearea_template(self):
+        blobs = self._make_valid_livearea_blobs()
+        vpk_path = self.tmp / 'with-default-la.vpk'
+        with zipfile.ZipFile(vpk_path, 'w') as zf:
+            zf.writestr('eboot.bin', b'ELF-EBOOT')
+            zf.writestr('sce_sys/param.sfo', b'\x00PSF')
+            for rel, data in blobs.items():
+                zf.writestr(rel, data)
+
+        # Icon-only override replaces icon0.png while preserving existing valid livearea/contents/* and pic0.png.
+        alt_icon = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (128, 128), (200, 10, 10))))
+        icon_only_dir = self.tmp / 'la-icon-only'
+        icon_only_dir.mkdir()
+        (icon_only_dir / 'icon0.png').write_bytes(alt_icon)
+
+        digests = livearea.pack_vpk_livearea(vpk_path, icon_only_dir)
+        self.assertEqual(digests, {'sce_sys/icon0.png': _sha(alt_icon)})
+        with zipfile.ZipFile(vpk_path, 'r') as zf:
+            self.assertEqual(zf.read('sce_sys/icon0.png'), alt_icon)
+            self.assertEqual(zf.read('sce_sys/pic0.png'), blobs['sce_sys/pic0.png'])
+            self.assertEqual(zf.read('sce_sys/livearea/contents/bg0.png'), blobs['sce_sys/livearea/contents/bg0.png'])
+            self.assertEqual(zf.read('sce_sys/livearea/contents/startup.png'), blobs['sce_sys/livearea/contents/startup.png'])
+            self.assertEqual(zf.read('sce_sys/livearea/contents/template.xml'), blobs['sce_sys/livearea/contents/template.xml'])
+
+        # Icon+pic0 override replaces both while still preserving sce_sys/livearea/contents/*.
+        alt_pic0 = livearea.encode_png(livearea.indexed_png(Image.new('RGB', (960, 544), (10, 200, 10))))
+        icon_pic0_dir = self.tmp / 'la-icon-pic0'
+        icon_pic0_dir.mkdir()
+        (icon_pic0_dir / 'icon0.png').write_bytes(alt_icon)
+        (icon_pic0_dir / 'pic0.png').write_bytes(alt_pic0)
+
+        digests2 = livearea.pack_vpk_livearea(vpk_path, icon_pic0_dir)
+        self.assertEqual(digests2, {'sce_sys/icon0.png': _sha(alt_icon), 'sce_sys/pic0.png': _sha(alt_pic0)})
+        with zipfile.ZipFile(vpk_path, 'r') as zf:
+            self.assertEqual(zf.read('sce_sys/icon0.png'), alt_icon)
+            self.assertEqual(zf.read('sce_sys/pic0.png'), alt_pic0)
+            self.assertEqual(zf.read('sce_sys/livearea/contents/template.xml'), blobs['sce_sys/livearea/contents/template.xml'])
+
+        # Orphan livearea files without template.xml in the source VPK are still stripped on icon-only override.
+        orphan_vpk = self.tmp / 'orphan-la.vpk'
+        with zipfile.ZipFile(orphan_vpk, 'w') as zf:
+            zf.writestr('eboot.bin', b'ELF-EBOOT')
+            zf.writestr('sce_sys/livearea/contents/stale.png', b'STALE')
+        livearea.pack_vpk_livearea(orphan_vpk, icon_only_dir)
+        with zipfile.ZipFile(orphan_vpk, 'r') as zf:
+            self.assertEqual(sorted(zf.namelist()), ['eboot.bin', 'sce_sys/icon0.png'])
+
     def test_zip_stream_js_validation_and_limits(self):
         node = shutil.which('node')
         if not node:

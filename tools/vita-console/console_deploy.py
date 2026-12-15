@@ -433,11 +433,12 @@ def verify_livearea_appmeta(c, meta):
     """
     expected = _expected_livearea_appmeta(meta)
     if not expected:
-        return {"present": False, "ok": True, "missing": [], "mismatched": []}
+        return {"present": False, "ok": True, "missing": [], "mismatched": [], "poisoned_upgrade": False}
 
     root = f"ur0:appmeta/{meta.title_id}"
     need_contents = any(k.startswith("livearea/contents/") for k in expected)
     found = {}
+    top = None
     try:
         top = c.listing(root)
         if top is not None:
@@ -452,7 +453,10 @@ def verify_livearea_appmeta(c, meta):
                     if not is_dir:
                         found[f"livearea/contents/{name.lower()}"] = int(sz)
     except (*_FTP_ERRORS, device.Failed) as e:
-        return {"present": True, "ok": False, "missing": [], "mismatched": [], "error": str(e)}
+        return {
+            "present": True, "ok": False, "missing": [], "mismatched": [],
+            "poisoned_upgrade": False, "error": str(e),
+        }
 
     missing = []
     mismatched = []
@@ -462,11 +466,19 @@ def verify_livearea_appmeta(c, meta):
             missing.append(rel)
         elif found[low] != want_sz:
             mismatched.append(f"{rel} (console {found[low]} != VPK {want_sz})")
+    # Poisoned in-place upgrade signature: ur0:appmeta/<TID>/ exists with icon0.png promoted,
+    # while livearea/contents/* entries from the VPK were skipped by ScePromoterUtil.
+    poisoned_upgrade = bool(
+        top is not None
+        and "icon0.png" in found
+        and any(m.lower().startswith("livearea/contents/") for m in missing)
+    )
     return {
         "present": True,
         "ok": not missing and not mismatched,
         "missing": missing,
         "mismatched": mismatched,
+        "poisoned_upgrade": poisoned_upgrade,
     }
 
 
@@ -482,14 +494,20 @@ def _warn_livearea_appmeta(title_id, la):
     if la.get("mismatched"):
         parts.append(f"size mismatch: {', '.join(la['mismatched'])}")
     detail = "; ".join(parts)
-    print(
-        f"deploy: WARNING: LiveArea metadata in ur0:appmeta/{title_id}/ is incomplete ({detail}). "
-        f"On PS Vita, ScePromoterUtil skips promoting livearea/ and pic0.png into ur0:appmeta/{title_id}/ when "
-        f"upgrading in place over a title originally installed without LiveArea (app.db tbl_appinfo key 1363286379 "
-        f"retains bit 0x1000). Delete the {title_id} bubble on the Vita home screen (saves in ux0:data/radical/ "
-        f"are unaffected) and reinstall with --deploy full.",
-        flush=True,
-    )
+    if la.get("poisoned_upgrade"):
+        print(
+            f"deploy: WARNING: LiveArea metadata in ur0:appmeta/{title_id}/ is incomplete ({detail}). "
+            f"On PS Vita, ScePromoterUtil skips promoting livearea/ and pic0.png into ur0:appmeta/{title_id}/ when "
+            f"upgrading in place over a title originally installed without LiveArea (app.db tbl_appinfo key 1363286379 "
+            f"retains bit 0x1000). Delete the {title_id} bubble on the Vita home screen (saves in ux0:data/radical/ "
+            f"are unaffected) and reinstall with --deploy full.",
+            flush=True,
+        )
+    else:
+        print(
+            f"deploy: WARNING: LiveArea metadata in ur0:appmeta/{title_id}/ does not match VPK ({detail}).",
+            flush=True,
+        )
 
 
 def _full_install(c, vpk, meta):

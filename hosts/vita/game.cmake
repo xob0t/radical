@@ -220,24 +220,22 @@ set(_VPK_RESOURCES "${_G}/radical-game.txt")
 # Ports passing --vita-livearea replace all sce_sys/icon0.png, pic0.png, and livearea/* entries
 # via tools/web-builder/livearea.py:pack_vpk_livearea().
 set(_DEFAULT_LIVEAREA_DIR "${CMAKE_CURRENT_LIST_DIR}/default_livearea")
-if(EXISTS "${_DEFAULT_LIVEAREA_DIR}")
-  foreach(_la_pair IN ITEMS
-      "icon0.png=sce_sys/icon0.png"
-      "pic0.png=sce_sys/pic0.png"
-      "bg0.png=sce_sys/livearea/contents/bg0.png"
-      "startup.png=sce_sys/livearea/contents/startup.png"
-      "template.xml=sce_sys/livearea/contents/template.xml")
-    string(REPLACE "=" ";" _la_parts "${_la_pair}")
-    list(GET _la_parts 0 _la_src_name)
-    list(GET _la_parts 1 _la_dst_name)
-    set(_la_src "${_DEFAULT_LIVEAREA_DIR}/${_la_src_name}")
-    if(NOT EXISTS "${_la_src}")
-      message(FATAL_ERROR "hosts/vita/default_livearea is missing required file ${_la_src_name}")
-    endif()
-    list(APPEND _VPK_PACK_ARGS -a "${_la_src}=${_la_dst_name}")
-    list(APPEND _VPK_RESOURCES "${_la_src}")
-  endforeach()
-endif()
+foreach(_la_pair IN ITEMS
+    "icon0.png=sce_sys/icon0.png"
+    "pic0.png=sce_sys/pic0.png"
+    "bg0.png=sce_sys/livearea/contents/bg0.png"
+    "startup.png=sce_sys/livearea/contents/startup.png"
+    "template.xml=sce_sys/livearea/contents/template.xml")
+  string(REPLACE "=" ";" _la_parts "${_la_pair}")
+  list(GET _la_parts 0 _la_src_name)
+  list(GET _la_parts 1 _la_dst_name)
+  set(_la_src "${_DEFAULT_LIVEAREA_DIR}/${_la_src_name}")
+  if(NOT EXISTS "${_la_src}")
+    message(FATAL_ERROR "hosts/vita/default_livearea is missing required file ${_la_src_name}")
+  endif()
+  list(APPEND _VPK_PACK_ARGS -a "${_la_src}=${_la_dst_name}")
+  list(APPEND _VPK_RESOURCES "${_la_src}")
+endforeach()
 
 if(EXISTS "${_G}/cg")
   # Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
