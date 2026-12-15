@@ -54,6 +54,41 @@ Raycasts and sweeps report the closest body, including initial overlaps. Overlap
 The [tests](../tests/physics3d/scene_test.cpp) exercise simultaneous scenes, removal, filtering,
 rotated capsules and 128 bodies settling on a floor.
 
-Unity component loading, bindings, fixed-update scheduling, transform sync, events, mesh cooking,
-controllers, joints and CCD are future work. There is no claim of Unity parity or cross-platform
-bitwise determinism.
+## Capsule controllers
+
+Each scene creates its PhysXCharacterKinematic manager on first use. `add_controller` returns
+a scene-local `ControllerId` or `no_controller` on failure. Call `remove_controller` to retire an
+ID early. Destroying a scene releases all remaining controllers. A removed ID stays invalid.
+
+```cpp
+CapsuleController capsule;
+capsule.position = {0, 2, 0};
+auto id = scene->add_controller(capsule);
+if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
+    // move->position is also available immediately from scene->controller_position(id).
+    if (move->grounded()) { /* supported on this move */ }
+}
+```
+
+- The upright Y capsule uses a world-space centre and total height including both caps.
+  The radius and `skin_width` must be positive and the height must exceed the diameter.
+  Skin maps to the PhysX contact offset. A vertical sweep onto a flat floor stops with the
+  centre about `height / 2 + skin_width` above it.
+- Supply a displacement in metres including any gravity and a positive elapsed time in seconds.
+  Movement sweeps and slides immediately, independently of `step`. The optional nonnegative
+  `min_distance` stops short sweep iterations (default 0.0001 m). Invalid inputs or IDs return
+  an empty optional. The `Sides`, `Above` and `Below` bits can combine. `grounded()` reports
+  `Below` for this move only. Include downward motion when testing for support.
+- Both collision masks must accept the other layer, including between controllers. Later moves
+  see earlier moves. Body queries exclude the SDK's smaller kinematic proxy, which can interact
+  with dynamic bodies during `step` using the same masks.
+- `step_offset` ranges from zero to the total height. PhysX uses constrained capsule climbing,
+  so the result also depends on the contact angle and displacement. `slope_limit_degrees`
+  ranges from 0 to 90 degrees from horizontal. Steeper faces on static boxes prevent climbing.
+  At 90 the slope test is disabled. PhysX does not enforce that limit on dynamic actors,
+  spheres or capsules.
+
+Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
+teleport, or hit callback API. Unity component loading, bindings, fixed-update scheduling,
+transform sync, events, mesh cooking, joints and CCD are future work. There is no claim of
+Unity parity or cross-platform bitwise determinism.

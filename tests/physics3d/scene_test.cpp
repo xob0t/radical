@@ -123,6 +123,155 @@ void many_bodies() {
     CHECK(ids == bodies);
 }
 
+void controller_motion() {
+    auto s = Scene::create();
+    CHECK(s);
+    const auto floor = s->add({Box{{10, 0.5f, 10}}, {{0, -0.5f, 0}}});
+    CHECK(floor && s->add({Box{{0.05f, 5, 10}}, {{2.05f, 2, 0}}}));
+    CHECK(s->add({Box{{10, 0.5f, 10}}, {{0, 5.5f, 0}}}));
+    CapsuleController c{{0, 3, 0}, 0.3f, 1.8f, 0.08f};
+    const auto id = s->add_controller(c);
+    CHECK(id != no_controller && near(s->controller_position(id)->y, 3));
+
+    // Proxies are not bodies, even before the first simulation step.
+    CHECK(!s->raycast({-1, 3, 0}, {1, 0, 0}, 2));
+    CHECK(!s->sweep(Sphere{0.1f}, {{-1, 3, 0}}, {1, 0, 0}, 2));
+    CHECK(s->overlap(unit, {c.position}).empty());
+
+    auto m = s->move_controller(id, {0, -10, 0}, dt);
+    CHECK(m && m->flags == ControllerMove::Below && m->grounded());
+    CHECK(near(m->position.y, 0.98f) && near(s->controller_position(id)->y, 0.98f));
+    // Sweep past a thin wall in one move, preserving the tangential component.
+    m = s->move_controller(id, {8, -0.1f, 2}, dt);
+    CHECK(m && m->flags == (ControllerMove::Sides | ControllerMove::Below));
+    CHECK(near(m->position.x, 1.62f, 0.01f) && near(m->position.z, 2, 0.01f));
+    CHECK(s->step(dt) && near(s->controller_position(id)->y, 0.98f));
+    CHECK(s->overlap(Sphere{0.1f}, {m->position}).empty());
+    m = s->move_controller(id, {0, 10, 0}, dt);
+    CHECK(m && m->flags == ControllerMove::Above && !m->grounded() && near(m->position.y, 4.02f));
+    CHECK(s->move_controller(id, {0, -10, 0}, dt)->grounded());
+    CHECK(s->remove(floor));
+    m = s->move_controller(id, down, dt);
+    CHECK(m && !m->grounded() && m->position.y < 0);
+}
+
+void controller_masks() {
+    auto s = Scene::create();
+    CHECK(s);
+    CapsuleController c;
+    c.layer = 31;
+    c.collision_mask = 1;
+    const auto id = s->add_controller(c);
+    CHECK(id != no_controller);
+    // Rejected first by the body, then by the moving controller.
+    CHECK(s->add({unit, {{2, 0, 0}}, Motion::Static, 1, 0, ~high_bit}));
+    CHECK(s->add({unit, {{4, 0, 0}}, Motion::Kinematic, 1, 1, high_bit}));
+    CHECK(s->add({unit, {{6, 0, 0}}, Motion::Dynamic, 1, 0, high_bit}));
+    auto m = s->move_controller(id, {10, 0, 0}, dt);
+    CHECK(m && m->flags == ControllerMove::Sides && near(m->position.x, 4.95f));
+
+    // Other controllers take a separate filtering path and move immediately too.
+    CapsuleController other{{4.95f, 0, 2}};
+    other.collision_mask = 0;
+    CHECK(s->add_controller(other) != no_controller);
+    other.position.z = 3.5f;
+    other.layer = 1;
+    other.collision_mask = high_bit;
+    CHECK(s->add_controller(other) != no_controller);
+    other.position = {0, 0, 5};
+    other.layer = 0;
+    const auto blocker = s->add_controller(other);
+    CHECK(blocker != no_controller);
+    CHECK(s->move_controller(blocker, {4.95f, 0, 0}, dt)->flags == 0);
+    m = s->move_controller(id, {0, 0, 10}, dt);
+    CHECK(m && m->flags == ControllerMove::Sides && near(m->position.z, 3.95f));
+    CHECK(s->remove_controller(blocker));
+    m = s->move_controller(id, {0, 0, 3}, dt);
+    CHECK(m && !m->flags && near(m->position.z, 6.95f));
+}
+
+void controller_proxy_masks() {
+    auto s = Scene::create();
+    CHECK(s);
+    CapsuleController c;
+    c.layer = 31;
+    c.collision_mask = 1;
+    CHECK(s->add_controller(c) != no_controller);
+    c.position.x = 3;
+    c.collision_mask = 0;
+    const auto ghost = s->add_controller(c);
+    CHECK(ghost != no_controller);
+    const auto a = s->add({unit, {{0, 2, 0}}, Motion::Dynamic, 1, 0, high_bit});
+    const auto b = s->add({unit, {{3, 2, 0}}, Motion::Dynamic, 1, 0, high_bit});
+    CHECK(a && b);
+    for (int i = 0; i < 50; ++i) CHECK(s->step(dt));
+    CHECK(s->pose(a)->position.y > 1 && s->pose(b)->position.y < -1);
+    CHECK(s->move_controller(ghost, down, dt)->flags == 0);
+}
+
+Vector3 climb_step(float step_offset) {
+    auto s = Scene::create();
+    CHECK(s && s->add({Box{{10, 0.5f, 10}}, {{0, -0.5f, 0}}}));
+    CHECK(s->add({Box{{2, 0.2f, 2}}, {{3, 0.2f, 0}}}));
+    CapsuleController c{{0, 2, 0}, 0.25f};
+    c.step_offset = step_offset;
+    const auto id = s->add_controller(c);
+    CHECK(id != no_controller && s->move_controller(id, down, dt)->grounded());
+    for (int i = 0; i < 15; ++i) CHECK(s->move_controller(id, {0.1f, -0.05f, 0}, dt));
+    return *s->controller_position(id);
+}
+
+Vector3 climb_ramp(float limit) {
+    auto s = Scene::create();
+    // A 30 degree incline whose top face passes through the origin.
+    CHECK(s && s->add({Box{{5, 0.5f, 2}}, {{0.25f, -0.433013f, 0}, {0, 0, 0.258819f, 0.965926f}}}));
+    CapsuleController c{{0, 2, 0}};
+    c.slope_limit_degrees = limit;
+    const auto id = s->add_controller(c);
+    CHECK(id != no_controller && s->move_controller(id, down, dt));
+    for (int i = 0; i < 15; ++i) CHECK(s->move_controller(id, {0.1f, -0.05f, 0}, dt));
+    return *s->controller_position(id);
+}
+
+void controller_climbing() {
+    auto climbed = climb_step(0.5f);
+    auto blocked = climb_step(0);
+    CHECK(climbed.x > 1.4f && near(climbed.y, 1.45f));
+    CHECK(blocked.x < 1 && near(blocked.y, 1.05f));
+    climbed = climb_ramp(45);
+    blocked = climb_ramp(20);
+    CHECK(climbed.x > 1 && climbed.y > 1.6f);
+    CHECK(blocked.x < 0.2f && blocked.y < 1.3f);
+}
+
+void controller_lifetime() {
+    auto a = Scene::create();
+    auto b = Scene::create();
+    CHECK(a && b);
+    const auto first = a->add_controller({});
+    const auto id = b->add_controller({});
+    CHECK(first != no_controller && id != no_controller);
+    CHECK(a->move_controller(first, {1, 0, 0}, dt)->flags == 0);
+    a.reset();
+    CHECK(near(b->controller_position(id)->x, 0));
+    CHECK(!b->move_controller(id, {inf, 0, 0}, dt));
+    CHECK(!b->move_controller(id, down, 0) && !b->move_controller(id, down, inf));
+    CHECK(!b->move_controller(id, down, dt, -1));
+    CHECK(near(b->move_controller(id, {0, 0.01f, 0}, dt, 0.02f)->position.y, 0));
+    CHECK(near(b->move_controller(id, down, dt)->position.y, -3));
+    CHECK(b->remove_controller(id) && !b->remove_controller(id));
+    CHECK(!b->controller_position(id) && !b->move_controller(id, down, dt));
+    const auto replacement = b->add_controller({});
+    CHECK(replacement != no_controller && replacement != id);
+    CHECK(b->add_controller({{}, 0}) == no_controller);
+    CHECK(b->add_controller({{}, 1, 2}) == no_controller);
+    CHECK(b->add_controller({{}, 1, inf}) == no_controller);
+    CHECK(b->add_controller({{}, 0.5f, 2, 0}) == no_controller);
+    CHECK(b->add_controller({{}, 0.5f, 2, 0.1f, 3}) == no_controller);
+    CHECK(b->add_controller({{}, 0.5f, 2, 0.1f, 0, 91}) == no_controller);
+    CHECK(b->add_controller({{}, 0.5f, 2, 0.1f, 0, 90, 32}) == no_controller);
+}
+
 }  // namespace
 
 int main() {
@@ -130,5 +279,10 @@ int main() {
     queries();
     lifetime_and_validation();
     many_bodies();
+    controller_motion();
+    controller_masks();
+    controller_proxy_masks();
+    controller_climbing();
+    controller_lifetime();
     std::puts("Physics3D scene tests passed");
 }

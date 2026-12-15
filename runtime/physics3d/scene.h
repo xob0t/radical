@@ -40,6 +40,27 @@ struct Hit {
     Vector3 point, normal;
 };
 
+enum class ControllerId : uint32_t {};  // scene-local, distinct from body IDs
+constexpr ControllerId no_controller{};
+
+struct CapsuleController {
+    Vector3 position{};  // world centre, upright along Y
+    float radius = 0.5f;
+    float height = 2;  // total including both hemispheres, strictly greater than 2 * radius
+    float skin_width = 0.05f;  // additional contact clearance
+    float step_offset = 0.3f;
+    float slope_limit_degrees = 45;
+    unsigned layer = 0;
+    uint32_t collision_mask = ~0u;
+};
+
+struct ControllerMove {
+    enum Collision : uint8_t { Sides = 1, Above = 2, Below = 4 };
+    Vector3 position;  // new centre
+    uint8_t flags;  // collision bits for this move only
+    bool grounded() const { return (flags & Below) != 0; }
+};
+
 class Scene {
 public:
     static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0});
@@ -53,6 +74,13 @@ public:
     bool set_velocity(BodyId id, Vector3 velocity);  // dynamic, m/s
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool step(float seconds);  // one synchronous step, including fetchResults
+
+    ControllerId add_controller(const CapsuleController& capsule);  // no_controller on failure
+    bool remove_controller(ControllerId id);
+    std::optional<Vector3> controller_position(ControllerId id) const;
+    // Immediate sweep and slide. Supply displacement in metres, including any gravity.
+    std::optional<ControllerMove> move_controller(ControllerId id, Vector3 displacement, float seconds,
+                                                  float min_distance = 0.0001f);
 
     // Query masks select layers independently of simulation filtering. Directions are normalized
     // internally. Closest hits include initial overlaps (distance zero, point unspecified).

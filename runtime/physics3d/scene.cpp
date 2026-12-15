@@ -52,12 +52,42 @@ struct Dispatcher final : PxCpuDispatcher {
     uint32_t getWorkerCount() const override { return 0; }
 };
 
+bool collide(PxFilterData a, PxFilterData b) {
+    return (a.word0 & b.word1) && (b.word0 & a.word1);
+}
+
 PxFilterFlags filter(PxFilterObjectAttributes, PxFilterData a, PxFilterObjectAttributes, PxFilterData b,
                      PxPairFlags& pair, const void*, PxU32) {
-    if (!(a.word0 & b.word1) || !(b.word0 & a.word1)) return PxFilterFlag::eSUPPRESS;
+    if (!collide(a, b)) return PxFilterFlag::eSUPPRESS;
     pair = PxPairFlag::eCONTACT_DEFAULT;
     return PxFilterFlag::eDEFAULT;
 }
+
+PxShape& proxy(const PxController& controller) {
+    // Each capsule controller creates one kinematic actor with a single exclusive shape.
+    PxShape* shape = nullptr;
+    controller.getActor()->getShapes(&shape, 1);
+    return *shape;
+}
+
+struct ControllerFilter final : PxQueryFilterCallback, PxControllerFilterCallback {
+    PxFilterData self;
+    explicit ControllerFilter(const PxController& c) : self(proxy(c).getSimulationFilterData()) {}
+
+    PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor*,
+                                   PxHitFlags&) override {
+        return collide(self, shape->getSimulationFilterData()) ? PxQueryHitType::eBLOCK : PxQueryHitType::eNONE;
+    }
+    PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&) override {
+        return PxQueryHitType::eBLOCK;  // only pre-filtering is enabled
+    }
+    // PhysX tests controller pairs separately from its scene queries.
+    bool filter(const PxController& a, const PxController& b) override {
+        return collide(proxy(a).getSimulationFilterData(), proxy(b).getSimulationFilterData());
+    }
+};
+
+Vector3 centre(const PxController& c) { return vec(toVec3(c.getPosition())); }
 
 struct Errors final : PxErrorCallback {
     void reportError(PxErrorCode::Enum code, const char* msg, const char* file, int line) override {
@@ -128,6 +158,10 @@ struct Scene::Impl {
     Owned<PxScene> scene;
     std::unordered_map<BodyId, Owned<PxRigidActor>> actors;
     BodyId next = 1;
+    // Reverse destruction order releases controllers before their manager, actors and scene.
+    Owned<PxControllerManager> manager;
+    std::unordered_map<ControllerId, Owned<PxController>> controllers;
+    uint32_t next_controller = 1;
 
     PxRigidDynamic* moving(BodyId id, bool kinematic) const {
         auto it = actors.find(id);
@@ -213,6 +247,63 @@ bool Scene::step(float seconds) {
     impl_->scene->simulate(seconds);
     PxU32 error = 0;
     return impl_->scene->fetchResults(true, &error) && !error;
+}
+
+ControllerId Scene::add_controller(const CapsuleController& c) {
+    auto& w = *impl_;
+    if (!w.next_controller || c.layer >= 32 || !px(c.position).isFinite() ||
+        !std::isfinite(c.height) || !std::isfinite(c.radius) || !std::isfinite(c.skin_width) ||
+        !std::isfinite(c.step_offset) || !(c.slope_limit_degrees >= 0 && c.slope_limit_degrees <= 90))
+        return no_controller;
+
+    PxCapsuleControllerDesc desc;
+    desc.material = w.sdk->material.get();
+    desc.position = PxExtendedVec3(c.position.x, c.position.y, c.position.z);
+    desc.radius = c.radius;
+    desc.height = c.height - 2 * c.radius;  // PhysX measures between cap centres
+    desc.contactOffset = c.skin_width;
+    desc.stepOffset = c.step_offset;
+    desc.climbingMode = PxCapsuleClimbingMode::eCONSTRAINED;
+    // PhysX uses the cosine, with exactly zero disabling slope checks.
+    desc.slopeLimit = c.slope_limit_degrees == 90 ? 0 : std::cos(c.slope_limit_degrees * (PxPi / 180));
+    if (!desc.isValid()) return no_controller;
+
+    if (!w.manager) w.manager.reset(PxCreateControllerManager(*w.scene));
+    if (!w.manager) return no_controller;
+    Owned<PxController> controller{w.manager->createController(desc)};
+    if (!controller) return no_controller;
+    auto& shape = proxy(*controller);
+    // The smaller simulation proxy has no BodyId and trails immediate motion until step().
+    shape.setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, false);
+    shape.setSimulationFilterData(PxFilterData(1u << c.layer, c.collision_mask, 0, 0));
+    const auto id = ControllerId(w.next_controller++);
+    w.controllers.emplace(id, std::move(controller));
+    return id;
+}
+
+bool Scene::remove_controller(ControllerId id) { return impl_->controllers.erase(id) != 0; }
+
+std::optional<Vector3> Scene::controller_position(ControllerId id) const {
+    auto it = impl_->controllers.find(id);
+    if (it == impl_->controllers.end()) return {};
+    return centre(*it->second);
+}
+
+std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 displacement, float seconds,
+                                                     float min_distance) {
+    auto it = impl_->controllers.find(id);
+    if (it == impl_->controllers.end() || !px(displacement).isFinite() ||
+        !(seconds > 0) || !std::isfinite(seconds) || min_distance < 0 || !std::isfinite(min_distance))
+        return {};
+
+    auto& c = *it->second;
+    ControllerFilter filter(c);
+    const auto hits = c.move(px(displacement), min_distance, seconds, PxControllerFilters(nullptr, &filter, &filter));
+    ControllerMove result{centre(c), 0};
+    if (hits & PxControllerCollisionFlag::eCOLLISION_SIDES) result.flags |= ControllerMove::Sides;
+    if (hits & PxControllerCollisionFlag::eCOLLISION_UP) result.flags |= ControllerMove::Above;
+    if (hits & PxControllerCollisionFlag::eCOLLISION_DOWN) result.flags |= ControllerMove::Below;
+    return result;
 }
 
 std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask) const {
