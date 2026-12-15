@@ -616,6 +616,83 @@ RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.Int
     return e.component && e.get() && player::active_in_hierarchy_for_scripts(e.component->game_object);
 }
 
+// Earlier Unity bindings pass managed objects directly. Only unwrap the receiver. In particular,
+// a returned Component or GameObject must be the wrapper itself, never Unity 6's GCHandle.
+RADICAL_ICALL("UnityEngine.Object::DontDestroyOnLoad(UnityEngine.Object)", void, object_keep_direct,
+              (Il2CppObject* self)) {
+    object_dont_destroy_on_load(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::SetActive(System.Boolean)", void, game_object_set_active_direct,
+              (Il2CppObject* self, bool value)) {
+    game_object_set_active(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::get_activeSelf()", bool, game_object_active_self_direct, (Il2CppObject* self)) {
+    return game_object_get_active_self(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::get_activeInHierarchy()", bool, game_object_active_hierarchy_direct,
+              (Il2CppObject* self)) {
+    return game_object_get_active_in_hierarchy(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Component::get_gameObject()", Il2CppObject*, component_game_object_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(game_object_of(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.Component::get_transform()", Il2CppObject*, component_transform_direct,
+              (Il2CppObject* self)) {
+    auto* go = game_object_of(managed::cached_ptr(self));
+    return managed::wrapper_of(go ? go->transform() : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::get_transform()", Il2CppObject*, game_object_transform_direct,
+              (Il2CppObject* self)) {
+    return component_transform_direct(self);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::GetComponent(System.Type)", Il2CppObject*, game_object_component_direct,
+              (Il2CppObject* self, Il2CppReflectionType* type)) {
+    return managed::wrapper_of(player::get_component(game_object_of(managed::cached_ptr(self)), class_of(type)));
+}
+
+RADICAL_ICALL("UnityEngine.Component::GetComponentFastPath(System.Type,System.IntPtr)", void,
+              component_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
+    get_component_fast_path(managed::cached_ptr(self), type, end);
+}
+
+RADICAL_ICALL("UnityEngine.Component::GetComponentsForListInternal(System.Type,System.Object)", void,
+              component_list_direct, (Il2CppObject* self, Il2CppReflectionType* type, Il2CppObject* list)) {
+    component_get_components_for_list(managed::cached_ptr(self), type, list);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::GetComponentFastPath(System.Type,System.IntPtr)", void,
+              game_object_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
+    get_component_fast_path(managed::cached_ptr(self), type, end);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::GetComponentsInternal(System.Type,System.Boolean,System.Boolean,System.Boolean,System.Boolean,System.Object)",
+              Il2CppArray*, game_object_get_components_direct,
+              (Il2CppObject* self, Il2CppReflectionType* type, bool typed, bool recursive, bool inactive,
+               bool reverse, Il2CppObject* result)) {
+    return game_object_get_components_internal(managed::cached_ptr(self), type, typed, recursive, inactive, reverse, result);
+}
+
+RADICAL_ICALL("UnityEngine.Behaviour::get_enabled()", bool, behaviour_enabled_direct, (Il2CppObject* self)) {
+    return behaviour_get_enabled(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Behaviour::set_enabled(System.Boolean)", void, behaviour_set_enabled_direct,
+              (Il2CppObject* self, bool value)) {
+    behaviour_set_enabled(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled()", bool, behaviour_active_direct, (Il2CppObject* self)) {
+    return behaviour_get_is_active_and_enabled(managed::cached_ptr(self));
+}
+
 RADICAL_ICALL("UnityEngine.MonoBehaviour::IsObjectMonoBehaviour_Injected(System.IntPtr)", bool, mono_behaviour_is,
               (intptr_t self)) {
     Object* o = object_from_ptr(self);

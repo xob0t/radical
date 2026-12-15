@@ -475,6 +475,11 @@ bool is_scene_object(Object* o) {
 
 // --- Resources -----------------------------------------------------------------------------------
 
+RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::Load(System.String,System.Type)", Il2CppObject*, resources_load_direct,
+              (Il2CppString* path, Il2CppReflectionType* type)) {
+    return managed::wrapper_of(load_resource(managed::to_utf8(path), class_of(type)));
+}
+
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::Load_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Type)",
               intptr_t, resources_load, (ManagedSpanWrapper* path, Il2CppReflectionType* type)) {
     if (!profile::enabled()) return managed::return_object(load_resource(managed::to_utf8(path), class_of(type)));
@@ -549,6 +554,36 @@ RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, 
 }
 
 // --- AsyncOperation ------------------------------------------------------------------------------
+
+// Earlier bindings pass the managed AsyncOperation. Unlike UnityEngine.Object this wrapper
+// owns a native operation ID in m_Ptr and releases it through InternalDestroy.
+static intptr_t operation_id(Il2CppObject* self) {
+    intptr_t id = 0;
+    if (self) {
+        auto* cls = managed::find_class("UnityEngine", "AsyncOperation");
+        if (auto* field = cls ? il2cpp::il2cpp_class_get_field_from_name(cls, "m_Ptr") : nullptr)
+            il2cpp::il2cpp_field_get_value(self, field, &id);
+    }
+    return id;
+}
+
+RADICAL_ICALL("UnityEngine.AsyncOperation::get_isDone()", bool, async_done_direct, (Il2CppObject* self)) {
+    return player::async_op_is_done(operation_id(self));
+}
+
+RADICAL_ICALL("UnityEngine.AsyncOperation::get_progress()", float, async_progress_direct, (Il2CppObject* self)) {
+    return player::async_op_progress(operation_id(self));
+}
+
+RADICAL_ICALL("UnityEngine.AsyncOperation::get_allowSceneActivation()", bool, async_activation_direct,
+              (Il2CppObject* self)) {
+    return player::async_op_get_allow_activation(operation_id(self));
+}
+
+RADICAL_ICALL("UnityEngine.AsyncOperation::set_allowSceneActivation(System.Boolean)", void, async_set_activation_direct,
+              (Il2CppObject* self, bool value)) {
+    player::async_op_set_allow_activation(operation_id(self), value);
+}
 
 RADICAL_ICALL("UnityEngine.AsyncOperation::InternalSetManagedObject(System.IntPtr,UnityEngine.AsyncOperation)", void,
               async_set_managed, (intptr_t ptr, Il2CppObject* self)) {
@@ -670,6 +705,10 @@ RADICAL_ICALL("UnityEngine.TextAsset::get_bytes_Injected(System.IntPtr)", Il2Cpp
     return arr;
 }
 
+RADICAL_ICALL("UnityEngine.TextAsset::get_bytes()", Il2CppArray*, text_asset_bytes_direct, (Il2CppObject* self)) {
+    return text_asset_get_bytes(managed::cached_ptr(self));
+}
+
 RADICAL_ICALL("UnityEngine.TextAsset::Internal_CreateInstance_Injected(UnityEngine.TextAsset,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, text_asset_create, (Il2CppObject* self, ManagedSpanWrapper* text)) {
     auto* t = new TextAsset();
@@ -706,6 +745,22 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetNumScenes
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::GetSceneByBuildIndex_Injected(System.Int32,UnityEngine.SceneManagement.Scene&)",
               void, scene_api_get_by_build_index, (int32_t build_index, int32_t* ret)) {
     *ret = player::scene_by_build_index(build_index);
+}
+
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsyncNameIndexInternal_Injected(System.String,System.Int32,UnityEngine.SceneManagement.LoadSceneParameters&,System.Boolean)",
+              Il2CppObject*, scene_load_direct,
+              (Il2CppString* name, int32_t index, LoadSceneParameters* params, bool complete_next_frame)) {
+    auto* cls = managed::find_class("UnityEngine", "AsyncOperation");
+    auto* field = cls ? il2cpp::il2cpp_class_get_field_from_name(cls, "m_Ptr") : nullptr;
+    if (!field) return nullptr;
+    Il2CppObject* wrapper = il2cpp::il2cpp_object_new(cls);
+    if (!wrapper) return nullptr;
+    intptr_t id = player::queue_load_scene_async(managed::to_utf8(name), index, params ? params->load_scene_mode : 0,
+                                                complete_next_frame);
+    if (!id) return nullptr;
+    std::memcpy(reinterpret_cast<uint8_t*>(wrapper) + il2cpp::il2cpp_field_get_offset(field), &id, sizeof id);
+    player::async_op_set_managed(id, wrapper);
+    return wrapper;
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsyncNameIndexInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,UnityEngine.SceneManagement.LoadSceneParameters&,System.Boolean)",

@@ -4,6 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "assets/assets.h"
+#include "assets/settings.h"
+#include "bindings/marshal.h"
 #include "core/language.h"
 #include "core/log.h"
 #include "core/platform.h"
@@ -12,6 +15,7 @@
 #include "player/timing.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 
 using namespace radical;
 using managed::ManagedSpanWrapper;
@@ -27,6 +31,28 @@ struct RationalTime {
 }  // namespace
 
 // --- Application -------------------------------------------------------------------------
+
+// Older players return strings directly. Their reported version must match the installed data.
+RADICAL_ICALL("UnityEngine.Application::get_unityVersion()", Il2CppString*, application_version_direct, ()) {
+    auto* file = assets::is_open() ? assets::db().file("globalgamemanagers") : nullptr;
+    return il2cpp::il2cpp_string_new(file ? file->unity_version().c_str() : "");
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_persistentDataPath()", Il2CppString*, application_persistent_direct, ()) {
+    return il2cpp::il2cpp_string_new(state.persistent_data_path.c_str());
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_dataPath()", Il2CppString*, application_data_direct, ()) {
+    return il2cpp::il2cpp_string_new(state.data_path.c_str());
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_streamingAssetsPath()", Il2CppString*, application_streaming_direct, ()) {
+    return il2cpp::il2cpp_string_new(state.streaming_assets_path.c_str());
+}
+
+RADICAL_ICALL("UnityEngine.Application::get_temporaryCachePath()", Il2CppString*, application_temp_direct, ()) {
+    return il2cpp::il2cpp_string_new(state.temporary_cache_path.c_str());
+}
 
 RADICAL_ICALL("UnityEngine.Application::get_platform()", int32_t, application_get_platform, ()) {
     return state.platform;
@@ -126,6 +152,10 @@ RADICAL_ICALL("UnityEngine.Application::Quit(System.Int32)", void, application_q
 }
 
 // --- QualitySettings -----------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_names()", Il2CppArray*, quality_names, ()) {
+    return bindings::string_array(assets::settings().quality_names);
+}
 
 RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {
     RLOG("app", "QualitySettings.vSyncCount = %d", value);
@@ -247,14 +277,22 @@ RADICAL_ICALL("UnityEngine.Time::get_timeAsRational_Injected(Unity.IntegerTime.R
 
 // --- Debug output ------------------------------------------------------------------------
 
-RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log_Injected(UnityEngine.LogType,UnityEngine.LogOption,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr)",
-              void, debug_internal_log, (int32_t type, int32_t option, ManagedSpanWrapper* msg, intptr_t context)) {
+static void debug_message(int32_t type, const std::string& text) {
     // LogType: Error 0, Assert 1, Warning 2, Log 3, Exception 4.
-    std::string text = managed::to_utf8(msg);
     if (type == 0 || type == 1 || type == 4) RERROR("Debug", "%s", text.c_str());
     else if (type == 2) RWARN("Debug", "%s", text.c_str());
     else RLOG("Debug", "%s", text.c_str());
     managed::send_log_callback(text, std::string(), type);
+}
+
+RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log_Injected(UnityEngine.LogType,UnityEngine.LogOption,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr)",
+              void, debug_internal_log, (int32_t type, int32_t option, ManagedSpanWrapper* msg, intptr_t context)) {
+    debug_message(type, managed::to_utf8(msg));
+}
+
+RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log(UnityEngine.LogType,UnityEngine.LogOption,System.String,UnityEngine.Object)",
+              void, debug_log_direct, (int32_t type, int32_t option, Il2CppString* msg, Il2CppObject* context)) {
+    debug_message(type, managed::to_utf8(msg));
 }
 
 RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(System.Exception,System.IntPtr)", void,

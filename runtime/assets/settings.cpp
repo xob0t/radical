@@ -203,6 +203,7 @@ Settings read_settings(ser::AssetDatabase& d) {
     }
     if (const u::QualitySettings* qs = d.get<u::QualitySettings>(manager(d, u::QualitySettings::kClassId))) {
         s.quality_level = qs->current_quality;
+        for (const auto& level : qs->levels) s.quality_names.push_back(level.name);
         if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
             s.quality_name = qs->levels[size_t(qs->current_quality)].name;
         s.vsync_count = qs->current_vsync();

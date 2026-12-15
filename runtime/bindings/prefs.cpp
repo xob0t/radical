@@ -247,6 +247,12 @@ RADICAL_ICALL("UnityEngine.PlayerPrefs::TrySetSetString_Injected(UnityEngine.Bin
     return true;
 }
 
+RADICAL_ICALL("UnityEngine.PlayerPrefs::GetInt(System.String,System.Int32)", int32_t, prefs_get_int_direct,
+              (Il2CppString* key, int32_t default_value)) {
+    const Pref* p = find(managed::to_utf8(key), 'i');
+    return p ? p->i : default_value;
+}
+
 RADICAL_ICALL("UnityEngine.PlayerPrefs::GetInt_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)", int32_t,
               prefs_get_int, (ManagedSpanWrapper* key, int32_t default_value)) {
     const Pref* p = find(managed::to_utf8(key), 'i');
