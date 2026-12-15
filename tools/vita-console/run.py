@@ -137,6 +137,7 @@ from console_deploy import (  # noqa: E402,F401
     INSTALL_ROOM_CHECK_BYTES,
     install_room_needed,
     ensure_room_for_install,
+    verify_livearea_appmeta,
     deploy_vpk,
 )
 

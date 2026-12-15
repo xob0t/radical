@@ -213,6 +213,30 @@ add_custom_command(
 set(_VPK_PACK_ARGS -a "${tlsf_SOURCE_DIR}/tlsf.h=tlsf-license.txt" -a "${_G}/radical-game.txt=radical-game.txt")
 set(_VPK_RESOURCES "${_G}/radical-game.txt")
 
+# Pack a minimal valid default LiveArea into every game VPK so PS Vita's ScePromoterUtil
+# registers the title with LiveArea enabled on first install (tbl_appinfo[1363286379] without
+# bit 0x1000). Without it, ScePromoterUtil marks the title as having no LiveArea and ignores
+# pic0.png and sce_sys/livearea/ on all subsequent in-place upgrades until the bubble is deleted.
+# Ports passing --vita-livearea replace all sce_sys/icon0.png, pic0.png, and livearea/* entries
+# via tools/web-builder/livearea.py:pack_vpk_livearea().
+set(_DEFAULT_LIVEAREA_DIR "${CMAKE_CURRENT_LIST_DIR}/default_livearea")
+foreach(_la_pair IN ITEMS
+    "icon0.png=sce_sys/icon0.png"
+    "pic0.png=sce_sys/pic0.png"
+    "bg0.png=sce_sys/livearea/contents/bg0.png"
+    "startup.png=sce_sys/livearea/contents/startup.png"
+    "template.xml=sce_sys/livearea/contents/template.xml")
+  string(REPLACE "=" ";" _la_parts "${_la_pair}")
+  list(GET _la_parts 0 _la_src_name)
+  list(GET _la_parts 1 _la_dst_name)
+  set(_la_src "${_DEFAULT_LIVEAREA_DIR}/${_la_src_name}")
+  if(NOT EXISTS "${_la_src}")
+    message(FATAL_ERROR "hosts/vita/default_livearea is missing required file ${_la_src_name}")
+  endif()
+  list(APPEND _VPK_PACK_ARGS -a "${_la_src}=${_la_dst_name}")
+  list(APPEND _VPK_RESOURCES "${_la_src}")
+endforeach()
+
 if(EXISTS "${_G}/cg")
   # Every file: the package stage wrote only the manifest and what it names, and vita.py sends nothing else.
   file(GLOB_RECURSE _CG_FILES RELATIVE "${_G}/cg" "${_G}/cg/*")

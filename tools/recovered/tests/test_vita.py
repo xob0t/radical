@@ -797,6 +797,126 @@ class VitaPackage(Chain):
             build.main(["--arch", "x64", "--vita-livearea", str(self.dir), "package"])
         self.assertIn("--vita-livearea", str(e.exception))
 
+    def test_default_livearea_assets_valid_and_packed_by_game_cmake(self):
+        sys.path.insert(0, str(TOOLS.parent / "web-builder"))
+        import livearea
+
+        repo_root = Path(__file__).resolve().parents[3]
+        default_dir = repo_root / "hosts" / "vita" / "default_livearea"
+        collected = livearea.collect_livearea_dir(default_dir)
+        validated = livearea.validate_livearea(collected)
+        self.assertEqual(validated, [
+            "sce_sys/icon0.png",
+            "sce_sys/livearea/contents/bg0.png",
+            "sce_sys/livearea/contents/startup.png",
+            "sce_sys/livearea/contents/template.xml",
+            "sce_sys/pic0.png",
+        ])
+
+        if not shutil.which("cmake") or not shutil.which("ninja"):
+            return
+        d = fresh("vita-default-livearea-cmake")
+        game_cmake = (repo_root / "hosts" / "vita" / "game.cmake").as_posix()
+        vitasdk = d / "vitasdk"
+        (vitasdk / "share").mkdir(parents=True)
+        (vitasdk / "share" / "vita.cmake").write_text(
+            "function(vita_create_self out target)\n"
+            "  add_custom_command(OUTPUT \"${CMAKE_CURRENT_BINARY_DIR}/${out}\" "
+            "COMMAND ${CMAKE_COMMAND} -E touch \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "  add_custom_target(${out}-self DEPENDS \"${CMAKE_CURRENT_BINARY_DIR}/${out}\")\n"
+            "endfunction()\n",
+            encoding="utf-8",
+        )
+        capture_py = d / "capture_argv.py"
+        capture_py.write_text(
+            "import json, pathlib, sys\n"
+            "kind, out_json, *rest = sys.argv[1:]\n"
+            "pathlib.Path(out_json).write_text(json.dumps(rest), encoding='utf-8')\n"
+            "pathlib.Path(rest[-1]).write_bytes(b'FAKE')\n",
+            encoding="utf-8",
+        )
+        fake_src = d / "src"
+        (fake_src / "runtime" / "dn2cpp").mkdir(parents=True)
+        (fake_src / "hosts" / "vita").mkdir(parents=True)
+        (fake_src / "hosts" / "vita" / "game_main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "heap.cpp").write_text("void h(){}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "il2cpp_static.cpp").write_text("void x(){}\n", encoding="utf-8")
+        (fake_src / "runtime" / "dn2cpp" / "dn2cpp_vita.cmake").write_text(
+            "function(radical_dn2cpp_generated name dir)\n"
+            "  add_library(${name} INTERFACE)\n"
+            "endfunction()\n"
+            "add_library(dn2cpp_vita_runtime INTERFACE)\n"
+            "add_library(dn2cpp_vita_gc INTERFACE)\n"
+            "add_library(radical_runtime INTERFACE)\n",
+            encoding="utf-8",
+        )
+        tlsf_dir = d / "tlsf"
+        tlsf_dir.mkdir()
+        (tlsf_dir / "tlsf.h").write_text("/* license */\n", encoding="utf-8")
+        game_pkg = d / "pkg"
+        (game_pkg / "cpp").mkdir(parents=True)
+        (game_pkg / "radical-game.txt").write_text("title_id DEMO00001\ntitle Demo Game\n", encoding="utf-8")
+
+        sfo_json = d / "sfo.json"
+        vpk_json = d / "vpk.json"
+        if os.name == "nt":
+            mksfo = d / "mksfo.cmd"
+            mksfo.write_text(f'@"{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" %*\r\n', encoding="utf-8")
+            packvpk = d / "packvpk.cmd"
+            packvpk.write_text(f'@"{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" %*\r\n', encoding="utf-8")
+        else:
+            mksfo = d / "mksfo.sh"
+            mksfo.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" sfo "{sfo_json}" "$@"\n', encoding="utf-8")
+            mksfo.chmod(0o755)
+            packvpk = d / "packvpk.sh"
+            packvpk.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{capture_py}" vpk "{vpk_json}" "$@"\n', encoding="utf-8")
+            packvpk.chmod(0o755)
+
+        (fake_src / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\n"
+            "project(default_la_test CXX)\n"
+            f'set(VITASDK "{vitasdk.as_posix()}")\n'
+            f'set(VITA_MKSFOEX "{mksfo.as_posix()}")\n'
+            f'set(VITA_PACK_VPK "{packvpk.as_posix()}")\n'
+            f'set(tlsf_SOURCE_DIR "{tlsf_dir.as_posix()}")\n'
+            f'set(RADICAL_VITA_GAME "{game_pkg.as_posix()}")\n'
+            'set(RADICAL_AOT_BACKEND "dn2cpp")\n'
+            f'include("{game_cmake}")\n',
+            encoding="utf-8",
+        )
+        bdir = d / "build"
+        rc = subprocess.run(
+            ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp",
+             "-DRADICAL_VITA_PACK_RELOCS=OFF"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+        rb = subprocess.run(
+            ["ninja", "-C", str(bdir), "radical_vita_game.vpk"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+        vpk_argv = json.loads(vpk_json.read_text(encoding="utf-8"))
+        # Collect all -a src=dst pairs passed to vita-pack-vpk.
+        packed = {}
+        i = 0
+        while i < len(vpk_argv):
+            if vpk_argv[i] == "-a" and i + 1 < len(vpk_argv):
+                src_p, _, dst_p = vpk_argv[i + 1].partition("=")
+                packed[dst_p] = Path(src_p).resolve()
+                i += 2
+            else:
+                i += 1
+        for expected_dst, expected_src_name in (
+            ("sce_sys/icon0.png", "icon0.png"),
+            ("sce_sys/pic0.png", "pic0.png"),
+            ("sce_sys/livearea/contents/bg0.png", "bg0.png"),
+            ("sce_sys/livearea/contents/startup.png", "startup.png"),
+            ("sce_sys/livearea/contents/template.xml", "template.xml"),
+        ):
+            self.assertIn(expected_dst, packed)
+            self.assertEqual(packed[expected_dst], (default_dir / expected_src_name).resolve())
+
 
 class VitaHostConfig(unittest.TestCase):
     """The build host and its folder come from the local config (docs/local-config.md) or RADICAL_VITA_HOST and

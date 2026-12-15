@@ -658,19 +658,86 @@ def pack_vpk_livearea(vpk_path: Path, livearea_dir: Path, out_vpk: Path | None =
 
     livearea_files = collect_livearea_dir(livearea_dir)
     validated_paths = validate_livearea(livearea_files)
+    override_lower = {p.lower() for p in validated_paths}
+    has_override_template = 'sce_sys/livearea/contents/template.xml' in override_lower
 
     dst_vpk.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst_vpk.parent / f'.{dst_vpk.name}.tmp-{secrets.token_hex(6)}'
     digests = {}
     try:
         with zipfile.ZipFile(src_vpk, 'r') as src_zf, zipfile.ZipFile(tmp_path, 'w') as dst_zf:
+            src_infos = src_zf.infolist()
             seen_names = set()
-            for info in src_zf.infolist():
+            seen_livearea_lower = {}
+            for info in src_infos:
                 if info.filename in seen_names:
                     raise ValueError(f'{src_vpk}: duplicate archive member {info.filename!r}')
                 seen_names.add(info.filename)
+                if not info.is_dir() and _is_livearea_vpk_entry(info.filename):
+                    low = info.filename.lower()
+                    if low in seen_livearea_lower:
+                        raise ValueError(
+                            f'{src_vpk}: duplicate LiveArea archive member differing only by case: '
+                            f'{seen_livearea_lower[low]!r} and {info.filename!r}'
+                        )
+                    seen_livearea_lower[low] = info.filename
+
+            preserve_livearea_tree = False
+            preserve_pic0 = False
+            if not has_override_template:
+                src_la_tree = {}
+                src_pic0 = None
+                for info in src_infos:
+                    if info.is_dir() or not _is_livearea_vpk_entry(info.filename):
+                        continue
+                    low = info.filename.lower()
+                    if low == 'sce_sys/icon0.png':
+                        continue
+                    if low == 'sce_sys/pic0.png':
+                        if 'sce_sys/pic0.png' not in override_lower:
+                            src_pic0 = (info.filename, src_zf.read(info))
+                    else:
+                        src_la_tree[info.filename] = src_zf.read(info)
+
+                if src_la_tree:
+                    try:
+                        validate_livearea({'sce_sys/icon0.png': livearea_files['sce_sys/icon0.png'], **src_la_tree})
+                    except ValueError:
+                        preserve_livearea_tree = False
+                    else:
+                        preserve_livearea_tree = True
+
+                if src_pic0 is not None:
+                    try:
+                        validate_livearea({
+                            'sce_sys/icon0.png': livearea_files['sce_sys/icon0.png'],
+                            src_pic0[0]: src_pic0[1],
+                        })
+                    except ValueError:
+                        preserve_pic0 = False
+                    else:
+                        preserve_pic0 = True
+
+                merged = dict(livearea_files)
+                if preserve_livearea_tree:
+                    merged.update(src_la_tree)
+                if preserve_pic0 and src_pic0 is not None:
+                    merged[src_pic0[0]] = src_pic0[1]
+                validate_livearea(merged)
+
+            for info in src_infos:
+                low = info.filename.rstrip('/').lower()
                 if _is_livearea_vpk_entry(info.filename):
-                    continue
+                    if low in override_lower:
+                        continue
+                    if low == 'sce_sys/pic0.png':
+                        if info.is_dir() or not preserve_pic0:
+                            continue
+                    elif low == 'sce_sys/livearea' or low.startswith('sce_sys/livearea/'):
+                        if not preserve_livearea_tree:
+                            continue
+                    else:
+                        continue
                 new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
                 new_info.compress_type = info.compress_type
                 new_info.comment = info.comment
