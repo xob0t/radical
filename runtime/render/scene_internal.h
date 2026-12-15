@@ -477,6 +477,11 @@ struct TransformWorldCache {
     }
 
     const Matrix4& world_at(uint32_t idx) const { return worlds[idx]; }
+    // A static batch without a root has baked world-space vertices and needs no transform slot.
+    const Matrix4& mesh_world_at(uint32_t idx) const {
+        static const Matrix4 identity = Matrix4::identity();
+        return idx == kInvalid ? identity : world_at(idx);
+    }
     uint32_t world_ver_at(uint32_t idx) const { return hot[idx].world_ver; }
 
     Matrix4 world_of(const Transform* t) {

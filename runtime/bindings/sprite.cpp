@@ -581,17 +581,23 @@ RADICAL_ICALL("UnityEngine.Renderer::Internal_SetSpriteMaskInteraction_Injected(
     }
 }
 
+RADICAL_ICALL("UnityEngine.Renderer::get_isPartOfStaticBatch_Injected(System.IntPtr)", bool,
+              renderer_is_part_of_static_batch, (intptr_t self)) {
+    auto* mr = object_cast<MeshRenderer>(self);
+    return mr && mr->batch_count != 0;
+}
+
 RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               renderer_get_l2w, (intptr_t self, Matrix4* ret)) {
     auto* r = object_cast<Renderer>(self);
-    Transform* t = (r && r->game_object) ? r->game_object->transform() : nullptr;
+    Transform* t = r ? r->render_transform() : nullptr;
     if (ret) *ret = t ? transform_local_to_world(t) : Matrix4::identity();
 }
 
 RADICAL_ICALL("UnityEngine.Renderer::get_worldToLocalMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               renderer_get_w2l, (intptr_t self, Matrix4* ret)) {
     auto* r = object_cast<Renderer>(self);
-    Transform* t = (r && r->game_object) ? r->game_object->transform() : nullptr;
+    Transform* t = r ? r->render_transform() : nullptr;
     if (ret) *ret = t ? transform_world_to_local(t) : Matrix4::identity();
 }
 

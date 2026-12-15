@@ -311,6 +311,7 @@ public:
     int topology(int submesh) const;
     int32_t base_vertex(int submesh) const;
     void submesh_bounds(int submesh, Vector3& center, Vector3& extents) const;
+    bool static_batch_bounds(int first, int count, Vector3& center, Vector3& extents);
     // True when every vertex has the same position (TextMeshPro's main mesh when all its glyphs come from fallback
     // fonts, an emptied text): its triangles cover no pixel. False with no vertices or no CPU copy of the positions.
     // Cached per revision.
@@ -365,6 +366,7 @@ private:
     const SubMesh* sub(int i) const;
     Extra& extra();
     void freeze_submesh_bounds();  // stores them before the data they follow from changes
+    bool range_bounds(int first, int count, Vector3& center, Vector3& extents) const;
     bool drop_cpu_data();  // false (and nothing changed) if a device copy couldn't be made
 
     MeshBlob* channels_[3] = {};  // the first three present channels, in channel order

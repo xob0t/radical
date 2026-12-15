@@ -1,0 +1,6 @@
+BEGIN staticbatch default
+World-4 batched=1 matrixX=f:00000000 localX=f:C0800000 worldX=f:C0800000 extentX=f:3F800000
+World8 batched=1 matrixX=f:00000000 localX=f:41000000 worldX=f:41000000 extentX=f:3F800000
+Rooted-4 batched=1 matrixX=f:41800000 localX=f:C0800000 worldX=f:41000000 extentX=f:40000000
+Rooted8 batched=1 matrixX=f:41800000 localX=f:41000000 worldX=f:42000000 extentX=f:40000000
+END

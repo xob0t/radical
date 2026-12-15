@@ -181,6 +181,8 @@ public:
     void add_renderer_memory(HeapBytes& h) const;
 
     virtual void compute_local_bounds(Vector3& center, Vector3& extents) const;
+    // Maps the renderer's geometry to world space. Null means already in world space.
+    Transform* render_transform() const;
     void compute_world_bounds(Vector3& center, Vector3& extents) const;
 
 protected:
@@ -251,6 +253,13 @@ public:
     MeshRenderer() : Renderer(ClassID::MeshRenderer, DeferRegister{}) { register_object(); }
     ~MeshRenderer() override { begin_destroy(); }
 
+    // A zero count denotes an ordinary renderer, even when a root is present.
+    uint16_t first_submesh = 0;
+    uint16_t batch_count = 0;
+    int32_t batch_root_id = 0;
+
+    Mesh* active_mesh() const;
+    bool mesh_bounds(Vector3& center, Vector3& extents) const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
