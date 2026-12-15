@@ -25,6 +25,7 @@
 #include <unistd.h>
 #endif
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -33,7 +34,13 @@
 #include "input/devices.h"
 #include "test_env.h"
 #include "input/input.h"
+#include "scripting/managed.h"
 #include "test_assert.h"
+
+// Stand in for the scripting backend's opaque strings during input script playback.
+struct Il2CppString {
+    std::u16string text;
+};
 
 namespace {
 
@@ -294,7 +301,45 @@ void test_keycode_names() {
     }
 }
 
+void check_input_bindings(std::string_view name, float smooth, float raw, std::u16string_view text) {
+    using test::test_icall;
+    using Direct = float (*)(Il2CppString*);
+    using Injected = float (*)(managed::ManagedSpanWrapper*);
+    using Unmanaged = float (*)(const uint8_t*, int32_t);
+    auto axis = test_icall<Direct>("UnityEngine.Input::GetAxis(System.String)");
+    auto axis_raw = test_icall<Direct>("UnityEngine.Input::GetAxisRaw(System.String)");
+    auto input_string = test_icall<Il2CppString* (*)()>("UnityEngine.Input::get_inputString()");
+    auto span_axis = test_icall<Injected>(
+        "UnityEngine.Internal.InputUnsafeUtility::GetAxis_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto span_raw = test_icall<Injected>(
+        "UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto bytes_axis = test_icall<Unmanaged>(
+        "UnityEngine.Internal.InputUnsafeUtility::GetAxis__Unmanaged(System.Byte*,System.Int32)");
+    auto bytes_raw = test_icall<Unmanaged>(
+        "UnityEngine.Internal.InputUnsafeUtility::GetAxisRaw__Unmanaged(System.Byte*,System.Int32)");
+    if (!axis || !axis_raw || !input_string || !span_axis || !span_raw || !bytes_axis || !bytes_raw) return;
+
+    Il2CppString key{managed::utf8_to_utf16(name)};
+    managed::ManagedSpanWrapper span{key.text.data(), int32_t(key.text.size())};
+    expect_near(axis(&key), smooth, 1e-5f, "direct GetAxis reads smoothed value");
+    expect_near(axis_raw(&key), raw, 1e-5f, "direct GetAxisRaw reads instant value");
+    expect_near(span_axis(&span), smooth, 1e-5f, "Unity 6 span GetAxis");
+    expect_near(span_raw(&span), raw, 1e-5f, "Unity 6 span GetAxisRaw");
+    const auto* bytes = reinterpret_cast<const uint8_t*>(name.data());
+    expect_near(bytes_axis(bytes, int32_t(name.size())), smooth, 1e-5f, "Unity 6 byte GetAxis");
+    expect_near(bytes_raw(bytes, int32_t(name.size())), raw, 1e-5f, "Unity 6 byte GetAxisRaw");
+    Il2CppString* result = input_string();
+    expect(result && result->text == text, "direct inputString returns this frame's text, including empty");
+}
+
 void test_input_script_playback(const std::string& script_path) {
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(s->text.size()); };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Il2CppChar*>(s->text.data()); };
+    il2cpp::il2cpp_string_new_utf16 = [](const Il2CppChar* chars, int32_t len) {
+        static Il2CppString result;
+        result.text.assign(chars, chars + len);
+        return &result;
+    };
     radical::test::set_env("RADICAL_INPUT_SCRIPT", script_path.c_str());
     input::init();
     expect(!input::script_failed(), "valid input script parses without error");
@@ -310,17 +355,19 @@ void test_input_script_playback(const std::string& script_path) {
     const int kJoy1Btn3 = input::key::Joystick1Button0 + 3;
     const int kAnyJoyBtn3 = input::key::JoystickButton0 + 3;
 
-    // Frame 0: down Space, text "hi #1"
+    // Frame 0: Space and A down, with quoted text including a UTF-16 surrogate pair.
     input::begin_frame(0, 0.05f);
     expect(input::get_key(kSpace) && input::get_key_down(kSpace) && !input::get_key_up(kSpace),
            "script frame 0: Space down");
-    expect(input::input_string() == u"hi #1", "script frame 0: quoted text preserves spaces and '#'");
+    expect(input::input_string() == u"hi #1\U0001F600", "script frame 0: quoted text preserves spaces and '#'");
+    check_input_bindings("Horizontal", -0.15f, -1.0f, u"hi #1\U0001F600");
 
     // Frame 1: up Space, tap Return 2 (down on frame 1, up on frame 3)
     input::begin_frame(1, 0.05f);
     expect(!input::get_key(kSpace) && !input::get_key_down(kSpace) && input::get_key_up(kSpace),
            "script frame 1: Space up");
     expect(input::input_string().empty(), "script frame 1: input_string clears next frame");
+    check_input_bindings("Horizontal", 0, 0, u"");
     expect(input::get_key(kReturn) && input::get_key_down(kReturn) && !input::get_key_up(kReturn),
            "script frame 1: tap Return goes down");
 
@@ -337,6 +384,7 @@ void test_input_script_playback(const std::string& script_path) {
     expect_near(sx, 1.0f, 1e-5f, "script frame 2: scroll dx");
     expect_near(sy, -2.0f, 1e-5f, "script frame 2: scroll dy");
     expect_near(input::get_axis("JoyX", false), 0.75f, 1e-5f, "script frame 2: joystick1 axis 0 -> JoyX");
+    check_input_bindings("JoyX", 0.75f, 0.75f, u"");
     expect(input::get_key(kJoy1Btn3) && input::get_key_down(kJoy1Btn3) && input::get_key(kAnyJoyBtn3),
            "script frame 2: joystick1 button 3 down (both specific and any-joystick KeyCodes)");
 
@@ -358,7 +406,11 @@ void test_input_script_playback(const std::string& script_path) {
 
     // Clear edges with one idle frame.
     input::begin_frame(5, 0.05f);
+    check_input_bindings("Horizontal", 0, 0, u"");
     radical::test::set_env("RADICAL_INPUT_SCRIPT", "");
+    il2cpp::il2cpp_string_length = nullptr;
+    il2cpp::il2cpp_string_chars = nullptr;
+    il2cpp::il2cpp_string_new_utf16 = nullptr;
 }
 
 // ---- Test 2: Axis gravity, sensitivity, deadzone, snap, invert, mouse delta, GetButton ----
@@ -1049,7 +1101,8 @@ int main(int argc, char** argv) {
         "\n"
         "frame -1 connect joystick1 \"Test Pad\"\n"
         "frame 0 down Space\n"
-        "frame 0 text \"hi #1\"\n"
+        "frame 0 tap A 1\n"
+        "frame 0 text \"hi #1\xF0\x9F\x98\x80\"\n"
         "frame 1 up Space\n"
         "frame 1 tap Return 2\n"
         "frame 2 mouse 120 340\n"
