@@ -26,10 +26,10 @@ bool known_format(uint8_t f) { return f <= uint8_t(gfx::AttribFormat::SInt32); }
 bool mesh_stream_layout(const SerializedMesh& s, std::vector<MeshStream>& streams, std::string* why) {
     streams.assign(kMaxStreams, MeshStream{});
     for (const SerializedMesh::Channel& c : s.channels) {
-        if (!c.dimension) continue;
+        if (!c.components()) continue;
         if (c.stream >= kMaxStreams) return fail(why, "channel in stream " + std::to_string(c.stream));
         if (!known_format(c.format)) return fail(why, "unknown vertex format " + std::to_string(c.format));
-        const uint32_t end = c.offset + uint32_t(gfx::attrib_format_bytes(gfx::AttribFormat(c.format))) * c.dimension;
+        const uint32_t end = c.offset + uint32_t(gfx::attrib_format_bytes(gfx::AttribFormat(c.format))) * c.components();
         streams[c.stream].stride = std::max(streams[c.stream].stride, end);
     }
     uint64_t at = 0;
@@ -48,7 +48,7 @@ bool mesh_stream_layout(const SerializedMesh& s, std::vector<MeshStream>& stream
 bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) {
     if (!m) return fail(why, "no mesh");
     if (s.vertex_count <= 0) return fail(why, "no vertices");
-    if (s.channels.empty() || s.channels.size() > size_t(kMaxChannels) || !s.channels[0].dimension)
+    if (s.channels.empty() || s.channels.size() > size_t(kMaxChannels) || !s.channels[0].components())
         return fail(why, "no position channel");
     std::vector<MeshStream> streams;
     if (!mesh_stream_layout(s, streams, why)) return false;
@@ -65,15 +65,15 @@ bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) 
     std::vector<uint8_t> packed;
     for (size_t ch = 0; ch < s.channels.size(); ch++) {
         const SerializedMesh::Channel& c = s.channels[ch];
-        if (!c.dimension) continue;
+        if (!c.components()) continue;
         const gfx::AttribFormat f = gfx::AttribFormat(c.format);
-        const size_t elem = gfx::attrib_format_bytes(f) * c.dimension;
+        const size_t elem = gfx::attrib_format_bytes(f) * c.components();
         const MeshStream& st = streams[c.stream];
         packed.resize(elem * size_t(s.vertex_count));
         for (int v = 0; v < s.vertex_count; v++)
             std::memcpy(packed.data() + elem * size_t(v),
                         s.vertex_data.data() + st.offset + size_t(st.stride) * size_t(v) + c.offset, elem);
-        m->set_channel(int(ch), f, c.dimension, packed.data(), s.vertex_count);
+        m->set_channel(int(ch), f, c.components(), packed.data(), s.vertex_count);
     }
     if (m->vertex_count() != s.vertex_count) return fail(why, "the position channel wasn't taken");
 
