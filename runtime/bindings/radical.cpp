@@ -11,6 +11,7 @@
 #include "core/object.h"
 #include "core/platform.h"
 #include "core/trophy.h"
+#include "input/input.h"
 #include "render/camera.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -45,6 +46,45 @@ RADICAL_ICALL("Radical.Trophy::Unlock(System.Int32)", bool, radical_trophy_unloc
 // True iff native trophy support is initialized and active on PS Vita (or RADICAL_TROPHIES_TEST=1 on PC).
 RADICAL_ICALL("Radical.Trophy::Available()", bool, radical_trophy_available, ()) {
     return trophy::available();
+}
+
+// static extern bool Radical.Input.BackTouchSupported()
+//
+// True when the host exposes a PS Vita rear touch panel (SCE_TOUCH_PORT_BACK), or when an input
+// script drives `backtouch` events on PC.
+RADICAL_ICALL("Radical.Input::BackTouchSupported()", bool, radical_input_back_touch_supported, ()) {
+    return input::back_touch_supported();
+}
+
+// static extern int Radical.Input.BackTouchCount()
+//
+// Number of active or just-ended/canceled rear touch contacts latched for the current frame.
+RADICAL_ICALL("Radical.Input::BackTouchCount()", int32_t, radical_input_back_touch_count, ()) {
+    return input::back_touch_count();
+}
+
+// static extern bool Radical.Input.GetBackTouch(int index, out int fingerId, out float x, out float y, out int phase)
+//
+// Reads rear touch contact `index` for the current frame: normalized coordinates in [0, 1] with
+// origin bottom-left (x=0 left, x=1 right, y=0 bottom, y=1 top) and TouchPhase
+// (0=Began, 1=Moved, 2=Stationary, 3=Ended, 4=Canceled). Returns false and zeroes any non-null
+// out parameters when `index` is out of range.
+RADICAL_ICALL("Radical.Input::GetBackTouch(System.Int32,System.Int32&,System.Single&,System.Single&,System.Int32&)",
+              bool, radical_input_get_back_touch,
+              (int32_t index, int32_t* finger_id, float* x, float* y, int32_t* phase)) {
+    input::Touch t{};
+    if (!input::get_back_touch(index, t)) {
+        if (finger_id) *finger_id = 0;
+        if (x) *x = 0.0f;
+        if (y) *y = 0.0f;
+        if (phase) *phase = 0;
+        return false;
+    }
+    if (finger_id) *finger_id = t.finger_id;
+    if (x) *x = t.x;
+    if (y) *y = t.y;
+    if (phase) *phase = int32_t(t.phase);
+    return true;
 }
 
 // static extern int Radical.TexturePack.Preload(string group, int priority)

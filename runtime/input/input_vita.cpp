@@ -9,6 +9,10 @@
 // The front panel is Unity's touch screen (960x544 pixels, origin bottom-left): each contact,
 // by its SceTouchReport id, is a finger in Input.touches. The mouse is simulated from touches as
 // Unity does (input.h: touch_contact).
+//
+// The rear panel (SCE_TOUCH_PORT_BACK, when available — absent on PSTV) is tracked separately in
+// normalized [0, 1] coordinates (origin bottom-left: x=0 left, y=0 bottom) and exposed through
+// Radical.Input without simulating the mouse or mixing into Input.touches.
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 
@@ -25,12 +29,15 @@ namespace radical::input {
 namespace {
 
 bool g_ready = false;
+bool g_back_ready = false;
 SceTouchPanelInfo g_panel{};
+SceTouchPanelInfo g_back_panel{};
 struct Contact {
     int id;
     float x, y;
 };
-std::vector<Contact> g_contacts;  // the panel's contacts at the previous poll
+std::vector<Contact> g_contacts;       // the front panel's contacts at the previous poll
+std::vector<Contact> g_back_contacts;  // the rear panel's contacts at the previous poll
 
 // A stick byte (0..255, 128 centre) to -1..1 with a small dead zone the hardware needs.
 float stick(uint8_t v) {
@@ -47,19 +54,40 @@ void start_devices() {
     sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &g_panel);
     g_ready = true;
     RLOG("input", "PS Vita pad as joystick 1; front touch panel %dx%d as the touch screen (mouse simulated)",
-         int(g_panel.maxAaX - g_panel.minAaX), int(g_panel.maxAaY - g_panel.minAaY));
+         int(g_panel.maxAaX) - int(g_panel.minAaX), int(g_panel.maxAaY) - int(g_panel.minAaY));
+
+    const int back_rc = sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+    if (back_rc >= 0) {
+        g_back_ready = true;
+        set_back_touch_supported(true);
+        const int info_rc = sceTouchGetPanelInfo(SCE_TOUCH_PORT_BACK, &g_back_panel);
+        if (info_rc >= 0) {
+            RLOG("input", "PS Vita back touch panel %dx%d enabled",
+                 int(g_back_panel.maxAaX) - int(g_back_panel.minAaX),
+                 int(g_back_panel.maxAaY) - int(g_back_panel.minAaY));
+        } else {
+            g_back_panel = {};
+            RLOG("input", "PS Vita back touch panel enabled (panel info unavailable: 0x%08x; fallback 1920x888)",
+                 unsigned(info_rc));
+        }
+    } else {
+        g_back_ready = false;
+        set_back_touch_supported(false);
+        RLOG("input", "PS Vita back touch panel unavailable (0x%08x)", unsigned(back_rc));
+    }
 }
 
 void platform_init() {
     joystick_connect(1, "PS Vita");
     mouse_present(true);
     set_touch_supported(true);
+    set_back_touch_supported(true);
     if (script_active()) {
-        // An input script drives input (input/script.cpp): the pad and the touch panel stay off until its `end`, as
+        // An input script drives input (input/script.cpp): the pad and the touch panels stay off until its `end`, as
         // the PC's pads do, or each poll would put the real pad's state over the script's buttons and axes. Joystick 1
         // keeps its name and the layout (the script uses it as it is), so the game sees the PS Vita's pad, which the
         // script plays.
-        RLOG("input", "PS Vita pad as joystick 1, driven by the input script (the pad and the touch panel are off until "
+        RLOG("input", "PS Vita pad as joystick 1, driven by the input script (the pad and the touch panels are off until "
                       "the script's end)");
         return;
     }
@@ -69,6 +97,7 @@ void platform_init() {
 void platform_script_ended() {
     joystick_connect(1, "PS Vita");  // if the script named joystick 1 otherwise, `end` disconnected it
     if (!g_ready) start_devices();
+    else set_back_touch_supported(g_back_ready);
 }
 
 void platform_poll(int) {
@@ -111,6 +140,36 @@ void platform_poll(int) {
         }
         for (const Contact& c : now) touch_contact(c.id, true, c.x, c.y);
         g_contacts = std::move(now);
+    }
+    if (g_back_ready) {
+        SceTouchData back{};
+        if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &back, 1) >= 0) {
+            float min_x = float(g_back_panel.minAaX), min_y = float(g_back_panel.minAaY);
+            float w = float(g_back_panel.maxAaX) - float(g_back_panel.minAaX);
+            float h = float(g_back_panel.maxAaY) - float(g_back_panel.minAaY);
+            if (w <= 0 || h <= 0) {
+                min_x = 0.0f;
+                min_y = 0.0f;
+                w = 1920.0f;
+                h = 888.0f;
+            }
+            std::vector<Contact> now;
+            const unsigned n = std::min<unsigned>(back.reportNum, SCE_TOUCH_MAX_REPORT);
+            for (unsigned i = 0; i < n; i++) {
+                const SceTouchReport& r = back.report[i];
+                const float x = std::clamp((float(r.x) - min_x) / w, 0.0f, 1.0f);
+                const float y = std::clamp(1.0f - (float(r.y) - min_y) / h, 0.0f, 1.0f);
+                now.push_back({int(r.id), x, y});
+            }
+            // Lifted contacts first, then the ones down (new, or moved).
+            for (const Contact& c : g_back_contacts) {
+                bool still = false;
+                for (const Contact& k : now) still = still || k.id == c.id;
+                if (!still) back_touch_contact(c.id, false, c.x, c.y);
+            }
+            for (const Contact& c : now) back_touch_contact(c.id, true, c.x, c.y);
+            g_back_contacts = std::move(now);
+        }
     }
 }
 
