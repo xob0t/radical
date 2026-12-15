@@ -706,6 +706,11 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(camera_convert SOURCES tests/render/camera_convert_test.cpp RUNTIME BUILD_DIR)
   # RenderTexture.graphicsFormat of pooled targets and SystemInfo.graphicsUVStartsAtTop.
   radical_add_test(rt_format SOURCES tests/render/rt_format_test.cpp RUNTIME BUILD_DIR GPU)
+  # Descriptor offsets and the GetTemporary return type are cached per managed runtime.
+  radical_add_test(texture_bindings SOURCES tests/render/texture_bindings_test.cpp RUNTIME BUILD_DIR GPU)
+  if(TARGET radical_texture_bindings_test)
+    add_test(NAME texture_bindings_modern COMMAND radical_texture_bindings_test modern WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  endif()
   radical_add_test(rt_lifetime SOURCES tests/render/rt_lifetime_test.cpp RUNTIME BUILD_DIR GPU)
   # Camera.allowHDR and the half-float target an HDR camera with image effects draws into (hidden window).
   radical_add_test(camera_hdr SOURCES tests/render/camera_hdr_test.cpp RUNTIME BUILD_DIR GPU)
