@@ -1059,34 +1059,42 @@ void test_into_texture_y_flip() {
     expect(sprite_spot_plane(*sr, world, vp_tex, vp_dev, 960, 544, plane_tex, SpritePlaneLimit::Grid),
            "into_texture test: render-texture plane valid");
     SpriteLightGrid g_screen, g_tex;
-    expect(g_screen.compute(plane_screen, vp_screen, vp_dev, ol, 16), "into_texture test: screen grid computes");
-    expect(g_tex.compute(plane_tex, vp_tex, vp_dev, ol, 16), "into_texture test: render-texture grid computes");
-    expect(g_screen.w == g_tex.w && g_screen.h == g_tex.h && g_screen.x == g_tex.x && g_screen.y == g_tex.y,
-           "into_texture test: full-screen grid dimensions match");
+    const bool ok_screen = g_screen.compute(plane_screen, vp_screen, vp_dev, ol, 16);
+    const bool ok_tex = g_tex.compute(plane_tex, vp_tex, vp_dev, ol, 16);
+    expect(ok_screen, "into_texture test: screen grid computes");
+    expect(ok_tex, "into_texture test: render-texture grid computes");
+    const bool dims_ok = ok_screen && ok_tex && g_screen.w == g_tex.w && g_screen.h == g_tex.h &&
+                         g_screen.x == g_tex.x && g_screen.y == g_tex.y &&
+                         g_screen.w > 0 && g_screen.h >= 2 &&
+                         g_screen.bytes.size() == size_t(4 * g_screen.w * g_screen.h) &&
+                         g_tex.bytes.size() == g_screen.bytes.size();
+    expect(dims_ok, "into_texture test: full-screen grid dimensions match");
 
     // In screen space (into_texture=false), top rows (small j) are red (+Y) and bottom rows (large j) are green (-Y).
     // In RenderTexture space (into_texture=true), Y is negated so top rows are green (-Y) and bottom rows are red (+Y).
-    const int mid_col = g_screen.w / 2;
-    int scr_top_r = 0, scr_top_g = 0, scr_bot_r = 0, scr_bot_g = 0;
-    int tex_top_r = 0, tex_top_g = 0, tex_bot_r = 0, tex_bot_g = 0;
-    for (int j = 0; j < g_screen.h / 2; ++j) {
-        const size_t idx = size_t(4 * (j * g_screen.w + mid_col));
-        scr_top_r += g_screen.bytes[idx + 0];
-        scr_top_g += g_screen.bytes[idx + 1];
-        tex_top_r += g_tex.bytes[idx + 0];
-        tex_top_g += g_tex.bytes[idx + 1];
+    if (dims_ok) {
+        const int mid_col = g_screen.w / 2;
+        int scr_top_r = 0, scr_top_g = 0, scr_bot_r = 0, scr_bot_g = 0;
+        int tex_top_r = 0, tex_top_g = 0, tex_bot_r = 0, tex_bot_g = 0;
+        for (int j = 0; j < g_screen.h / 2; ++j) {
+            const size_t idx = size_t(4 * (j * g_screen.w + mid_col));
+            scr_top_r += g_screen.bytes[idx + 0];
+            scr_top_g += g_screen.bytes[idx + 1];
+            tex_top_r += g_tex.bytes[idx + 0];
+            tex_top_g += g_tex.bytes[idx + 1];
+        }
+        for (int j = g_screen.h / 2; j < g_screen.h; ++j) {
+            const size_t idx = size_t(4 * (j * g_screen.w + mid_col));
+            scr_bot_r += g_screen.bytes[idx + 0];
+            scr_bot_g += g_screen.bytes[idx + 1];
+            tex_bot_r += g_tex.bytes[idx + 0];
+            tex_bot_g += g_tex.bytes[idx + 1];
+        }
+        expect(scr_top_r > 0 && scr_top_g == 0 && scr_bot_g > 0 && scr_bot_r == 0,
+               "into_texture test: screen grid maps upper world to top rows and lower world to bottom rows");
+        expect(tex_top_g > 0 && tex_top_r == 0 && tex_bot_r > 0 && tex_bot_g == 0,
+               "into_texture test: RT grid flips Y to match gpu_projection(into_texture=true)");
     }
-    for (int j = g_screen.h / 2; j < g_screen.h; ++j) {
-        const size_t idx = size_t(4 * (j * g_screen.w + mid_col));
-        scr_bot_r += g_screen.bytes[idx + 0];
-        scr_bot_g += g_screen.bytes[idx + 1];
-        tex_bot_r += g_tex.bytes[idx + 0];
-        tex_bot_g += g_tex.bytes[idx + 1];
-    }
-    expect(scr_top_r > 0 && scr_top_g == 0 && scr_bot_g > 0 && scr_bot_r == 0,
-           "into_texture test: screen grid maps upper world to top rows and lower world to bottom rows");
-    expect(tex_top_g > 0 && tex_top_r == 0 && tex_bot_r > 0 && tex_bot_g == 0,
-           "into_texture test: RT grid flips Y to match gpu_projection(into_texture=true)");
 
     retire_object(sr);
     retire_object(tr);

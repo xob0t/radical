@@ -4421,10 +4421,11 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     if (!src || !dst || !src->mem || !dst->mem) return;
     src->ever_used = true;
     dst->ever_used = true;
-    dst->clear_known = false;
-    if (dst == scene_color_) opaque_.reset();
     counters().copies++;
     if (!finish()) return;  // the GPU may still use them
+    // Invalidate after finish() so a flushed deferred clear on dst cannot re-arm clear_known before the copy.
+    dst->clear_known = false;
+    if (dst == scene_color_) opaque_.reset();
     if (src->swizzled == dst->swizzled && src->tiled == dst->tiled && src->texel_offset == dst->texel_offset &&
         (!src->tiled || src->tile_stride_px == dst->tile_stride_px)) {
         if (src->swizzled || src->tiled || !src->stride || !dst->stride) {
