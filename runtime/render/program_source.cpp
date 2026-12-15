@@ -357,6 +357,16 @@ std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLay
     return defines;
 }
 
+std::vector<std::string> cg_defines(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout,
+                                    const std::vector<std::string>& extra) {
+    if (program.match_pass_alpha_mode && key.stage == gfx::Stage::Fragment && key.pass_straight_alpha) {
+        std::vector<std::string> merged = extra;
+        merged.emplace_back("RADICAL_UI_STRAIGHT");
+        return cg_defines(key, layout, merged);
+    }
+    return cg_defines(key, layout, extra);
+}
+
 std::vector<std::string> forward_add_vs_extra_defines(const ProgramKey& vs_key, const gfx::ProgramLayout& vs_layout,
                                                       const ProgramKey& ps_key, const gfx::ProgramLayout& ps_layout) {
     std::vector<std::string> extra;
@@ -388,7 +398,7 @@ void cg_program_digest(const CgProgram& program, const ProgramKey& key, const gf
     field(vertex ? "sce_vp_psp2" : "sce_fp_psp2");
     field(kCgCompileOptions);
     field(vertex ? program.vertex : program.fragment);
-    const std::vector<std::string> defines = cg_defines(key, layout, extra);
+    const std::vector<std::string> defines = cg_defines(program, key, layout, extra);
     field(std::to_string(defines.size()));
     for (const std::string& d : defines) field(d);
     field(std::to_string(layout.constants.size()));
@@ -430,7 +440,7 @@ std::unique_ptr<gfx::Program> make_cg_program(gfx::Device*, const CgProgram&, co
 std::unique_ptr<gfx::Program> make_cg_program(gfx::Device* dev, const CgProgram& program, const ProgramKey& key,
                                               const gfx::ProgramLayout& layout, const std::vector<std::string>& extra) {
     if (!dev) return nullptr;
-    const std::vector<std::string> defines = cg_defines(key, layout, extra);
+    const std::vector<std::string> defines = cg_defines(program, key, layout, extra);
     const bool vertex = key.stage == gfx::Stage::Vertex;
     std::string list;
     for (const std::string& d : defines) list += (list.empty() ? "" : " ") + d;

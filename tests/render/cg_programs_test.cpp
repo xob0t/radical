@@ -1,6 +1,7 @@
 // Unit tests of the Vita's Cg program registry (render/program_source.h, docs/vita-shaders.md): a port's manifest
 // parsed and refused as documented, the choice of program for a variant (the game's over the built-ins, the most
 // keywords), the built-ins' shape, and the sources whose digests ports have pinned.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -393,6 +394,47 @@ int main() {
     expect(cg_program_digest(key, layout, b2) && std::memcmp(a, b2, 32) != 0, "another source, another digest");
     key.shader = "Nothing/Here";
     expect(!cg_program_digest(key, layout, a), "no digest without a program");
+
+    // Built-in UI/Default and UI/DefaultETC1 match pass alpha mode: Unity 2020+ (Blend One OneMinusSrcAlpha) keeps
+    // premultiplied output, while Unity 5.x-2019.x (Blend SrcAlpha OneMinusSrcAlpha) adds RADICAL_UI_STRAIGHT on FS.
+    {
+        const CgProgram* ui_def = find_cg_program("UI/Default", 0, {});
+        const CgProgram* ui_etc1 = find_cg_program("UI/DefaultETC1", 0, {});
+        const CgProgram* sp_def = find_cg_program("Sprites/Default", 0, {});
+        expect(ui_def && ui_def->match_pass_alpha_mode, "UI/Default enables match_pass_alpha_mode");
+        expect(ui_etc1 && ui_etc1->match_pass_alpha_mode, "UI/DefaultETC1 enables match_pass_alpha_mode");
+        expect(sp_def && !sp_def->match_pass_alpha_mode, "Sprites/Default does not enable match_pass_alpha_mode");
+
+        gfx::ProgramLayout ul;
+        ProgramKey u6_fs{"UI/Default", 0, gfx::Stage::Fragment, {}, false};
+        ProgramKey u5_fs{"UI/Default", 0, gfx::Stage::Fragment, {}, true};
+        ProgramKey u5_vs{"UI/Default", 0, gfx::Stage::Vertex, {}, true};
+        const auto d_u6 = cg_defines(*ui_def, u6_fs, ul);
+        const auto d_u5 = cg_defines(*ui_def, u5_fs, ul);
+        const auto d_vs = cg_defines(*ui_def, u5_vs, ul);
+        expect(std::find(d_u6.begin(), d_u6.end(), "RADICAL_UI_STRAIGHT") == d_u6.end(),
+               "UI/Default premultiplied pass omits RADICAL_UI_STRAIGHT");
+        expect(std::find(d_u5.begin(), d_u5.end(), "RADICAL_UI_STRAIGHT") != d_u5.end(),
+               "UI/Default straight-alpha pass defines RADICAL_UI_STRAIGHT on fragment stage");
+        expect(std::find(d_vs.begin(), d_vs.end(), "RADICAL_UI_STRAIGHT") == d_vs.end(),
+               "UI/Default straight-alpha pass omits RADICAL_UI_STRAIGHT on vertex stage");
+
+        uint8_t dig_u6[32], dig_u5[32];
+        cg_program_digest(*ui_def, u6_fs, ul, dig_u6);
+        cg_program_digest(*ui_def, u5_fs, ul, dig_u5);
+        expect(std::memcmp(dig_u6, dig_u5, 32) != 0,
+               "UI/Default cg_program_digest distinguishes straight-alpha vs premultiplied pass");
+
+        ProgramKey etc_u5{"UI/DefaultETC1", 0, gfx::Stage::Fragment, {}, true};
+        const auto d_etc = cg_defines(*ui_etc1, etc_u5, ul);
+        expect(std::find(d_etc.begin(), d_etc.end(), "RADICAL_UI_STRAIGHT") != d_etc.end(),
+               "UI/DefaultETC1 straight-alpha pass defines RADICAL_UI_STRAIGHT");
+
+        ProgramKey sp_u5{"Sprites/Default", 0, gfx::Stage::Fragment, {}, true};
+        const auto d_sp = cg_defines(*sp_def, sp_u5, ul);
+        expect(std::find(d_sp.begin(), d_sp.end(), "RADICAL_UI_STRAIGHT") == d_sp.end(),
+               "Non-UI built-ins ignore pass_straight_alpha");
+    }
 
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -840,9 +840,10 @@ void main(float3 position : POSITION, float4 color : COLOR, float2 texcoord : TE
 )";
 
 // The colour (its alpha rounded to 1/255 steps, as Unity's) times the texture plus _TextureSampleAdd, cut by the clip
-// rect with UNITY_UI_CLIP_RECT, discarded when clear with UNITY_UI_ALPHACLIP, premultiplied (UI/Default's pass blends
-// One OneMinusSrcAlpha). With RADICAL_UI_ETC1 (UI/DefaultETC1) the texture's alpha is _AlphaTex's red; with
-// RADICAL_UI_STRAIGHT (TextMeshPro/Sprite, whose pass blends SrcAlpha OneMinusSrcAlpha) the colour stays straight.
+// rect with UNITY_UI_CLIP_RECT, discarded when clear with UNITY_UI_ALPHACLIP, premultiplied by default (Unity 2020+
+// UI/Default blends One OneMinusSrcAlpha). With RADICAL_UI_ETC1 (UI/DefaultETC1) the texture's alpha is _AlphaTex's
+// red; with RADICAL_UI_STRAIGHT (TextMeshPro/Sprite, and Unity 5.x-2019.x UI/Default whose pass blends SrcAlpha
+// OneMinusSrcAlpha) the colour stays straight so the hardware blend does not double-premultiply it.
 const char* kUiFragment = R"(
 uniform sampler2D _MainTex;
 #ifdef RADICAL_UI_ETC1
@@ -1433,8 +1434,16 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         }
 
         const std::string ui_vs = cat({kObjectToClip, kPixelSize, kUiVertexBody});
-        v.push_back(builtin("UI/Default", ui_vs, kUiFragment));
-        v.push_back(builtin("UI/DefaultETC1", ui_vs, std::string("\n#define RADICAL_UI_ETC1 1\n") + kUiFragment));
+        {
+            CgProgram ui = builtin("UI/Default", ui_vs, kUiFragment);
+            ui.match_pass_alpha_mode = true;
+            v.push_back(std::move(ui));
+        }
+        {
+            CgProgram ui_etc1 = builtin("UI/DefaultETC1", ui_vs, std::string("\n#define RADICAL_UI_ETC1 1\n") + kUiFragment);
+            ui_etc1.match_pass_alpha_mode = true;
+            v.push_back(std::move(ui_etc1));
+        }
         // TMP's sprite shader (inline sprites in text) draws as UI/Default does, but its pass blends SrcAlpha
         // OneMinusSrcAlpha (the game's shader data), so its colour is not premultiplied.
         v.push_back(builtin("TextMeshPro/Sprite", ui_vs, std::string("\n#define RADICAL_UI_STRAIGHT 1\n") + kUiFragment));

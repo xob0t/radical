@@ -25,6 +25,9 @@ struct ProgramKey {
     int pass = 0;                       // index in the active subshader
     gfx::Stage stage = gfx::Stage::Vertex;
     std::vector<std::string> keywords;  // the variant's keywords
+    // True when the ShaderPass blends RGB with BlendMode.SrcAlpha (straight alpha, e.g. Unity 5.x-2019.x UI/Default)
+    // rather than BlendMode.One (premultiplied alpha, e.g. Unity 2020+ UI/Default).
+    bool pass_straight_alpha = false;
 };
 
 std::unique_ptr<gfx::Program> make_program(gfx::Device* dev, const ProgramKey& key, const uint8_t* dxbc, size_t dxbc_size,
@@ -62,6 +65,10 @@ struct CgProgram {
     // The built-in diffuse sprite pair uses identical positions, UVs and tinted texture alpha in base and add.
     // Its default SPOT variant has zero RGB outside the analytic cone. Port programs do not inherit this.
     bool sprite_spot_scissor = false;
+    // True when a built-in UI fragment program defaults to premultiplied output (Unity 2020+ UI/Default:
+    // Blend One OneMinusSrcAlpha) and must define RADICAL_UI_STRAIGHT when the ShaderPass blends straight alpha
+    // (Unity 5.x-2019.x UI/Default: Blend SrcAlpha OneMinusSrcAlpha).
+    bool match_pass_alpha_mode = false;
 };
 
 // Parses a manifest's seventh field into `out` (has_blend set); false with `error` when it isn't
@@ -111,6 +118,10 @@ void clear_game_cg_programs();
 // The defines a variant's Cg program is compiled with: its keywords, then HAS_<name> for each constant of the layout,
 // then any extra defines (deduplicated).
 std::vector<std::string> cg_defines(const ProgramKey& key, const gfx::ProgramLayout& layout,
+                                    const std::vector<std::string>& extra = {});
+// The same for a specific CgProgram: also adds RADICAL_UI_STRAIGHT on the fragment stage when `program` has
+// match_pass_alpha_mode and `key.pass_straight_alpha` is set.
+std::vector<std::string> cg_defines(const CgProgram& program, const ProgramKey& key, const gfx::ProgramLayout& layout,
                                     const std::vector<std::string>& extra = {});
 
 // Extra defines needed on a ForwardAdd vertex variant so its varyings and world-to-light uniform match its paired

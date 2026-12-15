@@ -264,9 +264,10 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                             jobs.try_emplace(replay.key, replay);
                         }
                         const bool vert = v.key.stage == gfx::Stage::Vertex;
-                        const std::vector<std::string> defs = render::cg_defines(v.key, v.layout, extra);
+                        const std::vector<std::string> defs = render::cg_defines(*cg, v.key, v.layout, extra);
                         std::string label = sd->name + " pass " + std::to_string(pi) + (vert ? " vs" : " fs");
-                        if (!v.key.keywords.empty() || !extra.empty()) {
+                        const bool auto_straight = !vert && cg->match_pass_alpha_mode && v.key.pass_straight_alpha;
+                        if (!v.key.keywords.empty() || !extra.empty() || auto_straight) {
                             label += " [";
                             bool first = true;
                             for (const std::string& kw : v.key.keywords) {
@@ -277,6 +278,7 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                                 label += (first ? "" : " ") + kw;
                                 first = false;
                             }
+                            if (auto_straight) label += (first ? "" : " ") + std::string("RADICAL_UI_STRAIGHT");
                             label += "]";
                         }
                         add_job(v.key.stage, label, vert ? cg->vertex : cg->fragment, defs);
