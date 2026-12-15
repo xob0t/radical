@@ -47,6 +47,82 @@ struct Span {
 
 float db(float gain) { return 20.0f * std::log10(gain); }
 
+// Minimal managed runtime for the direct bindings. Let the real wrapper cache and array write barrier
+// populate the result, including m_CachedPtr (offset zero without managed::init).
+void test_direct_bindings(audio::AudioMixer* mx, audio::AudioMixerGroup* music, audio::AudioSourceComponent* src) {
+    using Find = Il2CppArray* (*)(Il2CppObject*, Il2CppString*);
+    using Getter = Il2CppObject* (*)(Il2CppObject*);
+    auto find = icall<Find>("UnityEngine.Audio.AudioMixer::FindMatchingGroups(System.String)");
+    auto owner = icall<Getter>("UnityEngine.Audio.AudioMixerGroup::get_audioMixer()");
+    auto get_group = icall<Getter>("UnityEngine.AudioSource::get_outputAudioMixerGroup()");
+    auto set_group = icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.AudioSource::set_outputAudioMixerGroup(UnityEngine.Audio.AudioMixerGroup)");
+    auto set = icall<bool (*)(Il2CppObject*, Il2CppString*, float)>(
+        "UnityEngine.Audio.AudioMixer::SetFloat(System.String,System.Single)");
+    auto get = icall<bool (*)(Il2CppObject*, Il2CppString*, float*)>(
+        "UnityEngine.Audio.AudioMixer::GetFloat(System.String,System.Single&)");
+    auto clear = icall<bool (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Audio.AudioMixer::ClearFloat(System.String)");
+    if (!find || !owner || !get_group || !set_group || !set || !get || !clear) {
+        expect(false, "the direct audio mixer bindings are registered");
+        return;
+    }
+
+    static int group_type, mixer_type;
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) {
+        static const Il2CppAssembly* assembly = nullptr;
+        *n = 1;
+        return &assembly;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* { return nullptr; };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) { return "UnityEngine.AudioModule.dll"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char* ns, const char* name) -> Il2CppClass* {
+        if (std::strcmp(ns, "UnityEngine.Audio") || std::strcmp(name, "AudioMixerGroup")) return nullptr;
+        return reinterpret_cast<Il2CppClass*>(&group_type);
+    };
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) { return reinterpret_cast<Span*>(s)->w.length; };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) {
+        return static_cast<Il2CppChar*>(reinterpret_cast<Span*>(s)->w.begin);
+    };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** slot, void* value) { *slot = value; };
+    il2cpp::il2cpp_object_new = [](const Il2CppClass*) { return reinterpret_cast<Il2CppObject*>(new intptr_t{}); };
+    using Array = std::vector<Il2CppObject*>;
+    il2cpp::il2cpp_array_new = [](Il2CppClass* element, uintptr_t n) {
+        expect(element == reinterpret_cast<Il2CppClass*>(&group_type), "the result is an AudioMixerGroup array");
+        return reinterpret_cast<Il2CppArray*>(new Array(n));
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<Array*>(a)->data(); };
+
+    music->managed_class = reinterpret_cast<Il2CppClass*>(&group_type);
+    mx->managed_class = reinterpret_cast<Il2CppClass*>(&mixer_type);
+    Il2CppObject* mixer = managed::wrapper_of(mx);
+    intptr_t source_ptr = reinterpret_cast<intptr_t>(src);
+    auto* source = reinterpret_cast<Il2CppObject*>(&source_ptr);
+    Span path("Master/Music"), missing("missing"), param("musicVol");
+    auto* name = reinterpret_cast<Il2CppString*>(&param);
+    auto* unknown = reinterpret_cast<Il2CppString*>(&missing);
+    auto* match = reinterpret_cast<Array*>(find(mixer, reinterpret_cast<Il2CppString*>(&path)));
+    auto* empty = reinterpret_cast<Array*>(find(mixer, unknown));
+    expect(empty && empty->empty(), "a missing path returns an empty array");
+    expect(match && match->size() == 1 && managed::cached_ptr(match->front()) == reinterpret_cast<intptr_t>(music),
+           "a matching path returns the live group wrapper");
+    if (match && match->size() == 1) {
+        auto* group = match->front();
+        expect(owner(group) == mixer, "the group returns its original managed mixer");
+        set_group(source, group);
+        expect(get_group(source) == group && src->source.bus_id > 0, "setting a managed group routes the source");
+        set_group(source, nullptr);
+        expect(!get_group(source) && !src->source.bus_id, "a null group restores the listener route");
+    }
+    float v = 0;
+    expect(set(mixer, name, -12) && get(mixer, name, &v) && v == -12 && mx->value(2) == -12,
+           "direct SetFloat and GetFloat share the mixer's exposed parameter");
+    expect(clear(mixer, name) && get(mixer, name, &v) && v == 0, "direct ClearFloat restores the snapshot");
+    expect(!set(mixer, unknown, 1) && !get(mixer, unknown, &v) && !clear(mixer, unknown),
+           "direct parameter calls reject unknown names");
+}
+
 }  // namespace
 
 int main() {
@@ -279,6 +355,8 @@ int main() {
     expect(a->awake_queued, "enabling an active source queues it");
     audio::update_frame(0.016f, 0.016f);
     expect(m->is_playing(a->source), "an enabled source plays on awake");
+
+    test_direct_bindings(mx, groups[1], src);
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(stdout);

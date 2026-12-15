@@ -24,10 +24,26 @@ AudioMixer* mixer_of(intptr_t self) {
     return m && !m->destroyed ? m : nullptr;
 }
 
+// Unity 2020 passes managed strings directly. Borrow their UTF-16 storage for the injected binding.
+ManagedSpanWrapper string_span(Il2CppString* s) {
+    if (!s) return {};
+    return {il2cpp::il2cpp_string_chars(s), il2cpp::il2cpp_string_length(s)};
+}
+
 Il2CppObject* group_wrapper(const AudioMixer& m, int index) {
     if (index < 0 || size_t(index) >= m.groups.size()) return nullptr;
     Object* o = m.groups[size_t(index)].object_id ? find_object(m.groups[size_t(index)].object_id) : nullptr;
     return o && !o->destroyed ? managed::wrapper_of(o) : nullptr;
+}
+
+AudioMixer* group_mixer(intptr_t self) {
+    auto* g = object_cast<AudioMixerGroup>(self);
+    return g ? g->mixer() : nullptr;
+}
+
+Object* source_output_group(intptr_t self) {
+    auto* s = object_cast<audio::AudioSourceComponent>(self);
+    return s && s->output_group_id ? find_object(s->output_group_id) : nullptr;
 }
 
 }  // namespace
@@ -107,10 +123,35 @@ RADICAL_ICALL("UnityEngine.Audio.AudioMixer::FindMatchingGroups_Injected(System.
         for (int i : m->find_matching_groups(managed::to_utf8(sub_path)))
             if (Il2CppObject* w = group_wrapper(*m, i)) found.push_back(w);
     Il2CppArray* arr = il2cpp::il2cpp_array_new(k, found.size());
+    if (!arr) return nullptr;
     auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
     for (size_t i = 0; i < found.size(); i++)
         managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], found[i]);
     return arr;
+}
+
+RADICAL_ICALL("UnityEngine.Audio.AudioMixer::FindMatchingGroups(System.String)", Il2CppArray*,
+              audio_mixer_find_matching_groups_direct, (Il2CppObject* self, Il2CppString* sub_path)) {
+    auto path = string_span(sub_path);
+    return audio_mixer_find_matching_groups(managed::cached_ptr(self), &path);
+}
+
+RADICAL_ICALL("UnityEngine.Audio.AudioMixer::SetFloat(System.String,System.Single)", bool, audio_mixer_set_float_direct,
+              (Il2CppObject* self, Il2CppString* name, float value)) {
+    auto param = string_span(name);
+    return audio_mixer_set_float(managed::cached_ptr(self), &param, value);
+}
+
+RADICAL_ICALL("UnityEngine.Audio.AudioMixer::GetFloat(System.String,System.Single&)", bool, audio_mixer_get_float_direct,
+              (Il2CppObject* self, Il2CppString* name, float* value)) {
+    auto param = string_span(name);
+    return audio_mixer_get_float(managed::cached_ptr(self), &param, value);
+}
+
+RADICAL_ICALL("UnityEngine.Audio.AudioMixer::ClearFloat(System.String)", bool, audio_mixer_clear_float_direct,
+              (Il2CppObject* self, Il2CppString* name)) {
+    auto param = string_span(name);
+    return audio_mixer_clear_float(managed::cached_ptr(self), &param);
 }
 
 RADICAL_ICALL("UnityEngine.Audio.AudioMixer::get_outputAudioMixerGroup_Injected(System.IntPtr)", intptr_t,
@@ -151,8 +192,12 @@ RADICAL_ICALL("UnityEngine.Audio.AudioMixer::GetAbsoluteAudibilityFromGroup_Inje
 
 RADICAL_ICALL("UnityEngine.Audio.AudioMixerGroup::get_audioMixer_Injected(System.IntPtr)", intptr_t,
               audio_mixer_group_get_mixer, (intptr_t self)) {
-    auto* g = object_cast<AudioMixerGroup>(self);
-    return managed::return_object(g ? g->mixer() : nullptr);
+    return managed::return_object(group_mixer(self));
+}
+
+RADICAL_ICALL("UnityEngine.Audio.AudioMixerGroup::get_audioMixer()", Il2CppObject*, audio_mixer_group_get_mixer_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(group_mixer(managed::cached_ptr(self)));
 }
 
 RADICAL_ICALL("UnityEngine.Audio.AudioMixerSnapshot::get_audioMixer_Injected(System.IntPtr)", intptr_t,
@@ -163,9 +208,12 @@ RADICAL_ICALL("UnityEngine.Audio.AudioMixerSnapshot::get_audioMixer_Injected(Sys
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_outputAudioMixerGroup_Injected(System.IntPtr)", intptr_t,
               audio_source_get_output_group, (intptr_t self)) {
-    auto* s = object_cast<audio::AudioSourceComponent>(self);
-    Object* g = s && s->output_group_id ? find_object(s->output_group_id) : nullptr;
-    return managed::return_object(g && !g->destroyed ? g : nullptr);
+    return managed::return_object(source_output_group(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_outputAudioMixerGroup()", Il2CppObject*, audio_source_get_output_group_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(source_output_group(managed::cached_ptr(self)));
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected(System.IntPtr,System.IntPtr)", void,
@@ -178,6 +226,11 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected(Syste
     if (id == s->output_group_id) return;
     s->output_group_id = id;
     audio::route_source(s);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_outputAudioMixerGroup(UnityEngine.Audio.AudioMixerGroup)", void,
+              audio_source_set_output_group_direct, (Il2CppObject* self, Il2CppObject* group)) {
+    audio_source_set_output_group(managed::cached_ptr(self), managed::cached_ptr(group));
 }
 
 }  // namespace radical
