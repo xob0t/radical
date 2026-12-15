@@ -39,6 +39,7 @@ using namespace radical;
 using radical::test::expect;
 using radical::test::expect_eq;
 using radical::test::expect_near;
+using radical::test::test_icall;
 
 // ---- minimal synthetic empty format-22 SerializedFile builder (for assets::open + player::run) ----
 
@@ -241,6 +242,34 @@ Il2CppObject* make_enumerator(std::function<bool(FakeEnumerator&)> fn) {
 
 intptr_t coroutine_handle_ptr(Il2CppObject* coro) {
     return coro ? reinterpret_cast<FakeCoroutineObj*>(coro)->m_Ptr : 0;
+}
+
+// Unity 2020 direct calls. Keep the fake Coroutine.m_Ptr offset distinct from Object.m_CachedPtr (0).
+struct DirectCoroutines {
+    bool (*is_script)(Il2CppObject*) = test_icall<decltype(is_script)>(
+        "UnityEngine.MonoBehaviour::IsObjectMonoBehaviour(UnityEngine.Object)");
+    Il2CppObject* (*start)(Il2CppObject*, Il2CppObject*) = test_icall<decltype(start)>(
+        "UnityEngine.MonoBehaviour::StartCoroutineManaged2(System.Collections.IEnumerator)");
+    Il2CppObject* (*start_name)(Il2CppObject*, Il2CppString*, Il2CppObject*) = test_icall<decltype(start_name)>(
+        "UnityEngine.MonoBehaviour::StartCoroutineManaged(System.String,System.Object)");
+    void (*stop)(Il2CppObject*, Il2CppObject*) = test_icall<decltype(stop)>(
+        "UnityEngine.MonoBehaviour::StopCoroutineManaged(UnityEngine.Coroutine)");
+    void (*stop_enum)(Il2CppObject*, Il2CppObject*) = test_icall<decltype(stop_enum)>(
+        "UnityEngine.MonoBehaviour::StopCoroutineFromEnumeratorManaged(System.Collections.IEnumerator)");
+    void (*stop_name)(Il2CppObject*, Il2CppString*) = test_icall<decltype(stop_name)>(
+        "UnityEngine.MonoBehaviour::StopCoroutine(System.String)");
+    void (*stop_all)(Il2CppObject*) = test_icall<decltype(stop_all)>("UnityEngine.MonoBehaviour::StopAllCoroutines()");
+    void (*release)(intptr_t) = test_icall<decltype(release)>("UnityEngine.Coroutine::ReleaseCoroutine(System.IntPtr)");
+};
+
+const DirectCoroutines& direct() {
+    static const DirectCoroutines calls;
+    return calls;
+}
+
+Il2CppString* routine_name() {
+    static std::u16string name = u"NamedRoutine";
+    return reinterpret_cast<Il2CppString*>(&name);
 }
 
 void register_class(FakeClass& c, const char* ns, const char* name, const char* img, FakeClass* parent) {
@@ -447,18 +476,37 @@ void on_scene_loaded(int32_t) {
     }));
 
     // 3. StopCoroutine tests: by handle, by enumerator, by name, plus StopAllCoroutines sibling isolation.
-    g_stop_by_ptr_coro = player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
+    const auto& api = direct();
+    auto* self = managed::wrapper_of(g_owner_a);
+    expect(api.is_script(self) && !api.is_script(nullptr) && !api.is_script(managed::wrapper_of(g_main_go)),
+           "IsObjectMonoBehaviour accepts a live script only");
+    g_stop_by_ptr_coro = api.start(self, make_enumerator([](FakeEnumerator& e) {
         g_stop_ptr_ticks++;
         e.current = nullptr;
         return true;
     }));
+    expect(g_stop_ptr_ticks == 1 && coroutine_handle_ptr(g_stop_by_ptr_coro) != 0,
+           "direct start runs immediately and returns a managed Coroutine with m_Ptr");
     g_stop_by_enum_obj = make_enumerator([](FakeEnumerator& e) {
         g_stop_enum_ticks++;
         e.current = nullptr;
         return true;
     });
-    player::start_coroutine(g_owner_a, g_stop_by_enum_obj);
-    player::start_coroutine_by_name(g_owner_a, "NamedRoutine", nullptr);
+    expect(!api.start(nullptr, g_stop_by_enum_obj) && !api.start(self, nullptr) && !api.start_name(self, nullptr, nullptr),
+           "null owner, enumerator or name cannot start a coroutine");
+    auto* by_enum = api.start(self, g_stop_by_enum_obj);
+    api.release(coroutine_handle_ptr(by_enum));  // Finalizing a wrapper must not stop the running enumerator.
+    api.release(0);
+    expect(api.start_name(self, routine_name(), g_stop_by_enum_obj) && g_named_coro_ran_step0,
+           "direct named start forwards its argument and runs synchronously");
+    api.stop(nullptr, g_stop_by_ptr_coro);
+    api.stop(managed::wrapper_of(g_owner_b), g_stop_by_ptr_coro);
+    api.stop(self, nullptr);
+    api.stop_enum(nullptr, g_stop_by_enum_obj);
+    api.stop_enum(self, nullptr);
+    api.stop_name(nullptr, routine_name());
+    api.stop_name(self, nullptr);
+    api.stop_all(nullptr);
     player::start_coroutine(g_owner_a, make_enumerator([](FakeEnumerator& e) {
         g_unnamed_coro_ticks++;
         e.current = nullptr;
@@ -535,15 +583,15 @@ void on_scene_loaded(int32_t) {
     // 5c'. A coroutine that ends in its synchronous first step gets no handle (Unity returns null); one that yields
     // does. Games rely on it: `if (c == null) c = StartCoroutine(...)` restarts only once the last run is over.
     {
-        MonoBehaviour* owner = attach_worker(make_go("NullHandleGO"), true);
+        auto* owner = managed::wrapper_of(attach_worker(make_go("NullHandleGO"), true));
         int immediate_ticks = 0;
-        Il2CppObject* immediate = player::start_coroutine(owner, make_enumerator([&immediate_ticks](FakeEnumerator&) {
+        Il2CppObject* immediate = api.start(owner, make_enumerator([&immediate_ticks](FakeEnumerator&) {
             immediate_ticks++;
             return false;
         }));
         expect(immediate == nullptr && immediate_ticks == 1,
                "StartCoroutine returns null when the coroutine finishes in its first MoveNext");
-        Il2CppObject* yielding = player::start_coroutine(owner, make_enumerator([](FakeEnumerator& e) {
+        Il2CppObject* yielding = api.start(owner, make_enumerator([](FakeEnumerator& e) {
             if (e.step++ > 0) return false;
             e.current = nullptr;
             return true;
@@ -555,7 +603,7 @@ void on_scene_loaded(int32_t) {
     // 5d. Destroyed MonoBehaviour / Destroyed GameObject / Deferred Destroy(go)
     g_destroy_mb_go = make_go("DestroyMB");
     g_destroy_mb = attach_worker(g_destroy_mb_go, true);
-    player::start_coroutine(g_destroy_mb, make_enumerator([](FakeEnumerator& e) {
+    api.start(managed::wrapper_of(g_destroy_mb), make_enumerator([](FakeEnumerator& e) {
         g_destroyed_mb_coro_ticks++;
         e.current = nullptr;
         return true;
@@ -619,15 +667,17 @@ void on_driver_update() {
             return false;
         }));
 
-        // Cross-owner StopCoroutine must NOT stop owner_a's coroutine; owner_a's StopCoroutine stops it!
-        player::stop_coroutine_ptr(g_owner_b, coroutine_handle_ptr(g_stop_by_ptr_coro));
-        // Now actually stop ptr, enum, and named coroutines on owner_a at frame 1 (after they ticked once at frame 0).
-        player::stop_coroutine_ptr(g_owner_a, coroutine_handle_ptr(g_stop_by_ptr_coro));
-        player::stop_coroutine_enumerator(g_owner_a, g_stop_by_enum_obj);
-        player::stop_coroutine_name(g_owner_a, "NamedRoutine");
+        // Stop after the first resume. Earlier null and cross-owner stops must have left these running.
+        auto* self = managed::wrapper_of(g_owner_a);
+        direct().stop(self, g_stop_by_ptr_coro);
+        direct().stop_enum(self, g_stop_by_enum_obj);
+        direct().stop_name(self, routine_name());
 
         // Destroy g_destroy_mb (component), g_destroy_go (immediate), and g_deferred_destroy_go (deferred).
+        auto* retired = managed::wrapper_of(g_destroy_mb);
         player::destroy_immediate(g_destroy_mb);
+        expect(!direct().is_script(retired) && !direct().start(retired, g_stop_by_enum_obj),
+               "destroyed script wrapper cannot restart a coroutine");
         g_is_invoking_after_destroy = player::is_invoking(g_destroy_mb, "DestroyedMBInvoke");
         player::destroy_immediate(g_destroy_go);
         player::destroy(g_deferred_destroy_go, 0.0f);
@@ -644,7 +694,7 @@ void on_driver_update() {
             e.current = nullptr;
             return true;
         }));
-        player::stop_all_coroutines(g_owner_a);
+        direct().stop_all(managed::wrapper_of(g_owner_a));
     }
 
     // Frame 5 (t = 0.12): start WaitForSeconds(0.03f) & WaitForFixedUpdate on owner_b, then pause timeScale=0!
@@ -743,7 +793,8 @@ void install_fake_runtime() {
     });
 
     register_class(g_worker_script, "Game", "WorkerScript", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
-    add_method(g_worker_script, "NamedRoutine", [](void*, void**) -> Il2CppObject* {
+    add_method(g_worker_script, "NamedRoutine", [](void*, void** args) -> Il2CppObject* {
+        expect(args && args[0] == g_stop_by_enum_obj, "direct named start passes its managed object argument by value");
         return make_enumerator([](FakeEnumerator& e) {
             if (e.step == 0) g_named_coro_ran_step0 = true;
             g_named_coro_ticks++;
@@ -752,6 +803,8 @@ void install_fake_runtime() {
             return true;
         });
     });
+    static FakeType object_type{IL2CPP_TYPE_CLASS, &g_sys_object, false};
+    g_worker_script.methods.back().params.push_back(&object_type);
     add_method(g_worker_script, "LaunchRoutine", [](void*, void**) -> Il2CppObject* {
         return make_enumerator([](FakeEnumerator& e) {
             g_message_coro_ticks++;
@@ -834,6 +887,7 @@ void install_fake_runtime() {
     il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) -> Il2CppClass* {
         return k ? as_il2cpp(as_fake(k)->parent) : nullptr;
     };
+    il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass*) { return false; };
     il2cpp::il2cpp_class_from_type = [](const Il2CppType* t) -> Il2CppClass* {
         return t ? as_il2cpp(reinterpret_cast<const FakeType*>(t)->klass) : nullptr;
     };
@@ -877,6 +931,13 @@ void install_fake_runtime() {
     };
     il2cpp::il2cpp_field_get_name = [](FieldInfo* f) -> const char* { return f ? as_field(f)->name : ""; };
     il2cpp::il2cpp_field_get_offset = [](FieldInfo* f) -> size_t { return f ? as_field(f)->offset : 0; };
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* obj, FieldInfo* f, void* value) {
+        std::memcpy(value, reinterpret_cast<uint8_t*>(obj) + as_field(f)->offset, sizeof(intptr_t));
+    };
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(reinterpret_cast<std::u16string*>(s)->size()); };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) {
+        return reinterpret_cast<Il2CppChar*>(reinterpret_cast<std::u16string*>(s)->data());
+    };
     il2cpp::il2cpp_field_get_flags = [](FieldInfo*) -> int { return 0; };
     il2cpp::il2cpp_field_get_type = [](FieldInfo*) -> const Il2CppType* { return nullptr; };
     il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) -> int {
@@ -944,6 +1005,8 @@ int main() {
     radical::test::set_env("RADICAL_WINDOW", "hidden");
 
     install_fake_runtime();
+    direct();
+    if (radical::test::g_failures) return 1;
 
     radical::test::TempDir tmp("coroutines_test");
     const std::vector<uint8_t> empty_sf = build_empty_v22_serialized_file();
