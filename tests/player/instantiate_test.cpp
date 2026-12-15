@@ -643,6 +643,11 @@ bool vec3_near(const Vector3& a, const Vector3& b, float eps = 1e-4f) {
     return std::fabs(a.x - b.x) <= eps && std::fabs(a.y - b.y) <= eps && std::fabs(a.z - b.z) <= eps;
 }
 
+bool quat_same(const Quaternion& a, const Quaternion& b, float eps = 1e-3f) {
+    const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    return std::fabs(std::fabs(dot) - 1.0f) < eps;
+}
+
 // ---- Test 1: Deep hierarchy clone ----
 
 void test_deep_hierarchy_clone() {
@@ -858,6 +863,65 @@ void test_internal_reference_remapping() {
     flush_graveyard();
 }
 
+void test_direct_instantiation() {
+    using radical::test::test_icall;
+    auto clone = test_icall<Il2CppObject* (*)(Il2CppObject*)>(
+        "UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)");
+    auto clone_under = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppObject*, bool)>(
+        "UnityEngine.Object::Internal_CloneSingleWithParent(UnityEngine.Object,UnityEngine.Transform,System.Boolean)");
+    auto pose = test_icall<Il2CppObject* (*)(Il2CppObject*, Vector3*, Quaternion*)>(
+        "UnityEngine.Object::Internal_InstantiateSingle_Injected(UnityEngine.Object,UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    auto pose_under = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppObject*, Vector3*, Quaternion*)>(
+        "UnityEngine.Object::Internal_InstantiateSingleWithParent_Injected(UnityEngine.Object,UnityEngine.Transform,UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    if (!clone || !clone_under || !pose || !pose_under) return;
+
+    auto* prefab = make_go("Prefab");
+    prefab->persistent_asset = prefab->transform()->persistent_asset = true;
+    prefab->transform()->local_position = {1, 2, 3};
+    auto* source = managed::wrapper_of(prefab);
+    auto* component = managed::wrapper_of(prefab->transform());
+    auto* result = clone(source);
+    auto* copy = object_cast<GameObject>(managed::cached_ptr(result));
+    expect(copy && copy != prefab && !copy->persistent_asset && managed::wrapper_of(copy) == result &&
+               copy->name.str() == "Prefab(Clone)",
+           "direct clone returns the new scene object's wrapper");
+
+    Vector3 pos{4, -5, 6};
+    Quaternion rot{0.5f, -0.5f, 0.5f, 0.5f};
+    auto has_pose = [pos, rot](Transform* t) {
+        return t && vec3_near(t->position(), pos) && quat_same(t->rotation(), rot);
+    };
+    auto* posed = pose(component, &pos, &rot);
+    auto* t = object_cast<Transform>(managed::cached_ptr(posed));
+    expect(t && t->game_object != prefab && !t->parent && managed::wrapper_of(t->game_object->transform()) == posed &&
+               has_pose(t),
+           "direct instantiate returns the cloned component at the byref world pose");
+
+    auto* parent = make_go("Parent");
+    parent->transform()->local_position = {10, 20, 30};
+    parent->transform()->local_rotation = {0, 0, 1, 0};
+    auto* parent_wrapper = managed::wrapper_of(parent->transform());
+    for (bool world : {false, true}) {
+        auto* child = object_cast<Transform>(managed::cached_ptr(clone_under(component, parent_wrapper, world)));
+        expect(child && child->parent == parent->transform() &&
+                   vec3_near(world ? child->position() : child->local_position, {1, 2, 3}),
+               "direct parented clone respects worldPositionStays");
+    }
+    auto* placed = object_cast<GameObject>(managed::cached_ptr(pose_under(source, parent_wrapper, &pos, &rot)));
+    expect(placed && placed->transform()->parent == parent->transform() && has_pose(placed->transform()),
+           "direct parented instantiate applies a world pose under a transformed parent");
+
+    prefab->persistent_asset = prefab->transform()->persistent_asset = false;
+    player::destroy_immediate(prefab);
+    expect(!clone(nullptr) && !pose(component, &pos, &rot) && !clone_under(source, parent_wrapper, false) &&
+               !pose_under(nullptr, parent_wrapper, &pos, &rot),
+           "direct instantiation rejects null and retired originals");
+    player::destroy_immediate(parent);
+    if (t) player::destroy_immediate(t->game_object);
+    player::destroy_immediate(copy);
+    flush_graveyard();
+}
+
 // ---- Test 3: worldPositionStays and explicit world pose ----
 
 void test_world_position_stays() {
@@ -907,11 +971,6 @@ void test_world_position_stays() {
     // - Plain Instantiate(sceneChild) (no parent) preserves world position, rotation, and scale.
     // - Instantiate(sceneChild, newParent, false) applies local position, rotation, and scale relative to newParent.
     {
-        auto quat_same = [](const Quaternion& a, const Quaternion& b, float eps = 1e-3f) {
-            const float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-            return std::fabs(std::fabs(dot) - 1.0f) < eps;
-        };
-
         GameObject* old_parent = make_go("OldParent");
         old_parent->transform()->local_position = {100.0f, 10.0f, -5.0f};
         old_parent->transform()->local_rotation = {0.0f, 0.0f, 0.70710678f, 0.70710678f};  // 90 deg Z
@@ -1728,6 +1787,7 @@ void test_physics2d_trigger_stay_handler_lifecycle() {
 int main() {
     install_fake_runtime();
     test_deep_hierarchy_clone();
+    test_direct_instantiation();
     test_internal_reference_remapping();
     test_world_position_stays();
     test_direct_game_object_bindings();
