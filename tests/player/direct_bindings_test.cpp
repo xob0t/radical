@@ -23,10 +23,18 @@ struct Wrapper {
     intptr_t operation;
 };
 
-int object_type, async_type, request_type, ptr_field;
+int object_type, async_type, request_type, camera_type, ptr_field;
 Il2CppClass* klass(int& token) { return reinterpret_cast<Il2CppClass*>(&token); }
 
 void install_runtime() {
+    il2cpp::il2cpp_string_new = [](const char* s) {
+        static std::u16string result;
+        result = managed::utf8_to_utf16(s);
+        return reinterpret_cast<Il2CppString*>(result.data());
+    };
+    il2cpp::il2cpp_class_from_system_type = [](Il2CppReflectionType* type) {
+        return reinterpret_cast<Il2CppClass*>(type);
+    };
     il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Il2CppChar*>(s); };
     il2cpp::il2cpp_string_length = [](Il2CppString* s) {
         int32_t n = 0;
@@ -65,9 +73,18 @@ void install_runtime() {
     il2cpp::il2cpp_gchandle_free = [](void* h) { delete static_cast<Il2CppObject**>(h); };
 }
 
-Il2CppObject* wrap(Object* o) {
-    o->managed_class.store(klass(object_type));
+Il2CppObject* wrap(Object* o, int& type = object_type) {
+    o->managed_class.store(klass(type));
     return managed::wrapper_of(o);
+}
+
+void scene_name() {
+    auto name = test_icall<Il2CppString* (*)(int32_t)>(
+        "UnityEngine.SceneManagement.Scene::GetNameInternal(System.Int32)");
+    if (g_failures) return;
+    expect(managed::to_utf8(name(-1)) == "DontDestroyOnLoad", "scene handle returns a managed string");
+    auto* missing = name(0);
+    expect(missing && managed::to_utf8(missing).empty(), "invalid scene returns an empty managed string");
 }
 
 void hierarchy() {
@@ -103,6 +120,61 @@ void hierarchy() {
     expect(go && find(name) == go && by_tag(reinterpret_cast<Il2CppString*>(tag)) == go, "lookup returns same wrapper");
     child->set_active_self(false);
     expect(!find(name) && !relative(parent, leaf, true) && relative(parent, leaf, false) == t, "inactive lookup rules");
+}
+
+void child_lookup() {
+    auto child = test_icall<Il2CppObject* (*)(Il2CppObject*, int32_t)>("UnityEngine.Transform::GetChild(System.Int32)");
+    auto scale = test_icall<void (*)(Il2CppObject*, Vector3*)>(
+        "UnityEngine.Transform::get_lossyScale_Injected(UnityEngine.Vector3&)");
+    auto find = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*, bool)>(
+        "UnityEngine.GameObject::GetComponentInChildren(System.Type,System.Boolean)");
+    auto main_camera = test_icall<Il2CppObject* (*)()>("UnityEngine.Camera::get_main()");
+    auto main_handle = test_icall<intptr_t (*)()>("UnityEngine.Camera::get_main_Injected()");
+    if (g_failures) return;
+
+    auto* root = player::create_game_object("Rig");
+    auto* branch = player::create_game_object("Branch");
+    auto* leaf = player::create_game_object("Leaf");
+    auto* sibling = player::create_game_object("Sibling");
+    player::set_parent(branch->transform(), root->transform(), false);
+    player::set_parent(leaf->transform(), branch->transform(), false);
+    player::set_parent(sibling->transform(), root->transform(), false);
+    auto* parent = wrap(root->transform());
+    auto* first = wrap(branch->transform());
+    auto* second = wrap(sibling->transform());
+    branch->set_active_self(false);
+    expect(child(parent, 0) == first && child(parent, 1) == second, "child order includes inactive transforms");
+    expect(!child(parent, -1) && !child(parent, 2), "out of range child indices");
+
+    root->transform()->local_scale = {2, 3, 4};
+    root->transform()->mark_transform_changed();
+    branch->transform()->local_scale = {3, 4, 5};
+    branch->transform()->mark_transform_changed();
+    Vector3 world{};
+    scale(first, &world);
+    expect(world.x == 6 && world.y == 12 && world.z == 20, "lossy scale includes parent scale");
+
+    auto* a = new Camera();
+    auto* b = new Camera();
+    leaf->add_component(a);
+    sibling->add_component(b);
+    auto* left = wrap(a, camera_type);
+    auto* right = wrap(b, camera_type);
+    auto* go = wrap(root);
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
+    expect(left && right && find(go, type, false) == right && find(go, type, true) == left,
+           "depth first search skips inactive subtrees unless requested");
+    expect(find(wrap(leaf), type, false) == left, "search always checks the receiver");
+
+    leaf->set_tag("MainCamera");
+    expect(!main_camera(), "skip inactive hierarchy and untagged cameras");
+    sibling->set_tag("MainCamera");
+    expect(main_camera() == right && main_handle() == managed::return_object(b),
+           "same tagged camera returned by wrapper and handle");
+    branch->set_active_self(true);
+    expect(main_camera() == left, "first enabled tagged camera in creation order");
+    a->enabled = false;
+    expect(main_camera() == right, "skip disabled camera");
 }
 
 void camera() {
@@ -148,7 +220,9 @@ void resource_request() {
 
 int main() {
     install_runtime();
+    scene_name();
     hierarchy();
+    child_lookup();
     camera();
     resource_request();
     return summary("direct bindings");

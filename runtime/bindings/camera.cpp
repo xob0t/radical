@@ -32,6 +32,13 @@ bool is_enabled_camera(const Camera* c) {
            c->game_object->active_in_hierarchy();
 }
 
+Camera* main_camera() {
+    static const uint16_t main_tag = intern_tag("MainCamera");
+    for (Camera* c : cached_cameras_view())
+        if (is_enabled_camera(c) && c->game_object->tag_id() == main_tag) return c;
+    return nullptr;
+}
+
 std::vector<Camera*> enabled_cameras() {
     // Camera.allCameras and Camera.main list enabled cameras on active-in-hierarchy GameObjects.
     std::vector<Camera*> out;
@@ -56,10 +63,11 @@ RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasCount()", int32_t, camera_get_al
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_main_Injected()", intptr_t, camera_get_main, ()) {
-    static const uint16_t main_tag = intern_tag("MainCamera");
-    for (Camera* c : cached_cameras_view())
-        if (is_enabled_camera(c) && c->game_object->tag_id() == main_tag) return managed::return_object(c);
-    return 0;
+    return managed::return_object(main_camera());
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_main()", Il2CppObject*, camera_get_main_direct, ()) {
+    return managed::wrapper_of(main_camera());
 }
 
 RADICAL_ICALL("UnityEngine.Camera::GetAllCamerasImpl_Injected(UnityEngine.Camera[])", int32_t, camera_get_all,

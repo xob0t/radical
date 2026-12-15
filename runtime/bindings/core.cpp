@@ -736,6 +736,12 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponent(System.Type)", Il2CppObject*
     return managed::wrapper_of(player::get_component(game_object_of(managed::cached_ptr(self)), class_of(type)));
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::GetComponentInChildren(System.Type,System.Boolean)", Il2CppObject*,
+              game_object_component_in_children_direct, (Il2CppObject* self, Il2CppReflectionType* type, bool inactive)) {
+    return managed::wrapper_of(
+        player::get_component_in_children(game_object_of(managed::cached_ptr(self)), class_of(type), inactive));
+}
+
 RADICAL_ICALL("UnityEngine.Component::GetComponentFastPath(System.Type,System.IntPtr)", void,
               component_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
     get_component_fast_path(managed::cached_ptr(self), type, end);
@@ -1028,11 +1034,15 @@ RADICAL_ICALL("UnityEngine.Transform::GetChildCount_Injected(System.IntPtr)", in
     return t ? int32_t(t->children.size()) : 0;
 }
 
+static Transform* child_at(intptr_t self, int32_t index) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || index < 0 || size_t(index) >= t->children.size()) return nullptr;
+    return t->children[size_t(index)];
+}
+
 RADICAL_ICALL("UnityEngine.Transform::GetChild_Injected(System.IntPtr,System.Int32)", intptr_t, transform_get_child,
               (intptr_t self, int32_t index)) {
-    Transform* t = object_cast<Transform>(self);
-    if (!t || index < 0 || size_t(index) >= t->children.size()) return 0;
-    return managed::return_object(t->children[size_t(index)]);
+    return managed::return_object(child_at(self, index));
 }
 
 RADICAL_ICALL("UnityEngine.Transform::IsChildOf_Injected(System.IntPtr,System.IntPtr)", bool, transform_is_child_of,
@@ -1129,6 +1139,11 @@ RADICAL_ICALL("UnityEngine.Transform::get_childCount()", int32_t, transform_chil
     return transform_get_child_count(managed::cached_ptr(self));
 }
 
+RADICAL_ICALL("UnityEngine.Transform::GetChild(System.Int32)", Il2CppObject*, transform_get_child_direct,
+              (Il2CppObject* self, int32_t index)) {
+    return managed::wrapper_of(child_at(managed::cached_ptr(self), index));
+}
+
 RADICAL_ICALL("UnityEngine.Transform::get_position_Injected(UnityEngine.Vector3&)", void, transform_get_position_direct,
               (Il2CppObject* self, Vector3* ret)) {
     transform_get_position(managed::cached_ptr(self), ret);
@@ -1177,6 +1192,11 @@ RADICAL_ICALL("UnityEngine.Transform::get_localScale_Injected(UnityEngine.Vector
 RADICAL_ICALL("UnityEngine.Transform::set_localScale_Injected(UnityEngine.Vector3&)", void, transform_set_scale_direct,
               (Il2CppObject* self, Vector3* value)) {
     transform_set_local_scale(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_lossyScale_Injected(UnityEngine.Vector3&)", void,
+              transform_get_lossy_scale_direct, (Il2CppObject* self, Vector3* ret)) {
+    transform_get_lossy_scale(managed::cached_ptr(self), ret);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
