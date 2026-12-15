@@ -417,7 +417,7 @@ bool slots_alias_field(const Slot& a, const Slot& b) {
     if (a.target != b.target || a.kind != b.kind) return false;
     if (a.kind == Kind::FloatField) return a.offset == b.offset;
     if (a.kind == Kind::Registered) return a.prop == b.prop;
-    return true;  // Position, Rotation (e.g. quaternion custom_type=0 vs Euler custom_type=4), Scale, Active, Enabled, Sprite
+    return true;  // Position, Rotation, Scale, Active, Enabled, Sprite (any distinct SlotKey aliasing the same field)
 }
 
 void add_non_skippable_slot(AnimatorRuntime& rt, int32_t index, const Slot& s) {
@@ -686,6 +686,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     Slot s;
     Object* target = nullptr;
     uint32_t attr = b.attribute;
+    uint8_t key_custom = b.custom_type;
 
     if (b.type_id == 1) {
         if (b.attribute != kIsActive) {
@@ -697,6 +698,10 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     } else if (b.type_id == 4 && b.custom_type != kCustomRectTransform &&
                (b.attribute >= kTransformPosition && b.attribute <= kTransformEuler)) {
         target = t;
+        // Transform TRS bindings (including quaternion custom_type=0 and Euler custom_type=4/14) drive the same
+        // Transform field and must collapse into a single slot so Write Defaults from one representation cannot
+        // overwrite the other.
+        key_custom = 0;
         if (b.attribute == kTransformPosition) {
             s.kind = (b.path == 0 && rt.root_motion) ? Kind::Root : Kind::Position;
             s.width = 3;
@@ -834,9 +839,9 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     s.target_ptr = target;
     s.target_flush_epoch = graveyard_flush_epoch();
     s.key_attr = attr;
-    s.key_custom_type = b.custom_type;
+    s.key_custom_type = key_custom;
     s.write_domain = slot_write_domain(s.kind, target, s.prop);
-    const SlotKey key{s.target, attr, uint8_t(s.kind), b.custom_type, 0};
+    const SlotKey key{s.target, attr, uint8_t(s.kind), key_custom, 0};
     const int32_t existing = rt.slot_keys.find(key);
     if (existing >= 0) return existing;
     read_slot(s, target, s.def, &s.def_obj);
@@ -845,8 +850,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     const int32_t index = int32_t(rt.slots.size() - 1);
     rt.slot_keys.emplace(key, index);
     if (s.write_domain < kAnimWriteDomainCount) {
-        // Check for intra-Animator aliasing (e.g. a clip with quaternion Rotation custom_type=0 and another
-        // clip with Euler Rotation custom_type=4 binding the same Transform in the same Animator). Both
+        // Check for intra-Animator aliasing between distinct SlotKeys writing the same native field. Both
         // aliasing slots must stay non-skippable so they always execute in Unity slot order.
         bool aliased = false;
         const uint8_t dom = s.write_domain;
