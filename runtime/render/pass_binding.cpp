@@ -3134,7 +3134,7 @@ struct SpriteSpotDraw {
         }
         if (!ready) return false;
         // Recheck for every light. A draw can invalidate the proof or split the scene.
-        const bool opaque = !cam.into_texture && device()->backbuffer_opaque(active_device_viewport(cam));
+        const bool opaque = device()->target_opaque(active_device_viewport(cam));
         const auto sc = sprite_spot_scissor(plane, *g_lit_block, volume, opaque);
         if (sc.kind == LightScissorKind::Full) return false;
 
@@ -3181,11 +3181,11 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     static const auto grid_limit =
         env_switch("RADICAL_GRID_COMPLEX", false) ? SpritePlaneLimit::ComplexGrid : SpritePlaneLimit::Grid;
     static const unsigned min_lights = env_switch("RADICAL_GRID_TWO", false) ? 2u : 3u;
-    if (cam.into_texture || ol.add_count < min_lights || ol.add_count > 32 || g_stencil_override ||
+    if (ol.add_count < min_lights || ol.add_count > 32 || g_stencil_override ||
         g_reserved_stencil_bits || !(sprite.world.m[10] > 0) || cam.target_w > 960 || cam.target_h > 544)
         return false;
     const auto vp = active_device_viewport(cam);
-    if (!dev->backbuffer_opaque(vp)) return false;
+    if (!dev->target_opaque(vp)) return false;
     const auto* sr = light_target() ? fast_object_cast<SpriteRenderer>(light_target()->renderer) : nullptr;
     // Snapping shifts the lighting sample by at most half a pixel per axis. The existing two-pixel
     // bounds pad covers it. Draw the original geometry with its original snapped base vertex program.
@@ -3214,8 +3214,9 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
         const auto& blend = st.blend;
         if (st.zwrite || st.stencil.enabled || st.scissor || blend.src != 1 || blend.dst != 1 || blend.op ||
             blend.src_alpha != 1 || blend.dst_alpha != 1 || blend.op_alpha || blend.write_mask != 15) return false;
-        if (i && (st.ztest != state.ztest || st.cull != state.cull || st.depth_clip != state.depth_clip ||
-                  st.offset_factor != state.offset_factor || st.offset_units != state.offset_units)) return false;
+        if (i && (st.ztest != state.ztest || st.cull != state.cull || st.front_ccw != state.front_ccw ||
+                  st.depth_clip != state.depth_clip || st.offset_factor != state.offset_factor ||
+                  st.offset_units != state.offset_units)) return false;
         state = st;
     }
     // The base draw plan will bind its own resources again after the grid bindings.
@@ -3234,7 +3235,7 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     static SpriteLightGrid grid;
     if (!grid.compute(plane, cam.vp, vp, ol, step)) return false;
     auto tex = dev->sprite_grid_texture(grid.w, grid.h, grid.bytes.data());
-    if (!tex || !dev->backbuffer_opaque(vp)) return false;
+    if (!tex || !dev->target_opaque(vp)) return false;
     // WPOS is in device pixels. Map each screen-space node to the centre of its texel.
     const float tr[] = {1.f / (grid.w * step), 1.f / (grid.h * step),
                         (.5f - float(grid.x) / step) / grid.w, (.5f - float(grid.y) / step) / grid.h};

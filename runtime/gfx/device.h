@@ -382,8 +382,8 @@ public:
     // (may be null for programs that bind nothing by name). Null if the device rejects it.
     virtual std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size,
                                                     const ProgramLayout* layout = nullptr) = 0;
-    // Only true when alpha is known to be one throughout the current backbuffer viewport.
-    virtual bool backbuffer_opaque(const Viewport&) const { return false; }
+    // Only true when alpha is known to be one throughout the current normalized RGBA target viewport.
+    virtual bool target_opaque(const Viewport&) const { return false; }
     // Optional approximate sprite lighting. The base program owns the fragment.
     // Consume the temporary texture in the current scene. Null keeps the original passes.
     virtual int sprite_grid_spacing() const { return 0; }
