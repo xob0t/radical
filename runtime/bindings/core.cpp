@@ -1749,6 +1749,15 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Create_Injected(UnityEngine.
     return reinterpret_cast<intptr_t>(create_animation_curve(data, count));
 }
 
+// Unity 2020 passes a Keyframe[] (null for the default constructor). The wrapper stores
+// the returned handle in m_Ptr and releases it through the same Internal_Destroy as Unity 6.
+RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Create(UnityEngine.Keyframe[])", intptr_t,
+              anim_curve_create_direct, (Il2CppArray* keys)) {
+    const size_t count = keys ? il2cpp::il2cpp_array_length(keys) : 0;
+    const auto* data = count ? static_cast<const NativeKeyframe*>(managed::array_data(keys)) : nullptr;
+    return reinterpret_cast<intptr_t>(create_animation_curve(data, count));
+}
+
 RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)", void, anim_curve_destroy, (intptr_t ptr)) {
     destroy_animation_curve(ptr);
 }
@@ -1781,6 +1790,13 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_CopyFrom_Injected(System.Int
 RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,System.Single)", float, anim_curve_evaluate,
               (intptr_t self, float time)) {
     return evaluate_animation_curve(self, time);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
+              (Il2CppObject* self, float time)) {
+    intptr_t ptr = 0;
+    managed::instance_field(self, "m_Ptr", &ptr);
+    return evaluate_animation_curve(ptr, time);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_length_Injected(System.IntPtr)", int32_t, anim_curve_get_length,

@@ -1,0 +1,3 @@
+BEGIN animation-curve default
+curve default=f:00000000 empty=f:00000000 middle=f:40900000 end=f:40C00000 saved=f:40400000 loop=f:40400000
+END

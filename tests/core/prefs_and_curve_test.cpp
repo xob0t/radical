@@ -498,6 +498,54 @@ void test_animation_curve() {
     }
 }
 
+// Unity 2020 calls these directly with a managed array and wrapper. The conformance
+// player uses Unity 6, so it cannot exercise this calling convention.
+void test_direct_animation_curve() {
+    auto create = test_icall<intptr_t (*)(Il2CppArray*)>(
+        "UnityEngine.AnimationCurve::Internal_Create(UnityEngine.Keyframe[])");
+    auto evaluate = test_icall<float (*)(Il2CppObject*, float)>("UnityEngine.AnimationCurve::Evaluate(System.Single)");
+    auto destroy = test_icall<void (*)(intptr_t)>("UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)");
+    if (!create || !evaluate || !destroy) return;
+
+    using Keys = std::vector<NativeKeyframe>;
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return uint32_t(reinterpret_cast<Keys*>(a)->size()); };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<Keys*>(a)->data(); };
+    struct Wrapper {
+        intptr_t ptr;
+    } wrapper{};
+    auto* self = reinterpret_cast<Il2CppObject*>(&wrapper);
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* obj) { return reinterpret_cast<Il2CppClass*>(obj); };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* cls, const char* name) {
+        return std::strcmp(name, "m_Ptr") == 0 ? reinterpret_cast<FieldInfo*>(cls) : nullptr;
+    };
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* obj, FieldInfo*, void* out) {
+        *static_cast<intptr_t*>(out) = reinterpret_cast<Wrapper*>(obj)->ptr;
+    };
+
+    expect(evaluate(nullptr, 0.5f) == 0 && evaluate(self, 0.5f) == 0, "null wrapper or zero m_Ptr");
+    Keys keys;
+    auto* array = reinterpret_cast<Il2CppArray*>(&keys);
+    for (auto* input : {static_cast<Il2CppArray*>(nullptr), array}) {
+        wrapper.ptr = create(input);
+        expect(acquire_animation_curve(wrapper.ptr) && evaluate(self, 0.5f) == 0, "null or empty keys create a curve");
+        destroy(wrapper.ptr);
+        expect(!acquire_animation_curve(wrapper.ptr), "empty curve released by Internal_Destroy");
+    }
+
+    keys = {make_kf(1, 6), make_kf(0, 2, 0, 4)};
+    wrapper.ptr = create(array);
+    keys[0].value = 100;
+    expect(evaluate(self, 0.5f) == 4.5f && evaluate(self, 1) == 6, "direct curve copies and sorts Keyframe[]");
+    destroy(wrapper.ptr);
+    expect(!acquire_animation_curve(wrapper.ptr) && evaluate(self, 0.5f) == 0, "destroy invalidates direct evaluation");
+
+    // The field reader can populate m_Ptr without calling the managed constructor.
+    const NativeKeyframe saved[] = {make_kf(0, 1, 4, 4), make_kf(1, 5, 4, 4)};
+    wrapper.ptr = reinterpret_cast<intptr_t>(create_animation_curve(saved, 2, 8, 2));
+    expect(evaluate(self, 1.5f) == 3, "direct evaluation follows a deserialized handle and its post-wrap mode");
+    destroy(wrapper.ptr);
+}
+
 // ---- Test 3: MaterialPropertyBlock icalls and forget_texture safety ----
 
 void test_material_property_block() {
@@ -623,5 +671,6 @@ int main() {
     test_player_prefs();
     test_animation_curve();
     test_material_property_block();
+    test_direct_animation_curve();
     return radical::test::summary("prefs_and_curve");
 }
