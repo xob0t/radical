@@ -7,13 +7,17 @@
 // - RADICAL_INPUT_SCRIPT parsing and playback: comments, startup frame -1 connect, down/up/tap, mouse/scroll,
 //   joystick axis/button, quoted UTF-8 text with '#', end teardown, and malformed-script rejection;
 // - touch-to-mouse simulation: Began/Moved/Stationary/Ended/Canceled phases, fingerId assignment, first-finger
-//   mouse ownership (second finger never hijacks Mouse0), simulate_mouse_with_touches off, multi_touch off.
+//   mouse ownership (second finger never hijacks Mouse0), simulate_mouse_with_touches off, multi_touch off;
+// - PS Vita rear touch panel (back_touch_contact, Radical.Input icalls, `backtouch` script verb):
+//   full phase lifecycle, multi-finger ID reuse, coordinate clamping, focus-loss cancellation,
+//   front-touch and mouse isolation, and out-of-range / null out-pointer handling.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -25,6 +29,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "gfx/device.h"
 #include "input/devices.h"
 #include "test_env.h"
 #include "input/input.h"
@@ -649,9 +654,314 @@ void test_touch_to_mouse() {
     input::touch_contact(30, false, 500.0f, 600.0f);
     input::touch_contact(31, false, 700.0f, 800.0f);
     input::begin_frame(frame++, 0.016f);
+    input::begin_frame(frame++, 0.016f);
+    input::set_multi_touch_enabled(true);
+    input::set_simulate_mouse_with_touches(true);
 }
 
-// ---- Test 5: Malformed input scripts rejected (each checked in a pristine subprocess) ----
+// ---- Test 5: PS Vita rear touch panel (back touch) lifecycle, isolation, clamping & icalls ----
+
+void test_back_touch() {
+    int frame = 300;
+    using BackTouchSupportedFn = bool (*)();
+    using BackTouchCountFn = int32_t (*)();
+    using GetBackTouchFn = bool (*)(int32_t, int32_t*, float*, float*, int32_t*);
+
+    auto ic_supported = radical::test::test_icall<BackTouchSupportedFn>("Radical.Input::BackTouchSupported()");
+    auto ic_count = radical::test::test_icall<BackTouchCountFn>("Radical.Input::BackTouchCount()");
+    auto ic_get = radical::test::test_icall<GetBackTouchFn>(
+        "Radical.Input::GetBackTouch(System.Int32,System.Int32&,System.Single&,System.Single&,System.Int32&)");
+
+    // Default on PC (without a backtouch script): unsupported, 0 contacts.
+    expect(!input::back_touch_supported(), "PC default: back_touch_supported() is false");
+    expect(ic_supported && !ic_supported(), "Radical.Input::BackTouchSupported() is false by default on PC");
+    expect_eq(input::back_touch_count(), 0, "initial back_touch_count == 0");
+    expect(ic_count && ic_count() == 0, "Radical.Input::BackTouchCount() == 0 initially");
+
+    // Out-of-range get_back_touch & icall zeroing / null tolerance.
+    input::Touch t{};
+    expect(!input::get_back_touch(-1, t), "get_back_touch(-1) returns false");
+    expect(!input::get_back_touch(0, t), "get_back_touch(0) returns false when empty");
+    if (ic_get) {
+        int32_t fid = -99, phase = -99;
+        float bx = 9.0f, by = 9.0f;
+        expect(!ic_get(0, &fid, &bx, &by, &phase), "GetBackTouch(0) returns false when empty");
+        expect_eq(fid, 0, "out-of-range GetBackTouch zeroes finger_id");
+        expect_near(bx, 0.0f, 1e-6f, "out-of-range GetBackTouch zeroes x");
+        expect_near(by, 0.0f, 1e-6f, "out-of-range GetBackTouch zeroes y");
+        expect_eq(phase, 0, "out-of-range GetBackTouch zeroes phase");
+        expect(!ic_get(-1, nullptr, nullptr, nullptr, nullptr),
+               "out-of-range GetBackTouch handles all-null out pointers");
+    }
+
+    input::set_back_touch_supported(true);
+    expect(input::back_touch_supported(), "set_back_touch_supported(true) enables back touch");
+    expect(ic_supported && ic_supported(), "Radical.Input::BackTouchSupported() reflects true");
+
+    // Baseline mouse + front touch state to verify strict isolation.
+    input::set_simulate_mouse_with_touches(true);
+    input::set_multi_touch_enabled(false);  // front multi-touch off must NOT restrict rear multi-touch
+    input::mouse_move(42.0f, 84.0f);
+    input::begin_frame(frame++, 0.016f);
+
+    // Negative source is ignored.
+    input::back_touch_contact(-1, true, 0.5f, 0.5f);
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 0, "negative back_touch source is ignored");
+
+    // First contact down at (0.2, 0.8) -> Began, fingerId 0; mouse and front touches untouched.
+    input::back_touch_contact(100, true, 0.2f, 0.8f);
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "back touch down: count == 1");
+    expect_eq(input::touch_count(), 0, "back touch never enters front touch_count()");
+    float mx = 0, my = 0;
+    input::get_mouse_position(mx, my);
+    expect(!input::get_mouse_button(0) && !input::get_mouse_button_down(0),
+           "back touch never presses Mouse0 even with simulate_mouse_with_touches=true");
+    expect_near(mx, 42.0f, 1e-5f, "back touch leaves mouse x unchanged");
+    expect_near(my, 84.0f, 1e-5f, "back touch leaves mouse y unchanged");
+    expect(input::get_back_touch(0, t), "get_back_touch(0) succeeds on Began");
+    expect_eq(t.finger_id, 0, "first back touch gets finger_id 0");
+    expect(t.phase == input::TouchPhase::Began, "first frame back touch phase is Began");
+    expect_near(t.x, 0.2f, 1e-5f, "back touch Began x");
+    expect_near(t.y, 0.8f, 1e-5f, "back touch Began y");
+    expect_near(t.dx, 0.0f, 1e-5f, "back touch Began dx == 0");
+    expect_near(t.dy, 0.0f, 1e-5f, "back touch Began dy == 0");
+    if (ic_get && ic_count) {
+        expect_eq(ic_count(), 1, "Radical.Input::BackTouchCount() == 1");
+        int32_t fid = -1, phase = -1;
+        float bx = -1.0f, by = -1.0f;
+        expect(ic_get(0, &fid, &bx, &by, &phase), "Radical.Input::GetBackTouch(0) returns true");
+        expect_eq(fid, 0, "icall finger_id == 0");
+        expect_near(bx, 0.2f, 1e-5f, "icall x == 0.2");
+        expect_near(by, 0.8f, 1e-5f, "icall y == 0.8");
+        expect_eq(phase, int32_t(input::TouchPhase::Began), "icall phase == Began");
+        // Partial and all-null out pointers on a valid index must succeed cleanly.
+        float only_x = -1.0f;
+        expect(ic_get(0, nullptr, &only_x, nullptr, nullptr), "GetBackTouch allows null out pointers");
+        expect_near(only_x, 0.2f, 1e-5f, "GetBackTouch writes non-null out pointer");
+    }
+
+    // Stationary frame (no contact update).
+    input::begin_frame(frame++, 0.016f);
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Stationary, "unmoved back touch is Stationary");
+    expect_near(t.dx, 0.0f, 1e-5f, "back touch Stationary dx == 0");
+    expect_near(t.dy, 0.0f, 1e-5f, "back touch Stationary dy == 0");
+
+    // Moved frame with dx/dy + second finger down simultaneously (even while front multi_touch=false)
+    // + a front touch down simultaneously (to verify independent finger_ids and surface isolation).
+    input::back_touch_contact(100, true, 0.35f, 0.60f);
+    input::back_touch_contact(200, true, 0.85f, 0.15f);
+    input::touch_contact(500, true, 300.0f, 200.0f);
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 2, "rear multi-touch reports 2 fingers even when front multi_touch is false");
+    expect_eq(input::touch_count(), 1, "front touch reports only its 1 finger");
+    expect(input::get_back_touch(0, t), "get_back_touch(0) on Moved");
+    expect(t.phase == input::TouchPhase::Moved, "moved back touch phase is Moved");
+    expect_near(t.dx, 0.15f, 1e-5f, "back touch Moved dx");
+    expect_near(t.dy, -0.20f, 1e-5f, "back touch Moved dy");
+    expect_near(t.raw_x, 0.2f, 1e-5f, "back touch raw_x preserves start x");
+    expect_near(t.raw_y, 0.8f, 1e-5f, "back touch raw_y preserves start y");
+    input::Touch t1{};
+    expect(input::get_back_touch(1, t1) && t1.finger_id == 1 && t1.phase == input::TouchPhase::Began,
+           "second back finger gets finger_id 1 and Began");
+    input::Touch front{};
+    expect(input::get_touch(0, front) && front.finger_id == 0,
+           "front finger keeps independent finger_id 0 alongside rear fingers");
+    input::touch_contact(500, false, 300.0f, 200.0f);
+
+    // Lift first rear finger -> Ended; next frame removed; new third contact reuses lowest free finger_id (0).
+    input::back_touch_contact(100, false, 0.35f, 0.60f);
+    input::begin_frame(frame++, 0.016f);
+    expect(input::get_back_touch(0, t) && t.finger_id == 0 && t.phase == input::TouchPhase::Ended,
+           "lifted first back finger reports Ended");
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "lifted back finger removed on next frame");
+    expect(input::get_back_touch(0, t) && t.finger_id == 1, "surviving back finger keeps finger_id 1");
+
+    input::back_touch_contact(300, true, 0.5f, 0.5f);
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 2, "third back finger added alongside surviving finger");
+    expect(input::get_back_touch(1, t1) && t1.finger_id == 0 && t1.phase == input::TouchPhase::Began,
+           "new back finger reuses lowest free finger_id 0");
+
+    // Focus loss (release_all) cancels all active rear touches.
+    input::release_all();
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 2, "release_all reports both active back touches as Canceled");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Canceled, "back touch 0 Canceled");
+    expect(input::get_back_touch(1, t1) && t1.phase == input::TouchPhase::Canceled, "back touch 1 Canceled");
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 0, "canceled back touches cleared next frame");
+
+    // Clamping / bounds: out-of-range and non-finite coordinates clamp into [0, 1].
+    input::back_touch_contact(400, true, -0.5f, 1.75f);
+    input::back_touch_contact(401, true, std::nanf(""), std::numeric_limits<float>::infinity());
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 2, "clamped back contacts latched");
+    expect(input::get_back_touch(0, t), "get_back_touch(0) clamped");
+    expect_near(t.x, 0.0f, 1e-6f, "negative x clamped to 0.0");
+    expect_near(t.y, 1.0f, 1e-6f, "y > 1 clamped to 1.0");
+    expect(input::get_back_touch(1, t1), "get_back_touch(1) non-finite");
+    expect_near(t1.x, 0.0f, 1e-6f, "NaN x sanitized to 0.0");
+    expect_near(t1.y, 0.0f, 1e-6f, "+inf y sanitized to 0.0");
+
+    // Sub-frame press + lift on a fresh contact reports Ended once.
+    input::back_touch_contact(400, false, 0.0f, 1.0f);
+    input::back_touch_contact(401, false, 0.0f, 0.0f);
+    input::begin_frame(frame++, 0.016f);
+    input::begin_frame(frame++, 0.016f);
+    input::back_touch_contact(402, true, 0.4f, 0.6f);
+    input::back_touch_contact(402, false, 0.45f, 0.65f);
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "sub-frame back touch tap latched");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Ended,
+           "sub-frame back touch press+release reports Ended");
+    expect_near(t.x, 0.45f, 1e-5f, "sub-frame back touch keeps release x");
+    expect_near(t.y, 0.65f, 1e-5f, "sub-frame back touch keeps release y");
+    input::begin_frame(frame++, 0.016f);
+    expect_eq(input::back_touch_count(), 0, "sub-frame back touch cleared next frame");
+
+    input::set_multi_touch_enabled(true);
+    input::set_back_touch_supported(false);
+}
+
+// ---- Test 6: `backtouch` input script playback (in a pristine subprocess) ----
+
+int run_backtouch_script_check(const char* script_path) {
+    radical::test::set_env("RADICAL_INPUT_SCRIPT", script_path);
+    input::init();
+    expect(!input::script_failed() && input::script_active(), "backtouch script parses cleanly");
+    expect(input::back_touch_supported(), "script with `backtouch` enables BackTouchSupported before frame 0");
+
+    input::Touch t{}, t1{};
+
+    // Frame 0: backtouch 0 down 0.25 0.75
+    input::begin_frame(0, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "script frame 0: 1 back touch");
+    expect_eq(input::touch_count(), 0, "script frame 0: front touch unaffected");
+    expect(!input::get_mouse_button(0), "script frame 0: mouse button unaffected");
+    expect(input::get_back_touch(0, t) && t.finger_id == 0 && t.phase == input::TouchPhase::Began,
+           "script frame 0: contact 0 Began");
+    expect_near(t.x, 0.25f, 1e-5f, "script frame 0: x == 0.25");
+    expect_near(t.y, 0.75f, 1e-5f, "script frame 0: y == 0.75");
+
+    // Frame 1: backtouch 0 move 0.35 0.65, backtouch 1 down 0.8 0.2
+    input::begin_frame(1, 0.016f);
+    expect_eq(input::back_touch_count(), 2, "script frame 1: 2 back touches");
+    expect(input::get_back_touch(0, t) && t.finger_id == 0 && t.phase == input::TouchPhase::Moved,
+           "script frame 1: contact 0 Moved");
+    expect_near(t.dx, 0.10f, 1e-5f, "script frame 1: contact 0 dx");
+    expect_near(t.dy, -0.10f, 1e-5f, "script frame 1: contact 0 dy");
+    expect(input::get_back_touch(1, t1) && t1.finger_id == 1 && t1.phase == input::TouchPhase::Began,
+           "script frame 1: contact 1 Began");
+
+    // Frame 2: backtouch 0 up (omits x y -> keeps last position 0.35, 0.65); contact 1 Stationary.
+    input::begin_frame(2, 0.016f);
+    expect_eq(input::back_touch_count(), 2, "script frame 2: Ended + Stationary");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Ended, "script frame 2: contact 0 Ended");
+    expect_near(t.x, 0.35f, 1e-5f, "script frame 2: contact 0 up preserves x");
+    expect_near(t.y, 0.65f, 1e-5f, "script frame 2: contact 0 up preserves y");
+    expect(input::get_back_touch(1, t1) && t1.phase == input::TouchPhase::Stationary,
+           "script frame 2: contact 1 Stationary");
+
+    // Frame 3: backtouch 1 up 0.85 0.25 (explicit release coordinates)
+    input::begin_frame(3, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "script frame 3: only contact 1 remaining");
+    expect(input::get_back_touch(0, t) && t.finger_id == 1 && t.phase == input::TouchPhase::Ended,
+           "script frame 3: contact 1 Ended");
+    expect_near(t.x, 0.85f, 1e-5f, "script frame 3: contact 1 explicit up x");
+    expect_near(t.y, 0.25f, 1e-5f, "script frame 3: contact 1 explicit up y");
+    expect_near(t.dx, 0.05f, 1e-5f, "script frame 3: contact 1 release dx");
+    expect_near(t.dy, 0.05f, 1e-5f, "script frame 3: contact 1 release dy");
+
+    // Frame 4: backtouch 2 down 0.5 0.5 -> reuses finger_id 0
+    input::begin_frame(4, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "script frame 4: contact 2 down");
+    expect(input::get_back_touch(0, t) && t.finger_id == 0 && t.phase == input::TouchPhase::Began,
+           "script frame 4: contact 2 reuses finger_id 0");
+
+    // Frame 5: focus 0 cancels active back touch
+    input::begin_frame(5, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "script frame 5: focus 0 latches Canceled");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Canceled,
+           "script frame 5: focus 0 cancels back touch");
+
+    // Frame 6: focus 1 + backtouch 3 down 0.1 0.9
+    input::begin_frame(6, 0.016f);
+    expect_eq(input::back_touch_count(), 1, "script frame 6: contact 3 down");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Began, "script frame 6: contact 3 Began");
+
+    // Frame 7: `end` cancels active back touch and restores BackTouchSupported to false on PC
+    input::begin_frame(7, 0.016f);
+    expect(!input::script_active(), "script frame 7: end deactivates script");
+    expect(!input::back_touch_supported(), "script frame 7: end restores BackTouchSupported to false on PC");
+    expect_eq(input::back_touch_count(), 1, "script frame 7: active back touch latched as Canceled on end");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Canceled,
+           "script frame 7: contact 3 Canceled on end");
+
+    input::begin_frame(8, 0.016f);
+    expect_eq(input::back_touch_count(), 0, "script frame 8: back touch cleared after end");
+    return radical::test::g_failures ? 1 : 0;
+}
+
+// ---- Test 6b: Same-frame focus 0 / end ordering with queued Win32 keyboard messages ----
+
+int run_focus_order_script_check(const char* script_path) {
+    radical::test::set_env("RADICAL_INPUT_SCRIPT", script_path);
+    input::init();
+    expect(!input::script_failed() && input::script_active(), "focus-order script parses cleanly");
+
+    // Open the hidden D3D11 window on Windows so `down <Key>` posts real WM_KEYDOWN messages via
+    // PostMessageW (hidden_window.cpp forces RADICAL_WINDOW=hidden).
+    gfx::Device* dev = gfx::device();
+#ifdef _WIN32
+    if (dev) {
+        expect(gfx::native_window() != nullptr, "hidden Win32 window created to exercise PostMessageW ordering");
+        dev->pump_events();
+    }
+#else
+    (void)dev;
+#endif
+
+    const int kSpace = input::keycode_from_enum_name("Space");
+    const int kA = input::keycode_from_enum_name("A");
+    const int kReturn = input::keycode_from_enum_name("Return");
+    input::Touch t{};
+
+    // Frame 0: `down Space`, `backtouch 0 down 0.5 0.5`, then `focus 0` on the same frame.
+    // Queued WM_KEYDOWN(Space) must be delivered BEFORE `focus 0` calls release_all(), so Space
+    // reads Down+Up with GetKey false (never leaked as held!) and backtouch 0 reads Canceled.
+    input::begin_frame(0, 0.016f);
+    expect(!input::get_key(kSpace) && input::get_key_down(kSpace) && input::get_key_up(kSpace),
+           "same-frame down Space + focus 0: Space flushed and released (not leaked as held)");
+    expect_eq(input::back_touch_count(), 1, "same-frame backtouch + focus 0: contact latched as Canceled");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Canceled,
+           "same-frame backtouch + focus 0: phase is Canceled");
+
+    // Frame 1: `focus 1` then `down A` -> A is held and previous canceled backtouch is cleared.
+    input::begin_frame(1, 0.016f);
+    expect(!input::get_key(kSpace), "frame 1: Space stays released");
+    expect(input::get_key(kA) && input::get_key_down(kA) && !input::get_key_up(kA),
+           "frame 1: focus 1 + down A holds A");
+    expect_eq(input::back_touch_count(), 0, "frame 1: canceled backtouch cleared");
+
+    // Frame 2: `down Return` then `end` on the same frame -> both A and queued Return are released.
+    input::begin_frame(2, 0.016f);
+    expect(!input::script_active(), "frame 2: end deactivates script");
+    expect(!input::get_key(kA) && input::get_key_up(kA), "frame 2: end releases held A");
+    expect(!input::get_key(kReturn) && input::get_key_down(kReturn) && input::get_key_up(kReturn),
+           "same-frame down Return + end: Return flushed and released (not leaked as held)");
+
+    // Frame 3: idle -> nothing remains held.
+    input::begin_frame(3, 0.016f);
+    expect(!input::get_key(kSpace) && !input::get_key(kA) && !input::get_key(kReturn),
+           "frame 3: all keys remain released after end");
+
+    return radical::test::g_failures ? 1 : 0;
+}
+
+// ---- Test 7: Malformed input scripts rejected (each checked in a pristine subprocess) ----
 
 intptr_t spawn_wait(const char* exe, const char* const* argv) {
 #ifdef _WIN32
@@ -682,6 +992,14 @@ void test_malformed_scripts(const char* self_exe, const radical::test::TempDir& 
         {"axis value out of range", "frame 0 axis joystick1 0 1.5\n"},
         {"tap frames < 1", "frame 0 tap Space 0\n"},
         {"event after end", "frame 1 end\nframe 2 down Space\n"},
+        {"backtouch negative id", "frame 0 backtouch -1 down 0.5 0.5\n"},
+        {"backtouch id too large", "frame 0 backtouch 1024 down 0.5 0.5\n"},
+        {"backtouch unknown action", "frame 0 backtouch 0 tap 0.5 0.5\n"},
+        {"backtouch down missing coords", "frame 0 backtouch 0 down\n"},
+        {"backtouch coord > 1", "frame 0 backtouch 0 down 1.5 0.5\n"},
+        {"backtouch coord < 0", "frame 0 backtouch 0 move 0.5 -0.1\n"},
+        {"backtouch up partial coord", "frame 0 backtouch 0 up 0.5\n"},
+        {"backtouch up coord out of range", "frame 0 backtouch 0 up 0.5 1.1\n"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         std::string p = (tmp.path() / ("bad_" + std::to_string(i) + ".txt")).string();
@@ -704,6 +1022,12 @@ int main(int argc, char** argv) {
         radical::test::set_env("RADICAL_INPUT_SCRIPT", argv[2]);
         input::script_init();
         return (input::script_failed() && !input::script_active()) ? 0 : 1;
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--check-backtouch-script") == 0) {
+        return run_backtouch_script_check(argv[2]);
+    }
+    if (argc == 3 && std::strcmp(argv[1], "--check-focus-order-script") == 0) {
+        return run_focus_order_script_check(argv[2]);
     }
 
     radical::test::TempDir tmp("input_test");
@@ -742,6 +1066,37 @@ int main(int argc, char** argv) {
     test_axes_and_smoothing();
     test_key_frame_transitions();
     test_touch_to_mouse();
+    test_back_touch();
+
+    const std::string backtouch_script_path = (tmp.path() / "backtouch.txt").string();
+    const std::string backtouch_script =
+        "frame 0 backtouch 0 down 0.25 0.75\n"
+        "frame 1 backtouch 0 move 0.35 0.65\n"
+        "frame 1 backtouch 1 down 0.8 0.2\n"
+        "frame 2 backtouch 0 up\n"
+        "frame 3 backtouch 1 up 0.85 0.25\n"
+        "frame 4 backtouch 2 down 0.5 0.5\n"
+        "frame 5 focus 0\n"
+        "frame 6 focus 1\n"
+        "frame 6 backtouch 3 down 0.1 0.9\n"
+        "frame 7 end\n";
+    expect(write_text(backtouch_script_path, backtouch_script), "wrote backtouch replay input script");
+    const char* bt_argv[4] = {argv[0], "--check-backtouch-script", backtouch_script_path.c_str(), nullptr};
+    expect_eq(spawn_wait(argv[0], bt_argv), intptr_t(0), "backtouch input script playback subprocess");
+
+    const std::string focus_order_script_path = (tmp.path() / "focus_order.txt").string();
+    const std::string focus_order_script =
+        "frame 0 down Space\n"
+        "frame 0 backtouch 0 down 0.5 0.5\n"
+        "frame 0 focus 0\n"
+        "frame 1 focus 1\n"
+        "frame 1 down A\n"
+        "frame 2 down Return\n"
+        "frame 2 end\n";
+    expect(write_text(focus_order_script_path, focus_order_script), "wrote focus-order replay input script");
+    const char* fo_argv[4] = {argv[0], "--check-focus-order-script", focus_order_script_path.c_str(), nullptr};
+    expect_eq(spawn_wait(argv[0], fo_argv), intptr_t(0), "same-frame focus 0 / end Win32 ordering subprocess");
+
     test_malformed_scripts(argv[0], tmp);
 
     return radical::test::summary("input");

@@ -17,4 +17,6 @@ bool post_key_message(int, bool) { return false; }
 
 bool post_close_message() { return false; }
 
+void platform_flush_messages() {}
+
 }  // namespace radical::input

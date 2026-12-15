@@ -23,7 +23,7 @@ A port's script puts Radical's `tools/coverage` on `sys.path` and imports `commo
 
 | Variable | What it does | Where |
 | --- | --- | --- |
-| `RADICAL_INPUT_SCRIPT=<file>` | scripted keys, pads, mouse, touch, text, focus and close, by frame | `runtime/input/script.cpp` (format at the top) |
+| `RADICAL_INPUT_SCRIPT=<file>` | scripted keys, pads, mouse, rear touch (`backtouch <id> down\|move <x> <y>` / `up [x y]`, normalized `0..1`, bottom-left origin; enables `Radical.Input.BackTouchSupported()` on PC), text, focus and close, by frame | `runtime/input/script.cpp` (format at the top) |
 | `RADICAL_SYSTEM_LANGUAGE=<name>` | pins `Application.systemLanguage` to a Unity `SystemLanguage` enum name (case-insensitive, e.g. `English`, `Japanese`, `Russian`) so automated test runs and before/after screenshots do not vary by host/console UI language; unset or empty uses the platform language (stored player choices such as `PlayerPrefs` still win over it, as in Unity) | `runtime/core/language.h`, `runtime/bindings/application.cpp` |
 | `RADICAL_FIXED_DISPLAY=<w>x<h>` | the screen is a fixed display of that size, as on a console: the window is that size and `Screen.SetResolution` is clamped to it (the PS Vita's `960x544`), so a PC run shows what a game lays out and draws at a console's resolution | `runtime/player/screen.cpp` |
 | `RADICAL_RENDER_SHOT=<a,b,..>` with `RADICAL_RENDER_PROBE_DIR=<dir>` | back-buffer and camera-target PNGs at those frames: `shot-<frame>-backbuffer.png` and, per camera with a target texture, `shot-<frame>-rt-<camera GameObject>.png` | `runtime/render/probe.cpp` |

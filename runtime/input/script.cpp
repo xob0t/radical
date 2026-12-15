@@ -16,6 +16,9 @@
 //   frame 300 mousedown 0 / mouseup 0  mouse buttons 0..6
 //   frame 300 scroll -1 [dx]           wheel notches (vertical, then optional horizontal)
 //   frame 300 text "hello # 1"         Input.inputString; UTF-8; quote text with spaces or '#'
+//   frame 310 backtouch 0 down 0.25 0.75   rear touch panel contact (id 0..1023, normalized x,y 0..1,
+//   frame 312 backtouch 0 move 0.30 0.70   origin bottom-left); enables BackTouchSupported on PC
+//   frame 315 backtouch 0 up [x y]         lifts contact (defaults to its last position)
 //   frame 400 focus 0                  the app loses focus (1: gets it back)
 //   frame 500 close                    posts WM_CLOSE to the window, as its close button does
 //   frame 900 end                      the end of the script (below); no event may come after it
@@ -45,6 +48,8 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/log.h"
@@ -56,16 +61,17 @@ namespace radical::input {
 
 namespace {
 
-enum class Verb { Down, Up, Axis, Button, Connect, Mouse, MouseDown, MouseUp, Scroll, Text, Focus, Close, End };
+enum class Verb { Down, Up, Axis, Button, Connect, Mouse, MouseDown, MouseUp, Scroll, Text, BackTouch, Focus, Close, End };
 
 struct Event {
     int frame = 0;
     int line = 0;
     Verb verb = Verb::Down;
-    int code = 0;        // KeyCode; button and mouse button index; axis index
+    int code = 0;        // KeyCode; button and mouse button index; axis index; backtouch contact id
     int joystick = 0;    // 1..16
-    float x = 0, y = 0;  // axis value; mouse position; scroll
-    bool flag = false;   // button down; focus
+    float x = 0, y = 0;  // axis value; mouse position; scroll; backtouch normalized position
+    bool flag = false;   // button down; backtouch down/move; focus
+    bool has_pos = false;  // backtouch explicit x, y
     std::string text;    // connect name; text (UTF-8, validated)
     std::string source;  // the line, for the log
 };
@@ -75,6 +81,9 @@ bool g_active = false;
 bool g_failed = false;
 bool g_joy_connected[kMaxJoysticks + 1] = {};
 bool g_joy_named_by_script[kMaxJoysticks + 1] = {};  // the script gave it its name: disconnected at `end`
+bool g_has_back_touch = false;
+bool g_back_touch_by_script = false;
+std::unordered_map<int, std::pair<float, float>> g_back_touch_pos;
 
 // --- parsing ---------------------------------------------------------------------------------
 
@@ -238,6 +247,33 @@ std::string parse_event(const std::string& verb, const std::vector<std::string>&
         e.text = a[0];
         return "";
     }
+    if (verb == "backtouch") {
+        if (!(err = want(2, 4, "backtouch <id 0..1023> down|move <x 0..1> <y 0..1> | up [<x 0..1> <y 0..1>]")).empty())
+            return err;
+        e.verb = Verb::BackTouch;
+        if (!parse_int(a[0], 0, 1023, e.code)) return "bad backtouch id '" + a[0] + "'";
+        if (a[1] == "down" || a[1] == "move") {
+            if (a.size() != 4) return "usage: backtouch <id 0..1023> down|move <x 0..1> <y 0..1>";
+            e.flag = true;
+            if (!parse_float(a[2], e.x) || !parse_float(a[3], e.y) || e.x < 0.0f || e.x > 1.0f || e.y < 0.0f ||
+                e.y > 1.0f)
+                return "backtouch coordinates must be in 0..1";
+            e.has_pos = true;
+            return "";
+        }
+        if (a[1] == "up") {
+            if (a.size() != 2 && a.size() != 4) return "usage: backtouch <id 0..1023> up [<x 0..1> <y 0..1>]";
+            e.flag = false;
+            if (a.size() == 4) {
+                if (!parse_float(a[2], e.x) || !parse_float(a[3], e.y) || e.x < 0.0f || e.x > 1.0f || e.y < 0.0f ||
+                    e.y > 1.0f)
+                    return "backtouch coordinates must be in 0..1";
+                e.has_pos = true;
+            }
+            return "";
+        }
+        return "backtouch action must be down, move or up, not '" + a[1] + "'";
+    }
     if (verb == "close") {
         if (!(err = want(0, 0, "close")).empty()) return err;
         e.verb = Verb::Close;
@@ -259,6 +295,9 @@ std::string parse_event(const std::string& verb, const std::vector<std::string>&
 }
 
 bool parse(const std::string& path) {
+    g_events.clear();
+    g_has_back_touch = false;
+    g_back_touch_pos.clear();
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         RERROR("input-script", "cannot open %s", path.c_str());
@@ -266,6 +305,7 @@ bool parse(const std::string& path) {
     }
     std::string text;
     int line_no = 0, count = 0, errors = 0;
+    bool has_back_touch = false;
     auto fail = [&](const std::string& why) {
         errors++;
         RERROR("input-script", "%s:%d: %s: %s", path.c_str(), line_no, why.c_str(), text.c_str());
@@ -301,6 +341,7 @@ bool parse(const std::string& path) {
             fail(error);
             continue;
         }
+        if (e.verb == Verb::BackTouch) has_back_touch = true;
         g_events.emplace(frame, e);
         count++;
         if (tok[2] == "tap") {
@@ -323,9 +364,11 @@ bool parse(const std::string& path) {
             break;
         }
     if (errors) {
+        g_events.clear();
         RERROR("input-script", "%s: %d bad line(s); not running", path.c_str(), errors);
         return false;
     }
+    g_has_back_touch = has_back_touch;
     RLOG("input-script", "%s: %d events", path.c_str(), count);
     return true;
 }
@@ -342,9 +385,15 @@ void ensure_joystick(int n) {
 }
 
 void end_script() {
+    platform_flush_messages();
+    g_back_touch_pos.clear();
     release_all();
     for (int n = 1; n <= kMaxJoysticks; n++)
         if (g_joy_named_by_script[n]) joystick_connect(n, "");
+    if (g_back_touch_by_script) {
+        g_back_touch_by_script = false;
+        set_back_touch_supported(false);
+    }
     g_active = false;
     RLOG("input-script", "end: the script's keys, buttons and axes are released; the platform's devices drive input");
     platform_script_ended();
@@ -400,11 +449,33 @@ void apply(const Event& e) {
             for (char32_t c : cps) text_input(c);
             break;
         }
+        case Verb::BackTouch:
+            if (e.flag) {
+                g_back_touch_pos[e.code] = {e.x, e.y};
+                back_touch_contact(e.code, true, e.x, e.y);
+            } else {
+                float x = e.x, y = e.y;
+                if (!e.has_pos) {
+                    auto it = g_back_touch_pos.find(e.code);
+                    if (it != g_back_touch_pos.end()) {
+                        x = it->second.first;
+                        y = it->second.second;
+                    }
+                }
+                g_back_touch_pos.erase(e.code);
+                back_touch_contact(e.code, false, x, y);
+            }
+            break;
         case Verb::Close:
             if (!post_close_message()) RWARN("input-script", "close: no window to close yet");
             break;
         case Verb::Focus:
             screen::script_focus(e.flag);
+            if (!e.flag) {
+                platform_flush_messages();
+                g_back_touch_pos.clear();
+                release_all();
+            }
             break;
         case Verb::End:
             end_script();
@@ -419,6 +490,10 @@ void script_init() {
     if (!path || !*path) return;
     g_active = parse(path);
     g_failed = !g_active;
+    if (g_active && g_has_back_touch) {
+        g_back_touch_by_script = true;
+        set_back_touch_supported(true);
+    }
 }
 
 bool script_active() { return g_active; }

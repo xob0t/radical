@@ -258,6 +258,10 @@ bool post_close_message() {
     return hwnd && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
 }
 
+void platform_flush_messages() {
+    if (gfx::Device* dev = gfx::existing_device()) dev->pump_events();
+}
+
 void platform_init() {
     gfx::set_window_hook(hook);
     mouse_present(GetSystemMetrics(SM_MOUSEPRESENT) != 0);

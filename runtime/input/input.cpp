@@ -167,6 +167,7 @@ bool g_mouse_present = true;
 std::u16string g_text;
 
 // Touch: live fingers (lifted ones stay until the next latch reports them Ended).
+// Shared between the front touch screen (pixels) and the PS Vita rear touch panel (normalized [0, 1]).
 struct Finger {
     int source = -1;  // the device's contact; -1 once lifted
     int32_t finger_id = 0;
@@ -177,10 +178,106 @@ struct Finger {
     bool ended = false;    // lifted since the previous latch
     bool canceled = false;
 };
-std::vector<Finger> g_fingers;
-std::vector<Touch> g_touches;  // latched
-int g_mouse_source = -1;       // the contact simulating the mouse
+
+struct TouchSurface {
+    std::vector<Finger> fingers;
+    std::vector<Touch> latched;
+
+    Finger* find(int source) {
+        if (source < 0) return nullptr;
+        for (Finger& g : fingers)
+            if (g.source == source) return &g;
+        return nullptr;
+    }
+
+    // Updates a device contact (`source >= 0`). Returns true if a new contact was created.
+    bool contact(int source, bool down, float x, float y, bool* any_down_before = nullptr) {
+        if (source < 0) return false;
+        Finger* f = find(source);
+        if (down) {
+            bool created = false;
+            if (!f) {
+                int32_t id = 0;
+                for (bool taken = true; taken; id += taken) {
+                    taken = false;
+                    for (const Finger& g : fingers) taken = taken || g.finger_id == id;
+                }
+                if (any_down_before) {
+                    *any_down_before = false;
+                    for (const Finger& g : fingers) *any_down_before = *any_down_before || g.source >= 0;
+                }
+                fingers.push_back(Finger());
+                f = &fingers.back();
+                f->source = source;
+                f->finger_id = id;
+                f->start_x = f->last_x = x;
+                f->start_y = f->last_y = y;
+                created = true;
+            }
+            f->x = x;
+            f->y = y;
+            return created;
+        }
+        if (f) {
+            f->x = x;
+            f->y = y;
+            f->source = -1;
+            f->ended = true;
+        }
+        return false;
+    }
+
+    void cancel_all() {
+        for (Finger& f : fingers)
+            if (f.source >= 0) {
+                f.source = -1;
+                f.ended = f.canceled = true;
+            }
+    }
+
+    // Each finger's phase for this frame, then the lifted ones go.
+    void latch(float dt, bool multi_touch) {
+        latched.clear();
+        for (Finger& f : fingers) {
+            Touch t;
+            t.finger_id = f.finger_id;
+            t.x = f.x;
+            t.y = f.y;
+            t.raw_x = f.start_x;
+            t.raw_y = f.start_y;
+            const bool moved = f.x != f.last_x || f.y != f.last_y;
+            if (!f.began) {
+                t.dx = f.x - f.last_x;
+                t.dy = f.y - f.last_y;
+            }
+            f.since_change += dt;
+            t.dt = f.began ? 0 : f.since_change;
+            if (f.canceled) t.phase = TouchPhase::Canceled;
+            else if (f.ended) t.phase = TouchPhase::Ended;
+            else if (f.began) t.phase = TouchPhase::Began;
+            else if (moved) t.phase = TouchPhase::Moved;
+            else t.phase = TouchPhase::Stationary;
+            if (f.began || moved) f.since_change = 0;
+            f.began = false;
+            f.last_x = f.x;
+            f.last_y = f.y;
+            if (multi_touch || latched.empty()) latched.push_back(t);
+        }
+        fingers.erase(std::remove_if(fingers.begin(), fingers.end(), [](const Finger& f) { return f.ended; }),
+                      fingers.end());
+    }
+};
+
+TouchSurface g_front_touch;
+TouchSurface g_back_touch;
+int g_mouse_source = -1;       // the front-touch contact simulating the mouse
 bool g_touch_supported = false, g_simulate_mouse = true, g_multi_touch = true;
+bool g_back_touch_supported = false;
+
+float clamp01(float v) {
+    if (!std::isfinite(v)) return 0.0f;
+    return std::clamp(v, 0.0f, 1.0f);
+}
 
 // Latched.
 Snapshot g_cur, g_prev;
@@ -360,38 +457,18 @@ void joystick_axis(int number, int axis, float value) {
 }
 
 void touch_contact(int source, bool down, float x, float y) {
-    Finger* f = nullptr;
-    for (Finger& g : g_fingers)
-        if (g.source == source) f = &g;
+    if (source < 0) return;
     if (down) {
-        if (!f) {
-            int32_t id = 0;
-            for (bool taken = true; taken; id += taken) {
-                taken = false;
-                for (const Finger& g : g_fingers) taken = taken || g.finger_id == id;
-            }
-            bool any_down = false;
-            for (const Finger& g : g_fingers) any_down = any_down || g.source >= 0;
-            g_fingers.push_back(Finger());
-            f = &g_fingers.back();
-            f->source = source;
-            f->finger_id = id;
-            f->start_x = f->last_x = x;
-            f->start_y = f->last_y = y;
-            if (g_simulate_mouse && g_mouse_source < 0 && !any_down) {
-                g_mouse_source = source;
-                mouse_move(x, y);
-                key_event(key::Mouse0, true);
-            }
+        bool any_down = false;
+        const bool created = g_front_touch.contact(source, true, x, y, &any_down);
+        if (created && g_simulate_mouse && g_mouse_source < 0 && !any_down) {
+            g_mouse_source = source;
+            mouse_move(x, y);
+            key_event(key::Mouse0, true);
         }
-        f->x = x;
-        f->y = y;
         if (source == g_mouse_source) mouse_move(x, y);
-    } else if (f) {
-        f->x = x;
-        f->y = y;
-        f->source = -1;
-        f->ended = true;
+    } else if (g_front_touch.find(source)) {
+        g_front_touch.contact(source, false, x, y);
         if (source == g_mouse_source) {
             mouse_move(x, y);
             key_event(key::Mouse0, false);
@@ -412,12 +489,16 @@ void set_simulate_mouse_with_touches(bool on) {
 
 void set_multi_touch_enabled(bool on) { g_multi_touch = on; }
 
+void back_touch_contact(int source, bool down, float x, float y) {
+    if (source < 0) return;
+    g_back_touch.contact(source, down, clamp01(x), clamp01(y));
+}
+
+void set_back_touch_supported(bool supported) { g_back_touch_supported = supported; }
+
 void release_all() {
-    for (Finger& f : g_fingers)
-        if (f.source >= 0) {
-            f.source = -1;
-            f.ended = f.canceled = true;
-        }
+    g_front_touch.cancel_all();
+    g_back_touch.cancel_all();
     g_mouse_source = -1;
     for (int k = 1; k < kKeys; k++) key_event(k, false);
     for (int n = 1; n <= kMaxJoysticks; n++) {
@@ -475,36 +556,9 @@ void poll_suspended(int frame) {
     script_resume_focus(frame);
 }
 
-// Each finger's phase for this frame, then the lifted ones go.
 static void latch_touches(float dt) {
-    g_touches.clear();
-    for (Finger& f : g_fingers) {
-        Touch t;
-        t.finger_id = f.finger_id;
-        t.x = f.x;
-        t.y = f.y;
-        t.raw_x = f.start_x;
-        t.raw_y = f.start_y;
-        const bool moved = f.x != f.last_x || f.y != f.last_y;
-        if (!f.began) {
-            t.dx = f.x - f.last_x;
-            t.dy = f.y - f.last_y;
-        }
-        f.since_change += dt;
-        t.dt = f.began ? 0 : f.since_change;
-        if (f.canceled) t.phase = TouchPhase::Canceled;
-        else if (f.ended) t.phase = TouchPhase::Ended;
-        else if (f.began) t.phase = TouchPhase::Began;
-        else if (moved) t.phase = TouchPhase::Moved;
-        else t.phase = TouchPhase::Stationary;
-        if (f.began || moved) f.since_change = 0;
-        f.began = false;
-        f.last_x = f.x;
-        f.last_y = f.y;
-        if (g_multi_touch || g_touches.empty()) g_touches.push_back(t);
-    }
-    g_fingers.erase(std::remove_if(g_fingers.begin(), g_fingers.end(), [](const Finger& f) { return f.ended; }),
-                    g_fingers.end());
+    g_front_touch.latch(dt, g_multi_touch);
+    g_back_touch.latch(dt, true);
 }
 
 void begin_frame(int frame, float dt) {
@@ -602,17 +656,27 @@ void mouse_scroll_delta(float& x, float& y) {
 
 bool mouse_present() { return g_mouse_present; }
 
-int touch_count() { return int(g_touches.size()); }
+int touch_count() { return int(g_front_touch.latched.size()); }
 
 bool get_touch(int index, Touch& out) {
-    if (index < 0 || size_t(index) >= g_touches.size()) return false;
-    out = g_touches[size_t(index)];
+    if (index < 0 || size_t(index) >= g_front_touch.latched.size()) return false;
+    out = g_front_touch.latched[size_t(index)];
     return true;
 }
 
 bool touch_supported() { return g_touch_supported; }
 bool simulate_mouse_with_touches() { return g_simulate_mouse; }
 bool multi_touch_enabled() { return g_multi_touch; }
+
+int back_touch_count() { return int(g_back_touch.latched.size()); }
+
+bool get_back_touch(int index, Touch& out) {
+    if (index < 0 || size_t(index) >= g_back_touch.latched.size()) return false;
+    out = g_back_touch.latched[size_t(index)];
+    return true;
+}
+
+bool back_touch_supported() { return g_back_touch_supported; }
 
 std::vector<std::string> joystick_names() { return g_joystick_names; }
 

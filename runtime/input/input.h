@@ -62,6 +62,13 @@ void set_touch_supported(bool supported);
 void set_simulate_mouse_with_touches(bool on);
 void set_multi_touch_enabled(bool on);  // off: only the first finger is reported
 
+// PS Vita rear touch panel (SCE_TOUCH_PORT_BACK): a device contact `source` (unique while that
+// contact lasts) is down at normalized (x, y) in [0, 1] (origin bottom-left: x=0 left, y=0
+// bottom), or lifted. Independent of front touches: never enters touch_count()/get_touch(),
+// never simulates mouse input, and always tracks multi-touch contacts.
+void back_touch_contact(int source, bool down, float x, float y);
+void set_back_touch_supported(bool supported);
+
 // --- frame -----------------------------------------------------------------------------------
 // Pumps devices (window messages, XInput, the replay script for `frame`) and latches the state.
 // `dt` is the frame's unscaled delta time, for the axes' gravity and sensitivity.
@@ -108,6 +115,11 @@ bool get_touch(int index, Touch& out);  // false if index is out of range
 bool touch_supported();
 bool simulate_mouse_with_touches();
 bool multi_touch_enabled();
+// Rear touch panel contacts of this frame (same lifecycle as front touches, normalized [0, 1]
+// coordinates with origin bottom-left).
+int back_touch_count();
+bool get_back_touch(int index, Touch& out);  // false if index is out of range
+bool back_touch_supported();
 // Joystick names, index = number - 1, "" for a gap (Unity keeps gaps for unplugged pads).
 std::vector<std::string> joystick_names();
 

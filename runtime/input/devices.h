@@ -13,6 +13,9 @@ void platform_poll(int frame);
 bool post_key_message(int keycode, bool down);
 // Posts WM_CLOSE to the window. False when there is no window yet.
 bool post_close_message();
+// Delivers any queued platform window messages (e.g. posted script WM_KEYDOWN/WM_KEYUP)
+// immediately, before an in-frame barrier such as focus loss or script `end` calls release_all().
+void platform_flush_messages();
 
 // The script's `end` ran: the platform reads its own devices from now on (the Vita's pad and touch
 // panel; XInput pads on PC, when the window isn't hidden or RADICAL_XINPUT=1).
