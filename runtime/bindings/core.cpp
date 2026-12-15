@@ -640,6 +640,16 @@ RADICAL_ICALL("UnityEngine.Object::SetName(UnityEngine.Object,System.String)", v
     object_set_name(managed::cached_ptr(self), &span);
 }
 
+RADICAL_ICALL("UnityEngine.Object::Destroy(UnityEngine.Object,System.Single)", void, object_destroy_direct,
+              (Il2CppObject* obj, float t)) {
+    object_destroy(managed::cached_ptr(obj), t);
+}
+
+RADICAL_ICALL("UnityEngine.Object::DestroyImmediate(UnityEngine.Object,System.Boolean)", void,
+              object_destroy_immediate_direct, (Il2CppObject* obj, bool allow_destroying_assets)) {
+    object_destroy_immediate(managed::cached_ptr(obj), allow_destroying_assets);
+}
+
 RADICAL_ICALL("UnityEngine.Object::DontDestroyOnLoad(UnityEngine.Object)", void, object_keep_direct,
               (Il2CppObject* self)) {
     object_dont_destroy_on_load(managed::cached_ptr(self));
@@ -705,6 +715,11 @@ RADICAL_ICALL("UnityEngine.Component::GetComponentsForListInternal(System.Type,S
 
 RADICAL_ICALL("UnityEngine.GameObject::GetComponentFastPath(System.Type,System.IntPtr)", void,
               game_object_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
+    get_component_fast_path(managed::cached_ptr(self), type, end);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::TryGetComponentFastPath(System.Type,System.IntPtr)", void,
+              game_object_try_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
     get_component_fast_path(managed::cached_ptr(self), type, end);
 }
 
