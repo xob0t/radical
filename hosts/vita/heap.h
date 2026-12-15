@@ -27,7 +27,10 @@ class Heap {
         int uid;
         tlsf_t pool;
     };
-    Region* pools = nullptr;
+    // Avoid pinning the holes left by short-lived buffers with small, long-lived objects.
+    static constexpr size_t buffer_threshold = 16 * 1024;
+    Region* small = nullptr;
+    Region* buffers = nullptr;
     Region* large = nullptr;
     std::atomic<size_t> taken{0}, used{0}, peak{0};
 
@@ -59,6 +62,13 @@ class Heap {
         return link;
     }
 
+    Region** owner(void* ptr) {
+        Region** link = find(&small, ptr);
+        if (!*link) link = find(&buffers, ptr);
+        if (!*link) link = find(&large, ptr);
+        return link;
+    }
+
     static size_t capacity(const Region* r, void* ptr) {
         return r->pool ? tlsf_block_size(ptr) : r->bytes - (uintptr_t(ptr) - uintptr_t(r));
     }
@@ -85,6 +95,16 @@ public:
         return free > user_reserve ? free - user_reserve : 0;
     }
 
+    // Optional work spends a budget of live bytes. Charging whole pools here prevents the
+    // serialized-file cache from growing even when most of the heap is reusable. The kernel
+    // limit still assumes the entire request will need a fresh block.
+    size_t headroom(size_t budget) const {
+        const size_t current = live();
+        if (current >= budget) return 0;
+        const size_t room = growth_room();
+        return room < budget - current ? room : budget - current;
+    }
+
     // Caller serializes all operations below with newlib's malloc lock.
     void* allocate(size_t bytes, size_t alignment = alignof(std::max_align_t)) {
         if (!alignment || (alignment & (alignment - 1))) return nullptr;
@@ -93,6 +113,7 @@ public:
         // More than the entire physical RAM. Also bounds all padding and TLSF bin arithmetic on ARM.
         if (bytes > 512 * MiB || alignment > 512 * MiB) return nullptr;
         if (bytes < pool_bytes / 2 && alignment <= page) {
+            Region*& pools = bytes < buffer_threshold ? small : buffers;
             for (Region** link = &pools; *link; link = &(*link)->next) {
                 Region* r = *link;
                 if (void* ptr = try_pool(r, bytes, alignment)) {
@@ -130,21 +151,19 @@ public:
 
     size_t usable(void* ptr) {
         if (!ptr) return 0;
-        Region* r = *find(&pools, ptr);
-        if (!r) r = *find(&large, ptr);
-        return capacity(r, ptr);
+        return capacity(*owner(ptr), ptr);
     }
 
     void free(void* ptr) {
         if (!ptr) return;
-        Region** link = find(&pools, ptr);
-        if (Region* r = *link) {
+        Region** link = owner(ptr);
+        Region* r = *link;
+        if (r->pool) {
             used.store(live() - tlsf_block_size(ptr) - tlsf_alloc_overhead(), std::memory_order_relaxed);
             tlsf_free(r->pool, ptr);
             if (!tlsf_used_size(r->pool)) release(*link);
         } else {
-            link = find(&large, ptr);
-            used.store(live() - (*link)->bytes, std::memory_order_relaxed);
+            used.store(live() - r->bytes, std::memory_order_relaxed);
             release(*link);
         }
     }
@@ -166,7 +185,8 @@ public:
     }
 
     void shutdown() {
-        while (pools) release(pools);
+        while (small) release(small);
+        while (buffers) release(buffers);
         while (large) release(large);
         used.store(0, std::memory_order_relaxed);
     }

@@ -711,6 +711,7 @@ class VitaPackage(Chain):
         (fake_src / "hosts" / "vita").mkdir(parents=True)
         (fake_src / "hosts" / "vita" / "game_main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
         (fake_src / "hosts" / "vita" / "il2cpp_static.cpp").write_text("void x(){}\n", encoding="utf-8")
+        (fake_src / "hosts" / "vita" / "heap.cpp").touch()
         (fake_src / "runtime" / "dn2cpp" / "dn2cpp_vita.cmake").write_text(
             "function(radical_dn2cpp_generated name dir)\n"
             "  add_library(${name} INTERFACE)\n"
@@ -1308,6 +1309,7 @@ class VitaBuild(unittest.TestCase):
                 (d / "hosts" / "vita").mkdir(parents=True)
                 (d / "hosts" / "vita" / "game_main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
                 (d / "hosts" / "vita" / "il2cpp_static.cpp").write_text("void s() {}\n", encoding="utf-8")
+                (d / "hosts" / "vita" / "heap.cpp").touch()
                 pkg = d / "pkg"
                 (pkg / "cpp").mkdir(parents=True)
                 (pkg / "radical-game.txt").write_text(f"title_id DEMO00001\ntitle {title}\n", encoding="utf-8")

@@ -61,6 +61,16 @@ void growth() {
     for (void* ptr : buffers) h.free(ptr);
     check(h.committed() == 0 && h.live() == 0 && h.high_water() == peak);
 
+    // Small objects don't pin the pool of temporary buffers. Idle pool space shouldn't
+    // count against optional cache growth, but kernel headroom is always respected.
+    auto tiny = h.allocate(64);
+    auto temp = h.allocate(256 * 1024);
+    check(tiny && temp && FakeKernel::blocks.size() == 2);
+    h.free(temp);
+    check(h.committed() == 4 * MiB && h.headroom(32 * MiB) > 31 * MiB);
+    check(h.headroom(32) == 0 && h.headroom(SIZE_MAX) == FakeKernel::remaining - user_reserve);
+    h.free(tiny);
+
     // An older pool can be returned while allocations in a newer one remain live.
     auto a = h.allocate(MiB);
     auto b = h.allocate(MiB);

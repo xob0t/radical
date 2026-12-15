@@ -104,11 +104,6 @@ int _mallopt_r(_reent*, int, int) { return 0; }
 int _malloc_trim_r(_reent*, size_t) { return 0; }  // empty blocks are returned immediately
 
 size_t radical_vita_heap_headroom() {
-    // The former fixed size is a soft budget for speculative work only. Never count fragmented
-    // free chunks as guaranteed space for the next decode.
-    const size_t budget = RADICAL_VITA_HEAP_MB * radical::vita::MiB;
-    const size_t total = heap.committed();
-    const size_t room = heap.growth_room();
-    return total >= budget ? 0 : (room < budget - total ? room : budget - total);
+    return heap.headroom(RADICAL_VITA_HEAP_MB * radical::vita::MiB);
 }
 }  // extern "C"
