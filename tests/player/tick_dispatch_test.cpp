@@ -210,6 +210,7 @@ MonoBehaviour* g_ooo_late = nullptr;
 MonoBehaviour* g_dest_live = nullptr;
 MonoBehaviour* g_dest_deferred = nullptr;
 MonoBehaviour* g_dest_immediate = nullptr;
+Il2CppObject* g_timed_wrapper = nullptr;
 
 // Scenario 4: list change during running Update dispatch
 MonoBehaviour* g_mut_reenable = nullptr;
@@ -289,6 +290,7 @@ void on_scene_loaded(int32_t) {
     g_dest_live = attach_ticker("DestLive", g_ticker_no_enable, true);
     g_dest_deferred = attach_ticker("DestDeferred", g_ticker_no_enable, true);
     g_dest_immediate = attach_ticker("DestImmediate", g_ticker_no_enable, true);
+    g_timed_wrapper = managed::wrapper_of(attach_ticker("Timed", g_ticker_no_enable));
 
     // Scenario 4: ReEnable has LOWER instance_id than MutDriver (starts active on frame 0, disabled on frame 1,
     // then re-enabled mid-Update on frame 4 to test out-of-order re-insert during iteration).
@@ -321,6 +323,9 @@ void on_controller_fixed_update() {
         // Scenario 3: destroy deferred and immediate victims.
         player::destroy(g_dest_deferred, 0.0f);
         player::destroy_immediate(g_dest_immediate);
+        auto destroy = test::test_icall<void (*)(Il2CppObject*, float)>(
+            "UnityEngine.Object::Destroy(UnityEngine.Object,System.Single)");
+        if (destroy) destroy(g_timed_wrapper, 2.5f * player::state.fixed_delta_time);
     }
     // Frame 3: re-enable NoEnB (no-OnEnable fast path!) and WithEnB after compaction.
     if (f == 3) {
@@ -669,6 +674,10 @@ int main() {
               "frame 2 deferred Destroy pruned after its destroy point");
     expect_eq(join(filter_prefix(g_update_log[5], "Dest")), std::string("DestLive"),
               "frame 5 only DestLive remains after flush and compaction with no dangling pointers");
+    expect_eq(join(filter_prefix(g_update_log[3], "Timed")), std::string("Timed"),
+              "direct Destroy keeps the component ticking before its deadline");
+    expect(filter_prefix(g_update_log[4], "Timed").empty() && !managed::cached_ptr(g_timed_wrapper),
+           "direct Destroy retires the component once its delay expires");
 
     // 4. List change during running Update dispatch (frame 4).
     // On frame 4: MutDriver disables MutDisable, destroys MutDestroy immediately, re-enables MutReEnable, and spawns MutSpawned.

@@ -1122,6 +1122,42 @@ void test_direct_game_object_bindings() {
     flush_graveyard();
 }
 
+void test_direct_object_lifetime() {
+    using radical::test::test_icall;
+    auto destroy = test_icall<void (*)(Il2CppObject*, float)>(
+        "UnityEngine.Object::Destroy(UnityEngine.Object,System.Single)");
+    auto immediate = test_icall<void (*)(Il2CppObject*, bool)>(
+        "UnityEngine.Object::DestroyImmediate(UnityEngine.Object,System.Boolean)");
+    auto lookup = test_icall<void (*)(Il2CppObject*, Il2CppReflectionType*, intptr_t)>(
+        "UnityEngine.GameObject::TryGetComponentFastPath(System.Type,System.IntPtr)");
+    if (!destroy || !immediate || !lookup) return;
+
+    auto* go = make_go("Lookup");
+    auto* self = managed::wrapper_of(go);
+    auto* script = managed::wrapper_of(player::add_component(go, as_il2cpp(&g_node_script)));
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&g_node_script);
+    // CastHelper<T> passes the address of the field immediately after T.
+    auto find = [&](Il2CppObject* receiver, Il2CppReflectionType* requested) {
+        Il2CppObject* slots[] = {self, self, self};
+        lookup(receiver, requested, reinterpret_cast<intptr_t>(&slots[2]));
+        expect(slots[0] == self && slots[2] == self, "TryGetComponent writes only the result slot");
+        return slots[1];
+    };
+    destroy(nullptr, 0.0f);
+    immediate(nullptr, false);
+    expect(!find(nullptr, type) && !find(self, nullptr), "TryGetComponent clears the result on null input");
+    expect(script && find(self, type) == script, "TryGetComponent writes the attached script's wrapper");
+    immediate(script, false);
+    expect(!managed::cached_ptr(script) && !find(self, type), "DestroyImmediate removes the component from lookup");
+    destroy(script, 0.0f);
+    immediate(script, false);
+    destroy(self, 0.0f);
+    expect(managed::cached_ptr(self) && find_object(go->instance_id) == go, "Destroy defers GameObject retirement");
+    immediate(self, true);
+    expect(!managed::cached_ptr(self) && !find(self, type), "TryGetComponent clears the result on a retired receiver");
+    flush_graveyard();
+}
+
 // ---- Test 4: [RequireComponent] and AddComponent ----
 
 void test_require_component() {
@@ -1791,6 +1827,7 @@ int main() {
     test_internal_reference_remapping();
     test_world_position_stays();
     test_direct_game_object_bindings();
+    test_direct_object_lifetime();
     test_require_component();
     test_graveyard_deferral();
     test_object_remap_and_string_view();
