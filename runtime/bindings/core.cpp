@@ -620,8 +620,36 @@ RADICAL_ICALL("UnityEngine.Behaviour::get_isActiveAndEnabled_Injected(System.Int
     return e.component && e.get() && player::active_in_hierarchy_for_scripts(e.component->game_object);
 }
 
-// Earlier Unity bindings pass managed objects directly. Only unwrap the receiver. In particular,
-// a returned Component or GameObject must be the wrapper itself, never Unity 6's GCHandle.
+// Earlier Unity bindings pass managed objects directly. Return the wrapper itself, never Unity 6's GCHandle.
+static Il2CppObject* instantiate_direct(Il2CppObject* original, Il2CppObject* parent, bool world_position_stays,
+                                       Vector3* pos = nullptr, Quaternion* rot = nullptr) {
+    return managed::wrapper_of(player::instantiate(object_from_ptr(managed::cached_ptr(original)),
+                                                   object_cast<Transform>(managed::cached_ptr(parent)),
+                                                   world_position_stays, pos, rot));
+}
+
+RADICAL_ICALL("UnityEngine.Object::Internal_CloneSingle(UnityEngine.Object)", Il2CppObject*, object_clone_single_direct,
+              (Il2CppObject* original)) {
+    return instantiate_direct(original, nullptr, false);
+}
+
+RADICAL_ICALL("UnityEngine.Object::Internal_CloneSingleWithParent(UnityEngine.Object,UnityEngine.Transform,System.Boolean)",
+              Il2CppObject*, object_clone_single_with_parent_direct,
+              (Il2CppObject* original, Il2CppObject* parent, bool world_position_stays)) {
+    return instantiate_direct(original, parent, world_position_stays);
+}
+
+RADICAL_ICALL("UnityEngine.Object::Internal_InstantiateSingle_Injected(UnityEngine.Object,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              Il2CppObject*, object_instantiate_single_direct, (Il2CppObject* original, Vector3* pos, Quaternion* rot)) {
+    return instantiate_direct(original, nullptr, false, pos, rot);
+}
+
+RADICAL_ICALL("UnityEngine.Object::Internal_InstantiateSingleWithParent_Injected(UnityEngine.Object,UnityEngine.Transform,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              Il2CppObject*, object_instantiate_single_with_parent_direct,
+              (Il2CppObject* original, Il2CppObject* parent, Vector3* pos, Quaternion* rot)) {
+    return instantiate_direct(original, parent, false, pos, rot);
+}
+
 static ManagedSpanWrapper name_span(Il2CppString* name) {
     if (!name) return {};
     return {il2cpp::il2cpp_string_chars(name), il2cpp::il2cpp_string_length(name)};
