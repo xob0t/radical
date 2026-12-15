@@ -683,6 +683,11 @@ RADICAL_ICALL("UnityEngine.Object::DontDestroyOnLoad(UnityEngine.Object)", void,
     object_dont_destroy_on_load(managed::cached_ptr(self));
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::get_tag()", Il2CppString*, game_object_tag_direct, (Il2CppObject* self)) {
+    auto* go = object_cast<GameObject>(managed::cached_ptr(self));
+    return il2cpp::il2cpp_string_new((go ? go->tag() : tag_from_id(0)).c_str());
+}
+
 RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject(UnityEngine.GameObject,System.String)", void,
               game_object_create_direct, (Il2CppObject* self, Il2CppString* name)) {
     // The constructor supplies the unbound wrapper. A null name requests the default, an empty one does not.
@@ -1077,13 +1082,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetAsLastSibling_Injected(System.IntPtr)",
     transform_set_sibling_index(self, int32_t(t->parent->children.size()));
 }
 
-RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean)",
-              intptr_t, transform_find_relative, (intptr_t self, ManagedSpanWrapper* path_span, bool is_active_only)) {
-    Transform* cur = object_cast<Transform>(self);
-    if (!cur) return 0;
-    const managed::SpanUtf8 path_buf(path_span);
-    const std::string_view path = path_buf.view();
-    if (path.empty()) return managed::return_object(cur);
+static Transform* find_relative(Transform* cur, std::string_view path, bool is_active_only) {
     size_t pos = 0;
     while (pos < path.size() && cur) {
         const size_t slash = path.find('/', pos);
@@ -1101,7 +1100,83 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(Sys
         }
         cur = next;
     }
-    return managed::return_object(cur);
+    return cur;
+}
+
+RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Boolean)",
+              intptr_t, transform_find_relative, (intptr_t self, ManagedSpanWrapper* path_span, bool is_active_only)) {
+    return managed::return_object(find_relative(object_cast<Transform>(self), managed::SpanUtf8(path_span).view(),
+                                                is_active_only));
+}
+
+RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath(UnityEngine.Transform,System.String,System.Boolean)",
+              Il2CppObject*, transform_find_relative_direct, (Il2CppObject* self, Il2CppString* path, bool active_only)) {
+    return managed::wrapper_of(find_relative(object_cast<Transform>(managed::cached_ptr(self)), managed::to_utf8(path),
+                                             active_only));
+}
+
+RADICAL_ICALL("UnityEngine.Transform::GetParent()", Il2CppObject*, transform_parent_direct, (Il2CppObject* self)) {
+    auto* t = object_cast<Transform>(managed::cached_ptr(self));
+    return managed::wrapper_of(t ? t->parent : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::SetParent(UnityEngine.Transform,System.Boolean)", void, transform_set_parent_direct,
+              (Il2CppObject* self, Il2CppObject* parent, bool world_position_stays)) {
+    transform_set_parent(managed::cached_ptr(self), managed::cached_ptr(parent), world_position_stays);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_childCount()", int32_t, transform_child_count_direct, (Il2CppObject* self)) {
+    return transform_get_child_count(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_position_Injected(UnityEngine.Vector3&)", void, transform_get_position_direct,
+              (Il2CppObject* self, Vector3* ret)) {
+    transform_get_position(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::set_position_Injected(UnityEngine.Vector3&)", void, transform_set_position_direct,
+              (Il2CppObject* self, Vector3* value)) {
+    transform_set_position(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_rotation_Injected(UnityEngine.Quaternion&)", void, transform_get_rotation_direct,
+              (Il2CppObject* self, Quaternion* ret)) {
+    transform_get_rotation(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::set_rotation_Injected(UnityEngine.Quaternion&)", void, transform_set_rotation_direct,
+              (Il2CppObject* self, Quaternion* value)) {
+    transform_set_rotation(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_localPosition_Injected(UnityEngine.Vector3&)", void,
+              transform_get_local_position_direct, (Il2CppObject* self, Vector3* ret)) {
+    transform_get_local_position(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::set_localPosition_Injected(UnityEngine.Vector3&)", void,
+              transform_set_local_position_direct, (Il2CppObject* self, Vector3* value)) {
+    transform_set_local_position(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_localRotation_Injected(UnityEngine.Quaternion&)", void,
+              transform_get_local_rotation_direct, (Il2CppObject* self, Quaternion* ret)) {
+    transform_get_local_rotation(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::set_localRotation_Injected(UnityEngine.Quaternion&)", void,
+              transform_set_local_rotation_direct, (Il2CppObject* self, Quaternion* value)) {
+    transform_set_local_rotation(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_localScale_Injected(UnityEngine.Vector3&)", void, transform_get_scale_direct,
+              (Il2CppObject* self, Vector3* ret)) {
+    transform_get_local_scale(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::set_localScale_Injected(UnityEngine.Vector3&)", void, transform_set_scale_direct,
+              (Il2CppObject* self, Vector3* value)) {
+    transform_set_local_scale(managed::cached_ptr(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
