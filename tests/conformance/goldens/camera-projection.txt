@@ -1,0 +1,9 @@
+BEGIN camera-projection default
+deviceVersion=1
+automatic=f:40000000
+background=f:3E800000,f:3F000000,f:3F400000,f:3F800000
+aspect=f:3F800000 near=f:3F000000 far=f:43000000
+finite=1
+pixel=300,50 depth=f:40000000
+reset=f:40000000
+END
