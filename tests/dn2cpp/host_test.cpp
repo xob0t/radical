@@ -32,6 +32,8 @@ void native_report_icall(Il2CppString* s) {
 
 int32_t nested_scale_icall(int32_t v, int32_t mode) { return v * 10 + mode; }
 
+int32_t virtual_scale_icall(Il2CppObject* self, int32_t v) { return self ? v * 10 : -1; }
+
 // managed::class_full_name / type_full_name: Ns.Outer/Inner, through il2cpp_class_get_declaring_type.
 std::string class_full_name(Il2CppClass* klass) {
     std::string name = il2cpp::il2cpp_class_get_name(klass);
@@ -122,6 +124,8 @@ int main(int argc, char** argv) {
     CHECK(scale_name == "UnityEngine.ParticleSystem/MainModule::NestedScale(System.Int32,UnityEngine.ParticleSystem/Mode)",
           "nested icall full name");
     il2cpp::il2cpp_add_internal_call(scale_name.c_str(), reinterpret_cast<Il2CppMethodPointer>(&nested_scale_icall));
+    il2cpp::il2cpp_add_internal_call("UnityEngine.NativeScale::Scale(System.Int32)",
+                                    reinterpret_cast<Il2CppMethodPointer>(&virtual_scale_icall));
 
     // 4. Discover classes & verify inheritance and m_CachedPtr + [SerializeField].
     Il2CppClass* obj_cls = find_class_any("UnityEngine", "Object");
@@ -226,6 +230,14 @@ int main(int argc, char** argv) {
     }
     CHECK(exc == nullptr && nested_box != nullptr, "NestedIcall resolved the nested-type icall");
     CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(nested_box)) == 71, "NestedScale(7, Mode.On) == 71");
+
+    {
+        const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "VirtualIcall", 0);
+        CHECK(m != nullptr, "found GameBehaviour.VirtualIcall");
+        Il2CppObject* result = il2cpp::il2cpp_runtime_invoke(m, nullptr, nullptr, &exc);
+        CHECK(!exc && result, "VirtualIcall dispatched through the managed base slot");
+        CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(result)) == 77, "managed and native Scale(7) give 7 + 70");
+    }
 
     // 5b. By-ref parameters: args[i] points at the caller's storage (IL2CPP's convention) and the writes come back.
     {

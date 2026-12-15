@@ -54,6 +54,19 @@ namespace UnityEngine
     public class Behaviour : Component { }
     public class MonoBehaviour : Behaviour { }
 
+    // Only the managed base slot is called. The native override needs a vtable entry
+    // even though no IL instruction calls its InternalCall declaration directly.
+    public class ManagedScale : Object
+    {
+        public virtual int Scale(int value) { return value; }
+    }
+
+    public sealed class NativeScale : ManagedScale
+    {
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public override extern int Scale(int value);
+    }
+
     // Unity's own shape: AddComponent reads the Type fields of the attributes a class declares.
     [AttributeUsage(AttributeTargets.Class, AllowMultiple = true)]
     public sealed class RequireComponent : Attribute
@@ -572,6 +585,13 @@ namespace RadicalBridgeTest
         public int NestedIcall(int v)
         {
             return UnityEngine.ParticleSystem.MainModule.NestedScale(v, UnityEngine.ParticleSystem.Mode.On);
+        }
+
+        private static int ScaleThroughBase(UnityEngine.ManagedScale target) { return target.Scale(7); }
+
+        public static int VirtualIcall()
+        {
+            return ScaleThroughBase(new UnityEngine.ManagedScale()) + ScaleThroughBase(new UnityEngine.NativeScale());
         }
 
         // By-ref parameters through il2cpp_runtime_invoke: the host passes pointers to its own storage, and the writes
