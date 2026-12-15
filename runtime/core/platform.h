@@ -29,16 +29,14 @@ void wait_for_events(int ms);
 
 // Process memory, for the stats log. A figure is negative when the platform can't read it.
 struct ProcessMemory {
-    int64_t private_bytes = -1;  // PC: private commit; Vita: the C heap's arena (newlib)
+    int64_t private_bytes = -1;  // PC: private commit; Vita: the C heap's committed blocks
     int64_t working_set = -1;    // PC: resident pages; Vita: what is allocated in that arena
 };
 ProcessMemory process_memory();
 // What a failed read means, for one warning in the log (empty if nothing failed).
 std::string process_memory_error();
-// Bytes of the C heap that are sure to be free, for work that may be skipped when memory is short (the audio
-// engine's primes). PS Vita: newlib's heap block less what malloc has taken from it so far (its arena, read
-// without the malloc lock; free chunks inside the arena aren't counted, so this errs low). -1 where the C heap
-// has no fixed size (PC): nothing to check.
+// Conservative headroom for optional work such as audio priming. Vita game builds account for
+// kernel reserves and the soft budget, excluding holes inside pools. -1 disables the check on PC.
 int64_t c_heap_free_bytes();
 
 // Creates one directory (its parent must exist). False if it doesn't exist afterwards.

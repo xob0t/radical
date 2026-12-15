@@ -141,13 +141,6 @@ extern "C" size_t radical_win32_recover_replace_tree(const char* root) __attribu
 void* radical_il2cpp_static_resolve(const char* name, void*);
 
 extern "C" {
-// The C heap: the managed runtime's own allocations, and the engine's (decoded images, meshes, audio). The GC heap and GXM's
-// heaps are kernel memory blocks of their own. Set by hosts/vita/game.cmake (RADICAL_VITA_HEAP_MB).
-unsigned int _newlib_heap_size_user = RADICAL_VITA_HEAP_MB * 1024u * 1024u;
-// newlib's malloc figures that need no lock to read (mallocr.c): what it has taken from sbrk so far (`arena`), and its
-// peak. mallinfo() takes the malloc lock and walks the heap; the out-of-memory handler reads these instead.
-extern "C" struct mallinfo __malloc_current_mallinfo;
-extern "C" unsigned long __malloc_max_total_mem;
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 
 extern char* GC_stackbottom;  // bdwgc: the cold end of the thread that initializes the GC
@@ -343,11 +336,7 @@ int remove_contents(const std::string& dir, unsigned& files, unsigned& dirs) {
 }
 
 size_t vita_free_heap_bytes() {
-    struct mallinfo mi = mallinfo();
-    const size_t limit = size_t(_newlib_heap_size_user);
-    const size_t taken = size_t(mi.arena);
-    const size_t untaken = limit > taken ? limit - taken : 0;
-    return untaken + size_t(mi.fordblks);
+    return size_t(platform::c_heap_free_bytes());
 }
 
 // The Vita's own memory figures, beside the engine's per-frame stats (player/stats.cpp).
@@ -365,9 +354,9 @@ void log_memory(const char* when) {
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
     int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
     RLOG("mem",
-         "%s: C heap %.1f MiB used of %.1f MiB taken (of %u MiB); GC heap %.1f MiB; GXM CDRAM %.1f MiB used (peak "
+         "%s: C heap %.1f MiB used of %.1f MiB taken (peak %.1f MiB); GC heap %.1f MiB; GXM CDRAM %.1f MiB used (peak "
          "%.1f), LPDDR %.1f MiB used (peak %.1f); kernel free: user %.1f MiB, CDRAM %.1f MiB, phycont %.1f MiB",
-         when, mib(mi.uordblks), mib(mi.arena), _newlib_heap_size_user >> 20, gc_heap >= 0 ? mib(double(gc_heap)) : -1.0,
+         when, mib(mi.uordblks), mib(mi.arena), mib(mi.usmblks), gc_heap >= 0 ? mib(double(gc_heap)) : -1.0,
          mib(g.cdram.used), mib(g.cdram.peak), mib(g.lpddr.used), mib(g.lpddr.peak), mib(double(free_user)),
          mib(double(free_cdram)), mib(double(free_phycont)));
 }
@@ -928,12 +917,6 @@ void stop_resume_watch() {
     g_resume_thread.join();
 }
 
-// mallinfo() takes newlib's malloc lock and walks every chunk of the C heap, so sample it every
-// kMallinfoPeriod frames (plus frame 0) and carry the last reading forward on the frames between.
-constexpr uint32_t kMallinfoPeriod = 60;
-uint32_t g_mallinfo_frame = 0;
-float g_last_c_heap_used_mib = 0.0f, g_last_c_heap_taken_mib = 0.0f;
-
 // What the screen showed over the run (gxm::take_display_figures, frames.tsv's disp_ columns), for the end's line.
 uint64_t g_disp_flips = 0, g_disp_vblanks = 0, g_disp_missed = 0, g_disp_lost = 0;
 double g_disp_max_ms = 0;
@@ -954,9 +937,6 @@ void log_display() {
 // scripting/gc.h); and what managed code allocated (gc_alloc_kib, GC_get_total_bytes). The first row counts from the
 // first frame's start, not from il2cpp_init.
 void add_heap_columns() {
-    g_mallinfo_frame = 0;
-    g_last_c_heap_used_mib = 0.0f;
-    g_last_c_heap_taken_mib = 0.0f;
     player::stats::set_host_frame_begin([](int frame) {
         note_frame_begun(frame);  // the stall watchdog's clock
         gfx::gxm::take_frame_figures();  // the GXM columns cover the frame's work, as work_ms does
@@ -971,17 +951,12 @@ void add_heap_columns() {
          "gc_alloc_kib", "gpu_wait_ms", "gxm_blocks_made", "gxm_blocks_released", "gxm_block_ms", "gxm_clear_ms",
          "disp_flips", "disp_vblanks", "disp_missed", "disp_max_ms"},
         [](std::vector<float>& out) {
-            if (g_mallinfo_frame % kMallinfoPeriod == 0) {
-                struct mallinfo mi = mallinfo();
-                g_last_c_heap_used_mib = float(mib(mi.uordblks));
-                g_last_c_heap_taken_mib = float(mib(mi.arena));
-            }
-            g_mallinfo_frame++;
+            const auto mi = mallinfo();
             gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
             gfx::gxm::FreeMemory f = gfx::gxm::free_memory();
             int64_t gc_heap = il2cpp::il2cpp_gc_get_heap_size ? il2cpp::il2cpp_gc_get_heap_size() : -1;
-            out.push_back(g_last_c_heap_used_mib);
-            out.push_back(g_last_c_heap_taken_mib);
+            out.push_back(float(mib(mi.uordblks)));
+            out.push_back(float(mib(mi.arena)));
             out.push_back(gc_heap >= 0 ? float(mib(double(gc_heap))) : -1.0f);
             out.push_back(float(mib(double(g.cdram.used))));
             out.push_back(float(mib(double(g.lpddr.used))));
@@ -1290,9 +1265,7 @@ void on_terminate() {
 // after the throw, can't get past the unwinder), then the C heap's state. Once: the handler then goes, and the failed
 // new throws std::bad_alloc as before. Nothing here allocates, waits or locks: the lines go through the log's no-wait
 // route (stack buffers, dropped and counted if the queue is full), so a thread holding up the writer can't block it.
-// The heap figures are the ones newlib keeps without its malloc lock (mallinfo() takes it, and another thread may
-// hold it, stopped by the GC), and the last periodic sample's use. If the bad_alloc then ends the process,
-// std::terminate's emergency drain writes the lines out.
+// The game host's mallinfo reads atomic counters without locking, even if GC stopped the lock owner.
 void on_new_failed() {
     // First try releasing the serialized-file block cache (non-blocking try_lock, std::free only) so a transient
     // boosted cache cannot push an allocation over the C heap ceiling; if anything was freed, return so operator new
@@ -1311,9 +1284,9 @@ void on_new_failed() {
     int n = 0;
     _Unwind_Backtrace(print_frame_nowait, &n);
     // Integers only: newlib's floating-point formatting allocates.
-    RERROR_NOWAIT("native", "C heap: %u bytes taken of %u (peak %lu); %u KiB in use at the last sample (taken every %u "
-                  "frames)", unsigned(__malloc_current_mallinfo.arena), _newlib_heap_size_user, __malloc_max_total_mem,
-                  unsigned(g_last_c_heap_used_mib * 1024.0f), unsigned(kMallinfoPeriod));
+    const auto mi = mallinfo();
+    RERROR_NOWAIT("native", "C heap: %u bytes used, %u taken (peak %u)", unsigned(mi.uordblks),
+                  unsigned(mi.arena), unsigned(mi.usmblks));
 }
 
 // The world may be stopped, and a stopped thread may hold the log's lock: the emergency route takes none.
@@ -1789,7 +1762,7 @@ int run_game() {
     log_gc_profile();
     log_display();
     RLOG("host", "done in %.1f s, exit code %d; C heap peak taken %.1f MiB", platform::now() - t_start, rc,
-         mib(mi.arena));
+         mib(mi.usmblks));
     return rc;
 }
 

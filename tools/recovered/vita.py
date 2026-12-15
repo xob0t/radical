@@ -1257,7 +1257,7 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
 """
             if lock is not None:
                 lock.check_alive()
-            log(f"building {tid} on {host} ({IMAGE}; heap {eff['heap_mb']} MiB, {eff['opt']}, "
+            log(f"building {tid} on {host} ({IMAGE}; soft heap budget {eff['heap_mb']} MiB, {eff['opt']}, "
                 f"{'LTO' if eff['lto'] else 'no LTO'}, {gc_text(eff)})")
             t = time.time()
             r = None

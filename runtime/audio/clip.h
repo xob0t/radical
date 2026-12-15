@@ -208,7 +208,7 @@ public:
     // reserve (16 MiB, by `probe`: bytes free, or -1 if unknown) and when an allocation for it fails
     // (std::bad_alloc). A prime left out keeps the clip unread (Pending, as for no room: its first play reads it); an
     // upgrade left out keeps the clip streaming and is tried again a second later. The first is logged. The engine
-    // sets platform::c_heap_free_bytes (audio.cpp; only the PS Vita's C heap has a fixed size); null, the default,
+    // sets platform::c_heap_free_bytes (audio.cpp; only the PS Vita reports a budget); null, the default,
     // is unknown: no check. Tests: the next `n` allocations of a prime or an upgrade throw std::bad_alloc.
     static void set_c_heap_probe(int64_t (*probe)());
     static void fail_allocations_for_tests(int n, int skip = 0);
