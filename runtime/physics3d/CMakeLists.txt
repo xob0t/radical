@@ -32,15 +32,15 @@ endif()
 # Use the SDK's component lists without its top-level build (MSVC flags, output directories,
 # install layout, GPU binaries and generated files in the source tree).
 set(px_targets PhysXFoundation LowLevel LowLevelAABB LowLevelDynamics PhysX PhysXCommon
-    PhysXExtensions SceneQuery SimulationController PhysXTask)
+    PhysXExtensions SceneQuery SimulationController PhysXTask PhysXCharacterKinematic)
 foreach(lib IN LISTS px_targets)
   include("${PHYSX_ROOT_DIR}/${PROJECT_CMAKE_FILES_DIR}/${lib}.cmake")
   set_target_properties(${lib} PROPERTIES CXX_STANDARD 11 CXX_EXTENSIONS ON POSITION_INDEPENDENT_CODE OFF)
   target_compile_options(${lib} PRIVATE -fno-strict-aliasing -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections -Wno-invalid-offsetof)
   get_target_property(src ${lib} SOURCES)
   if(lib STREQUAL PhysXExtensions)
-    # Only mass/inertia. Leave out serialization and the default worker pool.
-    list(FILTER src INCLUDE REGEX "/ExtRigidBodyExt\\.cpp$")
+    # Body inertia and the overlap helper called by the character controller.
+    list(FILTER src INCLUDE REGEX "/Ext(RigidBody|TriangleMesh)Ext\\.cpp$")
   elseif(MINGW)
     list(FILTER src EXCLUDE REGEX "\\.rc$|/NpWindowsDelayLoadHook.cpp$")
   endif()
@@ -60,7 +60,7 @@ include(platform.cmake)
 add_library(radical_physics3d STATIC scene.cpp)
 target_compile_features(radical_physics3d PUBLIC cxx_std_17)
 target_include_directories(radical_physics3d PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(radical_physics3d PRIVATE PhysXExtensions)
+target_link_libraries(radical_physics3d PRIVATE PhysXCharacterKinematic PhysXExtensions)
 if(NOT WIN32)
   target_link_libraries(radical_physics3d PRIVATE pthread)
 endif()
