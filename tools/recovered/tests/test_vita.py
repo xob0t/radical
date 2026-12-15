@@ -71,12 +71,15 @@ DN_SOURCE = {"base": "b" * 40, "patch": "c" * 64, "tree": "d" * 40, "pinned": Tr
 
 
 def fake_dn2cpp_root(d):
-    """A folder vita.dn2cpp_files accepts: dn2cpp's runtime/core and upstream bdwgc, one file each."""
+    """A minimal runtime tree for vita.dn2cpp_files."""
     root = Path(d) / "dn2cpp"
     (root / "runtime" / "core").mkdir(parents=True, exist_ok=True)
     (root / "runtime" / "core" / "dn2cpp.h").write_text("// runtime\n", encoding="utf-8")
     (root / "third_party" / "bdwgc-upstream" / "extra").mkdir(parents=True, exist_ok=True)
     (root / "third_party" / "bdwgc-upstream" / "extra" / "gc.c").write_text("// gc\n", encoding="utf-8")
+    (root / "third_party" / "zlib").mkdir(parents=True, exist_ok=True)
+    (root / "third_party" / "zlib" / "inflate.c").write_text("// zlib\n", encoding="utf-8")
+    (root / "third_party" / "zlib" / "zlib.h").write_text("// header\n", encoding="utf-8")
     return root
 
 
@@ -959,7 +962,7 @@ class VitaBuild(unittest.TestCase):
         # Every build reads a pinned dn2cpp checkout and publishes it; these tests are about everything around that.
         self.real_dn2cpp_files, self.real_publish_dn2cpp = vita.dn2cpp_files, vita.publish_dn2cpp
         self.dn_patches = [mock.patch.object(vita, "dn2cpp_source", lambda root, **kw: dict(DN_SOURCE)),
-                           mock.patch.object(vita, "dn2cpp_files", lambda root: []),
+                           mock.patch.object(vita, "dn2cpp_files", return_value=[]),
                            mock.patch.object(vita, "publish_dn2cpp",
                                              return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16))]
         for m in self.dn_patches:
@@ -1475,8 +1478,8 @@ class VitaBuild(unittest.TestCase):
         for forbidden in ("docs/", "tools/", "tests/", "hosts/pc/"):
             self.assertFalse(any(n.startswith(forbidden) for n in names), forbidden)
 
-    def test_dn2cpp_cmake_splits_radical_opt(self):
-        """Multi-flag RADICAL_DN2CPP_OPT is split into separate compiler arguments via separate_arguments."""
+    def test_dn2cpp_cmake_runtime_inputs_and_options(self):
+        """Check the Vita runtime target without requiring a cross compiler."""
         import shutil
         import subprocess
         if not shutil.which("cmake"):
@@ -1484,10 +1487,19 @@ class VitaBuild(unittest.TestCase):
         d = fresh("vita-opt-cmake")
         dn2cpp_cmake = (Path(__file__).resolve().parents[3] / "runtime" / "dn2cpp" / "dn2cpp_vita.cmake").as_posix()
         dn = fake_dn2cpp_root(d)
+        shim = dn / "runtime/core/intrinsics/dn2cpp_zlib_native.cpp"
+        shim.parent.mkdir()
+        shim.touch()
         (d / "CMakeLists.txt").write_text(
             "cmake_minimum_required(VERSION 3.20)\n"
             "project(opt_test C CXX)\n"
             f'include("{dn2cpp_cmake}")\n'
+            'foreach(prop SOURCES COMPILE_DEFINITIONS INCLUDE_DIRECTORIES)\n'
+            '  get_target_property(items dn2cpp_vita_runtime ${prop})\n'
+            '  foreach(item IN LISTS items)\n'
+            '    message(STATUS "${prop}=${item}")\n'
+            '  endforeach()\n'
+            'endforeach()\n'
             'list(GET RADICAL_DN2CPP_FLAGS 0 _f0)\n'
             'list(GET RADICAL_DN2CPP_FLAGS 1 _f1)\n'
             'list(GET RADICAL_DN2CPP_FLAGS 2 _f2)\n'
@@ -1501,6 +1513,10 @@ class VitaBuild(unittest.TestCase):
             capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"SOURCES={shim.as_posix()}\n", r.stdout)
+        self.assertIn(f"SOURCES={dn.as_posix()}/third_party/zlib/inflate.c\n", r.stdout)
+        self.assertIn("COMPILE_DEFINITIONS=DN2CPP_USE_ZLIB=1\n", r.stdout)
+        self.assertIn(f"INCLUDE_DIRECTORIES={dn.as_posix()}/third_party/zlib\n", r.stdout)
         self.assertIn("SPLIT_OPT=-O2|-fno-inline|-fomit-frame-pointer", r.stdout)
         # The GC platform layer is runtime/dn2cpp/gc by default.
         self.assertRegex(r.stdout, r"GC_DIR=.*/runtime/dn2cpp/gc\n")
@@ -2844,12 +2860,7 @@ class VitaDn2Cpp(unittest.TestCase):
         self.d = fresh("vita-dn2cpp-unit")
 
     def _make_dn2cpp_root(self):
-        root = self.d / "dn2cpp"
-        (root / "runtime" / "core").mkdir(parents=True)
-        (root / "runtime" / "core" / "dn2cpp.h").write_text("// runtime\n", encoding="utf-8")
-        (root / "third_party" / "bdwgc-upstream" / "extra").mkdir(parents=True)
-        (root / "third_party" / "bdwgc-upstream" / "extra" / "gc.c").write_text("// gc\n", encoding="utf-8")
-        return root
+        return fake_dn2cpp_root(self.d)
 
     def _make_dn2cpp_package(self, include_il2cpp_data=False, backend="dn2cpp"):
         pkg = self.d / f"pkg-{backend}-{int(include_il2cpp_data)}"
@@ -2876,6 +2887,10 @@ class VitaDn2Cpp(unittest.TestCase):
         names = [name for _, name in files]
         self.assertIn("runtime/core/dn2cpp.h", names)
         self.assertIn("third_party/bdwgc-upstream/extra/gc.c", names)
+        self.assertIn("third_party/zlib/inflate.c", names)
+        self.assertIn("third_party/zlib/zlib.h", names)
+        self.assertEqual([name for _, name in vita.dn2cpp_files(dn, vita.DN2CPP_PC_PARTS)],
+                         ["runtime/core/dn2cpp.h", "third_party/bdwgc-upstream/extra/gc.c"])
 
         pkg = self._make_dn2cpp_package()
         pfiles, pdigest = vita.package_files(pkg, backend="dn2cpp")

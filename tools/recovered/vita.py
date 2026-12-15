@@ -14,7 +14,7 @@ RADICAL_VITA_HOST and RADICAL_VITA_ROOT override them). Without them a build ref
 What goes to the build host, under <root>/radical (outside any repository), each only when its content changed:
 - Radical's build sources (CMakeLists.txt, runtime/, hosts/vita/: tracked files and untracked ones that aren't
   ignored), to game/<title>-dn2cpp/src;
-- dn2cpp's runtime/core and its upstream bdwgc, from the pinned checkout (dn2cpp_source), read-only, to
+- dn2cpp's runtime/core, upstream bdwgc and bundled zlib from the pinned checkout (dn2cpp_source), read-only, to
   dn2cpp-v2-<digest>. The digest is the SHA-256 of their names and contents, so another checkout or a changed file
   gets its own copy. A copy is unpacked into a folder of its own and renamed into place in one step, so a build never
   sees half of one;
@@ -67,7 +67,9 @@ _spec.loader.exec_module(local_config)
 # The PS Vita's one AOT backend. A package record names it ("backend"); one that doesn't is a package of the retired
 # libil2cpp track, which is refused.
 AOT_BACKENDS = ("dn2cpp",)
-DN2CPP_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
+# Preserve the PC cache key when the set of files staged for Vita changes.
+DN2CPP_PC_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
+DN2CPP_PARTS = DN2CPP_PC_PARTS + ("third_party/zlib",)
 # The dn2cpp a build may use: takuma-komatsu/dn2cpp at this commit with Radical's patch applied (docs/aot-runtime.md,
 # "Setup"). dn2cpp_source refuses any other checkout.
 DN2CPP_BASE = "d6fad700aebca027da828577cacbd074084f3cb7"
@@ -584,8 +586,8 @@ def content_digest(files):
     return h.hexdigest()
 
 
-def dn2cpp_files(dn2cpp_root):
-    """dn2cpp core runtime and upstream MIT bdwgc sources needed by runtime/dn2cpp/dn2cpp_vita.cmake."""
+def dn2cpp_files(dn2cpp_root, parts=DN2CPP_PARTS):
+    """Runtime sources for dn2cpp_vita.cmake, or the subset used for the PC digest."""
     if not dn2cpp_root:
         raise Failed("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
     root = Path(dn2cpp_root).resolve()
@@ -593,7 +595,7 @@ def dn2cpp_files(dn2cpp_root):
         raise Failed(f"no dn2cpp runtime/core/dn2cpp.h in {root}")
     if not (root / "third_party" / "bdwgc-upstream" / "extra" / "gc.c").is_file():
         raise Failed(f"no upstream bdwgc (third_party/bdwgc-upstream/extra/gc.c) in {root}")
-    return files_of(root, DN2CPP_PARTS)
+    return files_of(root, parts)
 
 
 class _Git:
@@ -700,11 +702,11 @@ def dn2cpp_fingerprint(source, content):
     return h.hexdigest()
 
 
-def dn2cpp_digest(dn2cpp_root):
+def dn2cpp_digest(dn2cpp_root, parts=DN2CPP_PARTS):
     """dn2cpp_fingerprint of the checkout: dn2cpp_source (refusing a checkout that isn't the pinned base + patch) and
     the content_digest of dn2cpp_files, which names the read-only copy on the build host."""
     source = dn2cpp_source(dn2cpp_root)
-    return dn2cpp_fingerprint(source, content_digest(dn2cpp_files(dn2cpp_root)))
+    return dn2cpp_fingerprint(source, content_digest(dn2cpp_files(dn2cpp_root, parts)))
 
 
 def retime_script():
@@ -981,7 +983,7 @@ def _publish_readonly(host, files, prefix, base=None, digest=None):
 
 
 def publish_dn2cpp(host, files, base=None, digest=None):
-    """dn2cpp + upstream bdwgc sources, shared by every title's dn2cpp build and never changed once there."""
+    """dn2cpp, upstream bdwgc and zlib sources, shared by every title and never changed once there."""
     return _publish_readonly(host, files, "dn2cpp-v2", base=base, digest=digest)
 
 

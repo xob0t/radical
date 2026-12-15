@@ -777,7 +777,7 @@ def toolchain(p, keys):
                 raise Refused("no dn2cpp checkout (--dn2cpp or work/dn2cpp)")
             import vita
             try:
-                dn_dig = vita.dn2cpp_digest(p.dn2cpp)
+                dn_dig = vita.dn2cpp_digest(p.dn2cpp, vita.DN2CPP_PC_PARTS)
             except vita.Failed as e:
                 raise Refused(str(e))
             rad_dn_dir = REPO / "runtime" / "dn2cpp"
@@ -1757,7 +1757,7 @@ def dn2cpp_build_pc(p, a, after):
     # libraries under <work>/recovered/dn2cpp-rt-<x64|linux-x64>.
     import vita
     try:
-        dn_dig = vita.dn2cpp_digest(p.dn2cpp)
+        dn_dig = vita.dn2cpp_digest(p.dn2cpp, vita.DN2CPP_PC_PARTS)
     except vita.Failed as e:
         sys.exit(f"il2cpp (dn2cpp): {e}")
     rt_build = inside_work(p.root / ("dn2cpp-rt-linux-x64" if p.linux else "dn2cpp-rt-x64"))

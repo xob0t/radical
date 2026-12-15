@@ -3,7 +3,7 @@
 # (gc/vita_platform.inc). Zero Unity libil2cpp sources are used. The PS Vita's only AOT backend.
 #
 # Needs:
-#   DN2CPP_ROOT       dn2cpp checkout (runtime/core and third_party/bdwgc-upstream)
+#   DN2CPP_ROOT       dn2cpp checkout (runtime/core, third_party/bdwgc-upstream and third_party/zlib)
 #   VITA_GC_DIR       optional: the GC platform layer's directory (default: gc/ beside this file:
 #                     vita_platform.inc, shim/sys/mman.h, etc.)
 #   RADICAL_DN2CPP_GC_MODE_DEFINES  optional: the GC's mode for the bridge (dn2cpp_radical.cpp: RADICAL_DN2CPP_GC_*)
@@ -13,7 +13,7 @@
 #   RADICAL_DN2CPP_INCLUDES, _DEFINES, _FLAGS, _LINK_OPTIONS, _SYSTEM_LIBS
 #   radical_dn2cpp_generated(<target> <dir>)
 
-set(DN2CPP_ROOT "" CACHE PATH "dn2cpp repository root (runtime/core and third_party/bdwgc-upstream)")
+set(DN2CPP_ROOT "" CACHE PATH "dn2cpp repository root (runtime/core, third_party/bdwgc-upstream and third_party/zlib)")
 set(VITA_GC_DIR "" CACHE PATH "Radical's PS Vita GC platform layer (default: runtime/dn2cpp/gc)")
 set(RADICAL_DN2CPP_OPT "-O2" CACHE STRING "optimization flags for dn2cpp runtime and generated code")
 set(RADICAL_MIN_THREAD_STACK_KB "64" CACHE STRING "smallest thread stack allowed by sceKernelCreateThread wrap, in KiB")
@@ -28,6 +28,7 @@ endif()
 
 set(_DN_CORE "${DN2CPP_ROOT}/runtime/core")
 set(_DN_GC "${DN2CPP_ROOT}/third_party/bdwgc-upstream")
+set(_DN_ZLIB "${DN2CPP_ROOT}/third_party/zlib")
 set(_RAD_DN "${CMAKE_CURRENT_LIST_DIR}")
 
 set(RADICAL_DN2CPP_DEFINES
@@ -81,19 +82,23 @@ endif()
 # ---- dn2cpp C++17 core runtime + PS Vita PAL + Radical il2cpp_api.h C ABI bridge ----
 file(GLOB _DN_CORE_SRCS "${_DN_CORE}/*.cpp")
 file(GLOB _DN_INTRINSIC_SRCS "${_DN_CORE}/intrinsics/*.cpp")
-list(FILTER _DN_INTRINSIC_SRCS EXCLUDE REGEX "/(dn2cpp_apple_crypto_digest|dn2cpp_openssl_crypto_digest|dn2cpp_http2_stream|dn2cpp_zlib_native)\\.cpp$")
+list(FILTER _DN_INTRINSIC_SRCS EXCLUDE REGEX "/(dn2cpp_apple_crypto_digest|dn2cpp_openssl_crypto_digest|dn2cpp_http2_stream)\\.cpp$")
+# Keep the CompressionNative_* shim and dn2cpp's bundled zlib in the static
+# archive so the linker only pulls them into games that use compression.
+file(GLOB _DN_ZLIB_SRCS "${_DN_ZLIB}/*.c")
 
 add_library(dn2cpp_vita_runtime STATIC
   ${_DN_CORE_SRCS}
   ${_DN_INTRINSIC_SRCS}
+  ${_DN_ZLIB_SRCS}
   "${_RAD_DN}/dn2cpp_pal_vita.cpp"
   "${_RAD_DN}/dn2cpp_win32_vita_shim.cpp"
   "${_RAD_DN}/dn2cpp_radical.cpp"
   "${_RAD_DN}/dn2cpp_nrbf.cpp"
 )
-target_include_directories(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_INCLUDES})
+target_include_directories(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_INCLUDES} PRIVATE "${_DN_ZLIB}")
 target_compile_definitions(dn2cpp_vita_runtime PUBLIC ${RADICAL_DN2CPP_DEFINES})
-target_compile_definitions(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_GC_MODE_DEFINES})
+target_compile_definitions(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_GC_MODE_DEFINES} DN2CPP_USE_ZLIB=1)
 target_compile_options(dn2cpp_vita_runtime PRIVATE ${RADICAL_DN2CPP_FLAGS} -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-function)
 if(RADICAL_VITA_LTO)
   # Keep the dn2cpp runtime out of LTO so GCC whole-program ipa.cc analysis cannot drop stores to
