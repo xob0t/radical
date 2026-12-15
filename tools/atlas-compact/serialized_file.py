@@ -15,10 +15,33 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from rtts import Schema, TypeNode, build_tree
+from rtts import Schema, SchemaLoader, TypeNode, build_tree
 
 HEADER_22 = 48
 MONO_BEHAVIOUR_CID = 114
+
+
+def looks_like_serialized_file(path: Path) -> bool:
+    """Quick header check matching runtime/serialize/serialized_file.cpp looks_serialized()."""
+    try:
+        file_len = path.stat().st_size
+        if file_len < 20:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(48)
+    except OSError:
+        return False
+    if len(head) < 20:
+        return False
+    _meta, fsz, fmt, _off = struct.unpack_from(">IIII", head, 0)
+    if fmt < 9 or fmt > 50:
+        return False
+    if fmt >= 22:
+        if len(head) < HEADER_22:
+            return False
+        _m2, fsz64, _o2 = struct.unpack_from(">IQQ", head, 20)
+        return fsz64 == file_len
+    return fsz == file_len
 
 
 class SerializedFileError(Exception):
@@ -114,7 +137,13 @@ def _parse_embedded_tree(r: _Reader, fmt: int, common: dict[int, str] | None) ->
 class SerializedFile:
     """Parsed Unity SerializedFile header, metadata, externals, and object index."""
 
-    def __init__(self, path: Path | None, data: bytes | None, schema_common: dict[int, str] | None = None):
+    def __init__(
+        self,
+        path: Path | None,
+        data: bytes | None,
+        schema_common: dict[int, str] | None = None,
+        schema_loader: SchemaLoader | None = None,
+    ):
         self.path = path
         self._mem: bytes | None = data
         self._fh = None
@@ -163,6 +192,14 @@ class SerializedFile:
         self.unity_version = r.cstr() if fmt >= 7 else ""
         self.platform = r.unpack("i") if fmt >= 8 else 0
         self.enable_type_tree = bool(r.unpack("B")) if fmt >= 13 else False
+
+        # Load Unity's common string table BEFORE parsing embedded type trees so 0x80000000|offset names resolve.
+        if self.enable_type_tree and schema_common is None and self.unity_version:
+            loader = schema_loader if schema_loader is not None else SchemaLoader(None)
+            try:
+                schema_common = loader.get(self.unity_version).common_strings
+            except Exception:  # noqa: BLE001
+                schema_common = None
 
         type_count = r.unpack("i")
         if type_count < 0:
@@ -258,12 +295,23 @@ class SerializedFile:
         return SerializedType(cid, stripped, script_idx, tree)
 
     @classmethod
-    def open(cls, path: str | Path, schema_common: dict[int, str] | None = None) -> SerializedFile:
-        return cls(Path(path), None, schema_common=schema_common)
+    def open(
+        cls,
+        path: str | Path,
+        schema_common: dict[int, str] | None = None,
+        schema_loader: SchemaLoader | None = None,
+    ) -> SerializedFile:
+        return cls(Path(path), None, schema_common=schema_common, schema_loader=schema_loader)
 
     @classmethod
-    def from_bytes(cls, data: bytes, name: str = "<bytes>", schema_common: dict[int, str] | None = None) -> SerializedFile:
-        return cls(Path(name), data, schema_common=schema_common)
+    def from_bytes(
+        cls,
+        data: bytes,
+        name: str = "<bytes>",
+        schema_common: dict[int, str] | None = None,
+        schema_loader: SchemaLoader | None = None,
+    ) -> SerializedFile:
+        return cls(Path(name), data, schema_common=schema_common, schema_loader=schema_loader)
 
     def read_object_bytes(self, rec: ObjectRecord) -> bytes:
         if self._mem is not None:
@@ -351,29 +399,43 @@ def build_synthetic_format22(
     externals: list[str] = (),
     platform: int = 19,
     align: int = 8,
+    big_endian: bool = False,
+    embedded_trees: dict[int, tuple[list[tuple[int, int, int, int, int, int, int]], bytes]] | None = None,
 ) -> bytes:
-    """Builds a valid Unity Format-22 little-endian SerializedFile (no embedded type trees) for testing.
+    """Builds a valid Unity Format-22 SerializedFile for testing.
 
     `objects` is a list of (path_id, class_id, raw_bytes).
+    If `embedded_trees` is provided ({class_id: (nodes, strbuf)}), sets enable_type_tree=True and embeds those
+    blobs (each node tuple: (version, level, type_flags, type_off, name_off, byte_size, meta_flag)).
     """
+    e = ">" if big_endian else "<"
     class_ids = sorted({cid for _, cid, _ in objects})
     type_index_of = {cid: i for i, cid in enumerate(class_ids)}
+    has_tt = bool(embedded_trees)
 
     meta = bytearray()
     meta.extend(unity_version.encode("utf-8") + b"\0")
-    meta.extend(struct.pack("<i", platform))
-    meta.extend(struct.pack("<B", 0))  # enable_type_tree = False
+    meta.extend(struct.pack(e + "i", platform))
+    meta.extend(struct.pack(e + "B", 1 if has_tt else 0))
 
     # Types table
-    meta.extend(struct.pack("<i", len(class_ids)))
+    meta.extend(struct.pack(e + "i", len(class_ids)))
     for cid in class_ids:
-        meta.extend(struct.pack("<iBh", cid, 0, -1))
+        meta.extend(struct.pack(e + "iBh", cid, 0, -1))
         if cid == MONO_BEHAVIOUR_CID:
             meta.extend(b"\0" * 16)
         meta.extend(b"\0" * 16)  # old_type_hash
+        if has_tt:
+            assert embedded_trees is not None
+            nodes, strbuf = embedded_trees[cid]
+            meta.extend(struct.pack(e + "ii", len(nodes), len(strbuf)))
+            for idx, (ver, lvl, tfl, toff, noff, bsz, mfl) in enumerate(nodes):
+                meta.extend(struct.pack(e + "hBBIIiiIQ", ver, lvl, tfl, toff, noff, bsz, idx, mfl, 0))
+            meta.extend(strbuf)
+            meta.extend(struct.pack(e + "i", 0))  # dependencies (format >= 21)
 
     # Object table (align to 4 relative to file start = HEADER_22 + len(meta))
-    meta.extend(struct.pack("<i", len(objects)))
+    meta.extend(struct.pack(e + "i", len(objects)))
     body = bytearray()
     for pid, cid, raw in objects:
         while (HEADER_22 + len(meta)) & 3:
@@ -383,21 +445,21 @@ def build_synthetic_format22(
             body.extend(b"\0" * (align - rem))
         rel = len(body)
         body.extend(raw)
-        meta.extend(struct.pack("<qQIi", pid, rel, len(raw), type_index_of[cid]))
+        meta.extend(struct.pack(e + "qQIi", pid, rel, len(raw), type_index_of[cid]))
 
     # Script types (empty)
-    meta.extend(struct.pack("<i", 0))
+    meta.extend(struct.pack(e + "i", 0))
 
     # Externals
-    meta.extend(struct.pack("<i", len(externals)))
+    meta.extend(struct.pack(e + "i", len(externals)))
     for ext in externals:
         meta.extend(b"\0")  # temp_empty
         meta.extend(b"\0" * 16)  # guid
-        meta.extend(struct.pack("<i", 0))  # type
+        meta.extend(struct.pack(e + "i", 0))  # type
         meta.extend(ext.encode("utf-8") + b"\0")
 
     # Ref types (format >= 20, empty) + user_info (empty cstr)
-    meta.extend(struct.pack("<i", 0))
+    meta.extend(struct.pack(e + "i", 0))
     meta.extend(b"\0")
 
     data_offset = max(4096, (HEADER_22 + len(meta) + 15) & ~15)
@@ -405,7 +467,7 @@ def build_synthetic_format22(
 
     header = bytearray(HEADER_22)
     struct.pack_into(">IIII", header, 0, 0, 0, 22, 0)
-    header[16] = 0  # little-endian
+    header[16] = 1 if big_endian else 0
     struct.pack_into(">IQQQ", header, 20, len(meta), file_size, data_offset, 0)
 
     out = bytearray(header)

@@ -1,29 +1,34 @@
 """Generic build-time tight sprite-atlas compactor for Unity games (Format 22 serialized files).
 
-Re-packs eligible sparse Sprite sheets into compact NPOT textures (<= max_side x max_side) and rewrites the
-serialized Texture2D and referencing Sprite records so the game renders pixel-for-pixel identically with zero engine
-runtime changes.
+Re-packs eligible sparse Point-filtered Sprite sheets into compact NPOT textures (<= max_side x max_side) and
+rewrites the serialized Texture2D and referencing Sprite records so the game renders pixel-for-pixel identically
+with zero engine runtime changes.
 
     python -I -B tools/atlas-compact/atlas_compact.py <Game_Data> --out <dir> [--schemas <work/typetrees>]
         [--dry-run] [--verify] [--min-savings 0.15] [--min-pixels 65536] [--max-side 4096] [--max-pixels 0]
-        [--gutter 1] [--filter point|any] [--storage stream|inline] [--readable-allowlist <json>]
-        [--safe-shader <name>] [--allow-any-shader] [--trim-fullrect | --no-trim-fullrect]
-        [--dedup | --no-dedup] [--report <json>]
+        [--gutter 1] [--storage stream|inline] [--readable-allowlist <json>] [--safe-shader <name>]
+        [--allow-any-shader] [--trim-fullrect] [--dedup | --no-dedup] [--report <json>]
 
 Strict fail-safe eligibility rules (every check must pass for a Texture2D to be compacted):
-1. Across ALL serialized files in <Game_Data>, every incoming PPtr to the Texture2D is from a Sprite's
-   m_RD.texture (excluding Unity's preload tables: PreloadData and ResourceManager.m_DependentAssets). Any
-   Material, MonoBehaviour (e.g. RawImage), ParticleSystem, SpriteAtlas, AnimationClip, Light, ResourceManager
-   m_Container, or Sprite secondary/alpha texture reference rejects the Texture2D.
-2. Every SpriteRenderer referencing a Sprite of the Texture2D must use a standard UV-invariant built-in Unity
-   sprite/UI shader (or a shader explicitly approved via --safe-shader), preventing UV-space distortion/sway/blur
-   shaders from breaking when atlas dimensions change.
+1. Across ALL serialized files discovered in <Game_Data> (including transitive m_Externals inside <Game_Data>),
+   every incoming PPtr to the Texture2D is from a Sprite's m_RD.texture (excluding Unity's preload tables:
+   PreloadData and ResourceManager.m_DependentAssets). Any Material, MonoBehaviour (e.g. RawImage), ParticleSystem,
+   SpriteAtlas, AnimationClip, Light, ResourceManager m_Container, or Sprite secondary/alpha texture reference
+   rejects the Texture2D.
+2. Shader & consumer audit: every SpriteRenderer, MonoBehaviour (e.g. UI Image with custom Material), and
+   AnimationClip (traced via AnimatorController / AnimatorOverrideController / Animation / PlayableDirector to its
+   target SpriteRenderer or MonoBehaviour) referencing any Sprite of the Texture2D must use a standard UV-invariant
+   built-in Unity sprite/UI shader (or a shader explicitly approved via --safe-shader). Unreadable SpriteRenderers,
+   unreadable/untraceable Sprite-animating AnimationClips, or unresolved target renderers fail closed.
 3. m_IsReadable == 0, unless explicitly approved in --readable-allowlist.
-4. Single-image unmipped 2D texture (m_MipCount <= 1, m_MipsStripped == 0, m_ImageCount == 1, m_TextureDimension == 2).
-5. Filter mode matches --filter (default: Point / m_FilterMode == 0).
-6. All referencing Sprites live in writable Format-22 files, have no alphaTexture / secondaryTextures /
+4. Single-image unmipped Point-filtered (m_FilterMode == 0) 2D texture in a proven Radical-equivalent RGBA8
+   source format (RGBA32, ARGB32, BGRA32, RGB24, DXT1, DXT5, BC7, DXT1Crunched, DXT5Crunched).
+5. All referencing Sprites live in writable Format-22 files, have no alphaTexture / secondaryTextures /
    SpriteAtlas binding / packing rotation / non-1.0 downscaleMultiplier, pass bit-exact TypeTree round-trip, and
-   have valid decodable mesh/UV coordinates inside the texture bounds.
+   have valid decodable mesh/UV coordinates strictly inside [0, 1] texture bounds.
+6. --trim-fullrect is opt-in (default False) because trimming empty alpha==0 borders on simple 4-vertex quads
+   shrinks Sprite.bounds to the opaque bounding box. Even when enabled, trimming is refused for any Sprite with
+   9-slice borders or referenced by a Sliced/Tiled SpriteRenderer or MonoBehaviour (UI Image).
 """
 
 from __future__ import annotations
@@ -32,10 +37,13 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import shutil
 import struct
 import sys
 import time
-from collections import Counter, defaultdict
+import zlib
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -53,19 +61,58 @@ from rtts import (
     SchemaError,
     SchemaLoader,
     read_object,
+    tree_fingerprint,
     write_object,
 )
-from serialized_file import MONO_BEHAVIOUR_CID, ObjectRecord, SerializedFile, SerializedFileError
+from serialized_file import (
+    MONO_BEHAVIOUR_CID,
+    ObjectRecord,
+    SerializedFile,
+    SerializedFileError,
+    looks_like_serialized_file,
+)
 
 FORMAT = 1
 
+CID_GAME_OBJECT = 1
+CID_TRANSFORM = 4
 CID_MATERIAL = 21
 CID_TEXTURE2D = 28
 CID_SHADER = 48
+CID_ANIMATION_CLIP = 74
+CID_ANIMATOR_CONTROLLER = 91
+CID_ANIMATOR = 95
+CID_ANIMATION = 111
 CID_RESOURCE_MANAGER = 147
 CID_PRELOAD_DATA = 150
 CID_SPRITE_RENDERER = 212
 CID_SPRITE = 213
+CID_ANIMATOR_OVERRIDE_CONTROLLER = 221
+CID_RECT_TRANSFORM = 224
+CID_PLAYABLE_DIRECTOR = 320
+
+# Only Unity TextureFormats whose RGBA8 decode matches Radical bit-for-bit.
+TF_RGB24 = 3
+TF_RGBA32 = 4
+TF_ARGB32 = 5
+TF_DXT1 = 10
+TF_DXT5 = 12
+TF_BGRA32 = 14
+TF_BC7 = 25
+TF_DXT1_CRUNCHED = 28
+TF_DXT5_CRUNCHED = 29
+
+ALLOWED_TEXTURE_FORMATS = frozenset((
+    TF_RGB24,
+    TF_RGBA32,
+    TF_ARGB32,
+    TF_BGRA32,
+    TF_DXT1,
+    TF_DXT5,
+    TF_BC7,
+    TF_DXT1_CRUNCHED,
+    TF_DXT5_CRUNCHED,
+))
 
 # Unity's built-in standard sprite/UI shaders that sample _MainTex strictly at vertex UVs
 # (no UV-space distortion, neighbor-texel blur/outline, or _MainTex_TexelSize dependency).
@@ -78,14 +125,6 @@ BUILTIN_SAFE_SHADERS = frozenset((
     "Universal Render Pipeline/2D/Sprite-Unlit-Default",
     "Universal Render Pipeline/2D/Sprite-Mask-Default",
 ))
-
-TF_ALPHA8 = 1
-TF_RGB24 = 3
-TF_RGBA32 = 4
-TF_ARGB32 = 5
-TF_RGBA4444 = 13
-TF_BGRA32 = 14
-TF_R8 = 63
 
 SKIP_SUFFIXES = (".resS", ".resource", ".dll", ".json", ".txt", ".config", ".info", ".bank", ".mp4", ".bytes")
 
@@ -101,9 +140,8 @@ class CompactConfig:
     max_side: int = 4096
     max_pixels: int = 0  # 0 = no extra pixel cap beyond max_side x max_side
     gutter: int = 1
-    filter_mode: str = "point"  # "point" or "any"
     storage: str = "stream"  # "stream" or "inline"
-    trim_fullrect: bool = True
+    trim_fullrect: bool = False  # opt-in: shrinks Sprite.bounds on trimmed FullRect quads
     dedup: bool = True
     allow_resource_container: bool = False
     allow_any_shader: bool = False
@@ -112,8 +150,33 @@ class CompactConfig:
     only_files: set[str] | None = None  # optional lower-case file names restricting writable files
 
 
+def _resolve_contained_path(base_dir: Path, rel_path: str) -> Path:
+    """Resolves `rel_path` strictly inside `base_dir`, rejecting absolute paths, drive letters, and `..` traversal."""
+    if not rel_path:
+        raise CompactError("empty relative path")
+    s = rel_path.replace("\\", "/")
+    if s.startswith("/") or ":" in s.split("/", 1)[0]:
+        raise CompactError(f"path escapes data dir: {rel_path!r}")
+    parts = [p for p in s.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise CompactError(f"path traversal not allowed: {rel_path!r}")
+    base_res = base_dir.resolve()
+    cand_res = (base_dir.joinpath(*parts)).resolve()
+    if not cand_res.is_relative_to(base_res):
+        raise CompactError(f"resolved path escapes data dir: {rel_path!r}")
+    return cand_res
+
+
+def _check_out_dir_safe(data_dir: Path, out_dir: Path) -> None:
+    """Rejects --out aliasing, containing, or residing inside --data so source assets can never be overwritten."""
+    data_res = data_dir.resolve()
+    out_res = out_dir.resolve()
+    if out_res == data_res or data_res.is_relative_to(out_res) or out_res.is_relative_to(data_res):
+        raise CompactError(f"--out ({out_dir}) must not alias, contain, or reside inside --data ({data_dir})")
+
+
 def discover_serialized_files(data_dir: Path) -> list[tuple[str, Path]]:
-    """Returns deterministic list of (rel_name, abs_path) for serialized files in data_dir."""
+    """Returns deterministic initial list of (rel_name, abs_path) for standard serialized files in data_dir."""
     out: list[tuple[str, Path]] = []
     for p in sorted(data_dir.iterdir()):
         if not p.is_file() or p.suffix in SKIP_SUFFIXES:
@@ -132,7 +195,7 @@ def discover_serialized_files(data_dir: Path) -> list[tuple[str, Path]]:
 
 
 def normalize_external_name(ext: str) -> str:
-    """Normalizes a Unity SerializedFile external path to match discover_serialized_files keys (lower-case)."""
+    """Normalizes a Unity SerializedFile external path to match lower-case data-relative keys."""
     s = ext.replace("\\", "/")
     low = s.lower()
     if low.startswith("library/"):
@@ -142,6 +205,30 @@ def normalize_external_name(ext: str) -> str:
     if low.startswith("archive:/"):
         return s.rsplit("/", 1)[-1].lower()
     return low
+
+
+def _resolve_external_in_data_dir(data_dir: Path, ext: str) -> tuple[str, Path] | None:
+    """Attempts to resolve an external SerializedFile path strictly inside `data_dir`."""
+    s = ext.replace("\\", "/")
+    low = s.lower()
+    if low.startswith("library/"):
+        s = "Resources/" + s[8:]
+    elif low.startswith("archive:/"):
+        s = s.rsplit("/", 1)[-1]
+    candidates = [s]
+    base = s.rsplit("/", 1)[-1]
+    if base != s:
+        candidates.append(base)
+    base_res = data_dir.resolve()
+    for cand in candidates:
+        try:
+            p = _resolve_contained_path(data_dir, cand)
+        except CompactError:
+            continue
+        if p.is_file() and looks_like_serialized_file(p):
+            rel = p.relative_to(base_res).as_posix()
+            return rel, p
+    return None
 
 
 def load_readable_allowlist(path: str | Path) -> set[tuple[str, int, str]]:
@@ -158,16 +245,29 @@ def load_readable_allowlist(path: str | Path) -> set[tuple[str, int, str]]:
     return out
 
 
-def _scan_raw_pptrs(raw: bytes, start: int, ids_by_fid: dict[int, np.ndarray]) -> set[tuple[int, int]]:
-    """Conservative 4-byte-aligned (file_id, path_id) PPtr scan for MonoBehaviour / untyped objects."""
+def _scan_raw_pptrs(
+    raw: bytes,
+    start: int,
+    ids_by_fid: dict[int, np.ndarray],
+    big_endian: bool = False,
+) -> set[tuple[int, int]]:
+    """Conservative endian-aware 4-byte-aligned (file_id, path_id) PPtr scan for MonoBehaviour / untyped objects."""
+    if not ids_by_fid:
+        return set()
     end = start + ((len(raw) - start) // 4) * 4
     if end - start < 12:
         return set()
-    a = np.frombuffer(raw, dtype="<i4", count=(end - start) // 4, offset=start)
+    dt = ">i4" if big_endian else "<i4"
+    a = np.frombuffer(raw, dtype=dt, count=(end - start) // 4, offset=start)
     fids = a[:-2]
-    lo = a[1:-1].astype(np.int64) & 0xFFFFFFFF
-    hi = a[2:].astype(np.int64)
-    pids = lo | (hi << 32)
+    if big_endian:
+        hi = a[1:-1].astype(np.int64)
+        lo = a[2:].astype(np.int64) & 0xFFFFFFFF
+        pids = (hi << 32) | lo
+    else:
+        lo = a[1:-1].astype(np.int64) & 0xFFFFFFFF
+        hi = a[2:].astype(np.int64)
+        pids = lo | (hi << 32)
     found: set[tuple[int, int]] = set()
     for fid, ids in ids_by_fid.items():
         at = np.nonzero(fids == fid)[0]
@@ -181,13 +281,14 @@ def _scan_raw_pptrs(raw: bytes, start: int, ids_by_fid: dict[int, np.ndarray]) -
 
 
 def _read_stream_bytes(data_dir: Path, stream_path: str, offset: int, size: int) -> bytes:
-    """Reads a slice from a Unity .resS stream file under data_dir."""
+    """Reads a slice from a Unity .resS stream file strictly contained inside `data_dir`."""
+    if offset < 0 or size < 0:
+        raise CompactError(f"invalid stream range {offset}+{size} for {stream_path!r}")
     rel = stream_path.replace("\\", "/")
     if rel.lower().startswith("archive:/"):
         rel = rel.rsplit("/", 1)[-1]
-    p = data_dir / rel
-    if not p.is_file():
-        p = data_dir / Path(rel).name
+    # Validate containment strictly (never fall back to basename on traversal!).
+    p = _resolve_contained_path(data_dir, rel)
     if not p.is_file():
         raise CompactError(f"missing stream file {stream_path!r} in {data_dir}")
     with open(p, "rb") as f:
@@ -199,12 +300,14 @@ def _read_stream_bytes(data_dir: Path, stream_path: str, offset: int, size: int)
 
 
 def decode_texture_rgba(tex_obj: dict, data_dir: Path, unity_version: str, platform: int) -> np.ndarray:
-    """Decodes a Texture2D dict into a contiguous (H, W, 4) uint8 RGBA array in Unity bottom-up row order."""
+    """Decodes an allowlisted Texture2D dict into a contiguous (H, W, 4) uint8 RGBA array (Unity bottom-up order)."""
     w = int(tex_obj["m_Width"])
     h = int(tex_obj["m_Height"])
     fmt = int(tex_obj["m_TextureFormat"])
     if w <= 0 or h <= 0:
         raise CompactError(f"invalid texture dimensions {w}x{h}")
+    if fmt not in ALLOWED_TEXTURE_FORMATS:
+        raise CompactError(f"unsupported TextureFormat {fmt}")
 
     sd = tex_obj.get("m_StreamData") or {}
     sd_size = int(sd.get("size", 0))
@@ -242,34 +345,8 @@ def decode_texture_rgba(tex_obj: dict, data_dir: Path, unity_version: str, platf
         out[..., :3] = rgb
         out[..., 3] = 255
         return out
-    if fmt == TF_ALPHA8:
-        need = w * h
-        if len(raw) < need:
-            raise CompactError(f"Alpha8 truncated: {len(raw)} < {need}")
-        out = np.full((h, w, 4), 255, dtype=np.uint8)
-        out[..., 3] = np.frombuffer(raw, dtype=np.uint8, count=need).reshape(h, w)
-        return out
-    if fmt == TF_R8:
-        need = w * h
-        if len(raw) < need:
-            raise CompactError(f"R8 truncated: {len(raw)} < {need}")
-        out = np.zeros((h, w, 4), dtype=np.uint8)
-        out[..., 0] = np.frombuffer(raw, dtype=np.uint8, count=need).reshape(h, w)
-        out[..., 3] = 255
-        return out
-    if fmt == TF_RGBA4444:
-        need = w * h * 2
-        if len(raw) < need:
-            raise CompactError(f"RGBA4444 truncated: {len(raw)} < {need}")
-        v = np.frombuffer(raw, dtype="<u2", count=w * h).reshape(h, w)
-        out = np.empty((h, w, 4), dtype=np.uint8)
-        out[..., 0] = ((v >> 12) & 0xF) * 17
-        out[..., 1] = ((v >> 8) & 0xF) * 17
-        out[..., 2] = ((v >> 4) & 0xF) * 17
-        out[..., 3] = (v & 0xF) * 17
-        return out
 
-    # Fallback to UnityPy's compressed texture decoder (DXT1/DXT5/BC7/ETC2/ASTC/Crunch).
+    # Proven Radical-equivalent compressed RGBA8 formats (DXT1, DXT5, BC7, DXT1Crunched, DXT5Crunched).
     try:
         from UnityPy.enums import BuildTarget, TextureFormat
         from UnityPy.export.Texture2DConverter import parse_image_data
@@ -343,6 +420,11 @@ class SpriteGeom:
     orig_sy0: int = 0
     orig_sx1: int = 0
     orig_sy1: int = 0
+    orig_tr_x: float = 0.0
+    orig_tr_y: float = 0.0
+    orig_tro_x: float = 0.0
+    orig_tro_y: float = 0.0
+    orig_uvx: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     trimmed: bool = False
     trimmed_box: tuple[int, int, int, int] | None = None  # (ox0, oy0, ox1, oy1) if fullrect-trimmed
 
@@ -440,7 +522,6 @@ def decode_sprite_geometry(
             uv_stream_off = stream_off[cuv[0]]
             uv_stride = stream_stride[cuv[0]]
             uv_ch_off = cuv[1]
-            # Check if UV stream has any non-zero coordinate.
             if cuv[2] == 0:
                 for i in range(vcount):
                     u, v = struct.unpack_from(endian + "2f", vdata, uv_stream_off + i * uv_stride + uv_ch_off)
@@ -448,7 +529,6 @@ def decode_sprite_geometry(
                         uv_stream_populated = True
                         break
             else:
-                # Non-Float32 UV stream: check if any bytes are non-zero; reject if populated.
                 uv_bytes = _vertex_format_bytes(cuv[2]) * 2
                 for i in range(vcount):
                     base = uv_stream_off + i * uv_stride + uv_ch_off
@@ -475,12 +555,17 @@ def decode_sprite_geometry(
                 v = (py * uy_s + uy_o) / float(tex_h)
             if not (math.isfinite(u) and math.isfinite(v)):
                 return None, "sprite non-finite UV"
+            # Strictly reject UVs wrapping/extending outside [0, 1] (beyond 1e-4 float rounding).
+            if u < -1e-4 or u > 1.0 + 1e-4 or v < -1e-4 or v > 1.0 + 1e-4:
+                return None, f"sprite UV out of [0,1] bounds ({u:.5f},{v:.5f})"
             uvs.append((u, v))
 
     # Compute pixel bounds from textureRect (or rect fallback) unioned with all vertex UV pixel coords.
     tr = rd["textureRect"]
+    tro = rd["textureRectOffset"]
     r = sp["m_Rect"]
-    use_r = tr if (float(tr["width"]) > 0.0 and float(tr["height"]) > 0.0) else r
+    has_tr = float(tr["width"]) > 0.0 and float(tr["height"]) > 0.0
+    use_r = tr if has_tr else r
     rx0, ry0 = float(use_r["x"]), float(use_r["y"])
     rx1, ry1 = rx0 + float(use_r["width"]), ry0 + float(use_r["height"])
     if rx1 <= rx0 or ry1 <= ry0:
@@ -491,10 +576,10 @@ def decode_sprite_geometry(
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
 
-    # Reject sprites whose UVs intentionally wrap or extend outside texture bounds.
-    eps = 0.05
-    if min_x < -eps or min_y < -eps or max_x > tex_w + eps or max_y > tex_h + eps:
-        return None, f"sprite UVs out of bounds ({min_x:.2f},{min_y:.2f})..({max_x:.2f},{max_y:.2f}) vs {tex_w}x{tex_h}"
+    # Strictly reject pixel coordinates outside [0, W] x [0, H] beyond float rounding tolerance.
+    px_eps = 1e-3
+    if min_x < -px_eps or min_y < -px_eps or max_x > tex_w + px_eps or max_y > tex_h + px_eps:
+        return None, f"sprite UVs out of bounds ({min_x:.3f},{min_y:.3f})..({max_x:.3f},{max_y:.3f}) vs {tex_w}x{tex_h}"
 
     sx0 = max(0, int(math.floor(min_x + 1e-5)))
     sy0 = max(0, int(math.floor(min_y + 1e-5)))
@@ -527,6 +612,11 @@ def decode_sprite_geometry(
             orig_sy0=sy0,
             orig_sx1=sx1,
             orig_sy1=sy1,
+            orig_tr_x=rx0,
+            orig_tr_y=ry0,
+            orig_tro_x=float(tro["x"]) if has_tr else 0.0,
+            orig_tro_y=float(tro["y"]) if has_tr else 0.0,
+            orig_uvx=(ux_s, ux_o, uy_s, uy_o),
         ),
         None,
     )
@@ -551,12 +641,10 @@ def _try_trim_fullrect(g: SpriteGeom, rgba: np.ndarray, tex_w: int, tex_h: int) 
     ib = bytes(rd.get("m_IndexBuffer") or b"")
     if len(ib) != 12:
         return
-    uvx = rd["uvTransform"]
-    ux_s, ux_o, uy_s, uy_o = float(uvx["x"]), float(uvx["y"]), float(uvx["z"]), float(uvx["w"])
+    ux_s, ux_o, uy_s, uy_o = g.orig_uvx
     if ux_s <= 0.0 or uy_s <= 0.0:
         return
 
-    # Verify planar axis-aligned 4-corner quad whose UVs match uvTransform.
     xs = [p[0] for p in g.positions]
     ys = [p[1] for p in g.positions]
     if any(abs(p[2]) > 1e-6 for p in g.positions):
@@ -594,6 +682,32 @@ def _try_trim_fullrect(g: SpriteGeom, rgba: np.ndarray, tex_w: int, tex_h: int) 
     g.trimmed_box = (ox0, oy0, ox1, oy1)
 
 
+def _expected_trimmed_positions(
+    orig_positions: list[tuple[float, float, float]],
+    orig_uvx: tuple[float, float, float, float],
+    ox0: int,
+    oy0: int,
+    ox1: int,
+    oy1: int,
+) -> list[tuple[float, float, float]]:
+    """Computes expected world-space quad vertex positions for a trimmed opaque box independent of rewritten UVs."""
+    ux_s, ux_o, uy_s, uy_o = orig_uvx
+    xs = [p[0] for p in orig_positions]
+    ys = [p[1] for p in orig_positions]
+    min_px, max_px = min(xs), max(xs)
+    min_py, max_py = min(ys), max(ys)
+    new_x0 = (ox0 - ux_o) / ux_s
+    new_x1 = (ox1 - ux_o) / ux_s
+    new_y0 = (oy0 - uy_o) / uy_s
+    new_y1 = (oy1 - uy_o) / uy_s
+    out: list[tuple[float, float, float]] = []
+    for px, py, pz in orig_positions:
+        nx = new_x0 if abs(px - min_px) <= abs(px - max_px) else new_x1
+        ny = new_y0 if abs(py - min_py) <= abs(py - max_py) else new_y1
+        out.append((float(nx), float(ny), float(pz)))
+    return out
+
+
 def _rewrite_sprite_dict(
     g: SpriteGeom,
     dx0: int,
@@ -612,8 +726,7 @@ def _rewrite_sprite_dict(
     shift_y = dy0 - g.sy0
 
     uvx = rd["uvTransform"]
-    old_ux_s, old_ux_o = float(uvx["x"]), float(uvx["y"])
-    old_uy_s, old_uy_o = float(uvx["z"]), float(uvx["w"])
+    old_ux_s, old_ux_o, old_uy_s, old_uy_o = g.orig_uvx
     has_uv_xform = (old_ux_s != 0.0) or (old_uy_s != 0.0)
     if has_uv_xform:
         uvx["y"] = float(old_ux_o + shift_x)
@@ -629,18 +742,8 @@ def _rewrite_sprite_dict(
     if g.trimmed:
         assert g.trimmed_box is not None
         ox0, oy0, ox1, oy1 = g.trimmed_box
-        # Update 4 quad vertex positions so world-space positions of every opaque pixel stay 100% identical.
-        xs = [p[0] for p in g.positions]
-        ys = [p[1] for p in g.positions]
-        min_px, max_px = min(xs), max(xs)
-        min_py, max_py = min(ys), max(ys)
-        new_x0 = (ox0 - old_ux_o) / old_ux_s
-        new_x1 = (ox1 - old_ux_o) / old_ux_s
-        new_y0 = (oy0 - old_uy_o) / old_uy_s
-        new_y1 = (oy1 - old_uy_o) / old_uy_s
-        for i, (px, py, pz) in enumerate(g.positions):
-            nx = new_x0 if abs(px - min_px) <= abs(px - max_px) else new_x1
-            ny = new_y0 if abs(py - min_py) <= abs(py - max_py) else new_y1
+        exp_pos = _expected_trimmed_positions(g.positions, g.orig_uvx, ox0, oy0, ox1, oy1)
+        for i, (nx, ny, _nz) in enumerate(exp_pos):
             pb = g.pos_stream_off + i * g.pos_stride + g.pos_ch_off
             struct.pack_into(endian + "2f", buf, pb, float(nx), float(ny))
             if g.uv_stream_populated:
@@ -650,7 +753,9 @@ def _rewrite_sprite_dict(
                 struct.pack_into(endian + "2f", buf, ub, float(nu), float(nv))
         vd["m_DataSize"] = bytes(buf)
 
-        r = sp["m_Rect"]
+        # Preserve prior textureRectOffset when already packed: offset += trim_delta!
+        trim_dx = float(ox0) - g.orig_tr_x
+        trim_dy = float(oy0) - g.orig_tr_y
         rd["textureRect"] = {
             "x": float(dx0),
             "y": float(dy0),
@@ -658,8 +763,8 @@ def _rewrite_sprite_dict(
             "height": float(oy1 - oy0),
         }
         rd["textureRectOffset"] = {
-            "x": float(ox0) - float(r["x"]),
-            "y": float(oy0) - float(r["y"]),
+            "x": float(g.orig_tro_x + trim_dx),
+            "y": float(g.orig_tro_y + trim_dy),
         }
     else:
         tr = rd["textureRect"]
@@ -710,50 +815,94 @@ class TextureResult:
 
 def _build_global_audit(
     data_dir: Path,
-    file_list: list[tuple[str, Path]],
+    initial_files: list[tuple[str, Path]],
     loader: SchemaLoader,
     cfg: CompactConfig,
 ):
-    """Scans every serialized file in data_dir to find all Texture2Ds and every incoming PPtr to them."""
+    """Transitively opens all serialized files in data_dir and audits every Texture2D, Sprite, Shader,
+    MonoBehaviour, SpriteRenderer, and AnimationClip consumer."""
     files_by_key: dict[str, tuple[str, Path, SerializedFile, Schema]] = {}
+    queue: deque[tuple[str, Path]] = deque(initial_files)
+
     tex_pids_by_file: dict[str, set[int]] = defaultdict(set)
+    sprite_pids_by_file: dict[str, set[int]] = defaultdict(set)
+    mat_pids_by_file: dict[str, set[int]] = defaultdict(set)
+    clip_pids_by_file: dict[str, set[int]] = defaultdict(set)
+    mb_pids_by_file: dict[str, set[int]] = defaultdict(set)
     tex_records: list[tuple[str, ObjectRecord]] = []
 
-    for rel_name, abs_path in file_list:
+    while queue:
+        rel_name, abs_path = queue.popleft()
         key = rel_name.replace("\\", "/").lower()
-        sf = SerializedFile.open(abs_path)
+        if key in files_by_key:
+            continue
+        sf = SerializedFile.open(abs_path, schema_loader=loader)
         schema = loader.get(sf.unity_version)
         files_by_key[key] = (rel_name, abs_path, sf, schema)
         for rec in sf.objects:
-            if rec.class_id == CID_TEXTURE2D:
+            cid = rec.class_id
+            if cid == CID_TEXTURE2D:
                 tex_pids_by_file[key].add(rec.path_id)
                 tex_records.append((key, rec))
+            elif cid == CID_SPRITE:
+                sprite_pids_by_file[key].add(rec.path_id)
+            elif cid == CID_MATERIAL:
+                mat_pids_by_file[key].add(rec.path_id)
+            elif cid == CID_ANIMATION_CLIP:
+                clip_pids_by_file[key].add(rec.path_id)
+            elif cid == MONO_BEHAVIOUR_CID:
+                mb_pids_by_file[key].add(rec.path_id)
+        # Transitively discover any nonstandard external serialized files inside data_dir.
+        for ext in sf.externals:
+            ext_key = normalize_external_name(ext)
+            if ext_key in files_by_key:
+                continue
+            resolved = _resolve_external_in_data_dir(data_dir, ext)
+            if resolved is not None:
+                r_rel, r_path = resolved
+                if r_rel.replace("\\", "/").lower() not in files_by_key:
+                    queue.append((r_rel, r_path))
 
     tex_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in tex_pids_by_file.items() if v}
+    sprite_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in sprite_pids_by_file.items() if v}
+    mat_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in mat_pids_by_file.items() if v}
+    clip_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in clip_pids_by_file.items() if v}
+    mb_arrays = {k: np.array(sorted(v), dtype=np.int64) for k, v in mb_pids_by_file.items() if v}
 
-    # Cache PPtrScanners per (unity_version, class_id, skip_fields).
-    scanner_cache: dict[tuple[str, int, frozenset[str]], PPtrScanner | None] = {}
+    # Cache PPtrScanners keyed by structural TypeTree fingerprint so distinct embedded trees never collide.
+    scanner_cache: dict[tuple[bytes, frozenset[str]], PPtrScanner] = {}
 
     def get_scanner(schema: Schema, rec: ObjectRecord, sf: SerializedFile, skip_fields: frozenset[str]) -> PPtrScanner | None:
-        ck = (schema.unity_version, rec.class_id, skip_fields)
+        tree = sf.type_tree_for(rec, schema)
+        if tree is None:
+            return None
+        fp = tree_fingerprint(tree)
+        ck = (fp, skip_fields)
         if ck not in scanner_cache:
-            tree = sf.type_tree_for(rec, schema)
-            scanner_cache[ck] = PPtrScanner(tree, TEXTURE_PPTR_TYPES, skip_fields) if tree is not None else None
+            scanner_cache[ck] = PPtrScanner(tree, TEXTURE_PPTR_TYPES, skip_fields)
         return scanner_cache[ck]
+
+    ext_keys_by_file: dict[str, list[str]] = {
+        key: [key] + [normalize_external_name(e) for e in sf.externals]
+        for key, (_rel, _abs, sf, _sch) in files_by_key.items()
+    }
 
     sprite_refs: dict[tuple[str, int], list[tuple[str, ObjectRecord]]] = defaultdict(list)
     sprite_to_tex: dict[tuple[str, int], tuple[str, int]] = {}
     non_sprite_refs: dict[tuple[str, int], set[str]] = defaultdict(set)
-    sprite_renderers: list[tuple[str, ObjectRecord]] = []
+    no_trim_sprites: set[tuple[str, int]] = set()
 
-    for key, (rel_name, _abs_path, sf, schema) in files_by_key.items():
-        ext_keys = [key] + [normalize_external_name(e) for e in sf.externals]
-        ids_by_fid = {fid: tex_arrays[ek] for fid, ek in enumerate(ext_keys) if ek in tex_arrays}
-        if not ids_by_fid:
-            for rec in sf.objects:
-                if rec.class_id == CID_SPRITE_RENDERER:
-                    sprite_renderers.append((key, rec))
-            continue
+    sprite_renderers: list[tuple[str, ObjectRecord]] = []
+    monobehaviours: list[tuple[str, ObjectRecord]] = []
+    anim_clips: list[tuple[str, ObjectRecord]] = []
+    anim_controllers: list[tuple[str, ObjectRecord]] = []
+    animators: list[tuple[str, ObjectRecord]] = []
+    directors: list[tuple[str, ObjectRecord]] = []
+
+    # ---- Pass 1: Direct Texture2D PPtr audit + Sprite/consumer inventory ----
+    for key, (_rel_name, _abs_path, sf, schema) in files_by_key.items():
+        ext_keys = ext_keys_by_file[key]
+        tex_ids_by_fid = {fid: tex_arrays[ek] for fid, ek in enumerate(ext_keys) if ek in tex_arrays}
 
         def resolve_tex(fid: int, pid: int) -> tuple[str, int] | None:
             if fid < 0 or fid >= len(ext_keys):
@@ -768,25 +917,60 @@ def _build_global_audit(
             if cid == CID_TEXTURE2D or cid == CID_PRELOAD_DATA:
                 continue
 
+            if cid == CID_SPRITE_RENDERER:
+                sprite_renderers.append((key, rec))
+                continue
+
+            if cid == CID_ANIMATOR_CONTROLLER or cid == CID_ANIMATOR_OVERRIDE_CONTROLLER:
+                anim_controllers.append((key, rec))
+                continue
+
+            if cid == CID_ANIMATOR or cid == CID_ANIMATION:
+                animators.append((key, rec))
+                continue
+
+            if cid == CID_ANIMATION_CLIP:
+                anim_clips.append((key, rec))
+            elif cid == CID_PLAYABLE_DIRECTOR:
+                directors.append((key, rec))
+            elif cid == MONO_BEHAVIOUR_CID:
+                monobehaviours.append((key, rec))
+                if tex_ids_by_fid:
+                    raw = sf.read_object_bytes(rec)
+                    # Skip fixed MonoBehaviour header: m_GameObject(12) + m_Enabled(4) + m_Script(12) = 28 bytes.
+                    for fid, tpid in _scan_raw_pptrs(raw, 28, tex_ids_by_fid, sf.big_endian):
+                        tgt = resolve_tex(fid, tpid)
+                        if tgt:
+                            non_sprite_refs[tgt].add("MonoBehaviour")
+                continue
+
+            if not tex_ids_by_fid:
+                continue
+
             if cid == CID_SPRITE:
                 tree = sf.type_tree_for(rec, schema)
                 if tree is None:
-                    # Unknown Sprite schema: fail-safe raw scan marks any hit as non-sprite!
                     raw = sf.read_object_bytes(rec)
-                    for fid, tpid in _scan_raw_pptrs(raw, 0, ids_by_fid):
+                    for fid, tpid in _scan_raw_pptrs(raw, 0, tex_ids_by_fid, sf.big_endian):
                         tgt = resolve_tex(fid, tpid)
                         if tgt:
                             non_sprite_refs[tgt].add("Sprite(no-schema)")
                     continue
                 raw = sf.read_object_bytes(rec)
-                sp = read_object(tree, raw, sf.big_endian)
+                try:
+                    sp = read_object(tree, raw, sf.big_endian)
+                except SchemaError:
+                    for fid, tpid in _scan_raw_pptrs(raw, 0, tex_ids_by_fid, sf.big_endian):
+                        tgt = resolve_tex(fid, tpid)
+                        if tgt:
+                            non_sprite_refs[tgt].add("Sprite(unreadable)")
+                    continue
                 rd = sp["m_RD"]
                 main_p = rd["texture"]
                 main_tgt = resolve_tex(int(main_p["m_FileID"]), int(main_p["m_PathID"]))
                 if main_tgt is not None:
                     sprite_refs[main_tgt].append((key, rec))
                     sprite_to_tex[(key, rec.path_id)] = main_tgt
-                # Alpha or secondary textures cannot be compacted safely; reject BOTH them and the main sprite's tex.
                 alpha_p = rd["alphaTexture"]
                 alpha_tgt = resolve_tex(int(alpha_p["m_FileID"]), int(alpha_p["m_PathID"]))
                 if alpha_tgt is not None:
@@ -802,19 +986,6 @@ def _build_global_audit(
                         non_sprite_refs[main_tgt].add("Sprite.hasSecondaryTexture")
                 continue
 
-            if cid == CID_SPRITE_RENDERER:
-                sprite_renderers.append((key, rec))
-                continue
-
-            if cid == MONO_BEHAVIOUR_CID:
-                raw = sf.read_object_bytes(rec)
-                # Skip fixed MonoBehaviour header: m_GameObject(12) + m_Enabled(4) + m_Script(12) = 28 bytes.
-                for fid, tpid in _scan_raw_pptrs(raw, 28, ids_by_fid):
-                    tgt = resolve_tex(fid, tpid)
-                    if tgt:
-                        non_sprite_refs[tgt].add("MonoBehaviour")
-                continue
-
             skip_fields = (
                 frozenset(("m_DependentAssets", "m_Container"))
                 if (cid == CID_RESOURCE_MANAGER and cfg.allow_resource_container)
@@ -822,9 +993,8 @@ def _build_global_audit(
             )
             scanner = get_scanner(schema, rec, sf, skip_fields)
             if scanner is None:
-                # Unknown class without schema: conservative raw scan.
                 raw = sf.read_object_bytes(rec)
-                for fid, tpid in _scan_raw_pptrs(raw, 0, ids_by_fid):
+                for fid, tpid in _scan_raw_pptrs(raw, 0, tex_ids_by_fid, sf.big_endian):
                     tgt = resolve_tex(fid, tpid)
                     if tgt:
                         non_sprite_refs[tgt].add(f"ClassID({cid})")
@@ -837,102 +1007,530 @@ def _build_global_audit(
             try:
                 hits = scanner.scan(raw, sf.big_endian)
             except SchemaError:
-                # Schema drift (e.g. point-release PlayerSettings): fall back to conservative raw PPtr scan.
-                hits = _scan_raw_pptrs(raw, 0, ids_by_fid)
+                hits = _scan_raw_pptrs(raw, 0, tex_ids_by_fid, sf.big_endian)
                 cname = f"{cname}(raw-fallback)"
             for fid, tpid in hits:
                 tgt = resolve_tex(fid, tpid)
                 if tgt:
                     non_sprite_refs[tgt].add(cname)
 
-    # Shader safety pass: reject any Texture2D drawn by a SpriteRenderer using a non-standard/UV-dependent shader
-    # unless explicitly approved via --safe-shader or --allow-any-shader.
-    if not cfg.allow_any_shader and sprite_renderers and sprite_to_tex:
-        allowed_shaders = BUILTIN_SAFE_SHADERS | cfg.safe_shaders
-        mat_shader_cache: dict[tuple[str, int], str | None] = {}
+    # ---- Pass 2: Material/Shader resolution, SpriteRenderer, MonoBehaviour (UI Image), and AnimationClip audit ----
+    allowed_shaders = BUILTIN_SAFE_SHADERS | cfg.safe_shaders
+    mat_shader_cache: dict[tuple[str, int], str | None] = {}
 
-        def resolve_material_shader(mfk: str, mpid: int) -> str | None:
-            mk = (mfk, mpid)
-            if mk in mat_shader_cache:
-                return mat_shader_cache[mk]
-            entry = files_by_key.get(mfk)
-            if entry is None:
-                mat_shader_cache[mk] = "<unresolved-material>"
-                return mat_shader_cache[mk]
-            _mrel, _mabs, msf, msch = entry
-            mrec = msf.objects_by_pid.get(mpid)
-            if mrec is None or mrec.class_id != CID_MATERIAL:
-                mat_shader_cache[mk] = "<unresolved-material>"
-                return mat_shader_cache[mk]
-            mtree = msf.type_tree_for(mrec, msch)
-            if mtree is None:
-                mat_shader_cache[mk] = "<no-material-schema>"
-                return mat_shader_cache[mk]
-            try:
-                mobj = read_object(mtree, msf.read_object_bytes(mrec), msf.big_endian)
-            except SchemaError:
-                mat_shader_cache[mk] = "<unreadable-material>"
-                return mat_shader_cache[mk]
-            sh_p = mobj.get("m_Shader") or {}
-            sfid, spid = int(sh_p.get("m_FileID", 0)), int(sh_p.get("m_PathID", 0))
-            if spid == 0:
-                mat_shader_cache[mk] = None  # null shader -> Unity default sprite shader
-                return None
-            mexts = [mfk] + [normalize_external_name(e) for e in msf.externals]
-            if sfid < 0 or sfid >= len(mexts):
-                mat_shader_cache[mk] = "<unresolved-shader>"
-                return mat_shader_cache[mk]
-            sfk = mexts[sfid]
-            sentry = files_by_key.get(sfk)
-            if sentry is None:
-                mat_shader_cache[mk] = f"<external-shader:{sfk}>"
-                return mat_shader_cache[mk]
-            _srel, _sabs, ssf, ssch = sentry
-            srec = ssf.objects_by_pid.get(spid)
-            if srec is None or srec.class_id != CID_SHADER:
-                mat_shader_cache[mk] = "<unresolved-shader>"
-                return mat_shader_cache[mk]
-            stree = ssf.type_tree_for(srec, ssch)
-            if stree is None:
-                mat_shader_cache[mk] = "<no-shader-schema>"
-                return mat_shader_cache[mk]
-            try:
-                sobj = read_object(stree, ssf.read_object_bytes(srec), ssf.big_endian)
-                pf = sobj.get("m_ParsedForm") or {}
-                sname = str(pf.get("m_Name") or sobj.get("m_Name") or "<unnamed-shader>")
-            except SchemaError:
-                sname = "<unreadable-shader>"
-            mat_shader_cache[mk] = sname
-            return sname
+    def resolve_material_shader(mfk: str, mpid: int) -> str | None:
+        mk = (mfk, mpid)
+        if mk in mat_shader_cache:
+            return mat_shader_cache[mk]
+        entry = files_by_key.get(mfk)
+        if entry is None:
+            mat_shader_cache[mk] = "<unresolved-material>"
+            return mat_shader_cache[mk]
+        _mrel, _mabs, msf, msch = entry
+        mrec = msf.objects_by_pid.get(mpid)
+        if mrec is None or mrec.class_id != CID_MATERIAL:
+            mat_shader_cache[mk] = "<unresolved-material>"
+            return mat_shader_cache[mk]
+        mtree = msf.type_tree_for(mrec, msch)
+        if mtree is None:
+            mat_shader_cache[mk] = "<no-material-schema>"
+            return mat_shader_cache[mk]
+        try:
+            mobj = read_object(mtree, msf.read_object_bytes(mrec), msf.big_endian)
+        except SchemaError:
+            mat_shader_cache[mk] = "<unreadable-material>"
+            return mat_shader_cache[mk]
+        sh_p = mobj.get("m_Shader") or {}
+        sfid, spid = int(sh_p.get("m_FileID", 0)), int(sh_p.get("m_PathID", 0))
+        if spid == 0:
+            mat_shader_cache[mk] = None  # null shader -> Unity default sprite shader
+            return None
+        mexts = ext_keys_by_file[mfk]
+        if sfid < 0 or sfid >= len(mexts):
+            mat_shader_cache[mk] = "<unresolved-shader>"
+            return mat_shader_cache[mk]
+        sfk = mexts[sfid]
+        sentry = files_by_key.get(sfk)
+        if sentry is None:
+            mat_shader_cache[mk] = f"<external-shader:{sfk}>"
+            return mat_shader_cache[mk]
+        _srel, _sabs, ssf, ssch = sentry
+        srec = ssf.objects_by_pid.get(spid)
+        if srec is None or srec.class_id != CID_SHADER:
+            mat_shader_cache[mk] = "<unresolved-shader>"
+            return mat_shader_cache[mk]
+        stree = ssf.type_tree_for(srec, ssch)
+        if stree is None:
+            mat_shader_cache[mk] = "<no-shader-schema>"
+            return mat_shader_cache[mk]
+        try:
+            sobj = read_object(stree, ssf.read_object_bytes(srec), ssf.big_endian)
+            pf = sobj.get("m_ParsedForm") or {}
+            sname = str(pf.get("m_Name") or sobj.get("m_Name") or "<unnamed-shader>")
+        except SchemaError:
+            sname = "<unreadable-shader>"
+        mat_shader_cache[mk] = sname
+        return sname
 
-        for sr_fk, sr_rec in sprite_renderers:
-            _rel, _abs, srsf, srsch = files_by_key[sr_fk]
-            sr_tree = srsf.type_tree_for(sr_rec, srsch)
-            if sr_tree is None:
-                continue
+    # Per-GameObject component summaries used by AnimationClip tracing.
+    # go_sr_info[(fk, go_pid)] = [(list_of_mat_keys, draw_mode, readable_ok)]
+    go_sr_info: dict[tuple[str, int], list[tuple[list[tuple[str, int]], int, bool]]] = defaultdict(list)
+    # go_mb_mats[(fk, go_pid)] = set of (mat_fk, mat_pid) found in MonoBehaviours attached to that GO
+    go_mb_mats: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
+
+    # 2A. SpriteRenderer audit (fail-closed on unreadable SpriteRenderer + drawMode tracking).
+    for sr_fk, sr_rec in sprite_renderers:
+        _rel, _abs, srsf, srsch = files_by_key[sr_fk]
+        sr_exts = ext_keys_by_file[sr_fk]
+        sr_tree = srsf.type_tree_for(sr_rec, srsch)
+        raw = srsf.read_object_bytes(sr_rec)
+        sr = None
+        if sr_tree is not None:
             try:
-                sr = read_object(sr_tree, srsf.read_object_bytes(sr_rec), srsf.big_endian)
+                sr = read_object(sr_tree, raw, srsf.big_endian)
             except SchemaError:
-                continue
-            sp_p = sr.get("m_Sprite") or {}
-            sp_fid, sp_pid = int(sp_p.get("m_FileID", 0)), int(sp_p.get("m_PathID", 0))
-            if sp_pid == 0:
-                continue
-            sr_exts = [sr_fk] + [normalize_external_name(e) for e in srsf.externals]
-            if sp_fid < 0 or sp_fid >= len(sr_exts):
-                continue
-            tex_tgt = sprite_to_tex.get((sr_exts[sp_fid], sp_pid))
-            if tex_tgt is None:
-                continue
-            for mp in sr.get("m_Materials") or ():
-                mfid, mpid = int(mp.get("m_FileID", 0)), int(mp.get("m_PathID", 0))
-                if mpid == 0 or mfid < 0 or mfid >= len(sr_exts):
-                    continue
-                sname = resolve_material_shader(sr_exts[mfid], mpid)
+                sr = None
+
+        if sr is None:
+            # Fail closed: scan raw bytes for any referenced Sprite PPtr and taint its texture.
+            sp_ids_by_fid = {fid: sprite_arrays[ek] for fid, ek in enumerate(sr_exts) if ek in sprite_arrays}
+            for fid, spid in _scan_raw_pptrs(raw, 0, sp_ids_by_fid, srsf.big_endian):
+                sp_key = (sr_exts[fid], spid)
+                no_trim_sprites.add(sp_key)
+                tex_tgt = sprite_to_tex.get(sp_key)
+                if tex_tgt is not None:
+                    non_sprite_refs[tex_tgt].add("SpriteRenderer(unreadable)")
+            # Record unreadable SR on its GameObject (m_GameObject is the first 12 bytes of every Component).
+            if len(raw) >= 12:
+                e = ">" if srsf.big_endian else "<"
+                gfid, gpid = struct.unpack_from(e + "iq", raw, 0)
+                if gfid == 0 and gpid != 0:
+                    go_sr_info[(sr_fk, gpid)].append(([], 1, False))
+            continue
+
+        go_p = sr.get("m_GameObject") or {}
+        go_pid = int(go_p.get("m_PathID", 0)) if int(go_p.get("m_FileID", 0)) == 0 else 0
+        draw_mode = int(sr.get("m_DrawMode", 0))
+        mat_keys: list[tuple[str, int]] = []
+        for mp in sr.get("m_Materials") or ():
+            mfid, mpid = int(mp.get("m_FileID", 0)), int(mp.get("m_PathID", 0))
+            if mpid != 0 and 0 <= mfid < len(sr_exts):
+                mat_keys.append((sr_exts[mfid], mpid))
+        if go_pid != 0:
+            go_sr_info[(sr_fk, go_pid)].append((mat_keys, draw_mode, True))
+
+        sp_p = sr.get("m_Sprite") or {}
+        sp_fid, sp_pid = int(sp_p.get("m_FileID", 0)), int(sp_p.get("m_PathID", 0))
+        if sp_pid == 0 or sp_fid < 0 or sp_fid >= len(sr_exts):
+            continue
+        sp_key = (sr_exts[sp_fid], sp_pid)
+        if draw_mode != 0:
+            no_trim_sprites.add(sp_key)
+        tex_tgt = sprite_to_tex.get(sp_key)
+        if tex_tgt is not None and not cfg.allow_any_shader:
+            for mfk, mpid in mat_keys:
+                sname = resolve_material_shader(mfk, mpid)
                 if sname is not None and sname not in allowed_shaders:
                     non_sprite_refs[tex_tgt].add(f"Shader({sname})")
 
-    return files_by_key, tex_records, sprite_refs, non_sprite_refs
+    # 2B. MonoBehaviour audit (UI Image & custom scripts holding Sprite + Material PPtrs).
+    # Precompute per-file Sprite & Material fid maps to avoid rebuilding inside the inner loop.
+    sp_fids_by_file = {
+        fk: {fid: sprite_arrays[ek] for fid, ek in enumerate(exts) if ek in sprite_arrays}
+        for fk, exts in ext_keys_by_file.items()
+    }
+    mat_fids_by_file = {
+        fk: {fid: mat_arrays[ek] for fid, ek in enumerate(exts) if ek in mat_arrays}
+        for fk, exts in ext_keys_by_file.items()
+    }
+    clip_fids_by_file = {
+        fk: {fid: clip_arrays[ek] for fid, ek in enumerate(exts) if ek in clip_arrays}
+        for fk, exts in ext_keys_by_file.items()
+    }
+    mb_fids_by_file = {
+        fk: {fid: mb_arrays[ek] for fid, ek in enumerate(exts) if ek in mb_arrays}
+        for fk, exts in ext_keys_by_file.items()
+    }
+
+    for mb_fk, mb_rec in monobehaviours:
+        _rel, _abs, mbsf, _mbsch = files_by_key[mb_fk]
+        sp_fids = sp_fids_by_file[mb_fk]
+        mat_fids = mat_fids_by_file[mb_fk]
+        if not sp_fids and not mat_fids:
+            continue
+        raw = mbsf.read_object_bytes(mb_rec)
+        if len(raw) < 40:
+            continue
+        mb_exts = ext_keys_by_file[mb_fk]
+        mat_hits = _scan_raw_pptrs(raw, 28, mat_fids, mbsf.big_endian) if mat_fids else set()
+        if mat_hits:
+            e = ">" if mbsf.big_endian else "<"
+            gfid, gpid = struct.unpack_from(e + "iq", raw, 0)
+            if gfid == 0 and gpid != 0:
+                for mfid, mpid in mat_hits:
+                    go_mb_mats[(mb_fk, gpid)].add((mb_exts[mfid], mpid))
+        sp_hits = _scan_raw_pptrs(raw, 28, sp_fids, mbsf.big_endian) if sp_fids else set()
+        if not sp_hits:
+            continue
+        for sfid, spid in sp_hits:
+            sp_key = (mb_exts[sfid], spid)
+            # MonoBehaviour (e.g. UI Image) draw mode cannot be verified without script type trees -> never trim.
+            no_trim_sprites.add(sp_key)
+            if not cfg.allow_any_shader and mat_hits:
+                tex_tgt = sprite_to_tex.get(sp_key)
+                if tex_tgt is not None:
+                    for mfid, mpid in mat_hits:
+                        sname = resolve_material_shader(mb_exts[mfid], mpid)
+                        if sname is not None and sname not in allowed_shaders:
+                            non_sprite_refs[tex_tgt].add(f"MonoBehaviour.Shader({sname})")
+
+    # 2C. AnimationClip -> Controller / OverrideController / PlayableDirector -> Animator / Animation -> Target audit.
+    # Extract Sprite-animating clips first.
+    # sprite_clips[(cfk, cpid)] = (set_of_sprite_keys, list_of_(path_crc, type_id))
+    sprite_clips: dict[tuple[str, int], tuple[set[tuple[str, int]], list[tuple[int, int]]]] = {}
+    for cfk, crec in anim_clips:
+        _rel, _abs, csf, csch = files_by_key[cfk]
+        cexts = ext_keys_by_file[cfk]
+        sp_fids = sp_fids_by_file[cfk]
+        if not sp_fids:
+            continue
+        ctree = csf.type_tree_for(crec, csch)
+        raw = csf.read_object_bytes(crec)
+        clip = None
+        if ctree is not None:
+            try:
+                clip = read_object(ctree, raw, csf.big_endian)
+            except SchemaError:
+                clip = None
+        if clip is None:
+            # Fail closed on unreadable AnimationClip.
+            for sfid, spid in _scan_raw_pptrs(raw, 0, sp_fids, csf.big_endian):
+                sp_key = (cexts[sfid], spid)
+                no_trim_sprites.add(sp_key)
+                tex_tgt = sprite_to_tex.get(sp_key)
+                if tex_tgt is not None and not cfg.allow_any_shader:
+                    non_sprite_refs[tex_tgt].add("AnimationClip(unreadable)")
+            continue
+        cbc = clip.get("m_ClipBindingConstant") or {}
+        pcm = cbc.get("pptrCurveMapping") or ()
+        c_sprites: set[tuple[str, int]] = set()
+        for p in pcm:
+            fid, pid = int(p.get("m_FileID", 0)), int(p.get("m_PathID", 0))
+            if pid != 0 and 0 <= fid < len(cexts):
+                sk = (cexts[fid], pid)
+                if sk in sprite_to_tex:
+                    c_sprites.add(sk)
+        if not c_sprites:
+            continue
+        bindings: list[tuple[int, int]] = []
+        for gb in cbc.get("genericBindings") or ():
+            if gb.get("isPPtrCurve"):
+                bindings.append((int(gb.get("path", 0)) & 0xFFFFFFFF, int(gb.get("typeID", 0))))
+        sprite_clips[(cfk, crec.path_id)] = (c_sprites, bindings)
+
+    if sprite_clips:
+        # Build controller -> set of clip_keys
+        ctrl_clips: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
+        override_bases: dict[tuple[str, int], tuple[str, int]] = {}
+        for fk, rec in anim_controllers:
+            _rel, _abs, sf, sch = files_by_key[fk]
+            exts = ext_keys_by_file[fk]
+            tree = sf.type_tree_for(rec, sch)
+            if tree is None:
+                continue
+            try:
+                obj = read_object(tree, sf.read_object_bytes(rec), sf.big_endian)
+            except SchemaError:
+                continue
+            ckey = (fk, rec.path_id)
+            if rec.class_id == CID_ANIMATOR_CONTROLLER:
+                for cp in obj.get("m_AnimationClips") or ():
+                    fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
+                    if pid != 0 and 0 <= fid < len(exts):
+                        cl = (exts[fid], pid)
+                        if cl in sprite_clips:
+                            ctrl_clips[ckey].add(cl)
+            elif rec.class_id == CID_ANIMATOR_OVERRIDE_CONTROLLER:
+                base_p = obj.get("m_Controller") or {}
+                bfid, bpid = int(base_p.get("m_FileID", 0)), int(base_p.get("m_PathID", 0))
+                if bpid != 0 and 0 <= bfid < len(exts):
+                    override_bases[ckey] = (exts[bfid], bpid)
+                for pair in obj.get("m_Clips") or ():
+                    for fld in ("m_OriginalClip", "m_OverrideClip"):
+                        cp = pair.get(fld) or {}
+                        fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
+                        if pid != 0 and 0 <= fid < len(exts):
+                            cl = (exts[fid], pid)
+                            if cl in sprite_clips:
+                                ctrl_clips[ckey].add(cl)
+        # Propagate base controller clips into override controllers.
+        for ov_key, base_key in override_bases.items():
+            if base_key in ctrl_clips:
+                ctrl_clips[ov_key].update(ctrl_clips[base_key])
+
+        # Map clip_key -> set of consumer root (file_key, go_pid)
+        clip_consumers: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
+
+        # Animator (95) and legacy Animation (111)
+        for fk, rec in animators:
+            _rel, _abs, sf, sch = files_by_key[fk]
+            exts = ext_keys_by_file[fk]
+            tree = sf.type_tree_for(rec, sch)
+            if tree is None:
+                continue
+            try:
+                obj = read_object(tree, sf.read_object_bytes(rec), sf.big_endian)
+            except SchemaError:
+                continue
+            gp = obj.get("m_GameObject") or {}
+            gpid = int(gp.get("m_PathID", 0)) if int(gp.get("m_FileID", 0)) == 0 else 0
+            if gpid == 0:
+                continue
+            if rec.class_id == CID_ANIMATOR:
+                cp = obj.get("m_Controller") or {}
+                fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
+                if pid != 0 and 0 <= fid < len(exts):
+                    for cl in ctrl_clips.get((exts[fid], pid), ()):
+                        clip_consumers[cl].add((fk, gpid))
+            elif rec.class_id == CID_ANIMATION:
+                cands = []
+                p0 = obj.get("m_Animation") or {}
+                if p0:
+                    cands.append(p0)
+                cands.extend(obj.get("m_Animations") or ())
+                for cp in cands:
+                    fid, pid = int(cp.get("m_FileID", 0)), int(cp.get("m_PathID", 0))
+                    if pid != 0 and 0 <= fid < len(exts):
+                        cl = (exts[fid], pid)
+                        if cl in sprite_clips:
+                            clip_consumers[cl].add((fk, gpid))
+
+        # PlayableDirector (320): trace timeline MonoBehaviour assets to AnimationClips -> bound scene Animators/GOs.
+        timeline_clip_cache: dict[tuple[str, int, frozenset[tuple[str, int]]], set[tuple[str, int]]] = {}
+
+        def clips_from_playable(
+            start_fk: str,
+            start_pid: int,
+            stop_at: frozenset[tuple[str, int]] = frozenset(),
+        ) -> set[tuple[str, int]]:
+            key0 = (start_fk, start_pid, stop_at)
+            if key0 in timeline_clip_cache:
+                return timeline_clip_cache[key0]
+            found: set[tuple[str, int]] = set()
+            seen = {(start_fk, start_pid)} | set(stop_at)
+            stack = [(start_fk, start_pid)]
+            while stack:
+                cfk2, cpid2 = stack.pop()
+                ent = files_by_key.get(cfk2)
+                if ent is None:
+                    continue
+                _r, _a, s2, _sc = ent
+                r2 = s2.objects_by_pid.get(cpid2)
+                if r2 is None or r2.class_id != MONO_BEHAVIOUR_CID:
+                    continue
+                raw2 = s2.read_object_bytes(r2)
+                ex2 = ext_keys_by_file[cfk2]
+                for fid, pid in _scan_raw_pptrs(raw2, 28, clip_fids_by_file[cfk2], s2.big_endian):
+                    cl = (ex2[fid], pid)
+                    if cl in sprite_clips:
+                        found.add(cl)
+                for fid, pid in _scan_raw_pptrs(raw2, 28, mb_fids_by_file[cfk2], s2.big_endian):
+                    nxt = (ex2[fid], pid)
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            timeline_clip_cache[key0] = found
+            return found
+
+        # PlayableDirector (320): bind each m_SceneBindings track key -> its AnimationClips -> its bound target GO.
+        for fk, rec in directors:
+            _rel, _abs, sf, sch = files_by_key[fk]
+            exts = ext_keys_by_file[fk]
+            tree = sf.type_tree_for(rec, sch)
+            if tree is None:
+                continue
+            try:
+                obj = read_object(tree, sf.read_object_bytes(rec), sf.big_endian)
+            except SchemaError:
+                continue
+            pa = obj.get("m_PlayableAsset") or {}
+            pfid, ppid = int(pa.get("m_FileID", 0)), int(pa.get("m_PathID", 0))
+            pa_key = (exts[pfid], ppid) if (ppid != 0 and 0 <= pfid < len(exts)) else None
+            # Stop track walks from ascending via m_Parent back into the root TimelineAsset (and its sibling tracks).
+            stop_set = frozenset((pa_key,)) if pa_key is not None else frozenset()
+            bound_clips: set[tuple[str, int]] = set()
+            for b in obj.get("m_SceneBindings") or ():
+                key_p = b.get("key") or {}
+                val_p = b.get("value") or {}
+                kfid, kpid = int(key_p.get("m_FileID", 0)), int(key_p.get("m_PathID", 0))
+                vfid, vpid = int(val_p.get("m_FileID", 0)), int(val_p.get("m_PathID", 0))
+                if kpid == 0 or vpid == 0 or vfid != 0 or kfid < 0 or kfid >= len(exts):
+                    continue
+                t_clips = clips_from_playable(exts[kfid], kpid, stop_at=stop_set)
+                if not t_clips:
+                    continue
+                target_go = 0
+                if vpid in sf.objects_by_pid:
+                    vrec = sf.objects_by_pid[vpid]
+                    if vrec.class_id == CID_GAME_OBJECT:
+                        target_go = vpid
+                    else:
+                        vraw = sf.read_object_bytes(vrec)
+                        if len(vraw) >= 12:
+                            e = ">" if sf.big_endian else "<"
+                            gf, gp2 = struct.unpack_from(e + "iq", vraw, 0)
+                            if gf == 0 and gp2 != 0:
+                                target_go = gp2
+                if target_go != 0:
+                    for cl in t_clips:
+                        clip_consumers[cl].add((fk, target_go))
+                        bound_clips.add(cl)
+            # Any clip in m_PlayableAsset not bound by a specific track falls back to the director's own GameObject.
+            if pa_key is not None:
+                gp = obj.get("m_GameObject") or {}
+                if int(gp.get("m_FileID", 0)) == 0 and int(gp.get("m_PathID", 0)) != 0:
+                    dir_go = int(gp["m_PathID"])
+                    for cl in clips_from_playable(pa_key[0], pa_key[1]) - bound_clips:
+                        clip_consumers[cl].add((fk, dir_go))
+
+        # Lazily build per-file GameObject/Transform hierarchy only for files containing consumer roots.
+        hierarchy_cache: dict[str, tuple[dict[int, str], dict[int, int], dict[int, int], dict[int, list[int]]]] = {}
+
+        def get_hierarchy(fk: str):
+            if fk not in hierarchy_cache:
+                _rel, _abs, sf, sch = files_by_key[fk]
+                go_name: dict[int, str] = {}
+                go_tr: dict[int, int] = {}
+                tr_go: dict[int, int] = {}
+                tr_kids: dict[int, list[int]] = {}
+                for rec in sf.objects:
+                    if rec.class_id == CID_GAME_OBJECT:
+                        t = sf.type_tree_for(rec, sch)
+                        if t is None:
+                            continue
+                        try:
+                            g = read_object(t, sf.read_object_bytes(rec), sf.big_endian)
+                        except SchemaError:
+                            continue
+                        go_name[rec.path_id] = str(g.get("m_Name", ""))
+                    elif rec.class_id in (CID_TRANSFORM, CID_RECT_TRANSFORM):
+                        t = sf.type_tree_for(rec, sch)
+                        if t is None:
+                            continue
+                        try:
+                            tr = read_object(t, sf.read_object_bytes(rec), sf.big_endian)
+                        except SchemaError:
+                            continue
+                        gp = tr.get("m_GameObject") or {}
+                        if int(gp.get("m_FileID", 0)) == 0 and int(gp.get("m_PathID", 0)) != 0:
+                            gpid = int(gp["m_PathID"])
+                            tr_go[rec.path_id] = gpid
+                            go_tr[gpid] = rec.path_id
+                        kids = [
+                            int(c["m_PathID"])
+                            for c in (tr.get("m_Children") or ())
+                            if int(c.get("m_FileID", 0)) == 0 and int(c.get("m_PathID", 0)) != 0
+                        ]
+                        tr_kids[rec.path_id] = kids
+                hierarchy_cache[fk] = (go_name, go_tr, tr_go, tr_kids)
+            return hierarchy_cache[fk]
+
+        def subtree_by_crc(fk: str, root_go: int) -> dict[int, list[int]]:
+            go_name, go_tr, tr_go, tr_kids = get_hierarchy(fk)
+            by_crc: dict[int, list[int]] = defaultdict(list)
+            stack = [(root_go, "")]
+            seen = {root_go}
+            while stack:
+                cur_go, rel = stack.pop()
+                crc = zlib.crc32(rel.encode("utf-8")) & 0xFFFFFFFF
+                by_crc[crc].append(cur_go)
+                tr_pid = go_tr.get(cur_go)
+                if tr_pid is None:
+                    continue
+                for k_tr in tr_kids.get(tr_pid, ()):
+                    k_go = tr_go.get(k_tr)
+                    if k_go is not None and k_go not in seen:
+                        seen.add(k_go)
+                        cname = go_name.get(k_go, "")
+                        nrel = f"{rel}/{cname}" if rel else cname
+                        stack.append((k_go, nrel))
+            return by_crc
+
+        subtree_cache: dict[tuple[str, int], dict[int, list[int]]] = {}
+        for clip_key, (c_sprites, bindings) in sprite_clips.items():
+            consumers = clip_consumers.get(clip_key)
+            clip_texs = {sprite_to_tex[sk] for sk in c_sprites if sk in sprite_to_tex}
+            if not consumers:
+                # Untraceable Sprite-animating clip: fail closed on shaders and forbid FullRect trim.
+                no_trim_sprites.update(c_sprites)
+                if not cfg.allow_any_shader:
+                    for tk in clip_texs:
+                        non_sprite_refs[tk].add("AnimationClip(untraceable-consumer)")
+                continue
+
+            if not bindings:
+                no_trim_sprites.update(c_sprites)
+                if not cfg.allow_any_shader:
+                    for tk in clip_texs:
+                        non_sprite_refs[tk].add("AnimationClip(no-pptr-bindings)")
+                continue
+
+            for cfk2, root_go in consumers:
+                ck = (cfk2, root_go)
+                if ck not in subtree_cache:
+                    subtree_cache[ck] = subtree_by_crc(cfk2, root_go)
+                by_crc = subtree_cache[ck]
+                for bpath, btype in bindings:
+                    if btype not in (CID_SPRITE_RENDERER, MONO_BEHAVIOUR_CID):
+                        continue
+                    targets = by_crc.get(bpath, ())
+                    if not targets:
+                        # Clip references a path not present on this consumer; fail closed if no consumer matches it.
+                        continue
+                    for tgo in targets:
+                        if btype == CID_SPRITE_RENDERER:
+                            sr_list = go_sr_info.get((cfk2, tgo), ())
+                            if not sr_list:
+                                no_trim_sprites.update(c_sprites)
+                                if not cfg.allow_any_shader:
+                                    for tk in clip_texs:
+                                        non_sprite_refs[tk].add("AnimationClip(missing-SpriteRenderer)")
+                                continue
+                            for mat_keys, draw_mode, readable_ok in sr_list:
+                                if draw_mode != 0 or not readable_ok:
+                                    no_trim_sprites.update(c_sprites)
+                                if not cfg.allow_any_shader:
+                                    if not readable_ok:
+                                        for tk in clip_texs:
+                                            non_sprite_refs[tk].add("AnimationClip.SpriteRenderer(unreadable)")
+                                    for mfk, mpid in mat_keys:
+                                        sname = resolve_material_shader(mfk, mpid)
+                                        if sname is not None and sname not in allowed_shaders:
+                                            for tk in clip_texs:
+                                                non_sprite_refs[tk].add(f"AnimationClip.Shader({sname})")
+                        elif btype == MONO_BEHAVIOUR_CID:
+                            no_trim_sprites.update(c_sprites)
+                            if not cfg.allow_any_shader:
+                                for mfk, mpid in go_mb_mats.get((cfk2, tgo), ()):
+                                    sname = resolve_material_shader(mfk, mpid)
+                                    if sname is not None and sname not in allowed_shaders:
+                                        for tk in clip_texs:
+                                            non_sprite_refs[tk].add(f"AnimationClip.MonoBehaviour.Shader({sname})")
+
+            # Ensure at least one consumer actually resolved each SpriteRenderer binding target.
+            if not cfg.allow_any_shader:
+                for bpath, btype in bindings:
+                    if btype != CID_SPRITE_RENDERER:
+                        continue
+                    matched_any = any(
+                        bool(subtree_cache[(cfk2, rgo)].get(bpath)) for cfk2, rgo in consumers
+                    )
+                    if not matched_any:
+                        no_trim_sprites.update(c_sprites)
+                        for tk in clip_texs:
+                            non_sprite_refs[tk].add("AnimationClip(unresolved-target)")
+
+    return files_by_key, tex_records, sprite_refs, non_sprite_refs, no_trim_sprites
 
 
 def compact_game_data(
@@ -943,7 +1541,7 @@ def compact_game_data(
     dry_run: bool = False,
     verify: bool = False,
 ) -> dict:
-    """Audits, packs, optionally writes and verifies compacted sparse Sprite atlases in `data_dir`.
+    """Audits, packs, optionally stages, verifies, and atomically publishes compacted sparse Sprite atlases.
 
     Returns a structured report dictionary.
     """
@@ -953,6 +1551,8 @@ def compact_game_data(
     if not dry_run and out_dir is None:
         raise CompactError("--out is required unless --dry-run is set")
     out_path = Path(out_dir) if out_dir is not None else None
+    if out_path is not None:
+        _check_out_dir_safe(data_dir, out_path)
 
     # Guard against unsearched asset bundles (same fail-safe discipline as scene_cuts.py).
     for p in data_dir.rglob("*"):
@@ -964,17 +1564,23 @@ def compact_game_data(
         raise CompactError(f"{data_dir}: no Unity serialized files found")
 
     loader = SchemaLoader(schemas_dir)
-    files_by_key, tex_records, sprite_refs, non_sprite_refs = _build_global_audit(data_dir, file_list, loader, cfg)
+    files_by_key, tex_records, sprite_refs, non_sprite_refs, no_trim_sprites = _build_global_audit(
+        data_dir, file_list, loader, cfg
+    )
 
     results: list[TextureResult] = []
     modifications_by_file: dict[str, dict[int, bytes]] = defaultdict(dict)
-    stream_fhs: dict[str, tuple[Path, object, int]] = {}  # tex_key -> (path, binary fh, cur_offset)
-    # Keep lightweight verification metadata for --verify (orig_rgba is re-decoded on demand to bound RAM).
+    stream_fhs: dict[str, tuple[Path, object, int]] = {}  # tex_key -> (staged_path, binary fh, cur_offset)
     verify_plans: list[dict] = []
+    stage_dir: Path | None = None
 
     if not dry_run:
         assert out_path is not None
         out_path.mkdir(parents=True, exist_ok=True)
+        stage_dir = out_path / f".atlas-compact-stage-{os.getpid()}-{id(cfg)}"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         for tex_key, tex_rec in sorted(tex_records, key=lambda x: (x[0], x[1].path_id)):
@@ -984,7 +1590,11 @@ def compact_game_data(
                 results.append(TextureResult(rel_name, tex_rec.path_id, "?", 0, 0, "skipped", "no Texture2D schema"))
                 continue
             tex_raw = sf.read_object_bytes(tex_rec)
-            tex_obj = read_object(tex_tree, tex_raw, sf.big_endian)
+            try:
+                tex_obj = read_object(tex_tree, tex_raw, sf.big_endian)
+            except SchemaError:
+                results.append(TextureResult(rel_name, tex_rec.path_id, "?", 0, 0, "skipped", "unreadable Texture2D"))
+                continue
             tname = str(tex_obj.get("m_Name", ""))
             w = int(tex_obj["m_Width"])
             h = int(tex_obj["m_Height"])
@@ -992,7 +1602,7 @@ def compact_game_data(
             def skip(why: str) -> None:
                 results.append(TextureResult(rel_name, tex_rec.path_id, tname, w, h, "skipped", why))
 
-            # 1. Reference audit
+            # 1. Reference & shader audit
             sps = sprite_refs.get((tex_key, tex_rec.path_id), [])
             if not sps:
                 skip("no referencing Sprites")
@@ -1011,10 +1621,14 @@ def compact_game_data(
                 skip("non-format22 or big-endian file")
                 continue
 
-            # 3. Texture properties
+            # 3. Texture properties (Point-filtered, unmipped, allowlisted format, non-readable unless allowlisted)
             readable = bool(tex_obj.get("m_IsReadable", False))
             if readable and (tex_key, tex_rec.path_id, tname) not in cfg.readable_allowlist:
                 skip("m_IsReadable=1 (not in allowlist)")
+                continue
+            fmt = int(tex_obj["m_TextureFormat"])
+            if fmt not in ALLOWED_TEXTURE_FORMATS:
+                skip(f"unsupported TextureFormat {fmt}")
                 continue
             mip_count = int(tex_obj.get("m_MipCount", 1))
             mips_stripped = int(tex_obj.get("m_MipsStripped", 0))
@@ -1025,7 +1639,7 @@ def compact_game_data(
                 continue
             ts = tex_obj.get("m_TextureSettings") or {}
             flt = int(ts.get("m_FilterMode", 0))
-            if cfg.filter_mode == "point" and flt != 0:
+            if flt != 0:
                 skip(f"m_FilterMode={flt} != Point")
                 continue
             if w * h < cfg.min_pixels and max(w, h) <= cfg.max_side:
@@ -1068,10 +1682,11 @@ def compact_game_data(
                 skip(str(e))
                 continue
 
-            # 7. Optional FullRect inner alpha == 0 trim
+            # 7. Opt-in FullRect inner alpha == 0 trim (never on Sliced/Tiled/MonoBehaviour-referenced sprites)
             if cfg.trim_fullrect:
                 for g in geoms:
-                    _try_trim_fullrect(g, src_rgba, w, h)
+                    if (g.file_key, g.path_id) not in no_trim_sprites:
+                        _try_trim_fullrect(g, src_rgba, w, h)
 
             # 8. Build pack items (with optional exact pixel-tile deduplication)
             tile_map: dict[tuple[int, int, bytes], int] = {}
@@ -1144,7 +1759,7 @@ def compact_game_data(
             if dry_run:
                 continue
 
-            # 11. Rewrite Texture2D & all referencing Sprites
+            # 11. Rewrite Texture2D & all referencing Sprites (staged into stage_dir)
             atlas_bytes = atlas.tobytes()
             tex_obj["m_Width"] = int(packed.width)
             tex_obj["m_Height"] = int(packed.height)
@@ -1153,10 +1768,10 @@ def compact_game_data(
             tex_obj["m_MipCount"] = 1
             tex_obj["m_MipsStripped"] = 0
             if cfg.storage == "stream":
-                assert out_path is not None
+                assert stage_dir is not None
                 stream_name = f"{rel_name.replace('/', '_')}.compact.resS"
                 if tex_key not in stream_fhs:
-                    spath = out_path / stream_name
+                    spath = stage_dir / stream_name
                     stream_fhs[tex_key] = (spath, open(spath, "wb"), 0)
                 spath, sfh, cur_off = stream_fhs[tex_key]
                 rem = cur_off & 15
@@ -1191,6 +1806,11 @@ def compact_game_data(
                         "name": g.name,
                         "orig_positions": list(g.positions),
                         "orig_uvs": list(g.uvs),
+                        "orig_uvx": g.orig_uvx,
+                        "orig_tr_x": g.orig_tr_x,
+                        "orig_tr_y": g.orig_tr_y,
+                        "orig_tro_x": g.orig_tro_x,
+                        "orig_tro_y": g.orig_tro_y,
                         "sx0": g.sx0,
                         "sy0": g.sy0,
                         "sx1": g.sx1,
@@ -1220,13 +1840,15 @@ def compact_game_data(
 
         written_files: list[dict] = []
         if not dry_run:
-            assert out_path is not None
+            assert out_path is not None and stage_dir is not None
+            staged_to_final: list[tuple[Path, Path]] = []
             for fk, mods in sorted(modifications_by_file.items()):
                 rel_name, abs_path, sf, _schema = files_by_key[fk]
                 new_bytes = sf.rewrite(mods)
-                dst = out_path / rel_name
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(new_bytes)
+                staged_dst = stage_dir / rel_name
+                staged_dst.parent.mkdir(parents=True, exist_ok=True)
+                staged_dst.write_bytes(new_bytes)
+                staged_to_final.append((staged_dst, out_path / rel_name))
                 written_files.append({
                     "name": rel_name,
                     "orig_size": abs_path.stat().st_size,
@@ -1240,6 +1862,7 @@ def compact_game_data(
                 with open(spath, "rb") as rf:
                     for chunk in iter(lambda: rf.read(1 << 20), b""):
                         h_sha.update(chunk)
+                staged_to_final.append((spath, out_path / spath.name))
                 written_files.append({
                     "name": spath.name,
                     "orig_size": 0,
@@ -1249,14 +1872,25 @@ def compact_game_data(
                 })
             stream_fhs.clear()
 
+            # Verify staged files BEFORE publishing into final out_path!
             if verify:
-                _verify_written(data_dir, out_path, files_by_key, modifications_by_file, verify_plans, loader)
+                _verify_written(data_dir, stage_dir, files_by_key, modifications_by_file, verify_plans, loader)
+
+            # Atomically publish staged files into final out_path.
+            for src_staged, dst_final in staged_to_final:
+                dst_final.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src_staged, dst_final)
 
     finally:
         for _spath, sfh, _size in stream_fhs.values():
-            sfh.close()
+            try:
+                sfh.close()
+            except OSError:
+                pass
         for _rel, _abs, sf, _sch in files_by_key.values():
             sf.close()
+        if stage_dir is not None and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
     compacted = [r for r in results if r.status == "compacted"]
     skipped = [r for r in results if r.status == "skipped"]
@@ -1307,14 +1941,14 @@ def _verify_written(
     verify_plans: list[dict],
     loader: SchemaLoader,
 ) -> None:
-    """Reads every written file back from disk and proves 0-diff pixel and untouched-object integrity."""
+    """Reads every staged/written file back from disk and proves 0-diff pixel, geometry, offset, and untouched-object integrity."""
     reopened: dict[str, tuple[SerializedFile, Schema]] = {}
     try:
         # 1. Verify every modified SerializedFile structure & every untouched object byte-for-byte.
         for fk, mods in sorted(modifications_by_file.items()):
             rel_name, orig_abs, orig_sf, _orig_schema = orig_files[fk]
             new_path = out_dir / rel_name
-            new_sf = SerializedFile.open(new_path)
+            new_sf = SerializedFile.open(new_path, schema_loader=loader)
             new_schema = loader.get(new_sf.unity_version)
             reopened[fk] = (new_sf, new_schema)
             if [o.path_id for o in new_sf.objects] != [o.path_id for o in orig_sf.objects]:
@@ -1374,12 +2008,26 @@ def _verify_written(
                 if orig_patch.shape != new_patch.shape or not np.array_equal(orig_patch, new_patch):
                     raise CompactError(f"verify {tname} Sprite {sv['path_id']} ({sv['name']}): pixel mismatch!")
 
-                # Verify vertex positions & UVs map to exact translated texels.
+                # Verify exact textureRectOffset preservation/update independent of uvTransform.
+                new_tro = sobj["m_RD"]["textureRectOffset"]
+                if sv["trimmed"]:
+                    exp_tro_x = sv["orig_tro_x"] + (float(sx0) - sv["orig_tr_x"])
+                    exp_tro_y = sv["orig_tro_y"] + (float(sy0) - sv["orig_tr_y"])
+                else:
+                    exp_tro_x = sv["orig_tro_x"]
+                    exp_tro_y = sv["orig_tro_y"]
+                if abs(float(new_tro["x"]) - exp_tro_x) > 1e-3 or abs(float(new_tro["y"]) - exp_tro_y) > 1e-3:
+                    raise CompactError(
+                        f"verify {tname} Sprite {sv['path_id']}: textureRectOffset ({new_tro['x']},{new_tro['y']}) "
+                        f"!= expected ({exp_tro_x},{exp_tro_y})"
+                    )
+
+                # Verify vertex positions & UVs independently against original world-space geometry.
                 if not sv["trimmed"]:
                     if g_new.positions != sv["orig_positions"]:
                         raise CompactError(f"verify {tname} Sprite {sv['path_id']}: vertex positions changed")
                     for (uo, vo), (un, vn) in zip(sv["orig_uvs"], g_new.uvs):
-                        if abs(un * new_w - (uo * orig_w + shift_x)) > 1e-2 or abs(vn * new_h - (vo * orig_h + shift_y)) > 1e-2:
+                        if abs(un * new_w - (uo * orig_w + shift_x)) > 1e-3 or abs(vn * new_h - (vo * orig_h + shift_y)) > 1e-3:
                             raise CompactError(f"verify {tname} Sprite {sv['path_id']}: vertex UV drift")
                 else:
                     # Verify every trimmed-away pixel in the original rect had alpha == 0.
@@ -1388,18 +2036,21 @@ def _verify_written(
                     alpha_orig[sy0 - osy0:sy1 - osy0, sx0 - osx0:sx1 - osx0] = 0
                     if (alpha_orig != 0).any():
                         raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed non-transparent pixel!")
-                    # For trimmed quads, every vertex UV must lie inside [dx0, dx0+sw] x [dy0, dy0+sh],
-                    # and agree with uvTransform.
-                    uvx = sobj["m_RD"]["uvTransform"]
-                    for (px, py, _), (un, vn) in zip(g_new.positions, g_new.uvs):
-                        tx_new = un * new_w
-                        ty_new = vn * new_h
-                        if abs(tx_new - (px * uvx["x"] + uvx["y"])) > 1e-2 or abs(ty_new - (py * uvx["z"] + uvx["w"])) > 1e-2:
-                            raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed UV/uvTransform mismatch")
-                        if tx_new < dx0 - 1e-2 or tx_new > dx0 + (sx1 - sx0) + 1e-2:
-                            raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed U out of packed box")
-                        if ty_new < dy0 - 1e-2 or ty_new > dy0 + (sy1 - sy0) + 1e-2:
-                            raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed V out of packed box")
+
+                    # Independently compute expected world-space quad vertex positions from original geometry!
+                    exp_pos = _expected_trimmed_positions(sv["orig_positions"], sv["orig_uvx"], sx0, sy0, sx1, sy1)
+                    if len(g_new.positions) != len(exp_pos):
+                        raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed vertex count changed")
+                    ux_s, ux_o, uy_s, uy_o = sv["orig_uvx"]
+                    for (px, py, pz), (ex, ey, ez), (un, vn) in zip(g_new.positions, exp_pos, g_new.uvs):
+                        if abs(px - ex) > 1e-4 or abs(py - ey) > 1e-4 or abs(pz - ez) > 1e-4:
+                            raise CompactError(
+                                f"verify {tname} Sprite {sv['path_id']}: trimmed vertex ({px},{py},{pz}) != expected ({ex},{ey},{ez})"
+                            )
+                        exp_tx = ex * ux_s + ux_o + shift_x
+                        exp_ty = ey * uy_s + uy_o + shift_y
+                        if abs(un * new_w - exp_tx) > 1e-3 or abs(vn * new_h - exp_ty) > 1e-3:
+                            raise CompactError(f"verify {tname} Sprite {sv['path_id']}: trimmed vertex UV drift")
     finally:
         for sf, _ in reopened.values():
             sf.close()
@@ -1415,13 +2066,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-side", type=int, default=4096, help="Maximum compacted texture side (default 4096)")
     ap.add_argument("--max-pixels", type=int, default=0, help="Optional maximum compacted pixel count (0 = unlimited)")
     ap.add_argument("--gutter", type=int, default=1, help="Transparent gutter between packed sprites in px (default 1)")
-    ap.add_argument("--filter", choices=("point", "any"), default="point", help="Allowed Texture2D filter mode")
     ap.add_argument("--storage", choices=("stream", "inline"), default="stream", help="Storage for compacted RGBA32 texels")
     ap.add_argument("--readable-allowlist", type=Path, default=None, help="Optional JSON allowlist for m_IsReadable textures")
-    ap.add_argument("--trim-fullrect", dest="trim_fullrect", action="store_true", default=True,
-                    help="Trim empty alpha==0 borders on simple 4-vertex FullRect quad sprites (default: on)")
+    ap.add_argument("--trim-fullrect", dest="trim_fullrect", action="store_true", default=False,
+                    help="Opt-in: trim empty alpha==0 borders on simple 4-vertex FullRect quads (changes Sprite.bounds)")
     ap.add_argument("--no-trim-fullrect", dest="trim_fullrect", action="store_false",
-                    help="Disable FullRect alpha==0 border trimming")
+                    help="Disable FullRect alpha==0 border trimming (default)")
     ap.add_argument("--dedup", dest="dedup", action="store_true", default=True,
                     help="Deduplicate bit-identical sprite tiles within an atlas (default: on)")
     ap.add_argument("--no-dedup", dest="dedup", action="store_false", help="Disable identical tile deduplication")
@@ -1430,10 +2080,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--safe-shader", action="append", default=[],
                     help="Additional UV-invariant Shader name allowed on SpriteRenderers (repeatable or comma-separated)")
     ap.add_argument("--allow-any-shader", action="store_true",
-                    help="Skip SpriteRenderer Material/Shader UV-invariance check")
+                    help="Skip SpriteRenderer/MonoBehaviour/AnimationClip Shader UV-invariance check")
     ap.add_argument("--files", help="Comma-separated list of writable serialized files (default: all)")
     ap.add_argument("--dry-run", action="store_true", help="Audit and plan compaction without writing files")
-    ap.add_argument("--verify", action="store_true", help="Read back written files and assert 0-diff pixel accuracy")
+    ap.add_argument("--verify", action="store_true", help="Verify staged output before atomic publication")
     ap.add_argument("--report", type=Path, default=None, help="Write JSON report to this path")
     a = ap.parse_args(argv)
 
@@ -1443,7 +2093,6 @@ def main(argv: list[str] | None = None) -> int:
         max_side=a.max_side,
         max_pixels=a.max_pixels,
         gutter=a.gutter,
-        filter_mode=a.filter,
         storage=a.storage,
         trim_fullrect=a.trim_fullrect,
         dedup=a.dedup,

@@ -249,6 +249,13 @@ class SchemaLoader:
         self.schemas_dir = Path(schemas_dir) if schemas_dir else None
         self._cache: dict[str, Schema] = {}
 
+    def has_version(self, unity_version: str) -> bool:
+        if unity_version in self._cache:
+            return True
+        if self.schemas_dir is not None and (self.schemas_dir / f"{unity_version}.bin").is_file():
+            return True
+        return False
+
     def get(self, unity_version: str) -> Schema:
         if unity_version not in self._cache:
             if self.schemas_dir is not None:
@@ -258,6 +265,19 @@ class SchemaLoader:
                     return self._cache[unity_version]
             self._cache[unity_version] = load_from_unitypy_tpk(unity_version)
         return self._cache[unity_version]
+
+
+def tree_fingerprint(root: TypeNode) -> bytes:
+    """Returns a deterministic structural digest of a TypeNode tree for cache keying."""
+    import hashlib
+
+    h = hashlib.sha256()
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        h.update(f"{n.level}:{n.type_flags}:{n.type_name}:{n.field_name}:{n.byte_size}:{n.meta_flag}\n".encode("utf-8"))
+        stack.extend(reversed(n.children))
+    return h.digest()
 
 
 # ---- Binary TypeTree reader & writer ----
