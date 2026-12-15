@@ -30,7 +30,9 @@ namespace {
 
 constexpr int32_t kMaxTrophies = 128;
 
-// How long the setup dialog may stay open before it is aborted. A good pack registers in 2-12 s on a console (the first
+// How long the setup dialog may stay open after polling starts before it is aborted. Measured from the first
+// poll_setup() call (once sceCommonDialogUpdate() begins pumping the dialog after frame 0 renders), so long cold scene
+// loads before frame 0 do not trip the watchdog prematurely. A good pack registers in 2-12 s on a console (the first
 // time longest); a rejected one (or a console without NoTrpDrm) leaves a system error popup (e.g. NP-8435-0) up,
 // waiting for an OK that no unattended run presses.
 constexpr double kDefaultSetupTimeout = 15.0;
@@ -67,6 +69,7 @@ bool g_inited_trophy = false;
 constexpr double kAbortRetryInterval = 1.0;
 constexpr double kShutdownAbortWait = 1.0;
 double g_setup_started = 0.0;
+double g_setup_first_poll = 0.0;
 double g_setup_timeout = kDefaultSetupTimeout;
 double g_abort_started = 0.0;
 double g_abort_last_try = 0.0;
@@ -371,6 +374,7 @@ void init(const char* np_comm_id) {
     }
     g_setup_timeout = setup_timeout_seconds();
     g_setup_started = platform::now();
+    g_setup_first_poll = 0.0;
     g_abort_started = 0.0;
     g_abort_last_try = 0.0;
     g_term_last_try = 0.0;
@@ -433,7 +437,9 @@ void poll_setup() {
             }
             return;
         }
-        if (!g_setup_aborted && g_setup_timeout > 0.0 && open_for >= g_setup_timeout) {
+        if (g_setup_first_poll == 0.0) g_setup_first_poll = now;
+        const double polled_for = now - g_setup_first_poll;
+        if (!g_setup_aborted && g_setup_timeout > 0.0 && polled_for >= g_setup_timeout) {
             const SceInt32 ar = sceNpTrophySetupDialogAbort();
             g_setup_aborted = true;
             g_abort_accepted = (ar >= 0);
@@ -441,11 +447,12 @@ void poll_setup() {
             g_abort_last_try = now;
             disable_after_setup();  // unlock() stops queueing right away; the dialog closes over the next frames
             RWARN("trophy",
-                  "trophy setup dialog still open after %.1f s: the system is most likely showing an error popup (e.g. "
-                  "NP-8435-0 for a TROPHY.TRP it rejects, or a signature error without the NoTrpDrm taiHEN plugin "
-                  "under *main in ur0:tai/config.txt); aborting it (sceNpTrophySetupDialogAbort = 0x%08X), trophies "
-                  "disabled for this session (RADICAL_TROPHY_SETUP_TIMEOUT sets the wait, 0 waits forever)",
-                  open_for, unsigned(ar));
+                  "trophy setup dialog still open after %.1f s of polling (%.1f s since init): the system is most "
+                  "likely showing an error popup (e.g. NP-8435-0 for a TROPHY.TRP it rejects, or a signature error "
+                  "without the NoTrpDrm taiHEN plugin under *main in ur0:tai/config.txt); aborting it "
+                  "(sceNpTrophySetupDialogAbort = 0x%08X), trophies disabled for this session "
+                  "(RADICAL_TROPHY_SETUP_TIMEOUT sets the wait, 0 waits forever)",
+                  polled_for, open_for, unsigned(ar));
         } else if (g_setup_aborted && !g_abort_accepted && now - g_abort_started < kAbortGrace &&
                    now - g_abort_last_try >= kAbortRetryInterval) {
             // Previous Abort() returned an error: retry periodically while within the grace window.
@@ -491,20 +498,21 @@ void poll_setup() {
     const SceCommonDialogStatus after = sceNpTrophySetupDialogGetStatus();
     const bool dialog_terminated = (tr >= 0 || after == SCE_COMMON_DIALOG_STATUS_NONE);
     if (dialog_terminated) g_setup_running.store(false, std::memory_order_release);
-    const double open_for = platform::now() - g_setup_started;
+    const double now = platform::now();
+    const double open_for = now - g_setup_started;
 
     if (!dialog_terminated || g_setup_aborted || gr < 0 || res.result != SCE_COMMON_DIALOG_RESULT_OK) {
         const SceInt32 err = gr < 0 ? gr : res.result;
         if (!dialog_terminated) {
             g_setup_term_pending = true;
-            g_term_last_try = platform::now();
+            g_term_last_try = now;
             RWARN("trophy",
                   "trophy setup dialog Term failed after %.1f s (term=0x%08X, status=%d); "
                   "trophies disabled, deferring cleanup with bounded retries",
                   open_for, unsigned(tr), int(after));
         } else if (g_setup_aborted) {
             RWARN("trophy", "trophy setup dialog closed %.1f s after the timeout's abort (getResult=0x%08X, "
-                  "result=0x%08X); trophies disabled", open_for - g_setup_timeout, unsigned(gr), unsigned(res.result));
+                  "result=0x%08X); trophies disabled", now - g_abort_started, unsigned(gr), unsigned(res.result));
         } else if (is_verify_error(err)) {
             RWARN("trophy",
                   "trophy setup dialog failed: 0x%08X (signature/TRP verification failed; install the NoTrpDrm taiHEN "
