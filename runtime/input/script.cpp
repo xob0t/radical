@@ -385,6 +385,7 @@ void ensure_joystick(int n) {
 }
 
 void end_script() {
+    platform_flush_messages();
     g_back_touch_pos.clear();
     release_all();
     for (int n = 1; n <= kMaxJoysticks; n++)
@@ -471,6 +472,7 @@ void apply(const Event& e) {
         case Verb::Focus:
             screen::script_focus(e.flag);
             if (!e.flag) {
+                platform_flush_messages();
                 g_back_touch_pos.clear();
                 release_all();
             }

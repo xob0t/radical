@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "assets/assets.h"
+#include "gfx/device.h"
 #include "input/devices.h"
 #include "test_env.h"
 #include "input/input.h"
@@ -904,6 +905,62 @@ int run_backtouch_script_check(const char* script_path) {
     return radical::test::g_failures ? 1 : 0;
 }
 
+// ---- Test 6b: Same-frame focus 0 / end ordering with queued Win32 keyboard messages ----
+
+int run_focus_order_script_check(const char* script_path) {
+    radical::test::set_env("RADICAL_INPUT_SCRIPT", script_path);
+    input::init();
+    expect(!input::script_failed() && input::script_active(), "focus-order script parses cleanly");
+
+    // Open the hidden D3D11 window on Windows so `down <Key>` posts real WM_KEYDOWN messages via
+    // PostMessageW (hidden_window.cpp forces RADICAL_WINDOW=hidden).
+    gfx::Device* dev = gfx::device();
+#ifdef _WIN32
+    if (dev) {
+        expect(gfx::native_window() != nullptr, "hidden Win32 window created to exercise PostMessageW ordering");
+        dev->pump_events();
+    }
+#else
+    (void)dev;
+#endif
+
+    const int kSpace = input::keycode_from_enum_name("Space");
+    const int kA = input::keycode_from_enum_name("A");
+    const int kReturn = input::keycode_from_enum_name("Return");
+    input::Touch t{};
+
+    // Frame 0: `down Space`, `backtouch 0 down 0.5 0.5`, then `focus 0` on the same frame.
+    // Queued WM_KEYDOWN(Space) must be delivered BEFORE `focus 0` calls release_all(), so Space
+    // reads Down+Up with GetKey false (never leaked as held!) and backtouch 0 reads Canceled.
+    input::begin_frame(0, 0.016f);
+    expect(!input::get_key(kSpace) && input::get_key_down(kSpace) && input::get_key_up(kSpace),
+           "same-frame down Space + focus 0: Space flushed and released (not leaked as held)");
+    expect_eq(input::back_touch_count(), 1, "same-frame backtouch + focus 0: contact latched as Canceled");
+    expect(input::get_back_touch(0, t) && t.phase == input::TouchPhase::Canceled,
+           "same-frame backtouch + focus 0: phase is Canceled");
+
+    // Frame 1: `focus 1` then `down A` -> A is held and previous canceled backtouch is cleared.
+    input::begin_frame(1, 0.016f);
+    expect(!input::get_key(kSpace), "frame 1: Space stays released");
+    expect(input::get_key(kA) && input::get_key_down(kA) && !input::get_key_up(kA),
+           "frame 1: focus 1 + down A holds A");
+    expect_eq(input::back_touch_count(), 0, "frame 1: canceled backtouch cleared");
+
+    // Frame 2: `down Return` then `end` on the same frame -> both A and queued Return are released.
+    input::begin_frame(2, 0.016f);
+    expect(!input::script_active(), "frame 2: end deactivates script");
+    expect(!input::get_key(kA) && input::get_key_up(kA), "frame 2: end releases held A");
+    expect(!input::get_key(kReturn) && input::get_key_down(kReturn) && input::get_key_up(kReturn),
+           "same-frame down Return + end: Return flushed and released (not leaked as held)");
+
+    // Frame 3: idle -> nothing remains held.
+    input::begin_frame(3, 0.016f);
+    expect(!input::get_key(kSpace) && !input::get_key(kA) && !input::get_key(kReturn),
+           "frame 3: all keys remain released after end");
+
+    return radical::test::g_failures ? 1 : 0;
+}
+
 // ---- Test 7: Malformed input scripts rejected (each checked in a pristine subprocess) ----
 
 intptr_t spawn_wait(const char* exe, const char* const* argv) {
@@ -969,6 +1026,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--check-backtouch-script") == 0) {
         return run_backtouch_script_check(argv[2]);
     }
+    if (argc == 3 && std::strcmp(argv[1], "--check-focus-order-script") == 0) {
+        return run_focus_order_script_check(argv[2]);
+    }
 
     radical::test::TempDir tmp("input_test");
     const std::vector<AxisSpec> axes = {
@@ -1023,6 +1083,19 @@ int main(int argc, char** argv) {
     expect(write_text(backtouch_script_path, backtouch_script), "wrote backtouch replay input script");
     const char* bt_argv[4] = {argv[0], "--check-backtouch-script", backtouch_script_path.c_str(), nullptr};
     expect_eq(spawn_wait(argv[0], bt_argv), intptr_t(0), "backtouch input script playback subprocess");
+
+    const std::string focus_order_script_path = (tmp.path() / "focus_order.txt").string();
+    const std::string focus_order_script =
+        "frame 0 down Space\n"
+        "frame 0 backtouch 0 down 0.5 0.5\n"
+        "frame 0 focus 0\n"
+        "frame 1 focus 1\n"
+        "frame 1 down A\n"
+        "frame 2 down Return\n"
+        "frame 2 end\n";
+    expect(write_text(focus_order_script_path, focus_order_script), "wrote focus-order replay input script");
+    const char* fo_argv[4] = {argv[0], "--check-focus-order-script", focus_order_script_path.c_str(), nullptr};
+    expect_eq(spawn_wait(argv[0], fo_argv), intptr_t(0), "same-frame focus 0 / end Win32 ordering subprocess");
 
     test_malformed_scripts(argv[0], tmp);
 
