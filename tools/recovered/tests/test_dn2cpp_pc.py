@@ -765,8 +765,15 @@ namespace Shared {
         main_cs.write_text(
             """using UnityEngine;
 namespace MainGame {
+    public class ProbeException : System.Exception {
+        public System.Action<System.Runtime.Serialization.SerializationInfo,
+                             System.Runtime.Serialization.StreamingContext> Capture() {
+            return base.GetObjectData;
+        }
+    }
     public class Entry : MonoBehaviour {
-        void Awake() {}
+        public System.Delegate Callback;
+        void Awake() { Callback = new ProbeException().Capture(); }
         void OnWidget(Shared.Widget a) {}  // this assembly's Shared.Widget, not SecondaryGame's
     }
 }
@@ -811,6 +818,10 @@ namespace Shared {
         self.assertEqual(r_run.returncode, 0, r_run.stdout + r_run.stderr)
 
         gen_text = "\n".join(f.read_text(encoding="utf-8", errors="ignore") for f in sorted(out_dir.glob("generated*.cpp")))
+        # The method's receiver can be more specific than its type as a regular argument.
+        receiver = re.search(r"\bException_GetObjectData_m\d+\(reinterpret_cast<([^>]+)>\(_self\)", gen_text)
+        self.assertIsNotNone(receiver, "no invoker for the receiver probe")
+        self.assertEqual(receiver.group(1), "t_System_Exception*")
         # Every Unity callback, UI callback, interface callback, SMB, Playable, RuntimeInit, and preserve-list method
         # must have an emitted typed invoker (non-nullptr fnPtr) in generated C++ even with --no-root-all!
         for must_emit in (
