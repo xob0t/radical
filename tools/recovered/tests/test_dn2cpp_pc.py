@@ -284,6 +284,8 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
 
         cmake_cfg = next(c for c in seen_cmds if c[0] == "cmake" and "-S" in c)
         self.assertIn("-DCMAKE_POSITION_INDEPENDENT_CODE=ON", cmake_cfg)
+        self.assertIn("-DDN2CPP_USE_ZLIB=ON", cmake_cfg)
+        self.assertIn("dn2cpp_zlib", next(c for c in seen_cmds if "--build" in c))
         self.assertTrue(any("dn2cpp-rt-linux-x64" in x for x in cmake_cfg))
 
         cc_cmds = [c for c in seen_cmds if "-c" in c]
@@ -296,6 +298,8 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
 
         link_cmd = next(c for c in seen_cmds if "-shared" in c)
         self.assertIn("-Wl,-z,defs", link_cmd)
+        libraries = [Path(arg).name for arg in link_cmd if arg.endswith(".a")]
+        self.assertLess(libraries.index("libdn2cpp_runtime.a"), libraries.index("libdn2cpp_zlib.a"))
         self.assertIn("-Wl,--wrap=_Z27dn2cpp_pinvoke_set_resolverPKcP12Dn2CppObjectPFlS2_P12Dn2CppStringS0_iiE", link_cmd)
         self.assertIn("-Wl,--wrap=SystemNative_GetCryptographicallySecureRandomBytes", link_cmd)
         self.assertIn("-ldl", link_cmd)
