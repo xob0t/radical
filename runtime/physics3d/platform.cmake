@@ -1,0 +1,64 @@
+# Generate platform adaptations only in this build. Never edit shared or user-supplied sources.
+function(px_adapt lib rel)
+  file(READ "${physx_sdk_SOURCE_DIR}/${rel}" code)
+  set(i 2)
+  while(i LESS ARGC)
+    math(EXPR next "${i}+1")
+    string(REPLACE "${ARGV${i}}" "${ARGV${next}}" result "${code}")
+    if(result STREQUAL code)
+      message(FATAL_ERROR "PhysX: missing pattern '${ARGV${i}}' in ${rel}")
+    endif()
+    set(code "${result}")
+    math(EXPR i "${i}+2")
+  endwhile()
+  set(out "${CMAKE_CURRENT_BINARY_DIR}/${rel}")
+  file(CONFIGURE OUTPUT "${out}" CONTENT "@code@" @ONLY)
+  if(lib)
+    get_target_property(src ${lib} SOURCES)
+    list(REMOVE_ITEM src "${physx_sdk_SOURCE_DIR}/${rel}")
+    set_property(TARGET ${lib} PROPERTY SOURCES "${src};${out}")
+  endif()
+endfunction()
+
+include_directories(BEFORE "${CMAKE_CURRENT_BINARY_DIR}/pxshared/include")
+if(MINGW)
+  # Use upstream's GCC SSE2 implementation. MSVC exposes __m128 lanes as named fields.
+  set(foundation physx/source/foundation/include)
+  file(COPY "${physx_sdk_SOURCE_DIR}/${foundation}/" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/${foundation}"
+       PATTERN "PsAoS.h" EXCLUDE PATTERN "PsInlineAoS.h" EXCLUDE PATTERN "PsUnixSse2AoS.h" EXCLUDE
+       PATTERN "PsUnixTrigConstants.h" EXCLUDE PATTERN "PsWindowsInclude.h" EXCLUDE)
+  px_adapt("" ${foundation}/unix/sse2/PsUnixSse2AoS.h "#if PX_EMSCRIPTEN" "#if PX_EMSCRIPTEN || defined(__MINGW32__)")
+  # COFF needs selectany for the shared vector constants. GCC's ELF weak aliases collide at link time.
+  px_adapt("" ${foundation}/unix/PsUnixTrigConstants.h "#if PX_UWP" "#if PX_UWP || defined(__MINGW32__)")
+  px_adapt("" ${foundation}/windows/PsWindowsInclude.h
+    "#define _WIN32_WINNT 0x0501" "#ifndef _WIN32_WINNT\n#define _WIN32_WINNT 0x0501\n#endif"
+    "#define NOMINMAX" "#ifndef NOMINMAX\n#define NOMINMAX\n#endif")
+  include_directories(BEFORE "${CMAKE_CURRENT_BINARY_DIR}/${foundation}")
+  foreach(header PsAoS PsInlineAoS)
+    px_adapt("" ${foundation}/${header}.h "#if PX_WINDOWS" "#if 0" "#elif(PX_UNIX_FAMILY" "#elif(PX_GCC_FAMILY || PX_UNIX_FAMILY")
+  endforeach()
+  px_adapt("" pxshared/include/foundation/PxPreprocessor.h
+    "#if PX_MICROSOFT_FAMILY\n#define PX_ALIGN" "#if PX_VC\n#define PX_ALIGN"
+    "#if PX_MICROSOFT_FAMILY\n#define PX_NOALIAS" "#if PX_VC\n#define PX_NOALIAS"
+    "#elif PX_LINUX // Workaround" "#elif PX_LINUX || PX_GCC // Workaround")
+  px_adapt(PhysXFoundation physx/source/foundation/src/windows/PsWindowsThread.cpp
+    "__try" "#if PX_VC\n\t\t__try"
+    "// this runs if not attached to a debugger (thus not really naming the thread)\n\t\t}"
+    "\n\t\t}\n#endif")
+elseif(VITA)
+  # Use the Unix implementation with VitaSDK's pthreads and newlib. There are no worker
+  # threads, Linux affinity syscalls, priority inheritance or GNU FP trap controls.
+  px_adapt("" pxshared/include/foundation/PxPreprocessor.h
+    "#elif defined(__linux__)" "#elif defined(__arm__) || defined(__linux__)")
+  set(unix physx/source/foundation/src/unix)
+  px_adapt(PhysXFoundation ${unix}/PsUnixFPU.cpp
+    "fedisableexcept(FE_ALL_EXCEPT);" ""
+    "feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);" "")
+  px_adapt(PhysXFoundation ${unix}/PsUnixMutex.cpp
+    "pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);" "")
+  px_adapt(PhysXFoundation ${unix}/PsUnixThread.cpp
+    "#include <bits/local_lim.h>" ""
+    "#if !PX_PS4\n#include <sys/syscall.h>" "#if 0"
+    "syscall(__NR_gettid)" "int(uintptr_t(pthread_self()))"
+    "#elif !PX_APPLE_FAMILY // Apple" "#elif 0 // Apple")
+endif()
