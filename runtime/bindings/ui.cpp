@@ -243,6 +243,11 @@ RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera_Injected(System.IntPtr,System
     }
 }
 
+RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)", void, canvas_set_world_camera_direct,
+              (Il2CppObject* self, Il2CppObject* camera)) {
+    canvas_set_world_camera(managed::cached_ptr(self), managed::cached_ptr(camera));
+}
+
 RADICAL_ICALL("UnityEngine.Canvas::get_updateRectTransformForStandalone_Injected(System.IntPtr)", int32_t,
               canvas_get_update_rt_standalone, (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);

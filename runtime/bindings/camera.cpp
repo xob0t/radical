@@ -336,6 +336,26 @@ RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,Syst
     }
 }
 
+RADICAL_ICALL("UnityEngine.Camera::get_fieldOfView()", float, camera_get_fov_direct, (Il2CppObject* self)) {
+    return camera_get_fov(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView(System.Single)", void, camera_set_fov_direct,
+              (Il2CppObject* self, float value)) {
+    camera_set_fov(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_targetTexture()", Il2CppObject*, camera_get_target_texture_direct,
+              (Il2CppObject* self)) {
+    auto* c = object_cast<Camera>(managed::cached_ptr(self));
+    return managed::wrapper_of(c ? c->target_texture : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_targetTexture(UnityEngine.RenderTexture)", void, camera_set_target_texture_direct,
+              (Il2CppObject* self, Il2CppObject* texture)) {
+    camera_set_target_texture(managed::cached_ptr(self), managed::cached_ptr(texture));
+}
+
 // Camera.Render: the camera draws now, into its targetTexture (the screen when none), enabled or not, as Unity's does.
 // Its scripts' OnPreRender / OnPostRender and image effects aren't run for it.
 RADICAL_ICALL("UnityEngine.Camera::Render_Injected(System.IntPtr)", void, camera_render, (intptr_t self)) {
@@ -449,4 +469,9 @@ RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(System.IntPtr,Uni
     float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     if (len > 0) d = {d.x / len, d.y / len, d.z / len};
     *ret = {a, d};
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
+              void, camera_viewport_point_to_ray_direct, (Il2CppObject* self, const Vector2* pos, int32_t eye, Ray* ret)) {
+    camera_viewport_point_to_ray(managed::cached_ptr(self), pos, eye, ret);
 }
