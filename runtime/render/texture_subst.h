@@ -82,6 +82,7 @@ private:
 enum class Load {
     NotListed,  // no pack, or the pack doesn't list it: read the asset's own data
     Loaded,     // the texture holds the stored texels
+    NoMemory,   // temporary decode storage unavailable, retry on a later frame
     Failed,     // listed, but refused: readable (and not approved), not the asset the pack was made from, or bytes that
                 // fail their checks
 };

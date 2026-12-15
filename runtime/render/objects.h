@@ -97,9 +97,22 @@ public:
     // The device's memory image of the stored texels, staged ahead of the upload (texture_subst.h): `pixels` are then
     // empty, and upload_stored copies it in whole (gfx::Device::upload_device_image).
     std::unique_ptr<gfx::DeviceImage> staged_image;
+    // Large LZ4 outputs for direct upload can live outside the Vita C heap. Unlike a
+    // staged device image these are linear mip levels, in the same layout as pixels.
+    struct DecodedTexels {
+        uint8_t* data = nullptr;
+        size_t size = 0;
+        int block = -1;
+        explicit DecodedTexels(size_t bytes);
+        ~DecodedTexels();
+        DecodedTexels(const DecodedTexels&) = delete;
+        DecodedTexels& operator=(const DecodedTexels&) = delete;
+    };
+    std::unique_ptr<DecodedTexels> decoded_texels;
     void clear_stored() {
         stored_width = stored_height = stored_mips = 0;
         staged_image.reset();
+        decoded_texels.reset();
     }
     enum class UploadOrigin : uint8_t { Game = 0, ScenePrewarm = 1, TilemapPrewarm = 2 };
     UploadOrigin upload_origin = UploadOrigin::Game;

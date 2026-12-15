@@ -14,6 +14,9 @@
 #include <unordered_map>
 
 #include <lz4.h>
+#ifdef __vita__
+#include <psp2/kernel/sysmem.h>
+#endif
 
 #include "core/env_switch.h"
 #include "core/log.h"
@@ -27,6 +30,44 @@
 #include "serialize/pooled_fs.h"
 #include "serialize/prefetch.h"
 #include "core/mutex.h"
+
+namespace radical::render {
+
+Texture2D::DecodedTexels::DecodedTexels(size_t bytes) : size(bytes) {
+#ifdef __vita__
+    // Scene changes leave holes in newlib's fixed arena. A multi-MiB decode needs
+    // one contiguous allocation even when most of the arena is free. Use a cached
+    // user block, retaining the same GC and LPDDR reserve as GxmStagedImage.
+    const size_t aligned = (bytes + 4095) & ~size_t(4095);
+    SceKernelFreeMemorySizeInfo fm{};
+    fm.size = sizeof fm;
+    if (sceKernelGetFreeMemorySize(&fm) >= 0 && int64_t(int32_t(fm.size_user)) >= int64_t(aligned) + (48 << 20)) {
+        block = sceKernelAllocMemBlock("radical_tex_decode", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, aligned, nullptr);
+        if (block >= 0) {
+            void* base = nullptr;
+            if (sceKernelGetMemBlockBase(block, &base) >= 0 && base) {
+                data = static_cast<uint8_t*>(base);
+                return;
+            }
+            sceKernelFreeMemBlock(block);
+            block = -1;
+        }
+    }
+#endif
+    data = static_cast<uint8_t*>(std::malloc(bytes));
+}
+
+Texture2D::DecodedTexels::~DecodedTexels() {
+#ifdef __vita__
+    if (block >= 0) {
+        sceKernelFreeMemBlock(block);
+        return;
+    }
+#endif
+    std::free(data);
+}
+
+}  // namespace radical::render
 
 namespace radical::render::texture_subst {
 
@@ -493,6 +534,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         g->stored_bytes += t.stored_size;
         g->texel_bytes += t.texel_bytes;
         std::vector<uint8_t>().swap(tex.pixels);
+        tex.decoded_texels.reset();
         tex.staged_image = std::move(image);
         tex.pixel_format = device_format(t.format);
         tex.pixels_have_mips = true;
@@ -507,9 +549,10 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     }
     std::string why;
     bool did_io = false;
-    if (!checked &&
-        read_stored_bytes(*g, t.container, t.offset, t.stored_size, stored, why, did_io) !=
-            texture_pack::ReadResult::Ok) {
+    const auto read = checked ? texture_pack::ReadResult::Ok
+                              : read_stored_bytes(*g, t.container, t.offset, t.stored_size, stored, why, did_io);
+    if (read == texture_pack::ReadResult::NoMemory) return Load::NoMemory;
+    if (read != texture_pack::ReadResult::Ok) {
         RERROR("texture-subst", "%s: stored bytes can't be read (%s)", t.asset_name.c_str(), why.c_str());
         g->failed++;
         return Load::Failed;
@@ -529,12 +572,22 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
         return Load::Failed;
     }
     std::vector<uint8_t> texels;
+    std::unique_ptr<Texture2D::DecodedTexels> decoded;
     if (kind == State::Kind::Texels) {
         texels = std::move(stored);  // decoded ahead (stage_stored)
     } else if (t.codec == kCodecLz4) {
-        texels.resize(size_t(t.texel_bytes));
-        const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()), reinterpret_cast<char*>(texels.data()),
-                                          int(stored.size()), int(texels.size()));
+        const gfx::TextureDesc desc{t.stored_width, t.stored_height, t.mips, device_format(t.format)};
+        gfx::Device* dev = device();
+        if (t.texel_bytes >= kStageMinBytes && dev && std::max(desc.width, desc.height) <= dev->max_texture_side() &&
+            dev->texture_supported(desc)) {
+            decoded = std::make_unique<Texture2D::DecodedTexels>(size_t(t.texel_bytes));
+            if (!decoded->data) return Load::NoMemory;
+        } else {
+            texels.resize(size_t(t.texel_bytes));
+        }
+        uint8_t* dst = decoded ? decoded->data : texels.data();
+        const int n = LZ4_decompress_safe(reinterpret_cast<const char*>(stored.data()), reinterpret_cast<char*>(dst),
+                                          int(stored.size()), int(t.texel_bytes));
         if (n < 0 || uint64_t(n) != t.texel_bytes) {
             RERROR("texture-subst", "%s: LZ4 block decodes to %d bytes, not %llu", t.asset_name.c_str(), n,
                    (unsigned long long)t.texel_bytes);
@@ -594,6 +647,7 @@ static Load load_stored(Texture2D& tex, long i, const Texture& t) {
     g->hash_ms += (t2 - t1) * 1000;
     g->decode_ms += (t3 - t2) * 1000;
     tex.pixels = std::move(texels);
+    tex.decoded_texels = std::move(decoded);
     tex.pixel_format = f;
     tex.pixels_have_mips = true;
     tex.pixels_level = 0;

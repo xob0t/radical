@@ -235,6 +235,7 @@ void Texture2D::on_retire() {
     tex.reset();
     last_used_frame = 0;
     cold_evicted = false;
+    clear_stored();
     std::vector<uint8_t>().swap(pixels);
 }
 
@@ -406,8 +407,12 @@ void Texture2D::load_source() {
     // A port's substitution pack lists it: its stored texels (render/texture_subst.h). One it lists but can't serve
     // falls through to the asset's own data. The hasher checks its own texels in fixed-size chunks on unbound data.
     auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-    if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded)
+    const auto result = texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own);
+    if (result == texture_subst::Load::Loaded) return;
+    if (result == texture_subst::Load::NoMemory) {
+        source_loaded = false;
         return;
+    }
     load_source_pixels(db, t);
 }
 
@@ -441,6 +446,10 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
     serialize::ObjectHandle h = db.find(source.file, source.path_id);
     const auto cached = bound_header.generation && h && h.class_id() == int32_t(ClassID::Texture2D)
                             ? texture_subst::load_bound_header(*this) : texture_subst::Load::NotListed;
+    if (cached == texture_subst::Load::NoMemory) {
+        upload_failed_frame = player::state.frame_count;
+        return true;
+    }
     if (cached == texture_subst::Load::Loaded) {
         source_loaded = true;
         dirty = true;
@@ -454,8 +463,14 @@ bool Texture2D::stream_upload(gfx::Device* dev, bool fast_memory_only, bool no_r
         return true;
     }
     auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-    if (cached == texture_subst::Load::NotListed &&
-        texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) == texture_subst::Load::Loaded) {
+    const auto result = cached == texture_subst::Load::NotListed
+                            ? texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own)
+                            : cached;
+    if (result == texture_subst::Load::NoMemory) {
+        upload_failed_frame = player::state.frame_count;
+        return true;
+    }
+    if (result == texture_subst::Load::Loaded) {
         source_loaded = true;
         dirty = true;
         return false;  // caller uploads the substituted texels through upload_stored(dev)
@@ -615,9 +630,9 @@ bool Texture2D::is_readable() {
         if (db.load(h, t) && texture_subst::approved_readable(source.file->name(), source.path_id, t)) {
             source_loaded = true;
             auto hash_own = [&](uint8_t out_sha256[32]) { return hash_texture_source(db, source.file, t, out_sha256); };
-            if (texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own) !=
-                texture_subst::Load::Loaded)
-                load_source_pixels(db, t);
+            const auto result = texture_subst::load(*this, source.file->name(), source.path_id, t, hash_own);
+            if (result == texture_subst::Load::NoMemory) source_loaded = false;
+            else if (result != texture_subst::Load::Loaded) load_source_pixels(db, t);
         }
     }
     return readable;
@@ -774,7 +789,7 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     // texture now, a use in a later frame tries again.
     gfx::Device* dev = device();
     if (!dev || (!optional_prewarm && upload_failed_frame == player::state.frame_count)) return tex.get();
-    if (staged_image) return upload_stored(dev, fast_memory_only, no_reclaim);
+    if (staged_image || decoded_texels) return upload_stored(dev, fast_memory_only, no_reclaim);
     if (pixels.empty()) {
         dirty = false;  // nothing to upload
         return tex.get();
@@ -929,6 +944,11 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     d.height = side(stored_height, level);
     d.format = pixel_format;
     d.mips = std::max(1, stored_mips - level);
+    if (decoded_texels && !dev->texture_supported(d)) {
+        clear_stored();
+        source_loaded = false;
+        return nullptr;
+    }
     if (!dev->texture_supported(d) && bc::decodable(d.format)) {
         // A block size the device can't take (D3D11: sides that aren't multiples of 4): decoded to RGBA8 once.
         std::vector<uint8_t> rgba, level_rgba;
@@ -980,14 +1000,17 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
         return nullptr;
     }
     dirty = false;
+    const uint8_t* data = decoded_texels ? decoded_texels->data : pixels.data();
+    const size_t size = decoded_texels ? decoded_texels->size : pixels.size();
     for (int m = 0; m < d.mips; m++) {
         const size_t n = gfx::image_size(d.format, side(d.width, m), side(d.height, m));
-        if (pos + n > pixels.size()) break;
-        dev->update_texture(tex.get(), m, pixels.data() + pos);
+        if (pos + n > size) break;
+        dev->update_texture(tex.get(), m, data + pos);
         pos += n;
     }
     // Nothing on the CPU reads these texels: they aren't the asset's pixels, and a substituted texture isn't readable
     // (a readable asset is substituted only when its port approved it, and is then created not readable).
+    decoded_texels.reset();
     std::vector<uint8_t>().swap(pixels);
     log_if_spilled("Texture2D(subst)", name, dev, tex.get(), true, readable, upload_origin);
     return tex.get();

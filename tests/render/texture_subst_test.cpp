@@ -14,6 +14,7 @@
 #include "gfx/device.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/texture_pack_file.h"
 #include "render/texture_subst.h"
 #include "render/texture_subst_manifest.h"
 #include "serialize/asset_db.h"
@@ -58,6 +59,12 @@ const std::vector<uint8_t> kOwn = {1, 2, 3, 4, 5, 6, 7, 8};  // the asset's own 
 std::string write_pack(const fs::path& dir) {
     fs::create_directories(dir);
     std::vector<uint8_t> container(2 * 2 * 4 + 4 * 2 * 4 + 2 * 2 * 4, 0x40);
+    // An LZ4 run of 0x40 (one literal, a distance-one match and five trailing literals).
+    const size_t start = container.size();
+    container.insert(container.end(), {0x1f, 0x40, 1, 0});
+    constexpr size_t extra = 256 * 256 * 4 - 1 - 19 - 5;
+    container.insert(container.end(), extra / 255, 255);
+    container.insert(container.end(), {uint8_t(extra % 255), 0x50, 0x40, 0x40, 0x40, 0x40, 0x40});
     uint8_t own[32];
     sha256(kOwn.data(), kOwn.size(), own);
     struct T {
@@ -69,7 +76,8 @@ std::string write_pack(const fs::path& dir) {
     };
     const T ts[] = {{1, "a", 2, 2, 0, 16, texture_subst::kStream, 0},
                     {2, kLongName, 4, 2, 16, 32, texture_subst::kStream, 0},
-                    {4, "r", 2, 2, 48, 16, texture_subst::kInline, texture_subst::kApprovedReadable}};
+                    {4, "r", 2, 2, 48, 16, texture_subst::kInline, texture_subst::kApprovedReadable},
+                    {5, "lz4", 256, 256, start, container.size() - start, texture_subst::kStream, 0}};
     W w;
     w.raw(reinterpret_cast<const uint8_t*>("RTXS"), 4);
     w.le(1, 4);
@@ -77,7 +85,7 @@ std::string write_pack(const fs::path& dir) {
     w.str("test build");
     w.le(1, 4);
     w.le(2, 4);
-    w.le(3, 4);
+    w.le(4, 4);
     w.str("textures.bin");
     w.le(container.size(), 8);
     w.str("sharedassets0.assets");
@@ -100,7 +108,7 @@ std::string write_pack(const fs::path& dir) {
         w.le(kOwn.size(), 8);
         w.raw(own, 32);
         w.le(texture_subst::kRGBA8, 1);
-        w.le(texture_subst::kCodecNone, 1);
+        w.le(t.id == 5 ? texture_subst::kCodecLz4 : texture_subst::kCodecNone, 1);
         w.le(1, 1);
         w.le(0, 1);
         w.le(t.sw, 2);
@@ -422,6 +430,26 @@ int main() {
     expect(load(1, asset(1, "a"), kOwn, &reads, &sw) == Load::Loaded && reads == 1 && sw == 2,
            "unbound: the asset's own texels are checked, and match");
     expect(texture_subst::stored_hashes_for_test() == 1, "unbound: stored-byte SHA-256 was checked on load");
+    {
+        MockPalettedDevice dev;
+        render::set_device_for_test(&dev);
+        Texture2D tex;
+        auto decode = [&] {
+            return texture_subst::load(tex, "sharedassets0.assets", 5, asset(5, "lz4"), [](uint8_t digest[32]) {
+                sha256(kOwn.data(), kOwn.size(), digest);
+                return true;
+            });
+        };
+        texture_pack::inject_read_alloc_failures(1);
+        expect(decode() == Load::NoMemory && !tex.decoded_texels, "temporary allocation failure is retryable");
+        expect(decode() == Load::Loaded && tex.decoded_texels && tex.pixels.empty(), "large LZ4 decode uses scratch");
+        expect(tex.gpu() && dev.uploaded.size() == 1 && dev.uploaded[0] == std::vector<uint8_t>(256 * 256 * 4, 0x40)
+                   && !tex.decoded_texels, "direct upload consumes and releases the decoded texels");
+        expect(decode() == Load::Loaded && tex.decoded_texels, "decode again before reset");
+        tex.reinitialize(2, 2, false, 0);
+        expect(!tex.decoded_texels, "reset releases a pending decode");
+        render::set_device_for_test(nullptr);
+    }
     // Unbound with RADICAL_TEXTURE_SUBST_VERIFY=0 skips stored-byte SHA-256 while still verifying source texels.
     {
         radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "0");
@@ -505,19 +533,14 @@ int main() {
 
         // Corrupt 1 byte in textures.bin for entry 1 (offset 0).
         const fs::path bin_path = data / "radical-textures" / "textures.bin";
-        std::vector<uint8_t> orig_bin(64, 0x40);
-        std::vector<uint8_t> bad_bin = orig_bin;
-        bad_bin[0] ^= 0xFF;
-        std::ofstream(bin_path, std::ios::binary)
-            .write(reinterpret_cast<const char*>(bad_bin.data()), std::streamsize(bad_bin.size()));
+        std::fstream(bin_path, std::ios::binary | std::ios::in | std::ios::out).put(char(0x40 ^ 0xff));
         expect(texture_subst::open_for_data(data.generic_string(), ""), "corrupted bound pack opens (size unchanged)");
         expect(load(1, asset(1, "a"), {}) == Load::Failed,
                "bound + VERIFY=1 rejects corrupted stored bytes");
         texture_subst::close();
 
         // Restore textures.bin and reset env var.
-        std::ofstream(bin_path, std::ios::binary)
-            .write(reinterpret_cast<const char*>(orig_bin.data()), std::streamsize(orig_bin.size()));
+        std::fstream(bin_path, std::ios::binary | std::ios::in | std::ios::out).put(char(0x40));
         radical::test::set_env("RADICAL_TEXTURE_SUBST_VERIFY", "");
         expect(texture_subst::open_for_data(data.generic_string(), ""), "restored bound pack opens");
     }
