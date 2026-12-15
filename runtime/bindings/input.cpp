@@ -1,6 +1,7 @@
 // UnityEngine.Input (InputLegacyModule): the icalls this binary has, over runtime/input.
 //
-// Unity 6 passes names two ways: `_Injected(ManagedSpanWrapper&)` with UTF-16 strings, and
+// Unity 2020 passes managed strings directly. Unity 6 passes names two ways:
+// `_Injected(ManagedSpanWrapper&)` with UTF-16 strings, and
 // `__Unmanaged(byte*, int)` with UTF-8 bytes. Unity throws ArgumentException for an unknown key
 // or axis name; here it is logged once per name and reads as not pressed / 0.
 #include <cstdlib>
@@ -159,7 +160,20 @@ RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyUpString_Injected(
     return key_by_name(span_to_view(name, buf, spill), 2);
 }
 
+RADICAL_ICALL("UnityEngine.Input::get_inputString()", Il2CppString*, input_get_string_direct, ()) {
+    const auto& text = input::input_string();
+    return il2cpp::il2cpp_string_new_utf16(reinterpret_cast<const Il2CppChar*>(text.data()), int32_t(text.size()));
+}
+
 // --- axes and buttons ----------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Input::GetAxis(System.String)", float, input_get_axis_direct, (Il2CppString* name)) {
+    return axis(managed::to_utf8(name), false);
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetAxisRaw(System.String)", float, input_get_axis_raw_direct, (Il2CppString* name)) {
+    return axis(managed::to_utf8(name), true);
+}
 
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetAxis__Unmanaged(System.Byte*,System.Int32)", float,
               input_get_axis_u8, (const uint8_t* name, int32_t len)) {
