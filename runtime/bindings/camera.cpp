@@ -353,6 +353,48 @@ RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView(System.Single)", void, camera
     camera_set_fov(managed::cached_ptr(self), value);
 }
 
+RADICAL_ICALL("UnityEngine.Camera::get_aspect()", float, camera_get_aspect_direct, (Il2CppObject* self)) {
+    return camera_get_aspect(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_aspect(System.Single)", void, camera_set_aspect_direct,
+              (Il2CppObject* self, float value)) {
+    camera_set_aspect(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::ResetAspect()", void, camera_reset_aspect_direct, (Il2CppObject* self)) {
+    camera_reset_aspect(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_nearClipPlane()", float, camera_get_near_direct, (Il2CppObject* self)) {
+    return camera_get_near(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_nearClipPlane(System.Single)", void, camera_set_near_direct,
+              (Il2CppObject* self, float value)) {
+    camera_set_near(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_farClipPlane()", float, camera_get_far_direct, (Il2CppObject* self)) {
+    return camera_get_far(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_farClipPlane(System.Single)", void, camera_set_far_direct,
+              (Il2CppObject* self, float value)) {
+    camera_set_far(managed::cached_ptr(self), value);
+}
+
+// Older Unity also uses the _Injected suffix for struct byrefs, with a managed instance receiver.
+RADICAL_ICALL("UnityEngine.Camera::get_backgroundColor_Injected(UnityEngine.Color&)", void,
+              camera_get_bg_color_direct, (Il2CppObject* self, Color* ret)) {
+    camera_get_bg_color(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_backgroundColor_Injected(UnityEngine.Color&)", void,
+              camera_set_bg_color_direct, (Il2CppObject* self, const Color* value)) {
+    camera_set_bg_color(managed::cached_ptr(self), value);
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_targetTexture()", Il2CppObject*, camera_get_target_texture_direct,
               (Il2CppObject* self)) {
     auto* c = object_cast<Camera>(managed::cached_ptr(self));
@@ -448,6 +490,11 @@ RADICAL_ICALL("UnityEngine.Camera::WorldToScreenPoint_Injected(System.IntPtr,Uni
               void, camera_world_to_screen, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
     Camera* c = object_cast<Camera>(self);
     *ret = c ? render::camera_viewport_to_screen(c, render::camera_world_to_viewport(c, *pos)) : *pos;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::WorldToScreenPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+              void, camera_world_to_screen_direct, (Il2CppObject* self, const Vector3* pos, int32_t eye, Vector3* ret)) {
+    camera_world_to_screen(managed::cached_ptr(self), pos, eye, ret);
 }
 
 RADICAL_ICALL("UnityEngine.Camera::WorldToViewportPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",

@@ -25,6 +25,10 @@ RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVersion_Injected(UnityEn
     managed::set_out_string(ret, gfx::caps().device_version);
 }
 
+RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceVersion()", Il2CppString*, system_info_get_gpu_version_direct, ()) {
+    return il2cpp::il2cpp_string_new(gfx::caps().device_version);
+}
+
 RADICAL_ICALL("UnityEngine.SystemInfo::GetGraphicsDeviceType()", int32_t, system_info_device_type, ()) {
     return gfx::caps().device_type;
 }
