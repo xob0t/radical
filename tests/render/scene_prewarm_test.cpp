@@ -382,6 +382,7 @@ int main() {
     auto* sr_s5_big = new SpriteRenderer();
     go_s5_big->add_component(sr_s5_big, false);
     Texture2D* tex_s5_big = make_tex(512, 512, "cheap_big");  // 1 MiB RGBA -> 2 MiB conservative decode cost
+    tex_s5_big->source_loaded = false;  // stand in for a serialized texture awaiting its first read
     sr_s5_big->sprite = make_sprite(tex_s5_big);
     GameObject* go_s5_small = make_go(5, "CHeapSmall");
     auto* sr_s5_small = new SpriteRenderer();
@@ -396,6 +397,11 @@ int main() {
     const ScenePrewarmStats s5_low = prewarm_scene_textures(5);
     expect(s5_low.textures_uploaded == 0 && tex_s5_big->tex == nullptr,
            "C-heap below 24 MiB reserve stops optional prewarm uploads");
+    expect(tex_s5_big->prewarm_deferred_for(5) && !tex_s5_big->prewarm_deferred_for(6),
+           "deferred upload keeps read-ahead for its scene only");
+    expect(!tex_s5_small->prewarm_deferred_for(5), "resident texture does not queue a second read");
+    tex_s5_big->revoke_prewarm_eviction();
+    expect(!tex_s5_big->prewarm_deferred_for(5), "a script write cancels deferred read-ahead");
     set_prewarm_c_heap_probe_for_test(nullptr);
 
     // 7. Clip PPtr safety: unresolved clip PPtrs never mutate ClipData::pptr_resolved, and non-Sprite/Texture2D

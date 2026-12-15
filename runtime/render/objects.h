@@ -105,6 +105,12 @@ public:
     UploadOrigin upload_origin = UploadOrigin::Game;
     bool prewarm_from_inactive = false;
     bool cold_evicted = false;  // set by cold-LRU CDRAM reclaim; cleared on next successful upload
+    // A load-phase texture can miss the upload budget even on the recorded route.
+    // Keep its read-ahead eligible for that scene only, without granting eviction rights.
+    int32_t deferred_prewarm_scene = 0;
+    bool prewarm_deferred_for(int32_t scene) const {
+        return scene != 0 && deferred_prewarm_scene == scene && !source_loaded && !tex && pack_source < 0;
+    }
     int32_t prewarm_scene_handle = 0;
     // 1-based render frame (render::frame_number() + 1) when gpu() last returned a resident GPU
     // texture for sampling; 0 means never drawn since creation or last eviction.
@@ -118,6 +124,7 @@ public:
         upload_origin = UploadOrigin::Game;
         prewarm_from_inactive = false;
         prewarm_scene_handle = 0;
+        deferred_prewarm_scene = 0;
         if (content_mutated) {
             source = {};
             bound_header = {};
