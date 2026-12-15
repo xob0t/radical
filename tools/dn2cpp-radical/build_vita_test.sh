@@ -53,6 +53,7 @@ sync_dir() {
 
 sync_dir "$DN2CPP_U/runtime/core" "$REMOTE/dn2cpp/runtime/core"
 sync_dir "$DN2CPP_U/third_party/bdwgc-upstream" "$REMOTE/dn2cpp/third_party/bdwgc-upstream"
+sync_dir "$DN2CPP_U/third_party/zlib" "$REMOTE/dn2cpp/third_party/zlib"
 sync_dir "$ROOT/runtime/dn2cpp" "$REMOTE/src/runtime_dn2cpp"  # with its gc/ platform layer
 sync_dir "$ROOT/runtime/core" "$REMOTE/src/core"  # CondVar, Mutex and their shared headers
 sync_dir "$ROOT/tests/dn2cpp/vita_host" "$REMOTE/src/vita_host"

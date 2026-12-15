@@ -121,6 +121,7 @@ echo "building $TITLE_ID on $HOST (clean-room dn2cpp backend)"
 sync_radical_src "$BASE/src"
 sync_dir "$DN2CPP_U/runtime/core" "$BASE/dn2cpp/runtime/core"
 sync_dir "$DN2CPP_U/third_party/bdwgc-upstream" "$BASE/dn2cpp/third_party/bdwgc-upstream"
+sync_dir "$DN2CPP_U/third_party/zlib" "$BASE/dn2cpp/third_party/zlib"
 sync_dir "$CPP_U" "$BASE/pkg/cpp"
 scp -q "$CFG_U" "$HOST:$BASE/pkg/radical-game.txt"
 
