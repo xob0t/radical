@@ -141,9 +141,10 @@ bool Sprite::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Bu
         release_gpu_geometry();
     }
     if (gpu_geo_.attempted) return false;
-    const size_t vcount = positions.size();
-    const size_t icount = indices.size();
-    if (vcount == 0 || icount == 0 || uvs.size() < vcount) return false;
+    const MeshView dm = draw_mesh();
+    const size_t vcount = dm.vertex_count;
+    const size_t icount = dm.index_count;
+    if (vcount == 0 || icount == 0 || (!simplified_quad && uvs.size() < vcount)) return false;
 
     gpu_geo_.dev = dev;
     gpu_geo_.attempted = true;
@@ -157,15 +158,15 @@ bool Sprite::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Bu
         dst = heap_v.data();
     }
     for (size_t i = 0; i < vcount; ++i) {
-        dst[i].pos = positions[i];
-        dst[i].uv = uvs[i];
+        dst[i].pos = dm.positions[i];
+        dst[i].uv = dm.uvs[i];
     }
 
     const size_t vb_bytes = vcount * sizeof(SpritePosUv);
     const size_t ib_bytes = icount * sizeof(uint16_t);
     geometry::Span vb_span, ib_span;
     if (!geometry::alloc(gfx::BufferKind::Vertex, dst, vb_bytes, vb_span)) return false;
-    if (!geometry::alloc(gfx::BufferKind::Index, indices.data(), ib_bytes, ib_span)) {
+    if (!geometry::alloc(gfx::BufferKind::Index, dm.indices, ib_bytes, ib_span)) {
         geometry::release(gfx::BufferKind::Vertex, vb_span, vb_bytes);
         return false;
     }
@@ -182,6 +183,7 @@ bool Sprite::ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Bu
 
 void Sprite::on_retire() {
     release_gpu_geometry();
+    simplified_quad.reset();
     forget_sprite_in_renderers(this);
     std::vector<Vector3>().swap(positions);
     std::vector<Vector2>().swap(uvs);
@@ -230,6 +232,7 @@ std::atomic<uint64_t> g_sprite_bounds_epoch{1};
 
 void Sprite::build_fallback_quad() {
     release_gpu_geometry();
+    simplified_quad.reset();
     positions.clear();
     uvs.clear();
     indices.clear();
@@ -263,12 +266,31 @@ void Sprite::build_fallback_quad() {
     recompute_bounds();
 }
 
+uint32_t Sprite::parse_rect_mesh_over(const char* v) {
+    if (!v || v[0] < '0' || v[0] > '9') return 0u;
+    uint32_t acc = 0;
+    for (const char* p = v; *p; ++p) {
+        if (*p < '0' || *p > '9') return 0u;
+        acc = acc * 10u + uint32_t(*p - '0');
+        if (acc > 65536u) return 0u;
+    }
+    return acc >= 4u ? acc : 0u;
+}
+
 bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
-    if (max_verts < 4u || positions.size() <= max_verts || positions.size() != uvs.size()) return false;
-    if (indices.size() < 3u || (indices.size() % 3u) != 0u) return false;
+    auto reject = [&]() -> bool {
+        if (simplified_quad) {
+            simplified_quad.reset();
+            release_gpu_geometry();
+        }
+        return false;
+    };
+    if (max_verts < 4u || positions.size() <= max_verts || positions.size() != uvs.size()) return reject();
+    if (indices.size() < 3u || (indices.size() % 3u) != 0u) return reject();
+    // Polygon sprites can intentionally clip away opaque texels inside their bounding rectangle.
     // Tight-packed atlases (is_packed() && packing_mode() == 0) may place neighbouring sprites inside this
-    // sprite's bounding box; rotated atlas entries swap/flip U/V axes. Fail closed on both.
-    if ((is_packed() && packing_mode() == 0) || packing_rotation() != 0) return false;
+    // sprite's bounding box; rotated atlas entries swap/flip U/V axes. Fail closed on all three.
+    if (is_polygon || (is_packed() && packing_mode() == 0) || packing_rotation() != 0) return reject();
 
     const size_t n = positions.size();
     float min_x = positions[0].x, max_x = positions[0].x;
@@ -279,8 +301,8 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
         const Vector2& uv = uvs[i];
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
             !std::isfinite(uv.x) || !std::isfinite(uv.y))
-            return false;
-        if (std::fabs(p.z) > 1e-5f) return false;
+            return reject();
+        if (p.z != 0.0f) return reject();
         if (p.x < min_x) { min_x = p.x; idx_min_x = i; }
         if (p.x > max_x) { max_x = p.x; idx_max_x = i; }
         if (p.y < min_y) { min_y = p.y; idx_min_y = i; }
@@ -288,7 +310,7 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
     }
     const double dx = double(max_x) - double(min_x);
     const double dy = double(max_y) - double(min_y);
-    if (!(dx > 1e-5) || !(dy > 1e-5)) return false;
+    if (!(dx > 1e-5) || !(dy > 1e-5)) return reject();
 
     // Fit exact axis-aligned affine UV mapping from the extrema and verify every vertex agrees within 1e-4.
     const double du_dx = (double(uvs[idx_max_x].x) - double(uvs[idx_min_x].x)) / dx;
@@ -296,55 +318,91 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
     const double u_off = double(uvs[idx_min_x].x) - du_dx * double(min_x);
     const double v_off = double(uvs[idx_min_y].y) - dv_dy * double(min_y);
     if (!std::isfinite(du_dx) || !std::isfinite(dv_dy) || !std::isfinite(u_off) || !std::isfinite(v_off))
-        return false;
+        return reject();
     for (size_t i = 0; i < n; i++) {
         const double eu = du_dx * double(positions[i].x) + u_off;
         const double ev = dv_dy * double(positions[i].y) + v_off;
-        if (std::fabs(eu - double(uvs[i].x)) > 1e-4 || std::fabs(ev - double(uvs[i].y)) > 1e-4) return false;
+        if (std::fabs(eu - double(uvs[i].x)) > 1e-4 || std::fabs(ev - double(uvs[i].y)) > 1e-4) return reject();
     }
 
     const double u_lo_d = du_dx * double(min_x) + u_off;
     const double u_hi_d = du_dx * double(max_x) + u_off;
     const double v_lo_d = dv_dy * double(min_y) + v_off;
     const double v_hi_d = dv_dy * double(max_y) + v_off;
-    if (u_lo_d < -1e-4 || u_lo_d > 1.0 + 1e-4 || u_hi_d < -1e-4 || u_hi_d > 1.0 + 1e-4 ||
-        v_lo_d < -1e-4 || v_lo_d > 1.0 + 1e-4 || v_hi_d < -1e-4 || v_hi_d > 1.0 + 1e-4)
-        return false;
+    // Reject degenerate / constant UVs (including the missing-UV {0, 0} fallback).
+    if (!(std::fabs(u_hi_d - u_lo_d) > 1e-5) || !(std::fabs(v_hi_d - v_lo_d) > 1e-5)) return reject();
 
-    // Preserve triangle winding (signed 2D area in XY: negative = CW matching Unity's standard Sprite quad).
-    double area2 = 0.0;
+    // Validate sorted UV extrema against the sprite's owned texture sub-rectangle (rect for unpacked sprites,
+    // texture_rect for rect-packed atlas sprites, or [0, 1] when dimensions are unavailable) so the bounding
+    // quad never samples outside the sprite's sub-rect. Unpacked tight meshes with extrude > 0 can legally
+    // extend slightly outside the trimmed texture_rect while remaining strictly inside rect.
+    double lim_u0 = 0.0, lim_u1 = 1.0, lim_v0 = 0.0, lim_v1 = 1.0;
+    if (texture && !texture->is_destroyed() && texture->width > 0 && texture->height > 0) {
+        const Rect& r = (!is_packed() && rect.width > 0.0f && rect.height > 0.0f)
+                            ? rect
+                            : ((texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect);
+        if (r.width > 0.0f && r.height > 0.0f) {
+            lim_u0 = std::clamp(double(r.x) / double(texture->width), 0.0, 1.0);
+            lim_u1 = std::clamp(double(r.x + r.width) / double(texture->width), 0.0, 1.0);
+            lim_v0 = std::clamp(double(r.y) / double(texture->height), 0.0, 1.0);
+            lim_v1 = std::clamp(double(r.y + r.height) / double(texture->height), 0.0, 1.0);
+        }
+    }
+    const double u_min = std::min(u_lo_d, u_hi_d);
+    const double u_max = std::max(u_lo_d, u_hi_d);
+    const double v_min = std::min(v_lo_d, v_hi_d);
+    const double v_max = std::max(v_lo_d, v_hi_d);
+    if (u_min < lim_u0 - 1e-4 || u_max > lim_u1 + 1e-4 ||
+        v_min < lim_v0 - 1e-4 || v_max > lim_v1 + 1e-4)
+        return reject();
+
+    // Verify consistent dominant triangle winding (signed 2D area in XY: negative = CW matching Unity's Sprite
+    // quad). Unity's SpriteMeshType.Tight triangulator with extrude > 0 routinely emits 1-pixel inverted corner
+    // slivers (< 0.1% of total area); tolerate sub-0.1% opposite-sign area while rejecting genuinely mixed-winding
+    // or double-sided meshes.
+    double pos_area2 = 0.0;
+    double neg_area2 = 0.0;
     for (size_t i = 0; i < indices.size(); i += 3) {
         const uint16_t i0 = indices[i], i1 = indices[i + 1], i2 = indices[i + 2];
-        if (i0 >= n || i1 >= n || i2 >= n) return false;
+        if (i0 >= n || i1 >= n || i2 >= n) return reject();
         const Vector3& p0 = positions[i0];
         const Vector3& p1 = positions[i1];
         const Vector3& p2 = positions[i2];
-        area2 += (double(p1.x) - double(p0.x)) * (double(p2.y) - double(p0.y)) -
-                 (double(p1.y) - double(p0.y)) * (double(p2.x) - double(p0.x));
+        const double tri2 = (double(p1.x) - double(p0.x)) * (double(p2.y) - double(p0.y)) -
+                            (double(p1.y) - double(p0.y)) * (double(p2.x) - double(p0.x));
+        if (!std::isfinite(tri2)) return reject();
+        if (tri2 < 0.0) neg_area2 += -tri2;
+        else if (tri2 > 0.0) pos_area2 += tri2;
     }
-    if (!std::isfinite(area2) || area2 == 0.0) return false;
+    const double major_area2 = std::max(pos_area2, neg_area2);
+    const double minor_area2 = std::min(pos_area2, neg_area2);
+    if (!std::isfinite(major_area2) || !std::isfinite(minor_area2) || major_area2 == 0.0) return reject();
+    if (minor_area2 > major_area2 * 1e-3) return reject();
+    const int winding_sign = (neg_area2 >= pos_area2) ? -1 : 1;
 
-    const float u_lo = std::clamp(float(u_lo_d), 0.0f, 1.0f);
-    const float u_hi = std::clamp(float(u_hi_d), 0.0f, 1.0f);
-    const float v_lo = std::clamp(float(v_lo_d), 0.0f, 1.0f);
-    const float v_hi = std::clamp(float(v_hi_d), 0.0f, 1.0f);
+    const float u_lo = std::clamp(float(u_lo_d), float(lim_u0), float(lim_u1));
+    const float u_hi = std::clamp(float(u_hi_d), float(lim_u0), float(lim_u1));
+    const float v_lo = std::clamp(float(v_lo_d), float(lim_v0), float(lim_v1));
+    const float v_hi = std::clamp(float(v_hi_d), float(lim_v0), float(lim_v1));
 
+    auto quad = std::make_unique<SimpleQuad>();
+    quad->positions[0] = {min_x, min_y, 0.0f};
+    quad->positions[1] = {min_x, max_y, 0.0f};
+    quad->positions[2] = {max_x, max_y, 0.0f};
+    quad->positions[3] = {max_x, min_y, 0.0f};
+    quad->uvs[0] = {u_lo, v_lo};
+    quad->uvs[1] = {u_lo, v_hi};
+    quad->uvs[2] = {u_hi, v_hi};
+    quad->uvs[3] = {u_hi, v_lo};
+    if (winding_sign < 0) {
+        const uint16_t cw[6] = {0, 1, 2, 0, 2, 3};
+        std::memcpy(quad->indices, cw, sizeof(cw));
+    } else {
+        const uint16_t ccw[6] = {0, 2, 1, 0, 3, 2};
+        std::memcpy(quad->indices, ccw, sizeof(ccw));
+    }
+    simplified_quad = std::move(quad);
     release_gpu_geometry();
-    positions = {
-        {min_x, min_y, 0.0f},
-        {min_x, max_y, 0.0f},
-        {max_x, max_y, 0.0f},
-        {max_x, min_y, 0.0f},
-    };
-    uvs = {
-        {u_lo, v_lo},
-        {u_lo, v_hi},
-        {u_hi, v_hi},
-        {u_hi, v_lo},
-    };
-    if (area2 < 0.0) indices = {0, 1, 2, 0, 2, 3};
-    else indices = {0, 2, 1, 0, 3, 2};
-    recompute_bounds();
     return true;
 }
 
@@ -1036,7 +1094,8 @@ void draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, const Matrix4& wor
     gfx::Buffer* vb = nullptr;
     gfx::Buffer* ib = nullptr;
     uint32_t vb_off = 0, ib_off = 0;
-    if (sp->ensure_gpu_geometry(vb, vb_off, ib, ib_off)) {
+    // SpriteMask always renders the canonical sprite mesh so perforated masks never turn into solid quads.
+    if (!sp->simplified_quad && sp->ensure_gpu_geometry(vb, vb_off, ib, ib_off)) {
         static const gfx::VertexAttrib kMaskAttribs[2] = {
             {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
             {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 2, 0, 12},
@@ -1293,12 +1352,13 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
         vcount = scratch_pos.size();
         icount = scratch_idx.size();
     } else {
-        if (sp->positions.empty() || sp->indices.empty()) return;
-        src_pos = sp->positions.data();
-        src_uv = sp->uvs.data();
-        src_idx = sp->indices.data();
-        vcount = sp->positions.size();
-        icount = sp->indices.size();
+        const Sprite::MeshView dm = sp->draw_mesh();
+        if (dm.vertex_count == 0 || dm.index_count == 0) return;
+        src_pos = dm.positions;
+        src_uv = dm.uvs;
+        src_idx = dm.indices;
+        vcount = dm.vertex_count;
+        icount = dm.index_count;
     }
     if (vcount == 0 || icount == 0) return;
 
@@ -1534,7 +1594,7 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, BatchTransform tr
     if (!allow_masked && (sr->mask_interaction == 1 || sr->mask_interaction == 2)) return k;
     const Sprite* sp = sr->sprite;
     if (!sp || sp->is_destroyed() || !sr->game_object || !sp->secondary_textures.empty()) return k;
-    const bool high_vert = (sr->draw_mode == 0 && sp->positions.size() > kMaxSpriteBatchVertices);
+    const bool high_vert = (sr->draw_mode == 0 && sp->draw_mesh().vertex_count > kMaxSpriteBatchVertices);
     if (high_vert && !allow_high_vertex) return k;
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return k;
     // High-vertex static sprites require an exact axis-aligned matrix so CPU-baked positions are
@@ -1566,6 +1626,7 @@ SpriteBatchKey sprite_batch_key(const SpriteRenderer* sr, const Matrix4& world) 
 namespace {
 
 inline bool sprite_positions_finite(const Sprite* sp) {
+    if (sp->simplified_quad) return true;
     const size_t n = sp->positions.size();
     if (sp->gpu_geo_.finite_state != 0 && sp->gpu_geo_.finite_count == uint32_t(n)) {
         return sp->gpu_geo_.finite_state == 1;
@@ -1622,12 +1683,13 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
         vcount = tmp_pos.size();
         icount = tmp_idx.size();
     } else {
-        if (sp->positions.empty() || sp->indices.empty()) return true;
-        src_pos = sp->positions.data();
-        src_uv = sp->uvs.data();
-        src_idx = sp->indices.data();
-        vcount = sp->positions.size();
-        icount = sp->indices.size();
+        const Sprite::MeshView dm = sp->draw_mesh();
+        if (dm.vertex_count == 0 || dm.index_count == 0) return true;
+        src_pos = dm.positions;
+        src_uv = dm.uvs;
+        src_idx = dm.indices;
+        vcount = dm.vertex_count;
+        icount = dm.index_count;
     }
     if (vcount == 0 || icount == 0) return true;
     if (vcount > kMaxSpriteBatchVertices) return false;
@@ -1719,17 +1781,18 @@ bool resolve_sprite_mesh(const SpriteRenderer* sr, std::vector<Vector3>& tmp_pos
             }
         }
     } else {
-        if (sp->positions.empty() || sp->indices.empty()) {
+        const Sprite::MeshView dm = sp->draw_mesh();
+        if (dm.vertex_count == 0 || dm.index_count == 0) {
             vcount = 0;
             icount = 0;
             finite_ok = true;
             return true;
         }
-        src_pos = sp->positions.data();
-        src_uv = sp->uvs.data();
-        src_idx = sp->indices.data();
-        vcount = sp->positions.size();
-        icount = sp->indices.size();
+        src_pos = dm.positions;
+        src_uv = dm.uvs;
+        src_idx = dm.indices;
+        vcount = dm.vertex_count;
+        icount = dm.index_count;
         finite_ok = sprite_positions_finite(sp);
     }
     return true;
@@ -2158,9 +2221,10 @@ struct StaticSpriteBatchCache {
         m.sr_creation = sr->creation;
         m.sp = sp;
         m.sp_creation = sp->creation;
+        const Sprite::MeshView dm = sp->draw_mesh();
         m.sp_geo_ver = sp->gpu_geo_.geo_ver;
-        m.sp_vcount = uint32_t(sp->positions.size());
-        m.sp_icount = uint32_t(sp->indices.size());
+        m.sp_vcount = dm.vertex_count;
+        m.sp_icount = dm.index_count;
         m.world_ver = world_ver;
         m.draw_mode = sr->draw_mode;
         m.tile_mode = sr->tile_mode;
@@ -2174,9 +2238,10 @@ struct StaticSpriteBatchCache {
 
     static bool member_equals(const Member& a, const SpriteRenderer* sr, uint32_t world_ver) {
         const Sprite* sp = sr->sprite;
+        const Sprite::MeshView dm = sp->draw_mesh();
         return a.sr_id == sr->instance_id && a.sr_creation == sr->creation && a.sp == sp &&
                a.sp_creation == sp->creation && a.sp_geo_ver == sp->gpu_geo_.geo_ver &&
-               a.sp_vcount == uint32_t(sp->positions.size()) && a.sp_icount == uint32_t(sp->indices.size()) &&
+               a.sp_vcount == dm.vertex_count && a.sp_icount == dm.index_count &&
                a.world_ver == world_ver && a.draw_mode == sr->draw_mode && a.tile_mode == sr->tile_mode &&
                float_bits_equal(a.size.x, sr->size.x) && float_bits_equal(a.size.y, sr->size.y) &&
                float_bits_equal(a.adaptive_threshold, sr->adaptive_mode_threshold) &&
@@ -2774,7 +2839,7 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
                                         const StencilOverride* stencil_ovr) {
     for (size_t p = lo; p < hi;) {
         auto* srp = static_cast<SpriteRenderer*>(list[p].obj);
-        if (srp->draw_mode == 0 && srp->sprite->positions.size() > kMaxSpriteBatchVertices) {
+        if (srp->draw_mode == 0 && srp->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) {
             draw_sprite_renderer(srp, tcache.world_at(list[p].world_idx), k0.mat, stencil_ovr);
             ++p;
             continue;
@@ -2782,7 +2847,7 @@ void SceneDraw::draw_dynamic_sprite_run(const SpriteBatchKey& k0, const uint8_t 
         size_t sub_end = p + 1;
         while (sub_end < hi) {
             auto* srn = static_cast<SpriteRenderer*>(list[sub_end].obj);
-            if (srn->draw_mode == 0 && srn->sprite->positions.size() > kMaxSpriteBatchVertices) break;
+            if (srn->draw_mode == 0 && srn->sprite->draw_mesh().vertex_count > kMaxSpriteBatchVertices) break;
             ++sub_end;
         }
         if (sub_end == p + 1) {
@@ -3175,10 +3240,12 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                     // Scan maximal consecutive compatible run (capping total simple vertices at 65535,
                     // and chunking static-eligible runs below geometry_pool::kDedicated so promoted
                     // high-vertex runs share pooled GPU pages instead of allocating dedicated buffers).
-                    const size_t sv0 = (sr0->draw_mode == 0) ? sr0->sprite->positions.size() : 0;
-                    const size_t sv1 = (sr1->draw_mode == 0) ? sr1->sprite->positions.size() : 0;
-                    const size_t si0 = (sr0->draw_mode == 0) ? sr0->sprite->indices.size() : 0;
-                    const size_t si1 = (sr1->draw_mode == 0) ? sr1->sprite->indices.size() : 0;
+                    const Sprite::MeshView dm0 = sr0->sprite->draw_mesh();
+                    const Sprite::MeshView dm1 = sr1->sprite->draw_mesh();
+                    const size_t sv0 = (sr0->draw_mode == 0) ? dm0.vertex_count : 0;
+                    const size_t sv1 = (sr1->draw_mode == 0) ? dm1.vertex_count : 0;
+                    const size_t si0 = (sr0->draw_mode == 0) ? dm0.index_count : 0;
+                    const size_t si1 = (sr1->draw_mode == 0) ? dm1.index_count : 0;
                     size_t run_verts = sv0 + sv1;
                     size_t run_indices = si0 + si1;
                     const Color c0 = sr0->color;
@@ -3216,8 +3283,9 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                 sr, batch_transform(end), allow_static_next, matn, true);
                             if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex)
                                 break;
-                            const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
-                            const size_t si = (sr->draw_mode == 0) ? sr->sprite->indices.size() : 0;
+                            const Sprite::MeshView dmn = sr->sprite->draw_mesh();
+                            const size_t sv = (sr->draw_mode == 0) ? dmn.vertex_count : 0;
+                            const size_t si = (sr->draw_mode == 0) ? dmn.index_count : 0;
                             if (run_verts + sv > 65535u) break;
                             const bool next_uniform =
                                 run_uniform_color && color_bits_equal(c0, sr->color);
@@ -3279,8 +3347,8 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             const ObjectLights ol1 = object_lights(lit_mode);
                             if (ol1.add_count == 0 && ol1.base == base0 && ol1.base->version == ver0 &&
                                 ol1.vertex_lights == vl0) {
-                                const size_t sv0 = (sr0->draw_mode == 0) ? sr0->sprite->positions.size() : 0;
-                                const size_t sv1 = (sr1->draw_mode == 0) ? sr1->sprite->positions.size() : 0;
+                                const size_t sv0 = (sr0->draw_mode == 0) ? sr0->sprite->draw_mesh().vertex_count : 0;
+                                const size_t sv1 = (sr1->draw_mode == 0) ? sr1->sprite->draw_mesh().vertex_count : 0;
                                 size_t run_verts = sv0 + sv1;
                                 if (run_verts <= 65535u) {
                                     size_t end = i + 2;
@@ -3299,7 +3367,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                         if (!is_xy_planar_affine(wn)) break;
                                         const SpriteBatchKey kn = sprite_batch_key_impl(sr, wn, false, matn, true);
                                         if (!kn.ok || kn.main_tex != k0.main_tex || kn.alpha_tex != k0.alpha_tex) break;
-                                        const size_t sv = (sr->draw_mode == 0) ? sr->sprite->positions.size() : 0;
+                                        const size_t sv = (sr->draw_mode == 0) ? sr->sprite->draw_mesh().vertex_count : 0;
                                         if (run_verts + sv > 65535u) break;
                                         lt0.renderer = sr;
                                         const ObjectLights oln = object_lights(lit_mode);
@@ -4168,20 +4236,12 @@ Object* load_sprite(ser::ObjectHandle h) {
         }
     }
 
-    static const uint32_t rect_mesh_over = []() -> uint32_t {
-        const char* v = std::getenv("RADICAL_SPRITE_RECT_MESH_OVER");
-        if (!v || !*v) return 0u;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (!end || *end != '\0' || parsed < 4 || parsed > 65536) return 0u;
-        return uint32_t(parsed);
-    }();
+    static const uint32_t rect_mesh_over = Sprite::parse_rect_mesh_over(std::getenv("RADICAL_SPRITE_RECT_MESH_OVER"));
     if (sp->positions.empty() || sp->indices.empty()) {
         sp->build_fallback_quad();
-    } else if (rect_mesh_over > 0 && sp->simplify_tight_mesh(rect_mesh_over)) {
-        // simplify_tight_mesh already called recompute_bounds().
     } else {
         sp->recompute_bounds();
+        if (rect_mesh_over > 0) sp->simplify_tight_mesh(rect_mesh_over);
     }
     return sp;
 }

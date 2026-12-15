@@ -47,11 +47,35 @@ public:
     float downscale_multiplier = 1.0f;
 
     // Tight sprite mesh (local units relative to pivot) decoded from m_RD.
+    // Managed bindings (Sprite.vertices / triangles / uv) and SpriteMask always observe these canonical arrays.
     std::vector<Vector3> positions;
     std::vector<Vector2> uvs;
     std::vector<uint16_t> indices;
     Vector3 bounds_center{0, 0, 0};
     Vector3 bounds_extents{0, 0, 0};
+
+    // Optional render-only bounding quad built by simplify_tight_mesh() for SpriteRenderer draws and
+    // sprite lighting plane checks while keeping canonical positions/uvs/indices untouched.
+    struct SimpleQuad {
+        Vector3 positions[4];
+        Vector2 uvs[4];
+        uint16_t indices[6];
+    };
+    struct MeshView {
+        const Vector3* positions = nullptr;
+        const Vector2* uvs = nullptr;
+        const uint16_t* indices = nullptr;
+        uint32_t vertex_count = 0;
+        uint32_t index_count = 0;
+    };
+    std::unique_ptr<SimpleQuad> simplified_quad;
+
+    MeshView draw_mesh() const {
+        if (simplified_quad) {
+            return {simplified_quad->positions, simplified_quad->uvs, simplified_quad->indices, 4u, 6u};
+        }
+        return {positions.data(), uvs.data(), indices.data(), uint32_t(positions.size()), uint32_t(indices.size())};
+    }
 
     Vector2 pivot_pixels() const { return {pivot_norm.x * rect.width, pivot_norm.y * rect.height}; }
     bool is_packed() const { return (settings_raw & 1u) != 0; }
@@ -63,9 +87,11 @@ public:
     Vector4 padding() const;
     void build_fallback_quad();
     void recompute_bounds();
-    // Replaces a complex (> max_verts) unpacked/rect-packed, unrotated, planar, affine-UV tight sprite mesh
-    // with its exact 4-vertex, 2-triangle bounding quad (preserving winding, bounds, and texel mapping).
+    // Builds a render-only 4-vertex, 2-triangle bounding quad for complex (> max_verts) unpacked or
+    // rect-packed, non-polygon, unrotated, Z==0 planar, uniform-winding, affine-UV tight sprite meshes
+    // whose UVs lie inside the effective sprite rectangle. Canonical positions/uvs/indices stay untouched.
     bool simplify_tight_mesh(uint32_t max_verts);
+    static uint32_t parse_rect_mesh_over(const char* value);
 
     // Lazily uploads immutable (pos, uv) + index geometry to the shared static geometry pool
     // so unflipped draw_mode==0 sprites and SpriteMasks draw with zero per-frame staging/ring writes.
