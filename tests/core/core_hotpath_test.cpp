@@ -9,6 +9,7 @@
 //   single segment, multi-segment a/b/c, leading/trailing/repeated slashes, empty path, missing path,
 //   is_active_only filtering, long path (>128 UTF-16 chars exercising SpanUtf8 heap fallback), and non-ASCII UTF-16.
 // - managed::return_object / bound_wrapper across >600 wrapped objects (spanning multiple kKeepChunk=256 chunks).
+// - Direct Renderer icalls: wrapper identity, material array ownership, instancing and visibility.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,7 @@ struct FakeObject {
 
 struct FakeArray {
     FakeClass* klass = nullptr;
+    FakeClass* element = nullptr;
     uint32_t length = 0;
     std::vector<Il2CppObject*> items;
 };
@@ -112,6 +114,7 @@ FakeClass g_behaviour{"UnityEngine", "Behaviour", &g_comp};
 FakeClass g_mono_behaviour{"UnityEngine", "MonoBehaviour", &g_behaviour};
 FakeClass g_camera{"UnityEngine", "Camera", &g_behaviour};
 FakeClass g_renderer{"UnityEngine", "Renderer", &g_comp};
+FakeClass g_material{"UnityEngine", "Material", &g_u_obj};
 FakeClass g_sprite_renderer{"UnityEngine", "SpriteRenderer", &g_renderer};
 FakeClass g_collider2d{"UnityEngine", "Collider2D", &g_behaviour};
 FakeClass g_box_collider2d{"UnityEngine", "BoxCollider2D", &g_collider2d};
@@ -137,7 +140,7 @@ std::vector<FakeClass*> g_all_classes = {
     &g_sprite_renderer,  &g_collider2d,      &g_box_collider2d,  &g_circle_collider2d,
     &g_rigidbody2d,      &g_canvas_group,    &g_unmodelled_renderer,
     &g_iface_layout,     &g_iface_raycast,   &g_script_base,     &g_script_derived,
-    &g_script_other,     &g_obj_array,       &g_list_class,
+    &g_script_other,     &g_obj_array,       &g_list_class,      &g_material,
 };
 
 const Il2CppAssembly* g_assemblies[1] = {reinterpret_cast<const Il2CppAssembly*>(uintptr_t(1))};
@@ -243,12 +246,12 @@ void install_fake_il2cpp() {
     il2cpp::il2cpp_array_new = [](Il2CppClass* elem, uintptr_t len) -> Il2CppArray* {
         auto arr = std::make_unique<FakeArray>();
         arr->klass = &g_obj_array;
+        arr->element = as_fake(elem);
         arr->length = uint32_t(len);
         arr->items.assign(len, nullptr);
         auto* raw = reinterpret_cast<Il2CppArray*>(arr.get());
         g_obj_classes[reinterpret_cast<Il2CppObject*>(raw)] = &g_obj_array;
         g_alloc_arrays.push_back(std::move(arr));
-        (void)elem;
         return raw;
     };
     il2cpp::il2cpp_array_length = [](Il2CppArray* arr) -> uint32_t {
@@ -294,6 +297,85 @@ Object* unwrap_handle(intptr_t h) {
     if (!h) return nullptr;
     Il2CppObject* w = il2cpp::il2cpp_gchandle_get_target(reinterpret_cast<void*>(h));
     return w ? reinterpret_cast<Object*>(managed::cached_ptr(w)) : nullptr;
+}
+
+template <class F>
+F renderer_call(const char* name) {
+    auto* fn = icalls::registered_for_test(name);
+    if (!fn) expect(false, name);
+    return reinterpret_cast<F>(fn);
+}
+
+void test_direct_renderer(render::SpriteRenderer* sr) {
+    using Get = Il2CppObject* (*)(Il2CppObject*);
+    using GetArray = Il2CppArray* (*)(Il2CppObject*);
+    using ArrayCall = void (*)(Il2CppObject*, Il2CppArray*);
+    using Flag = bool (*)(Il2CppObject*);
+    auto shared = renderer_call<Get>("UnityEngine.Renderer::GetSharedMaterial()");
+    auto material = renderer_call<Get>("UnityEngine.Renderer::GetMaterial()");
+    auto set = renderer_call<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Renderer::SetMaterial(UnityEngine.Material)");
+    auto injected = renderer_call<intptr_t (*)(intptr_t)>("UnityEngine.Renderer::GetMaterial_Injected(System.IntPtr)");
+    auto count = renderer_call<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::GetMaterialCount()");
+    auto shared_array = renderer_call<GetArray>("UnityEngine.Renderer::GetSharedMaterialArray()");
+    auto materials = renderer_call<GetArray>("UnityEngine.Renderer::GetMaterialArray()");
+    auto assign = renderer_call<ArrayCall>("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[])");
+    auto copy = renderer_call<ArrayCall>("UnityEngine.Renderer::CopyMaterialArray(UnityEngine.Material[])");
+    auto copy_shared = renderer_call<ArrayCall>("UnityEngine.Renderer::CopySharedMaterialArray(UnityEngine.Material[])");
+    auto enabled = renderer_call<Flag>("UnityEngine.Renderer::get_enabled()");
+    auto enable = renderer_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_enabled(System.Boolean)");
+    auto visible = renderer_call<Flag>("UnityEngine.Renderer::get_isVisible()");
+    if (g_failures) return;
+
+    auto* self = managed::wrapper_of(sr);
+    auto* source = new render::Material();
+    source->managed_class = as_il2cpp(&g_material);
+    auto* wrapper = managed::wrapper_of(source);
+    auto array = [](Il2CppArray* a) { return reinterpret_cast<FakeArray*>(a); };
+    auto* input = il2cpp::il2cpp_array_new(source->managed_class, 3);
+    array(input)->items = {wrapper, nullptr, wrapper};
+    assign(self, input);
+    array(input)->items[0] = nullptr;
+    expect(count(self) == 3 && shared(self) == wrapper && sr->active_material(0) == source,
+           "Renderer copies assigned slots and shared access returns the wrapper without cloning");
+    auto* snapshot = array(shared_array(self));
+    expect(snapshot && snapshot->element == &g_material &&
+               snapshot->items == std::vector<Il2CppObject*>{wrapper, nullptr, wrapper},
+           "sharedMaterials returns a typed array of wrappers including null slots");
+    if (g_failures) return;
+    snapshot->items[0] = nullptr;
+    expect(shared(self) == wrapper && array(shared_array(self)) != snapshot, "sharedMaterials returns a fresh array");
+
+    auto* instance = material(self);
+    auto* clones = array(materials(self));
+    expect(instance && instance != wrapper && instance == managed::wrapper_of(sr->active_material(0)) &&
+               clones && clones->element == &g_material && clones->items.size() == 3 &&
+               clones->items[0] == instance && !clones->items[1] && clones->items[2] && clones->items[2] != wrapper,
+           "material and materials reuse the first clone and instantiate populated slots");
+    if (g_failures) return;
+    expect(unwrap_handle(injected(reinterpret_cast<intptr_t>(sr))) == sr->active_material(0),
+           "injected getter returns a handle to the same native instance");
+    auto* short_array = il2cpp::il2cpp_array_new(source->managed_class, 1);
+    copy(self, short_array);
+    expect(array(short_array)->items[0] == instance, "CopyMaterialArray respects destination capacity");
+    copy_shared(self, short_array);
+    expect(array(short_array)->items[0] == wrapper, "CopySharedMaterialArray uses the shared slot");
+    set(self, nullptr);
+    expect(!shared(self) && !material(self) && count(self) == 3, "clearing slot zero invalidates its clone");
+    set(self, wrapper);
+    auto* replacement = material(self);
+    expect(shared(self) == wrapper && replacement && replacement != instance, "single assignment resets the instance");
+    assign(self, nullptr);
+    auto* empty = array(materials(self));
+    expect(!count(self) && empty && empty->items.empty(), "cleared renderer returns an empty managed array");
+
+    expect(enabled(self) && !visible(self), "enabled renderer starts unseen");
+    sr->seen_frame = 1;
+    expect(visible(self), "isVisible reads the native culling stamp");
+    enable(self, false);
+    expect(!enabled(self) && !visible(self) && !sr->seen_frame, "disabling clears visibility immediately");
+    enable(self, true);
+    expect(enabled(self) && !visible(self), "re-enabling waits for a new cull");
 }
 
 }  // namespace
@@ -563,6 +645,7 @@ int main() {
         for (Placeholder* p : wrapped) delete p;
     }
 
+    test_direct_renderer(sr);
     for (void* p : g_alloc_fixed) std::free(p);
     std::printf("core_hotpath: %s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
