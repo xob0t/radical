@@ -894,28 +894,46 @@ void Mesh::recalculate_bounds() {
     }
     changed();
     if (extra_) extra_->submesh_bounds.clear();  // they follow from the data again
-    const MeshBlob* pos = channel(0);
-    if (!submesh_count_) {
-        bounds_of(pos, vertex_count_, nullptr, 0, center, extents);
-        return;
+    if (!range_bounds(0, submesh_count_, center, extents))
+        bounds_of(channel(0), vertex_count_, nullptr, 0, center, extents);
+}
+
+bool Mesh::static_batch_bounds(int first, int count, Vector3& c, Vector3& e) {
+    if (first < 0 || count <= 0 || first > submesh_count_ - count) return false;
+    // All members share the combined mesh. Cache its indexed bounds once, as for UploadMeshData.
+    freeze_submesh_bounds();
+    if (count == 1) {
+        const MeshBlob* idx = indices(first);
+        if (!idx || !idx->count()) return false;
+        submesh_bounds(first, c, e);
+        return true;
     }
+    return range_bounds(first, count, c, e);
+}
+
+bool Mesh::range_bounds(int first, int count, Vector3& c_out, Vector3& e_out) const {
+    const MeshBlob* pos = channel(0);
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     bool any = false;
-    for (int i = 0; i < submesh_count_; i++) {
+    for (int i = first; i < first + count; i++) {
         const SubMesh* s = sub(i);
         if (!s->indices || !s->indices->count()) continue;
         Vector3 c, e;
-        bounds_of(pos, vertex_count_, s->indices, s->base_vertex, c, e);
+        if (extra_ && !extra_->submesh_bounds.empty()) {
+            const Bounds& b = extra_->submesh_bounds[size_t(i)];
+            c = b.center;
+            e = b.extents;
+        } else {
+            bounds_of(pos, vertex_count_, s->indices, s->base_vertex, c, e);
+        }
         any = true;
         lo = {std::min(lo.x, c.x - e.x), std::min(lo.y, c.y - e.y), std::min(lo.z, c.z - e.z)};
         hi = {std::max(hi.x, c.x + e.x), std::max(hi.y, c.y + e.y), std::max(hi.z, c.z + e.z)};
     }
-    if (!any) {
-        bounds_of(pos, vertex_count_, nullptr, 0, center, extents);
-        return;
-    }
-    center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
-    extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+    if (!any) return false;
+    c_out = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+    e_out = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+    return true;
 }
 
 void Mesh::recalculate_normals() {

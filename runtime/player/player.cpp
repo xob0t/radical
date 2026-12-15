@@ -3292,7 +3292,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         Il2CppObject* dst_obj = managed::bound_wrapper(dst_mb);
         if (klass && src_obj && dst_obj) assets::clone_managed_fields(src_obj, dst_obj, klass, clone_map);
     }
-    // Remap internal PlayableDirector bindings and ParticleSystem references (instance ids) inside the cloned subtree
+    // Remap internal component references (instance ids) inside the cloned subtree
     // directly through find_object() + clone_map (avoids building an O(N) instance_id hash map for the whole prefab).
     auto remap_instance_id = [](int32_t id, void* ctx) -> int32_t {
         if (!id) return 0;
@@ -3306,6 +3306,11 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = static_cast<GameObject*>(clone_map.find_or_null(src_go));
         if (!dst_go || dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
+            if (c->class_id == ClassID::MeshRenderer) {
+                auto* mr = static_cast<render::MeshRenderer*>(c);
+                mr->batch_root_id = remap_instance_id(mr->batch_root_id, &clone_map);
+                continue;
+            }
             if (c->class_id == ClassID::ParticleSystem) {
                 particles::remap_references(static_cast<particles::ParticleSystem*>(c), remap_instance_id, &clone_map);
                 continue;

@@ -571,12 +571,12 @@ void SceneCull::cull_meshes() {
         if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
         GameObject* go = mr->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
-        Transform* t = go->transform();
-        if (!t) return;
-        const uint32_t tslot = tcache.resolve_idx(t);
-        const Matrix4& world = tcache.world_at(tslot);
+        Transform* t = mr->render_transform();
+        if (!t && !mr->batch_count) return;
+        const uint32_t tslot = t ? tcache.resolve_idx(t) : TransformWorldCache::kInvalid;
+        const Matrix4& world = tcache.mesh_world_at(tslot);
         Vector3 lc, le, wc, we;
-        mr->compute_local_bounds(lc, le);
+        if (!mr->mesh_bounds(lc, le)) return;
         transform_aabb(world, lc, le, wc, we);
         if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = mr->active_material_0();

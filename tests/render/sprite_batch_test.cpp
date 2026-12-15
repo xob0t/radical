@@ -2358,6 +2358,17 @@ int main() {
             {
                 auto* sh = new Shader();
                 ShaderPass pass = single_pass(dev);
+                CBLayout per_draw;
+                per_draw.name = "UnityPerDraw";
+                per_draw.slot = 0;
+                per_draw.size = 64;
+                CBParam world;
+                world.name = "unity_ObjectToWorld";
+                world.prop = property_id("unity_ObjectToWorld");
+                world.rows = world.columns = 4;
+                world.matrix = true;
+                per_draw.params.push_back(world);
+                pass.vs.variants[0].cbs.push_back(std::move(per_draw));
                 pass.ps.variants[0].textures.push_back(tex_binding("_MainTex"));
                 set_pass(*sh, std::move(pass));
 
@@ -2548,7 +2559,60 @@ int main() {
                 render_camera_scene_components(cam, 12);
                 expect(dev.drawn_ps_tex0 == want4, "12c: particle sorting_fudge shifts transparent draw order cleanly");
 
-                for (GameObject* g : {ps_go, o0g, o1g, t2g, t3g, t4g, cg, parent_go, mesh_go, cam_go}) {
+                // 12d. Only the last two submeshes belong to this renderer. The first is far offscreen.
+                cam->culling_mask = 1u << 2;
+                mesh_go->set_active_self(true);
+                mesh_tr->local_position = {200, 0, 0};
+                const Vector3 positions[] = {{99, -1, 0}, {101, -1, 0}, {100, 1, 0}, {-3, -1, 0}, {-1, -1, 0},
+                                             {-2, 1, 0}, {1, -1, 0}, {3, -1, 0}, {2, 1, 0}};
+                const uint32_t indices[] = {0, 1, 2, 2, 1, 0};
+                tri->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(positions), 9);
+                tri->set_indices(0, 0, indices, 3, true, 0);
+                tri->set_indices(1, 0, indices, 3, true, 3);
+                tri->set_indices(2, 0, indices, 6, true, 6);
+                mr->set_shared_material(1, mat_op1);
+                mr->first_submesh = 1;
+                mr->batch_count = 2;
+                auto draw_mesh = [&](int frame) {
+                    dev.drawn_ps_tex0.clear();
+                    dev.last_vs_cb0.clear();
+                    render_camera_scene_components(cam, frame);
+                };
+                draw_mesh(13);
+                expect(dev.drawn_ps_tex0 == std::vector<gfx::Texture*>{g0, g1} && dev.last_index_count == 6,
+                       "12d: selected submeshes 1,2 draw with material slots 0,1");
+                float wx = 0, wy = 0;
+                expect(read_last_vs_world_xy(dev, wx, wy) && wx == 0, "12d: null root draws in world space");
+                Vector3 center, extents;
+                mr->compute_world_bounds(center, extents);
+                expect(center.x == 0 && extents.x == 3, "12d: union includes only the member's two submeshes");
+
+                auto* root_go = make_named_go("batch_root");
+                auto* root = new Transform();
+                root_go->add_component(root);
+                mr->batch_root_id = root->instance_id;
+                root->local_position = {-100, 0, 0};
+                draw_mesh(14);
+                expect(dev.drawn_ps_tex0.empty(), "12d: unrelated visible submesh cannot keep a member in view");
+                root->local_position = {1, 0, 0};
+                draw_mesh(15);
+                expect(dev.drawn_ps_tex0.size() == 2 && read_last_vs_world_xy(dev, wx, wy) && wx == 1,
+                       "12d: moving the batch root updates both culling and the submitted matrix");
+                mr->first_submesh = 2;
+                draw_mesh(16);
+                expect(dev.drawn_ps_tex0.empty(), "12d: out-of-range batch does not draw the combined mesh");
+                mr->batch_count = 0;
+                mesh_tr->local_position = {-2, 0, 0};
+                draw_mesh(17);
+                expect(dev.drawn_ps_tex0 == std::vector<gfx::Texture*>{g0, g1, g0} &&
+                           read_last_vs_world_xy(dev, wx, wy) && wx == -2,
+                       "12d: ordinary renderer keeps its transform, all submeshes and material fallback");
+                mr->batch_count = 1;
+                tri->set_indices(2, 0, indices, 3, false, 0);
+                draw_mesh(18);
+                expect(dev.drawn_ps_tex0.empty(), "12d: changing indices refreshes cached member bounds");
+
+                for (GameObject* g : {ps_go, o0g, o1g, t2g, t3g, t4g, cg, parent_go, mesh_go, root_go, cam_go}) {
                     for (Component* c : g->components) retire_object(c);
                     retire_object(g);
                 }

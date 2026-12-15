@@ -757,10 +757,18 @@ CachedLayerList g_cache_masks;
 
 }  // namespace detail
 
+Transform* Renderer::render_transform() const {
+    if (class_id == ClassID::MeshRenderer) {
+        auto* mr = static_cast<const MeshRenderer*>(this);
+        if (mr->batch_count) return fast_object_cast<Transform>(find_object(mr->batch_root_id));
+    }
+    return game_object ? game_object->transform() : nullptr;
+}
+
 void Renderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
     Vector3 lc, le;
     compute_local_bounds(lc, le);
-    Transform* t = game_object ? game_object->transform() : nullptr;
+    Transform* t = render_transform();
     if (!t) {
         center = lc;
         extents = le;
@@ -810,20 +818,30 @@ Mesh* MeshFilter::active_mesh() const {
     return nullptr;
 }
 
-void MeshRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
-    if (get_custom_bounds(center, extents)) return;
-    if (game_object) {
-        for (Component* c : game_object->components) {
-            if (c && !c->is_destroyed() && c->class_id == ClassID::MeshFilter) {
-                if (Mesh* m = static_cast<MeshFilter*>(c)->active_mesh()) {
-                    center = m->center;
-                    extents = m->extents;
-                    return;
-                }
-            }
-        }
+Mesh* MeshRenderer::active_mesh() const {
+    if (!game_object) return nullptr;
+    for (Component* c : game_object->components) {
+        if (!c || c->is_destroyed() || c->class_id != ClassID::MeshFilter) continue;
+        Mesh* m = static_cast<MeshFilter*>(c)->active_mesh();
+        // Never draw another member's geometry if the mesh changed or the range is malformed.
+        if (m && batch_count && first_submesh + batch_count > m->submesh_count()) return nullptr;
+        return m;
     }
-    center = extents = {0, 0, 0};
+    return nullptr;
+}
+
+bool MeshRenderer::mesh_bounds(Vector3& center, Vector3& extents) const {
+    Mesh* mesh = active_mesh();
+    if (batch_count && !mesh) return false;
+    if (get_custom_bounds(center, extents)) return true;
+    if (batch_count) return mesh->static_batch_bounds(first_submesh, batch_count, center, extents);
+    center = mesh ? mesh->center : Vector3{};
+    extents = mesh ? mesh->extents : Vector3{};
+    return true;
+}
+
+void MeshRenderer::compute_local_bounds(Vector3& center, Vector3& extents) const {
+    if (!mesh_bounds(center, extents)) center = extents = {0, 0, 0};
 }
 
 void SpriteMask::compute_local_bounds(Vector3& center, Vector3& extents) const {
@@ -2261,20 +2279,16 @@ namespace {
 
 void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
-    Mesh* mesh = nullptr;
-    for (Component* c : mr->game_object->components) {
-        if (c && !c->is_destroyed() && c->class_id == ClassID::MeshFilter) {
-            mesh = static_cast<MeshFilter*>(c)->active_mesh();
-            break;
-        }
-    }
+    Mesh* mesh = mr->active_mesh();
     if (!mesh || mesh->submesh_count() <= 0) return;
+    const int first = mr->batch_count ? mr->first_submesh : 0;
+    const int count = mr->batch_count ? mr->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
-    for (int s = 0; s < mesh->submesh_count(); s++) {
+    for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        submit_mesh_draw(mesh, s, world, mat, mpb);
+        submit_mesh_draw(mesh, first + s, world, mat, mpb);
     }
 }
 
@@ -3592,7 +3606,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR:
-                    draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), tcache.world_at(d.world_idx));
+                    draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), tcache.mesh_world_at(d.world_idx));
                     break;
                 case Drawable::ShapeR:
                     draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), tcache.world_at(d.world_idx));
@@ -4057,9 +4071,14 @@ SER_TABLE(kMeshFilterTable, "MeshFilter", kMeshFilterFields);
 
 struct MeshRendererData {
     RENDERER_DATA_MEMBERS;
+    uint16_t first_submesh = 0, batch_count = 0;
+    u::PPtr batch_root;
 };
 const ser::Field kMeshRendererFields[] = {
     RENDERER_FIELD_ENTRIES(MeshRendererData),
+    SER_FLD(MeshRendererData, "m_StaticBatchInfo.firstSubMesh", U16, first_submesh),
+    SER_FLD(MeshRendererData, "m_StaticBatchInfo.subMeshCount", U16, batch_count),
+    SER_STRUCT(MeshRendererData, "m_StaticBatchRoot", batch_root, &u::PPtr::kFields),
 };
 SER_TABLE(kMeshRendererTable, "MeshRenderer", kMeshRendererFields);
 
@@ -4302,6 +4321,12 @@ Object* load_mesh_renderer(ser::ObjectHandle h) {
     assets::adopt(h, mr);
 
     apply_renderer_data(mr, h, d);
+    mr->first_submesh = d.first_submesh;
+    mr->batch_count = d.batch_count;
+    if (d.batch_count && !d.batch_root.null()) {
+        if (auto* root = fast_object_cast<Transform>(assets::load(h.file, d.batch_root)))
+            mr->batch_root_id = root->instance_id;
+    }
     return mr;
 }
 
@@ -4410,6 +4435,9 @@ Component* clone_mesh_renderer(const Component* src_c) {
     auto* dst = new MeshRenderer();
     dst->managed_class = render_classes().mesh_renderer;
     copy_renderer_fields(src, dst);
+    dst->first_submesh = src->first_submesh;
+    dst->batch_count = src->batch_count;
+    dst->batch_root_id = src->batch_root_id;
     return dst;
 }
 
