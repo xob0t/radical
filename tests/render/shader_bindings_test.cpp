@@ -109,6 +109,19 @@ int main() {
     expect(get_global(t) == src && get_tex(m, t) == src && get_float(m, g) == 2.5f, "wrapper identity and float value");
     set_global(t, nullptr);
     expect(!get_global(t) && get_tex(m, t) == src, "clearing a global leaves the material alone");
+    auto set_color = icall<void (*)(Obj, int32_t, const Color*)>(
+        "UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)");
+    auto get_color = icall<void (*)(Obj, int32_t, Color*)>(
+        "UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)");
+    auto read_native = icall<void (*)(intptr_t, int32_t, Color*)>(
+        "UnityEngine.Material::GetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)");
+    const int32_t tint = property_id("_Tint");
+    Color input{1.5f, -0.25f, 0.75f, 0.125f}, direct{}, native{};
+    set_color(m, tint, &input);
+    get_color(m, tint, &direct);
+    read_native(managed::cached_ptr(m), tint, &native);
+    auto matches = [&](Color c) { return c.r == input.r && c.g == input.g && c.b == input.b && c.a == input.a; };
+    expect(matches(direct) && matches(native), "the managed receiver and native pointer share all four color channels");
     Obj copy = wrapper();
     icall<void (*)(Obj, Obj)>("UnityEngine.Material::CreateWithMaterial(UnityEngine.Material,UnityEngine.Material)")(copy, m);
     expect(get_shader(copy) == s && get_tex(copy, t) == src && get_float(copy, g) == 2.5f, "copy constructor keeps values");

@@ -374,6 +374,17 @@ RADICAL_ICALL("UnityEngine.Material::GetFloatImpl(System.Int32)", float, materia
     return material_get_float(managed::cached_ptr(self), name);
 }
 
+// The Color is still passed by reference in 2020, but the receiver is a managed Material.
+RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
+              material_set_color_direct, (Il2CppObject* self, int32_t name, const Color* color)) {
+    material_set_color(managed::cached_ptr(self), name, color);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
+              material_get_color_direct, (Il2CppObject* self, int32_t name, Color* ret)) {
+    material_get_color(managed::cached_ptr(self), name, ret);
+}
+
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl(System.Int32,UnityEngine.Texture)", void, material_set_texture_direct,
               (Il2CppObject* self, int32_t name, Il2CppObject* tex)) {
     material_set_texture(managed::cached_ptr(self), name, managed::cached_ptr(tex));
