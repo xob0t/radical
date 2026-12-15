@@ -27,6 +27,11 @@ int main() {
     expect(!proof.covers(v, v), "opaque viewport: scene split or failed clear forgets the prior proof");
     proof.clear({0, 0, 960, 544}, 960, 544, 1, 1);
     expect(proof.covers({0, 0, 960, 544}, {0, 0, 960, 544}), "opaque viewport: inclusive far and near depth bounds");
+    expect(proof.covers(v, v) && !proof.covers({0, 0, 960, 544}, v) && !proof.covers(v, {0, 0, 960, 544}) &&
+               !proof.covers({0, 2, 960, 543}, {0, 2, 960, 543}) &&
+               !proof.covers({-1, 2, 960, 540}, {-1, 2, 960, 540}) &&
+               !proof.covers({0, 2, 0, 540}, {0, 2, 0, 540}),
+           "opaque viewport: full-target clear covers matching sub-viewports within cleared area");
     constexpr float nan = std::numeric_limits<float>::quiet_NaN();
     constexpr float inf = std::numeric_limits<float>::infinity();
     bool rejected = true;

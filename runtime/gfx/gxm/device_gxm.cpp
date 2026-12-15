@@ -721,8 +721,16 @@ public:
     }
     bool texture_bound(const Texture* t) override;
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
-    bool backbuffer_opaque(const Viewport& v) const override {
-        return in_scene_ && !lost_ && !color_pending_ && !scene_color_ && !scene_depth_ && !color_ && !depth_ &&
+    static bool is_unorm8_rgba_target(Format f) {
+        return f == Format::RGBA8 || f == Format::RGBA8_SRGB || f == Format::RGBX8;
+    }
+    bool target_has_unorm8_alpha() const {
+        if (scene_color_ != color_ || scene_depth_ != depth_) return false;
+        if (!scene_color_) return !scene_depth_;
+        return is_unorm8_rgba_target(scene_color_->desc.format);
+    }
+    bool target_opaque(const Viewport& v) const override {
+        return track_alpha_ && in_scene_ && !lost_ && !color_pending_ && target_has_unorm8_alpha() &&
                opaque_.covers(viewport_, v);
     }
     int sprite_grid_spacing() const override { return grid_spacing_; }
@@ -1260,7 +1268,7 @@ bool GxmDevice::init() {
         if (!std::strcmp(step, "16")) grid_spacing_ = 16;
         if (!std::strcmp(step, "24")) grid_spacing_ = 24;
     }
-    if (track_alpha_) RLOG("gxm", "tracking backbuffer alpha for sprite spotlights");
+    if (track_alpha_) RLOG("gxm", "tracking target alpha for sprite spotlights");
     SceGxmInitializeParams ip;
     std::memset(&ip, 0, sizeof ip);
     ip.flags = 0;
@@ -2093,6 +2101,8 @@ void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t p
         RERROR("gxm", "texture upload dropped: the GPU may still read the texture");
         return;
     }
+    t->clear_known = false;
+    if (t == scene_color_) opaque_.reset();
     const auto* src = static_cast<const uint8_t*>(data);
     if (is_paletted(t->desc.format)) {
         const size_t pal_bytes = palette_bytes(t->desc.format);
@@ -3099,6 +3109,11 @@ void GxmDevice::begin_scene(bool readback_sync) {
     if (stores) kept_scenes_++;
     if (loads) loaded_scenes_++;
     opaque_.reset();
+    if (track_alpha_ && scene_color_ && scene_color_->clear_known &&
+        is_unorm8_rgba_target(scene_color_->desc.format) && scene_color_->clear_rgba[3] == 1.0f) {
+        opaque_.clear({0, 0, scene_color_->desc.width, scene_color_->desc.height}, scene_color_->desc.width,
+                      scene_color_->desc.height, 0.0f, 1.0f);
+    }
     scene_draws_ = scene_clears_ = 0;
     if (!color_ && !depth_ && !readback_sync) back_drawn_ = true;
     if (scene_color_) scene_color_->last_use = scene_number_;
@@ -3432,7 +3447,8 @@ bool GxmDevice::clear_quad(SceGxmFragmentProgram* fp, bool write_depth, bool wri
         RERROR("gxm", "clear: sceGxmDraw failed: 0x%08x", unsigned(r));
         return false;
     }
-    if (track_alpha_ && fp == clear_fp_color_ && !scene_color_ && !scene_depth_ && !scissor_on_ && rgba)
+    const bool alpha_target = !scene_color_ ? !scene_depth_ : is_unorm8_rgba_target(scene_color_->desc.format);
+    if (track_alpha_ && fp == clear_fp_color_ && alpha_target && !scissor_on_ && rgba)
         opaque_.clear(viewport_, target_w_, target_h_, d, rgba[3]);
     scene_clears_++;
     if (scene_color_ && fp == clear_fp_color_) scene_color_->last_use = scene_number_;
@@ -4405,9 +4421,11 @@ void GxmDevice::copy_texture(Texture* s, Texture* d) {
     if (!src || !dst || !src->mem || !dst->mem) return;
     src->ever_used = true;
     dst->ever_used = true;
-    dst->clear_known = false;
     counters().copies++;
     if (!finish()) return;  // the GPU may still use them
+    // Invalidate after finish() so a flushed deferred clear on dst cannot re-arm clear_known before the copy.
+    dst->clear_known = false;
+    if (dst == scene_color_) opaque_.reset();
     if (src->swizzled == dst->swizzled && src->tiled == dst->tiled && src->texel_offset == dst->texel_offset &&
         (!src->tiled || src->tile_stride_px == dst->tile_stride_px)) {
         if (src->swizzled || src->tiled || !src->stride || !dst->stride) {

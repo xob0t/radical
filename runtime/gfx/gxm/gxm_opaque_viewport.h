@@ -1,10 +1,12 @@
 #pragma once
 
+#include <cstdint>
+
 #include "gfx/device.h"
 
 namespace radical::gfx::gxm {
 
-// A normalized backbuffer cleared to alpha one stays opaque through masked alpha,
+// A normalized RGBA render target cleared to alpha one stays opaque through masked alpha,
 // additive blending and premultiplied source-over. Never infer coverage from a draw.
 class OpaqueViewport {
 public:
@@ -23,12 +25,17 @@ public:
                      (effective.dst_alpha == 1 || effective.dst_alpha == 10);
     }
     bool covers(const Viewport& current, const Viewport& requested) const {
-        return matches(current) && matches(requested);
+        return valid_ && equals(current, requested) && contains(area_, current);
     }
 
 private:
-    bool matches(const Viewport& v) const {
-        return valid_ && area_.x == v.x && area_.y == v.y && area_.width == v.width && area_.height == v.height;
+    static bool equals(const Viewport& a, const Viewport& b) {
+        return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+    }
+    static bool contains(const Viewport& outer, const Viewport& inner) {
+        if (inner.width <= 0 || inner.height <= 0 || inner.x < outer.x || inner.y < outer.y) return false;
+        return int64_t(inner.x) + inner.width <= int64_t(outer.x) + outer.width &&
+               int64_t(inner.y) + inner.height <= int64_t(outer.y) + outer.height;
     }
 
     Viewport area_{};

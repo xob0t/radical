@@ -998,11 +998,117 @@ void test_cull_cache_object_lights_reuse() {
     set_device_for_test(nullptr);
 }
 
+void test_into_texture_y_flip() {
+    auto* sp = new Sprite();
+    sp->positions = {{-10.f, -5.f, 0.f}, {10.f, -5.f, 0.f}, {10.f, 5.f, 0.f}, {-10.f, 5.f, 0.f}};
+    sp->indices = {0, 1, 2, 0, 2, 3};
+    auto* go = new GameObject();
+    auto* tr = new Transform();
+    go->add_component(tr);
+    tr->local_position = {0.f, 10.f, 0.f};
+    tr->mark_transform_changed();
+    auto* sr = new SpriteRenderer();
+    go->add_component(sr);
+    sr->sprite = sp;
+
+    // Camera at (0, 10, -10) looking down +Z (Unity view space has -Z forward, so world z=0 -> view z=-10).
+    Matrix4 view = Matrix4::identity();
+    view.m[10] = -1.f;
+    view.m[13] = -10.f;
+    view.m[14] = -10.f;
+    const Matrix4 proj = Matrix4::ortho(-10.f, 10.f, -5.f, 5.f, 0.1f, 100.f);
+    const gfx::Viewport vp_dev{0, 0, 960, 544};
+    const Matrix4 world = transform_local_to_world(tr);
+
+    // Red point light in upper world half (y=13.5); green point light in lower world half (y=6.5).
+    LightBlock l_top{}, l_bot{};
+    const float r = 2.5f;
+    const float inv_r = 1.f / r;
+    auto init_point = [&](LightBlock& b, float lx, float ly, float lz, float cr, float cg, float cb) {
+        b.light_pos[0] = lx;
+        b.light_pos[1] = ly;
+        b.light_pos[2] = lz;
+        b.light_pos[3] = 1.f;
+        b.light_color[0] = cr;
+        b.light_color[1] = cg;
+        b.light_color[2] = cb;
+        b.light_color[3] = 1.f;
+        std::memset(b.world_to_light, 0, sizeof b.world_to_light);
+        b.world_to_light[0] = inv_r;
+        b.world_to_light[5] = inv_r;
+        b.world_to_light[10] = inv_r;
+        b.world_to_light[12] = -lx * inv_r;
+        b.world_to_light[13] = -ly * inv_r;
+        b.world_to_light[14] = -lz * inv_r;
+        b.world_to_light[15] = 1.f;
+    };
+    init_point(l_top, 0.f, 13.5f, -0.5f, 2.f, 0.f, 0.f);
+    init_point(l_bot, 0.f, 6.5f, -0.5f, 0.f, 2.f, 0.f);
+    const LightBlock* add_blocks[2] = {&l_top, &l_bot};
+    const AddKind add_kinds[2] = {AddKind::Point, AddKind::Point};
+    ObjectLights ol{};
+    ol.add = add_blocks;
+    ol.add_kind = add_kinds;
+    ol.add_count = 2;
+
+    const Matrix4 vp_screen = gpu_projection(proj, false) * view;
+    const Matrix4 vp_tex = gpu_projection(proj, true) * view;
+    SpriteSpotPlane plane_screen{}, plane_tex{};
+    expect(sprite_spot_plane(*sr, world, vp_screen, vp_dev, 960, 544, plane_screen, SpritePlaneLimit::Grid),
+           "into_texture test: screen plane valid");
+    expect(sprite_spot_plane(*sr, world, vp_tex, vp_dev, 960, 544, plane_tex, SpritePlaneLimit::Grid),
+           "into_texture test: render-texture plane valid");
+    SpriteLightGrid g_screen, g_tex;
+    const bool ok_screen = g_screen.compute(plane_screen, vp_screen, vp_dev, ol, 16);
+    const bool ok_tex = g_tex.compute(plane_tex, vp_tex, vp_dev, ol, 16);
+    expect(ok_screen, "into_texture test: screen grid computes");
+    expect(ok_tex, "into_texture test: render-texture grid computes");
+    const bool dims_ok = ok_screen && ok_tex && g_screen.w == g_tex.w && g_screen.h == g_tex.h &&
+                         g_screen.x == g_tex.x && g_screen.y == g_tex.y &&
+                         g_screen.w > 0 && g_screen.h >= 2 &&
+                         g_screen.bytes.size() == size_t(4 * g_screen.w * g_screen.h) &&
+                         g_tex.bytes.size() == g_screen.bytes.size();
+    expect(dims_ok, "into_texture test: full-screen grid dimensions match");
+
+    // In screen space (into_texture=false), top rows (small j) are red (+Y) and bottom rows (large j) are green (-Y).
+    // In RenderTexture space (into_texture=true), Y is negated so top rows are green (-Y) and bottom rows are red (+Y).
+    if (dims_ok) {
+        const int mid_col = g_screen.w / 2;
+        int scr_top_r = 0, scr_top_g = 0, scr_bot_r = 0, scr_bot_g = 0;
+        int tex_top_r = 0, tex_top_g = 0, tex_bot_r = 0, tex_bot_g = 0;
+        for (int j = 0; j < g_screen.h / 2; ++j) {
+            const size_t idx = size_t(4 * (j * g_screen.w + mid_col));
+            scr_top_r += g_screen.bytes[idx + 0];
+            scr_top_g += g_screen.bytes[idx + 1];
+            tex_top_r += g_tex.bytes[idx + 0];
+            tex_top_g += g_tex.bytes[idx + 1];
+        }
+        for (int j = g_screen.h / 2; j < g_screen.h; ++j) {
+            const size_t idx = size_t(4 * (j * g_screen.w + mid_col));
+            scr_bot_r += g_screen.bytes[idx + 0];
+            scr_bot_g += g_screen.bytes[idx + 1];
+            tex_bot_r += g_tex.bytes[idx + 0];
+            tex_bot_g += g_tex.bytes[idx + 1];
+        }
+        expect(scr_top_r > 0 && scr_top_g == 0 && scr_bot_g > 0 && scr_bot_r == 0,
+               "into_texture test: screen grid maps upper world to top rows and lower world to bottom rows");
+        expect(tex_top_g > 0 && tex_top_r == 0 && tex_bot_r > 0 && tex_bot_g == 0,
+               "into_texture test: RT grid flips Y to match gpu_projection(into_texture=true)");
+    }
+
+    retire_object(sr);
+    retire_object(tr);
+    retire_object(go);
+    retire_object(sp);
+    flush_graveyard();
+}
+
 }  // namespace
 
 int main() {
     test_cell_bounds();
     test_sprite_light_grid_parity();
+    test_into_texture_y_flip();
     test_grid_texture_pool();
     test_cull_cache_object_lights_reuse();
     std::printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");

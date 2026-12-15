@@ -806,7 +806,7 @@ int main() {
                 return upload ? std::make_unique<gfx::Texture>() : nullptr;
             }
             mutable gfx::Viewport queried{};
-            bool backbuffer_opaque(const gfx::Viewport& v) const override {
+            bool target_opaque(const gfx::Viewport& v) const override {
                 queried = v;
                 return opaque && !(split_scene && draw_calls > 1);
             }
@@ -1298,11 +1298,16 @@ int main() {
         set_active_target(offscreen);
         dev.queried = {};
         run();
-        expect(!dev.queried.width && dev.replay_requests == 1 && dev.draw_calls == 3,
-               "opaque sprite: render targets keep the replay even with an opaque backbuffer");
+        expect(equal_clip(dev.queried, {0, 0, 960, 544}) && !dev.replay_requests && dev.draw_calls == 2 &&
+                   dev.states[1].scissor && dev.states[1].front_ccw && dev.states[1].blend.write_mask == 15,
+               "opaque sprite: opaque render target skips alpha replay and checks its viewport");
+        dev.opaque = false;
+        dev.queried = {};
+        run();
+        expect(equal_clip(dev.queried, {0, 0, 960, 544}) && dev.replay_requests == 1 && dev.draw_calls == 3,
+               "opaque sprite: non-opaque render target keeps the alpha replay");
         set_active_target(nullptr);
         retire_object(offscreen);
-        dev.opaque = false;
         // A dimmer, broad spot follows the split in the same ForwardAdd loop.
         auto* wide_go = new GameObject();
         auto* wide_tr = new Transform();
@@ -1383,6 +1388,37 @@ int main() {
         dev.grid_requests = 0;
         run();
         expect(!dev.grid_requests && dev.draw_calls >= 4, "sprite grid requires an opaque destination");
+        // Offscreen RenderTexture (into_texture=true): opaque RT supports both light grid and opaque spotlight scissor.
+        auto* rt = new RenderTexture();
+        rt->width = 960;
+        rt->height = 544;
+        set_active_target(rt);
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
+        dev.opaque = false;
+        dev.grid_requests = 0;
+        run();
+        expect(!dev.grid_requests && dev.draw_calls >= 4,
+               "into_texture sprite grid requires an opaque destination");
+        dev.opaque = true;
+        dev.grid_requests = 0;
+        run();
+        expect(dev.draw_calls == 2 && dev.programs[1] == dev.grid_program && dev.vertices[1] == dev.vertices[0] &&
+                   dev.states[1].front_ccw && !dev.replay_requests && !dev.states[1].scissor,
+               "into_texture: opaque RT uses sprite light grid with front_ccw");
+        dev.spacing = 0;
+        wide_go->set_active_self(false);
+        note_light_changed();
+        begin_camera_lighting();
+        run();
+        expect(dev.draw_calls == 2 && !dev.replay_requests && dev.states[1].scissor && dev.states[1].front_ccw &&
+                   dev.states[1].blend.write_mask == 15,
+               "into_texture: opaque RT skips spotlight alpha replay");
+        wide_go->set_active_self(true);
+        set_active_target(nullptr);
+        retire_object(rt);
+        set_render_matrices(camera_world_to_camera(cam), Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100),
+                            Matrix4::identity());
         dev.opaque = true;
         dev.spacing = 0;
         wide_go->set_active_self(false);
