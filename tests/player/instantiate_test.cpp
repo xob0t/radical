@@ -996,6 +996,73 @@ void test_world_position_stays() {
     flush_graveyard();
 }
 
+// Unity 2020 calls these directly, without the span and GCHandle marshallers in the Unity 6 player.
+void test_direct_game_object_bindings() {
+    using radical::test::test_icall;
+    using WithName = void (*)(Il2CppObject*, Il2CppString*);
+    auto create = test_icall<WithName>(
+        "UnityEngine.GameObject::Internal_CreateGameObject(UnityEngine.GameObject,System.String)");
+    auto add = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.GameObject::Internal_AddComponentWithType(System.Type)");
+    auto add_injected = test_icall<intptr_t (*)(intptr_t, Il2CppReflectionType*)>(
+        "UnityEngine.GameObject::Internal_AddComponentWithType_Injected(System.IntPtr,System.Type)");
+    auto get_name = test_icall<Il2CppString* (*)(Il2CppObject*)>("UnityEngine.Object::GetName(UnityEngine.Object)");
+    auto set_name = test_icall<WithName>("UnityEngine.Object::SetName(UnityEngine.Object,System.String)");
+    if (!create || !add || !add_injected || !get_name || !set_name) return;
+
+    il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(reinterpret_cast<std::u16string*>(s)->size()); };
+    il2cpp::il2cpp_string_chars = [](Il2CppString* s) {
+        return reinterpret_cast<Il2CppChar*>(reinterpret_cast<std::u16string*>(s)->data());
+    };
+    il2cpp::il2cpp_string_new_len = [](const char* s, uint32_t len) {
+        static std::u16string result;
+        result = managed::utf8_to_utf16({s, len});
+        return reinterpret_cast<Il2CppString*>(&result);
+    };
+    auto type = [](FakeClass& k) { return reinterpret_cast<Il2CppReflectionType*>(&k); };
+    auto wrapper = [] { return il2cpp::il2cpp_object_new(as_il2cpp(&g_ue_game_object)); };
+    auto* self = wrapper();
+    std::u16string name = u"Panel \u2605";
+    create(self, reinterpret_cast<Il2CppString*>(&name));
+    auto* go = object_cast<GameObject>(managed::cached_ptr(self));
+    expect(go && managed::wrapper_of(go) == self, "direct creation binds the caller's wrapper");
+    if (!go) return;
+    auto* transform = add(self, type(g_ue_transform));
+    expect(transform && go->components.size() == 1 && transform == managed::wrapper_of(go->transform()),
+           "direct creation installs the canonical Transform before AddComponent");
+    const auto handle = size_t(add_injected(managed::cached_ptr(self), type(g_ue_transform)));
+    expect(handle && handle <= g_gc_handles.size() && g_gc_handles[handle - 1] == transform,
+           "injected AddComponent returns a handle to the same wrapper");
+    g_events.clear();
+    auto* script = add(self, type(g_node_script));
+    expect(script && script == managed::wrapper_of(player::get_component(go, as_il2cpp(&g_node_script))),
+           "direct AddComponent returns the attached script wrapper");
+    expect(g_events == std::vector<std::string>{u8"Awake:Panel \u2605", u8"OnEnable:Panel \u2605"},
+           "Awake and OnEnable see the constructor name in order");
+    expect(managed::to_utf8(get_name(script)) == u8"Panel \u2605", "direct GetName reads the component owner's name");
+    name = u"Renamed";
+    set_name(script, reinterpret_cast<Il2CppString*>(&name));
+    expect(managed::to_utf8(get_name(self)) == "Renamed", "direct SetName on a component renames its owner");
+    set_name(self, nullptr);
+    expect(go->name.empty(), "direct SetName treats null as an empty name");
+    expect(!add(self, nullptr) && !add(nullptr, type(g_node_script)), "direct AddComponent rejects null inputs");
+    expect(!add(self, type(g_self_destroy_awake)), "direct AddComponent returns null after self-destruction in Awake");
+    player::destroy_immediate(go);
+    expect(!add(self, type(g_node_script)), "direct AddComponent rejects a retired wrapper");
+
+    auto* unnamed = wrapper();
+    create(unnamed, nullptr);
+    expect(managed::to_utf8(get_name(unnamed)) == "New Game Object", "null constructor name requests the default");
+    player::destroy_immediate(object_from_ptr(managed::cached_ptr(unnamed)));
+    auto* empty = wrapper();
+    name.clear();
+    create(empty, reinterpret_cast<Il2CppString*>(&name));
+    auto* empty_name = get_name(empty);
+    expect(empty_name && managed::to_utf8(empty_name).empty(), "explicit empty constructor name stays empty");
+    player::destroy_immediate(object_from_ptr(managed::cached_ptr(empty)));
+    flush_graveyard();
+}
+
 // ---- Test 4: [RequireComponent] and AddComponent ----
 
 void test_require_component() {
@@ -1663,6 +1730,7 @@ int main() {
     test_deep_hierarchy_clone();
     test_internal_reference_remapping();
     test_world_position_stays();
+    test_direct_game_object_bindings();
     test_require_component();
     test_graveyard_deferral();
     test_object_remap_and_string_view();
