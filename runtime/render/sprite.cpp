@@ -332,21 +332,22 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
     // Reject degenerate / constant UVs (including the missing-UV {0, 0} fallback).
     if (!(std::fabs(u_hi_d - u_lo_d) > 1e-5) || !(std::fabs(v_hi_d - v_lo_d) > 1e-5)) return reject();
 
+    // Require a valid texture with positive dimensions; a missing texture substitutes opaque white, which
+    // would turn a perforated tight mesh into a solid white rectangle.
+    if (!texture || texture->is_destroyed() || texture->width <= 0 || texture->height <= 0) return reject();
     // Validate sorted UV extrema against the sprite's owned texture sub-rectangle (rect for unpacked sprites,
-    // texture_rect for rect-packed atlas sprites, or [0, 1] when dimensions are unavailable) so the bounding
-    // quad never samples outside the sprite's sub-rect. Unpacked tight meshes with extrude > 0 can legally
-    // extend slightly outside the trimmed texture_rect while remaining strictly inside rect.
+    // texture_rect for rect-packed atlas sprites) so the bounding quad never samples outside the sprite's
+    // sub-rect. Unpacked tight meshes with extrude > 0 can legally extend slightly outside trimmed
+    // texture_rect while remaining strictly inside rect.
     double lim_u0 = 0.0, lim_u1 = 1.0, lim_v0 = 0.0, lim_v1 = 1.0;
-    if (texture && !texture->is_destroyed() && texture->width > 0 && texture->height > 0) {
-        const Rect& r = (!is_packed() && rect.width > 0.0f && rect.height > 0.0f)
-                            ? rect
-                            : ((texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect);
-        if (r.width > 0.0f && r.height > 0.0f) {
-            lim_u0 = std::clamp(double(r.x) / double(texture->width), 0.0, 1.0);
-            lim_u1 = std::clamp(double(r.x + r.width) / double(texture->width), 0.0, 1.0);
-            lim_v0 = std::clamp(double(r.y) / double(texture->height), 0.0, 1.0);
-            lim_v1 = std::clamp(double(r.y + r.height) / double(texture->height), 0.0, 1.0);
-        }
+    const Rect& r = (!is_packed() && rect.width > 0.0f && rect.height > 0.0f)
+                        ? rect
+                        : ((texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect);
+    if (r.width > 0.0f && r.height > 0.0f) {
+        lim_u0 = std::clamp(double(r.x) / double(texture->width), 0.0, 1.0);
+        lim_u1 = std::clamp(double(r.x + r.width) / double(texture->width), 0.0, 1.0);
+        lim_v0 = std::clamp(double(r.y) / double(texture->height), 0.0, 1.0);
+        lim_v1 = std::clamp(double(r.y + r.height) / double(texture->height), 0.0, 1.0);
     }
     const double u_min = std::min(u_lo_d, u_hi_d);
     const double u_max = std::max(u_lo_d, u_hi_d);
@@ -384,6 +385,7 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
     const float u_hi = std::clamp(float(u_hi_d), float(lim_u0), float(lim_u1));
     const float v_lo = std::clamp(float(v_lo_d), float(lim_v0), float(lim_v1));
     const float v_hi = std::clamp(float(v_hi_d), float(lim_v0), float(lim_v1));
+    if (!(std::fabs(u_hi - u_lo) > 1e-5f) || !(std::fabs(v_hi - v_lo) > 1e-5f)) return reject();
 
     auto quad = std::make_unique<SimpleQuad>();
     quad->positions[0] = {min_x, min_y, 0.0f};
@@ -3658,8 +3660,13 @@ void forget_texture_in_sprites(const Texture* t) {
     g_static_sprite_batches.evict_matching_texture(t);
     for (Object* o : objects_of_class_raw(ClassID::Sprite)) {
         auto* sp = static_cast<Sprite*>(o);
-        if (sp->texture == t) sp->texture = nullptr;
-        if (sp->alpha_texture == t) sp->alpha_texture = nullptr;
+        bool lost_tex = false;
+        if (sp->texture == t) { sp->texture = nullptr; lost_tex = true; }
+        if (sp->alpha_texture == t) { sp->alpha_texture = nullptr; lost_tex = true; }
+        if (lost_tex && sp->simplified_quad) {
+            sp->simplified_quad.reset();
+            sp->release_gpu_geometry();
+        }
         for (auto& st : sp->secondary_textures)
             if (st.texture == t) st.texture = nullptr;
     }
@@ -3750,8 +3757,13 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
     if (!textures.empty()) {
         for (Object* o : objects_of_class_raw(ClassID::Sprite)) {
             auto* sp = static_cast<Sprite*>(o);
-            if (tex_gone(sp->texture)) sp->texture = nullptr;
-            if (tex_gone(sp->alpha_texture)) sp->alpha_texture = nullptr;
+            bool lost_tex = false;
+            if (tex_gone(sp->texture)) { sp->texture = nullptr; lost_tex = true; }
+            if (tex_gone(sp->alpha_texture)) { sp->alpha_texture = nullptr; lost_tex = true; }
+            if (lost_tex && sp->simplified_quad) {
+                sp->simplified_quad.reset();
+                sp->release_gpu_geometry();
+            }
             for (auto& st : sp->secondary_textures)
                 if (tex_gone(st.texture)) st.texture = nullptr;
         }

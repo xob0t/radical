@@ -133,7 +133,11 @@ void test_ccw_and_flipped_uvs() {
 }
 
 void test_polygon_and_packing_flags() {
+    Texture2D tex;
+    tex.width = 256;
+    tex.height = 256;
     Sprite sp;
+    sp.texture = &tex;
     make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
     sp.is_polygon = true;
     expect(!sp.simplify_tight_mesh(64), "polygon sprite rejected");
@@ -151,6 +155,61 @@ void test_polygon_and_packing_flags() {
     // packed=1, packing_mode=1 (rect atlas), rotation=0 -> allowed.
     sp.settings_raw = 1u | (1u << 1);
     expect(sp.simplify_tight_mesh(64), "unrotated rect-packed atlas sprite accepted");
+}
+
+void test_missing_texture_and_retire_invalidation() {
+    // Missing texture rejected (renderer substitutes opaque white, which would fill perforations).
+    {
+        Sprite sp;
+        make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        expect(!sp.simplify_tight_mesh(64), "missing texture rejected");
+    }
+    // Zero-sized texture rejected.
+    {
+        Texture2D tex;
+        tex.width = 0;
+        tex.height = 256;
+        Sprite sp;
+        sp.texture = &tex;
+        make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        expect(!sp.simplify_tight_mesh(64), "zero-width texture rejected");
+    }
+    // Retiring texture invalidates simplified_quad and bumps geo_ver (single forget path).
+    {
+        auto* tex = new Texture2D();
+        tex->width = 256;
+        tex->height = 256;
+        Sprite sp;
+        sp.texture = tex;
+        make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        expect(sp.simplify_tight_mesh(64), "textured sprite simplifies before texture retire");
+        const uint32_t ver_before = sp.gpu_geo_.geo_ver;
+        radical::retire_object(tex);
+        expect(sp.texture == nullptr, "sprite texture cleared on retire");
+        expect(sp.simplified_quad == nullptr, "simplified_quad invalidated on texture retire");
+        expect(sp.gpu_geo_.geo_ver != ver_before, "geo_ver bumped on texture retire");
+        expect(sp.draw_mesh().vertex_count == 81u, "draw_mesh restored to canonical mesh after texture retire");
+        radical::flush_graveyard();
+    }
+    // Batch texture retirement (RenderForgetBatch) also invalidates simplified_quad.
+    {
+        auto* tex = new Texture2D();
+        tex->width = 256;
+        tex->height = 256;
+        Sprite sp;
+        sp.texture = tex;
+        make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+        expect(sp.simplify_tight_mesh(64), "textured sprite simplifies before batch retire");
+        const uint32_t ver_before = sp.gpu_geo_.geo_ver;
+        {
+            radical::render::RenderForgetBatch batch(true);
+            radical::retire_object(tex);
+        }
+        expect(sp.texture == nullptr, "sprite texture cleared on batch retire");
+        expect(sp.simplified_quad == nullptr, "simplified_quad invalidated on batch retire");
+        expect(sp.gpu_geo_.geo_ver != ver_before, "geo_ver bumped on batch retire");
+        radical::flush_graveyard();
+    }
 }
 
 void test_subrect_containment_and_missing_uvs() {
@@ -192,12 +251,22 @@ void test_subrect_containment_and_missing_uvs() {
     make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.5f, 0.5f, 1.0f, 1.0f);
     for (Vector2& uv : sp.uvs) uv = {0.0f, 0.0f};
     expect(!sp.simplify_tight_mesh(64), "constant {0,0} missing-UV fallback rejected");
+
+    // Pre-clamp nonzero UV span [0.24992, 0.24998] just below lim_u0=0.25 collapses to constant after clamp -> rejected.
+    sp.rect = {128, 128, 128, 128};  // [0.25, 0.50] x [0.25, 0.50]
+    sp.texture_rect = {0, 0, 0, 0};
+    make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.24992f, 0.25f, 0.24998f, 0.50f);
+    expect(!sp.simplify_tight_mesh(64), "post-clamp degenerate UV span rejected");
 }
 
 void test_geometry_and_winding_rejections() {
+    Texture2D tex;
+    tex.width = 256;
+    tex.height = 256;
     // Non-affine UVs rejected.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         sp.uvs[40].x += 0.05f;
         expect(!sp.simplify_tight_mesh(64), "non-affine UV rejected");
@@ -205,6 +274,7 @@ void test_geometry_and_winding_rejections() {
     // Nonzero Z (even tiny 1e-6f) rejected — never silently flattened.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         sp.positions[10].z = 1e-6f;
         expect(!sp.simplify_tight_mesh(64), "nonzero Z=1e-6f rejected");
@@ -212,6 +282,7 @@ void test_geometry_and_winding_rejections() {
     // Mixed winding (> 0.1% opposite-sign area) rejected even though net signed area is nonzero.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         std::swap(sp.indices[1], sp.indices[2]);  // 1/127 (~0.79%) CCW while rest CW
         expect(!sp.simplify_tight_mesh(64), "mixed CW/CCW winding rejected");
@@ -219,6 +290,7 @@ void test_geometry_and_winding_rejections() {
     // Tiny inverted triangulator corner sliver (< 0.1% of major area, as emitted by Unity's tight mesh extrude) accepted.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         const uint16_t s0 = uint16_t(sp.positions.size());
         sp.positions.push_back({0.0f, 0.0f, 0.0f});
@@ -235,6 +307,7 @@ void test_geometry_and_winding_rejections() {
     // Purely degenerate (zero-area) triangles rejected.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         sp.indices = {0, 0, 1, 2, 2, 3};
         expect(!sp.simplify_tight_mesh(64), "degenerate zero-area mesh rejected");
@@ -242,6 +315,7 @@ void test_geometry_and_winding_rejections() {
     // Single zero-area sliver triangle alongside valid uniform-winding triangles is accepted.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
         sp.indices.insert(sp.indices.end(), {0, 0, 1});
         expect(sp.simplify_tight_mesh(64), "uniform winding with zero-area sliver accepted");
@@ -249,6 +323,7 @@ void test_geometry_and_winding_rejections() {
     // At or below threshold rejected.
     {
         Sprite sp;
+        sp.texture = &tex;
         make_grid_sprite(sp, 7, 7, -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);  // 64 verts
         expect(!sp.simplify_tight_mesh(64), "64 verts at threshold 64 unchanged");
     }
@@ -277,6 +352,7 @@ int main() {
     test_canonical_preserved_and_perforated_cw_simplified();
     test_ccw_and_flipped_uvs();
     test_polygon_and_packing_flags();
+    test_missing_texture_and_retire_invalidation();
     test_subrect_containment_and_missing_uvs();
     test_geometry_and_winding_rejections();
     test_env_parser_boundaries();
