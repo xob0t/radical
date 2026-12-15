@@ -71,6 +71,27 @@ int main() {
         expect(!mesh_stream_layout(s, st, &why) && !why.empty(), "streams: data shorter than the layout is refused");
     }
 
+    // Serialized ChannelInfo can carry flags even on an absent attribute.
+    {
+        SerializedMesh s = five_vertices();
+        s.channels[1] = {0, 20, uint8_t(gfx::AttribFormat::Float32), 0x30};
+        s.channels[3].dimension = 0x34;
+        s.channels[4].dimension = 0x12;
+        std::vector<MeshStream> st;
+        expect(mesh_stream_layout(s, st, nullptr) && st[0].stride == 20 && st[1].offset == 112 && st[1].stride == 4,
+               "streams: packed dimensions preserve strides and alignment");
+        auto* m = new Mesh();
+        std::vector<uint8_t> out;
+        expect(decode_serialized_mesh(s, m, nullptr) && !m->has_channel(1) &&
+                   m->get_channel(3, gfx::AttribFormat::UNorm8, 4, out) && out.size() == 20 && out.back() == 43 &&
+                   m->get_channel(4, gfx::AttribFormat::Float32, 2, out) && out.size() == 40 && floats(out)[8] == 1,
+               "decode: packed dimensions give the correct attribute widths");
+        s.channels[0].dimension = 0x30;
+        std::string why;
+        expect(!decode_serialized_mesh(s, new Mesh(), &why) && why == "no position channel",
+               "decode: flags alone do not supply a position");
+    }
+
     // 2. Two submeshes from 16-bit indices: a triangle, then a quad's two triangles from base vertex 1.
     {
         SerializedMesh s = five_vertices();

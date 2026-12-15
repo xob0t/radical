@@ -15,9 +15,12 @@ class Mesh;
 
 struct SerializedMesh {
     // m_VertexData: one entry per VertexAttribute (Position, Normal, Tangent, Color, TexCoord0..7, BlendWeight,
-    // BlendIndices); dimension 0 means the channel is absent. format is VertexAttributeFormat (gfx::AttribFormat).
+    // BlendIndices). format is VertexAttributeFormat (gfx::AttribFormat).
     struct Channel {
         uint8_t stream = 0, offset = 0, format = 0, dimension = 0;
+
+        // ChannelInfo packs flags in the high nibble. A zero component count means the channel is absent.
+        uint8_t components() const { return dimension & 0x0f; }
     };
     int vertex_count = 0;
     std::vector<Channel> channels;
