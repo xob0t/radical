@@ -13,6 +13,31 @@ namespace RadicalConformance
 
         protected override void Step()
         {
+            if (Conf.Case == "brief-enable" || Conf.Case == "brief-keep")
+            {
+                switch (Frame)
+                {
+                    case 0:
+                        actor.keepAnimatorStateOnDisable = Conf.Case == "brief-keep";
+                        actor.writeDefaultValuesOnDisable = true;
+                        break;
+                    case 1:
+                        actor.gameObject.SetActive(false);
+                        break;
+                    case 2:
+                        actor.gameObject.SetActive(true);
+                        actor.Play("Hide", 0, 0f);
+                        actor.gameObject.SetActive(false);
+                        break;
+                    case 4:
+                        actor.gameObject.SetActive(true);
+                        break;
+                    case 7:
+                        Finish();
+                        break;
+                }
+                return;
+            }
             bool hierarchy = Conf.Case == "hierarchy" || Conf.Case == "hierarchy-edit";
             switch (Frame)
             {

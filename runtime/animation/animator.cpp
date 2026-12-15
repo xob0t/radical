@@ -1951,6 +1951,14 @@ void warn_state(Animator* a, int32_t hash, const char* what) {
 
 }  // namespace
 
+static void begin_script_state(Animator* a, AnimatorRuntime* rt, MachineRuntime* m) {
+    // A script can enter a state on enable and disable the Animator again before its
+    // first tick. Keep it indexed for note_inactive so the disable policy still applies.
+    if (!rt->was_active && animator_runs(a)) rt->was_active = true;
+    m->started = true;
+    m->entry_pending = false;
+}
+
 void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed_time) {
     AnimatorRuntime* rt = runtime(a);
     if (!rt) return;
@@ -1968,8 +1976,7 @@ void play(Animator* a, int32_t state_hash, int32_t layer, float time, bool fixed
     MachineRuntime* m = machine_rt(*rt, l);
     const StateMachine* sm = machine_of(*rt, l);
     if (!m || !sm) return;
-    m->started = true;
-    m->entry_pending = false;
+    begin_script_state(a, rt, m);
     const bool keep = !std::isfinite(time) && m->cur.state == s && !m->in_transition;
     float nt = 0;
     if (std::isfinite(time)) {
@@ -1997,8 +2004,7 @@ void cross_fade(Animator* a, int32_t state_hash, float duration, int32_t layer, 
     MachineRuntime* m = machine_rt(*rt, l);
     const StateMachine* sm = machine_of(*rt, l);
     if (!m || !sm) return;
-    m->started = true;
-    m->entry_pending = false;
+    begin_script_state(a, rt, m);
     const uint32_t ms = rt->data->layers[size_t(l)].motion_set;
     float nt = std::isfinite(offset) ? offset : 0.0f;
     if (fixed_time && nt != 0)

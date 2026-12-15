@@ -1,0 +1,5 @@
+{
+  "probe": "animator-keep-defaults",
+  "case": "brief-enable",
+  "fps": 50
+}
