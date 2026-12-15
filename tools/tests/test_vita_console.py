@@ -1727,6 +1727,43 @@ class DeployAndIntegrity(Quick):
         self.assertIn("WARNING: LiveArea metadata in ur0:appmeta/DEMO00001/ does not match VPK", buf_mm.getvalue())
         self.assertNotIn("Delete the DEMO00001 bubble", buf_mm.getvalue())
 
+        # Partial missing/mismatched cases that do NOT match the exact poisoned-upgrade signature must use generic warning:
+        # (a) single missing bg0.png while startup.png/template.xml/pic0.png exist,
+        # (b) pic0.png promoted while livearea/contents/* missing,
+        # (c) icon0.png size mismatched while livearea/contents/* and pic0.png missing.
+        partial_cases = [
+            ("single missing bg0.png", {
+                "ur0:appmeta/DEMO00001/icon0.png": la_extra["sce_sys/icon0.png"],
+                "ur0:appmeta/DEMO00001/pic0.png": la_extra["sce_sys/pic0.png"],
+                "ur0:appmeta/DEMO00001/livearea/contents/startup.png": la_extra["sce_sys/livearea/contents/startup.png"],
+                "ur0:appmeta/DEMO00001/livearea/contents/template.xml": la_extra["sce_sys/livearea/contents/template.xml"],
+            }),
+            ("pic0.png promoted while livearea missing", {
+                "ur0:appmeta/DEMO00001/icon0.png": la_extra["sce_sys/icon0.png"],
+                "ur0:appmeta/DEMO00001/pic0.png": la_extra["sce_sys/pic0.png"],
+            }),
+            ("icon0.png mismatched while livearea and pic0 missing", {
+                "ur0:appmeta/DEMO00001/icon0.png": b"WRONG-SIZE",
+            }),
+        ]
+        for label, ur0_files in partial_cases:
+            with self.subTest(non_poisoned_case=label):
+                class PartialFakeConsole(SizedFakeConsole):
+                    def install(self, vpk, _files=ur0_files):
+                        reply = super().install(vpk)
+                        for p, data in _files.items():
+                            self.files[p] = data
+                        return reply
+
+                c_part = PartialFakeConsole()
+                buf_part = io.StringIO()
+                with contextlib.redirect_stdout(buf_part):
+                    res_part = run.deploy_vpk(c_part, v_la, meta_la, mode="full")
+                self.assertFalse(res_part["livearea"]["ok"])
+                self.assertFalse(res_part["livearea"]["poisoned_upgrade"])
+                self.assertIn("WARNING: LiveArea metadata in ur0:appmeta/DEMO00001/ does not match VPK", buf_part.getvalue())
+                self.assertNotIn("Delete the DEMO00001 bubble", buf_part.getvalue())
+
         # Healthy promotion: all LiveArea files promoted into ur0:appmeta/<TID>/ with matching sizes.
         class HealthyFakeConsole(SizedFakeConsole):
             def install(self, vpk):

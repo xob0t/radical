@@ -801,6 +801,57 @@ class WebBuilderEngineTests(unittest.TestCase):
         with zipfile.ZipFile(orphan_vpk, 'r') as zf:
             self.assertEqual(sorted(zf.namelist()), ['eboot.bin', 'sce_sys/icon0.png'])
 
+        # Malformed template.xml in source VPK is stripped (not preserved) on partial override, while valid pic0.png stays.
+        bad_xml_vpk = self.tmp / 'bad-xml-la.vpk'
+        with zipfile.ZipFile(bad_xml_vpk, 'w') as zf:
+            zf.writestr('eboot.bin', b'ELF-EBOOT')
+            zf.writestr('sce_sys/pic0.png', blobs['sce_sys/pic0.png'])
+            zf.writestr('sce_sys/livearea/contents/bg0.png', blobs['sce_sys/livearea/contents/bg0.png'])
+            zf.writestr('sce_sys/livearea/contents/startup.png', blobs['sce_sys/livearea/contents/startup.png'])
+            zf.writestr('sce_sys/livearea/contents/template.xml', b'<livearea><broken')
+        livearea.pack_vpk_livearea(bad_xml_vpk, icon_only_dir)
+        with zipfile.ZipFile(bad_xml_vpk, 'r') as zf:
+            self.assertEqual(sorted(zf.namelist()), ['eboot.bin', 'sce_sys/icon0.png', 'sce_sys/pic0.png'])
+
+        # Source VPK whose template.xml references a missing PNG is stripped (not preserved) on partial override.
+        missing_png_vpk = self.tmp / 'missing-png-la.vpk'
+        with zipfile.ZipFile(missing_png_vpk, 'w') as zf:
+            zf.writestr('eboot.bin', b'ELF-EBOOT')
+            zf.writestr('sce_sys/livearea/contents/bg0.png', blobs['sce_sys/livearea/contents/bg0.png'])
+            zf.writestr('sce_sys/livearea/contents/template.xml', blobs['sce_sys/livearea/contents/template.xml'])
+        livearea.pack_vpk_livearea(missing_png_vpk, icon_only_dir)
+        with zipfile.ZipFile(missing_png_vpk, 'r') as zf:
+            self.assertEqual(sorted(zf.namelist()), ['eboot.bin', 'sce_sys/icon0.png'])
+
+        # Invalid pic0.png in source VPK is stripped on partial override while valid sce_sys/livearea/* is preserved.
+        bad_pic0_vpk = self.tmp / 'bad-pic0-la.vpk'
+        with zipfile.ZipFile(bad_pic0_vpk, 'w') as zf:
+            zf.writestr('eboot.bin', b'ELF-EBOOT')
+            zf.writestr('sce_sys/pic0.png', b'NOT-A-VALID-PNG')
+            zf.writestr('sce_sys/livearea/contents/bg0.png', blobs['sce_sys/livearea/contents/bg0.png'])
+            zf.writestr('sce_sys/livearea/contents/startup.png', blobs['sce_sys/livearea/contents/startup.png'])
+            zf.writestr('sce_sys/livearea/contents/template.xml', blobs['sce_sys/livearea/contents/template.xml'])
+        livearea.pack_vpk_livearea(bad_pic0_vpk, icon_only_dir)
+        with zipfile.ZipFile(bad_pic0_vpk, 'r') as zf:
+            self.assertEqual(sorted(zf.namelist()), [
+                'eboot.bin',
+                'sce_sys/icon0.png',
+                'sce_sys/livearea/contents/bg0.png',
+                'sce_sys/livearea/contents/startup.png',
+                'sce_sys/livearea/contents/template.xml',
+            ])
+
+        # Case-insensitive duplicate LiveArea entries in source VPK (bg0.png + BG0.png) must be rejected cleanly.
+        case_dup_vpk = self.tmp / 'case-dup-la.vpk'
+        with zipfile.ZipFile(case_dup_vpk, 'w') as zf:
+            zf.writestr('eboot.bin', b'ELF-EBOOT')
+            zf.writestr('sce_sys/livearea/contents/bg0.png', blobs['sce_sys/livearea/contents/bg0.png'])
+            zf.writestr('sce_sys/livearea/contents/BG0.png', blobs['sce_sys/livearea/contents/bg0.png'])
+            zf.writestr('sce_sys/livearea/contents/startup.png', blobs['sce_sys/livearea/contents/startup.png'])
+            zf.writestr('sce_sys/livearea/contents/template.xml', blobs['sce_sys/livearea/contents/template.xml'])
+        with self.assertRaisesRegex(ValueError, 'differing only by case'):
+            livearea.pack_vpk_livearea(case_dup_vpk, icon_only_dir)
+
     def test_zip_stream_js_validation_and_limits(self):
         node = shutil.which('node')
         if not node:

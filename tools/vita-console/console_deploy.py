@@ -466,12 +466,20 @@ def verify_livearea_appmeta(c, meta):
             missing.append(rel)
         elif found[low] != want_sz:
             mismatched.append(f"{rel} (console {found[low]} != VPK {want_sz})")
-    # Poisoned in-place upgrade signature: ur0:appmeta/<TID>/ exists with icon0.png promoted,
-    # while livearea/contents/* entries from the VPK were skipped by ScePromoterUtil.
+    # Poisoned in-place upgrade signature: ur0:appmeta/<TID>/ exists with icon0.png matching the VPK,
+    # while every expected livearea/contents/* entry (and pic0.png, if carried by the VPK) is missing
+    # and no other LiveArea entry has a size mismatch.
+    expected_contents = [low for low in expected if low.startswith("livearea/contents/")]
+    missing_lower = {m.lower() for m in missing}
     poisoned_upgrade = bool(
         top is not None
+        and "icon0.png" in expected
         and "icon0.png" in found
-        and any(m.lower().startswith("livearea/contents/") for m in missing)
+        and found["icon0.png"] == expected["icon0.png"][1]
+        and bool(expected_contents)
+        and all(low in missing_lower for low in expected_contents)
+        and ("pic0.png" not in expected or "pic0.png" in missing_lower)
+        and not mismatched
     )
     return {
         "present": True,
