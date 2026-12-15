@@ -1,0 +1,5 @@
+{
+  "probe": "animator-rotation-slot",
+  "fps": 50,
+  "ulps": 16
+}

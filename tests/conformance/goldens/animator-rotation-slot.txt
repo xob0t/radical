@@ -1,0 +1,17 @@
+BEGIN animator-rotation-slot default
+frame i=0 z=f:00000000 w=f:3F800000
+frame i=1 z=f:00000000 w=f:3F800000
+frame i=2 z=f:00000000 w=f:3F800000
+frame i=3 z=f:00000000 w=f:3F800000
+frame i=4 z=f:3D9EB116 w=f:3F7F3AF6
+frame i=5 z=f:3E1FB10E w=f:3F7CDE2E
+frame i=6 z=f:3E6F8992 w=f:3F78E5B5
+frame i=7 z=f:3E9EB116 w=f:3F7364A7
+frame i=8 z=f:3EC3EF10 w=f:3F6C8360
+frame i=9 z=f:3EC3EF15 w=f:3F6C835F
+frame i=10 z=f:3EC3EF15 w=f:3F6C835F
+frame i=11 z=f:3F3504F4 w=f:3F3504F4
+frame i=12 z=f:3F3504F4 w=f:3F3504F4
+frame i=13 z=f:3F3504F4 w=f:3F3504F4
+frame i=14 z=f:3F3504F4 w=f:3F3504F4
+END

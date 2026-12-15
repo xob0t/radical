@@ -2081,6 +2081,7 @@ int main() {
             b_rot.path = h("dup");
             b_rot.attribute = anim::kTransformEuler;
             b_rot.type_id = 4;
+            b_rot.custom_type = 14;  // Unity's serialized customType for localEulerAnglesRaw
             b_rot.curves = 3;
             b_rot.first_curve = 0;
             anim::Binding b_el;
@@ -4267,10 +4268,11 @@ int main() {
                    st1.whole_skipped_animators > 0 && st1.slot_skipped > 0,
                "skip30j: RADICAL_ANIM_SKIP_UNCHANGED=0 matches =1 bit-for-bit (0 skips off, skips active on)");
 
-        // 30k. Intra-Animator slot aliasing (e.g. clip A binds quaternion Rotation custom_type=0 and clip B
-        //      binds Euler Rotation custom_type=4 on the same Transform in the same Animator): both aliasing
-        //      slots are demoted to non-skippable so they match RADICAL_ANIM_SKIP_UNCHANGED=0 bit-for-bit.
-        {
+        // 30k. Quaternion (custom_type=0) and Euler (custom_type=4 / custom_type=14) Transform rotation bindings
+        //      on the same Transform must collapse into a single Rotation slot so Write Defaults from an inactive
+        //      Euler clip never overwrites an active Quaternion clip's rotation (and vice versa), and transitions
+        //      between them blend cleanly. Also verifies RADICAL_ANIM_SKIP_UNCHANGED=0 matches =1 bit-for-bit.
+        for (uint8_t euler_custom : {uint8_t(4), uint8_t(14)}) {
             auto d_q = std::make_shared<anim::ClipData>();
             anim::Binding bq;
             bq.path = h("joint");
@@ -4280,25 +4282,34 @@ int main() {
             bq.curves = 4;
             d_q->bindings = {bq};
             d_q->constants = {0.0f, 0.0f, 0.0f, 1.0f};
-            auto* cl_q = make_clip("skip30k-quat", 0.1f, false, d_q);
+            auto* cl_q = make_clip("skip30k-quat", 0.4f, true, d_q);
 
             auto d_e = std::make_shared<anim::ClipData>();
             anim::Binding be;
             be.path = h("joint");
             be.type_id = 4;
             be.attribute = anim::kTransformEuler;
-            be.custom_type = 4;
+            be.custom_type = euler_custom;
             be.curves = 3;
             d_e->bindings = {be};
-            d_e->constants = {0.0f, 0.0f, 0.0f};
-            auto* cl_e = make_clip("skip30k-euler", 0.1f, false, d_e);
+            d_e->constants = {0.0f, 0.0f, 45.0f};
+            auto* cl_e = make_clip("skip30k-euler", 0.4f, true, d_e);
+
+            auto d_r = std::make_shared<anim::ClipData>();
+            auto* cl_r = make_clip("skip30k-rest", 0.4f, true, d_r);
 
             anim::StateMachine smk;
-            smk.states = {state("Q", 0), state("E", 1)};
-            auto* ctrlk = make_ctrl({cl_q, cl_e}, {}, {smk}, {anim::Layer{}});
+            anim::State st_q = state("Q", 0);
+            anim::State st_e = state("E", 1);
+            anim::State st_r = state("R", 2);
+            anim::Transition tr_qe = go_to(1, {when("ToE")}, 0.2f);
+            tr_qe.fixed_duration = true;
+            st_q.transitions.push_back(tr_qe);
+            smk.states = {st_q, st_e, st_r};
+            auto* ctrlk = make_ctrl({cl_q, cl_e, cl_r}, {param("ToE", anim::kParamBool)}, {smk}, {anim::Layer{}});
             finalize_ctrl(ctrlk);
 
-            auto run_alias = [&](int mode) {
+            auto run_unified = [&](int mode) {
                 anim::set_skip_unchanged_for_test(mode);
                 auto* rk = make_go("skip30k-root", nullptr);
                 auto* jk = make_go("joint", rk->transform());
@@ -4307,26 +4318,45 @@ int main() {
                 ak->controller = ctrlk;
                 rk->add_component(ak);
                 ak->ensure_initialized();
-                anim::update_one(ak, 0.2f);  // Q writes identity, E writes default (90 deg)
+                anim::update_one(ak, 0.1f);  // Q drives identity (must not be clobbered to 90 deg by E's WriteDefaults)
                 anim::update_one(ak, 0.05f);
-                const Quaternion q1 = jk->transform()->local_rotation;
-                anim::play(ak, int32_t(h("E")), 0, 0.0f, false);
-                anim::update_one(ak, 0.2f);
-                anim::update_one(ak, 0.2f);
-                const Quaternion q2 = jk->transform()->local_rotation;
+                const Quaternion q_id = jk->transform()->local_rotation;
+                anim::set_bool(ak, int32_t(h("ToE")), true);
+                anim::update_one(ak, 0.1f);  // transition starts (progress 0.0)
+                anim::update_one(ak, 0.1f);  // mid-transition Q (0 deg) -> E (45 deg) at progress 0.5 (~22.5 deg)
+                const Quaternion q_mid = jk->transform()->local_rotation;
+                anim::update_one(ak, 0.15f);  // transition complete: E drives 45 deg
+                const Quaternion q_e = jk->transform()->local_rotation;
+                anim::play(ak, int32_t(h("R")), 0, 0.0f, false);
+                anim::update_one(ak, 0.1f);  // R has no rotation curve: WriteDefaults restores 90 deg rest
+                const Quaternion q_rest = jk->transform()->local_rotation;
                 retire_object(ak);
                 retire_object(jk);
                 retire_object(rk);
                 flush_graveyard();
-                return std::pair{q1, q2};
+                return std::array<Quaternion, 4>{q_id, q_mid, q_e, q_rest};
             };
-            auto [a1, a2] = run_alias(0);
-            auto [b1, b2] = run_alias(1);
+            const auto a = run_unified(0);
+            const auto b = run_unified(1);
             anim::set_skip_unchanged_for_test(-1);
-            expect(near(a1.z, b1.z) && near(a1.w, b1.w) && near(a2.z, b2.z) && near(a2.w, b2.w),
-                   "skip30k: intra-Animator aliased Rotation slots (quat + euler) match off path bit-for-bit");
+            const Quaternion exp_id{0.0f, 0.0f, 0.0f, 1.0f};
+            const Quaternion exp_mid = anim::euler_degrees({0.0f, 0.0f, 22.5f});
+            const Quaternion exp_e = anim::euler_degrees({0.0f, 0.0f, 45.0f});
+            const Quaternion exp_rest = anim::euler_degrees({0.0f, 0.0f, 90.0f});
+            auto quat_close = [](const Quaternion& u, const Quaternion& v) {
+                return std::fabs(u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w) > 0.9995f;
+            };
+            expect(quat_close(a[0], exp_id) && quat_close(a[1], exp_mid) && quat_close(a[2], exp_e) &&
+                       quat_close(a[3], exp_rest),
+                   "skip30k: quat (custom_type=0) and Euler (custom_type=4/14) share one Rotation slot across play, blend, and WriteDefaults");
+            bool same = true;
+            for (size_t i = 0; i < 4; i++)
+                same = same && near(a[i].x, b[i].x) && near(a[i].y, b[i].y) && near(a[i].z, b[i].z) &&
+                       near(a[i].w, b[i].w);
+            expect(same, "skip30k: unified Rotation slot matches RADICAL_ANIM_SKIP_UNCHANGED=0 vs =1 bit-for-bit");
 
             retire_object(ctrlk);
+            retire_object(cl_r);
             retire_object(cl_e);
             retire_object(cl_q);
             flush_graveyard();
