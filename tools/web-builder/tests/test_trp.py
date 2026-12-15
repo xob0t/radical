@@ -7,6 +7,7 @@ import io
 import json
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -259,14 +260,16 @@ class TrpUnitTests(unittest.TestCase):
         text = raw.decode('utf-8')
         self.assertIn('&amp;', text)
         self.assertIn('&lt;', text)
-        self.assertIn('&quot;', text)
-        self.assertIn('&apos;', text)
+        self.assertIn('&gt;', text)
+        self.assertNotIn('&quot;', text)
+        self.assertNotIn('&apos;', text)
         root = ET.fromstring(raw)
         self.assertEqual(root.find('title-name').text, 'Title Line 1\nLine 2\nLine 3')
         self.assertEqual(root.find('title-detail').text, 'A & B < C > D')
         t0 = root.find('trophy')
         self.assertEqual(t0.attrib, {'id': '000', 'hidden': 'no', 'ttype': 'G', 'pid': '-1'})
         self.assertEqual(t0.find('name').text, 'Rock & Roll <1> "A" \'B\'')
+        self.assertEqual(t0.find('detail').text, 'Beat boss <1> & survive "phase 2".')
 
         # Title > 3 lines rejected.
         with self.assertRaises(trp.TrpError):
@@ -298,6 +301,54 @@ class TrpUnitTests(unittest.TestCase):
             trp.build_trop_xml('Title', 'ok', [{'id': 0, 'name': 'No grade', 'detail': ''}], **cid)
         with self.assertRaises(trp.TrpError):
             trp.build_trop_xml('Title', 'ok', trophies, comm_id='NPWR00001_00')
+
+    def test_psp2pubcmd_file_verify_accepts_xml_text_escaping(self):
+        pubcmd = shutil.which('psp2pubcmd.exe') or shutil.which('psp2pubcmd')
+        if not pubcmd:
+            self.skipTest('psp2pubcmd.exe is not installed')
+
+        trophies = _small_trophies()
+        trophies[0]['name'] = 'Rock & Roll <1> "A" \'B\''
+        trophies[0]['detail'] = 'Beat <boss> & survive "phase 2" \'now\'.'
+        icon0 = _png_bytes((320, 176))
+        icons = [_png_bytes((240, 240)) for _ in trophies]
+        localized = {
+            '01': {
+                'title': 'Localized & <Title> "Q" \'S\'',
+                'detail': 'Details <1> & "2" \'3\'',
+                'trophies': [
+                    {'id': t['id'], 'name': t['name'], 'detail': t['detail']} for t in trophies
+                ],
+            },
+        }
+        trp_bytes = trp.build_trp_pack(
+            'TEST00001_00',
+            'Title & <1> "Q" \'S\'',
+            'Detail & <2> "D" \'E\'',
+            trophies,
+            icon0,
+            icons,
+            localized=localized,
+            policy='small',
+        )
+        trp_path = self.tmp / 'TROPHY.TRP'
+        trp_path.write_bytes(trp_bytes)
+
+        proc = subprocess.run(
+            [pubcmd, 'file_verify', '--iformat', 'psp2_trp', str(trp_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        combined = (proc.stdout or '') + (proc.stderr or '')
+        self.assertIn(proc.returncode, (0, 1), f'unexpected psp2pubcmd exit code {proc.returncode}:\n{combined}')
+        self.assertIn('NP Comm ID = TEST00001_00.', combined)
+        error_lines = [line.strip() for line in combined.splitlines() if '[Error]' in line]
+        if proc.returncode == 1:
+            self.assertTrue(error_lines, f'psp2pubcmd failed without [Error] output (rc={proc.returncode}):\n{combined}')
+        unexpected_errors = [line for line in error_lines if 'TROPCONF.SFM: Not signed.' not in line]
+        self.assertEqual(unexpected_errors, [], f'psp2pubcmd reported unexpected errors:\n{combined}')
 
     def test_every_sfm_has_signature_head_and_set_metadata(self):
         # Real-console regression: a TROP.SFM opening with `<?xml ...?>` (no signature comment, no platform/npcommid)

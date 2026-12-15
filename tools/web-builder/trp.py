@@ -69,7 +69,9 @@ def _align_up(value, alignment=TRP_ALIGN):
 
 
 def _xml_text(value):
-    return xml_escape(value, {'"': '&quot;', "'": '&apos;'})
+    # Escape only '&', '<', '>' in element text; Sony's SFM parser (psp2pubcmd) rejects
+    # '&apos;' and '&quot;' with "Invalid XML text(&)", whereas literal quotes are valid XML text.
+    return xml_escape(value)
 
 
 def _check_text(value, field, *, max_bytes, max_lines=None, allow_empty=False):
