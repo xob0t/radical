@@ -1,8 +1,10 @@
 // Older Unity icalls receive managed wrappers even on methods named *_Injected.
 // Exercise their real signatures independently of Unity 6's span and handle bindings.
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
+#include "gfx/caps.h"
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/objects.h"
@@ -198,6 +200,68 @@ void camera() {
     expect(!c->target_texture && !get(self), "clear camera target");
 }
 
+void camera_projection() {
+    using Get = float (*)(Il2CppObject*);
+    using Set = void (*)(Il2CppObject*, float);
+    auto version = test_icall<Il2CppString* (*)()>("UnityEngine.SystemInfo::GetGraphicsDeviceVersion()");
+    auto aspect = test_icall<Get>("UnityEngine.Camera::get_aspect()");
+    auto set_aspect = test_icall<Set>("UnityEngine.Camera::set_aspect(System.Single)");
+    auto reset = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Camera::ResetAspect()");
+    auto near_clip = test_icall<Get>("UnityEngine.Camera::get_nearClipPlane()");
+    auto set_near = test_icall<Set>("UnityEngine.Camera::set_nearClipPlane(System.Single)");
+    auto far_clip = test_icall<Get>("UnityEngine.Camera::get_farClipPlane()");
+    auto set_far = test_icall<Set>("UnityEngine.Camera::set_farClipPlane(System.Single)");
+    auto fov = test_icall<Get>("UnityEngine.Camera::get_fieldOfView()");
+    auto perspective = test_icall<void (*)(float, float, float, float, render::Matrix4*)>(
+        "UnityEngine.Matrix4x4::Perspective_Injected(System.Single,System.Single,System.Single,System.Single,UnityEngine.Matrix4x4&)");
+    auto set_color = test_icall<void (*)(Il2CppObject*, const Color*)>(
+        "UnityEngine.Camera::set_backgroundColor_Injected(UnityEngine.Color&)");
+    auto get_color = test_icall<void (*)(Il2CppObject*, Color*)>(
+        "UnityEngine.Camera::get_backgroundColor_Injected(UnityEngine.Color&)");
+    auto project = test_icall<void (*)(Il2CppObject*, const Vector3*, int32_t, Vector3*)>(
+        "UnityEngine.Camera::WorldToScreenPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)");
+    if (g_failures) return;
+
+    auto* device = version();
+    expect(device && managed::to_utf8(device) == gfx::caps().device_version, "managed graphics version");
+    auto* c = new Camera();
+    player::create_game_object("Projection")->add_component(c);
+    auto* self = wrap(c, camera_type);
+    auto* rt = new render::RenderTexture();
+    rt->width = 400;
+    rt->height = 200;
+    c->target_texture = rt;
+    c->orthographic = false;
+    c->field_of_view = 90;
+    expect(aspect(self) == 2 && near_clip(self) == c->near_clip && far_clip(self) == c->far_clip,
+           "automatic aspect and native clip distances before any setters");
+    render::Matrix4 p{};
+    perspective(fov(self), aspect(self), near_clip(self), far_clip(self), &p);
+    for (float value : p.m) check(std::isfinite(value), "finite perspective coefficient");
+    expect_near(p.at(0, 0), 0.5, 1e-5, "horizontal scale uses automatic aspect");
+
+    set_aspect(self, 1);
+    set_near(self, 0.5f);
+    set_far(self, 128);
+    expect(aspect(self) == 1 && near_clip(self) == 0.5f && far_clip(self) == 128 &&
+           c->aspect == 1 && c->near_clip == 0.5f && c->far_clip == 128, "direct lens settings update native camera");
+    const Color bg{0.25f, 0.5f, 0.75f, 1};
+    Color result{};
+    set_color(self, &bg);
+    get_color(self, &result);
+    expect(result.r == bg.r && result.g == bg.g && result.b == bg.b && result.a == bg.a, "colour byrefs");
+    const Vector3 world{1, -1, 2};
+    Vector3 pixel{};
+    project(self, &world, 2, &pixel);
+    expect_near(pixel.x, 300, 1e-4, "explicit aspect screen x");
+    expect_near(pixel.y, 50, 1e-4, "bottom-left screen y");
+    expect_eq(pixel.z, 2, "camera depth");
+    reset(self);
+    expect(aspect(self) == 2, "reset restores target aspect");
+    project(self, &world, 2, &pixel);
+    expect_near(pixel.x, 250, 1e-4, "projection follows reset aspect");
+}
+
 void resource_request() {
     auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String,System.Type)");
@@ -224,6 +288,7 @@ int main() {
     hierarchy();
     child_lookup();
     camera();
+    camera_projection();
     resource_request();
     return summary("direct bindings");
 }
