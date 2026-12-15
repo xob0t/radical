@@ -1014,7 +1014,15 @@ internal sealed class RadicalBackend : IEmitBackend
 
             foreach (var m in cls.Methods.ToList())
             {
-                if (IsOpenGenericMethod(m) || m.Rva == 0) continue;
+                if (IsOpenGenericMethod(m)) continue;
+                // Calls through a managed base slot need a function address even when the
+                // override is an icall with no IL. Replay the same lowering as a direct call.
+                if (m.IsVirtual && !m.IsAbstract && !m.IsNewSlot && RadicalCallIntrinsics.IsRadicalInternalCall(cls, m))
+                {
+                    c.NoteCallableBody(m, address: true);
+                    continue;
+                }
+                if (m.Rva == 0) continue;
                 if (ShouldSkipMethodBody(cls, m)) continue;
                 if (_stripUiToolkit && cls.FullName == "UnityEngine.EventSystems.EventSystem"
                     && (m.Name == "SetUITookitEventSystemOverride" || m.Name == "get_isOverridingUIToolkitEvents"))
