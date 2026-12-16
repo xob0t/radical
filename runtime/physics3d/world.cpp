@@ -520,6 +520,12 @@ void set_gravity(Vector3 gravity) {
     settings().gravity = gravity;
 }
 
+void set_bounce_threshold(float threshold) {
+    if (!std::isfinite(threshold) || threshold < 0) return;
+    if (world.scene) world.scene->set_bounce_threshold(threshold);
+    settings().bounce_threshold = threshold;
+}
+
 void note_disabled(const Component* c) {
     if (!world.scene) return;
     switch (c->class_id) {
@@ -544,6 +550,21 @@ void note_disabled(const GameObject* go) {
         if (c && !c->destroyed) note_disabled(c);
 }
 
+// Destroy releases children before parents, preserving sibling order in each branch.
+// RemovalBatch::flush releases pending joints before actors in this recorded order.
+static void note_destroyed(const GameObject* go) {
+    const auto* t = go->transform();
+    if (!t) return;
+    for (auto* child : t->children)
+        if (child && child->game_object) note_destroyed(child->game_object);
+    note_disabled(go);
+}
+
+void note_destroyed_hierarchy(const GameObject* root) {
+    if (!world.scene) return;
+    note_destroyed(root);
+}
+
 static void sync_world(bool simulate) {
     world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     bool meshes_changed, boxes_changed, spheres_changed, capsules_changed, controllers_changed;
@@ -559,7 +580,7 @@ static void sync_world(bool simulate) {
         return;
     }
     if (!world.scene) {
-        world.scene = Scene::create(settings().gravity, settings().contact_offset);
+        world.scene = Scene::create(settings().gravity, settings().contact_offset, settings().bounce_threshold);
         if (!world.scene) {
             RERROR("physics3d", "Could not create PhysX scene");
             return;
@@ -720,6 +741,28 @@ Pose Rigidbody::query_pose() const {
     return world.bodies.pose(*this, true);
 }
 
+MassProperties Rigidbody::mass_properties() const {
+    if (destroying || persistent_asset || !transform() ||
+        !player::active_in_hierarchy_for_scripts(game_object) || game_object->destroying)
+        return {};
+    const auto* scene = query_scene();
+    if (!world.bodies.synced_mass_properties(*this)) {
+        sync_transforms();
+        scene = world.scene.get();
+    }
+    if (scene)
+        if (const auto id = world.bodies.id(this))
+            if (auto props = scene->mass_properties(id)) return *props;
+    return {};
+}
+
+Vector3 Rigidbody::world_center_of_mass() const {
+    const auto com = mass_properties().center_of_mass;
+    const auto p = query_pose();
+    const auto offset = rotate(p.rotation, com);
+    return {p.position.x + offset.x, p.position.y + offset.y, p.position.z + offset.z};
+}
+
 void Rigidbody::set_detect_collisions(bool enabled) {
     if (detect_collisions == enabled) return;
     detect_collisions = enabled;
@@ -739,7 +782,9 @@ void fixed_update(float seconds) {
     // Games using colliders only as data need no SDK until the first query or explicit sync.
     if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;
     sync_world(true);
-    if (!world.scene) return;
+    // An empty scene skips the simulation and fetch. PhysX returns released constraint IDs
+    // to the pool at fetch, so even an otherwise idle step would reorder the next joint group.
+    if (!world.scene || world.scene->empty()) return;
     if (!world.scene->step(seconds)) {
         RWARN("physics3d", "PhysX step failed");
         return;

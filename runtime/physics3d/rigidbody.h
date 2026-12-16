@@ -37,6 +37,8 @@ public:
     Transform* transform() const { return game_object ? game_object->transform() : nullptr; }
     Pose pose() const;
     Pose query_pose() const;
+    MassProperties mass_properties() const;
+    Vector3 world_center_of_mass() const;
     void prepare_teleport();
     void set_sleeping(bool sleep);
     void set_detect_collisions(bool enabled);
@@ -57,6 +59,7 @@ public:
     }
     void attach(Rigidbody* rb, Transform* t, Attachment part);
     BodyId synced_dynamic(const Rigidbody& rb) const;
+    bool synced_mass_properties(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
     void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene);
@@ -78,6 +81,7 @@ private:
         bool pose_dirty = false;
         Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
+        std::vector<Pose> relative_poses, pending_relative;
         bool seen = false;
     };
     bool has_history_ = false;

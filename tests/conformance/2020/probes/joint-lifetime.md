@@ -28,3 +28,12 @@ serialized IDs and distributes them alternately between two scene roots.
 Disabling them in ascending or descending ID order reproduces the corresponding
 flat control. Explicit disable order avoids relying on which independent root
 Unity destroys first during scene unload.
+
+The `setactive-pairs` case arranges the same parent-child pairs (with `Rigidbody`
+added before `CharacterJoint` on each node) and deactivates the parent group via
+`SetActive(false)` before activating the fork.
+
+The `multi-destroy` case connects four root `CharacterJoint`s (`root1..4`) to a
+shared `Rigidbody` on `root0` and destroys them in order
+`DestroyImmediate(root0); DestroyImmediate(root1..4)` in the same step before
+activating the fork.

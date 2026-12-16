@@ -1,0 +1,14 @@
+BEGIN joint-cone-contact twist-positive
+body step=1 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=2 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=3 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=4 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=5 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=6 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=7 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=8 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=9 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=10 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=11 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+body step=12 pos=p:0,p:0,p:0 rot=p:436,p:0,p:0,p:9990 angVel=p:0,p:0,p:0
+END

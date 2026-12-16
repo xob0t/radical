@@ -394,8 +394,9 @@ struct Scene::Impl {
 Scene::Scene() : impl_(std::make_unique<Impl>()) {}
 Scene::~Scene() = default;
 
-std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset) {
-    if (!px(gravity).isFinite() || !std::isfinite(contact_offset) || contact_offset <= 0) return {};
+std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, float bounce_threshold) {
+    if (!px(gravity).isFinite() || !std::isfinite(contact_offset) || contact_offset <= 0 ||
+        !std::isfinite(bounce_threshold) || bounce_threshold < 0) return {};
     std::unique_ptr<Scene> result(new Scene);
     auto& w = *result->impl_;
     w.contact_offset = contact_offset;
@@ -405,6 +406,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset) {
     desc.filterShader = filter;
     desc.simulationEventCallback = &w.contacts;
     desc.gravity = px(gravity);
+    desc.bounceThresholdVelocity = bounce_threshold;
     desc.flags |= PxSceneFlag::eENABLE_CCD;
     w.scene.reset(w.sdk->physics->createScene(desc));
     if (!w.scene) return {};
@@ -711,6 +713,16 @@ std::optional<Velocity> Scene::velocity(BodyId id) const {
     return Velocity{vec(rb->getLinearVelocity()), vec(rb->getAngularVelocity())};
 }
 
+std::optional<MassProperties> Scene::mass_properties(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return {};
+    auto* rb = it->second->is<PxRigidDynamic>();
+    if (!rb) return {};
+    const auto pose = rb->getCMassLocalPose();
+    return MassProperties{vec(pose.p), vec(rb->getMassSpaceInertiaTensor()),
+                          {pose.q.x, pose.q.y, pose.q.z, pose.q.w}};
+}
+
 Quaternion Scene::inertia_rotation(BodyId id) const {
     auto* rb = impl_->moving(id, false);
     if (!rb) return {0, 0, 0, 1};
@@ -794,6 +806,12 @@ bool Scene::move_kinematic(BodyId id, Pose target) {
 bool Scene::set_gravity(Vector3 gravity) {
     if (!px(gravity).isFinite()) return false;
     impl_->scene->setGravity(px(gravity));
+    return true;
+}
+
+bool Scene::set_bounce_threshold(float threshold) {
+    if (!std::isfinite(threshold) || threshold < 0) return false;
+    impl_->scene->setBounceThresholdVelocity(threshold);
     return true;
 }
 

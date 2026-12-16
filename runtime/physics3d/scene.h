@@ -69,6 +69,7 @@ struct Attachment {
 
 // PhysX 4.1 defaults for unit scale, retained when the player has no PhysicsManager fields.
 constexpr float kDefaultContactOffset = 0.02f;
+constexpr float kDefaultBounceThreshold = 2.0f;
 struct Dynamics {
     static constexpr int32_t freeze_rotation = 16 | 32 | 64;
     float mass = 1, drag = 0, angular_drag = 0.05f;
@@ -89,6 +90,12 @@ struct Dynamics {
 
 struct Velocity {
     Vector3 linear{}, angular{};
+};
+
+struct MassProperties {
+    Vector3 center_of_mass{};
+    Vector3 inertia_tensor{1, 1, 1};
+    Quaternion inertia_rotation{0, 0, 0, 1};
 };
 
 enum class ForceMode : int32_t { Force = 0, Impulse = 1, VelocityChange = 2, Acceleration = 5 };
@@ -176,7 +183,8 @@ struct ControllerMove {
 class Scene {
 public:
     static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0},
-                                         float contact_offset = kDefaultContactOffset);
+                                         float contact_offset = kDefaultContactOffset,
+                                         float bounce_threshold = kDefaultBounceThreshold);
     ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
@@ -201,6 +209,7 @@ public:
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
     std::optional<Velocity> velocity(BodyId id) const;
+    std::optional<MassProperties> mass_properties(BodyId id) const;
     Quaternion inertia_rotation(BodyId id) const;  // principal axes relative to the actor
     bool set_angular_velocity(BodyId id, Vector3 velocity);  // dynamic, radians/s
     std::optional<Pose> pose(BodyId id) const;
@@ -213,6 +222,7 @@ public:
     void set_sleeping(BodyId id, bool sleep);
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
+    bool set_bounce_threshold(float threshold);
     bool step(float seconds);  // one synchronous step, including fetchResults
     std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
     bool has_body(BodyId id) const;

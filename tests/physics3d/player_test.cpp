@@ -126,7 +126,10 @@ void make_scene(const std::filesystem::path& dir) {
     };
     Type manager(55, "PhysicsManager");
     manager.node(1, "float", "m_DefaultContactOffset", 4);
+    manager.node(1, "float", "m_BounceThreshold", 4);
     manager.node(1, "float", "m_DefaultMaxDepenetrationVelocity", 4);
+    manager.node(1, "float", "m_DefaultMaxAngularSpeed", 4);
+    manager.node(1, "float", "m_SleepThreshold", 4);
     manager.node(1, "int", "m_DefaultSolverIterations", 4);
     manager.node(1, "int", "m_DefaultSolverVelocityIterations", 4);
     manager.vec("m_Gravity");
@@ -137,7 +140,10 @@ void make_scene(const std::filesystem::path& dir) {
     manager.reference(1, "m_DefaultMaterial");
     Bytes settings;
     put(settings, 0.0125f);
+    put(settings, 1.25f);
     put(settings, 3.5f);
+    put(settings, 50.0f);
+    put(settings, 0.015f);
     put(settings, 11);
     put(settings, 4);
     put(settings, Vector3{1, -15, 2});
@@ -532,7 +538,10 @@ void sphere_properties(SphereCollider* c) {
 
 void project_defaults(Rigidbody* loaded) {
     auto offset = test_icall<float (*)()>("UnityEngine.Physics::get_defaultContactOffset()");
+    auto bounce = test_icall<float (*)()>("UnityEngine.Physics::get_bounceThreshold()");
     auto cap = test_icall<float (*)()>("UnityEngine.Physics::get_defaultMaxDepenetrationVelocity()");
+    auto max_spin = test_icall<float (*)()>("UnityEngine.Physics::get_defaultMaxAngularSpeed()");
+    auto sleep_thresh = test_icall<float (*)()>("UnityEngine.Physics::get_sleepThreshold()");
     auto iterations = test_icall<int (*)()>("UnityEngine.Physics::get_defaultSolverIterations()");
     auto velocity_iterations = test_icall<int (*)()>("UnityEngine.Physics::get_defaultSolverVelocityIterations()");
     using SetInt = void (*)(Il2CppObject*, int);
@@ -542,11 +551,14 @@ void project_defaults(Rigidbody* loaded) {
         "UnityEngine.Rigidbody::set_maxDepenetrationVelocity(System.Single)");
     auto get_cap = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Rigidbody::get_maxDepenetrationVelocity()");
     if (g_failures) return;
-    expect(offset() == 0.0125f && cap() == 3.5f && iterations() == 11 && velocity_iterations() == 4,
+    expect(offset() == 0.0125f && bounce() == 1.25f && cap() == 3.5f && max_spin() == 50.0f &&
+           sleep_thresh() == 0.015f && iterations() == 11 && velocity_iterations() == 4,
            "Physics exposes authored project defaults");
     auto inherited = [](Rigidbody* rb) {
         return rb && rb->dynamics.iterations == 11 && rb->dynamics.velocity_iterations == 4 &&
-               rb->dynamics.max_depenetration_velocity == 3.5f;
+               rb->dynamics.max_depenetration_velocity == 3.5f &&
+               rb->dynamics.max_angular_velocity == 50.0f &&
+               rb->dynamics.sleep_threshold == 0.015f;
     };
     expect(inherited(loaded), "loaded Rigidbody inherits solver settings");
     static int body_type;
@@ -652,8 +664,11 @@ void creation() {
 int main() {
     const auto missing = load_settings();
     expect(!missing.auto_sync_transforms, "missing manager leaves query auto-sync disabled");
-    expect(missing.contact_offset == 0.02f && missing.body_defaults.iterations == 6 &&
-           missing.body_defaults.velocity_iterations == 1 && missing.body_defaults.max_depenetration_velocity == 1e32f,
+    expect(missing.contact_offset == 0.02f && missing.bounce_threshold == 2.0f &&
+           missing.body_defaults.iterations == 6 && missing.body_defaults.velocity_iterations == 1 &&
+           missing.body_defaults.max_depenetration_velocity == 1e32f &&
+           missing.body_defaults.max_angular_velocity == 7.0f &&
+           missing.body_defaults.sleep_threshold == 0.005f,
            "missing manager retains prior PhysX and Rigidbody defaults");
     TempDir tmp("physics3d_player_");
     make_scene(tmp.path());

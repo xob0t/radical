@@ -56,6 +56,14 @@ The [removal probe](../tests/conformance/probes/physics3d-removal.md) checks tha
 empty GameObjects cannot change later contacts through hash table order. A component
 reactivated before sync keeps its existing actor if its geometry is unchanged.
 
+Destroying a hierarchy retires children before their parent, in sibling order.
+`RemovalBatch::flush` releases all pending joints (in recorded lifecycle order) before
+pending actors so removing a shared body cannot retire attached joints in hash order,
+including across `SetActive(false)` or separate destroys in the same step. The
+[stack probe](../tests/conformance/2020/probes/release-stack.md) compares sibling groups
+with parent-child pairs. Empty scenes skip the PhysX step, so released slots become
+reusable only after a step with an actor present.
+
 - Box, sphere, capsule and mesh colliders retain authored static and dynamic friction,
   bounciness and both combine modes from class 134 (`PhysicMaterial` in Unity 2020,
   `PhysicsMaterial` in Unity 6). Each shape on a compound body uses its collider's
@@ -168,14 +176,16 @@ probe below with `-executeMethod DetectionProbe.Run`.
 - The [project defaults probe](../tests/conformance/probes/physics3d-defaults.md) checks when
   solid shapes make contact and how fast an overlap resolves. Shapes use
   `defaultContactOffset` from `PhysicsManager`. Character controllers keep their own `skinWidth`.
-  New, loaded and cloned bodies inherit the project solver iteration counts and
-  `defaultMaxDepenetrationVelocity`. Per-body overrides survive actor rebuilds.
-  Missing settings retain the previous 0.02 shape offset, 6 position and 1 velocity
-  iterations and effectively unlimited separation speed.
+  New, loaded and cloned bodies inherit the project solver iteration counts,
+  `defaultMaxDepenetrationVelocity`, `defaultMaxAngularSpeed` and `sleepThreshold`,
+  and the scene applies `bounceThreshold`. Per-body overrides survive actor rebuilds.
+  Missing settings retain the previous 0.02 shape offset, 2.0 bounce threshold, 6 position
+  and 1 velocity iterations, 7 rad/s max angular speed, 0.005 sleep threshold and
+  effectively unlimited separation speed.
 - Dynamic actors use project gravity unless `useGravity` is off. The [direct bindings](../runtime/bindings/rigidbody.cpp)
-  expose mass, damping, constraints, solver iterations, collision detection mode, pose and
-  linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first
-  order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
+  expose mass, damping, constraints, solver iterations, collision detection mode, pose,
+  center of mass, inertia tensor and principal axes, and linear and angular velocity. Each
+  fixed step writes world poses back to Transforms in parent-first order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
 - [Rotation locks](../tests/conformance/probes/physics3d-rotation-lock.md) zero the corresponding
   principal inverse moments of dynamic bodies. Those axes rotate with the body and can be tilted
   by child colliders. Position locks use world axes. Changing constraints projects existing spin

@@ -1,0 +1,32 @@
+BEGIN material-friction-inverted default
+inv step=1 pos=p:192,p:1545,p:0 rot=p:3,p:38,p:726,p:9974 vel=p:13914,p:-1364,p:-23
+high step=1 pos=p:30192,p:1545,p:0 rot=p:3,p:38,p:726,p:9974 vel=p:13914,p:-1363,p:-23
+low step=1 pos=p:60233,p:1545,p:-1 rot=p:-1,p:-9,p:1116,p:9938 vel=p:14035,p:-429,p:-54
+flatInv step=1 pos=p:0,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatHigh step=1 pos=p:30000,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatLow step=1 pos=p:60006,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:359,p:0,p:0
+inv step=5 pos=p:841,p:1562,p:-16 rot=p:-24,p:27,p:-1348,p:9909 vel=p:8780,p:1264,p:45
+high step=5 pos=p:30841,p:1562,p:-16 rot=p:-24,p:27,p:-1348,p:9909 vel=p:8780,p:1264,p:45
+low step=5 pos=p:60984,p:1532,p:-10 rot=p:-20,p:-11,p:-735,p:9973 vel=p:9150,p:2126,p:-32
+flatInv step=5 pos=p:0,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatHigh step=5 pos=p:30000,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatLow step=5 pos=p:60090,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:1793,p:0,p:0
+inv step=10 pos=p:1574,p:1469,p:-13 rot=p:-6,p:26,p:-3630,p:9318 vel=p:8934,p:-2817,p:-78
+high step=10 pos=p:31574,p:1469,p:-13 rot=p:-6,p:26,p:-3630,p:9318 vel=p:8934,p:-2817,p:-78
+low step=10 pos=p:61735,p:1522,p:-1 rot=p:8,p:-10,p:-3098,p:9508 vel=p:9063,p:-1809,p:11
+flatInv step=10 pos=p:0,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatHigh step=10 pos=p:30000,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatLow step=10 pos=p:60329,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:3587,p:0,p:0
+inv step=15 pos=p:2321,p:934,p:-19 rot=p:-21,p:20,p:-6115,p:7912 vel=p:8594,p:-9233,p:-62
+high step=15 pos=p:32321,p:934,p:-19 rot=p:-21,p:20,p:-6115,p:7912 vel=p:8594,p:-9233,p:-62
+low step=15 pos=p:62501,p:1097,p:-1 rot=p:4,p:-10,p:-5571,p:8304 vel=p:9090,p:-7729,p:11
+flatInv step=15 pos=p:0,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatHigh step=15 pos=p:30000,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatLow step=15 pos=p:60717,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:5380,p:0,p:0
+inv step=20 pos=p:2443,p:804,p:-43 rot=p:-140,p:-84,p:-6528,p:7573 vel=p:-1862,p:2773,p:162
+high step=20 pos=p:32443,p:804,p:-43 rot=p:-140,p:-84,p:-6528,p:7573 vel=p:-1862,p:2773,p:162
+low step=20 pos=p:62831,p:774,p:-28 rot=p:-148,p:-123,p:-6646,p:7470 vel=p:-2583,p:3755,p:-545
+flatInv step=20 pos=p:0,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatHigh step=20 pos=p:30000,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:0,p:0,p:0
+flatLow step=20 pos=p:61255,p:580,p:20000 rot=p:0,p:0,p:0,p:10000 vel=p:7173,p:0,p:0
+END

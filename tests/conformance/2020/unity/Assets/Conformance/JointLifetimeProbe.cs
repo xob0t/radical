@@ -9,8 +9,20 @@ namespace RadicalConformance
         public override int Frames { get { return 10; } }
         int step;
         Transform fork, group;
+        GameObject sharedRoot;
+        GameObject[] connRoots;
 
         bool SceneCase { get { return Conf.Case == "scene-forward" || Conf.Case == "scene-reverse"; } }
+
+        static Rigidbody MakeBody(string name, Vector3 pos)
+        {
+            var go = new GameObject(name);
+            go.transform.position = pos;
+            go.AddComponent<SphereCollider>().radius = .125f;
+            var rb = go.AddComponent<Rigidbody>();
+            rb.useGravity = false;
+            return rb;
+        }
 
         protected override void Step()
         {
@@ -27,6 +39,22 @@ namespace RadicalConformance
                 if (GameObject.Find("OrderedJoint0") == null) return;
                 fork = transform.GetChild(0);
             }
+            else if (step == 0 && Conf.Case == "multi-destroy")
+            {
+                fork = transform.GetChild(0);
+                var sharedRb = MakeBody("SharedRoot", new Vector3(10, 0, 0));
+                sharedRoot = sharedRb.gameObject;
+                Physics.SyncTransforms();
+                connRoots = new GameObject[4];
+                for (int i = 0; i < connRoots.Length; ++i)
+                {
+                    var rb = MakeBody("ConnRoot" + i, new Vector3(11 + i, 0, 0));
+                    var j = rb.gameObject.AddComponent<CharacterJoint>();
+                    j.connectedBody = sharedRb;
+                    connRoots[i] = rb.gameObject;
+                    Physics.SyncTransforms();
+                }
+            }
             else if (step == 0)
             {
                 fork = transform.GetChild(0);
@@ -38,7 +66,7 @@ namespace RadicalConformance
                     Physics.SyncTransforms();
                 }
                 // Nest after registration so both shapes of the hierarchy start with the same slots.
-                if (Conf.Case == "pairs" || Conf.Case == "deferred")
+                if (Conf.Case == "pairs" || Conf.Case == "deferred" || Conf.Case == "setactive-pairs")
                 {
                     group.GetChild(3).SetParent(group.GetChild(2), true);
                     group.GetChild(1).SetParent(group.GetChild(0), true);
@@ -53,12 +81,18 @@ namespace RadicalConformance
                     for (int i = 0; i < 4; ++i)
                         GameObject.Find("OrderedJoint" + (Conf.Case == "scene-forward" ? i : 3 - i)).SetActive(false);
                 }
+                else if (Conf.Case == "multi-destroy")
+                {
+                    DestroyImmediate(sharedRoot);
+                    for (int i = 0; i < connRoots.Length; ++i)
+                        DestroyImmediate(connRoots[i]);
+                }
                 else if (Conf.Case == "forward" || Conf.Case == "reverse")
                 {
                     for (int i = 0; i < group.childCount; ++i)
                         group.GetChild(Conf.Case == "forward" ? i : group.childCount - 1 - i).gameObject.SetActive(false);
                 }
-                else if (Conf.Case == "toggle" || Conf.Case == "disable")
+                else if (Conf.Case == "toggle" || Conf.Case == "disable" || Conf.Case == "setactive-pairs")
                 {
                     group.gameObject.SetActive(false);
                     if (Conf.Case == "toggle") group.gameObject.SetActive(true);

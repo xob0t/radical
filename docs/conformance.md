@@ -62,10 +62,7 @@ The [wall approach probe](../tests/conformance/2020/probes/wall-onset.md)
 compares the first small correction and the first substantial change in desired
 velocity. The two runs cover 36 approaches across three grades and two frame rates.
 
-The comparisons are strict. Both explicit pair-order controls match. The PC
-runtime still differs on joint destruction with a surviving joint, on nested
-joint destruction and on both stack cases that destroy a hierarchy. A nonzero
-exit keeps differences visible.
+The comparisons are strict. A nonzero exit keeps differences visible.
 `check --unity-2020` only checks the manifest.
 The checked-in Unity recordings are sufficient for routine comparisons. Run
 `goldens --unity-2020` only to record a deliberate probe change with the matching

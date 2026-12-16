@@ -82,6 +82,7 @@ public:
 
 struct Settings {
     float contact_offset = kDefaultContactOffset;
+    float bounce_threshold = kDefaultBounceThreshold;
     Dynamics body_defaults;
     Vector3 gravity{0, -9.81f, 0};
     std::array<uint32_t, 32> layers;
@@ -94,9 +95,11 @@ struct Settings {
 Settings load_settings();
 Settings& settings();
 void set_gravity(Vector3 gravity);
+void set_bounce_threshold(float threshold);
 // Records relative order only. The next normal sync decides what has left the scene.
 void note_disabled(const Component* c);
 void note_disabled(const GameObject* go);
+void note_destroyed_hierarchy(const GameObject* root);
 void sync_transforms();
 void sync_transforms_if_needed();
 const Scene* query_scene();

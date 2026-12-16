@@ -1,0 +1,6 @@
+{
+  "probe": "colliderless-joint-chain",
+  "fps": 60,
+  "build": "mono",
+  "ulps": 2
+}

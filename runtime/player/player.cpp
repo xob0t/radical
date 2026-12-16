@@ -3519,8 +3519,8 @@ void destroy_immediate(Object* obj) {
             }
         }
 #ifdef RADICAL_PHYSICS3D
-        // Match the retirement walk below, before any OnDisable can resync the scene.
-        for (auto it = tree.rbegin(); it != tree.rend(); ++it) physics3d::note_disabled(*it);
+        // An OnDisable callback can resync the scene before component retirement.
+        physics3d::note_destroyed_hierarchy(root);
 #endif
         for (MonoBehaviour* mb : scripts_in_tree) {
             if (mb->destroyed) continue;

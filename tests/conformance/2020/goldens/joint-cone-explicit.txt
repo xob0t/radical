@@ -1,0 +1,26 @@
+BEGIN joint-cone-contact explicit
+small step=1 pos=p:0,p:0,p:0 rot=p:436,p:-291,p:-166,p:9985 angVel=p:0,p:-34971,p:-19983
+large step=1 pos=p:50000,p:0,p:0 rot=p:436,p:-291,p:-166,p:9985 angVel=p:0,p:-34971,p:-19983
+small step=2 pos=p:0,p:0,p:0 rot=p:436,p:-589,p:-320,p:9968 angVel=p:0,p:-34942,p:-19967
+large step=2 pos=p:50000,p:0,p:0 rot=p:436,p:-589,p:-320,p:9968 angVel=p:0,p:-34942,p:-19967
+small step=3 pos=p:0,p:0,p:0 rot=p:435,p:-886,p:-473,p:9940 angVel=p:0,p:-34913,p:-19950
+large step=3 pos=p:50000,p:0,p:0 rot=p:439,p:-748,p:-448,p:9952 angVel=p:709,p:-18494,p:-16213
+small step=4 pos=p:0,p:0,p:0 rot=p:451,p:-700,p:-540,p:9951 angVel=p:2616,p:6229,p:-10534
+large step=4 pos=p:50000,p:0,p:0 rot=p:448,p:-695,p:-535,p:9951 angVel=p:2240,p:6624,p:-10030
+small step=5 pos=p:0,p:0,p:0 rot=p:465,p:-620,p:-623,p:9950 angVel=p:2775,p:8372,p:-9890
+large step=5 pos=p:50000,p:0,p:0 rot=p:459,p:-624,p:-617,p:9951 angVel=p:2348,p:8089,p:-9588
+small step=6 pos=p:0,p:0,p:0 rot=p:480,p:-529,p:-703,p:9950 angVel=p:2934,p:10187,p:-9222
+large step=6 pos=p:50000,p:0,p:0 rot=p:470,p:-539,p:-695,p:9950 angVel=p:2492,p:9743,p:-8988
+small step=7 pos=p:0,p:0,p:0 rot=p:496,p:-420,p:-774,p:9949 angVel=p:3139,p:12206,p:-8299
+large step=7 pos=p:50000,p:0,p:0 rot=p:483,p:-436,p:-765,p:9950 angVel=p:2678,p:11611,p:-8157
+small step=8 pos=p:0,p:0,p:0 rot=p:513,p:-291,p:-834,p:9948 angVel=p:3399,p:14477,p:-6950
+large step=8 pos=p:50000,p:0,p:0 rot=p:496,p:-313,p:-824,p:9949 angVel=p:2916,p:13717,p:-6957
+small step=9 pos=p:0,p:0,p:0 rot=p:531,p:-139,p:-874,p:9947 angVel=p:3703,p:16845,p:-4918
+large step=9 pos=p:50000,p:0,p:0 rot=p:511,p:-171,p:-867,p:9948 angVel=p:3198,p:15956,p:-5174
+small step=10 pos=p:0,p:0,p:0 rot=p:551,p:26,p:-887,p:9945 angVel=p:3966,p:18636,p:-1964
+large step=10 pos=p:50000,p:0,p:0 rot=p:527,p:-12,p:-886,p:9947 angVel=p:3464,p:17833,p:-2570
+small step=11 pos=p:0,p:0,p:0 rot=p:570,p:184,p:-866,p:9944 angVel=p:4006,p:18562,p:1569
+large step=11 pos=p:50000,p:0,p:0 rot=p:543,p:144,p:-874,p:9946 angVel=p:3560,p:18247,p:708
+small step=12 pos=p:0,p:0,p:0 rot=p:589,p:317,p:-824,p:9944 angVel=p:3782,p:16473,p:4496
+large step=12 pos=p:50000,p:0,p:0 rot=p:558,p:281,p:-837,p:9945 angVel=p:3399,p:16661,p:3698
+END
