@@ -12,6 +12,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "particles/particles.h"
 #include "player/first_use.h"
 #include "player/player.h"
 #include "render/bc_decode.h"
@@ -174,6 +175,9 @@ void forget_material(Material* m) {
 
 void forget_mesh(Mesh* m) {
     if (!m) return;
+    // Scan the tiny 8-slot particle mesh-template cache immediately while `m` is guaranteed alive
+    // (particles::forget_mesh reads `m->instance_id`, unlike pointer-only batched helpers).
+    particles::forget_mesh(m);
     if (g_render_forget_batch > 0) {
         g_meshes_to_forget.push_back(m);
         return;

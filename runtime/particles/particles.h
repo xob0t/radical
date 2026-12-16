@@ -649,6 +649,11 @@ void set_particle_frustum_cull_for_test(int mode);
 // None mode and Mesh mode without a usable mesh bake an empty mesh. Returns false only if `out` is null.
 bool bake_mesh(const ParticleSystemRenderer* r, const Camera* camera, int32_t options, render::Mesh* out);
 
+// Releases cached MeshTemplate GPU index buffers for a retired/destroyed Mesh (called by render::forget_mesh).
+void forget_mesh(const render::Mesh* m);
+// Releases all cached GPU resources held by particle rendering (device switch / shutdown).
+void release_gpu_resources();
+
 // Components for AddComponent and Instantiate.
 Component* clone_component(const Component* src);
 // Instantiate: references into the cloned hierarchy (sub-emitters, custom simulation space, shape sprite renderer)

@@ -40,8 +40,8 @@ enum : uint32_t { kSaltRow = 101, kSaltStartFrame, kSaltFrameCurve, kSaltFlipX, 
                   kSaltColorSpeed, kSaltSizeX, kSaltSizeY, kSaltSizeSpeedX, kSaltSizeSpeedY };
 
 // Interleaved particle vertices (single GPU stream; uploaded directly to transient vertex ring).
-// Systems without per-particle color modules use 24-byte ParticleVert24 (exact UNorm8 RGBA start_color);
-// systems with Color/ColorBySpeed modules and BakeMesh use 36-byte ParticleVert.
+// Systems whose active color sources stay within LDR [0, 1] use 24-byte ParticleVert24 (UNorm8 RGBA);
+// systems with HDR (> 1.0) or negative color stops and BakeMesh use 36-byte ParticleVert.
 struct ParticleVert {
     Vector3 pos;
     Color col;
@@ -102,12 +102,40 @@ struct ScratchBuf {
     const T& operator[](size_t i) const { return ptr[i]; }
 };
 
-bool system_uses_unorm8_color(const SystemConfig& c) {
-    // Only exact (zero quantization) when no per-particle color multiplier modifies uint32_t start_color:
-    // otherwise HDR material tints / additive stacks can amplify 1-LSB UNorm8 rounding.
-    if (c.color && c.color.raw()->enabled) return false;
-    if (c.color_by_speed && c.color_by_speed.raw()->enabled) return false;
+inline bool color_is_ldr(const Color& c) {
+    return c.r >= 0.0f && c.r <= 1.0f && c.g >= 0.0f && c.g <= 1.0f && c.b >= 0.0f && c.b <= 1.0f &&
+           c.a >= 0.0f && c.a <= 1.0f;
+}
+
+bool gradient_is_ldr(const Gradient& g) {
+    const int nc = std::clamp<int>(g.color_count, 1, 8);
+    for (int i = 0; i < nc; ++i) {
+        const Color& c = g.colors[i];
+        if (!(c.r >= 0.0f && c.r <= 1.0f && c.g >= 0.0f && c.g <= 1.0f && c.b >= 0.0f && c.b <= 1.0f))
+            return false;
+    }
+    const int na = std::clamp<int>(g.alpha_count, 1, 8);
+    for (int i = 0; i < na; ++i) {
+        if (!(g.alphas[i] >= 0.0f && g.alphas[i] <= 1.0f)) return false;
+    }
     return true;
+}
+
+bool min_max_gradient_is_ldr(const MinMaxGradient& mg) {
+    switch (mg.mode) {
+        case kColor: return color_is_ldr(mg.max_color);
+        case kGradient: return gradient_is_ldr(mg.max_gradient());
+        case kTwoColors: return color_is_ldr(mg.min_color) && color_is_ldr(mg.max_color);
+        case kTwoGradients: return gradient_is_ldr(mg.min_gradient()) && gradient_is_ldr(mg.max_gradient());
+        default: return gradient_is_ldr(mg.max_gradient());  // kRandomColor
+    }
+}
+
+inline uint32_t pack_unorm8_color(const Color& c) {
+    auto b = [](float v) -> uint32_t {
+        return v > 0.0f ? (v < 1.0f ? uint32_t(v * 255.0f + 0.5f) : 255u) : 0u;
+    };
+    return b(c.r) | (b(c.g) << 8) | (b(c.b) << 16) | (b(c.a) << 24);
 }
 
 struct PreparedGradient {
@@ -244,6 +272,10 @@ struct MeshTemplate {
     std::vector<Vector3> normals;
     std::vector<Vector2> uv;
     std::vector<uint16_t> indices;
+    // Cached static GPU index buffer holding repeated submesh-0 indices for `ib_cap_instances` particles.
+    gfx::Device* ib_dev = nullptr;
+    std::unique_ptr<gfx::Buffer> ib;
+    size_t ib_cap_instances = 0;
     size_t nv() const { return pos.size(); }
 };
 // The last few meshes drawn (a scene rarely has more than a handful of particle meshes), least recently used out.
@@ -257,14 +289,19 @@ MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     render::Mesh* m = r->mesh_id ? fast_object_cast<render::Mesh>(find_object(r->mesh_id)) : nullptr;
     if (!m || m->is_destroyed()) return nullptr;
     size_t slot = 0;
+    size_t same_mesh_slot = kMeshTemplates;
     for (size_t i = 0; i < kMeshTemplates; i++) {
         MeshTemplate& c = g_mesh_templates[i];
-        if (c.mesh_id == m->instance_id && c.revision == m->revision()) {
-            g_mesh_template_use[i] = ++g_mesh_template_clock;
-            return c.ok ? &c : nullptr;
+        if (c.mesh_id == m->instance_id) {
+            if (c.revision == m->revision()) {
+                g_mesh_template_use[i] = ++g_mesh_template_clock;
+                return c.ok ? &c : nullptr;
+            }
+            same_mesh_slot = i;
         }
         if (g_mesh_template_use[i] < g_mesh_template_use[slot]) slot = i;
     }
+    if (same_mesh_slot < kMeshTemplates) slot = same_mesh_slot;
     g_mesh_template_use[slot] = ++g_mesh_template_clock;
     MeshTemplate& t = g_mesh_templates[slot];
     t = MeshTemplate{};
@@ -388,6 +425,62 @@ bool get_quad_index_buffer(size_t quads, gfx::Buffer*& out_buf, uint32_t& out_fi
                                         ib_off))
         return false;
     out_first_index = ib_off / 2;
+    return true;
+}
+
+bool get_mesh_index_buffer(MeshTemplate& mt, size_t instances, gfx::Buffer*& out_buf, uint32_t& out_first_index,
+                           bool& out_transient) {
+    out_buf = nullptr;
+    out_first_index = 0;
+    out_transient = false;
+    gfx::Device* dev = render::device();
+    const size_t nv = mt.nv();
+    const size_t ni = mt.indices.size();
+    if (!dev || instances == 0 || nv == 0 || ni == 0) return false;
+    const size_t max_instances = kMaxBatchQuads * 4 / nv;
+    if (instances > max_instances) return false;
+
+    if (mt.ib && mt.ib_dev == dev && mt.ib_cap_instances >= instances) {
+        out_buf = mt.ib.get();
+        out_first_index = 0;
+        return true;
+    }
+
+    if (mt.ib && mt.ib_dev != dev) {
+        mt.ib.reset();
+        mt.ib_dev = nullptr;
+        mt.ib_cap_instances = 0;
+    }
+
+    size_t want_instances = std::max<size_t>(16, mt.ib_cap_instances);
+    while (want_instances < instances && want_instances < max_instances) want_instances *= 2;
+    want_instances = std::min(want_instances, max_instances);
+
+    g_mesh_indices.set_size_uninit(want_instances * ni);
+    uint16_t* ix = g_mesh_indices.data();
+    const uint16_t* src = mt.indices.data();
+    for (size_t k = 0; k < want_instances; ++k) {
+        const uint16_t base = uint16_t(k * nv);
+        for (size_t i = 0; i < ni; ++i) *ix++ = uint16_t(base + src[i]);
+    }
+
+    if (auto buf = dev->create_buffer(gfx::BufferKind::Index, want_instances * ni * sizeof(uint16_t),
+                                      g_mesh_indices.data(), gfx::BufferUsage::Static)) {
+        mt.ib = std::move(buf);
+        mt.ib_dev = dev;
+        mt.ib_cap_instances = want_instances;
+        out_buf = mt.ib.get();
+        out_first_index = 0;
+        return true;
+    }
+
+    // Fallback to transient index ring if static GPU buffer allocation failed.
+    uint32_t ib_off = 0;
+    if (!render::upload_transient_bytes(gfx::BufferKind::Index, g_mesh_indices.data(),
+                                        instances * ni * sizeof(uint16_t), out_buf, ib_off))
+        return false;
+    out_first_index = ib_off / 2;
+    out_transient = true;
     return true;
 }
 
@@ -1547,7 +1640,32 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         // Colour.
         decltype(VertT::col) out_col;
         if constexpr (kPackedColor) {
-            out_col = p.start_color;
+            if (!col_mod.enabled && !col_speed.enabled) {
+                out_col = p.start_color;
+            } else if (col_mod.enabled && col_mod_grad && col_mod_pg.white_rgb && !col_speed.enabled) {
+                const float a = float(p.start_color >> 24) * col_mod_pg.eval_alpha(t);
+                const uint32_t a8 = a > 0.0f ? (a < 255.0f ? uint32_t(a + 0.5f) : 255u) : 0u;
+                out_col = (p.start_color & 0x00ffffffu) | (a8 << 24);
+            } else {
+                Color color = unpack(p.start_color);
+                if (col_mod.enabled) {
+                    if (col_mod_grad && col_mod_pg.white_rgb) {
+                        color.a *= col_mod_pg.eval_alpha(t);
+                    } else {
+                        Color m;
+                        if (col_mod_const) m = col_mod_const_val;
+                        else if (col_mod_grad) m = col_mod_pg.eval(t);
+                        else m = col_mod.gradient.eval(t, col_mod_rand ? rand01(s, kSaltColorLife) : 0.0f);
+                        color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
+                    }
+                }
+                if (col_speed.enabled) {
+                    const Color m = col_speed.gradient.eval(speed_fraction(speed, col_speed.range),
+                                                            col_speed_rand ? rand01(s, kSaltColorSpeed) : 0.0f);
+                    color = {color.r * m.r, color.g * m.g, color.b * m.b, color.a * m.a};
+                }
+                out_col = pack_unorm8_color(color);
+            }
         } else {
             Color color = unpack(p.start_color);
             if (col_mod.enabled) {
@@ -1846,35 +1964,22 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
     render::submit_draw_call(mat, &overrides, nullptr, render::Matrix4::identity(), true, call);
 }
 
-// Uploads particle vertices into the transient vertex ring (and mesh indices into the transient index ring when
-// `mesh_indices` is set, else binds the shared static quad index buffer), submits the draw call, and returns the
-// uploaded GPU handles.
-bool upload_and_submit_particle_verts(render::Material* mat, render::Texture* override_tex,
+// Uploads quad particle vertices into the transient vertex ring, binds the shared static quad index buffer,
+// submits the draw call, and returns the uploaded GPU vertex span.
+bool upload_and_submit_particle_quads(render::Material* mat, render::Texture* override_tex,
                                       const render::PropertySheet* pb, const void* verts_data, size_t vert_stride,
-                                      bool packed_color, size_t quads, size_t mesh_verts, const uint16_t* mesh_indices,
-                                      size_t mesh_index_count, gfx::Buffer*& out_vb, uint32_t& out_vb_off,
-                                      gfx::Buffer*& out_ib, uint32_t& out_first_index) {
+                                      bool packed_color, size_t quads, gfx::Buffer*& out_vb, uint32_t& out_vb_off) {
     out_vb = nullptr;
     out_vb_off = 0;
-    out_ib = nullptr;
-    out_first_index = 0;
-    if (!mat) return false;
-    if (mesh_indices ? (mesh_verts == 0 || mesh_index_count == 0) : quads == 0) return false;
-    const size_t verts = mesh_indices ? mesh_verts : quads * 4;
-    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, verts_data, verts * vert_stride, out_vb, out_vb_off))
+    if (!mat || quads == 0) return false;
+    if (!render::upload_transient_bytes(gfx::BufferKind::Vertex, verts_data, quads * 4 * vert_stride, out_vb,
+                                        out_vb_off))
         return false;
-    if (mesh_indices) {
-        uint32_t ib_off = 0;
-        if (!render::upload_transient_bytes(gfx::BufferKind::Index, mesh_indices, mesh_index_count * sizeof(uint16_t),
-                                            out_ib, ib_off))
-            return false;
-        out_first_index = ib_off / 2;
-    } else if (!get_quad_index_buffer(quads, out_ib, out_first_index)) {
-        return false;
-    }
-    const uint32_t index_count = uint32_t(mesh_indices ? mesh_index_count : quads * 6);
-    submit_particle_gpu_draw(mat, override_tex, pb, out_vb, out_vb_off, vert_stride, packed_color, out_ib,
-                             out_first_index, index_count);
+    gfx::Buffer* ib = nullptr;
+    uint32_t first_index = 0;
+    if (!get_quad_index_buffer(quads, ib, first_index)) return false;
+    submit_particle_gpu_draw(mat, override_tex, pb, out_vb, out_vb_off, vert_stride, packed_color, ib, first_index,
+                             uint32_t(quads * 6));
     return true;
 }
 
@@ -2144,7 +2249,7 @@ const CachedRendererGeom* lookup_valid_entry(const ParticleSystemRenderer* r, co
         e->particles_data != ps->particles.data())
         return nullptr;
     if (e->packed_color != packed_color || e->is_mesh != is_mesh) return nullptr;
-    if (is_mesh && e->draw_count > 0 && e->ib_epoch != render::transient_ring_epoch(gfx::BufferKind::Index))
+    if (is_mesh && e->ib && e->ib_epoch != render::transient_ring_epoch(gfx::BufferKind::Index))
         return nullptr;
     if (e->sprite_sheet_ver != current_sprite_sheet_ver(ps)) return nullptr;
     if (!renderer_matches_props(r, mt, e->rprops)) return nullptr;
@@ -2189,7 +2294,7 @@ void fill_cache_entry(CachedRendererGeom& e, const ParticleSystemRenderer* r, co
 template <typename VertT>
 void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
                               const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum,
-                              const MeshTemplate& mt, ScratchBuf<VertT>& verts) {
+                              MeshTemplate& mt, ScratchBuf<VertT>& verts) {
     constexpr bool kPacked = std::is_same_v<VertT, ParticleVert24>;
     const size_t nv = mt.nv();
     const size_t max_particles = std::min<size_t>(kMaxBatchQuads * 4 / nv, ps->particles.size());
@@ -2203,9 +2308,14 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
         if (const CachedRendererGeom* hit = lookup_valid_entry(r, ps, f, &mt, cam, frustum, kPacked, true)) {
             ++g_mc_stats.hits;
             if (hit->draw_count > 0) {
-                g_mc_stats.mesh_particles_saved += hit->mesh_drawn;
-                submit_particle_gpu_draw(mat, hit->override_tex, r->property_block_if_any(), hit->vb, hit->vb_off,
-                                         sizeof(VertT), kPacked, hit->ib, hit->ib_first_index, hit->draw_count);
+                gfx::Buffer* ib = hit->ib;
+                uint32_t first_index = hit->ib_first_index;
+                bool transient_ib = (ib != nullptr);
+                if (ib || get_mesh_index_buffer(mt, hit->mesh_drawn, ib, first_index, transient_ib)) {
+                    g_mc_stats.mesh_particles_saved += hit->mesh_drawn;
+                    submit_particle_gpu_draw(mat, hit->override_tex, r->property_block_if_any(), hit->vb, hit->vb_off,
+                                             sizeof(VertT), kPacked, ib, first_index, hit->draw_count);
+                }
             }
             return;
         }
@@ -2231,36 +2341,36 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
         }
         return;
     }
-    const size_t ni = mt.indices.size();
-    g_mesh_indices.set_size_uninit(drawn * ni);
-    uint16_t* ix = g_mesh_indices.data();
-    for (size_t k = 0; k < drawn; k++) {
-        const uint16_t base = uint16_t(k * nv);
-        for (size_t i = 0; i < ni; i++) *ix++ = uint16_t(base + mt.indices[i]);
-    }
     gfx::Buffer* vb = nullptr;
     uint32_t vb_off = 0;
     gfx::Buffer* ib = nullptr;
     uint32_t first_index = 0;
-    const bool uploaded = upload_and_submit_particle_verts(
-        mat, override_tex, r->property_block_if_any(), verts.data(), sizeof(VertT), kPacked, 0, verts.size(),
-        g_mesh_indices.data(), g_mesh_indices.size(), vb, vb_off, ib, first_index);
+    bool transient_ib = false;
+    const uint32_t index_count = uint32_t(drawn * mt.indices.size());
+    const bool uploaded =
+        render::upload_transient_bytes(gfx::BufferKind::Vertex, verts.data(), verts.size() * sizeof(VertT), vb,
+                                       vb_off) &&
+        get_mesh_index_buffer(mt, drawn, ib, first_index, transient_ib);
+    if (uploaded) {
+        submit_particle_gpu_draw(mat, override_tex, r->property_block_if_any(), vb, vb_off, sizeof(VertT), kPacked, ib,
+                                 first_index, index_count);
+    }
     if (use_cache && dev && uploaded) {
         const uint64_t post_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
-        const uint64_t post_ib_epoch = render::transient_ring_epoch(gfx::BufferKind::Index);
+        const uint64_t post_ib_epoch = transient_ib ? render::transient_ring_epoch(gfx::BufferKind::Index) : 0;
         g_geom_cache.sync(dev, post_vb_epoch);
         if (CachedRendererGeom* slot = g_geom_cache.alloc_slot(r)) {
             fill_cache_entry(*slot, r, ps, f, &mt, cam, compute_cam_deps(r, max_particles, true, cam.ortho),
                              OrthoSizeBounds{}, culled_any, frustum, current_sprite_sheet_ver(ps), vb, vb_off,
-                             uint32_t(g_mesh_indices.size()), uint32_t(drawn), ib, first_index, post_ib_epoch, kPacked,
-                             true, override_tex);
+                             index_count, uint32_t(drawn), transient_ib ? ib : nullptr,
+                             transient_ib ? first_index : 0, post_ib_epoch, kPacked, true, override_tex);
         }
     }
 }
 
 void draw_mesh_particles(const ParticleSystemRenderer* r, const ParticleSystem* ps, render::Material* mat,
                          const Frame& f, const CameraBasis& cam, const ParticleFrustum& frustum, bool use_u8) {
-    const MeshTemplate* mt = mesh_template(r);
+    MeshTemplate* mt = mesh_template(r);
     if (!mt) return;  // no mesh, or one that can't be drawn (logged once): Unity draws nothing without a mesh
     if (use_u8) draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, g_verts24);
     else draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, g_verts);
@@ -2299,11 +2409,8 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
         if (quads > 0) {
             gfx::Buffer* vb = nullptr;
             uint32_t vb_off = 0;
-            gfx::Buffer* ib = nullptr;
-            uint32_t first_index = 0;
-            const bool uploaded = upload_and_submit_particle_verts(
-                k0.mat, k0.override_tex, nullptr, verts.data(), sizeof(VertT), kPacked, quads, 0, nullptr, 0, vb,
-                vb_off, ib, first_index);
+            const bool uploaded = upload_and_submit_particle_quads(
+                k0.mat, k0.override_tex, nullptr, verts.data(), sizeof(VertT), kPacked, quads, vb, vb_off);
             if (use_cache) {
                 cur_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);
                 g_geom_cache.sync(dev, cur_vb_epoch);
@@ -2488,6 +2595,41 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
 
 }  // namespace
 
+bool system_uses_unorm8_color(const SystemConfig& c) {
+    // Compact 24-byte ParticleVert24 (UNorm8 RGBA) is lossless-range whenever every active color source
+    // stays within [0, 1]. Any HDR (> 1.0), negative (< 0.0), or non-finite stop keeps 36-byte Float32
+    // ParticleVert so Bloom/HDR particles stay exact.
+    if (!min_max_gradient_is_ldr(c.main.start_color)) return false;
+    if (c.color && c.color.raw()->enabled && !min_max_gradient_is_ldr(c.color.raw()->gradient)) return false;
+    if (c.color_by_speed && c.color_by_speed.raw()->enabled &&
+        !min_max_gradient_is_ldr(c.color_by_speed.raw()->gradient))
+        return false;
+    return true;
+}
+
+void forget_mesh(const render::Mesh* m) {
+    if (!m) return;
+    const int32_t id = m->instance_id;
+    for (size_t i = 0; i < kMeshTemplates; ++i) {
+        if (g_mesh_templates[i].mesh_id == id) {
+            g_mesh_templates[i] = MeshTemplate{};
+            g_mesh_template_use[i] = 0;
+        }
+    }
+}
+
+void release_gpu_resources() {
+    for (size_t i = 0; i < kMeshTemplates; ++i) {
+        g_mesh_templates[i].ib.reset();
+        g_mesh_templates[i].ib_dev = nullptr;
+        g_mesh_templates[i].ib_cap_instances = 0;
+    }
+    g_geom_cache.entries.clear();
+    g_geom_cache.dev = nullptr;
+    g_geom_cache.vb_epoch = 0;
+    if (++g_geom_cache.gen == 0) g_geom_cache.gen = 1;
+}
+
 MulticamCacheStats multicam_cache_stats() { return g_mc_stats; }
 void reset_multicam_cache_stats() { g_mc_stats = MulticamCacheStats{}; }
 
@@ -2551,10 +2693,10 @@ void draw_renderer(const ParticleSystemRenderer* r) {
                                                    frustum.valid ? &frustum : nullptr);
             render::Texture* tex = sprite ? sprite->texture : nullptr;
             if (tex && tex->is_destroyed()) tex = nullptr;
-            gfx::Buffer *vb, *ib;
-            uint32_t offset, first;
-            upload_and_submit_particle_verts(mat, tex, r->property_block_if_any(), verts.data(), sizeof(LitParticleVert),
-                                             false, verts.size() / 4, 0, nullptr, 0, vb, offset, ib, first);
+            gfx::Buffer* vb = nullptr;
+            uint32_t offset = 0;
+            upload_and_submit_particle_quads(mat, tex, r->property_block_if_any(), verts.data(), sizeof(LitParticleVert),
+                                             false, verts.size() / 4, vb, offset);
         }
         return;
     }
@@ -2618,17 +2760,13 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     }
     gfx::Buffer* vb = nullptr;
     uint32_t vb_off = 0;
-    gfx::Buffer* ib = nullptr;
-    uint32_t first_index = 0;
     bool uploaded = false;
     if (use_u8) {
-        uploaded = upload_and_submit_particle_verts(mat, override_tex, r->property_block_if_any(), g_verts24.data(),
-                                                    sizeof(ParticleVert24), true, quads, 0, nullptr, 0, vb, vb_off, ib,
-                                                    first_index);
+        uploaded = upload_and_submit_particle_quads(mat, override_tex, r->property_block_if_any(), g_verts24.data(),
+                                                    sizeof(ParticleVert24), true, quads, vb, vb_off);
     } else {
-        uploaded = upload_and_submit_particle_verts(mat, override_tex, r->property_block_if_any(), g_verts.data(),
-                                                    sizeof(ParticleVert), false, quads, 0, nullptr, 0, vb, vb_off, ib,
-                                                    first_index);
+        uploaded = upload_and_submit_particle_quads(mat, override_tex, r->property_block_if_any(), g_verts.data(),
+                                                    sizeof(ParticleVert), false, quads, vb, vb_off);
     }
     if (use_cache && dev && uploaded) {
         const uint64_t post_vb_epoch = render::transient_ring_epoch(gfx::BufferKind::Vertex);

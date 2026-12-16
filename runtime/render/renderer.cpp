@@ -21,6 +21,7 @@
 #include "core/sha256.h"
 #include "gfx/caps.h"
 #include "gfx/gpu_cost.h"
+#include "particles/particles.h"
 #include "player/active.h"
 #include "player/player.h"
 #include "player/report.h"
@@ -496,6 +497,7 @@ gfx::Device* g_test_device = nullptr;
 }
 
 void set_device_for_test(gfx::Device* dev) {
+    particles::release_gpu_resources();
     g_test_device = dev;
     for (Ring& r : g_ring) {
         r.buf.reset();

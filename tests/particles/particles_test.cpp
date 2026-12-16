@@ -2150,15 +2150,26 @@ int main() {
                    dev.draw_color_formats[0] == gfx::AttribFormat::UNorm8,
                "3 consecutive compatible ParticleSystemRenderers merge into 1 compact 24B UNorm8 draw call");
 
-        // Enabling ColorModule on one system in the batch selects 36-byte Float32 vertices for exact precision.
+        // Enabling an LDR ColorModule keeps compact 24-byte UNorm8 vertices; HDR (> 1.0) selects 36-byte Float32.
         system_of(r2)->edit().color.ensure().enabled = true;
+        system_of(r2)->edit().color.ensure().gradient.mode = kColor;
+        system_of(r2)->edit().color.ensure().gradient.max_color = {0.5f, 0.75f, 1.0f, 0.5f};
         dev.draw_calls = 0;
         dev.draw_strides.clear();
         dev.draw_color_formats.clear();
         render::render_camera_scene_components(cam, 1001);
+        expect(dev.draw_calls == 1 && dev.draw_strides[0] == 24u &&
+                   dev.draw_color_formats[0] == gfx::AttribFormat::UNorm8,
+               "LDR ColorModule active in batch keeps compact 24B UNorm8 color stream");
+        system_of(r2)->edit().color.ensure().gradient.max_color = {2.0f, 1.0f, 1.0f, 1.0f};
+        dev.draw_calls = 0;
+        dev.draw_strides.clear();
+        dev.draw_color_formats.clear();
+        render::render_camera_scene_components(cam, 10010);
         expect(dev.draw_calls == 1 && dev.draw_strides[0] == 36u &&
                    dev.draw_color_formats[0] == gfx::AttribFormat::Float32,
-               "ColorModule active in batch uses exact 36B Float32 color stream");
+               "HDR ColorModule active in batch uses exact 36B Float32 color stream");
+        system_of(r2)->edit().color.ensure().gradient.max_color = {1.0f, 1.0f, 1.0f, 1.0f};
         system_of(r2)->edit().color.ensure().enabled = false;
 
         // Matching mask_interaction (VisibleOutsideMask=2) batches into 1 draw call; mismatched mask_interaction splits.
@@ -2754,6 +2765,10 @@ int main() {
     {
         struct McMockBuffer final : gfx::Buffer {
             std::vector<uint8_t> data;
+            int* live_counter = nullptr;
+            ~McMockBuffer() override {
+                if (live_counter) --(*live_counter);
+            }
         };
         struct RecordedDraw {
             gfx::Buffer* vb = nullptr;
@@ -2764,10 +2779,14 @@ int main() {
             uint32_t first_index = 0;
             uint32_t index_count = 0;
             std::vector<uint8_t> vert_bytes;
+            std::vector<uint16_t> indices;
         };
         struct McMockDevice final : gfx::Device {
             int vertex_writes = 0;
             int index_writes = 0;
+            int static_index_creates = 0;
+            int live_static_index_buffers = 0;
+            bool fail_static_index_create = false;
             std::vector<RecordedDraw> draws;
 
             std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
@@ -2779,12 +2798,19 @@ int main() {
             void generate_mips(gfx::Texture*) override {}
             std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
                                                        gfx::BufferUsage usage) override {
+                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static && fail_static_index_create)
+                    return nullptr;
                 auto b = std::make_unique<McMockBuffer>();
                 b->kind = kind;
                 b->usage = usage;
                 b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
                 b->data.assign(b->size, 0);
                 if (data && size) std::memcpy(b->data.data(), data, size);
+                if (kind == gfx::BufferKind::Index && usage == gfx::BufferUsage::Static) {
+                    ++static_index_creates;
+                    ++live_static_index_buffers;
+                    b->live_counter = &live_static_index_buffers;
+                }
                 return b;
             }
             bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
@@ -2828,9 +2854,23 @@ int main() {
                 rd.ib = call.index_buffer;
                 rd.first_index = call.first_index;
                 rd.index_count = call.index_count;
+                if (rd.ib && rd.index_count > 0 && !call.index32) {
+                    const auto* mb = static_cast<const McMockBuffer*>(rd.ib);
+                    const size_t ib_byte_off = size_t(rd.first_index) * sizeof(uint16_t);
+                    const size_t ib_bytes = size_t(rd.index_count) * sizeof(uint16_t);
+                    if (ib_byte_off + ib_bytes <= mb->data.size()) {
+                        rd.indices.resize(rd.index_count);
+                        std::memcpy(rd.indices.data(), mb->data.data() + ib_byte_off, ib_bytes);
+                    }
+                }
                 if (rd.vb && rd.stride > 0 && rd.index_count > 0) {
                     const auto* mb = static_cast<const McMockBuffer*>(rd.vb);
-                    const size_t verts = (rd.index_count / 6u) * 4u;
+                    size_t verts = (rd.index_count / 6u) * 4u;
+                    if (!rd.indices.empty()) {
+                        uint16_t max_ix = 0;
+                        for (uint16_t ix : rd.indices) max_ix = std::max(max_ix, ix);
+                        verts = size_t(max_ix) + 1u;
+                    }
                     const size_t bytes = verts * rd.stride;
                     if (rd.vb_off + bytes <= mb->data.size()) {
                         rd.vert_bytes.assign(mb->data.data() + rd.vb_off, mb->data.data() + rd.vb_off + bytes);
@@ -2936,8 +2976,10 @@ int main() {
                    st1.quads_saved == 6u,
                "multicam cache reuses ParticleVert24 GPU span across 2 cameras with 0 extra vertex writes");
 
-        // 2. Float32 ParticleVert (ColorModule enabled) also reuses GPU span across cameras.
+        // 2. Float32 ParticleVert (HDR ColorModule enabled) also reuses GPU span across cameras.
         ps_a->edit().color.ensure().enabled = true;
+        ps_a->edit().color.ensure().gradient.mode = kColor;
+        ps_a->edit().color.ensure().gradient.max_color = {2.0f, 1.0f, 1.0f, 1.0f};
         dev.draws.clear();
         dev.vertex_writes = 0;
         render::render_camera_scene(cam1);
@@ -2946,6 +2988,7 @@ int main() {
                    dev.draws[0].color_fmt == gfx::AttribFormat::Float32 && dev.draws[0].vb == dev.draws[1].vb &&
                    dev.draws[0].vb_off == dev.draws[1].vb_off,
                "multicam cache reuses 36B Float32 ParticleVert GPU span across 2 cameras");
+        ps_a->edit().color.ensure().gradient.max_color = {1.0f, 1.0f, 1.0f, 1.0f};
         ps_a->edit().color.ensure().enabled = false;
 
         // 3. New frame boundary invalidates the cache.
@@ -3136,7 +3179,8 @@ int main() {
         expect(vb_ep_after > vb_ep_before && dev.vertex_writes == vw_after_overflow + 1,
                "transient vertex ring overflow bumps epoch and invalidates particle cache");
 
-        // 10. Mesh render mode (render_mode == 4): reuse across cameras + invalidation on mesh revision & IB ring wrap.
+        // 10. Mesh render mode (render_mode == 4): cached static IB reuse across cameras & frames,
+        //     growth, invalidation on mesh revision, fallback transient IB ring wrap, and LDR/HDR vert formats.
         auto* pmesh = new render::Mesh();
         const Vector3 tri_pos[3] = {{-0.5f, -0.5f, 0}, {0.5f, -0.5f, 0}, {0.0f, 0.5f, 0}};
         const Vector2 tri_uv[3] = {{0, 0}, {1, 0}, {0.5f, 1}};
@@ -3151,40 +3195,200 @@ int main() {
         dev.draws.clear();
         dev.vertex_writes = 0;
         dev.index_writes = 0;
+        dev.static_index_creates = 0;
         render::render_camera_scene(cam1);
         const int mesh_vw1 = dev.vertex_writes;
         const int mesh_iw1 = dev.index_writes;
+        const int mesh_sib1 = dev.static_index_creates;
         render::render_camera_scene(cam2);
         const MulticamCacheStats st_mesh = multicam_cache_stats();
-        expect(dev.draws.size() == 2 && mesh_vw1 == 1 && mesh_iw1 == 1 && dev.vertex_writes == 1 &&
-                   dev.index_writes == 1 && dev.draws[0].vb == dev.draws[1].vb &&
-                   dev.draws[0].vb_off == dev.draws[1].vb_off && dev.draws[0].ib == dev.draws[1].ib &&
-                   dev.draws[0].first_index == dev.draws[1].first_index && dev.draws[0].index_count == 18u &&
+        bool mesh_idx_ok = dev.draws.size() == 2 && dev.draws[0].indices.size() == 18u;
+        for (size_t k = 0; mesh_idx_ok && k < 18u; ++k) {
+            if (dev.draws[0].indices[k] != uint16_t(k)) mesh_idx_ok = false;
+        }
+        expect(mesh_idx_ok && mesh_vw1 == 1 && mesh_iw1 == 0 && mesh_sib1 == 1 && dev.vertex_writes == 1 &&
+                   dev.index_writes == 0 && dev.static_index_creates == 1 && dev.live_static_index_buffers == 1 &&
+                   dev.draws[0].vb == dev.draws[1].vb && dev.draws[0].vb_off == dev.draws[1].vb_off &&
+                   dev.draws[0].ib == dev.draws[1].ib && dev.draws[0].first_index == 0u &&
+                   dev.draws[1].first_index == 0u && dev.draws[0].index_count == 18u &&
                    st_mesh.hits == 1 && st_mesh.mesh_particles_saved == 6u,
-               "Mesh render mode reuses both transient VB and IB spans across 2 cameras with 0 uploads");
+               "Mesh render mode uses cached static IB (0 transient IB writes) and reuses VB+IB across 2 cameras");
 
-        // Mesh revision change invalidates cache.
+        // Across frame boundary: static IB is still reused with 0 new static IB creates and 0 transient IB writes.
+        gfx::Buffer* cached_mesh_ib = dev.draws[0].ib;
+        render::end_transient_ring_frame_for_test();
+        render::render_camera_scene(cam1);
+        expect(dev.vertex_writes == 2 && dev.index_writes == 0 && dev.static_index_creates == 1 &&
+                   dev.draws.back().ib == cached_mesh_ib && dev.draws.back().first_index == 0u &&
+                   dev.draws.back().index_count == 18u,
+               "Mesh render mode reuses cached static IB across frames with 0 IB allocations or ring writes");
+
+        // Growing particle count past initial capacity (16 -> 32 -> 64) grows the cached static IB cleanly.
+        {
+            const std::vector<Particle> saved_particles = ps_a->particles;
+            ps_a->particles.clear();
+            for (int i = 0; i < 40; ++i)
+                ps_a->particles.push_back(make_p({float(i) * 0.1f, 0, 0}, 1.0f, {1, 0, 0}, uint32_t(i + 200)));
+            sync_nonempty(ps_a);
+            render::end_transient_ring_frame_for_test();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            bool grown_idx_ok = dev.draws.size() == 1 && dev.draws[0].indices.size() == 120u;
+            for (size_t k = 0; grown_idx_ok && k < 120u; ++k) {
+                if (dev.draws[0].indices[k] != uint16_t(k)) grown_idx_ok = false;
+            }
+            gfx::Buffer* grown_ib = dev.draws.empty() ? nullptr : dev.draws[0].ib;
+            // Subsequent frame with 30 particles (<= 64 cap) reuses grown static IB without reallocating.
+            ps_a->particles.resize(30);
+            sync_nonempty(ps_a);
+            render::end_transient_ring_frame_for_test();
+            render::render_camera_scene(cam1);
+            expect(grown_idx_ok && dev.static_index_creates == 2 && dev.live_static_index_buffers == 1 &&
+                       dev.index_writes == 0 && dev.draws.size() == 2 && dev.draws[1].ib == grown_ib &&
+                       dev.draws[1].index_count == 90u,
+                   "Mesh cached static IB grows cleanly on larger particle counts and releases previous buffer");
+            ps_a->particles = saved_particles;
+            sync_nonempty(ps_a);
+        }
+
+        // LDR ColorOverLifetime (fade-out & RGB gradient) + ColorBySpeed on Mesh render mode use ParticleVert24
+        // and produce accurate packed UNorm8 vertex colors; HDR stops upgrade to Float32 ParticleVert while
+        // keeping the same cached static IB.
+        {
+            const int sib_before_col = dev.static_index_creates;
+            auto& cm = ps_a->edit().color.ensure();
+            cm.enabled = true;
+            cm.gradient.mode = kGradient;
+            Gradient& g = cm.gradient.edit_max_gradient();
+            g.color_count = 2;
+            g.colors[0] = {1.0f, 1.0f, 1.0f, 1.0f};
+            g.colors[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+            g.color_times[0] = 0.0f;
+            g.color_times[1] = 1.0f;
+            g.alpha_count = 2;
+            g.alphas[0] = 1.0f;
+            g.alphas[1] = 0.0f;
+            g.alpha_times[0] = 0.0f;
+            g.alpha_times[1] = 1.0f;
+            // Each particle has start_lifetime=5, lifetime=3 -> t = 0.4 -> alpha multiplier = 0.6.
+            // start_color = 0xffcc8844 (R=0x44, G=0x88, B=0xcc, A=0xff -> 255 * 0.6 = 153 = 0x99).
+            render::end_transient_ring_frame_for_test();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            uint32_t col_u8_fade = 0;
+            if (!dev.draws.empty() && dev.draws[0].vert_bytes.size() >= 24u) {
+                std::memcpy(&col_u8_fade, dev.draws[0].vert_bytes.data() + 12u, sizeof(uint32_t));
+            }
+            expect(dev.draws.size() == 1 && dev.draws[0].stride == 24u &&
+                       dev.draws[0].color_fmt == gfx::AttribFormat::UNorm8 && col_u8_fade == 0x99cc8844u &&
+                       dev.static_index_creates == sib_before_col && dev.index_writes == 0,
+                   "Mesh particles with LDR white-RGB alpha-fade ColorOverLifetime use ParticleVert24 with exact packed color");
+
+            // Non-white LDR RGB ColorOverLifetime gradient (R=0.5, G=0.5, B=0.5 at t=0.4) -> R=0x22, G=0x44, B=0x66, A=0x99.
+            g.colors[0] = {0.5f, 0.5f, 0.5f, 1.0f};
+            g.colors[1] = {0.5f, 0.5f, 0.5f, 1.0f};
+            render::end_transient_ring_frame_for_test();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            uint32_t col_u8_rgb = 0;
+            if (!dev.draws.empty() && dev.draws[0].vert_bytes.size() >= 24u) {
+                std::memcpy(&col_u8_rgb, dev.draws[0].vert_bytes.data() + 12u, sizeof(uint32_t));
+            }
+            expect(dev.draws.size() == 1 && dev.draws[0].stride == 24u &&
+                       dev.draws[0].color_fmt == gfx::AttribFormat::UNorm8 && col_u8_rgb == 0x99664422u &&
+                       dev.static_index_creates == sib_before_col && dev.index_writes == 0,
+                   "Mesh particles with LDR RGB ColorOverLifetime use ParticleVert24 with accurate modulated UNorm8 color");
+
+            // HDR ColorOverLifetime stop (> 1.0) switches to 36B Float32 ParticleVert and preserves HDR values.
+            g.colors[0] = {3.0f, 1.0f, 1.0f, 1.0f};
+            g.colors[1] = {3.0f, 1.0f, 1.0f, 1.0f};
+            render::end_transient_ring_frame_for_test();
+            dev.draws.clear();
+            render::render_camera_scene(cam1);
+            Color col_hdr{};
+            if (!dev.draws.empty() && dev.draws[0].vert_bytes.size() >= 36u) {
+                std::memcpy(&col_hdr, dev.draws[0].vert_bytes.data() + 12u, sizeof(Color));
+            }
+            expect(dev.draws.size() == 1 && dev.draws[0].stride == 36u &&
+                       dev.draws[0].color_fmt == gfx::AttribFormat::Float32 &&
+                       near(col_hdr.r, (float(0x44) / 255.0f) * 3.0f, 1e-3f) &&
+                       near(col_hdr.a, 0.6f, 1e-3f) && dev.static_index_creates == sib_before_col &&
+                       dev.index_writes == 0,
+                   "Mesh particles with HDR ColorOverLifetime use Float32 ParticleVert and reuse cached static IB");
+            ps_a->edit().color.ensure().enabled = false;
+        }
+
+        // Mesh revision change invalidates multicam cache and rebuilds cached static IB (releasing previous one).
+        render::end_transient_ring_frame_for_test();
+        render::render_camera_scene(cam1);
+        const int vw_before_rev = dev.vertex_writes;
+        const int sib_before_rev = dev.static_index_creates;
         const Vector3 tri_pos2[3] = {{-1.0f, -1.0f, 0}, {1.0f, -1.0f, 0}, {0.0f, 1.0f, 0}};
         pmesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos2), 3, true);
         render::render_camera_scene(cam2);
-        expect(dev.vertex_writes == 2 && dev.index_writes == 2,
-               "Mesh render mode invalidates cache when Mesh revision changes");
+        expect(dev.vertex_writes == vw_before_rev + 1 && dev.static_index_creates == sib_before_rev + 1 &&
+                   dev.live_static_index_buffers == 1 && dev.index_writes == 0,
+               "Mesh render mode invalidates cache and rebuilds static IB when Mesh revision changes");
 
-        // Transient index ring overflow invalidates mesh cache even if vertex ring epoch did not change.
-        const uint64_t ib_ep_before = render::transient_ring_epoch(gfx::BufferKind::Index);
+        // Unrelated transient index ring overflow does NOT invalidate Mesh cache when backed by static IB.
         {
+            const uint64_t ib_ep_before = render::transient_ring_epoch(gfx::BufferKind::Index);
             std::vector<uint8_t> big_ib(512 * 1024, 0);
             gfx::Buffer* tmp_b = nullptr;
             uint32_t tmp_off = 0;
             for (int k = 0; k < 4 && render::transient_ring_epoch(gfx::BufferKind::Index) == ib_ep_before; ++k) {
                 render::upload_transient_bytes(gfx::BufferKind::Index, big_ib.data(), big_ib.size(), tmp_b, tmp_off);
             }
+            const uint64_t ib_ep_after = render::transient_ring_epoch(gfx::BufferKind::Index);
+            const int vw_before_ib_recheck = dev.vertex_writes;
+            render::render_camera_scene(cam1);
+            expect(ib_ep_after > ib_ep_before && dev.vertex_writes == vw_before_ib_recheck,
+                   "unrelated transient index ring overflow does not invalidate static-IB Mesh cache");
         }
-        const uint64_t ib_ep_after = render::transient_ring_epoch(gfx::BufferKind::Index);
-        const int vw_before_ib_recheck = dev.vertex_writes;
-        render::render_camera_scene(cam1);
-        expect(ib_ep_after > ib_ep_before && dev.vertex_writes == vw_before_ib_recheck + 1,
-               "transient index ring overflow invalidates Mesh render mode cache");
+
+        // Static IB allocation failure falls back to transient IB, and transient IB overflow then invalidates cache.
+        {
+            auto* pmesh_fb = new render::Mesh();
+            pmesh_fb->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos2), 3, true);
+            pmesh_fb->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(tri_uv), 3, true);
+            pmesh_fb->set_indices(-1, 0, tri_idx, 3, true, 0);
+            pr_a->mesh_id = pmesh_fb->instance_id;
+            dev.fail_static_index_create = true;
+            render::end_transient_ring_frame_for_test();
+            const int iw_before_fb = dev.index_writes;
+            render::render_camera_scene(cam1);
+            const int iw_after_fb = dev.index_writes;
+            const uint64_t ib_ep_before = render::transient_ring_epoch(gfx::BufferKind::Index);
+            std::vector<uint8_t> big_ib(512 * 1024, 0);
+            gfx::Buffer* tmp_b = nullptr;
+            uint32_t tmp_off = 0;
+            for (int k = 0; k < 4 && render::transient_ring_epoch(gfx::BufferKind::Index) == ib_ep_before; ++k) {
+                render::upload_transient_bytes(gfx::BufferKind::Index, big_ib.data(), big_ib.size(), tmp_b, tmp_off);
+            }
+            const int vw_before_fb_ovf = dev.vertex_writes;
+            render::render_camera_scene(cam2);
+            dev.fail_static_index_create = false;
+            expect(iw_after_fb == iw_before_fb + 1 && dev.vertex_writes == vw_before_fb_ovf + 1,
+                   "transient IB fallback works on static create failure and invalidates on IB ring overflow");
+            retire_object(pmesh_fb);
+            pr_a->mesh_id = pmesh->instance_id;
+        }
+
+        // Retiring a Mesh releases its cached static GPU index buffer immediately with zero leaks.
+        {
+            auto* pmesh_tmp = new render::Mesh();
+            pmesh_tmp->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tri_pos2), 3, true);
+            pmesh_tmp->set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(tri_uv), 3, true);
+            pmesh_tmp->set_indices(-1, 0, tri_idx, 3, true, 0);
+            pr_a->mesh_id = pmesh_tmp->instance_id;
+            render::end_transient_ring_frame_for_test();
+            render::render_camera_scene(cam1);
+            const int live_with_tmp = dev.live_static_index_buffers;
+            retire_object(pmesh_tmp);
+            expect(live_with_tmp == 2 && dev.live_static_index_buffers == 1,
+                   "retiring a Mesh releases its cached MeshTemplate static GPU index buffer immediately");
+            pr_a->mesh_id = pmesh->instance_id;
+        }
 
         // 11. Batched draws: exact batch reuse, batch->single sub-span reuse, and large cached renderer inside batch.
         pr_a->render_mode = 0;
@@ -3593,6 +3797,8 @@ int main() {
         }
 
         render::set_device_for_test(nullptr);
+        expect(dev.live_static_index_buffers == 0,
+               "set_device_for_test(nullptr) releases all cached MeshTemplate static GPU index buffers");
         for (GameObject* g : {go_a, go_b, go_c, cam1_go, cam2_go}) {
             for (Component* c : g->components) retire_object(c);
             retire_object(g);
@@ -3867,6 +4073,90 @@ int main() {
             retire_object(ps->game_object);
             flush_graveyard();
         }
+    }
+
+    // --- system_uses_unorm8_color() LDR vs HDR color source classification ------------------------------------------
+    {
+        SystemConfig c;
+        expect(system_uses_unorm8_color(c), "default SystemConfig uses UNorm8 color");
+
+        // Constant ColorOverLifetime: LDR -> true, HDR (> 1.0) or negative (< 0.0) or NaN -> false.
+        ColorModule& col = c.color.ensure();
+        col.enabled = true;
+        col.gradient.mode = kColor;
+        col.gradient.max_color = {0.0f, 0.5f, 1.0f, 0.25f};
+        expect(system_uses_unorm8_color(c), "LDR constant ColorOverLifetime uses UNorm8");
+        col.gradient.max_color = {1.5f, 1.0f, 1.0f, 1.0f};
+        expect(!system_uses_unorm8_color(c), "HDR constant ColorOverLifetime (> 1.0) uses Float32");
+        col.gradient.max_color = {0.5f, -0.01f, 0.5f, 1.0f};
+        expect(!system_uses_unorm8_color(c), "negative constant ColorOverLifetime (< 0.0) uses Float32");
+        col.gradient.max_color = {0.5f, 0.5f, 0.5f, 1.2f};
+        expect(!system_uses_unorm8_color(c), "HDR alpha constant ColorOverLifetime (> 1.0) uses Float32");
+        col.gradient.max_color = {NAN, 1.0f, 1.0f, 1.0f};
+        expect(!system_uses_unorm8_color(c), "NaN ColorOverLifetime uses Float32");
+        col.enabled = false;
+        expect(system_uses_unorm8_color(c), "disabled ColorOverLifetime with HDR stops still uses UNorm8");
+
+        // Gradient mode (kGradient) + RandomColor mode (kRandomColor).
+        col.enabled = true;
+        col.gradient.mode = kGradient;
+        Gradient& mg = col.gradient.edit_max_gradient();
+        mg.color_count = 3;
+        mg.colors[0] = {1.0f, 0.8f, 0.2f, 1.0f};
+        mg.colors[1] = {0.2f, 0.4f, 1.0f, 1.0f};
+        mg.colors[2] = {0.0f, 0.0f, 0.0f, 1.0f};
+        mg.alpha_count = 2;
+        mg.alphas[0] = 1.0f;
+        mg.alphas[1] = 0.0f;
+        expect(system_uses_unorm8_color(c), "LDR kGradient ColorOverLifetime uses UNorm8");
+        col.gradient.mode = kRandomColor;
+        expect(system_uses_unorm8_color(c), "LDR kRandomColor ColorOverLifetime uses UNorm8");
+        mg.colors[1].b = 2.0f;
+        expect(!system_uses_unorm8_color(c), "HDR stop in kRandomColor ColorOverLifetime uses Float32");
+        col.gradient.mode = kGradient;
+        expect(!system_uses_unorm8_color(c), "HDR stop in kGradient ColorOverLifetime uses Float32");
+        mg.colors[1].b = 1.0f;
+        mg.alphas[0] = 1.5f;
+        expect(!system_uses_unorm8_color(c), "HDR alpha stop in kGradient ColorOverLifetime uses Float32");
+        mg.alphas[0] = 1.0f;
+
+        // kTwoColors and kTwoGradients.
+        col.gradient.mode = kTwoColors;
+        col.gradient.min_color = {0.1f, 0.2f, 0.3f, 0.4f};
+        col.gradient.max_color = {0.9f, 0.8f, 0.7f, 1.0f};
+        expect(system_uses_unorm8_color(c), "LDR kTwoColors ColorOverLifetime uses UNorm8");
+        col.gradient.min_color.g = 1.1f;
+        expect(!system_uses_unorm8_color(c), "HDR min_color in kTwoColors uses Float32");
+        col.gradient.min_color.g = 0.2f;
+
+        col.gradient.mode = kTwoGradients;
+        Gradient& ming = col.gradient.edit_min_gradient();
+        ming.color_count = 2;
+        ming.colors[0] = {0.2f, 0.3f, 0.4f, 1.0f};
+        ming.colors[1] = {0.5f, 0.6f, 0.7f, 1.0f};
+        expect(system_uses_unorm8_color(c), "LDR kTwoGradients ColorOverLifetime uses UNorm8");
+        ming.colors[1].r = 2.5f;
+        expect(!system_uses_unorm8_color(c), "HDR stop in min_gradient of kTwoGradients uses Float32");
+        ming.colors[1].r = 0.5f;
+        col.enabled = false;
+
+        // ColorBySpeed: LDR -> true, HDR -> false.
+        ColorBySpeedModule& cbs = c.color_by_speed.ensure();
+        cbs.enabled = true;
+        cbs.gradient.mode = kGradient;
+        cbs.gradient.edit_max_gradient().colors[0] = {0.5f, 0.5f, 0.5f, 1.0f};
+        cbs.gradient.edit_max_gradient().colors[1] = {1.0f, 1.0f, 1.0f, 1.0f};
+        expect(system_uses_unorm8_color(c), "LDR ColorBySpeed gradient uses UNorm8");
+        cbs.gradient.edit_max_gradient().colors[1].g = 1.25f;
+        expect(!system_uses_unorm8_color(c), "HDR ColorBySpeed gradient uses Float32");
+        cbs.enabled = false;
+
+        // startColor: LDR -> true, HDR -> false.
+        c.main.start_color.mode = kColor;
+        c.main.start_color.max_color = {1.0f, 1.0f, 1.0f, 1.0f};
+        expect(system_uses_unorm8_color(c), "LDR startColor uses UNorm8");
+        c.main.start_color.max_color = {2.0f, 1.0f, 1.0f, 1.0f};
+        expect(!system_uses_unorm8_color(c), "HDR startColor uses Float32");
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
