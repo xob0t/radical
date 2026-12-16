@@ -445,6 +445,18 @@ RADICAL_ICALL("UnityEngine.AudioSource::SetScheduledEndTime_Injected(System.IntP
     m->set_scheduled_end(s->source, time);
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::get_time_Injected(System.IntPtr)", float, audio_source_get_time,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    auto* s = source_of(self);
+    audio::Mixer* m = audio::mixer();
+    if (!s || !m) return 0.0f;
+    const std::shared_ptr<const audio::ClipAudio>& clip = audio::source_clip(s);
+    if (!clip || clip->rate() <= 0) return 0.0f;
+    const int64_t frame = m->position(s->source);
+    return frame <= 0 ? 0.0f : float(double(frame) / double(clip->rate()));
+}
+
 // AudioSource.time: seconds into the clip.
 RADICAL_ICALL("UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.Single)", void, audio_source_set_time,
               (intptr_t self, float seconds)) {
@@ -809,6 +821,10 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples()", int32_t, audio_sourc
 RADICAL_ICALL("UnityEngine.AudioSource::set_timeSamples(System.Int32)", void, audio_source_set_time_samples_direct,
               (Il2CppObject* self, int32_t samples)) {
     audio_source_set_time_samples(managed::cached_ptr(self), samples);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_time()", float, audio_source_get_time_direct, (Il2CppObject* self)) {
+    return audio_source_get_time(managed::cached_ptr(self));
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_time(System.Single)", void, audio_source_set_time_direct,

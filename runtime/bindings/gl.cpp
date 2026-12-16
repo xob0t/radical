@@ -21,5 +21,20 @@ RADICAL_ICALL("UnityEngine.GL::GLClear_Injected(System.Boolean,System.Boolean,Un
 RADICAL_ICALL("UnityEngine.GL::Begin(System.Int32)", void, gl_begin_icall, (int32_t mode)) { gl_begin(mode); }
 RADICAL_ICALL("UnityEngine.GL::End()", void, gl_end_icall, ()) { gl_end(); }
 
-// GL.Vertex3, TexCoord3, Color, LoadOrtho and LoadIdentity are not in T2D's build (UnityLinker
-// stripped them); render/renderer.h has them for games that keep them.
+RADICAL_ICALL("UnityEngine.GL::LoadOrtho()", void, gl_load_ortho_icall, ()) { gl_load_ortho(); }
+RADICAL_ICALL("UnityEngine.GL::LoadIdentity()", void, gl_load_identity_icall, ()) { gl_load_identity(); }
+
+RADICAL_ICALL("UnityEngine.GL::Vertex3(System.Single,System.Single,System.Single)", void, gl_vertex3_icall,
+              (float x, float y, float z)) {
+    gl_vertex(x, y, z);
+}
+
+RADICAL_ICALL("UnityEngine.GL::TexCoord3(System.Single,System.Single,System.Single)", void, gl_texcoord3_icall,
+              (float x, float y, float z)) {
+    gl_texcoord(x, y, z);
+}
+
+RADICAL_ICALL("UnityEngine.GL::ImmediateColor(System.Single,System.Single,System.Single,System.Single)", void,
+              gl_immediate_color_icall, (float r, float g, float b, float a)) {
+    gl_color({r, g, b, a});
+}

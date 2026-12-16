@@ -859,6 +859,64 @@ void sprite_override_geometry() {
            "OverrideGeometry direct binding updates vertices, UVs and indices");
 }
 
+void transform_detach_rotate_and_gl() {
+    auto detach_inj = test_icall<void (*)(intptr_t)>("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)");
+    auto detach_dir = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Transform::DetachChildren()");
+    auto rot_int_inj = test_icall<void (*)(intptr_t, const Vector3*, float)>(
+        "UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)");
+    auto gl_ortho = test_icall<void (*)()>("UnityEngine.GL::LoadOrtho()");
+    auto gl_ident = test_icall<void (*)()>("UnityEngine.GL::LoadIdentity()");
+    auto gl_v3 = test_icall<void (*)(float, float, float)>(
+        "UnityEngine.GL::Vertex3(System.Single,System.Single,System.Single)");
+    auto gl_tc3 = test_icall<void (*)(float, float, float)>(
+        "UnityEngine.GL::TexCoord3(System.Single,System.Single,System.Single)");
+    auto gl_col = test_icall<void (*)(float, float, float, float)>(
+        "UnityEngine.GL::ImmediateColor(System.Single,System.Single,System.Single,System.Single)");
+    if (g_failures) return;
+
+    // DetachChildren unparents all direct children while preserving their world positions.
+    auto* parent = player::create_game_object("Parent");
+    auto* c0 = player::create_game_object("Child0");
+    auto* c1 = player::create_game_object("Child1");
+    auto* grand = player::create_game_object("Grandchild");
+    parent->transform()->set_local_position({10.0f, 2.0f, 0.0f});
+    player::set_parent(c0->transform(), parent->transform(), false);
+    player::set_parent(c1->transform(), parent->transform(), false);
+    player::set_parent(grand->transform(), c0->transform(), false);
+    c0->transform()->set_local_position({3.0f, -1.0f, 0.0f});
+    c1->transform()->set_local_position({-2.0f, 4.0f, 0.0f});
+    detach_inj(intptr_t(parent->transform()));
+    expect(parent->transform()->children.empty() && !c0->transform()->parent && !c1->transform()->parent &&
+               grand->transform()->parent == c0->transform(),
+           "DetachChildren_Injected unparents direct children and leaves grandchildren attached");
+    const Vector3 p0 = c0->transform()->position();
+    const Vector3 p1 = c1->transform()->position();
+    expect(std::fabs(p0.x - 13.0f) < 1e-4f && std::fabs(p0.y - 1.0f) < 1e-4f &&
+               std::fabs(p1.x - 8.0f) < 1e-4f && std::fabs(p1.y - 6.0f) < 1e-4f,
+           "DetachChildren preserves child world positions");
+
+    // Direct Unity 2020 DetachChildren overload.
+    player::set_parent(c1->transform(), parent->transform(), false);
+    detach_dir(wrap(parent->transform()));
+    expect(parent->transform()->children.empty() && !c1->transform()->parent, "DetachChildren direct unparents child");
+
+    // RotateAroundInternal_Injected rotates around world axis by radians.
+    auto* spinner = player::create_game_object("Spinner");
+    const Vector3 z_axis{0.0f, 0.0f, 1.0f};
+    const float half_pi = 1.57079632679f;
+    rot_int_inj(intptr_t(spinner->transform()), &z_axis, half_pi);
+    const Quaternion r = spinner->transform()->rotation();
+    expect(std::fabs(r.z - 0.70710678f) < 1e-4f && std::fabs(r.w - 0.70710678f) < 1e-4f,
+           "RotateAroundInternal_Injected applies world-axis radian rotation");
+
+    // GL immediate icalls are registered and safe to call.
+    gl_ortho();
+    gl_ident();
+    gl_col(1.0f, 0.5f, 0.25f, 1.0f);
+    gl_tc3(0.0f, 1.0f, 0.0f);
+    gl_v3(0.0f, 0.0f, 0.1f);
+}
+
 }  // namespace
 
 int main() {
@@ -881,5 +939,6 @@ int main() {
     ui_assets();
     canvas_renderer();
     scene_bindings();
+    transform_detach_rotate_and_gl();
     return summary("direct bindings");
 }

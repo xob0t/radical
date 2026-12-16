@@ -798,6 +798,24 @@ int main(int argc, char** argv) {
     expect(std::fabs(v_limited - ceil_m12) < 0.005f,
            "bus limiter icall clamps routed voice to -12 dBFS ceiling");
 
+    // AudioSource.time getter (Unity 6 injected + Unity 2020 direct) matches set_time / position.
+    {
+        auto set_t = icall<void (*)(intptr_t, float)>(
+            "UnityEngine.AudioSource::set_time_Injected(System.IntPtr,System.Single)");
+        auto get_t = icall<float (*)(intptr_t)>("UnityEngine.AudioSource::get_time_Injected(System.IntPtr)");
+        auto get_t_direct = icall<float (*)(Il2CppObject*)>("UnityEngine.AudioSource::get_time()");
+        expect(set_t && get_t && get_t_direct, "AudioSource.get_time icalls resolve");
+        if (set_t && get_t && get_t_direct) {
+            set_t(tone_self, 0.25f);
+            const float t_inj = get_t(tone_self);
+            intptr_t tone_native = tone_self;
+            const float t_dir = get_t_direct(reinterpret_cast<Il2CppObject*>(&tone_native));
+            expect(std::fabs(t_inj - 0.25f) < 0.002f && std::fabs(t_dir - 0.25f) < 0.002f,
+                   "AudioSource.get_time returns playback time in seconds");
+            expect(get_t(0) == 0.0f, "AudioSource.get_time on null handle returns 0");
+        }
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     std::fflush(stdout);
     std::_Exit(g_failures ? 1 : 0);

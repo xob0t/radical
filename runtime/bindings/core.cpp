@@ -1124,6 +1124,23 @@ RADICAL_ICALL("UnityEngine.Transform::SetParent_Injected(System.IntPtr,System.In
     player::set_parent(t, object_cast<Transform>(parent), world_position_stays);
 }
 
+RADICAL_ICALL("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)", void, transform_detach_children,
+              (intptr_t self)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || t->children.empty()) return;
+    const int32_t parent_id = t->instance_id;
+    std::vector<int32_t> kid_ids;
+    kid_ids.reserve(t->children.size());
+    for (Transform* c : t->children)
+        if (c && !c->is_destroyed()) kid_ids.push_back(c->instance_id);
+    for (int32_t id : kid_ids) {
+        Transform* parent = fast_object_cast<Transform>(find_object(parent_id));
+        if (!parent || parent->is_destroyed()) break;
+        Transform* child = fast_object_cast<Transform>(find_object(id));
+        if (child && !child->is_destroyed() && child->parent == parent) player::set_parent(child, nullptr, true);
+    }
+}
+
 static Transform* transform_root(intptr_t self) {
     Transform* t = object_cast<Transform>(self);
     while (t && t->parent) t = t->parent;
@@ -1250,6 +1267,10 @@ RADICAL_ICALL("UnityEngine.Transform::GetRoot()", Il2CppObject*, transform_root_
 RADICAL_ICALL("UnityEngine.Transform::SetParent(UnityEngine.Transform,System.Boolean)", void, transform_set_parent_direct,
               (Il2CppObject* self, Il2CppObject* parent, bool world_position_stays)) {
     transform_set_parent(managed::cached_ptr(self), managed::cached_ptr(parent), world_position_stays);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::DetachChildren()", void, transform_detach_children_direct, (Il2CppObject* self)) {
+    transform_detach_children(managed::cached_ptr(self));
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_childCount()", int32_t, transform_child_count_direct, (Il2CppObject* self)) {
@@ -1382,6 +1403,11 @@ static void transform_rotate_around_internal(intptr_t self, const Vector3* axis,
     Transform* t = object_cast<Transform>(self);
     if (!t || !axis) return;
     t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_internal_icall, (intptr_t self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(self, axis, radians);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
