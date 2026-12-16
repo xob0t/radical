@@ -688,6 +688,38 @@ RADICAL_ICALL("UnityEngine.GameObject::get_tag()", Il2CppString*, game_object_ta
     return il2cpp::il2cpp_string_new((go ? go->tag() : tag_from_id(0)).c_str());
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::set_tag(System.String)", void, game_object_set_tag_direct,
+              (Il2CppObject* self, Il2CppString* tag)) {
+    auto span = name_span(tag);
+    game_object_set_tag(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CompareTag(System.String)", bool, game_object_compare_tag_direct,
+              (Il2CppObject* self, Il2CppString* tag)) {
+    auto span = name_span(tag);
+    return game_object_compare_tag(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::get_layer()", int32_t, game_object_get_layer_direct, (Il2CppObject* self)) {
+    return game_object_get_layer(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_layer(System.Int32)", void, game_object_set_layer_direct,
+              (Il2CppObject* self, int32_t layer)) {
+    game_object_set_layer(managed::cached_ptr(self), layer);
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer(System.String)", int32_t, layer_mask_name_to_layer_direct,
+              (Il2CppString* name)) {
+    auto span = name_span(name);
+    return layer_mask_name_to_layer(&span);
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::LayerToName(System.Int32)", Il2CppString*, layer_mask_layer_to_name_direct,
+              (int32_t layer)) {
+    return il2cpp::il2cpp_string_new(assets::layer_to_name(assets::settings(), layer).c_str());
+}
+
 RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject(UnityEngine.GameObject,System.String)", void,
               game_object_create_direct, (Il2CppObject* self, Il2CppString* name)) {
     // The constructor supplies the unbound wrapper. A null name requests the default, an empty one does not.
