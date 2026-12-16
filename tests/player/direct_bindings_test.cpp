@@ -859,6 +859,154 @@ void sprite_override_geometry() {
            "OverrideGeometry direct binding updates vertices, UVs and indices");
 }
 
+void transform_detach_and_gl() {
+    auto detach_inj = test_icall<void (*)(intptr_t)>("UnityEngine.Transform::DetachChildren_Injected(System.IntPtr)");
+    auto detach_dir = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Transform::DetachChildren()");
+    auto gl_ortho = test_icall<void (*)()>("UnityEngine.GL::LoadOrtho()");
+    auto gl_ident = test_icall<void (*)()>("UnityEngine.GL::LoadIdentity()");
+    auto gl_v3 = test_icall<void (*)(float, float, float)>(
+        "UnityEngine.GL::Vertex3(System.Single,System.Single,System.Single)");
+    auto gl_tc3 = test_icall<void (*)(float, float, float)>(
+        "UnityEngine.GL::TexCoord3(System.Single,System.Single,System.Single)");
+    auto gl_col = test_icall<void (*)(float, float, float, float)>(
+        "UnityEngine.GL::ImmediateColor(System.Single,System.Single,System.Single,System.Single)");
+    if (g_failures) return;
+
+    // DetachChildren unparents all direct children while preserving their world positions.
+    auto* parent = player::create_game_object("Parent");
+    auto* c0 = player::create_game_object("Child0");
+    auto* c1 = player::create_game_object("Child1");
+    auto* grand = player::create_game_object("Grandchild");
+    parent->transform()->set_local_position({10.0f, 2.0f, 0.0f});
+    player::set_parent(c0->transform(), parent->transform(), false);
+    player::set_parent(c1->transform(), parent->transform(), false);
+    player::set_parent(grand->transform(), c0->transform(), false);
+    c0->transform()->set_local_position({3.0f, -1.0f, 0.0f});
+    c1->transform()->set_local_position({-2.0f, 4.0f, 0.0f});
+    detach_inj(intptr_t(parent->transform()));
+    expect(parent->transform()->children.empty() && !c0->transform()->parent && !c1->transform()->parent &&
+               grand->transform()->parent == c0->transform(),
+           "DetachChildren_Injected unparents direct children and leaves grandchildren attached");
+    const Vector3 p0 = c0->transform()->position();
+    const Vector3 p1 = c1->transform()->position();
+    expect(std::fabs(p0.x - 13.0f) < 1e-4f && std::fabs(p0.y - 1.0f) < 1e-4f &&
+               std::fabs(p1.x - 8.0f) < 1e-4f && std::fabs(p1.y - 6.0f) < 1e-4f,
+           "DetachChildren preserves child world positions");
+
+    // Direct Unity 2020 DetachChildren overload.
+    player::set_parent(c1->transform(), parent->transform(), false);
+    detach_dir(wrap(parent->transform()));
+    expect(parent->transform()->children.empty() && !c1->transform()->parent, "DetachChildren direct unparents child");
+
+    // Callback mutation during DetachChildren: an OnEnable callback on the first child reparents
+    // one sibling onto another parent and retires a second sibling; DetachChildren must skip both
+    // and still unparent remaining direct children cleanly.
+    {
+        static int on_enable_type = 0;
+        static int on_enable_method = 0;
+        static GameObject* s_reparent_target = nullptr;
+        static GameObject* s_sibling_move = nullptr;
+        static GameObject* s_sibling_kill = nullptr;
+        static int s_callback_calls = 0;
+
+        auto* inactive_parent = player::create_game_object("InactiveParent");
+        inactive_parent->set_active_self(false);
+        auto* other_parent = player::create_game_object("OtherParent");
+        auto* k0 = player::create_game_object("MutChild0");
+        auto* k1 = player::create_game_object("MutChild1");
+        auto* k2 = player::create_game_object("MutChild2");
+        auto* k3 = player::create_game_object("MutChild3");
+        player::set_parent(k0->transform(), inactive_parent->transform(), false);
+        player::set_parent(k1->transform(), inactive_parent->transform(), false);
+        player::set_parent(k2->transform(), inactive_parent->transform(), false);
+        player::set_parent(k3->transform(), inactive_parent->transform(), false);
+
+        auto* mb = new MonoBehaviour();
+        mb->enabled = true;
+        k0->add_component(mb);
+        wrap(mb, on_enable_type);
+
+        s_reparent_target = other_parent;
+        s_sibling_move = k1;
+        s_sibling_kill = k2;
+        s_callback_calls = 0;
+        auto prev_gc_get = il2cpp::il2cpp_gchandle_get_target;
+        auto prev_decl = il2cpp::il2cpp_class_get_declaring_type;
+        auto prev_get_name = il2cpp::il2cpp_class_get_name;
+        auto prev_get_ns = il2cpp::il2cpp_class_get_namespace;
+        auto prev_get_methods = il2cpp::il2cpp_class_get_methods;
+        auto prev_method_name = il2cpp::il2cpp_method_get_name;
+        auto prev_method_argc = il2cpp::il2cpp_method_get_param_count;
+        auto prev_method_inst = il2cpp::il2cpp_method_is_instance;
+        auto prev_method_flags = il2cpp::il2cpp_method_get_flags;
+        auto prev_get_method = il2cpp::il2cpp_class_get_method_from_name;
+        auto prev_get_parent = il2cpp::il2cpp_class_get_parent;
+        auto prev_invoke = il2cpp::il2cpp_runtime_invoke;
+        il2cpp::il2cpp_gchandle_get_target = [](void* h) -> Il2CppObject* {
+            return h ? *static_cast<Il2CppObject**>(h) : nullptr;
+        };
+        il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "Mutator"; };
+        il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) { return ""; };
+        il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+            if (k == klass(on_enable_type) && !*iter) {
+                *iter = &on_enable_method;
+                return reinterpret_cast<const MethodInfo*>(&on_enable_method);
+            }
+            return nullptr;
+        };
+        il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) {
+            return m == reinterpret_cast<const MethodInfo*>(&on_enable_method) ? "OnEnable" : "";
+        };
+        il2cpp::il2cpp_method_get_param_count = [](const MethodInfo*) -> uint32_t { return 0; };
+        il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+        il2cpp::il2cpp_method_get_flags = [](const MethodInfo*, uint32_t*) -> uint32_t { return 0; };
+        il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int args) -> const MethodInfo* {
+            if (k == klass(on_enable_type) && name && !std::strcmp(name, "OnEnable") && args == 0)
+                return reinterpret_cast<const MethodInfo*>(&on_enable_method);
+            return nullptr;
+        };
+        il2cpp::il2cpp_class_get_parent = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void*, void**, Il2CppException** exc) -> Il2CppObject* {
+            if (exc) *exc = nullptr;
+            if (m == reinterpret_cast<const MethodInfo*>(&on_enable_method)) {
+                s_callback_calls++;
+                player::set_parent(s_sibling_move->transform(), s_reparent_target->transform(), false);
+                player::destroy_immediate(s_sibling_kill);
+            }
+            return nullptr;
+        };
+        detach_inj(intptr_t(inactive_parent->transform()));
+        il2cpp::il2cpp_runtime_invoke = prev_invoke;
+        il2cpp::il2cpp_class_get_parent = prev_get_parent;
+        il2cpp::il2cpp_class_get_method_from_name = prev_get_method;
+        il2cpp::il2cpp_method_get_flags = prev_method_flags;
+        il2cpp::il2cpp_method_is_instance = prev_method_inst;
+        il2cpp::il2cpp_method_get_param_count = prev_method_argc;
+        il2cpp::il2cpp_method_get_name = prev_method_name;
+        il2cpp::il2cpp_class_get_methods = prev_get_methods;
+        il2cpp::il2cpp_class_get_namespace = prev_get_ns;
+        il2cpp::il2cpp_class_get_name = prev_get_name;
+        il2cpp::il2cpp_class_get_declaring_type = prev_decl;
+        il2cpp::il2cpp_gchandle_get_target = prev_gc_get;
+
+        expect(s_callback_calls == 1, "DetachChildren triggers OnEnable when child leaves inactive parent");
+        expect(!k0->transform()->parent && !k3->transform()->parent,
+               "DetachChildren unparents first and remaining direct children");
+        expect(k1->transform()->parent == other_parent->transform(),
+               "DetachChildren does not unparent a sibling reparented during callback");
+        expect(inactive_parent->transform()->children.empty(),
+               "DetachChildren leaves parent with no remaining children");
+    }
+
+    // GL immediate icalls are registered and safe to call.
+    gl_ortho();
+    gl_ident();
+    gl_col(1.0f, 0.5f, 0.25f, 1.0f);
+    gl_tc3(0.0f, 1.0f, 0.0f);
+    gl_v3(0.0f, 0.0f, 0.1f);
+}
+
 }  // namespace
 
 int main() {
@@ -881,5 +1029,6 @@ int main() {
     ui_assets();
     canvas_renderer();
     scene_bindings();
+    transform_detach_and_gl();
     return summary("direct bindings");
 }
