@@ -1950,11 +1950,15 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,Syste
     return evaluate_animation_curve(self, time);
 }
 
-RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
-              (Il2CppObject* self, float time)) {
+static intptr_t direct_curve_handle(Il2CppObject* self) {
     intptr_t ptr = 0;
     managed::instance_field(self, "m_Ptr", &ptr);
-    return evaluate_animation_curve(ptr, time);
+    return ptr;
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
+              (Il2CppObject* self, float time)) {
+    return anim_curve_evaluate(direct_curve_handle(self), time);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_length_Injected(System.IntPtr)", int32_t, anim_curve_get_length,
@@ -1973,6 +1977,16 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.IntPtr,System.
     if (!c) return;
     std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) *ret = c->keys[size_t(index)];
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::get_length()", int32_t, anim_curve_get_length_direct,
+              (Il2CppObject* self)) {
+    return anim_curve_get_length(direct_curve_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.Int32,UnityEngine.Keyframe&)", void,
+              anim_curve_get_key_direct, (Il2CppObject* self, int32_t index, NativeKeyframe* ret)) {
+    anim_curve_get_key(direct_curve_handle(self), index, ret);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Injected(System.IntPtr,System.Single,System.Single)", int32_t,

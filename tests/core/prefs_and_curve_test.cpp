@@ -504,8 +504,11 @@ void test_direct_animation_curve() {
     auto create = test_icall<intptr_t (*)(Il2CppArray*)>(
         "UnityEngine.AnimationCurve::Internal_Create(UnityEngine.Keyframe[])");
     auto evaluate = test_icall<float (*)(Il2CppObject*, float)>("UnityEngine.AnimationCurve::Evaluate(System.Single)");
+    auto length = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.AnimationCurve::get_length()");
+    auto key = test_icall<void (*)(Il2CppObject*, int32_t, NativeKeyframe*)>(
+        "UnityEngine.AnimationCurve::GetKey_Injected(System.Int32,UnityEngine.Keyframe&)");
     auto destroy = test_icall<void (*)(intptr_t)>("UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)");
-    if (!create || !evaluate || !destroy) return;
+    if (!create || !evaluate || !destroy || !length || !key) return;
 
     using Keys = std::vector<NativeKeyframe>;
     il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return uint32_t(reinterpret_cast<Keys*>(a)->size()); };
@@ -523,6 +526,7 @@ void test_direct_animation_curve() {
     };
 
     expect(evaluate(nullptr, 0.5f) == 0 && evaluate(self, 0.5f) == 0, "null wrapper or zero m_Ptr");
+    expect(length(nullptr) == 0 && length(self) == 0, "missing handles report zero keys");
     Keys keys;
     auto* array = reinterpret_cast<Il2CppArray*>(&keys);
     for (auto* input : {static_cast<Il2CppArray*>(nullptr), array}) {
@@ -536,13 +540,21 @@ void test_direct_animation_curve() {
     wrapper.ptr = create(array);
     keys[0].value = 100;
     expect(evaluate(self, 0.5f) == 4.5f && evaluate(self, 1) == 6, "direct curve copies and sorts Keyframe[]");
+    NativeKeyframe result{};
+    key(self, length(self) - 1, &result);
+    expect(length(self) == 2 && result.time == 1 && result.value == 6, "direct last key after sorting and copying");
+    key(self, 2, &result);
+    expect(result.time == 0 && result.value == 0, "out-of-range direct read clears output");
     destroy(wrapper.ptr);
+    expect(length(self) == 0, "released direct curve has no keys");
     expect(!acquire_animation_curve(wrapper.ptr) && evaluate(self, 0.5f) == 0, "destroy invalidates direct evaluation");
 
     // The field reader can populate m_Ptr without calling the managed constructor.
     const NativeKeyframe saved[] = {make_kf(0, 1, 4, 4), make_kf(1, 5, 4, 4)};
     wrapper.ptr = reinterpret_cast<intptr_t>(create_animation_curve(saved, 2, 8, 2));
     expect(evaluate(self, 1.5f) == 3, "direct evaluation follows a deserialized handle and its post-wrap mode");
+    key(self, 0, &result);
+    expect(length(self) == 2 && result.value == 1 && result.out_tangent == 4, "direct read of a serialized key");
     destroy(wrapper.ptr);
 }
 
