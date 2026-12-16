@@ -14,12 +14,19 @@ public:
     uint32_t revision = 1;
 
     Rigidbody* connected_body() const;
+    // Deserialization and cloning can resolve a reference before transforms are wired.
+    void restore_connection(Rigidbody* body, bool world);
     void connect(Rigidbody* body);
     void configure_anchor();
+    // After scene attachment or clone remapping, before scripts can pose the links.
+    void capture_frame();
     // An unresolved or retired reference must not turn into an attachment to the world.
     bool world_connection = true;
 
 private:
+    friend class CharacterJoints;
+    Quaternion rest_{};
+    uint32_t owner_creation_ = 0;
     intptr_t connected_ptr_ = 0;
     uint32_t connected_creation_ = 0;
 };
@@ -32,8 +39,7 @@ private:
     struct Entry {
         JointId id = no_joint;
         BodyId owner = no_body, connected = no_body;
-        uint32_t revision = 0, owner_creation = 0, connected_creation = 0;
-        Quaternion rest{};
+        uint32_t revision = 0;
         Vector3 anchor{}, connected_anchor{};
         bool seen = false;
     };

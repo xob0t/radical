@@ -3,6 +3,7 @@
 #include <string>
 
 #include "bindings/box_collider.h"
+#include "core/unity_math.h"
 #include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
@@ -579,6 +580,54 @@ void hierarchy() {
     expect(!attached_rigidbody(box->game_object->transform()), "detached box becomes static");
 }
 
+// Unity 2020.3, four links at rest along Y. Move the kinematic chain between connecting
+// the joints and its first physics step. Each limit is relative to the original link pose.
+void joint_chain() {
+    Rigidbody* links[4];
+    CharacterJoint* joints[4]{};
+    for (int i = 0; i < 4; ++i) {
+        auto* go = player::create_game_object("Link");
+        if (i) {
+            go->transform()->set_parent(links[i - 1]->transform(), false);
+            go->transform()->set_local_position({0, .4f, 0});
+        }
+        auto* sphere = component<SphereCollider>(go);
+        sphere->shape = {{0, .1f, 0}, .12f};
+        auto* rb = links[i] = component<Rigidbody>(go);
+        auto& d = rb->dynamics;
+        d.kinematic = true;
+        d.use_gravity = false;
+        d.mass = float(4 - i);
+        d.iterations = 7;
+        d.max_angular_velocity = 50;
+        if (i) {
+            auto* j = joints[i] = component<CharacterJoint>(go);
+            j->settings.high.limit = 40;
+            j->settings.swing1.limit = 22;
+            j->settings.swing2.limit = 0;
+            j->connect(links[i - 1]);
+        }
+    }
+    for (int i = 1; i < 4; ++i) {
+        auto* t = links[i]->transform();
+        t->set_local_position({.035f, .4f, 0});
+        constexpr float rad = unity_math::kDeg2Rad;
+        t->set_local_rotation(unity_math::from_euler_rad(
+            {(i == 1 ? 35 : -5) * rad, (i == 2 ? -27 : 3) * rad, (i == 3 ? 23 : -10) * rad}));
+    }
+    joints[1]->connect(links[0]);
+    expect_near(joints[1]->settings.connected_anchor.x, 0, 1e-6, "same body assignment keeps the original anchor");
+    for (auto* rb : links) rb->dynamics.kinematic = false;
+    fixed_update(1.f / 60);
+    expect_near(joints[2]->settings.connected_anchor.x, 0, 1e-6, "initial sync keeps the original anchor");
+    expect_near(links[0]->velocity.angular.y, 12.53119, .001, "first step reacts to the initial twist error");
+    expect_near(links[3]->transform()->position().x, .287762, .0001, "first step corrects the last link");
+    for (int i = 1; i < 8; ++i) fixed_update(1.f / 60);
+    expect_near(links[0]->transform()->position().z, -.077901, .0001, "chain follows Unity after eight steps");
+    expect_near(links[3]->transform()->rotation().w, .869991, .0001, "limits preserve the connected rest frame");
+    links[0]->game_object->set_active_self(false);
+}
+
 void joint_anchors() {
     auto* support = component<Rigidbody>(player::create_game_object("Pivot"));
     support->dynamics.kinematic = true;
@@ -731,6 +780,7 @@ void creation() {
 }  // namespace
 
 int main() {
+    joint_chain();
     forces();
     rotation_locks();
     constant_forces();

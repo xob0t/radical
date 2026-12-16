@@ -1,0 +1,1 @@
+Check exact Color values after writing a readable RGBAHalf Texture2D. GetPixel and GetPixels cover small UV increments, half-precision rounding, signed and above-one channels, and the four neighbors preserved by a two-row partial SetPixels update.

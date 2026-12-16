@@ -62,11 +62,11 @@ Object* load_joint(ser::ObjectHandle h) {
     auto* j = new CharacterJoint();
     j->managed_class = assets::engine_class(int32_t(ClassID::CharacterJoint));
     assets::adopt(h, j);
-    if (!d.game_object.null()) assets::load(h.file, d.game_object);
-    if (!d.connected.null()) j->connect(fast_object_cast<Rigidbody>(assets::load(h.file, d.connected)));
-    j->world_connection = d.connected.null() && d.articulation.null();
     j->settings = d.settings;
     j->auto_anchor = d.auto_anchor;
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    auto* body = d.connected.null() ? nullptr : fast_object_cast<Rigidbody>(assets::load(h.file, d.connected));
+    j->restore_connection(body, d.connected.null() && d.articulation.null());
     return j;
 }
 
@@ -74,8 +74,7 @@ Component* clone_joint(const Component* src) {
     auto* from = fast_object_cast<CharacterJoint>(src);
     if (!from) return nullptr;
     auto* j = new CharacterJoint();
-    j->connect(from->connected_body());  // remapped after the rest of the hierarchy is cloned
-    j->world_connection = from->world_connection;
+    j->restore_connection(from->connected_body(), from->world_connection);
     j->settings = from->settings;
     j->auto_anchor = from->auto_anchor;
     return j;
@@ -85,7 +84,7 @@ const bool registered = [] {
     assets::register_factory(ClassID::CharacterJoint, load_joint);
     player::register_component_maker("UnityEngine.CharacterJoint", []() -> Component* { return new CharacterJoint(); },
                                      clone_joint, [](Component* c) {
-                                         static_cast<CharacterJoint*>(c)->configure_anchor();
+                                         static_cast<CharacterJoint*>(c)->capture_frame();
                                      });
     return true;
 }();
@@ -109,11 +108,29 @@ Rigidbody* CharacterJoint::connected_body() const {
     return rb && rb->creation == connected_creation_ && !rb->destroying ? rb : nullptr;
 }
 
-void CharacterJoint::connect(Rigidbody* body) {
+void CharacterJoint::restore_connection(Rigidbody* body, bool world) {
     connected_ptr_ = reinterpret_cast<intptr_t>(body);
     connected_creation_ = body ? body->creation : 0;
-    world_connection = !body;
+    world_connection = world;
+    owner_creation_ = 0;
     ++revision;
+}
+
+void CharacterJoint::connect(Rigidbody* body) {
+    if (owner_creation_ && (body ? connected_body() == body : world_connection)) return;
+    restore_connection(body, !body);
+    capture_frame();
+}
+
+void CharacterJoint::capture_frame() {
+    auto* t = game_object ? game_object->transform() : nullptr;
+    auto* owner = attached_rigidbody(t);
+    auto* other = connected_body();
+    auto* target = other ? other->transform() : nullptr;
+    if (!owner || owner->game_object != game_object || (!target && !world_connection)) return;
+    owner_creation_ = owner->creation;
+    const auto q = target ? target->rotation() : Quaternion{0, 0, 0, 1};
+    rest_ = Quaternion{-q.x, -q.y, -q.z, q.w} * t->rotation();
     configure_anchor();
 }
 
@@ -138,22 +155,15 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
         auto& e = entries_[j->creation];
         e.seen = true;
         auto* target = other ? other->transform() : nullptr;
-        // Actor IDs change on shape, mass and kinematic edits. Keep the original joint
-        // frame unless a different Rigidbody component actually takes over.
-        if (e.owner_creation != rb->creation || e.connected_creation != (other ? other->creation : 0)) {
-            e.owner_creation = rb->creation;
-            e.connected_creation = other ? other->creation : 0;
-            const auto q = target ? target->rotation() : Quaternion{0, 0, 0, 1};
-            e.rest = Quaternion{-q.x, -q.y, -q.z, q.w} * t->rotation();
-            j->configure_anchor();
-        }
+        // Only a late or replacement Rigidbody needs a new frame. Actor rebuilds keep it.
+        if (j->owner_creation_ != rb->creation) j->capture_frame();
         auto c = j->settings;
         c.anchor = scaled(c.anchor, t);
         c.connected_anchor = scaled(c.connected_anchor, target);
         if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
             near(e.anchor, c.anchor) && near(e.connected_anchor, c.connected_anchor)) continue;
         if (e.id != no_joint) scene.remove_joint(e.id);
-        e.id = scene.add_character_joint(owner, connected, e.rest, c);
+        e.id = scene.add_character_joint(owner, connected, j->rest_, c);
         e.owner = owner;
         e.connected = connected;
         e.anchor = c.anchor;

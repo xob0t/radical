@@ -64,7 +64,7 @@ public:
     void on_retire() override;
     int32_t texture_format = 4;  // TextureFormat
     bool readable = true;
-    // CPU copy, RGBA8 rows bottom first (Unity's row order) for run-time textures; the decoded
+    // CPU copy, RGBA8 or RGBA16F rows bottom first (Unity's row order) for run-time textures; the decoded
     // device data for loaded ones until uploaded.
     std::vector<uint8_t> pixels;
     gfx::Format pixel_format = gfx::Format::RGBA8;
@@ -152,14 +152,14 @@ public:
     // True if it had to make a new one (its texels zero).
     bool cpu_rgba8();
     // The w x h texels at (x, y) of mip 0 as RGBA8, rows bottom first (GetPixels): a readable texture's CPU copy (its
-    // asset's data read first if it hasn't been), RGBA8 or a block format bc_decode takes. False for a texture that
+    // asset's data read first if it hasn't been), RGBA8, RGBA16F or a block format bc_decode takes. False for a texture that
     // isn't readable, holds substituted texels, a format it can't read, or a region outside the texture.
     bool read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out);
     // isReadable. An asset a substitution pack lists as approved readable is loaded first, so the answer is the one the
     // texture keeps: not readable once its stored texels are in, readable if the pack refused them.
     bool is_readable();
     gfx::Texture* upload_stored(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
-    // Resizes the CPU copy to w x h RGBA8 (mips as asked), filled with `fill`.
+    // Resizes the CPU copy to w x h RGBA8 or RGBA16F (mips as asked), filled with `fill`.
     void reinitialize(int w, int h, bool mips, uint32_t fill_rgba);
     // Decodes PNG or JPEG bytes into the texture. False if they don't decode.
     bool load_image(const uint8_t* data, size_t size, bool mark_non_readable);
