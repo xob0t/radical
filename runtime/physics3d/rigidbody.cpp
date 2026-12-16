@@ -96,12 +96,23 @@ Component* clone_force(const Component* src) {
     return c;
 }
 
+void force_added(Component* c) {
+    // Some builds cannot reflect the native class's RequireComponent attribute.
+    // Preserve its contract even then, including on children of another body.
+    auto* go = c->game_object;
+    auto* body = attached_rigidbody(go->transform());
+    if (body && body->game_object == go) return;
+    auto* rb = new Rigidbody();
+    rb->managed_class = assets::engine_class(int32_t(ClassID::Rigidbody));
+    go->add_component(rb);
+}
+
 const bool registered = [] {
     assets::register_factory(ClassID::Rigidbody, load_body);
     player::register_component_maker("UnityEngine.Rigidbody", []() -> Component* { return new Rigidbody(); }, clone_body);
     assets::register_factory(ClassID::ConstantForce, load_force);
     player::register_component_maker("UnityEngine.ConstantForce", []() -> Component* { return new ConstantForce(); },
-                                     clone_force);
+                                     clone_force, force_added);
     return true;
 }();
 

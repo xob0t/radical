@@ -539,6 +539,7 @@ void creation() {
     auto* force = fast_object_cast<ConstantForce>(player::add_component(go, force_type));
     expect(force && force->enabled && force->values.force.x == 0 && player::get_component(go, force_type) == force,
            "AddComponent and GetComponent find the enabled ConstantForce");
+    expect(go->components.size() == 3, "existing Rigidbody satisfies ConstantForce requirement");
     if (!force) return;
     force->enabled = false;
     force->values = {{1, 0, 0}, {0, 2, 0}, {0, 0, 3}, {4, 0, 0}};
@@ -566,6 +567,12 @@ void creation() {
         player::get_component_in_children(copy->game_object, base_joint, true)) : nullptr;
     expect(nested && nested != j && nested->connected_body() == copy && nested->settings.swing1.limit == 45,
            "Instantiate remaps the connected body inside the cloned hierarchy");
+
+    auto* driven = player::create_game_object("Requires a body");
+    driven->transform()->set_parent(go->transform(), false);
+    player::add_component(driven, force_type);
+    auto* required = attached_rigidbody(driven->transform());
+    expect(required && required->game_object == driven, "ConstantForce adds its own body without attribute metadata");
 }
 
 }  // namespace

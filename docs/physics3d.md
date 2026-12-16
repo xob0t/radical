@@ -132,7 +132,8 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   requests. Sleep clears velocity and pending forces. A nonzero force or torque wakes the body.
 - `ConstantForce` (class 75) submits forces once per `ScriptRunBehaviourFixedUpdate`, after
   negative-order scripts and before default-order scripts. It uses the dynamic Rigidbody on the
-  same GameObject. World and relative force and torque use `ForceMode.Force`. Relative vectors
+  same GameObject. `AddComponent` supplies a missing body even when the managed build cannot
+  read `RequireComponent`. World and relative force and torque use `ForceMode.Force`. Relative vectors
   rotate with the body at submission, independent of scale. The setters just store vectors.
   Disabling the component stops future submissions. `Sleep` can still clear the current one.
   An early script that enables a component must wait until the next pass for its first submission.
