@@ -344,6 +344,34 @@ struct VoiceFilters {
         }
     }
 };
+
+// Output rows, input columns. A mono clip has already been duplicated by pull().
+struct StereoGains {
+    float ll, lr, rl, rr;
+};
+
+StereoGains pan_gains(float pan, SpatialPan spatial, bool mono) {
+    pan = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
+    const float l = pan > 0 ? 1 - pan : 1, r = pan < 0 ? 1 + pan : 1;
+    const float wet = spatial.blend, dry = 1 - wet;
+    if (wet == 0) return {l, 0, 0, r};  // retain the original 2D path, including mono gain
+
+    // Unity 2020 AudioRenderer: for each input at lateral direction x, R - L = x
+    // and L^2 + R^2 = 1. Spread moves the two inputs independently, even behind us.
+    auto left_gain = [](float x) { return 0.5f * (std::sqrt(2 - x * x) - x); };
+    const float x = std::clamp(spatial.left, -1.0f, 1.0f);
+    const float y = std::clamp(spatial.right, -1.0f, 1.0f);
+    const float ll = left_gain(x), lr = left_gain(y);
+    const float rl = ll + x, rr = lr + y;
+    if (mono) {
+        // At nonzero spread Unity treats mono as two half-amplitude inputs for
+        // both paths. With no spread its dry path uses equal-power mono pan.
+        const float dl = spatial.spread ? l * 0.5f : std::sqrt(0.5f * (1 - pan));
+        const float dr = spatial.spread ? r * 0.5f : std::sqrt(0.5f * (1 + pan));
+        return {dry * dl + wet * 0.5f * (ll + lr), 0, 0, dry * dr + wet * 0.5f * (rl + rr)};
+    }
+    return {dry * l + wet * ll, wet * lr, wet * rl, dry * r + wet * rr};
+}
 }  // namespace
 
 struct Mixer::Voice {
@@ -359,14 +387,15 @@ struct Mixer::Voice {
     double start_at = -1;  // output frame where first_frame plays (fractional); <0: as soon as possible
     int64_t end_at = INT64_MAX;
     bool started = false, paused = false, ignore_listener_pause = false, done = false;
-    float volume = 1, scale = 1, pitch = 1, pan = 0;
+    float volume = 1, scale = 1, pitch = 1;
+    StereoGains pan{1, 0, 0, 1};
     VoiceFilters filters;
     bool mute = false;
     int priority = 128;
     int bus_id = 0;
     float bus_input_scale = 1.0f;
     // Output gains, ramped toward the target.
-    float gl = 0, gr = 0;
+    StereoGains gains{};
     bool gains_set = false;
     // Resampler: cur/next are clip frames cur_index and the one after it, frac between them.
     uint32_t frac = 0;
@@ -452,9 +481,8 @@ struct Mixer::Voice {
     // Unity's virtualisation order within a priority: the loudest first. Muted or pitch-paused counts as silent.
     float audibility(float listener_max) const {
         if (mute || !std::isfinite(pitch) || pitch <= 0.0f) return 0.0f;
-        const float p = std::isnan(pan) ? 0.0f : std::clamp(pan, -1.0f, 1.0f);
-        const float vol = combine_voice_gain(volume, scale, listener_max);
-        return vol * std::max(p > 0 ? 1.0f - p : 1.0f, p < 0 ? 1.0f + p : 1.0f);
+        // Panning redistributes the voice without changing its priority.
+        return combine_voice_gain(volume, scale, listener_max);
     }
     void reset_stream(std::shared_ptr<Stream> s, int64_t frame) {
         if (stream && stream != s) stream->released.store(true);  // mixer thread: nothing reads the old one now
@@ -605,6 +633,7 @@ struct Mixer::Command {
     uint32_t seek = 0;  // SetStream: the source's seek
     double at = -1;     // DSP frame (fractional for scheduled starts)
     float volume = 1, pitch = 1, pan = 0;
+    SpatialPan spatial_pan;
     SourceFilters filters;
     bool mute = false, stop_one_shots = true, ignore_listener_pause = false, paused = false;
     int priority = 128;
@@ -1159,7 +1188,7 @@ void Mixer::play(Source& s, When when, double value) {
     v->start_at = at;
     v->volume = s.volume * s.attenuation;
     v->pitch = s.effective_pitch();
-    v->pan = s.pan;
+    v->pan = pan_gains(s.pan, s.spatial_pan, v->channels == 1);
     v->mute = s.mute;
     v->priority = s.priority;
     v->ignore_listener_pause = s.ignore_listener_pause;
@@ -1191,7 +1220,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->volume = s.volume * s.attenuation;
     v->scale = sanitize_nonneg(volume_scale);
     v->pitch = s.effective_pitch();
-    v->pan = s.pan;
+    v->pan = pan_gains(s.pan, s.spatial_pan, v->channels == 1);
     v->mute = s.mute;
     v->priority = s.priority;
     v->ignore_listener_pause = s.ignore_listener_pause;
@@ -1270,6 +1299,7 @@ void Mixer::update_params(Source& s) {
     c.filters = s.filters;
     c.pitch = s.effective_pitch();
     c.pan = s.pan;
+    c.spatial_pan = s.spatial_pan;
     c.mute = s.mute;
     c.priority = s.priority;
     c.ignore_listener_pause = s.ignore_listener_pause;
@@ -1626,7 +1656,7 @@ void Mixer::apply(Command& c) {
                     v->volume = c.volume;
                     v->filters.configure(c.filters, config_.rate);
                     v->pitch = c.pitch;
-                    v->pan = c.pan;
+                    v->pan = pan_gains(c.pan, c.spatial_pan, v->channels == 1);
                     v->mute = c.mute;
                     v->priority = c.priority;
                     v->ignore_listener_pause = c.ignore_listener_pause;
@@ -2519,22 +2549,16 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
                           ? 0.0f
                           : (routed ? combine_voice_gain(v.volume, v.scale * v.bus_input_scale, 1.0f)
                                     : combine_voice_gain(v.volume, v.scale, std::max(master_, master_target_)));
-    const float pan = std::isnan(v.pan) ? 0.0f : std::clamp(v.pan, -1.0f, 1.0f);
-    const float tl = vol * (pan > 0 ? 1.0f - pan : 1.0f);
-    const float tr = vol * (pan < 0 ? 1.0f + pan : 1.0f);
-    if (!v.gains_set) {
-        v.gl = tl;
-        v.gr = tr;
-        v.gains_set = true;
-    }
-    const float gl0 = v.gl, gr0 = v.gr;
-    const bool ramp = gl0 != tl || gr0 != tr;
+    const StereoGains target{vol * v.pan.ll, vol * v.pan.lr, vol * v.pan.rl, vol * v.pan.rr};
+    const StereoGains from = v.gains_set ? v.gains : target;
+    const bool ramp = from.ll != target.ll || from.lr != target.lr || from.rl != target.rl || from.rr != target.rr;
+    const bool crossfeed = from.lr != 0 || from.rl != 0 || target.lr != 0 || target.rl != 0;
+    v.gains = target;
+    v.gains_set = true;
 
     // Pitch <= 0 pauses playback progression and emits silence (reverse playback is not supported)
     // rather than holding and repeating the last sample as DC; scheduled ends still apply.
     if (ratio <= 0.0) {
-        v.gl = tl;
-        v.gr = tr;
         if (ends_here) finish_voice(v);
         return;
     }
@@ -2572,14 +2596,21 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
         float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
         v.filters.process(l, r);
-        float gl = tl, gr = tr;
+        StereoGains gains = target;
         if (ramp && i - s < kRampFrames) {
             const float t = float(i - s + 1) / float(kRampFrames);
-            gl = gl0 + (tl - gl0) * t;
-            gr = gr0 + (tr - gr0) * t;
+            gains.ll = from.ll + (target.ll - from.ll) * t;
+            gains.lr = from.lr + (target.lr - from.lr) * t;
+            gains.rl = from.rl + (target.rl - from.rl) * t;
+            gains.rr = from.rr + (target.rr - from.rr) * t;
         }
-        dst[2 * i] += l * gl;
-        dst[2 * i + 1] += r * gr;
+        if (crossfeed) {
+            dst[2 * i] += l * gains.ll + r * gains.lr;
+            dst[2 * i + 1] += l * gains.rl + r * gains.rr;
+        } else {
+            dst[2 * i] += l * gains.ll;
+            dst[2 * i + 1] += r * gains.rr;
+        }
         const uint64_t acc = uint64_t(v.frac) + step;
         v.frac = uint32_t(acc);
         for (uint64_t k = acc >> 32; k > 0; k--)
@@ -2589,8 +2620,6 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
             }
         if (v.done) break;
     }
-    v.gl = tl;
-    v.gr = tr;
     if (v.missing > missing_before) {
         // Behind: an underrun, unless the stream will never give more (a read or decode error, or the end of a
         // sound that doesn't loop): then the voice ends, rather than play silence for ever while it loops.

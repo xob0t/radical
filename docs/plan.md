@@ -67,9 +67,10 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
   `AudioLowPassFilter` and `AudioHighPassFilter` on an `AudioSource`'s GameObject process playback and one-shots
   before bus routing unless the source sets `bypassEffects`. The filter uses the first key of a serialized
   low-pass distance curve. Listener filters and runtime custom cutoff curves are unsupported.
-  Spatial sources use the active listener for logarithmic, linear or custom distance rolloff and Doppler.
-  Spatial blend scales both effects on regular playback and one-shots. Directional panning and runtime
-  custom curve setters are unsupported.
+  Spatial sources use the active listener for logarithmic, linear or custom distance rolloff, Doppler and
+  stereo panning. On regular playback and one-shots, spatial blend mixes the authored 2D balance with the
+  listener-relative channel gains. Spread separates the input directions using a scalar or serialized curve.
+  Pure 2D playback keeps Radical's existing mono gain. Runtime custom curve setters remain unsupported.
   Radical's own mixer supports bus reverb and sends. Effects serialized in Unity `AudioMixer` assets do not yet drive that processing.
 - **Input.** Legacy `Input` manager with `InputManager` axes, Win32 + XInput on Windows, headless/scripted input on Linux (`input_headless.cpp`), and `sceCtrl` + `sceTouch` (with mouse simulation) on the Vita, plus deterministic input scripts for automated runs.
 - **First-use loads.** A port records what its routes load for the first time on a game frame (`RADICAL_FIRST_USE_TRACE`), merges the traces into a list with `tools/first_use.py`, and ships it with its data. Radical then reads those objects and texels ahead, loads the ones whose loads run no game code, makes the shader variants and opens the audio banks during the scene's own load ([first-use.md](first-use.md); the recording cycle is in [run-harness.md](run-harness.md#first-use-lists)).

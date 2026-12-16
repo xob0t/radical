@@ -12,6 +12,8 @@ namespace RadicalConformance
             s.playOnAwake = false;
             s.rolloffMode = AudioRolloffMode.Linear;
             s.spatialBlend = 0.625f;
+            s.spread = 90;
+            s.panStereo = -0.25f;
             s.dopplerLevel = 1.5f;
             s.minDistance = 2;
             s.maxDistance = 10;
