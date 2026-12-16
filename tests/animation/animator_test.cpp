@@ -283,8 +283,10 @@ void test_skeleton_masks() {
     auto* upper = motion(8, 16);
     anim::StateMachine lower, replace, add;
     lower.states = {state("Lower", 0)};
-    replace.states = {state("Replace", 1)};
-    add.states = {state("Add", 1)};
+    anim::State empty;
+    empty.name_hash = h("Empty");
+    replace.states = {state("Replace", 1), empty};
+    add.states = {state("Add", 1), empty};
     // Reuse one clip on two layers with different masks. Filtering its shared slot map would
     // lose the sibling that only the additive layer selects.
     anim::Layer over, plus;
@@ -306,6 +308,12 @@ void test_skeleton_masks() {
     expect(near(body->local_position.x, 2), "masked parent retains the base position");
     expect(near(tip->local_position.x, 12), "override selects a child of an excluded parent");
     expect(near(other->local_position.x, 6), "additive mask selects only its own sibling");
+    anim::cross_fade(a, h("Empty"), 1, 1, 0, 0, true);
+    anim::cross_fade(a, h("Empty"), 1, 2, 0, 0, true);
+    anim::update_one(a, 0);
+    anim::update_one(a, 0.5f);
+    expect(near(tip->local_position.x, 9), "empty state fades override to the underlying pose");
+    expect(near(other->local_position.x, 6), "empty state fades the additive delta once");
     anim::set_layer_weight(a, 1, 0);
     anim::set_layer_weight(a, 2, 0);
     anim::update_one(a, 0);

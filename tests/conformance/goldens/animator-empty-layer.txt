@@ -1,0 +1,10 @@
+BEGIN animator-empty-layer default
+EmptyOverride Empty Upper x0=f:40800000 x1=f:40A80000 x2=f:40E00000 x3=f:41140000 x4=f:41400000
+EmptyOverride Upper Empty x0=f:41000000 x1=f:40F80000 x2=f:40E00000 x3=f:40B80000 x4=f:40800000
+EmptyOverride Hold Upper x0=f:40800000 x1=f:40700000 x2=f:40C00000 x3=f:410C0000 x4=f:41400000
+EmptyOverride Other Upper x0=f:40800000 x1=f:40700000 x2=f:40C00000 x3=f:410C0000 x4=f:41400000
+EmptyAdditive Empty Upper x0=f:40800000 x1=f:40880000 x2=f:40A00000 x3=f:40C80000 x4=f:41000000
+EmptyAdditive Upper Empty x0=f:40800000 x1=f:40980000 x2=f:40A00000 x3=f:40980000 x4=f:40800000
+EmptyAdditive Hold Upper x0=f:40800000 x1=f:40880000 x2=f:40A00000 x3=f:40C80000 x4=f:41000000
+EmptyAdditive Other Upper x0=f:40800000 x1=f:40880000 x2=f:40A00000 x3=f:40C80000 x4=f:41000000
+END
