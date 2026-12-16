@@ -776,7 +776,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // binding loop when (clip, t, wd) matches the previous evaluation.
     bool used_single_fast_path = false;
     bool same_single_pose = false;
-    if (nlayers >= 1 && !has_active_upper_layer && !rt->root_motion) {
+    // A masked base layer needs the same per-binding selection as upper layers.
+    const bool single_unmasked = nlayers >= 1 && !has_active_upper_layer && !rt->data->layers[0].skeleton_mask;
+    if (single_unmasked && !rt->root_motion) {
         const StateMachine* sm = machine_of(*rt, 0);
         const MachineRuntime* mr = machine_rt(*rt, 0);
         if (sm && mr && !mr->in_transition) {
@@ -972,7 +974,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         gather(a, *rt, int32_t(l), motions, scope.scratch->leaves, asset_epoch);
         if (l == 0) base_wd = motions.wd_weight;
         // Fast path: layer-0-only composing, single full-weight clip (e.g. root motion).
-        if (l == 0 && !has_active_upper_layer && motions.list.size() == 1) {
+        if (l == 0 && single_unmasked && motions.list.size() == 1) {
             const Contribution& c = motions.list[0];
             if (!c.events_only && c.weight == 1.0f && motions.state_weight[0] == 1.0f &&
                 motions.state_weight[1] == 0.0f) {
@@ -1032,6 +1034,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             }
         }
         const uint32_t layer_stamp = ++rt->stamp;
+        const auto& mask = rt->data->layers[l].skeleton_mask;
         touched.clear();
         for (const Contribution& c : motions.list) {
             if (a->fire_events) collect_events(a, c, events);
@@ -1058,6 +1061,9 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (si < 0) continue;
                 Slot& s = rt->slots[size_t(si)];
                 const Binding& b = d.bindings[bi];
+                // An AvatarMask selects exact paths. A child can be active even if its parent is excluded.
+                // Filter before accumulating so masked curves never replace the lower layer or add root motion.
+                if (mask && b.type_id == 4 && !std::binary_search(mask->begin(), mask->end(), b.path)) continue;
                 if (s.kind == Kind::Root) {
                     const Vector3 p0 = root_at(c, b.first_curve, c.prev_nt);
                     const Vector3 p1 = root_at(c, b.first_curve, c.nt);

@@ -1,0 +1,1 @@
+An override layer and an additive layer share a clip and an AvatarMask. Check the local positions of an excluded parent, a selected child, an excluded sibling and a path absent from the mask, with the layers off, separate and blended. A second controller uses the same mask on its only layer.

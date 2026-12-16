@@ -206,6 +206,73 @@ Animator* make_animator(const char* name, RuntimeAnimatorController* c) {
     return a;
 }
 
+void test_skeleton_masks() {
+    auto motion = [](float from, float to) {
+        auto d = std::make_shared<anim::ClipData>();
+        for (const char* path : {"Body", "Body/Tip", "Body/Other"}) {
+            anim::Binding b;
+            b.path = h(path);
+            b.type_id = 4;
+            b.attribute = anim::kTransformPosition;
+            b.curves = 3;
+            b.first_curve = d->streamed_count;
+            d->bindings.push_back(b);
+            add_streamed_curve(*d, {{0, from}, {1, to}}, true);
+            add_streamed_curve(*d, {{0, 0}}, false);
+            add_streamed_curve(*d, {{0, 0}}, false);
+        }
+        return make_clip("Pose", 1, false, d);
+    };
+    auto* base = motion(2, 2);
+    auto* upper = motion(8, 16);
+    anim::StateMachine lower, replace, add;
+    lower.states = {state("Lower", 0)};
+    replace.states = {state("Replace", 1)};
+    add.states = {state("Add", 1)};
+    // Reuse one clip on two layers with different masks. Filtering its shared slot map would
+    // lose the sibling that only the additive layer selects.
+    anim::Layer over, plus;
+    over.state_machine = 1;
+    over.skeleton_mask = std::vector<uint32_t>{h("Body/Tip")};
+    plus.state_machine = 2;
+    plus.blending = anim::kLayerAdditive;
+    plus.skeleton_mask = std::vector<uint32_t>{h("Body/Other")};
+    auto* controller = make_ctrl({base, upper}, {}, {lower, replace, add}, {anim::Layer{}, over, plus});
+    auto* root = make_go("Rig", nullptr);
+    auto* body = make_go("Body", root->transform())->transform();
+    auto* tip = make_go("Tip", body)->transform();
+    auto* other = make_go("Other", body)->transform();
+    auto* a = new Animator();
+    root->add_component(a);
+    a->controller = controller;
+    anim::update_one(a, 0);
+    anim::update_one(a, 0.5f);
+    expect(near(body->local_position.x, 2), "masked parent retains the base position");
+    expect(near(tip->local_position.x, 12), "override selects a child of an excluded parent");
+    expect(near(other->local_position.x, 6), "additive mask selects only its own sibling");
+    anim::set_layer_weight(a, 1, 0);
+    anim::set_layer_weight(a, 2, 0);
+    anim::update_one(a, 0);
+    expect(near(tip->local_position.x, 2) && near(other->local_position.x, 2), "unmasked base resumes both paths");
+    player::destroy_immediate(root);
+    delete controller;
+
+    anim::Layer none;
+    none.skeleton_mask.emplace();
+    auto* masked = make_ctrl({upper}, {}, {lower}, {none});
+    auto* single = make_go("Single", nullptr);
+    auto* excluded = make_go("Body", single->transform())->transform();
+    auto* only = new Animator();
+    single->add_component(only);
+    only->controller = masked;
+    anim::update_one(only, 0);
+    expect(near(excluded->local_position.x, 0), "an all-excluded base mask differs from an absent mask");
+    player::destroy_immediate(single);
+    delete masked;
+    delete upper;
+    delete base;
+}
+
 void test_freeform_weights() {
     // Position-only counterpart of the serialized blend-freeform probe. Expected weights from Unity's
     // marker poses, including a point beyond the hull where the angular limit matters.
@@ -289,6 +356,7 @@ void probe_set(Component*, float v) {
 int main() {
     anim::set_event_observer_for_test(on_event);
     test_freeform_weights();
+    test_skeleton_masks();
 
     // The scene: root (Animator) / body (SpriteRenderer).
     GameObject* root = make_go("root", nullptr);

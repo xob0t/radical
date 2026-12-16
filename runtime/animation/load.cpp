@@ -620,13 +620,27 @@ const ser::FieldTable kStateMachineTable = {"StateMachineConstant", kStateMachin
 const ser::ArrayOps kStateMachineVec = {&kStateMachineTable, ser::vec_resize<std::vector<StateMachineData>>,
                                         ser::vec_at<std::vector<StateMachineData>>};
 
+struct MaskElement {
+    uint32_t path = 0;
+    float weight = 0;
+};
+const ser::Field kMaskFields[] = {
+    {"m_PathHash", ser::FieldKind::U32, RADICAL_SER_OFF(MaskElement, path)},
+    {"m_Weight", ser::FieldKind::F32, RADICAL_SER_OFF(MaskElement, weight)},
+};
+const ser::FieldTable kMaskTable = {"SkeletonMaskElement", kMaskFields, 2};
+const ser::ArrayOps kMaskVec = {&kMaskTable, ser::vec_resize<std::vector<MaskElement>>,
+                                ser::vec_at<std::vector<MaskElement>>};
+
 struct LayerData {
     uint32_t state_machine = 0, motion_set = 0, binding = 0;
     int32_t blending = 0;
     float weight = 1;
     bool synced_timing = false;
+    std::vector<MaskElement> mask;
 };
 const ser::Field kLayerFields[] = {
+    {"data.m_SkeletonMask.data.m_Data", ser::FieldKind::Array, RADICAL_SER_OFF(LayerData, mask), nullptr, &kMaskVec, true},
     {"data.m_StateMachineIndex", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, state_machine)},
     {"data.m_StateMachineSynchronizedLayerIndex", ser::FieldKind::U32, RADICAL_SER_OFF(LayerData, motion_set), nullptr, nullptr,
      true},
@@ -773,7 +787,13 @@ Object* load_animator_controller(ser::ObjectHandle h) {
         x.blending = l.blending;
         x.default_weight = d->layers.empty() ? 1.0f : l.weight;  // the base layer always weighs 1
         x.synced_affects_timing = l.synced_timing;
-        d->layers.push_back(x);
+        if (!l.mask.empty()) {
+            auto& active = x.skeleton_mask.emplace();
+            for (const auto& element : l.mask)
+                if (element.weight > 0) active.push_back(element.path);
+            std::sort(active.begin(), active.end());
+        }
+        d->layers.push_back(std::move(x));
     }
     for (const StateMachineData& m : r.machines) {
         StateMachine sm;
