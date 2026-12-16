@@ -75,6 +75,8 @@ void direct_calls() {
     check(destination(self, &goal) && pending(self), "destination pending until AIUpdate");
     update_agents(0.25f);
     check(!pending(self) && actor.a.has_path(), "path resolved");
+    expect_near(actor.transform.position().x, 2, 1e-5, "first tick plans motion");
+    update_agents(0.25f);
     expect_near(actor.transform.position().x, 2.5, 1e-5, "speed and scaled time control travel");
     expect_near(actor.transform.rotation().y, 0, 1e-5, "rotation disabled");
     Vector3 v{};
@@ -148,6 +150,8 @@ void path_following() {
     a.stopped = false;
     a.set_update_position(false);
     update_agents(0.25f);
+    expect_near(a.position.x, 1, 1e-5, "first tick after resuming plans motion");
+    update_agents(0.25f);
     expect_near(a.position.x, 1.5, 1e-5, "acceleration limits the first step");
     expect_near(a.position.y, 1.25, 1e-5, "base offset applied once");
     expect_near(actor.transform.position().x, 1, 1e-5, "decoupled transform");
@@ -198,6 +202,40 @@ void lifecycle() {
     check(!a.on_mesh() && !a.has_path(), "removing the scene detaches agents");
 }
 
+void steering() {
+    Actor actor;
+    auto& a = actor.a;
+    a.settings.speed = 4;
+    a.settings.acceleration = 10;
+    a.settings.auto_braking = false;
+    a.settings.avoidance_type = 0;
+    check(a.set_destination({7, 1, 4}), "initial request");
+    update_agents(0);
+    check(a.pending, "zero delta leaves the request pending");
+    update_agents(0.1f);
+    expect_near(a.desired.x, 4, 1e-5, "desired direction available immediately");
+    expect_near(a.velocity.x, 0, 1e-5, "first translation waits a tick");
+    update_agents(0.02f);
+    expect_near(a.position.x, 1.02, 1e-5, "new delta scales the carried velocity");
+    expect_near(a.velocity.x, 1, 1e-5, "acceleration used the previous delta");
+    const Vector3 goal{a.position.x, 1.75f, 7};
+    check(a.set_destination(goal), "right-angle change");
+    update_agents(0.1f);
+    expect_near(a.velocity.x, 1.2, 1e-5, "destination change preserves momentum");
+    expect_near(a.desired.z, 16 / std::sqrt(17.f), 1e-5, "steering follows 3D slope");
+    expect_near(a.desired.y, 4 / std::sqrt(17.f), 1e-5, "avoidance off retains uphill component");
+    check(a.set_destination(goal), "repeated request");
+    update_agents(0.05f);
+    // A 1 unit/s change along the difference vector, not one per component.
+    const float norm = std::sqrt(1.2f * 1.2f + 16.f);
+    expect_near(a.velocity.x, 1.2f - 1.2f / norm, 1e-5, "turn reduces previous component");
+    expect_near(a.velocity.z, 16 / std::sqrt(17.f) / norm, 1e-5, "turn accelerates new component");
+    a.reset_path();
+    check(a.set_destination({6, 1, 4}), "route after reset");
+    update_agents(0.05f);
+    check(a.velocity.x == 0 && a.velocity.z == 0, "reset clears planned velocity");
+}
+
 void corners() {
     Actor actor;
     auto& a = actor.a;
@@ -207,9 +245,15 @@ void corners() {
     check(a.set_path(route) && a.status() == Status::Partial, "accept a partial path");
     update_agents(0);
     check(a.position.x == 1 && a.position.z == 4, "paused time keeps position");
-    update_agents(0.5f);
-    expect_near(a.position.x, 2, 1e-5, "reach first corner");
-    expect_near(a.position.z, 4 + 4 / std::sqrt(17.f), 1e-5, "carry unused distance onto slope");
+    update_agents(0.1f);
+    update_agents(0.375f);
+    expect_near(a.position.x, 2.5, 1e-5, "carried velocity crosses the first corner");
+    expect_near(a.position.z, 4, 1e-5, "motion does not snap onto the outgoing segment");
+    check(a.steering_target().z == 8, "crossing the outgoing line exposes the next corner");
+    update_agents(0.125f);
+    check(a.desired.x < 0 && a.desired.z > 0 && a.desired.y == 0, "horizontal avoidance steers back to the path");
+    update_agents(0.125f);
+    check(a.velocity.x < 0 && a.velocity.z > 0 && a.velocity.y > 0, "projection follows the ramp");
     const Path remaining = a.copy_path();
     check(remaining.status == Status::Partial && remaining.corners.size() == 2 &&
           remaining.corners.front().z == a.position.z, "copy only the remaining path");
@@ -232,6 +276,7 @@ int main() {
     direct_calls();
     path_bindings();
     path_following();
+    steering();
     corners();
     lifecycle();
     return summary("navmesh_agent");
