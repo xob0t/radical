@@ -200,6 +200,66 @@ void dynamics() {
     CHECK(s->step(dt) && s->pose(ball)->position.y > 0.57f);
 }
 
+void locked_contacts() {
+    // Unity 2020 material fixture at 2 m/s across, with equal static and dynamic friction.
+    // At low speed only the higher friction pairs stick when the sphere cannot roll.
+    struct Impact { Combine ball, ground; float x, y; };
+    constexpr Impact cases[] = {
+        {Combine::Average, Combine::Average, .0403f, .5400f},
+        {Combine::Minimum, Combine::Average, .0608f, .5160f},
+        {Combine::Average, Combine::Multiply, .0652f, .5128f},
+        {Combine::Maximum, Combine::Multiply, .0403f, .5640f},
+        {Combine::Multiply, Combine::Minimum, .0652f, .5128f},
+    };
+    for (auto c : cases) {
+        auto s = Scene::create({100, -200, 0});
+        Body floor{Box{{4, .5f, 1}}, {{0, -.5f, 0}}};
+        floor.surface = {.8f, .8f, .8f, c.ground, c.ground};
+        CHECK(s->add(floor));
+        Attachment sphere{Sphere{.5f}};
+        sphere.surface = {.2f, .2f, .2f, c.ball, c.ball};
+        Dynamics d;
+        d.constraints = Dynamics::freeze_rotation;
+        auto id = s->add_moving({{0, .58f, 0}}, d, {sphere});
+        CHECK(id && s->step(.02f) && s->set_gravity({}) && s->step(.02f));
+        auto p = s->pose(id)->position;
+        CHECK(near(p.x, c.x, .00005f) && near(p.y, c.y, .00005f));
+    }
+}
+
+void rotation_locks() {
+    auto s = Scene::create({});
+    Dynamics d;
+    d.mass = 3;
+    d.angular_drag = 0;
+    d.constraints = 2 | 16; // world translation X, principal rotation X
+    Attachment child{Box{{0.5f, 1, 1.5f}}};
+    child.local.rotation = {0, 0, 0.25881905f, 0.96592583f}; // 30 degrees about Z
+    auto id = s->add_moving({}, d, {child});
+    Forces forces;
+    CHECK(id && s->accumulate(id, forces, ForceMode::Impulse, {3, 6, 0}, {1, 2, 3}));
+    s->apply(id, forces);
+    CHECK(s->step(dt));
+    auto v = s->velocity(id);
+    CHECK(v && near(v->linear.x, 0) && near(v->linear.y, 2));
+    // Unity 2020 keeps the Y and Z moments (2.5 and 1.25) of the rotated box.
+    CHECK(near(v->angular.x, -0.24641f) && near(v->angular.y, 0.42679f) && near(v->angular.z, 2.4f));
+    CHECK(s->remove(id));
+
+    d.constraints = Dynamics::freeze_rotation;
+    id = s->add_moving({}, d, {child});
+    const Vector3 point{1, 0, 0};
+    forces = {};
+    CHECK(id && s->accumulate(id, forces, ForceMode::VelocityChange, {0, 2, 0}, {}, &point));
+    s->apply(id, forces);
+    CHECK(s->step(dt));
+    v = s->velocity(id);
+    CHECK(v && near(v->linear.y, 2) && near(v->angular.z, 0));
+    CHECK(s->add_character_joint(id, no_body, {0, 0, 0, 1}, {}) != no_joint);
+    for (int i = 0; i < 20; ++i) CHECK(s->step(dt));
+    CHECK(near(s->pose(id)->rotation.w, 1) && near(s->velocity(id)->angular.z, 0));
+}
+
 void compound() {
     auto s = Scene::create();
     Dynamics d;
@@ -623,6 +683,8 @@ int main() {
     convex_mesh();
 #endif
     dynamics();
+    locked_contacts();
+    rotation_locks();
     compound();
     trigger_pairs();
     character_joint();

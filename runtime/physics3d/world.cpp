@@ -614,6 +614,25 @@ const Scene* query_scene() {
     return world.scene.get();
 }
 
+void Rigidbody::set_constraints(int32_t flags) {
+    if (dynamics.constraints == flags) return;
+    dynamics.constraints = flags;
+    const auto locked = flags & Dynamics::freeze_rotation;
+    auto& spin = velocity.angular;
+    if (dynamics.kinematic || !locked || (spin.x == 0 && spin.y == 0 && spin.z == 0)) return;
+    if (locked == Dynamics::freeze_rotation) {
+        spin = {};
+        return;
+    }
+    // Changing constraints projects existing spin in the principal frame. An
+    // impulse accumulated before this call already used the old inertia.
+    // A body added to an existing collider can predate its first actor.
+    if (!world.bodies.id(this)) sync_transforms();
+    auto axes = pose().rotation;
+    if (auto* scene = query_scene()) axes = axes * scene->inertia_rotation(world.bodies.id(this));
+    spin = rotate(axes, dynamics.unlocked_rotation(rotate(unity_math::inverse(axes), spin)));
+}
+
 void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const Vector3* position) {
     if (dynamics.kinematic || destroying || persistent_asset || !player::active_in_hierarchy_for_scripts(game_object) ||
         game_object->destroying || !transform()) return;

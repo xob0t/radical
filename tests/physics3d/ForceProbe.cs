@@ -63,5 +63,52 @@ public static class ForceProbe
         body.AddForceAtPosition(force, Vector3.zero, ForceMode.Impulse);
         Step(body, "kinematic");
         Object.DestroyImmediate(go);
+        RotationLocks();
+    }
+
+    static void RotationLocks()
+    {
+        var root = new GameObject();
+        var child = new GameObject();
+        child.transform.SetParent(root.transform, false);
+        child.transform.localRotation = Quaternion.AngleAxis(30, Vector3.forward);
+        child.AddComponent<BoxCollider>().size = new Vector3(1, 2, 3);
+        Physics.SyncTransforms();
+        var body = root.AddComponent<Rigidbody>();
+        body.mass = 3;
+        body.useGravity = false;
+        body.angularDrag = 0;
+        body.rotation = Quaternion.AngleAxis(60, Vector3.forward);
+        var v = new Vector3(1, 2, 3);
+        body.angularVelocity = v;
+        body.constraints = RigidbodyConstraints.FreezeRotationX;
+        Debug.Log($"FORCE existing spin {body.angularVelocity} inertia {body.inertiaTensor}");
+        body.angularVelocity = v;
+        body.constraints = RigidbodyConstraints.FreezeRotationX;
+        Step(body, "explicit spin");
+
+        body.freezeRotation = true;
+        Debug.Log($"FORCE frozen spin {body.angularVelocity} inertia {body.inertiaTensor}");
+        body.freezeRotation = false;
+        body.rotation = Quaternion.identity;
+        Physics.SyncTransforms();
+        body.angularVelocity = v;
+        body.constraints = RigidbodyConstraints.FreezeRotationX;
+        Debug.Log($"FORCE compound spin {body.angularVelocity.ToString("F6")} axes {body.inertiaTensorRotation}");
+        body.Sleep();
+        body.AddTorque(v, ForceMode.Impulse);
+        body.freezeRotation = true;
+        body.AddTorque(v, ForceMode.Impulse);
+        Step(body, "partial then full lock");
+        body.Sleep();
+        body.AddTorque(v, ForceMode.VelocityChange);
+        body.AddTorque(v, ForceMode.Acceleration);
+        Step(body, "frozen independent torque");
+        body.Sleep();
+        body.freezeRotation = false;
+        body.rotation = Quaternion.identity;
+        body.AddTorque(v, ForceMode.Impulse);
+        Step(body, "unlocked");
+        Object.DestroyImmediate(root);
     }
 }

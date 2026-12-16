@@ -55,7 +55,6 @@ PROPERTY(detectCollisions, bool, "System.Boolean", detect_collisions, v)
 PROPERTY(solverIterations, int32_t, "System.Int32", dynamics.iterations, std::clamp(v, 1, 255))
 PROPERTY(solverVelocityIterations, int32_t, "System.Int32", dynamics.velocity_iterations, std::clamp(v, 1, 255))
 PROPERTY(interpolation, int32_t, "UnityEngine.RigidbodyInterpolation", interpolation, v)
-PROPERTY(constraints, int32_t, "UnityEngine.RigidbodyConstraints", dynamics.constraints, v)
 PROPERTY(collisionDetectionMode, int32_t, "UnityEngine.CollisionDetectionMode", dynamics.collision_mode, v)
 #undef PROPERTY
 
@@ -117,7 +116,17 @@ RADICAL_ICALL("UnityEngine.Rigidbody::AddForceAtPosition_Injected(UnityEngine.Ve
     if (auto* rb = body(self); rb && force && position) rb->add_force(mode, *force, {}, position);
 }
 
-constexpr int freeze_rotation = 16 | 32 | 64;
+RADICAL_ICALL("UnityEngine.Rigidbody::get_constraints()", int32_t, rb_get_constraints, (Il2CppObject* self)) {
+    auto* rb = body(self);
+    return rb ? rb->dynamics.constraints : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_constraints(UnityEngine.RigidbodyConstraints)", void, rb_set_constraints,
+              (Il2CppObject* self, int32_t flags)) {
+    if (auto* rb = body(self)) rb->set_constraints(flags);
+}
+
+constexpr int freeze_rotation = Dynamics::freeze_rotation;
 RADICAL_ICALL("UnityEngine.Rigidbody::get_freezeRotation()", bool, rb_frozen, (Il2CppObject* self)) {
     auto* rb = body(self);
     return rb && (rb->dynamics.constraints & freeze_rotation) == freeze_rotation;
@@ -126,12 +135,12 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_freezeRotation()", bool, rb_frozen, (I
 RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void, rb_set_frozen,
               (Il2CppObject* self, bool value)) {
     if (auto* rb = body(self)) {
-        auto& flags = rb->dynamics.constraints;
-        flags = value ? flags | freeze_rotation : flags & ~freeze_rotation;
+        const auto flags = rb->dynamics.constraints;
+        rb->set_constraints(value ? flags | freeze_rotation : flags & ~freeze_rotation);
     }
 }
 
-#define VELOCITY(name, field)                                                                                      \
+#define VELOCITY(name, field, value)                                                                               \
     RADICAL_ICALL("UnityEngine.Rigidbody::get_" #name "_Injected(UnityEngine.Vector3&)", void, rb_get_##name,       \
                   (Il2CppObject* self, Vector3* out)) {                                                            \
         auto* rb = body(self);                                                                                     \
@@ -140,12 +149,13 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void,
     RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "_Injected(UnityEngine.Vector3&)", void, rb_set_##name,       \
                   (Il2CppObject* self, const Vector3* v)) {                                                        \
         if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) {                                          \
-            rb->velocity.field = *v;                                                                               \
+            rb->velocity.field = (value);                                                                          \
             rb->set_sleeping(false);                                                                               \
         }                                                                                                          \
     }
-VELOCITY(velocity, linear)
-VELOCITY(angularVelocity, angular)
+VELOCITY(velocity, linear, *v)
+// Unity 2020 masks explicit angularVelocity assignments in world coordinates.
+VELOCITY(angularVelocity, angular, rb->dynamics.unlocked_rotation(*v))
 #undef VELOCITY
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", void, rb_position,

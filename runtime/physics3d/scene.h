@@ -68,12 +68,20 @@ struct Attachment {
 };
 
 struct Dynamics {
+    static constexpr int32_t freeze_rotation = 16 | 32 | 64;
     float mass = 1, drag = 0, angular_drag = 0.05f;
     float max_angular_velocity = 7, sleep_threshold = 0.005f;
     int32_t iterations = 6, velocity_iterations = 1;
     int32_t constraints = 0;  // translation XYZ bits 1..3, rotation XYZ bits 4..6
     int32_t collision_mode = 0;  // discrete, continuous, continuous dynamic, speculative
     bool use_gravity = true, kinematic = false;
+
+    Vector3 unlocked_rotation(Vector3 v) const {
+        if (constraints & 16) v.x = 0;
+        if (constraints & 32) v.y = 0;
+        if (constraints & 64) v.z = 0;
+        return v;
+    }
 };
 
 struct Velocity {
@@ -182,6 +190,7 @@ public:
     bool remove(BodyId id);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
     std::optional<Velocity> velocity(BodyId id) const;
+    Quaternion inertia_rotation(BodyId id) const;  // principal axes relative to the actor
     bool set_angular_velocity(BodyId id, Vector3 velocity);  // dynamic, radians/s
     std::optional<Pose> pose(BodyId id) const;
     bool set_velocity(BodyId id, Vector3 velocity);  // dynamic, m/s
