@@ -2,8 +2,8 @@
 
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
-compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers and
-BoxColliders to PhysX. The scene library and its test can also be built independently.
+compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
+BoxColliders and Rigidbodies to PhysX. The scene library and its test can also be built independently.
 
 ## Build and test
 
@@ -11,7 +11,7 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test -j2
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test -j2
 ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
@@ -45,7 +45,7 @@ produce a VPK or establish device performance, stack usage or floating-point beh
 The [player bridge](../runtime/physics3d/world.cpp) shares one scene across loaded levels. It
 reads gravity and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
 [Unity 2020 bindings](../runtime/bindings/physics3d.cpp) take managed receivers, including
-on methods named `_Injected`. The controller and box support scene and prefab loading,
+on methods named `_Injected`. All three components support scene and prefab loading,
 `AddComponent` and `Instantiate`.
 
 - `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
@@ -54,31 +54,49 @@ on methods named `_Injected`. The controller and box support scene and prefab lo
   height scales along Y, and radius scales by the larger absolute X or Z scale.
 - `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
   and each move also synchronize, including changes to parents, dimensions, layers and the
-  collision matrix. This currently scans the live boxes and controllers on each sync. Only
-  changed shapes are replaced. Inactive, disabled, prefab and retired objects stay out of
+  collision matrix. This scans live boxes, controllers and bodies on each sync. Moving a body
+  updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger boxes never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
-  raycasts and closest sphere casts against synchronized solid boxes. The first query can create
+  raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
+  against synchronized solid boxes. The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
   poses. Call `Physics.SyncTransforms` to publish edits between steps. Box creation, retirement,
   layer changes and instance ID reassignment invalidate the query cache.
 - Cast masks are independent of simulation layers. Casts skip initial overlaps and report
-  the closest remaining hit with its collider instance ID, point, normal and travel distance.
+  each hit with its collider instance ID, point, normal and travel distance. Multi-hit results
+  have unspecified order. Allocating queries return a typed empty array on a miss.
+  The non-allocating sweep stops at capacity and leaves unused elements unchanged.
   The [query tests](../tests/physics3d/queries_test.cpp) exercise the Unity 2020 payload and masks.
 - The [player test](../tests/physics3d/player_test.cpp) uses synthetic serialized files and
   calls the registered bindings, including floor, wall, layer and lifecycle cases. The Unity 6
   conformance player uses a different binding ABI.
 
-This first slice treats solid boxes as static geometry even if a Rigidbody is present. It
-does not simulate Rigidbody components, mesh colliders, shear, collision callbacks,
-`SimpleMove`, trigger or controller queries, multi-hit queries or the `autoSyncTransforms` switch.
+### Rigidbody
+
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled solid box to
+the nearest Rigidbody on the same GameObject or an ancestor. Boxes without a body stay static.
+An actor can carry multiple boxes with their own offsets, rotations, layers and collision masks.
+A Rigidbody with no solid boxes or with `detectCollisions` off still moves.
+
+- Dynamic actors use project gravity unless `useGravity` is off. The [direct bindings](../runtime/bindings/rigidbody.cpp)
+  expose mass, damping, constraints, solver iterations, collision detection mode, pose and
+  linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first
+  order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
+- Kinematic actors follow Transform changes and accept `MovePosition` and `MoveRotation` targets
+  for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
+  motion types without a controller in the scene.
+- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
+  manual inertia tensors and collision callbacks are outside this implementation. The player
+  also lacks mesh colliders, shear, `SimpleMove`, trigger and controller queries and the `autoSyncTransforms` switch.
 
 ## Scene contract
 
 Create, use and destroy scenes on one thread. Live scenes share the SDK. Each scene owns its
 actors and can be destroyed independently. Supply positions in metres, positive shape dimensions
-and unit quaternions. A body has one centred box, sphere or Y-axis capsule and uses a shared
-material (static and dynamic friction 0.6, zero restitution). Call `step` once per fixed interval.
+and unit quaternions. `add` takes one centred box, sphere or Y-axis capsule. `add_moving`
+takes a list of local shapes and returns a single body ID. Ray and sweep hits also carry the
+hit shape's optional collider identifier. All shapes use a shared material (static and dynamic friction 0.6, zero restitution). Call `step` once per fixed interval.
 It completes the simulation and fetches results before returning.
 
 Each of the 32 layers has one bit. Both bodies' masks must admit the other layer for contact.

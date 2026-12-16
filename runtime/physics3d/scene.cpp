@@ -2,6 +2,7 @@
 
 #include <PxPhysicsAPI.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <unordered_map>
@@ -56,10 +57,16 @@ bool collide(PxFilterData a, PxFilterData b) {
     return (a.word0 & b.word1) && (b.word0 & a.word1);
 }
 
-PxFilterFlags filter(PxFilterObjectAttributes, PxFilterData a, PxFilterObjectAttributes, PxFilterData b,
+PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterObjectAttributes attr_b, PxFilterData b,
                      PxPairFlags& pair, const void*, PxU32) {
     if (!collide(a, b)) return PxFilterFlag::eSUPPRESS;
     pair = PxPairFlag::eCONTACT_DEFAULT;
+    // Continuous bodies sweep against statics. A continuous-dynamic body also sweeps
+    // against other bodies that opted into sweep-based CCD.
+    if ((a.word2 && PxGetFilterObjectType(attr_b) == PxFilterObjectType::eRIGID_STATIC) ||
+        (b.word2 && PxGetFilterObjectType(attr_a) == PxFilterObjectType::eRIGID_STATIC) ||
+        (a.word2 && b.word2 && (a.word2 == 2 || b.word2 == 2)))
+        pair |= PxPairFlag::eDETECT_CCD_CONTACT;
     return PxFilterFlag::eDEFAULT;
 }
 
@@ -132,12 +139,14 @@ PxQueryFilterData query_filter(uint32_t mask, InitialOverlap initial = InitialOv
 // Reject initial overlaps before PhysX chooses the closest block. Discarding the
 // result afterwards would hide any other collider farther along the cast.
 struct CastFilter final : PxQueryFilterCallback {
+    explicit CastFilter(PxQueryHitType::Enum accept = PxQueryHitType::eBLOCK) : accepted(accept) {}
+    PxQueryHitType::Enum accepted;
     PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape*, const PxRigidActor*, PxHitFlags&) override {
         return PxQueryHitType::eBLOCK;
     }
     PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit& hit) override {
         return static_cast<const PxLocationHit&>(hit).hadInitialOverlap() ? PxQueryHitType::eNONE
-                                                                         : PxQueryHitType::eBLOCK;
+                                                                         : accepted;
     }
 };
 
@@ -148,18 +157,28 @@ bool valid_cast(PxVec3& dir, float distance, uint32_t mask) {
     return dir.isNormalized();
 }
 
-Hit closest(const PxLocationHit& h) {
+Hit convert_hit(const PxLocationHit& h) {
     // A sweep starting in penetration can omit the contact point.
-    return {body_id(*h.actor), h.distance, h.flags & PxHitFlag::ePOSITION ? vec(h.position) : Vector3{}, vec(h.normal)};
+    return {body_id(*h.actor), h.distance, h.flags & PxHitFlag::ePOSITION ? vec(h.position) : Vector3{},
+            vec(h.normal), uint32_t(reinterpret_cast<uintptr_t>(h.shape->userData))};
 }
 
-struct Overlaps final : PxOverlapCallback {
-    PxOverlapHit buffer[16];
-    std::vector<BodyId> ids;
-    Overlaps() : PxOverlapCallback(buffer, 16) {}
-    PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
-        for (PxU32 i = 0; i < count; ++i) ids.push_back(body_id(*hits[i].actor));
-        return true;
+Hit convert_hit(const PxOverlapHit& h) {
+    return {body_id(*h.actor), 0, {}, {}, uint32_t(reinterpret_cast<uintptr_t>(h.shape->userData))};
+}
+
+template<class T>
+struct AllHits final : PxHitCallback<T> {
+    T buffer[16];
+    Scene::Visitor visit;
+    void* context;
+    bool stopped = false;
+    AllHits(Scene::Visitor fn, void* ctx) : PxHitCallback<T>(buffer, 16), visit(fn), context(ctx) {}
+    PxAgain processTouches(const T* hits, PxU32 count) override {
+        // A final flush may follow an early exit during traversal.
+        for (PxU32 i = 0; !stopped && i < count; ++i)
+            stopped = !visit(context, convert_hit(hits[i]));
+        return !stopped;
     }
 };
 
@@ -196,6 +215,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
     desc.cpuDispatcher = &w.dispatcher;
     desc.filterShader = filter;
     desc.gravity = px(gravity);
+    desc.flags |= PxSceneFlag::eENABLE_CCD;
     w.scene.reset(w.sdk->physics->createScene(desc));
     if (!w.scene) return {};
     return result;
@@ -204,27 +224,59 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
 BodyId Scene::add(const Body& body) {
+    const Attachment shape{body.shape, {}, body.layer, body.collision_mask};
+    Dynamics d;
+    d.kinematic = body.motion == Motion::Kinematic;
+    if (body.motion == Motion::Dynamic) d.mass = body.mass;
+    return add_actor(body.pose, body.motion == Motion::Static ? nullptr : &d, &shape, 1);
+}
+
+BodyId Scene::add_moving(Pose pose, const Dynamics& d, const std::vector<Attachment>& shapes) {
+    return add_actor(pose, &d, shapes.data(), shapes.size());
+}
+
+BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, size_t count) {
     auto& w = *impl_;
-    Geometry geom;
-    const auto transform = px(body.pose);
-    if (!w.next || body.layer >= 32 || !transform.isValid() || !geom.init(body.shape)) return no_body;
-    if (body.motion == Motion::Dynamic && (!(body.mass > 0) || !std::isfinite(body.mass))) return no_body;
+    const auto transform = px(pose);
+    if (!w.next || !transform.isValid()) return no_body;
+    auto valid = [](float value) { return value >= 0 && std::isfinite(value); };
+    if (d && (!valid(d->mass) || d->mass == 0 || !valid(d->drag) || !valid(d->angular_drag) ||
+              !valid(d->max_angular_velocity) || !valid(d->sleep_threshold))) return no_body;
 
     auto& physics = *w.sdk->physics;
     Owned<PxRigidActor> actor;
-    if (body.motion == Motion::Static) actor.reset(physics.createRigidStatic(transform));
-    else actor.reset(physics.createRigidDynamic(transform));
+    if (d) actor.reset(physics.createRigidDynamic(transform));
+    else actor.reset(physics.createRigidStatic(transform));
     if (!actor) return no_body;
-    Owned<PxShape> shape{physics.createShape(geom.value.any(), *w.sdk->material, true)};
-    if (!shape) return no_body;
-    shape->setLocalPose(geom.local);
-    const uint32_t layer = 1u << body.layer;
-    shape->setQueryFilterData(PxFilterData(layer, 0, 0, 0));
-    shape->setSimulationFilterData(PxFilterData(layer, body.collision_mask, 0, 0));
-    if (!actor->attachShape(*shape)) return no_body;
-    if (auto* rb = actor->is<PxRigidDynamic>()) {
-        if (body.motion == Motion::Kinematic) rb->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
-        else if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, body.mass)) return no_body;
+    const bool sweep = d && !d->kinematic && (d->collision_mode == 1 || d->collision_mode == 2);
+    const unsigned ccd = sweep ? d->collision_mode : 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& part = shapes[i];
+        Geometry geom;
+        if (part.layer >= 32 || !px(part.local).isValid() || !geom.init(part.shape)) return no_body;
+        Owned<PxShape> shape{physics.createShape(geom.value.any(), *w.sdk->material, true)};
+        if (!shape) return no_body;
+        shape->setLocalPose(px(part.local) * geom.local);
+        shape->userData = reinterpret_cast<void*>(uintptr_t(part.collider));
+        const uint32_t layer = 1u << part.layer;
+        shape->setQueryFilterData(PxFilterData(layer, 0, 0, 0));
+        shape->setSimulationFilterData(PxFilterData(layer, part.collision_mask, ccd, 0));
+        if (!actor->attachShape(*shape)) return no_body;
+    }
+    if (d) {
+        auto* rb = actor->is<PxRigidDynamic>();
+        if (!count) rb->setMass(d->mass);
+        else if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d->mass)) return no_body;
+        rb->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, d->kinematic);
+        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, sweep);
+        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, d->collision_mode == 3);
+        rb->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, !d->use_gravity);
+        rb->setLinearDamping(d->drag);
+        rb->setAngularDamping(d->angular_drag);
+        rb->setMaxAngularVelocity(d->max_angular_velocity);
+        rb->setSleepThreshold(d->sleep_threshold);
+        rb->setSolverIterationCounts(std::clamp(d->iterations, 1, 255), std::clamp(d->velocity_iterations, 1, 255));
+        rb->setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d->constraints >> 1) & 63));
     }
     const BodyId id = w.next++;
     actor->userData = reinterpret_cast<void*>(uintptr_t(id));
@@ -241,6 +293,28 @@ std::optional<Pose> Scene::pose(BodyId id) const {
     if (it == impl_->actors.end()) return {};
     const auto p = it->second->getGlobalPose();
     return Pose{vec(p.p), {p.q.x, p.q.y, p.q.z, p.q.w}};
+}
+
+bool Scene::set_pose(BodyId id, Pose pose) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end() || !it->second->is<PxRigidDynamic>() || !px(pose).isValid()) return false;
+    it->second->setGlobalPose(px(pose));
+    return true;
+}
+
+std::optional<Velocity> Scene::velocity(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return {};
+    auto* rb = it->second->is<PxRigidDynamic>();
+    if (!rb) return {};
+    return Velocity{vec(rb->getLinearVelocity()), vec(rb->getAngularVelocity())};
+}
+
+bool Scene::set_angular_velocity(BodyId id, Vector3 velocity) {
+    auto* rb = impl_->moving(id, false);
+    if (!rb || !px(velocity).isFinite()) return false;
+    rb->setAngularVelocity(px(velocity));
+    return true;
 }
 
 bool Scene::set_velocity(BodyId id, Vector3 velocity) {
@@ -335,7 +409,7 @@ std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float dista
     CastFilter filter;
     if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, query_filter(mask, initial),
                                &filter)) return {};
-    return closest(hits.block);
+    return convert_hit(hits.block);
 }
 
 std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
@@ -347,17 +421,48 @@ std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 directio
     CastFilter filter;
     if (!impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits,
                              PxHitFlag::eDEFAULT, query_filter(mask, initial), &filter)) return {};
-    return closest(hits.block);
+    return convert_hit(hits.block);
 }
 
-std::vector<BodyId> Scene::overlap(const Shape& shape, Pose pose, uint32_t mask) const {
+void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+                        InitialOverlap initial, Visitor visit, void* context) const {
+    auto dir = px(direction);
+    if (!visit || !px(origin).isFinite() || !valid_cast(dir, distance, mask)) return;
+    AllHits<PxRaycastHit> hits(visit, context);
+    // PhysX 4.1 eNO_BLOCK also turns post-filter rejections into touches.
+    // Return touches directly to keep initially overlapping shapes excluded.
+    CastFilter filter(PxQueryHitType::eTOUCH);
+    auto data = query_filter(mask, initial);
+    impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
+}
+
+void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+                      InitialOverlap initial, Visitor visit, void* context) const {
     Geometry geom;
-    if (!mask || !px(pose).isValid() || !geom.init(shape)) return {};
-    Overlaps hits;
+    auto dir = px(direction);
+    if (!visit || !px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return;
+    AllHits<PxSweepHit> hits(visit, context);
+    CastFilter filter(PxQueryHitType::eTOUCH);
+    auto data = query_filter(mask, initial);
+    impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
+}
+
+void Scene::overlap_all(const Shape& shape, Pose pose, uint32_t mask, Visitor visit, void* context) const {
+    Geometry geom;
+    if (!visit || !mask || !px(pose).isValid() || !geom.init(shape)) return;
+    AllHits<PxOverlapHit> hits(visit, context);
     auto data = query_filter(mask);
     data.flags |= PxQueryFlag::eNO_BLOCK;
     impl_->scene->overlap(geom.value.any(), px(pose) * geom.local, hits, data);
-    return std::move(hits.ids);
+}
+
+std::vector<BodyId> Scene::overlap(const Shape& shape, Pose pose, uint32_t mask) const {
+    std::vector<BodyId> ids;
+    overlap_all(shape, pose, mask, [](void* ctx, const Hit& hit) {
+        static_cast<std::vector<BodyId>*>(ctx)->push_back(hit.body);
+        return true;
+    }, &ids);
+    return ids;
 }
 
 }  // namespace radical::physics3d

@@ -7,6 +7,8 @@
 #include "bindings/box_collider.h"
 #include "core/class_cache.h"
 #include "core/log.h"
+#include "physics3d/rigidbody.h"
+#include "physics3d/scene.h"
 #include "player/active.h"
 #include "player/player.h"
 
@@ -33,6 +35,7 @@ struct CapsuleEntry {
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
     std::unique_ptr<Scene> scene;
+    Rigidbodies bodies;
     std::unordered_map<uint32_t, StaticBox> boxes;
     std::unordered_map<uint32_t, CapsuleEntry> controllers;
     std::unordered_map<BodyId, int32_t> colliders;
@@ -43,6 +46,12 @@ World world;
 std::optional<Settings> project;
 ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
 ClassCache<CharacterController> controllers(ClassID::CharacterController);
+
+// Only sort on a class-generation change. Compound shapes carry a creation
+// serial because all of the colliders on a Rigidbody share the same BodyId.
+const auto& live_boxes() {
+    return boxes.view([](const BoxCollider* a, const BoxCollider* b) { return a->creation < b->creation; });
+}
 
 Transform* active_transform(const Behaviour* c) {
     auto* go = c->game_object;
@@ -139,8 +148,8 @@ void set_gravity(Vector3 gravity) {
 
 void sync_transforms() {
     const auto& live = controllers.view();
-    const auto& geometry = boxes.view();
-    if (live.empty() && geometry.empty()) {
+    const auto& geometry = live_boxes();
+    if (live.empty() && geometry.empty() && world.bodies.empty()) {
         if (world.scene) world = {};
         return;
     }
@@ -153,9 +162,12 @@ void sync_transforms() {
     }
     for (auto* box : geometry) {
         if (box->is_trigger) continue;
-        if (auto* t = active_transform(box)) sync_box(box, t);
+        if (auto* t = active_transform(box)) {
+            if (!world.bodies.attach(box, t, settings().layers[box->game_object->layer])) sync_box(box, t);
+        }
     }
     remove_missing(world.boxes, remove_box);
+    world.bodies.sync(*world.scene);
     world.instance_epoch = instance_id_change_epoch();
     world.layer_epoch = layer_generation();
     for (auto* c : live) {
@@ -175,16 +187,22 @@ const Scene* query_scene() {
     return world.scene.get();
 }
 
-int32_t collider_instance_id(BodyId id) {
-    auto it = world.colliders.find(id);
-    return it == world.colliders.end() ? 0 : it->second;
+int32_t collider_instance_id(const Hit& hit) {
+    auto it = world.colliders.find(hit.body);
+    if (it != world.colliders.end()) return it->second;
+    const auto& geometry = live_boxes();
+    auto shape = std::lower_bound(geometry.begin(), geometry.end(), hit.collider,
+        [](const BoxCollider* box, uint32_t serial) { return box->creation < serial; });
+    return shape != geometry.end() && (*shape)->creation == hit.collider ? (*shape)->instance_id : 0;
 }
 
 void fixed_update(float seconds) {
     // Games using boxes only as data need no SDK until the first query or explicit sync.
-    if (!world.scene && controllers.view().empty()) return;
+    if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;
     sync_transforms();
-    if (world.scene && !world.scene->step(seconds)) RWARN("physics3d", "PhysX step failed");
+    if (!world.scene) return;
+    if (world.scene->step(seconds)) world.bodies.write_back(*world.scene);
+    else RWARN("physics3d", "PhysX step failed");
 }
 
 int32_t move(CharacterController* c, Vector3 displacement) {

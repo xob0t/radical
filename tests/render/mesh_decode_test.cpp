@@ -10,6 +10,8 @@
 #include "gfx/device.h"
 #include "render/mesh_decode.h"
 #include "render/objects.h"
+#include "render/skinning.h"
+#include "render/sprite.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -174,6 +176,55 @@ int main() {
         expect(m->submesh_count() == 1 && !m->indices(0), "a new mesh: one empty submesh");
         m->set_indices(0, 0, nullptr, 0, true, 0);
         expect(m->submesh_count() == 1, "SetTriangles(empty, 0) on it keeps one submesh");
+    }
+
+    // The two joints bind at x=2 and x=4 relative to a root at x=10. Move the second by 4,
+    // then rotate the first through 90 degrees around its pivot. Never skin last frame's output.
+    for (int influences : {2, 4}) {
+        SerializedMesh s;
+        s.vertex_count = 1;
+        s.readable = false;
+        s.channels.resize(14);
+        s.channels[0] = {0, 0, uint8_t(gfx::AttribFormat::Float32), 3};
+        s.channels[1] = {0, 12, uint8_t(gfx::AttribFormat::Float32), 3};
+        s.channels[2] = {0, 24, uint8_t(gfx::AttribFormat::Float32), 4};
+        s.channels[12] = {1, 0, uint8_t(gfx::AttribFormat::Float32), uint8_t(influences)};
+        s.channels[13] = {1, uint8_t(4 * influences), uint8_t(gfx::AttribFormat::UInt16), uint8_t(influences)};
+        put(s.vertex_data, 0, Vector3{3, 0, 0});
+        put(s.vertex_data, 12, Vector3{0, 1, 0});
+        put(s.vertex_data, 24, Vector4{1, 0, 0, -1});
+        for (int j = 0; j < influences; ++j) {
+            put(s.vertex_data, 48 + 4 * j, j == 0 ? 0.25f : j == influences - 1 ? 0.75f : 0.f);
+            put(s.vertex_data, 48 + 4 * influences + 2 * j, uint16_t(j == 0 ? 0 : 1));
+        }
+        s.bind_poses.assign(2, Matrix4::identity());
+        s.bind_poses[0].at(0, 3) = -2;
+        s.bind_poses[1].at(0, 3) = -4;
+        Mesh mesh;
+        Transform a, b;
+        a.set_local_position({12, 0, 0});
+        b.set_local_position({14, 0, 0});
+        SkinnedMeshRenderer skin;
+        skin.bone_ids = {a.instance_id, b.instance_id};
+        Matrix4 world = Matrix4::identity();
+        world.at(0, 3) = 10;
+        std::vector<SkinnedVertex> out;
+        auto deform = [&] { return skin_vertices(mesh, skin, world, out) && out.size() == 1; };
+        expect(decode_serialized_mesh(s, &mesh, nullptr) && deform() && out[0].position.x == 3,
+               "skin: non-readable mesh at bind pose stays in root space");
+        b.set_local_position({18, 0, 0});
+        expect(deform() && out[0].position.x == 6 && out[0].normal.y == 1,
+               "skin: weighted translation moves the position only, including the last influence");
+        skin.bone_ids[1] = 0;
+        a.local_rotation = {0, 0, 0.70710678f, 0.70710678f};
+        a.mark_transform_changed();
+        expect(deform() && std::fabs(out[0].position.x - 2) < 1e-5f && std::fabs(out[0].position.y - 1) < 1e-5f &&
+                   out[0].normal.x < -0.999f && out[0].tangent.y > 0.999f && out[0].tangent.w == -1,
+               "skin: joint rotation, normal, tangent handedness and missing joint renormalization");
+        skin.bone_ids = {0, b.instance_id};
+        expect(deform() && out[0].position.x == 7, "skin: losing joint zero keeps the second index stable");
+        skin.bone_ids.clear();
+        expect(!deform(), "skin: no palette cannot reuse a previous draw");
     }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

@@ -61,23 +61,6 @@ uint32_t cold_idle_frames() {
     return g_cold_idle_frames_override > 0 ? g_cold_idle_frames_override : kDefaultColdTextureIdleFrames;
 }
 
-bool is_renderer_class(ClassID id) {
-    switch (id) {
-        case ClassID::Renderer:
-        case ClassID::SpriteRenderer:
-        case ClassID::MeshRenderer:
-        case ClassID::TilemapRenderer:
-        case ClassID::ParticleSystemRenderer:
-        case ClassID::SpriteShapeRenderer:
-        case ClassID::LineRenderer:
-        case ClassID::TrailRenderer:
-        case ClassID::SpriteMask:
-            return true;
-        default:
-            return false;
-    }
-}
-
 size_t estimate_texture_gpu_bytes(const Texture2D* tex, gfx::Device* dev, bool* is_substituted = nullptr) {
     if (is_substituted) *is_substituted = false;
     if (!tex || !dev) return 0;
@@ -453,7 +436,7 @@ ScenePrewarmStats prewarm_objects_textures(const std::vector<Object*>& roots, in
                 break;
         }
 
-        if (is_renderer_class(o->class_id)) {
+        if (class_is_renderer_base(o->class_id)) {
             auto* r = static_cast<Renderer*>(o);
             const size_t sc = r->shared_material_count();
             for (size_t i = 0; i < sc; i++) enqueue(r->shared_material(i));

@@ -3,8 +3,10 @@
 #include <cstring>
 
 #include "bindings/box_collider.h"
+#include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
+#include "scripting/managed.h"
 #include "test_assert.h"
 
 using namespace radical;
@@ -49,6 +51,12 @@ void exercise() {
         "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
     auto sphere = test_icall<bool (*)(const int32_t*, const Vector3*, float, const Vector3*, float, Hit*, int32_t, int32_t)>(
         "UnityEngine.PhysicsScene::Query_SphereCast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto sweep_all = test_icall<int32_t (*)(const int32_t*, const Vector3*, float, const Vector3*, Il2CppArray*, float, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_SphereCastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,UnityEngine.RaycastHit[],System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto ray_all = test_icall<Il2CppArray* (*)(const int32_t*, const Ray*, float, int32_t, int32_t)>(
+        "UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto overlap = test_icall<Il2CppArray* (*)(const int32_t*, const Vector3*, float, int32_t, int32_t)>(
+        "UnityEngine.Physics::OverlapSphere_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
     if (g_failures) return;
 
     int32_t scene = -1, other = -2, level = 3;
@@ -116,6 +124,57 @@ void exercise() {
     far_box->enabled = false;
     sync();
     expect(empty(&scene) && !test(&scene, &ray, 10, -1, 0), "disabled boxes and triggers leave no solid geometry");
+
+    auto* parent = box(8, 0);
+    auto* child = box(4, 0);
+    parent->game_object->add_component(new physics3d::Rigidbody());
+    child->game_object->transform()->set_parent(parent->game_object->transform(), true);
+    sync();
+    expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == child->instance_id && hit.distance == 3.5f,
+           "ray resolves the nearer child shape on a compound body");
+    struct Results { uint32_t capacity; Hit data[3]; };
+    static Results results;
+    static int ray_type, collider_type;
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) -> const Il2CppAssembly** {
+        static const Il2CppAssembly* assembly = nullptr;
+        *n = 1;
+        return &assembly;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* { return nullptr; };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) { return "Physics"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char* name) -> Il2CppClass* {
+        if (!std::strcmp(name, "RaycastHit")) return reinterpret_cast<Il2CppClass*>(&ray_type);
+        if (!std::strcmp(name, "Collider")) return reinterpret_cast<Il2CppClass*>(&collider_type);
+        return nullptr;
+    };
+    il2cpp::il2cpp_array_new = [](Il2CppClass* k, uintptr_t n) -> Il2CppArray* {
+        if (n > 3 || (n && k != reinterpret_cast<Il2CppClass*>(&ray_type))) return nullptr;
+        results.capacity = uint32_t(n);
+        return reinterpret_cast<Il2CppArray*>(&results);
+    };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<Results*>(a)->capacity; };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<Results*>(a)->data; };
+    auto* buffer = reinterpret_cast<Il2CppArray*>(&results);
+    expect(ray_all(&scene, &ray, INFINITY, 1, 0) == buffer && results.capacity == 2 &&
+               ((results.data[0].collider == parent->instance_id && results.data[1].collider == child->instance_id) ||
+                (results.data[1].collider == parent->instance_id && results.data[0].collider == child->instance_id)),
+           "RaycastAll includes both shapes on a compound body");
+    expect(ray_all(&scene, &ray, 1, 1, 0) == buffer && !results.capacity, "ray miss returns a typed empty array");
+    expect(overlap(&scene, &ray.origin, 1, 1, 0) == buffer && !results.capacity, "overlap miss returns a typed empty array");
+    results.capacity = 1;
+    results.data[1].collider = 42;
+    expect(sweep_all(&scene, &ray.origin, 0.25f, &ray.direction, buffer, INFINITY, 1, 0) == 1 &&
+               results.data[1].collider == 42, "nonalloc sweep never writes beyond capacity");
+    results.capacity = 3;
+    results.data[2].collider = 42;
+    expect(sweep_all(&scene, &ray.origin, 0.25f, &ray.direction, buffer, INFINITY, 1, 0) == 2 &&
+               results.data[2].collider == 42, "nonalloc sweep preserves unused array elements");
+    expect(set_instance_id(child, 123457) && sphere(&scene, &ray.origin, 0.25f, &ray.direction, 10, &hit, 1, 0) &&
+               hit.collider == 123457, "sweep follows a compound collider instance ID change");
+    retire_object(child);
+    expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == parent->instance_id && hit.distance == 7.5f,
+           "retired child leaves only the root shape queryable");
 }
 
 }  // namespace

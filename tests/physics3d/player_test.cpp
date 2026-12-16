@@ -4,6 +4,7 @@
 
 #include "assets/assets.h"
 #include "bindings/box_collider.h"
+#include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
 #include "scripting/managed.h"
@@ -144,8 +145,22 @@ void make_scene(const std::filesystem::path& dir) {
     Bytes controller = ref(4) + char(1);
     for (float value : {2.4f, 0.35f, 60.f, 0.2f, 0.05f, 0.001f}) put(controller, value);
     put(controller, Vector3{0, 1.2f, 0});
-    write_file(dir / "level0", {go, transform, box, cc},
-               {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller}});
+    Type rb(54, "Rigidbody");
+    rb.reference(1, "m_GameObject");
+    for (auto field : {"m_Mass", "m_Drag", "m_AngularDrag"}) rb.node(1, "float", field, 4);
+    for (auto field : {"m_UseGravity", "m_IsKinematic"}) rb.node(1, "bool", field, 1);
+    rb.node(1, "UInt8", "m_Interpolate", 1);
+    rb.node(1, "int", "m_Constraints", 4);
+    rb.node(1, "int", "m_CollisionDetection", 4);
+    Bytes body = ref(7), body_t = ref(7);
+    put(body_t, Vector3{0, 8, 0});
+    for (float v : {5.f, 0.2f, 0.3f}) put(body, v);
+    body += Bytes{0, 1, 2};
+    put(body, 112);
+    put(body, 3);
+    write_file(dir / "level0", {go, transform, box, cc, rb},
+               {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
+                {0, object(8, 0)}, {1, body_t}, {4, body}});
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -296,6 +311,11 @@ int main() {
     expect(box && c && box->game_object && c->game_object && box->game_object->transform() && c->game_object->transform(),
            "serialized colliders and transforms attach to their GameObjects");
     if (!g_failures) exercise(c, box);
+    auto* rb = fast_object_cast<Rigidbody>(assets::load(assets::db().find(level, 9)));
+    expect(rb && rb->transform() && rb->transform()->position().y == 8 && rb->dynamics.mass == 5 &&
+           rb->dynamics.drag == 0.2f && rb->dynamics.angular_drag == 0.3f && !rb->dynamics.use_gravity &&
+           rb->dynamics.kinematic && rb->interpolation == 2 && rb->dynamics.constraints == 112 &&
+           rb->dynamics.collision_mode == 3, "serialized Rigidbody and attached Transform");
     creation();
     physics3d::shutdown();
     return summary("physics3d_player");
