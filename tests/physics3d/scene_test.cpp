@@ -303,6 +303,8 @@ void compound() {
     d.mass = 2;
     const auto id = s->add_moving({}, d, {{unit, {{-2, 0, 0}}, 1, ~0u, 41}, {unit, {{2, 0, 0}}, 0, ~0u, 42}});
     CHECK(id);
+    const auto mp = s->mass_properties(id);
+    CHECK(mp && near(mp->center_of_mass.x, 0) && mp->inertia_tensor.y > mp->inertia_tensor.x);
     auto left = s->raycast({-2, 2, 0}, down, 5, 2);
     auto right = s->sweep(Sphere{0.1f}, {{2, 2, 0}}, down, 5, 1);
     CHECK(left && left->body == id && left->collider == 41);

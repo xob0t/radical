@@ -163,10 +163,10 @@ bool same_shape(const Shape& a, const Shape& b) {
     return std::abs(x.radius - y.radius) < 1e-5f && std::abs(x.half_segment - y.half_segment) < 1e-5f;
 }
 
-bool same_geometry(const Attachment& a, const Attachment& b) {
+bool same_geometry(const Attachment& a, Pose a_rel, const Attachment& b, Pose b_rel) {
     return a.collider == b.collider && a.trigger == b.trigger &&
-           a.surface == b.surface && same_shape(a.shape, b.shape) && near(a.local.position, b.local.position) &&
-           same(a.local.rotation, b.local.rotation);
+           a.surface == b.surface && same_shape(a.shape, b.shape) && near(a_rel.position, b_rel.position) &&
+           same(a_rel.rotation, b_rel.rotation);
 }
 
 Vector3 scale(Vector3 a, Vector3 b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
@@ -204,20 +204,42 @@ BodyId Rigidbodies::synced_dynamic(const Rigidbody& rb) const {
     return entry.id;
 }
 
+bool Rigidbodies::synced_mass_properties(const Rigidbody& rb) const {
+    auto it = actors_.find(rb.creation);
+    if (it == actors_.end() || !it->second.id) return false;
+    const auto& entry = it->second;
+    return entry.dynamics.mass == rb.dynamics.mass &&
+           entry.dynamics.constraints == rb.dynamics.constraints &&
+           entry.dynamics.kinematic == rb.dynamics.kinematic;
+}
+
 void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part) {
-    // Accumulate the child pose in body space. Avoid subtracting large world coordinates or
-    // invalidating the compound every time the actor translates or rotates.
-    auto& local = part.local;
     const auto* root = rb->transform();
     if (!root) return;
+    // Track the exact body-local pose for change detection so translating or rotating
+    // the body never triggers spurious actor rebuilds, while passing Unity's world-derived
+    // relative pose (inv(rb_world) * child_world) when creating shapes on the actor.
+    Pose rel = part.local;
     for (auto* child = t; child != root; child = child->parent) {
-        auto p = rotate(child->local_rotation, scale(child->local_scale, local.position));
+        auto p = rotate(child->local_rotation, scale(child->local_scale, rel.position));
         auto offset = child->effective_local_position();
-        local.position = {p.x + offset.x, p.y + offset.y, p.z + offset.z};
-        local.rotation = child->local_rotation * local.rotation;
+        rel.position = {p.x + offset.x, p.y + offset.y, p.z + offset.z};
+        rel.rotation = child->local_rotation * rel.rotation;
     }
-    local.position = scale(local.position, root->lossy_scale());
-    actors_[rb->creation].pending.push_back(part);
+    rel.position = scale(rel.position, root->lossy_scale());
+    if (t == root) {
+        part.local = rel;
+    } else {
+        const auto inv_rot = unity_math::inverse(root->rotation());
+        const auto world_pos = t->transform_point(part.local.position);
+        const auto root_pos = root->position();
+        part.local.position = rotate(inv_rot, {world_pos.x - root_pos.x, world_pos.y - root_pos.y,
+                                               world_pos.z - root_pos.z});
+        part.local.rotation = inv_rot * (t->rotation() * part.local.rotation);
+    }
+    auto& entry = actors_[rb->creation];
+    entry.pending.push_back(part);
+    entry.pending_relative.push_back(rel);
 }
 
 Pose Rigidbodies::Entry::simulation_pose(Pose current) const {
@@ -286,7 +308,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
         for (size_t i = 0; !geometry_changed && i < entry.shapes.size(); ++i) {
             const auto& a = entry.shapes[i];
             const auto& b = entry.pending[i];
-            geometry_changed = !same_geometry(a, b);
+            geometry_changed = !same_geometry(a, entry.relative_poses[i], b, entry.pending_relative[i]);
             filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
         }
         if (filter_changed && !geometry_changed && entry.id &&
@@ -314,6 +336,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
             } else {
                 if (entry.id) scene.remove(entry.id);
                 entry.shapes.swap(entry.pending);
+                entry.relative_poses.swap(entry.pending_relative);
                 entry.id = scene.add_moving(current, d, entry.shapes);
                 // Inertia comes from every solid shape even when contact detection is disabled.
                 entry.detect_collisions = true;
@@ -325,6 +348,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
         }
         if (entry.detect_collisions != rb->detect_collisions) sync_detection(scene, *rb);
         entry.pending.clear();
+        entry.pending_relative.clear();
         entry.transform = visible;
         entry.fixed = current;
         // A filter-only edit publishes new query and simulation masks without

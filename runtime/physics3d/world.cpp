@@ -741,6 +741,28 @@ Pose Rigidbody::query_pose() const {
     return world.bodies.pose(*this, true);
 }
 
+MassProperties Rigidbody::mass_properties() const {
+    if (destroying || persistent_asset || !transform() ||
+        !player::active_in_hierarchy_for_scripts(game_object) || game_object->destroying)
+        return {};
+    const auto* scene = query_scene();
+    if (!world.bodies.synced_mass_properties(*this)) {
+        sync_transforms();
+        scene = world.scene.get();
+    }
+    if (scene)
+        if (const auto id = world.bodies.id(this))
+            if (auto props = scene->mass_properties(id)) return *props;
+    return {};
+}
+
+Vector3 Rigidbody::world_center_of_mass() const {
+    const auto com = mass_properties().center_of_mass;
+    const auto p = query_pose();
+    const auto offset = rotate(p.rotation, com);
+    return {p.position.x + offset.x, p.position.y + offset.y, p.position.z + offset.z};
+}
+
 void Rigidbody::set_detect_collisions(bool enabled) {
     if (detect_collisions == enabled) return;
     detect_collisions = enabled;

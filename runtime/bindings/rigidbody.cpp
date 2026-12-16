@@ -207,6 +207,30 @@ VELOCITY(velocity, linear, *v)
 VELOCITY(angularVelocity, angular, rb->dynamics.unlocked_rotation(*v))
 #undef VELOCITY
 
+RADICAL_ICALL("UnityEngine.Rigidbody::get_centerOfMass_Injected(UnityEngine.Vector3&)", void, rb_center_of_mass,
+              (Il2CppObject* self, Vector3* out)) {
+    auto* rb = body(self);
+    if (out) *out = rb ? rb->mass_properties().center_of_mass : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(UnityEngine.Vector3&)", void,
+              rb_world_center_of_mass, (Il2CppObject* self, Vector3* out)) {
+    auto* rb = body(self);
+    if (out) *out = rb ? rb->world_center_of_mass() : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensor_Injected(UnityEngine.Vector3&)", void, rb_inertia_tensor,
+              (Il2CppObject* self, Vector3* out)) {
+    auto* rb = body(self);
+    if (out) *out = rb ? rb->mass_properties().inertia_tensor : Vector3{1, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(UnityEngine.Quaternion&)", void,
+              rb_inertia_tensor_rotation, (Il2CppObject* self, Quaternion* out)) {
+    auto* rb = body(self);
+    if (out) *out = rb ? rb->mass_properties().inertia_rotation : Quaternion{0, 0, 0, 1};
+}
+
 RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", void, rb_position,
               (Il2CppObject* self, Vector3* out)) {
     auto* rb = body(self);
@@ -249,7 +273,31 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaterni
     if (auto* rb = body(self); rb && value) rb->move_rotation = *value;
 }
 
-// Unity 6 passes the native body pointer for these same pose operations.
+// Unity 6 passes the native body pointer for these same pose and mass-property operations.
+RADICAL_ICALL("UnityEngine.Rigidbody::get_centerOfMass_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_center_of_mass_native, (intptr_t self, Vector3* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->mass_properties().center_of_mass : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_world_center_of_mass_native, (intptr_t self, Vector3* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->world_center_of_mass() : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensor_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_inertia_tensor_native, (intptr_t self, Vector3* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->mass_properties().inertia_tensor : Vector3{1, 1, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
+              rb_inertia_tensor_rotation_native, (intptr_t self, Quaternion* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->mass_properties().inertia_rotation : Quaternion{0, 0, 0, 1};
+}
+
 RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               rb_position_native, (intptr_t self, Vector3* out)) {
     auto* rb = object_cast<Rigidbody>(self);

@@ -1160,6 +1160,87 @@ void joint_lifetime() {
     go->set_active_self(false);
 }
 
+void mass_properties() {
+    physics3d::shutdown();
+    using GetVec = void (*)(Il2CppObject*, Vector3*);
+    using GetQuat = void (*)(Il2CppObject*, Quaternion*);
+    using GetVecNative = void (*)(intptr_t, Vector3*);
+    using GetQuatNative = void (*)(intptr_t, Quaternion*);
+    auto com = test_icall<GetVec>("UnityEngine.Rigidbody::get_centerOfMass_Injected(UnityEngine.Vector3&)");
+    auto wcom = test_icall<GetVec>("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(UnityEngine.Vector3&)");
+    auto inertia = test_icall<GetVec>("UnityEngine.Rigidbody::get_inertiaTensor_Injected(UnityEngine.Vector3&)");
+    auto inertia_rot = test_icall<GetQuat>(
+        "UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(UnityEngine.Quaternion&)");
+    auto com_n = test_icall<GetVecNative>(
+        "UnityEngine.Rigidbody::get_centerOfMass_Injected(System.IntPtr,UnityEngine.Vector3&)");
+    auto wcom_n = test_icall<GetVecNative>(
+        "UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(System.IntPtr,UnityEngine.Vector3&)");
+    auto inertia_n = test_icall<GetVecNative>(
+        "UnityEngine.Rigidbody::get_inertiaTensor_Injected(System.IntPtr,UnityEngine.Vector3&)");
+    auto inertia_rot_n = test_icall<GetQuatNative>(
+        "UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)");
+    if (g_failures) return;
+
+    // Offset, rotated child box collider (ColliderlessChainSetup geometry), read before any fixed step.
+    auto* foot = player::create_game_object("Foot");
+    foot->transform()->set_position({0, 6.045f, 0});
+    auto* foot_rb = component<Rigidbody>(foot);
+    foot_rb->dynamics.mass = 1.0f;
+    auto* child = player::create_game_object("FootBox");
+    player::set_parent(child->transform(), foot->transform(), false);
+    child->transform()->local_position = {0, 0.0989f, -0.0298f};
+    const float qlen = std::hypot(-0.2766f, 0.9610f);
+    child->transform()->local_rotation = {-0.2766f / qlen, 0, 0, 0.9610f / qlen};
+    auto* bc = component<BoxCollider>(child);
+    bc->size = {0.1162f, 0.2904f, 0.1162f};
+
+    auto* foot_self = reinterpret_cast<Il2CppObject*>(&foot_rb);
+    Vector3 c{}, wc{}, it{};
+    Quaternion ir{};
+    com(foot_self, &c);
+    wcom(foot_self, &wc);
+    inertia(foot_self, &it);
+    inertia_rot(foot_self, &ir);
+    expect_near(c.x, 0, 1e-6, "offset child box com.x");
+    expect_near(c.y, 0.0989, 1e-5, "offset child box com.y");
+    expect_near(c.z, -0.0298, 1e-6, "offset child box com.z");
+    expect_near(wc.y, 6.1439, 1e-4, "worldCenterOfMass includes body position");
+    expect_near(it.x, 0.00815288, 1e-6, "box inertia.x");
+    expect_near(it.y, 0.00225041, 1e-6, "box inertia.y");
+    expect_near(it.z, 0.00815288, 1e-6, "box inertia.z");
+    const float qdot = std::abs(ir.x * child->transform()->local_rotation.x + ir.w * child->transform()->local_rotation.w);
+    expect_near(qdot, 1.0, 1e-5, "inertiaTensorRotation matches rotated child box");
+
+    // Unity 6 native-pointer bindings return the same values.
+    Vector3 cn{}, wcn{}, itn{};
+    Quaternion irn{};
+    com_n(intptr_t(foot_rb), &cn);
+    wcom_n(intptr_t(foot_rb), &wcn);
+    inertia_n(intptr_t(foot_rb), &itn);
+    inertia_rot_n(intptr_t(foot_rb), &irn);
+    expect(cn.y == c.y && wcn.y == wc.y && itn.x == it.x && irn.x == ir.x && irn.w == ir.w,
+           "native-pointer mass property getters match managed receivers");
+
+    // Mass edit refreshes inertia on the next getter read without waiting for a step.
+    foot_rb->dynamics.mass = 2.0f;
+    inertia(foot_self, &it);
+    expect_near(it.y, 2.0 * 0.00225041, 1e-6, "inertiaTensor updates after mass change");
+
+    // Colliderless body keeps PhysX default unit inertia and zero centerOfMass.
+    auto* toe = player::create_game_object("Toe");
+    auto* toe_rb = component<Rigidbody>(toe);
+    auto* toe_self = reinterpret_cast<Il2CppObject*>(&toe_rb);
+    com(toe_self, &c);
+    inertia(toe_self, &it);
+    inertia_rot(toe_self, &ir);
+    expect(c.x == 0 && c.y == 0 && c.z == 0, "colliderless com is zero");
+    expect(it.x == 1 && it.y == 1 && it.z == 1, "colliderless inertia is unit");
+    expect(ir.x == 0 && ir.y == 0 && ir.z == 0 && ir.w == 1, "colliderless inertiaRot is identity");
+
+    player::destroy_immediate(foot);
+    player::destroy_immediate(toe);
+}
+
 void creation() {
     static int component_class, rigidbody_class;
     managed::classes.component = reinterpret_cast<Il2CppClass*>(&component_class);
@@ -1267,6 +1348,7 @@ int main() {
     joint_axis();
     joint_anchors();
     joint_lifetime();
+    mass_properties();
     creation();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");

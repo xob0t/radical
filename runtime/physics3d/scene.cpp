@@ -713,6 +713,16 @@ std::optional<Velocity> Scene::velocity(BodyId id) const {
     return Velocity{vec(rb->getLinearVelocity()), vec(rb->getAngularVelocity())};
 }
 
+std::optional<MassProperties> Scene::mass_properties(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return {};
+    auto* rb = it->second->is<PxRigidDynamic>();
+    if (!rb) return {};
+    const auto pose = rb->getCMassLocalPose();
+    return MassProperties{vec(pose.p), vec(rb->getMassSpaceInertiaTensor()),
+                          {pose.q.x, pose.q.y, pose.q.z, pose.q.w}};
+}
+
 Quaternion Scene::inertia_rotation(BodyId id) const {
     auto* rb = impl_->moving(id, false);
     if (!rb) return {0, 0, 0, 1};

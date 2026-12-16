@@ -92,6 +92,12 @@ struct Velocity {
     Vector3 linear{}, angular{};
 };
 
+struct MassProperties {
+    Vector3 center_of_mass{};
+    Vector3 inertia_tensor{1, 1, 1};
+    Quaternion inertia_rotation{0, 0, 0, 1};
+};
+
 enum class ForceMode : int32_t { Force = 0, Impulse = 1, VelocityChange = 2, Acceleration = 5 };
 
 struct Forces {
@@ -203,6 +209,7 @@ public:
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
     std::optional<Velocity> velocity(BodyId id) const;
+    std::optional<MassProperties> mass_properties(BodyId id) const;
     Quaternion inertia_rotation(BodyId id) const;  // principal axes relative to the actor
     bool set_angular_velocity(BodyId id, Vector3 velocity);  // dynamic, radians/s
     std::optional<Pose> pose(BodyId id) const;

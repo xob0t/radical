@@ -183,9 +183,9 @@ probe below with `-executeMethod DetectionProbe.Run`.
   and 1 velocity iterations, 7 rad/s max angular speed, 0.005 sleep threshold and
   effectively unlimited separation speed.
 - Dynamic actors use project gravity unless `useGravity` is off. The [direct bindings](../runtime/bindings/rigidbody.cpp)
-  expose mass, damping, constraints, solver iterations, collision detection mode, pose and
-  linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first
-  order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
+  expose mass, damping, constraints, solver iterations, collision detection mode, pose,
+  center of mass, inertia tensor and principal axes, and linear and angular velocity. Each
+  fixed step writes world poses back to Transforms in parent-first order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
 - [Rotation locks](../tests/conformance/probes/physics3d-rotation-lock.md) zero the corresponding
   principal inverse moments of dynamic bodies. Those axes rotate with the body and can be tilted
   by child colliders. Position locks use world axes. Changing constraints projects existing spin
