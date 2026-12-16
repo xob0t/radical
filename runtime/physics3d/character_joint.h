@@ -18,6 +18,7 @@ public:
     void restore_connection(Rigidbody* body, bool world);
     void connect(Rigidbody* body);
     void configure_anchor();
+    void reorient();
     // After scene attachment or clone remapping, before scripts can pose the links.
     void capture_frame();
     // An unresolved or retired reference must not turn into an attachment to the world.
@@ -26,6 +27,7 @@ public:
 private:
     friend class CharacterJoints;
     Quaternion rest_{};
+    Vector3 solver_anchor_{};
     uint32_t owner_creation_ = 0;
     intptr_t connected_ptr_ = 0;
     uint32_t connected_creation_ = 0;
