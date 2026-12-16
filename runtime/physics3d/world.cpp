@@ -50,6 +50,16 @@ namespace {
 
 struct BoxShape { Vector3 center, size; };
 
+struct HullEntry {
+    Vector3 x, y, z;  // signed basis in the collider's rotation frame, without axis lengths
+    std::shared_ptr<const ConvexHull> hull;
+};
+
+struct ConvexShape {
+    uint64_t revision = 0;
+    Convex geometry;
+};
+
 template<class T>
 struct StaticCollider {
     BodyId id = no_body;
@@ -81,6 +91,8 @@ struct World {
     Rigidbodies bodies;
     CharacterJoints joints;
     std::unordered_map<uint32_t, StaticCollider<uint64_t>> meshes;  // geometry revision
+    std::unordered_map<uint32_t, StaticCollider<ConvexShape>> convexes;
+    std::unordered_multimap<uint64_t, HullEntry> hulls;  // shared across instances of one mesh revision
     std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
     std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
@@ -149,13 +161,81 @@ uint64_t transform_version(const Transform* t) {
     return version;
 }
 
+Convex convex_geometry(const render::Mesh& mesh, const Transform& t) {
+    using namespace unity_math;
+    // PhysX only accepts positive convex scales. Leave axis lengths on the shape,
+    // and cook any reflection or shear into the points. Rigid motion cancels out.
+    const auto inv = inverse(t.rotation());
+    const auto a = rotate(inv, t.transform_vector({1, 0, 0}));
+    const auto b = rotate(inv, t.transform_vector({0, 1, 0}));
+    const auto c = rotate(inv, t.transform_vector({0, 0, 1}));
+    const float det = dot(a, cross(b, c));
+    if (!std::isfinite(det) || det == 0) return {};
+    Vector3 x{a.x, b.x, c.x}, y{a.y, b.y, c.y}, z{a.z, b.z, c.z};
+    const Vector3 lengths{length(x), length(y), length(z)};
+    x = normalized(x);
+    y = normalized(y);
+    z = normalized(z);
+    // Allow the same small rotation roundoff as Rigidbody attachment comparisons.
+    auto close = [](Vector3 a, Vector3 b) { auto d = sub(a, b); return dot(d, d) < 1e-10f; };
+    auto range = world.hulls.equal_range(mesh.revision());
+    for (auto it = range.first; it != range.second; ++it) {
+        const auto& h = it->second;
+        if (close(h.x, x) && close(h.y, y) && close(h.z, z)) return {h.hull, lengths};
+    }
+    const auto* positions = mesh.channel(0);
+    if (!positions || !mesh.has_cpu_data() || positions->count() < 3) return {};
+    std::vector<Vector3> points;
+    points.reserve(positions->count());
+    for (uint32_t i = 0; i < positions->count(); ++i) {
+        float p[4];
+        positions->read_floats(i, p);
+        const Vector3 v{p[0], p[1], p[2]};
+        points.push_back({dot(x, v), dot(y, v), dot(z, v)});
+    }
+    auto hull = world.scene->cook_convex(points);
+    if (hull) world.hulls.emplace(mesh.revision(), HullEntry{x, y, z, hull});
+    return {hull, lengths};
+}
+
+void sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidbody* rb) {
+    if (rb && (!rb->detect_collisions || rb->persistent_asset)) return;
+    auto& entry = world.convexes[c->creation];
+    entry.seen = true;
+    const auto version = transform_version(t);
+    const unsigned layer = c->game_object->layer;
+    const auto mask = settings().layers[layer];
+    const bool changed = version != entry.version || entry.shape.revision != mesh.revision();
+    world.has_triggers |= c->is_trigger;
+    if (!rb && entry.id && !changed && layer == entry.layer && mask == entry.mask &&
+        entry.trigger == c->is_trigger) return;
+    if (entry.id) world.scene->remove(entry.id);
+    if (changed) entry.shape = {mesh.revision(), convex_geometry(mesh, *t)};
+    entry.version = version;
+    entry.layer = layer;
+    entry.mask = mask;
+    entry.trigger = c->is_trigger;
+    entry.id = no_body;
+    const auto& shape = entry.shape.geometry;
+    if (!shape.valid()) return;
+    if (rb) {
+        world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger});
+    } else {
+        entry.id = world.scene->add({shape, {t->position(), t->rotation()}, Motion::Static,
+                                     1, layer, mask, c->creation, c->is_trigger});
+    }
+}
+
 // Bake the full linear transform once, including shear from a rotated child of a
 // scaled parent. Keep translation on the actor to preserve local precision.
 void sync_mesh(MeshCollider* c) {
     auto* t = active_transform(c);
-    if (!t || c->convex || c->is_trigger || attached_rigidbody(t)) return;
+    if (!t) return;
     auto* mesh = fast_object_cast<render::Mesh>(find_object(c->mesh_id));
     if (!mesh || mesh->is_destroyed()) return;
+    auto* rb = attached_rigidbody(t);
+    if (c->convex) return sync_convex(c, t, *mesh, rb);
+    if (c->is_trigger || rb) return;
     auto& entry = world.meshes[c->creation];
     entry.seen = true;
     const auto version = transform_version(t);
@@ -483,10 +563,15 @@ static void sync_world(bool simulate) {
         sync_collider(capsule, capsule->shape, world.capsules);
     auto remove = [](const auto& entry) { if (entry.id) world.scene->remove(entry.id); };
     remove_missing(world.meshes, remove);
+    remove_missing(world.convexes, remove);
     remove_missing(world.boxes, remove);
     remove_missing(world.spheres, remove);
     remove_missing(world.capsules, remove);
     world.bodies.sync(*world.scene, simulate);
+    for (auto it = world.hulls.begin(); it != world.hulls.end();) {
+        if (it->second.hull.use_count() == 1) it = world.hulls.erase(it);
+        else ++it;
+    }
     world.joints.sync(*world.scene, world.bodies);
     world.instance_epoch = instance_id_change_epoch();
     world.layer_epoch = layer_generation();

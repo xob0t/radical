@@ -15,6 +15,22 @@ namespace RadicalConformance
             var floor = Child(probe.transform, "Floor");
             floor.layer = 8;
             floor.AddComponent<MeshCollider>().sharedMesh = mesh;
+
+            // Two disconnected end caps. Only the convex hull has a surface between them.
+            var caps = new Mesh { name = "Ramp caps" };
+            caps.vertices = new[] { Vector3.zero, Vector3.up, Vector3.forward * 2,
+                new Vector3(2, 0, 0), new Vector3(2, 1, 0), new Vector3(2, 0, 2) };
+            caps.triangles = new[] { 0, 1, 2, 3, 5, 4 };
+            Save(caps, "RampCaps.asset");
+            var body = Child(probe.transform, "Body");
+            body.transform.localPosition = Vector3.right * 10;
+            body.AddComponent<Rigidbody>().isKinematic = true;
+            var ramp = Child(body.transform, "Ramp");
+            ramp.layer = 8;
+            ramp.transform.localPosition = Vector3.right;
+            var collider = ramp.AddComponent<MeshCollider>();
+            collider.convex = true;
+            collider.sharedMesh = caps;
         }
     }
 }

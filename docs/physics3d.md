@@ -3,7 +3,7 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders, SphereColliders, CapsuleColliders, Rigidbodies, ConstantForces and CharacterJoints to PhysX. The scene library and its
+BoxColliders, SphereColliders, CapsuleColliders, MeshColliders, Rigidbodies, ConstantForces and CharacterJoints to PhysX. The scene library and its
 test can also be built independently.
 
 ## Build and test
@@ -58,9 +58,14 @@ on methods named `_Injected`. The components support scene and prefab loading,
 - A static, nonconvex `MeshCollider` cooks the triangle submeshes of its shared mesh, including
   base vertex offsets. The full transform preserves mirrored faces and parent scale. The actor is
   reused until the transform, mesh revision or filtering changes. The player needs CPU geometry,
-  even if script access is disabled. Convex hulls, mesh triggers, meshes attached to a Rigidbody
-  and per-collider cooking options are unsupported. The [Unity probe](../tests/conformance/probes/physics3d-mesh.md)
-  checks surface hits and gaps, shared meshes, clones and removal.
+  even if script access is disabled. Nonconvex triggers and nonconvex meshes attached to a Rigidbody
+  are unsupported.
+- A convex `MeshCollider` uses the PhysX CPU hull of the shared mesh's vertex positions.
+  Statics, compound Rigidbodies and triggers can share a hull across poses and positive scales.
+  Reflection and shear are baked into the vertices. A new mesh revision or a different reflection
+  or shear needs a new hull. Both mesh paths use the default cooking options and require CPU data.
+  The [Unity probe](../tests/conformance/probes/physics3d-mesh.md) checks surface hits and gaps,
+  signed scale, clones, removal, convexity changes and a moving kinematic parent.
 - `SphereCollider` transforms its local centre with the full signed Transform. Its world radius
   uses the largest absolute axis of the lossy scale. Bounds, closest points, simulation and
   queries all use that radius.
@@ -75,7 +80,7 @@ on methods named `_Injected`. The components support scene and prefab loading,
   collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized static triangle meshes, boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
+  against synchronized static triangle meshes, convex hulls, boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
   solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
   The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
@@ -118,7 +123,7 @@ default Radical build is missing.
 
 ### Rigidbody
 
-The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere or capsule
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere, capsule or convex mesh
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
 A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
@@ -255,5 +260,5 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
 teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
-Mesh cooking and other joint types are future work. There is no claim of
+Per-collider cooking options and other joint types are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.

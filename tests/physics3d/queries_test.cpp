@@ -99,6 +99,90 @@ void mesh_floor() {
     physics3d::shutdown();
 }
 
+void convex_mesh() {
+    using namespace physics3d;
+    auto set_convex = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.MeshCollider::set_convex(System.Boolean)");
+    if (g_failures) return;
+    auto* mesh = new render::Mesh();
+    Vector3 points[] = {{}, {2, 0, 0}, {0, 2, 0}, {0, 0, 2}};
+    auto upload = [&] {
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(points), 4, true);
+    };
+    upload();
+    const uint32_t faces[] = {0, 1, 3, 0, 2, 1, 0, 3, 2, 1, 2, 3};
+    mesh->set_indices(0, 0, faces, 12, true, 0);
+    auto* go = player::create_game_object("Tetrahedron");
+    auto* t = go->transform();
+    t->local_scale = {-2, 1, 1};
+    go->layer = 8;
+    auto* c = new MeshCollider();
+    go->add_component(c);
+    c->mesh_id = mesh->instance_id;
+    set_convex(reinterpret_cast<Il2CppObject*>(&c), true);
+    constexpr uint32_t layer = 1 << 8;
+    auto down = [](float x, float z, QueryMask mask = 1 << 8) {
+        sync_transforms();
+        return query_scene()->raycast({x, 5, z}, {0, -1, 0}, 10, mask);
+    };
+    auto hit = down(-1, 0.5f);
+    expect(hit && collider_instance_id(*hit) == c->instance_id && std::abs(hit->point.y - 1) < 0.001f,
+           "mirrored convex hull keeps its inclined face and collider ID");
+    expect(!down(-3, 1) && !down(1, 0.5f) && !down(-1, 0.5f, ~layer), "hull excludes AABB corners and other layers");
+    points[2].y = 4;
+    upload();
+    hit = down(-1, 0.5f);
+    expect(hit && std::abs(hit->point.y - 2) < 0.001f, "new vertex data invalidates a cooked hull");
+    c->is_trigger = true;
+    expect(!down(-1, 0.5f, {layer, 0}) && down(-1, 0.5f, {0, layer}), "convex triggers use trigger masks");
+    c->is_trigger = false;
+    auto* parent = player::create_game_object("Moving compound");
+    parent->transform()->local_scale = {2, 1, 1};
+    t->set_parent(parent->transform(), false);
+    t->local_scale = {1, 1, 1};
+    t->set_rotation({0, 0.38268343f, 0, 0.92387953f});
+    hit = down(1.41421356f, 0);
+    expect(hit && std::abs(hit->point.y - 2) < 0.001f, "rotated hull under a scaled parent retains shear");
+    parent->transform()->local_scale = {1, 1, 1};
+    parent->transform()->mark_transform_changed();
+    t->local_scale = {-2, 1, 1};
+    t->set_rotation({0, 0, 0, 1});
+    auto* rb = new Rigidbody();
+    rb->dynamics.kinematic = true;
+    parent->add_component(rb);
+    t->set_local_position({4, 0, 0});
+    auto* other = new BoxCollider();
+    parent->add_component(other);
+    hit = down(3, 0.5f);
+    auto sibling = down(0, 0, 1);
+    expect(hit && sibling && hit->body == sibling->body && hit->collider == c->creation &&
+           sibling->collider == other->creation && !down(-1, 0.5f), "convex child joins a compound without a static copy");
+    parent->transform()->set_position({3, 0, 0});
+    constexpr float h = 0.70710678f;
+    parent->transform()->set_rotation({0, h, 0, h});
+    auto moved = down(3.5f, -3);
+    expect(hit && moved && hit->body == moved->body && moved->collider == c->creation,
+           "rigid translation and rotation reuse the hull and kinematic actor");
+    t->local_scale.x = 0;
+    t->mark_transform_changed();
+    expect(!down(3.5f, -3) && down(3, 0, 1), "a collapsed hull does not remove the sibling shape");
+    t->local_scale.x = -2;
+    t->mark_transform_changed();
+    rb->dynamics.kinematic = false;
+    rb->dynamics.use_gravity = false;
+    rb->velocity.linear = {2, 0, 0};
+    hit = down(3.5f, -3);
+    for (int i = 0; i < 25; ++i) fixed_update(0.02f);
+    moved = down(4.5f, -3);
+    expect(hit && moved && hit->body == moved->body && !down(3.5f, -3), "dynamic hull follows simulation without recooking");
+    rb->detect_collisions = false;
+    expect(!down(4.5f, -3), "detectCollisions excludes the attached hull");
+    retire_object(c);
+    retire_object(other);
+    retire_object(rb);
+    retire_object(mesh);
+    shutdown();
+}
+
 void exercise() {
     auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
     auto for_level = test_icall<void (*)(const int32_t*, int32_t*)>(
@@ -408,6 +492,7 @@ void exercise() {
 
 int main() {
     mesh_floor();
+    convex_mesh();
     exercise();
     physics3d::shutdown();
     return summary("physics3d_queries");

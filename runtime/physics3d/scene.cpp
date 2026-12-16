@@ -9,6 +9,22 @@
 
 namespace radical::physics3d {
 using namespace physx;
+
+namespace {
+struct Sdk;
+struct Release {
+    template<class T> void operator()(T* p) const { p->release(); }
+};
+template<class T> using Owned = std::unique_ptr<T, Release>;
+}  // namespace
+
+#ifndef __vita__
+struct ConvexHull {
+    std::shared_ptr<Sdk> sdk;  // the mesh can outlive the scene that cooked it
+    Owned<PxConvexMesh> mesh;
+};
+#endif
+
 namespace {
 
 static_assert(PX_PHYSICS_VERSION == 0x04010200, "Physics3D needs the pinned PhysX 4.1.2 headers");
@@ -33,13 +49,19 @@ struct Geometry {
             PxSphereGeometry sphere(s->radius);
             if (!sphere.isValid()) return false;
             value.storeAny(sphere);
-        } else {
-            const auto c = std::get<Capsule>(shape);
-            PxCapsuleGeometry capsule(c.radius, c.half_segment);
+        } else if (auto* c = std::get_if<Capsule>(&shape)) {
+            PxCapsuleGeometry capsule(c->radius, c->half_segment);
             if (!capsule.isValid()) return false;
             value.storeAny(capsule);
             // PhysX capsules run along X. Rotate the shape, keeping the body frame intact.
             local.q = PxQuat(PxHalfPi, PxVec3(0, 0, 1));
+#ifndef __vita__
+        } else if (auto* mesh = std::get_if<Convex>(&shape)) {
+            if (!mesh->valid()) return false;
+            value.storeAny(PxConvexMeshGeometry(mesh->hull->mesh.get(), PxMeshScale(px(mesh->scale))));
+#endif
+        } else {
+            return false;
         }
         return true;
     }
@@ -109,11 +131,6 @@ struct Errors final : PxErrorCallback {
     }
 };
 
-struct Release {
-    template<class T> void operator()(T* p) const { p->release(); }
-};
-template<class T> using Owned = std::unique_ptr<T, Release>;
-
 // One foundation per process. Keep it alive until the last scene has released all its objects.
 struct Sdk {
     PxDefaultAllocator allocator;
@@ -124,6 +141,12 @@ struct Sdk {
     Owned<PxMaterial> material{physics ? physics->createMaterial(0.6f, 0.6f, 0) : nullptr};
 #ifndef __vita__
     Owned<PxCooking> cooking;  // created on the first mesh, released before physics and foundation
+    PxCooking* cooker() {
+        if (!cooking)
+            cooking.reset(PxCreateCooking(PX_PHYSICS_VERSION, *foundation,
+                                          PxCookingParams(physics->getTolerancesScale())));
+        return cooking.get();
+    }
 #endif
 };
 
@@ -347,6 +370,29 @@ BodyId Scene::add_moving(Pose pose, const Dynamics& d, const std::vector<Attachm
 }
 
 #ifndef __vita__
+bool Convex::valid() const {
+    return hull && PxConvexMeshGeometry(hull->mesh.get(), PxMeshScale(px(scale))).isValid();
+}
+
+std::shared_ptr<const ConvexHull> Scene::cook_convex(const std::vector<Vector3>& points) {
+    if (points.size() < 3 || points.size() > UINT32_MAX) return {};
+    for (auto v : points)
+        if (!px(v).isFinite()) return {};
+    PxConvexMeshDesc desc;
+    desc.points.count = PxU32(points.size());
+    desc.points.stride = sizeof(Vector3);
+    desc.points.data = points.data();
+    desc.flags = PxConvexFlag::eCOMPUTE_CONVEX | PxConvexFlag::eSHIFT_VERTICES;
+    auto sdk = impl_->sdk;
+    auto* cooking = sdk->cooker();
+    if (!cooking) return {};
+    auto hull = std::make_shared<ConvexHull>();
+    hull->sdk = sdk;
+    hull->mesh.reset(cooking->createConvexMesh(desc, sdk->physics->getPhysicsInsertionCallback()));
+    if (!hull->mesh) return {};
+    return hull;
+}
+
 BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
                               uint32_t collider) {
     auto& w = *impl_;
@@ -377,10 +423,7 @@ BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned laye
     desc.triangles.data = mesh.indices.data();
 
     auto& physics = *w.sdk->physics;
-    auto& cooking = w.sdk->cooking;
-    if (!cooking)
-        cooking.reset(PxCreateCooking(PX_PHYSICS_VERSION, *w.sdk->foundation,
-                                      PxCookingParams(physics.getTolerancesScale())));
+    auto* cooking = w.sdk->cooker();
     if (!cooking) return no_body;
     Owned<PxTriangleMesh> cooked{cooking->createTriangleMesh(desc, physics.getPhysicsInsertionCallback())};
     if (!cooked) return no_body;

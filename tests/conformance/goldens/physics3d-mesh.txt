@@ -9,4 +9,12 @@ disabled miss
 removed miss
 restored 1 p:40000 p:10000
 destroyed miss
+convex 1
+attached 1 p:25000 p:8944
+vacated miss
+moved 1 p:25000 p:8944
+open miss
+hull 1 p:20000 p:7071
+outside miss
+reopened miss
 END

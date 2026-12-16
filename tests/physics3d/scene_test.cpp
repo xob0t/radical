@@ -112,6 +112,36 @@ void mesh_validation() {
     mesh.vertices[0].z = -3;
     CHECK(s->empty() && s->add_static_mesh(mesh, {}, 0, ~0u, 0));
 }
+
+void convex_mesh() {
+    auto s = Scene::create();
+    CHECK(!s->cook_convex({}) && !s->cook_convex({{}, {0, 1, 0}, {1, 0, inf}}));
+    CHECK(!s->add({Convex{}}));
+    auto hull = s->cook_convex({{-1, -1, -1}, {-1, -1, 1}, {-1, 1, -1}, {-1, 1, 1},
+                                {1, -1, -1}, {1, -1, 1}, {1, 1, -1}, {1, 1, 1}});
+    CHECK(hull);
+    s.reset();  // The cooked mesh keeps the SDK alive independently of its original scene.
+    s = Scene::create();
+    CHECK(!s->add({Convex{hull, {1, -1, 1}}}));
+    auto floor = s->add({Convex{hull, {4, 0.5f, 4}}, {{0, -0.5f, 0}}, Motion::Static, 1, 31, 1, 13});
+    auto block = s->add({Convex{hull, {0.5f, 0.5f, 0.5f}}, {{0, 2, 0}}, Motion::Dynamic, 1, 0, high_bit, 14});
+    CHECK(floor && block);
+    hull.reset();
+    auto hit = s->sweep(Sphere{0.25f}, {{2, 3, 0}}, down, 5, high_bit);
+    CHECK(hit && hit->collider == 13 && near(hit->distance, 2.75f));
+    CHECK(s->overlap(unit, {{2, 0, 0}}, high_bit) == std::vector<BodyId>{floor});
+    bool contact = false;
+    for (int i = 0; i < 90; ++i) {
+        CHECK(s->step(dt));
+        for (auto& report : s->take_contacts()) {
+            CHECK((report.first == 13 && report.second == 14) || (report.first == 14 && report.second == 13));
+            contact |= !report.contacts.empty();
+        }
+    }
+    CHECK(contact && near(s->pose(block)->position.y, 0.5f, 0.02f));
+    const auto walker = s->add_controller({{2, 2, 0}});
+    CHECK(walker != no_controller && s->move_controller(walker, down, dt)->grounded());
+}
 #endif
 
 void dynamics() {
@@ -512,6 +542,7 @@ int main() {
     mesh_validation();
     mesh_queries();
     mesh_collision();
+    convex_mesh();
 #endif
     dynamics();
     compound();

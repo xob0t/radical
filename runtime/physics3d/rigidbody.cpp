@@ -140,6 +140,10 @@ bool same_shape(const Shape& a, const Shape& b) {
     if (a.index() != b.index()) return false;
     if (auto* box = std::get_if<Box>(&a)) return near(box->half_extents, std::get<Box>(b).half_extents);
     if (auto* sphere = std::get_if<Sphere>(&a)) return std::abs(sphere->radius - std::get<Sphere>(b).radius) < 1e-5f;
+    if (auto* c = std::get_if<Convex>(&a)) {
+        const auto& other = std::get<Convex>(b);
+        return c->hull == other.hull && near(c->scale, other.scale);
+    }
     const auto& x = std::get<Capsule>(a);
     const auto& y = std::get<Capsule>(b);
     return std::abs(x.radius - y.radius) < 1e-5f && std::abs(x.half_segment - y.half_segment) < 1e-5f;
