@@ -892,6 +892,106 @@ int main() {
         render::release_temporary(target);
     }
 
+    // 14. A pass-through image effect must preserve the target's depth across camera boundaries.
+    if (has_blit_copy) {
+        using namespace render;
+        Shader solid;
+        solid.data = std::make_shared<ShaderData>(*blit_copy->data);
+        auto& pass = solid.data->subshaders[0].passes[0];
+        pass.state.ztest = {4, -1};  // LEqual
+        pass.state.zwrite = {1, -1};
+        Material mat;
+        mat.shader = &solid;
+        Texture2D red, green, blue;
+        red.reinitialize(1, 1, false, 0xff0000ff);
+        green.reinitialize(1, 1, false, 0xff00ff00);
+        blue.reinitialize(1, 1, false, 0xffff0000);
+        auto quad = [&](Texture2D& tex, float width, float distance) {
+            mat.props.set_texture(property_id("_MainTex"), &tex);
+            set_pass(&mat, 0);
+            gl_push_matrix();
+            gl_load_ortho();
+            gl_begin(7);
+            gl_vertex(0, 0, -distance);
+            gl_vertex(width, 0, -distance);
+            gl_vertex(width, 1, -distance);
+            gl_vertex(0, 1, -distance);
+            gl_end();
+            gl_pop_matrix();
+        };
+        auto temp = [](int depth) { return get_temporary(16, 16, fmt::R8G8B8A8_UNorm, depth, 1, 1, 0, 2, 1); };
+        auto* target = temp(fmt::D24_UNorm_S8_UInt);
+        auto* near_cam = make_camera(0, 2, false);
+        auto* middle = make_camera(1, 4, false);
+        auto* far_cam = make_camera(2, 4, false);
+        near_cam->background = {0, 0, 1, 1};
+        CameraHooks hooks;
+        hooks.render_object = [&](Camera* cam) {
+            if (cam == near_cam) quad(red, 0.5f, 1);
+            if (cam == middle) quad(green, 1, 3);
+            if (cam == far_cam) quad(blue, 1, 5);
+        };
+        hooks.image_effect = [](Camera*, int, RenderTexture* src, RenderTexture* dst) { blit(src, dst, nullptr, -1); };
+        auto check = [&](Camera* effect, int left_channel, int right_channel, const char* what) {
+            for (auto* cam : {near_cam, middle, far_cam}) cam->target_texture = target;
+            hooks.image_effect_count = [effect](Camera* cam) { return cam == effect ? 1 : 0; };
+            render_frame({near_cam, middle, far_cam}, hooks, "camera_stacking_test");
+            uint8_t left[4]{}, right[4]{};
+            expect(read_rt_pixel(target, 4, 8, left) && read_rt_pixel(target, 12, 8, right) &&
+                   left[left_channel] == 255 && right[right_channel] == 255, what);
+        };
+        for (float z : {0.0f, 1.0f}) {
+            // Neither extreme of a previous user's depth buffer should affect the middle camera.
+            auto* stale = temp(fmt::D24_UNorm_S8_UInt);
+            set_active_target(stale);
+            gl_clear(true, true, {1, 0, 1, 1}, z);
+            set_active_target(nullptr);
+            release_temporary(stale);
+            middle->clear_flags = 4;
+            check(middle, 0, 1, "Nothing sees preceding depth and leaves its own writes for the last camera");
+            check(near_cam, 0, 1, "the first camera's effect leaves depth for the second camera");
+            middle->clear_flags = 3;
+            check(middle, 1, 1, "Depth clears the target's near occluder before drawing green");
+        }
+        release_temporary(target);
+        target = temp(fmt::D16_UNorm);
+        middle->clear_flags = 4;
+        check(middle, 0, 1, "ordinary effects share D16 target depth");
+        middle->allow_hdr = true;
+        // An HDR camera converting into an 8-bit target uses a separate depth surface.
+        auto* hdr = get_temporary(16, 16, camera_effect_format(middle), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+        set_active_target(hdr);
+        gl_clear(true, true, {1, 0, 1, 1}, 0);
+        set_active_target(nullptr);
+        release_temporary(hdr);
+        check(nullptr, 1, 2, "HDR conversion ignores pooled depth and leaves the D16 target depth intact");
+        check(middle, 1, 2, "HDR conversion with an effect also leaves target depth intact");
+        release_temporary(target);
+        middle->allow_hdr = false;
+        target = temp(fmt::None);
+        expect(!target->depth, "a colour-only temporary returns to the pool without camera depth");
+        check(middle, 2, 2, "a depthless target has no occlusion between cameras");
+
+        // Force an observable colour change. A pass-through alone could miss a missing final copy.
+        for (int count : {1, 2}) {
+            int calls = 0;
+            hooks.image_effect_count = [count](Camera*) { return count; };
+            hooks.image_effect = [&](Camera*, int i, RenderTexture* src, RenderTexture* dst) {
+                ++calls;
+                expect(src != dst && (i == 0 ? src == target && dst && !dst->depth : dst == target),
+                       "the first effect reads the target and the second writes it");
+                if (i == 0) blit(&red, dst, nullptr, -1);
+                else blit(src, dst, nullptr, -1);
+            };
+            render_frame({middle}, hooks, "camera_stacking_test");
+            uint8_t pixel[4]{};
+            expect(calls == count && read_rt_pixel(target, 12, 8, pixel) && pixel[0] == 255 && !pixel[1] && !pixel[2],
+                   "the effect result reaches the original target");
+        }
+        for (auto* cam : {near_cam, middle, far_cam}) cam->target_texture = nullptr;
+        release_temporary(target);
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

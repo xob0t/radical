@@ -1,0 +1,5 @@
+{
+  "probe": "camera-depth-stack",
+  "fps": 50,
+  "graphics": true
+}

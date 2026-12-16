@@ -1114,11 +1114,11 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
 }
 #endif
 
-void clear_camera(gfx::Device* dev, const Camera* cam) {
+void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false) {
     const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
     const int cf = cam->clear_flags;
     if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
-    else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
+    else if (cf == 3 || fresh_depth) dev->clear(false, bg, true, 0.0f, true, 0);
 #ifndef __vita__
     if (cf == 1) draw_skybox(dev, cam);
 #endif
@@ -1287,6 +1287,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         RenderTexture* scene = nullptr;
         RenderTexture* src = nullptr;
         bool own_src = false;
+        bool fresh_depth = false;
         bool clears_color = false;
         Rect cam_pr{};
         bool full_screen = false;
@@ -1377,10 +1378,20 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                         src = nullptr;  // straight to the screen
                     }
                 }
+#ifndef __vita__
+            } else if (effects > 0 && target->color_format != fmt::None && !hdr_through_temporary(cam, target)) {
+                // Unity passes the actual camera target to the first effect. Drawing there
+                // keeps the whole stack on the same depth/stencil attachment.
+                src = target;
+#endif
             } else if (effects > 0 || hdr_through_temporary(cam, target)) {
                 int w, h;
                 camera_target_size(cam, w, h);
                 src = get_temporary(w, h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+#ifndef __vita__
+                // HDR conversion has separate depth. Nothing must not inherit a pool user's depth.
+                fresh_depth = true;
+#endif
                 own_src = true;
                 if (!clears_color) {
                     gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
@@ -1412,7 +1423,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                                                  ? cam->game_object->name.c_str()
                                                  : "Camera");
                 gpu_scene_stage.emplace(dev, gfx::Device::GpuStage::SceneDraw);
-                clear_camera(dev, cam);
+                clear_camera(dev, cam, fresh_depth);
                 if (!items.empty()) {
                     static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
                     profile::Scope sc(c_draw_items);
@@ -1457,8 +1468,13 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             RenderTexture* final_out = target && !target->is_destroyed() ? target : nullptr;
             Camera* consumer = final_out ? nullptr : screen_accum_consumer(ci + 1);
             if (!consumer && screen_accum) flush_screen_accum();
-            RenderTexture* composite_accum = nullptr;
-            if (consumer) {
+            RenderTexture* copy_back = nullptr;
+            if (effects == 1 && final_out == src) {
+                // A single effect cannot read and write the same target. Longer chains
+                // already pass through a temporary before writing to the target.
+                copy_back = src;
+                final_out = get_temporary(src->width, src->height, src->color_format, fmt::None, 1, 1, 0, 2, 1);
+            } else if (consumer) {
                 int bw = src->width, bh = src->height;
                 camera_target_size(cam, bw, bh);
                 if (!full_screen) {
@@ -1470,7 +1486,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                     }
                     if (screen_accum) {
                         if (RenderTexture* tmp = get_temporary(src->width, src->height, src->color_format, fmt::None, 1, 1, 0, 2, 1)) {
-                            composite_accum = screen_accum;
+                            copy_back = screen_accum;
                             final_out = tmp;
                         } else {
                             flush_screen_accum();
@@ -1505,10 +1521,11 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                 }
                 in = (out && !out->is_destroyed()) ? out : nullptr;
             }
-            if (composite_accum) {
-                if (!composite_accum->is_destroyed() && in && in == final_out && !final_out->is_destroyed()) {
+            if (copy_back) {
+                if (!copy_back->is_destroyed() && in && in == final_out && !final_out->is_destroyed()) {
                     gfx::ScopedGpuStage gpu_pp(dev, gfx::Device::GpuStage::PostProcess);
-                    blit_quad_rect(final_out, composite_accum, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f, &cam_pr);
+                    blit_quad_rect(final_out, copy_back, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f,
+                                   copy_back == src ? nullptr : &cam_pr);
                 }
                 if (final_out && !final_out->is_destroyed()) release_temporary(final_out);
             } else if (!final_out) {

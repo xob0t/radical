@@ -1,0 +1,6 @@
+BEGIN camera-depth-stack default
+effect FF0000 00FF00 sourceTarget=1 destTarget=0
+last FF0000 00FF00
+effect 00FF00 00FF00 sourceTarget=1 destTarget=0
+last 00FF00 00FF00
+END
