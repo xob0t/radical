@@ -407,6 +407,7 @@ public:
     ~D3D11Device() override;
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
+    std::unique_ptr<Texture> create_cubemap(const TextureDesc& desc, const CubeReader& read) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
@@ -1034,6 +1035,42 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
         }
     }
     if (data) update_texture(t.get(), 0, data, pitch);
+    return t;
+}
+
+std::unique_ptr<Texture> D3D11Device::create_cubemap(const TextureDesc& desc, const CubeReader& read) {
+    if (desc.width <= 0 || desc.width != desc.height || desc.mips < 1 || desc.render_target ||
+        is_depth(desc.format) || !texture_supported(desc)) return nullptr;
+
+    auto t = std::make_unique<D3DTexture>();
+    t->owner = this;
+    t->desc = desc;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = UINT(desc.width);
+    td.MipLevels = UINT(desc.mips);
+    td.ArraySize = 6;
+    td.Format = dxgi_format(desc.format);
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
+    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t->tex))) return nullptr;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = td.Format;
+    view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    view.TextureCube.MipLevels = td.MipLevels;
+    if (FAILED(dev_->CreateShaderResourceView(t->tex, &view, &t->srv))) return nullptr;
+
+    std::vector<uint8_t> pixels;
+    for (int face = 0; face < 6; ++face) {
+        for (int mip = 0; mip < desc.mips; ++mip) {
+            const int side = std::max(1, desc.width >> mip);
+            if (!read(face, mip, pixels) || pixels.size() != image_size(desc.format, side, side)) return nullptr;
+            const UINT sub = D3D11CalcSubresource(mip, face, td.MipLevels);
+            ctx_->UpdateSubresource(t->tex, sub, nullptr, pixels.data(), UINT(row_pitch(desc.format, side)), 0);
+        }
+    }
     return t;
 }
 

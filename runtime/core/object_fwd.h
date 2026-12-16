@@ -49,6 +49,7 @@ enum class ClassID : int32_t {
     Mesh = 43,
     Shader = 48,
     RenderTexture = 84,
+    Cubemap = 89,
     SkinnedMeshRenderer = 137,
     SpriteRenderer = 212,
     Sprite = 213,

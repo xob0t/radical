@@ -3807,6 +3807,7 @@ bool is_unloadable_asset_class(const Object* o) {
     switch (o->class_id) {
         case ClassID::Texture:
         case ClassID::Texture2D:
+        case ClassID::Cubemap:
         case ClassID::RenderTexture:
         case ClassID::Sprite:
         case ClassID::Material:
@@ -4143,6 +4144,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             switch (o->class_id) {
                 case ClassID::Texture:
                 case ClassID::Texture2D:
+                case ClassID::Cubemap:
                 case ClassID::RenderTexture:
                     stats.textures++;
                     break;
@@ -4223,6 +4225,7 @@ uint32_t object_ref_category(const Object* o) {
             return kRefCamera | kRefComponent;
         case ClassID::Texture:
         case ClassID::Texture2D:
+        case ClassID::Cubemap:
         case ClassID::RenderTexture:
             return kRefTexture;
         case ClassID::Material:

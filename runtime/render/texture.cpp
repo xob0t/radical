@@ -1,4 +1,4 @@
-// Texture2D and RenderTexture: native objects, their device textures, loading from data.
+// Texture2D, Cubemap and RenderTexture: native objects, their device textures, loading from data.
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -993,6 +993,56 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
     return tex.get();
 }
 
+// --- Cubemap -----------------------------------------------------------------------------
+
+Cubemap::~Cubemap() {
+    begin_destroy();
+    if (!retired_) forget_texture(this);
+}
+
+void Cubemap::on_retire() {
+    bump_texture_state_generation();
+    forget_texture(this);
+    tex.reset();
+    source = {};
+}
+
+gfx::Texture* Cubemap::gpu() {
+    if (tex || !source || upload_failed_frame == player::state.frame_count) return tex.get();
+    auto* dev = device();
+    if (!dev || width > dev->max_texture_side()) return nullptr;
+
+    auto& db = assets::db();
+    ScopedObjectTable table(db, source.file);
+    serialize::unity::Cubemap t;
+    if (!db.load(db.find(source.file, source.path_id), t)) return nullptr;
+    gfx::TextureDesc d;
+    d.width = d.height = width;
+    d.mips = mip_count;
+    bool expand;
+    // Each face has its own complete mip chain, largest to smallest. Use serialized
+    // sizes for offsets even when decoding expands the pixels (e.g. RGB24).
+    const uint64_t face_bytes = fmt::mip_offset(t.texture_format, width, height, mip_count);
+    const bool streamed = !t.stream_data.empty();
+    const uint64_t available = streamed ? t.stream_data.size : uint64_t(t.image_data.size);
+    if (!fmt::mip_layout(t.texture_format, d.format, expand) || !face_bytes || face_bytes * 6 != available) {
+        RWARN("texture", "%s: unsupported or incomplete Cubemap (format %d)", name.c_str(), t.texture_format);
+        source = {};
+        return nullptr;
+    }
+    const fmt::DataReader read = [&](uint64_t off, void* dst, size_t len) {
+        return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
+                        : db.read_blob_range(source.file, t.image_data, off, dst, len);
+    };
+    tex = dev->create_cubemap(d, [&](int face, int mip, std::vector<uint8_t>& pixels) {
+        const int side = width >> mip;
+        const uint64_t offset = face * face_bytes + fmt::mip_offset(t.texture_format, width, height, mip);
+        return fmt::decode_mip_stream(t.texture_format, side, side, offset, read, pixels);
+    });
+    if (!tex) upload_failed_frame = player::state.frame_count;
+    return tex.get();
+}
+
 // --- RenderTexture -----------------------------------------------------------------------
 
 void RenderTexture::on_retire() {
@@ -1143,27 +1193,42 @@ gfx::Texture* RenderTexture::gpu() {
 
 namespace {
 
+void set_texture_header(Texture* tex, serialize::unity::Texture2D& t) {
+    tex->name = std::move(t.name);
+    tex->width = t.width;
+    tex->height = t.height;
+    tex->mip_count = std::max(1, t.mip_count);
+    tex->graphics_format = fmt::from_texture_format(t.texture_format, false);
+    tex->filter = t.filter_mode;
+    tex->aniso = t.aniso;
+    tex->mip_bias = t.mip_bias;
+    tex->wrap_u = t.wrap_u;
+    tex->wrap_v = t.wrap_v;
+}
+
 Object* load_texture2d(serialize::ObjectHandle h) {
     serialize::unity::Texture2D t;
     if (!assets::db().load(h, t)) return nullptr;
     auto* tex = new Texture2D();
     tex->source = serialize::ObjectRef::from(h);
     texture_subst::remember_bound_header(*tex, t);
-    tex->name = std::move(t.name);
-    tex->width = t.width;
-    tex->height = t.height;
-    tex->mip_count = std::max(1, t.mip_count);
+    set_texture_header(tex, t);
     tex->texture_format = t.texture_format;
-    tex->graphics_format = fmt::from_texture_format(t.texture_format, false);
     // A readable asset the port's substitution pack approved stays readable until its stored texels are actually used
     // (texture_subst::load clears it then); a refused substitution leaves it as the asset says, with its CPU copy.
     tex->readable = t.is_readable;
-    tex->filter = t.filter_mode;
-    tex->aniso = t.aniso;
-    tex->mip_bias = t.mip_bias;
-    tex->wrap_u = t.wrap_u;
-    tex->wrap_v = t.wrap_v;
     tex->managed_class = render_classes().texture2d;
+    return tex;
+}
+
+Object* load_cubemap(serialize::ObjectHandle h) {
+    serialize::unity::Cubemap t;
+    // Class 89 can store m_TextureDimension = 2. The six square images identify its faces.
+    if (!assets::db().load(h, t) || t.image_count != 6 || t.width <= 0 || t.width != t.height ||
+        t.mip_count < 1 || t.mip_count > mip_levels(t.width, t.height)) return nullptr;
+    auto* tex = new Cubemap();
+    tex->source = serialize::ObjectRef::from(h);
+    set_texture_header(tex, t);
     return tex;
 }
 
@@ -1202,6 +1267,7 @@ Object* load_render_texture(serialize::ObjectHandle h) {
 }
 
 const bool g_registered = (assets::register_factory(ClassID::Texture2D, load_texture2d),
+                           assets::register_factory(ClassID::Cubemap, load_cubemap),
                            assets::register_factory(ClassID::RenderTexture, load_render_texture), true);
 
 }  // namespace

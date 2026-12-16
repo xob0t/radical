@@ -295,6 +295,10 @@ public:
     virtual std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data = nullptr, size_t pitch = 0) = 0;
     virtual void update_texture(Texture* t, int mip, const void* data, size_t pitch = 0) = 0;
     virtual void generate_mips(Texture* t) = 0;
+    // Static cube. Read one tightly packed face mip at a time during creation, in
+    // +X, -X, +Y, -Y, +Z, -Z order. Unsupported devices leave the texture absent.
+    using CubeReader = std::function<bool(int face, int mip, std::vector<uint8_t>& pixels)>;
+    virtual std::unique_ptr<Texture> create_cubemap(const TextureDesc&, const CubeReader&) { return nullptr; }
     // A texture's whole mip chain as the device's memory holds it, made ahead of its upload (sceGxm: the swizzled
     // levels, laid out as create_texture lays them out), so the upload is a plain copy. A device whose layout is the
     // data's own, or that has no such layout for this description, has no function or returns null.
