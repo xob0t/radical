@@ -132,6 +132,11 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   expose mass, damping, constraints, solver iterations, collision detection mode, pose and
   linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first
   order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
+- The [continuous collision probe](../tests/conformance/probes/physics3d-ccd.md) checks fast
+  spheres against thin boxes. `ContinuousDynamic` sweeps against static, dynamic and kinematic
+  bodies, including discrete targets. `Continuous` sweeps against statics and bodies using
+  `ContinuousDynamic` or `ContinuousSpeculative`. Kinematics use speculative detection for
+  all non-discrete modes.
 - Kinematic actors follow Transform changes and accept `MovePosition` and `MoveRotation` targets
   for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
   motion types without a controller in the scene.

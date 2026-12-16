@@ -1,0 +1,1 @@
+A fast sphere crosses a thin box in one fixed step. Checks position and collision entry for serialized continuous and discrete modes against dynamic and kinematic bodies, including speculative targets. Requires RADICAL_PHYSICS3D.

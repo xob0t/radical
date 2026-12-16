@@ -89,11 +89,13 @@ PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterOb
         pair |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
                 PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS |
                 PxPairFlag::ePRE_SOLVER_VELOCITY;
-    // Continuous bodies sweep against statics. A continuous-dynamic body also sweeps
-    // against other bodies that opted into sweep-based CCD.
-    if ((a.word2 && PxGetFilterObjectType(attr_b) == PxFilterObjectType::eRIGID_STATIC) ||
-        (b.word2 && PxGetFilterObjectType(attr_a) == PxFilterObjectType::eRIGID_STATIC) ||
-        (a.word2 && b.word2 && (a.word2 == 2 || b.word2 == 2)))
+    // Unity's ContinuousDynamic sweeps even against a discrete Rigidbody. Continuous
+    // also sweeps against speculative bodies, including kinematic ones, and statics.
+    auto sweeps = [](unsigned mode, unsigned other, PxFilterObjectAttributes attr) {
+        return mode == 2 || (mode == 1 && (other == 3 ||
+                                           PxGetFilterObjectType(attr) == PxFilterObjectType::eRIGID_STATIC));
+    };
+    if (sweeps(a.word2, b.word2, attr_b) || sweeps(b.word2, a.word2, attr_a))
         pair |= PxPairFlag::eDETECT_CCD_CONTACT;
     return PxFilterFlag::eDEFAULT;
 }
@@ -448,8 +450,10 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
     if (d) actor.reset(physics.createRigidDynamic(transform));
     else actor.reset(physics.createRigidStatic(transform));
     if (!actor) return no_body;
-    const bool sweep = d && !d->kinematic && (d->collision_mode == 1 || d->collision_mode == 2);
-    const unsigned ccd = sweep ? d->collision_mode : 0;
+    // PhysX kinematics can only use speculative CCD. Keep that mode in the
+    // filter as well, so a sweep-enabled partner can opt into contact detection.
+    unsigned ccd = d ? d->collision_mode : 0;
+    if (d && d->kinematic && (ccd == 1 || ccd == 2)) ccd = 3;
     bool has_solid = false;
     for (size_t i = 0; i < count; ++i) {
         const auto& part = shapes[i];
@@ -464,8 +468,8 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         if (!has_solid) rb->setMass(d->mass);
         else if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d->mass)) return no_body;
         rb->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, d->kinematic);
-        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, sweep);
-        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, d->collision_mode == 3);
+        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, ccd == 1 || ccd == 2);
+        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, ccd == 3);
         rb->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, !d->use_gravity);
         rb->setLinearDamping(d->drag);
         rb->setAngularDamping(d->angular_drag);
