@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,13 +21,13 @@ namespace {
 using Blob = std::vector<uint8_t>;
 
 // One clockwise quad, with a clipped left edge on tile zero. Portals use Detour side numbers.
-Blob tile(int x, int z, unsigned portals, int area = 0, float height = 0) {
+Blob tile(int x, int z, unsigned portals, int area = 0, float height = 0, float rise = 0) {
     Blob b;
     auto u16 = [&](uint16_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); };
     auto u32 = [&](uint32_t v) { u16(uint16_t(v)); u16(uint16_t(v >> 16)); };
     auto f32 = [&](float v) { uint32_t bits; std::memcpy(&bits, &v, 4); u32(bits); };
-    auto point = [&](float a, float c) { f32(a); f32(height); f32(c); };
     const float left = x == 0 ? 1 : 2*x, right = 2*x + 2, bottom = 2*z, top = bottom + 2;
+    auto point = [&](float a, float c) { f32(a); f32(a == left ? height : height + rise); f32(c); };
     for (int v : {0x444e4156, 16, x, z, 0, 1, 4, 1, 0, 2, 1}) u32(v);
     point(left, bottom); point(right, top); f32(10);
     point(left, bottom); point(left, top); point(right, top); point(right, bottom);
@@ -36,7 +37,7 @@ Blob tile(int x, int z, unsigned portals, int area = 0, float height = 0) {
     u32(1u << area); u16(4 | area << 8); u16(0);
     u32(0); u32(0); u16(0); u16(2);
     for (int v : {0, 1, 2, 5, 0, 2, 3, 20}) u16(v);
-    for (int v : {0, 0, 0, 20, 0, 20}) u16(v);
+    for (int v : {0, 0, 0, 20, int(rise*10), 20}) u16(v);
     u32(0);
     return b;
 }
@@ -211,10 +212,143 @@ void queries() {
     deactivate(1);
 }
 
+constexpr Quaternion identity{0, 0, 0, 1};
+
+// Intersect each segment with the open footprint, allowing for float roundoff
+// at a corner. Checking corners alone would miss a shortcut through the hole.
+void avoids(const Path& p, CarveBox box, float radius) {
+    auto local = [&](Vector3 v) {
+        const auto q = box.rotation;
+        return rotate({-q.x, -q.y, -q.z, q.w}, {v.x-box.center.x, v.y-box.center.y, v.z-box.center.z});
+    };
+    for (size_t i = 1; i < p.corners.size(); ++i) {
+        auto a = local(p.corners[i-1]), b = local(p.corners[i]);
+        float lo = 0, hi = 1;
+        auto clip = [&](float x, float y, float size) {
+            size += radius - 1e-5f;
+            if (x == y) return std::abs(x) < size;
+            float u = (-size-x)/(y-x), v = (size-x)/(y-x);
+            lo = std::max(lo, std::min(u, v));
+            hi = std::min(hi, std::max(u, v));
+            return lo < hi;
+        };
+        CHECK(!(clip(a.x, b.x, box.half_extents.x) && clip(a.z, b.z, box.half_extents.z)));
+    }
+}
+
+void carving() {
+    auto b = floor_bake();
+    const Vector3 left{2.1f, 0, 1}, right{3.9f, 0, 1}, center{3, 0, 1};
+    const CarveBox box{center, {0.1f, 0.5f, 0.2f}, identity};
+    activate(1, decode(b));
+    Path path;
+    Hit hit;
+    CHECK(calculate_path(left, right, -1, path) && path.corners.size() == 2);
+    const auto before = revision();
+    set_carve_boxes({box});
+    set_carve_boxes({box});
+    CHECK(revision() == before + 1);
+    CHECK(!sample_position(center, 0.39f, -1, hit));
+    CHECK(sample_position(center, 0.41f, -1, hit) && std::abs(hit.distance-0.4f) < 1e-5f);
+    CHECK(hit.mask == INT32_MIN && !sample_position(center, 0.41f, 1, hit));
+    CHECK(calculate_path(left, right, INT32_MIN, path) && path.status == Status::Complete);
+    CHECK(path.corners.size() >= 4);
+    avoids(path, box, b.radius);
+    CHECK(calculate_path(left, center, -1, path) && path.status == Status::Complete);
+    CHECK(std::abs(std::abs(path.corners.back().x-3)-0.4f) < 1e-5f);  // snapped endpoint
+    set_carve_boxes({{center, {0.1f, 1, 1}, identity}});
+    CHECK(calculate_path(left, right, INT32_MIN, path) && path.status == Status::Partial);
+    CHECK(std::abs(path.corners.back().x-2.6f) < 1e-5f);
+
+    // A rotated box crosses the tile portal, leaving a passage on each side.
+    const CarveBox portal{{2, 0, 1}, {0.08f, 0.5f, 0.25f}, {0, 0.38268343f, 0, 0.92387953f}};
+    const Vector3 west{1.1f, 0, 1};
+    set_carve_boxes({portal});
+    CHECK(!sample_position({2, 0, 1}, 0.37f, -1, hit));
+    CHECK(calculate_path(west, right, -1, path) && path.status == Status::Complete);
+    avoids(path, portal, b.radius);
+    CHECK(calculate_path(right, west, -1, path) && path.status == Status::Complete);
+    avoids(path, portal, b.radius);
+
+    // Rotate the longer side across the seam and through both cardinal axes.
+    // The shape always leaves room above and below, including at grazing angles.
+    for (int step = 0; step <= 36; ++step) {
+        const float angle = step * 0.0436332313f;
+        auto rotated = portal;
+        rotated.rotation = {0, std::sin(angle), 0, std::cos(angle)};
+        set_carve_boxes({rotated});
+        CHECK(calculate_path(west, right, -1, path) && path.status == Status::Complete);
+        avoids(path, rotated, b.radius);
+    }
+
+    // Two overlapping cuts close the passage. Replacing them must start from
+    // the original bake, even when a tile has disappeared altogether.
+    CarveBox wall{{2, 0, 0.5f}, {0.1f, 1, 0.3f}, identity}, other = wall;
+    other.center.z = 1.5f;
+    set_carve_boxes({wall, other});
+    CHECK(calculate_path(west, right, -1, path) && path.status == Status::Partial);
+    CHECK(std::abs(path.corners.back().x-1.6f) < 1e-5f);
+    set_carve_boxes({{center, {0.7f, 1, 0.7f}, identity}});
+    CHECK(!calculate_path(west, center, -1, path) && path.status == Status::Invalid && path.corners.empty());
+    CHECK(!calculate_path(center, west, -1, path));
+    CHECK(sample_position(center, INFINITY, -1, hit) && hit.distance == 1);
+    CHECK(calculate_path(west, end, -1, path) && path.status == Status::Partial);
+    set_carve_boxes({{center, {10, 1, 10}, identity}});
+    CHECK(!sample_position(center, INFINITY, -1, hit));
+    CHECK(!calculate_path(west, end, -1, path));
+    const auto carved = revision();
+    set_carve_boxes({});
+    CHECK(revision() == carved + 1);
+    CHECK(calculate_path(west, right, -1, path) && path.status == Status::Complete && path.corners.size() == 2);
+    CHECK(sample_position(center, 0, -1, hit));
+    deactivate(1);
+}
+
+void carving_layers() {
+    auto b = floor_bake();
+    b.position = {10, 0, 5};
+    b.rotation = {0, 1, 0, 0};
+    const Vector3 center{7, 0, 4};
+    CarveBox box{{7, 2.2f, 4}, {0.5f, 0.3f, 0.1f}, identity};
+    set_carve_boxes({box});
+    activate(1, decode(b));
+    b.agent_type = 19;
+    b.position.y = 3;
+    activate(2, decode(b));
+    Hit hit;
+    CHECK(!sample_position(center, 0.39f, -1, hit, 0));
+    CHECK(sample_position({7, 3, 4}, 0, -1, hit, 19));
+    CHECK(!sample_position({7.6f, 0, 4}, 0.1f, -1, hit, 0));
+    CHECK(sample_position({7, 0, 4.6f}, 0, -1, hit, 0));
+    box.center.y = 2.5f;  // entirely between the lower agent's head and upper floor
+    set_carve_boxes({box});
+    CHECK(sample_position(center, 0, -1, hit, 0));
+    CHECK(sample_position({7, 3, 4}, 0, -1, hit, 19));
+    deactivate(1);
+    deactivate(2);
+
+    // On a slope y=x-2, this box blocks only the part below y=0.75.
+    b = floor_bake();
+    b.tiles = {tile(1, 0, 0, 0, 0, 2)};
+    activate(1, decode(b));
+    set_carve_boxes({{{3, 0.5f, 1}, {2, 0.25f, 2}, identity}});
+    CHECK(!sample_position({2.5f, 0.5f, 1}, 0.3f, -1, hit));
+    CHECK(sample_position({2.5f, 0.5f, 1}, 0.4f, -1, hit));
+    CHECK(hit.position.x == 2.75f && hit.position.y == 0.75f);
+    CHECK(sample_position({3.5f, 1.5f, 1}, 0.01f, -1, hit));
+    Path path;
+    CHECK(calculate_path({2.8f, 0.8f, 1.9f}, {3.8f, 1.8f, 0.1f}, -1, path));
+    CHECK(path.status == Status::Complete);
+    deactivate(1);
+    set_carve_boxes({});
+}
+
 }  // namespace
 
 int main() {
     malformed();
     queries();
+    carving();
+    carving_layers();
     return 0;
 }

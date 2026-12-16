@@ -33,8 +33,12 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
   CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
   [NavMeshAgent](../runtime/navigation/agent.h) follows path corners on upright surfaces at PreUpdate.AIUpdate
   and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Unity 2020 scripts can set
-  destinations, assign paths, warp and override velocity. No runtime bake, off-mesh links, crowd avoidance or
-  obstacle carving. The default PC build supports empty-world queries, NavMeshPath lifetime and serialized agent
+  destinations, assign paths, warp and override velocity. The [query backend](../runtime/navigation/carve.cpp)
+  accepts stationary world-space boxes through `set_carve_boxes`. It uses yaw relative to the surface, expands
+  each footprint by the baked radius and cuts where the baked agent's height overlaps the box. Changing the
+  list rebuilds affected surfaces from the original bake and invalidates agent paths. Clearing it restores
+  the original tiles. This is a native API. No obstacle component, runtime bake, off-mesh links or crowd
+  avoidance yet. The default PC build supports empty-world queries, NavMeshPath lifetime and serialized agent
   settings without fetching Detour.
 
 The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and tests. Player integration is pending.

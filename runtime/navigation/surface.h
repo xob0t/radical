@@ -23,12 +23,18 @@ struct Bake {
     Quaternion rotation{0, 0, 0, 1};
 };
 
-struct Surface {
+struct QueryMesh {
     dtNavMesh mesh;
     dtNavMeshQuery query;
+    int nodes = 0;
+};
+
+struct Surface : QueryMesh {
+    std::unique_ptr<QueryMesh> carved;
+    QueryMesh& active_mesh() { return carved ? *carved : *this; }
+
     int agent_type = 0;
     float height = 0, radius = 0;
-    int nodes = 0;
     float costs[32]{};
     Vector3 position{};
     Quaternion rotation{};
@@ -44,5 +50,6 @@ struct Surface {
 };
 
 std::unique_ptr<Surface> decode(const Bake& bake);
+std::unique_ptr<QueryMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes);
 
 }  // namespace radical::navigation
