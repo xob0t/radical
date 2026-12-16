@@ -207,3 +207,121 @@ RADICAL_ICALL("UnityEngine.Mesh::GetAllocArrayFromChannelImpl_Injected(System.In
     if (count > 0) std::memcpy(managed::array_data(arr), buf.data(), count * elem);
     return arr;
 }
+
+// Unity 2020 passes the managed Mesh as the receiver. Bounds still travels by reference
+// through an _Injected method, but without the explicit IntPtr in the registered name.
+
+RADICAL_ICALL("UnityEngine.Mesh::get_canAccess()", bool, mesh_can_access_direct, (Il2CppObject* self)) {
+    return mesh_can_access(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::MarkDynamicImpl()", void, mesh_mark_dynamic_direct, (Il2CppObject* self)) {
+    mesh_mark_dynamic(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::PrintErrorCantAccessChannel(UnityEngine.Rendering.VertexAttribute)",
+              void, mesh_print_error_channel_direct, (Il2CppObject* self, int32_t ch)) {
+    mesh_print_error_channel(managed::cached_ptr(self), ch);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::RecalculateNormalsImpl(UnityEngine.Rendering.MeshUpdateFlags)",
+              void, mesh_recalculate_normals_direct, (Il2CppObject* self, int32_t flags)) {
+    mesh_recalculate_normals(managed::cached_ptr(self), flags);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetArrayForChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array,System.Int32,System.Int32,System.Int32,UnityEngine.Rendering.MeshUpdateFlags)",
+              void, mesh_set_array_for_channel_direct,
+              (Il2CppObject* self, int32_t channel, int32_t format, int32_t dim, Il2CppArray* values,
+               int32_t array_size, int32_t start, int32_t count, int32_t flags)) {
+    mesh_set_array_for_channel(managed::cached_ptr(self), channel, format, dim, values, array_size, start, count, flags);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl(System.Int32,UnityEngine.MeshTopology,UnityEngine.Rendering.IndexFormat,System.Array,System.Int32,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_set_indices_direct,
+              (Il2CppObject* self, int32_t submesh, int32_t topology, int32_t index_format, Il2CppArray* indices,
+               int32_t start, int32_t count, bool calc_bounds, int32_t base_vertex)) {
+    mesh_set_indices(managed::cached_ptr(self), submesh, topology, index_format, indices, start, count, calc_bounds, base_vertex);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::ClearImpl(System.Boolean)", void, mesh_clear_direct,
+              (Il2CppObject* self, bool keep_layout)) {
+    mesh_clear(managed::cached_ptr(self), keep_layout);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::RecalculateBoundsImpl(UnityEngine.Rendering.MeshUpdateFlags)",
+              void, mesh_recalculate_bounds_direct, (Il2CppObject* self, int32_t flags)) {
+    mesh_recalculate_bounds(managed::cached_ptr(self), flags);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::UploadMeshDataImpl(System.Boolean)", void, mesh_upload_mesh_data_direct,
+              (Il2CppObject* self, bool mark_no_longer_readable)) {
+    mesh_upload_mesh_data(managed::cached_ptr(self), mark_no_longer_readable);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::MarkModified()", void, mesh_mark_modified_direct, (Il2CppObject* self)) {
+    mesh_mark_modified(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::get_isReadable()", bool, mesh_get_is_readable_direct, (Il2CppObject* self)) {
+    return mesh_get_is_readable(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::get_vertexCount()", int32_t, mesh_get_vertex_count_direct, (Il2CppObject* self)) {
+    return mesh_get_vertex_count(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::get_subMeshCount()", int32_t, mesh_get_submesh_count_direct, (Il2CppObject* self)) {
+    return mesh_get_submesh_count(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::set_subMeshCount(System.Int32)", void, mesh_set_submesh_count_direct,
+              (Il2CppObject* self, int32_t n)) {
+    mesh_set_submesh_count(managed::cached_ptr(self), n);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::get_bounds_Injected(UnityEngine.Bounds&)", void, mesh_get_bounds_direct,
+              (Il2CppObject* self, bindings::Bounds* ret)) {
+    mesh_get_bounds(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::set_bounds_Injected(UnityEngine.Bounds&)", void, mesh_set_bounds_direct,
+              (Il2CppObject* self, const bindings::Bounds* b)) {
+    mesh_set_bounds(managed::cached_ptr(self), b);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::HasVertexAttribute(UnityEngine.Rendering.VertexAttribute)",
+              bool, mesh_has_vertex_attribute_direct, (Il2CppObject* self, int32_t ch)) {
+    return mesh_has_vertex_attribute(managed::cached_ptr(self), ch);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeDimension(UnityEngine.Rendering.VertexAttribute)",
+              int32_t, mesh_get_attr_dim_direct, (Il2CppObject* self, int32_t ch)) {
+    return mesh_get_attr_dim(managed::cached_ptr(self), ch);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetVertexAttributeFormat(UnityEngine.Rendering.VertexAttribute)",
+              int32_t, mesh_get_attr_format_direct, (Il2CppObject* self, int32_t ch)) {
+    return mesh_get_attr_format(managed::cached_ptr(self), ch);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetIndexCountImpl(System.Int32)", uint32_t, mesh_get_index_count_direct,
+              (Il2CppObject* self, int32_t submesh)) {
+    return mesh_get_index_count(managed::cached_ptr(self), submesh, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetTopologyImpl(System.Int32)", int32_t, mesh_get_topology_direct,
+              (Il2CppObject* self, int32_t submesh)) {
+    return mesh_get_topology(managed::cached_ptr(self), submesh);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array)",
+              void, mesh_get_array_from_channel_direct,
+              (Il2CppObject* self, int32_t ch, int32_t fmt, int32_t dim, Il2CppArray* out_arr)) {
+    mesh_get_array_from_channel(managed::cached_ptr(self), ch, fmt, dim, out_arr);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetAllocArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32)",
+              Il2CppArray*, mesh_get_alloc_array_from_channel_direct,
+              (Il2CppObject* self, int32_t ch, int32_t fmt, int32_t dim)) {
+    return mesh_get_alloc_array_from_channel(managed::cached_ptr(self), ch, fmt, dim);
+}
