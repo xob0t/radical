@@ -28,6 +28,7 @@ nothing could run: no player or no Radical build of it.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -104,12 +105,23 @@ def pick(ids):
     return [r for r in all_runs if r["id"] in ids]
 
 
+# The small 2020 project shares the runner and editor helpers, but uses the
+# older managed API and a separate set of probes and recordings.
+LEGACY_VERSION = "2020.3.49f1"
+COMMON = UNITY_SRC / "Assets" / "Conformance"
+SHARED = ("Runner.cs", "Conf.cs", "ConformanceProbeAttribute.cs", "Probe.cs",
+          "Editor/ConformanceBuild.cs", "Editor/ConformanceBuildAttributes.cs")
+
+
 def sources_digest():
-    """The probes' Unity sources: every file under tests/conformance/unity, by path and bytes."""
+    """Hash the active project and any shared sources by path and bytes."""
     h = hashlib.sha256()
     for f in sorted(p for p in UNITY_SRC.rglob("*") if p.is_file()):
         h.update(f.relative_to(UNITY_SRC).as_posix().encode() + b"\0")
         h.update(f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    if UNITY_VERSION == LEGACY_VERSION:
+        for name in SHARED:
+            h.update(name.encode() + b"\0" + (COMMON / name).read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return h.hexdigest()
 
 
@@ -124,7 +136,8 @@ def sha256(path):
 # ---- locating things ------------------------------------------------------------------------------------------------
 
 def unity_editor(arg):
-    cands = [arg, os.environ.get("RADICAL_UNITY_EDITOR")]
+    editor_var = "RADICAL_UNITY_2020_EDITOR" if UNITY_VERSION == LEGACY_VERSION else "RADICAL_UNITY_EDITOR"
+    cands = [arg, os.environ.get(editor_var)]
     local = os.environ.get("LOCALAPPDATA")
     if local:
         cands.append(str(Path(local) / "Unity" / "Editors" / UNITY_VERSION / "Editor" / "Unity.exe"))
@@ -133,7 +146,7 @@ def unity_editor(arg):
     for c in cands:
         if c and Path(c).is_file():
             return Path(c)
-    fail(f"no Unity {UNITY_VERSION} editor: pass --unity or set RADICAL_UNITY_EDITOR")
+    fail(f"no Unity {UNITY_VERSION} editor: pass --unity or set {editor_var}")
 
 
 def cecil(arg):
@@ -153,18 +166,20 @@ def player_ok(p):
     stamp = p / STAMP
     if not (p / (PRODUCT + ".exe")).is_file() or not stamp.is_file():
         return False
-    return json.loads(stamp.read_text(encoding="utf-8")).get("sources") == sources_digest()
+    recorded = json.loads(stamp.read_text(encoding="utf-8"))
+    return recorded.get("sources") == sources_digest() and recorded.get("unity") == UNITY_VERSION
 
 
 def find_player(a, required=True):
     """The player built from the current probe sources."""
     cands = []
+    player_var = "RADICAL_CONFORMANCE_2020_PLAYER" if UNITY_VERSION == LEGACY_VERSION else "RADICAL_CONFORMANCE_PLAYER"
     if a.player:
         cands.append(Path(a.player))
-    elif os.environ.get("RADICAL_CONFORMANCE_PLAYER"):
-        cands.append(Path(os.environ["RADICAL_CONFORMANCE_PLAYER"]))
+    elif os.environ.get(player_var):
+        cands.append(Path(os.environ[player_var]))
     else:
-        cands += [a.work / "player", main_checkout() / "work" / "conformance" / "player"]
+        cands += [a.work / "player", main_checkout() / "work" / project_dir() / "player"]
     for c in cands:
         if player_ok(c):
             return c.resolve()
@@ -238,6 +253,9 @@ def cmd_player(a):
     editor = unity_editor(a.unity)
     proj = a.work / "unity-project"
     sync_tree(UNITY_SRC / "Assets" / "Conformance", proj / "Assets" / "Conformance")
+    if UNITY_VERSION == LEGACY_VERSION:
+        for name in SHARED:
+            write_if_changed(proj / "Assets" / "Shared" / name, (COMMON / name).read_text(encoding="utf-8"))
     write_if_changed(proj / "Packages" / "manifest.json", json.dumps(MANIFEST, indent=2) + "\n")
     write_if_changed(proj / "ProjectSettings" / "ProjectVersion.txt", f"m_EditorVersion: {UNITY_VERSION}\n")
     out = a.work / "player.new"
@@ -247,7 +265,8 @@ def cmd_player(a):
     logs.mkdir(parents=True, exist_ok=True)
     log = logs / "editor-build.log"
     cmd = [str(editor), "-batchmode", "-nographics", "-quit", "-projectPath", str(proj), "-buildTarget", "win64",
-           "-job-worker-count", "4", "-executeMethod", "RadicalConformance.ConformanceBuild.Player",
+           "-job-worker-count", "2" if UNITY_VERSION == LEGACY_VERSION else "4",
+           "-executeMethod", "RadicalConformance.ConformanceBuild.Player",
            "-confOut", str(out), "-logFile", str(log)]
     print(f"player: Unity {UNITY_VERSION} builds {proj} (log {log})")
     t = time.time()
@@ -388,7 +407,7 @@ def cmd_build(a):
         print(f"build {v}: tools/recovered/build.py (log {build_dir(a, v) / 'build.log'}) ...", flush=True)
         t = time.time()
         env = dict(os.environ)
-        env.setdefault("RADICAL_BUILD_JOBS", "8")
+        env.setdefault("RADICAL_BUILD_JOBS", "2" if UNITY_VERSION == LEGACY_VERSION else "8")
         log = build_dir(a, v) / "build.log"
         with log.open("wb") as out:
             rc = subprocess.run(cmd, env=env, stdout=out, stderr=subprocess.STDOUT,
@@ -452,6 +471,35 @@ def same_line(gl, rl, ulps):
         except ValueError:
             return False
     return True
+
+
+def trajectory_summary(golden, got):
+    """Summarize p: vectors only when both runs recorded the same ticks. Never alters the verdict."""
+    first, peak = {}, {}
+    reference, candidate = golden.splitlines(), got.splitlines()
+    if len(reference) != len(candidate):
+        return []
+    for left, right in zip(reference, candidate):
+        if not left.startswith("frame tick="):
+            continue
+        if not right.startswith("frame tick="):
+            return []
+        a, b = (dict(word.split("=", 1) for word in row.split()[1:] if "=" in word) for row in (left, right))
+        tick = a["tick"]
+        if tick != b["tick"]:
+            return []
+        for key, v in a.items():
+            if v == b.get(key) or not v.startswith("p:"):
+                continue
+            pair = (v.split(","), b.get(key, "").split(","))
+            if len(pair[0]) != len(pair[1]) or not all(re.fullmatch(r"p:-?\d+", x) for vec in pair for x in vec):
+                return []
+            delta = math.sqrt(sum((int(x[2:]) - int(y[2:])) ** 2 for x, y in zip(*pair))) / 10000
+            first.setdefault(key, tick)
+            if key not in peak or delta > peak[key][0]:
+                peak[key] = delta, tick
+    return [f"    {k} first differs at tick {first[k]}, maximum error {d:.6f} at tick {t}"
+            for k, (d, t) in peak.items()]
 
 
 def differences(golden, got, ulps=0, limit=12):
@@ -529,7 +577,9 @@ def cmd_test(a):
             print("\n".join(bad[:12]))
             results["fail"].append(rid)
             continue
-        n, lines = differences(golden, got, r.get("ulps", 0))
+        n, lines = differences(golden, got, r.get("ulps", 0), limit=1 if "frame tick=" in golden else 12)
+        if n and "frame tick=" in golden:
+            lines.extend(trajectory_summary(golden, got))
         if "xfail" in r:
             if n:
                 print(f"  {rid}: xfail ({n} lines differ): {r['xfail']}")
@@ -675,18 +725,39 @@ def cmd_list(a):
         print(f"{r['id']:<18} probe={r['probe']} fps={r['fps']}{extra}")
 
 
+def project_dir():
+    return "conformance-2020" if UNITY_VERSION == LEGACY_VERSION else "conformance"
+
+
+def use_2020():
+    global UNITY_SRC, UNITY_VERSION, CASES, PROBE_DOCS, GOLDENS, MANIFEST, PACK_ASSEMBLIES
+    UNITY_VERSION = LEGACY_VERSION
+    suite = SUITE / "2020"
+    UNITY_SRC = suite / "unity"
+    CASES, PROBE_DOCS, GOLDENS = suite / "cases", suite / "probes", suite / "goldens"
+    MANIFEST = {"dependencies": {k: v for k, v in MANIFEST["dependencies"].items() if k != "com.unity.timeline"}}
+    PACK_ASSEMBLIES = ["Assembly-CSharp"]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["player", "goldens", "build", "test", "list", "check", "docs"])
     ap.add_argument("ids", nargs="*", help="goldens/test: only these runs (tests/conformance/cases/<id>.json)")
-    ap.add_argument("--work", type=Path, default=ROOT / "work" / "conformance")
+    ap.add_argument("--unity-2020", action="store_true", help="use the separate Unity 2020.3 PC project")
+    ap.add_argument("--work", type=Path)
     ap.add_argument("--player", help="the conformance player folder")
-    ap.add_argument("--unity", help=f"Unity {UNITY_VERSION}'s Unity.exe (player)")
+    ap.add_argument("--unity", help="Unity.exe for the selected project (player)")
     ap.add_argument("--cecil", help="Mono.Cecil.dll (build)")
-    ap.add_argument("--variant", choices=["default", "mono", "all"], default="all", help="build: which Radical build")
+    ap.add_argument("--variant", choices=["default", "mono", "all"], help="build: which Radical build")
     ap.add_argument("--radical-exe", help="test: radical.exe (default: build/radical.exe)")
     ap.add_argument("--schemas", help="test: the type-tree schemas folder")
     a = ap.parse_args(argv)
+    if a.unity_2020:
+        use_2020()
+    if a.variant is None:
+        a.variant = "mono" if a.unity_2020 else "all"
+    if a.work is None:
+        a.work = ROOT / "work" / project_dir()
     a.work = a.work.resolve()
     {"player": cmd_player, "goldens": cmd_goldens, "build": cmd_build, "test": cmd_test, "list": cmd_list,
      "check": cmd_check, "docs": cmd_docs}[a.command](a)

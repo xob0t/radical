@@ -59,9 +59,14 @@ namespace RadicalConformance
         {
             PlayerSettings.productName = ProductName;
             PlayerSettings.companyName = "Radical";
+#if UNITY_2020_3
+            PlayerSettings.SetScriptingBackend(BuildTargetGroup.Standalone, ScriptingImplementation.Mono2x);
+            PlayerSettings.SetApiCompatibilityLevel(BuildTargetGroup.Standalone, ApiCompatibilityLevel.NET_4_6);
+#else
             PlayerSettings.SetScriptingBackend(UnityEditor.Build.NamedBuildTarget.Standalone, ScriptingImplementation.Mono2x);
             PlayerSettings.SetApiCompatibilityLevel(UnityEditor.Build.NamedBuildTarget.Standalone,
                 ApiCompatibilityLevel.NET_Unity_4_8);
+#endif
             PlayerSettings.SplashScreen.show = false;
             PlayerSettings.runInBackground = true;
             PlayerSettings.fullScreenMode = FullScreenMode.Windowed;

@@ -935,6 +935,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     # The suite's case files, probe docs, declared probes and goldens agree; needs nothing built.
     add_test(NAME conformance_cases COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
              check)
+    add_test(NAME conformance_2020_cases COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
+             check --unity-2020)
   endif()
   # No test or helper shows a window: every PC executable except the engine (radical) sets RADICAL_WINDOW=hidden
   # before main, overriding the caller's environment, and ctest passes it too.

@@ -66,3 +66,21 @@ class ProbeOutcome(unittest.TestCase):
         for xfail in (False, True):
             self.assertEqual(self.outcome("ok\nEND\n", xfail=xfail)[0], int(xfail))
             self.assertEqual(self.outcome("other\nEND\n", xfail=xfail)[0], int(not xfail))
+
+
+class Trajectories(unittest.TestCase):
+    def test_first_mismatch_and_peak_for_each_vector(self):
+        reference = "frame tick=0 v=p:0,p:0 x=p:0\nframe tick=1 v=p:0,p:0 x=p:0\n"
+        got = "frame tick=0 v=p:-1,p:0 x=p:0\nframe tick=1 v=p:3,p:4 x=p:2\n"
+        self.assertEqual(conf.trajectory_summary(reference, got), [
+            "    v first differs at tick 0, maximum error 0.000500 at tick 1",
+            "    x first differs at tick 1, maximum error 0.000200 at tick 1"])
+        self.assertEqual(conf.differences(reference, got)[0], 2)
+        self.assertEqual(conf.trajectory_summary(reference, reference), [])
+
+    def test_bad_or_unaligned_traces_never_get_distance_scores(self):
+        reference = "frame tick=1 x=p:1,p:2\n"
+        for got in ("", "frame tick=2 x=p:1,p:2", "frame tick=1 x=p:3", "frame tick=1 x=p:?,p:1"):
+            with self.subTest(got=got):
+                self.assertEqual(conf.trajectory_summary(reference, got), [])
+                self.assertEqual(conf.differences(reference, got)[0], 1)
