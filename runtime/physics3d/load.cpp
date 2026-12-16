@@ -5,6 +5,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
@@ -21,6 +22,46 @@ struct ColliderData {
     bool is_trigger = false;
     Shape shape;
 };
+struct MeshColliderData {
+    u::PPtr game_object, mesh;
+    bool enabled = true;
+    bool is_trigger = false;
+    bool convex = false;
+};
+const ser::Field kMeshFields[] = {
+    RADICAL_SER_STRUCT_OPT(MeshColliderData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(MeshColliderData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_FIELD_OPT(MeshColliderData, "m_IsTrigger", Bool, is_trigger),
+    RADICAL_SER_FIELD_OPT(MeshColliderData, "m_Convex", Bool, convex),
+    RADICAL_SER_STRUCT_OPT(MeshColliderData, "m_Mesh", mesh, &u::PPtr::kFields),
+};
+const ser::FieldTable kMeshTable{"MeshCollider", kMeshFields, std::size(kMeshFields)};
+
+Object* load_mesh_collider(ser::ObjectHandle h) {
+    MeshColliderData d;
+    if (!assets::db().load_into(h, kMeshTable, &d)) return nullptr;
+    auto* c = new MeshCollider();
+    c->managed_class = assets::engine_class(int32_t(c->class_id));
+    c->enabled = d.enabled;
+    c->is_trigger = d.is_trigger;
+    c->convex = d.convex;
+    assets::adopt(h, c);
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    if (auto* mesh = fast_object_cast<render::Mesh>(assets::load(h.file, d.mesh))) c->mesh_id = mesh->instance_id;
+    return c;
+}
+
+Component* clone_mesh_collider(const Component* src) {
+    auto* s = fast_object_cast<MeshCollider>(src);
+    if (!s) return nullptr;
+    auto* c = new MeshCollider();
+    c->enabled = s->enabled;
+    c->is_trigger = s->is_trigger;
+    c->convex = s->convex;
+    c->mesh_id = s->mesh_id;
+    return c;
+}
+
 using SphereData = ColliderData<SphereShape>;
 const ser::Field kSphereFields[] = {
     RADICAL_SER_STRUCT_OPT(SphereData, "m_GameObject", game_object, &u::PPtr::kFields),
@@ -110,6 +151,9 @@ Component* clone_controller(const Component* src) {
 }
 
 const bool g_registered = [] {
+    assets::register_factory(ClassID::MeshCollider, load_mesh_collider);
+    player::register_component_maker("UnityEngine.MeshCollider", []() -> Component* { return new MeshCollider(); },
+                                     clone_mesh_collider);
     assets::register_factory(ClassID::SphereCollider, load_collider<SphereCollider, kSphereTable>);
     player::register_component_maker("UnityEngine.SphereCollider", []() -> Component* { return new SphereCollider(); },
                                      clone_collider<SphereCollider>);

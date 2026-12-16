@@ -53,6 +53,12 @@ on methods named `_Injected`. The components support scene and prefab loading,
   back through the Transform in world space. The caller supplies gravity in the displacement.
   `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
   height scales along Y, and radius scales by the larger absolute X or Z scale.
+- A static, nonconvex `MeshCollider` cooks the triangle submeshes of its shared mesh, including
+  base vertex offsets. The full transform preserves mirrored faces and parent scale. The actor is
+  reused until the transform, mesh revision or filtering changes. The player needs CPU geometry,
+  even if script access is disabled. Convex hulls, mesh triggers, meshes attached to a Rigidbody
+  and per-collider cooking options are unsupported. The [Unity probe](../tests/conformance/probes/physics3d-mesh.md)
+  checks surface hits and gaps, shared meshes, clones and removal.
 - `SphereCollider` transforms its local centre with the full signed Transform. Its world radius
   uses the largest absolute axis of the lossy scale. Bounds, closest points, simulation and
   queries all use that radius.
@@ -62,12 +68,12 @@ on methods named `_Injected`. The components support scene and prefab loading,
   follows the full Transform, including signed scale. Bounds and closest points use the same geometry.
 - `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
   and each move also synchronize, including changes to parents, dimensions, layers and the
-  collision matrix. This scans live boxes, spheres, capsules, controllers and bodies on each sync. Moving a body
+  collision matrix. This scans live meshes, boxes, spheres, capsules, controllers and bodies on each sync. Moving a body
   updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
+  against synchronized static triangle meshes, boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
   solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
   The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
@@ -132,7 +138,7 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   requests. Sleep clears velocity and pending forces. A nonzero force or torque wakes the body.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, other joints,
   and manual inertia tensors are outside this implementation. The player
-  also lacks mesh colliders, shear, `SimpleMove` and the `autoSyncTransforms` switch.
+  also lacks shear for primitive colliders, `SimpleMove` and the `autoSyncTransforms` switch.
 
 ### Solid collisions
 

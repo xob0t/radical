@@ -8,6 +8,16 @@
 
 namespace radical::physics3d {
 
+class MeshCollider final : public Behaviour {
+public:
+    MeshCollider() : Behaviour(ClassID::MeshCollider, DeferRegister{}) { register_object(); }
+    ~MeshCollider() override { begin_destroy(); }
+
+    int32_t mesh_id = 0;
+    bool convex = false;
+    bool is_trigger = false;
+};
+
 struct SphereShape {
     Vector3 center{};
     float radius = 0.5f;
@@ -88,6 +98,7 @@ void shutdown();
 }  // namespace radical::physics3d
 
 namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics3d::MeshCollider, ClassID::MeshCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::SphereCollider, ClassID::SphereCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CapsuleCollider, ClassID::CapsuleCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CharacterController, ClassID::CharacterController);

@@ -3646,6 +3646,11 @@ void for_each_native_ref(Object* o, F&& f) {
             by_id(pr->mesh_id);
             break;
         }
+#ifdef RADICAL_PHYSICS3D
+        case ClassID::MeshCollider:
+            by_id(static_cast<physics3d::MeshCollider*>(o)->mesh_id);
+            break;
+#endif
         case ClassID::MeshFilter: {
             auto* mf = static_cast<render::MeshFilter*>(o);
             f(mf->shared_mesh);
@@ -4260,6 +4265,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
             return mask | kRefMaterial | kRefTexture | kRefMesh | kRefTransform;
         case ClassID::ParticleSystemRenderer:
             return mask | kRefMaterial | kRefTexture | kRefMesh;
+        case ClassID::MeshCollider:
         case ClassID::MeshFilter:
             return mask | kRefMesh;
         case ClassID::ParticleSystem:

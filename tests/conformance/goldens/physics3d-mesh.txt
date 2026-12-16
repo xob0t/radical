@@ -1,0 +1,12 @@
+BEGIN physics3d-mesh default
+asset 3 convex 0
+floor 1 p:30000 p:10000
+gap miss
+excluded miss
+shared 1
+mirrored 1 p:40000 p:10000
+disabled miss
+removed miss
+restored 1 p:40000 p:10000
+destroyed miss
+END
