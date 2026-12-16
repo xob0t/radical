@@ -1,0 +1,7 @@
+BEGIN scene-clock additive
+Awake clock=original paused=0
+OnEnable clock=original paused=0
+sceneLoaded clock=original paused=0
+Start clock=original paused=0
+Update clock=original paused=0
+END
