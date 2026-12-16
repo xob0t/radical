@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -33,6 +34,7 @@ struct Body {
     unsigned layer = 0;  // 0..31
     uint32_t collision_mask = ~0u;  // both bodies must accept the other's layer
     uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
+    bool trigger = false;
 };
 
 // Local shapes on one actor. An empty list is valid for a moving body without a collider.
@@ -42,6 +44,7 @@ struct Attachment {
     unsigned layer = 0;
     uint32_t collision_mask = ~0u;
     uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
+    bool trigger = false;
 };
 
 struct Dynamics {
@@ -55,6 +58,13 @@ struct Dynamics {
 
 struct Velocity {
     Vector3 linear{}, angular{};
+};
+
+enum class ForceMode : int32_t { Force = 0, Impulse = 1, VelocityChange = 2, Acceleration = 5 };
+
+struct Forces {
+    Velocity acceleration, velocity_change;
+    bool pending = false;
 };
 
 enum class JointId : uint32_t {};
@@ -84,6 +94,30 @@ struct Hit {
     uint32_t collider = 0;
 };
 
+// Keep solid and trigger layers separate so an ignored trigger never hides a solid farther along a cast.
+struct QueryMask {
+    uint32_t solids, triggers;
+    QueryMask(uint32_t layers = ~0u) : solids(layers), triggers(layers) {}
+    QueryMask(uint32_t solids, uint32_t triggers) : solids(solids), triggers(triggers) {}
+};
+
+using TriggerPair = std::pair<uint32_t, uint32_t>;  // ordered collider identifiers
+
+struct Contact {
+    Vector3 point, normal;  // world space, from the second collider towards the first
+    float separation;
+};
+
+// One PhysX shape pair. No reports while both actors sleep. Removed actors
+// never appear in a report, so callers can distinguish rebuilds from sleep by ID.
+struct ContactReport {
+    uint32_t first, second;
+    BodyId actor_a, actor_b;
+    bool lost;
+    Vector3 relative_velocity, impulse;  // second minus first, and impulse on first
+    std::vector<Contact> contacts;
+};
+
 enum class InitialOverlap { Include, Exclude };
 
 enum class ControllerId : uint32_t {};  // scene-local, distinct from body IDs
@@ -98,6 +132,7 @@ struct CapsuleController {
     float slope_limit_degrees = 45;
     unsigned layer = 0;
     uint32_t collision_mask = ~0u;
+    uint32_t collider = 0;
 };
 
 struct ControllerMove {
@@ -123,9 +158,17 @@ public:
     bool set_angular_velocity(BodyId id, Vector3 velocity);  // dynamic, radians/s
     std::optional<Pose> pose(BodyId id) const;
     bool set_velocity(BodyId id, Vector3 velocity);  // dynamic, m/s
+    // Resolve mass and inertia at the call site. Submit both accumulators once before simulation.
+    bool accumulate(BodyId id, Forces& forces, ForceMode mode, Vector3 force, Vector3 torque,
+                    const Vector3* position = nullptr) const;
+    void apply(BodyId id, const Forces& forces);
+    bool sleeping(BodyId id) const;
+    void set_sleeping(BodyId id, bool sleep);
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
     bool step(float seconds);  // one synchronous step, including fetchResults
+    std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
+    bool has_body(BodyId id) const;
 
     // Rest rotation maps the owner's local axes to the connected body's space.
     // Removing either actor also releases its joints.
@@ -139,22 +182,25 @@ public:
     std::optional<ControllerMove> move_controller(ControllerId id, Vector3 displacement, float seconds,
                                                   float min_distance = 0.0001f);
 
+    // Discrete overlaps after a step, one per pair. Participants need unique collider identifiers.
+    std::vector<TriggerPair> trigger_pairs() const;
+
     // Query masks select layers independently of simulation filtering. Directions are normalized
     // internally. By default, hits include initial overlaps (distance zero, point unspecified).
-    std::optional<Hit> raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask = ~0u,
+    std::optional<Hit> raycast(Vector3 origin, Vector3 direction, float distance, QueryMask mask = {},
                                InitialOverlap initial = InitialOverlap::Include) const;
     std::optional<Hit> sweep(const Shape& shape, Pose start, Vector3 direction, float distance,
-                             uint32_t mask = ~0u, InitialOverlap initial = InitialOverlap::Include) const;
-    std::vector<BodyId> overlap(const Shape& shape, Pose pose, uint32_t mask = ~0u) const;
+                             QueryMask mask = {}, InitialOverlap initial = InitialOverlap::Include) const;
+    std::vector<BodyId> overlap(const Shape& shape, Pose pose, QueryMask mask = {}) const;
 
     // Visit every matching shape in unspecified order. Return false to stop.
     // The visitor runs inside the query and must not mutate the scene.
     using Visitor = bool (*)(void*, const Hit&);
-    void raycast_all(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+    void raycast_all(Vector3 origin, Vector3 direction, float distance, QueryMask mask,
                      InitialOverlap initial, Visitor visit, void* context) const;
-    void sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+    void sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
                    InitialOverlap initial, Visitor visit, void* context) const;
-    void overlap_all(const Shape& shape, Pose pose, uint32_t mask, Visitor visit, void* context) const;
+    void overlap_all(const Shape& shape, Pose pose, QueryMask mask, Visitor visit, void* context) const;
 
 private:
     BodyId add_actor(Pose pose, const Dynamics* dynamics, const Attachment* shapes, size_t count);

@@ -16,6 +16,15 @@ namespace RadicalConformance
                 target.Create();
                 var camera = GetComponent<Camera>();
                 Conf.Line("path " + (int)camera.renderingPath);
+                var mesh = GetComponentInChildren<MeshRenderer>();
+                mesh.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly;
+                mesh.receiveShadows = false;
+                if (mesh.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly || mesh.receiveShadows)
+                    Conf.Line("shadow flags did not round-trip");
+                mesh.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+                mesh.receiveShadows = true;
+                if (mesh.shadowCastingMode != UnityEngine.Rendering.ShadowCastingMode.On || !mesh.receiveShadows)
+                    Conf.Line("shadow flags did not reset");
                 camera.targetTexture = target;
                 return;
             }

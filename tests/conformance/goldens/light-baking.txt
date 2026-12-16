@@ -1,0 +1,7 @@
+BEGIN light-baking default
+enabled True baked False type 4 mode 2 probe -1 mask -1
+enabled True baked True type 2 mode 2 probe -1 mask -1
+enabled True baked True type 2 mode 2 probe -1 mask -1
+enabled True baked True type 1 mode 2 probe 3 mask 2
+enabled True baked True type 2 mode 2 probe -1 mask -1
+END

@@ -290,6 +290,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 90: return {"UnityEngine", "Avatar"};
         case 91: return {"UnityEngine", "RuntimeAnimatorController"};
         case 95: return {"UnityEngine", "Animator"};
+        case 111: return {"UnityEngine", "Animation"};
         case 96: return {"UnityEngine", "TrailRenderer"};
         case 104: return {"UnityEngine", "RenderSettings"};
         case 108: return {"UnityEngine", "Light"};
@@ -300,11 +301,13 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 128: return {"UnityEngine", "Font"};
         case 137: return {"UnityEngine", "SkinnedMeshRenderer"};
 #ifdef RADICAL_PHYSICS3D
+        case 135: return {"UnityEngine", "SphereCollider"};
         case 136: return {"UnityEngine", "CapsuleCollider"};
         case 143: return {"UnityEngine", "CharacterController"};
         case 144: return {"UnityEngine", "CharacterJoint"};
 #endif
         case 157: return {"UnityEngine", "LightmapSettings"};
+        case 195: return {"UnityEngine.AI", "NavMeshAgent"};
         case 198: return {"UnityEngine", "ParticleSystem"};
         case 199: return {"UnityEngine", "ParticleSystemRenderer"};
         case 210: return {"UnityEngine.Rendering", "SortingGroup"};

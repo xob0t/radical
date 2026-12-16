@@ -334,6 +334,10 @@ include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen an
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
+if(NOT VITA)
+  option(RADICAL_NAVMESH "Read and query baked Unity NavMesh tiles with Detour" OFF)
+  include(runtime/navigation/navigation.cmake)
+endif()
 option(RADICAL_PHYSICS3D "Build the PhysX backend and enable PC CharacterController support" OFF)
 if(RADICAL_PHYSICS3D)
   add_subdirectory(runtime/physics3d EXCLUDE_FROM_ALL)
@@ -673,6 +677,11 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
   # Forward lighting: falloff, spherical harmonics, spot matrix, and pixel/vertex/SH light assignment.
   radical_add_test(lighting SOURCES tests/render/lighting_test.cpp RUNTIME)
+  if(WIN32)
+    radical_add_test(legacy_prepass SOURCES tests/render/legacy_prepass_test.cpp RUNTIME BUILD_DIR GPU)
+    set_tests_properties(legacy_prepass PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  radical_add_test(lightmap SOURCES tests/render/lightmap_test.cpp RUNTIME BUILD_DIR)
   # Light grid cell clamping, 4-wide NEON chunking parity, GridTexture pool, and CullCache reuse in object_lights().
   radical_add_test(light_grid SOURCES tests/render/light_grid_test.cpp RUNTIME)
   # SpriteRenderer dynamic batching: texture/mask batch breaks and single-axis flip winding swap.
@@ -831,11 +840,17 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     runtime/gfx/caps.cpp)
   # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
+  if(RADICAL_NAVMESH AND NOT VITA)
+    radical_add_test(navmesh SOURCES tests/navigation/navmesh_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(navmesh_agent SOURCES tests/navigation/agent_test.cpp RUNTIME BUILD_DIR)
+  endif()
   if(RADICAL_PHYSICS3D)
     radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d)
     radical_add_test(physics3d_player SOURCES tests/physics3d/player_test.cpp RUNTIME BUILD_DIR)
     radical_add_test(physics3d_queries SOURCES tests/physics3d/queries_test.cpp RUNTIME BUILD_DIR)
     radical_add_test(physics3d_rigidbody SOURCES tests/physics3d/rigidbody_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(physics3d_triggers SOURCES tests/physics3d/triggers_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(physics3d_collisions SOURCES tests/physics3d/collisions_test.cpp RUNTIME BUILD_DIR)
   endif()
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(physics2d_fast_dispatch SOURCES tests/physics2d/physics2d_fast_dispatch_test.cpp RUNTIME BUILD_DIR)
@@ -890,6 +905,11 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     add_test(NAME unity_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
              test --radical-exe $<TARGET_FILE:radical>)
     set_tests_properties(unity_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 1800)
+    if(RADICAL_PHYSICS3D)
+      add_test(NAME physics3d_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
+               test physics3d-trigger physics3d-sphere physics3d-collision physics3d-controller --radical-exe $<TARGET_FILE:radical>)
+      set_tests_properties(physics3d_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 300)
+    endif()
     # The suite's case files, probe docs, declared probes and goldens agree; needs nothing built.
     add_test(NAME conformance_cases COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
              check)

@@ -1,0 +1,238 @@
+#include <cstring>
+
+#include "navigation/agent.h"
+#include "navigation/surface.h"
+#include "player/player.h"
+#include "scripting/managed.h"
+#include "test_assert.h"
+
+using namespace radical;
+using namespace radical::navigation;
+using namespace radical::test;
+
+namespace {
+
+// A single sloping quad, rising one unit per four along +Z. Exercise the same tile reader as a scene load.
+std::shared_ptr<Surface> ramp() {
+    Bake bake;
+    bake.radius = 0.5f;
+    bake.height = 2;
+    bake.climb = 0.3f;
+    bake.tile_size = 8;
+    bake.cell_size = 1;
+    auto& bytes = bake.tiles.emplace_back();
+    auto append = [&](auto value) {
+        auto* p = reinterpret_cast<const uint8_t*>(&value);
+        bytes.insert(bytes.end(), p, p + sizeof(value));
+    };
+    for (int i : {DT_NAVMESH_MAGIC, 16, 0, 0, 0, 1, 4, 1, 0, 2, 0}) append(i);
+    for (int i : {0, 0, 0, 8, 2, 8, 1}) append(float(i));
+    for (int i : {0, 0, 0, 0, 2, 8, 8, 2, 8, 8, 0, 0}) append(float(i));
+    for (int i : {0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0}) append(uint16_t(i));
+    for (int i : {1, 4, 0, 0}) append(i);
+    for (int i : {0, 2, 0, 1, 2, 5, 0, 2, 3, 20}) append(uint16_t(i));
+    return decode(bake);
+}
+
+struct Actor {
+    Transform transform;
+    Agent a;
+    GameObject go;
+    // Before managed initialization the m_CachedPtr offset is zero.
+    intptr_t ptr = intptr_t(&a);
+    Il2CppObject* self = reinterpret_cast<Il2CppObject*>(&ptr);
+
+    Actor() {
+        go.add_component(&transform);
+        go.add_component(&a);
+        transform.set_position({1, 1, 4});
+    }
+};
+
+void direct_calls() {
+    Actor actor;
+    auto* self = actor.self;
+    auto on_mesh = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AI.NavMeshAgent::get_isOnNavMesh()");
+    auto pending = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AI.NavMeshAgent::get_pathPending()");
+    auto warp = test_icall<bool (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.AI.NavMeshAgent::Warp_Injected(UnityEngine.Vector3&)");
+    auto set_speed = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.AI.NavMeshAgent::set_speed(System.Single)");
+    auto set_rotation = test_icall<void (*)(Il2CppObject*, bool)>(
+        "UnityEngine.AI.NavMeshAgent::set_updateRotation(System.Boolean)");
+    auto set_velocity = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.AI.NavMeshAgent::set_velocity_Injected(UnityEngine.Vector3&)");
+    auto get_velocity = test_icall<void (*)(Il2CppObject*, Vector3*)>(
+        "UnityEngine.AI.NavMeshAgent::get_velocity_Injected(UnityEngine.Vector3&)");
+    auto destination = test_icall<bool (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.AI.NavMeshAgent::SetDestination_Injected(UnityEngine.Vector3&)");
+    if (g_failures) return;
+    check(on_mesh(self), "active agent placed on ramp");
+    const Vector3 start{2, 1, 4}, far{30, 0, 4}, goal{7, 1, 4};
+    check(warp(self, &start) && !warp(self, &far), "Warp accepts near and rejects distant positions");
+    expect_near(actor.transform.position().x, 2, 1e-5, "failed Warp kept the old position");
+    set_speed(self, 2);
+    set_rotation(self, false);
+    check(destination(self, &goal) && pending(self), "destination pending until AIUpdate");
+    update_agents(0.25f);
+    check(!pending(self) && actor.a.has_path(), "path resolved");
+    expect_near(actor.transform.position().x, 2.5, 1e-5, "speed and scaled time control travel");
+    expect_near(actor.transform.rotation().y, 0, 1e-5, "rotation disabled");
+    Vector3 v{};
+    get_velocity(self, &v);
+    expect_near(v.x, 2, 1e-5, "simulated velocity");
+    check(warp(self, &start) && !actor.a.has_path(), "Warp clears the route");
+    const Vector3 manual{0, 0, 4};
+    set_velocity(self, &manual);
+    get_velocity(self, &v);
+    expect_near(v.z, 0, 1e-5, "velocity write waits for simulation");
+    update_agents(0.25f);
+    get_velocity(self, &v);
+    expect_near(v.z, 4, 1e-5, "manual velocity overrides speed");
+    expect_near(v.y, 1, 1e-5, "surface projection gives vertical velocity");
+    expect_near(actor.transform.position().y, 1.25, 1e-5, "manual movement follows ramp");
+}
+
+void path_bindings() {
+    // A minimal managed NavMeshPath exposing only m_Ptr. Exercise the actual Unity 2020 call signatures.
+    auto create = test_icall<intptr_t (*)()>("UnityEngine.AI.NavMeshPath::InitializeNavMeshPath()");
+    auto destroy = test_icall<void (*)(intptr_t)>("UnityEngine.AI.NavMeshPath::DestroyNavMeshPath(System.IntPtr)");
+    auto calculate = test_icall<bool (*)(Il2CppObject*, const Vector3*, Il2CppObject*)>(
+        "UnityEngine.AI.NavMeshAgent::CalculatePathInternal_Injected(UnityEngine.Vector3&,UnityEngine.AI.NavMeshPath)");
+    auto assign = test_icall<bool (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.AI.NavMeshAgent::SetPath(UnityEngine.AI.NavMeshPath)");
+    auto copy = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.AI.NavMeshAgent::CopyPathTo(UnityEngine.AI.NavMeshPath)");
+    if (g_failures) return;
+    Actor actor;
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) { return reinterpret_cast<Il2CppClass*>(o); };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* c, const char* field) {
+        return std::strcmp(field, "m_Ptr") ? nullptr : reinterpret_cast<FieldInfo*>(c);
+    };
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* o, FieldInfo*, void* out) {
+        std::memcpy(out, o, sizeof(intptr_t));
+    };
+    intptr_t id = create();
+    auto* wrapper = reinterpret_cast<Il2CppObject*>(&id);
+    const Vector3 goal{6, 1, 4};
+    check(calculate(actor.self, &goal, wrapper) && assign(actor.self, wrapper), "assign managed path");
+    destroy(id);
+    check(actor.a.has_path() && !assign(actor.self, wrapper), "agent owns its path after handle release");
+    id = create();
+    copy(actor.self, wrapper);
+    auto result = managed_path(wrapper);
+    check(result && result->corners.size() == 2 && result->corners.back().x == 6, "copy to another managed path");
+    destroy(id);
+    il2cpp::il2cpp_field_get_value = nullptr;
+    il2cpp::il2cpp_class_get_field_from_name = nullptr;
+    il2cpp::il2cpp_object_get_class = nullptr;
+}
+
+void path_following() {
+    Actor actor;
+    auto& a = actor.a;
+    a.settings.base_offset = 0.25f;
+    a.settings.speed = 4;
+    a.settings.stopping_distance = 0.5f;
+    Path p;
+    check(a.calculate({6, 1, 4}, p) && !a.has_path(), "CalculatePath is independent of the agent route");
+    check(a.set_path(p) && !a.pending, "SetPath installs synchronously");
+    p = {};
+    expect_near(a.remaining_distance(), 5, 1e-5, "path owns its corners");
+    Hit hit;
+    check(!a.sample_path(-1, 2, hit) && hit.position.x == 3 && hit.distance == 2, "sample along route");
+    check(a.sample_path(-1, 7, hit) && hit.position.x == 6 && hit.distance == 5, "sample stops at end");
+    check(a.sample_path(2, 2, hit) && hit.distance == 0, "sample stops at excluded area");
+    a.stopped = true;
+    update_agents(0.25f);
+    expect_near(a.position.x, 1, 1e-5, "stopped agent keeps its path");
+    a.stopped = false;
+    a.set_update_position(false);
+    update_agents(0.25f);
+    expect_near(a.position.x, 1.5, 1e-5, "acceleration limits the first step");
+    expect_near(a.position.y, 1.25, 1e-5, "base offset applied once");
+    expect_near(actor.transform.position().x, 1, 1e-5, "decoupled transform");
+    expect_near(actor.transform.rotation().y, 0.258819, 1e-5, "angular speed limits yaw");
+    a.set_update_position(true);
+    expect_near(actor.transform.position().x, 1.5, 1e-5, "reenabling writes next position");
+    for (int i = 0; i < 20; ++i) update_agents(0.125f);
+    expect_near(actor.transform.position().x, 5.5, 1e-5, "stop short of destination");
+    check(!a.has_path() && a.velocity.x == 0, "stationary after arrival");
+    actor.transform.set_position({3, 1.25f, 4});
+    sync_agents();
+    expect_near(a.position.x, 3, 1e-5, "post-script transform sync");
+    check(a.set_destination({6, 1, 4}), "queue another destination");
+    a.reset_path();
+    update_agents(0.25f);
+    check(!a.pending && !a.has_path() && a.position.x == 3, "reset cancels pending movement");
+}
+
+void lifecycle() {
+    Actor actor;
+    Agent& a = actor.a;
+    actor.go.persistent_asset = true;
+    check(!a.on_mesh(), "prefabs excluded");
+    actor.go.persistent_asset = false;
+    a.settings.agent_type = 42;
+    check(!a.on_mesh(), "agent type filter");
+    a.settings.agent_type = 0;
+    a.settings.area_mask = 2;
+    check(!a.on_mesh(), "walkable area excluded");
+    a.settings.area_mask = 1;
+    check(a.set_destination({7, 1, 4}), "bind after filter change");
+    player::set_behaviour_enabled(&a, false);
+    player::set_behaviour_enabled(&a, true);
+    check(a.on_mesh() && !a.pending, "same-frame disable and enable discard the request");
+    a.set_destination({7, 1, 4});
+    update_agents(0.25f);
+    check(a.has_path(), "agent moving before removal");
+    a.settings.area_mask = ~0u;
+    check(a.stale(), "area mask invalidates the route");
+    update_agents(0.25f);
+    check(!a.stale() && a.has_path() && !a.pending, "auto repath refreshes the route");
+    player::set_active(&actor.go, false);
+    player::set_active(&actor.go, true);
+    check(!a.has_path() && a.on_mesh(), "same-frame reactivation drops the previous route");
+    a.set_destination({7, 1, 4});
+    update_agents(0.25f);
+    deactivate(1);
+    check(!a.on_mesh() && !a.has_path(), "removing the scene detaches agents");
+}
+
+void corners() {
+    Actor actor;
+    auto& a = actor.a;
+    a.settings.speed = 4;
+    a.settings.acceleration = 100;
+    const Path route{Status::Partial, {{1, 1, 4}, {2, 1, 4}, {2, 2, 8}}};
+    check(a.set_path(route) && a.status() == Status::Partial, "accept a partial path");
+    update_agents(0);
+    check(a.position.x == 1 && a.position.z == 4, "paused time keeps position");
+    update_agents(0.5f);
+    expect_near(a.position.x, 2, 1e-5, "reach first corner");
+    expect_near(a.position.z, 4 + 4 / std::sqrt(17.f), 1e-5, "carry unused distance onto slope");
+    const Path remaining = a.copy_path();
+    check(remaining.status == Status::Partial && remaining.corners.size() == 2 &&
+          remaining.corners.front().z == a.position.z, "copy only the remaining path");
+    check(!a.set_path(route), "reject path starting far behind agent");
+    a.reset_path();
+    a.settings.acceleration = 1;
+    const float start = a.position.x;
+    check(a.set_destination({7, 1, 4}), "request while time is slowed");
+    for (int i = 0; i < 100; ++i) update_agents(0.0001f);
+    check(a.position.x > start, "acceleration survives sub-ULP first steps");
+}
+
+}  // namespace
+
+int main() {
+    auto surface = ramp();
+    check(bool(surface), "synthetic ramp decoded");
+    if (!surface) return summary("navmesh_agent");
+    activate(1, surface);
+    direct_calls();
+    path_bindings();
+    path_following();
+    corners();
+    lifecycle();
+    return summary("navmesh_agent");
+}

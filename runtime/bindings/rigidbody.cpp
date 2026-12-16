@@ -51,9 +51,52 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", void, rb
     if (auto* rb = body(self); rb && rb->dynamics.kinematic != value) {
         rb->dynamics.kinematic = value;
         rb->velocity = {};
+        rb->forces = {};
+        rb->sleeping = value;
+        rb->sleep_changed = !value;
         rb->move_position.reset();
         rb->move_rotation.reset();
     }
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::Sleep()", void, rb_sleep, (Il2CppObject* self)) {
+    if (auto* rb = body(self)) rb->set_sleeping(true);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::WakeUp()", void, rb_wake, (Il2CppObject* self)) {
+    if (auto* rb = body(self)) rb->set_sleeping(false);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::IsSleeping()", bool, rb_sleeping, (Il2CppObject* self)) {
+    auto* rb = body(self);
+    return rb && rb->sleeping;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::AddForce_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
+              rb_add_force, (Il2CppObject* self, const Vector3* force, ForceMode mode)) {
+    if (auto* rb = body(self); rb && force) rb->add_force(mode, *force);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::AddRelativeForce_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
+              rb_add_relative_force, (Il2CppObject* self, const Vector3* force, ForceMode mode)) {
+    if (auto* rb = body(self); rb && force && rb->transform())
+        rb->add_force(mode, rotate(rb->transform()->rotation(), *force));
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::AddTorque_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
+              rb_add_torque, (Il2CppObject* self, const Vector3* torque, ForceMode mode)) {
+    if (auto* rb = body(self); rb && torque) rb->add_force(mode, {}, *torque);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::AddRelativeTorque_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
+              rb_add_relative_torque, (Il2CppObject* self, const Vector3* torque, ForceMode mode)) {
+    if (auto* rb = body(self); rb && torque && rb->transform())
+        rb->add_force(mode, {}, rotate(rb->transform()->rotation(), *torque));
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::AddForceAtPosition_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.ForceMode)",
+              void, rb_add_at_position, (Il2CppObject* self, const Vector3* force, const Vector3* position, ForceMode mode)) {
+    if (auto* rb = body(self); rb && force && position) rb->add_force(mode, *force, {}, position);
 }
 
 constexpr int freeze_rotation = 16 | 32 | 64;
@@ -78,7 +121,10 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void,
     }                                                                                                              \
     RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "_Injected(UnityEngine.Vector3&)", void, rb_set_##name,       \
                   (Il2CppObject* self, const Vector3* v)) {                                                        \
-        if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) rb->velocity.field = *v;                    \
+        if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) {                                          \
+            rb->velocity.field = *v;                                                                               \
+            rb->set_sleeping(false);                                                                               \
+        }                                                                                                          \
     }
 VELOCITY(velocity, linear)
 VELOCITY(angularVelocity, angular)
@@ -94,6 +140,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&
               (Il2CppObject* self, const Vector3* value)) {
     if (auto* rb = body(self); rb && value && rb->transform()) {
         rb->transform()->set_position(*value);
+        rb->set_sleeping(false);
         rb->move_position.reset();
     }
 }
@@ -108,6 +155,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaterni
               (Il2CppObject* self, const Quaternion* value)) {
     if (auto* rb = body(self); rb && value && rb->transform()) {
         rb->transform()->set_rotation(*value);
+        rb->set_sleeping(false);
         rb->move_rotation.reset();
     }
 }

@@ -23,6 +23,7 @@ enum class ClassID : int32_t {
     AudioClip = 83,
     AnimatorController = 91,
     Animator = 95,
+    Animation = 111,
     MonoBehaviour = 114,
     MonoScript = 115,
     AnimatorOverrideController = 221,
@@ -73,12 +74,16 @@ enum class ClassID : int32_t {
     // Lighting (runtime/render/lighting.h).
     Light = 108,
     RenderSettings = 104,
+    LightmapSettings = 157,
     // Physics3D.
     Rigidbody = 54,
     BoxCollider = 65,
+    SphereCollider = 135,
     CapsuleCollider = 136,
     CharacterController = 143,
     CharacterJoint = 144,
+    // Navigation.
+    NavMeshAgent = 195,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,
     ParticleSystemRenderer = 199,

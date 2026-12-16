@@ -1,0 +1,1 @@
+Legacy Animation plays a default clip and an additive layer, pauses with scaled time, then replays with StopAll. Checks state accessors, sampled root position and start, midpoint and completion events before LateUpdate.

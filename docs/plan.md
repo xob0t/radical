@@ -28,6 +28,15 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
 
 ## Engine
 
+- **Static navigation (PC).** Configure with `-DRADICAL_NAVMESH=ON` to load Unity 2020 baked VAND v16 tiles through
+  the scene's NavMeshSettings. [Navigation](../runtime/navigation/navmesh.h) uses Detour v1.6.0 for SamplePosition,
+  CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
+  [NavMeshAgent](../runtime/navigation/agent.h) follows path corners on upright surfaces at PreUpdate.AIUpdate
+  and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Unity 2020 scripts can set
+  destinations, assign paths, warp and override velocity. No runtime bake, off-mesh links, crowd avoidance or
+  obstacle carving. The default PC build supports empty-world queries, NavMeshPath lifetime and serialized agent
+  settings without fetching Detour.
+
 The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and tests. Player integration is pending.
 
 - **Serialized files.** Versions 15 to 22 plus UnityFS bundles, tested on Unity 6000.0 and 6000.3 (including `app.info` fallback for `PlayerSettings` and `TagManager` sorting layers). Players strip type trees, so `tools/typetrees/gen_schema.py` writes per-version schemas from UnityPy's TPK into `work/typetrees/`. Each supported engine class compiles its type tree into a read program so unknown or renamed fields are skipped or defaulted. `MonoBehaviour` fields come from scripting metadata and Unity's serialization rules. Objects load lazily by PPtr, and `Destroy` / `DestroyImmediate` retire objects into a graveyard freed at safe points while clearing `m_CachedPtr` for Unity's fake-null semantics. The `bundle_and_typetree` test covers bundles with synthetic files. To run a game's own files through the bundle reader by hand, `tools/typetrees/make_test_bundle.py` packs them into a small LZ4 UnityFS bundle with small blocks, so members straddle block boundaries. Its output comes from game files, so it goes under `work/`.
@@ -36,6 +45,7 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 - **Renderer.** A `gfx::Device` interface with a D3D11 backend on Windows and Linux (headless offscreen via DXVK-native, with a null device when absent; [linux.md](linux.md)) and raw `sceGxm` on the Vita (native `R8` and `RGBX8` HDR targets, stencil, and depth/stencil retention across scene splits; [vita-engine.md](vita-engine.md)). Above it sits Unity's rendering model: depth-ordered cameras, HDR cameras, `GrabPass`, sorting layers and transparent sorting, frustum culling, `SpriteRenderer`, `SpriteMask`, `SpriteShapeRenderer`, `LineRenderer`, `TrailRenderer`, `Tilemap`/`TilemapRenderer` (serialized cells, animated tiles included, built into cached per-chunk GPU buffers; [tilemap.h](../runtime/render/tilemap.h)), `MeshRenderer`, uGUI (`Canvas`, `RectTransform`, `CanvasRenderer`, `UI.Mask`), `Graphics.DrawMesh`, `DrawMeshNow`, `GL` immediate mode, `Blit`, `RenderTexture`, `MaterialPropertyBlock`, keyword variants, Crunch v2 / BC1–BC7 CPU fallback / Alpha8 texture decoding, whole-texture substitution ([texture-subst.md](texture-subst.md)), static sprite/canvas geometry caching, and order-preserving batching.
 - **Shaders.** PC runs the game's own DXBC using Unity's serialized reflection data. On the Vita, every pass runs Cg compiled to GXP by `SceShaccCg` — precompiled ahead of time on Vita3K into a resident `app0:shader-cache.bin` pack inside the VPK, with the compiler loaded only on a cache miss from `ur0:data/libshacccg.suprx` or `ur0:data/external/libshacccg.suprx` ([vita-engine.md](vita-engine.md), [vita-shaders.md](vita-shaders.md)). A registry picks the Cg by shader name, pass, and keywords: Unity's built-in shaders (`Sprites/Default`, `Sprites/Mask`, `UI/Default`, TMP SDF, legacy/mobile particles, `BlitCopy`, `Internal-Colored`, `Unlit/*`) are built into Radical, while a game's custom shaders come from its port via `vita.cg_programs`. A clean-room DXBC-to-Cg emitter remains planned for the long tail of custom shaders (not USCSandbox, which is GPL).
 - **Animator.** `runtime/animation/` loads `AnimationClip`s in Unity's runtime form (streamed Hermite, dense and constant curves bound by `m_ClipBindingConstant`, `pptrCurveMapping`, events) and `AnimatorController`/`AnimatorOverrideController` state machines (layers, sub-state machine selectors, transitions with parameter conditions, exit time, fixed or normalized duration, offset, interruption sources, Any State; 1D, 2D and direct blend trees). Animators run after Update (AnimatePhysics ones in FixedUpdate) and write Transforms, GameObject active, enabled flags, sprites, colors, material properties (through the renderer's property block), CanvasGroup and RectTransform fields and script fields; write-defaults, layer weights, animation events (SendMessage), generic root motion and `OnAnimatorMove`, update and culling modes. Other modules add properties with `anim::register_float_property` (Physics2D's collider shapes).
+- **Legacy Animation.** The Animation component plays default and named clips at `PreLateUpdate.LegacyAnimationUpdate`. Uncompressed position, rotation, scale, Euler and float curves use the shared clip sampler. AnimationState supports scaled time, wrap modes, layers, weights, and additive blending. Events run after sampling, including callbacks on the last key. Compressed rotations, weighted tangents, mixing transforms, queues, crossfades, and fixed-step playback remain unsupported.
 - **Physics2D.** Unity's classic 2D physics over Box2D v2.4.2 (MIT, fetched at a pinned commit) in `runtime/physics2d/` ([physics2d.h](../runtime/physics2d/physics2d.h)): `Physics2DSettings` (gravity, iterations, layer matrix, query and callback switches, `autoSyncTransforms`), `Rigidbody2D` (body types, mass, damping, gravity scale, constraints, interpolation, `MovePosition`/`MoveRotation`, forces, sleeping, `simulated`), `Box`/`Circle`/`Capsule`/`Polygon`/`Edge` colliders (polygon paths split into convex pieces, holes and self-crossing outlines included), `PhysicsMaterial2D` combine modes, `PlatformEffector2D` (one-way, side friction/bounce), `SpringJoint2D` (Box2D 2.3's soft distance joint: auto-configured anchors and distance, `enableCollision`, breaking), stepped at `Physics2DFixedUpdate` with Transform sync before each step and write-back after; triggers tested by Radical (Unity's kinematic/static rules) and collisions from Box2D, sent as `OnTrigger*2D`/`OnCollision*2D` after the step; raycasts, linecasts, circle/box/capsule casts, overlaps, `Collider2D.Cast`/`Raycast`/`OverlapPoint`/`IsTouching`/`bounds`, `ContactFilter2D` and layer masks. Not yet: the other joint types, area/buoyancy/point/surface effectors, `CompositeCollider2D` merging, `CustomCollider2D`, sub-stepping, local physics scenes, `useFullKinematicContacts`.
 - **ParticleSystem.** [CPU simulation](../runtime/particles/simulate.cpp) runs at `PreLateUpdate.ParticleSystemBeginUpdateAll`, using TimeManager's maximum particle timestep to choose up to eight substeps per frame. Each system reuses a particle pool that grows up to `maxParticles`. [Automatic seeds](run-harness.md#running-radicalexe-from-a-script) combine a fixed run seed, a cached hierarchy hash and a play count shared by systems with that hash. With `useAutoRandomSeed` off, fresh playback uses `randomSeed`.
   - [Modules](../runtime/particles/particles.h) cover main settings, emission by time, distance and bursts, primitive shapes and sprite rectangles, velocity and force over lifetime, velocity limits, initial velocity inheritance, colour/size/rotation over lifetime and by speed, value noise, texture sheets and birth/death sub-emitters. Mesh emission shapes start at the shape origin without sampling the mesh. Collision, triggers, external forces, lights, trails, custom data and custom vertex streams remain unsupported.
@@ -52,11 +62,31 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 ### Legacy deferred lighting on PC
 
 Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
-subshader has only the legacy camera passes. `MeshRenderer` and `Graphics.DrawMesh` use `PrePassBase` for depth
-with colour writes masked, then run the authored `PrePassFinal` with its own textures and depth test. Existing
-forward and unlit passes take precedence. The light buffer represents zero direct light, encoded according to
-the selected fragment variant. This covers ambient and material contributions. Per-pixel light accumulation,
-a sampled camera normals buffer, baked lightmaps and project-wide deferred path selection remain unsupported.
+subshader provides the legacy camera passes. On Windows D3D11, `MeshRenderer` and `Graphics.DrawMesh` draw
+`PrePassBase` into a normals and shininess texture with the camera's depth buffer. Adjacent compatible meshes
+share a screen-space lighting pass. Point lights and shadowed directional lights reconstruct world
+positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and specular alpha in linear HDR
+or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
+Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
+
+The brightest eligible directional light set to Hard uses a single 2048-square reversed-Z depth map.
+Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,
+rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
+light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
+at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
+Cascades, soft shadows, alpha-tested silhouettes and custom shadow vertex programs remain unsupported.
+
+Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
+draws with zero direct light. An incomplete pair falls back to forward passes. Cookies, spot lights, a public
+camera normals texture and project-wide deferred path selection remain unsupported on this path.
+
+### Baked lighting on PC
+
+Mesh renderers select baked variants for forward and legacy final passes when their lightmap index resolves to
+a live colour texture. The shader samples UV1 with the renderer's scale and offset. Static batches already store
+atlas coordinates in UV1, so their transform is identity. The renderer binds the RGBM or full HDR decode parameters,
+the direction texture for combined directional maps and the shadow mask when present. Mixed-light occlusion channel
+assignment and realtime GI remain unsupported.
 
 ## Known risks
 

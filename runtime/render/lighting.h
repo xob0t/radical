@@ -29,6 +29,17 @@ class Material;
 class Renderer;
 class SpriteRenderer;
 
+// Also the managed LightBakingOutput layout in Unity 2020 and Unity 6.
+struct LightBakingOutput {
+    enum BakeType : int32_t { Mixed = 1, Baked = 2, Realtime = 4 };
+    int32_t probe_index = -1;
+    int32_t mask_channel = -1;
+    int32_t bake_type = Realtime;
+    int32_t mixed_mode = 2;
+    bool is_baked = false;
+};
+static_assert(sizeof(LightBakingOutput) == 20);
+
 class Light final : public Behaviour {
 public:
     Light();
@@ -45,10 +56,11 @@ public:
     float bounce_intensity = 1.0f;
     float color_temperature = 6570.0f;
     bool use_color_temperature = false;
+    LightBakingOutput baking;
     int32_t render_mode = Auto;
     uint32_t culling_mask = 0xffffffffu;
     uint32_t rendering_layer_mask = 1;
-    int32_t shadows = 0;  // LightShadows: 0 None, 1 Hard, 2 Soft (kept for the API; no shadows are drawn)
+    int32_t shadows = 0;  // LightShadows: 0 None, 1 Hard, 2 Soft
     float shadow_strength = 1.0f;
     float shadow_bias = 0.05f;
     float shadow_normal_bias = 0.4f;
@@ -143,6 +155,10 @@ struct LightTarget {
     // only directional lights light it).
     void (*bounds)(const void* ctx, Vector3& center, Vector3& extents) = nullptr;
     const void* ctx = nullptr;
+#ifndef __vita__
+    bool receive_shadows = true;  // Graphics.DrawMesh
+    int casting = 0;              // nonzero only while submitting geometry to the shadow map
+#endif
 };
 void set_light_target(const LightTarget* t);
 const LightTarget* light_target();
@@ -166,6 +182,16 @@ enum class OnePassLightMode : uint8_t {
 
 // The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
 const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::Off);
+#ifndef __vita__
+// Legacy deferred lights are per pixel regardless of the forward pixel-light budget. The final
+// shader gets ambient only, so light already in the buffer cannot also be folded into its SH.
+struct PrepassLight {
+    Vector4 source;  // direction to light (w = 0) or position (w = inverse range squared)
+    Vector4 color;   // RGB irradiance, W shadow strength for this receiver
+};
+const Light* prepass_shadow_light(uint32_t camera_mask, Matrix4& world_to_light);
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* shadow);
+#endif
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();
 

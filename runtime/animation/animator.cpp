@@ -15,6 +15,7 @@
 #include "animation/animation.h"
 #include "animation/animator_internal.h"
 #include "animation/data.h"
+#include "animation/legacy.h"
 #include "assets/asset_objects.h"
 #include "core/det_math.h"
 #include "core/env_switch.h"
@@ -359,7 +360,20 @@ Vector3 root_at(const Contribution& c, uint32_t first_curve, float nt) {
     return {(e.x - s.x) * cycles + p.x, (e.y - s.y) * cycles + p.y, (e.z - s.z) * cycles + p.z};
 }
 
-void collect_events(const Animator* a, const Contribution& c, std::vector<PendingEvent>& out) {
+}  // namespace
+
+void add_relative_rotation(float* res, const float* base, const float* lv, const float* ref, float lw) {
+    // base * (inverse(reference) * value), the difference scaled by the weight from identity.
+    const Quaternion r{-ref[0], -ref[1], -ref[2], ref[3]};
+    const Quaternion q = r * Quaternion{lv[0], lv[1], lv[2], lv[3]};
+    float dq[4] = {q.x * lw, q.y * lw, q.z * lw, (q.w < 0 ? -1.0f : 1.0f) * (1 - lw) + q.w * lw};
+    normalize_quat(dq);
+    const Quaternion o = Quaternion{base[0], base[1], base[2], base[3]} * Quaternion{dq[0], dq[1], dq[2], dq[3]};
+    res[0] = o.x, res[1] = o.y, res[2] = o.z, res[3] = o.w;
+    normalize_quat(res);
+}
+
+void collect_events(const Component* a, const Contribution& c, std::vector<PendingEvent>& out) {
     const ClipData& d = *c.data;
     if (d.events.empty() || c.length <= 0.0f) return;
     float lo = c.prev_nt + c.cycle_offset, hi = c.nt + c.cycle_offset;
@@ -378,7 +392,8 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
             return;
         }
         const float k0 = std::floor(lo), k1 = std::floor(hi);
-        for (float k = k0; k >= k1 && k >= k0 - 4.0f; k -= 1.0f) {
+        for (int step = 0; step <= 4 && k0 - step >= k1; ++step) {
+            const float k = k0 - step;
             for (size_t i = d.events.size(); i-- > 0;) {
                 const float e = k + d.events[i].time / c.length;
                 if (e >= hi && (inclusive ? e <= lo : e < lo))
@@ -399,13 +414,16 @@ void collect_events(const Animator* a, const Contribution& c, std::vector<Pendin
     }
     // Looping: every crossing of k + e in (lo, hi], at most a few loops in one step.
     const float k0 = std::floor(lo), k1 = std::floor(hi);
-    for (float k = k0; k <= k1 && k <= k0 + 4; k += 1.0f) {
+    for (int step = 0; step <= 4 && k0 + step <= k1; ++step) {
+        const float k = k0 + step;
         for (size_t i = 0; i < d.events.size(); i++) {
             const float e = k + d.events[i].time / c.length;
             if ((inclusive ? e >= lo : e > lo) && e <= hi) out.push_back({a->game_object->instance_id, c.clip->data, i, c.clip->instance_id});
         }
     }
 }
+
+namespace {
 
 // Adds w * v into acc (a quaternion on the hemisphere of what acc holds so far, when `some` is set).
 void add_weighted(const Slot& s, float* acc, bool some, const float* v, float w) {
@@ -539,7 +557,7 @@ bool animator_visible(AnimatorRuntime& rt, CullingCache* cache, uint64_t flush_e
     return false;
 }
 
-void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip);
+void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id);
 
 // Whether the scene's value of a slot is still the one this Animator last wrote there (as the scene stores it: a
 // bool as on/off, an integer field rounded).
@@ -1145,14 +1163,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         res_obj_ptr = base_obj_ptr;
                     }
                 } else if (s.kind == Kind::Rotation) {
-                    // base * (inverse(reference) * value), the difference scaled by the weight from identity.
-                    const Quaternion r{-ref[0], -ref[1], -ref[2], ref[3]};
-                    const Quaternion q = r * Quaternion{lv[0], lv[1], lv[2], lv[3]};
-                    float dq[4] = {q.x * lw, q.y * lw, q.z * lw, (q.w < 0 ? -1.0f : 1.0f) * (1 - lw) + q.w * lw};
-                    normalize_quat(dq);
-                    const Quaternion o = Quaternion{base[0], base[1], base[2], base[3]} * Quaternion{dq[0], dq[1], dq[2], dq[3]};
-                    res[0] = o.x, res[1] = o.y, res[2] = o.z, res[3] = o.w;
-                    normalize_quat(res);
+                    add_relative_rotation(res, base, lv, ref, lw);
                 } else {
                     for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - ref[i]) * lw;
                 }
@@ -1513,18 +1524,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     // Animation events, after the pose is written. Each receiver is looked up again: a handler may destroy the next.
     if (!events.empty()) {
         ran_scripts = true;
-        for (const PendingEvent& pe : events) {
-            Object* go_obj = find_object(pe.go_id);
-            auto* go = (go_obj && go_obj->class_id == ClassID::GameObject) ? static_cast<GameObject*>(go_obj) : nullptr;
-            if (!go || go->destroying) break;
-            const Event& e = pe.data->events[pe.index];
-            if (g_event_observer) g_event_observer(go, e);
-            Object* clip_obj = find_object(pe.clip_id);
-            auto* clip = (clip_obj && clip_obj->class_id == ClassID::AnimationClip)
-                             ? static_cast<AnimationClip*>(clip_obj)
-                             : nullptr;
-            send_event(go, *pe.data, e, clip);
-        }
+        dispatch_events(events);
     }
     return ran_scripts;
 }
@@ -1583,7 +1583,7 @@ const Receiver& receiver_of(Il2CppClass* klass, const std::string& name) {
     return per.emplace(name, r).first->second;
 }
 
-Il2CppObject* make_event_object(const ClipData& d, const Event& e, const AnimationClip* clip) {
+Il2CppObject* make_event_object(const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id) {
     Il2CppClass* k = managed::find_class("UnityEngine", "AnimationEvent");
     if (!k) return nullptr;
     Il2CppObject* o = il2cpp::il2cpp_object_new(k);
@@ -1605,13 +1605,18 @@ Il2CppObject* make_event_object(const ClipData& d, const Event& e, const Animati
     set("m_FloatParameter", &e.float_param, false);
     set("m_IntParameter", &e.int_param, false);
     set("m_MessageOptions", &e.message_options, false);
-    const int32_t source = 2;  // AnimationEventSource.Animator
+    const int32_t source = legacy_id ? 1 : 2;  // AnimationEventSource.Legacy / Animator
+    if (legacy_id && clip) {
+        if (auto* a = fast_object_cast<Animation>(find_object(legacy_id))) {
+            for (const auto& state : a->states)
+                if (state->clip_id == clip->instance_id) set("m_StateSender", state->wrapper(), true);
+        }
+    }
     set("m_Source", &source, false);
-    (void)clip;
     return o;
 }
 
-void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip) {
+void send_event(GameObject* go, const ClipData& d, const Event& e, const AnimationClip* clip, int32_t legacy_id) {
     if (e.function.empty()) return;
     std::vector<int32_t> scripts;
     for (Component* c : go->components)
@@ -1638,7 +1643,7 @@ void send_event(GameObject* go, const ClipData& d, const Event& e, const Animati
                 args[0] = o ? managed::wrapper_of(o) : nullptr;
                 break;
             }
-            case ParamKind::Event: args[0] = make_event_object(d, e, clip); break;
+            case ParamKind::Event: args[0] = make_event_object(d, e, clip, legacy_id); break;
             case ParamKind::Unsupported: continue;
         }
         // A receiver that returns IEnumerator runs as a coroutine (Unity starts it), not as a bare call.
@@ -1872,6 +1877,22 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
 }  // namespace
 
 // ---- public API ----------------------------------------------------------------------------------------------
+
+void dispatch_events(const std::vector<PendingEvent>& events, int32_t legacy_id) {
+    for (const PendingEvent& pe : events) {
+        if (legacy_id && !find_object(legacy_id)) break;
+        Object* go_obj = find_object(pe.go_id);
+        auto* go = (go_obj && go_obj->class_id == ClassID::GameObject) ? static_cast<GameObject*>(go_obj) : nullptr;
+        if (!go || go->destroying) break;
+        const Event& e = pe.data->events[pe.index];
+        if (g_event_observer) g_event_observer(go, e);
+        Object* clip_obj = find_object(pe.clip_id);
+        auto* clip = (clip_obj && clip_obj->class_id == ClassID::AnimationClip)
+                         ? static_cast<AnimationClip*>(clip_obj)
+                         : nullptr;
+        send_event(go, *pe.data, e, clip, legacy_id);
+    }
+}
 
 void Animator_ensure_initialized(Animator* a) { runtime(a); }
 

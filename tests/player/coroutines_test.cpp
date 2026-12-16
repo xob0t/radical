@@ -260,6 +260,16 @@ struct DirectCoroutines {
         "UnityEngine.MonoBehaviour::StopCoroutine(System.String)");
     void (*stop_all)(Il2CppObject*) = test_icall<decltype(stop_all)>("UnityEngine.MonoBehaviour::StopAllCoroutines()");
     void (*release)(intptr_t) = test_icall<decltype(release)>("UnityEngine.Coroutine::ReleaseCoroutine(System.IntPtr)");
+    void (*invoke)(Il2CppObject*, Il2CppString*, float, float) = test_icall<decltype(invoke)>(
+        "UnityEngine.MonoBehaviour::InvokeDelayed(UnityEngine.MonoBehaviour,System.String,System.Single,System.Single)");
+    bool (*pending)(Il2CppObject*, Il2CppString*) = test_icall<decltype(pending)>(
+        "UnityEngine.MonoBehaviour::IsInvoking(UnityEngine.MonoBehaviour,System.String)");
+    bool (*any)(Il2CppObject*) = test_icall<decltype(any)>(
+        "UnityEngine.MonoBehaviour::Internal_IsInvokingAll(UnityEngine.MonoBehaviour)");
+    void (*cancel)(Il2CppObject*, Il2CppString*) = test_icall<decltype(cancel)>(
+        "UnityEngine.MonoBehaviour::CancelInvoke(UnityEngine.MonoBehaviour,System.String)");
+    void (*cancel_all)(Il2CppObject*) = test_icall<decltype(cancel_all)>(
+        "UnityEngine.MonoBehaviour::Internal_CancelInvokeAll(UnityEngine.MonoBehaviour)");
 };
 
 const DirectCoroutines& direct() {
@@ -520,13 +530,22 @@ void on_scene_loaded(int32_t) {
     }));
 
     // 4. Invoke / InvokeRepeating / CancelInvoke / IsInvoking
-    player::invoke_delayed(g_owner_a, "OneShot", 0.04f, 0.0f);
-    g_is_invoking_oneshot_before = player::is_invoking(g_owner_a, "OneShot");
-    g_is_invoking_other_before = player::is_invoking(g_owner_a, "NonExistent");
-    player::invoke_delayed(g_owner_a, "Repeater", 0.02f, 0.04f);
-    player::invoke_delayed(g_owner_a, "CancelTargetA", 0.04f, 0.0f);
+    std::u16string once = u"OneShot", repeat = u"Repeater", cancel = u"CancelTargetA", other = u"NonExistent";
+    auto name = [](std::u16string& s) { return reinterpret_cast<Il2CppString*>(&s); };
+    api.invoke(self, name(once), 0.04f, 0.0f);
+    g_is_invoking_oneshot_before = api.pending(self, name(once));
+    g_is_invoking_other_before = api.pending(self, name(other));
+    api.invoke(self, name(repeat), 0.02f, 0.04f);
+    api.invoke(self, name(cancel), 0.04f, 0.0f);
     player::invoke_delayed(g_owner_a, "CancelTargetB", 0.04f, 0.0f);
-    player::cancel_invoke(g_owner_a, "CancelTargetA");  // cancels A only; B must still run
+    api.cancel(self, name(cancel));
+    auto* sibling = managed::wrapper_of(g_owner_b);
+    api.invoke(sibling, name(once), 0.04f, 0.0f);
+    expect(api.any(sibling) && api.pending(sibling, name(once)), "sibling has its own pending invoke");
+    api.cancel_all(sibling);
+    api.cancel_all(nullptr);
+    expect(!api.any(sibling) && !api.any(nullptr) && api.any(self) && api.pending(self, name(once)),
+           "direct CancelInvoke preserves other owners on the same GameObject");
     // Same-frame batch cancellation: BatchFirst cancels BatchSecond at t=0.06
     player::invoke_delayed(g_owner_a, "BatchFirst", 0.06f, 0.0f);
     player::invoke_delayed(g_owner_a, "BatchSecond", 0.06f, 0.0f);

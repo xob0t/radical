@@ -1,0 +1,4 @@
+BEGIN canvas-geometry default
+canvas root=1 mode=0 scale=f:40000000 sorting=0 min=f:C1A00000,f:C1C00000 size=f:42A00000,f:42000000
+graphic vertices=3 indices=3 cull=0 materials=1 default=1 cleared=0
+END
