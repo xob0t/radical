@@ -5,5 +5,6 @@ pass would be olive and the equal-depth final pass with no LDR lights would be c
 The probe also checks that the quad's renderer can switch to ShadowsOnly, disable receiving
 and restore both properties. It logs a failure if either property fails to round-trip.
 Unity 6 cannot exercise the positive rendering path. The native `legacy_prepass` D3D11 test
-checks direct diffuse and specular light, hard shadows, cutouts, masks, depth and fallback on
-cameras that retain the legacy path. The `lighting` test covers variant selection.
+checks direct diffuse and specular light, hard and soft shadows, shadow distance, cutouts,
+masks, depth and fallback on cameras that retain the legacy path. The `lighting` test covers
+variant selection.

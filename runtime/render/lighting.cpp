@@ -1773,8 +1773,8 @@ bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vect
 const Light* prepass_shadow_light(uint32_t camera_mask, Matrix4& world_to_light) {
     const FrameLight* best = nullptr;
     for (const FrameLight& l : frame_lights().lights) {
-        if (l.type != Light::Directional || l.light->shadows != 1 || !(l.light->shadow_strength > 0) ||
-            !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
+        if (l.type != Light::Directional || (l.light->shadows != 1 && l.light->shadows != 2) ||
+            !(l.light->shadow_strength > 0) || !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
         if (!best || l.luminance > best->luminance) best = &l;
     }
     if (!best) return nullptr;

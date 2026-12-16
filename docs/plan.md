@@ -69,12 +69,19 @@ positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and
 or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
 Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
 
-The brightest eligible directional light set to Hard uses a single 2048-square reversed-Z depth map.
+The brightest eligible directional light set to Hard or Soft uses a single 2048-square reversed-Z depth map.
+Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,
 rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
 light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
 at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
-Cascades, soft shadows, alpha-tested silhouettes and custom shadow vertex programs remain unsupported.
+
+`QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
+retains script changes across switches. Zero disables the map. The map fits receivers within the camera's
+shadow range and still includes off-camera casters that project onto them. Per-pixel shadows fade linearly
+over the last 10% of the radial distance, capped by the camera far plane. The fade and filter approximate
+Unity's built-in shadows. This path does not implement cascades, projection modes, quality-level shadow
+mode or resolution overrides, alpha-tested silhouettes or custom shadow vertex programs.
 
 Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
 draws with zero direct light. An incomplete pair falls back to forward passes. Cookies, spot lights, a public
