@@ -179,6 +179,31 @@ void child_lookup() {
     expect(main_camera() == right, "skip disabled camera");
 }
 
+void parent_lookup() {
+    auto find = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*, bool)>(
+        "UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)");
+    if (g_failures) return;
+
+    auto* root = player::create_game_object("Root");
+    auto* middle = player::create_game_object("Middle");
+    auto* leaf = player::create_game_object("Leaf");
+    player::set_parent(middle->transform(), root->transform(), false);
+    player::set_parent(leaf->transform(), middle->transform(), false);
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
+    auto* self = wrap(leaf);
+    expect(!find(self, type, true), "missing parent component returns null");
+    auto* outer = new Camera();
+    auto* inner = new Camera();
+    root->add_component(outer);
+    middle->add_component(inner);
+    auto* far_camera = wrap(outer, camera_type);
+    auto* near_camera = wrap(inner, camera_type);
+    middle->set_active_self(false);
+    expect(far_camera && find(self, type, false) == far_camera, "skip an inactive parent and continue searching");
+    expect(near_camera && find(self, type, true) == near_camera, "include the nearest inactive parent");
+    expect(find(wrap(middle), type, false) == near_camera, "parent lookup always includes the receiver");
+}
+
 void camera() {
     using Assign = void (*)(Il2CppObject*, Il2CppObject*);
     auto assign = test_icall<Assign>("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)");
@@ -287,6 +312,7 @@ int main() {
     scene_name();
     hierarchy();
     child_lookup();
+    parent_lookup();
     camera();
     camera_projection();
     resource_request();
