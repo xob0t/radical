@@ -21,6 +21,12 @@ namespace RadicalConformance
                     group.GetChild(i).gameObject.SetActive(true);
                     Physics.SyncTransforms();
                 }
+                // Nest after registration so both shapes of the hierarchy start with the same slots.
+                if (Conf.Case == "pairs" || Conf.Case == "deferred")
+                {
+                    group.GetChild(3).SetParent(group.GetChild(2), true);
+                    group.GetChild(1).SetParent(group.GetChild(0), true);
+                }
             }
             if (step == 1 && Conf.Case != "empty") transform.GetChild(2).gameObject.SetActive(true);
             if (step == 2)
@@ -35,6 +41,12 @@ namespace RadicalConformance
                     group.gameObject.SetActive(false);
                     if (Conf.Case == "toggle") group.gameObject.SetActive(true);
                 }
+                else if (Conf.Case == "pair-order")
+                {
+                    for (int i = 0; i < group.childCount; ++i)
+                        group.GetChild(i ^ 1).gameObject.SetActive(false);
+                }
+                else if (Conf.Case == "deferred") Destroy(group.gameObject);
                 else if (Conf.Case != "keep") DestroyImmediate(group.gameObject);
             }
             if (step == 4) fork.gameObject.SetActive(true);

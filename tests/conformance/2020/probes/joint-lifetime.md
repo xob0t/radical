@@ -14,3 +14,9 @@ a second distinct correction. For example, link 0 moves 0.0001 along X in the
 first set and 0.0021 in the second. The probe checks both coordinates on all
 five links at 1e-4 precision. Using siblings under one parent avoids relying on
 the order in which Unity tears down independent scene roots.
+
+The `pairs` and `deferred` cases arrange the same four joints as two parent-child
+pairs after registration. Destroying the group immediately or at the end of the
+frame matches the `pair-order` control, which disables the flat siblings in order
+1, 0, 3, 2. Both runs allow a populated simulation step after destruction before
+activating the fork.
