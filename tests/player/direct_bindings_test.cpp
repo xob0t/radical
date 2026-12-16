@@ -9,6 +9,7 @@
 #include "gfx/caps.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "render/objects.h"
 #include "render/ui.h"
 #include "scripting/managed.h"
@@ -431,6 +432,68 @@ void camera_projection() {
     expect_near(pixel.x, 250, 1e-4, "projection follows reset aspect");
 }
 
+void light_properties() {
+    using Get = float (*)(Il2CppObject*);
+    using Set = void (*)(Il2CppObject*, float);
+    using GetEnum = int32_t (*)(Il2CppObject*);
+    using SetEnum = void (*)(Il2CppObject*, int32_t);
+    auto type = test_icall<GetEnum>("UnityEngine.Light::get_type()");
+    auto set_type = test_icall<SetEnum>("UnityEngine.Light::set_type(UnityEngine.LightType)");
+    auto intensity = test_icall<Get>("UnityEngine.Light::get_intensity()");
+    auto set_intensity = test_icall<Set>("UnityEngine.Light::set_intensity(System.Single)");
+    auto range = test_icall<Get>("UnityEngine.Light::get_range()");
+    auto set_range = test_icall<Set>("UnityEngine.Light::set_range(System.Single)");
+    auto spot = test_icall<Get>("UnityEngine.Light::get_spotAngle()");
+    auto set_spot = test_icall<Set>("UnityEngine.Light::set_spotAngle(System.Single)");
+    auto color = test_icall<void (*)(Il2CppObject*, Color*)>("UnityEngine.Light::get_color_Injected(UnityEngine.Color&)");
+    auto set_color = test_icall<void (*)(Il2CppObject*, const Color*)>(
+        "UnityEngine.Light::set_color_Injected(UnityEngine.Color&)");
+    auto shadows = test_icall<GetEnum>("UnityEngine.Light::get_shadows()");
+    auto set_shadows = test_icall<SetEnum>("UnityEngine.Light::set_shadows(UnityEngine.LightShadows)");
+    auto strength = test_icall<Get>("UnityEngine.Light::get_shadowStrength()");
+    auto set_strength = test_icall<Set>("UnityEngine.Light::set_shadowStrength(System.Single)");
+    auto bias = test_icall<Get>("UnityEngine.Light::get_shadowBias()");
+    auto set_bias = test_icall<Set>("UnityEngine.Light::set_shadowBias(System.Single)");
+    auto normal = test_icall<Get>("UnityEngine.Light::get_shadowNormalBias()");
+    auto set_normal = test_icall<Set>("UnityEngine.Light::set_shadowNormalBias(System.Single)");
+    auto near_plane = test_icall<Get>("UnityEngine.Light::get_shadowNearPlane()");
+    auto set_near = test_icall<Set>("UnityEngine.Light::set_shadowNearPlane(System.Single)");
+    auto native_range = test_icall<float (*)(intptr_t)>("UnityEngine.Light::get_range_Injected(System.IntPtr)");
+    auto native_intensity = test_icall<void (*)(intptr_t, float)>(
+        "UnityEngine.Light::set_intensity_Injected(System.IntPtr,System.Single)");
+    if (g_failures) return;
+
+    auto* lamp = new render::Light();
+    auto* self = wrap(lamp);
+    auto ptr = managed::cached_ptr(self);
+    native_intensity(ptr, 2.5f);
+    set_range(self, 16);
+    expect(intensity(self) == 2.5f && native_range(ptr) == 16, "direct and injected Light calls share state");
+    set_intensity(self, 1.5f);
+    expect(lamp->intensity == 1.5f && range(self) == 16, "direct intensity writes preserve range");
+    set_intensity(self, -1);
+    set_range(self, 4);
+    expect(intensity(self) == 0 && range(self) == 4 && lamp->range == 4, "clamped intensity and updated range");
+    set_type(self, render::Light::Spot);
+    set_spot(self, 45);
+    expect(type(self) == render::Light::Spot && spot(self) == 45 && lamp->spot_angle == 45, "spot light");
+    const Color tint{0.25f, 0.5f, 0.75f, 0.875f};
+    Color result{};
+    set_color(self, &tint);
+    color(self, &result);
+    expect(result.r == tint.r && result.g == tint.g && result.b == tint.b && result.a == tint.a,
+           "Light colour uses a managed receiver and RGBA by reference");
+
+    set_shadows(self, 2);
+    set_strength(self, 0.75f);
+    set_bias(self, 0.125f);
+    set_normal(self, 0.375f);
+    set_near(self, 0.25f);
+    expect(shadows(self) == 2 && strength(self) == 0.75f && bias(self) == 0.125f && normal(self) == 0.375f &&
+               near_plane(self) == 0.25f && lamp->shadow_bias == 0.125f && lamp->shadow_normal_bias == 0.375f,
+           "independent Light shadow settings");
+}
+
 void animator() {
     auto hash = test_icall<int32_t (*)(Il2CppString*)>("UnityEngine.Animator::StringToHash(System.String)");
     auto count = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Animator::get_layerCount()");
@@ -537,6 +600,7 @@ int main() {
     parent_lookup();
     camera();
     camera_projection();
+    light_properties();
     animator();
     resource_request();
     canvas_layout();
