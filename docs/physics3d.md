@@ -11,7 +11,7 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test -j3
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test -j2
 ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
@@ -57,13 +57,21 @@ on methods named `_Injected`. The controller and box support scene and prefab lo
   collision matrix. This currently scans the live boxes and controllers on each sync. Only
   changed shapes are replaced. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger boxes never block motion.
+- [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
+  raycasts and closest sphere casts against synchronized solid boxes. The first query can create
+  the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
+  poses. Call `Physics.SyncTransforms` to publish edits between steps. Box creation, retirement,
+  layer changes and instance ID reassignment invalidate the query cache.
+- Cast masks are independent of simulation layers. Casts skip initial overlaps and report
+  the closest remaining hit with its collider instance ID, point, normal and travel distance.
+  The [query tests](../tests/physics3d/queries_test.cpp) exercise the Unity 2020 payload and masks.
 - The [player test](../tests/physics3d/player_test.cpp) uses synthetic serialized files and
   calls the registered bindings, including floor, wall, layer and lifecycle cases. The Unity 6
   conformance player uses a different binding ABI.
 
 This first slice treats solid boxes as static geometry even if a Rigidbody is present. It
 does not simulate Rigidbody components, mesh colliders, shear, collision callbacks,
-`SimpleMove`, scene queries or the `autoSyncTransforms` switch.
+`SimpleMove`, trigger or controller queries, multi-hit queries or the `autoSyncTransforms` switch.
 
 ## Scene contract
 
@@ -75,7 +83,8 @@ It completes the simulation and fetches results before returning.
 
 Each of the 32 layers has one bit. Both bodies' masks must admit the other layer for contact.
 Raycasts, sweeps and overlaps select layers independently. A zero query mask selects nothing.
-Raycasts and sweeps report the closest body, including initial overlaps. Overlap order is unspecified.
+Raycasts and sweeps report the closest body, including initial overlaps by default.
+Use `InitialOverlap::Exclude` to skip them. Overlap order is unspecified.
 The [tests](../tests/physics3d/scene_test.cpp) exercise simultaneous scenes, removal, filtering,
 rotated capsules and 128 bodies settling on a floor.
 

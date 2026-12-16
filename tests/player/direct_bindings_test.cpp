@@ -119,6 +119,7 @@ void scene_name() {
 }
 
 void hierarchy() {
+    auto from_id = test_icall<Il2CppObject* (*)(int32_t)>("UnityEngine.Object::FindObjectFromInstanceID(System.Int32)");
     using Find = Il2CppObject* (*)(Il2CppString*);
     auto find = test_icall<Find>("UnityEngine.GameObject::Find(System.String)");
     auto by_tag = test_icall<Find>("UnityEngine.GameObject::FindGameObjectWithTag(System.String)");
@@ -136,6 +137,7 @@ void hierarchy() {
     auto* child = player::create_game_object("Eye");
     child->set_tag("Lens");
     auto* go = wrap(child);
+    expect(from_id(child->instance_id) == go && !from_id(0), "instance ID resolves to the managed wrapper");
     auto* parent = wrap(root->transform());
     auto* t = wrap(child->transform());
     root->transform()->set_position({5, 0, 0});
