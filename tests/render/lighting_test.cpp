@@ -1836,6 +1836,22 @@ int main() {
                            dev.programs[1] == dev.grid_program,
                        "fused sprite-grid-base rejects quad that folds under PIXELSNAP_ON rounding");
 
+                // Centered pixel coordinates (-200,5), (200,-195), (200,55), (-181,7.5):
+                // CPU double round(7.5)->8 gives cross product +250, while GPU float32 round->7 gives -150 (folded).
+                auto centered_to_world = [](float cx, float cy) -> Vector3 {
+                    return {(cx / 480.0f) * 10.0f, -(cy / 272.0f) * 6.0f, 0.0f};
+                };
+                snap_fold->positions = {centered_to_world(-200.0f, 5.0f), centered_to_world(200.0f, -195.0f),
+                                        centered_to_world(200.0f, 55.0f), centered_to_world(-181.0f, 7.5f)};
+                mat_diff->pass_cache_.reset();
+                dev.draw_calls = 0;
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::identity(), draw);
+                expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                           dev.programs[1] == dev.grid_program,
+                       "fused sprite-grid-base rejects quad vulnerable to +/-1 px CPU/GPU PIXELSNAP_ON disagreement");
+
                 sr0->sprite = orig_sp;
                 retire_object(snap_fold);
                 base_vs.key.keywords = saved_vs_kw;

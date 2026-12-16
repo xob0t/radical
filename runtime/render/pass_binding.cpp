@@ -3334,22 +3334,27 @@ bool sprite_mesh_is_non_overlapping_quad(const Sprite& sp, const SpriteRenderer&
     const double qb_x = std::round(px[shared[1]]), qb_y = std::round(py[shared[1]]);
     const double qc_x = std::round(px[opp0]), qc_y = std::round(py[opp0]);
     const double qd_x = std::round(px[opp1]), qd_y = std::round(py[opp1]);
-    // Axis-aligned screen rectangles preserve shared X/Y coordinates under any rounding tie-break,
-    // so they cannot fold as long as both snapped dimensions are nonzero.
-    const bool aa_rect =
-        (std::fabs(px[opp0] - px[shared[0]]) < 1e-4 && std::fabs(py[opp0] - py[shared[1]]) < 1e-4 &&
-         std::fabs(px[opp1] - px[shared[1]]) < 1e-4 && std::fabs(py[opp1] - py[shared[0]]) < 1e-4) ||
-        (std::fabs(px[opp0] - px[shared[1]]) < 1e-4 && std::fabs(py[opp0] - py[shared[0]]) < 1e-4 &&
-         std::fabs(px[opp1] - px[shared[0]]) < 1e-4 && std::fabs(py[opp1] - py[shared[1]]) < 1e-4);
+    // Axis-aligned ortho rectangles (no XY shear/perspective in MVP and exact bit-identical local X/Y
+    // on shared edges) evaluate identical float32 screen X/Y on each edge, so rounding cannot fold
+    // them as long as snapped dimensions are nonzero.
+    const bool ortho_axis_aligned_mvp =
+        std::fabs(mvp.m[1]) == 0.0f && std::fabs(mvp.m[4]) == 0.0f &&
+        std::fabs(mvp.m[3]) == 0.0f && std::fabs(mvp.m[7]) == 0.0f;
+    const bool local_aa_rect =
+        (c.x == a.x && c.y == b.y && d.x == b.x && d.y == a.y) ||
+        (c.x == b.x && c.y == a.y && d.x == a.x && d.y == b.y);
+    const bool aa_rect = ortho_axis_aligned_mvp && local_aa_rect;
     const double qdx = qb_x - qa_x;
     const double qdy = qb_y - qa_y;
     const double qs0 = qdx * (qc_y - qa_y) - qdy * (qc_x - qa_x);
     const double qs1 = qdx * (qd_y - qa_y) - qdy * (qd_x - qa_x);
     if (!((qs0 > 0.0 && qs1 < 0.0) || (qs0 < 0.0 && qs1 > 0.0))) return false;
-    if (aa_rect) return true;
-    // General snapped quad: require margin exceeding worst-case +/- 0.5 px tie-break perturbation.
-    const double m0 = 0.5 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qc_x - qa_x) + std::fabs(qc_y - qa_y)) + 1.0;
-    const double m1 = 0.5 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qd_x - qa_x) + std::fabs(qd_y - qa_y)) + 1.0;
+    if (aa_rect) return std::fabs(px[shared[1]] - px[shared[0]]) > 1.0 && std::fabs(py[shared[1]] - py[shared[0]]) > 1.0;
+    // General snapped quad: each rounded vertex can disagree by up to +/- 1 px per axis between CPU
+    // double and GPU float32 rounding (difference vectors by +/- 2 px), bounding cross-product error
+    // strictly by 2 * (|qdx| + |qdy| + |qcx| + |qcy|) + 8 via the triangle inequality.
+    const double m0 = 2.0 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qc_x - qa_x) + std::fabs(qc_y - qa_y)) + 8.0;
+    const double m1 = 2.0 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qd_x - qa_x) + std::fabs(qd_y - qa_y)) + 8.0;
     return std::fabs(qs0) > m0 && std::fabs(qs1) > m1;
 }
 
