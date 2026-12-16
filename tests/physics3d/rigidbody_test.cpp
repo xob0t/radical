@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
@@ -252,6 +253,80 @@ void constant_forces() {
     step();
     expect(rb->velocity.linear.y == 0, "no force on ancestor body");
     go->set_active_self(false);
+}
+
+void interpolation() {
+    using GetVec = void (*)(Il2CppObject*, Vector3*);
+    using GetQuat = void (*)(Il2CppObject*, Quaternion*);
+    using SetVec = void (*)(Il2CppObject*, const Vector3*);
+    auto position = test_icall<GetVec>("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)");
+    auto rotation = test_icall<GetQuat>("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)");
+    auto teleport = test_icall<SetVec>("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)");
+    if (g_failures) return;
+
+    auto* child = player::create_game_object("Independent child");
+    auto* inner = component<Rigidbody>(child);
+    inner->dynamics.use_gravity = false;
+    auto* go = player::create_game_object("Interpolated");
+    auto* t = go->transform();
+    t->set_position({100, 0, 0});
+    child->transform()->set_parent(t, false);
+    auto* rb = component<Rigidbody>(go);
+    auto* self = reinterpret_cast<Il2CppObject*>(&rb);
+    component<BoxCollider>(go);
+    rb->interpolation = 1;
+    rb->dynamics.kinematic = true;
+    rb->move_position = {104, 0, 0};
+    rb->move_rotation = {0, 1, 0, 0};
+    fixed_update(dt);
+    interpolate(0.25f);
+    expect_near(t->position().x, 101, 1e-4, "quarter-step presentation");
+    expect_near(std::abs(t->rotation().y), 0.3826834, 1e-4, "shortest arc at quarter step");
+    expect_near(child->transform()->position().x, 100, 1e-4, "noninterpolated child remains independent");
+    Vector3 p{};
+    Quaternion q{};
+    position(self, &p);
+    rotation(self, &q);
+    expect_near(p.x, 104, 1e-4, "managed position reads actual actor");
+    expect_near(std::abs(q.y), 1, 1e-4, "managed rotation reads actual actor");
+    sync_transforms();
+    expect(query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4).has_value(), "sync preserves fixed collider");
+    expect(!query_scene()->raycast({101, 2, 0}, {0, -1, 0}, 4), "no collider at displayed position");
+    reset_interpolation();
+    expect_near(t->position().x, 104, 1e-4, "EarlyUpdate restores fixed pose");
+    interpolate(0.75f);
+    expect_near(t->position().x, 103, 1e-4, "render-only frame reuses same interval");
+    const Vector3 displayed = t->position();
+    teleport(self, &displayed);
+    position(self, &p);
+    expect_near(p.x, 103, 1e-4, "explicit teleport to displayed pose");
+    const Vector3 to{110, 0, 0};
+    teleport(self, &to);
+    reset_interpolation();
+    expect_near(t->position().x, 110, 1e-4, "script teleport survives reset");
+    expect_near(std::abs(t->rotation().y), 1, 1e-4, "position edit does not bake displayed rotation");
+    fixed_update(dt);
+    expect_near(t->position().x, 110, 1e-4, "script teleport reaches actor");
+    rb->dynamics.kinematic = false;
+    rb->velocity.linear = {5, 0, 0};
+    fixed_update(dt);
+    fixed_update(dt);
+    interpolate(0.5f);
+    expect_near(t->position().x, 110.15, 1e-4, "only last catch-up interval participates");
+    rb->dynamics.mass = 2;
+    sync_transforms();
+    reset_interpolation();
+    expect_near(t->position().x, 110.2, 1e-4, "actor rebuild uses completed pose");
+    fixed_update(dt);
+    interpolate(0.25f);
+    t->set_position({115, 0, 0});
+    sync_transforms();
+    reset_interpolation();
+    interpolate(0.75f);
+    expect_near(t->position().x, 115, 1e-4, "sync of explicit Transform edit discards old interval");
+    go->set_active_self(false);
+    sync_transforms();
+    reset_interpolation();
 }
 
 void simulate() {
@@ -580,6 +655,7 @@ void creation() {
 int main() {
     forces();
     constant_forces();
+    interpolation();
     simulate();
     capsule_contacts();
     sphere_contacts();
