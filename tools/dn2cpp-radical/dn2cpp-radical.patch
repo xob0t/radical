@@ -5151,7 +5151,7 @@ index 34d5ec7..28b765e 100644
          }
          else if (name == "Address")
 diff --git a/src/Dn2Cpp.Transpiler/MethodCompiler.cs b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
-index c38dee7..d21156f 100644
+index c38dee7..3816049 100644
 --- a/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 +++ b/src/Dn2Cpp.Transpiler/MethodCompiler.cs
 @@ -31,13 +31,17 @@ namespace Dn2Cpp;
@@ -5213,7 +5213,19 @@ index c38dee7..d21156f 100644
              // 1. Close catch blocks ending here (innermost first).
              if (_catchGroupEndsAt.TryGetValue(insn.Offset, out var closingGroups))
                  foreach (var g in closingGroups)
-@@ -1556,8 +1569,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -1063,6 +1076,11 @@ internal sealed partial class MethodCompiler : IEvalStack
+             insnBodyEnd = _body.Length;
+         }
+ 
++        // Close any catch blocks whose last handler extends to the end of the IL stream.
++        if (insns.Count > 0 && _catchGroupEndsAt.TryGetValue(insns[^1].NextOffset, out var trailingGroups))
++            foreach (var g in trailingGroups)
++                _body.AppendLine("    }");
++
+         if (_async is not null)
+             EndRuntimeAsyncBody();
+         return FinishBody();
+@@ -1556,8 +1574,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string result = NewTemp("Dn2CppType*");
                  Emit($"{result} = dn2cpp_type_is_generic_type_definition(dn2cpp_type_require({owner})) ? {owner} : dn2cpp_type_get_generic_type_definition({owner});");
                  // Match stfld: publish only after lookup succeeds, then mark the actual cache object.
@@ -5223,7 +5235,7 @@ index c38dee7..d21156f 100644
                  Push(StackKind.Ref, "Dn2CppType*", result);
                  return true;
              }, "managed generic-definition cache helper");
-@@ -2393,6 +2406,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -2393,6 +2411,8 @@ internal sealed partial class MethodCompiler : IEvalStack
          for (int i = 0; i < _stack.Count; i++)
          {
              var e = _stack[i];
@@ -5232,7 +5244,7 @@ index c38dee7..d21156f 100644
              // Native integers preserve their width without splitting the join
              // by signedness; the consuming opcode decides how to interpret the bits.
              bool nativeInteger = e.Kind == StackKind.I8 && e.IsNativeWidth;
-@@ -2994,7 +3009,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -2994,7 +3014,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                      _unreachable = true;
                      break;
                  }
@@ -5243,7 +5255,7 @@ index c38dee7..d21156f 100644
                  BranchTo((int)insn.Operand, emitGoto: true, cond);
                  break;
              }
-@@ -3018,7 +3035,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3018,7 +3040,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // and do not record the target as reachable from here.
                  if (a.NonNull)
                      break;
@@ -5254,7 +5266,7 @@ index c38dee7..d21156f 100644
                  BranchTo((int)insn.Operand, emitGoto: true, cond);
                  break;
              }
-@@ -3293,6 +3312,27 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3293,6 +3317,27 @@ internal sealed partial class MethodCompiler : IEvalStack
                      Push(StackKind.Ref, ect, ExceptionFieldLValue(fld, exObj));
                      break;
                  }
@@ -5282,7 +5294,7 @@ index c38dee7..d21156f 100644
                  NoteFieldOwnerLayout(cls);
                  var obj = Pop();
                  // A shared-layout member is declared with the owner's erased
-@@ -3324,12 +3364,19 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3324,12 +3369,19 @@ internal sealed partial class MethodCompiler : IEvalStack
              {
                  var (cls, fld) = ResolveField(insn.Token, op);
                  if (TryTaskSchedulerIdStorage(fld, op)) break;
@@ -5303,7 +5315,7 @@ index c38dee7..d21156f 100644
                      break;
                  }
                  NoteFieldOwnerLayout(cls);
-@@ -3346,6 +3393,15 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3346,6 +3398,15 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // Store with the member's declared spelling — the owner's erased
                  // type when the declaring class shares its struct layout.
                  string storeType = LayoutFieldType(cls, fld);
@@ -5319,7 +5331,7 @@ index c38dee7..d21156f 100644
                  if (TryVectorStorageFieldStore(cls, fld, obj, val))
                  {
                      if (obj.Kind == StackKind.Struct) break;
-@@ -3361,13 +3417,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3361,13 +3422,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  }
                  else
                      Emit($"{FieldAccess(cls, fld, obj)} = {Cast(val, storeType)};");
@@ -5333,7 +5345,7 @@ index c38dee7..d21156f 100644
                  break;
              }
              case ILOpCode.Ldflda:
-@@ -3530,9 +3579,9 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3530,9 +3584,9 @@ internal sealed partial class MethodCompiler : IEvalStack
                  EnsureCctorBefore(fld.DeclaringClass);
                  _c.NoteForceEmit(fld.DeclaringClass);
                  var staticValue = Pop();
@@ -5344,7 +5356,7 @@ index c38dee7..d21156f 100644
                  break;
              }
  
-@@ -3588,6 +3637,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3588,6 +3642,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  string mt = CppTypes.StorageOf(t);
                  var val = Pop();
                  var p = Pop();
@@ -5353,7 +5365,7 @@ index c38dee7..d21156f 100644
                  if (_c.ContainsVectorStorage(t))
                  {
                      string value = NewTemp(mt);
-@@ -3597,8 +3648,6 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3597,8 +3653,6 @@ internal sealed partial class MethodCompiler : IEvalStack
                  else Emit(mt == ct
                      ? $"*(({ct}*)({p.Expr})) = {Cast(val, ct)};"
                      : $"*(({mt}*)({p.Expr})) = ({mt})({Cast(val, ct)});");
@@ -5362,7 +5374,7 @@ index c38dee7..d21156f 100644
                  break;
              }
  
-@@ -3647,8 +3696,8 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3647,8 +3701,8 @@ internal sealed partial class MethodCompiler : IEvalStack
                  var size = Pop();
                  var src = Pop();
                  var dest = Pop();
@@ -5372,7 +5384,7 @@ index c38dee7..d21156f 100644
                  break;
              }
              case ILOpCode.Initblk:
-@@ -3709,6 +3758,10 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3709,6 +3763,10 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // non-sub-word type, so other sizes are unchanged.
                  var szt = ResolveTypeToken(insn.Token);
                  TaintIfCanonAnyValue(szt, "sizeof");
@@ -5383,7 +5395,7 @@ index c38dee7..d21156f 100644
                  string ct = CppTypes.StorageOf(szt);
                  Push(StackKind.I4, "int32_t", $"(int32_t)sizeof({ct})");
                  break;
-@@ -3973,6 +4026,16 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3973,6 +4031,16 @@ internal sealed partial class MethodCompiler : IEvalStack
                  TaintIfCanonAnyValue(target, "box");
                  if (CppTypes.KindOf(target) == StackKind.Ref)
                      break; // boxing a reference type is a no-op
@@ -5400,7 +5412,7 @@ index c38dee7..d21156f 100644
                  // Nullable<T>: the CLR's `box` yields the boxed *underlying* value when
                  // HasValue, else a null reference — so GetType / `is T` / null-compare
                  // on the result match real.NET (a plain struct box would wrongly report
-@@ -3980,13 +4043,19 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -3980,13 +4048,19 @@ internal sealed partial class MethodCompiler : IEvalStack
                  // hasValue/value fields directly.
                  if (NullableLayout(target) is (var uT, var hvF, var valF))
                  {
@@ -5423,7 +5435,7 @@ index c38dee7..d21156f 100644
                      // Copy the value member into an Of-width temp and box THAT: the
                      // Nullable layout's `value` field is at its real storage width
                      // (1 byte for Nullable<byte>), so boxing &field with sizeof(Of)
-@@ -4000,6 +4069,15 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -4000,6 +4074,15 @@ internal sealed partial class MethodCompiler : IEvalStack
                      _c.AddConservativeArraySearchType(uT);
                      break;
                  }
@@ -5439,7 +5451,7 @@ index c38dee7..d21156f 100644
                  string ti = TypeInfoExpr(target, insn.Token)
                      ?? throw new NotSupportedException($"box of {target} is not supported yet");
                  string ct = CppTypes.Of(target);
-@@ -4580,6 +4658,79 @@ internal sealed partial class MethodCompiler : IEvalStack
+@@ -4580,6 +4663,79 @@ internal sealed partial class MethodCompiler : IEvalStack
      /// instruction receives a barrier only when that exact stack entry remains
      /// afterwards. Arguments consumed by this instruction are gone, while a newly
      /// pushed return value is a different entry, so neither is extended.</para></summary>

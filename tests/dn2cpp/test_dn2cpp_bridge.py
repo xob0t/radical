@@ -81,6 +81,25 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
     run([csc, "/nologo", "/target:library", f"/out:{test_dll}", ROOT / "tests" / "dn2cpp" / "UnityBridgeTest.cs"],
         "csc UnityBridgeTest.cs", CSC_TIMEOUT)
 
+    # 1b. Verify the trailing-catch regression methods actually compile to IL whose catch handler(s)
+    #     end at ilBytes.Length (1 clause for TrailingCatchLoop & NestedTrailingCatchInTry, 2 for
+    #     NestedTrailingCatchInCatch). Otherwise the regression test would stop exercising the bug.
+    il_check_ps = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"Add-Type -LiteralPath '{test_dll.name}'; "
+        "$t = [RadicalBridgeTest.GameBehaviour]; "
+        "$bf = [System.Reflection.BindingFlags]::NonPublic -bor [System.Reflection.BindingFlags]::Static; "
+        "$expect = @{ TrailingCatchLoop = 1; NestedTrailingCatchInCatch = 2; NestedTrailingCatchInTry = 1 }; "
+        "foreach ($name in $expect.Keys) { "
+        "  $m = $t.GetMethod($name, $bf); if (-not $m) { throw \"missing $name\" }; "
+        "  $b = $m.GetMethodBody(); $len = $b.GetILAsByteArray().Length; "
+        "  $atEnd = @($b.ExceptionHandlingClauses | Where-Object { ($_.HandlerOffset + $_.HandlerLength) -eq $len }).Count; "
+        "  if ($atEnd -ne $expect[$name]) { throw \"$name has $atEnd trailing catch clause(s), expected $($expect[$name]) (ilLen=$len)\" }; "
+        "}"
+    )
+    run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", il_check_ps],
+        "verify trailing-catch IL", 60, cwd=work)
+
     # 2. Transpile against the same CoreLib as tools/recovered/build.py.
     run([p.dotnet, "--fx-version", fw.name, cli, test_dll, "--auto-ref", "--no-ildiet", "-o", gen_dir],
         "transpile UnityBridgeTest.dll", TRANSPILE_TIMEOUT, env=env)

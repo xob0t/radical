@@ -642,6 +642,128 @@ namespace RadicalBridgeTest
             return closure(icallSum + linqSum + finallyHit);
         }
 
+        // Trailing-catch regression tests: methods whose IL stream ends right at the end of one
+        // or more catch handlers (HandlerOffset + HandlerLength == ilBytes.Length).
+        // Without closing trailing `_catchGroupEndsAt` entries after the instruction loop, the
+        // emitted C++ omits `}` for `catch (Dn2CppException& __exN) { ... }` and GCC fails on
+        // the immediately following function definition (`TrailingCatchAfter`).
+        private static void TrailingCatchLoop(int limit, ref int acc)
+        {
+        loop:
+            if (acc >= limit) throw new ArgumentException("done");
+            try
+            {
+                acc++;
+                if (acc == 2) throw new InvalidOperationException();
+                goto loop;
+            }
+            catch (InvalidOperationException)
+            {
+                acc += 10;
+                goto loop;
+            }
+        }
+
+        // Nested catch-in-catch where BOTH inner and outer catch handlers end at ilBytes.Length.
+        private static void NestedTrailingCatchInCatch(int limit, ref int acc)
+        {
+        loop:
+            if (acc >= limit) throw new ArgumentException("done");
+            try
+            {
+                acc++;
+                throw new InvalidOperationException();
+            }
+            catch (InvalidOperationException)
+            {
+                try
+                {
+                    acc += 10;
+                    if (acc < limit) throw new FormatException();
+                    goto loop;
+                }
+                catch (FormatException)
+                {
+                    acc += 100;
+                    goto loop;
+                }
+            }
+        }
+
+        // Nested try-in-try where the outer catch handler ends at ilBytes.Length.
+        private static void NestedTrailingCatchInTry(ref int acc)
+        {
+            try
+            {
+                try
+                {
+                    acc += 1;
+                    throw new InvalidOperationException();
+                }
+                catch (InvalidOperationException)
+                {
+                    acc += 10;
+                    throw new FormatException();
+                }
+            }
+            catch (FormatException)
+            {
+                acc += 100;
+                throw;
+            }
+        }
+
+        // Canonical while (true) worker loop whose last statement is try { ... } catch { }
+        // (emits HandlerEnd == ilBytes.Length under /optimize+, as in Unity player builds).
+        private static int TrailingCatchWhileTrue(int limit)
+        {
+            int acc = 0;
+            while (true)
+            {
+                if (acc >= limit) return acc;
+                try
+                {
+                    acc++;
+                    if (acc == 2) throw new InvalidOperationException();
+                }
+                catch (InvalidOperationException)
+                {
+                    acc += 10;
+                }
+            }
+        }
+
+        // Must stay immediately after the trailing-catch methods so any omitted closing brace
+        // breaks GCC compilation on this function definition.
+        private static int TrailingCatchAfter()
+        {
+            return 42;
+        }
+
+        public int TrailingCatchProbe()
+        {
+            int acc = 0;
+            bool done1 = false;
+            try { TrailingCatchLoop(15, ref acc); } catch (ArgumentException) { done1 = true; }
+            // 0 -> 1 -> 2 (throw -> +10 = 12) -> 13 -> 14 -> 15 (exit)
+            if (!done1 || acc != 15) return 1;
+
+            int acc2 = 0;
+            bool done2 = false;
+            try { NestedTrailingCatchInCatch(50, ref acc2); } catch (ArgumentException) { done2 = true; }
+            // 0 -> +1 -> outer catch -> +10 = 11 (< 50 -> throw -> +100 = 111) -> loop -> >= 50 (exit)
+            if (!done2 || acc2 != 111) return 2;
+
+            int acc3 = 0;
+            bool rethrown = false;
+            try { NestedTrailingCatchInTry(ref acc3); } catch (FormatException) { rethrown = true; }
+            if (!rethrown || acc3 != 111) return 3;
+
+            if (TrailingCatchWhileTrue(15) != 15) return 4;
+            if (TrailingCatchAfter() != 42) return 5;
+            return 0;
+        }
+
         public void ThrowBoom()
         {
             throw new InvalidOperationException("boom-from-managed");

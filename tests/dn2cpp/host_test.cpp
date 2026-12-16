@@ -218,6 +218,12 @@ int main(int argc, char** argv) {
     CHECK(ret == 1183, "FixedUpdateTick(3) == 1183");
     CHECK(g_native_add_calls == 1, "NativeAdd icall invoked once");
 
+    const MethodInfo* trailing_catch_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "TrailingCatchProbe", 0);
+    CHECK(trailing_catch_m != nullptr, "found GameBehaviour.TrailingCatchProbe");
+    Il2CppObject* tc_box = il2cpp::il2cpp_runtime_invoke(trailing_catch_m, inst, nullptr, &exc);
+    CHECK(exc == nullptr && tc_box != nullptr, "TrailingCatchProbe threw no exception");
+    CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(tc_box)) == 0, "TrailingCatchProbe returned 0");
+
     const MethodInfo* nested_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "NestedIcall", 1);
     CHECK(nested_m != nullptr, "found GameBehaviour.NestedIcall");
     int32_t nested_v = 7;
