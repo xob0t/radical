@@ -15,6 +15,7 @@ namespace {
 using namespace unity_math;
 
 ClassCache<Agent> agents(ClassID::NavMeshAgent);
+constexpr float kCornerDistance = 0.01f;
 
 bool finite(Vector3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 
@@ -172,12 +173,23 @@ float Agent::remaining_distance() const {
     return d;
 }
 
+bool Agent::reports_path() const {
+    // hasPath goes false near the goal, even though path.corners and
+    // remainingDistance still describe the final leg. Coasting can expose it again.
+    return has_path() && (corner + 1 < path.corners.size() ||
+                          distance(foot(position), path.corners.back()) > kCornerDistance);
+}
+
 void Agent::advance_corners() {
     const Vector3 point = foot(position);
     while (has_path()) {
         const Vector3 target = steering_target();
-        if (distance(point, target) > 0.001f) {
-            if (corner == 0 || corner + 1 == path.corners.size()) break;
+        // Unity drops an intermediate corner within a centimetre even if
+        // inertia hasn't carried the agent across the outgoing line yet.
+        const bool bend = corner > 0 && corner + 1 < path.corners.size();
+        if (corner > 0 && !bend && !settings.auto_braking && settings.stopping_distance == 0) break;
+        if (distance(point, target) > (bend ? kCornerDistance : 0.001f)) {
+            if (!bend) break;
             // With inertia the agent need not touch a corner. Once it crosses the
             // outgoing segment's line in XZ the next leg is visible around the turn.
             const Vector3 outgoing = sub(path.corners[corner + 1], target);
@@ -331,7 +343,10 @@ void Agent::step(float dt) {
         const Vector3 start = position;
         // Snap only on the final leg. An intermediate corner may still separate
         // two nearby points on opposite sides of an obstacle.
-        bool arriving = corner + 1 == path.corners.size() && distance_to_move >= goal_distance;
+        // Without braking or a stop radius Unity carries momentum past the
+        // destination and steers back even if hasPath was false for one tick.
+        bool arriving = (settings.auto_braking || settings.stopping_distance > 0) &&
+                        corner + 1 == path.corners.size() && distance_to_move >= goal_distance;
         const Vector3 target = arriving ? add(path.corners.back(), {0, settings.base_offset, 0})
                                        : add(position, scale(next_velocity, dt));
         if (!project(target, position)) {

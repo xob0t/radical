@@ -52,7 +52,7 @@ GET(pathPending, bool, a->pending)
 PROP(isStopped, bool, "System.Boolean", stopped)
 
 #ifdef RADICAL_NAVMESH
-GET(hasPath, bool, a->has_path())
+GET(hasPath, bool, a->reports_path())
 GET(isPathStale, bool, a->stale())
 GET(pathStatus, int, a->status())
 GET(remainingDistance, float, a->remaining_distance())
