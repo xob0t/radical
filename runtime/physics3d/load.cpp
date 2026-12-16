@@ -197,7 +197,8 @@ const bool g_registered = [] {
 
 using Matrix = std::vector<uint32_t>;
 struct ManagerData {
-    float contact_offset = 0, max_depenetration_velocity = 0;
+    float contact_offset = 0, bounce_threshold = -1, max_depenetration_velocity = 0;
+    float max_angular_speed = -1, sleep_threshold = -1;
     int32_t iterations = Dynamics{}.iterations, velocity_iterations = Dynamics{}.velocity_iterations;
     u::Vector3 gravity{0, -9.81f, 0};
     Matrix matrix;
@@ -210,7 +211,10 @@ const ser::FieldTable kRowTable{"unsigned int", kRow, 1};
 const ser::ArrayOps kMatrix{&kRowTable, ser::vec_resize<Matrix>, ser::vec_at<Matrix>};
 const ser::Field kManagerFields[] = {
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultContactOffset", F32, contact_offset),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_BounceThreshold", F32, bounce_threshold),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultMaxDepenetrationVelocity", F32, max_depenetration_velocity),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultMaxAngularSpeed", F32, max_angular_speed),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_SleepThreshold", F32, sleep_threshold),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverIterations", I32, iterations),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverVelocityIterations", I32, velocity_iterations),
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
@@ -261,9 +265,13 @@ Settings load_settings() {
             break;
         }
         if (d.contact_offset > 0 && std::isfinite(d.contact_offset)) result.contact_offset = d.contact_offset;
+        if (d.bounce_threshold >= 0 && std::isfinite(d.bounce_threshold)) result.bounce_threshold = d.bounce_threshold;
         auto& body = result.body_defaults;
         if (d.max_depenetration_velocity > 0 && std::isfinite(d.max_depenetration_velocity))
             body.max_depenetration_velocity = d.max_depenetration_velocity;
+        if (d.max_angular_speed >= 0 && std::isfinite(d.max_angular_speed))
+            body.max_angular_velocity = d.max_angular_speed;
+        if (d.sleep_threshold >= 0 && std::isfinite(d.sleep_threshold)) body.sleep_threshold = d.sleep_threshold;
         body.iterations = std::clamp(d.iterations, 1, 255);
         body.velocity_iterations = std::clamp(d.velocity_iterations, 1, 255);
         result.queries_hit_triggers = d.queries_hit_triggers;

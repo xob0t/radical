@@ -199,6 +199,22 @@ void project_defaults() {
     check(Scene::create({}, 0.01f), 1.025f, 10, false, 1.025f);
     check(Scene::create({}, 0.01f), 0.6f, 10, true, 0.8f);
     check(Scene::create({}, 0.0125f), 0.6f, 3.5f, true, 0.67f);
+    CHECK(!Scene::create({}, 0.02f, -1) && !Scene::create({}, 0.02f, inf));
+    auto bounce = [](float threshold) {
+        auto s = Scene::create({0, 0, 0}, 0.01f, threshold);
+        CHECK(s);
+        Body floor{Box{{4, 0.5f, 4}}, {{0, -0.5f, 0}}};
+        floor.surface = {0, 0, 0.8f};
+        CHECK(s->add(floor));
+        Attachment ball{Sphere{0.5f}};
+        ball.surface = {0, 0, 0.8f};
+        Dynamics d;
+        d.use_gravity = false;
+        auto id = s->add_moving({{0, 0.51f, 0}}, d, {ball});
+        CHECK(id && s->set_velocity(id, {0, -1.5f, 0}) && s->step(0.02f));
+        return s->velocity(id)->linear.y;
+    };
+    CHECK(bounce(2.0f) <= 0.01f && bounce(1.0f) > 0.5f);
 }
 
 void dynamics() {

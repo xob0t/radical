@@ -520,6 +520,12 @@ void set_gravity(Vector3 gravity) {
     settings().gravity = gravity;
 }
 
+void set_bounce_threshold(float threshold) {
+    if (!std::isfinite(threshold) || threshold < 0) return;
+    if (world.scene) world.scene->set_bounce_threshold(threshold);
+    settings().bounce_threshold = threshold;
+}
+
 void note_disabled(const Component* c) {
     if (!world.scene) return;
     switch (c->class_id) {
@@ -574,7 +580,7 @@ static void sync_world(bool simulate) {
         return;
     }
     if (!world.scene) {
-        world.scene = Scene::create(settings().gravity, settings().contact_offset);
+        world.scene = Scene::create(settings().gravity, settings().contact_offset, settings().bounce_threshold);
         if (!world.scene) {
             RERROR("physics3d", "Could not create PhysX scene");
             return;

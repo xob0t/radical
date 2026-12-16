@@ -23,6 +23,8 @@ Rigidbody::Rigidbody(const Dynamics& authored)
     dynamics.iterations = defaults.iterations;
     dynamics.velocity_iterations = defaults.velocity_iterations;
     dynamics.max_depenetration_velocity = defaults.max_depenetration_velocity;
+    dynamics.max_angular_velocity = defaults.max_angular_velocity;
+    dynamics.sleep_threshold = defaults.sleep_threshold;
     register_object();
 }
 

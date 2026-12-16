@@ -69,6 +69,7 @@ struct Attachment {
 
 // PhysX 4.1 defaults for unit scale, retained when the player has no PhysicsManager fields.
 constexpr float kDefaultContactOffset = 0.02f;
+constexpr float kDefaultBounceThreshold = 2.0f;
 struct Dynamics {
     static constexpr int32_t freeze_rotation = 16 | 32 | 64;
     float mass = 1, drag = 0, angular_drag = 0.05f;
@@ -176,7 +177,8 @@ struct ControllerMove {
 class Scene {
 public:
     static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0},
-                                         float contact_offset = kDefaultContactOffset);
+                                         float contact_offset = kDefaultContactOffset,
+                                         float bounce_threshold = kDefaultBounceThreshold);
     ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
@@ -213,6 +215,7 @@ public:
     void set_sleeping(BodyId id, bool sleep);
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
+    bool set_bounce_threshold(float threshold);
     bool step(float seconds);  // one synchronous step, including fetchResults
     std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
     bool has_body(BodyId id) const;

@@ -311,6 +311,33 @@ RADICAL_ICALL("UnityEngine.Physics::get_defaultContactOffset()", float, default_
     return settings().contact_offset;
 }
 
+RADICAL_ICALL("UnityEngine.Physics::get_bounceThreshold()", float, physics_get_bounce_threshold, ()) {
+    return settings().bounce_threshold;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::set_bounceThreshold(System.Single)", void, physics_set_bounce_threshold,
+              (float value)) {
+    set_bounce_threshold(std::max(0.f, value));
+}
+
+RADICAL_ICALL("UnityEngine.Physics::get_sleepThreshold()", float, physics_get_sleep_threshold, ()) {
+    return settings().body_defaults.sleep_threshold;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::set_sleepThreshold(System.Single)", void, physics_set_sleep_threshold,
+              (float value)) {
+    if (std::isfinite(value)) settings().body_defaults.sleep_threshold = std::max(0.f, value);
+}
+
+RADICAL_ICALL("UnityEngine.Physics::get_defaultMaxAngularSpeed()", float, default_max_angular_speed, ()) {
+    return settings().body_defaults.max_angular_velocity;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::set_defaultMaxAngularSpeed(System.Single)", void, set_default_max_angular_speed,
+              (float value)) {
+    if (std::isfinite(value)) settings().body_defaults.max_angular_velocity = std::max(0.f, value);
+}
+
 RADICAL_ICALL("UnityEngine.Physics::get_defaultMaxDepenetrationVelocity()", float, default_depenetration, ()) {
     return settings().body_defaults.max_depenetration_velocity;
 }
