@@ -12,6 +12,7 @@
 #include "render/matrix.h"
 #include "render/properties.h"
 #include "render/shader.h"
+#include "render/skinning.h"
 #include "serialize/object_handle.h"
 
 namespace radical::serialize {
@@ -293,6 +294,8 @@ public:
     const MeshBlob* channel(int ch) const;
     const std::vector<Matrix4>& bind_poses() const;
     void set_bind_poses(const std::vector<Matrix4>& poses);
+    void set_bone_bounds(const std::vector<BoneBounds>& bounds);
+    const std::vector<BoneBounds>& bone_bounds() const;
     // SetArrayForChannel: count elements of format x dim. count 0 removes the channel (all
     // vertices, for the position channel). Other channels must match the vertex count. New
     // positions recalculate the bounds when asked (Unity's default); otherwise the submeshes'
@@ -365,6 +368,8 @@ private:
         std::vector<SubMesh> submeshes;
         std::vector<Bounds> submesh_bounds;  // empty while they follow from the data
         std::vector<Matrix4> bind_poses;
+        std::vector<BoneBounds> bone_bounds;
+        uint64_t bone_bounds_revision = 0;
         serialize::ObjectRef source;
     };
 

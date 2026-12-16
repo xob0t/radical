@@ -581,16 +581,22 @@ void SceneCull::cull_meshes() {
         Transform* t = mr->render_transform();
         if (!t && !(rigid && rigid->batch_count)) return;
         const uint32_t tslot = t ? tcache.resolve_idx(t) : TransformWorldCache::kInvalid;
-        const Matrix4& world = tcache.mesh_world_at(tslot);
-        Vector3 lc, le, wc, we;
-        if (rigid) {
-            if (!rigid->mesh_bounds(lc, le)) return;
+        auto* skin = rigid ? nullptr : static_cast<SkinnedMeshRenderer*>(mr);
+        if (skin && !skin->active_mesh()) return;
+        Vector3 wc, we, cull_extents;
+        if (skin && skin->update_when_offscreen) {
+            skin->compute_world_bounds(wc, we);
+            cull_extents = we;
         } else {
-            if (!static_cast<SkinnedMeshRenderer*>(mr)->active_mesh()) return;
-            mr->compute_local_bounds(lc, le);
+            Vector3 lc;
+            if (rigid) {
+                if (!rigid->mesh_bounds(lc, cull_extents)) return;
+            } else {
+                skin->compute_local_bounds(lc, cull_extents);
+            }
+            transform_aabb(tcache.mesh_world_at(tslot), lc, cull_extents, wc, we);
         }
-        transform_aabb(world, lc, le, wc, we);
-        if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
+        if ((cull_extents.x > 0 || cull_extents.y > 0 || cull_extents.z > 0) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = mr->active_material_0();
         const int q = mat ? mat->queue() : 2000;
         push_drawable(Drawable::MeshR, mr, tslot, 0, q > 2500, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)),

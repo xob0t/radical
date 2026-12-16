@@ -99,6 +99,7 @@ bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) 
     m->center = s.center;
     m->extents = s.extents;
     m->changed();
+    if (!s.bone_bounds.empty()) m->set_bone_bounds(s.bone_bounds);
     m->readable = s.readable;
     return true;
 }

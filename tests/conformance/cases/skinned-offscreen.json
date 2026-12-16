@@ -1,0 +1,5 @@
+{
+  "probe": "skinned-renderer",
+  "case": "offscreen",
+  "fps": 50
+}

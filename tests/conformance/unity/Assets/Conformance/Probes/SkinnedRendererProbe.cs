@@ -7,6 +7,47 @@ namespace RadicalConformance
     {
         SkinnedMeshRenderer copy;
 
+        static void Bounds(string label, SkinnedMeshRenderer skin)
+        {
+            var local = skin.localBounds;
+            var world = skin.bounds;
+            Conf.Line(label + " " + Conf.B(skin.updateWhenOffscreen) + " " + Conf.V(local.center)
+                      + " " + Conf.V(local.extents) + " " + Conf.V(world.center) + " " + Conf.V(world.extents));
+        }
+
+        void Offscreen()
+        {
+            if (Frame == 0)
+            {
+                var skin = transform.GetChild(1).GetComponent<SkinnedMeshRenderer>();
+                Bounds("scene", skin);
+                copy = Instantiate(skin);
+                copy.transform.position = new Vector3(100, 0, 0);
+                copy.bones[0].localPosition = new Vector3(4, 2, 0);
+                Bounds("disabled", copy);
+                copy.enabled = true;
+            }
+            if (Frame == 1)
+            {
+                copy.bones[0].localPosition = new Vector3(-6, 0, 0);
+                Bounds("moved", copy);
+            }
+            if (Frame == 2)
+            {
+                Bounds("before", copy);
+                copy.updateWhenOffscreen = false;
+                copy.bones[0].localPosition = new Vector3(8, 0, 0);
+                Bounds("off", copy);
+            }
+            if (Frame == 3)
+            {
+                Bounds("fixed", copy);
+                copy.updateWhenOffscreen = true;
+                Bounds("on", copy);
+                Finish();
+            }
+        }
+
         static void Check(string label, SkinnedMeshRenderer skin)
         {
             Renderer renderer = skin.GetComponent<Renderer>();
@@ -24,6 +65,7 @@ namespace RadicalConformance
 
         protected override void Step()
         {
+            if (Conf.Case == "offscreen") { Offscreen(); return; }
             if (Frame == 1)
             {
                 Conf.Line("moved " + Conf.V(copy.bounds.center));

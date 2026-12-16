@@ -196,7 +196,7 @@ public:
     virtual void compute_local_bounds(Vector3& center, Vector3& extents) const;
     // Maps the renderer's geometry to world space. Null means already in world space.
     Transform* render_transform() const;
-    void compute_world_bounds(Vector3& center, Vector3& extents) const;
+    virtual void compute_world_bounds(Vector3& center, Vector3& extents) const;
 
 protected:
     Renderer(ClassID id, DeferRegister);
@@ -285,8 +285,16 @@ public:
     int32_t mesh_id = 0;
     int32_t root_bone_id = 0;
     std::vector<int32_t> bone_ids;
+    bool update_when_offscreen = false;
 
     Mesh* active_mesh() const;
+    void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+    void compute_world_bounds(Vector3& center, Vector3& extents) const override;
+
+private:
+    mutable int dynamic_world_frame_ = -1;
+    mutable uint64_t dynamic_root_version_ = 0;
+    mutable Vector3 dynamic_center_{}, dynamic_extents_{};
 };
 
 // UnityEngine.U2D.SpriteShapeRenderer: draws the geometry a SpriteShapeController writes into its buffers through the
