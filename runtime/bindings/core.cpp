@@ -1477,12 +1477,32 @@ RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", b
 RADICAL_ICALL("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)", void, transform_set_has_changed,
               (intptr_t self, bool v)) {}
 
+// Unity 2020's list-based Mesh setters pass the backing array and the used range separately.
+// Return the array itself, including spare capacity, without pinning or copying its contents.
+RADICAL_ICALL("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)", Il2CppArray*, extract_array_from_list,
+              (Il2CppObject* list)) {
+    if (!list) return nullptr;
+    auto* klass = il2cpp::il2cpp_object_get_class(list);
+    auto* field = il2cpp::il2cpp_class_get_field_from_name(klass, "_items");
+    if (!field || (il2cpp::il2cpp_field_get_flags(field) & kFieldStatic) ||
+        il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_field_get_type(field)) != IL2CPP_TYPE_SZARRAY ||
+        !il2cpp::il2cpp_class_get_field_from_name(klass, "_size")) return nullptr;
+    Il2CppArray* items = nullptr;
+    il2cpp::il2cpp_field_get_value(list, field, &items);
+    return items;
+}
+
 // --- RectTransform -------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void,
               rect_transform_get_rect, (intptr_t self, Rect* ret)) {
     RectTransform* rt = object_cast<RectTransform>(self);
     *ret = rt ? rt->rect() : Rect{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.RectTransform::get_rect_Injected(UnityEngine.Rect&)", void,
+              rect_transform_get_rect_direct, (Il2CppObject* self, Rect* ret)) {
+    rect_transform_get_rect(managed::cached_ptr(self), ret);
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMin_Injected(System.IntPtr,UnityEngine.Vector2&)", void,

@@ -27,7 +27,13 @@ struct Wrapper {
     intptr_t operation;
 };
 
-int object_type, async_type, request_type, camera_type, ptr_field;
+struct List {
+    Wrapper object;
+    Il2CppArray* items;
+    int32_t size;
+};
+
+int object_type, async_type, request_type, camera_type, ptr_field, list_type, items_field, size_field;
 Il2CppClass* klass(int& token) { return reinterpret_cast<Il2CppClass*>(&token); }
 
 void install_runtime() {
@@ -51,6 +57,9 @@ void install_runtime() {
     il2cpp::il2cpp_object_new = [](const Il2CppClass* k) {
         return reinterpret_cast<Il2CppObject*>(new Wrapper{0, k, 0});
     };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* obj) {
+        return const_cast<Il2CppClass*>(reinterpret_cast<Wrapper*>(obj)->klass);
+    };
     il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
     il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* count) {
         static const Il2CppAssembly* assembly = nullptr;
@@ -66,11 +75,24 @@ void install_runtime() {
         return nullptr;
     };
     il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) {
+        if (k == klass(list_type)) {
+            if (!std::strcmp(name, "_items")) return reinterpret_cast<FieldInfo*>(&items_field);
+            if (!std::strcmp(name, "_size")) return reinterpret_cast<FieldInfo*>(&size_field);
+        }
         return k == klass(async_type) && !std::strcmp(name, "m_Ptr") ? reinterpret_cast<FieldInfo*>(&ptr_field) : nullptr;
     };
+    il2cpp::il2cpp_field_get_flags = [](FieldInfo*) { return 0; };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo* f) { return reinterpret_cast<const Il2CppType*>(f); };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) {
+        return int(t == reinterpret_cast<const Il2CppType*>(&items_field) ? IL2CPP_TYPE_SZARRAY : IL2CPP_TYPE_I);
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* arr) { return static_cast<void*>(arr); };
     il2cpp::il2cpp_field_get_offset = [](FieldInfo*) { return offsetof(Wrapper, operation); };
-    il2cpp::il2cpp_field_get_value = [](Il2CppObject* self, FieldInfo*, void* out) {
-        *static_cast<intptr_t*>(out) = reinterpret_cast<Wrapper*>(self)->operation;
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* self, FieldInfo* field, void* out) {
+        if (field == reinterpret_cast<FieldInfo*>(&items_field))
+            *static_cast<Il2CppArray**>(out) = reinterpret_cast<List*>(self)->items;
+        else
+            *static_cast<intptr_t*>(out) = reinterpret_cast<Wrapper*>(self)->operation;
     };
     // Handles must be distinct from wrappers to catch accidental Unity 6 handle returns.
     il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* { return new Il2CppObject*(obj); };
@@ -259,6 +281,94 @@ void camera() {
     expect(!c->target_texture && !get(self), "clear camera target");
 }
 
+void canvas_layout() {
+    using Flag = bool (*)(Il2CppObject*);
+    auto root = test_icall<Flag>("UnityEngine.Canvas::get_isRootCanvas()");
+    auto mode = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_renderMode()");
+    auto scale = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Canvas::get_scaleFactor()");
+    auto sorting = test_icall<Flag>("UnityEngine.Canvas::get_overrideSorting()");
+    auto rect = test_icall<void (*)(Il2CppObject*, Rect*)>("UnityEngine.RectTransform::get_rect_Injected(UnityEngine.Rect&)");
+    if (g_failures) return;
+
+    auto* parent = player::create_game_object("Canvas");
+    auto* child = player::create_game_object("Nested");
+    player::set_parent(child->transform(), parent->transform(), false);
+    auto* canvas = new render::Canvas();
+    auto* nested = new render::Canvas();
+    parent->add_component(canvas);
+    child->add_component(nested);
+    canvas->render_mode = 2;
+    canvas->scale_factor = 1.5f;
+    nested->override_sorting = true;
+    expect(root(wrap(canvas)) && !root(wrap(nested)) && mode(wrap(nested)) == 2, "nested canvas uses root render mode");
+    expect(scale(wrap(canvas)) == 1.5f && sorting(wrap(nested)) && !sorting(wrap(canvas)), "canvas scale and sorting");
+
+    auto* rt = new RectTransform();
+    rt->size_delta = {80, 32};
+    rt->pivot = {0.25f, 0.75f};
+    Rect r{};
+    rect(wrap(rt), &r);
+    expect(r.x == -20 && r.y == -24 && r.width == 80 && r.height == 32, "rect out parameter includes the pivot");
+}
+
+void canvas_renderer() {
+    using Assign = void (*)(Il2CppObject*, Il2CppObject*);
+    auto cull = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_cull()");
+    auto count = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.CanvasRenderer::set_materialCount(System.Int32)");
+    auto material = test_icall<void (*)(Il2CppObject*, Il2CppObject*, int32_t)>(
+        "UnityEngine.CanvasRenderer::SetMaterial(UnityEngine.Material,System.Int32)");
+    auto default_mat = test_icall<Il2CppObject* (*)()>("UnityEngine.Canvas::GetDefaultCanvasMaterial()");
+    auto texture = test_icall<Assign>("UnityEngine.CanvasRenderer::SetTexture(UnityEngine.Texture)");
+    auto alpha = test_icall<Assign>("UnityEngine.CanvasRenderer::SetAlphaTexture(UnityEngine.Texture)");
+    auto mesh = test_icall<Assign>("UnityEngine.CanvasRenderer::SetMesh(UnityEngine.Mesh)");
+    auto clear = test_icall<void (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::Clear()");
+    auto extract = test_icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)");
+    if (g_failures) return;
+
+    auto* cr = new render::CanvasRenderer();
+    auto* self = wrap(cr);
+    cr->cull = true;
+    expect(cull(self), "renderer cull flag");
+    (new render::Shader())->name = "UI/Default";
+    auto* ui = render::default_canvas_material();
+    auto* expected = ui ? wrap(ui) : nullptr;
+    expect(expected && default_mat() == expected, "default material returns a managed wrapper");
+    count(self, 2);
+    expect(cr->data() && cr->data()->materials.size() == 2, "material count reserves both slots");
+    material(self, default_mat(), 1);
+    auto* color = new render::Texture2D();
+    auto* mask = new render::Texture2D();
+    texture(self, wrap(color));
+    alpha(self, wrap(mask));
+    const auto* data = cr->data();
+    expect(data && data->materials.size() == 2 && !data->materials[0] && data->materials[1] == ui &&
+           data->texture == color && data->alpha_texture == mask, "material index and distinct texture wrappers");
+    alpha(self, nullptr);
+    expect(data && !data->alpha_texture && data->texture == color, "null clears just the alpha texture");
+
+    // Model a List<Vector3> with unused capacity. Unity passes the array and count separately.
+    Vector3 vertices[8] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    List list{{0, klass(list_type), 0}, reinterpret_cast<Il2CppArray*>(vertices), 3};
+    auto* array = extract(reinterpret_cast<Il2CppObject*>(&list));
+    expect(array == list.items && list.size == 3, "list extraction preserves backing array identity");
+    expect(!extract(nullptr) && !extract(self), "list extraction rejects null and non-list objects");
+    using Upload = void (*)(Il2CppObject*, int32_t, int32_t, int32_t, Il2CppArray*, int32_t, int32_t, int32_t, int32_t);
+    auto upload = test_icall<Upload>(
+        "UnityEngine.Mesh::SetArrayForChannelImpl(UnityEngine.Rendering.VertexAttribute,"
+        "UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array,System.Int32,System.Int32,"
+        "System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
+    if (g_failures) return;
+    auto* source = new render::Mesh();
+    upload(wrap(source), 0, 0, 3, array, 8, 0, list.size, 0);
+    const uint32_t indices[] = {0, 1, 2};
+    source->set_indices(0, 0, indices, 3, true, 0);
+    mesh(self, wrap(source));
+    expect(data && data->source_mesh == source && data->mesh_data.vertex_count == 3 &&
+           !data->mesh_data.empty() && data->mesh_data.submeshes[0].index_count == 3, "renderer receives a triangle");
+    clear(self);
+    expect(!cr->data(), "clear releases mesh and materials");
+}
+
 void camera_projection() {
     using Get = float (*)(Il2CppObject*);
     using Set = void (*)(Il2CppObject*, float);
@@ -429,5 +539,7 @@ int main() {
     camera_projection();
     animator();
     resource_request();
+    canvas_layout();
+    canvas_renderer();
     return summary("direct bindings");
 }
