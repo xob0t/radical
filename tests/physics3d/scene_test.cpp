@@ -158,6 +158,38 @@ void many_bodies() {
     CHECK(ids == bodies);
 }
 
+void multi_queries() {
+    auto scene = Scene::create();
+    CHECK(scene);
+    std::vector<BodyId> expected;
+    // One containing shape and more than two full batches of subsequent hits.
+    for (int i = 0; i <= 37; ++i) {
+        auto id = scene->add({unit, {{float(i * 2), 0, 0}}});
+        CHECK(id);
+        if (i) expected.push_back(id);
+    }
+    CHECK(scene->add({unit, {{1, 0, 0}}, Motion::Static, 1, 1}));
+    std::vector<BodyId> found;
+    auto collect = [](void* ctx, const Hit& hit) {
+        static_cast<std::vector<BodyId>*>(ctx)->push_back(hit.body);
+        return true;
+    };
+    scene->raycast_all({}, {2,0,0}, 80, 1, InitialOverlap::Exclude, collect, &found);
+    std::sort(found.begin(), found.end());
+    CHECK(found == expected);
+    found.clear();
+    scene->sweep_all(Sphere{0.25f}, {}, {2,0,0}, 80, 1, InitialOverlap::Exclude, collect, &found);
+    std::sort(found.begin(), found.end());
+    CHECK(found == expected);
+    int count = 0;
+    scene->sweep_all(Sphere{0.25f}, {}, {1,0,0}, 80, 1, InitialOverlap::Exclude,
+                     [](void* ctx, const Hit&) { return ++*static_cast<int*>(ctx) < 3; }, &count);
+    CHECK(count == 3);
+    found.clear();
+    scene->overlap_all(Sphere{100}, {}, 0, collect, &found);
+    CHECK(found.empty());
+}
+
 void controller_motion() {
     auto s = Scene::create();
     CHECK(s);
@@ -316,6 +348,7 @@ int main() {
     queries();
     lifetime_and_validation();
     many_bodies();
+    multi_queries();
     controller_motion();
     controller_masks();
     controller_proxy_masks();

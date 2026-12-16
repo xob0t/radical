@@ -139,12 +139,14 @@ PxQueryFilterData query_filter(uint32_t mask, InitialOverlap initial = InitialOv
 // Reject initial overlaps before PhysX chooses the closest block. Discarding the
 // result afterwards would hide any other collider farther along the cast.
 struct CastFilter final : PxQueryFilterCallback {
+    explicit CastFilter(PxQueryHitType::Enum accept = PxQueryHitType::eBLOCK) : accepted(accept) {}
+    PxQueryHitType::Enum accepted;
     PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape*, const PxRigidActor*, PxHitFlags&) override {
         return PxQueryHitType::eBLOCK;
     }
     PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit& hit) override {
         return static_cast<const PxLocationHit&>(hit).hadInitialOverlap() ? PxQueryHitType::eNONE
-                                                                         : PxQueryHitType::eBLOCK;
+                                                                         : accepted;
     }
 };
 
@@ -155,19 +157,28 @@ bool valid_cast(PxVec3& dir, float distance, uint32_t mask) {
     return dir.isNormalized();
 }
 
-Hit closest(const PxLocationHit& h) {
+Hit convert_hit(const PxLocationHit& h) {
     // A sweep starting in penetration can omit the contact point.
     return {body_id(*h.actor), h.distance, h.flags & PxHitFlag::ePOSITION ? vec(h.position) : Vector3{},
             vec(h.normal), uint32_t(reinterpret_cast<uintptr_t>(h.shape->userData))};
 }
 
-struct Overlaps final : PxOverlapCallback {
-    PxOverlapHit buffer[16];
-    std::vector<BodyId> ids;
-    Overlaps() : PxOverlapCallback(buffer, 16) {}
-    PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
-        for (PxU32 i = 0; i < count; ++i) ids.push_back(body_id(*hits[i].actor));
-        return true;
+Hit convert_hit(const PxOverlapHit& h) {
+    return {body_id(*h.actor), 0, {}, {}, uint32_t(reinterpret_cast<uintptr_t>(h.shape->userData))};
+}
+
+template<class T>
+struct AllHits final : PxHitCallback<T> {
+    T buffer[16];
+    Scene::Visitor visit;
+    void* context;
+    bool stopped = false;
+    AllHits(Scene::Visitor fn, void* ctx) : PxHitCallback<T>(buffer, 16), visit(fn), context(ctx) {}
+    PxAgain processTouches(const T* hits, PxU32 count) override {
+        // A final flush may follow an early exit during traversal.
+        for (PxU32 i = 0; !stopped && i < count; ++i)
+            stopped = !visit(context, convert_hit(hits[i]));
+        return !stopped;
     }
 };
 
@@ -398,7 +409,7 @@ std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float dista
     CastFilter filter;
     if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, query_filter(mask, initial),
                                &filter)) return {};
-    return closest(hits.block);
+    return convert_hit(hits.block);
 }
 
 std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
@@ -410,17 +421,48 @@ std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 directio
     CastFilter filter;
     if (!impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits,
                              PxHitFlag::eDEFAULT, query_filter(mask, initial), &filter)) return {};
-    return closest(hits.block);
+    return convert_hit(hits.block);
 }
 
-std::vector<BodyId> Scene::overlap(const Shape& shape, Pose pose, uint32_t mask) const {
+void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+                        InitialOverlap initial, Visitor visit, void* context) const {
+    auto dir = px(direction);
+    if (!visit || !px(origin).isFinite() || !valid_cast(dir, distance, mask)) return;
+    AllHits<PxRaycastHit> hits(visit, context);
+    // PhysX 4.1 eNO_BLOCK also turns post-filter rejections into touches.
+    // Return touches directly to keep initially overlapping shapes excluded.
+    CastFilter filter(PxQueryHitType::eTOUCH);
+    auto data = query_filter(mask, initial);
+    impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
+}
+
+void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+                      InitialOverlap initial, Visitor visit, void* context) const {
     Geometry geom;
-    if (!mask || !px(pose).isValid() || !geom.init(shape)) return {};
-    Overlaps hits;
+    auto dir = px(direction);
+    if (!visit || !px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return;
+    AllHits<PxSweepHit> hits(visit, context);
+    CastFilter filter(PxQueryHitType::eTOUCH);
+    auto data = query_filter(mask, initial);
+    impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
+}
+
+void Scene::overlap_all(const Shape& shape, Pose pose, uint32_t mask, Visitor visit, void* context) const {
+    Geometry geom;
+    if (!visit || !mask || !px(pose).isValid() || !geom.init(shape)) return;
+    AllHits<PxOverlapHit> hits(visit, context);
     auto data = query_filter(mask);
     data.flags |= PxQueryFlag::eNO_BLOCK;
     impl_->scene->overlap(geom.value.any(), px(pose) * geom.local, hits, data);
-    return std::move(hits.ids);
+}
+
+std::vector<BodyId> Scene::overlap(const Shape& shape, Pose pose, uint32_t mask) const {
+    std::vector<BodyId> ids;
+    overlap_all(shape, pose, mask, [](void* ctx, const Hit& hit) {
+        static_cast<std::vector<BodyId>*>(ctx)->push_back(hit.body);
+        return true;
+    }, &ids);
+    return ids;
 }
 
 }  // namespace radical::physics3d

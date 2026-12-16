@@ -121,6 +121,15 @@ public:
                              uint32_t mask = ~0u, InitialOverlap initial = InitialOverlap::Include) const;
     std::vector<BodyId> overlap(const Shape& shape, Pose pose, uint32_t mask = ~0u) const;
 
+    // Visit every matching shape in unspecified order. Return false to stop.
+    // The visitor runs inside the query and must not mutate the scene.
+    using Visitor = bool (*)(void*, const Hit&);
+    void raycast_all(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+                     InitialOverlap initial, Visitor visit, void* context) const;
+    void sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+                   InitialOverlap initial, Visitor visit, void* context) const;
+    void overlap_all(const Shape& shape, Pose pose, uint32_t mask, Visitor visit, void* context) const;
+
 private:
     BodyId add_actor(Pose pose, const Dynamics* dynamics, const Attachment* shapes, size_t count);
     Scene();
