@@ -64,9 +64,7 @@ namespace RadicalConformance
             Application.Quit();
         }
 
-        void OnApplicationQuit()
-        {
-            Conf.Close();
-        }
+        // A probe that calls Application.Quit itself can still write its result in OnApplicationQuit.
+        // Don't close the stream in that message here: Unity doesn't order the two receivers.
     }
 }

@@ -103,6 +103,7 @@ struct Messages {
     const MethodInfo* on_render_image = nullptr;
     const MethodInfo* on_application_focus = nullptr;
     const MethodInfo* on_application_pause = nullptr;
+    const MethodInfo* on_application_quit = nullptr;
     const MethodInfo* on_became_visible = nullptr;
     const MethodInfo* on_became_invisible = nullptr;
     std::string full_name;
@@ -186,6 +187,7 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_render_image = find_message(klass, "OnRenderImage", 2);
     m.on_application_focus = find_message(klass, "OnApplicationFocus", 1);
     m.on_application_pause = find_message(klass, "OnApplicationPause", 1);
+    m.on_application_quit = find_message(klass, "OnApplicationQuit", 0);
     m.on_became_visible = find_message(klass, "OnBecameVisible", 0);
     m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
     // The renderers' visible set and its messages are kept only for games that have them (render/visibility.h).
@@ -222,8 +224,8 @@ const Messages& messages_of(Il2CppClass* klass) {
         {"OnPreCull", m.on_pre_cull}, {"OnPreRender", m.on_pre_render}, {"OnRenderObject", m.on_render_object},
         {"OnPostRender", m.on_post_render},
         {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus},
-        {"OnApplicationPause", m.on_application_pause}, {"OnBecameVisible", m.on_became_visible},
-        {"OnBecameInvisible", m.on_became_invisible}};
+        {"OnApplicationPause", m.on_application_pause}, {"OnApplicationQuit", m.on_application_quit},
+        {"OnBecameVisible", m.on_became_visible}, {"OnBecameInvisible", m.on_became_invisible}};
     for (auto& p : all)
         if (p.second) found += std::string(found.empty() ? "" : " ") + p.first;
     RLOG("player", "messages of %s: %s", m.full_name.c_str(), found.empty() ? "(none)" : found.c_str());
@@ -518,10 +520,12 @@ void flush_graveyard_and_prune_ticks() {
 
 namespace {
 
-inline bool active_and_enabled(MonoBehaviour* mb) {
-    return mb && !mb->destroying && mb->enabled && mb->game_object && !mb->persistent_asset &&
-           !mb->game_object->persistent_asset && !mb->game_object->destroying && active_in_hierarchy(mb->game_object);
+inline bool active_script(MonoBehaviour* mb) {
+    return mb && !mb->destroying && !mb->persistent_asset && mb->game_object && !mb->game_object->destroying &&
+           active_in_hierarchy_for_scripts(mb->game_object);
 }
+
+inline bool active_and_enabled(MonoBehaviour* mb) { return active_script(mb) && mb->enabled; }
 
 }  // namespace
 
@@ -570,7 +574,7 @@ bool send(MonoBehaviour* mb, const MethodInfo* method, const char* message, void
 
 namespace {
 
-// Fast path for passes with arguments (OnApplicationFocus / OnApplicationPause).
+// Fast path for application messages.
 bool send_fast(MonoBehaviour* mb, const MethodInfo* method, report::MessageSlot* slot, const std::string& phase,
                uint64_t& phase_gen, void** args = nullptr) {
     if (!method || !mb || mb->destroyed) return true;
@@ -1293,9 +1297,10 @@ void render_cameras(const std::string& where) {
 
 void probe_progress(const std::string& when) { report::probe(when); }
 
-// OnApplicationFocus / OnApplicationPause to every active script, as the player's message pump
-// sends them between frames.
-void send_bool_message(const MethodInfo* Messages::*which, const char* message, bool value, const std::string& where) {
+// Unity sends OnApplicationQuit even to disabled behaviours on active GameObjects.
+void send_application_message(const MethodInfo* Messages::*which, const char* message, const std::string& where,
+                              bool value = false) {
+    const bool quitting = which == &Messages::on_application_quit;
     DispatchList list = scripts_with(which, message);
     if (list->empty()) return;
     std::string phase;
@@ -1303,7 +1308,7 @@ void send_bool_message(const MethodInfo* Messages::*which, const char* message, 
     uint64_t phase_gen = 0;
     for (const DispatchEntry& e : *list) {
         MonoBehaviour* mb = e.mb;
-        if (!listed_alive(mb) || !active_and_enabled(mb)) continue;
+        if (!listed_alive(mb) || !active_script(mb) || (!quitting && !mb->enabled)) continue;
         const MethodInfo* m = e.method;
         report::MessageSlot* slot = e.slot;
         if (!m) {
@@ -1319,7 +1324,7 @@ void send_bool_message(const MethodInfo* Messages::*which, const char* message, 
             phase_set = true;
         }
         void* args[1] = {&value};
-        send_fast(mb, m, slot, phase, phase_gen, args);
+        send_fast(mb, m, slot, phase, phase_gen, quitting ? nullptr : args);
     }
 }
 
@@ -1339,11 +1344,11 @@ void deliver_focus(const std::string& where) {
     g_has_focus = focused;
     if (!first) RLOG("player", "%s: application %s focus", where.c_str(), focused ? "got" : "lost");
     if (!focused) {
-        send_bool_message(&Messages::on_application_focus, "OnApplicationFocus", false, where);
-        if (pauses) send_bool_message(&Messages::on_application_pause, "OnApplicationPause", true, where);
+        send_application_message(&Messages::on_application_focus, "OnApplicationFocus", where, false);
+        if (pauses) send_application_message(&Messages::on_application_pause, "OnApplicationPause", where, true);
     } else {
-        if (pauses && !first) send_bool_message(&Messages::on_application_pause, "OnApplicationPause", false, where);
-        send_bool_message(&Messages::on_application_focus, "OnApplicationFocus", true, where);
+        if (pauses && !first) send_application_message(&Messages::on_application_pause, "OnApplicationPause", where, false);
+        send_application_message(&Messages::on_application_focus, "OnApplicationFocus", where, true);
     }
 }
 
@@ -4838,6 +4843,14 @@ int run(const Options& options) {
         RERROR("player", "RADICAL_RENDER_SHOT capture failed (see errors above)");
         if (rc == 0) rc = 1;
     }
+#ifndef __vita__
+    // PC: a frame limit, window close and Application.Quit all finish the player here. Unity's
+    // frameCount has advanced, but no new frame runs. Scripts can still save before teardown.
+    if (rc == 0) {
+        ++state.frame_count;
+        send_application_message(&Messages::on_application_quit, "OnApplicationQuit", "shutdown");
+    }
+#endif
     icalls::set_phase("shutdown");
     player_loop::log_summary();
     if (profile::enabled()) anim::log_skip_write_summary();
