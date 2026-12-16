@@ -254,6 +254,8 @@ void child_lookup() {
 }
 
 void parent_lookup() {
+    auto get_root = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Transform::GetRoot()");
+    auto root_handle = test_icall<intptr_t (*)(intptr_t)>("UnityEngine.Transform::GetRoot_Injected(System.IntPtr)");
     auto find = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*, bool)>(
         "UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)");
     if (g_failures) return;
@@ -276,6 +278,17 @@ void parent_lookup() {
     expect(far_camera && find(self, type, false) == far_camera, "skip an inactive parent and continue searching");
     expect(near_camera && find(self, type, true) == near_camera, "include the nearest inactive parent");
     expect(find(wrap(middle), type, false) == near_camera, "parent lookup always includes the receiver");
+
+    auto* top = wrap(root->transform());
+    auto* branch = wrap(middle->transform());
+    auto* bottom = wrap(leaf->transform());
+    expect(get_root(top) == top, "a root transform returns its own wrapper");
+    expect(get_root(bottom) == top, "root lookup crosses an inactive parent");
+    expect(root_handle(managed::cached_ptr(bottom)) == managed::return_object(root->transform()),
+           "Unity 6 root lookup returns a handle");
+    player::set_parent(middle->transform(), nullptr, false);
+    expect(get_root(bottom) == branch, "root follows hierarchy changes");
+    expect(!get_root(nullptr), "null transform has no root");
 }
 
 void camera() {

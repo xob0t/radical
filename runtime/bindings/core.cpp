@@ -1124,12 +1124,15 @@ RADICAL_ICALL("UnityEngine.Transform::SetParent_Injected(System.IntPtr,System.In
     player::set_parent(t, object_cast<Transform>(parent), world_position_stays);
 }
 
+static Transform* transform_root(intptr_t self) {
+    Transform* t = object_cast<Transform>(self);
+    while (t && t->parent) t = t->parent;
+    return t;
+}
+
 RADICAL_ICALL("UnityEngine.Transform::GetRoot_Injected(System.IntPtr)", intptr_t, transform_get_root,
               (intptr_t self)) {
-    Transform* t = object_cast<Transform>(self);
-    if (!t) return 0;
-    while (t->parent) t = t->parent;
-    return managed::return_object(t);
+    return managed::return_object(transform_root(self));
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_childCount_Injected(System.IntPtr)", int32_t, transform_get_child_count,
@@ -1238,6 +1241,10 @@ RADICAL_ICALL("UnityEngine.Transform::FindRelativeTransformWithPath(UnityEngine.
 RADICAL_ICALL("UnityEngine.Transform::GetParent()", Il2CppObject*, transform_parent_direct, (Il2CppObject* self)) {
     auto* t = object_cast<Transform>(managed::cached_ptr(self));
     return managed::wrapper_of(t ? t->parent : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::GetRoot()", Il2CppObject*, transform_root_direct, (Il2CppObject* self)) {
+    return managed::wrapper_of(transform_root(managed::cached_ptr(self)));
 }
 
 RADICAL_ICALL("UnityEngine.Transform::SetParent(UnityEngine.Transform,System.Boolean)", void, transform_set_parent_direct,
