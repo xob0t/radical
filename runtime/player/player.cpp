@@ -4650,7 +4650,7 @@ int run(const Options& options) {
         }
 
         // Fixed-step catch-up loop (timing::step_fixed_time): evaluates each step with the current
-        // fixedDeltaTime, skips frames whose sampled timeScale is 0, bounds per-frame work with
+        // fixedDeltaTime, skips paused frames after the initial step, bounds per-frame work with
         // maximumDeltaTime across step changes, publishes fixedTime, and snapshots fixed_step_delta_time
         // so Time.deltaTime, animation, and Physics2D share one delta for the entire step.
         // What comes before FixedUpdate in the tree (UniTask's LastEarlyUpdate, say) sees the frame's time.

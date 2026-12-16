@@ -1,6 +1,7 @@
 // Time: deltaTime, time, fixedTime, fixedDeltaTime and the FixedUpdate count per frame (Unity's tick clock), run at
 // several capture frame rates (tests/conformance/cases), through timeScale 0 and 0.5 and a fixedDeltaTime change.
 // Cases (Conf.Case):
+//   paused    pause in Awake, then resume at a fraction of the fixed step
 //   default   every value as it is, from the first frame, plus Time.frameCount, Time.inFixedTimeStep and a
 //             maximumDeltaTime set below the frame's delta
 //   relative  counted from the first frame whose Time.time is past 0 (Unity's first frame already is, Radical's
@@ -20,6 +21,11 @@ namespace RadicalConformance
         int m_count = -1;  // relative: frames since the first one with Time.time > 0
 
         public override int Frames { get { return 100; } }
+
+        void Awake()
+        {
+            if (Conf.Case == "paused") Time.timeScale = 0f;
+        }
 
         void FixedUpdate()
         {
@@ -71,6 +77,13 @@ namespace RadicalConformance
                 Conf.End();
             }
             m_fixed = 0;
+
+            if (Conf.Case == "paused")
+            {
+                if (Frame == 2) Time.timeScale = 0.5f;
+                if (Frame == 8) Finish();
+                return;
+            }
 
             // Settings for the frames after this one.
             if (!Absolute && m_count < 0) return;

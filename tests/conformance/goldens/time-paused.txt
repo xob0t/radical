@@ -1,0 +1,14 @@
+BEGIN time paused
+fixed n=1 time=f:00000000 fixedTime=f:00000000 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=0 frameCount=1 fixedSteps=1 time=f:00000000 dt=f:00000000 fixedTime=f:00000000 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:00000000
+frame i=1 frameCount=2 fixedSteps=0 time=f:00000000 dt=f:00000000 fixedTime=f:00000000 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:00000000
+frame i=2 frameCount=3 fixedSteps=0 time=f:00000000 dt=f:00000000 fixedTime=f:00000000 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:00000000 sinceLoad=f:00000000
+frame i=3 frameCount=4 fixedSteps=0 time=f:3C088889 dt=f:3C088889 fixedTime=f:00000000 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3C088889
+frame i=4 frameCount=5 fixedSteps=0 time=f:3C888889 dt=f:3C088889 fixedTime=f:00000000 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3C888889
+fixed n=2 time=f:3CA3D706 fixedTime=f:3CA3D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=5 frameCount=6 fixedSteps=1 time=f:3CCCCCCD dt=f:3C088889 fixedTime=f:3CA3D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3CCCCCCD
+frame i=6 frameCount=7 fixedSteps=0 time=f:3D088889 dt=f:3C088889 fixedTime=f:3CA3D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3D088889
+fixed n=3 time=f:3D23D706 fixedTime=f:3D23D706 dt=f:3CA3D706 fdt=f:3CA3D706 inFixed=1
+frame i=7 frameCount=8 fixedSteps=1 time=f:3D2AAAAB dt=f:3C088889 fixedTime=f:3D23D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3D2AAAAB
+frame i=8 frameCount=9 fixedSteps=0 time=f:3D4CCCCD dt=f:3C088889 fixedTime=f:3D23D706 fdt=f:3CA3D706 maxDt=f:3EAAAAAB scale=f:3F000000 sinceLoad=f:3D4CCCCD
+END
