@@ -7,6 +7,10 @@ namespace radical::input {
 // Platform devices: window messages (keyboard, mouse, focus, size) and gamepads.
 void platform_init();
 void platform_poll(int frame);
+// The platform has actually locked the pointer. Refresh the Screen-space center on resize.
+// Relative motion is in Unity's axes (right/up positive), accumulated until the next latch.
+void set_mouse_lock(bool locked, float center_x = 0, float center_y = 0);
+void mouse_relative(float dx, float dy);
 // Posts a key as the window's own WM_KEYDOWN/WM_KEYUP (virtual key, scan code, extended bit)
 // for the next platform_poll to deliver. False when there is no window yet or the KeyCode has
 // no virtual key; the caller then sets the key directly.
