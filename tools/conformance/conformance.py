@@ -196,6 +196,7 @@ def radical_exe(arg):
 MANIFEST = {
     "dependencies": {
         "com.unity.timeline": "1.8.13",
+        "com.unity.modules.ai": "1.0.0",
         "com.unity.modules.animation": "1.0.0",
         "com.unity.modules.audio": "1.0.0",
         "com.unity.modules.director": "1.0.0",

@@ -79,6 +79,8 @@ void set_gravity(Vector3 gravity);
 void sync_transforms();
 const Scene* query_scene();
 int32_t collider_instance_id(const Hit& hit);
+Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,
+                                 Behaviour* other, Component* other_body);
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();

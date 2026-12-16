@@ -3,11 +3,14 @@
 // No messages are sent: the player does Awake/OnEnable/Start in Unity's order.
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "assets/managed_fields.h"
 #include "core/object_fwd.h"
+
+namespace radical::navigation { struct Surface; }
 
 namespace radical::assets {
 
@@ -19,6 +22,9 @@ struct LoadedScene {
     // Objects serialized directly in the scene file other than GameObjects and their attached components (meshes,
     // materials, settings objects, embedded ScriptableObjects) created by this load's SceneLoadScope.
     std::vector<Object*> standalone_objects;
+#ifdef RADICAL_NAVMESH
+    std::shared_ptr<navigation::Surface> navmesh;
+#endif
 };
 
 // Loads build scene `index`. False if it doesn't exist or doesn't parse.

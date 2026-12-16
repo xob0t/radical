@@ -163,6 +163,9 @@ std::array<bool, kKeys> g_down_edge{};
 std::array<bool, kKeys> g_up_edge{};
 Joystick g_joy[kMaxJoysticks + 1];    // 1..16
 float g_mouse_x = 0, g_mouse_y = 0, g_scroll_x = 0, g_scroll_y = 0;
+float g_mouse_dx = 0, g_mouse_dy = 0;
+bool g_mouse_locked = false;
+bool g_rebase_mouse = false, g_mouse_moved = false;
 bool g_mouse_present = true;
 std::u16string g_text;
 
@@ -280,7 +283,7 @@ float clamp01(float v) {
 }
 
 // Latched.
-Snapshot g_cur, g_prev;
+Snapshot g_cur;
 std::u16string g_input_string;
 std::vector<std::string> g_joystick_names;
 float g_frame_dt = 0;
@@ -323,9 +326,8 @@ float move_towards(float v, float target, float step) {
     return v + (target > v ? step : -step);
 }
 
-void update_axes(float dt) {
+void update_axes(float dt, float mouse_dx, float mouse_dy) {
     const Snapshot& s = g_cur;
-    const Snapshot& p = g_prev;
     for (Axis& a : g_axes) {
         const auto& d = a.def;
         float raw = 0, value = 0;
@@ -343,8 +345,8 @@ void update_axes(float dt) {
                 value = d.gravity <= 0 ? 0 : move_towards(value, 0, d.gravity * dt);
             }
         } else if (d.type == 1) {
-            // Mouse movement: axis 0 x, 1 y (pixels this frame), 2 the scroll wheel.
-            float delta = d.axis == 0 ? s.mouse_x - p.mouse_x : d.axis == 1 ? s.mouse_y - p.mouse_y : s.scroll_y;
+            // Mouse movement: axis 0 x, 1 y (pixels or locked mouse counts), 2 the scroll wheel.
+            float delta = d.axis == 0 ? mouse_dx : d.axis == 1 ? mouse_dy : s.scroll_y;
             raw = value = delta * d.sensitivity;
         } else if (d.type == 2) {
             if (d.axis >= 0 && d.axis < kJoystickAxes) {
@@ -414,8 +416,30 @@ void text_input(char32_t c) {
 }
 
 void mouse_move(float x, float y) {
+    if (g_mouse_locked) return;
     g_mouse_x = x;
     g_mouse_y = y;
+    g_mouse_moved = true;
+}
+
+void set_mouse_lock(bool locked, float center_x, float center_y) {
+    if (locked != g_mouse_locked) {
+        g_mouse_locked = locked;
+        g_mouse_dx = g_mouse_dy = 0;
+        // The first absolute sample after unlock can arrive several frames later.
+        g_rebase_mouse = !locked;
+        g_mouse_moved = false;
+    }
+    if (locked) {
+        g_mouse_x = center_x;
+        g_mouse_y = center_y;
+    }
+}
+
+void mouse_relative(float dx, float dy) {
+    if (!g_mouse_locked) return;
+    g_mouse_dx += dx;
+    g_mouse_dy += dy;
 }
 
 void mouse_scroll(float dx, float dy) {
@@ -497,6 +521,7 @@ void back_touch_contact(int source, bool down, float x, float y) {
 void set_back_touch_supported(bool supported) { g_back_touch_supported = supported; }
 
 void release_all() {
+    set_mouse_lock(false);
     g_front_touch.cancel_all();
     g_back_touch.cancel_all();
     g_mouse_source = -1;
@@ -571,7 +596,6 @@ void begin_frame(int frame, float dt) {
     // Latch held state and both edges, then clear the edges. Like Unity's legacy input, a key
     // pressed and released between two latches reads GetKeyDown and GetKeyUp in the same frame
     // with GetKey false; released and pressed again, GetKeyUp and GetKeyDown with GetKey true.
-    g_prev = g_cur;
     Snapshot& s = g_cur;
     s.keys = g_live;
     s.down = g_down_edge;
@@ -601,6 +625,14 @@ void begin_frame(int frame, float dt) {
         std::memcpy(s.axes[n], j.axes, sizeof j.axes);
     }
     publish_joystick_names();
+    static bool first = true;
+    float dx = g_mouse_locked ? g_mouse_dx : g_mouse_x - s.mouse_x;
+    float dy = g_mouse_locked ? g_mouse_dy : g_mouse_y - s.mouse_y;
+    if (first || g_rebase_mouse) dx = dy = 0;
+    first = false;
+    if (g_mouse_moved) g_rebase_mouse = false;
+    g_mouse_moved = false;
+    g_mouse_dx = g_mouse_dy = 0;
     s.mouse_x = g_mouse_x;
     s.mouse_y = g_mouse_y;
     s.scroll_x = g_scroll_x;
@@ -608,15 +640,8 @@ void begin_frame(int frame, float dt) {
     g_scroll_x = g_scroll_y = 0;
     g_input_string = g_text;
     g_text.clear();
-    static bool first = true;
-    if (first) {
-        // No mouse movement on the first frame.
-        first = false;
-        g_prev.mouse_x = s.mouse_x;
-        g_prev.mouse_y = s.mouse_y;
-    }
     g_frame_dt = dt;
-    update_axes(dt);
+    update_axes(dt, dx, dy);
     latch_touches(dt);
 }
 
@@ -758,11 +783,10 @@ void reset_input_axes() {
     g_live.fill(false);
     g_down_edge.fill(false);
     g_up_edge.fill(false);
-    for (Snapshot* snap : {&g_cur, &g_prev}) {
-        snap->keys.fill(false);
-        snap->down.fill(false);
-        snap->up.fill(false);
-    }
+    g_cur.keys.fill(false);
+    g_cur.down.fill(false);
+    g_cur.up.fill(false);
+    g_mouse_dx = g_mouse_dy = 0;
     for (Joystick& j : g_joy) {
         std::memset(j.buttons, 0, sizeof j.buttons);
         std::memset(j.down_edge, 0, sizeof j.down_edge);

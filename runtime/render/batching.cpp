@@ -631,8 +631,12 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
                 only = &pass;
             }
 #ifndef __vita__
-        // No forward pass to batch. Use the same legacy camera path as MeshRenderer, with the source UVs.
-        if (!passes && cam->rendering_path == Camera::DeferredLighting) {
+        // Mixed shaders may also have forward-only depth passes. Select the
+        // deferred pair before batching any of those passes, preserving UVs.
+        if (cam->rendering_path == Camera::DeferredLighting && !cam->orthographic && q.material->queue() <= 2500 &&
+            std::any_of(sub->passes.begin(), sub->passes.end(), [](const ShaderPass& pass) {
+                return pass.type == 0 && light_mode_of(pass) == LightMode::PrePassBase;
+            })) {
             flush_batch(batch);
             submit_mesh_draw(q.mesh, q.submesh, q.matrix, q.material, q.has_props ? &q.props : nullptr);
             release_item(it);

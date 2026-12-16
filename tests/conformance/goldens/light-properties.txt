@@ -1,0 +1,5 @@
+BEGIN light-properties default
+light type=0 spotAngle=f:42340000 color=f:3E800000,f:3F000000,f:3F400000,f:3F600000 intensity=f:40200000 range=f:41800000
+shadows mode=2 strength=f:3F400000 bias=f:3E000000 normalBias=f:3EC00000 nearPlane=f:3E800000
+updated intensity=f:00000000 range=f:40800000
+END

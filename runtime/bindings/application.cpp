@@ -14,6 +14,7 @@
 #include "player/player.h"
 #include "player/screen.h"
 #include "player/timing.h"
+#include "render/lighting.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
@@ -159,7 +160,24 @@ RADICAL_ICALL("UnityEngine.Application::Quit(System.Int32)", void, application_q
 // --- QualitySettings -----------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.QualitySettings::get_names()", Il2CppArray*, quality_names, ()) {
-    return bindings::string_array(assets::settings().quality_names);
+    std::vector<std::string> names;
+    for (const auto& level : assets::settings().quality_levels) names.push_back(level.name);
+    return bindings::string_array(names);
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::GetQualityLevel()", int32_t, quality_get_level, ()) {
+    return assets::settings().quality_level;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::SetQualityLevel(System.Int32,System.Boolean)", void, quality_set_level,
+              (int32_t index, bool /*apply_expensive_changes*/)) {
+    // Both represented settings apply even when expensive changes are disabled.
+    if (!assets::select_quality(index, state.vsync_count, render::pixel_light_count())) return;
+    const auto& s = assets::settings();
+    state.vsync_count = s.vsync_count;
+    render::set_pixel_light_count(s.pixel_light_count);
+    RLOG("app", "QualitySettings level %d '%s', vSyncCount %d, pixelLightCount %d", s.quality_level,
+         s.quality_name.c_str(), state.vsync_count, render::pixel_light_count());
 }
 
 RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {

@@ -76,6 +76,21 @@ struct QueryMask {
 
 using TriggerPair = std::pair<uint32_t, uint32_t>;  // ordered collider identifiers
 
+struct Contact {
+    Vector3 point, normal;  // world space, from the second collider towards the first
+    float separation;
+};
+
+// One PhysX shape pair. No reports while both actors sleep. Removed actors
+// never appear in a report, so callers can distinguish rebuilds from sleep by ID.
+struct ContactReport {
+    uint32_t first, second;
+    BodyId actor_a, actor_b;
+    bool lost;
+    Vector3 relative_velocity, impulse;  // second minus first, and impulse on first
+    std::vector<Contact> contacts;
+};
+
 enum class InitialOverlap { Include, Exclude };
 
 enum class ControllerId : uint32_t {};  // scene-local, distinct from body IDs
@@ -119,6 +134,8 @@ public:
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
     bool step(float seconds);  // one synchronous step, including fetchResults
+    std::vector<ContactReport> take_contacts();  // reports from the last step, moved out for safe dispatch
+    bool has_body(BodyId id) const;
 
     ControllerId add_controller(const CapsuleController& capsule);  // no_controller on failure
     bool remove_controller(ControllerId id);

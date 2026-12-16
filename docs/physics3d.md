@@ -12,7 +12,7 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test -j2
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test radical_physics3d_collisions_test -j2
 ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
@@ -117,8 +117,26 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
   motion types without a controller in the scene.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
-  manual inertia tensors and collision callbacks are outside this implementation. The player
+  and manual inertia tensors are outside this implementation. The player
   also lacks mesh colliders, shear, `SimpleMove`, controller queries and the `autoSyncTransforms` switch.
+
+### Solid collisions
+
+PhysX reports solid shape pairs after simulation. Both layers must allow the pair and at least
+one Rigidbody must be dynamic. Each side sends messages to the attached Rigidbody's GameObject,
+or to the collider's GameObject for a static shape. Disabled scripts can receive them.
+The first step sends `OnCollisionEnter`, subsequent awake steps send `OnCollisionStay`, and
+separation sends one `OnCollisionExit`. Removing or disabling a collider drops the pair silently.
+Rebuilding an actor preserves the pair if its colliders and attached bodies still match.
+CharacterController proxies do not generate these messages.
+
+The [Unity 2020 binding](../runtime/bindings/physics3d.cpp) creates a fresh `Collision` for
+each listening side. It carries the other collider and body, relative linear velocity from
+the pre-solver report when available, and the summed normal impulse on the recipient.
+`ContactPoint` records carry the world position, normal toward the recipient, separation
+and both collider IDs. Exit has an empty array. The [synthetic test](../tests/physics3d/collisions_test.cpp)
+checks this layout with actual PhysX contacts. The [Unity 6 probe](../tests/conformance/unity/Assets/Conformance/Probes/Collision3DProbe.cs)
+compares parameterless callbacks because that version uses a different contact stream layout.
 
 ## Scene contract
 
@@ -172,5 +190,5 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
 teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
-Solid collision callbacks, mesh cooking and joints are future work. There is no claim of
+Mesh cooking and joints are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.

@@ -599,6 +599,9 @@ class TrpUnitTests(unittest.TestCase):
         (dn / 'runtime' / 'core' / 'dn2cpp.h').write_bytes(b'// h')
         (dn / 'third_party' / 'bdwgc-upstream' / 'extra').mkdir(parents=True)
         (dn / 'third_party' / 'bdwgc-upstream' / 'extra' / 'gc.c').write_bytes(b'/* c */')
+        (dn / 'third_party' / 'zlib').mkdir(parents=True)
+        (dn / 'third_party' / 'zlib' / 'inflate.c').write_bytes(b'/* c */')
+        (dn / 'third_party' / 'zlib' / 'zlib.h').write_bytes(b'/* h */')
 
         tc = {
             'rewind': 'r', 'signatures': 's', 'engine': 'e', 'cecil': 'c', 'driver': 'd', 'csc': 'k',

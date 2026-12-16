@@ -1,6 +1,7 @@
 // Unity 2020 internal calls. Instance methods take a managed wrapper as their first argument.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include "bindings/box_collider.h"
 #include "physics3d/scene.h"
@@ -25,12 +26,19 @@ CapsuleCollider* capsule(Il2CppObject* self) {
     return object_cast<CapsuleCollider>(managed::cached_ptr(self));
 }
 
-Behaviour* collider(Il2CppObject* self) {
-    auto* obj = object_from_ptr(managed::cached_ptr(self));
+Behaviour* native_collider(Object* obj) {
     if (auto* c = fast_object_cast<CharacterController>(obj)) return c;
     if (auto* c = fast_object_cast<SphereCollider>(obj)) return c;
     if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return c;
     return fast_object_cast<BoxCollider>(obj);
+}
+
+Behaviour* collider(Il2CppObject* self) { return native_collider(object_from_ptr(managed::cached_ptr(self))); }
+
+RADICAL_ICALL("UnityEngine.ContactPoint::GetColliderByInstanceID(System.Int32)", Il2CppObject*,
+              contact_collider, (int32_t id)) {
+    auto* c = native_collider(find_object(id));
+    return c && !c->destroying ? managed::wrapper_of(c) : nullptr;
 }
 
 RADICAL_ICALL("UnityEngine.Collider::get_enabled()", bool, collider_enabled, (Il2CppObject* self)) {
@@ -236,5 +244,57 @@ RADICAL_ICALL("UnityEngine.Physics::GetIgnoreLayerCollision(System.Int32,System.
 
 RADICAL_ICALL("UnityEngine.Physics::SyncTransforms()", void, physics_sync, ()) { sync_transforms(); }
 
+// Unity 2020 ContactPoint is a sequential value type. Collision itself is a
+// managed class, so look up its reference and value fields independently.
+struct ContactPoint {
+    Vector3 point, normal;
+    int32_t self, other;
+    float separation;
+};
+static_assert(sizeof(ContactPoint) == 36);
+
+struct CollisionLayout {
+    Il2CppClass* collision = managed::find_class("UnityEngine", "Collision");
+    Il2CppClass* point = managed::find_class("UnityEngine", "ContactPoint");
+    size_t offset(const char* name) const {
+        auto* field = collision ? il2cpp::il2cpp_class_get_field_from_name(collision, name) : nullptr;
+        return field ? il2cpp::il2cpp_field_get_offset(field) : 0;
+    }
+    size_t impulse = offset("m_Impulse"), relative = offset("m_RelativeVelocity");
+    size_t body = offset("m_Body"), collider = offset("m_Collider");
+    size_t count = offset("m_ContactCount"), contacts = offset("m_ReusedContacts");
+    // Newer Unity players use a different, native contact-stream ABI.
+    bool supported = impulse && relative && body && collider && count && contacts && point &&
+                     il2cpp::il2cpp_class_array_element_size(point) == sizeof(ContactPoint);
+};
+
 }  // namespace
+
+Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,
+                                 Behaviour* other, Component* other_body) {
+    static const CollisionLayout layout;
+    if (!layout.supported) return nullptr;
+    auto* obj = il2cpp::il2cpp_object_new(layout.collision);
+    if (!obj) return nullptr;
+    auto* base = reinterpret_cast<uint8_t*>(obj);
+    managed::store_ref(obj, base + layout.body, other_body ? managed::wrapper_of(other_body) : nullptr);
+    managed::store_ref(obj, base + layout.collider, managed::wrapper_of(other));
+    auto oriented = [flip](Vector3 v) { return flip ? Vector3{-v.x, -v.y, -v.z} : v; };
+    const auto impulse = oriented(report.impulse), relative = oriented(report.relative_velocity);
+    std::memcpy(base + layout.impulse, &impulse, sizeof impulse);
+    std::memcpy(base + layout.relative, &relative, sizeof relative);
+    const auto count = int32_t(report.contacts.size());
+    std::memcpy(base + layout.count, &count, sizeof count);
+    // Keep m_LegacyContacts null for the managed contacts getter's lazy copy.
+    auto* array = il2cpp::il2cpp_array_new(layout.point, count);
+    if (!array) return nullptr;
+    managed::store_ref(obj, base + layout.contacts, reinterpret_cast<Il2CppObject*>(array));
+    auto* points = static_cast<ContactPoint*>(managed::array_data(array));
+    for (int32_t i = 0; i < count; ++i) {
+        const auto& p = report.contacts[i];
+        points[i] = {p.point, oriented(p.normal), self->instance_id, other->instance_id, p.separation};
+    }
+    return obj;
+}
+
 }  // namespace radical::physics3d

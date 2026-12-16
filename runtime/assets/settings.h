@@ -36,12 +36,13 @@ struct Settings {
     float maximum_delta_time = 1.0f / 3.0f;
     float time_scale = 1;
     float maximum_particle_delta_time = 0.03f;
-    // QualitySettings: the current level and its vSyncCount
+    // QualitySettings: each level retains its script overrides across switches.
     int32_t quality_level = 0;
     std::string quality_name;
-    std::vector<std::string> quality_names;
+    std::vector<serialize::unity::QualitySettings::Level> quality_levels;
     int32_t vsync_count = 1;
     int32_t pixel_light_count = 4;  // the current level's pixelLightCount
+    bool select_quality(int32_t index, int32_t live_vsync, int32_t live_lights);
     // GraphicsSettings, the desktop tier (Tier3): HDR cameras (allowHDR) draw in HDR only with useHDR, into hdrMode's
     // format (CameraHDRMode: 1 FP16, 2 R11G11B10).
     bool tier_use_hdr = true;
@@ -61,6 +62,9 @@ Settings read_settings(serialize::AssetDatabase& db);
 
 // Reads the settings (once; later calls return the same). Defaults stay where data is missing.
 const Settings& settings();
+
+// Save current player overrides and select a profile. Returns false when no profiles were loaded.
+bool select_quality(int32_t index, int32_t live_vsync, int32_t live_lights);
 
 // LayerMask.NameToLayer / LayerToName over the TagManager's 32 layer names: -1 / "" when there's none.
 int32_t name_to_layer(const Settings& s, std::string_view name);
