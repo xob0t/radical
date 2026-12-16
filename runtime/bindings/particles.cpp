@@ -1,5 +1,5 @@
 // UnityEngine.ParticleSystemModule icalls: thin adapters over runtime/particles for Unity 6000.3 and
-// Unity 2020 (playback and main module settings).
+// Unity 2020 (playback, particle arrays and main module settings).
 //
 // Marshalling, as Unity 6's bindings do it:
 // - the ParticleSystem comes in as IntPtr (m_CachedPtr); module structs (MainModule, EmissionModule, ...) come in by
@@ -196,7 +196,11 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_randomSeed_Injected(System.IntPtr
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::set_randomSeed_Injected(System.IntPtr,System.UInt32)", void, ps_set_seed,
               (intptr_t self, uint32_t v)) {
-    if (ParticleSystem* ps = for_write(self)) ps->edit().main.random_seed = v;
+    if (ParticleSystem* ps = for_write(self)) {
+        auto& main = ps->edit().main;
+        main.random_seed = v;
+        main.auto_random_seed = false;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_useAutoRandomSeed_Injected(System.IntPtr)", bool, ps_get_auto_seed,
@@ -355,7 +359,43 @@ PS_DIRECT_GET(isStopped, bool, ps_is_stopped)
 PS_DIRECT_GET(isPaused, bool, ps_is_paused)
 PS_DIRECT_GET(particleCount, int32_t, ps_particle_count)
 PS_DIRECT_GET(time, float, ps_get_time)
+PS_DIRECT_GET(randomSeed, uint32_t, ps_get_seed)
+PS_DIRECT_GET(useAutoRandomSeed, bool, ps_get_auto_seed)
 #undef PS_DIRECT_GET
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::set_randomSeed(System.UInt32)", void, ps_set_seed_direct,
+              (Il2CppObject* self, uint32_t value)) {
+    ps_set_seed(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::set_useAutoRandomSeed(System.Boolean)", void, ps_set_auto_seed_direct,
+              (Il2CppObject* self, bool value)) {
+    ps_set_auto_seed(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::Simulate(System.Single,System.Boolean,System.Boolean,System.Boolean)",
+              void, ps_simulate_direct, (Il2CppObject* self, float t, bool children, bool restart, bool fixed_step)) {
+    ps_simulate(managed::cached_ptr(self), t, children, restart, fixed_step);
+}
+
+// Unity 2020 passes Particle[] directly. Its 132-byte elements match ManagedParticle.
+// Use the actual array capacity even when the caller requests all live particles.
+static BlittableArrayWrapper particle_array(Il2CppArray* array) {
+    if (!array) return {};
+    return {managed::array_data(array), int32_t(il2cpp::il2cpp_array_length(array)), 0};
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles(UnityEngine.ParticleSystem/Particle[],System.Int32,System.Int32)",
+              int32_t, ps_get_particles_direct, (Il2CppObject* self, Il2CppArray* array, int32_t size, int32_t offset)) {
+    auto view = particle_array(array);
+    return ps_get_particles(managed::cached_ptr(self), &view, size, offset);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles(UnityEngine.ParticleSystem/Particle[],System.Int32,System.Int32)",
+              void, ps_set_particles_direct, (Il2CppObject* self, Il2CppArray* array, int32_t size, int32_t offset)) {
+    auto view = particle_array(array);
+    ps_set_particles(managed::cached_ptr(self), &view, size, offset);
+}
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::set_time(System.Single)", void, ps_set_time_direct,
               (Il2CppObject* self, float t)) {
@@ -466,6 +506,16 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_simulationSpace_Inject
 RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_simulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystemSimulationSpace)",
               void, main_set_simulation_space_injected, (ModuleRef* m, int32_t value)) {
     main_set_simulationSpace(m, value);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_maxParticles_Injected(UnityEngine.ParticleSystem/MainModule&)",
+              int32_t, main_get_max_particles_injected, (ModuleRef* m)) {
+    return main_get_maxParticles(m);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_maxParticles_Injected(UnityEngine.ParticleSystem/MainModule&,System.Int32)",
+              void, main_set_max_particles_injected, (ModuleRef* m, int32_t value)) {
+    main_set_maxParticles(m, value);
 }
 
 #define PS_MAIN_CURVE(prop, field)                                                                                  \

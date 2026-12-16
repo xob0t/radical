@@ -1,0 +1,5 @@
+BEGIN particle-array default
+seed auto=0 seed=12345 limit=4
+partial read=1 first=f:40000000 seed=111 last=f:40400000
+replace read=2 first=f:3F800000 next=f:40E00000 cleared=0
+END

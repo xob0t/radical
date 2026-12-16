@@ -92,6 +92,71 @@ Curve linear01() {
     return c;
 }
 
+void test_direct_arrays() {
+    using Obj = Il2CppObject*;
+    auto simulate = test::test_icall<void (*)(Obj, float, bool, bool, bool)>(
+        "UnityEngine.ParticleSystem::Simulate(System.Single,System.Boolean,System.Boolean,System.Boolean)");
+    auto read = test::test_icall<int32_t (*)(Obj, Il2CppArray*, int32_t, int32_t)>(
+        "UnityEngine.ParticleSystem::GetParticles(UnityEngine.ParticleSystem/Particle[],System.Int32,System.Int32)");
+    auto write = test::test_icall<void (*)(Obj, Il2CppArray*, int32_t, int32_t)>(
+        "UnityEngine.ParticleSystem::SetParticles(UnityEngine.ParticleSystem/Particle[],System.Int32,System.Int32)");
+    auto seed = test::test_icall<uint32_t (*)(Obj)>("UnityEngine.ParticleSystem::get_randomSeed()");
+    auto set_seed = test::test_icall<void (*)(Obj, uint32_t)>("UnityEngine.ParticleSystem::set_randomSeed(System.UInt32)");
+    auto automatic = test::test_icall<bool (*)(Obj)>("UnityEngine.ParticleSystem::get_useAutoRandomSeed()");
+    auto set_auto = test::test_icall<void (*)(Obj, bool)>("UnityEngine.ParticleSystem::set_useAutoRandomSeed(System.Boolean)");
+    auto limit = test::test_icall<int32_t (*)(Obj*)>(
+        "UnityEngine.ParticleSystem/MainModule::get_maxParticles_Injected(UnityEngine.ParticleSystem/MainModule&)");
+    auto set_limit = test::test_icall<void (*)(Obj*, int32_t)>(
+        "UnityEngine.ParticleSystem/MainModule::set_maxParticles_Injected(UnityEngine.ParticleSystem/MainModule&,System.Int32)");
+    if (!(simulate && read && write && seed && set_seed && automatic && set_auto && limit && set_limit)) {
+        expect(false, "Unity 2020 managed particle array calls registered");
+        return;
+    }
+
+    auto* ps = make_system("particle array");
+    intptr_t cached = reinterpret_cast<intptr_t>(ps);
+    auto* self = reinterpret_cast<Obj>(&cached);
+    set_limit(&self, 4);
+    set_auto(self, true);
+    set_seed(self, 12345);
+    expect(limit(&self) == 4 && seed(self) == 12345 && !automatic(self), "manual seed disables automatic seeding");
+    simulate(self, 0.25f, false, true, false);
+    expect(ps->paused && near(ps->time, 0.25f), "direct simulation advances and pauses");
+
+    // Unity 2020 Particle has eight Vector3s, Color32 and two seeds before the lifetimes.
+    struct Record {
+        Vector3 position, other[7];
+        uint32_t color, seed, parent;
+        float remaining, lifetime;
+        uint32_t tail[4];
+    };
+    static_assert(sizeof(Record) == 132);
+    Record records[3]{};
+    for (int i = 0; i < 3; ++i) {
+        records[i].position.x = float(i + 1);
+        records[i].seed = 110u + i;
+        records[i].lifetime = records[i].remaining = 5;
+    }
+    struct Array { void* data; uint32_t length; } array{records, 3};
+    auto* a = reinterpret_cast<Il2CppArray*>(&array);
+    auto old_data = il2cpp::il2cpp_array_data_ptr;
+    auto old_length = il2cpp::il2cpp_array_length;
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* p) { return reinterpret_cast<Array*>(p)->data; };
+    il2cpp::il2cpp_array_length = [](Il2CppArray* p) { return reinterpret_cast<Array*>(p)->length; };
+    write(self, a, 6, 0);
+    expect_count(ps, 3, "write is bounded by the managed array");
+    expect(read(self, a, 1, 1) == 1 && records[0].position.x == 2 && records[0].seed == 111 &&
+           records[2].position.x == 3, "live offset reads into the beginning of the array");
+    records[0].position.x = 7;
+    write(self, a, 1, 1);
+    expect(read(self, a, -1, 0) == 2 && records[0].position.x == 1 && records[1].position.x == 7,
+           "partial write preserves prefix and replaces tail");
+    write(self, a, 0, 0);
+    expect_count(ps, 0, "zero-size write clears particles");
+    il2cpp::il2cpp_array_data_ptr = old_data;
+    il2cpp::il2cpp_array_length = old_length;
+}
+
 void test_direct_playback() {
     using Control = void (*)(Il2CppObject*, bool);
     using Flag = bool (*)(Il2CppObject*);
@@ -395,6 +460,7 @@ int main() {
     }
 
     test_direct_playback();
+    test_direct_arrays();
 
     // --- Shapes ---------------------------------------------------------------------------------------------------
     auto shaped = [](const char* name, int32_t type) {
