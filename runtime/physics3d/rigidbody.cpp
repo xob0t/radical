@@ -290,13 +290,23 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
         const bool rebuild = body_changed || shapes_changed;
         if (rebuild) {
-            if (entry.id) scene.remove(entry.id);
-            entry.shapes.swap(entry.pending);
-            entry.id = scene.add_moving(current, d, entry.shapes);
-            // Inertia comes from every solid shape even when contact detection is disabled.
-            entry.detect_collisions = true;
+            // Recreating just one actor reorders its constraints relative to the
+            // rest of a joint chain, changing the result of a finite solver pass.
+            auto switched = entry.dynamics;
+            switched.kinematic = d.kinematic;
+            if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
+                scene.switch_kinematic(entry.id, d)) {
+                if (edited) scene.set_pose(entry.id, current);
+                entry.velocity = scene.velocity(entry.id).value_or(Velocity{});
+            } else {
+                if (entry.id) scene.remove(entry.id);
+                entry.shapes.swap(entry.pending);
+                entry.id = scene.add_moving(current, d, entry.shapes);
+                // Inertia comes from every solid shape even when contact detection is disabled.
+                entry.detect_collisions = true;
+                entry.velocity = {};
+            }
             entry.dynamics = d;
-            entry.velocity = {};
         } else if (edited) {
             scene.set_pose(entry.id, current);
         }
@@ -317,8 +327,9 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         }
         if (rb->move_position || rb->move_rotation) {
             Pose target{rb->move_position.value_or(current.position), rb->move_rotation.value_or(current.rotation)};
-            if (d.kinematic) scene.move_kinematic(entry.id, target);
-            else scene.set_pose(entry.id, target);
+            // Keep a pending target cancelable until the simulation consumes it.
+            if (!d.kinematic) scene.set_pose(entry.id, target);
+            else if (simulate) scene.move_kinematic(entry.id, target);
         }
         if (!d.kinematic) {
             // A removed shape can leave a resting body unsupported.

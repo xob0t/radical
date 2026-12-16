@@ -435,7 +435,7 @@ void continuous_pairs() {
     // At 100 m/s the sphere clears the box in one 20 ms step. The sweep must
     // produce a contact now, even if the box is a discrete Rigidbody.
     auto check = [](int mode, int target_mode, Motion motion, float expected_x, float expected_vx,
-                    float target_x = 0) {
+                    float target_x = 0, bool switch_modes = false) {
         auto s = Scene::create({0, 0, 0});
         Dynamics sphere, box;
         sphere.collision_mode = mode;
@@ -444,8 +444,17 @@ void continuous_pairs() {
         Attachment ball{Sphere{0.1f}}, wall{Box{{0.05f, 1, 1}}};
         ball.collider = 1;
         wall.collider = 2;
+        if (switch_modes) {
+            sphere.kinematic = true;
+            box.kinematic = !box.kinematic;
+        }
         const auto a = s->add_moving({{-1, 0, 0}}, sphere, {ball});
         const auto b = s->add_moving({}, box, {wall});
+        if (switch_modes) {
+            sphere.kinematic = false;
+            box.kinematic = !box.kinematic;
+            CHECK(s->switch_kinematic(a, sphere) && s->switch_kinematic(b, box));
+        }
         CHECK(a && b && s->set_velocity(a, {100, 0, 0}));
         if (target_x != 0) CHECK(s->move_kinematic(b, {{target_x, 0, 0}}));
         CHECK(s->step(0.02f));
@@ -469,6 +478,10 @@ void continuous_pairs() {
     check(continuous, discrete, Motion::Kinematic, 1, 100);
     check(continuous, continuous, Motion::Dynamic, 1, 100);
     check(discrete, speculative, Motion::Kinematic, 1, 100);
+    // Release restores sweep CCD on the sphere. The target filter must follow its own change.
+    check(dynamic, discrete, Motion::Dynamic, -0.15f, 50, 0, true);
+    check(continuous, continuous, Motion::Kinematic, -0.15f, 0, 0, true);
+    check(continuous, continuous, Motion::Dynamic, 1, 100, 0, true);
 }
 
 void queries() {
