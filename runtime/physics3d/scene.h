@@ -60,6 +60,13 @@ struct Velocity {
     Vector3 linear{}, angular{};
 };
 
+enum class ForceMode : int32_t { Force = 0, Impulse = 1, VelocityChange = 2, Acceleration = 5 };
+
+struct Forces {
+    Velocity acceleration, velocity_change;
+    bool pending = false;
+};
+
 struct Hit {
     BodyId body;
     float distance;
@@ -131,6 +138,12 @@ public:
     bool set_angular_velocity(BodyId id, Vector3 velocity);  // dynamic, radians/s
     std::optional<Pose> pose(BodyId id) const;
     bool set_velocity(BodyId id, Vector3 velocity);  // dynamic, m/s
+    // Resolve mass and inertia at the call site. Submit both accumulators once before simulation.
+    bool accumulate(BodyId id, Forces& forces, ForceMode mode, Vector3 force, Vector3 torque,
+                    const Vector3* position = nullptr) const;
+    void apply(BodyId id, const Forces& forces);
+    bool sleeping(BodyId id) const;
+    void set_sleeping(BodyId id, bool sleep);
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
     bool step(float seconds);  // one synchronous step, including fetchResults

@@ -122,7 +122,15 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
 - Kinematic actors follow Transform changes and accept `MovePosition` and `MoveRotation` targets
   for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
   motion types without a controller in the scene.
-- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
+- Dynamic actors accept `AddForce`, `AddRelativeForce`, `AddTorque`, `AddRelativeTorque` and
+  `AddForceAtPosition` in all four Unity force modes. Relative inputs use the body's world
+  rotation at the call. Point forces use the world centre of mass of the synchronized shapes.
+  After editing existing collider dimensions or offsets, call `Physics.SyncTransforms` to publish
+  the new inertia. PhysX resolves the velocity changes at the call, and integrates them once
+  at the next fixed step, even across intervening syncs and mass changes.
+- `IsSleeping` reflects automatic sleep after simulation and immediate `Sleep` and `WakeUp`
+  requests. Sleep clears velocity and pending forces. A nonzero force or torque wakes the body.
+- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, joints,
   and manual inertia tensors are outside this implementation. The player
   also lacks mesh colliders, shear, `SimpleMove` and the `autoSyncTransforms` switch.
 
@@ -143,6 +151,13 @@ the pre-solver report when available, and the summed normal impulse on the recip
 and both collider IDs. Exit has an empty array. The [synthetic test](../tests/physics3d/collisions_test.cpp)
 checks this layout with actual PhysX contacts. The [Unity 6 probe](../tests/conformance/unity/Assets/Conformance/Probes/Collision3DProbe.cs)
 compares parameterless callbacks because that version uses a different contact stream layout.
+
+The [force probe](../tests/physics3d/ForceProbe.cs) supplies the reference values in the C++ test.
+It uses Unity 2020.3's editor because the Unity 6 conformance player has a different binding ABI
+and omits the 3D physics module. To repeat it, put the file in `Assets/Editor` of an empty project
+under `work/` with `com.unity.modules.physics` enabled. Run the editor with
+`-batchmode -nographics -noaudio -quit -projectPath <project> -executeMethod ForceProbe.Run -logFile <log>`.
+The `FORCE` lines give world velocities after each simulation step and sleep state before it.
 
 ## Scene contract
 

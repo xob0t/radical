@@ -42,6 +42,7 @@ Object* load_body(ser::ObjectHandle h) {
     auto* rb = new Rigidbody();
     rb->managed_class = assets::engine_class(int32_t(ClassID::Rigidbody));
     rb->dynamics = data.dynamics;
+    rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = data.interpolation;
     assets::adopt(h, rb);
     if (!data.game_object.null()) assets::load(h.file, data.game_object);
@@ -54,6 +55,7 @@ Component* clone_body(const Component* src) {
     auto* rb = new Rigidbody();
     // Only authored properties are serialized. Velocity, targets and detectCollisions are runtime state.
     rb->dynamics = from->dynamics;
+    rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = from->interpolation;
     return rb;
 }
@@ -111,7 +113,27 @@ Rigidbody* attached_rigidbody(Transform* t) {
     return nullptr;
 }
 
+void Rigidbody::set_sleeping(bool sleep) {
+    if (dynamics.kinematic) return;
+    if (sleep) {
+        forces = {};
+        velocity = {};
+    }
+    sleeping = sleep;
+    sleep_changed = true;
+}
+
 bool Rigidbodies::empty() const { return bodies.view().empty(); }
+
+BodyId Rigidbodies::synced_dynamic(const Rigidbody& rb) const {
+    auto it = actors_.find(rb.creation);
+    if (it == actors_.end()) return no_body;
+    const auto& entry = it->second;
+    auto* t = rb.transform();
+    if (entry.dynamics.kinematic || entry.dynamics.mass != rb.dynamics.mass ||
+        !same(entry.transform, {t->position(), t->rotation()})) return no_body;
+    return entry.id;
+}
 
 void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part) {
     // Accumulate the child pose in body space. Avoid subtracting large world coordinates or
@@ -129,19 +151,22 @@ void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part) {
     actors_[rb->creation].pending.push_back(part);
 }
 
-void Rigidbodies::sync(Scene& scene) {
+void Rigidbodies::sync(Scene& scene, bool simulate) {
     for (auto* rb : bodies.view()) {
         auto* go = rb->game_object;
-        if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying)
+        if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
+            rb->forces = {};
             continue;
+        }
         auto* t = rb->transform();
         if (!t) continue;
         auto& entry = actors_[rb->creation];
         entry.seen = true;
         const auto& d = rb->dynamics;
         Pose current{t->position(), t->rotation()};
-        const bool rebuild = !entry.id || properties(d) != properties(entry.dynamics) ||
-            !std::equal(entry.shapes.begin(), entry.shapes.end(), entry.pending.begin(), entry.pending.end(), same_attachment);
+        const bool shapes_changed = !std::equal(entry.shapes.begin(), entry.shapes.end(),
+                                                entry.pending.begin(), entry.pending.end(), same_attachment);
+        const bool rebuild = !entry.id || properties(d) != properties(entry.dynamics) || shapes_changed;
         if (rebuild) {
             if (entry.id) scene.remove(entry.id);
             entry.shapes.swap(entry.pending);
@@ -164,6 +189,17 @@ void Rigidbodies::sync(Scene& scene) {
             Pose target{rb->move_position.value_or(current.position), rb->move_rotation.value_or(current.rotation)};
             if (d.kinematic) scene.move_kinematic(entry.id, target);
             else scene.set_pose(entry.id, target);
+        }
+        if (!d.kinematic) {
+            // A removed shape can leave a resting body unsupported.
+            if (rb->sleep_changed || (rebuild && !shapes_changed && rb->sleeping))
+                scene.set_sleeping(entry.id, rb->sleeping);
+            rb->sleep_changed = false;
+            if (!simulate) rb->sleeping = scene.sleeping(entry.id);
+            if (simulate && rb->forces.pending) {
+                scene.apply(entry.id, rb->forces);
+                rb->forces = {};
+            }
         }
     }
     for (auto it = actors_.begin(); it != actors_.end();) {
@@ -198,6 +234,7 @@ void Rigidbodies::write_back(const Scene& scene) {
         t->set_rotation(pose->rotation);
         entry.transform = {t->position(), t->rotation()};
         if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
+        rb->sleeping = scene.sleeping(entry.id);
         rb->move_position.reset();
         rb->move_rotation.reset();
     }
