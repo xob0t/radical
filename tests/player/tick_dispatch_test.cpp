@@ -190,6 +190,7 @@ constexpr int kFrames = 8;
 std::vector<std::string> g_fixed_log[kFrames];
 std::vector<std::string> g_update_log[kFrames];
 std::vector<std::string> g_late_log[kFrames];
+std::vector<std::string> g_quit_log;
 int g_on_enable_calls = 0;
 
 std::unordered_map<const void*, std::string> g_wrapper_label;
@@ -415,6 +416,19 @@ void install_fake_runtime() {
         log_phase(g_late_log, self);
         return nullptr;
     });
+    add_method(g_ticker_with_enable, "OnApplicationQuit", [](void* self, void**) -> Il2CppObject* {
+        g_quit_log.push_back(label_of(self));
+        if (self == managed::wrapper_of(g_with_en_a)) {
+            player::destroy_immediate(g_with_en_b);
+            attach_ticker("NewDuringQuit", g_ticker_with_enable, false);
+            auto set_int = test::test_icall<bool (*)(managed::ManagedSpanWrapper*, int32_t)>(
+                "UnityEngine.PlayerPrefs::TrySetInt_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)");
+            char16_t key[] = u"quit";
+            managed::ManagedSpanWrapper span{key, 4};
+            if (set_int) set_int(&span, player::state.frame_count);
+        }
+        return nullptr;
+    });
 
     register_class(g_controller_script, "Game", "Controller", "Assembly-CSharp.dll", &g_ue_mono_behaviour);
     add_method(g_controller_script, "FixedUpdate", [](void*, void**) -> Il2CppObject* {
@@ -622,6 +636,7 @@ int main() {
     opts.work_dir = tmp.string();
     opts.sandbox_dir = tmp.string();
     opts.report_path = (tmp.path() / "icall-report.txt").string();
+    player::state.prefs_path = (tmp.path() / "prefs.txt").string();
     const int rc = player::run(opts);
     player::set_scene_loaded_observer_for_test(nullptr);
     expect_eq(rc, 0, "player::run completed 8 deterministic frames");
@@ -714,6 +729,13 @@ int main() {
               "lazy-cctor direct_void0 script promotes to direct invoke on all subsequent frames");
     expect(!managed::exceptions().empty() && managed::exceptions()[0].count == kFrames,
            "exceptions thrown on direct_void0 path are recorded every frame");
+
+    // 6. A bounded run ends with one quit pass. Its snapshot skips a destroyed receiver and excludes new ones.
+    expect_eq(join(g_quit_log), std::string("WithEnA,WithEnC"), "bounded quit survives receiver changes");
+    std::string saved;
+    std::ifstream prefs(player::state.prefs_path);
+    std::getline(prefs, saved);
+    expect_eq(saved, "i quit " + std::to_string(kFrames + 1), "shutdown saves PlayerPrefs written during quit");
 
     return radical::test::summary("tick_dispatch");
 }

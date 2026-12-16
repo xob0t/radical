@@ -1,0 +1,5 @@
+BEGIN application-quit default
+after requests
+late update
+quit active and disabled, frame delta 1
+END

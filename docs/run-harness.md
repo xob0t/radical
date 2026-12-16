@@ -8,6 +8,11 @@ Every run is hidden, silent and bounded (AGENTS.md): `RADICAL_WINDOW=hidden`, `R
 
 [Particle seeds](../runtime/particles/simulate.cpp) are deterministic even without `RADICAL_FIXED_DT`. Replaying the same particles also requires matching simulation steps and inputs. With `useAutoRandomSeed` on, Radical combines a fixed run seed with a hierarchy hash and a counter for that hash. On first use it caches the hash of GameObject names up the hierarchy and ranks among same-named siblings. Systems with the same hash, including same-named roots, take seeds in playback order. Other systems leave that sequence alone. With automatic seeding off, fresh playback uses `randomSeed`. Resuming preserves the generator state. Sub-emission schedules use the parent particle's seed and the sub-emitter entry index.
 
+On PC, reaching `--frames` ends the player just like closing the window or accepting `Application.Quit()`.
+After the final frame and before saving PlayerPrefs, Radical sends `OnApplicationQuit` once to scripts on active
+GameObjects, including disabled behaviours. A bounded run can therefore write saves in its sandbox.
+`--ignore-quit` lets the loop continue past a request. The message waits until the run actually ends.
+
 `tools/coverage/common.py` gives scripts the same rules:
 
 - `output_dir(path)`: `path` resolved. It exits unless the path is inside the work folder, and not the work folder itself.
