@@ -1,5 +1,6 @@
 #include <cstring>
 
+#include "core/unity_math.h"
 #include "navigation/agent.h"
 #include "navigation/surface.h"
 #include "player/player.h"
@@ -297,6 +298,20 @@ void wall_avoidance() {
     for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);
     expect_near(a.desired.x, 5, 1e-5, "clear heading keeps full speed");
     expect_near(a.desired.z, 0, 1e-5, "clear heading has no lateral bias");
+
+    // A heading grazing an exposed corner can continue at nearly full
+    // speed. Unlike the first approach there is no wall across the exit.
+    for (int side : {-1, 1}) {
+        set_carve_boxes({{{3.5f, 1, 4 - side * 1.5f}, {0.1f, 2, 1}, {0, 0, 0, 1}}});
+        for (float offset : {0.f, 0.5f, 1.f, 1.5f}) {
+            const Vector3 from{1.46f, 1, 4 + offset * side};
+            Vector3 heading{2.64f, 0, -side * offset};
+            heading = unity_math::scale(unity_math::normalized(heading), 5);
+            const auto v = avoid_walls(from, heading, heading, 4, -1, 0);
+            check(unity_math::dot(v, heading) > 24.75f, "glancing turn keeps speed across carved seams");
+        }
+    }
+    set_carve_boxes({});
 }
 
 void arrival() {

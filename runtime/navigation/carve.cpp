@@ -366,6 +366,23 @@ std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<Carv
             return std::make_unique<CarvedMesh>();
         }
     }
+    // Only restore neighbour flags after every addTile. Doing this sooner
+    // would let Detour connect tiles a second time. Wall queries use neis
+    // to distinguish solid edges from portals, even with explicit links.
+    for (const auto& tile : tiles) {
+        if (tile.pieces.empty()) continue;
+        const auto* active = result->mesh.getTileByRef(tile.base);
+        for (int i = 0; i < active->header->polyCount; ++i) {
+            auto& poly = active->polys[i];
+            for (unsigned j = poly.firstLink; j != DT_NULL_LINK; j = active->links[j].next) {
+                auto& link = active->links[j];
+                // Use the link spans for split edges and T-junctions. An
+                // original internal link covers the whole edge implicitly.
+                poly.neis[link.edge] = DT_EXT_LINK;
+                if (link.side == 0xff) link.bmax = 255;
+            }
+        }
+    }
     if (result->nodes) {
         result->nodes = std::max(4, result->nodes);
         if (dtStatusFailed(result->query.init(&result->mesh, result->nodes))) {

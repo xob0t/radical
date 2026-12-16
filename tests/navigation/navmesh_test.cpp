@@ -255,6 +255,12 @@ void carving() {
     set_carve_boxes({box});
     set_carve_boxes({box});
     CHECK(revision() == before + 1);
+    // An active carve rebuilds all the tiles. Keep both the original portal
+    // at x=2 and the new seams between the pieces below the cut traversable.
+    const Vector3 east{2, 0, 0}, lane{1.5f, 0, 0.2f};
+    CHECK(avoid_walls(lane, east, east, 4, -1, 0).x == 2);
+    CHECK(avoid_walls(lane, east, east, 4, 1, 0).x < 1);
+    CHECK(avoid_walls(left, east, east, 4, -1, 0).x < 1);
     CHECK(!sample_position(center, 0.39f, -1, hit));
     CHECK(sample_position(center, 0.41f, -1, hit) && std::abs(hit.distance-0.4f) < 1e-5f);
     CHECK(hit.mask == INT32_MIN && !sample_position(center, 0.41f, 1, hit));
