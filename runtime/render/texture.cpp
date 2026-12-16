@@ -12,6 +12,7 @@
 #include "core/platform.h"
 #include "core/profile.h"
 #include "core/sha256.h"
+#include "particles/particles.h"
 #include "player/first_use.h"
 #include "player/player.h"
 #include "render/bc_decode.h"
@@ -140,6 +141,9 @@ void end_render_forget_batch() {
     if (!textures.empty() || !materials.empty() || !meshes.empty() || !sprites.empty()) {
         forget_assets_in_sprites(textures, materials, meshes, sprites);
     }
+    if (!meshes.empty()) {
+        for (const Mesh* m : meshes) particles::forget_mesh(m);
+    }
 }
 
 void forget_texture(Texture* t) {
@@ -180,6 +184,7 @@ void forget_mesh(Mesh* m) {
     }
     forget_mesh_in_ui(m);
     forget_mesh_in_sprites(m);
+    particles::forget_mesh(m);
 }
 
 void forget_camera_in_render(Camera* c) {

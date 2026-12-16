@@ -4909,6 +4909,7 @@ int run(const Options& options) {
     stats::run_end();
     state_hash::shutdown();
     render::draw_log::shutdown();
+    particles::release_gpu_resources();
     probe_progress("end of run");
     report::write(options.report_path);
     return rc;

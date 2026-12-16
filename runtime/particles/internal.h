@@ -50,6 +50,9 @@ int32_t sheet_frame(const TextureSheetModule& ts, const Particle& p, float t, fl
 // TEST-ONLY: how many systems update() looks at (those on active GameObjects).
 size_t active_system_count();
 
+// True when every active color source on `c` stays within LDR [0, 1] and can use compact 24B UNorm8 vertices.
+bool system_uses_unorm8_color(const SystemConfig& c);
+
 // The frame of a system's Transform now; false without one.
 bool make_frame(const ParticleSystem* ps, Frame& f);
 // Lightweight render-only frame: populates only what append_quads / renderer_world_bounds read
