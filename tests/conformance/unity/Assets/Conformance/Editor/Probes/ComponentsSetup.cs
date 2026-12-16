@@ -11,9 +11,14 @@ namespace RadicalConformance
         static void Setup(ComponentsProbe probe)
         {
             GameObject filters = Child(probe.transform, "Filters");
-            filters.AddComponent<AudioSource>().playOnAwake = false;
-            filters.AddComponent<AudioLowPassFilter>();
-            filters.AddComponent<AudioHighPassFilter>().enabled = false;
+            var source = filters.AddComponent<AudioSource>();
+            source.playOnAwake = false;
+            source.bypassEffects = true;
+            filters.AddComponent<AudioLowPassFilter>().cutoffFrequency = 5500;
+            var high = filters.AddComponent<AudioHighPassFilter>();
+            high.cutoffFrequency = 456;
+            high.enabled = false;
+            filters.AddComponent<AudioEchoFilter>().enabled = false;
             probe.target = filters;
         }
     }

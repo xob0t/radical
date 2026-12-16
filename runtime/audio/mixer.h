@@ -240,6 +240,12 @@ struct SourceShared {
 // position_tag: which voice, and which seek of it, a published position is of.
 inline uint64_t position_tag_of(uint32_t serial, uint32_t seek) { return uint64_t(serial) << 32 | seek; }
 
+// Zero cutoff means the stage is absent, disabled or bypassed.
+struct SourceFilters {
+    float low_hz = 0, high_hz = 0;
+    float low_q = 1, high_q = 1;
+};
+
 // One AudioSource, main-thread side.
 struct Source {
     Source();
@@ -247,6 +253,7 @@ struct Source {
     std::shared_ptr<const ClipAudio> clip;
     float volume = 1, pitch = 1, pan = 0;
     bool mute = false, loop = false, ignore_listener_pause = false;
+    SourceFilters filters;
     int priority = 128;
     int bus_id = 0;            // 0 = direct to master; 1..Mixer::kMaxBuses-1 = routed bus
     float bus_input_scale = 1; // unclamped non-negative scale applied before entering bus
@@ -301,7 +308,7 @@ public:
     void unpause(Source& s);
     void set_clip(Source& s, std::shared_ptr<const ClipAudio> clip);
     void set_loop(Source& s, bool loop);
-    // volume, pitch, pan, mute, priority, ignore_listener_pause changed.
+    // volume, pitch, pan, mute, priority, ignore_listener_pause or filters changed.
     void update_params(Source& s);
     // AudioSource.time / timeSamples (clip frames).
     void set_position(Source& s, int64_t frame);

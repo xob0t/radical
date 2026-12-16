@@ -307,6 +307,8 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 144: return {"UnityEngine", "CharacterJoint"};
 #endif
         case 157: return {"UnityEngine", "LightmapSettings"};
+        case 165: return {"UnityEngine", "AudioHighPassFilter"};
+        case 169: return {"UnityEngine", "AudioLowPassFilter"};
         case 195: return {"UnityEngine.AI", "NavMeshAgent"};
         case 198: return {"UnityEngine", "ParticleSystem"};
         case 199: return {"UnityEngine", "ParticleSystemRenderer"};
@@ -335,9 +337,8 @@ EngineClassSpec engine_class_spec(int32_t id) {
 }
 
 // The managed class of a native class engine_class_spec doesn't list, by the name its type tree gives it (the root
-// node's type: "AudioLowPassFilter"), in the namespaces Unity puts engine classes in. Without it the placeholder's
-// class is UnityEngine.Object, and GetComponent<T>() never finds the component the data holds: a game's
-// `GetComponent<AudioLowPassFilter>()` came back null and its next line threw.
+// node's type), in the namespaces Unity puts engine classes in. Without it the placeholder's class is
+// UnityEngine.Object, and GetComponent<T>() never finds the component the data holds.
 Il2CppClass* engine_class_named(int32_t class_id, const char* name) {
     static platform::Mutex cache_mutex;
     static std::unordered_map<int32_t, Il2CppClass*> cache;

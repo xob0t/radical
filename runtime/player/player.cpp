@@ -2205,6 +2205,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
         return rt;
     } else if (const ComponentFactoryEntry* entry = component_maker_for(klass); entry && entry->make) {
         c = entry->make();
+        if (audio::is_source_filter(c->class_id) && get_component(go, klass)) {
+            delete c;
+            return nullptr;
+        }
         c->managed_class = klass;
         go->add_component(c);
         if (entry->added) entry->added(c);
@@ -3011,6 +3015,7 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     if (!enabled && b->class_id == ClassID::NavMeshAgent) static_cast<navigation::Agent*>(b)->detach();
 #endif
     anim::behaviour_enabled_changed(b);
+    if (audio::is_source_filter(b->class_id)) audio::refresh_filters(b->game_object);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
     if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
         audio::note_awake(static_cast<audio::AudioSourceComponent*>(b));
