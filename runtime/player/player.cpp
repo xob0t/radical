@@ -56,6 +56,7 @@
 #include "render/lighting.h"
 #include "text/font.h"
 #include "player/timing.h"
+#include "render/lightmap.h"
 #include "render/line.h"
 #include "render/renderer.h"
 #include "render/scene_prewarm.h"
@@ -3925,7 +3926,12 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
 
     stage_done(t_classify);
 
-    // Engine global native roots (global shader textures, MaterialPropertyBlocks, queued draws).
+    // Engine global native roots (lightmaps, global shader textures, MaterialPropertyBlocks, queued draws).
+    for (const auto& map : render::lightmaps()) {
+        mark_alive(map.color());
+        mark_alive(map.direction());
+        mark_alive(map.shadow_mask());
+    }
     for (const auto& [id, v] : render::global_properties().all())
         if (render::Texture* t = v.texture()) mark_alive(t);
     {
@@ -4176,7 +4182,7 @@ uint32_t object_ref_category(const Object* o) {
             // Standalone ScriptableObjects have game_object == nullptr and aren't in GameObject::components.
             return static_cast<const MonoBehaviour*>(o)->game_object ? kRefComponent : kRefOther;
         case ClassID::Placeholder:
-            // Non-component placeholders (RenderSettings, LightmapSettings, NavMeshSettings, Avatar, ...) aren't components.
+            // Non-component placeholders (NavMeshSettings, Avatar, ...) aren't components.
             return static_cast<const Placeholder*>(o)->component ? (kRefComponent | kRefOther) : kRefOther;
         default:
             return o->is_component() ? (kRefComponent | kRefOther) : kRefOther;
@@ -4299,6 +4305,11 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     if (doomed_mask & kRefTexture) {
+        for (const auto& map : render::lightmaps()) {
+            if (auto* t = map.color()) reach(t);
+            if (auto* t = map.direction()) reach(t);
+            if (auto* t = map.shadow_mask()) reach(t);
+        }
         for (const auto& [id, v] : render::global_properties().all())
             if (render::Texture* t = v.texture()) reach(t);
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
@@ -4451,7 +4462,7 @@ int run(const Options& options) {
         g_active_scene_handle = rec.handle;
         g_reported_active_scene = rec.handle;
         for (GameObject* go : scene.game_objects) go->scene_handle = rec.handle;
-        record_scene_standalone(rec.handle, scene.standalone_objects);
+        record_scene_standalone(rec.handle, scene.standalone_objects, scene.game_objects);
         scene_scripts = scene.scripts;
         initial_scene_gos = scene.game_objects;
         initial_scene_standalone = scene.standalone_objects;
