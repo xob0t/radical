@@ -89,6 +89,7 @@ enum class ClassID : int32_t {
     CharacterJoint = 144,
     // Navigation.
     NavMeshAgent = 195,
+    NavMeshObstacle = 208,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,
     ParticleSystemRenderer = 199,

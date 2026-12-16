@@ -314,6 +314,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 165: return {"UnityEngine", "AudioHighPassFilter"};
         case 169: return {"UnityEngine", "AudioLowPassFilter"};
         case 195: return {"UnityEngine.AI", "NavMeshAgent"};
+        case 208: return {"UnityEngine.AI", "NavMeshObstacle"};
         case 198: return {"UnityEngine", "ParticleSystem"};
         case 199: return {"UnityEngine", "ParticleSystemRenderer"};
         case 210: return {"UnityEngine.Rendering", "SortingGroup"};

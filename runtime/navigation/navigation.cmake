@@ -1,6 +1,6 @@
 # Paths and serialized agent settings are available even in players without a navigation world.
 target_sources(radical_runtime PRIVATE runtime/navigation/bindings.cpp runtime/navigation/agent.cpp
-  runtime/bindings/navmesh_agent.cpp)
+  runtime/navigation/obstacle.cpp runtime/bindings/navmesh_agent.cpp)
 if(RADICAL_NAVMESH)
   radical_fetch_declare(recastnavigation
     GIT_REPOSITORY https://github.com/recastnavigation/recastnavigation.git

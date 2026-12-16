@@ -1,0 +1,1 @@
+Checks a rotated, scaled box on a baked navigation surface. Samples both its old and new positions and tests whether a path must go around it before and after movement, deactivation, reactivation and destruction.

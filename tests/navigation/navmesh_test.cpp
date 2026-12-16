@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "navigation/surface.h"
+#include "navigation/obstacle.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -304,6 +305,54 @@ void carving() {
     deactivate(1);
 }
 
+void obstacle_lifecycle() {
+    activate(1, decode(floor_bake()));
+    const Vector3 start{3, 0, 1};
+    Hit hit;
+    {
+        Transform transform;
+        Obstacle obstacle;
+        GameObject go;
+        go.add_component(&transform);
+        go.add_component(&obstacle);
+        transform.local_scale = {-2, 1, 1};
+        transform.set_position({3.5f, 0.5f, 1});
+        obstacle.settings.center = {0.25f, 0, 0};
+        obstacle.settings.extents = {0.1f, 0.5f, 0.3f};
+        obstacle.settings.shape = 1;
+        update_obstacles(0);
+        CHECK(sample_position(start, 0, -1, hit));
+        obstacle.settings.carve = true;
+        update_obstacles(0);
+        CHECK(!sample_position(start, 0.45f, -1, hit));
+        const auto before = revision();
+        transform.set_position({3.55f, 0.5f, 1});
+        update_obstacles(0.25f);
+        CHECK(revision() == before);
+        transform.set_position({3.5f, 0.5f, 3});
+        update_obstacles(0.25f);
+        CHECK(sample_position(start, 0, -1, hit));
+        const Vector3 end{3, 0, 3};
+        update_obstacles(0.25f);
+        CHECK(sample_position(end, 0, -1, hit));
+        update_obstacles(0.25f);
+        CHECK(!sample_position(end, 0.3f, -1, hit));
+        obstacle.enabled = false;
+        update_obstacles(0);
+        CHECK(sample_position(end, 0, -1, hit));
+        obstacle.enabled = true;
+        obstacle.settings.only_stationary = false;
+        update_obstacles(0);
+        transform.set_position({3.5f, 0.5f, 1});
+        update_obstacles(0);
+        CHECK(!sample_position(start, 0.3f, -1, hit));
+        CHECK(sample_position(end, 0, -1, hit));
+    }
+    update_obstacles(0);
+    CHECK(sample_position(start, 0, -1, hit));
+    deactivate(1);
+}
+
 void carving_layers() {
     auto b = floor_bake();
     b.position = {10, 0, 5};
@@ -350,5 +399,6 @@ int main() {
     queries();
     carving();
     carving_layers();
+    obstacle_lifecycle();
     return 0;
 }

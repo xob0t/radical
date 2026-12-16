@@ -932,6 +932,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::CharacterController:
         case ClassID::ConstantForce:
         case ClassID::NavMeshAgent:
+        case ClassID::NavMeshObstacle:
             return true;
         default:
             return false;
