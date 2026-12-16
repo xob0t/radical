@@ -32,6 +32,22 @@ inline Vector3 normalized(const Vector3& v, float eps = 1e-12f) {
     return l > eps ? scale(v, 1.0f / l) : Vector3{0, 0, 0};
 }
 
+// Vector3.OrthoNormalize keeps the normal's direction, then removes it from the tangent.
+inline void ortho_normalize(Vector3& normal, Vector3& tangent) {
+    constexpr float eps = 1e-5f;
+    const float n = length(normal);
+    normal = n > eps ? scale(normal, 1 / n) : Vector3{1, 0, 0};
+    tangent = sub(tangent, scale(normal, dot(normal, tangent)));
+    const float t = length(tangent);
+    if (t > eps) {
+        tangent = scale(tangent, 1 / t);
+    } else {
+        // Unity picks a perpendicular in the yz plane near the z poles and in xy elsewhere.
+        tangent = std::fabs(normal.z) > 0.70710678f ? normalized({0, -normal.z, normal.y})
+                                                   : normalized({-normal.y, normal.x, 0});
+    }
+}
+
 inline float qdot(const Quaternion& a, const Quaternion& b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
 
 inline Quaternion qnormalize(const Quaternion& q) {

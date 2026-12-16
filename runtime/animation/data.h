@@ -260,6 +260,7 @@ struct ControllerData {
     std::vector<Layer> layers;
     std::vector<StateMachine> state_machines;
     std::vector<Parameter> parameters;
+    std::vector<int32_t> behaviour_ids;  // m_StateMachineBehaviours, in controller order
     std::unordered_map<uint32_t, std::string> names;  // m_TOS: hash -> name (state paths, layers, parameters)
     std::vector<ParamHashEntry> param_hash_table;     // flat open-addressed lookup table built in finalize()
     size_t param_hash_built_count = 0;

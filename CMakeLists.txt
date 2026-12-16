@@ -334,9 +334,20 @@ include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen an
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
-option(RADICAL_PHYSICS3D "Build the standalone PhysX scene backend and its tests" OFF)
+option(RADICAL_PHYSICS3D "Build the PhysX backend and enable PC CharacterController support" OFF)
 if(RADICAL_PHYSICS3D)
   add_subdirectory(runtime/physics3d EXCLUDE_FROM_ALL)
+  if(WIN32 OR RADICAL_LINUX_X64)
+    target_compile_definitions(radical_runtime PRIVATE RADICAL_PHYSICS3D)
+    target_sources(radical_runtime PRIVATE
+      runtime/physics3d/load.cpp
+      runtime/physics3d/rigidbody.cpp
+      runtime/physics3d/world.cpp
+      runtime/bindings/rigidbody.cpp
+      runtime/bindings/physics3d.cpp
+      runtime/bindings/physics3d_queries.cpp)
+    target_link_libraries(radical_runtime PUBLIC radical_physics3d)
+  endif()
 endif()
 include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
 include(runtime/text/text.cmake OPTIONAL)       # legacy text: Font, TextGenerator
@@ -655,6 +666,7 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(shader_params SOURCES tests/render/shader_params_test.cpp RUNTIME)
   # Unity 2020's direct managed arguments and return values for shader, material and blit calls.
   radical_add_test(shader_bindings SOURCES tests/render/shader_bindings_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(mesh_bindings SOURCES tests/render/mesh_bindings_test.cpp RUNTIME BUILD_DIR)
   # SpriteMask's stencil rules: which bit a mask range gets, which test a masked renderer gets.
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
   # Forward lighting: falloff, spherical harmonics, spot matrix, and pixel/vertex/SH light assignment.
@@ -820,6 +832,9 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
   if(RADICAL_PHYSICS3D)
     radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d)
+    radical_add_test(physics3d_player SOURCES tests/physics3d/player_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(physics3d_queries SOURCES tests/physics3d/queries_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(physics3d_rigidbody SOURCES tests/physics3d/rigidbody_test.cpp RUNTIME BUILD_DIR)
   endif()
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(physics2d_fast_dispatch SOURCES tests/physics2d/physics2d_fast_dispatch_test.cpp RUNTIME BUILD_DIR)

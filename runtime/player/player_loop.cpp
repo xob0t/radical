@@ -141,6 +141,7 @@ const AnchorName kAnchors[] = {
     {"EarlyUpdate", "ScriptRunDelayedStartupFrame"},
     {"FixedUpdate", nullptr},
     {"FixedUpdate", "ScriptRunBehaviourFixedUpdate"},
+    {"FixedUpdate", "PhysicsFixedUpdate"},
     {"FixedUpdate", "Physics2DFixedUpdate"},
     {"FixedUpdate", "ScriptRunDelayedFixedFrameRate"},
     {"PreUpdate", "Physics2DUpdate"},
