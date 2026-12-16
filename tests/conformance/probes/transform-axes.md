@@ -1,0 +1,4 @@
+Checks world and local rotation about an axis, including the position change in the three-argument
+`RotateAround` overload. A rotated parent distinguishes the obsolete `RotateAroundLocal` parent-space
+axis from `Rotate(..., Space.Self)`. Records both vectors from `Vector3.OrthoNormalize` for a projection and for
+zero, parallel and tiny inputs.
