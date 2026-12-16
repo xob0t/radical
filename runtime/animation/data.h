@@ -196,6 +196,17 @@ struct Selector {
 enum BlendType : uint32_t { kBlend1D = 0, kBlendSimpleDirectional2D = 1, kBlendFreeformDirectional2D = 2,
                             kBlendFreeformCartesian2D = 3, kBlendDirect = 4 };
 
+struct BlendBand {
+    uint32_t neighbor;
+    Vector2 delta;  // Cartesian displacement, or signed angle and relative radius change
+    float inverse;  // inverse squared distance, or inverse mean radius
+};
+
+struct FreeformChild {
+    float radius = 0;
+    std::vector<BlendBand> bands;
+};
+
 struct BlendNode {
     uint32_t type = kBlend1D;
     uint32_t param_x = 0xffffffffu, param_y = 0xffffffffu;  // parameter hashes
@@ -203,6 +214,7 @@ struct BlendNode {
     std::vector<uint32_t> children;  // node indices; empty for a leaf
     std::vector<float> thresholds;   // 1D
     std::vector<Vector2> positions;  // 2D
+    std::vector<FreeformChild> freeform;
     std::vector<uint32_t> direct_params;  // Direct: a weight parameter per child
     uint32_t clip_index = 0xffffffffu;    // leaf: index into the controller's clips (m_AnimationClips)
     float duration = 0;

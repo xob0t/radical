@@ -4,7 +4,7 @@
 // - an exit-time transition with a fixed duration blends back, and write-defaults restores what the old state drove;
 // - a sprite swap through pptrCurveMapping follows the clip's time, looping;
 // - an AnimationEvent fires exactly once per crossing, across loop wraps and large steps;
-// - a 1D blend tree weighs its clips by the parameter;
+// - 1D and freeform 2D blend trees weigh their clips by the parameters;
 // - a root position curve becomes motion (deltaPosition, velocity) when applyRootMotion is set;
 // - a layer at weight 0 changes nothing; an override controller on the playing controller keeps the state;
 // - transition interruption: Any State under interruption source None, ordered "Current State then Next State";
@@ -206,6 +206,59 @@ Animator* make_animator(const char* name, RuntimeAnimatorController* c) {
     return a;
 }
 
+void test_freeform_weights() {
+    // Position-only counterpart of the serialized blend-freeform probe. Expected weights from Unity's
+    // marker poses, including a point beyond the hull where the angular limit matters.
+    const std::vector<Vector2> positions{{0, 0}, {1, 0}, {2, 0}, {0, 1}, {-1, 0}, {0, -2}, {0.8f, 0.9f}};
+    std::vector<AnimationClip*> clips;
+    for (size_t i = 0; i < positions.size(); ++i) clips.push_back(event_clip("Child", 1, true, {}));
+    anim::StateMachine sm;
+    for (auto type : {anim::kBlendFreeformDirectional2D, anim::kBlendFreeformCartesian2D}) {
+        auto s = state(type == anim::kBlendFreeformDirectional2D ? "Directional" : "Cartesian", 0);
+        auto& nodes = s.blend_trees[0].nodes;
+        nodes.resize(1 + positions.size());
+        nodes[0].type = type;
+        nodes[0].param_x = h("X");
+        nodes[0].param_y = h("Y");
+        nodes[0].positions = positions;
+        for (uint32_t i = 0; i < positions.size(); ++i) {
+            nodes[0].children.push_back(i + 1);
+            nodes[i + 1].clip_index = i;
+        }
+        sm.states.push_back(std::move(s));
+    }
+    auto* c = make_ctrl(clips, {param("X", anim::kParamFloat), param("Y", anim::kParamFloat)}, {sm}, {anim::Layer{}});
+    auto* a = make_animator("freeform", c);
+    auto check = [&](const char* name, float x, float y, std::vector<float> expected, const char* what) {
+        anim::set_float(a, int32_t(h("X")), x);
+        anim::set_float(a, int32_t(h("Y")), y);
+        anim::play(a, int32_t(h(name)), 0, 0, false);
+        std::vector<anim::ClipWeight> weights;
+        anim::clip_weights(a, 0, false, weights);
+        size_t j = 0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (expected[i] == 0) continue;
+            if (j >= weights.size() || weights[j].clip != clips[i] || !near(weights[j].weight, expected[i], 1e-6f))
+                return expect(false, what);
+            ++j;
+        }
+        expect(j == weights.size(), what);
+    };
+    check("Directional", 0, 0, {1}, "directional origin selects only the centre");
+    check("Directional", 1.5f, 0, {0, .44942868f, .44942868f, 0, 0, 0, .10114268f},
+          "directional aligned radii also admit a neighboring direction");
+    check("Directional", .375f, -.375f, {.43954656f, .37363568f, 0, 0, 0, .18681780f},
+          "the centre uses the input direction against unequal radii");
+    check("Directional", -2.5f, -2.5f, {0, 0, 0, 0, .20154138f, .79845870f},
+          "directional extrapolation limits influence by angle");
+    check("Cartesian", 1.5f, 0, {0, .5f, .5f}, "Cartesian aligned children interpolate linearly");
+    check("Cartesian", .25f, .5f, {.30588233f, .15294117f, 0, .30588233f, 0, 0, .23529409f},
+          "Cartesian gradient bands leave four contributing clips");
+    player::destroy_immediate(a->game_object);
+    delete c;
+    for (auto* clip : clips) delete clip;
+}
+
 uint32_t current_state(Animator* a, int32_t layer = 0) {
     anim::StateInfo info;
     return anim::state_info(a, layer, false, &info) ? uint32_t(info.short_name_hash) : 0;
@@ -235,6 +288,7 @@ void probe_set(Component*, float v) {
 
 int main() {
     anim::set_event_observer_for_test(on_event);
+    test_freeform_weights();
 
     // The scene: root (Animator) / body (SpriteRenderer).
     GameObject* root = make_go("root", nullptr);
