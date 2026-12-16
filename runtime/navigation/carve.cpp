@@ -161,7 +161,8 @@ bool clip_poly(Tile& out, int index, const std::vector<Cutter>& boxes) {
 // Find the common interval of oppositely directed edges. A long edge can meet
 // several short ones (T-junctions). Round spans inward to Detour's byte limits
 // so a funnel corner can't project past a newly cut wall.
-void connect(const Polygon& p, const Tile& target, int source, dtPolyRef self, std::vector<dtLink>& links) {
+void connect(const Polygon& p, const Tile& target, int source, dtPolyRef self, std::vector<dtLink>& links,
+             CarvedMesh& result) {
     for (size_t i = target.first[source]; i < target.first[source+1]; ++i) {
         const auto ref = target.base | dtPolyRef(i);
         if (ref == self) continue;
@@ -185,19 +186,30 @@ void connect(const Polygon& p, const Tile& target, int source, dtPolyRef self, s
                 // Side zero enables sub-edge limits in getPortalPoints without
                 // giving the same polygon multiple search states.
                 links.push_back({ref, DT_NULL_LINK, uint8_t(j), 0, uint8_t(first), uint8_t(last)});
+                // getPolyWallSegments uses these rounded limits as the ends
+                // of solid walls. Keep the two matching unrounded vertices
+                // from the opposite edge, even when several portals abut.
+                auto remember = [&](int limit, Point vertex, bool start) {
+                    if (limit == 0 || limit == 255) return;
+                    float v[3], from[]{float(a.x), 0, float(a.z)}, to[]{float(b.x), 0, float(b.z)};
+                    dtVlerp(v, from, to, limit / 255.f);
+                    result.wall_ends[self].push_back({{v[0], v[2]}, {float(vertex.x), float(vertex.z)}, start});
+                };
+                remember(first, d, false);
+                remember(last, c, true);
             }
         }
     }
 }
 
 std::vector<dtLink> portals(const dtNavMesh& mesh, const Tile& tile, const std::vector<Tile>& tiles,
-                            std::vector<unsigned>& heads) {
+                            std::vector<unsigned>& heads, CarvedMesh& result) {
     std::vector<dtLink> links;
     for (size_t i = 0; i < tile.pieces.size(); ++i) {
         const auto& piece = tile.pieces[i];
         const auto self = tile.base | dtPolyRef(i);
         const size_t begin = links.size();
-        connect(piece.vertices, tile, piece.source, self, links);
+        connect(piece.vertices, tile, piece.source, self, links, result);
         // Only reconnect baked neighbours. Coincident edges of disconnected
         // islands (or stacked floors) must never open up just because we cut.
         const auto& poly = tile.baked->polys[piece.source];
@@ -211,7 +223,7 @@ std::vector<dtLink> portals(const dtNavMesh& mesh, const Tile& tile, const std::
                 link.ref = target.base | dtPolyRef(first);
                 links.push_back(link);
             } else {
-                connect(piece.vertices, target, index, self, links);
+                connect(piece.vertices, target, index, self, links, result);
             }
         }
         unsigned head = DT_NULL_LINK;
@@ -295,6 +307,23 @@ bool add_tile(QueryMesh& result, const Tile& tile, const std::vector<dtLink>& li
 
 }  // namespace
 
+void CarvedMesh::restore_wall_ends(dtPolyRef ref, float* segments, int count) const {
+    const auto it = wall_ends.find(ref);
+    if (it == wall_ends.end()) return;
+    // Match only endpoints emitted by Detour after area filtering. A
+    // filtered-out neighbour must still close its entire portal.
+    for (int i = 0; i < count * 2; ++i) {
+        float* p = segments + 3 * i;
+        for (const auto& end : it->second) {
+            if (end.start == (i % 2 == 0) && p[0] == end.packed.x && p[2] == end.packed.y) {
+                p[0] = end.exact.x;
+                p[2] = end.exact.y;
+                break;
+            }
+        }
+    }
+}
+
 // Test the actual funnel segments, not just their containing polygons. Use
 // the full XZ footprint even on slopes, where corner heights do not describe
 // the intervening detail triangles. An uncertain route uses the carved query.
@@ -360,7 +389,7 @@ std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<Carv
         refs.reserve(tile.pieces.size());
         for (const auto& piece : tile.pieces) refs.push_back(base | dtPolyRef(piece.source));
         std::vector<unsigned> heads;
-        const auto links = portals(surface.mesh, tile, tiles, heads);
+        const auto links = portals(surface.mesh, tile, tiles, heads, *result);
         if (!add_tile(*result, tile, links, heads)) {
             RWARN("navmesh", "cannot build carved tile");
             return std::make_unique<CarvedMesh>();

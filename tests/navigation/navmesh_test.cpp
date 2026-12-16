@@ -383,6 +383,31 @@ void carving() {
     CHECK(avoid_walls(lane, east, east, 4, -1, 0).x == 2);
     CHECK(avoid_walls(lane, east, east, 4, 1, 0).x < 1);
     CHECK(avoid_walls(left, east, east, 4, -1, 0).x < 1);
+    // A two-metre edge meets the cut at z=0.5. Rounding the adjacent
+    // portal inward to 63/255 used to extend the wall to z=0.494118.
+    // A tangent half a millimetre clear must not hit that extension.
+    for (int sign : {-1, 1}) {
+        const Vector3 from{3 - 0.7f * sign, 0, 0.4995f}, heading{1.5f * sign, 0, 0};
+        Boundary cache;
+        const auto v = avoid_walls(from, heading, heading, 4, -1, 0, &cache, 1.8f);
+        CHECK(v.x == heading.x && v.z == 0);
+        bool found = false;
+        for (int i = 0; i < cache.count; ++i) {
+            const auto& e = cache.edges[i];
+            if (std::abs(e.origin.x - (3 - 0.4f * sign)) > 1e-5f || e.delta.x != 0) continue;
+            CHECK(std::abs(std::min(e.origin.z, e.origin.z + e.delta.z) - 0.5f) < 1e-6f);
+            CHECK(std::abs(std::abs(e.delta.z) - 1) < 1e-6f);
+            found = true;
+        }
+        CHECK(found);
+    }
+    // Three cut polygons meet the upper tile. Their two shared endpoints
+    // leave no solid fragments, but masking the lower tile shuts the edge.
+    Boundary open, closed;
+    const Vector3 seam{2.6f, 0, 2.25f};
+    CHECK(local_boundary(open, seam, 0.4f, -1, 0, nullptr, 0) && open.count == 0);
+    CHECK(local_boundary(closed, seam, 0.4f, 1, 0, nullptr, 0) && closed.count == 1);
+    CHECK(std::abs(closed.edges[0].delta.x) == 2);
     CHECK(!sample_position(center, 0.39f, -1, hit));
     CHECK(sample_position(center, 0.41f, -1, hit) && std::abs(hit.distance-0.4f) < 1e-5f);
     CHECK(hit.mask == INT32_MIN && !sample_position(center, 0.41f, 1, hit));

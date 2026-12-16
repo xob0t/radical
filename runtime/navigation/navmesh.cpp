@@ -392,8 +392,11 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
         float segments[max_segments * 6];
         int n = 0;
         query.getPolyWallSegments(refs[i], &filter, segments, nullptr, &n, max_segments);
+        if (start.found->carved) start.found->carved->restore_wall_ends(refs[i], segments, n);
         for (int j = 0; j < n; ++j) {
             const auto* s = segments + j * 6;
+            // Two abutting carved portals can leave a false gap in byte coordinates.
+            if (s[0] == s[3] && s[2] == s[5]) continue;
             float t;
             float d = dtDistancePtSegSqr2D(start.position, s, s + 3, t);
             if (d > range * range) continue;

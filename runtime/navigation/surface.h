@@ -2,6 +2,7 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "DetourNavMesh.h"
@@ -30,6 +31,14 @@ struct QueryMesh {
 };
 
 struct CarvedMesh : QueryMesh {
+    // Keep the cut geometry for steering. Detour's portal bounds only have
+    // eight bits of precision along the edge and are rounded inwards.
+    struct WallEnd {
+        Vector2 packed, exact;
+        bool start;
+    };
+    std::unordered_map<dtPolyRef, std::vector<WallEnd>> wall_ends;
+    void restore_wall_ends(dtPolyRef ref, float* segments, int count) const;
     std::vector<std::vector<dtPolyRef>> sources;
     dtPolyRef baked_ref(dtPolyRef ref) const {
         return sources[mesh.decodePolyIdTile(ref)][mesh.decodePolyIdPoly(ref)];
