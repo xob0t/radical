@@ -18,5 +18,5 @@ if(RADICAL_NAVMESH)
   target_link_libraries(radical_runtime PUBLIC radical_detour)
   target_sources(radical_runtime PRIVATE
     runtime/navigation/tiles.cpp runtime/navigation/navmesh.cpp runtime/navigation/load.cpp
-    runtime/navigation/movement.cpp runtime/navigation/carve.cpp)
+    runtime/navigation/movement.cpp runtime/navigation/carve.cpp runtime/navigation/avoidance.cpp)
 endif()

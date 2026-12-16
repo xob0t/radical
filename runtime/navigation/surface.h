@@ -56,6 +56,15 @@ struct Surface : QueryMesh {
     }
 };
 
+// Edges relative to the query point, in the surface's horizontal plane.
+struct Boundary {
+    struct Edge { Vector3 origin, delta; float distance_sq; };
+    static constexpr int capacity = 8;
+    Edge edges[capacity];
+    int count = 0;
+};
+
+const Surface* local_boundary(Boundary& boundary, Vector3 point, float range, int area_mask, int agent_type);
 std::unique_ptr<Surface> decode(const Bake& bake);
 bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count);
 std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes);

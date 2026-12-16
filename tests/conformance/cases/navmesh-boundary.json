@@ -1,0 +1,5 @@
+{
+  "probe": "navmesh-boundary",
+  "fps": 40,
+  "opt_in": true
+}

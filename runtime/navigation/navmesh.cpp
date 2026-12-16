@@ -59,6 +59,12 @@ struct Nearest final : dtPolyQuery {
         for (int i = 0; i < count; ++i) consider(refs[i], *polys[i]);
     }
 
+    void search_agent(int agent_type, const Filter& filter) {
+        for (auto& [scene, s] : surfaces)
+            if (agent_type == -1 || agent_type == s->agent_type)
+                search(*s, 2 * s->radius, s->height, filter);
+    }
+
     void search(Surface& s, float horizontal, float vertical, const Filter& filter) {
         const Vector3 local = s.local(source);
         dtVset(point, local.x, local.y, local.z);
@@ -261,15 +267,50 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
     return true;
 }
 
+const Surface* local_boundary(Boundary& boundary, Vector3 point, float range, int area_mask, int agent_type) {
+    Nearest start(point);
+    Filter filter(area_mask);
+    start.search_agent(agent_type, filter);
+    if (!start.ref) return nullptr;
+    // Bound the breadth-first search so walls reached by a long chain of
+    // portals around a bend don't steer the agent on its current approach.
+    auto& query = start.found->active_mesh().query;
+    constexpr int max_polys = 12, max_segments = DT_VERTS_PER_POLYGON * 3;
+    dtPolyRef refs[max_polys];
+    int count = 0;
+    query.findLocalNeighbourhood(start.ref, start.position, range, &filter, refs, nullptr, &count, max_polys);
+    for (int i = 0; i < count; ++i) {
+        float segments[max_segments * 6];
+        int n = 0;
+        query.getPolyWallSegments(refs[i], &filter, segments, nullptr, &n, max_segments);
+        for (int j = 0; j < n; ++j) {
+            const auto* s = segments + j * 6;
+            float t;
+            if (dtDistancePtSegSqr2D(start.position, s, s + 3, t) > range * range) continue;
+            const Vector3 a{s[0] - start.position[0], 0, s[2] - start.position[2]};
+            const Vector3 delta{s[3] - s[0], 0, s[5] - s[2]};
+            // Rank by midpoint. Nearest-point ranking lets long edges ending
+            // behind the agent crowd out the next section of an approaching wall.
+            const float x = a.x + delta.x * 0.5f, z = a.z + delta.z * 0.5f;
+            const float d = x * x + z * z;
+            int k = boundary.count;
+            while (k > 0 && d < boundary.edges[k - 1].distance_sq) --k;
+            if (k == Boundary::capacity) continue;
+            if (boundary.count < Boundary::capacity) ++boundary.count;
+            for (int l = boundary.count - 1; l > k; --l) boundary.edges[l] = boundary.edges[l - 1];
+            boundary.edges[k] = {a, delta, d};
+        }
+    }
+    return start.found;
+}
+
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type, const float* costs) {
     path = {};
     Filter filter(area_mask);
     Nearest start(source), end(target);
     // Map endpoints within the baked agent dimensions. Independent scene surfaces don't
     // share Detour references or portals, so select the source surface first.
-    for (auto& [scene, s] : surfaces)
-        if (agent_type == -1 || agent_type == s->agent_type)
-            start.search(*s, 2 * s->radius, s->height, filter);
+    start.search_agent(agent_type, filter);
     if (!start.ref) return false;
     auto& s = *start.found;
     end.search(s, 2 * s.radius, s.height, filter);

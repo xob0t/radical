@@ -174,6 +174,12 @@ void queries() {
     CHECK(sample_position({100, 0, 0}, INFINITY, -1, hit));
     CHECK(!sample_position({NAN, 0, 0}, 1, -1, hit));
     CHECK(!sample_position({1e30f, 0, 0}, INFINITY, -1, hit));
+    // The shared edge at x=2 is a portal unless the filter excludes the other tile.
+    const Vector3 east{2, 0, 0}, origin{1.25f, 0, 1};
+    CHECK(avoid_walls(origin, east, east, 4, -1, 0).x == 2);
+    CHECK(avoid_walls(origin, east, east, 4, 1, 0).x < 1);
+    CHECK(avoid_walls(origin, east, east, 0, 1, 0).x == 2);
+    CHECK(avoid_walls(origin, east, east, 4, 1, 19).x == 2);
     Path invalid;
     CHECK(!calculate_path(start, {1.5f, 20, 1}, -1, invalid));
 
@@ -281,6 +287,20 @@ void avoids(const Path& p, CarveBox box, float radius) {
     }
 }
 
+void wall_selection() {
+    auto b = floor_bake();
+    b.tiles.clear();
+    // Six tiles in a corridor. The side edges initially fill the local
+    // boundary, then the end wall displaces one of the trailing segments.
+    for (int i = 1; i <= 6; ++i)
+        b.tiles.push_back(tile(i, 0, (i > 1 ? 16 : 0) | (i < 6 ? 1 : 0)));
+    activate(1, decode(b));
+    const Vector3 east{5, 0, 0};
+    CHECK(avoid_walls({10.2f, 0, 1}, east, east, 4, -1, 0).x == 5);
+    CHECK(avoid_walls({10.6f, 0, 1}, east, east, 4, -1, 0).x < 4);
+    deactivate(1);
+}
+
 void carving() {
     auto b = floor_bake();
     const Vector3 left{2.1f, 0, 1}, right{3.9f, 0, 1}, center{3, 0, 1};
@@ -293,6 +313,12 @@ void carving() {
     set_carve_boxes({box});
     set_carve_boxes({box});
     CHECK(revision() == before + 1);
+    // An active carve rebuilds all the tiles. Keep both the original portal
+    // at x=2 and the new seams between the pieces below the cut traversable.
+    const Vector3 east{2, 0, 0}, lane{1.5f, 0, 0.2f};
+    CHECK(avoid_walls(lane, east, east, 4, -1, 0).x == 2);
+    CHECK(avoid_walls(lane, east, east, 4, 1, 0).x < 1);
+    CHECK(avoid_walls(left, east, east, 4, -1, 0).x < 1);
     CHECK(!sample_position(center, 0.39f, -1, hit));
     CHECK(sample_position(center, 0.41f, -1, hit) && std::abs(hit.distance-0.4f) < 1e-5f);
     CHECK(hit.mask == INT32_MIN && !sample_position(center, 0.41f, 1, hit));
@@ -467,9 +493,14 @@ void carving_layers() {
     CHECK(sample_position({7, 3, 4}, 0, -1, hit, 19));
     CHECK(!sample_position({7.6f, 0, 4}, 0.1f, -1, hit, 0));
     CHECK(sample_position({7, 0, 4.6f}, 0, -1, hit, 0));
+    // The rotated lower surface has a new wall at world z=4.4. The upper one is clear.
+    const Vector3 south{0, 0, -0.5f};
+    CHECK(avoid_walls({7, 0, 4.7f}, south, south, 4, -1, 0).z > -0.45f);
+    CHECK(avoid_walls({7, 3, 4.7f}, south, south, 4, -1, 19).z == -0.5f);
     box.center.y = 2.5f;  // entirely between the lower agent's head and upper floor
     set_carve_boxes({box});
     CHECK(sample_position(center, 0, -1, hit, 0));
+    CHECK(avoid_walls({7, 0, 4.7f}, south, south, 4, -1, 0).z == -0.5f);
     CHECK(sample_position({7, 3, 4}, 0, -1, hit, 19));
     deactivate(1);
     deactivate(2);
@@ -497,6 +528,7 @@ int main() {
     obstacle_unload();
     queries();
     triangulation();
+    wall_selection();
     carving();
     split_portal();
     carving_layers();

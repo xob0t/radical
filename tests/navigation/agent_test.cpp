@@ -1,5 +1,6 @@
 #include <cstring>
 
+#include "core/unity_math.h"
 #include "navigation/agent.h"
 #include "navigation/surface.h"
 #include "player/player.h"
@@ -266,6 +267,60 @@ void steering() {
     check(a.velocity.x == 0 && a.velocity.z == 0, "reset clears planned velocity");
 }
 
+void wall_avoidance() {
+    Actor actor;
+    Agent& a = actor.a;
+    a.settings.speed = 5;
+    a.settings.acceleration = 100;
+    a.settings.auto_braking = false;
+    // The edge at z=0 is parallel to travel. The wall at x=8 is 3.5 units
+    // ahead, beyond the turn. Unity 2020 single-agent sweep, one row per quality.
+    const Vector3 start{4.5f, 0, 0};
+    const Path turn{Status::Complete, {start, {7, 0, 0}, {7, 0.25f, 1}}};
+    const Vector3 expected[] = {{5, 0, 0}, {3.26824f, 0, 0.51329f}, {3.15236f, 0, 0.15665f},
+                                {3.41197f, 0, 0.04087f}, {3.45811f, 0, 0.04373f}};
+    for (int quality = 0; quality <= 4; ++quality) {
+        a.settings.avoidance_type = quality;
+        check(a.warp(start) && a.set_path(turn), "wall approach");
+        update_agents(1 / 60.f);
+        expect_near(a.desired.x, 5, 1e-5, "agent starts from rest before avoidance");
+        update_agents(1 / 60.f);
+        expect_near(a.desired.x, expected[quality].x, 1e-4, "wall approach speed by quality");
+        expect_near(a.desired.z, expected[quality].z, 1e-4, "wall deflection by quality");
+        expect_near(a.velocity.x, 100 / 60.f, 1e-4, "avoidance changes the next plan only");
+    }
+    check(a.warp(start) && a.set_destination({7, 0, 0}), "direct approach");
+    for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);
+    expect_near(a.desired.x, 5, 1e-5, "wall past the final goal is ignored");
+
+    check(a.warp({1, 1, 4}) && a.set_path({Status::Complete, {{1, 1, 4}, {7, 1, 4}, {7, 1.25f, 5}}}),
+          "unobstructed approach to a bend");
+    for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);
+    expect_near(a.desired.x, 5, 1e-5, "clear heading keeps full speed");
+    expect_near(a.desired.z, 0, 1e-5, "clear heading has no lateral bias");
+
+    // A heading grazing an exposed corner can continue at nearly full
+    // speed. Unlike the first approach there is no wall across the exit.
+    for (int side : {-1, 1}) {
+        set_carve_boxes({{{3.5f, 1, 4 - side * 1.5f}, {0.1f, 2, 1}, {0, 0, 0, 1}}});
+        for (float offset : {0.f, 0.5f, 1.f, 1.5f}) {
+            const Vector3 from{1.46f, 1, 4 + offset * side};
+            Vector3 heading{2.64f, 0, -side * offset};
+            heading = unity_math::scale(unity_math::normalized(heading), 5);
+            const auto v = avoid_walls(from, heading, heading, 4, -1, 0);
+            check(unity_math::dot(v, heading) > 24.75f, "glancing turn keeps speed across carved seams");
+            // The collinear path also touches the near end of the box.
+            // On diagonal paths the far corner is the only contact.
+            if (offset == 0) continue;
+            const Vector3 corner{4.1f, 1, 4};
+            const auto tangent = avoid_walls(from, heading, heading, 4, -1, 0, &corner);
+            expect_near(tangent.x, heading.x, 1e-5, "contact at the steering endpoint leaves heading clear");
+            expect_near(tangent.z, heading.z, 1e-5, "no lateral step at a grazing endpoint");
+        }
+    }
+    set_carve_boxes({});
+}
+
 void arrival() {
     Actor actor;
     auto& a = actor.a;
@@ -368,6 +423,7 @@ int main() {
     path_bindings();
     path_following();
     steering();
+    wall_avoidance();
     arrival();
     corners();
     changing_obstacles();

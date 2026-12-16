@@ -71,6 +71,10 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 
 ## The probes
 
+With `RADICAL_NAVMESH=ON`, the `navmesh_conformance` CTest also runs `navmesh-boundary`. It checks that
+a lone agent slows before a turn facing a wall and regains speed on the final leg. The same probe checks
+a clear route and a turn with avoidance disabled.
+
 Each probe declares itself with `[ConformanceProbe("<name>")]` on its class
 (`tests/conformance/unity/Assets/Conformance/Probes/<Name>Probe.cs`), and is described in
 `tests/conformance/probes/<name>.md`: what it checks and what each of its cases does. `conformance.py docs` prints the
