@@ -1,0 +1,4 @@
+BEGIN system-info identifier
+cap identifierPresent=1
+cap identifierStable=1
+END

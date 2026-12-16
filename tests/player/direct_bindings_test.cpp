@@ -442,6 +442,22 @@ void camera_viewport() {
            actual.height == viewport.height && c->rect.width == viewport.width, "normalized viewport round trip");
 }
 
+void device_identifier() {
+    auto direct = test_icall<Il2CppString* (*)()>("UnityEngine.SystemInfo::GetDeviceUniqueIdentifier()");
+    auto injected = test_icall<void (*)(managed::ManagedSpanWrapper*)>(
+        "UnityEngine.SystemInfo::GetDeviceUniqueIdentifier_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)");
+    if (g_failures) return;
+
+    for (int i = 0; i < 2; ++i) {
+        auto* value = direct();
+        expect(value && managed::to_utf8(value) == "n/a", "direct device identifier uses Unity's unsupported value");
+        managed::ManagedSpanWrapper span{};
+        injected(&span);
+        expect(span.begin && managed::to_utf8(&span) == "n/a", "injected device identifier uses Unity's unsupported value");
+        if (span.length > 0) managed::bindings_free(span.begin);
+    }
+}
+
 void camera_projection() {
     using Get = float (*)(Il2CppObject*);
     using Set = void (*)(Il2CppObject*, float);
@@ -746,6 +762,7 @@ int main() {
     camera();
     camera_viewport();
     camera_projection();
+    device_identifier();
     light_properties();
     animator();
     resource_request();

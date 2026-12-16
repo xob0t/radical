@@ -1,3 +1,7 @@
+`identifier` checks that two reads of `SystemInfo.deviceUniqueIdentifier` return the same non-null string.
+The probe logs only the two boolean results. Radical returns Unity's `SystemInfo.unsupportedIdentifier`
+without reading hardware or user identifiers.
+
 `SystemInfo`'s graphics capabilities, as Unity's Direct3D 11 player reports them: the questions games and Standard
 Assets' image effects ask in their support checks (`PostEffectsBase.CheckSupport`: `SupportsRenderTextureFormat(Depth)`,
 `graphicsShaderLevel`, `supportsComputeShaders`). The conformance player is built for Direct3D 11 only, the API Radical's
