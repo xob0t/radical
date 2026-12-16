@@ -1,0 +1,21 @@
+BEGIN resource-request default
+request cold done=0
+request cached done=0
+request missing done=0
+awake end
+scene loaded
+resume cold done=1
+complete cold done=1 progress=f:3F800000 asset=1 boot=1
+resume cached done=1
+complete cached done=1 progress=f:3F800000 asset=1 boot=1
+resume missing done=1
+complete missing done=1 progress=f:3F800000 asset=0 boot=1
+start
+request update done=0
+late update done=0
+resume update done=1
+complete update done=1 progress=f:3F800000 asset=1 boot=0
+subscribe late
+complete late done=1
+subscribed late
+END

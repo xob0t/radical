@@ -77,7 +77,7 @@ extern std::unordered_set<int32_t> g_unloading_scenes;
 // Instance ids of the objects a scene's file made besides GameObjects and components.
 extern std::unordered_map<int32_t, std::vector<int32_t>> g_scene_standalone_ids;
 
-void tick_async_scene_ops(const std::string& where);
+void tick_async_scene_ops(const std::string& where, bool startup = false);
 bool scene_is_loaded(int32_t handle);
 void record_scene_standalone(int32_t handle, const std::vector<Object*>& objects,
                              const std::vector<GameObject*>& game_objects = {});

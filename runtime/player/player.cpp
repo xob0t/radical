@@ -4617,6 +4617,8 @@ int run(const Options& options) {
     }
     if (initial_scene_handle > 0) fire_scene_loaded_event(initial_scene_handle, 0);
     runtime_init::run(runtime_init::AfterSceneLoad);
+    // Boot-time ResourceRequests complete after sceneLoaded, still on frame zero, before Start.
+    tick_async_scene_ops("startup", true);
     render::warmup_scene_shaders();
     render::prewarm_scene_tilemaps();
     render::prewarm_scene_textures(initial_scene_handle, &initial_scene_gos, &initial_scene_standalone);

@@ -16,21 +16,17 @@ Radical plays Unity games on the PS Vita and PC without Unity. It takes the file
 - **It's aimed at beating Unity's own Vita player.** Speed and memory are measured against the real game and Unity's Vita builds scene by scene. A like-for-like comparison on a real PS Vita is still in progress.
 - **One fix helps every game.** Engine improvements carry over to every game ported with Radical; game-specific changes stay in each game's port.
 
-## What runs
+## Game ports
 
-| Game port | Windows (x64) | PS Vita and Vita3K |
-| --- | --- | --- |
-| [Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical) | All 19 levels with Unity's IL2CPP, through Level 1 with `dn2cpp` | Menus, opening cutscene, Level 1, pause and saves |
-| [Rubinite](https://github.com/xob0t/rubinite-radical) | Story, tutorial and all 14 boss fights | Title menu, tutorial, church hub and all 14 boss fights |
-| [Mother Russia Bleeds](https://github.com/xob0t/mrb-radical) | All 49 scenes (34 story levels, Level 8-6, 10 Survival arenas, menus and credits) with `dn2cpp` | All 49 scenes, persistent saves, native Vita controls, LiveArea and 34 trophies |
-
-T2D and Rubinite also build on [Linux](docs/linux.md), where Radical runs headless for automated tests.
+- **[Mother Russia Bleeds](https://github.com/xob0t/mrb-radical)** ([Web VPK builder](https://xob0t.github.io/mrb-radical/)) — Full game playable end to end (all 34 story levels, Level 8-6, 10 Survival arenas, saves, native controls, LiveArea and 34 trophies).
+- **[Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical)** ([Web VPK builder](https://xob0t.github.io/t2d-radical/)) — Menus, opening cutscene, Level 1, pause and saves (full campaign in progress).
+- **[Rubinite](https://github.com/xob0t/rubinite-radical)** — Title menu, tutorial, church hub and all 14 boss fights (in progress).
 
 ## Getting started
 
 This repository contains no game files. Radical reads your own copy of the game without modifying it.
 
-Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run) or [PS Vita](docs/vita-game.md).
+Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run), [Linux](docs/linux.md) or [PS Vita](docs/vita-game.md).
 
 [Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md)
 
