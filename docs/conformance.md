@@ -73,7 +73,12 @@ physics position in 1e-4 units (Box2D builds can differ in the last bits of a so
 
 With `RADICAL_NAVMESH=ON`, the `navmesh_conformance` CTest also runs `navmesh-boundary`. It checks that
 a lone agent slows before a turn facing a wall and regains speed on the final leg. The same probe checks
-a clear route and a turn with avoidance disabled.
+a clear route and a turn with avoidance disabled. The three [boundary refresh
+cases](../tests/conformance/probes/navmesh-boundary-refresh.md) compare the first slowdown after a
+polygon crossing at three agent radii. On level, uncarved approaches an agent samples the eight nearest
+wall segments again after moving a quarter of the search radius or crossing a polygon boundary.
+Slopes and carved surfaces still select segments by midpoint each step. The cache has not reproduced
+the existing uninterrupted and resumed movement references on those surfaces.
 
 Each probe declares itself with `[ConformanceProbe("<name>")]` on its class
 (`tests/conformance/unity/Assets/Conformance/Probes/<Name>Probe.cs`), and is described in

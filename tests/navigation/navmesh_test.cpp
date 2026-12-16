@@ -298,6 +298,26 @@ void wall_selection() {
     const Vector3 east{5, 0, 0};
     CHECK(avoid_walls({10.2f, 0, 1}, east, east, 4, -1, 0).x == 5);
     CHECK(avoid_walls({10.6f, 0, 1}, east, east, 4, -1, 0).x < 4);
+
+    // With a persistent agent the two trailing side edges stay in the set until
+    // the next scan. A quarter of (speed + radius) is 1.375 units.
+    Boundary cache;
+    auto approach = [&](float x, float range = 5.5f) {
+        return avoid_walls({x, 0, 1}, east, east, 4, -1, 0, nullptr, &cache, range).x;
+    };
+    CHECK(approach(10.2f) == 5);
+    CHECK(approach(11.55f) == 5);
+    CHECK(cache.center.x == 10.2f);
+    CHECK(approach(11.6f) < 4);
+    CHECK(cache.center.x == 11.6f);
+    CHECK(approach(12.1f) < 4);
+    CHECK(cache.center.x == 12.1f);  // new polygon before the distance threshold
+    CHECK(approach(12.2f, 5.25f) < 4);
+    CHECK(cache.center.x == 12.2f);
+    const auto before = cache.revision;
+    activate(1, decode(b));
+    CHECK(approach(12.3f, 5.25f) < 4);
+    CHECK(cache.revision != before && cache.center.x == 12.3f);
     deactivate(1);
 }
 

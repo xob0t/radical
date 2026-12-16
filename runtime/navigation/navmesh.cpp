@@ -5,6 +5,7 @@
 #include <map>
 
 #include "DetourCommon.h"
+#include "core/unity_math.h"
 
 namespace radical::navigation {
 namespace {
@@ -267,11 +268,29 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
     return true;
 }
 
-const Surface* local_boundary(Boundary& boundary, Vector3 point, float range, int area_mask, int agent_type) {
+const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
+                              Boundary* cache, float range) {
     Nearest start(point);
     Filter filter(area_mask);
     start.search_agent(agent_type, filter);
     if (!start.ref) return nullptr;
+    // Carving splits and reconnects polygons. Their new seams can crowd real walls
+    // out of the nearest eight, so retain per-step midpoint selection on those meshes.
+    if (start.found->carved || !(range > 0) || !std::isfinite(range)) cache = nullptr;
+    if (!cache) range = speed;
+    const Vector3 center{start.position[0], start.position[1], start.position[2]};
+    if (cache && cache->revision == generation && cache->surface == start.found &&
+        cache->polygon == start.ref && cache->area_mask == area_mask && cache->range == range) {
+        // Measure displacement in 3D even on ramps. Contacts are tested in the horizontal plane.
+        auto offset = unity_math::sub(cache->center, center);
+        if (unity_math::dot(offset, offset) <= range * range / 16) {
+            boundary = *cache;
+            offset.y = 0;
+            for (int i = 0; i < boundary.count; ++i)
+                boundary.edges[i].origin = unity_math::add(boundary.edges[i].origin, offset);
+            return start.found;
+        }
+    }
     // Bound the breadth-first search so walls reached by a long chain of
     // portals around a bend don't steer the agent on its current approach.
     auto& query = start.found->active_mesh().query;
@@ -286,13 +305,14 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float range, in
         for (int j = 0; j < n; ++j) {
             const auto* s = segments + j * 6;
             float t;
-            if (dtDistancePtSegSqr2D(start.position, s, s + 3, t) > range * range) continue;
+            float d = dtDistancePtSegSqr2D(start.position, s, s + 3, t);
+            if (d > range * range) continue;
             const Vector3 a{s[0] - start.position[0], 0, s[2] - start.position[2]};
             const Vector3 delta{s[3] - s[0], 0, s[5] - s[2]};
-            // Rank by midpoint. Nearest-point ranking lets long edges ending
-            // behind the agent crowd out the next section of an approaching wall.
-            const float x = a.x + delta.x * 0.5f, z = a.z + delta.z * 0.5f;
-            const float d = x * x + z * z;
+            if (!cache) {
+                const float x = a.x + delta.x * 0.5f, z = a.z + delta.z * 0.5f;
+                d = x * x + z * z;
+            }
             int k = boundary.count;
             while (k > 0 && d < boundary.edges[k - 1].distance_sq) --k;
             if (k == Boundary::capacity) continue;
@@ -300,6 +320,15 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float range, in
             for (int l = boundary.count - 1; l > k; --l) boundary.edges[l] = boundary.edges[l - 1];
             boundary.edges[k] = {a, delta, d};
         }
+    }
+    if (cache) {
+        *cache = boundary;
+        cache->center = center;
+        cache->range = range;
+        cache->area_mask = area_mask;
+        cache->revision = generation;
+        cache->surface = start.found;
+        cache->polygon = start.ref;
     }
     return start.found;
 }

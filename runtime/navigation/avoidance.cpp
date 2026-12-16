@@ -87,11 +87,11 @@ Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 curre
 }  // namespace
 
 Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,
-                    const Vector3* target) {
-    const float range = unity_math::length(desired);
-    if (quality < 1 || quality > 4 || !(range > 0) || !std::isfinite(range)) return desired;
+                    const Vector3* target, Boundary* cache, float range) {
+    const float speed = unity_math::length(desired);
+    if (quality < 1 || quality > 4 || !(speed > 0) || !std::isfinite(speed)) return desired;
     Boundary boundary;
-    const Surface* surface = local_boundary(boundary, point, range, area_mask, agent_type);
+    const Surface* surface = local_boundary(boundary, point, speed, area_mask, agent_type, cache, range);
     if (!surface || !boundary.count) return desired;
     const auto& q = surface->rotation;
     const Quaternion inverse{-q.x, -q.y, -q.z, q.w};
