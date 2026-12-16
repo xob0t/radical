@@ -1057,6 +1057,7 @@ int main() {
             add_baked(passes.back(), {1, 5});
             add_baked(passes.back(), {1, 2, 5});
             add_baked(passes.back(), {1, 3, 5});
+            camera.rendering_path = 1;  // Forward
             renderer.set_lightmap({0, st});
             set_lightmaps_mode(0);
             expect(draw_scene() == 1 && dev.programs[0] == passes.back().ps.variants[3].program.get() &&
@@ -1074,7 +1075,22 @@ int main() {
                    "lightmap: per-draw bindings leave renderer, material and globals alone");
             go.set_active_self(false);
             expect(draw() == 1 && dev.programs[0] == passes.back().ps.variants[0].program.get(),
-                   "prepass: an existing forward pass wins, queued draw has no renderer lightmap");
+                   "prepass: forward camera uses the queued draw without a renderer lightmap");
+            // A forward-only depth pass need not clip the same pixels as the
+            // deferred pair. It must not seed the depth buffer on this path.
+            add_pass("Always");
+            passes.back().state.col_mask.value = 0;
+            add_pass("ForwardAdd");
+            std::rotate(passes.begin(), passes.begin() + 2, passes.end());
+            std::swap(passes[0], passes[1]);
+            camera.rendering_path = Camera::DeferredLighting;
+            expect(draw() == 2 && dev.programs[0] == passes[3].ps.variants[0].program.get() &&
+                       dev.states[0].blend.write_mask == 0 && dev.programs[1] == passes[4].ps.variants[1].program.get(),
+                   "prepass: mixed shader selects only the deferred pair");
+            passes[3].state.zwrite.value = 0;
+            expect(draw() >= 2 && dev.programs[0] == passes[0].ps.variants[0].program.get() &&
+                       dev.programs[1] == passes[1].ps.variants[0].program.get(),
+                   "prepass: incomplete pair falls back to forward without writing partial depth");
             reset_lightmaps();
             dev.draw_calls = 0;
         }

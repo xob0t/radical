@@ -52,9 +52,10 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 ### Legacy deferred lighting on PC
 
 Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
-subshader has only the legacy camera passes. `MeshRenderer` and `Graphics.DrawMesh` use `PrePassBase` for depth
-with colour writes masked, then run the authored `PrePassFinal` with its own textures and depth test. Existing
-forward and unlit passes take precedence. The light buffer represents zero direct light, encoded according to
+subshader provides the legacy camera passes. `MeshRenderer` and `Graphics.DrawMesh` use `PrePassBase` for depth
+with colour writes masked, then run the authored `PrePassFinal` with its own textures and depth test. This
+preserves cutout coverage when a separate forward depth pass covers the full mesh. If the pair cannot be
+prepared, the camera falls back to forward passes. The light buffer represents zero direct light, encoded according to
 the selected fragment variant. Per-pixel light accumulation, a sampled camera normals buffer and project-wide
 deferred path selection remain unsupported.
 
