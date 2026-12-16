@@ -192,6 +192,8 @@ public:
 #endif
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
+    // Keep the actor's mass properties and joints while hiding its shapes from simulation and queries.
+    void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
     std::optional<Velocity> velocity(BodyId id) const;
     Quaternion inertia_rotation(BodyId id) const;  // principal axes relative to the actor

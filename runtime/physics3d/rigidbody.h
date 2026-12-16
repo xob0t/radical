@@ -39,6 +39,7 @@ public:
     Pose query_pose() const;
     void prepare_teleport();
     void set_sleeping(bool sleep);
+    void set_detect_collisions(bool enabled);
     void set_constraints(int32_t flags);
     void add_force(ForceMode mode, Vector3 force, Vector3 torque = {}, const Vector3* position = nullptr);
 };
@@ -57,6 +58,7 @@ public:
     void attach(Rigidbody* rb, Transform* t, Attachment part);
     BodyId synced_dynamic(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate);
+    void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene);
     Pose pose(const Rigidbody& rb, bool synchronized = false) const;
     void prepare_teleport(Rigidbody& rb);
@@ -71,6 +73,7 @@ private:
         Pose transform;  // last Transform readback, including parent-space rounding
         Pose fixed;      // simulation pose before presentation
         std::optional<Pose> previous;
+        bool detect_collisions = true;
         bool displayed = false;
         bool pose_dirty = false;
         Pose simulation_pose(Pose current) const;

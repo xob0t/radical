@@ -201,7 +201,7 @@ Convex convex_geometry(const render::Mesh& mesh, const Transform& t) {
 }
 
 void sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidbody* rb) {
-    if (rb && (!rb->detect_collisions || rb->persistent_asset)) return;
+    if (rb && rb->persistent_asset) return;
     auto& entry = world.convexes[c->creation];
     entry.seen = true;
     const auto version = transform_version(t);
@@ -293,8 +293,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     world.has_triggers |= part.trigger;
     part.local.position = shape.center;
     if (auto* rb = attached_rigidbody(t)) {
-        // Disabling collision response must not turn attached geometry into a static obstacle.
-        if (rb->detect_collisions && !rb->persistent_asset && geometry(shape, t->lossy_scale(), part))
+        if (!rb->persistent_asset && geometry(shape, t->lossy_scale(), part))
             world.bodies.attach(rb, t, part);
         return;
     }
@@ -707,6 +706,17 @@ Pose Rigidbody::query_pose() const {
     sync_transforms_if_needed();
     return world.bodies.pose(*this, true);
 }
+
+void Rigidbody::set_detect_collisions(bool enabled) {
+    if (detect_collisions == enabled) return;
+    detect_collisions = enabled;
+    // Queries see this immediately, without publishing unrelated pending Transform edits.
+    if (world.scene) {
+        world.bodies.sync_detection(*world.scene, *this);
+        if (!enabled) forget_inactive_pairs();
+    }
+}
+
 void Rigidbody::prepare_teleport() { world.bodies.prepare_teleport(*this); }
 
 void reset_interpolation() { world.bodies.reset_interpolation(); }

@@ -53,12 +53,32 @@ PROPERTY(maxDepenetrationVelocity, float, "System.Single", dynamics.max_depenetr
          v > 0 && std::isfinite(v) ? v : rb->dynamics.max_depenetration_velocity)
 PROPERTY(sleepThreshold, float, "System.Single", dynamics.sleep_threshold, std::max(0.f, v))
 PROPERTY(useGravity, bool, "System.Boolean", dynamics.use_gravity, v)
-PROPERTY(detectCollisions, bool, "System.Boolean", detect_collisions, v)
 PROPERTY(solverIterations, int32_t, "System.Int32", dynamics.iterations, std::clamp(v, 1, 255))
 PROPERTY(solverVelocityIterations, int32_t, "System.Int32", dynamics.velocity_iterations, std::clamp(v, 1, 255))
 PROPERTY(interpolation, int32_t, "UnityEngine.RigidbodyInterpolation", interpolation, v)
 PROPERTY(collisionDetectionMode, int32_t, "UnityEngine.CollisionDetectionMode", dynamics.collision_mode, v)
 #undef PROPERTY
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_detectCollisions()", bool, rb_get_detection, (Il2CppObject* self)) {
+    auto* rb = body(self);
+    return rb && rb->detect_collisions;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_detectCollisions(System.Boolean)", void, rb_set_detection,
+              (Il2CppObject* self, bool value)) {
+    if (auto* rb = body(self)) rb->set_detect_collisions(value);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_detectCollisions_Injected(System.IntPtr)", bool, rb_get_detection_native,
+              (intptr_t self)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    return rb && rb->detect_collisions;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_detectCollisions_Injected(System.IntPtr,System.Boolean)", void,
+              rb_set_detection_native, (intptr_t self, bool value)) {
+    if (auto* rb = object_cast<Rigidbody>(self)) rb->set_detect_collisions(value);
+}
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_isKinematic()", bool, rb_kinematic, (Il2CppObject* self)) {
     auto* rb = body(self);
