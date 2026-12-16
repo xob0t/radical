@@ -159,7 +159,7 @@ void path_following() {
     a.set_update_position(true);
     expect_near(actor.transform.position().x, 1.5, 1e-5, "reenabling writes next position");
     for (int i = 0; i < 20; ++i) update_agents(0.125f);
-    expect_near(actor.transform.position().x, 5.5, 1e-5, "stop short of destination");
+    expect_near(actor.transform.position().x, 6, 1e-5, "automatic braking reaches the endpoint");
     check(!a.has_path() && a.velocity.x == 0, "stationary after arrival");
     actor.transform.set_position({3, 1.25f, 4});
     sync_agents();
@@ -266,6 +266,67 @@ void steering() {
     check(a.velocity.x == 0 && a.velocity.z == 0, "reset clears planned velocity");
 }
 
+void arrival() {
+    Actor actor;
+    auto& a = actor.a;
+    a.settings.speed = 4;
+    a.settings.acceleration = 20;
+    a.settings.avoidance_type = 0;
+    const Vector3 start{1, 1, 4}, near{1.7f, 1, 4};
+    check(a.set_destination(near), "short path from rest");
+    a.stopped = true;
+    update_agents(0.02f);
+    check(a.has_path() && a.desired.x == 0, "stopped agent keeps the short path");
+    a.stopped = false;
+    for (int i = 0; i < 6; ++i) update_agents(0.02f);
+    expect_near(a.position.x, 1.12, 1e-5, "start inside two radii still accelerates");
+    expect_near(a.desired.x, 4, 1e-5, "braking range grows with carried speed");
+    check(a.set_destination(near), "reissue short destination");
+    update_agents(0.02f);
+    expect_near(a.velocity.x, 2.4, 1e-5, "request preserves carried speed");
+    expect_near(a.desired.x, 2.30069, 1e-5, "brake using distance before translation");
+    a.settings.stopping_distance = 0.3f;
+    for (int i = 0; i < 24; ++i) update_agents(0.02f);
+    expect_near(a.position.x, near.x, 1e-5, "braking continues inside stopping distance");
+    check(!a.has_path() && a.velocity.x == 0, "automatic arrival ends at rest");
+
+    check(a.warp(start) && a.set_destination(near), "restart near the goal");
+    a.settings.stopping_distance = 0.75f;
+    update_agents(0.02f);
+    check(a.has_path() && a.desired.x == 0 && a.position.x == 1, "inside stop range retains path");
+    a.settings.stopping_distance = 0;
+    a.settings.radius = 0.25f;
+    for (int i = 0; i < 7; ++i) update_agents(0.02f);
+    expect_near(a.desired.x, 4, 1e-5, "smaller radius delays braking");
+
+    // At low acceleration the required deceleration exceeds the normal steering limit.
+    check(a.warp(start) && a.set_destination({4.5f, 1, 4}), "low acceleration approach");
+    a.settings.radius = 0.5f;
+    a.settings.acceleration = 6;
+    for (int i = 0; i < 51; ++i) update_agents(0.02f);
+    expect_near(a.velocity.x, 3.832215, 1e-4, "braking is independent of acceleration cap");
+
+    // On a bent path only the direct distance is within the braking range.
+    check(a.warp(start) && a.set_destination({6, 1, 4}), "accelerate before a turn");
+    a.settings.acceleration = 40;
+    update_agents(0.1f);
+    const Path bent{Status::Complete, {start, {1.6f, 1, 4}, {1.6f, 1.15f, 4.6f}}};
+    check(a.set_path(bent) && a.remaining_distance() > 1, "install two short legs");
+    update_agents(0.02f);
+    expect_near(a.desired.x, 4 - 0.16 / std::sqrt(0.7425), 1e-5, "brake before the final corner");
+
+    check(a.warp(start) && a.set_destination({4.5f, 1, 4}), "coasting approach");
+    a.settings.auto_braking = false;
+    a.settings.acceleration = 20;
+    a.settings.stopping_distance = 0.3f;
+    for (int i = 0; i < 46; ++i) update_agents(0.02f);
+    expect_near(a.desired.x, 4, 1e-5, "braking disabled keeps cruising speed");
+    update_agents(0.02f);
+    check(a.has_path() && a.desired.x == 0, "inside stop range requests zero velocity");
+    update_agents(0.02f);
+    expect_near(a.velocity.x, 3.6, 1e-4, "coast down under acceleration limit");
+}
+
 void corners() {
     Actor actor;
     auto& a = actor.a;
@@ -307,6 +368,7 @@ int main() {
     path_bindings();
     path_following();
     steering();
+    arrival();
     corners();
     changing_obstacles();
     lifecycle();

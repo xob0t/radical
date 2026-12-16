@@ -1,0 +1,23 @@
+BEGIN navmesh-arrival default
+2 cruise x p:0 v p:0 desired p:40000 path 1
+2 short x p:0 v p:0 desired p:0 path 1
+2 inside x p:0 v p:0 desired p:0 path 1
+8 short x p:0 v p:0 desired p:40000 path 1
+13 short x p:1200 v p:20000 desired p:40000 path 1
+14 short x p:1680 v p:24000 desired p:23007 path 1
+20 short x p:4141 v p:18009 desired p:17002 path 1
+28 short x p:6290 v p:9809 desired p:8747 path 1
+28 inside x p:0 v p:0 desired p:0 path 1
+36 short x p:7000 v p:0 desired p:0 path 0
+38 cruise x p:25200 v p:40000 desired p:40000 path 1
+39 cruise x p:26000 v p:40000 desired p:38367 path 1
+39 coast x p:26000 v p:40000 desired p:40000 path 1
+45 cruise x p:30112 v p:30153 desired p:28497 path 1
+47 coast x p:32400 v p:40000 desired p:40000 path 1
+48 coast x p:33200 v p:40000 desired p:0 path 1
+51 cruise x p:33030 v p:20116 desired p:18410 path 1
+53 coast x p:35000 v p:0 desired p:0 path 0
+55 cruise x p:34295 v p:13187 desired p:11392 path 1
+62 cruise x p:35000 v p:0 desired p:0 path 0
+62 coast x p:35000 v p:0 desired p:0 path 0
+END
