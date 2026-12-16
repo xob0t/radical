@@ -26,6 +26,7 @@
 #include "render/lighting.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/skinning.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
 #include "render/visibility.h"
@@ -696,6 +697,9 @@ namespace {
 ActiveRendererTable* active_table_for(ClassID id) {
     switch (id) {
         case ClassID::SpriteRenderer:      return &g_active_sprites;
+#ifndef __vita__
+        case ClassID::SkinnedMeshRenderer:
+#endif
         case ClassID::MeshRenderer:        return &g_active_meshes;
         case ClassID::SpriteShapeRenderer: return &g_active_shapes;
         case ClassID::LineRenderer:        return &g_active_lines;
@@ -761,6 +765,9 @@ Transform* Renderer::render_transform() const {
     if (class_id == ClassID::MeshRenderer) {
         auto* mr = static_cast<const MeshRenderer*>(this);
         if (mr->batch_count) return fast_object_cast<Transform>(find_object(mr->batch_root_id));
+    } else if (class_id == ClassID::SkinnedMeshRenderer) {
+        const auto* skin = static_cast<const SkinnedMeshRenderer*>(this);
+        if (auto* root = fast_object_cast<Transform>(find_object(skin->root_bone_id))) return root;
     }
     return game_object ? game_object->transform() : nullptr;
 }
@@ -828,6 +835,10 @@ Mesh* MeshRenderer::active_mesh() const {
         return m;
     }
     return nullptr;
+}
+
+Mesh* SkinnedMeshRenderer::active_mesh() const {
+    return fast_object_cast<Mesh>(find_object(mesh_id));
 }
 
 bool MeshRenderer::mesh_bounds(Vector3& center, Vector3& extents) const {
@@ -2277,18 +2288,40 @@ void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
 namespace {
 
-void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
+void draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
-    Mesh* mesh = mr->active_mesh();
+    const auto* rigid = fast_object_cast<MeshRenderer>(mr);
+    const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
+    Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
     if (!mesh || mesh->submesh_count() <= 0) return;
-    const int first = mr->batch_count ? mr->first_submesh : 0;
-    const int count = mr->batch_count ? mr->batch_count : mesh->submesh_count();
+    const gfx::VertexStream* stream = nullptr;
+#ifndef __vita__
+    gfx::VertexStream deformed;
+    std::unique_ptr<gfx::Buffer> large_buffer;
+    if (skin && !mesh->bind_poses().empty()) {
+        static std::vector<SkinnedVertex> vertices;
+        if (!skin_vertices(*mesh, *skin, world, vertices)) return;
+        deformed.stride = sizeof(SkinnedVertex);
+        const size_t bytes = vertices.size() * sizeof(SkinnedVertex);
+        if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertices.data(), bytes, deformed.buffer, deformed.offset)) {
+            // A large mesh can exceed the capacity of the transient ring.
+            if (!device()) return;
+            large_buffer = device()->create_buffer(gfx::BufferKind::Vertex, bytes, vertices.data(), gfx::BufferUsage::Static);
+            if (!large_buffer) return;
+            deformed.buffer = large_buffer.get();
+            deformed.offset = 0;
+        }
+        stream = &deformed;
+    }
+#endif
+    const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
+    const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
     for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        submit_mesh_draw(mesh, first + s, world, mat, mpb);
+        submit_mesh_draw(mesh, first + s, world, mat, mpb, nullptr, stream);
     }
 }
 
@@ -3606,7 +3639,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR:
-                    draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), tcache.mesh_world_at(d.world_idx));
+                    draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx));
                     break;
                 case Drawable::ShapeR:
                     draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), tcache.world_at(d.world_idx));
@@ -4086,12 +4119,15 @@ struct SkinnedMeshRendererData {
     RENDERER_DATA_MEMBERS;
     u::PPtr mesh, root_bone;
     std::vector<u::PPtr> bones;
+    u::Vector3 center, extents;
 };
 const ser::Field kSkinnedMeshRendererFields[] = {
     RENDERER_FIELD_ENTRIES(SkinnedMeshRendererData),
     SER_STRUCT(SkinnedMeshRendererData, "m_Mesh", mesh, &u::PPtr::kFields),
     SER_STRUCT(SkinnedMeshRendererData, "m_RootBone", root_bone, &u::PPtr::kFields),
     SER_ARRAY(SkinnedMeshRendererData, "m_Bones", bones, &kPPtrVecOps),
+    SER_STRUCT(SkinnedMeshRendererData, "m_AABB.m_Center", center, &u::Vector3::kFields),
+    SER_STRUCT(SkinnedMeshRendererData, "m_AABB.m_Extent", extents, &u::Vector3::kFields),
 };
 SER_TABLE(kSkinnedMeshRendererTable, "SkinnedMeshRenderer", kSkinnedMeshRendererFields);
 
@@ -4350,6 +4386,7 @@ Object* load_skinned_mesh_renderer(ser::ObjectHandle h) {
     auto* skin = new SkinnedMeshRenderer();
     assets::adopt(h, skin);
     apply_renderer_data(skin, h, d);
+    skin->set_custom_bounds({d.center.x, d.center.y, d.center.z}, {d.extents.x, d.extents.y, d.extents.z});
     if (auto* mesh = fast_object_cast<Mesh>(assets::load(h.file, d.mesh))) skin->mesh_id = mesh->instance_id;
     auto bone_id = [&](const u::PPtr& p) {
         auto* t = fast_object_cast<Transform>(assets::load(h.file, p));

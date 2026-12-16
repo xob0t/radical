@@ -263,7 +263,6 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
-// Component state only. No deformation or submission to the static mesh draw path.
 // Store instance IDs so a destroyed bone leaves a null slot without shifting vertex bone indices.
 class SkinnedMeshRenderer final : public Renderer {
 public:
@@ -273,6 +272,8 @@ public:
     int32_t mesh_id = 0;
     int32_t root_bone_id = 0;
     std::vector<int32_t> bone_ids;
+
+    Mesh* active_mesh() const;
 };
 
 // UnityEngine.U2D.SpriteShapeRenderer: draws the geometry a SpriteShapeController writes into its buffers through the

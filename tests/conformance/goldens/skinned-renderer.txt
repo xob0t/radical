@@ -2,6 +2,8 @@ BEGIN skinned-renderer default
 scene renderer=1 material=1 mesh=1 root=1 bones=1
 clone renderer=1 material=1 mesh=1 root=1 bones=1
 shared 1
+bounds f:3F800000,f:40000000,f:40400000 f:40000000,f:40400000,f:40800000 f:40C00000,f:40000000,f:40400000
 empty 1
 assigned 1
+moved f:3F800000,f:BF800000,f:40400000
 END

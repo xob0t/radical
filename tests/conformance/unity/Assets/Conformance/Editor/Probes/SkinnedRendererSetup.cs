@@ -26,6 +26,7 @@ namespace RadicalConformance
             skin.sharedMesh = mesh;
             skin.rootBone = rig.transform;
             skin.bones = new[] { joint, rig.transform };
+            skin.localBounds = new Bounds(new Vector3(1, 2, 3), new Vector3(4, 6, 8));
         }
     }
 }

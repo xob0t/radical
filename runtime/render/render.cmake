@@ -84,6 +84,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/material.cpp
   runtime/render/mesh.cpp
   runtime/render/mesh_decode.cpp
+  runtime/render/skinning.cpp
   runtime/render/line.cpp
   runtime/bindings/line.cpp
   runtime/render/program_source.cpp
