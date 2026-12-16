@@ -52,10 +52,12 @@ compares the first correction of a five-body fork after another group of joints
 was disabled, destroyed or reactivated. Forward and reverse sibling release
 provide controls for the effect of order on that correction.
 
-These are strict diagnostic comparisons. All three ramp cases currently report differences,
-including small rounding differences on the unassisted slope. The joint case
-with immediate destruction and a surviving joint also differs. A nonzero exit
-keeps those differences visible.
+The [wall approach probe](../tests/conformance/2020/probes/wall-onset.md)
+compares the first small correction and the first substantial change in desired
+velocity. The two runs cover 36 approaches across three grades and two frame rates.
+
+The comparisons are strict. The joint case with immediate destruction and a
+surviving joint still differs. A nonzero exit keeps differences visible.
 `check --unity-2020` only checks the manifest.
 The checked-in Unity recordings are sufficient for routine comparisons. Run
 `goldens --unity-2020` only to record a deliberate probe change with the matching
