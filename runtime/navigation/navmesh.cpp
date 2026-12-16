@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 
 #include "DetourCommon.h"
@@ -22,6 +23,36 @@ struct Filter final : dtQueryFilter {
     uint32_t mask;
 };
 
+// Unity 2020 computes barycentric weights from dot products in the detail
+// triangle's stored order. Detour 1.6 uses a cross product instead. The small
+// height difference is amplified when an agent measures velocity from two
+// projected positions. Keep Detour's result outside the polygon and on degenerate faces.
+float detail_height(const dtMeshTile& tile, const dtPoly& poly, const float* point, float fallback) {
+    const auto& detail = tile.detailMeshes[&poly - tile.polys];
+    auto vertex = [&](int index) {
+        if (index < poly.vertCount) return tile.verts + 3 * poly.verts[index];
+        return tile.detailVerts + 3 * (detail.vertBase + index - poly.vertCount);
+    };
+    for (int i = 0; i < detail.triCount; ++i) {
+        const auto* tri = tile.detailTris + 4 * (detail.triBase + i);
+        const float* a = vertex(tri[0]);
+        float u[3], v[3], p[3];
+        dtVsub(u, vertex(tri[2]), a);
+        dtVsub(v, vertex(tri[1]), a);
+        dtVsub(p, point, a);
+        const float uu = dtVdot2D(u, u), uv = dtVdot2D(u, v), vv = dtVdot2D(v, v);
+        const float up = dtVdot2D(u, p), vp = dtVdot2D(v, p);
+        const float det = uu * vv - uv * uv;
+        // On a thin triangle the subtraction can lose all significant bits.
+        if (!(det > std::numeric_limits<float>::epsilon() * uu * vv) || !std::isfinite(det)) continue;
+        const float inv = 1.f / det;
+        const float s = (vv * up - uv * vp) * inv;
+        const float t = (uu * vp - uv * up) * inv;
+        if (s >= 0 && t >= 0 && s + t <= 1) return a[1] + u[1] * s + v[1] * t;
+    }
+    return fallback;
+}
+
 // Unity first projects along the surface's vertical axis, then searches in all directions.
 // Compare actual distance within each group, even on floors less than a climb apart.
 struct Nearest final : dtPolyQuery {
@@ -37,10 +68,11 @@ struct Nearest final : dtPolyQuery {
     Surface* current = nullptr;
     Surface* found = nullptr;
 
-    void consider(dtPolyRef candidate, const dtPoly& poly) {
+    void consider(dtPolyRef candidate, const dtMeshTile& tile, const dtPoly& poly) {
         float p[3];
         bool over = false;
         if (dtStatusFailed(current->active_mesh().query.closestPointOnPoly(candidate, point, p, &over))) return;
+        if (over) p[1] = detail_height(tile, poly, point, p[1]);
         // BV queries use quantized, tile-clamped boxes and can include out-of-range edges.
         for (int i = 0; i < 3; ++i)
             if (std::abs(point[i] - p[i]) > extent[i]) return;
@@ -56,8 +88,8 @@ struct Nearest final : dtPolyQuery {
         }
     }
 
-    void process(const dtMeshTile*, dtPoly** polys, dtPolyRef* refs, int count) override {
-        for (int i = 0; i < count; ++i) consider(refs[i], *polys[i]);
+    void process(const dtMeshTile* tile, dtPoly** polys, dtPolyRef* refs, int count) override {
+        for (int i = 0; i < count; ++i) consider(refs[i], *tile, *polys[i]);
     }
 
     void search_agent(int agent_type, const Filter& filter) {
@@ -92,7 +124,7 @@ struct Nearest final : dtPolyQuery {
             const auto base = mesh.getPolyRefBase(tile);
             for (int j = 0; j < tile->header->polyCount; ++j) {
                 const dtPoly& p = tile->polys[j];
-                if (filter.passFilter(base | j, tile, &p)) consider(base | j, p);
+                if (filter.passFilter(base | j, tile, &p)) consider(base | j, *tile, p);
             }
         }
     }
