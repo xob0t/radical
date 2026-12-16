@@ -38,7 +38,7 @@ Settings& settings();
 void set_gravity(Vector3 gravity);
 void sync_transforms();
 const Scene* query_scene();
-int32_t collider_instance_id(BodyId body);
+int32_t collider_instance_id(const Hit& hit);
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();
