@@ -1,0 +1,1 @@
+Raycasts and Rigidbody pose reads check when Transform writes reach static, dynamic and kinematic child colliders. Covers Physics.autoSyncTransforms toggles, parent rotation and scale, and explicit Physics.SyncTransforms. Requires RADICAL_PHYSICS3D.

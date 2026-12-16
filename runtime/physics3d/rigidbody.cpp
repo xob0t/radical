@@ -226,11 +226,15 @@ Pose Rigidbodies::Entry::simulation_pose(Pose current) const {
     return current;
 }
 
-Pose Rigidbodies::pose(const Rigidbody& rb) const {
+Pose Rigidbodies::pose(const Rigidbody& rb, bool synchronized) const {
     auto* t = rb.transform();
     if (!t) return {};
-    Pose current{t->position(), t->rotation()};
     auto it = actors_.find(rb.creation);
+    // Rigidbody getters see the last synchronized pose. Direct Rigidbody
+    // teleports are visible immediately, including during interpolation.
+    if (synchronized && it != actors_.end() && it->second.id && !it->second.pose_dirty)
+        return it->second.fixed;
+    Pose current{t->position(), t->rotation()};
     return it == actors_.end() ? current : it->second.simulation_pose(current);
 }
 
@@ -239,6 +243,7 @@ void Rigidbodies::prepare_teleport(Rigidbody& rb) {
     if (it == actors_.end()) return;
     auto& e = it->second;
     e.previous.reset();
+    e.pose_dirty = true;
     if (!e.displayed) return;
     // Assigning the displayed position or rotation through Rigidbody is still a
     // teleport. Restore the other channel before the setter replaces its own.
@@ -247,7 +252,6 @@ void Rigidbodies::prepare_teleport(Rigidbody& rb) {
     if (!same(t->position(), target.position)) t->set_position(target.position);
     if (!same(t->rotation(), target.rotation)) t->set_rotation(target.rotation);
     e.displayed = false;
-    e.pose_dirty = true;
 }
 
 void Rigidbodies::sync(Scene& scene, bool simulate) {
@@ -259,6 +263,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         }
         auto* t = rb->transform();
         if (!t) continue;
+        t->watch_physics3d();
         auto& entry = actors_[rb->creation];
         entry.seen = true;
         const auto& d = rb->dynamics;

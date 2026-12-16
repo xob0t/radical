@@ -146,6 +146,7 @@ std::optional<WorldCapsule> world_capsule(const Behaviour* c) {
 RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", void, collider_get_bounds,
               (Il2CppObject* self, Vector3* ret)) {
     if (!ret) return;
+    sync_transforms_if_needed();
     if (auto* c = object_cast<MeshCollider>(managed::cached_ptr(self))) {
         ret[0] = ret[1] = {};
         auto* mesh = shared_mesh(managed::cached_ptr(self));
@@ -165,6 +166,7 @@ RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", 
 RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
               collider_closest_point, (Il2CppObject* self, const Vector3* position, Vector3* ret)) {
     if (!ret || !position) return;
+    sync_transforms_if_needed();
     auto c = world_capsule(collider(self));
     if (!c) {
         *ret = box_collider_closest_point(object_cast<BoxCollider>(managed::cached_ptr(self)), *position);
@@ -348,6 +350,14 @@ RADICAL_ICALL("UnityEngine.Physics::GetIgnoreLayerCollision(System.Int32,System.
     if (unsigned(a) >= 32 || unsigned(b) >= 32) return false;
     const auto& rows = settings().layers;
     return !(rows[a] & (1u << b)) || !(rows[b] & (1u << a));
+}
+
+RADICAL_ICALL("UnityEngine.Physics::get_autoSyncTransforms()", bool, physics_get_auto_sync, ()) {
+    return settings().auto_sync_transforms;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)", void, physics_set_auto_sync, (bool value)) {
+    settings().auto_sync_transforms = value;
 }
 
 RADICAL_ICALL("UnityEngine.Physics::SyncTransforms()", void, physics_sync, ()) { sync_transforms(); }

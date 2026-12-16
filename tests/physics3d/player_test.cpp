@@ -123,6 +123,7 @@ void make_scene(const std::filesystem::path& dir) {
     manager.array("m_LayerCollisionMatrix");
     manager.node(3, "unsigned int", "data", 4);
     manager.node(1, "bool", "m_QueriesHitTriggers", 1);
+    manager.node(1, "bool", "m_AutoSyncTransforms", 1);
     manager.reference(1, "m_DefaultMaterial");
     Bytes settings;
     put(settings, 0.0125f);
@@ -133,6 +134,7 @@ void make_scene(const std::filesystem::path& dir) {
     put(settings, 32);
     for (int i = 0; i < 32; ++i) put(settings, i == 8 ? ~(1u << 31) : ~0u);
     settings += char(0);
+    settings += char(1);
     settings += ref(2);
     write_file(dir / "globalgamemanagers", {manager, material}, {{0, settings}, {1, project_material}});
 
@@ -629,6 +631,7 @@ void creation() {
 
 int main() {
     const auto missing = load_settings();
+    expect(!missing.auto_sync_transforms, "missing manager leaves query auto-sync disabled");
     expect(missing.contact_offset == 0.02f && missing.body_defaults.iterations == 6 &&
            missing.body_defaults.velocity_iterations == 1 && missing.body_defaults.max_depenetration_velocity == 1e32f,
            "missing manager retains prior PhysX and Rigidbody defaults");
@@ -642,6 +645,7 @@ int main() {
     const Surface fallback{0.3f, 0.1f, 0.5f, Combine::Multiply, Combine::Average};
     auto* mesh = fast_object_cast<MeshCollider>(assets::load(assets::db().find(level, 21)));
     expect(settings().default_material == fallback, "PhysicsManager default PhysicMaterial pointer");
+    expect(settings().auto_sync_transforms, "PhysicsManager enables automatic Transform sync");
     expect(box && box->material == authored && mesh && mesh->material == authored,
            "box and mesh read shared Unity 2020 material properties");
     auto* c = fast_object_cast<CharacterController>(assets::load(assets::db().find(level, 6)));
