@@ -38,31 +38,42 @@ float wall_time(const Boundary& boundary, Vector3 v, const Vector3* corner = nul
         const auto& edge = boundary.edges[i].delta;
         const float denom = cross(v, edge).y;
         if (denom <= 1e-7f) continue;
-        // A funnel leg can graze a wall exactly at its endpoint. Continue
-        // looking for a wall beyond the turn, and keep both edges when
-        // testing alternate velocities.
+        // Carving can split walls at artificial seams. Skip the steering
+        // endpoint there, but keep both edges when testing samples.
         if (corner && (length(sub(a, *corner)) < 1e-5f ||
                        length(sub(add(a, edge), *corner)) < 1e-5f)) continue;
-        const float time = cross(a, edge).y;
-        const float along = cross(a, v).y;
-        if (time >= 0 && time <= denom && along >= 0 && along <= denom)
-            first = std::min(first, time / denom);
+        // Match the ray/segment parameters in Unity. At a grazing endpoint
+        // multiplying by the reciprocal can round to exactly 1 even if the
+        // numerator is slightly larger than the denominator.
+        const float inverse = 1 / denom;
+        const float time = cross(a, edge).y * inverse;
+        const float along = cross(a, v).y * inverse;
+        if (time >= 0 && time <= 1 && along >= 0 && along <= 1)
+            first = std::min(first, time);
     }
     return first;
 }
 
-Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 current, int quality) {
+float time_cost(float time) {
+    return time < 1 ? 10 * (1 / (0.1f + time) - 1 / 1.1f) : 0;
+}
+
+Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 current, int quality,
+                        float speed, float time) {
     static const Pattern patterns[] = {{5, 2, 1}, {5, 2, 2}, {7, 2, 3}, {7, 3, 3}};
     const Pattern& pattern = patterns[quality - 1];
-    const float speed = length(desired);
     const Vector3 side{-desired.z, 0, desired.x};
     // Measured from a single walker approaching a wall from either direction.
     // The small lateral bias resolves symmetric choices consistently.
     Vector3 center = add(scale(desired, 0.7f), scale(side, -0.04f));
-    float spread = 0.3f;
+    // The centre follows the horizontal projection of the steering vector.
+    // On slopes the ring radii and velocity cap still use the configured speed.
+    float spread = 0.3f * speed / length(desired);
+    // A distant contact can leave the original heading as the best coarse
+    // sample. Refine around that direction, without a lateral bias.
+    Vector3 best = desired;
+    float best_cost = 0.5f * length(sub(current, desired)) / speed + time_cost(time);
     for (int round = 0; round < pattern.rounds; ++round) {
-        Vector3 best = center;
-        float best_cost = INFINITY;
         for (int i = 0; i < pattern.count; ++i) {
             const Vector3 p = pattern.offsets[i];
             const Vector3 candidate = add(center, add(scale(desired, spread * p.x), scale(side, spread * p.z)));
@@ -71,8 +82,7 @@ Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 curre
             // Approximate Unity's ranking with a Detour-style penalty for
             // time to contact, deviation from the path and a change of velocity.
             float cost = (length(sub(desired, candidate)) + 0.5f * length(sub(current, candidate))) / speed;
-            const float time = wall_time(boundary, candidate);
-            if (time <= 1) cost += 1.25f * (1 / (0.1f + 0.8f * time) - 1 / 1.1f);
+            cost += time_cost(wall_time(boundary, candidate));
             if (cost < best_cost) {
                 best_cost = cost;
                 best = candidate;
@@ -87,7 +97,7 @@ Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 curre
 }  // namespace
 
 Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,
-                    const Vector3* target, Boundary* cache, float range) {
+                    const Vector3* target, Boundary* cache, float range, float max_speed) {
     const float speed = unity_math::length(desired);
     if (quality < 1 || quality > 4 || !(speed > 0) || !std::isfinite(speed)) return desired;
     Boundary boundary;
@@ -98,9 +108,11 @@ Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality
     const Vector3 heading = rotate(inverse, desired);
     Vector3 corner = target ? rotate(inverse, sub(*target, point)) : Vector3{};
     corner.y = 0;
-    if (wall_time(boundary, heading, target ? &corner : nullptr) > 1) return desired;
+    const float time = wall_time(boundary, heading, target && surface->carved ? &corner : nullptr);
+    if (time >= 1) return desired;
     current.y = 0;
-    return rotate(q, choose_velocity(boundary, heading, rotate(inverse, current), quality));
+    if (!(max_speed > 0) || !std::isfinite(max_speed)) max_speed = speed;
+    return rotate(q, choose_velocity(boundary, heading, rotate(inverse, current), quality, max_speed, time));
 }
 
 }  // namespace radical::navigation
