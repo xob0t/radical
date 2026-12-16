@@ -160,6 +160,7 @@ struct Leaf {
     uint32_t clip_index;
     float weight;
     float cycle_offset;
+    float duration_scale;
 };
 
 struct LayerMotions {

@@ -4597,7 +4597,11 @@ int main() {
             st_bt.blend_trees = {bt};
 
             anim::StateMachine sm;
-            sm.states = {st_bt};
+            auto scaled = st_bt;
+            scaled.name_hash = scaled.path_hash = scaled.full_path_hash = h("Scaled");
+            scaled.blend_trees[0].nodes[2].duration = 0.5f;
+            scaled.speed = 2.0f;
+            sm.states = {st_bt, scaled};
             auto* bt_ctrl = make_ctrl({c_short, c_long}, {param("Blend", anim::kParamFloat)}, {sm}, {anim::Layer{}});
             finalize_ctrl(bt_ctrl);
 
@@ -4630,6 +4634,16 @@ int main() {
             const float expected_len = (1.0f - expected_blend) * 1.0f + expected_blend * 3.0f;
             expect(anim::state_info(a32b, 0, false, &si) && near(si.length, expected_len, 2e-3f),
                    "32b: BlendTree state_info length updates immediately after set_float_damp");
+
+            anim::set_float(a32b, int32_t(h("Blend")), 0.5f);
+            anim::play(a32b, int32_t(h("Scaled")), 0, 0, false);
+            anim::update_one(a32b, 0);
+            anim::update_one(a32b, 0.125f);
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, 0.625f) && near(si.normalized_time, 0.2f),
+                   "32b: scale the three-second child before weighting, then apply the state rate once");
+            anim::set_float(a32b, int32_t(h("Blend")), 1.0f);
+            expect(anim::state_info(a32b, 0, false, &si) && near(si.length, 0.75f),
+                   "32b: a scaled child retains its duration when the weight changes");
 
             retire_object(a32b);
             retire_object(s32b->game_object);
