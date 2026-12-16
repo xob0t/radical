@@ -304,6 +304,52 @@ void steering() {
     check(a.velocity.x == 0 && a.velocity.z == 0, "reset clears planned velocity");
 }
 
+void wall_samples() {
+    // A narrow approach opens out to the left. Two quads share the portal
+    // at z=0, so a heading toward its left end just grazes the side wall.
+    Bake bake;
+    bake.radius = 0.5f;
+    bake.height = 2;
+    bake.climb = 0.3f;
+    bake.tile_size = 16;
+    bake.cell_size = 1;
+    auto& bytes = bake.tiles.emplace_back();
+    auto append = [&](auto value) {
+        auto* p = reinterpret_cast<const uint8_t*>(&value);
+        bytes.insert(bytes.end(), p, p + sizeof(value));
+    };
+    for (int i : {DT_NAVMESH_MAGIC, 16, -1, -1, 0, 2, 6, 2, 0, 4, 0}) append(i);
+    for (int i : {-3, 0, -10, 1, 2, 3, 1}) append(float(i));
+    for (float x : {-0.5f, 0.f, -9.333333f, -0.5f, 0.f, 0.f, 0.5f, 0.f, 0.f,
+                    0.5f, 0.f, -9.333333f, -3.f, 0.f, 2.5f, 0.5f, 0.f, 2.5f}) append(x);
+    for (int i : {0, 1, 2, 3, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 4, 0,
+                  1, 4, 5, 2, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 4, 0}) append(uint16_t(i));
+    for (int i : {0, 0, 2 << 16, 0, 2, 2 << 16}) append(i);
+    for (int q = 0; q < 2; ++q)
+        for (int i : {0, 1, 2, 5, 0, 2, 3, 20}) append(uint16_t(i));
+    auto surface = decode(bake);
+    check(bool(surface), "synthetic bend decoded");
+    if (!surface) return;
+    activate(1, std::move(surface));
+
+    // Replay individual Unity 2020 ramp decisions with the preceding plan.
+    // Use the measured XZ velocities so projection and acceleration errors
+    // cannot mask a different ray intersection or velocity sample.
+    const Vector3 corner{-0.5f, 0, 0};
+    auto sample = [&](Vector3 p, Vector3 current, Vector3 heading, Vector3 expected) {
+        const auto v = avoid_walls(p, current, heading, 4, -1, 0, &corner, nullptr, 0, 5);
+        expect_near(v.x, expected.x, 1e-5, "grazing approach lateral velocity");
+        expect_near(v.z, expected.z, 1e-5, "grazing approach forward velocity");
+    };
+    const Vector3 flat{-0.266287863f, 0, 4.992904f};
+    sample({-0.238691643f, 0, -4.899538f}, flat, {-0.2662879f, 0, 4.992904f}, {-0.15263231f, 0, 4.898581f});
+    const Vector3 descent{-0.255767435f, 0, 4.7956295f};
+    sample({-0.246482462f, 0, -4.753444f}, descent, {-0.25576743f, 0, 4.7956295f}, {-0.17007704f, 0, 4.759166f});
+    sample({-0.403117776f, 0, -1.31204093f}, {-0.02735937f, 0, 3.84205985f},
+           {-0.3682018f, 0, 4.986424f}, {-0.17752723f, 0, 3.809013f});
+    deactivate(1);
+}
+
 void wall_avoidance() {
     Actor actor;
     Agent& a = actor.a;
@@ -478,6 +524,7 @@ void corners() {
 }  // namespace
 
 int main() {
+    wall_samples();
     auto surface = ramp();
     check(bool(surface), "synthetic ramp decoded");
     if (!surface) return summary("navmesh_agent");
