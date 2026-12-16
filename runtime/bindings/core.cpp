@@ -995,6 +995,34 @@ RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_IsInvokingAll_Injected(System
     return player::is_invoking(object_cast<MonoBehaviour>(self));
 }
 
+// Unity 2020 passes the script wrapper explicitly to these static calls.
+RADICAL_ICALL("UnityEngine.MonoBehaviour::InvokeDelayed(UnityEngine.MonoBehaviour,System.String,System.Single,System.Single)",
+              void, mono_behaviour_invoke_delayed_direct,
+              (Il2CppObject* self, Il2CppString* method_name, float time, float repeat_rate)) {
+    player::invoke_delayed(object_cast<MonoBehaviour>(managed::cached_ptr(self)), managed::to_utf8(method_name),
+                           time, repeat_rate);
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::CancelInvoke(UnityEngine.MonoBehaviour,System.String)",
+              void, mono_behaviour_cancel_invoke_direct, (Il2CppObject* self, Il2CppString* method_name)) {
+    player::cancel_invoke(object_cast<MonoBehaviour>(managed::cached_ptr(self)), managed::to_utf8(method_name));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_CancelInvokeAll(UnityEngine.MonoBehaviour)",
+              void, mono_behaviour_cancel_invoke_all_direct, (Il2CppObject* self)) {
+    mono_behaviour_cancel_invoke_all(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::IsInvoking(UnityEngine.MonoBehaviour,System.String)",
+              bool, mono_behaviour_is_invoking_direct, (Il2CppObject* self, Il2CppString* method_name)) {
+    return player::is_invoking(object_cast<MonoBehaviour>(managed::cached_ptr(self)), managed::to_utf8(method_name));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_IsInvokingAll(UnityEngine.MonoBehaviour)",
+              bool, mono_behaviour_is_invoking_all_direct, (Il2CppObject* self)) {
+    return mono_behaviour_is_invoking_all(managed::cached_ptr(self));
+}
+
 // --- Transform -----------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.Transform::get_position_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
