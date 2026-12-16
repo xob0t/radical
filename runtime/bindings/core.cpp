@@ -1268,6 +1268,20 @@ RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPt
     t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
 }
 
+RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around, (intptr_t self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(self, axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_local, (intptr_t self, const Vector3* axis, float radians)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || !axis) return;
+    // The obsolete RotateAroundLocal uses parent-space axes, unlike Rotate(..., Space.Self).
+    Quaternion q = unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->local_rotation);
+    transform_set_local_rotation(self, &q);
+}
+
 // Unity 2020 instance calls pass the managed Transform as the implicit receiver.
 RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
               void, transform_transform_point_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
@@ -1312,6 +1326,16 @@ RADICAL_ICALL("UnityEngine.Transform::Internal_LookAt_Injected(UnityEngine.Vecto
 RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)",
               void, transform_rotate_around_internal_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
     transform_rotate_around_internal(managed::cached_ptr(self), axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around(managed::cached_ptr(self), axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_local_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around_local(managed::cached_ptr(self), axis, radians);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::GetPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",

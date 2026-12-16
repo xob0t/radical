@@ -337,18 +337,28 @@ void test_direct_transform(Transform* t) {
     conversion("InverseTransformDirection", {-2, 1, 3}, input);
 
     using Rotate = void (*)(Il2CppObject*, const Vector3*, float);
-    auto turn = registered_call<Rotate>("UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)");
+    auto turn = registered_call<Rotate>(
+        "UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)");
+    auto world = registered_call<Rotate>(
+        "UnityEngine.Transform::RotateAround_Injected(UnityEngine.Vector3&,System.Single)");
+    auto local = registered_call<Rotate>(
+        "UnityEngine.Transform::RotateAroundLocal_Injected(UnityEngine.Vector3&,System.Single)");
     auto set = registered_call<void (*)(Il2CppObject*, const Vector3*, const Quaternion*)>(
         "UnityEngine.Transform::SetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
     auto look = registered_call<void (*)(Il2CppObject*, const Vector3*, const Vector3*)>(
         "UnityEngine.Transform::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
-    if (!turn || !set || !look) return;
+    if (!turn || !world || !local || !set || !look) return;
 
     const Vector3 axis{0, 2, 0}, forward{0, 0, 1};
-    set(self, &input, &roll);
-    turn(self, &axis, quarter_turn);
-    expect(near(t->transform_direction(forward), {1, 0, 0}) && near(t->position(), input),
-           "axis rotation uses world space and radians and keeps the position");
+    // Rotate the child relative to the parent too, so parent, world and self axes all differ.
+    const Quaternion half_turn{0, 0, 1, 0};
+    for (auto rotate_axis : {turn, world, local}) {
+        set(self, &input, &half_turn);
+        rotate_axis(self, &axis, quarter_turn);
+        const Vector3 expected = rotate_axis == local ? Vector3{0, 1, 0} : Vector3{1, 0, 0};
+        expect(near(t->transform_direction(forward), expected) && near(t->position(), input),
+               "axis rotation uses radians in the requested space and keeps the position");
+    }
     const Vector3 target{1, 2, -1};
     look(self, &target, &axis);
     expect(near(t->transform_direction(forward), {0, 0, -1}) && near(t->transform_direction(axis), axis),
