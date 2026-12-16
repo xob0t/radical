@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -41,13 +42,13 @@ namespace {
 
 // --- AsyncOperation & deferred scene loading ---------------------------------------------
 
-// Unity's scene operations run one at a time in request order: a load held at 0.9 by
+// Unity's scene operations and ResourceRequests run in request order: a load held at 0.9 by
 // allowSceneActivation = false blocks every operation queued after it. SceneManager.LoadScene
 // (mustCompleteNextFrame) forces the operations before it, and itself, to finish on the next frame.
 // Each one finishes at the start of a frame, before the Start pass, as in Unity (the async-op conformance probe): the
 // scene's Awake/OnEnable and sceneLoaded (or its OnDisable/OnDestroy and sceneUnloaded), then the coroutines that yielded
 // the operation, then AsyncOperation.completed, before the next operation runs.
-enum class SceneOpKind { None, Load, Unload };
+enum class SceneOpKind { None, Load, Unload, Resource };
 
 struct AsyncOpState {
     intptr_t id = 0;
@@ -72,7 +73,15 @@ platform::Mutex g_async_ops_mutex;
 intptr_t g_next_async_op_id = 1;
 std::unordered_map<intptr_t, std::shared_ptr<AsyncOpState>> g_async_ops;
 std::vector<void*> g_async_op_handles_to_free;
-std::vector<std::shared_ptr<AsyncOpState>> g_pending_scene_ops;   // request order
+std::deque<std::shared_ptr<AsyncOpState>> g_pending_scene_ops;  // request order
+
+intptr_t register_async_op(const std::shared_ptr<AsyncOpState>& op) {
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
+    op->id = g_next_async_op_id++;
+    g_async_ops[op->id] = op;
+    if (!op->done) g_pending_scene_ops.push_back(op);
+    return op->id;
+}
 
 void drain_async_op_handles() {
     std::vector<void*> to_free;
@@ -143,7 +152,7 @@ void finish_scene_op(const std::shared_ptr<AsyncOpState>& op, const std::string&
 
 }  // namespace
 
-void tick_async_scene_ops(const std::string& where) {
+void tick_async_scene_ops(const std::string& where, bool startup) {
     drain_async_op_handles();
     if (g_pending_scene_ops.empty()) return;
     // Only operations requested before this tick run now: ones queued by the Awake/sceneLoaded of a
@@ -158,6 +167,9 @@ void tick_async_scene_ops(const std::string& where) {
     }
     for (size_t processed = 0; processed < requested && !g_pending_scene_ops.empty(); processed++) {
         std::shared_ptr<AsyncOpState> op = g_pending_scene_ops.front();
+        // At boot, only the initial run of resource requests is eligible. Do not activate
+        // a queued scene early or let requests behind it skip the queue.
+        if (startup && op->kind != SceneOpKind::Resource) break;
         const bool force = processed < forced;
         SceneOpKind kind;
         std::string name_or_path;
@@ -177,7 +189,7 @@ void tick_async_scene_ops(const std::string& where) {
             load_mode = op->scene_load_mode;
             handle = op->scene_handle;
         }
-        g_pending_scene_ops.erase(g_pending_scene_ops.begin());
+        g_pending_scene_ops.pop_front();
         if (kind == SceneOpKind::Load) load_scene_runtime(name_or_path, build_index, load_mode);
         else if (kind == SceneOpKind::Unload) unload_scene_runtime(handle);
         {
@@ -807,11 +819,15 @@ int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
 void set_scene_loaded_observer_for_test(SceneLoadedObserver observer) { g_scene_loaded_observer = observer; }
 
 intptr_t create_completed_async_op() {
+    return register_async_op(std::make_shared<AsyncOpState>());
+}
+
+intptr_t queue_resource_request() {
     auto op = std::make_shared<AsyncOpState>();
-    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-    op->id = g_next_async_op_id++;
-    g_async_ops[op->id] = op;
-    return op->id;
+    op->kind = SceneOpKind::Resource;
+    op->done = false;
+    // Decoding has finished (progress 1), but the main thread hasn't published completion.
+    return register_async_op(op);
 }
 
 intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_index, int32_t load_mode,
@@ -830,13 +846,7 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
     op->scene_build_index = idx;
     op->scene_load_mode = load_mode;
     op->must_complete_next_frame = must_complete_next_frame;
-    {
-        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-        op->id = g_next_async_op_id++;
-        g_async_ops[op->id] = op;
-    }
-    g_pending_scene_ops.push_back(op);
-    return op->id;
+    return register_async_op(op);
 }
 
 intptr_t queue_unload_scene_async(int32_t handle) {
@@ -848,13 +858,7 @@ intptr_t queue_unload_scene_async(int32_t handle) {
     op->progress = 0.0f;
     op->kind = SceneOpKind::Unload;
     op->scene_handle = handle;
-    {
-        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-        op->id = g_next_async_op_id++;
-        g_async_ops[op->id] = op;
-    }
-    g_pending_scene_ops.push_back(op);
-    return op->id;
+    return register_async_op(op);
 }
 
 void async_op_set_managed(intptr_t op_id, Il2CppObject* self) {
