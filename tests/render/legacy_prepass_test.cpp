@@ -476,6 +476,90 @@ int main() {
         light.shadow_strength = 1;
         light.type = Light::Directional;
         light.intensity = 0.5f;
+        {
+            Shader cutout;
+            if (!make_shader(dev, cutout)) return 1;
+            cutout.data->subshaders.front().tags["RenderType"] = "TransparentCutout";
+            cutout.data->render_queue = 2450;
+            Texture2D mask;
+            mask.width = 2;
+            mask.height = 1;
+            mask.filter = 0;
+            mask.texture_format = fmt::tex::RGBA32;
+            mask.pixels = {255, 255, 255, 0, 0, 0, 0, 192};
+            Material fence;
+            fence.shader = &cutout;
+            fence.props.set_texture(property_id("_MainTex"), &mask);
+            fence.props.set_float(property_id("_Cutoff"), 0.5f);
+            // Submesh 0 belongs to a different member and would cover the hole. Submesh 1
+            // uses a nonzero base vertex, world-space positions and the member's material 0.
+            Mesh batch;
+            const Vector3 verts[] = {{-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1},
+                                     {-1, -1, 1}, {-1, 1, 1}, {1, 1, 1}, {1, -1, 1}};
+            const Vector2 uv[] = {{0.75f, 0}, {0.75f, 1}, {0.75f, 1}, {0.75f, 0},
+                                  {0, 0}, {0, 1}, {1, 1}, {1, 0}};
+            batch.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 8);
+            batch.set_channel(4, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 8);
+            batch.set_indices(0, 0, indices, 6, true, 0);
+            batch.set_indices(1, 0, indices, 6, true, 4);
+            auto draw = [&] {
+                queue();
+                render_camera_scene(&camera);
+            };
+            {
+                GameObject go;
+                Transform tr;
+                MeshFilter filter;
+                MeshRenderer member;
+                tr.local_position = {100, 0, 0};
+                filter.shared_mesh = &batch;
+                member.first_submesh = member.batch_count = 1;
+                member.set_shared_material(0, &fence);
+                member.shadow_casting_mode = 3;
+                go.add_component(&tr);
+                go.add_component(&filter);
+                go.add_component(&member);
+                draw();
+                pixel(15, 32, 128, 92, 64, "static batch cutout leaves light through transparent texels");
+                pixel(48, 32, 0, 0, 64, "static batch cutout shadows opaque texels in baked world space");
+                const float flip[] = {-1, 1, 1, 0};
+                fence.props.set_texture_st(property_id("_MainTex"), flip);
+                draw();
+                pixel(15, 32, 0, 0, 64, "shadow samples transformed UV0");
+                pixel(48, 32, 128, 92, 64, "negative texture scale moves the opening");
+                const float tint[] = {1, 1, 1, 0.5f};
+                member.edit_property_block().set_vector(property_id("_Color"), tint);
+                draw();
+                pixel(15, 32, 128, 92, 64, "renderer tint alpha multiplies sampled alpha before cutoff");
+            }
+            light.type = Light::Spot;
+            light.spot_angle = 90;
+            light.intensity = 1;
+            queue_mesh(&batch, 1, Matrix4::identity(), &fence, 0, &camera, nullptr, 3, true);
+            draw();
+            pixel(15, 32, 0, 0, 64, "spot map clips the same transformed alpha");
+            pixel(48, 32, 118, 32, 64, "spot reaches the receiver through the cutout");
+            MaterialPropertyBlock block;
+            block.props.set_float(property_id("_Cutoff"), 0.8f);
+            queue_mesh(&batch, 1, Matrix4::identity(), &fence, 0, &camera, &block, 3, true);
+            draw();
+            pixel(15, 32, 118, 30, 64, "queued shadow uses the draw's cutoff override");
+            fence.shader = &shader;
+            fence.keywords = {"_ALPHATEST_ON"};
+            const float identity[] = {1, 1, 0, 0};
+            MaterialPropertyBlock uv_block;
+            uv_block.props.set_vector(property_id("_MainTex_ST"), identity);
+            queue_mesh(&batch, 1, Matrix4::identity(), &fence, 0, &camera, &uv_block, 3, true);
+            draw();
+            pixel(15, 32, 118, 30, 64, "alpha-test keyword and explicit transform override");
+            pixel(48, 32, 0, 0, 64, "keyword caster still blocks solid texels");
+            fence.keywords.clear();
+            queue_mesh(&batch, 1, Matrix4::identity(), &fence, 0, &camera, nullptr, 3, true);
+            draw();
+            pixel(48, 32, 0, 0, 64, "opaque shader ignores alpha even when the material stores a cutoff");
+            light.type = Light::Directional;
+            light.intensity = 0.5f;
+        }
     }
     {
         GameObject go, occluder;

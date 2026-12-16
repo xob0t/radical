@@ -318,7 +318,13 @@ struct LegacyShadow {
 extern LegacyShadow g_legacy_shadow;
 extern LegacyShadow g_legacy_spot_shadow;
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
-void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode);
+struct ShadowCutout {
+    gfx::Texture* texture = nullptr;  // null for a solid caster
+    gfx::Sampler sampler;
+    float st[4] = {1, 1, 0, 0};
+    float alpha = 1, cutoff = 0.5f;
+};
+void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout);
 #endif
 
 // --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------

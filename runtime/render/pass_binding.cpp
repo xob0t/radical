@@ -4230,6 +4230,28 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     return true;
 }
 
+// The built-in cutout shadow fallback uses UV0 and the main texture. A material can
+// retain a cutoff when switched back to opaque, so the property alone is insufficient.
+static ShadowCutout shadow_cutout(const SubShader& sub, const Props& props, const std::vector<std::string>& keywords) {
+    bool cutout = std::find(keywords.begin(), keywords.end(), "_ALPHATEST_ON") != keywords.end();
+    for (const auto& [key, value] : sub.tags)
+        if (!strcasecmp(key.c_str(), "RenderType") && !strcasecmp(value.c_str(), "TransparentCutout")) cutout = true;
+    if (!cutout) return {};
+
+    static const int32_t main_tex = property_id("_MainTex"), st = property_id("_MainTex_ST");
+    static const int32_t color = property_id("_Color"), cutoff = property_id("_Cutoff");
+    ShadowCutout result;
+    Texture* t = texture_of(main_tex, props);
+    if (t && t->class_id == ClassID::Cubemap) return {};
+    result.texture = t ? t->gpu() : default_for(props.shader, main_tex);
+    if (t) result.sampler = t->sampler();
+    if (const auto* transform = lookup(st, props)) transform->copy_vec4(result.st);
+    else if (const auto* tex = lookup(main_tex, props)) tex->copy_st(result.st);
+    if (const auto* tint = lookup(color, props)) result.alpha = tint->vec_component(3);
+    if (const auto* value = lookup(cutoff, props)) result.cutoff = value->as_float();
+    return result;
+}
+
 bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call) {
     const ShaderData& sd = *material->shader->data;
     const Props props{&overrides, &material->props, &sd, nullptr};
@@ -4267,7 +4289,8 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
 #ifndef __vita__
     const LightTarget* target = light_target();
     if (target && target->casting) {
-        if (material->queue() <= 2500) submit_shadow_caster(world, mc.call, target->casting);
+        if (material->queue() <= 2500)
+            submit_shadow_caster(world, mc.call, target->casting, shadow_cutout(*sub, props, *kws));
         return;
     }
     const Renderer* renderer = target ? target->renderer : nullptr;
