@@ -13,6 +13,7 @@
 #include "render/mesh_decode.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/skinning.h"
 #include "render/texture_pack.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -346,6 +347,17 @@ gfx::Semantic channel_semantic(int ch, uint8_t& index) { return mesh_channel_sem
 
 uint32_t mesh_gpu_stride(const MeshBlob* b) { return uint32_t((b->element_bytes() + 3) & ~size_t(3)); }
 
+void MeshBlob::read_floats(size_t vertex, float (&out)[4]) const {
+    const size_t bytes = gfx::attrib_format_bytes(format);
+    const uint8_t* p = data() + vertex * dim * bytes;
+    const int n = std::min<int>(dim, 4);
+    if (format == gfx::AttribFormat::Float32)
+        std::memcpy(out, p, n * sizeof(float));
+    else
+        for (int i = 0; i < n; ++i) out[i] = read_component(format, p + i * bytes);
+    for (int i = n; i < 4; ++i) out[i] = 0;
+}
+
 gfx::Semantic mesh_channel_semantic(int ch, uint8_t& index) {
     index = 0;
     switch (ch) {
@@ -529,6 +541,16 @@ const Mesh::SubMesh* Mesh::sub(int i) const { return const_cast<Mesh*>(this)->su
 serialize::ObjectRef Mesh::source() const { return extra_ ? extra_->source : serialize::ObjectRef(); }
 
 void Mesh::set_source(serialize::ObjectRef r) { extra().source = r; }
+
+const std::vector<Matrix4>& Mesh::bind_poses() const {
+    static const std::vector<Matrix4> empty;
+    return extra_ ? extra_->bind_poses : empty;
+}
+
+void Mesh::set_bind_poses(const std::vector<Matrix4>& poses) {
+    extra().bind_poses = poses;
+    changed();
+}
 
 void Mesh::freeze_submesh_bounds() {
     if (!submesh_count_ || (extra_ && !extra_->submesh_bounds.empty())) return;
@@ -1068,6 +1090,7 @@ void Mesh::clear(bool keep_layout) {
     submesh_count_ = 1;
     if (extra_) {
         extra_->submesh_bounds.clear();
+        extra_->bind_poses.clear();
     }
     center = extents = {0, 0, 0};
 }
@@ -1104,7 +1127,7 @@ bool Mesh::drop_cpu_data() {
 
 void Mesh::upload_mesh_data(bool no_longer_readable) {
     if (!readable) return;
-    if (no_longer_readable) {
+    if (no_longer_readable && (bind_poses().empty() || !has_channel(13))) {
         // Unity frees the CPU data once the device has it. Without a device copy the data stays,
         // and so does readability.
         if (drop_cpu_data()) readable = false;
@@ -1116,31 +1139,45 @@ void Mesh::upload_mesh_data(bool no_longer_readable) {
             if ((*s)->size) upload(*s);
     for (int i = 0; i < submesh_count_; i++)
         if (sub(i)->indices && sub(i)->indices->size) upload(sub(i)->indices);
+    // CPU skinning needs the bind-pose channels even after scripts give up read access.
+    if (no_longer_readable) readable = false;
 }
 
-bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels]) {
+bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
+                    const gfx::VertexStream* skinned) {
     if (vertex_count_ <= 0 || !has_channel(0) || !device()) return false;
     SubMesh* s = sub(submesh);
     if (!s || !s->indices || !gpu_index_count(s->indices) || !upload(s->indices)) return false;
-    int n = 0;
+    int n = 0, streams = 0;
+    if (skinned) c.streams[streams++] = *skinned;
     for (int ch = 0; ch < kChannels; ch++) {
         MeshBlob* const* slot = channel_slot(ch);
         if (!slot) continue;
         MeshBlob* b = *slot;
         if (!b->size) continue;
-        if (!upload(b)) return false;
+        if (skinned && ch >= 12) continue;  // bone indices and weights were consumed on the CPU
         gfx::VertexAttrib& a = attribs[n];
         a.semantic = channel_semantic(ch, a.index);
-        a.format = b->format;
-        a.dim = b->dim;
-        a.stream = uint8_t(n);
-        a.offset = 0;
-        c.streams[n] = {geometry::buffer(gfx::BufferKind::Vertex, b->gpu_page), gpu_stride(b), b->gpu_offset};
+        if (skinned && ch < 3) {
+            constexpr uint32_t offsets[] = {offsetof(SkinnedVertex, position), offsetof(SkinnedVertex, normal),
+                                            offsetof(SkinnedVertex, tangent)};
+            a.format = gfx::AttribFormat::Float32;
+            a.dim = ch == 2 ? 4 : 3;
+            a.stream = 0;
+            a.offset = offsets[ch];
+        } else {
+            if (!upload(b)) return false;
+            a.format = b->format;
+            a.dim = b->dim;
+            a.stream = uint8_t(streams);
+            a.offset = 0;
+            c.streams[streams++] = {geometry::buffer(gfx::BufferKind::Vertex, b->gpu_page), gpu_stride(b), b->gpu_offset};
+        }
         n++;
     }
     c.attribs = attribs;
     c.attrib_count = n;
-    c.stream_count = n;
+    c.stream_count = streams;
     const MeshBlob* ib = s->indices;
     c.index_buffer = geometry::buffer(gfx::BufferKind::Index, ib->gpu_page);
     c.index32 = ib->format == gfx::AttribFormat::UInt32;
@@ -1165,6 +1202,7 @@ HeapBytes Mesh::native_bytes() const {
         h.add(extra_->channels.capacity() * sizeof(MeshBlob*));
         h.add(extra_->submeshes.capacity() * sizeof(SubMesh));
         h.add(extra_->submesh_bounds.capacity() * sizeof(Bounds));
+        h.add(extra_->bind_poses.capacity() * sizeof(Matrix4));
     }
     // Uninterned and device-only copies belong to this mesh alone.
     for (int ch = 0; ch < kChannels; ch++)
@@ -1181,7 +1219,7 @@ HeapBytes Mesh::native_bytes() const {
 namespace {
 
 // Meshes in the data (Unity 2019+ layout; render/mesh_decode.h), read through a typed program with only the fields
-// the decoder uses: the rest (skin, bind poses, blend shapes, ...) is skipped, never built. Compressed meshes
+// the decoder uses: the rest (blend shapes, ...) is skipped, never built. Compressed meshes
 // (m_MeshCompression) aren't decoded and load without geometry, with a warning.
 namespace ser = serialize;
 #define MESH_OFF(T, m) static_cast<uint32_t>(offsetof(T, m))
@@ -1191,6 +1229,7 @@ struct MeshRead {
     int32_t compression = 0;
     int32_t vertex_count = 0;
     std::vector<SerializedMesh::Channel> channels;
+    std::vector<Matrix4> bind_poses;
     std::vector<uint8_t> vertex_data;
     ser::unity::StreamRef stream;
     int32_t index_format = 0;
@@ -1220,7 +1259,25 @@ const ser::FieldTable kMeshSubMeshTable = {"SubMesh", kMeshSubMeshFields, 4};
 const ser::ArrayOps kMeshSubMeshVec = {&kMeshSubMeshTable, ser::vec_resize<std::vector<SerializedMesh::SubMesh>>,
                                        ser::vec_at<std::vector<SerializedMesh::SubMesh>>};
 
+#ifndef __vita__
+// Unity serializes e<row><column>. Matrix4 stores the columns contiguously.
+#define BIND_FIELD(r, c) RADICAL_SER_FIELD(Matrix4, "e" #r #c, F32, m[4 * c + r])
+const ser::Field kBindPoseFields[] = {
+    BIND_FIELD(0, 0), BIND_FIELD(0, 1), BIND_FIELD(0, 2), BIND_FIELD(0, 3),
+    BIND_FIELD(1, 0), BIND_FIELD(1, 1), BIND_FIELD(1, 2), BIND_FIELD(1, 3),
+    BIND_FIELD(2, 0), BIND_FIELD(2, 1), BIND_FIELD(2, 2), BIND_FIELD(2, 3),
+    BIND_FIELD(3, 0), BIND_FIELD(3, 1), BIND_FIELD(3, 2), BIND_FIELD(3, 3),
+};
+#undef BIND_FIELD
+const ser::FieldTable kBindPoseTable = {"Matrix4x4f", kBindPoseFields, 16};
+const ser::ArrayOps kBindPoseVec = {&kBindPoseTable, ser::vec_resize<std::vector<Matrix4>>,
+                                    ser::vec_at<std::vector<Matrix4>>};
+#endif
+
 const ser::Field kMeshFields[] = {
+#ifndef __vita__
+    RADICAL_SER_ARRAY_OPT(MeshRead, "m_BindPose", bind_poses, &kBindPoseVec),
+#endif
     {"m_Name", ser::FieldKind::String, MESH_OFF(MeshRead, name), nullptr, nullptr, true},
     {"m_MeshCompression", ser::FieldKind::I32, MESH_OFF(MeshRead, compression), nullptr, nullptr, true},
     {"m_VertexData.m_VertexCount", ser::FieldKind::I32, MESH_OFF(MeshRead, vertex_count)},
@@ -1254,6 +1311,7 @@ bool read_serialized_mesh(ser::ObjectHandle h, std::string& name, SerializedMesh
     }
     s.vertex_count = d.vertex_count;
     s.channels = std::move(d.channels);
+    s.bind_poses = std::move(d.bind_poses);
     s.vertex_data = std::move(d.vertex_data);
     if (!d.stream.empty() && !assets::db().read_stream(d.stream, s.vertex_data)) {
         RWARN("mesh", "mesh asset '%s': its streamed vertex data (%s) can't be read", name.c_str(), d.stream.path.c_str());

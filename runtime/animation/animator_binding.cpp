@@ -55,6 +55,7 @@ bool is_renderer(const Object* o) {
     switch (o->class_id) {
         case ClassID::SpriteRenderer:
         case ClassID::MeshRenderer:
+        case ClassID::SkinnedMeshRenderer:
         case ClassID::SpriteMask:
         case ClassID::TilemapRenderer:
         case ClassID::SpriteShapeRenderer:
@@ -69,8 +70,7 @@ bool is_renderer(const Object* o) {
 bool class_matches(int32_t have, int32_t want) {
     if (have == want) return true;
     if (want == 4) return have == 224;  // a RectTransform is a Transform
-    if (want == 25) return have == 212 || have == 23 || have == 331 || have == 199 || have == 96 || have == 120 ||
-                            have == 483693784 || have == 1971053207;  // TilemapRenderer, SpriteShapeRenderer
+    if (want == 25) return class_is_renderer_base(static_cast<ClassID>(have));
     return false;
 }
 
@@ -883,7 +883,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
 }
 
 // Finds (or makes) the slot a binding drives, -1 when it binds to nothing.
-int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
+int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation) {
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root) return -1;

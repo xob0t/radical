@@ -130,8 +130,10 @@ int main() {
 
         static FakeClass mb_base_cls{"MonoBehaviour", {{"RaiseCancellation", nullptr}}};
         mb_base_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&mb_base_cls);
-        static FakeClass ping_cls{"PingReceiver", {{"OnPing", nullptr}}};
-        ping_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&ping_cls);
+        static FakeClass ping_cls{"PingReceiver", {{"OnPing", nullptr}, {"OnValue", nullptr}}};
+        for (auto& method : ping_cls.methods) method.klass = reinterpret_cast<Il2CppClass*>(&ping_cls);
+        static FakeClass value_cls{"Value", {}};
+        static FakeObject payload{&value_cls, nullptr};
         static FakeClass destroy_cls{"DestroyScript", {{"OnDestroy", nullptr}}};
         destroy_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&destroy_cls);
 
@@ -165,8 +167,19 @@ int main() {
         il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* {
             return m ? reinterpret_cast<const FakeMethod*>(m)->name : "";
         };
-        il2cpp::il2cpp_method_get_param_count = [](const MethodInfo*) -> uint32_t { return 0; };
-        il2cpp::il2cpp_method_get_param = [](const MethodInfo*, uint32_t) -> const Il2CppType* { return nullptr; };
+        il2cpp::il2cpp_method_get_param_count = [](const MethodInfo* m) -> uint32_t {
+            return reinterpret_cast<const FakeMethod*>(m) == &ping_cls.methods[1] ? 1 : 0;
+        };
+        il2cpp::il2cpp_method_get_param = [](const MethodInfo*, uint32_t) {
+            return reinterpret_cast<const Il2CppType*>(&value_cls);
+        };
+        il2cpp::il2cpp_type_is_byref = [](const Il2CppType*) { return false; };
+        il2cpp::il2cpp_class_from_type = [](const Il2CppType*) { return reinterpret_cast<Il2CppClass*>(&value_cls); };
+        il2cpp::il2cpp_class_is_valuetype = [](const Il2CppClass*) { return false; };
+        il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Il2CppChar*>(s); };
+        il2cpp::il2cpp_string_length = [](Il2CppString* s) -> int32_t {
+            return int32_t(std::char_traits<Il2CppChar>::length(il2cpp::il2cpp_string_chars(s)));
+        };
         il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
         il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* {
             return m ? reinterpret_cast<const FakeMethod*>(m)->klass : nullptr;
@@ -183,12 +196,15 @@ int main() {
         il2cpp::il2cpp_object_get_class = [](Il2CppObject* obj) -> Il2CppClass* {
             return obj ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeObject*>(obj)->klass) : nullptr;
         };
-        il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void**, Il2CppException** exc) -> Il2CppObject* {
+        il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void** args, Il2CppException** exc) -> Il2CppObject* {
             if (exc) *exc = nullptr;
             auto* fm = reinterpret_cast<const FakeMethod*>(m);
             auto* fo = static_cast<FakeObject*>(obj);
             if (!fm || !fo || !fo->native) return nullptr;
-            if (std::strcmp(fm->name, "OnPing") == 0) {
+            if (std::strcmp(fm->name, "OnValue") == 0) {
+                expect(args && args[0] == &payload, "direct message preserves the managed payload");
+                g_calls.push_back(fo->native->game_object->name.str());
+            } else if (std::strcmp(fm->name, "OnPing") == 0) {
                 g_calls.push_back(fo->native->game_object ? fo->native->game_object->name.str() : "?");
                 if (g_reparent_on_ping && fo->native->game_object && fo->native->game_object->transform() == g_reparent_on_ping)
                     g_reparent_on_ping->set_parent(nullptr);
@@ -221,6 +237,27 @@ int main() {
         auto [leaf_go, leaf_t] = make_node("Leaf", &ping_cls);
         mid_t->set_parent(root_t);
         leaf_t->set_parent(mid_t);
+
+        // Unity 2020 passes a managed receiver (m_CachedPtr at offset zero here) and a managed string.
+        auto direct = [&](const char* family, Object* receiver, const char* method, std::vector<std::string> expected) {
+            const std::string sig = std::string("UnityEngine.") + family + "::" + method +
+                                    "(System.String,System.Object,UnityEngine.SendMessageOptions)";
+            using Send = void (*)(Il2CppObject*, Il2CppString*, Il2CppObject*, int32_t);
+            auto send = reinterpret_cast<Send>(icalls::registered_for_test(sig.c_str()));
+            intptr_t self = reinterpret_cast<intptr_t>(receiver);
+            Il2CppChar name[] = {'O', 'n', 'V', 'a', 'l', 'u', 'e', 0};
+            g_calls.clear();
+            if (send) send(reinterpret_cast<Il2CppObject*>(&self), reinterpret_cast<Il2CppString*>(name),
+                           reinterpret_cast<Il2CppObject*>(&payload), 0);
+            expect(g_calls == expected, sig.c_str());
+        };
+        direct("GameObject", mid_go, "SendMessage", {"Mid"});
+        direct("Component", mid_t, "SendMessage", {"Mid"});
+        direct("GameObject", leaf_go, "SendMessageUpwards", {"Leaf", "Mid", "Root"});
+        direct("Component", leaf_t, "SendMessageUpwards", {"Leaf", "Mid", "Root"});
+        direct("GameObject", root_go, "BroadcastMessage", {"Root", "Mid", "Leaf"});
+        direct("Component", root_t, "BroadcastMessage", {"Root", "Mid", "Leaf"});
+
         g_reparent_on_ping = leaf_t;
         g_calls.clear();
         auto send_up = reinterpret_cast<void (*)(intptr_t, managed::ManagedSpanWrapper*, Il2CppObject*, int32_t)>(

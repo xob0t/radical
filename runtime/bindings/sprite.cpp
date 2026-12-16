@@ -115,10 +115,17 @@ RADICAL_ICALL("UnityEngine.Sprite::get_border_Injected(System.IntPtr,UnityEngine
     if (ret) *ret = s ? s->border : Vector4{0, 0, 0, 0};
 }
 
-RADICAL_ICALL("UnityEngine.Sprite::get_texture_Injected(System.IntPtr)", intptr_t, sprite_get_texture, (intptr_t self)) {
+static Texture2D* sprite_texture(intptr_t self) {
     auto* s = object_cast<Sprite>(self);
-    Texture2D* tex = (s && s->texture && !s->texture->is_destroyed()) ? s->texture : nullptr;
-    return managed::return_object(tex);
+    return (s && s->texture && !s->texture->is_destroyed()) ? s->texture : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_texture_Injected(System.IntPtr)", intptr_t, sprite_get_texture, (intptr_t self)) {
+    return managed::return_object(sprite_texture(self));
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_texture()", Il2CppObject*, sprite_get_texture_direct, (Il2CppObject* self)) {
+    return managed::wrapper_of(sprite_texture(managed::cached_ptr(self)));
 }
 
 RADICAL_ICALL("UnityEngine.Sprite::get_extrude_Injected(System.IntPtr)", uint32_t, sprite_get_extrude, (intptr_t self)) {
@@ -831,13 +838,117 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::GetSecondaryTextureProperties_Injecte
     }
 }
 
+// --- SkinnedMeshRenderer --------------------------------------------------------------------
+
+static Mesh* skinned_mesh(intptr_t self) {
+    auto* skin = object_cast<SkinnedMeshRenderer>(self);
+    return skin ? fast_object_cast<Mesh>(find_object(skin->mesh_id)) : nullptr;
+}
+
+static Transform* skinned_root_bone(intptr_t self) {
+    auto* skin = object_cast<SkinnedMeshRenderer>(self);
+    return skin ? fast_object_cast<Transform>(find_object(skin->root_bone_id)) : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_sharedMesh_Injected(System.IntPtr)", intptr_t,
+              skinned_get_mesh, (intptr_t self)) {
+    return managed::return_object(skinned_mesh(self));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_sharedMesh_Injected(System.IntPtr,System.IntPtr)", void,
+              skinned_set_mesh, (intptr_t self, intptr_t value)) {
+    if (auto* skin = object_cast<SkinnedMeshRenderer>(self)) {
+        auto* mesh = object_cast<Mesh>(value);
+        skin->mesh_id = mesh ? mesh->instance_id : 0;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_rootBone_Injected(System.IntPtr)", intptr_t,
+              skinned_get_root, (intptr_t self)) {
+    return managed::return_object(skinned_root_bone(self));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_rootBone_Injected(System.IntPtr,System.IntPtr)", void,
+              skinned_set_root, (intptr_t self, intptr_t value)) {
+    if (auto* skin = object_cast<SkinnedMeshRenderer>(self)) {
+        auto* bone = object_cast<Transform>(value);
+        skin->root_bone_id = bone ? bone->instance_id : 0;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_bones_Injected(System.IntPtr)", Il2CppArray*,
+              skinned_get_bones, (intptr_t self)) {
+    auto* skin = object_cast<SkinnedMeshRenderer>(self);
+    size_t n = skin ? skin->bone_ids.size() : 0;
+    auto* arr = il2cpp::il2cpp_array_new(managed::classes.transform, n);
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < n; ++i) {
+        auto* bone = fast_object_cast<Transform>(find_object(skin->bone_ids[i]));
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(bone));
+    }
+    return arr;
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_bones_Injected(System.IntPtr,UnityEngine.Transform[])", void,
+              skinned_set_bones, (intptr_t self, Il2CppArray* bones)) {
+    auto* skin = object_cast<SkinnedMeshRenderer>(self);
+    if (!skin) return;
+    skin->bone_ids.clear();
+    if (!bones) return;
+    size_t n = il2cpp::il2cpp_array_length(bones);
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(bones));
+    skin->bone_ids.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        auto* bone = object_cast<Transform>(managed::cached_ptr(slots[i]));
+        skin->bone_ids.push_back(bone ? bone->instance_id : 0);
+    }
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_sharedMesh()", Il2CppObject*, skinned_get_mesh_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(skinned_mesh(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_sharedMesh(UnityEngine.Mesh)", void, skinned_set_mesh_direct,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    skinned_set_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_rootBone()", Il2CppObject*, skinned_get_root_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(skinned_root_bone(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_rootBone(UnityEngine.Transform)", void, skinned_set_root_direct,
+              (Il2CppObject* self, Il2CppObject* bone)) {
+    skinned_set_root(managed::cached_ptr(self), managed::cached_ptr(bone));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_bones()", Il2CppArray*, skinned_get_bones_direct,
+              (Il2CppObject* self)) {
+    return skinned_get_bones(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_bones(UnityEngine.Transform[])", void, skinned_set_bones_direct,
+              (Il2CppObject* self, Il2CppArray* bones)) {
+    skinned_set_bones(managed::cached_ptr(self), bones);
+}
+
 // --- MeshFilter -----------------------------------------------------------------------------
+
+static Mesh* mesh_filter_shared_mesh(intptr_t self) {
+    auto* mf = object_cast<MeshFilter>(self);
+    return mf && mf->shared_mesh && !mf->shared_mesh->is_destroyed() ? mf->shared_mesh : nullptr;
+}
+
+static Mesh* mesh_filter_active_mesh(intptr_t self) {
+    auto* mf = object_cast<MeshFilter>(self);
+    return mf ? mf->active_mesh() : nullptr;
+}
 
 RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_shared_mesh,
               (intptr_t self)) {
-    auto* mf = object_cast<MeshFilter>(self);
-    Mesh* m = (mf && mf->shared_mesh && !mf->shared_mesh->is_destroyed()) ? mf->shared_mesh : nullptr;
-    return managed::return_object(m);
+    return managed::return_object(mesh_filter_shared_mesh(self));
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh_Injected(System.IntPtr,System.IntPtr)", void,
@@ -849,8 +960,7 @@ RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh_Injected(System.IntPtr,Sys
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::get_mesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_mesh, (intptr_t self)) {
-    auto* mf = object_cast<MeshFilter>(self);
-    return managed::return_object(mf ? mf->active_mesh() : nullptr);
+    return managed::return_object(mesh_filter_active_mesh(self));
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh_Injected(System.IntPtr,System.IntPtr)", void, mesh_filter_set_mesh,
@@ -859,6 +969,26 @@ RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh_Injected(System.IntPtr,System.In
         mf->instanced_mesh = object_cast<Mesh>(mesh);
         if (!mf->shared_mesh) mf->shared_mesh = mf->instanced_mesh;
     }
+}
+
+// Unity 2020 passes and returns managed Mesh wrappers directly.
+RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh()", Il2CppObject*, mesh_filter_get_shared_mesh_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(mesh_filter_shared_mesh(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh(UnityEngine.Mesh)", void, mesh_filter_set_shared_mesh_direct,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    mesh_filter_set_shared_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::get_mesh()", Il2CppObject*, mesh_filter_get_mesh_direct, (Il2CppObject* self)) {
+    return managed::wrapper_of(mesh_filter_active_mesh(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh(UnityEngine.Mesh)", void, mesh_filter_set_mesh_direct,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    mesh_filter_set_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
 }
 
 // --- SpriteMask -----------------------------------------------------------------------------

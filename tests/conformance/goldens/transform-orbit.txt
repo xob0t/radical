@@ -1,0 +1,4 @@
+BEGIN transform-axes orbit
+orbit right 1
+self up
+END

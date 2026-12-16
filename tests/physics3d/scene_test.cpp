@@ -42,6 +42,64 @@ void dynamics() {
     CHECK(s->step(dt) && s->pose(ball)->position.y > 0.57f);
 }
 
+void compound() {
+    auto s = Scene::create();
+    Dynamics d;
+    d.use_gravity = false;
+    d.mass = 2;
+    const auto id = s->add_moving({}, d, {{unit, {{-2, 0, 0}}, 1, ~0u, 41}, {unit, {{2, 0, 0}}, 0, ~0u, 42}});
+    CHECK(id);
+    auto left = s->raycast({-2, 2, 0}, down, 5, 2);
+    auto right = s->sweep(Sphere{0.1f}, {{2, 2, 0}}, down, 5, 1);
+    CHECK(left && left->body == id && left->collider == 41);
+    CHECK(right && right->body == id && right->collider == 42);
+    CHECK(!s->raycast({-2, 2, 0}, down, 5, 1));
+    CHECK(s->set_angular_velocity(id, {0, 0, 2}) && s->step(dt));
+    CHECK(near(s->pose(id)->position.y, 0) && s->pose(id)->rotation.z > 0);
+    CHECK(s->velocity(id)->angular.z > 1.9f);
+    CHECK(s->set_pose(id, {{1, 1, 1}}));
+    CHECK(!s->set_gravity({inf, 0, 0}) && s->set_gravity({0, -5, 0}));
+    d.use_gravity = true;
+    auto free = s->add_moving({}, d, {});
+    CHECK(free && s->step(dt) && near(s->velocity(free)->linear.y, -5 * dt));
+    CHECK(s->remove(free) && !s->velocity(free));
+}
+
+void trigger_pairs() {
+    auto s = Scene::create({});
+    CHECK(s);
+    // Two shapes on the same actor do not notify each other. Two different moving
+    // triggers overlap only once even though each can see the other.
+    Dynamics d;
+    auto actor = s->add_moving({}, d, {{unit, {}, 0, ~0u, 0}, {unit, {}, 0, ~0u, 2, true}});
+    auto moving = s->add({Capsule{0.3f, 0.5f}, {}, Motion::Dynamic, 1, 0, ~0u, 3, true});
+    CHECK(actor && moving && s->step(dt));
+    std::vector<TriggerPair> expected{{0, 3}, {2, 3}};
+    CHECK(s->trigger_pairs() == expected);
+    CHECK(s->remove(actor));
+    // More than one callback buffer of overlapping static solids. A trigger-only
+    // dynamic body still moves freely through them.
+    expected.clear();
+    for (uint32_t i = 4; i < 45; ++i) {
+        CHECK(s->add({unit, {}, Motion::Static, 1, 0, ~0u, i}));
+        expected.emplace_back(3, i);
+    }
+    CHECK(s->set_velocity(moving, {6, 0, 0}) && s->step(dt));
+    CHECK(s->trigger_pairs() == expected);
+    for (int i = 1; i < 20; ++i) CHECK(s->step(dt));
+    CHECK(near(s->pose(moving)->position.x, 2) && s->trigger_pairs().empty());
+}
+
+void continuous_collision() {
+    auto s = Scene::create();
+    CHECK(s->add({Box{{0.05f, 5, 5}}, {{2, 0, 0}}}));
+    Dynamics d;
+    d.collision_mode = 1;
+    auto id = s->add_moving({}, d, {{unit}});
+    CHECK(id && s->set_velocity(id, {300, 0, 0}) && s->step(dt));
+    CHECK(s->pose(id)->position.x < 1.6f);  // a discrete step would end beyond the wall
+}
+
 void queries() {
     auto s = Scene::create();
     CHECK(s);
@@ -101,6 +159,8 @@ void lifetime_and_validation() {
     CHECK(!second->set_velocity(no_body, {}) && !second->set_velocity(id, {inf, 0, 0}));
     CHECK(second->set_velocity(id, {3, 0, 0}));
     CHECK(second->step(dt) && near(second->pose(id)->position.x, 3 * dt));
+    CHECK(second->set_gravity({0, -12, 0}) && !second->set_gravity({0, inf, 0}));
+    CHECK(second->step(dt) && near(second->pose(id)->position.y, -12 * dt * dt, 0.0001f));
     CHECK(!second->raycast({0, 1, 0}, {}, 2));
     CHECK(!second->raycast({0, 1, 0}, down, -1));
     CHECK(!second->sweep(unit, {{0, 2, 0}}, {0, -inf, 0}, 10));
@@ -121,6 +181,38 @@ void many_bodies() {
     auto ids = s->overlap(Box{{18, 1, 9}}, {}, 1);
     std::sort(ids.begin(), ids.end());
     CHECK(ids == bodies);
+}
+
+void multi_queries() {
+    auto scene = Scene::create();
+    CHECK(scene);
+    std::vector<BodyId> expected;
+    // One containing shape and more than two full batches of subsequent hits.
+    for (int i = 0; i <= 37; ++i) {
+        auto id = scene->add({unit, {{float(i * 2), 0, 0}}});
+        CHECK(id);
+        if (i) expected.push_back(id);
+    }
+    CHECK(scene->add({unit, {{1, 0, 0}}, Motion::Static, 1, 1}));
+    std::vector<BodyId> found;
+    auto collect = [](void* ctx, const Hit& hit) {
+        static_cast<std::vector<BodyId>*>(ctx)->push_back(hit.body);
+        return true;
+    };
+    scene->raycast_all({}, {2,0,0}, 80, 1, InitialOverlap::Exclude, collect, &found);
+    std::sort(found.begin(), found.end());
+    CHECK(found == expected);
+    found.clear();
+    scene->sweep_all(Sphere{0.25f}, {}, {2,0,0}, 80, 1, InitialOverlap::Exclude, collect, &found);
+    std::sort(found.begin(), found.end());
+    CHECK(found == expected);
+    int count = 0;
+    scene->sweep_all(Sphere{0.25f}, {}, {1,0,0}, 80, 1, InitialOverlap::Exclude,
+                     [](void* ctx, const Hit&) { return ++*static_cast<int*>(ctx) < 3; }, &count);
+    CHECK(count == 3);
+    found.clear();
+    scene->overlap_all(Sphere{100}, {}, 0, collect, &found);
+    CHECK(found.empty());
 }
 
 void controller_motion() {
@@ -276,9 +368,13 @@ void controller_lifetime() {
 
 int main() {
     dynamics();
+    compound();
+    trigger_pairs();
+    continuous_collision();
     queries();
     lifetime_and_validation();
     many_bodies();
+    multi_queries();
     controller_motion();
     controller_masks();
     controller_proxy_masks();

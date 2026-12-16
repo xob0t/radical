@@ -27,6 +27,7 @@
 #include "render/material.h"
 #include "render/renderer.h"
 #include "render/renderer_internal.h"
+#include "render/skinning.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
 #include "render/visibility.h"
@@ -709,6 +710,9 @@ namespace {
 ActiveRendererTable* active_table_for(ClassID id) {
     switch (id) {
         case ClassID::SpriteRenderer:      return &g_active_sprites;
+#ifndef __vita__
+        case ClassID::SkinnedMeshRenderer:
+#endif
         case ClassID::MeshRenderer:        return &g_active_meshes;
         case ClassID::SpriteShapeRenderer: return &g_active_shapes;
         case ClassID::LineRenderer:        return &g_active_lines;
@@ -774,6 +778,9 @@ Transform* Renderer::render_transform() const {
     if (class_id == ClassID::MeshRenderer) {
         auto* mr = static_cast<const MeshRenderer*>(this);
         if (mr->batch_count) return fast_object_cast<Transform>(find_object(mr->batch_root_id));
+    } else if (class_id == ClassID::SkinnedMeshRenderer) {
+        const auto* skin = static_cast<const SkinnedMeshRenderer*>(this);
+        if (auto* root = fast_object_cast<Transform>(find_object(skin->root_bone_id))) return root;
     }
     return game_object ? game_object->transform() : nullptr;
 }
@@ -841,6 +848,10 @@ Mesh* MeshRenderer::active_mesh() const {
         return m;
     }
     return nullptr;
+}
+
+Mesh* SkinnedMeshRenderer::active_mesh() const {
+    return fast_object_cast<Mesh>(find_object(mesh_id));
 }
 
 bool MeshRenderer::mesh_bounds(Vector3& center, Vector3& extents) const {
@@ -2290,18 +2301,40 @@ void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
 namespace {
 
-void draw_mesh_renderer(const MeshRenderer* mr, const Matrix4& world) {
+void draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
-    Mesh* mesh = mr->active_mesh();
+    const auto* rigid = fast_object_cast<MeshRenderer>(mr);
+    const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
+    Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
     if (!mesh || mesh->submesh_count() <= 0) return;
-    const int first = mr->batch_count ? mr->first_submesh : 0;
-    const int count = mr->batch_count ? mr->batch_count : mesh->submesh_count();
+    const gfx::VertexStream* stream = nullptr;
+#ifndef __vita__
+    gfx::VertexStream deformed;
+    std::unique_ptr<gfx::Buffer> large_buffer;
+    if (skin && !mesh->bind_poses().empty()) {
+        static std::vector<SkinnedVertex> vertices;
+        if (!skin_vertices(*mesh, *skin, world, vertices)) return;
+        deformed.stride = sizeof(SkinnedVertex);
+        const size_t bytes = vertices.size() * sizeof(SkinnedVertex);
+        if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertices.data(), bytes, deformed.buffer, deformed.offset)) {
+            // A large mesh can exceed the capacity of the transient ring.
+            if (!device()) return;
+            large_buffer = device()->create_buffer(gfx::BufferKind::Vertex, bytes, vertices.data(), gfx::BufferUsage::Static);
+            if (!large_buffer) return;
+            deformed.buffer = large_buffer.get();
+            deformed.offset = 0;
+        }
+        stream = &deformed;
+    }
+#endif
+    const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
+    const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
     for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        submit_mesh_draw(mesh, first + s, world, mat, mpb);
+        submit_mesh_draw(mesh, first + s, world, mat, mpb, nullptr, stream);
     }
 }
 
@@ -3619,7 +3652,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR:
-                    draw_mesh_renderer(static_cast<MeshRenderer*>(d.obj), tcache.mesh_world_at(d.world_idx));
+                    draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx));
                     break;
                 case Drawable::ShapeR:
                     draw_sprite_shape_renderer(static_cast<SpriteShapeRenderer*>(d.obj), tcache.world_at(d.world_idx));
@@ -3700,7 +3733,7 @@ void forget_texture_in_sprites(const Texture* t) {
         for (auto& st : sp->secondary_textures)
             if (st.texture == t) st.texture = nullptr;
     }
-    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::SpriteMask,
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
@@ -3718,7 +3751,7 @@ void forget_material_in_sprites(const Material* m) {
     if (!m) return;
     g_static_sprite_batches.evict_matching_material(m);
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
-    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::SpriteMask,
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
@@ -3829,8 +3862,8 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
             if (has_tex) ss->forget_property_block_textures(textures);
         }
         if (has_tex || has_mat) {
-            for (ClassID cid : {ClassID::MeshRenderer, ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer,
-                                ClassID::LineRenderer, ClassID::TrailRenderer}) {
+            for (ClassID cid : {ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::ParticleSystemRenderer,
+                                ClassID::TilemapRenderer, ClassID::LineRenderer, ClassID::TrailRenderer}) {
                 for (Object* o : objects_of_class_raw(cid)) {
                     auto* r = static_cast<Renderer*>(o);
                     if (has_mat) r->forget_materials(materials);
@@ -4108,6 +4141,22 @@ const ser::Field kMeshRendererFields[] = {
 };
 SER_TABLE(kMeshRendererTable, "MeshRenderer", kMeshRendererFields);
 
+struct SkinnedMeshRendererData {
+    RENDERER_DATA_MEMBERS;
+    u::PPtr mesh, root_bone;
+    std::vector<u::PPtr> bones;
+    u::Vector3 center, extents;
+};
+const ser::Field kSkinnedMeshRendererFields[] = {
+    RENDERER_FIELD_ENTRIES(SkinnedMeshRendererData),
+    SER_STRUCT(SkinnedMeshRendererData, "m_Mesh", mesh, &u::PPtr::kFields),
+    SER_STRUCT(SkinnedMeshRendererData, "m_RootBone", root_bone, &u::PPtr::kFields),
+    SER_ARRAY(SkinnedMeshRendererData, "m_Bones", bones, &kPPtrVecOps),
+    SER_STRUCT(SkinnedMeshRendererData, "m_AABB.m_Center", center, &u::Vector3::kFields),
+    SER_STRUCT(SkinnedMeshRendererData, "m_AABB.m_Extent", extents, &u::Vector3::kFields),
+};
+SER_TABLE(kSkinnedMeshRendererTable, "SkinnedMeshRenderer", kSkinnedMeshRendererFields);
+
 struct SpriteShapeRendererData {
     RENDERER_DATA_MEMBERS;
     u::Color color{1, 1, 1, 1};
@@ -4356,6 +4405,25 @@ Object* load_mesh_renderer(ser::ObjectHandle h) {
     return mr;
 }
 
+Object* load_skinned_mesh_renderer(ser::ObjectHandle h) {
+    SkinnedMeshRendererData d;
+    if (!assets::db().load_into(h, kSkinnedMeshRendererTable, &d)) return nullptr;
+
+    auto* skin = new SkinnedMeshRenderer();
+    assets::adopt(h, skin);
+    apply_renderer_data(skin, h, d);
+    skin->set_custom_bounds({d.center.x, d.center.y, d.center.z}, {d.extents.x, d.extents.y, d.extents.z});
+    if (auto* mesh = fast_object_cast<Mesh>(assets::load(h.file, d.mesh))) skin->mesh_id = mesh->instance_id;
+    auto bone_id = [&](const u::PPtr& p) {
+        auto* t = fast_object_cast<Transform>(assets::load(h.file, p));
+        return t ? t->instance_id : 0;
+    };
+    skin->root_bone_id = bone_id(d.root_bone);
+    skin->bone_ids.reserve(d.bones.size());
+    for (const auto& p : d.bones) skin->bone_ids.push_back(bone_id(p));
+    return skin;
+}
+
 // SpriteShapeRenderer: the Renderer's fields and its colour. Its geometry is the SpriteShapeController's to write.
 Object* load_sprite_shape_renderer(ser::ObjectHandle h) {
     SpriteShapeRendererData d;
@@ -4467,6 +4535,22 @@ Component* clone_mesh_renderer(const Component* src_c) {
     return dst;
 }
 
+Component* make_skinned_mesh_renderer() {
+    auto* skin = new SkinnedMeshRenderer();
+    skin->managed_class = assets::engine_class(int32_t(ClassID::SkinnedMeshRenderer));
+    return skin;
+}
+
+Component* clone_skinned_mesh_renderer(const Component* src_c) {
+    auto* src = static_cast<const SkinnedMeshRenderer*>(src_c);
+    auto* dst = static_cast<SkinnedMeshRenderer*>(make_skinned_mesh_renderer());
+    copy_renderer_fields(src, dst);
+    dst->mesh_id = src->mesh_id;
+    dst->root_bone_id = src->root_bone_id;
+    dst->bone_ids = src->bone_ids;
+    return dst;
+}
+
 Component* make_sprite_shape_renderer() {
     auto* ss = new SpriteShapeRenderer();
     ss->managed_class = assets::engine_class(int32_t(ClassID::SpriteShapeRenderer));
@@ -4510,11 +4594,14 @@ const bool g_registered = []() {
     assets::register_factory(ClassID::SpriteRenderer, load_sprite_renderer);
     assets::register_factory(ClassID::MeshFilter, load_mesh_filter);
     assets::register_factory(ClassID::MeshRenderer, load_mesh_renderer);
+    assets::register_factory(ClassID::SkinnedMeshRenderer, load_skinned_mesh_renderer);
     assets::register_factory(ClassID::SpriteMask, load_sprite_mask);
     assets::register_factory(ClassID::SpriteShapeRenderer, load_sprite_shape_renderer);
     player::register_component_maker("UnityEngine.SpriteRenderer", make_sprite_renderer, clone_sprite_renderer);
     player::register_component_maker("UnityEngine.MeshFilter", make_mesh_filter, clone_mesh_filter);
     player::register_component_maker("UnityEngine.MeshRenderer", make_mesh_renderer, clone_mesh_renderer);
+    player::register_component_maker("UnityEngine.SkinnedMeshRenderer", make_skinned_mesh_renderer,
+                                     clone_skinned_mesh_renderer);
     player::register_component_maker("UnityEngine.SpriteMask", make_sprite_mask, clone_sprite_mask);
     player::register_component_maker("UnityEngine.U2D.SpriteShapeRenderer", make_sprite_shape_renderer,
                                      clone_sprite_shape_renderer);

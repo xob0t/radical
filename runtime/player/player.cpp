@@ -20,6 +20,7 @@
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "animation/animation.h"
+#include "animation/legacy.h"
 #include "animation/data.h"
 #include "animation/timeline.h"
 #include "assets/assets.h"
@@ -37,6 +38,13 @@
 #include "input/input.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#ifdef RADICAL_NAVMESH
+#include "navigation/agent.h"
+#include "navigation/scene.h"
+#endif
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/world.h"
+#endif
 #include "player/active.h"
 #include "player/first_use.h"
 #include "player/player_loop.h"
@@ -50,6 +58,7 @@
 #include "render/draw_log.h"
 #include "player/test_calls.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "text/font.h"
 #include "player/timing.h"
 #include "render/lightmap.h"
@@ -2253,7 +2262,8 @@ enum ComponentBucket : uint8_t {
     kBucketTrailRenderer = 32,
     kBucketPlayableDirector = 33,
     kBucketBoxCollider = 34,
-    kBucketFallback = 35,
+    kBucketSkinnedMeshRenderer = 35,
+    kBucketFallback = 36,
 };
 static_assert(kBucketFallback < 64, "ComponentBucket must fit in uint64_t");
 
@@ -2268,6 +2278,7 @@ constexpr NativeBucketEntry kNativeComponentBuckets[] = {
     {ClassID::Camera, kBucketCamera},
     {ClassID::SpriteRenderer, kBucketSpriteRenderer},
     {ClassID::MeshRenderer, kBucketMeshRenderer},
+    {ClassID::SkinnedMeshRenderer, kBucketSkinnedMeshRenderer},
     {ClassID::MeshFilter, kBucketMeshFilter},
     {ClassID::CanvasRenderer, kBucketCanvasRenderer},
     {ClassID::Canvas, kBucketCanvas},
@@ -2668,6 +2679,10 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 // Play On Awake: an enabled source with it wakes with its GameObject (queued only, played after the
                 // frame's scripts: audio::update_frame).
                 if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
+#ifdef RADICAL_NAVMESH
+            } else if (cid == ClassID::NavMeshAgent) {
+                if (!activating) static_cast<navigation::Agent*>(c)->detach();
+#endif
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
             } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
@@ -2991,6 +3006,9 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     b->enabled = enabled;
     note_anim_target_write(b, AnimWriteDomain::BehaviourEnabled, from_animator);
     physics2d::behaviour_enabled_changed(b);
+#ifdef RADICAL_NAVMESH
+    if (!enabled && b->class_id == ClassID::NavMeshAgent) static_cast<navigation::Agent*>(b)->detach();
+#endif
     anim::behaviour_enabled_changed(b);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
     if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
@@ -3151,6 +3169,18 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     dst_c = db;
                     break;
                 }
+                case ClassID::Animation: {
+                    auto* src = static_cast<Animation*>(src_c);
+                    auto* dst = new Animation();
+                    dst->enabled = src->enabled;
+                    dst->wrap_mode = src->wrap_mode;
+                    dst->default_clip_id = src->default_clip_id;
+                    dst->play_automatically = src->play_automatically;
+                    // Share assets. Bind paths against the cloned hierarchy with fresh clocks and wrappers.
+                    for (const auto& s : src->states) dst->add_clip(s->clip());
+                    dst_c = dst;
+                    break;
+                }
                 case ClassID::Animator: {
                     auto* sa = static_cast<Animator*>(src_c);
                     auto* da = new Animator();
@@ -3308,6 +3338,12 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = static_cast<GameObject*>(clone_map.find_or_null(src_go));
         if (!dst_go || dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
+            if (c->class_id == ClassID::SkinnedMeshRenderer) {
+                auto* skin = static_cast<render::SkinnedMeshRenderer*>(c);
+                skin->root_bone_id = remap_instance_id(skin->root_bone_id, &clone_map);
+                for (int32_t& id : skin->bone_ids) id = remap_instance_id(id, &clone_map);
+                continue;
+            }
             if (c->class_id == ClassID::MeshRenderer) {
                 auto* mr = static_cast<render::MeshRenderer*>(c);
                 mr->batch_root_id = remap_instance_id(mr->batch_root_id, &clone_map);
@@ -3586,6 +3622,14 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::TrailRenderer:
             renderer_refs(static_cast<render::Renderer*>(o));
             break;
+        case ClassID::SkinnedMeshRenderer: {
+            auto* skin = static_cast<render::SkinnedMeshRenderer*>(o);
+            renderer_refs(skin);
+            by_id(skin->mesh_id);
+            by_id(skin->root_bone_id);
+            for (int32_t id : skin->bone_ids) by_id(id);
+            break;
+        }
         case ClassID::ParticleSystemRenderer: {
             auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
             renderer_refs(pr);
@@ -3624,10 +3668,17 @@ void for_each_native_ref(Object* o, F&& f) {
             }
             break;
         }
+        case ClassID::Animation: {
+            auto* a = static_cast<Animation*>(o);
+            by_id(a->default_clip_id);
+            for (const auto& s : a->states) by_id(s->clip_id);
+            break;
+        }
         case ClassID::Animator: {
             auto* a = static_cast<Animator*>(o);
             f(a->controller);
             by_id(a->avatar_id);
+            for (const auto& instance : a->behaviour_instances) by_id(instance.second);
             using FnPtr = std::remove_reference_t<decltype(f)>*;
             anim::for_each_saved_asset_id(
                 a,
@@ -3641,6 +3692,8 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::AnimatorOverrideController: {
             auto* c = static_cast<RuntimeAnimatorController*>(o);
             f(c->base_controller);
+            if (c->data)
+                for (int32_t id : c->data->behaviour_ids) by_id(id);
             for (AnimationClip* clip : c->clips) f(clip);
             for (const auto& [from, to] : c->overrides) {
                 f(from);
@@ -3690,6 +3743,9 @@ void for_each_native_ref(Object* o, F&& f) {
         }
         case ClassID::AudioSource:
             f(static_cast<audio::AudioSourceComponent*>(o)->clip);
+            break;
+        case ClassID::RenderSettings:
+            by_id(static_cast<render::RenderSettings*>(o)->skybox_id);
             break;
         case ClassID::Material: {
             auto* m = static_cast<render::Material*>(o);
@@ -4190,6 +4246,8 @@ uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::LineRenderer:
         case ClassID::TrailRenderer:
             return mask | kRefMaterial | kRefTexture;
+        case ClassID::SkinnedMeshRenderer:
+            return mask | kRefMaterial | kRefTexture | kRefMesh | kRefTransform;
         case ClassID::ParticleSystemRenderer:
             return mask | kRefMaterial | kRefTexture | kRefMesh;
         case ClassID::MeshFilter:
@@ -4198,7 +4256,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
             return mask | kRefTransform | kRefSprite | kRefComponent | kRefTexture;
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
-            return kRefAnim;
+            return kRefAnim | kRefOther;  // StateMachineBehaviour templates
         case ClassID::AudioSource:
             return mask | kRefAudioClip;
         case ClassID::Material:
@@ -4212,6 +4270,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::CapsuleCollider2D:
             return mask | kRefPhysMat2D;
         case ClassID::Tilemap:
+        case ClassID::Animation:
         case ClassID::Animator:
         case ClassID::AnimationClip:
         case ClassID::PlayableDirector:
@@ -4435,6 +4494,9 @@ int run(const Options& options) {
         g_reported_active_scene = rec.handle;
         for (GameObject* go : scene.game_objects) go->scene_handle = rec.handle;
         record_scene_standalone(rec.handle, scene.standalone_objects, scene.game_objects);
+#ifdef RADICAL_NAVMESH
+        navigation::activate(rec.handle, std::move(scene.navmesh));
+#endif
         scene_scripts = scene.scripts;
         initial_scene_gos = scene.game_objects;
         initial_scene_standalone = scene.standalone_objects;
@@ -4574,6 +4636,10 @@ int run(const Options& options) {
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
             anim::update_fixed(step_dt, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
             render::flush_animated_rect_transforms();
+#ifdef RADICAL_PHYSICS3D
+            player_loop::run_to(player_loop::Native::PhysicsFixedUpdate);
+            physics3d::fixed_update(step_dt);
+#endif
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
             {
@@ -4604,6 +4670,10 @@ int run(const Options& options) {
             profile::Scope timed(updates);
             player_loop::run_to(player_loop::Native::Physics2DUpdate);
             physics2d::frame_update(state.delta_time, state.time);
+#ifdef RADICAL_NAVMESH
+            player_loop::run_to(player_loop::Native::AIUpdate);
+            navigation::update_agents(state.delta_time);
+#endif
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
@@ -4626,8 +4696,14 @@ int run(const Options& options) {
                 if (c_directors) sc.emplace(c_directors);
                 update_directors(where);
             }
+#ifdef RADICAL_NAVMESH
+            player_loop::run_to(player_loop::Native::AIUpdatePostScript);
+            navigation::sync_agents();
+#endif
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
+            player_loop::run_to(player_loop::Native::LegacyAnimationUpdate);
+            anim::update_legacy(state.delta_time);
             render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::ParticleSystemBeginUpdateAll);
             icalls::set_phase(where + " ParticleSystem");
@@ -4725,6 +4801,9 @@ int run(const Options& options) {
     flush_graveyard_and_prune_ticks();
     save_player_prefs();
     audio::shutdown();
+#ifdef RADICAL_PHYSICS3D
+    physics3d::shutdown();
+#endif
     first_use::shutdown();
     stats::run_end();
     state_hash::shutdown();

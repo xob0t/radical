@@ -128,6 +128,12 @@ RenderSettings::~RenderSettings() {
 
 void RenderSettings::changed() { g_lights_generation++; }
 
+Material* RenderSettings::skybox() const {
+    if (!skybox_id) return nullptr;
+    auto* m = fast_object_cast<Material>(find_object(skybox_id));
+    return m && !m->is_destroyed() ? m : nullptr;
+}
+
 RenderSettings& active_render_settings() {
     static RenderSettings* defaults = nullptr;
     const player::SceneRecord* active = player::find_scene(player::active_scene_handle());
@@ -1469,6 +1475,9 @@ void gather(const Camera* cam) {
     const bool lin = linear_space();
     for (const Light* l : g_lights) {
         if (!light_live(l)) continue;
+        // Fully baked lights remain enabled components. Only mixed and realtime
+        // lighting need a live contribution once baking has completed.
+        if (l->baking.is_baked && l->baking.bake_type == LightBakingOutput::Baked) continue;
         if (l->type != Light::Directional && l->type != Light::Point && l->type != Light::Spot) continue;
         if (!(l->intensity > 0.0f) || (l->color.r <= 0.0f && l->color.g <= 0.0f && l->color.b <= 0.0f)) continue;
         if (l->type != Light::Directional && !(l->range > 0.0f)) continue;
@@ -1991,6 +2000,7 @@ namespace {
 
 struct LightData {
     u::PPtr game_object;
+    LightBakingOutput baking;
     bool enabled = true;
     int32_t type = Light::Point;
     u::Color color{1, 1, 1, 1};
@@ -2029,6 +2039,11 @@ const ser::Field kLightFields[] = {
     FLD(LightData, "m_BounceIntensity", F32, bounce_intensity),
     FLD(LightData, "m_ColorTemperature", F32, color_temperature),
     FLD(LightData, "m_UseColorTemperature", Bool, use_color_temperature),
+    FLD(LightData, "m_BakingOutput.probeOcclusionLightIndex", I32, baking.probe_index),
+    FLD(LightData, "m_BakingOutput.occlusionMaskChannel", I32, baking.mask_channel),
+    FLD(LightData, "m_BakingOutput.lightmapBakeMode.lightmapBakeType", I32, baking.bake_type),
+    FLD(LightData, "m_BakingOutput.lightmapBakeMode.mixedLightingMode", I32, baking.mixed_mode),
+    FLD(LightData, "m_BakingOutput.isBaked", Bool, baking.is_baked),
 };
 TABLE(kLightTable, "Light", kLightFields);
 
@@ -2038,6 +2053,7 @@ Object* load_light(ser::ObjectHandle h) {
     auto* l = new Light();
     l->managed_class = assets::engine_class(int32_t(ClassID::Light));
     l->enabled = d.enabled;
+    l->baking = d.baking;
     l->type = d.type;
     l->color = {d.color.r, d.color.g, d.color.b, d.color.a};
     l->intensity = d.intensity;
@@ -2072,7 +2088,7 @@ struct RenderSettingsData {
     float ambient_intensity = 1.0f;
     int32_t ambient_mode = 0;
     float probe[27] = {};
-    u::PPtr spot_cookie;
+    u::PPtr skybox, spot_cookie;
 };
 
 #define PROBE(i, name) FLD(RenderSettingsData, "m_AmbientProbe." name, F32, probe[i])
@@ -2088,6 +2104,7 @@ const ser::Field kRenderSettingsFields[] = {
     COLOR(RenderSettingsData, "m_AmbientGroundColor", ground),
     FLD(RenderSettingsData, "m_AmbientIntensity", F32, ambient_intensity),
     FLD(RenderSettingsData, "m_AmbientMode", I32, ambient_mode),
+    PPTR(RenderSettingsData, "m_SkyboxMaterial", skybox),
     PPTR(RenderSettingsData, "m_SpotCookie", spot_cookie),
     PROBE(0, "sh[ 0]"), PROBE(1, "sh[ 1]"), PROBE(2, "sh[ 2]"), PROBE(3, "sh[ 3]"), PROBE(4, "sh[ 4]"),
     PROBE(5, "sh[ 5]"), PROBE(6, "sh[ 6]"), PROBE(7, "sh[ 7]"), PROBE(8, "sh[ 8]"), PROBE(9, "sh[ 9]"),
@@ -2118,6 +2135,10 @@ Object* load_render_settings(ser::ObjectHandle h) {
     rs->ambient_mode = d.ambient_mode;
     std::memcpy(rs->ambient_probe, d.probe, sizeof d.probe);
     assets::adopt(h, rs);
+#ifndef __vita__
+    if (!d.skybox.null())
+        if (auto* m = fast_object_cast<Material>(assets::load(h.file, d.skybox))) rs->skybox_id = m->instance_id;
+#endif
     if (!d.spot_cookie.null()) {
         const ser::ObjectHandle sh = assets::db().resolve(h.file, d.spot_cookie);
         if (Object* c = assets::load(h.file, d.spot_cookie)) {
@@ -2146,6 +2167,7 @@ Component* clone_light(const Component* src_c) {
     auto* l = new Light();
     l->managed_class = assets::engine_class(int32_t(ClassID::Light));
     l->enabled = src->enabled;
+    l->baking = src->baking;
     l->type = src->type;
     l->color = src->color;
     l->intensity = src->intensity;

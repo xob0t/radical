@@ -41,6 +41,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
 #include "render/visibility.h"
 #include "animation/data.h"
 #include "animation/objects.h"
+#include "animation/legacy.h"
 #include "animation/timeline.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -5182,6 +5183,85 @@ int main() {
             retire_object(bt_c1);
             flush_graveyard();
         }
+    }
+
+    // Legacy Animation uses the same sampler and message dispatcher, without an AnimatorController.
+    {
+        auto* owner = make_go("parent", nullptr);
+        auto* child = make_go("child", owner->transform());
+        auto* legacy = new Animation();
+        owner->add_component(legacy);
+        auto d = std::make_shared<anim::ClipData>();
+        anim::Binding b;
+        b.type_id = 4;
+        b.attribute = anim::kTransformPosition;
+        b.path = h("child");
+        b.curves = 3;
+        d->bindings.push_back(b);
+        add_streamed_curve(*d, {{0, 0}, {0.75f, 6}}, true);
+        add_streamed_curve(*d, {{0, 0}}, true);
+        add_streamed_curve(*d, {{0, 0}}, true);
+        for (const auto& key : {std::pair{0.5f, "middle"}, std::pair{0.75f, "end"}}) {
+            anim::Event ev;
+            ev.time = key.first;
+            ev.function = key.second;
+            ev.message_options = 1;
+            d->events.push_back(ev);
+        }
+        auto* clip = make_clip("slide", 0.75f, false, d);
+        clip->legacy = true;
+        legacy->add_clip(clip);
+        legacy->add_clip(clip);
+        legacy->default_clip_id = clip->instance_id;
+        auto* s = legacy->state("slide");
+        expect(s && s == legacy->default_state() && legacy->states.size() == 1 && !legacy->state("missing"),
+               "legacy default and listed clip share a state");
+        g_log_target = owner;
+        g_event_log.clear();
+        const float dt = 1.0f / 480;
+        for (int i = 0; i < 240; ++i) anim::update_legacy(dt);
+        expect(s->enabled && g_event_log.empty(), "legacy autoplay samples entry before advancing");
+        anim::update_legacy(dt);
+        expect(g_event_log == std::vector<std::string>{"middle"} && near(child->transform()->local_position.x, 4),
+               "legacy slow scaled clock reaches midpoint exactly and samples child");
+        auto* clone = fast_object_cast<Animation>(player::instantiate(legacy));
+        expect(clone && clone->default_state() != s && !clone->default_state()->enabled,
+               "legacy Instantiate returns an independent component and state");
+        if (clone) {
+            auto* cloned_go = clone->game_object;
+            clone->play(clone->default_state(), 0);
+            clone->evaluate(0);
+            expect(near(cloned_go->transform()->children[0]->local_position.x, 0) &&
+                       near(child->transform()->local_position.x, 4), "legacy clone resolves its own child paths");
+            player::destroy_immediate(cloned_go);
+        }
+        legacy->evaluate(0.5f);
+        legacy->evaluate(0.5f);
+        expect(!s->enabled && g_event_log == std::vector<std::string>{"middle", "end"},
+               "legacy Once overshoot dispatches the endpoint exactly once");
+        s->wrap_mode = 4;
+        legacy->play(s, 0);
+        legacy->evaluate(0);
+        g_event_log.clear();
+        legacy->evaluate(1.125f);
+        expect(g_event_log == std::vector<std::string>{"middle", "end", "middle"} &&
+                   near(child->transform()->local_position.x, 3), "legacy PingPong reverses at the end key");
+        s->wrap_mode = 2;
+        s->speed = -1;
+        s->time = 0.25;
+        g_event_log.clear();
+        legacy->evaluate(0.625f);
+        expect(g_event_log == std::vector<std::string>{"end", "middle"}, "legacy reverse loop events in order");
+        g_log_target = nullptr;
+        g_event_log.clear();
+        retire_object(clip);
+        legacy->evaluate(0.1f);
+        expect(!s->enabled && !legacy->state("slide"), "retired legacy clip detaches safely");
+        player::destroy_immediate(owner);
+        expect(icalls::registered_for_test("UnityEngine.Animation::GetState(System.String)") &&
+                   icalls::registered_for_test("UnityEngine.Animation::Play(System.String,UnityEngine.PlayMode)") &&
+                   icalls::registered_for_test("UnityEngine.AnimationState::set_normalizedSpeed(System.Single)"),
+               "legacy direct managed bindings registered");
     }
 
     delete move;

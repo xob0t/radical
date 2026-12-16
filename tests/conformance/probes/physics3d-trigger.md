@@ -1,0 +1,1 @@
+Fixed-step trigger messages to a disabled listener, a child collider and its Rigidbody. Includes static pairs, separation, disable and re-enable, and two triggers. The sphere case changes the signed, nonuniform scale of a child SphereCollider to enter and leave a box trigger. Requires RADICAL_PHYSICS3D.

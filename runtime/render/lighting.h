@@ -25,8 +25,20 @@
 namespace radical::render {
 
 class Texture;
+class Material;
 class Renderer;
 class SpriteRenderer;
+
+// Also the managed LightBakingOutput layout in Unity 2020 and Unity 6.
+struct LightBakingOutput {
+    enum BakeType : int32_t { Mixed = 1, Baked = 2, Realtime = 4 };
+    int32_t probe_index = -1;
+    int32_t mask_channel = -1;
+    int32_t bake_type = Realtime;
+    int32_t mixed_mode = 2;
+    bool is_baked = false;
+};
+static_assert(sizeof(LightBakingOutput) == 20);
 
 class Light final : public Behaviour {
 public:
@@ -44,6 +56,7 @@ public:
     float bounce_intensity = 1.0f;
     float color_temperature = 6570.0f;
     bool use_color_temperature = false;
+    LightBakingOutput baking;
     int32_t render_mode = Auto;
     uint32_t culling_mask = 0xffffffffu;
     uint32_t rendering_layer_mask = 1;
@@ -56,7 +69,7 @@ public:
     Texture* cookie() const;
 };
 
-// A scene's RenderSettings (class 104): its ambient, fog and spot cookie. The active scene's is the one drawn with.
+// A scene's RenderSettings (class 104). The active scene's is the one drawn with.
 class RenderSettings final : public Object {
 public:
     RenderSettings();
@@ -74,6 +87,8 @@ public:
     float fog_density = 0.01f;
     float fog_start = 0.0f;
     float fog_end = 300.0f;
+    int32_t skybox_id = 0;
+    Material* skybox() const;
     int32_t spot_cookie_id = 0;
     int32_t default_spot_cookie_id = 0;  // Unity's built-in "Soft" spot cookie (analytic cone matches it)
     void changed();  // after a script changes the ambient

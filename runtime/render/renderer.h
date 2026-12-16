@@ -464,7 +464,8 @@ void set_reserved_stencil_bits(uint8_t bits);
 // What a pass's pipeline state becomes under the override and the reserved bits (prepare_pass applies it).
 void apply_engine_stencil(gfx::PipelineState& st, const StencilOverride* override, uint8_t reserved);
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
-                      const PropertySheet* override_props, const std::vector<std::string>* extra_keywords = nullptr);
+                      const PropertySheet* override_props, const std::vector<std::string>* extra_keywords = nullptr,
+                      const gfx::VertexStream* skinned = nullptr);
 
 // Sets GL view/proj/world matrices directly (used by Screen Space Overlay canvases).
 void set_render_matrices(const Matrix4& view, const Matrix4& proj, const Matrix4& world);

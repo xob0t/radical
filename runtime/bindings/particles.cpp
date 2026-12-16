@@ -1,5 +1,5 @@
-// UnityEngine.ParticleSystemModule icalls: thin adapters over runtime/particles. Names and signatures are Unity
-// 6000.3's (UnityEngine.ParticleSystemModule.dll).
+// UnityEngine.ParticleSystemModule icalls: thin adapters over runtime/particles for Unity 6000.3 and
+// Unity 2020 (playback and main module settings).
 //
 // Marshalling, as Unity 6's bindings do it:
 // - the ParticleSystem comes in as IntPtr (m_CachedPtr); module structs (MainModule, EmissionModule, ...) come in by
@@ -342,6 +342,51 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
     particles::sync_nonempty(ps);
 }
 
+// Unity 2020 passes the managed ParticleSystem as the implicit receiver. Forward its cached pointer
+// so reads, writes and child traversal follow the same rules as the injected calls.
+#define PS_DIRECT_GET(prop, type, handler)                                                                         \
+    RADICAL_ICALL("UnityEngine.ParticleSystem::get_" #prop "()", type, handler##_direct, (Il2CppObject* self)) {   \
+        return handler(managed::cached_ptr(self));                                                                 \
+    }
+
+PS_DIRECT_GET(isPlaying, bool, ps_is_playing)
+PS_DIRECT_GET(isEmitting, bool, ps_is_emitting)
+PS_DIRECT_GET(isStopped, bool, ps_is_stopped)
+PS_DIRECT_GET(isPaused, bool, ps_is_paused)
+PS_DIRECT_GET(particleCount, int32_t, ps_particle_count)
+PS_DIRECT_GET(time, float, ps_get_time)
+#undef PS_DIRECT_GET
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::set_time(System.Single)", void, ps_set_time_direct,
+              (Il2CppObject* self, float t)) {
+    ps_set_time(managed::cached_ptr(self), t);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::Play(System.Boolean)", void, ps_play_direct,
+              (Il2CppObject* self, bool with_children)) {
+    ps_play(managed::cached_ptr(self), with_children);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::Stop(System.Boolean,UnityEngine.ParticleSystemStopBehavior)", void,
+              ps_stop_direct, (Il2CppObject* self, bool with_children, int32_t behavior)) {
+    ps_stop(managed::cached_ptr(self), with_children, behavior);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::Pause(System.Boolean)", void, ps_pause_direct,
+              (Il2CppObject* self, bool with_children)) {
+    ps_pause(managed::cached_ptr(self), with_children);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::Clear(System.Boolean)", void, ps_clear_direct,
+              (Il2CppObject* self, bool with_children)) {
+    ps_clear(managed::cached_ptr(self), with_children);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive(System.Boolean)", bool, ps_is_alive_direct,
+              (Il2CppObject* self, bool with_children)) {
+    return ps_is_alive(managed::cached_ptr(self), with_children);
+}
+
 // --- MainModule -----------------------------------------------------------------------------------------------------
 
 #define PS_MAIN_GET(prop, type, expr, def)                                                                        \
@@ -400,6 +445,28 @@ PS_MAIN_SET(stopAction, "UnityEngine.ParticleSystemStopAction", int32_t, v.stop_
 
 #undef PS_MAIN_GET
 #undef PS_MAIN_SET
+
+// Unity 2020's static injected accessors take an explicit ref MainModule. Its single managed
+// ParticleSystem field has the same layout as the implicit module receiver above.
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_playOnAwake_Injected(UnityEngine.ParticleSystem/MainModule&)",
+              bool, main_get_play_on_awake_injected, (ModuleRef* m)) {
+    return main_get_playOnAwake(m);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_playOnAwake_Injected(UnityEngine.ParticleSystem/MainModule&,System.Boolean)",
+              void, main_set_play_on_awake_injected, (ModuleRef* m, bool value)) {
+    main_set_playOnAwake(m, value);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_simulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&)",
+              int32_t, main_get_simulation_space_injected, (ModuleRef* m)) {
+    return main_get_simulationSpace(m);
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_simulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystemSimulationSpace)",
+              void, main_set_simulation_space_injected, (ModuleRef* m, int32_t value)) {
+    main_set_simulationSpace(m, value);
+}
 
 #define PS_MAIN_CURVE(prop, field)                                                                                  \
     RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_" #prop                                              \
