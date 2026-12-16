@@ -171,6 +171,12 @@ RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(Sys
 
 // --- Object ------------------------------------------------------------------------------
 
+// Unity 2020 RaycastHit.collider resolves the instance ID directly to a managed wrapper.
+RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID(System.Int32)", Il2CppObject*,
+              object_find_from_instance_id_direct, (int32_t id)) {
+    return id ? managed::wrapper_of(find_object(id)) : nullptr;
+}
+
 // Object.FindObjectFromInstanceID: how RaycastHit2D.collider, Collision2D.collider and ContactPoint2D turn the
 // EntityIds native code wrote into objects (6000.3 passes the EntityId by reference). Null for destroyed objects.
 RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID_Injected(UnityEngine.EntityId&)", intptr_t,
@@ -688,6 +694,38 @@ RADICAL_ICALL("UnityEngine.GameObject::get_tag()", Il2CppString*, game_object_ta
     return il2cpp::il2cpp_string_new((go ? go->tag() : tag_from_id(0)).c_str());
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::set_tag(System.String)", void, game_object_set_tag_direct,
+              (Il2CppObject* self, Il2CppString* tag)) {
+    auto span = name_span(tag);
+    game_object_set_tag(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CompareTag(System.String)", bool, game_object_compare_tag_direct,
+              (Il2CppObject* self, Il2CppString* tag)) {
+    auto span = name_span(tag);
+    return game_object_compare_tag(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::get_layer()", int32_t, game_object_get_layer_direct, (Il2CppObject* self)) {
+    return game_object_get_layer(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_layer(System.Int32)", void, game_object_set_layer_direct,
+              (Il2CppObject* self, int32_t layer)) {
+    game_object_set_layer(managed::cached_ptr(self), layer);
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer(System.String)", int32_t, layer_mask_name_to_layer_direct,
+              (Il2CppString* name)) {
+    auto span = name_span(name);
+    return layer_mask_name_to_layer(&span);
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::LayerToName(System.Int32)", Il2CppString*, layer_mask_layer_to_name_direct,
+              (int32_t layer)) {
+    return il2cpp::il2cpp_string_new(assets::layer_to_name(assets::settings(), layer).c_str());
+}
+
 RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject(UnityEngine.GameObject,System.String)", void,
               game_object_create_direct, (Il2CppObject* self, Il2CppString* name)) {
     // The constructor supplies the unbound wrapper. A null name requests the default, an empty one does not.
@@ -742,6 +780,12 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponentInChildren(System.Type,System
         player::get_component_in_children(game_object_of(managed::cached_ptr(self)), class_of(type), inactive));
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)", Il2CppObject*,
+              game_object_component_in_parent_direct, (Il2CppObject* self, Il2CppReflectionType* type, bool inactive)) {
+    return managed::wrapper_of(
+        player::get_component_in_parent(game_object_of(managed::cached_ptr(self)), class_of(type), inactive));
+}
+
 RADICAL_ICALL("UnityEngine.Component::GetComponentFastPath(System.Type,System.IntPtr)", void,
               component_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
     get_component_fast_path(managed::cached_ptr(self), type, end);
@@ -767,6 +811,41 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponentsInternal(System.Type,System.
               (Il2CppObject* self, Il2CppReflectionType* type, bool typed, bool recursive, bool inactive,
                bool reverse, Il2CppObject* result)) {
     return game_object_get_components_internal(managed::cached_ptr(self), type, typed, recursive, inactive, reverse, result);
+}
+
+// game_object_of accepts both receiver types. Only the receiver has to be unwrapped.
+RADICAL_ICALL("UnityEngine.GameObject::SendMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_send_message_direct, (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    player::send_message(game_object_of(managed::cached_ptr(self)), managed::to_utf8(name), value, options);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::SendMessageUpwards(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_send_message_upwards_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    message_walk(game_object_of(managed::cached_ptr(self)), managed::to_utf8(name), value, options, true);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::BroadcastMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_broadcast_message_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    message_walk(game_object_of(managed::cached_ptr(self)), managed::to_utf8(name), value, options, false);
+}
+
+RADICAL_ICALL("UnityEngine.Component::SendMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_send_message_direct, (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    game_object_send_message_direct(self, name, value, options);
+}
+
+RADICAL_ICALL("UnityEngine.Component::SendMessageUpwards(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_send_message_upwards_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    game_object_send_message_upwards_direct(self, name, value, options);
+}
+
+RADICAL_ICALL("UnityEngine.Component::BroadcastMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_broadcast_message_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    game_object_broadcast_message_direct(self, name, value, options);
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_enabled()", bool, behaviour_enabled_direct, (Il2CppObject* self)) {
@@ -914,6 +993,34 @@ RADICAL_ICALL("UnityEngine.MonoBehaviour::IsInvoking_Injected(System.IntPtr,Unit
 RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_IsInvokingAll_Injected(System.IntPtr)", bool,
               mono_behaviour_is_invoking_all, (intptr_t self)) {
     return player::is_invoking(object_cast<MonoBehaviour>(self));
+}
+
+// Unity 2020 passes the script wrapper explicitly to these static calls.
+RADICAL_ICALL("UnityEngine.MonoBehaviour::InvokeDelayed(UnityEngine.MonoBehaviour,System.String,System.Single,System.Single)",
+              void, mono_behaviour_invoke_delayed_direct,
+              (Il2CppObject* self, Il2CppString* method_name, float time, float repeat_rate)) {
+    player::invoke_delayed(object_cast<MonoBehaviour>(managed::cached_ptr(self)), managed::to_utf8(method_name),
+                           time, repeat_rate);
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::CancelInvoke(UnityEngine.MonoBehaviour,System.String)",
+              void, mono_behaviour_cancel_invoke_direct, (Il2CppObject* self, Il2CppString* method_name)) {
+    player::cancel_invoke(object_cast<MonoBehaviour>(managed::cached_ptr(self)), managed::to_utf8(method_name));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_CancelInvokeAll(UnityEngine.MonoBehaviour)",
+              void, mono_behaviour_cancel_invoke_all_direct, (Il2CppObject* self)) {
+    mono_behaviour_cancel_invoke_all(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::IsInvoking(UnityEngine.MonoBehaviour,System.String)",
+              bool, mono_behaviour_is_invoking_direct, (Il2CppObject* self, Il2CppString* method_name)) {
+    return player::is_invoking(object_cast<MonoBehaviour>(managed::cached_ptr(self)), managed::to_utf8(method_name));
+}
+
+RADICAL_ICALL("UnityEngine.MonoBehaviour::Internal_IsInvokingAll(UnityEngine.MonoBehaviour)",
+              bool, mono_behaviour_is_invoking_all_direct, (Il2CppObject* self)) {
+    return mono_behaviour_is_invoking_all(managed::cached_ptr(self));
 }
 
 // --- Transform -----------------------------------------------------------------------------
@@ -1259,6 +1366,94 @@ RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(System.Int
     }
 }
 
+// Rotate(axis, degrees, space) supplies a world axis and radians. RotateAround(point, axis, degrees)
+// has already moved the position in managed code before calling this same rotation step.
+static void transform_rotate_around_internal(intptr_t self, const Vector3* axis, float radians) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || !axis) return;
+    t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around, (intptr_t self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(self, axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_local, (intptr_t self, const Vector3* axis, float radians)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || !axis) return;
+    // The obsolete RotateAroundLocal uses parent-space axes, unlike Rotate(..., Space.Self).
+    Quaternion q = unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->local_rotation);
+    transform_set_local_rotation(self, &q);
+}
+
+// Unity 2020 instance calls pass the managed Transform as the implicit receiver.
+RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              transform_get_l2w_direct, (Il2CppObject* self, render::Matrix4* ret)) {
+    transform_get_l2w(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_worldToLocalMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              transform_get_w2l_direct, (Il2CppObject* self, render::Matrix4* ret)) {
+    transform_get_w2l(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_point_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_transform_point(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_point_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_inverse_transform_point(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformDirection_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_direction_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_transform_direction(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformDirection_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_direction_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_inverse_transform_direction(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformVector_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_vector_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_transform_vector(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformVector_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_vector_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_inverse_transform_vector(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, transform_set_pos_rot_direct, (Il2CppObject* self, const Vector3* p, const Quaternion* r)) {
+    transform_set_pos_rot(managed::cached_ptr(self), p, r);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_look_at_direct, (Il2CppObject* self, const Vector3* target, const Vector3* up)) {
+    transform_look_at(managed::cached_ptr(self), target, up);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_internal_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(managed::cached_ptr(self), axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around(managed::cached_ptr(self), axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_local_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around_local(managed::cached_ptr(self), axis, radians);
+}
+
 RADICAL_ICALL("UnityEngine.Transform::GetPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
               void, transform_get_pos_rot, (intptr_t self, Vector3* p, Quaternion* r)) {
     Transform* t = object_cast<Transform>(self);
@@ -1292,12 +1487,32 @@ RADICAL_ICALL("UnityEngine.Transform::get_hasChanged_Injected(System.IntPtr)", b
 RADICAL_ICALL("UnityEngine.Transform::set_hasChanged_Injected(System.IntPtr,System.Boolean)", void, transform_set_has_changed,
               (intptr_t self, bool v)) {}
 
+// Unity 2020's list-based Mesh setters pass the backing array and the used range separately.
+// Return the array itself, including spare capacity, without pinning or copying its contents.
+RADICAL_ICALL("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)", Il2CppArray*, extract_array_from_list,
+              (Il2CppObject* list)) {
+    if (!list) return nullptr;
+    auto* klass = il2cpp::il2cpp_object_get_class(list);
+    auto* field = il2cpp::il2cpp_class_get_field_from_name(klass, "_items");
+    if (!field || (il2cpp::il2cpp_field_get_flags(field) & kFieldStatic) ||
+        il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_field_get_type(field)) != IL2CPP_TYPE_SZARRAY ||
+        !il2cpp::il2cpp_class_get_field_from_name(klass, "_size")) return nullptr;
+    Il2CppArray* items = nullptr;
+    il2cpp::il2cpp_field_get_value(list, field, &items);
+    return items;
+}
+
 // --- RectTransform -------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_rect_Injected(System.IntPtr,UnityEngine.Rect&)", void,
               rect_transform_get_rect, (intptr_t self, Rect* ret)) {
     RectTransform* rt = object_cast<RectTransform>(self);
     *ret = rt ? rt->rect() : Rect{0, 0, 0, 0};
+}
+
+RADICAL_ICALL("UnityEngine.RectTransform::get_rect_Injected(UnityEngine.Rect&)", void,
+              rect_transform_get_rect_direct, (Il2CppObject* self, Rect* ret)) {
+    rect_transform_get_rect(managed::cached_ptr(self), ret);
 }
 
 RADICAL_ICALL("UnityEngine.RectTransform::get_anchorMin_Injected(System.IntPtr,UnityEngine.Vector2&)", void,
@@ -1792,11 +2007,15 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,Syste
     return evaluate_animation_curve(self, time);
 }
 
-RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
-              (Il2CppObject* self, float time)) {
+static intptr_t direct_curve_handle(Il2CppObject* self) {
     intptr_t ptr = 0;
     managed::instance_field(self, "m_Ptr", &ptr);
-    return evaluate_animation_curve(ptr, time);
+    return ptr;
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
+              (Il2CppObject* self, float time)) {
+    return anim_curve_evaluate(direct_curve_handle(self), time);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_length_Injected(System.IntPtr)", int32_t, anim_curve_get_length,
@@ -1815,6 +2034,16 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.IntPtr,System.
     if (!c) return;
     std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) *ret = c->keys[size_t(index)];
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::get_length()", int32_t, anim_curve_get_length_direct,
+              (Il2CppObject* self)) {
+    return anim_curve_get_length(direct_curve_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.Int32,UnityEngine.Keyframe&)", void,
+              anim_curve_get_key_direct, (Il2CppObject* self, int32_t index, NativeKeyframe* ret)) {
+    anim_curve_get_key(direct_curve_handle(self), index, ret);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Injected(System.IntPtr,System.Single,System.Single)", int32_t,
@@ -1865,6 +2094,23 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey_Injected(System.IntPtr,Syst
     if (!c) return;
     std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) c->keys.erase(c->keys.begin() + index);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::GetKeys()", Il2CppArray*, anim_curve_get_keys_direct,
+              (Il2CppObject* self)) {
+    // Unity 2020 returns a managed copy. Snapshot before allocating so a GC
+    // or finalizer never runs under the curve lock.
+    std::vector<NativeKeyframe> keys;
+    if (auto curve = acquire_animation_curve(direct_curve_handle(self))) {
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(curve->mutex);
+        keys = curve->keys;
+    }
+    auto* element = managed::find_class("UnityEngine", "Keyframe");
+    if (!element) return nullptr;
+    auto* result = il2cpp::il2cpp_array_new(element, keys.size());
+    if (result && !keys.empty())
+        std::memcpy(managed::array_data(result), keys.data(), keys.size() * sizeof(NativeKeyframe));
+    return result;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_keys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",

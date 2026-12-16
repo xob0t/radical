@@ -565,9 +565,11 @@ void SceneCull::cull_sprites() {
     }
 }
 
+CachedLayerList g_cache_skinned_meshes;
+
 void SceneCull::cull_meshes() {
     auto visit_mesh = [&](Component* comp) {
-        auto* mr = static_cast<MeshRenderer*>(comp);
+        auto* mr = static_cast<Renderer*>(comp);
         if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
 #ifndef __vita__
         if (mr->shadow_casting_mode == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic)
@@ -575,12 +577,18 @@ void SceneCull::cull_meshes() {
 #endif
         GameObject* go = mr->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
+        auto* rigid = fast_object_cast<MeshRenderer>(mr);
         Transform* t = mr->render_transform();
-        if (!t && !mr->batch_count) return;
+        if (!t && !(rigid && rigid->batch_count)) return;
         const uint32_t tslot = t ? tcache.resolve_idx(t) : TransformWorldCache::kInvalid;
         const Matrix4& world = tcache.mesh_world_at(tslot);
         Vector3 lc, le, wc, we;
-        if (!mr->mesh_bounds(lc, le)) return;
+        if (rigid) {
+            if (!rigid->mesh_bounds(lc, le)) return;
+        } else {
+            if (!static_cast<SkinnedMeshRenderer*>(mr)->active_mesh()) return;
+            mr->compute_local_bounds(lc, le);
+        }
         transform_aabb(world, lc, le, wc, we);
         if ((le.x > 0.0f || le.y > 0.0f || le.z > 0.0f) && !frustum.intersects_aabb(wc, we)) return;
         Material* mat = mr->active_material_0();
@@ -593,6 +601,7 @@ void SceneCull::cull_meshes() {
         for (Renderer* r : active_buf) visit_mesh(r);
     } else {
         g_cache_meshes.for_each_in_mask(mask, visit_mesh);
+        g_cache_skinned_meshes.for_each_in_mask(mask, visit_mesh);
     }
 }
 
@@ -866,6 +875,9 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             return;
     } else {
         g_cache_meshes.refresh(ClassID::MeshRenderer);
+#ifndef __vita__
+        g_cache_skinned_meshes.refresh(ClassID::SkinnedMeshRenderer);
+#endif
         const auto canvases_snap = g_cache_canvases.get();
         have_canvases = !canvases_snap->empty();
         const auto tilemaps_snap = g_cache_tilemaps.get();
@@ -873,7 +885,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         g_cache_shapes.refresh(ClassID::SpriteShapeRenderer);
         g_cache_lines.refresh(ClassID::LineRenderer);
         g_cache_trails.refresh(ClassID::TrailRenderer);
-        if (g_active_sprites.empty() && g_cache_meshes.empty() && !have_canvases && nonempty_particles.empty() &&
+        if (g_active_sprites.empty() && g_cache_meshes.empty() && g_cache_skinned_meshes.empty() &&
+            !have_canvases && nonempty_particles.empty() &&
             !have_tilemaps && g_cache_shapes.empty() && g_cache_lines.empty() && g_cache_trails.empty())
             return;
     }

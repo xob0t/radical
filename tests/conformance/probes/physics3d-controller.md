@@ -1,0 +1,1 @@
+CharacterController scene queries before and immediately after Move, including the capsule surface, layer selection, collider identity, initial overlaps, disable and destruction. Requires RADICAL_PHYSICS3D.

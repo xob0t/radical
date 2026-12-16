@@ -454,6 +454,7 @@ uint8_t activity_observer_bit(const Component* c) {
     switch (c->class_id) {
         case ClassID::SpriteRenderer: return GameObject::kObserverSpriteRenderer;
         case ClassID::MeshRenderer:
+        case ClassID::SkinnedMeshRenderer:
         case ClassID::SpriteShapeRenderer:
         case ClassID::LineRenderer:
         case ClassID::TrailRenderer:
@@ -612,6 +613,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::AudioClip: return "AudioClip";
         case ClassID::AnimatorController: return "AnimatorController";
         case ClassID::Animator: return "Animator";
+        case ClassID::Animation: return "Animation";
         case ClassID::MonoBehaviour: return "MonoBehaviour";
         case ClassID::MonoScript: return "MonoScript";
         case ClassID::AnimatorOverrideController: return "AnimatorOverrideController";
@@ -624,6 +626,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::Font: return "Font";
         case ClassID::Material: return "Material";
         case ClassID::MeshRenderer: return "MeshRenderer";
+        case ClassID::SkinnedMeshRenderer: return "SkinnedMeshRenderer";
         case ClassID::Renderer: return "Renderer";
         case ClassID::Texture: return "Texture";
         case ClassID::Texture2D: return "Texture2D";
@@ -643,6 +646,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::LineRenderer: return "LineRenderer";
         case ClassID::TrailRenderer: return "TrailRenderer";
         case ClassID::Tilemap: return "Tilemap";
+        case ClassID::Rigidbody: return "Rigidbody";
         case ClassID::Rigidbody2D: return "Rigidbody2D";
         case ClassID::CircleCollider2D: return "CircleCollider2D";
         case ClassID::PolygonCollider2D: return "PolygonCollider2D";
@@ -657,6 +661,10 @@ const char* class_id_name(ClassID id) {
         case ClassID::RenderSettings: return "RenderSettings";
         case ClassID::LightmapSettings: return "LightmapSettings";
         case ClassID::BoxCollider: return "BoxCollider";
+        case ClassID::SphereCollider: return "SphereCollider";
+        case ClassID::CapsuleCollider: return "CapsuleCollider";
+        case ClassID::CharacterController: return "CharacterController";
+        case ClassID::NavMeshAgent: return "NavMeshAgent";
         case ClassID::ParticleSystem: return "ParticleSystem";
         case ClassID::ParticleSystemRenderer: return "ParticleSystemRenderer";
         case ClassID::Placeholder: return "Placeholder";
@@ -992,22 +1000,29 @@ bool Object::is_component() const {
         case ClassID::MonoBehaviour:
         case ClassID::AudioListener:
         case ClassID::AudioSource:
+        case ClassID::Animation:
         case ClassID::Animator:
         case ClassID::RectTransform:
         case ClassID::PlayableDirector:
         case ClassID::Renderer:
         case ClassID::MeshRenderer:
+        case ClassID::SkinnedMeshRenderer:
         case ClassID::MeshFilter:
         case ClassID::SpriteRenderer:
         case ClassID::CanvasRenderer:
         case ClassID::Canvas:
         case ClassID::CanvasGroup:
         case ClassID::SpriteMask:
+        case ClassID::Rigidbody:
         case ClassID::Rigidbody2D:
         case ClassID::CircleCollider2D:
         case ClassID::PolygonCollider2D:
         case ClassID::BoxCollider2D:
         case ClassID::BoxCollider:
+        case ClassID::SphereCollider:
+        case ClassID::CapsuleCollider:
+        case ClassID::CharacterController:
+        case ClassID::NavMeshAgent:
         case ClassID::CompositeCollider2D:
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
@@ -1440,7 +1455,13 @@ Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : n
 
 void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
 
+void Animator::clear_behaviour_instances() {
+    for (const auto& entry : behaviour_instances) retire_object(find_object(entry.second));
+    behaviour_instances.clear();
+}
+
 void Animator::on_retire() {
+    clear_behaviour_instances();
     bind_cache.reset();
     const bool had_go = game_object != nullptr;
     Component::on_retire();
@@ -1448,6 +1469,7 @@ void Animator::on_retire() {
 }
 
 Animator::~Animator() {
+    clear_behaviour_instances();
     bind_cache.reset();
     destroying = true;
     destroyed = true;

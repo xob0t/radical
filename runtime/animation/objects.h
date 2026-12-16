@@ -30,6 +30,7 @@ public:
     float length = 0.0f;
     float sample_rate = 60.0f;
     bool legacy = false;
+    int32_t wrap_mode = 0;
     bool loop_time = false;
     // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
     std::shared_ptr<const anim::ClipData> data;
@@ -153,6 +154,10 @@ public:
     ~Animator() override;
     void on_retire() override;
     RuntimeAnimatorController* controller = nullptr;
+    // Controller template ID to per-Animator ScriptableObject ID. A rebind can drop the playing state
+    // without disconnecting scripts that already hold a behaviour.
+    std::vector<std::pair<int32_t, int32_t>> behaviour_instances;
+    void clear_behaviour_instances();
     // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
     // reads as null instead of dangling.
     int32_t avatar_id = 0;

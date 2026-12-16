@@ -350,6 +350,19 @@ std::vector<uint8_t> make_graphics_settings(const int32_t hdr_mode[3], const boo
 }
 
 void run_unit_tests() {
+    {
+        Settings s;
+        expect(!s.select_quality(1, 2, 7) && s.vsync_count == 1, "missing quality profiles keep defaults");
+        s.quality_levels = {{"Low", 0, 1}, {"High", 1, 10}};
+        expect(s.select_quality(2, 0, 1) && s.quality_level == 1 && s.quality_name == "High" &&
+                   s.vsync_count == 1 && s.pixel_light_count == 10, "quality index clamps high");
+        expect(s.select_quality(1, 2, 17) && s.vsync_count == 2 && s.pixel_light_count == 17,
+               "reselecting the current level keeps script overrides");
+        expect(s.select_quality(-1, 2, 17) && s.quality_level == 0 && s.vsync_count == 0 && s.pixel_light_count == 1,
+               "quality index clamps low");
+        expect(s.select_quality(1, 0, 1) && s.vsync_count == 2 && s.pixel_light_count == 17,
+               "switching back restores overrides for that profile");
+    }
     const std::vector<uint8_t> schema_bytes = build_schema();
 
     // 0. Several schema folders (a port's own, then the shared one): each version is looked up exactly in every

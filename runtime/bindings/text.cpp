@@ -178,6 +178,16 @@ RADICAL_ICALL("UnityEngine.Font::set_material_Injected(System.IntPtr,System.IntP
     if (auto* f = object_cast<Font>(self)) f->set_material(object_cast<render::Material>(mat));
 }
 
+RADICAL_ICALL("UnityEngine.Font::get_material()", Il2CppObject*, font_get_material_direct, (Il2CppObject* self)) {
+    auto* f = object_cast<Font>(managed::cached_ptr(self));
+    return managed::wrapper_of(f ? f->material() : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Font::set_material(UnityEngine.Material)", void, font_set_material_direct,
+              (Il2CppObject* self, Il2CppObject* mat)) {
+    font_set_material(managed::cached_ptr(self), managed::cached_ptr(mat));
+}
+
 RADICAL_ICALL("UnityEngine.Font::get_fontNames_Injected(System.IntPtr)", Il2CppArray*, font_get_font_names,
               (intptr_t self)) {
     auto* f = object_cast<Font>(self);

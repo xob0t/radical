@@ -1,7 +1,4 @@
-// BoxCollider (3D) as data: Radical has no 3D physics, but 2D games keep 3D box colliders as shapes their scripts
-// read (a Post Processing volume's extent, a trigger region). Loaded from scenes and prefabs (enabled, isTrigger,
-// center, size), made by AddComponent, and answered by the Collider / BoxCollider icalls that need no simulation:
-// enabled, isTrigger, center, size, bounds and ClosestPoint. Raycasts and contacts aren't modelled.
+// BoxCollider works as data even without the optional 3D scene (volume extents, trigger regions).
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -12,6 +9,9 @@
 #include "player/active.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
+#ifdef RADICAL_PHYSICS3D
+#include "scripting/managed.h"
+#endif
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
@@ -111,8 +111,9 @@ BoxCollider* box(intptr_t self) { return object_cast<BoxCollider>(self); }
 
 }  // namespace
 
-// --- Collider (any 3D collider; BoxCollider is the one modelled) ------------------------------------------------
+// --- Collider (Unity 6 native-pointer bindings) ------------------------------------------------------------------
 
+#ifndef RADICAL_PHYSICS3D  // The scene bindings handle all three collider types.
 RADICAL_ICALL("UnityEngine.Collider::get_enabled_Injected(System.IntPtr)", bool, collider_get_enabled, (intptr_t self)) {
     BoxCollider* c = box(self);
     return c && c->enabled;
@@ -122,6 +123,7 @@ RADICAL_ICALL("UnityEngine.Collider::set_enabled_Injected(System.IntPtr,System.B
               (intptr_t self, bool value)) {
     if (BoxCollider* c = box(self)) player::set_behaviour_enabled(c, value);
 }
+#endif
 
 RADICAL_ICALL("UnityEngine.Collider::get_isTrigger_Injected(System.IntPtr)", bool, collider_get_is_trigger,
               (intptr_t self)) {
@@ -171,5 +173,25 @@ RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(System.IntPtr,UnityEng
               (intptr_t self, const Vector3* value)) {
     if (BoxCollider* c = box(self); c && value) c->size = *value;
 }
+
+#ifdef RADICAL_PHYSICS3D
+// Unity 2020 passes the managed wrapper, including for injected vector accessors.
+RADICAL_ICALL("UnityEngine.BoxCollider::get_center_Injected(UnityEngine.Vector3&)", void, box_get_center_direct,
+              (Il2CppObject* self, Vector3* ret)) {
+    box_collider_get_center(managed::cached_ptr(self), ret);
+}
+RADICAL_ICALL("UnityEngine.BoxCollider::set_center_Injected(UnityEngine.Vector3&)", void, box_set_center_direct,
+              (Il2CppObject* self, const Vector3* value)) {
+    box_collider_set_center(managed::cached_ptr(self), value);
+}
+RADICAL_ICALL("UnityEngine.BoxCollider::get_size_Injected(UnityEngine.Vector3&)", void, box_get_size_direct,
+              (Il2CppObject* self, Vector3* ret)) {
+    box_collider_get_size(managed::cached_ptr(self), ret);
+}
+RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(UnityEngine.Vector3&)", void, box_set_size_direct,
+              (Il2CppObject* self, const Vector3* value)) {
+    box_collider_set_size(managed::cached_ptr(self), value);
+}
+#endif
 
 }  // namespace radical

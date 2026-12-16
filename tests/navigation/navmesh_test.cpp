@@ -1,0 +1,220 @@
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+
+#include "navigation/surface.h"
+#include "player/player.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+
+using namespace radical;
+using namespace radical::navigation;
+
+namespace {
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "%s:%d: %s failed\n", __FILE__, __LINE__, #expr); std::exit(1); \
+} } while (false)
+
+using Blob = std::vector<uint8_t>;
+
+// One clockwise quad, with a clipped left edge on tile zero. Portals use Detour side numbers.
+Blob tile(int x, int z, unsigned portals, int area = 0, float height = 0) {
+    Blob b;
+    auto u16 = [&](uint16_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); };
+    auto u32 = [&](uint32_t v) { u16(uint16_t(v)); u16(uint16_t(v >> 16)); };
+    auto f32 = [&](float v) { uint32_t bits; std::memcpy(&bits, &v, 4); u32(bits); };
+    auto point = [&](float a, float c) { f32(a); f32(height); f32(c); };
+    const float left = x == 0 ? 1 : 2*x, right = 2*x + 2, bottom = 2*z, top = bottom + 2;
+    for (int v : {0x444e4156, 16, x, z, 0, 1, 4, 1, 0, 2, 1}) u32(v);
+    point(left, bottom); point(right, top); f32(10);
+    point(left, bottom); point(left, top); point(right, top); point(right, bottom);
+    for (int v : {0, 1, 2, 3, 0, 0}) u16(v);
+    for (int side : {4, 2, 0, 6}) u16(portals & (1u << side) ? 0x8000 | side : 0);
+    u16(0); u16(0);
+    u32(1u << area); u16(4 | area << 8); u16(0);
+    u32(0); u32(0); u16(0); u16(2);
+    for (int v : {0, 1, 2, 5, 0, 2, 3, 20}) u16(v);
+    for (int v : {0, 0, 0, 20, 0, 20}) u16(v);
+    u32(0);
+    return b;
+}
+
+Bake floor_bake() {
+    Bake b;
+    b.height = 2;
+    b.radius = 0.3f;
+    b.climb = 0.4f;
+    b.cell_size = 0.25f;
+    b.tile_size = 8;
+    b.tiles = {tile(0, 0, 1), tile(1, 0, 16 | 4, 31), tile(1, 1, 64), tile(3, 1, 0)};
+    return b;
+}
+
+void malformed() {
+    auto b = floor_bake();
+    CHECK(decode(b));
+    // Bad magic/version, unknown layer, counts, non-finite vertices, indices, neighbours,
+    // area encoding, detail bases/counts, truncated indices and invalid BV leaves/escapes.
+    for (auto [offset, byte] : {std::pair<int, int>{0, 0}, {4, 7}, {16, 1}, {23, 255}, {28, 0},
+                                {75, 127}, {120, 4}, {122, 0}, {132, 1}, {132, 2}, {136, 2}, {136, 7}, {144, 2}, {148, 7},
+                                {152, 1}, {156, 1}, {161, 1}, {163, 1}, {164, 4}, {192, 1}, {195, 128}}) {
+        auto bad = b;
+        bad.tiles[0][offset] = uint8_t(byte);
+        CHECK(!decode(bad));
+    }
+    auto bad = b;
+    bad.tiles[0][170] = bad.tiles[0][178] = 0;
+    CHECK(!decode(bad));  // no boundary for closestPointOnPoly
+    bad = b;
+    bad.tiles[0].pop_back();
+    CHECK(!decode(bad));
+    bad.tiles[0].resize(10);
+    CHECK(!decode(bad));
+    bad = b;
+    bad.tiles.push_back(b.tiles.front());
+    CHECK(!decode(bad));  // duplicate cell after several successful addTile calls
+    b.cell_size = 0;
+    CHECK(!decode(b));
+}
+
+constexpr Vector3 start{1.25f, 0, 0.25f}, end{2.25f, 0, 3.75f};
+
+template <typename T> T binding(const char* name) {
+    auto* fn = icalls::registered_for_test(name);
+    CHECK(fn);
+    return reinterpret_cast<T>(fn);
+}
+
+void handles() {
+    auto create = binding<intptr_t(*)()>("UnityEngine.AI.NavMeshPath::InitializeNavMeshPath()");
+    auto destroy = binding<void(*)(intptr_t)>("UnityEngine.AI.NavMeshPath::DestroyNavMeshPath(System.IntPtr)");
+    auto clear = binding<void(*)(intptr_t)>("UnityEngine.AI.NavMeshPath::ClearCornersInternal_Injected(System.IntPtr)");
+    auto status = binding<int(*)(intptr_t)>("UnityEngine.AI.NavMeshPath::get_status_Injected(System.IntPtr)");
+    auto calculate = binding<bool(*)(const Vector3*, const Vector3*, int, intptr_t)>(
+        "UnityEngine.AI.NavMesh::CalculatePathInternal_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Int32,System.IntPtr)");
+    auto copy = binding<int(*)(intptr_t, managed::BlittableArrayWrapper*)>(
+        "UnityEngine.AI.NavMeshPath::GetCornersNonAlloc_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)");
+    const auto id = create(), other = create();
+    CHECK(id && other && id != other && status(id) == 2);
+    CHECK(calculate(&start, &end, -1, id) && status(id) == 0 && status(other) == 2);
+    Vector3 dst[2]{};
+    managed::BlittableArrayWrapper buffer{dst, 1, 0};
+    CHECK(copy(id, &buffer) == 1 && dst[0].x == start.x && dst[1].x == 0);
+    clear(id);
+    CHECK(status(id) == 2 && !copy(id, &buffer));
+    CHECK(calculate(&start, &end, -1, id));
+    destroy(id);
+    CHECK(!calculate(&start, &end, -1, id) && status(id) == 2);
+    destroy(other);
+}
+
+// Exercise the Unity 2020 managed-object ABI, including the m_Ptr lookup and Vector3[] return.
+void managed_handles() {
+    static std::vector<Vector3> array;
+    il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
+    il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* n) {
+        static const Il2CppAssembly* assembly = nullptr;
+        *n = 1;
+        return &assembly;
+    };
+    il2cpp::il2cpp_assembly_get_image = [](const Il2CppAssembly*) -> const Il2CppImage* { return nullptr; };
+    il2cpp::il2cpp_image_get_name = [](const Il2CppImage*) { return "UnityEngine"; };
+    il2cpp::il2cpp_class_from_name = [](const Il2CppImage*, const char*, const char* name) {
+        CHECK(!std::strcmp(name, "Vector3"));
+        return reinterpret_cast<Il2CppClass*>(&array);
+    };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* o) { return reinterpret_cast<Il2CppClass*>(o); };
+    il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* c, const char* name) {
+        CHECK(!std::strcmp(name, "m_Ptr"));
+        return reinterpret_cast<FieldInfo*>(c);
+    };
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* o, FieldInfo*, void* out) { std::memcpy(out, o, sizeof(intptr_t)); };
+    il2cpp::il2cpp_array_new = [](Il2CppClass*, uintptr_t n) {
+        array.resize(n);
+        return reinterpret_cast<Il2CppArray*>(&array);
+    };
+    il2cpp::il2cpp_array_length = [](Il2CppArray*) { return uint32_t(array.size()); };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray*) -> void* { return array.data(); };
+    auto id = binding<intptr_t(*)()>("UnityEngine.AI.NavMeshPath::InitializeNavMeshPath()")();
+    auto* obj = reinterpret_cast<Il2CppObject*>(&id);
+    auto calculate = binding<bool(*)(const Vector3*, const Vector3*, int, Il2CppObject*)>(
+        "UnityEngine.AI.NavMesh::CalculatePathInternal_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Int32,UnityEngine.AI.NavMeshPath)");
+    auto corners = binding<Il2CppArray*(*)(Il2CppObject*)>("UnityEngine.AI.NavMeshPath::CalculateCornersInternal()");
+    auto copy = binding<int(*)(Il2CppObject*, Il2CppArray*)>("UnityEngine.AI.NavMeshPath::GetCornersNonAlloc(UnityEngine.Vector3[])");
+    CHECK(calculate(&start, &end, -1, obj));
+    auto* result = corners(obj);
+    CHECK(result && array.size() == 3 && array.back().z == end.z);
+    array.assign(2, {});
+    CHECK(copy(obj, result) == 2 && array[1].z == 2);
+    auto saved = managed_path(obj);
+    binding<void(*)(intptr_t)>("UnityEngine.AI.NavMeshPath::DestroyNavMeshPath(System.IntPtr)")(id);
+    CHECK(!managed_path(obj) && saved && saved->corners.size() == 3);
+}
+
+void queries() {
+    const auto before = revision();
+    const int scene = player::add_empty_scene_for_test("Floor");
+    activate(scene, decode(floor_bake()));
+    CHECK(revision() == before + 1);
+    Hit hit;
+    CHECK(sample_position({1.25f, 1, 1}, 1, 1, hit));
+    CHECK(hit.hit && hit.mask == 1 && hit.distance == 1 && hit.position.y == 0 && hit.normal.y == 0);
+    CHECK(!sample_position({0.2f, 0, -0.8f}, 1, -1, hit));  // inside box but outside sphere
+    CHECK(!hit.hit && !hit.mask && std::isinf(hit.position.x) && std::isinf(hit.distance));
+    CHECK(!sample_position(start, -1, -1, hit));
+    CHECK(!sample_position(start, 1, 0, hit));
+    CHECK(!sample_position(start, 1, -1, hit, 19));
+    CHECK(sample_position(start, 0, -1, hit));
+    CHECK(sample_position({3, 0, 1}, 0.01f, INT32_MIN, hit) && hit.mask == INT32_MIN);
+    CHECK(!sample_position({3, 0, 1}, 0.01f, 1, hit));
+    CHECK(sample_position({100, 0, 0}, INFINITY, -1, hit));
+    CHECK(!sample_position({NAN, 0, 0}, 1, -1, hit));
+    CHECK(!sample_position({1e30f, 0, 0}, INFINITY, -1, hit));
+    Path invalid;
+    CHECK(!calculate_path(start, {1.5f, 20, 1}, -1, invalid));
+
+    const int upper = player::add_empty_scene_for_test("Upper");
+    auto b = floor_bake();
+    b.agent_type = 19;
+    b.position = {0, 0.25f, 0};
+    activate(upper, decode(b));
+    CHECK(sample_position({1.25f, 0.2f, 1}, 1, -1, hit) && hit.position.y == 0.25f);
+    CHECK(sample_position({1.25f, 0.2f, 1}, 1, -1, hit, 0) && hit.position.y == 0);
+    CHECK(player::unload_scene_runtime(upper));
+    CHECK(!sample_position(start, 1, -1, hit, 19));
+
+    // A raised edge is closer in 3D, but a vertical projection exists on the lower floor.
+    b.position = {0.5f, 0.25f, 0};
+    activate(99, decode(b));
+    CHECK(sample_position({1.4f, 0.3f, 1}, 1, -1, hit) && hit.position.y == 0);
+    CHECK(sample_position({1.4f, 0.3f, 1}, 0.2f, -1, hit) && hit.position.y == 0.25f);
+    deactivate(99);
+
+    Path p;
+    CHECK(calculate_path(start, end, -1, p) && p.status == Status::Complete);
+    CHECK(p.corners.size() == 3 && p.corners[0].x == start.x && p.corners.back().z == end.z);
+    CHECK(p.corners[1].x == 2 && p.corners[1].z == 2);
+    CHECK(calculate_path(start, end, 1, p) && p.status == Status::Partial);
+    CHECK(p.corners.back().x == 2);
+    CHECK(calculate_path(start, {7, 0, 3}, -1, p) && p.status == Status::Partial);
+    CHECK(!calculate_path(start, end, 0, p) && p.status == Status::Invalid && p.corners.empty());
+    CHECK(!calculate_path(start, {30, 0, 0}, -1, p));
+    CHECK(calculate_path(start, end, -1, p));
+    handles();
+    CHECK(player::unload_scene_runtime(scene));
+    CHECK(!sample_position(start, 2, -1, hit) && revision() == before + 6);
+    CHECK(p.status == Status::Complete && p.corners.size() == 3);
+    activate(1, decode(floor_bake()));
+    managed_handles();
+    deactivate(1);
+}
+
+}  // namespace
+
+int main() {
+    malformed();
+    queries();
+    return 0;
+}

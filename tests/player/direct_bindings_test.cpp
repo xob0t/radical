@@ -4,13 +4,18 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "animation/data.h"
+#include "animation/objects.h"
 #include "gfx/caps.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "render/objects.h"
+#include "render/sprite.h"
 #include "render/ui.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "text/font.h"
 
 using namespace radical;
 using namespace radical::test;
@@ -25,10 +30,17 @@ struct Wrapper {
     intptr_t operation;
 };
 
-int object_type, async_type, request_type, camera_type, ptr_field;
+struct List {
+    Wrapper object;
+    Il2CppArray* items;
+    int32_t size;
+};
+
+int object_type, async_type, request_type, camera_type, ptr_field, list_type, items_field, size_field;
 Il2CppClass* klass(int& token) { return reinterpret_cast<Il2CppClass*>(&token); }
 
 void install_runtime() {
+    set_object_destroy_hook(managed::release_wrapper);
     il2cpp::il2cpp_string_new = [](const char* s) {
         static std::u16string result;
         result = managed::utf8_to_utf16(s);
@@ -48,6 +60,9 @@ void install_runtime() {
     il2cpp::il2cpp_object_new = [](const Il2CppClass* k) {
         return reinterpret_cast<Il2CppObject*>(new Wrapper{0, k, 0});
     };
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject* obj) {
+        return const_cast<Il2CppClass*>(reinterpret_cast<Wrapper*>(obj)->klass);
+    };
     il2cpp::il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
     il2cpp::il2cpp_domain_get_assemblies = [](const Il2CppDomain*, size_t* count) {
         static const Il2CppAssembly* assembly = nullptr;
@@ -63,11 +78,24 @@ void install_runtime() {
         return nullptr;
     };
     il2cpp::il2cpp_class_get_field_from_name = [](Il2CppClass* k, const char* name) {
+        if (k == klass(list_type)) {
+            if (!std::strcmp(name, "_items")) return reinterpret_cast<FieldInfo*>(&items_field);
+            if (!std::strcmp(name, "_size")) return reinterpret_cast<FieldInfo*>(&size_field);
+        }
         return k == klass(async_type) && !std::strcmp(name, "m_Ptr") ? reinterpret_cast<FieldInfo*>(&ptr_field) : nullptr;
     };
+    il2cpp::il2cpp_field_get_flags = [](FieldInfo*) { return 0; };
+    il2cpp::il2cpp_field_get_type = [](FieldInfo* f) { return reinterpret_cast<const Il2CppType*>(f); };
+    il2cpp::il2cpp_type_get_type = [](const Il2CppType* t) {
+        return int(t == reinterpret_cast<const Il2CppType*>(&items_field) ? IL2CPP_TYPE_SZARRAY : IL2CPP_TYPE_I);
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* arr) { return static_cast<void*>(arr); };
     il2cpp::il2cpp_field_get_offset = [](FieldInfo*) { return offsetof(Wrapper, operation); };
-    il2cpp::il2cpp_field_get_value = [](Il2CppObject* self, FieldInfo*, void* out) {
-        *static_cast<intptr_t*>(out) = reinterpret_cast<Wrapper*>(self)->operation;
+    il2cpp::il2cpp_field_get_value = [](Il2CppObject* self, FieldInfo* field, void* out) {
+        if (field == reinterpret_cast<FieldInfo*>(&items_field))
+            *static_cast<Il2CppArray**>(out) = reinterpret_cast<List*>(self)->items;
+        else
+            *static_cast<intptr_t*>(out) = reinterpret_cast<Wrapper*>(self)->operation;
     };
     // Handles must be distinct from wrappers to catch accidental Unity 6 handle returns.
     il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* { return new Il2CppObject*(obj); };
@@ -80,6 +108,35 @@ Il2CppObject* wrap(Object* o, int& type = object_type) {
     return managed::wrapper_of(o);
 }
 
+void layers_and_tags() {
+    auto set_layer = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.GameObject::set_layer(System.Int32)");
+    auto get_layer = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.GameObject::get_layer()");
+    auto from_name = test_icall<int32_t (*)(Il2CppString*)>("UnityEngine.LayerMask::NameToLayer(System.String)");
+    auto to_name = test_icall<Il2CppString* (*)(int32_t)>("UnityEngine.LayerMask::LayerToName(System.Int32)");
+    auto set_tag = test_icall<void (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.GameObject::set_tag(System.String)");
+    auto compare = test_icall<bool (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.GameObject::CompareTag(System.String)");
+    if (g_failures) return;
+
+    auto* go = player::create_game_object("Tagged");
+    auto* self = wrap(go);
+    const auto initial = layer_generation();
+    set_layer(self, 31);
+    expect(get_layer(self) == 31 && go->layer == 31 && initial != layer_generation(), "direct layer invalidates caches");
+    const auto changed = layer_generation();
+    set_layer(self, 31);
+    expect(layer_generation() == changed, "same layer leaves caches valid");
+    expect(from_name(il2cpp::il2cpp_string_new("Unknown")) == -1, "missing layer name");
+    auto* missing = to_name(32);
+    expect(missing && managed::to_utf8(missing).empty(), "missing layer returns a managed empty string");
+
+    Il2CppChar tag[] = {'A', 0x03bb, 0};
+    auto* value = reinterpret_cast<Il2CppString*>(tag);
+    set_tag(self, value);
+    expect(compare(self, value) && go->tag() == "A\xce\xbb", "managed UTF-16 tag round trip");
+    expect(!compare(self, il2cpp::il2cpp_string_new("Absent")) && find_tag_id("Absent") < 0,
+           "CompareTag does not intern unknown tags");
+}
+
 void scene_name() {
     auto name = test_icall<Il2CppString* (*)(int32_t)>(
         "UnityEngine.SceneManagement.Scene::GetNameInternal(System.Int32)");
@@ -90,6 +147,7 @@ void scene_name() {
 }
 
 void hierarchy() {
+    auto from_id = test_icall<Il2CppObject* (*)(int32_t)>("UnityEngine.Object::FindObjectFromInstanceID(System.Int32)");
     using Find = Il2CppObject* (*)(Il2CppString*);
     auto find = test_icall<Find>("UnityEngine.GameObject::Find(System.String)");
     auto by_tag = test_icall<Find>("UnityEngine.GameObject::FindGameObjectWithTag(System.String)");
@@ -107,6 +165,7 @@ void hierarchy() {
     auto* child = player::create_game_object("Eye");
     child->set_tag("Lens");
     auto* go = wrap(child);
+    expect(from_id(child->instance_id) == go && !from_id(0), "instance ID resolves to the managed wrapper");
     auto* parent = wrap(root->transform());
     auto* t = wrap(child->transform());
     root->transform()->set_position({5, 0, 0});
@@ -179,6 +238,31 @@ void child_lookup() {
     expect(main_camera() == right, "skip disabled camera");
 }
 
+void parent_lookup() {
+    auto find = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*, bool)>(
+        "UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)");
+    if (g_failures) return;
+
+    auto* root = player::create_game_object("Root");
+    auto* middle = player::create_game_object("Middle");
+    auto* leaf = player::create_game_object("Leaf");
+    player::set_parent(middle->transform(), root->transform(), false);
+    player::set_parent(leaf->transform(), middle->transform(), false);
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
+    auto* self = wrap(leaf);
+    expect(!find(self, type, true), "missing parent component returns null");
+    auto* outer = new Camera();
+    auto* inner = new Camera();
+    root->add_component(outer);
+    middle->add_component(inner);
+    auto* far_camera = wrap(outer, camera_type);
+    auto* near_camera = wrap(inner, camera_type);
+    middle->set_active_self(false);
+    expect(far_camera && find(self, type, false) == far_camera, "skip an inactive parent and continue searching");
+    expect(near_camera && find(self, type, true) == near_camera, "include the nearest inactive parent");
+    expect(find(wrap(middle), type, false) == near_camera, "parent lookup always includes the receiver");
+}
+
 void camera() {
     using Assign = void (*)(Il2CppObject*, Il2CppObject*);
     auto assign = test_icall<Assign>("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)");
@@ -198,6 +282,138 @@ void camera() {
            "camera and target identity");
     set(self, nullptr);
     expect(!c->target_texture && !get(self), "clear camera target");
+}
+
+void canvas_layout() {
+    using Flag = bool (*)(Il2CppObject*);
+    auto root = test_icall<Flag>("UnityEngine.Canvas::get_isRootCanvas()");
+    auto mode = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_renderMode()");
+    auto scale = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Canvas::get_scaleFactor()");
+    auto set_scale = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.Canvas::set_scaleFactor(System.Single)");
+    auto size = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+        "UnityEngine.Canvas::get_renderingDisplaySize_Injected(UnityEngine.Vector2&)");
+    auto display = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_targetDisplay()");
+    auto set_display = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Canvas::set_targetDisplay(System.Int32)");
+    using SetFlag = void (*)(Il2CppObject*, bool);
+    auto perfect = test_icall<Flag>("UnityEngine.Canvas::get_pixelPerfect()");
+    auto set_perfect = test_icall<SetFlag>("UnityEngine.Canvas::set_pixelPerfect(System.Boolean)");
+    auto override_perfect = test_icall<Flag>("UnityEngine.Canvas::get_overridePixelPerfect()");
+    auto set_override = test_icall<SetFlag>("UnityEngine.Canvas::set_overridePixelPerfect(System.Boolean)");
+    auto sorting = test_icall<Flag>("UnityEngine.Canvas::get_overrideSorting()");
+    auto rect = test_icall<void (*)(Il2CppObject*, Rect*)>("UnityEngine.RectTransform::get_rect_Injected(UnityEngine.Rect&)");
+    if (g_failures) return;
+
+    auto* parent = player::create_game_object("Canvas");
+    auto* child = player::create_game_object("Nested");
+    player::set_parent(child->transform(), parent->transform(), false);
+    auto* canvas = new render::Canvas();
+    auto* nested = new render::Canvas();
+    parent->add_component(canvas);
+    child->add_component(nested);
+    canvas->render_mode = 2;
+    set_scale(wrap(canvas), 1.5f);
+    nested->override_sorting = true;
+    expect(root(wrap(canvas)) && !root(wrap(nested)) && mode(wrap(nested)) == 2, "nested canvas uses root render mode");
+    expect(scale(wrap(canvas)) == 1.5f && sorting(wrap(nested)) && !sorting(wrap(canvas)), "canvas scale and sorting");
+
+    set_display(wrap(canvas), 2);
+    expect(display(wrap(canvas)) == 2 && canvas->target_display == 2, "canvas display index");
+    Vector2 pixels{-1, -1};
+    size(wrap(nested), &pixels);
+    auto dims = canvas->pixel_rect();
+    expect(pixels.x == dims.width && pixels.y == dims.height, "nested canvas returns root display dimensions");
+    set_perfect(wrap(canvas), true);
+    set_perfect(wrap(nested), false);
+    expect(perfect(wrap(nested)) && !override_perfect(wrap(nested)), "nested canvas inherits pixel snapping");
+    set_override(wrap(nested), true);
+    expect(!perfect(wrap(nested)) && perfect(wrap(canvas)), "nested override only changes the child");
+
+    auto* rt = new RectTransform();
+    rt->size_delta = {80, 32};
+    rt->pivot = {0.25f, 0.75f};
+    Rect r{};
+    rect(wrap(rt), &r);
+    expect(r.x == -20 && r.y == -24 && r.width == 80 && r.height == 32, "rect out parameter includes the pivot");
+}
+
+void ui_assets() {
+    using Get = Il2CppObject* (*)(Il2CppObject*);
+    auto texture = test_icall<Get>("UnityEngine.Sprite::get_texture()");
+    auto material = test_icall<Get>("UnityEngine.Font::get_material()");
+    auto set_material = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Font::set_material(UnityEngine.Material)");
+    if (g_failures) return;
+
+    auto* sprite = new render::Sprite();
+    auto* image = wrap(sprite);
+    expect(!texture(image), "empty sprite has no texture");
+    sprite->texture = new render::Texture2D();
+    auto* tex = wrap(sprite->texture);
+    expect(texture(image) == tex, "sprite returns the managed texture wrapper");
+    auto* font = wrap(new text::Font());
+    auto* mat = wrap(new render::Material());
+    set_material(font, mat);
+    expect(material(font) == mat, "font returns the assigned material wrapper");
+    set_material(font, nullptr);
+    expect(!material(font), "clearing the font material drops the reference");
+}
+
+void canvas_renderer() {
+    using Assign = void (*)(Il2CppObject*, Il2CppObject*);
+    auto cull = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_cull()");
+    auto count = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.CanvasRenderer::set_materialCount(System.Int32)");
+    auto material = test_icall<void (*)(Il2CppObject*, Il2CppObject*, int32_t)>(
+        "UnityEngine.CanvasRenderer::SetMaterial(UnityEngine.Material,System.Int32)");
+    auto default_mat = test_icall<Il2CppObject* (*)()>("UnityEngine.Canvas::GetDefaultCanvasMaterial()");
+    auto texture = test_icall<Assign>("UnityEngine.CanvasRenderer::SetTexture(UnityEngine.Texture)");
+    auto alpha = test_icall<Assign>("UnityEngine.CanvasRenderer::SetAlphaTexture(UnityEngine.Texture)");
+    auto mesh = test_icall<Assign>("UnityEngine.CanvasRenderer::SetMesh(UnityEngine.Mesh)");
+    auto clear = test_icall<void (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::Clear()");
+    auto extract = test_icall<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.NoAllocHelpers::ExtractArrayFromList(System.Object)");
+    if (g_failures) return;
+
+    auto* cr = new render::CanvasRenderer();
+    auto* self = wrap(cr);
+    cr->cull = true;
+    expect(cull(self), "renderer cull flag");
+    (new render::Shader())->name = "UI/Default";
+    auto* ui = render::default_canvas_material();
+    auto* expected = ui ? wrap(ui) : nullptr;
+    expect(expected && default_mat() == expected, "default material returns a managed wrapper");
+    count(self, 2);
+    expect(cr->data() && cr->data()->materials.size() == 2, "material count reserves both slots");
+    material(self, default_mat(), 1);
+    auto* color = new render::Texture2D();
+    auto* mask = new render::Texture2D();
+    texture(self, wrap(color));
+    alpha(self, wrap(mask));
+    const auto* data = cr->data();
+    expect(data && data->materials.size() == 2 && !data->materials[0] && data->materials[1] == ui &&
+           data->texture == color && data->alpha_texture == mask, "material index and distinct texture wrappers");
+    alpha(self, nullptr);
+    expect(data && !data->alpha_texture && data->texture == color, "null clears just the alpha texture");
+
+    // Model a List<Vector3> with unused capacity. Unity passes the array and count separately.
+    Vector3 vertices[8] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    List list{{0, klass(list_type), 0}, reinterpret_cast<Il2CppArray*>(vertices), 3};
+    auto* array = extract(reinterpret_cast<Il2CppObject*>(&list));
+    expect(array == list.items && list.size == 3, "list extraction preserves backing array identity");
+    expect(!extract(nullptr) && !extract(self), "list extraction rejects null and non-list objects");
+    using Upload = void (*)(Il2CppObject*, int32_t, int32_t, int32_t, Il2CppArray*, int32_t, int32_t, int32_t, int32_t);
+    auto upload = test_icall<Upload>(
+        "UnityEngine.Mesh::SetArrayForChannelImpl(UnityEngine.Rendering.VertexAttribute,"
+        "UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array,System.Int32,System.Int32,"
+        "System.Int32,UnityEngine.Rendering.MeshUpdateFlags)");
+    if (g_failures) return;
+    auto* source = new render::Mesh();
+    upload(wrap(source), 0, 0, 3, array, 8, 0, list.size, 0);
+    const uint32_t indices[] = {0, 1, 2};
+    source->set_indices(0, 0, indices, 3, true, 0);
+    mesh(self, wrap(source));
+    expect(data && data->source_mesh == source && data->mesh_data.vertex_count == 3 &&
+           !data->mesh_data.empty() && data->mesh_data.submeshes[0].index_count == 3, "renderer receives a triangle");
+    clear(self);
+    expect(!cr->data(), "clear releases mesh and materials");
 }
 
 void camera_projection() {
@@ -262,6 +478,145 @@ void camera_projection() {
     expect_near(pixel.x, 250, 1e-4, "projection follows reset aspect");
 }
 
+void light_properties() {
+    using Get = float (*)(Il2CppObject*);
+    using Set = void (*)(Il2CppObject*, float);
+    using GetEnum = int32_t (*)(Il2CppObject*);
+    using SetEnum = void (*)(Il2CppObject*, int32_t);
+    auto type = test_icall<GetEnum>("UnityEngine.Light::get_type()");
+    auto set_type = test_icall<SetEnum>("UnityEngine.Light::set_type(UnityEngine.LightType)");
+    auto intensity = test_icall<Get>("UnityEngine.Light::get_intensity()");
+    auto set_intensity = test_icall<Set>("UnityEngine.Light::set_intensity(System.Single)");
+    auto range = test_icall<Get>("UnityEngine.Light::get_range()");
+    auto set_range = test_icall<Set>("UnityEngine.Light::set_range(System.Single)");
+    auto spot = test_icall<Get>("UnityEngine.Light::get_spotAngle()");
+    auto set_spot = test_icall<Set>("UnityEngine.Light::set_spotAngle(System.Single)");
+    auto color = test_icall<void (*)(Il2CppObject*, Color*)>("UnityEngine.Light::get_color_Injected(UnityEngine.Color&)");
+    auto set_color = test_icall<void (*)(Il2CppObject*, const Color*)>(
+        "UnityEngine.Light::set_color_Injected(UnityEngine.Color&)");
+    auto shadows = test_icall<GetEnum>("UnityEngine.Light::get_shadows()");
+    auto set_shadows = test_icall<SetEnum>("UnityEngine.Light::set_shadows(UnityEngine.LightShadows)");
+    auto strength = test_icall<Get>("UnityEngine.Light::get_shadowStrength()");
+    auto set_strength = test_icall<Set>("UnityEngine.Light::set_shadowStrength(System.Single)");
+    auto bias = test_icall<Get>("UnityEngine.Light::get_shadowBias()");
+    auto set_bias = test_icall<Set>("UnityEngine.Light::set_shadowBias(System.Single)");
+    auto normal = test_icall<Get>("UnityEngine.Light::get_shadowNormalBias()");
+    auto set_normal = test_icall<Set>("UnityEngine.Light::set_shadowNormalBias(System.Single)");
+    auto near_plane = test_icall<Get>("UnityEngine.Light::get_shadowNearPlane()");
+    auto set_near = test_icall<Set>("UnityEngine.Light::set_shadowNearPlane(System.Single)");
+    auto native_range = test_icall<float (*)(intptr_t)>("UnityEngine.Light::get_range_Injected(System.IntPtr)");
+    auto native_intensity = test_icall<void (*)(intptr_t, float)>(
+        "UnityEngine.Light::set_intensity_Injected(System.IntPtr,System.Single)");
+    if (g_failures) return;
+
+    auto* lamp = new render::Light();
+    auto* self = wrap(lamp);
+    auto ptr = managed::cached_ptr(self);
+    native_intensity(ptr, 2.5f);
+    set_range(self, 16);
+    expect(intensity(self) == 2.5f && native_range(ptr) == 16, "direct and injected Light calls share state");
+    set_intensity(self, 1.5f);
+    expect(lamp->intensity == 1.5f && range(self) == 16, "direct intensity writes preserve range");
+    set_intensity(self, -1);
+    set_range(self, 4);
+    expect(intensity(self) == 0 && range(self) == 4 && lamp->range == 4, "clamped intensity and updated range");
+    set_type(self, render::Light::Spot);
+    set_spot(self, 45);
+    expect(type(self) == render::Light::Spot && spot(self) == 45 && lamp->spot_angle == 45, "spot light");
+    const Color tint{0.25f, 0.5f, 0.75f, 0.875f};
+    Color result{};
+    set_color(self, &tint);
+    color(self, &result);
+    expect(result.r == tint.r && result.g == tint.g && result.b == tint.b && result.a == tint.a,
+           "Light colour uses a managed receiver and RGBA by reference");
+
+    set_shadows(self, 2);
+    set_strength(self, 0.75f);
+    set_bias(self, 0.125f);
+    set_normal(self, 0.375f);
+    set_near(self, 0.25f);
+    expect(shadows(self) == 2 && strength(self) == 0.75f && bias(self) == 0.125f && normal(self) == 0.375f &&
+               near_plane(self) == 0.25f && lamp->shadow_bias == 0.125f && lamp->shadow_normal_bias == 0.375f,
+           "independent Light shadow settings");
+}
+
+void animator() {
+    auto hash = test_icall<int32_t (*)(Il2CppString*)>("UnityEngine.Animator::StringToHash(System.String)");
+    auto count = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Animator::get_layerCount()");
+    auto layer = test_icall<int32_t (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Animator::GetLayerIndex(System.String)");
+    auto set_weight = test_icall<void (*)(Il2CppObject*, int32_t, float)>(
+        "UnityEngine.Animator::SetLayerWeight(System.Int32,System.Single)");
+    auto weight = test_icall<float (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetLayerWeight(System.Int32)");
+    auto name = test_icall<Il2CppString* (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetLayerName(System.Int32)");
+    auto controller = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Animator::get_runtimeAnimatorController()");
+    auto assign = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Animator::set_runtimeAnimatorController(UnityEngine.RuntimeAnimatorController)");
+    auto set_float = test_icall<void (*)(Il2CppObject*, Il2CppString*, float)>(
+        "UnityEngine.Animator::SetFloatString(System.String,System.Single)");
+    auto set_int = test_icall<void (*)(Il2CppObject*, Il2CppString*, int32_t)>(
+        "UnityEngine.Animator::SetIntegerString(System.String,System.Int32)");
+    auto set_bool = test_icall<void (*)(Il2CppObject*, Il2CppString*, bool)>(
+        "UnityEngine.Animator::SetBoolString(System.String,System.Boolean)");
+    auto trigger = test_icall<void (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Animator::SetTriggerString(System.String)");
+    auto reset = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::ResetTriggerID(System.Int32)");
+    auto number = test_icall<float (*)(intptr_t, int32_t)>("UnityEngine.Animator::GetFloatID_Injected(System.IntPtr,System.Int32)");
+    auto integer = test_icall<int32_t (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetIntegerID(System.Int32)");
+    auto flag = test_icall<bool (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetBoolID(System.Int32)");
+    auto behaviour = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.Animator::GetBehaviour(System.Type)");
+    auto handle = test_icall<intptr_t (*)(intptr_t, Il2CppReflectionType*)>(
+        "UnityEngine.Animator::GetBehaviour_Injected(System.IntPtr,System.Type)");
+    if (g_failures) return;
+
+    auto* a = new Animator();
+    player::create_game_object("Actor")->add_component(a);
+    auto* self = wrap(a);
+    auto* c = new RuntimeAnimatorController();
+    auto d = std::make_shared<anim::ControllerData>();
+    d->layers.resize(2);
+    d->layers[1].name_hash = anim::crc32("Overlay");
+    d->names[d->layers[1].name_hash] = "Overlay";
+    const auto speed = anim::crc32(u8"Vélocité"), mode = anim::crc32("Mode");
+    const auto ready = anim::crc32("Ready"), go = anim::crc32("Go");
+    d->parameters = {{speed, anim::kParamFloat}, {mode, anim::kParamInt},
+                     {ready, anim::kParamBool}, {go, anim::kParamTrigger}};
+    auto* source = new MonoBehaviour();
+    wrap(source);
+    d->behaviour_ids.push_back(source->instance_id);
+    d->finalize();
+    c->data = d;
+    auto* ov = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+    ov->base_controller = c;
+    auto* ctrl = wrap(ov);
+    expect(count(self) == 0 && !controller(self), "no controller");
+    assign(self, ctrl);
+    expect(controller(self) == ctrl && count(self) == 2 && layer(self, name(self, 1)) == 1, "override layers and wrapper");
+    set_weight(self, 1, 0.75f);
+    expect(weight(self, 1) == 0.75f && weight(self, 0) == 1.0f, "only the requested layer changes");
+    auto str = il2cpp::il2cpp_string_new;
+    expect(uint32_t(hash(str(u8"Vélocité"))) == speed && !hash(nullptr), "managed names use the UTF-16 hash path");
+    set_float(self, str(u8"Vélocité"), 2.5f);
+    set_int(self, str("Mode"), -3);
+    set_bool(self, str("Ready"), true);
+    trigger(self, str("Go"));
+    expect(number(managed::cached_ptr(self), int32_t(speed)) == 2.5f && integer(self, int32_t(mode)) == -3 &&
+               flag(self, int32_t(ready)) && flag(self, int32_t(go)), "direct names and injected IDs share parameters");
+    reset(self, int32_t(go));
+    expect(!flag(self, int32_t(go)), "reset trigger by ID");
+
+    // The Unity probe exercises creation. Here a pre-existing instance distinguishes a wrapper from a GC handle.
+    auto* instance = new MonoBehaviour();
+    auto* marker = wrap(instance);
+    a->behaviour_instances.emplace_back(source->instance_id, instance->instance_id);
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&object_type);
+    expect(behaviour(self, type) == marker && handle(managed::cached_ptr(self), type) == managed::return_object(instance),
+           "direct and injected behaviour lookup use their respective ABIs");
+    assign(self, wrap(c));
+    expect(behaviour(self, type) == marker, "switching to the base controller preserves the behaviour");
+    assign(self, nullptr);
+    expect(!behaviour(self, type) && !managed::cached_ptr(marker) && !source->destroyed, "only owned instances retire");
+}
+
 void resource_request() {
     auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String,System.Type)");
@@ -284,11 +639,18 @@ void resource_request() {
 
 int main() {
     install_runtime();
+    layers_and_tags();
     scene_name();
     hierarchy();
     child_lookup();
+    parent_lookup();
     camera();
     camera_projection();
+    light_properties();
+    animator();
     resource_request();
+    canvas_layout();
+    ui_assets();
+    canvas_renderer();
     return summary("direct bindings");
 }

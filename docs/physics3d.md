@@ -1,9 +1,10 @@
 # Physics3D scene backend
 
-[Scene](../runtime/physics3d/scene.h) is a standalone, single-threaded CPU physics backend. The
+[Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
-compilation and tests. With it on, the scene library and test are available independently of the
-player. No player, Physics2D or managed APIs use the backend yet.
+compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
+BoxColliders, SphereColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its
+test can also be built independently.
 
 ## Build and test
 
@@ -11,8 +12,8 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical_physics3d_test -j5
-ctest --test-dir work/physics3d -R '^physics3d$' --output-on-failure
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test radical_physics3d_collisions_test -j2
+ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
 For a standalone build on a host without the rest of Radical's dependencies, add
@@ -40,17 +41,137 @@ pthreads, without Linux affinity syscalls, mutex priority inheritance or GNU flo
 controls. Neither target starts a worker pool. The Vita test is a link check only. It does not
 produce a VPK or establish device performance, stack usage or floating-point behaviour.
 
+## PC player
+
+The [player bridge](../runtime/physics3d/world.cpp) shares one scene across loaded levels. It
+reads gravity and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
+[Unity 2020 bindings](../runtime/bindings/physics3d.cpp) take managed receivers, including
+on methods named `_Injected`. The components support scene and prefab loading,
+`AddComponent` and `Instantiate`.
+
+- `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
+  back through the Transform in world space. The caller supplies gravity in the displacement.
+  `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
+  height scales along Y, and radius scales by the larger absolute X or Z scale.
+- `SphereCollider` transforms its local centre with the full signed Transform. Its world radius
+  uses the largest absolute axis of the lossy scale. Bounds, closest points, simulation and
+  queries all use that radius.
+- `CapsuleCollider` uses its local X, Y or Z direction. Height includes both caps and scales
+  along that axis. The larger absolute scale across the other two axes determines the radius.
+  If the scaled height is at most the diameter, the resulting shape is a sphere. The centre
+  follows the full Transform, including signed scale. Bounds and closest points use the same geometry.
+- `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
+  and each move also synchronize, including changes to parents, dimensions, layers and the
+  collision matrix. This scans live boxes, spheres, capsules, controllers and bodies on each sync. Moving a body
+  updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
+  collision, and trigger colliders never block motion.
+- [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
+  raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
+  against synchronized boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
+  solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
+  The first query can create
+  the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
+  poses. Call `Physics.SyncTransforms` to publish edits between steps. Collider creation, retirement,
+  layer changes and instance ID reassignment invalidate the query cache.
+- The [controller probe](../tests/conformance/unity/Assets/Conformance/Probes/Controller3DProbe.cs)
+  measures a query capsule with 80% of the controller's world radius and height in Unity 6000.3.23f1.
+  `Move` changes the Transform immediately. Queries keep seeing the previous position, even after
+  `Physics.SyncTransforms`, until the next physics step. A separate kinematic body with a zero
+  collision mask follows this timing. It reports the controller's collider ID and cannot block
+  movement or send trigger messages. The SDK proxy remains excluded from queries.
+- Cast masks are independent of simulation layers. Casts skip initial overlaps and report
+  each hit with its collider instance ID, point, normal and travel distance. Multi-hit results
+  have unspecified order. Allocating queries return a typed empty array on a miss.
+  The non-allocating sweep stops at capacity and leaves unused elements unchanged.
+  The [query tests](../tests/physics3d/queries_test.cpp) exercise the Unity 2020 payload and masks.
+- The [player test](../tests/physics3d/player_test.cpp) uses synthetic serialized files and
+  calls the registered bindings, including floor, wall, layer and lifecycle cases. The Unity 6
+  conformance player uses a different binding ABI.
+
+### Triggers
+
+Trigger shapes participate in scene queries without affecting motion or mass properties.
+After each successful fixed step and Rigidbody write-back, PhysX overlaps identify pairs with
+at least one trigger and at least one Rigidbody or CharacterController. Both layers must permit
+the pair. Shapes on one actor never notify one another. The controller uses its full upright capsule
+at the end of movement. Crossing a trigger completely between steps can go undetected.
+
+The first overlapping step sends `OnTriggerEnter` and `OnTriggerStay`. Further overlapping steps send
+Stay, then separation sends `OnTriggerExit`. Disabling or destroying a collider drops its pairs silently.
+Each message passes the other collider. The trigger's GameObject and its attached Rigidbody receive it,
+once if they share a GameObject. A solid collider's Rigidbody receives it, or the collider's own
+GameObject if there is no body. Disabled scripts on active GameObjects can receive these messages.
+
+The [dispatch test](../tests/physics3d/triggers_test.cpp) covers callback-time removal, identity changes,
+layers and controllers. The [Unity probe](../tests/conformance/unity/Assets/Conformance/Probes/Trigger3DProbe.cs)
+checks fixed-step timing, compound routing and a sphere entering and leaving a trigger as its scale
+changes. Its CTest uses the [conformance player](conformance.md) and skips when the player or its
+default Radical build is missing.
+
+### Rigidbody
+
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere or capsule
+to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
+An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
+A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
+
+- Dynamic actors use project gravity unless `useGravity` is off. The [direct bindings](../runtime/bindings/rigidbody.cpp)
+  expose mass, damping, constraints, solver iterations, collision detection mode, pose and
+  linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first
+  order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
+- Kinematic actors follow Transform changes and accept `MovePosition` and `MoveRotation` targets
+  for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
+  motion types without a controller in the scene.
+- Dynamic actors accept `AddForce`, `AddRelativeForce`, `AddTorque`, `AddRelativeTorque` and
+  `AddForceAtPosition` in all four Unity force modes. Relative inputs use the body's world
+  rotation at the call. Point forces use the world centre of mass of the synchronized shapes.
+  After editing existing collider dimensions or offsets, call `Physics.SyncTransforms` to publish
+  the new inertia. PhysX resolves the velocity changes at the call, and integrates them once
+  at the next fixed step, even across intervening syncs and mass changes.
+- `IsSleeping` reflects automatic sleep after simulation and immediate `Sleep` and `WakeUp`
+  requests. Sleep clears velocity and pending forces. A nonzero force or torque wakes the body.
+- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, joints,
+  and manual inertia tensors are outside this implementation. The player
+  also lacks mesh colliders, shear, `SimpleMove` and the `autoSyncTransforms` switch.
+
+### Solid collisions
+
+PhysX reports solid shape pairs after simulation. Both layers must allow the pair and at least
+one Rigidbody must be dynamic. Each side sends messages to the attached Rigidbody's GameObject,
+or to the collider's GameObject for a static shape. Disabled scripts can receive them.
+The first step sends `OnCollisionEnter`, subsequent awake steps send `OnCollisionStay`, and
+separation sends one `OnCollisionExit`. Removing or disabling a collider drops the pair silently.
+Rebuilding an actor preserves the pair if its colliders and attached bodies still match.
+CharacterController proxies do not generate these messages.
+
+The [Unity 2020 binding](../runtime/bindings/physics3d.cpp) creates a fresh `Collision` for
+each listening side. It carries the other collider and body, relative linear velocity from
+the pre-solver report when available, and the summed normal impulse on the recipient.
+`ContactPoint` records carry the world position, normal toward the recipient, separation
+and both collider IDs. Exit has an empty array. The [synthetic test](../tests/physics3d/collisions_test.cpp)
+checks this layout with actual PhysX contacts. The [Unity 6 probe](../tests/conformance/unity/Assets/Conformance/Probes/Collision3DProbe.cs)
+compares parameterless callbacks because that version uses a different contact stream layout.
+
+The [force probe](../tests/physics3d/ForceProbe.cs) supplies the reference values in the C++ test.
+It uses Unity 2020.3's editor because the Unity 6 conformance player has a different binding ABI
+and omits the 3D physics module. To repeat it, put the file in `Assets/Editor` of an empty project
+under `work/` with `com.unity.modules.physics` enabled. Run the editor with
+`-batchmode -nographics -noaudio -quit -projectPath <project> -executeMethod ForceProbe.Run -logFile <log>`.
+The `FORCE` lines give world velocities after each simulation step and sleep state before it.
+
 ## Scene contract
 
 Create, use and destroy scenes on one thread. Live scenes share the SDK. Each scene owns its
 actors and can be destroyed independently. Supply positions in metres, positive shape dimensions
-and unit quaternions. A body has one centred box, sphere or Y-axis capsule and uses a shared
-material (static and dynamic friction 0.6, zero restitution). Call `step` once per fixed interval.
+and unit quaternions. `add` takes one centred box, sphere or Y-axis capsule. `add_moving`
+takes a list of local shapes and returns a single body ID. Ray and sweep hits also carry the
+hit shape's optional collider identifier. All shapes use a shared material (static and dynamic friction 0.6, zero restitution). Call `step` once per fixed interval.
 It completes the simulation and fetches results before returning.
 
 Each of the 32 layers has one bit. Both bodies' masks must admit the other layer for contact.
 Raycasts, sweeps and overlaps select layers independently. A zero query mask selects nothing.
-Raycasts and sweeps report the closest body, including initial overlaps. Overlap order is unspecified.
+Raycasts and sweeps report the closest body, including initial overlaps by default.
+Use `InitialOverlap::Exclude` to skip them. Overlap order is unspecified.
 The [tests](../tests/physics3d/scene_test.cpp) exercise simultaneous scenes, removal, filtering,
 rotated capsules and 128 bodies settling on a floor.
 
@@ -89,6 +210,6 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
   spheres or capsules.
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
-teleport, or hit callback API. Unity component loading, bindings, fixed-update scheduling,
-transform sync, events, mesh cooking, joints and CCD are future work. There is no claim of
+teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
+Mesh cooking and joints are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.

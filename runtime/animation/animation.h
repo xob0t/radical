@@ -30,6 +30,8 @@
 #include "core/math.h"
 #include "core/object_fwd.h"
 
+struct Il2CppClass;
+
 namespace radical::anim {
 
 struct Event;
@@ -75,6 +77,8 @@ void rebind(Animator* a);
 // Animator.runtimeAnimatorController = c. A controller with the same state machines (an AnimatorOverrideController
 // built on the current one, or back) keeps the state and parameters; another one writes the defaults and starts over.
 void set_controller(Animator* a, RuntimeAnimatorController* c);
+// Matching StateMachineBehaviour instances in controller order, optionally stopping at the first.
+std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first);
 
 // UnityEngine.AnimatorStateInfo, as managed code reads it.
 struct StateInfo {
@@ -168,6 +172,7 @@ struct TimelineSample {
     bool remove_start = false;
     Vector3 offset_pos{0, 0, 0};
     Quaternion offset_rot{0, 0, 0, 1};
+    bool additive = false;  // Legacy Animation: relative to the first sample.
 };
 // What a PlayableDirector's AnimationTracks give the Animator they are bound to this frame: each track's clips, then
 // its override tracks', track after track; each layer goes over the ones before it where it animates something.
