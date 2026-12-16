@@ -844,6 +844,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     radical_add_test(physics3d_queries SOURCES tests/physics3d/queries_test.cpp RUNTIME BUILD_DIR)
     radical_add_test(physics3d_rigidbody SOURCES tests/physics3d/rigidbody_test.cpp RUNTIME BUILD_DIR)
     radical_add_test(physics3d_triggers SOURCES tests/physics3d/triggers_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(physics3d_collisions SOURCES tests/physics3d/collisions_test.cpp RUNTIME BUILD_DIR)
   endif()
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(physics2d_fast_dispatch SOURCES tests/physics2d/physics2d_fast_dispatch_test.cpp RUNTIME BUILD_DIR)
@@ -900,7 +901,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     set_tests_properties(unity_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 1800)
     if(RADICAL_PHYSICS3D)
       add_test(NAME physics3d_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
-               test physics3d-trigger --radical-exe $<TARGET_FILE:radical>)
+               test physics3d-trigger physics3d-collision --radical-exe $<TARGET_FILE:radical>)
       set_tests_properties(physics3d_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 300)
     endif()
     # The suite's case files, probe docs, declared probes and goldens agree; needs nothing built.
