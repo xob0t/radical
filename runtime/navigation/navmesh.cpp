@@ -10,6 +10,7 @@ namespace radical::navigation {
 namespace {
 
 std::map<int, std::shared_ptr<Surface>> surfaces;
+std::vector<CarveBox> obstacles;
 uint64_t generation = 0;
 
 struct Filter final : dtQueryFilter {
@@ -38,7 +39,7 @@ struct Nearest final : dtPolyQuery {
     void consider(dtPolyRef candidate, const dtPoly& poly) {
         float p[3];
         bool over = false;
-        if (dtStatusFailed(current->query.closestPointOnPoly(candidate, point, p, &over))) return;
+        if (dtStatusFailed(current->active_mesh().query.closestPointOnPoly(candidate, point, p, &over))) return;
         // BV queries use quantized, tile-clamped boxes and can include out-of-range edges.
         for (int i = 0; i < 3; ++i)
             if (std::abs(point[i] - p[i]) > extent[i]) return;
@@ -67,17 +68,20 @@ struct Nearest final : dtPolyQuery {
             if (std::abs(v) > kMaxCoordinate) return;
         current = &s;
         dtVset(extent, horizontal, vertical, horizontal);
-        const dtNavMesh& mesh = s.mesh;
+        auto& active = s.active_mesh();
+        if (!active.nodes) return;
+        const dtNavMesh& mesh = active.mesh;
         const float width = mesh.getParams()->tileWidth;
         // Detour converts the box to signed grid coordinates and walks every cell, even empty
         // ones. For huge radii (including infinity), bound the work by the loaded tiles instead.
         if (horizontal / width < 32 && std::isfinite(vertical) &&
             std::max(std::abs(point[0]), std::abs(point[2])) / width < 1e9f) {
-            s.query.queryPolygons(point, extent, &filter, this);
+            active.query.queryPolygons(point, extent, &filter, this);
             return;
         }
         for (int i = 0; i < mesh.getMaxTiles(); ++i) {
             const auto* tile = mesh.getTile(i);
+            if (!tile->header) continue;
             const auto base = mesh.getPolyRefBase(tile);
             for (int j = 0; j < tile->header->polyCount; ++j) {
                 const dtPoly& p = tile->polys[j];
@@ -91,6 +95,7 @@ struct Nearest final : dtPolyQuery {
 
 void activate(int scene, std::shared_ptr<Surface> s) {
     if (!s) return;
+    s->carved = carve(*s, obstacles);
     surfaces[scene] = std::move(s);
     ++generation;
 }
@@ -100,6 +105,19 @@ void deactivate(int scene) {
 }
 
 uint64_t revision() { return generation; }
+
+void set_carve_boxes(const std::vector<CarveBox>& boxes) {
+    auto same = [](const CarveBox& a, const CarveBox& b) {
+        return a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z &&
+               a.half_extents.x == b.half_extents.x && a.half_extents.y == b.half_extents.y &&
+               a.half_extents.z == b.half_extents.z && a.rotation.x == b.rotation.x &&
+               a.rotation.y == b.rotation.y && a.rotation.z == b.rotation.z && a.rotation.w == b.rotation.w;
+    };
+    if (std::equal(boxes.begin(), boxes.end(), obstacles.begin(), obstacles.end(), same)) return;
+    obstacles = boxes;
+    for (auto& [scene, s] : surfaces) s->carved = carve(*s, obstacles);
+    ++generation;
+}
 
 bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit, int agent_type) {
     hit = {};
@@ -133,21 +151,22 @@ bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, i
         const float cost = costs ? costs[i] : s.costs[i];
         if (std::isfinite(cost) && cost >= 1) filter.setAreaCost(i, cost);
     }
-    std::vector<dtPolyRef> corridor(s.nodes);
+    auto& active = s.active_mesh();
+    std::vector<dtPolyRef> corridor(active.nodes);
     int count = 0;
-    const dtStatus result = s.query.findPath(start.ref, end.ref, start.position, end.position, &filter,
-                                             corridor.data(), &count, s.nodes);
+    const dtStatus result = active.query.findPath(start.ref, end.ref, start.position, end.position, &filter,
+                                                  corridor.data(), &count, active.nodes);
     if (dtStatusFailed(result) || !count) return false;
     const auto last = corridor[count - 1];
     const bool complete = last == end.ref;
     float finish[3];
     if (complete) dtVcopy(finish, end.position);
-    else if (dtStatusFailed(s.query.closestPointOnPoly(last, end.position, finish, nullptr))) return false;
+    else if (dtStatusFailed(active.query.closestPointOnPoly(last, end.position, finish, nullptr))) return false;
 
     std::vector<float> points(3 * (count + 2));
     int n = 0;
-    if (dtStatusFailed(s.query.findStraightPath(start.position, finish, corridor.data(), count, points.data(),
-                                                nullptr, nullptr, &n, count + 2)) || !n) return false;
+    if (dtStatusFailed(active.query.findStraightPath(start.position, finish, corridor.data(), count, points.data(),
+                                                     nullptr, nullptr, &n, count + 2)) || !n) return false;
     path.status = complete ? Status::Complete : Status::Partial;
     path.corners.reserve(n);
     for (int i = 0; i < n; ++i) path.corners.push_back(s.world(points.data() + 3 * i));

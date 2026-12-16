@@ -30,6 +30,14 @@ struct Path {
 std::shared_ptr<Path> managed_path(Il2CppObject* object);
 
 #ifdef RADICAL_NAVMESH
+// Replace the world-space set of stationary obstacles. An empty set restores the bake.
+struct CarveBox {
+    Vector3 center;
+    Vector3 half_extents;
+    Quaternion rotation;
+};
+void set_carve_boxes(const std::vector<CarveBox>& boxes);
+
 // -1 selects any agent type. A successful path can be partial. Costs, when supplied, are 32 area costs.
 bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit, int agent_type = -1);
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type = -1,
