@@ -26,6 +26,7 @@ namespace RadicalConformance
             Conf.Begin(tag);
             Conf.Add("low", Conf.F(go.GetComponent<AudioLowPassFilter>().cutoffFrequency));
             Conf.Add("high", Conf.F(go.GetComponent<AudioHighPassFilter>().cutoffFrequency));
+            Conf.Add("distortion", Conf.F(go.GetComponent<AudioDistortionFilter>().distortionLevel));
             Conf.Add("bypass", Conf.B(go.GetComponent<AudioSource>().bypassEffects));
             Conf.End();
         }
@@ -56,6 +57,12 @@ namespace RadicalConformance
             Log("echo-after", echo);
             Log("copy-echo", copy.GetComponent<AudioEchoFilter>());
             Settings("loaded", target);
+            var distortion = target.GetComponent<AudioDistortionFilter>();
+            Log("distortion", distortion);
+            distortion.enabled = true;
+            distortion.distortionLevel = .75f;
+            Log("distortion-after", distortion);
+            Log("copy-distortion", copy.GetComponent<AudioDistortionFilter>());
             low.cutoffFrequency = 1234.5f;
             high.cutoffFrequency = 789;
             target.GetComponent<AudioSource>().bypassEffects = false;
@@ -65,13 +72,18 @@ namespace RadicalConformance
             added.AddComponent<AudioSource>();
             var a = added.AddComponent<AudioLowPassFilter>();
             var b = added.AddComponent<AudioHighPassFilter>();
+            var d = added.AddComponent<AudioDistortionFilter>();
             Settings("defaults", added);
             a.cutoffFrequency = b.cutoffFrequency = -1;
+            d.distortionLevel = -1;
             Settings("below", added);
             a.cutoffFrequency = b.cutoffFrequency = 30000;
+            d.distortionLevel = 2;
             Settings("above", added);
             DestroyImmediate(a);
             Log("removed", added.GetComponent<AudioLowPassFilter>());
+            DestroyImmediate(d);
+            Log("removed-distortion", added.GetComponent<AudioDistortionFilter>());
             Finish();
         }
     }

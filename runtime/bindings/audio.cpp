@@ -59,6 +59,7 @@ Component* clone_source_filter(const Component* c) {
     dst->enabled = src->enabled;
     dst->cutoff = src->cutoff;
     dst->resonance = src->resonance;
+    dst->distortion = src->distortion;
     return dst;
 }
 
@@ -71,6 +72,8 @@ const bool g_registered = [] {
         []() -> Component* { return new audio::SourceFilter(ClassID::AudioLowPassFilter); }, clone_source_filter, added);
     player::register_component_maker("UnityEngine.AudioHighPassFilter",
         []() -> Component* { return new audio::SourceFilter(ClassID::AudioHighPassFilter); }, clone_source_filter, added);
+    player::register_component_maker("UnityEngine.AudioDistortionFilter",
+        []() -> Component* { return new audio::SourceFilter(ClassID::AudioDistortionFilter); }, clone_source_filter, added);
     return true;
 }();
 
@@ -106,6 +109,17 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_bypassEffects_Injected(System.IntPtr
     if (!s || s->bypass_effects == bypass) return;
     s->bypass_effects = bypass;
     audio::refresh_filters(s->game_object);
+}
+
+RADICAL_ICALL("UnityEngine.AudioDistortionFilter::get_distortionLevel_Injected(System.IntPtr)", float, distortion_get,
+              (intptr_t self)) {
+    auto* f = object_cast<audio::SourceFilter>(self);
+    return f ? f->distortion : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioDistortionFilter::set_distortionLevel_Injected(System.IntPtr,System.Single)", void,
+              distortion_set, (intptr_t self, float level)) {
+    if (auto* f = object_cast<audio::SourceFilter>(self)) f->set_distortion(level);
 }
 
 RADICAL_ICALL("UnityEngine.AudioLowPassFilter::get_cutoffFrequency_Injected(System.IntPtr)", float, low_get_cutoff,
@@ -466,6 +480,16 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_bypassEffects()", bool, source_get_b
 RADICAL_ICALL("UnityEngine.AudioSource::set_bypassEffects(System.Boolean)", void, source_set_bypass_direct,
               (Il2CppObject* self, bool bypass)) {
     source_set_bypass(managed::cached_ptr(self), bypass);
+}
+
+RADICAL_ICALL("UnityEngine.AudioDistortionFilter::get_distortionLevel()", float, distortion_get_direct,
+              (Il2CppObject* self)) {
+    return distortion_get(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioDistortionFilter::set_distortionLevel(System.Single)", void, distortion_set_direct,
+              (Il2CppObject* self, float level)) {
+    distortion_set(managed::cached_ptr(self), level);
 }
 
 RADICAL_ICALL("UnityEngine.AudioLowPassFilter::get_cutoffFrequency()", float, low_get_cutoff_direct,

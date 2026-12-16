@@ -235,15 +235,18 @@ struct SourceShared {
     std::atomic<int32_t> oneshots_live{0};   // one-shot voices the mixer holds
     std::atomic<int64_t> position{0};        // clip frame of the main voice
     std::atomic<uint64_t> position_tag{0};   // the voice's serial and seek it is of (position_tag_of), stored after it
+    size_t first_distorted = 0;  // mixer-thread scratch only, one-based index into the current block's voice order
 };
 
 // position_tag: which voice, and which seek of it, a published position is of.
 inline uint64_t position_tag_of(uint32_t serial, uint32_t seek) { return uint64_t(serial) << 32 | seek; }
 
-// Zero cutoff means the stage is absent, disabled or bypassed.
+// Zero cutoff or distortion means the stage is absent, disabled or bypassed.
 struct SourceFilters {
     float low_hz = 0, high_hz = 0;
     float low_q = 1, high_q = 1;
+    float distortion = 0;
+    bool low_after = false, high_after = false;  // relative to the distortion component
 };
 
 // Listener-relative lateral directions of the two input channels after spread.
@@ -505,7 +508,8 @@ private:
     std::shared_ptr<Stream> open_stream(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop,
                                         bool* decode_flag = nullptr);
     void mix_block(float* out);
-    void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
+    void mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bool routed);
+    void mix_distorted(Voice& first, float* dst, int64_t now, int n, bool routed);
     void process_buses(float* out, int n);
     // Source pitch including Doppler, times its buses up the chain, at most kMaxVoicePitch (mixer thread).
     float voice_pitch(const Voice& v) const;
@@ -584,6 +588,7 @@ private:
     CommandBatch* done_head_ = nullptr;      // applied this block, spliced to retired_ next block
     CommandBatch* done_tail_ = nullptr;
     std::vector<float> block_buf_;
+    std::vector<float> distortion_buf_;  // one source at a time, including its one-shots
     int block_used_ = 0;  // frames of block_buf_ already handed out
     std::unique_ptr<Bus[]> buses_;  // kMaxBuses slots, allocated once in Mixer()
     int bus_order_[kMaxBuses] = {};

@@ -67,6 +67,8 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
   `AudioLowPassFilter` and `AudioHighPassFilter` on an `AudioSource`'s GameObject process playback and one-shots
   before bus routing unless the source sets `bypassEffects`. The filter uses the first key of a serialized
   low-pass distance curve. Listener filters and runtime custom cutoff curves are unsupported.
+  [AudioDistortionFilter](audio-distortion.md) shapes the sum of an AudioSource's playback and one-shots
+  before bus routing. The order of the filter components determines which side of distortion they run on.
   Spatial sources use the active listener for logarithmic, linear or custom distance rolloff, Doppler and
   stereo panning. On regular playback and one-shots, spatial blend mixes the authored 2D balance with the
   listener-relative channel gains. Spread separates the input directions using a scalar or serialized curve.

@@ -52,7 +52,8 @@ struct NativeAnimationCurve;
 namespace radical::audio {
 
 inline bool is_source_filter(ClassID id) {
-    return id == ClassID::AudioLowPassFilter || id == ClassID::AudioHighPassFilter;
+    return id == ClassID::AudioLowPassFilter || id == ClassID::AudioHighPassFilter ||
+           id == ClassID::AudioDistortionFilter;
 }
 
 class SourceFilter final : public Behaviour {
@@ -61,8 +62,10 @@ public:
     ~SourceFilter() override;
     void on_retire() override;
     void set_cutoff(float hz);
+    void set_distortion(float level);
     float cutoff;
     float resonance = 1;
+    float distortion = 0.5f;
 };
 
 // A filter was added, changed, enabled/disabled or removed.
