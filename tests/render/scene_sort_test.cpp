@@ -478,6 +478,59 @@ int main() {
     Camera* cam = make_camera(rt, true);
     uint8_t px[4] = {}, left[4] = {}, right[4] = {};
 
+    // An index-only skin has unit weight. Bounds live at the root, off the renderer's own
+    // transform. The color and triangle list still come from the shared mesh.
+    {
+        render::Mesh mesh;
+        const Vector3 positions[] = {{-1, -1, 0}, {-1, 1, 0}, {1, 1, 0}, {1, -1, 0}};
+        const Color colors[] = {kGreen, kGreen, kGreen, kGreen};
+        const uint32_t bones[4]{};
+        const uint32_t triangles[] = {0, 1, 2, 0, 2, 3};
+        mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(positions), 4);
+        mesh.set_channel(3, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(colors), 4);
+        mesh.set_channel(13, gfx::AttribFormat::UInt32, 1, reinterpret_cast<const uint8_t*>(bones), 4);
+        mesh.set_indices(0, 0, triangles, 6, true, 0);
+        auto bind = render::Matrix4::identity();
+        bind.at(0, 3) = -3.5f;
+        mesh.set_bind_poses({bind});
+        mesh.upload_mesh_data(true);
+        expect(!mesh.readable && mesh.has_cpu_data(), "skinned mesh: upload keeps deformation data private");
+        SceneScope sc;
+        auto* rig = sc.track(new GameObject());
+        auto* root = new Transform();
+        rig->add_component(root);
+        auto* joint = new Transform();
+        (new GameObject())->add_component(joint);
+        joint->set_parent(root, false);
+        joint->set_local_position({1, 0, 0});
+        auto* go = sc.track(new GameObject());
+        auto* t = new Transform();
+        go->add_component(t);
+        t->set_local_position({100, 0, 0});
+        auto* skin = new render::SkinnedMeshRenderer();
+        skin->mesh_id = mesh.instance_id;
+        skin->root_bone_id = root->instance_id;
+        skin->bone_ids = {joint->instance_id};
+        skin->set_shared_material(0, mat_opaque);
+        skin->set_custom_bounds({}, {4, 1, 1});
+        go->add_component(skin);
+        go->set_active_self(true);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_green(left) && is_bg(right),
+               "skinned mesh: root bounds, implicit unit weight, bind translation and source color");
+        joint->set_local_position({6, 0, 0});
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_green(right),
+               "skinned mesh: moving the joint moves the rendered quad");
+        root->set_local_position({-5, 0, 0});
+        expect(render_and_sample_lr(cam, rt, left, right) && is_green(left) && is_bg(right),
+               "skinned mesh: parent motion is applied once");
+        go->set_active_self(false);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+               "skinned mesh: deactivation removes the draw");
+        go->set_active_self(true);
+        expect(render_and_sample_lr(cam, rt, left, right) && is_green(left) && is_bg(right),
+               "skinned mesh: reactivation restores the draw");
+    }
+
     // =========================================================================
     // 1. Opaque (queue <= 2500) vs Transparent (queue > 2500)
     // =========================================================================

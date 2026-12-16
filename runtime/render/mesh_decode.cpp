@@ -76,6 +76,7 @@ bool decode_serialized_mesh(const SerializedMesh& s, Mesh* m, std::string* why) 
         m->set_channel(int(ch), f, c.components(), packed.data(), s.vertex_count);
     }
     if (m->vertex_count() != s.vertex_count) return fail(why, "the position channel wasn't taken");
+    if (!s.bind_poses.empty()) m->set_bind_poses(s.bind_poses);
 
     // Submeshes, from the index buffer.
     m->set_submesh_count(int(std::max<size_t>(1, s.submeshes.size())));

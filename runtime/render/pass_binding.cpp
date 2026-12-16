@@ -4155,7 +4155,8 @@ static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
 #endif
 
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
-                      const PropertySheet* override_props, const std::vector<std::string>* extra_keywords) {
+                      const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
+                      const gfx::VertexStream* skinned) {
     if (!device() || !mesh || mesh->is_destroyed() || !material || material->is_destroyed() || !material->shader ||
         material->shader->is_destroyed() || !material->shader->data)
         return;
@@ -4165,11 +4166,11 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     // A triangle or quad submesh whose vertices all sit at one point covers no pixel, unless the vertex shader moves
     // them apart: nothing to draw, and no texture of the material needs to be on the device for it.
     const int topo = mesh->topology(submesh);
-    if ((topo == 0 || topo == 2) && mesh->positions_collapsed() &&
+    if (!skinned && (topo == 0 || topo == 2) && mesh->positions_collapsed() &&
         !material_may_displace_ui_vertices(material, extra_keywords))
         return;
     MeshCall mc;
-    if (!mesh_geometry(mesh, submesh, mc)) return;
+    if (!mesh->geometry(submesh, mc.call, mc.attribs, skinned)) return;
 
     const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     Props props{override_props, &material->props, &sd, nullptr};
