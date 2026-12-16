@@ -1,0 +1,12 @@
+BEGIN destroy-inactive default
+component enabled 0 active 0
+parent enabled 0 active 0
+previous enabled 0 active 0
+reenable enabled 0 active 1
+timed enabled 1 active 1
+component awake destroy
+parent awake destroy
+previous awake enable disable destroy
+reenable awake enable start disable destroy
+timed awake enable start
+END

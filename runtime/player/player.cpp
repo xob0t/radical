@@ -793,7 +793,10 @@ void disable_scripts_for_destroy(Object* obj, bool children_first) {
     }
     for (int32_t id : ids) {
         MonoBehaviour* mb = live_mono_behaviour(id);
-        if (mb && !mb->destroying && mb->enabled && mb->enabled_active) set_behaviour_enabled(mb, false);
+        // An inactive child can become active before the destroy queue drains.
+        // Clear enabled now so it can Awake without starting. send_disable
+        // already limits OnDisable to scripts that actually became active.
+        if (mb && !mb->destroying && mb->enabled) set_behaviour_enabled(mb, false);
     }
 }
 
