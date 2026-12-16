@@ -1,0 +1,10 @@
+BEGIN constant-force default
+required body 1
+fixed step=0 sleep=1 vx=p:0 vy=p:0 wx=p:0 wy=p:0
+sleep after setter 1
+fixed step=1 sleep=0 vx=p:0 vy=p:0 wx=p:0 wy=p:0
+fixed step=2 sleep=0 vx=p:0 vy=p:400 wx=p:0 wy=p:0
+fixed step=3 sleep=0 vx=p:600 vy=p:800 wx=p:720 wy=p:240
+fixed step=4 sleep=0 vx=p:0 vy=p:0 wx=p:0 wy=p:0
+fixed step=5 sleep=0 vx=p:0 vy=p:0 wx=p:0 wy=p:0
+END

@@ -1,0 +1,5 @@
+{
+  "probe": "constant-force",
+  "fps": 50,
+  "xfail": "The optional PC PhysX bridge implements Unity 2020 managed receivers. This player uses Unity 6 native receiver bindings."
+}
