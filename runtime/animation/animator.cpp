@@ -871,6 +871,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         lookup_clip_slots(clip, d, clip_index, compiled_map, direct_slots);
                         values.resize(d.curve_count());
                         d.sample(t, values.data());
+                        const float phase = d.loop_phase(t);
                         const float* vals = values.data();
                         const size_t nbind =
                             std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
@@ -926,6 +927,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                     }
                                 }
                             }
+                            if (phase && !s.discrete) d.apply_loop_pose(bi, phase, sb.out);
                             if (track_hold) set_hold(s, sb, sb.out, sb.out_obj);
                             s.out_stamp = out_stamp;
                         }
@@ -987,6 +989,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     values.resize(d.curve_count());
                     const float t = clip_time(c, c.nt);
                     d.sample(t, values.data());
+                    const float phase = d.loop_phase(t);
                     const size_t nbind =
                         std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
                     const int32_t* unique_slots = compiled_map ? rt->compiled_unique_slots.data() : nullptr;
@@ -1022,6 +1025,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                 if (nlayers > 1) normalize_quat(v);
                             }
                         }
+                        if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
                         std::memcpy(sb.out, v, sizeof sb.out);
                         sb.out_obj = obj;
                         sb.out_obj_ptr = pobj;
@@ -1047,6 +1051,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             values.resize(d.curve_count());
             const float t = clip_time(c, c.nt);
             d.sample(t, values.data());
+            const float phase = d.loop_phase(t);
             // An additive layer adds each clip's difference from its reference pose, its first frame (Unity's default
             // additive reference pose).
             const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
@@ -1090,6 +1095,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     pobj = d.resolve_pptr_fast(int32_t(std::lround(values[b.first_curve])), flush_epoch, &obj);
                 } else {
                     value_of(values, v);
+                    if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
                     if (additive) value_of(ref_values, ref);
                 }
                 SlotBlend& sb = rt->slot_blends[size_t(si)];

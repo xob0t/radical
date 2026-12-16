@@ -91,6 +91,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
             d.sample(smp.time, values.data());
+            const float phase = d.loop_phase(smp.time);
             auto& refs = scope.scratch->ref_values;
             if (additive) {
                 refs.resize(d.curve_count());
@@ -102,11 +103,18 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
             Vector3 root_pos{0, 0, 0};
             Quaternion root_rot{0, 0, 0, 1};
             if (smp.root_offset) {
-                auto root_value = [&](const float* vals, const Binding& b, Vector3& p, Quaternion& q) {
+                auto root_value = [&](const float* vals, size_t bi, float progress, Vector3& p, Quaternion& q) {
+                    const Binding& b = d.bindings[bi];
                     const float* c = &vals[b.first_curve];
-                    if (b.attribute == kTransformPosition) p = {c[0], c[1], c[2]};
-                    else if (b.attribute == kTransformRotation) q = {c[0], c[1], c[2], c[3]};
-                    else q = euler_to_quat(c[0], c[1], c[2]);
+                    float v[4] = {c[0], c[1], c[2], 0};
+                    if (b.attribute == kTransformRotation) v[3] = c[3];
+                    if (b.attribute == kTransformEuler) {
+                        const Quaternion e = euler_to_quat(c[0], c[1], c[2]);
+                        v[0] = e.x, v[1] = e.y, v[2] = e.z, v[3] = e.w;
+                    }
+                    if (progress) d.apply_loop_pose(bi, progress, v);
+                    if (b.attribute == kTransformPosition) p = {v[0], v[1], v[2]};
+                    else q = {v[0], v[1], v[2], v[3]};
                 };
                 auto ri_it = rt.root_clips.find(clip->instance_id);
                 if (ri_it == rt.root_clips.end()) {
@@ -120,8 +128,8 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                     if (info.pos_bi >= 0 || info.rot_bi >= 0) {
                         std::vector<float> first(d.curve_count());
                         d.sample(0.0f, first.data());  // clip-local, as the timeline samples it
-                        if (info.pos_bi >= 0) root_value(first.data(), d.bindings[size_t(info.pos_bi)], info.p0, info.q0);
-                        if (info.rot_bi >= 0) root_value(first.data(), d.bindings[size_t(info.rot_bi)], info.p0, info.q0);
+                        if (info.pos_bi >= 0) root_value(first.data(), size_t(info.pos_bi), 0, info.p0, info.q0);
+                        if (info.rot_bi >= 0) root_value(first.data(), size_t(info.rot_bi), 0, info.p0, info.q0);
                     }
                     ri_it = rt.root_clips.emplace(clip->instance_id, info).first;
                 }
@@ -154,8 +162,8 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                 }
                 root_pos = rest_p;
                 root_rot = rest_q;
-                if (ri.pos_bi >= 0) root_value(values.data(), d.bindings[size_t(ri.pos_bi)], root_pos, root_rot);
-                if (ri.rot_bi >= 0) root_value(values.data(), d.bindings[size_t(ri.rot_bi)], root_pos, root_rot);
+                if (ri.pos_bi >= 0) root_value(values.data(), size_t(ri.pos_bi), phase, root_pos, root_rot);
+                if (ri.rot_bi >= 0) root_value(values.data(), size_t(ri.rot_bi), phase, root_pos, root_rot);
                 if (smp.remove_start) {  // keyed channels relative to the clip's first frame; unkeyed ones stay at rest
                     const Quaternion q0 = ri.rot_bi >= 0 ? ri.q0 : Quaternion{0, 0, 0, 1};
                     const Quaternion inv0{-q0.x, -q0.y, -q0.z, q0.w};
@@ -187,6 +195,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
                     for (int k = 0; k < b.curves && k < 4; k++) v[k] = values[b.first_curve + uint32_t(k)];
                     if (s.kind == Kind::Rotation) normalize_quat(v);
                 }
+                if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
                 SlotBlend& sb = rt.slot_blends[size_t(si)];
                 if (sb.layer_stamp != layer_stamp) touched.push_back(si);
                 float ref[4]{};
