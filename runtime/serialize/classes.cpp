@@ -141,6 +141,7 @@ const Field kCameraFields[] = {
     RF_STRUCT(Camera, "m_TargetTexture", target_texture, PPtr),
     RF_OPT(Camera, "m_TargetDisplay", I32, target_display),
     RF_OPT(Camera, "m_HDR", Bool, allow_hdr),
+    RF_OPT(Camera, "m_RenderingPath", I32, rendering_path),
 };
 TABLE(Camera, "Camera", kCameraFields);
 
