@@ -32,6 +32,7 @@ struct Settings {
     bool run_in_background = false;
     int32_t fullscreen_mode = 1;
     // TimeManager
+    bool float_timestep = false;  // legacy TimeManager stores seconds instead of RationalTime
     double fixed_delta_time = 0.02;
     float maximum_delta_time = 1.0f / 3.0f;
     float time_scale = 1;

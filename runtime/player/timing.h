@@ -22,7 +22,8 @@
 //
 // RADICAL_VSYNC=<0..4> overrides vSyncCount for pacing, as a driver's vsync setting would.
 //
-// Game time, fixed time and Time.fixedDeltaTime are kept in Unity's ticks (1/141120000 s), as Unity's own clock: a
+// Legacy TimeManager assets store float seconds. Each scaled delta rounds to float and accumulates in double.
+// With RationalTime assets, game time, fixed time and Time.fixedDeltaTime use Unity's ticks (1/141120000 s). A
 // frame's delta and fixedDeltaTime are truncated to whole ticks (Time.fixedDeltaTime = 0.02f reads back as
 // 0.0199999921), and a fixed step is due once fixedTime + fixedDeltaTime <= time, compared in ticks. Which frame a
 // FixedUpdate lands on then matches Unity's to the frame (a 50 fps frame is 2822399 ticks, a 0.016 s step 2257920).
@@ -49,7 +50,9 @@ void advance_frame_time(int frame, float unscaled_dt, int64_t ticks = -1);
 // When due, publishes state.fixed_time, snapshots state.fixed_step_delta_time for the in-flight
 // step, increments state.fixed_steps, and returns true; returns false when caught up.
 bool step_fixed_time();
-// Time.fixedDeltaTime's setter: the value truncated to ticks (state.fixed_delta_time reads it back as Unity's does).
+// Select the project's TimeManager clock before applying its fixed timestep.
+void use_float_timestep(bool enabled);
+// Time.fixedDeltaTime's setter preserves seconds on the float clock and truncates to ticks on the rational clock.
 void set_fixed_delta_time(double seconds);
 void end_frame();            // after the present: sleeps for targetFrameRate when it paces
 // Real seconds since the current frame started: its own work so far, before any pacing sleep and without the time

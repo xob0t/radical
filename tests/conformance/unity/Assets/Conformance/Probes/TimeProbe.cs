@@ -17,21 +17,22 @@ namespace RadicalConformance
     {
         int m_fixed;  // FixedUpdates since the last Update
         int m_fixedTotal;
+        float m_start;
         bool Absolute { get { return Conf.Case != "relative"; } }
         int m_count = -1;  // relative: frames since the first one with Time.time > 0
 
-        public override int Frames { get { return 100; } }
+        public override int Frames { get { return 102; } }
 
         void Awake()
         {
-            if (Conf.Case == "paused") Time.timeScale = 0f;
+            if (Conf.Case == "paused" || Conf.Case == "threshold") Time.timeScale = 0f;
         }
 
         void FixedUpdate()
         {
             m_fixed++;
             m_fixedTotal++;
-            if (!Absolute) return;
+            if (!Absolute || Conf.Case == "threshold") return;
             Conf.Begin("fixed");
             Conf.Add("n", m_fixedTotal);
             Conf.Add("time", Conf.F(Time.time));
@@ -44,6 +45,24 @@ namespace RadicalConformance
 
         protected override void Step()
         {
+            if (Conf.Case == "threshold")
+            {
+                if (Frame == 0)
+                {
+                    Time.fixedDeltaTime = 1f / 60f;
+                    Time.timeScale = 0.0055f;
+                }
+                if (Frame == 40)
+                {
+                    m_start = Time.time;
+                    Time.timeScale = 1f;
+                }
+                if (Frame >= 99)
+                    Conf.Line(Frame + " elapsed>0.5 " + Conf.B(Time.time - m_start > 0.5f) +
+                              " fixed " + m_fixedTotal);
+                if (Frame == 101) Finish();
+                return;
+            }
             if (Absolute)
             {
                 Conf.Begin("frame");

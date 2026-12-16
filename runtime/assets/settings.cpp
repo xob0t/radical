@@ -195,6 +195,7 @@ Settings read_settings(ser::AssetDatabase& d) {
         }
     }
     if (const u::TimeManager* tm = d.get<u::TimeManager>(manager(d, u::TimeManager::kClassId))) {
+        s.float_timestep = tm->fixed_rate_numerator == 0;
         s.fixed_delta_time = tm->fixed_timestep();
         s.maximum_delta_time = tm->maximum_timestep;
         s.time_scale = tm->time_scale;

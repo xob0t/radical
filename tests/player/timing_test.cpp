@@ -280,6 +280,33 @@ int main() {
                "timeScale 0.02f: 56447 ticks of game time, one 45158-tick step");
     }
 
+    // Unity 2020.3.49f1, 120 fps, initially paused. Time.time is a float
+    // view of accumulated frame deltas, including the 40 slow frames.
+    {
+        player::timing::use_float_timestep(true);
+        player::timing::set_fixed_delta_time(1.f / 60);
+        state.time = state.fixed_time = 0;
+        state.fixed_steps = 0;
+        state.time_scale = 0.0055f;
+        state.maximum_delta_time = 1;
+        for (int i = 0; i < 40; ++i) {
+            player::timing::advance_frame_time(i, 1.f / 120);
+            drain_steps();
+        }
+        const float start = float(state.time);
+        expect(state.time == 0.00183333337190561, "float products accumulate in double");
+        state.time_scale = 1;
+        for (int i = 1; i <= 60; ++i) {
+            player::timing::advance_frame_time(40 + i, 1.f / 120);
+            drain_steps();
+            expect((float(state.time) - start > 0.5f) == (i == 60), "strict half-second boundary");
+        }
+        expect(state.fixed_time == 0.5000000260770321 && state.fixed_steps == 31, "float fixed steps include zero");
+        player::timing::set_fixed_delta_time(0.02f);
+        expect(state.fixed_delta_time == 0.02f, "legacy setter keeps the float timestep");
+        player::timing::use_float_timestep(false);
+    }
+
     // A wait taken out of the frame's work (a present that only waits for the GPU) leaves frame_work_seconds and
     // comes back at the next frame.
     {
