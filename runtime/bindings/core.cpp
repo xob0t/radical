@@ -1078,13 +1078,7 @@ RADICAL_ICALL("UnityEngine.Transform::get_localRotation_Injected(System.IntPtr,U
 
 RADICAL_ICALL("UnityEngine.Transform::set_localRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               transform_set_local_rotation, (intptr_t self, Quaternion* value)) {
-    if (Transform* t = object_cast<Transform>(self)) {
-        if (t->local_rotation.x == value->x && t->local_rotation.y == value->y && t->local_rotation.z == value->z &&
-            t->local_rotation.w == value->w)
-            return;
-        t->local_rotation = *value;
-        t->mark_transform_changed();
-    }
+    if (Transform* t = object_cast<Transform>(self)) t->set_local_rotation(*value);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::get_localScale_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
@@ -1465,11 +1459,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetLocalPositionAndRotation_Injected(Syste
               void, transform_set_local_pos_rot, (intptr_t self, const Vector3* p, const Quaternion* r)) {
     if (Transform* t = object_cast<Transform>(self)) {
         if (p) t->set_local_position(*p);
-        if (r && (t->local_rotation.x != r->x || t->local_rotation.y != r->y || t->local_rotation.z != r->z ||
-                  t->local_rotation.w != r->w)) {
-            t->local_rotation = *r;
-            t->mark_transform_changed();
-        }
+        if (r) t->set_local_rotation(*r);
     }
 }
 

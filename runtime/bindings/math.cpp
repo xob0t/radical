@@ -64,12 +64,13 @@ RADICAL_ICALL("UnityEngine.Bounds::Internal_Contains(UnityEngine.Vector3&)", boo
 
 RADICAL_ICALL("UnityEngine.Quaternion::AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)", void,
               quaternion_angle_axis, (float angle, const Vector3* axis, Quaternion* ret)) {
-    *ret = um::axis_angle(*axis, angle * um::kDeg2Rad);
+    // AngleAxis rounds the fraction of a turn before converting to radians.
+    *ret = um::axis_angle(*axis, (angle / 360.0f) * (2 * um::kPi));
 }
 
 RADICAL_ICALL("UnityEngine.Quaternion::Internal_AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)",
               void, quaternion_internal_angle_axis, (float angle, const Vector3* axis, Quaternion* ret)) {
-    *ret = um::axis_angle(*axis, angle * um::kDeg2Rad);
+    quaternion_angle_axis(angle, axis, ret);
 }
 
 // Quaternion.Euler: Unity rotates around z, then x, then y, so q = qy * qx * qz.

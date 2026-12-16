@@ -442,6 +442,7 @@ public:
     }
     Quaternion rotation() const;
     void set_rotation(const Quaternion& world_rot);
+    void set_local_rotation(const Quaternion& local_rot);
     Vector3 lossy_scale() const;
     Vector3 transform_point(const Vector3& local_p) const;
     Vector3 inverse_transform_point(const Vector3& world_p) const;

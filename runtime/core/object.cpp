@@ -1770,14 +1770,41 @@ void Transform::set_position(const Vector3& world_pos) {
     set_local_position(parent ? inverse_transform_point_impl(parent, world_pos) : world_pos);
 }
 
+// Transform hierarchy composition rounds in a different order from the managed
+// Quaternion product. Preserve the order observed in Unity's native transforms.
+static Quaternion compose_rotation(const Quaternion& p, const Quaternion& q) {
+    return {-(p.z * q.y - p.y * q.z - p.w * q.x - p.x * q.w),
+            -(p.x * q.z - p.z * q.x - p.w * q.y - p.y * q.w),
+            -(p.y * q.x - p.w * q.z - p.z * q.w - p.x * q.y),
+            p.w * q.w - p.x * q.x - p.z * q.z - p.y * q.y};
+}
+
 Quaternion Transform::rotation() const {
     Quaternion q = local_rotation;
-    for (const Transform* t = parent; t; t = t->parent) q = t->local_rotation * q;
+    for (const Transform* t = parent; t; t = t->parent) q = compose_rotation(t->local_rotation, q);
     return q;
 }
 
 void Transform::set_rotation(const Quaternion& world_rot) {
-    const Quaternion q = parent ? (quat_inverse(parent->rotation()) * world_rot) : world_rot;
+    Quaternion local = world_rot;
+    // Apply each inverse separately, starting at the root. Flattening the
+    // parent chain first can change a child's angle by a float step.
+    walk_ancestors_root_first(parent, [&](const Transform* t) {
+        const Quaternion& p = t->local_rotation;
+        local = compose_rotation({-p.x, -p.y, -p.z, p.w}, local);
+    });
+    set_local_rotation(local);
+}
+
+void Transform::set_local_rotation(const Quaternion& v) {
+    // Unity normalizes the local result once. Its SIMD reduction pairs the
+    // squared components differently in alternating lanes.
+    const float xx = v.x * v.x, yy = v.y * v.y, zz = v.z * v.z, ww = v.w * v.w;
+    const float xz = std::sqrt((xx + yy) + (zz + ww));
+    const float yw = std::sqrt((yy + zz) + (ww + xx));
+    const Quaternion q = xz > 1e-15f && yw > 1e-15f
+                             ? Quaternion{v.x / xz, v.y / yw, v.z / xz, v.w / yw}
+                             : Quaternion{0, 0, 0, 1};
     if (local_rotation.x == q.x && local_rotation.y == q.y && local_rotation.z == q.z && local_rotation.w == q.w) return;
     local_rotation = q;
     mark_transform_changed();

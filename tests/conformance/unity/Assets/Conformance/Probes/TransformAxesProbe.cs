@@ -23,6 +23,30 @@ namespace RadicalConformance
         protected override void Step()
         {
             Transform t = transform;
+            if (Conf.Case == "rotation")
+            {
+                Transform node = new GameObject("Node").transform;
+                node.SetParent(t, false);
+                t.localRotation = new Quaternion(2.3f, -4.1f, 0.15f, 1.3f);
+                Conf.Line("parent " + Conf.Q(t.localRotation));
+                Quaternion q = new Quaternion(-0.12f, 0.7f, 3.6f, -0.45f);
+                node.localRotation = q;
+                Conf.Line("local " + Conf.Q(node.localRotation) + " " + Conf.Q(node.rotation));
+                node.rotation = q;
+                Conf.Line("world " + Conf.Q(node.localRotation) + " " + Conf.Q(node.rotation));
+                node.SetPositionAndRotation(Vector3.one, q);
+                Conf.Line("pose " + Conf.Q(node.localRotation));
+                node.SetLocalPositionAndRotation(Vector3.zero, q);
+                Conf.Line("local pose " + Conf.Q(node.localRotation));
+                Vector3 f = new Vector3(2.7f, -1.1f, 5.4f);
+                Vector3 u = new Vector3(0.7f, 3.7f, -0.25f);
+                Conf.Line("look w " + Conf.Q(Quaternion.LookRotation(f, u)));
+                Conf.Line("look x " + Conf.Q(Quaternion.LookRotation(-f, -u)));
+                Conf.Line("look y " + Conf.Q(Quaternion.LookRotation(-f, u)));
+                Conf.Line("look z " + Conf.Q(Quaternion.LookRotation(f, -u)));
+                Finish();
+                return;
+            }
             Quaternion roll = Quaternion.AngleAxis(90, Vector3.forward);
             if (Conf.Case == "orbit")
             {
