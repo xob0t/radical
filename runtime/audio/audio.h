@@ -71,14 +71,29 @@ public:
 // A filter was added, changed, enabled/disabled or removed.
 void refresh_filters(GameObject* go);
 
+// Defaults from a new Unity 2020 AudioReverbZone (Generic). Decay and delays use seconds, levels use mB.
+struct ZoneSettings {
+    float min_distance = 10, max_distance = 15;
+    int32_t preset = 1, room = -1000, room_hf = -100, room_lf = 0;
+    int32_t reflections = -2602, reverb = 200;
+    float decay = 1.49f, ratio = .83f, early = .007f, late = .011f;
+    float diffusion = 100, density = 100, hf_ref = 5000, lf_ref = 250;
+};
+
+class AudioReverbZone final : public Behaviour {
+public:
+    AudioReverbZone() : Behaviour(ClassID::AudioReverbZone) {}
+    ZoneSettings settings;
+};
+
 struct SpatialSettings {
-    float blend = 0, spread = 0, doppler_level = 1;
+    float blend = 0, spread = 0, doppler_level = 1, zone_mix = 1;
     float min_distance = 1, max_distance = 500;
     int32_t rolloff = 0;  // AudioRolloffMode: logarithmic, linear, custom
     int32_t velocity_mode = 0;  // AudioVelocityUpdateMode: auto, fixed, dynamic
     // Shared by clones. Scalar writes replace the corresponding curve. Spread keys are turns.
-    std::shared_ptr<const NativeAnimationCurve> blend_curve, rolloff_curve, spread_curve;
-    bool spatial() const { return blend != 0 || blend_curve; }
+    std::shared_ptr<const NativeAnimationCurve> blend_curve, rolloff_curve, spread_curve, zone_curve;
+    bool spatial() const { return blend != 0 || blend_curve || zone_curve; }
 };
 
 struct SourceMotion {
@@ -94,7 +109,7 @@ public:
     ~AudioSourceComponent() override;
     void on_retire() override;
     Source source;
-    bool bypass_effects = false;
+    bool bypass_effects = false, bypass_listener_effects = false, bypass_reverb_zones = false;
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.
     bool clip_resolved = true;
@@ -261,6 +276,7 @@ private:
 }  // namespace radical::audio
 
 namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(audio::AudioReverbZone, ClassID::AudioReverbZone);
 RADICAL_OBJECT_CAST_CLASS_ID(audio::AudioSourceComponent, ClassID::AudioSource);
 RADICAL_OBJECT_CAST_PRED(audio::SourceFilter, audio::is_source_filter);
 }  // namespace radical

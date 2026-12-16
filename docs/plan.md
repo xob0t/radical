@@ -73,6 +73,8 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
   stereo panning. On regular playback and one-shots, spatial blend mixes the authored 2D balance with the
   listener-relative channel gains. Spread separates the input directions using a scalar or serialized curve.
   Pure 2D playback keeps Radical's existing mono gain. Runtime custom curve setters remain unsupported.
+  On PC [AudioReverbZone](audio-zones.md) adds a shared return based on listener distance.
+  Each source controls its send with `reverbZoneMix` and `bypassReverbZones`.
   Serialized [SFX Reverb](audio-reverb.md) uses the group bus on PC. Other serialized effects and sends remain unsupported.
 - **Input.** Legacy `Input` manager with `InputManager` axes, Win32 + XInput on Windows, headless/scripted input on Linux (`input_headless.cpp`), and `sceCtrl` + `sceTouch` (with mouse simulation) on the Vita, plus deterministic input scripts for automated runs.
 - **First-use loads.** A port records what its routes load for the first time on a game frame (`RADICAL_FIRST_USE_TRACE`), merges the traces into a list with `tools/first_use.py`, and ships it with its data. Radical then reads those objects and texels ahead, loads the ones whose loads run no game code, makes the shader variants and opens the audio banks during the scene's own load ([first-use.md](first-use.md); the recording cycle is in [run-harness.md](run-harness.md#first-use-lists)).

@@ -36,6 +36,8 @@ Component* clone_audio_source(const Component* src_c) {
         dst->source.pan = src->source.pan;
         dst->source.mute = src->source.mute;
         dst->bypass_effects = src->bypass_effects;
+        dst->bypass_listener_effects = src->bypass_listener_effects;
+        dst->bypass_reverb_zones = src->bypass_reverb_zones;
         dst->source.loop = src->source.loop;
         dst->source.ignore_listener_pause = src->source.ignore_listener_pause;
         dst->source.priority = src->source.priority;
@@ -67,6 +69,14 @@ const bool g_registered = [] {
     player::register_component_maker("UnityEngine.AudioSource", make_audio_source, clone_audio_source);
     player::register_component_maker("UnityEngine.AudioListener",
         []() -> Component* { return new Behaviour(ClassID::AudioListener); });
+    player::register_component_maker("UnityEngine.AudioReverbZone",
+        []() -> Component* { return new audio::AudioReverbZone(); },
+        [](const Component* c) -> Component* {
+            auto* dst = new audio::AudioReverbZone();
+            dst->enabled = static_cast<const audio::AudioReverbZone*>(c)->enabled;
+            dst->settings = static_cast<const audio::AudioReverbZone*>(c)->settings;
+            return dst;
+        });
     auto added = [](Component* c) { audio::refresh_filters(c->game_object); };
     player::register_component_maker("UnityEngine.AudioLowPassFilter",
         []() -> Component* { return new audio::SourceFilter(ClassID::AudioLowPassFilter); }, clone_source_filter, added);
@@ -109,6 +119,121 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_bypassEffects_Injected(System.IntPtr
     if (!s || s->bypass_effects == bypass) return;
     s->bypass_effects = bypass;
     audio::refresh_filters(s->game_object);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_bypassListenerEffects_Injected(System.IntPtr)", bool,
+              get_listener_bypass, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s && s->bypass_listener_effects;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_bypassListenerEffects_Injected(System.IntPtr,System.Boolean)", void,
+              set_listener_bypass, (intptr_t self, bool value)) {
+    auto* s = source_of(self);
+    if (!s) return;
+    s->bypass_listener_effects = value;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_bypassListenerEffects()", bool, get_listener_bypass_direct, (Il2CppObject* self)) {
+    return get_listener_bypass(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_bypassListenerEffects(System.Boolean)", void, set_listener_bypass_direct,
+              (Il2CppObject* self, bool value)) {
+    set_listener_bypass(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_bypassReverbZones_Injected(System.IntPtr)", bool,
+              get_zone_bypass, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s && s->bypass_reverb_zones;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_bypassReverbZones_Injected(System.IntPtr,System.Boolean)", void,
+              set_zone_bypass, (intptr_t self, bool value)) {
+    auto* s = source_of(self);
+    if (!s) return;
+    if (s->bypass_reverb_zones == value) return;
+    s->bypass_reverb_zones = value;
+    audio::route_source(s);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_bypassReverbZones()", bool, get_zone_bypass_direct, (Il2CppObject* self)) {
+    return get_zone_bypass(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_bypassReverbZones(System.Boolean)", void, set_zone_bypass_direct,
+              (Il2CppObject* self, bool value)) {
+    set_zone_bypass(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_reverbZoneMix_Injected(System.IntPtr)", float,
+              get_zone_mix, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial.zone_mix : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_reverbZoneMix_Injected(System.IntPtr,System.Single)", void,
+              set_zone_mix, (intptr_t self, float value)) {
+    auto* s = source_of(self);
+    if (!s) return;
+    s->spatial.zone_mix = std::isfinite(value) ? std::clamp(value, 0.f, 1.1f) : 0;
+    s->spatial.zone_curve.reset();
+    audio::route_source(s);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_reverbZoneMix()", float, get_zone_mix_direct, (Il2CppObject* self)) {
+    return get_zone_mix(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_reverbZoneMix(System.Single)", void, set_zone_mix_direct,
+              (Il2CppObject* self, float value)) {
+    set_zone_mix(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::get_minDistance_Injected(System.IntPtr)", float,
+              get_zone_min, (intptr_t self)) {
+    auto* s = object_cast<audio::AudioReverbZone>(self);
+    return s ? s->settings.min_distance : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::set_minDistance_Injected(System.IntPtr,System.Single)", void,
+              set_zone_min, (intptr_t self, float value)) {
+    auto* s = object_cast<audio::AudioReverbZone>(self);
+    if (!s) return;
+    s->settings.min_distance = std::max(0.f, value);
+    s->settings.max_distance = std::max(s->settings.min_distance, s->settings.max_distance);
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::get_minDistance()", float, get_zone_min_direct, (Il2CppObject* self)) {
+    return get_zone_min(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::set_minDistance(System.Single)", void, set_zone_min_direct,
+              (Il2CppObject* self, float value)) {
+    set_zone_min(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::get_maxDistance_Injected(System.IntPtr)", float,
+              get_zone_max, (intptr_t self)) {
+    auto* s = object_cast<audio::AudioReverbZone>(self);
+    return s ? s->settings.max_distance : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::set_maxDistance_Injected(System.IntPtr,System.Single)", void,
+              set_zone_max, (intptr_t self, float value)) {
+    auto* s = object_cast<audio::AudioReverbZone>(self);
+    if (!s) return;
+    s->settings.max_distance = std::max(s->settings.min_distance, value);
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::get_maxDistance()", float, get_zone_max_direct, (Il2CppObject* self)) {
+    return get_zone_max(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioReverbZone::set_maxDistance(System.Single)", void, set_zone_max_direct,
+              (Il2CppObject* self, float value)) {
+    set_zone_max(managed::cached_ptr(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.AudioDistortionFilter::get_distortionLevel_Injected(System.IntPtr)", float, distortion_get,

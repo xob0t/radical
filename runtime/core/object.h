@@ -921,6 +921,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::AudioSource:
         case ClassID::AudioHighPassFilter:
         case ClassID::AudioLowPassFilter:
+        case ClassID::AudioReverbZone:
         case ClassID::AudioDistortionFilter:
         case ClassID::Animation:
         case ClassID::Animator:

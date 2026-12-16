@@ -32,6 +32,10 @@
 
 namespace radical::audio {
 
+struct ReverbParams;
+// Unity SFX Reverb levels (mB), timing (seconds), diffusion, density and frequency references.
+ReverbParams unity_reverb_params(const std::array<float, 14>& values);
+
 struct MixerGuid {
     uint32_t d[4] = {0, 0, 0, 0};
     bool operator==(const MixerGuid& o) const { return d[0] == o.d[0] && d[1] == o.d[1] && d[2] == o.d[2] && d[3] == o.d[3]; }

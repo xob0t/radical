@@ -10,15 +10,19 @@ copy-highpass-after found=1 type=UnityEngine.AudioHighPassFilter enabled=1 activ
 echo found=1 type=UnityEngine.AudioEchoFilter enabled=0 activeAndEnabled=0
 echo-after found=1 type=UnityEngine.AudioEchoFilter enabled=1 activeAndEnabled=1
 copy-echo found=1 type=UnityEngine.AudioEchoFilter enabled=0 activeAndEnabled=0
-loaded low=f:45ABE000 high=f:43E40000 distortion=f:3EC00000 bypass=1
+loaded low=f:45ABE000 high=f:43E40000 distortion=f:3EC00000 bypass=1 listener=1 zones=1 mix=f:3EC00000 min=f:40000000 max=f:41200000
 distortion found=1 type=UnityEngine.AudioDistortionFilter enabled=0 activeAndEnabled=0
 distortion-after found=1 type=UnityEngine.AudioDistortionFilter enabled=1 activeAndEnabled=1
 copy-distortion found=1 type=UnityEngine.AudioDistortionFilter enabled=0 activeAndEnabled=0
-changed low=f:449A5000 high=f:44454000 distortion=f:3F400000 bypass=0
-copy low=f:45ABE000 high=f:43E40000 distortion=f:3EC00000 bypass=1
-defaults low=f:459C7DD2 high=f:459C4000 distortion=f:3F000000 bypass=0
-below low=f:41200000 high=f:BF800000 distortion=f:BF800000 bypass=0
-above low=f:46ABE000 high=f:46EA6000 distortion=f:40000000 bypass=0
+zone found=1 type=UnityEngine.AudioReverbZone enabled=0 activeAndEnabled=0
+zone-after found=1 type=UnityEngine.AudioReverbZone enabled=1 activeAndEnabled=1
+copy-zone found=1 type=UnityEngine.AudioReverbZone enabled=0 activeAndEnabled=0
+changed low=f:449A5000 high=f:44454000 distortion=f:3F400000 bypass=0 listener=0 zones=0 mix=f:3F866666 min=f:40800000 max=f:41A00000
+copy low=f:45ABE000 high=f:43E40000 distortion=f:3EC00000 bypass=1 listener=1 zones=1 mix=f:3EC00000 min=f:40000000 max=f:41200000
+defaults low=f:459C7DD2 high=f:459C4000 distortion=f:3F000000 bypass=0 listener=0 zones=0 mix=f:3F800000 min=f:41200000 max=f:41700000
+below low=f:41200000 high=f:BF800000 distortion=f:BF800000 bypass=0 listener=0 zones=0 mix=f:00000000 min=f:00000000 max=f:41700000
+above low=f:46ABE000 high=f:46EA6000 distortion=f:40000000 bypass=0 listener=0 zones=0 mix=f:3F8CCCCD min=f:41C00000 max=f:41C00000
+removed-zone found=0
 removed found=0
 removed-distortion found=0
 END

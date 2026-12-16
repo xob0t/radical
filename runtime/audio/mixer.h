@@ -269,6 +269,7 @@ struct Source {
     bool mute = false, loop = false, ignore_listener_pause = false;
     SourceFilters filters;
     int priority = 128;
+    float zone_send = 0;       // Unity listener zone return, independent of the output group
     int bus_id = 0;            // 0 = direct to master; 1..Mixer::kMaxBuses-1 = routed bus
     float bus_input_scale = 1; // unclamped non-negative scale applied before entering bus
     // Where the next Play starts, in clip frames (AudioSource.time/timeSamples while stopped).
@@ -335,6 +336,9 @@ public:
     void set_listener_pause(bool paused);
     float listener_volume() const { return listener_volume_; }
     bool listener_paused() const { return listener_paused_; }
+
+    // Main thread. One shared listener environment, allocated only on first use.
+    void set_zone(const ReverbParams* params);
 
     // Generic audio bus routing & dynamics (0 = direct to master; valid bus IDs: 1..kMaxBuses-1).
     static constexpr int kMaxBuses = 64;
@@ -590,6 +594,9 @@ private:
     std::vector<float> block_buf_;
     std::vector<float> distortion_buf_;  // one source at a time, including its one-shots
     int block_used_ = 0;  // frames of block_buf_ already handed out
+    bool zone_active_ = false;  // main thread
+    std::unique_ptr<Reverb> zone_;  // mixer thread
+    std::unique_ptr<float[]> zone_buf_;
     std::unique_ptr<Bus[]> buses_;  // kMaxBuses slots, allocated once in Mixer()
     int bus_order_[kMaxBuses] = {};
     int bus_order_count_ = 0;

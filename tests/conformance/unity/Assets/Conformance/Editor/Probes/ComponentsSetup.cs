@@ -13,6 +13,14 @@ namespace RadicalConformance
             var source = filters.AddComponent<AudioSource>();
             source.playOnAwake = false;
             source.bypassEffects = true;
+            source.bypassListenerEffects = true;
+            source.bypassReverbZones = true;
+            source.reverbZoneMix = .375f;
+            var zone = filters.AddComponent<AudioReverbZone>();
+            zone.minDistance = 2;
+            zone.maxDistance = 10;
+            zone.reverbPreset = AudioReverbPreset.Room;
+            zone.enabled = false;
             filters.AddComponent<AudioLowPassFilter>().cutoffFrequency = 5500;
             var high = filters.AddComponent<AudioHighPassFilter>();
             high.cutoffFrequency = 456;

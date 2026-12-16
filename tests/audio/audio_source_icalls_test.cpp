@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "test_env.h"
+#include "assets/assets.h"
+#include "serialize/asset_db.h"
 #include "audio/audio.h"
 #include "audio/clip.h"
 #include "audio/mixer.h"
@@ -423,6 +425,134 @@ void test_source_filters(audio::Mixer& mixer) {
     mixer.stop(other.source);
 }
 
+// Optional release player built by ZoneProbe.cs. Reuse its serialized Room for the sample checks below.
+void load_zone(audio::ZoneSettings& settings, const char* data, const char* schemas) {
+    if (assets::open(data, schemas)) {
+        if (auto* file = assets::db().file("level0")) {
+            for (const auto& info : file->objects()) {
+                serialize::ObjectHandle h{file, &info};
+                if (h.class_id() != int(ClassID::AudioReverbZone)) continue;
+                if (auto* zone = fast_object_cast<audio::AudioReverbZone>(assets::load(h))) {
+                    settings = zone->settings;
+                    zone->enabled = false;
+                    expect(settings.preset == 3 && settings.room == -1000 && settings.room_hf == -454 &&
+                           settings.reflections == -1646 && settings.reverb == 53 && settings.decay == .4f,
+                           "serialized Room preset");
+                    return;
+                }
+            }
+        }
+    }
+    expect(false, "load Unity AudioReverbZone");
+}
+
+void test_zone(audio::Mixer& mixer, int argc, char** argv) {
+    using Obj = Il2CppObject*;
+    using Set = void (*)(Obj, bool);
+    auto listener_bypass = icall<Set>("UnityEngine.AudioSource::set_bypassListenerEffects(System.Boolean)");
+    auto zone_bypass = icall<Set>("UnityEngine.AudioSource::set_bypassReverbZones(System.Boolean)");
+    auto mix = icall<void (*)(Obj, float)>("UnityEngine.AudioSource::set_reverbZoneMix(System.Single)");
+    if (!listener_bypass || !zone_bypass || !mix) {
+        expect(false, "Unity 2020 zone icalls registered");
+        return;
+    }
+    GameObject emitter, receiver, room;
+    Transform position, listener_position, zone_position;
+    Behaviour listener(ClassID::AudioListener);
+    audio::AudioSourceComponent s;
+    audio::AudioReverbZone zone;
+    emitter.add_component(&position);
+    emitter.add_component(&s);
+    receiver.add_component(&listener_position);
+    receiver.add_component(&listener);
+    room.add_component(&zone_position);
+    room.add_component(&zone);
+    intptr_t native = intptr_t(&s);
+    Obj src = reinterpret_cast<Obj>(&native);
+    // Room preset and stereo capture from ZoneProbe.cs. Use equal channels to isolate the return
+    // from the mixer's separate 2D mono pan law. One impulse per group of whole mixer blocks.
+    zone.settings = {2, 10, 3, -1000, -454, 0, -1646, 53, .4f, .83f, .002f, .003f, 100, 100, 5000, 250};
+    if (argc == 3) {
+        load_zone(zone.settings, argv[1], argv[2]);
+        zone.settings.min_distance = 2;
+        zone.settings.max_distance = 10;
+    }
+    const int frames = 40 * mixer.config().block;
+    std::vector<int16_t> pcm(frames * 2, 0);
+    pcm[0] = pcm[1] = 2896;  // 0.125 / sqrt(2)
+    auto clip = audio::ClipAudio::from_pcm16("zone impulse", pcm, 2, mixer.rate());
+    mixer.set_clip(s.source, clip);
+    mixer.set_loop(s.source, true);
+    audio::route_source(&s);
+    mixer.play(s.source);
+    auto tick = [] { audio::update_frame(.02f, .02f); };
+    std::vector<float> out(frames * 2);
+    auto measure = [&](float distance, int expected_delay) {
+        listener_position.set_position({0, 0, distance});
+        tick();
+        mixer.render(out.data(), frames);
+        int first = -1;
+        double sum = 0;
+        for (int i = 2; i < 2 * frames; ++i) {
+            if (first == -1 && std::abs(out[i]) > 1e-7f) first = i / 2;
+            sum += out[i] * out[i];
+        }
+        std::printf("zone at %.2f, dry %.7f, wet %.8f, first %d\n", distance, out[0], std::sqrt(sum), first);
+        expect(first == expected_delay, "zone impulse reflection delay");
+        expect(std::abs(out[0] - .0883884f) < .00002f, "zone preserves direct signal");
+        return std::sqrt(sum);
+    };
+    const double full = measure(0, 95);
+    expect(std::abs(full / .02033109 - 1) < .08, "Room wet norm within 8% of AudioRenderer");
+    expect(std::abs(measure(2, 95) / full - 1) < .01, "zone fully active to minDistance");
+    expect(std::abs(measure(6, 47) / full - .132) < .015, "Room midpoint matches relative impulse norm");
+    expect(measure(10, -1) == 0, "no return at maxDistance");
+    position.set_position({0, 0, 11});
+    listener_bypass(src, true);
+    s.bypass_effects = true;
+    expect(std::abs(measure(0, 95) / full - 1) < .01, "listener position controls zones independently of other bypasses");
+    auto curve = std::make_shared<NativeAnimationCurve>();
+    curve->keys = {{0, 0}, {1, 1}};
+    s.spatial.max_distance = 22;
+    s.spatial.zone_curve = curve;
+    expect(std::abs(measure(0, 95) / full - .5) < .002, "2D source samples the send curve at distance/maxDistance");
+    mix(src, .5f);
+    expect(!s.spatial.zone_curve, "scalar zone mix clears the curve");
+    expect(std::abs(measure(0, 95) / full - .5) < .002, "live zone mix at half level");
+    mix(src, 1.1f);
+    expect(std::abs(measure(0, 95) / full - 3.1623) < .003, "mix of 1.1 boosts zone send by ten decibels");
+    zone_bypass(src, true);
+    expect(measure(0, -1) < 1e-7, "zone bypass on a live voice");
+    zone_bypass(src, false);
+    mix(src, 0);
+    expect(measure(0, -1) < 1e-7, "zero zone mix");
+    mixer.stop(s.source);
+    mix(src, 1);
+    mixer.play_one_shot(s.source, clip, 1);
+    expect(std::abs(measure(0, 95) / full - 1) < .01, "one-shot sends to the active zone");
+    zone.enabled = false;
+    mixer.play_one_shot(s.source, clip, 1);
+    expect(measure(0, -1) == 0, "disabled zone is dry");
+    zone.enabled = true;
+    listener.enabled = false;
+    mixer.play_one_shot(s.source, clip, 1);
+    expect(measure(0, -1) == 0, "missing listener is dry");
+    listener.enabled = true;
+    zone.settings = {};  // Generic
+    mixer.play_one_shot(s.source, clip, 1);
+    const double generic = measure(0, 335);
+    mixer.play_one_shot(s.source, clip, 1);
+    measure(15, -1);  // reset the zone before the long Cave impulse
+    zone.settings = {2, 10, 9, -1000, 0, 0, -602, -302, 2.91f, 1.3f, .015f, .022f, 100, 100, 5000, 250};
+    mixer.play_one_shot(s.source, clip, 1);
+    const double cave = measure(0, 719);
+    expect(std::abs(generic / .03755742 - 1) < .08 && std::abs(cave / .04820752 - 1) < .08,
+           "Generic and Cave wet norms within 8% of AudioRenderer");
+    zone.enabled = false;
+    tick();
+    mixer.stop(s.source);
+}
+
 void test_distortion(audio::Mixer& mixer) {
     using Obj = Il2CppObject*;
     auto level = icall<float (*)(Obj)>("UnityEngine.AudioDistortionFilter::get_distortionLevel()");
@@ -508,10 +638,11 @@ void test_distortion(audio::Mixer& mixer) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
     radical::test::set_env("RADICAL_AUDIO_RATE", "48000");
+    radical::test::set_env("RADICAL_AUDIO_REVERB", "full");
     using SetI = void (*)(intptr_t, int32_t);
     using GetI = int32_t (*)(intptr_t);
     using SetF = void (*)(intptr_t, float);
@@ -555,6 +686,7 @@ int main() {
     }
     test_source_filters(*m);
     test_distortion(*m);
+    test_zone(*m, argc, argv);
     test_spatial(*m);
     test_panning(*m);
     auto* s = new audio::AudioSourceComponent();
