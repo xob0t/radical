@@ -128,6 +128,12 @@ RenderSettings::~RenderSettings() {
 
 void RenderSettings::changed() { g_lights_generation++; }
 
+Material* RenderSettings::skybox() const {
+    if (!skybox_id) return nullptr;
+    auto* m = fast_object_cast<Material>(find_object(skybox_id));
+    return m && !m->is_destroyed() ? m : nullptr;
+}
+
 RenderSettings& active_render_settings() {
     static RenderSettings* defaults = nullptr;
     const player::SceneRecord* active = player::find_scene(player::active_scene_handle());
@@ -168,6 +174,8 @@ LightMode light_mode_of(const ShaderPass& pass) {
         const char* v = t.second.c_str();
         if (strcasecmp(v, "ForwardBase") == 0) m = LightMode::ForwardBase;
         else if (strcasecmp(v, "ForwardAdd") == 0) m = LightMode::ForwardAdd;
+        else if (strcasecmp(v, "PrePassBase") == 0) m = LightMode::PrePassBase;
+        else if (strcasecmp(v, "PrePassFinal") == 0) m = LightMode::PrePassFinal;
         else if (strcasecmp(v, "Always") == 0 || strcasecmp(v, "SRPDefaultUnlit") == 0) m = LightMode::Unlit;
         else m = LightMode::NotDrawn;
         break;
@@ -2048,7 +2056,7 @@ struct RenderSettingsData {
     float ambient_intensity = 1.0f;
     int32_t ambient_mode = 0;
     float probe[27] = {};
-    u::PPtr spot_cookie;
+    u::PPtr skybox, spot_cookie;
 };
 
 #define PROBE(i, name) FLD(RenderSettingsData, "m_AmbientProbe." name, F32, probe[i])
@@ -2064,6 +2072,7 @@ const ser::Field kRenderSettingsFields[] = {
     COLOR(RenderSettingsData, "m_AmbientGroundColor", ground),
     FLD(RenderSettingsData, "m_AmbientIntensity", F32, ambient_intensity),
     FLD(RenderSettingsData, "m_AmbientMode", I32, ambient_mode),
+    PPTR(RenderSettingsData, "m_SkyboxMaterial", skybox),
     PPTR(RenderSettingsData, "m_SpotCookie", spot_cookie),
     PROBE(0, "sh[ 0]"), PROBE(1, "sh[ 1]"), PROBE(2, "sh[ 2]"), PROBE(3, "sh[ 3]"), PROBE(4, "sh[ 4]"),
     PROBE(5, "sh[ 5]"), PROBE(6, "sh[ 6]"), PROBE(7, "sh[ 7]"), PROBE(8, "sh[ 8]"), PROBE(9, "sh[ 9]"),
@@ -2094,6 +2103,10 @@ Object* load_render_settings(ser::ObjectHandle h) {
     rs->ambient_mode = d.ambient_mode;
     std::memcpy(rs->ambient_probe, d.probe, sizeof d.probe);
     assets::adopt(h, rs);
+#ifndef __vita__
+    if (!d.skybox.null())
+        if (auto* m = fast_object_cast<Material>(assets::load(h.file, d.skybox))) rs->skybox_id = m->instance_id;
+#endif
     if (!d.spot_cookie.null()) {
         const ser::ObjectHandle sh = assets::db().resolve(h.file, d.spot_cookie);
         if (Object* c = assets::load(h.file, d.spot_cookie)) {

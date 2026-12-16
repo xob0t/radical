@@ -118,6 +118,7 @@ struct Camera {
     PPtr target_texture;
     int32_t target_display = 0;
     bool allow_hdr = true;  // m_HDR
+    int32_t rendering_path = -1;  // m_RenderingPath (UsePlayerSettings)
     static const FieldTable kFields;
 };
 

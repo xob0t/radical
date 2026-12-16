@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "core/math.h"
+#include "render/matrix.h"
 
 namespace radical::render {
 
@@ -24,6 +24,7 @@ struct SerializedMesh {
     };
     int vertex_count = 0;
     std::vector<Channel> channels;
+    std::vector<Matrix4> bind_poses;
     std::vector<uint8_t> vertex_data;  // m_DataSize, or the streamed bytes (m_StreamData)
     int index_format = 0;              // 0 UInt16, 1 UInt32
     std::vector<uint8_t> index_buffer;

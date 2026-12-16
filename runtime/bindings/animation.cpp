@@ -1,5 +1,5 @@
 // Engine icalls of UnityEngine.Animator, AnimationClip, RuntimeAnimatorController and AnimatorOverrideController
-// (Unity 6000.3 names; 6000.0's are the same where both exist). The Animator itself is animation/animator.cpp.
+// (Unity 6 injected and Unity 2020 direct). The Animator itself is animation/animator.cpp.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -11,6 +11,7 @@
 #include "animation/animation.h"
 #include "animation/data.h"
 #include "animation/objects.h"
+#include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/object.h"
 #include "player/active.h"
@@ -234,12 +235,15 @@ RADICAL_ICALL("UnityEngine.Animator::GetAnimatorTransitionInfo_Injected(System.I
     anim::transition_info(animator(self), layer, out);
 }
 
+static std::string state_name(intptr_t self, int32_t layer, bool current) {
+    anim::StateInfo info;
+    auto* a = animator(self);
+    return anim::state_info(a, layer, !current, &info) ? anim::resolve_hash(a, info.full_path_hash) : std::string{};
+}
+
 RADICAL_ICALL("UnityEngine.Animator::GetAnimatorStateName_Injected(System.IntPtr,System.Int32,System.Boolean,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, animator_get_state_name, (intptr_t self, int32_t layer, bool current, ManagedSpanWrapper* ret)) {
-    anim::StateInfo info;
-    std::string name;
-    if (anim::state_info(animator(self), layer, !current, &info)) name = anim::resolve_hash(animator(self), info.full_path_hash);
-    managed::set_out_string(ret, name);
+    managed::set_out_string(ret, state_name(self, layer, current));
 }
 
 RADICAL_ICALL("UnityEngine.Animator::ResolveHash_Injected(System.IntPtr,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&)",
@@ -652,6 +656,198 @@ RADICAL_ICALL("UnityEngine.Animator::set_runtimeAnimatorController_Injected(Syst
     Animator* a = animator(self);
     if (!a) return;
     anim::set_controller(a, object_cast<RuntimeAnimatorController>(ctrl));
+}
+
+// --- state machine behaviours ------------------------------------------------------------------
+
+namespace {
+
+Object* animator_behaviour(intptr_t self, Il2CppReflectionType* type) {
+    auto ids = anim::behaviour_ids(animator(self), bindings::class_of(type), true);
+    return ids.empty() ? nullptr : find_object(ids.front());
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Animator::GetBehaviour_Injected(System.IntPtr,System.Type)", intptr_t,
+              animator_get_behaviour, (intptr_t self, Il2CppReflectionType* type)) {
+    return managed::return_object(animator_behaviour(self, type));
+}
+
+RADICAL_ICALL("UnityEngine.Animator::GetBehaviour(System.Type)", Il2CppObject*,
+              animator_get_behaviour_direct, (Il2CppObject* self, Il2CppReflectionType* type)) {
+    return managed::wrapper_of(animator_behaviour(managed::cached_ptr(self), type));
+}
+
+RADICAL_ICALL("UnityEngine.Animator::InternalGetBehaviours_Injected(System.IntPtr,System.Type)", Il2CppArray*,
+              animator_get_behaviours, (intptr_t self, Il2CppReflectionType* type)) {
+    auto ids = anim::behaviour_ids(animator(self), bindings::class_of(type), false);
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(managed::classes.scriptable_object, ids.size());
+    if (!arr) return nullptr;
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
+    for (size_t i = 0; i < ids.size(); ++i)
+        managed::store_ref(reinterpret_cast<Il2CppObject*>(arr), &slots[i], managed::wrapper_of(find_object(ids[i])));
+    return arr;
+}
+
+// --- Unity 2020 direct Animator calls -----------------------------------------------------------
+
+namespace {
+
+ManagedSpanWrapper string_span(Il2CppString* s) {
+    return s ? ManagedSpanWrapper{il2cpp::il2cpp_string_chars(s), il2cpp::il2cpp_string_length(s)} : ManagedSpanWrapper{};
+}
+
+// The direct ABI passes a managed receiver and System.String names, even on struct accessors named
+// *_Injected. Keep the remaining arguments (including byrefs) and return type of the Unity 6 implementation.
+template <auto F> struct DirectAnimator;
+template <class R, class... Args, R (*F)(intptr_t, Args...)> struct DirectAnimator<F> {
+    static R call(Il2CppObject* self, Args... args) { return F(managed::cached_ptr(self), args...); }
+};
+template <auto F> struct NamedAnimator;
+template <class R, class... Args, R (*F)(intptr_t, ManagedSpanWrapper*, Args...)> struct NamedAnimator<F> {
+    static R call(Il2CppObject* self, Il2CppString* name, Args... args) {
+        auto span = string_span(name);
+        return F(managed::cached_ptr(self), &span, args...);
+    }
+};
+
+// Each adapter is a distinct typed entry point, including when profiling is enabled.
+template <auto Call> struct AnimatorRegistration : icalls::Registration {
+    explicit AnimatorRegistration(const char* name)
+        : icalls::Registration(name, reinterpret_cast<void*>(Call), reinterpret_cast<void*>(&icalls::Timed<Call>::call),
+                              &icalls::Timed<Call>::counter) {}
+};
+
+#define DIRECT(signature, fn) AnimatorRegistration<&DirectAnimator<fn>::call> fn##_direct("UnityEngine.Animator::" signature)
+#define NAMED(signature, fn) AnimatorRegistration<&NamedAnimator<fn>::call> fn##_direct("UnityEngine.Animator::" signature)
+
+NAMED("SetFloatString(System.String,System.Single)", animator_set_float_s);
+DIRECT("SetFloatID(System.Int32,System.Single)", animator_set_float_id);
+NAMED("SetFloatStringDamp(System.String,System.Single,System.Single,System.Single)", animator_set_float_s_damp);
+DIRECT("SetFloatIDDamp(System.Int32,System.Single,System.Single,System.Single)", animator_set_float_id_damp);
+NAMED("GetFloatString(System.String)", animator_get_float_s);
+DIRECT("GetFloatID(System.Int32)", animator_get_float_id);
+NAMED("SetBoolString(System.String,System.Boolean)", animator_set_bool_s);
+DIRECT("SetBoolID(System.Int32,System.Boolean)", animator_set_bool_id);
+NAMED("GetBoolString(System.String)", animator_get_bool_s);
+DIRECT("GetBoolID(System.Int32)", animator_get_bool_id);
+NAMED("SetIntegerString(System.String,System.Int32)", animator_set_int_s);
+DIRECT("SetIntegerID(System.Int32,System.Int32)", animator_set_int_id);
+NAMED("GetIntegerString(System.String)", animator_get_int_s);
+DIRECT("GetIntegerID(System.Int32)", animator_get_int_id);
+NAMED("SetTriggerString(System.String)", animator_set_trigger_s);
+DIRECT("SetTriggerID(System.Int32)", animator_set_trigger_id);
+NAMED("ResetTriggerString(System.String)", animator_reset_trigger_s);
+DIRECT("ResetTriggerID(System.Int32)", animator_reset_trigger_id);
+NAMED("IsParameterControlledByCurveString(System.String)", animator_param_by_curve_s);
+DIRECT("IsParameterControlledByCurveID(System.Int32)", animator_param_by_curve_id);
+DIRECT("get_parameterCount()", animator_get_param_count);
+DIRECT("get_parameters()", animator_get_parameters);
+DIRECT("Play(System.Int32,System.Int32,System.Single)", animator_play);
+DIRECT("PlayInFixedTime(System.Int32,System.Int32,System.Single)", animator_play_fixed);
+DIRECT("CrossFade(System.Int32,System.Single,System.Int32,System.Single,System.Single)", animator_cross_fade);
+DIRECT("CrossFadeInFixedTime(System.Int32,System.Single,System.Int32,System.Single,System.Single)", animator_cross_fade_fixed);
+DIRECT("HasState(System.Int32,System.Int32)", animator_has_state);
+DIRECT("IsInTransition(System.Int32)", animator_is_in_transition);
+DIRECT("GetAnimatorStateInfo(System.Int32,UnityEngine.StateInfoIndex,UnityEngine.AnimatorStateInfo&)", animator_get_state_info);
+DIRECT("GetAnimatorTransitionInfo(System.Int32,UnityEngine.AnimatorTransitionInfo&)", animator_get_transition_info);
+DIRECT("GetCurrentAnimatorClipInfo(System.Int32)", animator_get_current_clip_info);
+DIRECT("GetNextAnimatorClipInfo(System.Int32)", animator_get_next_clip_info);
+DIRECT("GetAnimatorClipInfoCount(System.Int32,System.Boolean)", animator_get_clip_info_count);
+DIRECT("GetAnimatorClipInfoInternal(System.Int32,System.Boolean,System.Object)", animator_get_clip_info_internal);
+DIRECT("get_layerCount()", animator_get_layer_count);
+DIRECT("GetLayerWeight(System.Int32)", animator_get_layer_weight);
+DIRECT("SetLayerWeight(System.Int32,System.Single)", animator_set_layer_weight);
+NAMED("GetLayerIndex(System.String)", animator_get_layer_index);
+DIRECT("Update(System.Single)", animator_update);
+DIRECT("EvaluateController(System.Single)", animator_evaluate_controller);
+DIRECT("Rebind(System.Boolean)", animator_rebind);
+DIRECT("WriteDefaultValues()", animator_write_defaults);
+DIRECT("WriteDefaultPose()", animator_write_default_pose);
+DIRECT("ApplyBuiltinRootMotion()", animator_apply_builtin_rm);
+DIRECT("OnUpdateModeChanged()", animator_on_update_mode_changed);
+DIRECT("OnCullingModeChanged()", animator_on_culling_mode_changed);
+DIRECT("get_speed()", animator_get_speed);
+DIRECT("set_speed(System.Single)", animator_set_speed);
+DIRECT("get_updateMode()", animator_get_update_mode);
+DIRECT("set_updateMode(UnityEngine.AnimatorUpdateMode)", animator_set_update_mode);
+DIRECT("get_cullingMode()", animator_get_culling_mode);
+DIRECT("set_cullingMode(UnityEngine.AnimatorCullingMode)", animator_set_culling_mode);
+DIRECT("get_applyRootMotion()", animator_get_apply_root_motion);
+DIRECT("set_applyRootMotion(System.Boolean)", animator_set_apply_root_motion);
+DIRECT("get_keepAnimatorControllerStateOnDisable()", animator_get_keep_state);
+DIRECT("set_keepAnimatorControllerStateOnDisable(System.Boolean)", animator_set_keep_state);
+DIRECT("get_fireEvents()", animator_get_fire_events);
+DIRECT("set_fireEvents(System.Boolean)", animator_set_fire_events);
+DIRECT("get_logWarnings()", animator_get_log_warnings);
+DIRECT("set_logWarnings(System.Boolean)", animator_set_log_warnings);
+DIRECT("get_isInitialized()", animator_get_is_initialized);
+DIRECT("get_hasBoundPlayables()", animator_get_has_bound_playables);
+DIRECT("get_isHuman()", animator_get_is_human);
+DIRECT("get_isOptimizable()", animator_get_is_optimizable);
+DIRECT("get_hasTransformHierarchy()", animator_get_has_transform_hierarchy);
+DIRECT("get_supportsOnAnimatorMove()", animator_get_supports_on_animator_move);
+DIRECT("get_hasRootMotion()", animator_get_has_root_motion);
+DIRECT("get_isRootPositionOrRotationControlledByCurves()", animator_get_root_by_curves);
+DIRECT("get_velocity_Injected(UnityEngine.Vector3&)", animator_get_velocity);
+DIRECT("get_deltaPosition_Injected(UnityEngine.Vector3&)", animator_get_delta_position);
+DIRECT("get_deltaRotation_Injected(UnityEngine.Quaternion&)", animator_get_delta_rotation);
+DIRECT("get_angularVelocity_Injected(UnityEngine.Vector3&)", animator_get_angular_velocity);
+DIRECT("get_rootPosition_Injected(UnityEngine.Vector3&)", animator_get_root_position);
+DIRECT("get_rootRotation_Injected(UnityEngine.Quaternion&)", animator_get_root_rotation);
+DIRECT("InternalGetBehaviours(System.Type)", animator_get_behaviours);
+
+#undef NAMED
+#undef DIRECT
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Animator::StringToHash(System.String)", int32_t, animator_string_to_hash_direct,
+              (Il2CppString* name)) {
+    auto span = string_span(name);
+    return animator_string_to_hash(&span);
+}
+
+RADICAL_ICALL("UnityEngine.Animator::GetLayerName(System.Int32)", Il2CppString*, animator_get_layer_name_direct,
+              (Il2CppObject* self, int32_t layer)) {
+    return il2cpp::il2cpp_string_new(anim::layer_name(animator(managed::cached_ptr(self)), layer).c_str());
+}
+
+RADICAL_ICALL("UnityEngine.Animator::ResolveHash(System.Int32)", Il2CppString*, animator_resolve_hash_direct,
+              (Il2CppObject* self, int32_t hash)) {
+    return il2cpp::il2cpp_string_new(anim::resolve_hash(animator(managed::cached_ptr(self)), hash).c_str());
+}
+
+RADICAL_ICALL("UnityEngine.Animator::GetAnimatorStateName(System.Int32,System.Boolean)", Il2CppString*,
+              animator_get_state_name_direct, (Il2CppObject* self, int32_t layer, bool current)) {
+    return il2cpp::il2cpp_string_new(state_name(managed::cached_ptr(self), layer, current).c_str());
+}
+
+RADICAL_ICALL("UnityEngine.Animator::get_runtimeAnimatorController()", Il2CppObject*, animator_get_controller_direct,
+              (Il2CppObject* self)) {
+    auto* a = animator(managed::cached_ptr(self));
+    return managed::wrapper_of(a ? a->controller : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Animator::set_runtimeAnimatorController(UnityEngine.RuntimeAnimatorController)", void,
+              animator_set_controller_direct, (Il2CppObject* self, Il2CppObject* controller)) {
+    animator_set_controller(managed::cached_ptr(self), managed::cached_ptr(controller));
+}
+
+RADICAL_ICALL("UnityEngine.Animator::get_avatar()", Il2CppObject*, animator_get_avatar_direct, (Il2CppObject* self)) {
+    auto* a = animator(managed::cached_ptr(self));
+    return managed::wrapper_of(a ? a->avatar() : nullptr);
+}
+
+RADICAL_ICALL("UnityEngine.Animator::set_avatar(UnityEngine.Avatar)", void, animator_set_avatar_direct,
+              (Il2CppObject* self, Il2CppObject* avatar)) {
+    animator_set_avatar(managed::cached_ptr(self), managed::cached_ptr(avatar));
+}
+
+RADICAL_ICALL("UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr(System.Int32)", Il2CppObject*,
+              animator_clip_info_to_clip_direct, (int32_t id)) {
+    return managed::wrapper_of(find_object(id));
 }
 
 // --- AnimationClip ------------------------------------------------------------------------------

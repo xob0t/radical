@@ -58,6 +58,15 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 - **Saves.** `persistentDataPath` follows Unity's rule, defaulting to a sandbox under `work/sandbox/` on PC and `ux0:data/radical/<product>` on the Vita. `PlayerPrefs` is file-backed.
 - **Licence.** MIT for our code. AssetRipper (GPL-3.0) is reference-only. No game files, shader blobs, or Unity/Sony proprietary files live in this repository.
 
+### Legacy deferred lighting on PC
+
+Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
+subshader has only the legacy camera passes. `MeshRenderer` and `Graphics.DrawMesh` use `PrePassBase` for depth
+with colour writes masked, then run the authored `PrePassFinal` with its own textures and depth test. Existing
+forward and unlit passes take precedence. The light buffer represents zero direct light, encoded according to
+the selected fragment variant. This covers ambient and material contributions. Per-pixel light accumulation,
+a sampled camera normals buffer, baked lightmaps and project-wide deferred path selection remain unsupported.
+
 ## Known risks
 
 - **Unity 2D subsystem fidelity:** Matching Unity's exact behaviour in Physics2D (Box2D), Animator state machines, ParticleSystem, and uGUI layout/masking across multiple games without overfitting to one game.

@@ -630,6 +630,15 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
                 passes++;
                 only = &pass;
             }
+#ifndef __vita__
+        // No forward pass to batch. Use the same legacy camera path as MeshRenderer, with the source UVs.
+        if (!passes && cam->rendering_path == Camera::DeferredLighting) {
+            flush_batch(batch);
+            submit_mesh_draw(q.mesh, q.submesh, q.matrix, q.material, q.has_props ? &q.props : nullptr);
+            release_item(it);
+            continue;
+        }
+#endif
         uint32_t vc = 0, ic = 0;
         if (!batching || passes != 1 || pass_drawn_lit(q.material, sd, *sub, *only, q.material->keywords) ||
             subshader_disables_batching(*sub) || !batchable_mesh(it.mesh, q.submesh, vc, ic)) {

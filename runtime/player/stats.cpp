@@ -530,6 +530,13 @@ HeapBytes object_native_bytes(const Object* o, std::unordered_set<const void*>& 
             add_renderer_base_bytes(r, h);
             break;
         }
+        case ClassID::SkinnedMeshRenderer: {
+            const auto* r = static_cast<const render::SkinnedMeshRenderer*>(o);
+            h.add(sizeof(render::SkinnedMeshRenderer));
+            h.add(r->bone_ids.capacity() * sizeof(int32_t));
+            add_renderer_base_bytes(r, h);
+            break;
+        }
         case ClassID::MeshFilter:
             h.add(sizeof(render::MeshFilter));
             break;

@@ -12,6 +12,7 @@
 #include "core/platform.h"
 #include "gfx/device.h"
 #include "player/player.h"
+#include "player/screen.h"
 #include "player/timing.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -59,6 +60,10 @@ RADICAL_ICALL("UnityEngine.Application::get_platform()", int32_t, application_ge
 }
 
 RADICAL_ICALL("UnityEngine.Application::get_isPlaying()", bool, application_get_is_playing, ()) { return true; }
+
+RADICAL_ICALL("UnityEngine.Application::get_isFocused()", bool, application_get_is_focused, ()) {
+    return screen::focused();
+}
 
 RADICAL_ICALL("UnityEngine.Application::get_isEditor()", bool, application_get_is_editor, ()) { return false; }
 

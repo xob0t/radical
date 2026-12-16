@@ -124,6 +124,20 @@ RADICAL_ICALL("UnityEngine.Input::GetKeyUpInt(UnityEngine.KeyCode)", bool, input
     return v;
 }
 
+RADICAL_ICALL("UnityEngine.Input::GetKeyString(System.String)", bool, input_get_key_string_direct, (Il2CppString* name)) {
+    return key_by_name(managed::to_utf8(name), 0);
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetKeyDownString(System.String)", bool, input_get_key_down_string_direct,
+              (Il2CppString* name)) {
+    return key_by_name(managed::to_utf8(name), 1);
+}
+
+RADICAL_ICALL("UnityEngine.Input::GetKeyUpString(System.String)", bool, input_get_key_up_string_direct,
+              (Il2CppString* name)) {
+    return key_by_name(managed::to_utf8(name), 2);
+}
+
 RADICAL_ICALL("UnityEngine.Internal.InputUnsafeUtility::GetKeyString_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
               bool, input_get_key_string, (ManagedSpanWrapper* name)) {
     char buf[128];

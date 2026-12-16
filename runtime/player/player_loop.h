@@ -26,6 +26,7 @@ enum class Native {
     ScriptRunDelayedStartupFrame,          // EarlyUpdate: Start
     FixedUpdateGroup,                      // FixedUpdate (the top-level system, looped once per fixed step)
     ScriptRunBehaviourFixedUpdate,         // FixedUpdate: FixedUpdate messages
+    PhysicsFixedUpdate,                    // FixedUpdate: opt-in 3D physics
     Physics2DFixedUpdate,                  // FixedUpdate: the 2D physics step and its messages
     ScriptRunDelayedFixedFrameRate,        // FixedUpdate: WaitForFixedUpdate coroutines
     Physics2DUpdate,                       // PreUpdate: the 2D physics step when simulationMode is Update

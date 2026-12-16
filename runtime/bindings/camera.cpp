@@ -284,6 +284,17 @@ RADICAL_ICALL("UnityEngine.Camera::get_activeTexture_Injected(System.IntPtr)", i
     return managed::return_object(c ? c->target_texture : nullptr);
 }
 
+RADICAL_ICALL("UnityEngine.Camera::get_renderingPath_Injected(System.IntPtr)", int32_t, camera_get_rendering_path,
+              (intptr_t self)) {
+    Camera* c = object_cast<Camera>(self);
+    return c ? c->rendering_path : -1;
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_renderingPath_Injected(System.IntPtr,UnityEngine.RenderingPath)", void,
+              camera_set_rendering_path, (intptr_t self, int32_t value)) {
+    if (Camera* c = object_cast<Camera>(self)) c->rendering_path = value;
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_allowHDR_Injected(System.IntPtr)", bool, camera_get_allow_hdr, (intptr_t self)) {
     Camera* c = object_cast<Camera>(self);
     return c && c->allow_hdr;
@@ -342,6 +353,16 @@ RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,Syst
             bump_canvas_drive_generation();
         }
     }
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_renderingPath()", int32_t, camera_get_rendering_path_direct,
+              (Il2CppObject* self)) {
+    return camera_get_rendering_path(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_renderingPath(UnityEngine.RenderingPath)", void,
+              camera_set_rendering_path_direct, (Il2CppObject* self, int32_t value)) {
+    camera_set_rendering_path(managed::cached_ptr(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_fieldOfView()", float, camera_get_fov_direct, (Il2CppObject* self)) {

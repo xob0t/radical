@@ -25,6 +25,7 @@
 namespace radical::render {
 
 class Texture;
+class Material;
 class Renderer;
 class SpriteRenderer;
 
@@ -56,7 +57,7 @@ public:
     Texture* cookie() const;
 };
 
-// A scene's RenderSettings (class 104): its ambient, fog and spot cookie. The active scene's is the one drawn with.
+// A scene's RenderSettings (class 104). The active scene's is the one drawn with.
 class RenderSettings final : public Object {
 public:
     RenderSettings();
@@ -74,6 +75,8 @@ public:
     float fog_density = 0.01f;
     float fog_start = 0.0f;
     float fog_end = 300.0f;
+    int32_t skybox_id = 0;
+    Material* skybox() const;
     int32_t spot_cookie_id = 0;
     int32_t default_spot_cookie_id = 0;  // Unity's built-in "Soft" spot cookie (analytic cone matches it)
     void changed();  // after a script changes the ambient
@@ -111,8 +114,8 @@ struct LightBlock {
     gfx::Sampler sampler_b0;
 };
 
-// A pass's LightMode, as the forward path draws it.
-enum class LightMode : int8_t { Unlit, ForwardBase, ForwardAdd, NotDrawn };
+// A pass's LightMode, as the camera draws it.
+enum class LightMode : int8_t { Unlit, ForwardBase, ForwardAdd, PrePassBase, PrePassFinal, NotDrawn };
 struct ShaderPass;
 LightMode light_mode_of(const ShaderPass& pass);
 
