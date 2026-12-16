@@ -488,11 +488,20 @@ const ser::FieldTable kTransitionTable = {"TransitionConstant", kTransitionField
 const ser::ArrayOps kTransitionVec = {&kTransitionTable, ser::vec_resize<std::vector<TransitionData>>,
                                       ser::vec_at<std::vector<TransitionData>>};
 
+using NeighborList = std::vector<uint32_t>;
+const ser::Field kNeighborFields[] = {{"m_NeighborArray", ser::FieldKind::Array, 0, nullptr, &kU32Vec}};
+const ser::FieldTable kNeighborTable = {"MotionNeighborList", kNeighborFields, 1};
+const ser::ArrayOps kNeighborVec = {&kNeighborTable, ser::vec_resize<std::vector<NeighborList>>,
+                                    ser::vec_at<std::vector<NeighborList>>};
+
 struct BlendNodeData {
     uint32_t type = 0, event_x = 0xffffffffu, event_y = 0xffffffffu;
     std::vector<uint32_t> children;
     std::vector<float> thresholds;
     std::vector<Vector2> positions;
+    std::vector<float> magnitudes, pair_inverses;
+    std::vector<Vector2> pair_vectors;
+    std::vector<NeighborList> neighbors;
     std::vector<uint32_t> direct;
     uint32_t clip_id = 0xffffffffu;
     float duration = 0, cycle_offset = 0;
@@ -506,6 +515,14 @@ const ser::Field kBlendNodeFields[] = {
      &kF32Vec, true},
     {"data.m_Blend2dData.data.m_ChildPositionArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, positions), nullptr,
      &kV2Vec, true},
+    {"data.m_Blend2dData.data.m_ChildMagnitudeArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, magnitudes),
+     nullptr, &kF32Vec, true},
+    {"data.m_Blend2dData.data.m_ChildPairVectorArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, pair_vectors),
+     nullptr, &kV2Vec, true},
+    {"data.m_Blend2dData.data.m_ChildPairAvgMagInvArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, pair_inverses),
+     nullptr, &kF32Vec, true},
+    {"data.m_Blend2dData.data.m_ChildNeighborListArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, neighbors),
+     nullptr, &kNeighborVec, true},
     {"data.m_BlendDirectData.data.m_ChildBlendEventIDArray", ser::FieldKind::Array, RADICAL_SER_OFF(BlendNodeData, direct),
      nullptr, &kU32Vec, true},
     {"data.m_ClipID", ser::FieldKind::U32, RADICAL_SER_OFF(BlendNodeData, clip_id), nullptr, nullptr, true},
@@ -703,6 +720,26 @@ Transition transition_of(const TransitionData& t) {
     return x;
 }
 
+// Keep only the bands Unity selected. Its square tables include unused entries (even NaNs on the diagonal).
+void load_freeform(const BlendNodeData& n, BlendNode& node) {
+    const size_t k = n.children.size();
+    const bool directional = n.type == kBlendFreeformDirectional2D;
+    if ((!directional && n.type != kBlendFreeformCartesian2D) || !k || n.positions.size() != k ||
+        n.neighbors.size() != k || (directional && n.magnitudes.size() != k) ||
+        n.pair_vectors.size() != uint64_t(k) * k || n.pair_inverses.size() != n.pair_vectors.size()) return;
+    node.freeform.resize(k);
+    for (size_t i = 0; i < k; ++i) {
+        FreeformChild& child = node.freeform[i];
+        if (directional) child.radius = n.magnitudes[i];
+        child.bands.reserve(n.neighbors[i].size());
+        for (uint32_t j : n.neighbors[i]) {
+            if (j >= k || j == i) continue;
+            const size_t pair = j * k + i;  // row j, column i points from i to j
+            child.bands.push_back({j, n.pair_vectors[pair], n.pair_inverses[pair]});
+        }
+    }
+}
+
 Object* load_animator_controller(ser::ObjectHandle h) {
     ControllerRaw r;
     if (!assets::db().load_into(h, kControllerTable, &r)) return nullptr;
@@ -765,6 +802,7 @@ Object* load_animator_controller(ser::ObjectHandle h) {
                     bn.children = n.children;
                     bn.thresholds = n.thresholds;
                     bn.positions = n.positions;
+                    load_freeform(n, bn);
                     bn.direct_params = n.direct;
                     bn.clip_index = n.clip_id;
                     bn.duration = n.duration;

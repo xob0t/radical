@@ -162,28 +162,83 @@ void blend_weights_simple_2d(const AnimatorRuntime& rt, const BlendNode& n, floa
     if (center >= 0) w[size_t(center)] += 1.0f - s;
 }
 
-// Freeform 2D: inverse squared distance (a simplification of Unity's gradient band interpolation).
+float radius(Vector2 v) { return std::sqrt(v.x * v.x + v.y * v.y); }
+
+float signed_angle(Vector2 a, float ra, Vector2 b, float rb) {
+    const float scale = ra * rb;
+    if (scale == 0.0f) return 0.0f;
+    const float cosine = (a.x * b.x + a.y * b.y) / scale;
+    const float angle = detmath::acos(std::clamp(cosine, -1.0f, 1.0f));
+    return a.x * b.y < a.y * b.x ? -angle : angle;
+}
+
+// Position-only trees have no baked neighbor table. Reconstruct a band for each distinct pair.
+BlendBand make_band(Vector2 a, float ra, Vector2 b, uint32_t j, bool directional) {
+    if (directional) {
+        const float rb = radius(b);
+        const float inv = ra + rb > 0 ? 2.0f / (ra + rb) : 0.0f;
+        return {j, {signed_angle(a, ra, b, rb), (rb - ra) * inv}, inv};
+    }
+    const Vector2 d{b.x - a.x, b.y - a.y};
+    const float d2 = d.x * d.x + d.y * d.y;
+    return {j, d, d2 > 0 ? 1.0f / d2 : 0.0f};
+}
+
+// Gradient bands: each neighbor limits this child's influence by the input's projection onto the
+// segment between them. Take the tightest limit, clamp at zero, then normalize across children.
 void blend_weights_freeform(const AnimatorRuntime& rt, const BlendNode& n, float* w, size_t k) {
-    for (size_t i = 0; i < k; i++) w[i] = 0.0f;
     if (!k || n.positions.size() != k) {
+        std::fill_n(w, k, 0.0f);
         if (k) w[0] = 1.0f;
         return;
     }
-    const float px = param_float_at(rt, resolve_param_index(*rt.data, n.param_x, n.param_x_index));
-    const float py = param_float_at(rt, resolve_param_index(*rt.data, n.param_y, n.param_y_index));
+    const Vector2 p{param_float_at(rt, resolve_param_index(*rt.data, n.param_x, n.param_x_index)),
+                    param_float_at(rt, resolve_param_index(*rt.data, n.param_y, n.param_y_index))};
+    const bool directional = n.type == kBlendFreeformDirectional2D;
+    const float r = directional ? radius(p) : 0.0f;
+    const bool baked = n.freeform.size() == k;
     float sum = 0;
     for (size_t i = 0; i < k; i++) {
-        const float dx = px - n.positions[i].x, dy = py - n.positions[i].y;
-        const float d2 = dx * dx + dy * dy;
-        if (d2 < 1e-8f) {
-            for (size_t j = 0; j < k; j++) w[j] = 0.0f;
+        const Vector2 a = n.positions[i];
+        // At rest there is no input direction. Cartesian still evaluates its baked projections at a knot.
+        if (directional && r == 0 && a.x == 0 && a.y == 0) {
+            std::fill_n(w, k, 0.0f);
             w[i] = 1.0f;
             return;
         }
-        w[i] = 1.0f / d2;
+        const FreeformChild* child = baked ? &n.freeform[i] : nullptr;
+        const float ra = child ? child->radius : (directional ? radius(a) : 0.0f);
+        const float angle = directional ? signed_angle(a, ra, p, r) : 0.0f;
+        float weight = 1.0f - std::fabs(angle) / 3.14159265f;
+        const size_t count = child ? child->bands.size() : k;
+        for (size_t j = 0; j < count && weight > 0; ++j) {
+            if (!child && i == j) continue;
+            const BlendBand band = child ? child->bands[j] : make_band(a, ra, n.positions[j], uint32_t(j), directional);
+            if (!(band.inverse > 0) || !std::isfinite(band.inverse)) continue;
+            Vector2 d = band.delta;
+            float projection;
+            if (directional) {
+                // In polar space the origin takes the input direction, on either end of the band.
+                const Vector2 b = n.positions[band.neighbor];
+                if (ra == 0) d.x = signed_angle(p, r, b, baked ? n.freeform[band.neighbor].radius : radius(b));
+                else if (b.x == 0 && b.y == 0) d.x = angle;
+                const float d2 = d.x * d.x + d.y * d.y;
+                if (d2 == 0) continue;
+                projection = (angle * d.x + (r - ra) * band.inverse * d.y) / d2;
+            } else {
+                projection = ((p.x - a.x) * d.x + (p.y - a.y) * d.y) * band.inverse;
+            }
+            weight = std::min(weight, 1.0f - projection);
+        }
+        w[i] = std::max(0.0f, weight);
         sum += w[i];
     }
-    for (size_t i = 0; i < k; i++) w[i] /= sum;
+    if (sum == 0) {
+        w[0] = 1.0f;
+        return;
+    }
+    const float inv = 1.0f / sum;
+    for (size_t i = 0; i < k; i++) w[i] *= inv;
 }
 
 }  // namespace

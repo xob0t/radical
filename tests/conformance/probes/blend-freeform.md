@@ -1,0 +1,1 @@
+Read every child weight of Freeform Directional and Cartesian 2D trees from one marker per clip. Both trees use the same positions, including a centre, two radii on one ray and an off-axis child. Sample exact children, interior points, the negative X seam and points outside the hull.
