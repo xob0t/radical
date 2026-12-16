@@ -674,6 +674,15 @@ RADICAL_ICALL("UnityEngine.Object::SetName(UnityEngine.Object,System.String)", v
     object_set_name(managed::cached_ptr(self), &span);
 }
 
+RADICAL_ICALL("UnityEngine.Object::get_hideFlags()", int32_t, object_get_hide_flags_direct, (Il2CppObject* self)) {
+    return object_get_hide_flags(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Object::set_hideFlags(UnityEngine.HideFlags)", void, object_set_hide_flags_direct,
+              (Il2CppObject* self, int32_t flags)) {
+    object_set_hide_flags(managed::cached_ptr(self), flags);
+}
+
 RADICAL_ICALL("UnityEngine.Object::Destroy(UnityEngine.Object,System.Single)", void, object_destroy_direct,
               (Il2CppObject* obj, float t)) {
     object_destroy(managed::cached_ptr(obj), t);
