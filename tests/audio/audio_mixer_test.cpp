@@ -11,6 +11,8 @@
 
 #include "test_env.h"
 #include "assets/asset_objects.h"
+#include "assets/assets.h"
+#include "serialize/asset_db.h"
 #include "audio/audio.h"
 #include "audio/audio_mixer.h"
 #include "audio/clip.h"
@@ -123,11 +125,142 @@ void test_direct_bindings(audio::AudioMixer* mx, audio::AudioMixerGroup* music, 
            "direct parameter calls reject unknown names");
 }
 
+// ReverbProbe.cs builds the same graph in Unity 2020. Optionally use its actual serialized mixer
+// so the checks below also cover the release TypeTree, parameter order, flags and group references.
+audio::AudioMixer* load_room(const char* data, const char* schemas) {
+    if (!assets::open(data, schemas)) return nullptr;
+    auto* file = assets::db().file("sharedassets0.assets");
+    if (file)
+        for (const auto& info : file->objects()) {
+            serialize::ObjectHandle h{file, &info};
+            if (h.class_id() == int(ClassID::AudioMixer)) return fast_object_cast<audio::AudioMixer>(assets::load(h));
+        }
+    return nullptr;
+}
+
+void test_reverb(audio::Mixer& m, audio::AudioMixer& room) {
+    const int block = m.config().block, rate = m.rate();
+    const int frames = ((2 * rate + block - 1) / block) * block;
+    const int at = 4096;
+    std::vector<int16_t> pcm(size_t(at + 512) * 2);
+    pcm[at * 2] = pcm[at * 2 + 1] = 4096;
+    audio::Source s;
+    m.set_clip(s, audio::ClipAudio::from_pcm16("impulse", pcm, 2, rate));
+    std::vector<float> out(size_t(frames) * 2);
+    auto impulse = [&](int group, bool automate = false) {
+        room.update(0);
+        m.set_source_bus(s, room.bus_for(group));
+        m.play(s);
+        if (automate) {
+            const int split = ((at + rate / 6) / block) * block;
+            m.render(out.data(), split);
+            room.set_float("Reverb", -600);
+            room.set_float("Reverb Delay", 0.1f);
+            room.update(0);
+            m.flush_staged();
+            m.render(out.data() + 2 * split, frames - split);
+        } else {
+            m.render(out.data(), frames);
+        }
+        m.collect();
+        return out[at * 2] * 8.0f;
+    };
+    auto energy = [&](int start_ms, int end_ms) {
+        double sum = 0;
+        for (int i = 2 * (at + start_ms * rate / 1000); i < 2 * (at + end_ms * rate / 1000); i++)
+            sum += double(out[i]) * out[i];
+        return 10.0 * std::log10(sum * 32.0 + 1e-20);  // average channels, relative to .125 squared
+    };
+    expect(std::fabs(impulse(1) - 0.501187f) < 1e-5f, "SFX Reverb snapshot dry -600 mB");
+    if (room.groups.size() > 4)
+        expect(std::fabs(impulse(4) - 0.501187f) < 1e-5f, "child voices pass through the parent reverb once");
+    expect(std::fabs(impulse(2) - 1) < 1e-6f, "effect bypass on sibling");
+    expect(std::fabs(impulse(3) - 1) < 1e-6f, "group bypass on sibling");
+    for (float dry : {0.f, -1200.f, -8000.f, -10000.f}) {
+        expect(room.set_float("Dry Level", dry) &&
+                   std::fabs(impulse(1) / std::pow(10.f, dry / 2000.f) - 1) < 1e-4f,
+               "dry millibel override including the nonzero -10000 mB floor");
+    }
+    expect(room.clear_float("Dry Level") && std::fabs(impulse(1) - 0.501187f) < 1e-5f, "restore snapshot dry");
+    room.set_float("Dry Level", -10000);
+    room.set_float("Room", 0);
+    room.set_float("Decay HF Ratio", 1);
+    impulse(1);
+    const double late = energy(1, 1000);
+    expect(energy(1, 35) < -75 && std::fabs(late - 3) < 1 && std::fabs(energy(500, 1000) + 25.1) < 5,
+           "late-only energy and decay against Unity 2020 stereo AudioRenderer");
+    room.set_float("Room", -600);
+    impulse(1);
+    expect(std::fabs(energy(1, 1000) - late + 6) < 0.1, "Room attenuates the wet signal");
+    room.set_float("Room", 0);
+    impulse(1, true);
+    expect(std::fabs(energy(250, 500) + 16.9) < 5, "a live reverb level and delay edit keeps the decaying tail");
+    room.set_float("Reverb Delay", .04f);
+    room.set_float("Reverb", 0);
+    impulse(1);
+    expect(std::fabs(energy(1, 1000) - late) < 0.1, "restoring Reverb preserves the late level");
+    room.set_float("Room HF", -3000);
+    impulse(1);
+    expect(std::fabs(energy(1, 1000) + 12.4) < 3, "Room HF damps the wet response");
+    room.set_float("Room HF", 0);
+    room.set_float("Decay Time", .35f);
+    impulse(1);
+    expect(std::fabs(energy(1, 1000) - 3) < 1 && energy(500, 1000) < -60, "short decay retains initial energy");
+    room.set_float("Reverb", -10000);
+    room.set_float("Reflections", 0);
+    impulse(1);
+    expect(energy(1, 19) < -75 && std::fabs(energy(19, 50) + .3) < 1 && std::fabs(energy(1, 1000) - 3) < 1 &&
+               energy(250, 1000) < -70,
+           "isolated early reflections at 20 ms");
+}
+
+void test_room(audio::Mixer& m, int argc, char** argv) {
+    if (argc == 3) {
+        auto* room = load_room(argv[1], argv[2]);
+        expect(room && room->groups.size() == 4, "loaded the Unity reverb fixture");
+        if (room && room->groups.size() == 4) test_reverb(m, *room);
+        return;
+    }
+    audio::AudioMixer room;
+    room.groups.resize(5);
+    room.groups[4].parent = 1;
+    room.groups[3].bypass_effects = true;
+    room.snapshots.resize(2);
+    room.snapshots[0].values = {-600, -10000, 0, 1, .5f, -10000, .02f, 0, .04f, 100, 100, 5000, 0, 250};
+    room.snapshots[1].values = room.snapshots[0].values;
+    room.snapshots[1].values[0] = -1800;
+    room.init(0);
+    const char* names[] = {"Dry Level", "Room", "Room HF", "Decay Time", "Decay HF Ratio", "Reflections",
+                           "Reflect Delay", "Reverb", "Reverb Delay", "Diffusion", "Density", "HF Reference",
+                           "Room LF", "LF Reference"};
+    std::vector<uint32_t> indices;
+    for (uint32_t i = 0; i < room.parameter_count(); i++) {
+        indices.push_back(i);
+        room.exposed.emplace_back(hash(names[i]), i);
+    }
+    for (uint32_t i = 1; i <= 3; i++) {
+        room.groups[i].parent = 0;
+        room.add_effect(i, -2, false, {});
+        room.add_effect(i, 17, i == 2, indices);
+    }
+    indices[2] = UINT32_MAX;
+    room.add_effect(1, 17, false, indices);
+    room.add_effect(1, 17, false, {0});
+    expect(room.groups[1].reverbs.size() == 1, "invalid reverb parameter tables ignored");
+    test_reverb(m, room);
+    room.clear_float("Dry Level");
+    room.transition({{1, 1}}, 1);
+    room.update(.5f);
+    expect(!room.groups[1].reverbs.empty() && room.groups[1].reverbs[0].sent[0] == -1200,
+           "snapshot transition interpolates dry level in millibels");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
+    radical::test::set_env("RADICAL_AUDIO_REVERB", "full");
     using PlayHelper = void (*)(intptr_t, uint64_t);
     using SetB = void (*)(intptr_t, bool);
     using SetGroup = void (*)(intptr_t, intptr_t);
@@ -356,6 +489,9 @@ int main() {
     audio::update_frame(0.016f, 0.016f);
     expect(m->is_playing(a->source), "an enabled source plays on awake");
 
+    m->stop(a->source);
+    m->stop(d->source);
+    test_room(*m, argc, argv);
     test_direct_bindings(mx, groups[1], src);
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

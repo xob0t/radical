@@ -16,16 +16,14 @@
 // exposed parameter until ClearFloat. update() advances transitions once a frame, by Time.deltaTime or the unscaled
 // delta (the mixer's updateMode) and sends what changed to the buses.
 //
-// Not modelled: the effects (reverb, echo, filters, EQ, compressor, duck volume, sends and receives: their parameters
-// are kept and answer GetFloat, but no effect runs), solo, and mixer suspension. The mixer has an SFX Reverb and sends
-// they could run on (Mixer::BusEffect::Kind::Reverb, Mixer::set_bus_send, which FMOD ports use); what's missing is
-// reading m_MixerConstant's effects (EffectConstant: its type, group, send target, parameter indices) and turning
-// Unity's SFX Reverb parameters (Room, Room HF, Decay HF Ratio, Reflections, ... in mB) into the reverb's. A game with more groups in play than
-// free buses routes the extra groups into their nearest parent that has one (logged once).
+// On PC, SFX Reverb runs on the group bus with the snapshot's levels and timing. Other serialized effects,
+// sends, parallel wet mixing, solo and suspension remain unsupported. A group that runs out of free buses
+// plays through its nearest parent with a bus (logged once).
 //
 // Main thread only.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -69,6 +67,11 @@ public:
     ~AudioMixer() override;
     void on_retire() override;
 
+    struct SfxReverb {
+        static constexpr size_t kParameters = 14;
+        std::array<uint32_t, kParameters> indices;
+        std::array<float, kParameters> sent = {};
+    };
     struct Group {
         std::string name;
         MixerGuid guid;
@@ -76,6 +79,9 @@ public:
         uint32_t volume = UINT32_MAX;    // parameter indices
         uint32_t pitch = UINT32_MAX;
         bool mute = false;
+        bool bypass_effects = false;
+        bool post_fader = false;  // attenuation follows the reverb
+        std::vector<SfxReverb> reverbs;
         int32_t object_id = 0;           // the AudioMixerGroup's instance id, 0 if it isn't loaded
         int bus = 0;                     // the bus it plays through, 0 until a source plays through it
         float sent_gain = -1, sent_pitch = -1;  // what the bus was last given
@@ -123,6 +129,8 @@ public:
 
     // Values loaded from the data, before the first snapshot: the start snapshot's.
     void init(int start_snapshot);
+    // Serialized EffectConstants, in chain order, after init() determines the parameter count.
+    void add_effect(uint32_t group, int type, bool bypass, const std::vector<uint32_t>& indices);
 
 private:
     float group_gain(int group) const;
@@ -138,6 +146,7 @@ private:
     float elapsed_ = 0, duration_ = 0;
     bool transitioning_ = false;
     bool dirty_ = true;
+    bool effects_dirty_ = false;
     mutable int depth_ = 0;  // recursion guard for bus_for and audibility (mixers routed into each other)
 };
 

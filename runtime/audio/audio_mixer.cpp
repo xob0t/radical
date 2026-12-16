@@ -29,6 +29,60 @@ float db_to_gain(float db) {
     return std::pow(10.0f, std::min(db, 20.0f) / 20.0f);
 }
 
+// Unity's type 17 parameter slots, measured with individually exposed controls in a 2020.3 player.
+ReverbParams reverb_params(const AudioMixer::SfxReverb& fx) {
+    const auto& [dry, room, room_hf, decay, ratio, reflections, early, late, delay, diffusion, density,
+                 hf_ref, room_lf, lf_ref] = fx.sent;
+    ReverbParams p;
+    p.independent_levels = true;
+    p.dry_db = dry * 0.01f;
+    p.wet_db = room * 0.01f;
+    p.reflections_db = reflections * 0.01f;
+    p.late_db = late * 0.01f;
+    p.decay_ms = decay * 1000.0f;
+    p.hf_decay_ratio = ratio * 100.0f;
+    p.early_delay_ms = early * 1000.0f;
+    p.late_delay_ms = delay * 1000.0f;
+    p.diffusion = diffusion;
+    p.density = density;
+    p.hf_reference_hz = hf_ref;
+    p.low_shelf_gain_db = room_lf * 0.01f;
+    p.low_shelf_hz = lf_ref;
+    // Approximate Room HF with the tank's wet input pole. At -3000 mB and 5 kHz the measured
+    // broadband impulse loses about 15 dB, corresponding to a corner near 500 Hz at 48 kHz.
+    if (room_hf < 0.0f) {
+        const float r = std::pow(10.0f, room_hf / 3000.0f);
+        p.high_cut_hz = hf_ref * r / std::sqrt(std::max(1.0f - r * r, 1e-6f));
+    }
+    return p;
+}
+
+void set_group_bus(Mixer& mx, AudioMixer::Group& g, int parent, float gain) {
+    mx.set_bus(g.bus, parent, g.post_fader ? 1.0f : gain, g.post_fader ? gain : 1.0f);
+    g.sent_gain = gain;
+    g.sent_parent = parent;
+}
+
+void sync_reverbs(Mixer& mx, const AudioMixer& mixer, AudioMixer::Group& g, bool first) {
+    if (g.reverbs.empty()) return;
+    bool changed = first;
+    for (auto& fx : g.reverbs) {
+        for (size_t i = 0; i < fx.indices.size(); i++) {
+            const float v = mixer.value(fx.indices[i]);
+            if (fx.sent[i] != v) changed = true;
+            fx.sent[i] = v;
+        }
+    }
+    if (!changed) return;
+    mx.clear_bus_effects(g.bus, false);  // preserve delay lines across automation
+    for (const auto& fx : g.reverbs) {
+        Mixer::BusEffect effect;
+        effect.kind = Mixer::BusEffect::Kind::Reverb;
+        effect.reverb = reverb_params(fx);
+        mx.add_bus_effect(g.bus, effect);
+    }
+}
+
 uint32_t name_hash(const std::string& s) { return crc32(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
 
 float curve(AudioMixer::TransitionCurve c, float t) {
@@ -85,17 +139,36 @@ MixerGuid guid_of(const GuidData& g) {
 struct GroupConstData {
     int32_t parent = -1;
     uint32_t volume = UINT32_MAX, pitch = UINT32_MAX;
-    bool mute = false;
+    bool mute = false, bypass = false;
 };
 const ser::Field kGroupConstFields[] = {
     FLD(GroupConstData, "parentConstantIndex", I32, parent),
     FLD(GroupConstData, "volumeIndex", U32, volume),
     FLD(GroupConstData, "pitchIndex", U32, pitch),
     FLD(GroupConstData, "mute", Bool, mute),
+    FLD(GroupConstData, "bypassEffects", Bool, bypass),
 };
 TABLE(kGroupConstTable, "GroupConstant", kGroupConstFields);
 const ser::ArrayOps kGroupConstVec = {&kGroupConstTable, ser::vec_resize<std::vector<GroupConstData>>,
                                       ser::vec_at<std::vector<GroupConstData>>};
+
+#if !defined(__vita__)
+struct EffectConstData {
+    int32_t type = -1;
+    uint32_t group = UINT32_MAX;
+    bool bypass = false;
+    std::vector<uint32_t> indices;
+};
+const ser::Field kEffectConstFields[] = {
+    FLD(EffectConstData, "type", I32, type),
+    FLD(EffectConstData, "groupConstantIndex", U32, group),
+    FLD(EffectConstData, "bypass", Bool, bypass),
+    RADICAL_SER_ARRAY_OPT(EffectConstData, "parameterIndices", indices, &kU32Vec),
+};
+TABLE(kEffectConstTable, "EffectConstant", kEffectConstFields);
+const ser::ArrayOps kEffectConstVec = {&kEffectConstTable, ser::vec_resize<std::vector<EffectConstData>>,
+                                      ser::vec_at<std::vector<EffectConstData>>};
+#endif
 
 struct SnapshotConstData {
     uint32_t name_hash = 0;
@@ -119,6 +192,9 @@ struct MixerData {
     std::vector<u::PPtr> snapshots;
     int32_t update_mode = 0;
     std::vector<GroupConstData> groups;
+#if !defined(__vita__)
+    std::vector<EffectConstData> effects;
+#endif
     std::vector<GuidData> group_guids, snapshot_guids;
     std::vector<SnapshotConstData> snapshot_consts;
     std::vector<uint8_t> group_names, snapshot_names;
@@ -132,6 +208,9 @@ const ser::Field kMixerFields[] = {
     RADICAL_SER_STRUCT_OPT(MixerData, "m_StartSnapshot", start_snapshot, &u::PPtr::kFields),
     FLD(MixerData, "m_UpdateMode", I32, update_mode),
     RADICAL_SER_ARRAY_OPT(MixerData, MC "groups", groups, &kGroupConstVec),
+#if !defined(__vita__)
+    RADICAL_SER_ARRAY_OPT(MixerData, MC "effects", effects, &kEffectConstVec),
+#endif
     RADICAL_SER_ARRAY_OPT(MixerData, MC "groupGUIDs", group_guids, &kGuidVec),
     RADICAL_SER_ARRAY_OPT(MixerData, MC "snapshots", snapshot_consts, &kSnapshotConstVec),
     RADICAL_SER_ARRAY_OPT(MixerData, MC "snapshotGUIDs", snapshot_guids, &kGuidVec),
@@ -214,6 +293,7 @@ Object* load_mixer(ser::ObjectHandle h) {
         g.volume = c.volume;
         g.pitch = c.pitch;
         g.mute = c.mute;
+        g.bypass_effects = c.bypass;
         if (i < d.group_guids.size()) g.guid = guid_of(d.group_guids[i]);
         if (i < group_names.size()) g.name = group_names[i];
     }
@@ -244,6 +324,9 @@ Object* load_mixer(ser::ObjectHandle h) {
                 start = int(i) < int(m->snapshots.size()) ? int(i) : start;
     }
     m->init(start);
+#if !defined(__vita__)
+    for (const auto& fx : d.effects) m->add_effect(fx.group, fx.type, fx.bypass, fx.indices);
+#endif
     assets::adopt(h, m);
     // The group and snapshot objects attach themselves to the mixer (their GUIDs find their index).
     load_id(h, d.master_group);
@@ -350,6 +433,21 @@ void AudioMixer::init(int start_snapshot) {
     override_.assign(params, 0.0f);
     curves_.assign(params, uint8_t(TransitionCurve::Linear));
     dirty_ = true;
+}
+
+void AudioMixer::add_effect(uint32_t group, int type, bool bypass, const std::vector<uint32_t>& indices) {
+    if (group >= groups.size() || bypass) return;
+    Group& g = groups[group];
+    if (g.bypass_effects) return;
+    if (type == -2) {  // Attenuation
+        g.post_fader = !g.reverbs.empty();
+        return;
+    }
+    if (type != 17 || g.reverbs.size() >= Mixer::kMaxBusEffects || indices.size() != SfxReverb::kParameters) return;
+    for (uint32_t i : indices)
+        if (i >= parameter_count()) return;
+    auto& fx = g.reverbs.emplace_back();
+    std::copy(indices.begin(), indices.end(), fx.indices.begin());
 }
 
 float AudioMixer::value(uint32_t index) const {
@@ -489,11 +587,10 @@ int AudioMixer::bus_for(int group) {
     }
     Group& g = groups[size_t(group)];
     g.bus = id;
-    g.sent_parent = parent;
-    g.sent_gain = group_gain(group);
+    set_group_bus(*mx, g, parent, group_gain(group));
     g.sent_pitch = group_pitch(group);
-    mx->set_bus(id, parent, g.sent_gain, 1.0f);
     mx->set_bus_pitch(id, g.sent_pitch);
+    sync_reverbs(*mx, *this, g, true);
     return id;
 }
 
@@ -509,6 +606,13 @@ void AudioMixer::update(float dt) {
         dirty_ = true;
     }
     sync();
+    // Several exposed controls can change in one frame. Send at most one complete chain edit per bus.
+    if (effects_dirty_) {
+        effects_dirty_ = false;
+        if (Mixer* mx = audio::mixer())
+            for (auto& g : groups)
+                if (g.bus) sync_reverbs(*mx, *this, g, false);
+    }
 }
 
 void AudioMixer::sync() {
@@ -520,13 +624,10 @@ void AudioMixer::sync() {
     for (size_t i = 0; i < groups.size(); i++) {
         Group& g = groups[i];
         if (!g.bus) continue;
+        if (!g.reverbs.empty()) effects_dirty_ = true;
         const int parent = parent_bus(int(i));
         const float gain = group_gain(int(i)), pitch = group_pitch(int(i));
-        if (gain != g.sent_gain || parent != g.sent_parent) {
-            mx->set_bus(g.bus, parent, gain, 1.0f);
-            g.sent_gain = gain;
-            g.sent_parent = parent;
-        }
+        if (gain != g.sent_gain || parent != g.sent_parent) set_group_bus(*mx, g, parent, gain);
         if (pitch != g.sent_pitch) {
             mx->set_bus_pitch(g.bus, pitch);
             g.sent_pitch = pitch;

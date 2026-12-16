@@ -26,7 +26,11 @@ constexpr float kInSign[Reverb::kLines] = {1, -1, 1, -1, 1, 1, -1, -1};
 // reflections within about 1 dB per octave.
 constexpr float kLateLevel = 1.1f;
 constexpr float kEarlyLevel = 1.6f;
-constexpr float kSilent = 1e-5f;  // -100 dB
+// A Unity stereo impulse spreads about half the early energy over the first 30 ms and the rest
+// over the next 80 ms. Approximate the measured envelope with a sparse set of decorrelated taps.
+constexpr float kRoomMs[6] = {0.0f, 5.0f, 18.0f, 36.0f, 55.0f, 88.0f};
+constexpr float kRoomL[6] = {0.28f, 0.0f, 0.44f, 0.4f, 0.0f, 0.42f};
+constexpr float kRoomR[6] = {0.0f, 0.28f, 0.44f, 0.0f, 0.4f, 0.42f};
 
 std::atomic<size_t> g_live_bytes{0};  // Reverb::live_bytes
 
@@ -58,6 +62,8 @@ int frames_of(float ms, int rate) { return std::max(1, int(std::lround(ms * 0.00
 int Reverb::pre_capacity_for(int rate, const ReverbParams& p, bool off) {
     if (off) return 0;  // no delays
     if (rate <= 0) rate = 48000;
+    // Unity exposes both delays to snapshots and SetFloat. Reserve their whole range to keep a live tail on edits.
+    if (p.independent_levels) return frames_of(400.0f, rate) + 1;
     const float pre_ms = clampf(p.early_delay_ms, 0.0f, 300.0f, 20.0f) + clampf(p.late_delay_ms, 0.0f, 100.0f, 40.0f);
     return std::max(frames_of(pre_ms + kTapMs[kTaps - 1] + 30.0f, rate) + 1, frames_of(50.0f, rate));
 }
@@ -108,8 +114,11 @@ size_t Reverb::delay_bytes() const {
 }
 
 void Reverb::configure(const ReverbParams& p) {
-    wet_ = db_to_lin(clampf(p.wet_db, -80.0f, 20.0f, -6.0f));
-    dry_ = db_to_lin(clampf(p.dry_db, -80.0f, 20.0f, 0.0f));
+    // Unity still passes a signal at -10000 mB. The port DSP uses -80 dB as a silence sentinel.
+    silence_ = p.independent_levels ? 1e-7f : 1e-5f;
+    auto level = [](float db) { return std::pow(10.0f, clampf(db, -100.0f, 20.0f, 0.0f) / 20.0f); };
+    wet_ = p.independent_levels ? level(p.wet_db) : db_to_lin(clampf(p.wet_db, -80.0f, 20.0f, -6.0f));
+    dry_ = p.independent_levels ? level(p.dry_db) : db_to_lin(clampf(p.dry_db, -80.0f, 20.0f, 0.0f));
     if (off_) return;
     const float decay_s = clampf(p.decay_ms, 100.0f, 20000.0f, 1500.0f) * 0.001f;
     const float hf_ratio = clampf(p.hf_decay_ratio, 10.0f, 100.0f, 50.0f) * 0.01f;
@@ -162,9 +171,21 @@ void Reverb::configure(const ReverbParams& p) {
     early_at_ = std::clamp(early, 0, pre_len_ - 1);
     late_at_ = std::clamp(late, 0, pre_len_ - 1);
     for (int k = 0; k < kTaps; k++) {
-        tap_at_[k] = std::clamp(early_at_ + frames_of(kTapMs[k], rate_) - 1, 0, pre_len_ - 1);
-        tap_l_[k] = kTapL[k];
-        tap_r_[k] = kTapR[k];
+        const float ms = p.independent_levels ? kRoomMs[k] : kTapMs[k];
+        tap_at_[k] = std::clamp(early_at_ + frames_of(ms, rate_) - 1, 0, pre_len_ - 1);
+        tap_l_[k] = p.independent_levels ? kRoomL[k] : kTapL[k];
+        tap_r_[k] = p.independent_levels ? kRoomR[k] : kTapR[k];
+    }
+    if (p.independent_levels) {
+        // Unity 2020 AudioRenderer: each path alone at 0 mB has +3 dB impulse energy per channel, including
+        // short decays. Normalize the taps and approximate the FDN energy by its mean round-trip power q.
+        // Each channel reads half the lines, starting after one trip: q / (2 * (1 - q)) before HF damping.
+        float taps = 0.0f, q = 0.0f;
+        for (int k = 0; k < kTaps; k++) taps += 0.5f * (tap_l_[k] * tap_l_[k] + tap_r_[k] * tap_r_[k]);
+        for (float gain : fb_) q += gain * gain / kLines;
+        early_gain_ = level(p.reflections_db) * std::sqrt(2.0f / taps);
+        late_gain_ = level(p.late_db) * std::sqrt(4.0f * (1.0f - q) / q);
+        return;
     }
     // FMOD's early/late mix keeps each part at full level until the other has three quarters of the mix, then fades
     // it linearly (measured: at 50% each is 2-3 dB down, at 25% the smaller one is about 9 dB down).
@@ -195,7 +216,7 @@ bool Reverb::ringing() const {
     if (off_) return false;
     int longest = 0;
     for (int i = 0; i < kLines; i++) longest = std::max(longest, line_len_[i]);
-    return out_peak_ > kSilent || quiet_frames_ < int64_t(pre_len_) + longest + rate_ / 20;
+    return out_peak_ > silence_ || quiet_frames_ < int64_t(pre_len_) + longest + rate_ / 20;
 }
 
 void Reverb::step(float x, float& wl, float& wr) {
