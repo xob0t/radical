@@ -1,0 +1,8 @@
+BEGIN physics3d-ccd default
+dynamic-discrete p:1500 enter
+kinematic-discrete p:1500 enter
+kinematic-speculative p:1500 enter
+continuous-speculative p:1500 enter
+continuous-discrete p:-10000
+discrete-speculative p:-10000
+END
