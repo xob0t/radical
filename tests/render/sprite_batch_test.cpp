@@ -197,9 +197,19 @@ struct CountingDevice final : gfx::Device {
     int stencil_clear_draws = 0;
     int stencil_test_draws = 0;
     uint8_t stencil_clear_write_mask_or = 0;
+    gfx::Program* reject_ps_once = nullptr;
+    gfx::Program* reject_clear_ps = nullptr;
+    std::vector<gfx::Program*> stencil_clear_ps;
     uint64_t stencil_discard_epoch() const override { return mock_stencil_discard_epoch; }
     bool draw_checked(const gfx::DrawCall& c) override {
+        if (reject_ps_once && c.ps == reject_ps_once) {
+            reject_ps_once = nullptr;
+            return false;
+        }
         if (reject_stencil_clear_draws && c.state.stencil.enabled && c.state.stencil.front.pass == 1) {
+            return false;
+        }
+        if (reject_clear_ps && c.ps == reject_clear_ps && c.state.stencil.enabled && c.state.stencil.front.pass == 1) {
             return false;
         }
         draw(c);
@@ -244,6 +254,7 @@ struct CountingDevice final : gfx::Device {
             if (c.state.stencil.write_mask != 0 && c.state.stencil.front.pass == 1) {
                 ++stencil_clear_draws;
                 stencil_clear_write_mask_or |= c.state.stencil.write_mask;
+                stencil_clear_ps.push_back(c.ps);
             } else if (c.state.stencil.write_mask == 0) {
                 ++stencil_test_draws;
             }
@@ -4173,6 +4184,79 @@ int main() {
                     dev.reject_stencil_clear_draws = false;
                     expect_eq(dev.stencil_test_draws, 4,
                               "16c5: backend clear rejection poisons all 4 slots so 5th range fails closed (4 sprite draws, not 5)");
+
+                    // 16c6. Fallback mask write records exact writer material (default_sprite_material):
+                    // eviction clear MUST use default_sprite_material (NOT downgrade to narrower mat_m), and if
+                    // default_sprite_material is rejected on clear, slot 0 MUST be poisoned rather than downgraded.
+                    {
+                        auto* sh_def = new Shader();
+                        sh_def->data = std::make_shared<ShaderData>();
+                        SubShader sub_d;
+                        ShaderPass pass_d;
+                        pass_d.vs.variants.push_back(make_canonical_vs16());
+                        gfx::Program* ps_def_raw = nullptr;
+                        {
+                            ProgramVariant ps;
+                            ps.materialized = true;
+                            auto prog = std::shared_ptr<gfx::Program>(
+                                dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                            ps_def_raw = prog.get();
+                            ps.program = std::move(prog);
+                            TexBinding tb;
+                            tb.prop = property_id("_MainTex");
+                            tb.name = "_MainTex";
+                            tb.slot = 0;
+                            ps.textures.push_back(tb);
+                            pass_d.ps.variants.push_back(std::move(ps));
+                        }
+                        sub_d.passes.push_back(std::move(pass_d));
+                        sh_def->data->subshaders.push_back(std::move(sub_d));
+
+                        gfx::Program* ps_mask_raw = sh_m->data->subshaders[0].passes[0].ps.variants[0].program.get();
+                        Material* def_mat = default_sprite_material();
+                        Shader* saved_def_sh = def_mat->shader;
+                        def_mat->shader = sh_def;
+
+                        // Subtest A: first mat_m write (range 0 -> slot 0x80) is rejected -> falls back to def_mat.
+                        // When range 4 evicts slot 0x80, eviction clear MUST use ps_def_raw (NOT ps_mask_raw!).
+                        dev.draw_calls = 0;
+                        dev.stencil_clear_draws = 0;
+                        dev.stencil_test_draws = 0;
+                        dev.stencil_clear_write_mask_or = 0;
+                        dev.stencil_clear_ps.clear();
+                        dev.reject_ps_once = ps_mask_raw;
+                        dev.reject_clear_ps = nullptr;
+                        render_camera_scene_components(cam16, 232);
+                        expect_eq(dev.stencil_clear_draws, 1, "16c6a: evicting fallback-written slot 0 emits 1 clear");
+                        expect(dev.stencil_clear_ps.size() == 1 && dev.stencil_clear_ps[0] == ps_def_raw,
+                               "16c6a: eviction clear uses exact fallback material (default_sprite_material), not alpha-clipped mask material");
+                        expect_eq(int(dev.stencil_clear_write_mask_or), 0x80,
+                                  "16c6a: evicted LRU slot 0 (0x80) cleanly");
+                        expect_eq(dev.stencil_test_draws, 5, "16c6a: all 5 masked sprites draw cleanly");
+
+                        // Subtest B: first mat_m write falls back to def_mat, AND def_mat clears are rejected.
+                        // Even though ps_mask_raw would succeed, slot 0 (0x80) MUST NOT downgrade to ps_mask_raw;
+                        // it must be poisoned and slot 1 (0x40, written by ps_mask_raw) evicted cleanly instead!
+                        dev.draw_calls = 0;
+                        dev.stencil_clear_draws = 0;
+                        dev.stencil_test_draws = 0;
+                        dev.stencil_clear_write_mask_or = 0;
+                        dev.stencil_clear_ps.clear();
+                        dev.reject_ps_once = ps_mask_raw;
+                        dev.reject_clear_ps = ps_def_raw;
+                        render_camera_scene_components(cam16, 233);
+                        dev.reject_clear_ps = nullptr;
+                        expect_eq(dev.stencil_clear_draws, 1,
+                                  "16c6b: slot 0 clear failure poisons 0x80 and evicts clean slot 1 (0x40)");
+                        expect(dev.stencil_clear_ps.size() == 1 && dev.stencil_clear_ps[0] == ps_mask_raw &&
+                                   dev.stencil_clear_write_mask_or == 0x40,
+                               "16c6b: slot 0 (0x80) never downgraded to ps_mask_raw; clean slot 1 (0x40) cleared with its own writer");
+                        expect_eq(dev.stencil_test_draws, 5,
+                                  "16c6b: 5th sprite still renders cleanly using non-poisoned slot 1 (0x40)");
+
+                        def_mat->shader = saved_def_sh;
+                        retire_object(sh_def);
+                    }
                     for (Object* o : five_objs) retire_object(o);
 
                     for (Object* o : extra_objs) retire_object(o);
