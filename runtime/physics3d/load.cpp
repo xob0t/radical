@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "assets/assets.h"
 #include "core/log.h"
@@ -20,13 +21,14 @@ struct MaterialData {
     static constexpr int32_t kClassId = 134;
     static const ser::FieldTable kFields;
     Surface surface;
+    int32_t legacy_friction = 0, legacy_bounce = 0;
 };
 const ser::Field kMaterialFields[] = {
     RADICAL_SER_FIELD_OPT(MaterialData, "dynamicFriction", F32, surface.dynamic_friction),
     RADICAL_SER_FIELD_OPT(MaterialData, "staticFriction", F32, surface.static_friction),
     RADICAL_SER_FIELD_OPT(MaterialData, "bounciness", F32, surface.bounciness),
-    RADICAL_SER_FIELD_OPT(MaterialData, "frictionCombine", I32, surface.friction_combine),
-    RADICAL_SER_FIELD_OPT(MaterialData, "bounceCombine", I32, surface.bounce_combine),
+    RADICAL_SER_FIELD_OPT(MaterialData, "frictionCombine", I32, legacy_friction),
+    RADICAL_SER_FIELD_OPT(MaterialData, "bounceCombine", I32, legacy_bounce),
     // Unity 6 renamed the asset and serialized fields, retaining class ID 134.
     RADICAL_SER_FIELD_OPT(MaterialData, "m_DynamicFriction", F32, surface.dynamic_friction),
     RADICAL_SER_FIELD_OPT(MaterialData, "m_StaticFriction", F32, surface.static_friction),
@@ -227,11 +229,23 @@ std::optional<Surface> load_surface(ser::SerializedFile* file, const u::PPtr& ma
     if (!data) return {};
     // Copy the five values so a prefab or clone may outlive the serialized file's object table.
     auto s = data->surface;
-    if (!std::isfinite(s.static_friction) || !std::isfinite(s.dynamic_friction) || !std::isfinite(s.bounciness))
-        return {};
-    s.static_friction = std::max(0.f, s.static_friction);
-    s.dynamic_friction = std::max(0.f, s.dynamic_friction);
+    if (!std::isfinite(s.bounciness)) return {};
+    // Unity 2020 assets can store +infinity for grip. Unity 6 writes the largest
+    // finite float instead. Keep the contact response without passing infinity to PhysX.
+    auto friction = [](float value) {
+        return value > 0 ? std::min(value, std::numeric_limits<float>::max()) : 0.f;
+    };
+    s.static_friction = friction(s.static_friction);
+    s.dynamic_friction = friction(s.dynamic_friction);
     s.bounciness = std::clamp(s.bounciness, 0.f, 1.f);
+    // The unprefixed fields use PhysX order. Unity 6's m_ fields use managed enum order.
+    auto legacy_mode = [](int32_t value) {
+        if (value == 1) return Combine::Minimum;
+        if (value == 2) return Combine::Multiply;
+        return value == 3 ? Combine::Maximum : Combine::Average;
+    };
+    if (data->legacy_friction) s.friction_combine = legacy_mode(data->legacy_friction);
+    if (data->legacy_bounce) s.bounce_combine = legacy_mode(data->legacy_bounce);
     return s;
 }
 
