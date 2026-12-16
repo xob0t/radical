@@ -380,13 +380,14 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
             return start.found;
         }
     }
-    // Bound the breadth-first search so walls reached by a long chain of
-    // portals around a bend don't steer the agent on its current approach.
+    // Unity 2020 junction probes reach 16 polygons before selecting the
+    // nearest eight walls. Keep the smaller scan on the midpoint fallback.
     auto& query = start.found->active_mesh().query;
-    constexpr int max_polys = 12, max_segments = DT_VERTS_PER_POLYGON * 3;
+    constexpr int max_polys = 16, max_segments = DT_VERTS_PER_POLYGON * 3;
     dtPolyRef refs[max_polys];
     int count = 0;
-    query.findLocalNeighbourhood(start.ref, start.position, range, &filter, refs, nullptr, &count, max_polys);
+    query.findLocalNeighbourhood(start.ref, start.position, range, &filter, refs, nullptr, &count,
+                                 cache ? max_polys : 12);
     for (int i = 0; i < count; ++i) {
         float segments[max_segments * 6];
         int n = 0;
@@ -405,6 +406,11 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
             }
             int k = boundary.count;
             while (k > 0 && d < boundary.edges[k - 1].distance_sq) --k;
+            // Detour appends ties at the tail, but inserts before equal
+            // distances when displacing a farther wall. At a shared corner
+            // this can decide which of the two edges survives the next insert.
+            if (cache && k < boundary.count)
+                while (k > 0 && d == boundary.edges[k - 1].distance_sq) --k;
             if (k == Boundary::capacity) continue;
             if (boundary.count < Boundary::capacity) ++boundary.count;
             for (int l = boundary.count - 1; l > k; --l) boundary.edges[l] = boundary.edges[l - 1];

@@ -319,6 +319,11 @@ void wall_selection() {
         return avoid_walls({x, 0, 1}, east, east, 4, -1, 0, nullptr, &cache, range).x;
     };
     CHECK(approach(10.2f) == 5);
+    // The nearest pair was appended in tile edge order. The next pair
+    // displaced farther edges, so its second member wins the distance tie.
+    CHECK(cache.count == 8);
+    CHECK(cache.edges[0].origin.z == -1 && cache.edges[1].origin.z == 1);
+    CHECK(cache.edges[2].origin.z == 1 && cache.edges[3].origin.z == -1);
     CHECK(approach(11.55f) == 5);
     CHECK(cache.center.x == 10.2f);
     CHECK(approach(11.6f) < 4);
@@ -333,6 +338,21 @@ void wall_selection() {
     activate(1, decode(b));
     CHECK(approach(12.3f, 5.25f) < 4);
     CHECK(cache.revision != before && cache.center.x == 12.3f);
+    deactivate(1);
+
+    // A 5x5 grid reaches four outer walls in the first 13 polygons
+    // (centre and two rings), then one wall per polygon at the next depth.
+    // A 16-polygon neighbourhood thus sees seven of the twelve walls in range.
+    b.tiles.clear();
+    for (int z = 1; z <= 5; ++z)
+        for (int x = 1; x <= 5; ++x)
+            b.tiles.push_back(tile(x, z, (x > 1 ? 16 : 0) | (x < 5 ? 1 : 0) |
+                                         (z > 1 ? 64 : 0) | (z < 5 ? 4 : 0)));
+    activate(1, decode(b));
+    Boundary grid;
+    CHECK(local_boundary(grid, {7, 0, 7}, 5, -1, 0, &cache, 5.5f));
+    CHECK(grid.count == 7);
+    CHECK(grid.edges[3].distance_sq == 25 && grid.edges[4].distance_sq == 26);
     deactivate(1);
 }
 
