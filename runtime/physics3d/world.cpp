@@ -13,19 +13,36 @@
 #include "player/player.h"
 
 namespace radical::physics3d {
+
+CapsuleGeometry scaled_capsule(const CapsuleShape& shape, Vector3 scale) {
+    const float x = std::abs(scale.x), y = std::abs(scale.y), z = std::abs(scale.z);
+    constexpr float q = 0.70710678f;
+    auto dimensions = [&](float axial, float radial, Quaternion rotation) {
+        const float radius = shape.radius * radial;
+        return CapsuleGeometry{radius, std::max(0.f, 0.5f * shape.height * axial - radius), rotation};
+    };
+    switch (shape.direction) {
+        case 0: return dimensions(x, std::max(y, z), {0, 0, -q, q});
+        case 2: return dimensions(z, std::max(x, y), {q, 0, 0, q});
+        default: return dimensions(y, std::max(x, z), {0, 0, 0, 1});
+    }
+}
+
 namespace {
 
-struct StaticBox {
+struct BoxShape { Vector3 center, size; };
+
+template<class T>
+struct StaticCollider {
     BodyId id = no_body;
-    int32_t instance_id = 0;
-    uint64_t version = 0;
-    Vector3 center{}, size{};
+    uint64_t version = ~uint64_t(0);
+    T shape{};
     unsigned layer = 0;
     uint32_t mask = 0;
     bool seen = false;
 };
 
-struct CapsuleEntry {
+struct ControllerEntry {
     ControllerId id = no_controller;
     CapsuleController capsule;
     bool seen = false;
@@ -36,22 +53,18 @@ struct CapsuleEntry {
 struct World {
     std::unique_ptr<Scene> scene;
     Rigidbodies bodies;
-    std::unordered_map<uint32_t, StaticBox> boxes;
-    std::unordered_map<uint32_t, CapsuleEntry> controllers;
-    std::unordered_map<BodyId, int32_t> colliders;
+    std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
+    std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
+    std::unordered_map<uint32_t, ControllerEntry> controllers;
+    std::unordered_map<uint32_t, int32_t> colliders;
     uint64_t instance_epoch = 0;
     uint64_t layer_epoch = 0;
 };
 World world;
 std::optional<Settings> project;
 ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
+ClassCache<CapsuleCollider> capsules(ClassID::CapsuleCollider);
 ClassCache<CharacterController> controllers(ClassID::CharacterController);
-
-// Only sort on a class-generation change. Compound shapes carry a creation
-// serial because all of the colliders on a Rigidbody share the same BodyId.
-const auto& live_boxes() {
-    return boxes.view([](const BoxCollider* a, const BoxCollider* b) { return a->creation < b->creation; });
-}
 
 Transform* active_transform(const Behaviour* c) {
     auto* go = c->game_object;
@@ -63,35 +76,65 @@ Transform* active_transform(const Behaviour* c) {
 
 bool same(Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
-void remove_box(BodyId id) {
-    if (id == no_body) return;
-    world.colliders.erase(id);
-    world.scene->remove(id);
+bool same(const BoxShape& a, const BoxShape& b) { return same(a.center, b.center) && same(a.size, b.size); }
+bool same(const CapsuleShape& a, const CapsuleShape& b) {
+    return same(a.center, b.center) && a.radius == b.radius && a.height == b.height && a.direction == b.direction;
 }
 
-void sync_box(BoxCollider* box, Transform* t) {
-    auto& entry = world.boxes[box->creation];
+bool geometry(const BoxShape& box, Vector3 scale, Attachment& part) {
+    Vector3 half{std::abs(box.size.x * scale.x) * 0.5f, std::abs(box.size.y * scale.y) * 0.5f,
+                 std::abs(box.size.z * scale.z) * 0.5f};
+    part.shape = Box{half};
+    return half.x > 0 && half.y > 0 && half.z > 0;
+}
+
+bool geometry(const CapsuleShape& shape, Vector3 scale, Attachment& part) {
+    auto c = scaled_capsule(shape, scale);
+    if (!(c.radius > 0) || !std::isfinite(c.radius) || !std::isfinite(c.half_segment)) return false;
+    // PhysX requires a positive segment. At or below the diameter the solid is a sphere.
+    if (c.half_segment == 0) part.shape = Sphere{c.radius};
+    else {
+        part.shape = Capsule{c.radius, c.half_segment};
+        part.local.rotation = c.rotation;
+    }
+    return true;
+}
+
+template<class T>
+void sync_collider(Behaviour* c, const T& shape, std::unordered_map<uint32_t, StaticCollider<T>>& statics) {
+    auto* t = active_transform(c);
+    if (!t) return;
+    Attachment part;
+    part.layer = c->game_object->layer;
+    part.collision_mask = settings().layers[part.layer];
+    part.collider = c->creation;
+    part.local.position = shape.center;
+    if (auto* rb = attached_rigidbody(t)) {
+        // Disabling collision response must not turn attached geometry into a static obstacle.
+        if (rb->detect_collisions && !rb->persistent_asset && geometry(shape, t->lossy_scale(), part))
+            world.bodies.attach(rb, t, part);
+        return;
+    }
+
+    auto& entry = statics[c->creation];
     entry.seen = true;
-    const unsigned layer = box->game_object->layer;
-    const auto mask = settings().layers[layer];
-    // Transform versions use one monotonic counter, including reparenting. Don't recompute
-    // world-space geometry or replace a PhysX actor for the usual unchanged box.
+    // Transform versions use one monotonic counter, including reparenting. Avoid rebuilding unchanged statics.
     uint64_t version = 0;
     for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
-    if (version == entry.version && same(box->center, entry.center) && same(box->size, entry.size) &&
-        layer == entry.layer && mask == entry.mask && box->instance_id == entry.instance_id)
+    if (version == entry.version && same(shape, entry.shape) && part.layer == entry.layer &&
+        part.collision_mask == entry.mask)
         return;
 
-    remove_box(entry.id);
-    const auto scale = t->lossy_scale();
+    if (entry.id) world.scene->remove(entry.id);
+    entry = {no_body, version, shape, part.layer, part.collision_mask, true};
+    if (!geometry(shape, t->lossy_scale(), part)) return;
     Body body;
-    body.shape = Box{{std::abs(box->size.x * scale.x) * 0.5f, std::abs(box->size.y * scale.y) * 0.5f,
-                      std::abs(box->size.z * scale.z) * 0.5f}};
-    body.pose = {t->transform_point(box->center), t->rotation()};
-    body.layer = layer;
-    body.collision_mask = mask;
-    entry = {world.scene->add(body), box->instance_id, version, box->center, box->size, layer, mask, true};
-    if (entry.id != no_body) world.colliders.emplace(entry.id, box->instance_id);
+    body.shape = part.shape;
+    body.pose = {t->transform_point(shape.center), t->rotation() * part.local.rotation};
+    body.layer = part.layer;
+    body.collision_mask = part.collision_mask;
+    body.collider = part.collider;
+    entry.id = world.scene->add(body);
 }
 
 void sync_controller(CharacterController* c, Transform* t) {
@@ -148,8 +191,11 @@ void set_gravity(Vector3 gravity) {
 
 void sync_transforms() {
     const auto& live = controllers.view();
-    const auto& geometry = live_boxes();
-    if (live.empty() && geometry.empty() && world.bodies.empty()) {
+    bool boxes_changed, capsules_changed;
+    auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
+    const auto& live_boxes = boxes.view(by_creation, &boxes_changed);
+    const auto& live_capsules = capsules.view(by_creation, &capsules_changed);
+    if (live.empty() && live_boxes.empty() && live_capsules.empty() && world.bodies.empty()) {
         if (world.scene) world = {};
         return;
     }
@@ -160,13 +206,20 @@ void sync_transforms() {
             return;
         }
     }
-    for (auto* box : geometry) {
-        if (box->is_trigger) continue;
-        if (auto* t = active_transform(box)) {
-            if (!world.bodies.attach(box, t, settings().layers[box->game_object->layer])) sync_box(box, t);
-        }
+    // Every PhysX shape carries its own creation serial, even when multiple shapes share an actor.
+    if (boxes_changed || capsules_changed || world.instance_epoch != instance_id_change_epoch() ||
+        world.colliders.size() != live_boxes.size() + live_capsules.size()) {
+        world.colliders.clear();
+        for (auto* c : live_boxes) world.colliders.emplace(c->creation, c->instance_id);
+        for (auto* c : live_capsules) world.colliders.emplace(c->creation, c->instance_id);
     }
-    remove_missing(world.boxes, remove_box);
+    for (auto* box : live_boxes)
+        if (!box->is_trigger) sync_collider(box, BoxShape{box->center, box->size}, world.boxes);
+    for (auto* capsule : live_capsules)
+        if (!capsule->is_trigger) sync_collider(capsule, capsule->shape, world.capsules);
+    auto remove = [](BodyId id) { if (id) world.scene->remove(id); };
+    remove_missing(world.boxes, remove);
+    remove_missing(world.capsules, remove);
     world.bodies.sync(*world.scene);
     world.instance_epoch = instance_id_change_epoch();
     world.layer_epoch = layer_generation();
@@ -181,6 +234,7 @@ const Scene* query_scene() {
     // First use can precede the first fixed step. Keep casts on the synchronized
     // poses, but never return a retired or reassigned collider between steps.
     if (!world.scene || boxes.generation() != class_generation(ClassID::BoxCollider) ||
+        capsules.generation() != class_generation(ClassID::CapsuleCollider) ||
         controllers.generation() != class_generation(ClassID::CharacterController) ||
         world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation())
         sync_transforms();
@@ -188,16 +242,12 @@ const Scene* query_scene() {
 }
 
 int32_t collider_instance_id(const Hit& hit) {
-    auto it = world.colliders.find(hit.body);
-    if (it != world.colliders.end()) return it->second;
-    const auto& geometry = live_boxes();
-    auto shape = std::lower_bound(geometry.begin(), geometry.end(), hit.collider,
-        [](const BoxCollider* box, uint32_t serial) { return box->creation < serial; });
-    return shape != geometry.end() && (*shape)->creation == hit.collider ? (*shape)->instance_id : 0;
+    auto it = world.colliders.find(hit.collider);
+    return it == world.colliders.end() ? 0 : it->second;
 }
 
 void fixed_update(float seconds) {
-    // Games using boxes only as data need no SDK until the first query or explicit sync.
+    // Games using colliders only as data need no SDK until the first query or explicit sync.
     if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;
     sync_transforms();
     if (!world.scene) return;

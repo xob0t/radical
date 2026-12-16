@@ -123,6 +123,27 @@ void simulate() {
     expect(!attached_rigidbody(child->transform()), "retired body detached");
 }
 
+void capsule_contacts() {
+    auto* floor = component<CapsuleCollider>(player::create_game_object("Horizontal"));
+    floor->shape = {{20, -0.5f, 0}, 0.5f, 12, 0};
+    auto* root = player::create_game_object("Compound");
+    root->transform()->set_position({23, 5, 0});
+    component<Rigidbody>(root)->dynamics.constraints = 112;  // freeze rotation
+    component<BoxCollider>(root);
+    auto* child = player::create_game_object("Vertical");
+    child->transform()->set_parent(root->transform(), false);
+    child->transform()->set_local_position({0, -0.75f, 0});
+    auto* cap = component<CapsuleCollider>(child);
+    cap->shape.center.y = -0.25f;
+    for (int i = 0; i < 100; ++i) fixed_update(dt);
+    expect_near(root->transform()->position().y, 2, 0.025, "Y capsule child rests on static X capsule");
+    cap->enabled = false;
+    for (int i = 0; i < 80; ++i) fixed_update(dt);
+    expect_near(root->transform()->position().y, 0.5, 0.025, "disabling capsule leaves root box in contact");
+    retire_object(floor);
+    root->set_active_self(false);
+}
+
 void hierarchy() {
     auto* child = player::create_game_object("Inner");
     auto* inner = component<Rigidbody>(child);
@@ -173,6 +194,7 @@ void creation() {
 
 int main() {
     simulate();
+    capsule_contacts();
     hierarchy();
     creation();
     physics3d::shutdown();

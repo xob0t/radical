@@ -53,6 +53,7 @@
 #include "render/draw_log.h"
 #include "player/test_calls.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "text/font.h"
 #include "player/timing.h"
 #include "render/lightmap.h"
@@ -3712,6 +3713,9 @@ void for_each_native_ref(Object* o, F&& f) {
         }
         case ClassID::AudioSource:
             f(static_cast<audio::AudioSourceComponent*>(o)->clip);
+            break;
+        case ClassID::RenderSettings:
+            by_id(static_cast<render::RenderSettings*>(o)->skybox_id);
             break;
         case ClassID::Material: {
             auto* m = static_cast<render::Material*>(o);

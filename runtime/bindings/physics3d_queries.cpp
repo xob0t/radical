@@ -55,7 +55,7 @@ RaycastHit payload(const Hit& hit) {
     return {hit.point, hit.normal, ~0u, hit.distance, {}, collider_instance_id(hit)};
 }
 
-// Only solid boxes are synchronized. QueryTriggerInteraction has no effect on these.
+// Only solid colliders are synchronized. QueryTriggerInteraction has no effect on these.
 bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float distance, int32_t mask, RaycastHit* hit) {
     if (hit) *hit = {};
     if (!physics_scene_valid(handle) || !ray || !mask || !(distance > 0)) return false;
