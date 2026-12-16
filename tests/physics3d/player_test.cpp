@@ -121,10 +121,11 @@ void make_scene(const std::filesystem::path& dir) {
     go.node(3, "ComponentPair", "data", 12);
     go.reference(4, "component");
     go.node(1, "unsigned int", "m_Layer", 4);
-    auto object = [](int first, int layer) {
+    auto object = [](int first, int layer, int extra = 0) {
         Bytes data;
-        put(data, 2);
+        put(data, extra ? 3 : 2);
         data += ref(first) + ref(first + 1);
+        if (extra) data += ref(extra);
         put(data, layer);
         return data;
     };
@@ -207,11 +208,17 @@ void make_scene(const std::filesystem::path& dir) {
     put(j, Vector3{1, 0, 0});
     for (float v : {-35.f, 0.2f, 2.f}) put(j, v);
     j += char(1);
-    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint},
+    Type force(75, "ConstantForce");
+    force.reference(1, "m_GameObject");
+    force.node(1, "UInt8", "m_Enabled", 1, 0x4000);
+    for (auto field : {"m_Force", "m_RelativeForce", "m_Torque", "m_RelativeTorque"}) force.vec(field);
+    Bytes f = ref(7) + Bytes(4, 0);
+    for (float v : {1.f, 2.f, 3.f, 4.f}) put(f, Vector3{v, -v, 2 * v});
+    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint, force},
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
-                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
+                {0, object(8, 0, 19)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
                 {0, object(14, 3)}, {1, ball_t}, {6, ball},
-                {0, object(17, 0)}, {1, joint_t}, {7, j}});
+                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}});
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -510,6 +517,11 @@ int main() {
            rb->dynamics.drag == 0.2f && rb->dynamics.angular_drag == 0.3f && !rb->dynamics.use_gravity &&
            rb->dynamics.kinematic && rb->interpolation == 2 && rb->dynamics.constraints == 112 &&
            rb->dynamics.collision_mode == 3, "serialized Rigidbody and attached Transform");
+    auto* force = fast_object_cast<ConstantForce>(assets::load(assets::db().find(level, 19)));
+    expect(force && rb && force->game_object == rb->game_object && force->is_component() &&
+           fast_object_cast<Behaviour>(force) && !force->enabled && force->values.force.x == 1 &&
+           force->values.relative_force.y == -2 && force->values.torque.z == 6 && force->values.relative_torque.x == 4,
+           "serialized ConstantForce, enabled state and all four vectors");
     auto* cap = fast_object_cast<CapsuleCollider>(assets::load(assets::db().find(level, 12)));
     expect(cap && cap->game_object && cap->game_object->transform(), "serialized capsule attaches to its GameObject");
     if (!g_failures) capsule_properties(cap);

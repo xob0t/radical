@@ -926,6 +926,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::SphereCollider:
         case ClassID::CapsuleCollider:
         case ClassID::CharacterController:
+        case ClassID::ConstantForce:
         case ClassID::NavMeshAgent:
             return true;
         default:

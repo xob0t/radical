@@ -60,9 +60,48 @@ Component* clone_body(const Component* src) {
     return rb;
 }
 
+struct ForceData {
+    u::PPtr game_object;
+    bool enabled = true;
+    ConstantForce::Values values;
+};
+const ser::Field kForceFields[] = {
+    RADICAL_SER_STRUCT_OPT(ForceData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(ForceData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_STRUCT_OPT(ForceData, "m_Force", values.force, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(ForceData, "m_RelativeForce", values.relative_force, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(ForceData, "m_Torque", values.torque, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(ForceData, "m_RelativeTorque", values.relative_torque, &u::Vector3::kFields),
+};
+const ser::FieldTable kForceTable{"ConstantForce", kForceFields, std::size(kForceFields)};
+
+Object* load_force(ser::ObjectHandle h) {
+    ForceData data;
+    if (!assets::db().load_into(h, kForceTable, &data)) return nullptr;
+    auto* c = new ConstantForce();
+    c->managed_class = assets::engine_class(int32_t(c->class_id));
+    c->enabled = data.enabled;
+    c->values = data.values;
+    assets::adopt(h, c);
+    if (!data.game_object.null()) assets::load(h.file, data.game_object);
+    return c;
+}
+
+Component* clone_force(const Component* src) {
+    auto* from = fast_object_cast<ConstantForce>(src);
+    if (!from) return nullptr;
+    auto* c = new ConstantForce();
+    c->enabled = from->enabled;
+    c->values = from->values;
+    return c;
+}
+
 const bool registered = [] {
     assets::register_factory(ClassID::Rigidbody, load_body);
     player::register_component_maker("UnityEngine.Rigidbody", []() -> Component* { return new Rigidbody(); }, clone_body);
+    assets::register_factory(ClassID::ConstantForce, load_force);
+    player::register_component_maker("UnityEngine.ConstantForce", []() -> Component* { return new ConstantForce(); },
+                                     clone_force);
     return true;
 }();
 

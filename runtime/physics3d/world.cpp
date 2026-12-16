@@ -93,6 +93,7 @@ ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
 ClassCache<SphereCollider> spheres(ClassID::SphereCollider);
 ClassCache<CapsuleCollider> capsules(ClassID::CapsuleCollider);
 ClassCache<CharacterController> controllers(ClassID::CharacterController);
+ClassCache<ConstantForce> constant_forces(ClassID::ConstantForce);
 
 Transform* active_transform(const Behaviour* c) {
     auto* go = c->game_object;
@@ -475,6 +476,39 @@ void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const V
         id = world.bodies.synced_dynamic(*this);
     }
     if (scene && scene->accumulate(id, forces, mode, force, torque, position)) set_sleeping(false);
+}
+
+bool prepare_constant_forces() {
+    // Components enabled by an early FixedUpdate join on the next pass. Keep no pointers
+    // across script calls, which can also destroy or replace either component.
+    bool pending = false;
+    for (auto* c : constant_forces.view()) {
+        if (active_transform(c)) {
+            c->fixed_activation = c->game_object->activation_seq;
+            pending = true;
+        } else {
+            c->fixed_activation.reset();
+        }
+    }
+    return pending;
+}
+
+void apply_constant_forces() {
+    for (auto* c : constant_forces.view()) {
+        auto* t = active_transform(c);
+        if (!t || c->fixed_activation != c->game_object->activation_seq) continue;
+        c->fixed_activation.reset();
+        auto* rb = attached_rigidbody(t);
+        if (!rb || rb->game_object != c->game_object) continue;
+        // Separate submissions also wake the body when opposing forces cancel.
+        const auto& v = c->values;
+        if (!same(v.force, {}) || !same(v.torque, {}))
+            rb->add_force(ForceMode::Force, v.force, v.torque);
+        if (!same(v.relative_force, {}) || !same(v.relative_torque, {})) {
+            const auto q = t->rotation();
+            rb->add_force(ForceMode::Force, rotate(q, v.relative_force), rotate(q, v.relative_torque));
+        }
+    }
 }
 
 int32_t collider_instance_id(const Hit& hit) {

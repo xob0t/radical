@@ -44,6 +44,7 @@
 #endif
 #ifdef RADICAL_PHYSICS3D
 #include "physics3d/character_joint.h"
+#include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #endif
 #include "player/active.h"
@@ -919,6 +920,11 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
     ActiveTickList* tick = active_tick_list_for(which);
     uint32_t snap_rebind_gen = 0;
     DispatchList list = tick ? tick->get_snapshot(snap_rebind_gen) : scripts_with(which, message);
+#ifdef RADICAL_PHYSICS3D
+    // Unity runs native ConstantForce after negative execution orders and before order zero.
+    bool forces_pending = which == &Messages::fixed_update && physics3d::prepare_constant_forces();
+    if (forces_pending && (!list || list->empty())) physics3d::apply_constant_forces();
+#endif
     if (!list || list->empty()) return;
 
     // One DispatchScope for the whole pass: raw MonoBehaviour* pointers in *list stay valid
@@ -940,6 +946,12 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
 
     for (const DispatchEntry& e : *list) {
         MonoBehaviour* mb = e.mb;
+#ifdef RADICAL_PHYSICS3D
+        if (forces_pending && mb->execution_order >= 0) {
+            physics3d::apply_constant_forces();
+            forces_pending = false;
+        }
+#endif
         if (from_tick) {
             if (!mb->enabled_active || mb->destroying || mb->destroyed || enable_seq_before(pass_enable_seq, mb->enable_seq))
                 [[unlikely]] continue;
@@ -1023,6 +1035,9 @@ void send_all_impl(const MethodInfo* Messages::*which, const char* message, cons
             phase_gen = icalls::set_phase(phase_buf, phase_len);
         }
     }
+#ifdef RADICAL_PHYSICS3D
+    if (forces_pending) physics3d::apply_constant_forces();  // only negative-order scripts
+#endif
 }
 
 void send_all_plain(const MethodInfo* Messages::*which, const char* message, const std::string& where) {
@@ -3007,6 +3022,9 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     b->enabled = enabled;
     note_anim_target_write(b, AnimWriteDomain::BehaviourEnabled, from_animator);
     physics2d::behaviour_enabled_changed(b);
+#ifdef RADICAL_PHYSICS3D
+    if (auto* force = fast_object_cast<physics3d::ConstantForce>(b)) force->fixed_activation.reset();
+#endif
 #ifdef RADICAL_NAVMESH
     if (!enabled && b->class_id == ClassID::NavMeshAgent) static_cast<navigation::Agent*>(b)->detach();
 #endif

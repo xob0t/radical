@@ -282,6 +282,9 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 70: return {"UnityEngine", "CapsuleCollider2D"};
         case 72: return {"UnityEngine", "ComputeShader"};
         case 74: return {"UnityEngine", "AnimationClip"};
+#ifdef RADICAL_PHYSICS3D
+        case 75: return {"UnityEngine", "ConstantForce"};
+#endif
         case 81: return {"UnityEngine", "AudioListener"};
         case 82: return {"UnityEngine", "AudioSource"};
         case 83: return {"UnityEngine", "AudioClip"};
