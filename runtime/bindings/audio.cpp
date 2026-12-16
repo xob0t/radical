@@ -44,8 +44,8 @@ Component* clone_audio_source(const Component* src_c) {
         dst->source.start_frame = src->source.start_frame;
         dst->clip = src->clip;
         dst->clip_resolved = (src->clip == nullptr);
-        dst->spatial_blend = src->spatial_blend;
-        dst->doppler_level = src->doppler_level;
+        dst->spatial = src->spatial;
+        dst->spatial.velocity_mode = 0;  // Unity clones reset this runtime-only setting to Auto.
         dst->play_on_awake = src->play_on_awake;
         dst->output_group_id = src->output_group_id;  // routed at its first Play (audio::route_source)
     }
@@ -64,6 +64,8 @@ Component* clone_source_filter(const Component* c) {
 
 const bool g_registered = [] {
     player::register_component_maker("UnityEngine.AudioSource", make_audio_source, clone_audio_source);
+    player::register_component_maker("UnityEngine.AudioListener",
+        []() -> Component* { return new Behaviour(ClassID::AudioListener); });
     auto added = [](Component* c) { audio::refresh_filters(c->game_object); };
     player::register_component_maker("UnityEngine.AudioLowPassFilter",
         []() -> Component* { return new audio::SourceFilter(ClassID::AudioLowPassFilter); }, clone_source_filter, added);
@@ -319,37 +321,75 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples_Injected(System.IntPtr)"
     return frame < 0 ? 0 : frame > INT32_MAX ? INT32_MAX : int32_t(frame);
 }
 
-// The 3D settings: kept for their getters, no effect on the 2D mixer (audio.h), logged once.
-namespace {
-void note_unheard(const char* what) {
-    RLOG_ONCE_KEY("audio", what,
-                  "AudioSource.%s is kept but changes nothing heard: the mixer is 2D",
-                  what);
-}
-}  // namespace
-
 RADICAL_ICALL("UnityEngine.AudioSource::set_spatialBlend_Injected(System.IntPtr,System.Single)", void,
               audio_source_set_spatial_blend, (intptr_t self, float v)) {
-    if (auto* s = source_of(self)) s->spatial_blend = std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 1.0f);
-    note_unheard("spatialBlend");
+    if (auto* s = source_of(self)) {
+        s->spatial.blend = std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 1.0f);
+        s->spatial.blend_curve.reset();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_spatialBlend_Injected(System.IntPtr)", float, audio_source_get_spatial_blend,
               (intptr_t self)) {
     auto* s = source_of(self);
-    return s ? s->spatial_blend : 0.0f;
+    return s ? s->spatial.blend : 0.0f;
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_dopplerLevel_Injected(System.IntPtr,System.Single)", void,
               audio_source_set_doppler_level, (intptr_t self, float v)) {
-    if (auto* s = source_of(self)) s->doppler_level = std::isnan(v) ? 1.0f : std::clamp(v, 0.0f, 5.0f);
-    note_unheard("dopplerLevel");
+    if (auto* s = source_of(self)) s->spatial.doppler_level = std::isnan(v) ? 1.0f : std::clamp(v, 0.0f, 5.0f);
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_dopplerLevel_Injected(System.IntPtr)", float, audio_source_get_doppler_level,
               (intptr_t self)) {
     auto* s = source_of(self);
-    return s ? s->doppler_level : 1.0f;
+    return s ? s->spatial.doppler_level : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_rolloffMode_Injected(System.IntPtr)", int32_t,
+              audio_source_get_rolloff, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial.rolloff : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_rolloffMode_Injected(System.IntPtr,UnityEngine.AudioRolloffMode)", void,
+              audio_source_set_rolloff, (intptr_t self, int32_t v)) {
+    if (auto* s = source_of(self)) s->spatial.rolloff = v;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_velocityUpdateMode_Injected(System.IntPtr)", int32_t,
+              audio_source_get_velocity_mode, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial.velocity_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_velocityUpdateMode_Injected(System.IntPtr,UnityEngine.AudioVelocityUpdateMode)", void,
+              audio_source_set_velocity_mode, (intptr_t self, int32_t v)) {
+    if (auto* s = source_of(self)) s->spatial.velocity_mode = v;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_minDistance_Injected(System.IntPtr)", float,
+              audio_source_get_min_distance, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial.min_distance : 1.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_minDistance_Injected(System.IntPtr,System.Single)", void,
+              audio_source_set_min_distance, (intptr_t self, float v)) {
+    if (auto* s = source_of(self); s && std::isfinite(v))
+        s->spatial.min_distance = std::clamp(v, 0.0f, s->spatial.max_distance);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_maxDistance_Injected(System.IntPtr)", float,
+              audio_source_get_max_distance, (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial.max_distance : 500.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_maxDistance_Injected(System.IntPtr,System.Single)", void,
+              audio_source_set_max_distance, (intptr_t self, float v)) {
+    if (auto* s = source_of(self); s && std::isfinite(v))
+        s->spatial.max_distance = std::max(v, s->spatial.min_distance);
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake_Injected(System.IntPtr,System.Boolean)", void,
@@ -501,6 +541,56 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_spatialBlend()", float, audio_source
 RADICAL_ICALL("UnityEngine.AudioSource::set_spatialBlend(System.Single)", void, audio_source_set_spatial_blend_direct,
               (Il2CppObject* self, float blend)) {
     audio_source_set_spatial_blend(managed::cached_ptr(self), blend);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_dopplerLevel()", float, audio_source_get_doppler_level_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_doppler_level(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_dopplerLevel(System.Single)", void,
+              audio_source_set_doppler_level_direct, (Il2CppObject* self, float v)) {
+    audio_source_set_doppler_level(managed::cached_ptr(self), v);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_rolloffMode()", int32_t, audio_source_get_rolloff_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_rolloff(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_rolloffMode(UnityEngine.AudioRolloffMode)", void,
+              audio_source_set_rolloff_direct, (Il2CppObject* self, int32_t v)) {
+    audio_source_set_rolloff(managed::cached_ptr(self), v);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_velocityUpdateMode()", int32_t, audio_source_get_velocity_mode_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_velocity_mode(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_velocityUpdateMode(UnityEngine.AudioVelocityUpdateMode)", void,
+              audio_source_set_velocity_mode_direct, (Il2CppObject* self, int32_t v)) {
+    audio_source_set_velocity_mode(managed::cached_ptr(self), v);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_minDistance()", float, audio_source_get_min_distance_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_min_distance(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_minDistance(System.Single)", void,
+              audio_source_set_min_distance_direct, (Il2CppObject* self, float v)) {
+    audio_source_set_min_distance(managed::cached_ptr(self), v);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_maxDistance()", float, audio_source_get_max_distance_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_max_distance(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_maxDistance(System.Single)", void,
+              audio_source_set_max_distance_direct, (Il2CppObject* self, float v)) {
+    audio_source_set_max_distance(managed::cached_ptr(self), v);
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper(UnityEngine.AudioSource,System.UInt64)", void,

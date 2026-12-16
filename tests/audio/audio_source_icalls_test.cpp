@@ -1,4 +1,4 @@
-// AudioSource and AudioListener icalls (bindings/audio.cpp): timeSamples, 3D getter persistence, and
+// AudioSource and AudioListener icalls (bindings/audio.cpp): timeSamples, spatial audio, filters, and
 // AudioListener.volume / AudioListener.pause scaling and muting the mixed output. Null frame-driven output.
 #include <cmath>
 #include <cstdint>
@@ -11,6 +11,7 @@
 #include "audio/audio.h"
 #include "audio/clip.h"
 #include "audio/mixer.h"
+#include "core/animation_curve.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 
@@ -28,6 +29,171 @@ void expect(bool ok, const char* what) {
 template <class F>
 F icall(const char* name) {
     return reinterpret_cast<F>(icalls::registered_for_test(name));
+}
+
+void test_spatial(audio::Mixer& mixer) {
+    using Obj = Il2CppObject*;
+    using SetF = void (*)(Obj, float);
+    using GetF = float (*)(Obj);
+    using SetI = void (*)(Obj, int32_t);
+    using GetI = int32_t (*)(Obj);
+    auto rolloff = icall<SetI>("UnityEngine.AudioSource::set_rolloffMode(UnityEngine.AudioRolloffMode)");
+    auto velocity = icall<SetI>("UnityEngine.AudioSource::set_velocityUpdateMode(UnityEngine.AudioVelocityUpdateMode)");
+    auto doppler = icall<SetF>("UnityEngine.AudioSource::set_dopplerLevel(System.Single)");
+    auto blend = icall<SetF>("UnityEngine.AudioSource::set_spatialBlend(System.Single)");
+    auto near_dist = icall<SetF>("UnityEngine.AudioSource::set_minDistance(System.Single)");
+    auto far_dist = icall<SetF>("UnityEngine.AudioSource::set_maxDistance(System.Single)");
+    auto get_rolloff = icall<GetI>("UnityEngine.AudioSource::get_rolloffMode()");
+    auto get_velocity = icall<GetI>("UnityEngine.AudioSource::get_velocityUpdateMode()");
+    auto get_doppler = icall<GetF>("UnityEngine.AudioSource::get_dopplerLevel()");
+    auto get_min = icall<GetF>("UnityEngine.AudioSource::get_minDistance()");
+    auto get_max = icall<GetF>("UnityEngine.AudioSource::get_maxDistance()");
+    if (!rolloff || !velocity || !doppler || !blend || !near_dist || !far_dist || !get_rolloff || !get_velocity ||
+        !get_doppler || !get_min || !get_max) {
+        expect(false, "Unity 2020 direct spatial icalls registered");
+        return;
+    }
+    GameObject emitter, receiver;
+    Transform position, listener_position;
+    Behaviour listener(ClassID::AudioListener);
+    audio::AudioSourceComponent s;
+    emitter.add_component(&position);
+    emitter.add_component(&s);
+    receiver.add_component(&listener_position);
+    receiver.add_component(&listener);
+    intptr_t native = intptr_t(&s);
+    Obj src = reinterpret_cast<Obj>(&native);
+    expect(get_rolloff(src) == 0 && get_velocity(src) == 0 && get_doppler(src) == 1 &&
+           get_min(src) == 1 && get_max(src) == 500, "direct spatial defaults");
+    near_dist(src, 2);
+    far_dist(src, 10);
+    blend(src, 1);
+    doppler(src, 0);
+    position.set_position({0, 0, 4});
+
+    // Unity 2020.3.49f1 AudioRenderer, 1 kHz mono sine on the listener's forward axis.
+    // Compare gain relative to the near-field level (the two mixers differ in mono downmix gain).
+    const int rate = mixer.rate(), frames = mixer.config().block;
+    std::vector<int16_t> pcm(rate);
+    for (int i = 0; i < rate; ++i) pcm[i] = int16_t(4096 * std::sin(6283.185307179586 * i / rate));
+    auto clip = audio::ClipAudio::from_pcm16("spatial tone", pcm, 1, rate);
+    mixer.set_clip(s.source, clip);
+    mixer.set_loop(s.source, true);
+    audio::route_source(&s);
+    mixer.play(s.source);
+    std::vector<float> out(frames * 2);
+    auto check_gain = [&](double expected, const char* message) {
+        mixer.render(out.data(), frames);  // allow the gain ramp to settle
+        mixer.render(out.data(), frames);
+        double power = 0;
+        for (int i = 0; i < frames; ++i) power += out[2 * i] * out[2 * i];
+        expect(std::abs(std::sqrt(2 * power / frames) * 8 - expected) < 0.006, message);
+    };
+    auto tick = [] { audio::update_frame(0.02f, 0.02f); };
+    check_gain(0.5, "initial log gain at twice minDistance");
+    position.set_position({0, 0, 20});
+    tick();
+    check_gain(0.1, "log attenuation continues past maxDistance");
+    rolloff(src, 1);
+    tick();
+    check_gain(0, "linear mode cuts off beyond maxDistance");
+    blend(src, 0.5f);
+    tick();
+    check_gain(0.5, "partial blend keeps the dry part at long range");
+    blend(src, 1);
+    position.set_position({0, 0, 4});
+    tick();
+    check_gain(0.75, "linear distance uses both bounds");
+    rolloff(src, 2);
+    tick();
+    check_gain(0.648, "default custom curve uses distance divided by maxDistance");
+    auto curve = std::make_shared<NativeAnimationCurve>();
+    curve->keys = {{0, 0.25f}, {1, 0.25f}};
+    s.spatial.rolloff_curve = curve;
+    tick();
+    check_gain(0.25, "authored custom curve");
+    listener.enabled = false;
+    tick();
+    check_gain(1, "losing the listener clears attenuation");
+    listener.enabled = true;
+    rolloff(src, 0);
+    doppler(src, 1);
+    velocity(src, 2);
+    far_dist(src, 4000);
+    near_dist(src, 2000);
+    position.set_position({0, 0, 500});
+    tick();
+    expect(get_rolloff(src) == 0 && get_velocity(src) == 2 && get_doppler(src) == 1 &&
+           get_min(src) == 2000 && get_max(src) == 4000, "direct getters reflect writes");
+    auto frequency = [&](double hz, const char* message) {
+        tick();
+        // Interpolate positive zero crossings to measure the rendered frequency.
+        mixer.render(out.data(), frames);
+        double first = 0, last = 0;
+        int crossings = 0;
+        for (int i = 2; i < frames * 2; i += 2) {
+            if (out[i - 2] >= 0 || out[i] < 0) continue;
+            last = i / 2 - out[i] / (out[i] - out[i - 2]);
+            if (++crossings == 1) first = last;
+        }
+        expect(crossings > 1 && std::abs(rate * (crossings - 1) / (last - first) - hz) < 0.3, message);
+    };
+    position.set_position({0, 0, 498});
+    frequency(1294.12, "approaching at 100 units/s");
+    listener_position.set_position({0, 0, -2});
+    frequency(705.88, "receding listener");
+    blend(src, 0.5f);
+    position.set_position({0, 0, 496});
+    frequency(1147.05, "blend scales Doppler");
+    doppler(src, 2);
+    position.set_position({0, 0, 494});
+    frequency(1294.12, "Doppler level multiplies shift");
+    expect(s.source.pitch == 1 && s.source.volume == 1, "script pitch and volume unchanged");
+    s.source.pitch = 2;
+    mixer.update_params(s.source);
+    position.set_position({0, 0, 489});
+    frequency(3470.57, "Doppler multiplies authored pitch beyond the property limit");
+    s.source.pitch = 1;
+    mixer.update_params(s.source);
+    blend(src, 0);
+    position.set_position({0, 0, 490});
+    frequency(1000, "return to 2D removes the previous shift");
+    check_gain(1, "2D gain remains dry");
+    velocity(src, 1);
+    blend(src, 1);
+    doppler(src, 1);
+    tick();
+    position.set_position({0, 0, 488});
+    audio::update_fixed(0.02f);
+    position.set_position({0, 0, 490});
+    frequency(1294.12, "fixed motion survives an intervening transform write");
+    audio::update_fixed(0.02f);
+    frequency(705.88, "next fixed sample updates velocity");
+    velocity(src, 0);
+    frequency(1000, "switching velocity mode resets motion history");
+    position.set_position({0, 0, 488});
+    frequency(1294.12, "Auto without Rigidbody uses dynamic motion");
+    position.set_position({0, 0, 486});
+    listener_position.set_position({0, 0, -4});
+    frequency(1000, "common translation causes no Doppler shift");
+    listener_position.set_position({0, 0, -2});
+    mixer.stop(s.source);
+    near_dist(src, 2);
+    far_dist(src, 10);
+    doppler(src, 0);
+    position.set_position({0, 0, 2});
+    audio::route_source(&s);
+    mixer.play_one_shot(s.source, clip, 0.5f);
+    check_gain(0.25, "one-shot scale multiplies initial distance gain");
+    position.set_position({0, 0, 6});
+    tick();
+    check_gain(0.125, "live one-shot follows listener-relative distance");
+    mixer.pause(s.source);
+    blend(src, 0);
+    tick();
+    mixer.unpause(s.source);
+    check_gain(0.5, "paused one-shot resumes dry after switching to 2D");
+    mixer.stop(s.source);
 }
 
 void test_source_filters(audio::Mixer& mixer) {
@@ -173,6 +339,7 @@ int main() {
         return 1;
     }
     test_source_filters(*m);
+    test_spatial(*m);
     auto* s = new audio::AudioSourceComponent();
     const auto self = reinterpret_cast<intptr_t>(s);
     // A second of a 1 kHz-rate mono clip, attached as AudioSource.clip would leave it once resolved.

@@ -46,6 +46,7 @@
 
 namespace radical {
 class AudioClip;
+struct NativeAnimationCurve;
 }
 
 namespace radical::audio {
@@ -67,6 +68,22 @@ public:
 // A filter was added, changed, enabled/disabled or removed.
 void refresh_filters(GameObject* go);
 
+struct SpatialSettings {
+    float blend = 0, doppler_level = 1;
+    float min_distance = 1, max_distance = 500;
+    int32_t rolloff = 0;  // AudioRolloffMode: logarithmic, linear, custom
+    int32_t velocity_mode = 0;  // AudioVelocityUpdateMode: auto, fixed, dynamic
+    // Immutable, shared by clones. A scalar spatialBlend write replaces the blend curve.
+    std::shared_ptr<const NativeAnimationCurve> blend_curve, rolloff_curve;
+    bool spatial() const { return blend != 0 || blend_curve; }
+};
+
+struct SourceMotion {
+    int32_t listener_id = 0;
+    bool fixed = false;
+    Vector3 position{}, velocity{}, listener_position{};
+};
+
 // The AudioSource component.
 class AudioSourceComponent final : public Behaviour {
 public:
@@ -78,9 +95,8 @@ public:
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.
     bool clip_resolved = true;
-    // Kept for their getters only: the mixer is 2D (no listener position, distance or Doppler).
-    float spatial_blend = 0.0f;
-    float doppler_level = 1.0f;
+    SpatialSettings spatial;
+    SourceMotion motion;
     // Play On Awake: the source plays when it becomes active and enabled (note_awake queues it, update_frame plays
     // it), unless a script played, stopped or reclipped it in that frame (Unity plays it at that moment, before them).
     bool play_on_awake = true;
@@ -122,6 +138,8 @@ void route_source(AudioSourceComponent* s);
 // enabled it is queued for update_frame, which plays it if it is still active, enabled, playOnAwake and untouched.
 // Costs nothing for sources that never wake with playOnAwake. Main thread.
 void note_awake(AudioSourceComponent* s);
+// Sample physics-driven emitters once per fixed step, including catch-up steps.
+void update_fixed(float delta_time);
 // Once a frame on the main thread, after the scripts: advances the AudioMixers' snapshot transitions and plays the
 // queued Play On Awake sources.
 void update_frame(float delta_time, float unscaled_delta_time);
