@@ -3294,6 +3294,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                         if (entry->clone) dst_c = entry->clone(src_c);
                         else if (entry->make) dst_c = entry->make();
                     }
+#ifdef RADICAL_PHYSICS3D
+                    if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(dst_c); joint && joint->prefab_path_id)
+                        joint->clone_root_creation = clone_map.find_or_null(root_go)->creation;
+#endif
                     if (!dst_c) {
                         auto* dp = new Placeholder();
                         dp->component = true;
