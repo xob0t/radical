@@ -24,7 +24,7 @@ struct Pattern {
         const int rings = quality == 4 ? 3 : 2;
         rounds = std::min(quality, 3);
         const float heading = detmath::atan2(desired.z, desired.x);
-        const float sector = (1.f / sectors) * (2 * kPi);
+        const float sector = (2 * kPi) / sectors;
         for (int ring = 0; ring < rings; ++ring) {
             const float radius = float(rings - ring) / rings;
             float angle = heading + (ring % 2) * sector * 0.5f;
