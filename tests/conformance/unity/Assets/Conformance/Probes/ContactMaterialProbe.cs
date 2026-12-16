@@ -11,7 +11,7 @@ namespace RadicalConformance
         void FixedUpdate()
         {
             // After one 20 ms step the spheres reach the floor at 4 m/s down and 36 m/s across.
-            // Keep every pair sliding, even at maximum friction. Measure one step without gravity.
+            // The finite pairs slide. The infinite-friction pair should grip without bouncing.
             if (step == 0) Physics.gravity = new Vector3(1800, -200, 0);
             else if (step == 1) Physics.gravity = Vector3.zero;
             else if (step == 2)

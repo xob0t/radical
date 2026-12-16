@@ -1,5 +1,6 @@
 // A tiny synthetic SerializedFile with embedded type trees, no installed game or schema needed.
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #include "assets/assets.h"
@@ -10,6 +11,7 @@
 #include "player/player.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
+#include "serialize/classes.h"
 #include "test_assert.h"
 
 using namespace radical;
@@ -109,11 +111,19 @@ void make_scene(const std::filesystem::path& dir) {
     for (auto name : {"frictionCombine", "bounceCombine"}) material.node(1, "int", name, 4);
     Bytes project_material, override_material;
     for (float value : {0.1f, 0.3f, 0.5f}) put(project_material, value);
-    put(project_material, 1);  // Multiply
+    put(project_material, 2);  // Multiply
     put(project_material, 0);  // Average
     for (float value : {0.2f, 0.9f, 0.75f}) put(override_material, value);
-    put(override_material, 2);  // Minimum
+    put(override_material, 1);  // Minimum
     put(override_material, 3);  // Maximum
+    const float inf = std::numeric_limits<float>::infinity();
+    auto grip = [](float dynamic, float stat) {
+        Bytes bytes;
+        for (float value : {dynamic, stat, 0.f}) put(bytes, value);
+        put(bytes, 3);  // Maximum friction
+        put(bytes, 1);  // Minimum bounce
+        return bytes;
+    };
     Type manager(55, "PhysicsManager");
     manager.node(1, "float", "m_DefaultContactOffset", 4);
     manager.node(1, "float", "m_DefaultMaxDepenetrationVelocity", 4);
@@ -243,10 +253,11 @@ void make_scene(const std::filesystem::path& dir) {
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
                 {0, object(8, 0, 19)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
                 {0, object(14, 3)}, {1, ball_t}, {6, ball},
-                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}, {9, override_material}, {10, ref(20)}});
+                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}, {9, override_material}, {10, ref(20)},
+                {9, grip(inf, inf)}, {9, grip(0.2f, inf)}, {9, grip(-inf, std::numeric_limits<float>::quiet_NaN())}});
 }
 
-void material_response(const Surface& authored) {
+void material_response(const Surface& authored, serialize::SerializedFile* level) {
     auto rebound = [&](float x, std::optional<Surface> material) {
         auto* ground = player::create_game_object("Ground");
         ground->transform()->set_position({x, -0.5f, 0});
@@ -265,6 +276,15 @@ void material_response(const Surface& authored) {
     };
     expect_near(rebound(80, {}), 2.f, 0.001f, "unassigned colliders use the project material for contact");
     expect_near(rebound(90, authored), 3.f, 0.001f, "explicit material overrides the project default");
+    const float max = std::numeric_limits<float>::max();
+    auto grip = load_surface(level, {0, 22});
+    expect(grip == Surface{max, max, 0, Combine::Maximum, Combine::Minimum},
+           "infinite friction preserves the material and its combine modes");
+    expect_near(rebound(95, grip), 0.f, 0.001f, "minimum bounce still overrides a bouncy default");
+    expect(load_surface(level, {0, 23}) == Surface{max, 0.2f, 0, Combine::Maximum, Combine::Minimum},
+           "an infinite static coefficient leaves finite dynamic friction intact");
+    expect(load_surface(level, {0, 24}) == Surface{0, 0, 0, Combine::Maximum, Combine::Minimum},
+           "negative infinity and NaN friction clamp to zero independently");
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -678,7 +698,7 @@ int main() {
     expect(ball && ball->game_object && ball->game_object->transform() && fast_object_cast<Behaviour>(ball) &&
            fast_object_cast<Component>(ball), "serialized sphere attaches as a component and behaviour");
     if (!g_failures) sphere_properties(ball);
-    material_response(authored);
+    material_response(authored, level);
     creation();
     project_defaults(rb);
     physics3d::shutdown();

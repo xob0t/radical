@@ -55,6 +55,12 @@ on methods named `_Injected`. The components support scene and prefab loading,
   material. A missing reference inherits the project default. Without either material,
   friction is 0.6, restitution is zero and both combine modes are Average. Clones copy
   the authored values. Runtime material mutation is unsupported.
+  Unity 2020 stores Minimum as 1 and Multiply as 2 in the unprefixed combine fields.
+  Unity 6 reverses those numbers in its `m_` fields. The
+  [material probe](../tests/conformance/probes/physics3d-material.md) also checks a
+  high-grip surface with zero bounce. Unity 2020 stores positive infinity for its
+  friction, while Unity 6 writes the largest finite float. Radical uses that finite
+  value for PhysX and preserves the material's bounce and combine modes.
 - `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
   back through the Transform in world space. The caller supplies gravity in the displacement.
   `collisionFlags` and `isGrounded` describe the last move. The controller's `velocity` is the

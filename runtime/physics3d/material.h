@@ -12,7 +12,7 @@ namespace unity { struct PPtr; }
 
 namespace radical::physics3d {
 
-// Unity's serialized numbers. PhysX assigns different values to Multiply and Minimum.
+// Unity 6's serialized numbers. Older assets use PhysX order for Multiply and Minimum.
 enum class Combine : int32_t { Average = 0, Multiply = 1, Minimum = 2, Maximum = 3 };
 
 struct Surface {
