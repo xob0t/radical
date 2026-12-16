@@ -827,6 +827,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
   if(RADICAL_PHYSICS3D)
     radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d)
+    radical_add_test(physics3d_player SOURCES tests/physics3d/player_test.cpp RUNTIME BUILD_DIR)
   endif()
   radical_add_test(physics2d SOURCES tests/physics2d/physics2d_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(physics2d_fast_dispatch SOURCES tests/physics2d/physics2d_fast_dispatch_test.cpp RUNTIME BUILD_DIR)

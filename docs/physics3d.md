@@ -1,9 +1,9 @@
 # Physics3D scene backend
 
-[Scene](../runtime/physics3d/scene.h) is a standalone, single-threaded CPU physics backend. The
+[Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
-compilation and tests. With it on, the scene library and test are available independently of the
-player. No player, Physics2D or managed APIs use the backend yet.
+compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers and
+BoxColliders to PhysX. The scene library and its test can also be built independently.
 
 ## Build and test
 
@@ -11,8 +11,8 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical_physics3d_test -j5
-ctest --test-dir work/physics3d -R '^physics3d$' --output-on-failure
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test -j3
+ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
 For a standalone build on a host without the rest of Radical's dependencies, add
@@ -39,6 +39,31 @@ no MSVC debugger thread-naming exception. VitaSDK uses the Unix foundation with 
 pthreads, without Linux affinity syscalls, mutex priority inheritance or GNU floating-point trap
 controls. Neither target starts a worker pool. The Vita test is a link check only. It does not
 produce a VPK or establish device performance, stack usage or floating-point behaviour.
+
+## PC player
+
+The [player bridge](../runtime/physics3d/world.cpp) shares one scene across loaded levels. It
+reads gravity and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
+[Unity 2020 bindings](../runtime/bindings/physics3d.cpp) take managed receivers, including
+on methods named `_Injected`. The controller and box support scene and prefab loading,
+`AddComponent` and `Instantiate`.
+
+- `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
+  back through the Transform in world space. The caller supplies gravity in the displacement.
+  `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
+  height scales along Y, and radius scales by the larger absolute X or Z scale.
+- `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
+  and each move also synchronize, including changes to parents, dimensions, layers and the
+  collision matrix. This currently scans the live boxes and controllers on each sync. Only
+  changed shapes are replaced. Inactive, disabled, prefab and retired objects stay out of
+  collision, and trigger boxes never block motion.
+- The [player test](../tests/physics3d/player_test.cpp) uses synthetic serialized files and
+  calls the registered bindings, including floor, wall, layer and lifecycle cases. The Unity 6
+  conformance player uses a different binding ABI.
+
+This first slice treats solid boxes as static geometry even if a Rigidbody is present. It
+does not simulate Rigidbody components, mesh colliders, shear, collision callbacks,
+`SimpleMove`, scene queries or the `autoSyncTransforms` switch.
 
 ## Scene contract
 
@@ -89,6 +114,6 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
   spheres or capsules.
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
-teleport, or hit callback API. Unity component loading, bindings, fixed-update scheduling,
-transform sync, events, mesh cooking, joints and CCD are future work. There is no claim of
+teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
+Events, mesh cooking, joints and CCD are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.
