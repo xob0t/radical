@@ -661,6 +661,12 @@ int32_t collider_instance_id(const Hit& hit) {
     return it == world.colliders.end() ? 0 : it->second;
 }
 
+Pose Rigidbody::pose() const { return world.bodies.pose(*this); }
+void Rigidbody::prepare_teleport() { world.bodies.prepare_teleport(*this); }
+
+void reset_interpolation() { world.bodies.reset_interpolation(); }
+void interpolate(float fraction) { world.bodies.interpolate(fraction); }
+
 void fixed_update(float seconds) {
     // Games using colliders only as data need no SDK until the first query or explicit sync.
     if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;

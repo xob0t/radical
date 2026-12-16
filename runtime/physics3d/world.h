@@ -95,6 +95,8 @@ Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behavio
 // ConstantForce participates in ScriptRunBehaviourFixedUpdate, before the later PhysX step.
 bool prepare_constant_forces();
 void apply_constant_forces();
+void reset_interpolation();
+void interpolate(float fraction);
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();
