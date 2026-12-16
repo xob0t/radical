@@ -26,6 +26,42 @@ T* component(GameObject* go) {
     return c;
 }
 
+void removal_order(bool dynamic, int count, int gaps) {
+    physics3d::shutdown();
+    settings().contact_offset = .01f;
+    auto box = [](Vector3 position, bool moving) {
+        auto* go = player::create_game_object("Box");
+        go->transform()->set_position(position);
+        if (moving) component<Rigidbody>(go);
+        component<BoxCollider>(go);
+        return go;
+    };
+    auto* floor = box({0, -.5f, 0}, false);
+    floor->transform()->local_scale = {60, 1, 60};
+    std::vector<GameObject*> temporary;
+    for (int i = 0; i < count; ++i) {
+        if (i == 2) {
+            for (int j = 0; j < gaps; ++j) player::destroy_immediate(player::create_game_object("Empty"));
+        }
+        temporary.push_back(box({100.f + 2 * i, 1, 0}, dynamic));
+    }
+    sync_transforms();
+    fixed_update(dt);
+    for (auto* go : temporary) player::destroy_immediate(go);
+    fixed_update(dt);
+
+    // Unity 2020.3.49f1 and Unity 6 reuse the released shape slots on the next step.
+    // A different release order changes the later stack even though it is far away.
+    GameObject* stack[8];
+    for (int i = 0; i < 8; ++i) stack[i] = box({.01f * i, .55f + 1.01f * i, 0}, true);
+    for (int i = 0; i < 40; ++i) fixed_update(dt);
+    auto top = stack[7]->transform()->position();
+    expect_near(top.x, count == 6 ? .10419 : .109238, 1e-4, "stack after ordered removal, x");
+    expect_near(top.z, count == 6 ? .01838 : -.076014, 1e-4, "stack after ordered removal, z");
+    for (auto* go : stack) player::destroy_immediate(go);
+    player::destroy_immediate(floor);
+}
+
 void forces() {
     using Add = void (*)(Il2CppObject*, const Vector3*, ForceMode);
     using At = void (*)(Il2CppObject*, const Vector3*, const Vector3*, ForceMode);
@@ -950,6 +986,10 @@ void creation() {
 }  // namespace
 
 int main() {
+    removal_order(false, 6, 0);
+    removal_order(true, 64, 0);
+    removal_order(true, 64, 11);
+    physics3d::shutdown();
     joint_chain();
     // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.
     physics3d::shutdown();

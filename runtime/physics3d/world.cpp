@@ -10,6 +10,7 @@
 #include "core/log.h"
 #include "core/unity_math.h"
 #include "physics3d/character_joint.h"
+#include "physics3d/remove_missing.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/scene.h"
 #include "player/active.h"
@@ -365,19 +366,6 @@ void sync_controller(CharacterController* c, Transform* t) {
     body.collision_mask = 0;
     body.collider = next.collider;
     entry.query_body = world.scene->add(body);
-}
-
-template <class Map, class Remove>
-void remove_missing(Map& entries, Remove remove) {
-    for (auto it = entries.begin(); it != entries.end();) {
-        if (!it->second.seen) {
-            remove(it->second);
-            it = entries.erase(it);
-        } else {
-            it->second.seen = false;
-            ++it;
-        }
-    }
 }
 
 struct Participant {

@@ -7,6 +7,7 @@
 #include "assets/assets.h"
 #include "core/class_cache.h"
 #include "core/unity_math.h"
+#include "physics3d/remove_missing.h"
 #include "physics3d/world.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -344,15 +345,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             }
         }
     }
-    for (auto it = actors_.begin(); it != actors_.end();) {
-        if (!it->second.seen) {
-            scene.remove(it->second.id);
-            it = actors_.erase(it);
-        } else {
-            it->second.seen = false;
-            ++it;
-        }
-    }
+    remove_missing(actors_, [&](const Entry& entry) { scene.remove(entry.id); });
 }
 
 namespace {

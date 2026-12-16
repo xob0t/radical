@@ -4,6 +4,7 @@
 
 #include "assets/assets.h"
 #include "core/class_cache.h"
+#include "physics3d/remove_missing.h"
 #include "player/player.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -170,15 +171,7 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
         e.connected_anchor = c.connected_anchor;
         e.revision = j->revision;
     }
-    for (auto it = entries_.begin(); it != entries_.end();) {
-        if (!it->second.seen) {
-            scene.remove_joint(it->second.id);
-            it = entries_.erase(it);
-        } else {
-            it->second.seen = false;
-            ++it;
-        }
-    }
+    remove_missing(entries_, [&](const Entry& entry) { scene.remove_joint(entry.id); });
 }
 
 }  // namespace radical::physics3d

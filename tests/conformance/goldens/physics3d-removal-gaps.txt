@@ -1,0 +1,3 @@
+BEGIN physics3d-removal gaps
+top p:1092 p:74719 p:-760
+END
