@@ -332,6 +332,11 @@ RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(System.IntPtr,UnityEngi
     r->compute_world_bounds(ret->center, ret->extents);
 }
 
+RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(UnityEngine.Bounds&)", void, renderer_get_bounds_direct,
+              (Il2CppObject* self, Bounds* ret)) {
+    renderer_get_bounds(managed::cached_ptr(self), ret);
+}
+
 RADICAL_ICALL("UnityEngine.Renderer::set_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, renderer_set_bounds,
               (intptr_t self, const Bounds* b)) {
     if (auto* r = object_cast<Renderer>(self); r && b) r->set_custom_bounds(b->center, b->extents);

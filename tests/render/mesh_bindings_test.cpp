@@ -27,6 +27,25 @@ void install_fakes() {
     il2cpp::il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<Array*>(a)->length; };
 }
 
+void test_world_bounds() {
+    auto bounds = test_icall<void (*)(Obj, Bounds*)>("UnityEngine.Renderer::get_bounds_Injected(UnityEngine.Bounds&)");
+    auto contains = test_icall<bool (*)(const Bounds*, const Vector3*)>(
+        "UnityEngine.Bounds::Contains_Injected(UnityEngine.Bounds&,UnityEngine.Vector3&)");
+    if (!bounds || !contains) return;
+    MeshRenderer renderer;
+    renderer.set_custom_bounds({-3, 4, 2}, {1, 2, 3});
+    intptr_t cached = reinterpret_cast<intptr_t>(&renderer);
+    Bounds b{};
+    bounds(reinterpret_cast<Obj>(&cached), &b);
+    expect(b.center.x == -3 && b.center.y == 4 && b.extents.z == 3, "renderer bounds from a managed wrapper");
+    Vector3 low{-4, 2, -1}, high{-2, 6, 5}, outside{-2, 7, 5};
+    expect(contains(&b, &low) && contains(&b, &high) && !contains(&b, &outside), "inclusive bounds corners");
+    b.extents = {};
+    expect(contains(&b, &b.center), "point bounds contain the center");
+    b.extents = {1, -1, 2};
+    expect(!contains(&b, &b.center), "negative extent excludes the center");
+}
+
 void test_filter(Obj mesh) {
     auto shared = test_icall<Obj (*)(Obj)>("UnityEngine.MeshFilter::get_sharedMesh()");
     auto active = test_icall<Obj (*)(Obj)>("UnityEngine.MeshFilter::get_mesh()");
@@ -117,6 +136,7 @@ int main() {
     Obj self = reinterpret_cast<Obj>(&ptr);
     Mesh mesh;
     managed::bind_wrapper(&mesh, self);
+    test_world_bounds();
     test_filter(self);
     test_mesh(self, mesh);
     return summary("mesh_bindings");
