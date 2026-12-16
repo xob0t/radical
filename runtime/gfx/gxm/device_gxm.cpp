@@ -367,8 +367,9 @@ public:
         bool tried_alpha = false, logged_alpha = false;
         // Released with the base PS, before release_program walks the patch maps. The replay's own
         // registration and patched variants go through the same fence-delayed retirement as any PS.
-        bool tried_grid = false;
+        bool tried_grid = false, tried_grid_base = false;
         std::unique_ptr<Program> sprite_grid;
+        std::unique_ptr<Program> sprite_grid_base;
         std::unique_ptr<Program> sprite_alpha;
     };
     // 1-entry inline MRU avoids a pointer chase on vp_cache/fp_cache on consecutive or steady draws.
@@ -735,6 +736,7 @@ public:
     }
     int sprite_grid_spacing() const override { return grid_spacing_; }
     Program* sprite_grid_program(Program*, Program*, const ProgramLayout&, const BlendState&) override;
+    Program* sprite_grid_base_program(Program*, Program*, const ProgramLayout&, const BlendState&) override;
     std::unique_ptr<Texture> sprite_grid_texture(int, int, const uint8_t*) override;
     Program* sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,
                                   const BlendState& blend) override;
@@ -2822,6 +2824,27 @@ Program* GxmDevice::sprite_grid_program(Program* vs, Program* base, const Progra
     auto* ps = static_cast<GxmProgram*>(cache->sprite_grid.get());
     if (!ps || !fragment_program(ps, static_cast<GxmProgram*>(vs), blend)) return nullptr;
     RLOG_ONCE("gxm", "patched sprite light grid");
+    return ps;
+}
+
+Program* GxmDevice::sprite_grid_base_program(Program* vs, Program* base, const ProgramLayout& layout,
+                                             const BlendState& blend) {
+    if (!vs || !base || lost_) return nullptr;
+    auto& cache = static_cast<GxmProgram*>(base)->fp_cache;
+    if (!cache) return nullptr;
+    if (!cache->tried_grid_base) {
+        cache->tried_grid_base = true;
+        std::vector<uint8_t> blob;
+        if (!gxm::load_precompiled(gxm::sprite_grid_base_job(), blob)) return nullptr;
+        auto extended = layout;
+        extended.constants.push_back({"_GridST", 7, 0, 16});
+        extended.textures.push_back({"_Grid", 15, 15});
+        cache->sprite_grid_base = create_program(Stage::Fragment, blob.data(), blob.size(), &extended);
+        if (cache->sprite_grid_base) cache->sprite_grid_base->debug_name = "sprite-grid-base";
+    }
+    auto* ps = static_cast<GxmProgram*>(cache->sprite_grid_base.get());
+    if (!ps || !fragment_program(ps, static_cast<GxmProgram*>(vs), blend)) return nullptr;
+    RLOG_ONCE("gxm", "patched fused sprite light grid");
     return ps;
 }
 

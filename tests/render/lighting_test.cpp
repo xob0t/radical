@@ -816,8 +816,9 @@ int main() {
             gfx::Program* replay = nullptr;
             int replay_requests = 0;
             bool opaque = false, split_scene = false;
-            int spacing = 0, grid_requests = 0;
+            int spacing = 0, grid_requests = 0, grid_base_requests = 0;
             gfx::Program* grid_program = nullptr;
+            gfx::Program* grid_base_program = nullptr;
             bool upload = false;
             int sprite_grid_spacing() const override { return spacing; }
             gfx::Program* sprite_grid_program(gfx::Program* v, gfx::Program* base, const gfx::ProgramLayout&,
@@ -827,6 +828,15 @@ int main() {
                            blend.src == 1 && blend.dst == 1 && blend.write_mask == 15,
                        "sprite grid patches against the base pair with additive blending");
                 return grid_program;
+            }
+            gfx::Program* sprite_grid_base_program(gfx::Program* v, gfx::Program* base, const gfx::ProgramLayout&,
+                                                   const gfx::BlendState& blend) override {
+                ++grid_base_requests;
+                expect(draw_calls == 0 && v != nullptr && base != nullptr &&
+                           blend.src == 1 && blend.dst == 10 && blend.src_alpha == 1 && blend.dst_alpha == 10 &&
+                           blend.write_mask == 15,
+                       "fused sprite grid patches before base draw with premultiplied alpha blending");
+                return grid_base_program;
             }
             std::unique_ptr<gfx::Texture> sprite_grid_texture(int w, int h, const uint8_t* data) override {
                 expect(w > 1 && w <= 61 && h > 1 && h <= 35 && data, "sprite grid upload dimensions");
@@ -1637,6 +1647,56 @@ int main() {
         expect(dev.draw_calls == 2 && dev.programs[1] == dev.grid_program && dev.vertices[1] == dev.vertices[0] &&
                    dev.states[1].front_ccw && !dev.replay_requests && !dev.states[1].scissor,
                "into_texture: opaque RT uses sprite light grid with front_ccw");
+        // Fused single-pass sprite-grid-base collapses ForwardBase + 3 additive lights into 1 draw call.
+        {
+            const auto saved_base_consts = base_ps.layout.constants;
+            const auto saved_src = passes[0].state.src.value;
+            const auto saved_dst = passes[0].state.dst.value;
+            const auto saved_src_a = passes[0].state.src_alpha.value;
+            const auto saved_dst_a = passes[0].state.dst_alpha.value;
+            const auto saved_zw = passes[0].state.zwrite.value;
+            passes[0].state.src.value = 1;
+            passes[0].state.dst.value = 10;
+            passes[0].state.src_alpha.value = 1;
+            passes[0].state.dst_alpha.value = 10;
+            passes[0].state.zwrite.value = 0;
+            base_ps.layout.constants.push_back({"_LightColor0", 0, 0, 16});
+            base_ps.layout.constants.push_back({"_WorldSpaceLightPos0", 0, 16, 16});
+            auto fused_prog = std::make_unique<gfx::Program>();
+            dev.grid_base_program = fused_prog.get();
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 1 && dev.grid_base_requests == 1 && !dev.grid_requests &&
+                       dev.programs[0] == fused_prog.get() && dev.states[0].front_ccw &&
+                       dev.states[0].blend.src == 1 && dev.states[0].blend.dst == 10 && !dev.states[0].scissor,
+                   "fused sprite-grid-base replaces base + 3 additive lights with 1 draw on opaque RT");
+            // Missing _LightColor0 falls back cleanly to 2-pass sprite-grid.
+            base_ps.layout.constants = saved_base_consts;
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                       dev.programs[1] == dev.grid_program,
+                   "fused sprite-grid-base falls back to 2-pass grid when base light uniforms are absent");
+            // Non-premultiplied base blend falls back cleanly to 2-pass sprite-grid.
+            base_ps.layout.constants.push_back({"_LightColor0", 0, 0, 16});
+            base_ps.layout.constants.push_back({"_WorldSpaceLightPos0", 0, 16, 16});
+            passes[0].state.src.value = 5;  // SrcAlpha instead of One
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                       dev.programs[1] == dev.grid_program,
+                   "fused sprite-grid-base falls back to 2-pass grid when base blend is not premultiplied");
+            dev.grid_base_program = nullptr;
+            base_ps.layout.constants = saved_base_consts;
+            passes[0].state.src.value = saved_src;
+            passes[0].state.dst.value = saved_dst;
+            passes[0].state.src_alpha.value = saved_src_a;
+            passes[0].state.dst_alpha.value = saved_dst_a;
+            passes[0].state.zwrite.value = saved_zw;
+        }
         dev.spacing = 0;
         wide_go->set_active_self(false);
         note_light_changed();

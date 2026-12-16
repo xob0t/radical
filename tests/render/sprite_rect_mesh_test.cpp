@@ -257,6 +257,36 @@ void test_subrect_containment_and_missing_uvs() {
     sp.texture_rect = {0, 0, 0, 0};
     make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.24992f, 0.25f, 0.24998f, 0.50f);
     expect(!sp.simplify_tight_mesh(64), "post-clamp degenerate UV span rejected");
+
+    // Unpacked float-sliced tight sprite: Unity snaps texture_rect slightly past rect (+1.16 px).
+    {
+        Texture2D sheet;
+        sheet.width = 2048;
+        sheet.height = 886;
+        Sprite fs;
+        fs.texture = &sheet;
+        fs.rect = {511.8446f, 443.0f, 511.8446f, 443.0f};
+        fs.texture_rect = {511.8446f, 459.0429f, 513.0f, 413.8810f};
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         511.8446f / 2048.0f, 459.0429f / 886.0f,
+                         1024.8446f / 2048.0f, 872.9239f / 886.0f);
+        expect(fs.simplify_tight_mesh(64), "unpacked float-sliced sprite with texture_rect > rect accepted");
+
+        // Edge cell where texture_rect extrudes +0.53 px past texture->width (2048.53 on 2048).
+        fs.rect = {1535.5338f, 443.0f, 511.8446f, 443.0f};
+        fs.texture_rect = {1535.5338f, 459.0429f, 513.0f, 413.8810f};
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         1535.5338f / 2048.0f, 459.0429f / 886.0f,
+                         2048.5338f / 2048.0f, 872.9239f / 886.0f);
+        expect(fs.simplify_tight_mesh(64), "unpacked edge cell extruded <=2px past texture width accepted");
+
+        // Corrupt texture_rect far outside texture (>2px pad) still rejects out-of-bounds UVs.
+        fs.texture_rect = {1535.5338f, 459.0429f, 600.0f, 413.8810f};
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         1535.5338f / 2048.0f, 459.0429f / 886.0f,
+                         2100.0f / 2048.0f, 872.9239f / 886.0f);
+        expect(!fs.simplify_tight_mesh(64), "UVs >2px outside texture width still rejected");
+    }
 }
 
 void test_geometry_and_winding_rejections() {

@@ -260,6 +260,8 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                         if (cg->sprite_spot_scissor && !cg->game && cg->pass == 0) {
                             const auto& grid = gfx::gxm::sprite_grid_job();
                             jobs.try_emplace(grid.key, grid);
+                            const auto& grid_base = gfx::gxm::sprite_grid_base_job();
+                            jobs.try_emplace(grid_base.key, grid_base);
                             const auto& replay = gfx::gxm::sprite_alpha_job();
                             jobs.try_emplace(replay.key, replay);
                         }

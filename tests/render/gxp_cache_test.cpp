@@ -96,6 +96,12 @@ void test_cg_jobs_roundtrip() {
                grid.key == 0x4d7f43c6c4e829cfull,
            "sprite light grid uses the offline fragment key");
     jobs.push_back(grid);
+    const auto& grid_base = sprite_grid_base_job();
+    expect(grid_base.stage == Stage::Fragment && grid_base.defines.empty() &&
+               grid_base.key == cache_key(grid_base.stage, grid_base.source, grid_base.defines) &&
+               grid_base.key != grid.key && grid_base.key != replay.key,
+           "fused sprite light grid uses a distinct no-defines fragment key");
+    jobs.push_back(grid_base);
     {
         CgCompileJob j;
         j.stage = Stage::Vertex;
@@ -198,6 +204,7 @@ int main() {
     test_cache_pack_roundtrip();
     test_optional_sprite_pack(sprite_alpha_job().key);
     test_optional_sprite_pack(sprite_grid_job().key);
+    test_optional_sprite_pack(sprite_grid_base_job().key);
     std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

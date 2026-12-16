@@ -63,6 +63,7 @@ struct CgCompileJob {
 
 // Shared by the job exporter and GXM's optional sprite replay. Its key has no variant defines.
 const CgCompileJob& sprite_grid_job();
+const CgCompileJob& sprite_grid_base_job();
 const CgCompileJob& sprite_alpha_job();
 
 // Binary job bundle (magic "RCGJ", version 1).
