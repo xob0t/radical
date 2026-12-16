@@ -347,6 +347,12 @@ void wall_samples() {
     sample({-0.246482462f, 0, -4.753444f}, descent, {-0.25576743f, 0, 4.7956295f}, {-0.17007704f, 0, 4.759166f});
     sample({-0.403117776f, 0, -1.31204093f}, {-0.02735937f, 0, 3.84205985f},
            {-0.3682018f, 0, 4.986424f}, {-0.17752723f, 0, 3.809013f});
+    // Near the bend, clamping the separation still admits more directions
+    // than the exact wall position, including a sharper turn on the slope.
+    sample({-0.489267319f, 0, -0.03059044f}, {-0.7474834f, 0, 2.548519f},
+           {-1.6553277f, 0, 4.7180386f}, {-1.2652946f, 0, 2.4392996f});
+    sample({-0.48271504f, 0, -0.05651776f}, {-0.4910869f, 0, 2.580912f},
+           {-1.4090873f, 0, 4.6073847f}, {-0.8320656f, 0, 2.5462406f});
     deactivate(1);
 }
 

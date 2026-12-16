@@ -29,6 +29,21 @@ struct Pattern {
     }
 };
 
+// At a grazing bend Unity treats a very close wall as 2.5 cm away. Keep
+// the segment parallel to itself. Dropping it altogether lets steeper rays
+// cross the wall. Only adjust the current query, never the cached geometry.
+void separate_walls(Boundary& boundary) {
+    constexpr float clearance = 0.025f;
+    for (int i = 0; i < boundary.count; ++i) {
+        auto& edge = boundary.edges[i];
+        const float span = length(edge.delta);
+        const float distance = cross(edge.origin, edge.delta).y;
+        if (distance < 0 || distance >= clearance * span) continue;
+        const Vector3 normal{-edge.delta.z, 0, edge.delta.x};
+        edge.origin = add(edge.origin, scale(normal, (clearance - distance / span) / span));
+    }
+}
+
 // Detour orders each boundary with walkable space on its right. Only test
 // outward crossings. A baked edge already includes the agent clearance.
 float wall_time(const Boundary& boundary, Vector3 v, const Vector3* corner = nullptr) {
@@ -109,6 +124,7 @@ Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality
     const auto& q = surface->rotation;
     const Quaternion inverse{-q.x, -q.y, -q.z, q.w};
     const Vector3 heading = rotate(inverse, desired);
+    if (!surface->carved) separate_walls(boundary);
     Vector3 corner = target ? rotate(inverse, sub(*target, point)) : Vector3{};
     corner.y = 0;
     const float time = wall_time(boundary, heading, target && surface->carved ? &corner : nullptr);
