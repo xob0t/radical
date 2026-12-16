@@ -12,18 +12,25 @@ namespace {
 
 using namespace unity_math;
 
-// Unity's four avoidance qualities sample concentric rings in velocity space.
-// Alternate rings are offset by half a sector. Generate the unit patterns once.
+// Generate each ring from the projected heading. Unity advances the angle
+// one sector at a time. Rotating a fixed pattern instead changes low bits
+// of the velocity and can flip the next tangent contact.
 struct Pattern {
-    std::array<Vector3, 7 * 3> offsets{};
+    std::array<Vector3, 7 * 3> offsets;
     int count = 0, rounds;
 
-    Pattern(int sectors, int rings, int rounds) : rounds(rounds) {
+    Pattern(Vector3 desired, int quality) {
+        const int sectors = quality <= 2 ? 5 : 7;
+        const int rings = quality == 4 ? 3 : 2;
+        rounds = std::min(quality, 3);
+        const float heading = detmath::atan2(desired.z, desired.x);
+        const float sector = (1.f / sectors) * (2 * kPi);
         for (int ring = 0; ring < rings; ++ring) {
             const float radius = float(rings - ring) / rings;
-            for (int i = 0; i < sectors; ++i) {
-                const auto angle = detmath::sincos((2 * i + ring % 2) * kPi / sectors);
-                offsets[count++] = {radius * angle.c, 0, radius * angle.s};
+            float angle = heading + (ring % 2) * sector * 0.5f;
+            for (int i = 0; i < sectors; ++i, angle += sector) {
+                const auto sc = detmath::sincos(angle);
+                offsets[count++] = {radius * sc.c, 0, radius * sc.s};
             }
         }
     }
@@ -77,15 +84,14 @@ float time_cost(float time) {
 
 Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 current, int quality,
                         float speed, float time) {
-    static const Pattern patterns[] = {{5, 2, 1}, {5, 2, 2}, {7, 2, 3}, {7, 3, 3}};
-    const Pattern& pattern = patterns[quality - 1];
+    const Pattern pattern(desired, quality);
     const Vector3 side{-desired.z, 0, desired.x};
     // Measured from a single walker approaching a wall from either direction.
     // The small lateral bias resolves symmetric choices consistently.
     Vector3 center = add(scale(desired, 0.7f), scale(side, -0.04f));
     // The centre follows the horizontal projection of the steering vector.
     // On slopes the ring radii and velocity cap still use the configured speed.
-    float spread = 0.3f * speed / length(desired);
+    float spread = 0.3f * speed;
     // A distant contact can leave the original heading as the best coarse
     // sample. Refine around that direction, without a lateral bias. The
     // biased centre locates the rings but isn't itself a candidate.
@@ -94,7 +100,7 @@ Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 curre
     for (int round = 0; round < pattern.rounds; ++round) {
         for (int i = 0; i < pattern.count; ++i) {
             const Vector3 p = pattern.offsets[i];
-            const Vector3 candidate = add(center, add(scale(desired, spread * p.x), scale(side, spread * p.z)));
+            const Vector3 candidate = add(center, scale(p, spread));
             if (dot(candidate, candidate) > speed * speed * 1.00001f) continue;
 
             // Approximate Unity's ranking with a Detour-style penalty for
