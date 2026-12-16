@@ -53,9 +53,9 @@ was disabled, destroyed or reactivated. Forward and reverse sibling release
 provide controls for the effect of order on that correction.
 
 These are strict diagnostic comparisons. All three ramp cases currently report differences,
-including small rounding differences on the unassisted slope. The joint cases
-currently differ on destruction with a surviving joint and on reactivation
-within one step. A nonzero exit keeps those differences visible.
+including small rounding differences on the unassisted slope. The joint case
+with immediate destruction and a surviving joint also differs. A nonzero exit
+keeps those differences visible.
 `check --unity-2020` only checks the manifest.
 The checked-in Unity recordings are sufficient for routine comparisons. Run
 `goldens --unity-2020` only to record a deliberate probe change with the matching

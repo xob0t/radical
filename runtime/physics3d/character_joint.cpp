@@ -198,6 +198,7 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch
 
         auto& e = entries_[j->creation];
         e.seen = true;
+        removals.replace_disabled_joint(j->creation, e.id);
         auto* target = other ? other->transform() : nullptr;
         // Only a late or replacement Rigidbody needs a new frame. Actor rebuilds keep it.
         if (j->owner_creation_ != rb->creation) j->capture_frame();

@@ -103,6 +103,52 @@ void reactivated_before_sync() {
     player::destroy_immediate(go);
 }
 
+// JointLifetimeProbe.cs, Unity 2020.3.49f1. Re-enabling the group in the same step
+// releases its old constraint slots even though the actors can stay in place.
+void reactivated_joints() {
+    physics3d::shutdown();
+    auto body = [](GameObject* group, Vector3 position) {
+        auto* go = player::create_game_object("Link");
+        player::set_parent(go->transform(), group->transform(), false);
+        go->transform()->set_position(position);
+        component<SphereCollider>(go)->shape.radius = .125f;
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.use_gravity = false;
+        return rb;
+    };
+    auto* root = player::create_game_object("Root");
+    auto* group = player::create_game_object("Temporary");
+    player::set_parent(group->transform(), root->transform(), false);
+    for (int i = 0; i < 5; ++i) {
+        auto* marker = body(i == 4 ? root : group, {10.f + i, 0, 0});
+        component<CharacterJoint>(marker->game_object);
+        sync_transforms();
+    }
+    fixed_update(dt);
+    player::set_active(group, false);
+    player::set_active(group, true);
+    fixed_update(dt);
+
+    constexpr int parent[] = {-1, 0, 1, 1, 2};
+    constexpr Vector3 rest[] = {{}, {0, 1, 0}, {1, 1, 0}, {-1, 1, 0}, {1, 2, 0}};
+    Rigidbody* links[5];
+    for (int i = 0; i < 5; ++i) {
+        links[i] = body(root, rest[i]);
+        if (!i) continue;
+        auto* j = component<CharacterJoint>(links[i]->game_object);
+        j->settings.low.limit = j->settings.high.limit = 0;
+        j->settings.swing1.limit = j->settings.swing2.limit = 0;
+        j->connect(links[parent[i]]);
+    }
+    fixed_update(dt);
+    links[4]->transform()->set_position({1, 2.125f, 0});
+    sync_transforms();
+    fixed_update(dt);
+    expect_near(links[0]->transform()->position().x, .0001, .0001, "first solve after joint reactivation, root");
+    expect_near(links[3]->transform()->position().y, .998, .0001, "first solve after joint reactivation, branch");
+    player::destroy_immediate(root);
+}
+
 void forces() {
     using Add = void (*)(Il2CppObject*, const Vector3*, ForceMode);
     using At = void (*)(Il2CppObject*, const Vector3*, const Vector3*, ForceMode);
@@ -1131,6 +1177,7 @@ int main() {
     removal_order(Removal::Collider, 6, 0, true);
     removal_order(Removal::Mixed, 64, 0, true);
     reactivated_before_sync();
+    reactivated_joints();
     physics3d::shutdown();
     joint_chain();
     // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.

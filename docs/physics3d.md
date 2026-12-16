@@ -289,6 +289,10 @@ For both paths, entering kinematic mode clears dynamic motion. Release retains v
 completed move and cancels pending targets. Explicit velocity assignments after release take
 precedence. Mass or shape changes still replace the actor and preserve the reference pose.
 Removing an actor releases its constraints first. Removing a joint releases it on the next sync.
+When a hierarchy is disabled and reactivated before sync, each reactivated joint
+receives a fresh constraint even if its Rigidbody keeps the same actor. The old
+constraints retire in disable order. The [Unity 2020 joint lifetime probe](../tests/conformance/2020/probes/joint-lifetime.md)
+checks how PhysX reuses their slots on a later step.
 
 Serialized projection tolerances and inverse mass scales also reach PhysX. D6 shares restitution
 and contact distance across a limit pair or cone, so the bridge uses the larger of the two
