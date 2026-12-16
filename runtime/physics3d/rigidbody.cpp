@@ -254,6 +254,13 @@ void Rigidbodies::prepare_teleport(Rigidbody& rb) {
     e.displayed = false;
 }
 
+void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
+    auto it = actors_.find(rb.creation);
+    if (it == actors_.end() || !it->second.id || it->second.detect_collisions == rb.detect_collisions) return;
+    scene.set_detect_collisions(it->second.id, rb.detect_collisions);
+    it->second.detect_collisions = rb.detect_collisions;
+}
+
 void Rigidbodies::sync(Scene& scene, bool simulate) {
     for (auto* rb : bodies.view()) {
         auto* go = rb->game_object;
@@ -278,11 +285,14 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             if (entry.id) scene.remove(entry.id);
             entry.shapes.swap(entry.pending);
             entry.id = scene.add_moving(current, d, entry.shapes);
+            // Inertia comes from every solid shape even when contact detection is disabled.
+            entry.detect_collisions = true;
             entry.dynamics = d;
             entry.velocity = {};
         } else if (edited) {
             scene.set_pose(entry.id, current);
         }
+        if (entry.detect_collisions != rb->detect_collisions) sync_detection(scene, *rb);
         entry.pending.clear();
         entry.transform = visible;
         entry.fixed = current;

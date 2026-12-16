@@ -612,6 +612,25 @@ std::optional<Pose> Scene::pose(BodyId id) const {
     return Pose{vec(p.p), {p.q.x, p.q.y, p.q.z, p.q.w}};
 }
 
+void Scene::set_detect_collisions(BodyId id, bool enabled) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return;
+    auto* rb = it->second->is<PxRigidDynamic>();
+    if (!rb) return;
+    const auto count = rb->getNbShapes();
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!rb->getShapes(&shape, 1, i)) continue;
+        // Refilter existing contacts while retaining the simulation shapes used for inertia.
+        // Query words 0 and 1 store the original layer bit for solids and triggers respectively.
+        const auto query = shape->getQueryFilterData();
+        auto filter = shape->getSimulationFilterData();
+        filter.word0 = enabled ? query.word0 | query.word1 : 0;
+        shape->setSimulationFilterData(filter);
+        shape->setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, enabled);
+    }
+}
+
 bool Scene::set_pose(BodyId id, Pose pose) {
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end() || !it->second->is<PxRigidDynamic>() || !px(pose).isValid()) return false;
@@ -745,8 +764,10 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
         shapes.resize(actor->getNbShapes());
         if (shapes.empty()) continue;
         actor->getShapes(shapes.data(), PxU32(shapes.size()));
-        for (auto* shape : shapes)
+        for (auto* shape : shapes) {
+            if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
             sample(*shape, shape->getGeometry().any(), actor->getGlobalPose() * shape->getLocalPose());
+        }
     }
     for (const auto& [id, controller] : impl_->controllers) {
         // Use the full upright capsule at the end of Move, not the smaller simulation proxy.

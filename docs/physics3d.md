@@ -146,7 +146,14 @@ default Radical build is missing.
 The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere, capsule or convex mesh
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
-A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
+A Rigidbody with no solid colliders still moves. Switching off `detectCollisions` hides the body's
+shapes from queries, contacts and triggers immediately. The shapes still determine its centre of mass
+and inertia, including when a kinematic chain switches to dynamic simulation. Toggling detection
+preserves the actor and its constraints and leaves pending Transform edits unsynchronized.
+The [joint probe](../tests/conformance/probes/physics3d-detection.md) checks two offset pendulums
+with and without detection. The [Unity 2020 torque probe](../tests/physics3d/DetectionProbe.cs)
+also checks an offset sphere before, during and after disabling detection. Run it like the force
+probe below with `-executeMethod DetectionProbe.Run`.
 
 - The [project defaults probe](../tests/conformance/probes/physics3d-defaults.md) checks when
   solid shapes make contact and how fast an overlap resolves. Shapes use

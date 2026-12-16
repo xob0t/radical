@@ -580,6 +580,46 @@ void hierarchy() {
     expect(!attached_rigidbody(box->game_object->transform()), "detached box becomes static");
 }
 
+// DetectionProbe.cs, Unity 2020.3. A disabled shape still contributes to the centre of mass
+// and inertia. Toggling detection hides the actor immediately, without flushing Transform edits.
+void collision_detection() {
+    auto detection = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_detectCollisions(System.Boolean)");
+    if (!detection) return;
+    auto* go = player::create_game_object("Offset sphere");
+    component<SphereCollider>(go)->shape = {{0, .1f, 0}, .12f};
+    auto* rb = component<Rigidbody>(go);
+    rb->dynamics.use_gravity = false;
+    rb->dynamics.mass = 3;
+    sync_transforms();
+    auto hit = [] { return query_scene()->raycast({0, 0, -1}, {0, 0, 1}, 2); };
+    const auto first = hit();
+    for (bool on : {true, false, true}) {
+        detection(reinterpret_cast<Il2CppObject*>(&rb), on);
+        const auto now = hit();
+        expect(on ? first && now && first->body == now->body : !now, "immediate detection on the same actor");
+        sync_transforms();
+        rb->add_force(ForceMode::Impulse, {}, {.1f, 0, 0});
+        fixed_update(1.f / 60);
+        expect_near(rb->velocity.angular.x, 5.782216, 1e-4, "collision detection preserves rotational inertia");
+        rb->set_sleeping(true);
+    }
+    fixed_update(dt);
+    detection(reinterpret_cast<Il2CppObject*>(&rb), false);
+    fixed_update(dt);
+    expect(rb->sleeping, "toggling detection on an isolated body preserves sleep");
+    rb->dynamics.mass = 6;
+    sync_transforms();
+    expect(!hit(), "a rebuilt actor still has detection off");
+    rb->add_force(ForceMode::Impulse, {}, {.2f, 0, 0});
+    fixed_update(1.f / 60);
+    expect_near(rb->velocity.angular.x, 5.782217, 1e-4, "rebuild uses the new mass and the hidden shape");
+    rb->transform()->set_position({3, 0, 0});
+    detection(reinterpret_cast<Il2CppObject*>(&rb), true);
+    expect(bool(hit()), "detection does not synchronize an unrelated teleport");
+    go->set_active_self(false);
+    fixed_update(dt);
+}
+
 // Unity 2020.3, four links at rest along Y. Move the kinematic chain between connecting
 // the joints and its first physics step. Each limit is relative to the original link pose.
 void joint_chain() {
@@ -625,6 +665,11 @@ void joint_chain() {
     for (int i = 1; i < 8; ++i) fixed_update(1.f / 60);
     expect_near(links[0]->transform()->position().z, -.077901, .0001, "chain follows Unity after eight steps");
     expect_near(links[3]->transform()->rotation().w, .869991, .0001, "limits preserve the connected rest frame");
+    // Disabling detection partway through the swing must not discard the links' mass properties.
+    for (auto* rb : links) rb->set_detect_collisions(false);
+    for (int i = 8; i < 24; ++i) fixed_update(1.f / 60);
+    expect_near(links[0]->transform()->position().z, -.132998, .0001, "joint root follows Unity with detection off");
+    expect_near(links[3]->transform()->position().x, .197553, .0001, "tip retains its swing after 24 steps");
     links[0]->game_object->set_active_self(false);
 }
 
@@ -781,6 +826,7 @@ void creation() {
 
 int main() {
     joint_chain();
+    collision_detection();
     forces();
     rotation_locks();
     constant_forces();
