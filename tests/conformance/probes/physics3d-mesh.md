@@ -1,1 +1,1 @@
-Static nonconvex MeshCollider from scene data. Checks triangle faces, the empty part of the bounds, layer selection, signed scale, cloning, removal and shared mesh replacement. Requires RADICAL_PHYSICS3D.
+MeshCollider from scene data. Checks triangle faces, gaps, layers, signed scale, cloning, removal and shared mesh replacement. Two disconnected end caps test the sloping convex hull, switching convexity and moving a kinematic parent. Requires RADICAL_PHYSICS3D.

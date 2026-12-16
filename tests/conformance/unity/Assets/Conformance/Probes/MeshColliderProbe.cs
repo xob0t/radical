@@ -36,6 +36,23 @@ namespace RadicalConformance
             Cast("restored", clone, -5, 1);
             Object.DestroyImmediate(clone.gameObject);
             Cast("destroyed", floor, -5, 1);
+
+            var body = GetComponentInChildren<Rigidbody>();
+            var ramp = body.GetComponentInChildren<MeshCollider>();
+            Conf.Line("convex " + Conf.B(ramp.convex));
+            Cast("attached", ramp, 12, 1);
+            body.transform.position = Vector3.right * 15;
+            Cast("vacated", ramp, 12, 1);
+            Cast("moved", ramp, 17, 1);
+            floor.sharedMesh = ramp.sharedMesh;
+            floor.transform.localScale = new Vector3(-2, 2, 1);
+            floor.enabled = true;
+            Cast("open", floor, -3, 1);
+            floor.convex = true;
+            Cast("hull", floor, -3, 1);
+            Cast("outside", floor, 1, 1);
+            floor.convex = false;
+            Cast("reopened", floor, -3, 1);
             Finish();
         }
     }
