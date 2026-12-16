@@ -146,6 +146,9 @@ default Radical build is missing.
 The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere, capsule or convex mesh
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
+A filter-only rebuild preserves the last two poses for interpolation. The
+[interpolation probe](../tests/conformance/probes/physics3d-interpolation.md) changes the
+layer between fixed steps and checks that the displayed motion continues smoothly.
 A Rigidbody with no solid colliders still moves. Switching off `detectCollisions` hides the body's
 shapes from queries, contacts and triggers immediately. The shapes still determine its centre of mass
 and inertia, including when a kinematic chain switches to dynamic simulation. Toggling detection
@@ -199,7 +202,9 @@ probe below with `-executeMethod DetectionProbe.Run`.
   measures wake timing and velocity on a rotated box. Unity 2020.3.49f1 and 6000.3.23f1
   give the same results. The native test exercises the Unity 2020 bindings. Unity 6's native
   receiver signatures remain an expected difference in the conformance suite.
-- `RigidbodyInterpolation.Interpolate` presents the last two simulation poses in PreUpdate. FixedUpdate,
+- `RigidbodyInterpolation.Interpolate` presents the last two simulation poses in PreUpdate.
+  Small turns use normalized linear interpolation when the absolute quaternion dot product
+  exceeds 0.95. Larger turns use spherical interpolation. FixedUpdate,
   Rigidbody pose getters and physics queries use the completed pose. `None` and the currently unsupported
   `Extrapolate` display the latest fixed pose. Explosion forces, other joints,
   and manual inertia tensors are outside this implementation. The player

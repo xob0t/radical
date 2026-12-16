@@ -1,0 +1,12 @@
+BEGIN physics3d-interpolation default
+fixed step=0 fall=p:0 body=p:0 move=p:0 target=p:0 turn=p:0 rotation=p:0 boundary=p:0
+update step=1 fall=p:-25 body=p:-100 move=p:2500 target=p:10000 turn=p:651 rotation=p:2588 boundary=p:788
+update step=1 fall=p:-50 body=p:-100 move=p:5000 target=p:10000 turn=p:1305 rotation=p:2588 boundary=p:1581
+update step=1 fall=p:-75 body=p:-100 move=p:7500 target=p:10000 turn=p:1954 rotation=p:2588 boundary=p:2364
+update step=1 fall=p:-100 body=p:-100 move=p:10000 target=p:10000 turn=p:2588 rotation=p:2588 boundary=p:3122
+fixed step=1 fall=p:-100 body=p:-100 move=p:10000 target=p:10000 turn=p:2588 rotation=p:2588 boundary=p:3122
+update step=2 fall=p:-150 body=p:-300 move=p:12500 target=p:20000 turn=p:3212 rotation=p:5000 boundary=p:3865
+update step=2 fall=p:-200 body=p:-300 move=p:15000 target=p:20000 turn=p:3827 rotation=p:5000 boundary=p:4585
+update step=2 fall=p:-250 body=p:-300 move=p:17500 target=p:20000 turn=p:4425 rotation=p:5000 boundary=p:5275
+update step=2 fall=p:-300 body=p:-300 move=p:20000 target=p:20000 turn=p:5000 rotation=p:5000 boundary=p:5933
+END
