@@ -925,6 +925,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::PlatformEffector2D:
         case ClassID::SpringJoint2D:
         case ClassID::Light:
+        case ClassID::MeshCollider:
         case ClassID::BoxCollider:
         case ClassID::SphereCollider:
         case ClassID::CapsuleCollider:

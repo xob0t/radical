@@ -6,6 +6,7 @@
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
 
@@ -34,6 +35,68 @@ BoxCollider* box(float x, int layer) {
     auto* c = new BoxCollider();
     go->add_component(c);
     return c;
+}
+
+void mesh_floor() {
+    auto set_mesh = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.MeshCollider::set_sharedMesh(UnityEngine.Mesh)");
+    auto convex = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.MeshCollider::get_convex()");
+    auto bounds = test_icall<void (*)(Il2CppObject*, Vector3*)>("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)");
+    auto cast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    if (g_failures) return;
+    int32_t scene;
+    get(&scene);
+    auto* go = player::create_game_object("Triangle floor");
+    go->layer = 8;
+    go->transform()->local_scale = {-2, 1, 1};
+    go->transform()->set_position({0, -1, 0});
+    auto* floor = new physics3d::MeshCollider();
+    go->add_component(floor);
+    auto* mesh = new render::Mesh();
+    Vector3 vertices[] = {{0, 0, 0}, {0, 0, 4}, {4, 0, 0}, {4, 0, 4}};
+    auto upload = [&] {
+        mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(vertices), 4, true);
+    };
+    upload();
+    const uint32_t first[] = {0, 1, 2}, second[] = {1, 0, 2};
+    mesh->set_indices(0, 0, first, 3, true, 0);
+    mesh->readable = false;
+    auto* self = reinterpret_cast<Il2CppObject*>(&floor);
+    set_mesh(self, reinterpret_cast<Il2CppObject*>(&mesh));
+    expect(!convex(self) && floor->mesh_id == mesh->instance_id, "direct sharedMesh and convex access");
+    Vector3 box[2];
+    bounds(self, box);
+    expect(box[0].x == -4 && box[0].y == -1 && box[1].x == 4, "mesh bounds include the signed scale");
+    Hit hit{};
+    auto down = [&](float x, float z) {
+        const Ray ray{{x, 5, z}, {0, -1, 0}};
+        physics3d::sync_transforms();
+        return cast(&scene, &ray, 12, &hit, 1 << 8, 1) && hit.collider == floor->instance_id;
+    };
+    expect(down(-2, 1) && hit.normal.y > 0.99f, "mirrored non-readable mesh keeps the authored face");
+    expect(!down(-6, 3), "empty part of the mesh bounds is passable");
+    mesh->readable = true;
+    mesh->set_submesh_count(2);
+    mesh->set_indices(1, 0, second, 3, true, 1);
+    expect(down(-6, 3), "second submesh uses its base vertex");
+    for (auto& v : vertices) v.y += 1;
+    upload();
+    expect(down(-6, 3) && std::abs(hit.distance - 5) < 0.001f, "mesh edits replace cooked geometry");
+    go->transform()->set_position({0, -3, 0});
+    expect(down(-6, 3) && std::abs(hit.distance - 7) < 0.001f, "changed transform replaces static actor");
+    auto* walker = player::create_game_object("Walker");
+    walker->transform()->set_position({-2, 2, 1});
+    auto* cc = new physics3d::CharacterController();
+    walker->add_component(cc);
+    expect(physics3d::move(cc, {0, -6, 0}) == 4, "controller lands on a mesh triangle");
+    set_mesh(self, nullptr);
+    expect(!down(-2, 1), "removing sharedMesh removes the triangle");
+    retire_object(cc);
+    retire_object(floor);
+    retire_object(mesh);
+    physics3d::shutdown();
 }
 
 void exercise() {
@@ -344,6 +407,7 @@ void exercise() {
 }  // namespace
 
 int main() {
+    mesh_floor();
     exercise();
     physics3d::shutdown();
     return summary("physics3d_queries");

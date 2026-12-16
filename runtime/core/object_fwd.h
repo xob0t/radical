@@ -80,6 +80,7 @@ enum class ClassID : int32_t {
     LightmapSettings = 157,
     // Physics3D.
     Rigidbody = 54,
+    MeshCollider = 64,
     BoxCollider = 65,
     ConstantForce = 75,
     SphereCollider = 135,

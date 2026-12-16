@@ -38,13 +38,17 @@ Vector3 box_collider_closest_point(const BoxCollider* c, const Vector3& world) {
 void box_collider_bounds(const BoxCollider* c, Vector3& center, Vector3& extents) {
     center = extents = {0, 0, 0};
     if (!box_collider_in_scene(c)) return;
-    const Transform* t = c->game_object->transform();
+    collider_world_bounds(c->game_object->transform(), c->center, c->size, center, extents);
+}
+
+void collider_world_bounds(const Transform* t, Vector3 local_center, Vector3 size, Vector3& center, Vector3& extents) {
+    center = extents = {};
     if (!t) return;
     Vector3 lo{INFINITY, INFINITY, INFINITY}, hi{-INFINITY, -INFINITY, -INFINITY};
     for (int i = 0; i < 8; i++) {
-        const Vector3 corner{c->center.x + c->size.x * ((i & 1) ? 0.5f : -0.5f),
-                             c->center.y + c->size.y * ((i & 2) ? 0.5f : -0.5f),
-                             c->center.z + c->size.z * ((i & 4) ? 0.5f : -0.5f)};
+        const Vector3 corner{local_center.x + size.x * ((i & 1) ? 0.5f : -0.5f),
+                             local_center.y + size.y * ((i & 2) ? 0.5f : -0.5f),
+                             local_center.z + size.z * ((i & 4) ? 0.5f : -0.5f)};
         const Vector3 w = t->transform_point(corner);
         lo = {std::min(lo.x, w.x), std::min(lo.y, w.y), std::min(lo.z, w.z)};
         hi = {std::max(hi.x, w.x), std::max(hi.y, w.y), std::max(hi.z, w.z)};

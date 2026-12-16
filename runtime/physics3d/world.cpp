@@ -8,11 +8,14 @@
 #include "bindings/box_collider.h"
 #include "core/class_cache.h"
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/scene.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/objects.h"
+#include "render/renderer.h"
 #include "scripting/managed.h"
 
 namespace radical::physics3d {
@@ -22,6 +25,7 @@ float scaled_radius(const SphereShape& shape, Vector3 scale) {
 }
 
 bool* trigger_flag(Object* obj) {
+    if (auto* c = fast_object_cast<MeshCollider>(obj)) return &c->is_trigger;
     if (auto* c = fast_object_cast<BoxCollider>(obj)) return &c->is_trigger;
     if (auto* c = fast_object_cast<SphereCollider>(obj)) return &c->is_trigger;
     if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return &c->is_trigger;
@@ -76,6 +80,7 @@ struct World {
     std::unique_ptr<Scene> scene;
     Rigidbodies bodies;
     CharacterJoints joints;
+    std::unordered_map<uint32_t, StaticCollider<uint64_t>> meshes;  // geometry revision
     std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
     std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
@@ -89,6 +94,7 @@ struct World {
 };
 World world;
 std::optional<Settings> project;
+ClassCache<MeshCollider> meshes(ClassID::MeshCollider);
 ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
 ClassCache<SphereCollider> spheres(ClassID::SphereCollider);
 ClassCache<CapsuleCollider> capsules(ClassID::CapsuleCollider);
@@ -137,6 +143,55 @@ bool geometry(const CapsuleShape& shape, Vector3 scale, Attachment& part) {
     return true;
 }
 
+uint64_t transform_version(const Transform* t) {
+    uint64_t version = 0;
+    for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
+    return version;
+}
+
+// Bake the full linear transform once, including shear from a rotated child of a
+// scaled parent. Keep translation on the actor to preserve local precision.
+void sync_mesh(MeshCollider* c) {
+    auto* t = active_transform(c);
+    if (!t || c->convex || c->is_trigger || attached_rigidbody(t)) return;
+    auto* mesh = fast_object_cast<render::Mesh>(find_object(c->mesh_id));
+    if (!mesh || mesh->is_destroyed()) return;
+    auto& entry = world.meshes[c->creation];
+    entry.seen = true;
+    const auto version = transform_version(t);
+    const unsigned layer = c->game_object->layer;
+    const auto mask = settings().layers[layer];
+    if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask)
+        return;
+    if (entry.id) world.scene->remove(entry.id);
+    entry = {no_body, version, mesh->revision(), layer, mask, false, true};
+
+    const auto* positions = mesh->channel(0);
+    if (!positions || !mesh->has_cpu_data() || positions->count() < 3) return;
+    const auto matrix = render::transform_local_to_world(t);
+    const float det = unity_math::dot(matrix.vector({1, 0, 0}),
+        unity_math::cross(matrix.vector({0, 1, 0}), matrix.vector({0, 0, 1})));
+    if (!std::isfinite(det) || det == 0) return;
+    TriangleMesh data;
+    data.vertices.reserve(positions->count());
+    for (uint32_t i = 0; i < positions->count(); ++i) {
+        float p[4];
+        positions->read_floats(i, p);
+        data.vertices.push_back(matrix.vector({p[0], p[1], p[2]}));
+    }
+    std::vector<uint32_t> indices;
+    for (int s = 0; s < mesh->submesh_count(); ++s) {
+        if (mesh->topology(s) != 0) continue;  // MeshTopology.Triangles
+        if (!mesh->read_indices(s, true, indices) || indices.size() % 3) return;
+        data.indices.insert(data.indices.end(), indices.begin(), indices.end());
+    }
+    if (data.indices.empty()) return;
+    if (det < 0) {
+        for (size_t i = 0; i < data.indices.size(); i += 3) std::swap(data.indices[i + 1], data.indices[i + 2]);
+    }
+    entry.id = world.scene->add_static_mesh(data, {t->position()}, layer, mask, c->creation);
+}
+
 template<class C, class T>
 void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticCollider<T>>& statics) {
     auto* t = active_transform(c);
@@ -158,8 +213,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     auto& entry = statics[c->creation];
     entry.seen = true;
     // Transform versions use one monotonic counter, including reparenting. Avoid rebuilding unchanged statics.
-    uint64_t version = 0;
-    for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
+    const auto version = transform_version(t);
     if (version == entry.version && same(shape, entry.shape) && part.layer == entry.layer &&
         part.collision_mask == entry.mask && part.trigger == entry.trigger)
         return;
@@ -388,13 +442,14 @@ void set_gravity(Vector3 gravity) {
 }
 
 static void sync_world(bool simulate) {
-    bool boxes_changed, spheres_changed, capsules_changed, controllers_changed;
+    bool meshes_changed, boxes_changed, spheres_changed, capsules_changed, controllers_changed;
     const auto& live = controllers.view(&controllers_changed);
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
+    const auto& live_meshes = meshes.view(by_creation, &meshes_changed);
     const auto& live_boxes = boxes.view(by_creation, &boxes_changed);
     const auto& live_spheres = spheres.view(by_creation, &spheres_changed);
     const auto& live_capsules = capsules.view(by_creation, &capsules_changed);
-    if (live.empty() && live_boxes.empty() && live_spheres.empty() && live_capsules.empty() &&
+    if (live.empty() && live_meshes.empty() && live_boxes.empty() && live_spheres.empty() && live_capsules.empty() &&
         world.bodies.empty()) {
         if (world.scene) world = {};
         return;
@@ -407,16 +462,19 @@ static void sync_world(bool simulate) {
         }
     }
     // Every PhysX shape carries its own creation serial, even when multiple shapes share an actor.
-    if (boxes_changed || spheres_changed || capsules_changed || controllers_changed ||
+    if (meshes_changed || boxes_changed || spheres_changed || capsules_changed || controllers_changed ||
         world.instance_epoch != instance_id_change_epoch() ||
-        world.colliders.size() != live_boxes.size() + live_spheres.size() + live_capsules.size() + live.size()) {
+        world.colliders.size() != live_meshes.size() + live_boxes.size() + live_spheres.size() +
+                                  live_capsules.size() + live.size()) {
         world.colliders.clear();
+        for (auto* c : live_meshes) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live_boxes) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live_spheres) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live_capsules) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live) world.colliders.emplace(c->creation, c->instance_id);
     }
     world.has_triggers = false;
+    for (auto* mesh : live_meshes) sync_mesh(mesh);
     for (auto* box : live_boxes)
         sync_collider(box, BoxShape{box->center, box->size}, world.boxes);
     for (auto* sphere : live_spheres)
@@ -424,6 +482,7 @@ static void sync_world(bool simulate) {
     for (auto* capsule : live_capsules)
         sync_collider(capsule, capsule->shape, world.capsules);
     auto remove = [](const auto& entry) { if (entry.id) world.scene->remove(entry.id); };
+    remove_missing(world.meshes, remove);
     remove_missing(world.boxes, remove);
     remove_missing(world.spheres, remove);
     remove_missing(world.capsules, remove);
@@ -444,7 +503,8 @@ void sync_transforms() { sync_world(false); }
 const Scene* query_scene() {
     // First use can precede the first fixed step. Keep casts on the synchronized
     // poses, but never return a retired or reassigned collider between steps.
-    if (!world.scene || boxes.generation() != class_generation(ClassID::BoxCollider) ||
+    if (!world.scene || meshes.generation() != class_generation(ClassID::MeshCollider) ||
+        boxes.generation() != class_generation(ClassID::BoxCollider) ||
         spheres.generation() != class_generation(ClassID::SphereCollider) ||
         capsules.generation() != class_generation(ClassID::CapsuleCollider) ||
         controllers.generation() != class_generation(ClassID::CharacterController) ||

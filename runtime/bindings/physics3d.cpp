@@ -8,6 +8,7 @@
 #include "physics3d/world.h"
 #include "player/active.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -28,6 +29,7 @@ CapsuleCollider* capsule(Il2CppObject* self) {
 
 Behaviour* native_collider(Object* obj) {
     if (auto* c = fast_object_cast<CharacterController>(obj)) return c;
+    if (auto* c = fast_object_cast<MeshCollider>(obj)) return c;
     if (auto* c = fast_object_cast<SphereCollider>(obj)) return c;
     if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return c;
     return fast_object_cast<BoxCollider>(obj);
@@ -73,6 +75,53 @@ RADICAL_ICALL("UnityEngine.Collider::set_isTrigger(System.Boolean)", void, colli
     if (auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self)))) *flag = value;
 }
 
+render::Mesh* shared_mesh(intptr_t self) {
+    auto* c = object_cast<MeshCollider>(self);
+    return c ? fast_object_cast<render::Mesh>(find_object(c->mesh_id)) : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::get_sharedMesh_Injected(System.IntPtr)", intptr_t, mesh_get_shared_native,
+              (intptr_t self)) {
+    return managed::return_object(shared_mesh(self));
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::set_sharedMesh_Injected(System.IntPtr,System.IntPtr)", void,
+              mesh_set_shared_native, (intptr_t self, intptr_t value)) {
+    if (auto* c = object_cast<MeshCollider>(self)) {
+        auto* mesh = object_cast<render::Mesh>(value);
+        c->mesh_id = mesh ? mesh->instance_id : 0;
+    }
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::get_sharedMesh()", Il2CppObject*, mesh_get_shared, (Il2CppObject* self)) {
+    return managed::wrapper_of(shared_mesh(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::set_sharedMesh(UnityEngine.Mesh)", void, mesh_set_shared,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    mesh_set_shared_native(managed::cached_ptr(self), managed::cached_ptr(mesh));
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::get_convex_Injected(System.IntPtr)", bool, mesh_get_convex_native,
+              (intptr_t self)) {
+    auto* c = object_cast<MeshCollider>(self);
+    return c && c->convex;
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::set_convex_Injected(System.IntPtr,System.Boolean)", void,
+              mesh_set_convex_native, (intptr_t self, bool value)) {
+    if (auto* c = object_cast<MeshCollider>(self)) c->convex = value;
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::get_convex()", bool, mesh_get_convex, (Il2CppObject* self)) {
+    return mesh_get_convex_native(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.MeshCollider::set_convex(System.Boolean)", void, mesh_set_convex,
+              (Il2CppObject* self, bool value)) {
+    mesh_set_convex_native(managed::cached_ptr(self), value);
+}
+
 struct WorldCapsule {
     Vector3 center, axis;
     float radius, half_segment;
@@ -97,7 +146,14 @@ std::optional<WorldCapsule> world_capsule(const Behaviour* c) {
 RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", void, collider_get_bounds,
               (Il2CppObject* self, Vector3* ret)) {
     if (!ret) return;
-    if (auto c = world_capsule(collider(self))) {
+    if (auto* c = object_cast<MeshCollider>(managed::cached_ptr(self))) {
+        ret[0] = ret[1] = {};
+        auto* mesh = shared_mesh(managed::cached_ptr(self));
+        if (mesh && c->enabled && c->game_object && player::active_in_hierarchy(c->game_object)) {
+            const auto e = mesh->extents;
+            collider_world_bounds(c->game_object->transform(), mesh->center, {2 * e.x, 2 * e.y, 2 * e.z}, ret[0], ret[1]);
+        }
+    } else if (auto c = world_capsule(collider(self))) {
         ret[0] = c->center;
         auto extent = [&](float axis) { return c->radius + c->half_segment * std::abs(axis); };
         ret[1] = {extent(c->axis.x), extent(c->axis.y), extent(c->axis.z)};
