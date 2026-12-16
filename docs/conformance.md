@@ -45,7 +45,7 @@ rate, against one of Radical's builds. `conformance.py` reads the folder in id o
 | `build` | `default` (dn2cpp's default float semantics), or `mono` (`--dn2cpp-float-semantics mono`) |
 | `golden` | use another run's golden (the same probe against another build) |
 | `graphics` | Unity's player renders for this run (`goldens` only; Radical always renders) |
-| `opt_in` | Only compare this run when named explicitly. The `physics3d_conformance` CTest selects `physics3d-trigger` and `physics3d-controller` in builds with `RADICAL_PHYSICS3D=ON`. |
+| `opt_in` | Only compare this run when named explicitly. The `physics3d_conformance` CTest selects `physics3d-trigger`, `physics3d-sphere`, `physics3d-collision` and `physics3d-controller` in builds with `RADICAL_PHYSICS3D=ON`. |
 | `xfail` | why Radical is known to differ. The run must then differ, and a match fails the test until the mark is removed |
 
 For example, `cases/float-ieee32.json`:

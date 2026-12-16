@@ -61,6 +61,12 @@ PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterOb
                      PxPairFlags& pair, const void*, PxU32) {
     if (!collide(a, b)) return PxFilterFlag::eSUPPRESS;
     pair = PxPairFlag::eCONTACT_DEFAULT;
+    // Only identified solid shapes participate in the player's collision messages.
+    // Controller proxies have no body ID and take part in simulation only.
+    if (a.word3 && b.word3)
+        pair |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
+                PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS |
+                PxPairFlag::ePRE_SOLVER_VELOCITY;
     // Continuous bodies sweep against statics. A continuous-dynamic body also sweeps
     // against other bodies that opted into sweep-based CCD.
     if ((a.word2 && PxGetFilterObjectType(attr_b) == PxFilterObjectType::eRIGID_STATIC) ||
@@ -130,6 +136,52 @@ std::shared_ptr<Sdk> acquire_sdk() {
 
 BodyId body_id(const PxRigidActor& actor) { return BodyId(reinterpret_cast<uintptr_t>(actor.userData)); }
 uint32_t collider_id(const PxShape& shape) { return uint32_t(reinterpret_cast<uintptr_t>(shape.userData)); }
+
+// PhysX owns the streams until onContact returns. Copy values only and leave
+// managed dispatch until after fetchResults and Rigidbody write-back.
+struct ContactListener final : PxSimulationEventCallback {
+    std::vector<ContactReport> reports;
+    std::vector<PxContactPairPoint> points;
+
+    void onContact(const PxContactPairHeader& header, const PxContactPair* pairs, PxU32 count) override {
+        if (header.flags & (PxContactPairHeaderFlag::eREMOVED_ACTOR_0 | PxContactPairHeaderFlag::eREMOVED_ACTOR_1))
+            return;
+        const auto a = body_id(*header.actors[0]), b = body_id(*header.actors[1]);
+        PxVec3 relative(0);
+        // One set of pre-solver velocities per actor pair (one CCD pass).
+        if (header.extraDataStreamSize) {
+            PxContactPairExtraDataIterator data(header.extraDataStream, header.extraDataStreamSize);
+            if (data.nextItemSet() && data.preSolverVelocity) {
+                const auto* v = data.preSolverVelocity->linearVelocity;
+                relative = v[1] - v[0];
+            }
+        }
+        for (PxU32 i = 0; i < count; ++i) {
+            const auto& pair = pairs[i];
+            if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) continue;
+            ContactReport report{collider_id(*pair.shapes[0]), collider_id(*pair.shapes[1]), a, b,
+                                 pair.events.isSet(PxPairFlag::eNOTIFY_TOUCH_LOST), vec(relative), {}, {}};
+            if (!report.lost) {
+                points.resize(pair.contactCount);
+                const auto n = pair.extractContacts(points.data(), pair.contactCount);
+                report.contacts.reserve(n);
+                PxVec3 impulse(0);
+                for (PxU32 j = 0; j < n; ++j) {
+                    const auto& p = points[j];
+                    impulse += p.impulse;
+                    report.contacts.push_back({vec(p.position), vec(p.normal), p.separation});
+                }
+                report.impulse = vec(impulse);
+            }
+            reports.push_back(std::move(report));
+        }
+    }
+    void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
+    void onWake(PxActor**, PxU32) override {}
+    void onSleep(PxActor**, PxU32) override {}
+    void onTrigger(PxTriggerPair*, PxU32) override {}
+    void onAdvance(const PxRigidBody* const*, const PxTransform*, PxU32) override {}
+};
 
 PxQueryFilterData query_filter(QueryMask mask, InitialOverlap initial = InitialOverlap::Include) {
     PxQueryFilterData data;
@@ -211,6 +263,7 @@ struct AllHits final : PxHitCallback<T> {
 struct Scene::Impl {
     std::shared_ptr<Sdk> sdk = acquire_sdk();
     Dispatcher dispatcher;
+    ContactListener contacts;
     Owned<PxScene> scene;
     std::unordered_map<BodyId, Owned<PxRigidActor>> actors;
     BodyId next = 1;
@@ -238,6 +291,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
     PxSceneDesc desc(w.sdk->physics->getTolerancesScale());
     desc.cpuDispatcher = &w.dispatcher;
     desc.filterShader = filter;
+    desc.simulationEventCallback = &w.contacts;
     desc.gravity = px(gravity);
     desc.flags |= PxSceneFlag::eENABLE_CCD;
     w.scene.reset(w.sdk->physics->createScene(desc));
@@ -289,7 +343,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         if (part.trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
         else has_solid = true;
         shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : layer, part.trigger ? layer : 0, 0, 0));
-        shape->setSimulationFilterData(PxFilterData(layer, part.collision_mask, ccd, 0));
+        shape->setSimulationFilterData(PxFilterData(layer, part.collision_mask, ccd, part.collider));
         if (!actor->attachShape(*shape)) return no_body;
     }
     if (d) {
@@ -367,11 +421,16 @@ bool Scene::set_gravity(Vector3 gravity) {
 }
 
 bool Scene::step(float seconds) {
+    impl_->contacts.reports.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
     impl_->scene->simulate(seconds);
     PxU32 error = 0;
     return impl_->scene->fetchResults(true, &error) && !error;
 }
+
+std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->contacts.reports); }
+
+bool Scene::has_body(BodyId id) const { return impl_->actors.count(id) != 0; }
 
 std::vector<TriggerPair> Scene::trigger_pairs() const {
     std::vector<TriggerPair> pairs;

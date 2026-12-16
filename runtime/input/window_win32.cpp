@@ -106,8 +106,73 @@ int keycode_from_vk(WPARAM vk, LPARAM lp) {
 
 bool g_clipped = false;
 bool g_capture = false;
+bool g_locked = false;
+
+bool interactive(HWND hwnd) {
+    return hwnd && screen::real_focus_matters() && !script_active() && screen::focused() &&
+           GetFocus() == hwnd && GetForegroundWindow() == hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd);
+}
+
+bool register_mouse(HWND hwnd) {
+    // Generic Desktop / Mouse. Foreground delivery only, retaining legacy buttons and wheel.
+    RAWINPUTDEVICE mouse{0x01, 0x02, hwnd ? 0ul : RIDEV_REMOVE, hwnd};
+    if (RegisterRawInputDevices(&mouse, 1, sizeof mouse)) return true;
+    RWARN_ONCE("input", "RegisterRawInputDevices(mouse) failed: %lu", GetLastError());
+    return false;
+}
+
+void release_cursor(HWND hwnd) {
+    if (g_locked) {
+        g_locked = false;
+        register_mouse(nullptr);
+        set_mouse_lock(false);
+        if (interactive(hwnd) && screen::cursor_visible()) SetCursor(LoadCursor(nullptr, IDC_ARROW));
+    }
+    if (g_clipped) {
+        ClipCursor(nullptr);
+        g_clipped = false;
+    }
+}
+
+void update_cursor(HWND hwnd) {
+    const int mode = screen::cursor_lock_state();
+    RECT r;
+    if (!mode || !interactive(hwnd) || !GetClientRect(hwnd, &r) || IsRectEmpty(&r)) {
+        release_cursor(hwnd);
+        return;
+    }
+    MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
+    if (mode == 1) {  // Locked: raw counts keep coming even at the edge of the desktop.
+        if (!g_locked) {
+            if (!register_mouse(hwnd)) {
+                release_cursor(hwnd);
+                return;
+            }
+            g_locked = true;
+            SetCursor(nullptr);
+        }
+        set_mouse_lock(true, player::state.screen_width * 0.5f, player::state.screen_height * 0.5f);
+        r.left += (r.right - r.left) / 2;
+        r.top += (r.bottom - r.top) / 2;
+        r.right = r.left + 1;
+        r.bottom = r.top + 1;
+    } else if (g_locked) {
+        release_cursor(hwnd);  // Locked -> Confined: restore the whole client area.
+    }
+    if (ClipCursor(&r)) g_clipped = true;
+    else release_cursor(hwnd);
+}
+
+void lose_focus(HWND hwnd) {
+    release_cursor(hwnd);
+    if (g_capture && GetCapture() == hwnd) ReleaseCapture();
+    g_capture = false;
+    release_all();
+}
 
 void mouse_at(HWND hwnd, LPARAM lp) {
+    // Ignore legacy motion (including the clip itself) while locked or waiting for focus.
+    if (g_locked || screen::cursor_lock_state() == 1) return;
     RECT c;
     GetClientRect(hwnd, &c);
     int cw = std::max<int>(1, c.right - c.left), ch = std::max<int>(1, c.bottom - c.top);
@@ -166,6 +231,18 @@ bool hook(void* window, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resul
         }
         case WM_SYSCHAR:
             return true;
+        case WM_INPUT:
+            if (g_locked && GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT && interactive(hwnd) &&
+                screen::cursor_lock_state() == 1) {
+                RAWINPUT raw{};
+                UINT size = sizeof raw;
+                UINT bytes = GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof raw.header);
+                if (bytes != UINT(-1) && bytes >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+                    raw.header.dwType == RIM_TYPEMOUSE && !(raw.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+                    mouse_relative(float(raw.data.mouse.lLastX), -float(raw.data.mouse.lLastY));
+                }
+            }
+            return false;  // DefWindowProc must clean up foreground raw input.
         case WM_MOUSEMOVE:
             mouse_at(hwnd, lp);
             return true;
@@ -193,21 +270,31 @@ bool hook(void* window, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resul
             return true;
         case WM_ACTIVATEAPP:
             screen::window_activated(wp != 0);
-            if (!wp) release_all();
+            if (!wp) lose_focus(hwnd);
             return false;
         case WM_KILLFOCUS:
-            release_all();
+            lose_focus(hwnd);
+            return false;
+        case WM_CAPTURECHANGED:
+            g_capture = false;
+            return false;
+        case WM_CLOSE:
+        case WM_DESTROY:
+            release_cursor(hwnd);
             return false;
         case WM_SIZE:
-            if (wp != SIZE_MINIMIZED) screen::window_resized(LOWORD(lp), HIWORD(lp));
+            if (wp == SIZE_MINIMIZED) release_cursor(hwnd);
+            else screen::window_resized(LOWORD(lp), HIWORD(lp));
             return false;
-        case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && !screen::cursor_visible()) {
+        case WM_SETCURSOR: {
+            const bool hide = screen::cursor_lock_state() == 1 ? g_locked : !screen::cursor_visible();
+            if (LOWORD(lp) == HTCLIENT && hide) {
                 SetCursor(nullptr);
                 *result = TRUE;
                 return true;
             }
             return false;
+        }
     }
     return false;
 }
@@ -275,20 +362,7 @@ void platform_script_ended() { xinput_init(); }
 void platform_poll(int frame) {
     if (gfx::Device* dev = gfx::existing_device()) {
         // The renderer pumps again before drawing and sees WM_CLOSE through the device.
-        dev->pump_events();
-        HWND hwnd = static_cast<HWND>(gfx::native_window());
-        // Cursor.lockState: confine to the client area while focused (normal windows only).
-        bool clip = hwnd && screen::real_focus_matters() && screen::focused() && screen::cursor_lock_state() != 0;
-        if (clip) {
-            RECT r;
-            GetClientRect(hwnd, &r);
-            MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
-            ClipCursor(&r);
-            g_clipped = true;
-        } else if (g_clipped) {
-            ClipCursor(nullptr);
-            g_clipped = false;
-        }
+        if (dev->pump_events()) update_cursor(static_cast<HWND>(gfx::native_window()));
     }
     xinput_poll(frame);
 }

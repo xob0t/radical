@@ -116,9 +116,16 @@ public:
     ~Renderer() override;
     void on_retire() override;
 
-    // Rare per-renderer state allocated on demand (extra shared materials beyond slot 0,
-    // instanced material clones, MaterialPropertyBlock overrides, and custom bounds).
+    struct Lightmap {
+        int32_t index = -1;
+        Vector4 scale_offset{1, 1, 0, 0};
+        bool is_default() const {
+            return index == -1 && scale_offset.x == 1 && scale_offset.y == 1 && scale_offset.z == 0 && scale_offset.w == 0;
+        }
+    };
+    // Allocate extra materials, property blocks, custom bounds and lightmap state on demand.
     struct Rare {
+        Lightmap baked, realtime;
         std::vector<Material*> extra_shared;
         std::vector<Material*> instanced_materials;
         PropertySheet property_block;
@@ -146,6 +153,12 @@ public:
     // O(1) slot in sprite.cpp's active-renderer layer buckets (-1 when not listed).
     int32_t active_slot = -1;
     int8_t active_layer = -1;
+
+    Lightmap lightmap(bool realtime = false) const {
+        if (!rare_) return {};
+        return realtime ? rare_->realtime : rare_->baked;
+    }
+    void set_lightmap(Lightmap map, bool realtime = false);
 
     size_t shared_material_count() const;
     size_t material_count() const;

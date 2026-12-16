@@ -1,0 +1,11 @@
+BEGIN physics3d-collision default
+step 1 floor body child
+step 2 floor enter body enter child
+step 3 floor stay body stay child
+step 4 floor stay body stay child
+step 5 floor exit body exit child
+step 6 floor enter body enter child
+step 7 floor body child
+step 8 floor enter body enter child
+step 9 floor stay body stay child
+END

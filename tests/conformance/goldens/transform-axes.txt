@@ -1,6 +1,4 @@
 BEGIN transform-axes default
-orbit right 1
-self up
 world right 1
 local right 1
 parented world right

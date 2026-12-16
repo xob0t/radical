@@ -14,12 +14,24 @@ namespace {
 namespace ser = serialize;
 namespace u = ser::unity;
 
-struct CapsuleData {
+template<class Shape>
+struct ColliderData {
     u::PPtr game_object;
     bool enabled = true;
     bool is_trigger = false;
-    CapsuleShape shape;
+    Shape shape;
 };
+using SphereData = ColliderData<SphereShape>;
+const ser::Field kSphereFields[] = {
+    RADICAL_SER_STRUCT_OPT(SphereData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(SphereData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_FIELD_OPT(SphereData, "m_IsTrigger", Bool, is_trigger),
+    RADICAL_SER_STRUCT_OPT(SphereData, "m_Center", shape.center, &u::Vector3::kFields),
+    RADICAL_SER_FIELD_OPT(SphereData, "m_Radius", F32, shape.radius),
+};
+const ser::FieldTable kSphereTable{"SphereCollider", kSphereFields, std::size(kSphereFields)};
+
+using CapsuleData = ColliderData<CapsuleShape>;
 const ser::Field kCapsuleFields[] = {
     RADICAL_SER_STRUCT_OPT(CapsuleData, "m_GameObject", game_object, &u::PPtr::kFields),
     RADICAL_SER_FIELD_OPT(CapsuleData, "m_Enabled", Bool, enabled),
@@ -31,11 +43,12 @@ const ser::Field kCapsuleFields[] = {
 };
 const ser::FieldTable kCapsuleTable{"CapsuleCollider", kCapsuleFields, std::size(kCapsuleFields)};
 
-Object* load_capsule(ser::ObjectHandle h) {
-    CapsuleData d;
-    if (!assets::db().load_into(h, kCapsuleTable, &d)) return nullptr;
-    auto* c = new CapsuleCollider();
-    c->managed_class = assets::engine_class(int32_t(ClassID::CapsuleCollider));
+template<class Collider, const ser::FieldTable& table>
+Object* load_collider(ser::ObjectHandle h) {
+    ColliderData<decltype(Collider::shape)> d;
+    if (!assets::db().load_into(h, table, &d)) return nullptr;
+    auto* c = new Collider();
+    c->managed_class = assets::engine_class(int32_t(c->class_id));
     c->enabled = d.enabled;
     c->is_trigger = d.is_trigger;
     c->shape = d.shape;
@@ -44,10 +57,11 @@ Object* load_capsule(ser::ObjectHandle h) {
     return c;
 }
 
-Component* clone_capsule(const Component* src) {
-    auto* s = fast_object_cast<CapsuleCollider>(src);
+template<class Collider>
+Component* clone_collider(const Component* src) {
+    auto* s = fast_object_cast<Collider>(src);
     if (!s) return nullptr;
-    auto* c = new CapsuleCollider();
+    auto* c = new Collider();
     c->enabled = s->enabled;
     c->is_trigger = s->is_trigger;
     c->shape = s->shape;
@@ -96,9 +110,12 @@ Component* clone_controller(const Component* src) {
 }
 
 const bool g_registered = [] {
-    assets::register_factory(ClassID::CapsuleCollider, load_capsule);
+    assets::register_factory(ClassID::SphereCollider, load_collider<SphereCollider, kSphereTable>);
+    player::register_component_maker("UnityEngine.SphereCollider", []() -> Component* { return new SphereCollider(); },
+                                     clone_collider<SphereCollider>);
+    assets::register_factory(ClassID::CapsuleCollider, load_collider<CapsuleCollider, kCapsuleTable>);
     player::register_component_maker("UnityEngine.CapsuleCollider", []() -> Component* { return new CapsuleCollider(); },
-                                     clone_capsule);
+                                     clone_collider<CapsuleCollider>);
     assets::register_factory(ClassID::CharacterController, load_controller);
     player::register_component_maker("UnityEngine.CharacterController", make_controller, clone_controller);
     return true;

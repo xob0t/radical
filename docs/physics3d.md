@@ -3,7 +3,8 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its test can also be built independently.
+BoxColliders, SphereColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its
+test can also be built independently.
 
 ## Build and test
 
@@ -11,7 +12,7 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test -j2
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test radical_physics3d_collisions_test -j2
 ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
@@ -52,18 +53,21 @@ on methods named `_Injected`. The components support scene and prefab loading,
   back through the Transform in world space. The caller supplies gravity in the displacement.
   `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
   height scales along Y, and radius scales by the larger absolute X or Z scale.
+- `SphereCollider` transforms its local centre with the full signed Transform. Its world radius
+  uses the largest absolute axis of the lossy scale. Bounds, closest points, simulation and
+  queries all use that radius.
 - `CapsuleCollider` uses its local X, Y or Z direction. Height includes both caps and scales
   along that axis. The larger absolute scale across the other two axes determines the radius.
   If the scaled height is at most the diameter, the resulting shape is a sphere. The centre
   follows the full Transform, including signed scale. Bounds and closest points use the same geometry.
 - `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
   and each move also synchronize, including changes to parents, dimensions, layers and the
-  collision matrix. This scans live boxes, capsules, controllers and bodies on each sync. Moving a body
+  collision matrix. This scans live boxes, spheres, capsules, controllers and bodies on each sync. Moving a body
   updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized boxes, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
+  against synchronized boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
   solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
   The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
@@ -100,12 +104,13 @@ GameObject if there is no body. Disabled scripts on active GameObjects can recei
 
 The [dispatch test](../tests/physics3d/triggers_test.cpp) covers callback-time removal, identity changes,
 layers and controllers. The [Unity probe](../tests/conformance/unity/Assets/Conformance/Probes/Trigger3DProbe.cs)
-checks fixed-step timing and compound routing. Its CTest uses the [conformance player](conformance.md)
-and skips when the player or its default Radical build is missing.
+checks fixed-step timing, compound routing and a sphere entering and leaving a trigger as its scale
+changes. Its CTest uses the [conformance player](conformance.md) and skips when the player or its
+default Radical build is missing.
 
 ### Rigidbody
 
-The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box or capsule
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere or capsule
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
 A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
@@ -118,8 +123,26 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
   motion types without a controller in the scene.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
-  manual inertia tensors and collision callbacks are outside this implementation. The player
+  and manual inertia tensors are outside this implementation. The player
   also lacks mesh colliders, shear, `SimpleMove` and the `autoSyncTransforms` switch.
+
+### Solid collisions
+
+PhysX reports solid shape pairs after simulation. Both layers must allow the pair and at least
+one Rigidbody must be dynamic. Each side sends messages to the attached Rigidbody's GameObject,
+or to the collider's GameObject for a static shape. Disabled scripts can receive them.
+The first step sends `OnCollisionEnter`, subsequent awake steps send `OnCollisionStay`, and
+separation sends one `OnCollisionExit`. Removing or disabling a collider drops the pair silently.
+Rebuilding an actor preserves the pair if its colliders and attached bodies still match.
+CharacterController proxies do not generate these messages.
+
+The [Unity 2020 binding](../runtime/bindings/physics3d.cpp) creates a fresh `Collision` for
+each listening side. It carries the other collider and body, relative linear velocity from
+the pre-solver report when available, and the summed normal impulse on the recipient.
+`ContactPoint` records carry the world position, normal toward the recipient, separation
+and both collider IDs. Exit has an empty array. The [synthetic test](../tests/physics3d/collisions_test.cpp)
+checks this layout with actual PhysX contacts. The [Unity 6 probe](../tests/conformance/unity/Assets/Conformance/Probes/Collision3DProbe.cs)
+compares parameterless callbacks because that version uses a different contact stream layout.
 
 ## Scene contract
 
@@ -173,5 +196,5 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
 teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
-Solid collision callbacks, mesh cooking and joints are future work. There is no claim of
+Mesh cooking and joints are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.

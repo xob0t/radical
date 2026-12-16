@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <unordered_map>
 
 #include "bindings/box_collider.h"
@@ -14,6 +15,17 @@
 #include "scripting/managed.h"
 
 namespace radical::physics3d {
+
+float scaled_radius(const SphereShape& shape, Vector3 scale) {
+    return shape.radius * std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)});
+}
+
+bool* trigger_flag(Object* obj) {
+    if (auto* c = fast_object_cast<BoxCollider>(obj)) return &c->is_trigger;
+    if (auto* c = fast_object_cast<SphereCollider>(obj)) return &c->is_trigger;
+    if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return &c->is_trigger;
+    return nullptr;
+}
 
 CapsuleGeometry scaled_capsule(const CapsuleShape& shape, Vector3 scale) {
     const float x = std::abs(scale.x), y = std::abs(scale.y), z = std::abs(scale.z);
@@ -51,16 +63,24 @@ struct ControllerEntry {
     bool seen = false;
 };
 
+using ColliderPair = std::pair<uint32_t, uint32_t>;
+struct Touch {
+    BodyId actor_a, actor_b;
+    uint32_t body_a, body_b;  // Rigidbody creation serials, zero for static
+};
+
 // Key components by creation serial. A retired component can be freed between
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
     std::unique_ptr<Scene> scene;
     Rigidbodies bodies;
     std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
+    std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
     std::unordered_map<uint32_t, ControllerEntry> controllers;
     std::unordered_map<uint32_t, int32_t> colliders;
     std::vector<TriggerPair> overlaps;
+    std::map<ColliderPair, Touch> touching;
     bool has_triggers = false;
     uint64_t instance_epoch = 0;
     uint64_t layer_epoch = 0;
@@ -68,6 +88,7 @@ struct World {
 World world;
 std::optional<Settings> project;
 ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
+ClassCache<SphereCollider> spheres(ClassID::SphereCollider);
 ClassCache<CapsuleCollider> capsules(ClassID::CapsuleCollider);
 ClassCache<CharacterController> controllers(ClassID::CharacterController);
 
@@ -82,6 +103,7 @@ Transform* active_transform(const Behaviour* c) {
 bool same(Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
 bool same(const BoxShape& a, const BoxShape& b) { return same(a.center, b.center) && same(a.size, b.size); }
+bool same(const SphereShape& a, const SphereShape& b) { return same(a.center, b.center) && a.radius == b.radius; }
 bool same(const CapsuleShape& a, const CapsuleShape& b) {
     return same(a.center, b.center) && a.radius == b.radius && a.height == b.height && a.direction == b.direction;
 }
@@ -91,6 +113,13 @@ bool geometry(const BoxShape& box, Vector3 scale, Attachment& part) {
                  std::abs(box.size.z * scale.z) * 0.5f};
     part.shape = Box{half};
     return half.x > 0 && half.y > 0 && half.z > 0;
+}
+
+bool geometry(const SphereShape& shape, Vector3 scale, Attachment& part) {
+    const float radius = scaled_radius(shape, scale);
+    if (!(radius > 0) || !std::isfinite(radius)) return false;
+    part.shape = Sphere{radius};
+    return true;
 }
 
 bool geometry(const CapsuleShape& shape, Vector3 scale, Attachment& part) {
@@ -208,6 +237,8 @@ struct Participant {
     Behaviour* collider = nullptr;
     Rigidbody* body = nullptr;
     bool trigger = false;
+    uint32_t body_id() const { return body ? body->creation : 0; }
+    bool dynamic() const { return body && !body->dynamics.kinematic; }
 };
 
 Participant participant(uint32_t serial) {
@@ -215,15 +246,15 @@ Participant participant(uint32_t serial) {
     if (it == world.colliders.end()) return {};
     auto* obj = find_object(it->second);
     if (!obj || obj->creation != serial) return {};
-    // Only the three supported collider classes enter the reverse index.
+    // Only supported collider classes enter the reverse index.
     auto* c = static_cast<Behaviour*>(obj);
     auto* t = active_transform(c);
     if (!t) return {};
     if (fast_object_cast<CharacterController>(c)) return {c};
     auto* rb = attached_rigidbody(t);
     if (rb && (!rb->detect_collisions || rb->destroying || rb->game_object->destroying)) return {};
-    auto* box = fast_object_cast<BoxCollider>(c);
-    return {c, rb, box ? box->is_trigger : static_cast<CapsuleCollider*>(c)->is_trigger};
+    auto* trigger = trigger_flag(c);
+    return {c, rb, trigger && *trigger};
 }
 
 // A trigger sends to its own GameObject and its Rigidbody. A solid child sends
@@ -247,6 +278,14 @@ void send_trigger(uint32_t self, uint32_t other, const char* message) {
     send(a.body->game_object, b.collider);
 }
 
+bool solid_pair(const Participant& a, const Participant& b) {
+    if (!a.collider || !b.collider || a.trigger || b.trigger || a.body == b.body ||
+        !(a.dynamic() || b.dynamic())) return false;
+    const auto x = a.collider->game_object->layer, y = b.collider->game_object->layer;
+    const auto& masks = settings().layers;
+    return (masks[x] & (1u << y)) && (masks[y] & (1u << x));
+}
+
 // Removal does not send Exit. Forget the pair even if the collider is enabled again
 // before the next fixed step, including when game code synchronized inside a callback.
 void forget_inactive_pairs() {
@@ -254,10 +293,66 @@ void forget_inactive_pairs() {
     pairs.erase(std::remove_if(pairs.begin(), pairs.end(), [](TriggerPair pair) {
         return !participant(pair.first).collider || !participant(pair.second).collider;
     }), pairs.end());
+    for (auto it = world.touching.begin(); it != world.touching.end();) {
+        auto a = participant(it->first.first), b = participant(it->first.second);
+        if (!solid_pair(a, b) || a.body_id() != it->second.body_a || b.body_id() != it->second.body_b)
+            it = world.touching.erase(it);
+        else ++it;
+    }
 }
 
-void dispatch_triggers() {
-    auto current = world.has_triggers ? world.scene->trigger_pairs() : std::vector<TriggerPair>{};
+void dispatch_collisions() {
+    struct Event {
+        ContactReport report;
+        const char* message;
+        uint32_t body_a, body_b;
+    };
+    std::vector<Event> events;
+    // A changed shape, mass or static pose replaces a PhysX actor. Keep the
+    // logical contact across replacements if the same colliders still touch.
+    for (auto& r : world.scene->take_contacts()) {
+        const ColliderPair key = std::minmax(r.first, r.second);
+        auto a = participant(r.first), b = participant(r.second);
+        if (!solid_pair(a, b)) continue;
+        const char* message;
+        if (r.lost) {
+            if (!world.touching.erase(key)) continue;
+            message = "OnCollisionExit";
+        } else {
+            Touch touch{r.actor_a, r.actor_b, a.body_id(), b.body_id()};
+            if (r.first != key.first) std::swap(touch.body_a, touch.body_b);
+            bool entered = world.touching.insert_or_assign(key, touch).second;
+            message = entered ? "OnCollisionEnter" : "OnCollisionStay";
+        }
+        events.push_back({std::move(r), message, a.body_id(), b.body_id()});
+    }
+    // A removed actor cannot report a usable lost pair. A sleeping pair also
+    // has no report, but both its actors are still present and must stay paired.
+    for (auto it = world.touching.begin(); it != world.touching.end();) {
+        const auto& t = it->second;
+        if (world.scene->has_body(t.actor_a) && world.scene->has_body(t.actor_b)) {
+            ++it;
+            continue;
+        }
+        const auto [a, b] = it->first;
+        events.push_back({{a, b, 0, 0, true, {}, {}, {}}, "OnCollisionExit", t.body_a, t.body_b});
+        it = world.touching.erase(it);
+    }
+    for (const auto& e : events) {
+        for (bool flip : {false, true}) {
+            // A previous recipient can destroy or reparent either collider, or resynchronize the scene.
+            auto a = participant(e.report.first), b = participant(e.report.second);
+            if (!solid_pair(a, b) || a.body_id() != e.body_a || b.body_id() != e.body_b) break;
+            if (flip) std::swap(a, b);
+            auto* go = a.body ? a.body->game_object : a.collider->game_object;
+            if (!player::has_physics_message(go, e.message)) continue;
+            auto* arg = collision_argument(e.report, flip, a.collider, b.collider, b.body);
+            player::send_physics_message(go, e.message, arg);
+        }
+    }
+}
+
+void dispatch_triggers(const std::vector<TriggerPair>& current) {
     std::vector<TriggerPair> previous;
     previous.swap(world.overlaps);
     world.overlaps = current;
@@ -290,12 +385,14 @@ void set_gravity(Vector3 gravity) {
 }
 
 void sync_transforms() {
-    bool boxes_changed, capsules_changed, controllers_changed;
+    bool boxes_changed, spheres_changed, capsules_changed, controllers_changed;
     const auto& live = controllers.view(&controllers_changed);
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
     const auto& live_boxes = boxes.view(by_creation, &boxes_changed);
+    const auto& live_spheres = spheres.view(by_creation, &spheres_changed);
     const auto& live_capsules = capsules.view(by_creation, &capsules_changed);
-    if (live.empty() && live_boxes.empty() && live_capsules.empty() && world.bodies.empty()) {
+    if (live.empty() && live_boxes.empty() && live_spheres.empty() && live_capsules.empty() &&
+        world.bodies.empty()) {
         if (world.scene) world = {};
         return;
     }
@@ -307,20 +404,25 @@ void sync_transforms() {
         }
     }
     // Every PhysX shape carries its own creation serial, even when multiple shapes share an actor.
-    if (boxes_changed || capsules_changed || controllers_changed || world.instance_epoch != instance_id_change_epoch() ||
-        world.colliders.size() != live_boxes.size() + live_capsules.size() + live.size()) {
+    if (boxes_changed || spheres_changed || capsules_changed || controllers_changed ||
+        world.instance_epoch != instance_id_change_epoch() ||
+        world.colliders.size() != live_boxes.size() + live_spheres.size() + live_capsules.size() + live.size()) {
         world.colliders.clear();
         for (auto* c : live_boxes) world.colliders.emplace(c->creation, c->instance_id);
+        for (auto* c : live_spheres) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live_capsules) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live) world.colliders.emplace(c->creation, c->instance_id);
     }
     world.has_triggers = false;
     for (auto* box : live_boxes)
         sync_collider(box, BoxShape{box->center, box->size}, world.boxes);
+    for (auto* sphere : live_spheres)
+        sync_collider(sphere, sphere->shape, world.spheres);
     for (auto* capsule : live_capsules)
         sync_collider(capsule, capsule->shape, world.capsules);
     auto remove = [](const auto& entry) { if (entry.id) world.scene->remove(entry.id); };
     remove_missing(world.boxes, remove);
+    remove_missing(world.spheres, remove);
     remove_missing(world.capsules, remove);
     world.bodies.sync(*world.scene);
     world.instance_epoch = instance_id_change_epoch();
@@ -337,6 +439,7 @@ const Scene* query_scene() {
     // First use can precede the first fixed step. Keep casts on the synchronized
     // poses, but never return a retired or reassigned collider between steps.
     if (!world.scene || boxes.generation() != class_generation(ClassID::BoxCollider) ||
+        spheres.generation() != class_generation(ClassID::SphereCollider) ||
         capsules.generation() != class_generation(ClassID::CapsuleCollider) ||
         controllers.generation() != class_generation(ClassID::CharacterController) ||
         world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation()) {
@@ -368,7 +471,9 @@ void fixed_update(float seconds) {
         return;
     }
     world.bodies.write_back(*world.scene);
-    dispatch_triggers();
+    auto triggers = world.has_triggers ? world.scene->trigger_pairs() : std::vector<TriggerPair>{};
+    dispatch_collisions();
+    dispatch_triggers(triggers);
 }
 
 int32_t move(CharacterController* c, Vector3 displacement) {

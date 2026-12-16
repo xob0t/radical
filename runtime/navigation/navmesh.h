@@ -1,0 +1,40 @@
+// Static navigation queries on the main thread. Paths own their corners and survive scene unload.
+#pragma once
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#include "core/math.h"
+
+struct Il2CppObject;
+
+namespace radical::navigation {
+
+struct Hit {
+    static constexpr float miss = std::numeric_limits<float>::infinity();
+    Vector3 position{miss, miss, miss}, normal{};
+    float distance = miss;
+    int mask = 0, hit = 0;
+};
+static_assert(sizeof(Hit) == 36);
+
+enum class Status { Complete, Partial, Invalid };
+struct Path {
+    Status status = Status::Invalid;
+    std::vector<Vector3> corners;
+};
+
+// Keep the result alive if a managed finalizer runs during an agent binding.
+std::shared_ptr<Path> managed_path(Il2CppObject* object);
+
+#ifdef RADICAL_NAVMESH
+// -1 selects any agent type. A successful path can be partial. Costs, when supplied, are 32 area costs.
+bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit, int agent_type = -1);
+bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type = -1,
+                    const float* costs = nullptr);
+uint64_t revision();
+#endif
+
+}  // namespace radical::navigation
