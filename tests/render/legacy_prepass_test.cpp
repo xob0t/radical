@@ -15,6 +15,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "render/visibility.h"
 #include "test_env.h"
 #include "gfx/d3d11/hlsl.h"
 
@@ -501,6 +502,38 @@ int main() {
         render_camera_scene(&camera);
         pixel(32, 32, 255, 0, 0, "orthographic camera excludes deferred-only particle pairs");
         camera.orthographic = false;
+    }
+    {
+        // A script can replace the material after culling. Each camera must see the change on its own draw.
+        GameObject go;
+        Transform tr;
+        MeshFilter filter;
+        MeshRenderer renderer;
+        filter.shared_mesh = &mesh;
+        go.add_component(&tr);
+        go.add_component(&filter);
+        go.add_component(&renderer);
+        static Camera* expected;
+        static Material* replacement;
+        static MeshRenderer* subject;
+        static int calls;
+        expected = &camera;
+        replacement = &mat;
+        subject = &renderer;
+        visibility_track_will_render();
+        set_visibility_message_hook([](GameObject* owner, VisibilityMessage message) {
+            if (message != VisibilityMessage::WillRenderObject || owner != subject->game_object) return;
+            expect(current_camera() == expected && renderer_is_visible(subject), "will-render sees camera and visibility");
+            if (++calls == 1) subject->set_shared_material(0, replacement);
+            else set_renderer_enabled(subject, false);
+        });
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 127, 64, "material replacement in will-render affects this draw");
+        render_camera_scene(&camera);
+        pixel(32, 32, 255, 0, 0, "disabling in will-render skips this draw");
+        render_camera_scene(&camera);
+        expect(calls == 2 && !current_camera(), "manual camera culls repeat and exclude the disabled renderer");
+        set_visibility_message_hook(nullptr);
     }
     camera.rendering_path = 1;
     queue();

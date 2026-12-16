@@ -31,6 +31,7 @@ uint32_t g_stamps_valid_from = 0;
 std::vector<Renderer*> g_visible;
 // Renderers a cull took in that weren't in the set: they join it, with their messages, once that cull is over.
 std::vector<Renderer*> g_entered;
+std::vector<int32_t> g_will_render;
 std::vector<int32_t> g_scratch_ids;
 uint64_t g_off_events = 0;
 
@@ -95,6 +96,11 @@ void visibility_track_became_messages() {
     enable_stamps();
 }
 
+void visibility_track_will_render() {
+    g_visibility.will_render = true;
+    enable_stamps();
+}
+
 bool renderer_is_visible(const Renderer* r) {
     if (!r) return false;
     if (!g_visibility.stamp) enable_stamps();
@@ -105,6 +111,11 @@ bool renderer_is_visible(const Renderer* r) {
 
 void detail::visibility_entered(Renderer* r) { g_entered.push_back(r); }
 
+void detail::visibility_will_render(Renderer* r) {
+    // Individual tiles for a renderer are consecutive in the unsorted cull.
+    if (g_will_render.empty() || g_will_render.back() != r->instance_id) g_will_render.push_back(r->instance_id);
+}
+
 void visibility_note_render() {
     if (!g_ever_rendered) add_game_object_activity_hook(on_activity_changed);
     g_rendered = true;
@@ -114,8 +125,10 @@ void visibility_note_render() {
 uint64_t visibility_off_events() { return g_off_events; }
 
 bool visibility_after_cull() {
-    if (g_entered.empty()) return false;
-    // By id: the handlers may disable, destroy or make anything, and may render (a nested cull fills g_entered anew).
+    if (g_entered.empty() && g_will_render.empty()) return false;
+    // Take both lists before any script runs. A handler can destroy objects or render another camera.
+    std::vector<int32_t> will_render;
+    will_render.swap(g_will_render);
     std::vector<int32_t> ids;
     ids.reserve(g_entered.size());
     for (Renderer* r : g_entered)
@@ -133,6 +146,14 @@ bool visibility_after_cull() {
         send_to_collected(VisibilityMessage::BecameVisible);
         ran = true;
     }
+    for (int32_t id : will_render) {
+        auto* r = fast_object_cast<Renderer>(find_object(id));
+        if (!r || !renderer_on(r) || r->force_rendering_off) continue;
+        if (g_hook) g_hook(r->game_object, VisibilityMessage::WillRenderObject);
+        ran = true;
+    }
+    will_render.clear();
+    if (will_render.capacity() > g_will_render.capacity()) g_will_render.swap(will_render);
     return ran;
 }
 

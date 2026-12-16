@@ -2,6 +2,5 @@
   "probe": "visibility",
   "case": "willrender",
   "fps": 50,
-  "graphics": true,
-  "xfail": "Radical doesn't send OnWillRenderObject yet (Unity: to the renderer's scripts, per camera that draws it, before it draws)"
+  "graphics": true
 }

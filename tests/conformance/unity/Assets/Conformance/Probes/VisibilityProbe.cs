@@ -16,6 +16,7 @@
 //              would see
 //   coroutine  OnBecameVisible / OnBecameInvisible returning IEnumerator (VisibilityCoroutineWatcher)
 //   willrender OnWillRenderObject with two cameras that both see the object (VisibilityRenderWatcher)
+//   willrender-mutate    material tint before drawing, disabled scripts, masking, self-disable and destruction
 //   mutate     two renderers moved into view together at frame 2: the first's OnBecameVisible tints itself red and
 //              disables the second (VisibilityMutator); the camera renders into a RenderTexture whose centre pixel,
 //              read after the render from frame 3, shows the tint drawn. The phase of the messages (R:, before any
@@ -96,6 +97,14 @@ namespace RadicalConformance
                     Make("In", 0f, 0, typeof(VisibilityRenderWatcher));
                     Make("Out", 100f, 0, typeof(VisibilityRenderWatcher));
                     Make("Off", 0f, 0, typeof(VisibilityRenderWatcher)).enabled = false;
+                    break;
+                case "willrender-mutate":
+                    m_c1 = MakeCamera("C1", 0f, 1, 0f);
+                    m_c1.targetTexture = new RenderTexture(32, 32, 24);
+                    m_c1.backgroundColor = Color.black;
+                    m_readback = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+                    Make("Tint", 0f, 0, typeof(VisibilityRenderWatcher)).transform.localScale = new Vector3(4f, 4f, 1f);
+                    Make("Masked", 0f, 8, typeof(VisibilityRenderWatcher));
                     break;
                 case "mutate":
                     m_c1 = MakeCamera("C1", 0f, ~0, 0f);
@@ -212,7 +221,7 @@ namespace RadicalConformance
         {
             // From frame 3: Unity's readback in onPostRender shows the target as before the frame's draw on the frame a
             // renderer enters (black at frame 2), so the tint is checked from the next frame on.
-            if (Conf.Case == "mutate" && c == m_c1 && Frame >= 3 && Frame <= 4)
+            if ((Conf.Case == "mutate" || Conf.Case == "willrender-mutate") && c == m_c1 && Frame >= 3 && Frame <= 4)
             {
                 RenderTexture saved = RenderTexture.active;
                 RenderTexture.active = c.targetTexture;
@@ -292,6 +301,12 @@ namespace RadicalConformance
                 if (Frame == 5) m_c2.enabled = true;
                 if (Frame == 7) m_c1.cullingMask = 0;
                 if (Frame == 9) m_c1.cullingMask = 1 << 0;
+            }
+            else if (Conf.Case == "willrender-mutate")
+            {
+                if (Frame == 1 || Frame == 3)
+                    m_byName["Tint"].GetComponent<VisibilityRenderWatcher>().enabled = Frame == 3;
+                if (Frame == 7) m_byName["Tint"].enabled = true;
             }
             else if (Conf.Case == "mutate")
             {

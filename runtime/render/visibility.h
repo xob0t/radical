@@ -15,12 +15,13 @@
 //   it makes it visible again.
 // - A renderer is invisible until it has been drawn once: isVisible is false in Awake, Start and the first frame's
 //   Update and LateUpdate.
-// - The messages go to every script on the GameObject, enabled or not; one returning IEnumerator runs as a coroutine.
-// - Not here yet: OnWillRenderObject (the probe's `willrender` case records Unity's calls).
+// - The visibility transitions go to every script on the GameObject, enabled or not. An IEnumerator runs as a coroutine.
+// - OnWillRenderObject goes only to enabled scripts, once per camera cull, after OnBecameVisible and before
+//   OnPreRender. Camera.current identifies that camera. A handler can change the material for this draw.
 //
 // Cost: nothing until the game needs it. The cull stamps the renderers it draws (one store each) only once a script
-// has read isVisible or a script class with OnBecameVisible / OnBecameInvisible has been seen; the visible set and the
-// messages only in the second case. A game whose first isVisible read comes after frames were drawn unstamped gets
+// has read isVisible or a visibility handler has been seen. Only transition listeners need the visible set, and
+// only OnWillRenderObject needs a per-camera list. A game whose first isVisible read comes after unstamped frames gets
 // enabled && activeInHierarchy (Radical's earlier answer) until the next frame has been drawn.
 #pragma once
 
@@ -34,7 +35,7 @@ namespace radical::render {
 
 class Renderer;
 
-enum class VisibilityMessage : uint8_t { BecameVisible, BecameInvisible };
+enum class VisibilityMessage : uint8_t { BecameVisible, BecameInvisible, WillRenderObject };
 
 // The player's side: sends `message` to the scripts on `go` (render can't run scripts itself).
 using VisibilityMessageHook = void (*)(GameObject* go, VisibilityMessage message);
@@ -42,12 +43,13 @@ void set_visibility_message_hook(VisibilityMessageHook hook);
 
 // A script class with OnBecameVisible or OnBecameInvisible exists: stamps, the visible set and its messages from now on.
 void visibility_track_became_messages();
+void visibility_track_will_render();
 
 // Renderer.isVisible (the first call turns the stamps on).
 bool renderer_is_visible(const Renderer* r);
 
 // The render side (renderer.cpp): a camera is drawing (a frame's camera or Camera.Render); its cull is done, before
-// OnPreRender and the draw: OnBecameVisible for what it culled in. Returns true if any script ran (the caller
+// OnPreRender and the draw: visibility transitions and per-camera callbacks. Returns true if a message was sent (the caller
 // rechecks what it is about to draw).
 void visibility_note_render();
 bool visibility_after_cull();
@@ -71,9 +73,11 @@ struct VisibilityState {
     uint32_t frame = 1;           // the player's frame, as visibility counts it (0 is "never drawn")
     bool stamp = false;           // the cull stamps what it draws
     bool track = false;           // visible set and OnBecameVisible/Invisible kept
+    bool will_render = false;     // collect OnWillRenderObject for this camera
 };
 extern VisibilityState g_visibility;
 void visibility_entered(Renderer* r);
+void visibility_will_render(Renderer* r);
 }  // namespace detail
 
 }  // namespace radical::render
