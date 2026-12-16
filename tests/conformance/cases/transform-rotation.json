@@ -1,0 +1,5 @@
+{
+  "probe": "transform-axes",
+  "case": "rotation",
+  "fps": 50
+}

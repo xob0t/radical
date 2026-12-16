@@ -68,6 +68,34 @@ int main() {
     expect(near_v(radical::rotate(t->rotation(), {0, 0, 1}), {0, 1, 0}),
            "an up parallel to the direction still faces the target");
 
+    // Two yaw rotations from a three-level Unity 2020 probe. Flattening
+    // the ancestors before the inverse changes the local result.
+    auto* leaf = new Transform();
+    leaf->set_parent(t, false);
+    parent->local_rotation = {0, 0.317832202f, 0, 0.948146999f};
+    t->local_rotation = {0, 0.172245383f, 0, 0.985054076f};
+    leaf->set_rotation({0, 0.91633755f, 0, 0.400406629f});
+    const auto& q = leaf->local_rotation;
+    expect(q.y == 0.614920259f && q.w == 0.788589299f, "world rotation converts root first");
+    leaf->set_rotation({0, 0, 0, 0});
+    expect(q.x == 0 && q.y == 0 && q.z == 0 && q.w == 1, "zero world input resets the local rotation");
+    leaf->set_local_rotation({1e-15f, 0, 0, 0});
+    expect(q.x == 0 && q.w == 1, "a degenerate rotation becomes identity");
+    leaf->set_local_rotation({std::nextafter(1e-15f, 1.0f), 0, 0, 0});
+    expect(q.x == 1 && q.w == 0, "a just-normalizable rotation retains its axis");
+
+    using AngleAxisF = void (*)(float, const Vector3*, Quaternion*);
+    auto angle_axis = reinterpret_cast<AngleAxisF>(icalls::registered_for_test(
+        "UnityEngine.Quaternion::AngleAxis_Injected(System.Single,UnityEngine.Vector3&,UnityEngine.Quaternion&)"));
+    const Vector3 right{1, 0, 0};
+    Quaternion turn{};
+    if (angle_axis) angle_axis(13.2327957f, &right, &turn);
+    expect(turn.x == 0.115221456f && turn.w == 0.993339837f,
+           "AngleAxis rounds the turn before multiplying by pi");
+    expect(um::axis_angle({1e-6f, 0, 0}, 1).x == 0 &&
+               um::axis_angle({std::nextafter(1e-6f, 1.0f), 0, 0}, 1).x > 0,
+           "AngleAxis rejects axes at or below the Unity threshold");
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

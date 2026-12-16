@@ -59,7 +59,7 @@ inline Quaternion qnormalize(const Quaternion& q) {
 // Unity's AxisAngleToQuaternionSafe: an axis too short to normalise gives the identity.
 inline Quaternion axis_angle(const Vector3& axis, float radians) {
     float len = length(axis);
-    if (len <= 1e-5f) return {0, 0, 0, 1};
+    if (len <= 1e-6f) return {0, 0, 0, 1};
     const detmath::SinCos h = detmath::sincos(radians * 0.5f);
     float s = h.s / len;
     return {axis.x * s, axis.y * s, axis.z * s, h.c};
@@ -154,28 +154,29 @@ inline Quaternion from_to(const Vector3& from, const Vector3& to) {
 inline Quaternion look_rotation(const Vector3& forward, const Vector3& up) {
     float lf = length(forward);
     if (lf < 1e-6f) return {0, 0, 0, 1};
-    Vector3 z = scale(forward, 1 / lf);
+    // The basis uses component division. Only the matrix conversion shares a
+    // reciprocal. The last bit matters when scripts measure small angle changes.
+    Vector3 z{forward.x / lf, forward.y / lf, forward.z / lf};
     Vector3 x = cross(up, z);
     float lx = length(x);
     if (lx < 1e-6f) return from_to({0, 0, 1}, z);  // up parallel to forward
-    x = scale(x, 1 / lx);
+    x = {x.x / lx, x.y / lx, x.z / lx};
     Vector3 y = cross(z, x);
-    // Matrix (columns x, y, z) to quaternion.
-    float m00 = x.x, m11 = y.y, m22 = z.z;
-    float tr = m00 + m11 + m22;
+    // Matrix (columns x, y, z) to quaternion. Choose the first largest diagonal on ties.
+    float tr = x.x + y.y + z.z;
     Quaternion q;
     if (tr > 0) {
-        float s = std::sqrt(tr + 1) * 2;
-        q = {(y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25f * s};
-    } else if (m00 > m11 && m00 > m22) {
-        float s = std::sqrt(1 + m00 - m11 - m22) * 2;
-        q = {0.25f * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s};
-    } else if (m11 > m22) {
-        float s = std::sqrt(1 + m11 - m00 - m22) * 2;
-        q = {(y.x + x.y) / s, 0.25f * s, (z.y + y.z) / s, (z.x - x.z) / s};
+        float r = std::sqrt(tr + 1), s = 0.5f / r;
+        q = {(y.z - z.y) * s, (z.x - x.z) * s, (x.y - y.x) * s, 0.5f * r};
+    } else if (x.x >= y.y && x.x >= z.z) {
+        float r = std::sqrt(x.x - y.y - z.z + 1), s = 0.5f / r;
+        q = {0.5f * r, (y.x + x.y) * s, (z.x + x.z) * s, (y.z - z.y) * s};
+    } else if (y.y >= z.z) {
+        float r = std::sqrt(y.y - z.z - x.x + 1), s = 0.5f / r;
+        q = {(y.x + x.y) * s, 0.5f * r, (z.y + y.z) * s, (z.x - x.z) * s};
     } else {
-        float s = std::sqrt(1 + m22 - m00 - m11) * 2;
-        q = {(z.x + x.z) / s, (z.y + y.z) / s, 0.25f * s, (x.y - y.x) / s};
+        float r = std::sqrt(z.z - x.x - y.y + 1), s = 0.5f / r;
+        q = {(z.x + x.z) * s, (z.y + y.z) * s, 0.5f * r, (x.y - y.x) * s};
     }
     return qnormalize(q);
 }
