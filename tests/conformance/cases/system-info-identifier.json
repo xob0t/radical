@@ -1,0 +1,5 @@
+{
+  "probe": "system-info",
+  "case": "identifier",
+  "fps": 50
+}

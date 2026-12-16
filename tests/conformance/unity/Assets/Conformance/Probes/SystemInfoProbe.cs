@@ -1,8 +1,9 @@
-// SystemInfo's graphics capabilities, as games and Standard Assets' image effects read them in their support checks
+// SystemInfo's device identifier contract and graphics capabilities, as games and Standard Assets read them
 // (PostEffectsBase.CheckSupport: SupportsRenderTextureFormat(Depth), graphicsShaderLevel, supportsComputeShaders).
 // Recorded on Unity's Direct3D 11 player, so the values are D3D11's. Only what every D3D11 GPU answers alike is logged;
 // what depends on the GPU or its driver (names, memory, sparse textures, ray tracing, anisotropy) is left out.
 // Cases:
+//   identifier   checks only whether the identifier is non-null and stable across reads.
 //   device       the device type, shader level, conventions, size limits and texture support Radical has;
 //   rt-formats   per RenderTextureFormat Radical's D3D11 backend draws into: can it be a render texture, and blended;
 //   missing      what D3D11 has and Radical's D3D11 backend doesn't do yet (compute, 3D and array textures, MSAA,
@@ -110,6 +111,11 @@ namespace RadicalConformance
             if (Frame != 0) return;
             switch (Conf.Case)
             {
+                case "identifier":
+                    string first = SystemInfo.deviceUniqueIdentifier;
+                    Cap("identifierPresent", first != null);
+                    Cap("identifierStable", first == SystemInfo.deviceUniqueIdentifier);
+                    break;
                 case "device": Device(); break;
                 case "rt-formats": Formats(Drawn); break;
                 case "missing": Missing(); break;

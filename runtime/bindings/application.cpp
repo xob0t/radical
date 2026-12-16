@@ -415,6 +415,18 @@ RADICAL_ICALL("UnityEngine.Application::SetLogCallbackDefined(System.Boolean)", 
 
 // --- SystemInfo: the device and OS (the graphics capabilities are in system_info.cpp) ------
 
+// Radical does not collect device IDs. Both Unity generations define SystemInfo.unsupportedIdentifier.
+constexpr char kUnsupportedIdentifier[] = "n/a";
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceUniqueIdentifier()", Il2CppString*, system_info_identifier_direct, ()) {
+    return il2cpp::il2cpp_string_new(kUnsupportedIdentifier);
+}
+
+RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceUniqueIdentifier_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, system_info_identifier, (ManagedSpanWrapper* ret)) {
+    managed::set_out_string(ret, kUnsupportedIdentifier);
+}
+
 RADICAL_ICALL("UnityEngine.SystemInfo::GetDeviceModel_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               system_info_get_device_model, (ManagedSpanWrapper* ret)) {
     managed::set_out_string(ret, "Radical PC");
