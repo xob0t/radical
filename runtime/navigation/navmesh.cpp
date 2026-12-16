@@ -5,6 +5,7 @@
 #include <map>
 
 #include "DetourCommon.h"
+#include "DetourLocalBoundary.h"
 
 namespace radical::navigation {
 namespace {
@@ -57,6 +58,12 @@ struct Nearest final : dtPolyQuery {
 
     void process(const dtMeshTile*, dtPoly** polys, dtPolyRef* refs, int count) override {
         for (int i = 0; i < count; ++i) consider(refs[i], *polys[i]);
+    }
+
+    void search_agent(int agent_type, const Filter& filter) {
+        for (auto& [scene, s] : surfaces)
+            if (agent_type == -1 || agent_type == s->agent_type)
+                search(*s, 2 * s->radius, s->height, filter);
     }
 
     void search(Surface& s, float horizontal, float vertical, const Filter& filter) {
@@ -236,15 +243,22 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
     return true;
 }
 
+const Surface* local_boundary(dtLocalBoundary& boundary, Vector3 point, float range, int area_mask, int agent_type) {
+    Nearest start(point);
+    Filter filter(area_mask);
+    start.search_agent(agent_type, filter);
+    if (!start.ref) return nullptr;
+    boundary.update(start.ref, start.position, range, &start.found->active_mesh().query, &filter);
+    return start.found;
+}
+
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type, const float* costs) {
     path = {};
     Filter filter(area_mask);
     Nearest start(source), end(target);
     // Map endpoints within the baked agent dimensions. Independent scene surfaces don't
     // share Detour references or portals, so select the source surface first.
-    for (auto& [scene, s] : surfaces)
-        if (agent_type == -1 || agent_type == s->agent_type)
-            start.search(*s, 2 * s->radius, s->height, filter);
+    start.search_agent(agent_type, filter);
     if (!start.ref) return false;
     auto& s = *start.found;
     end.search(s, 2 * s.radius, s.height, filter);

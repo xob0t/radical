@@ -174,6 +174,12 @@ void queries() {
     CHECK(sample_position({100, 0, 0}, INFINITY, -1, hit));
     CHECK(!sample_position({NAN, 0, 0}, 1, -1, hit));
     CHECK(!sample_position({1e30f, 0, 0}, INFINITY, -1, hit));
+    // The shared edge at x=2 is a portal unless the filter excludes the other tile.
+    const Vector3 east{2, 0, 0}, origin{1.25f, 0, 1};
+    CHECK(avoid_walls(origin, east, east, 4, -1, 0).x == 2);
+    CHECK(avoid_walls(origin, east, east, 4, 1, 0).x < 1);
+    CHECK(avoid_walls(origin, east, east, 0, 1, 0).x == 2);
+    CHECK(avoid_walls(origin, east, east, 4, 1, 19).x == 2);
     Path invalid;
     CHECK(!calculate_path(start, {1.5f, 20, 1}, -1, invalid));
 
@@ -423,9 +429,14 @@ void carving_layers() {
     CHECK(sample_position({7, 3, 4}, 0, -1, hit, 19));
     CHECK(!sample_position({7.6f, 0, 4}, 0.1f, -1, hit, 0));
     CHECK(sample_position({7, 0, 4.6f}, 0, -1, hit, 0));
+    // The rotated lower surface has a new wall at world z=4.4. The upper one is clear.
+    const Vector3 south{0, 0, -0.5f};
+    CHECK(avoid_walls({7, 0, 4.7f}, south, south, 4, -1, 0).z > -0.45f);
+    CHECK(avoid_walls({7, 3, 4.7f}, south, south, 4, -1, 19).z == -0.5f);
     box.center.y = 2.5f;  // entirely between the lower agent's head and upper floor
     set_carve_boxes({box});
     CHECK(sample_position(center, 0, -1, hit, 0));
+    CHECK(avoid_walls({7, 0, 4.7f}, south, south, 4, -1, 0).z == -0.5f);
     CHECK(sample_position({7, 3, 4}, 0, -1, hit, 19));
     deactivate(1);
     deactivate(2);

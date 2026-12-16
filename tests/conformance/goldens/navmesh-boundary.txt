@@ -1,0 +1,5 @@
+BEGIN navmesh-boundary default
+wall bend 1 slowed 1 resumed 1 full 0 advanced 1
+disabled bend 1 slowed 0 resumed 0 full 1 advanced 1
+clear bend 0 slowed 0 resumed 0 full 1 advanced 1
+END

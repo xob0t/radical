@@ -266,6 +266,39 @@ void steering() {
     check(a.velocity.x == 0 && a.velocity.z == 0, "reset clears planned velocity");
 }
 
+void wall_avoidance() {
+    Actor actor;
+    Agent& a = actor.a;
+    a.settings.speed = 5;
+    a.settings.acceleration = 100;
+    a.settings.auto_braking = false;
+    // The edge at z=0 is parallel to travel. The wall at x=8 is 3.5 units
+    // ahead, beyond the turn. Unity 2020 single-agent sweep, one row per quality.
+    const Vector3 start{4.5f, 0, 0};
+    const Path turn{Status::Complete, {start, {7, 0, 0}, {7, 0.25f, 1}}};
+    const Vector3 expected[] = {{5, 0, 0}, {3.26824f, 0, 0.51329f}, {3.15236f, 0, 0.15665f},
+                                {3.41197f, 0, 0.04087f}, {3.45811f, 0, 0.04373f}};
+    for (int quality = 0; quality <= 4; ++quality) {
+        a.settings.avoidance_type = quality;
+        check(a.warp(start) && a.set_path(turn), "wall approach");
+        update_agents(1 / 60.f);
+        expect_near(a.desired.x, 5, 1e-5, "agent starts from rest before avoidance");
+        update_agents(1 / 60.f);
+        expect_near(a.desired.x, expected[quality].x, 1e-4, "wall approach speed by quality");
+        expect_near(a.desired.z, expected[quality].z, 1e-4, "wall deflection by quality");
+        expect_near(a.velocity.x, 100 / 60.f, 1e-4, "avoidance changes the next plan only");
+    }
+    check(a.warp(start) && a.set_destination({7, 0, 0}), "direct approach");
+    for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);
+    expect_near(a.desired.x, 5, 1e-5, "wall past the final goal is ignored");
+
+    check(a.warp({1, 1, 4}) && a.set_path({Status::Complete, {{1, 1, 4}, {7, 1, 4}, {7, 1.25f, 5}}}),
+          "unobstructed approach to a bend");
+    for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);
+    expect_near(a.desired.x, 5, 1e-5, "clear heading keeps full speed");
+    expect_near(a.desired.z, 0, 1e-5, "clear heading has no lateral bias");
+}
+
 void arrival() {
     Actor actor;
     auto& a = actor.a;
@@ -368,6 +401,7 @@ int main() {
     path_bindings();
     path_following();
     steering();
+    wall_avoidance();
     arrival();
     corners();
     changing_obstacles();
