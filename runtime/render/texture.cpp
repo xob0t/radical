@@ -16,6 +16,7 @@
 #include "render/bc_decode.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/half_color.h"
 #include "render/image.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -254,9 +255,14 @@ void Texture2D::reinitialize(int w, int h, bool mips, uint32_t fill) {
     width = std::max(1, w);
     height = std::max(1, h);
     mip_count = mips ? mip_levels(width, height) : 1;
-    pixels.assign(size_t(width) * height * 4, 0);
-    for (size_t i = 0; i < pixels.size(); i += 4) std::memcpy(&pixels[i], &fill, 4);
-    pixel_format = gfx::Format::RGBA8;
+    const bool half = texture_format == fmt::tex::RGBAHalf;
+    pixel_format = half ? gfx::Format::RGBA16F : gfx::Format::RGBA8;
+    const size_t stride = half ? 8 : 4;
+    uint8_t pixel[8];
+    if (half) expand_half_colors(pixel, reinterpret_cast<const uint8_t*>(&fill), 1);
+    else std::memcpy(pixel, &fill, 4);
+    pixels.resize(size_t(width) * height * stride);
+    for (size_t i = 0; i < pixels.size(); i += stride) std::memcpy(&pixels[i], pixel, stride);
     pixels_have_mips = false;
     pixels_level = 0;
     tex.reset();
@@ -633,6 +639,21 @@ bool Texture2D::read_rgba8(int x, int y, int w, int h, std::vector<uint8_t>& out
     std::vector<uint8_t> decoded;
     if (pixel_format == gfx::Format::RGBA8 && pixels.size() >= level0 * 4) {
         src = pixels.data();
+    } else if (pixel_format == gfx::Format::RGBA16F && pixels.size() >= level0 * 8) {
+        out.resize(size_t(w) * h * 4);
+        auto u8 = [](float f) { return uint8_t(std::min(1.f, std::max(0.f, f)) * 255.f + 0.5f); };
+        for (int row = 0; row < h; ++row) {
+            const auto* p = pixels.data() + (size_t(y + row) * width + x) * 8;
+            auto* dst = out.data() + size_t(row) * w * 4;
+            for (int col = 0; col < w; ++col, p += 8, dst += 4) {
+                const Color c = read_half_color(p);
+                dst[0] = u8(c.r);
+                dst[1] = u8(c.g);
+                dst[2] = u8(c.b);
+                dst[3] = u8(c.a);
+            }
+        }
+        return true;
     } else if (bc::decodable(pixel_format) &&
                bc::decode(pixel_format, width, height, pixels.data(), pixels.size(), decoded) &&
                decoded.size() >= level0 * 4) {

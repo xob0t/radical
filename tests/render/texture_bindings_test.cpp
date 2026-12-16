@@ -48,6 +48,12 @@ void install_runtime() {
     il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** field, void* value) { *field = value; };
     il2cpp_object_get_class = [](Il2CppObject*) { return managed::classes.object; };
     il2cpp_object_new = [](const Il2CppClass*) { return reinterpret_cast<Il2CppObject*>(&temporary_wrapper); };
+    il2cpp_array_new = [](Il2CppClass*, uintptr_t n) -> Il2CppArray* {
+        static Colors result;
+        if (n > 2) std::abort();
+        result.length = uint32_t(n);
+        return reinterpret_cast<Il2CppArray*>(&result);
+    };
     il2cpp_array_length = [](Il2CppArray* a) { return reinterpret_cast<Colors*>(a)->length; };
     il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* { return reinterpret_cast<Colors*>(a)->values; };
     il2cpp_domain_get = []() -> Il2CppDomain* { return nullptr; };
@@ -125,6 +131,43 @@ void pixels() {
           "SetPixels uses the array data, offset and RGBA conversion");
     apply(obj, false, true);
     check(!readable(obj), "Apply can drop readability");
+    delete tex;
+
+    ptr = 0;
+    check(create(obj, 3, 2, 1, fmt::R16G16B16A16_SFloat, 0, 0), "create RGBAHalf");
+    tex = object_cast<Texture2D>(ptr);
+    constexpr float step = 1.0f / 1024;
+    Colors data{2, {{step, 3 * step, -0.125f, 1.25f}, {2, -1, 0, 0.5f}}};
+    set(obj, 1, 0, 1, 2, reinterpret_cast<Il2CppArray*>(&data), 0, 0);
+    apply(obj, false, false);
+    const uint16_t first[] = {0x1400, 0x1a00, 0xb000, 0x3d00};
+    const uint16_t last[] = {0x4000, 0xbc00, 0, 0x3800};
+    check(tex && tex->pixel_format == gfx::Format::RGBA16F && tex->pixels.size() == 48 &&
+              !std::memcmp(tex->pixels.data() + 8, first, sizeof first) &&
+              !std::memcmp(tex->pixels.data() + 32, last, sizeof last),
+          "half texture keeps small offsets, signed and HDR channels in bottom-up rows");
+    auto get = icall<void (*)(intptr_t, int, int, int, int, Color*)>(
+        "UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+    Color c{};
+    get(ptr, 0, 0, 1, 0, &c);
+    check(c.r == step && c.g == 3 * step && c.b == -0.125f && c.a == 1.25f, "half readback retains precision");
+    check(tex->gpu() && tex->gpu()->desc.format == gfx::Format::RGBA16F, "device texture uses RGBA16F");
+    auto single = icall<void (*)(Il2CppObject*, int, int, int, const Color*)>(
+        "UnityEngine.Texture2D::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+    auto read = icall<void (*)(Il2CppObject*, int, int, int, Color*)>(
+        "UnityEngine.Texture2D::GetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)");
+    single(obj, 0, 1, 1, &c);
+    Color pixel{};
+    read(obj, 0, 1, 1, &pixel);
+    check(pixel.g == c.g && pixel.a == c.a, "direct Color access");
+    auto region = icall<Il2CppArray* (*)(Il2CppObject*, int, int, int, int, int)>(
+        "UnityEngine.Texture2D::GetPixels(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)");
+    auto* column = reinterpret_cast<Colors*>(region(obj, 1, 0, 1, 2, 0));
+    check(column && column->length == 2 && column->values[0].b == c.b && column->values[1].r == c.r,
+          "direct column read uses the texture row stride");
+    std::vector<uint8_t> bytes;
+    check(tex->read_rgba8(1, 0, 1, 1, bytes) && bytes == std::vector<uint8_t>({0, 1, 0, 255}) &&
+              tex->pixel_format == gfx::Format::RGBA16F, "byte conversion does not discard original data");
     delete tex;
 }
 
