@@ -300,10 +300,12 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 128: return {"UnityEngine", "Font"};
         case 137: return {"UnityEngine", "SkinnedMeshRenderer"};
 #ifdef RADICAL_PHYSICS3D
+        case 135: return {"UnityEngine", "SphereCollider"};
         case 136: return {"UnityEngine", "CapsuleCollider"};
         case 143: return {"UnityEngine", "CharacterController"};
 #endif
         case 157: return {"UnityEngine", "LightmapSettings"};
+        case 195: return {"UnityEngine.AI", "NavMeshAgent"};
         case 198: return {"UnityEngine", "ParticleSystem"};
         case 199: return {"UnityEngine", "ParticleSystemRenderer"};
         case 210: return {"UnityEngine.Rendering", "SortingGroup"};

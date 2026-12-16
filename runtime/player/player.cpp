@@ -37,6 +37,10 @@
 #include "input/input.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#ifdef RADICAL_NAVMESH
+#include "navigation/agent.h"
+#include "navigation/scene.h"
+#endif
 #ifdef RADICAL_PHYSICS3D
 #include "physics3d/world.h"
 #endif
@@ -56,6 +60,7 @@
 #include "render/lighting.h"
 #include "text/font.h"
 #include "player/timing.h"
+#include "render/lightmap.h"
 #include "render/line.h"
 #include "render/renderer.h"
 #include "render/scene_prewarm.h"
@@ -2673,6 +2678,10 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 // Play On Awake: an enabled source with it wakes with its GameObject (queued only, played after the
                 // frame's scripts: audio::update_frame).
                 if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
+#ifdef RADICAL_NAVMESH
+            } else if (cid == ClassID::NavMeshAgent) {
+                if (!activating) static_cast<navigation::Agent*>(c)->detach();
+#endif
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
             } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
@@ -2996,6 +3005,9 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     b->enabled = enabled;
     note_anim_target_write(b, AnimWriteDomain::BehaviourEnabled, from_animator);
     physics2d::behaviour_enabled_changed(b);
+#ifdef RADICAL_NAVMESH
+    if (!enabled && b->class_id == ClassID::NavMeshAgent) static_cast<navigation::Agent*>(b)->detach();
+#endif
     anim::behaviour_enabled_changed(b);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
     if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
@@ -3925,7 +3937,12 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
 
     stage_done(t_classify);
 
-    // Engine global native roots (global shader textures, MaterialPropertyBlocks, queued draws).
+    // Engine global native roots (lightmaps, global shader textures, MaterialPropertyBlocks, queued draws).
+    for (const auto& map : render::lightmaps()) {
+        mark_alive(map.color());
+        mark_alive(map.direction());
+        mark_alive(map.shadow_mask());
+    }
     for (const auto& [id, v] : render::global_properties().all())
         if (render::Texture* t = v.texture()) mark_alive(t);
     {
@@ -4176,7 +4193,7 @@ uint32_t object_ref_category(const Object* o) {
             // Standalone ScriptableObjects have game_object == nullptr and aren't in GameObject::components.
             return static_cast<const MonoBehaviour*>(o)->game_object ? kRefComponent : kRefOther;
         case ClassID::Placeholder:
-            // Non-component placeholders (RenderSettings, LightmapSettings, NavMeshSettings, Avatar, ...) aren't components.
+            // Non-component placeholders (NavMeshSettings, Avatar, ...) aren't components.
             return static_cast<const Placeholder*>(o)->component ? (kRefComponent | kRefOther) : kRefOther;
         default:
             return o->is_component() ? (kRefComponent | kRefOther) : kRefOther;
@@ -4299,6 +4316,11 @@ std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Obj
     }
     for (Object* o : live) for_each_native_ref(o, reach);
     if (doomed_mask & kRefTexture) {
+        for (const auto& map : render::lightmaps()) {
+            if (auto* t = map.color()) reach(t);
+            if (auto* t = map.direction()) reach(t);
+            if (auto* t = map.shadow_mask()) reach(t);
+        }
         for (const auto& [id, v] : render::global_properties().all())
             if (render::Texture* t = v.texture()) reach(t);
         // MaterialPropertyBlocks aren't Objects; collected first, as the block registry is locked during the walk.
@@ -4451,7 +4473,10 @@ int run(const Options& options) {
         g_active_scene_handle = rec.handle;
         g_reported_active_scene = rec.handle;
         for (GameObject* go : scene.game_objects) go->scene_handle = rec.handle;
-        record_scene_standalone(rec.handle, scene.standalone_objects);
+        record_scene_standalone(rec.handle, scene.standalone_objects, scene.game_objects);
+#ifdef RADICAL_NAVMESH
+        navigation::activate(rec.handle, std::move(scene.navmesh));
+#endif
         scene_scripts = scene.scripts;
         initial_scene_gos = scene.game_objects;
         initial_scene_standalone = scene.standalone_objects;
@@ -4625,6 +4650,10 @@ int run(const Options& options) {
             profile::Scope timed(updates);
             player_loop::run_to(player_loop::Native::Physics2DUpdate);
             physics2d::frame_update(state.delta_time, state.time);
+#ifdef RADICAL_NAVMESH
+            player_loop::run_to(player_loop::Native::AIUpdate);
+            navigation::update_agents(state.delta_time);
+#endif
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
@@ -4647,6 +4676,10 @@ int run(const Options& options) {
                 if (c_directors) sc.emplace(c_directors);
                 update_directors(where);
             }
+#ifdef RADICAL_NAVMESH
+            player_loop::run_to(player_loop::Native::AIUpdatePostScript);
+            navigation::sync_agents();
+#endif
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
             render::flush_animated_rect_transforms();

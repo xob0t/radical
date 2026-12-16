@@ -96,7 +96,7 @@ bool same_shape(const Shape& a, const Shape& b) {
 }
 
 bool same_attachment(const Attachment& a, const Attachment& b) {
-    return a.collider == b.collider && a.layer == b.layer && a.collision_mask == b.collision_mask &&
+    return a.collider == b.collider && a.trigger == b.trigger && a.layer == b.layer && a.collision_mask == b.collision_mask &&
            same_shape(a.shape, b.shape) && near(a.local.position, b.local.position) &&
            same(a.local.rotation, b.local.rotation);
 }

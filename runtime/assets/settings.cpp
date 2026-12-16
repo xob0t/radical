@@ -1,5 +1,6 @@
 #include "assets/settings.h"
 
+#include <algorithm>
 #include <cstddef>
 
 #include "assets/assets.h"
@@ -203,7 +204,7 @@ Settings read_settings(ser::AssetDatabase& d) {
     }
     if (const u::QualitySettings* qs = d.get<u::QualitySettings>(manager(d, u::QualitySettings::kClassId))) {
         s.quality_level = qs->current_quality;
-        for (const auto& level : qs->levels) s.quality_names.push_back(level.name);
+        s.quality_levels = qs->levels;
         if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
             s.quality_name = qs->levels[size_t(qs->current_quality)].name;
         s.vsync_count = qs->current_vsync();
@@ -269,6 +270,26 @@ const Settings& settings() {
     g_settings = read_settings(db());
     g_sorting_layers_gen++;
     return g_settings;
+}
+
+bool Settings::select_quality(int32_t index, int32_t live_vsync, int32_t live_lights) {
+    if (quality_levels.empty()) return false;
+    if (quality_level >= 0 && size_t(quality_level) < quality_levels.size()) {
+        auto& old = quality_levels[size_t(quality_level)];
+        old.vsync_count = live_vsync;
+        old.pixel_light_count = live_lights;
+    }
+    quality_level = std::clamp(index, 0, int32_t(quality_levels.size() - 1));
+    const auto& level = quality_levels[size_t(quality_level)];
+    quality_name = level.name;
+    vsync_count = level.vsync_count;
+    pixel_light_count = level.pixel_light_count;
+    return true;
+}
+
+bool select_quality(int32_t index, int32_t live_vsync, int32_t live_lights) {
+    (void)settings();
+    return g_settings.select_quality(index, live_vsync, live_lights);
 }
 
 uint32_t sorting_layers_generation() {

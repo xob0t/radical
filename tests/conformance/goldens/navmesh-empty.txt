@@ -1,0 +1,7 @@
+BEGIN navmesh-empty default
+sample 0 0 0 f:7F800000 f:7F800000 f:00000000
+path 2 0 0 f:3F800000
+calculate 0
+path 2 0 0 f:3F800000
+path 2 0 0 f:3F800000
+END

@@ -107,10 +107,12 @@ void make_scene(const std::filesystem::path& dir) {
     manager.vec("m_Gravity");
     manager.array("m_LayerCollisionMatrix");
     manager.node(3, "unsigned int", "data", 4);
+    manager.node(1, "bool", "m_QueriesHitTriggers", 1);
     Bytes settings;
     put(settings, Vector3{1, -15, 2});
     put(settings, 32);
     for (int i = 0; i < 32; ++i) put(settings, i == 8 ? ~(1u << 31) : ~0u);
+    settings += char(0);
     write_file(dir / "globalgamemanagers", {manager}, {{0, settings}});
 
     Type go(1, "GameObject"), transform(4, "Transform"), box(65, "BoxCollider"), cc(143, "CharacterController");
@@ -173,9 +175,21 @@ void make_scene(const std::filesystem::path& dir) {
     put(cap, 3.f);
     put(cap, 2);
     put(cap, Vector3{1, 2, 3});
-    write_file(dir / "level0", {go, transform, box, cc, rb, capsule},
+    Type sphere(135, "SphereCollider");
+    sphere.reference(1, "m_GameObject");
+    sphere.reference(1, "m_Material");
+    sphere.node(1, "bool", "m_IsTrigger", 1);
+    sphere.node(1, "bool", "m_Enabled", 1, 0x4000);
+    sphere.node(1, "float", "m_Radius", 4);
+    sphere.vec("m_Center");
+    Bytes ball = ref(13) + ref(0) + Bytes{1, 0, 0, 0}, ball_t = ref(13);
+    put(ball_t, Vector3{20, 0, 0});
+    put(ball, 0.75f);
+    put(ball, Vector3{1, 2, 3});
+    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere},
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
-                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap}});
+                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
+                {0, object(14, 3)}, {1, ball_t}, {6, ball}});
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -215,6 +229,7 @@ void exercise(CharacterController* c, BoxCollider* box) {
     expect(v.x == 12 && v.z == 8 && box->center.y == -0.5f, "serialized box dimensions");
     gravity(&v);
     expect(v.x == 1 && v.y == -15 && v.z == 2, "project gravity");
+    expect(!settings().queries_hit_triggers, "project query trigger setting");
     v.y = -11;
     set_gravity(&v);
     v = {};
@@ -354,6 +369,50 @@ void capsule_properties(CapsuleCollider* c) {
     expect(v.y == -1, "closest point inside a capsule is unchanged");
 }
 
+void sphere_properties(SphereCollider* c) {
+    using GetVec = void (*)(Il2CppObject*, Vector3*);
+    auto radius = test_icall<float (*)(Il2CppObject*)>("UnityEngine.SphereCollider::get_radius()");
+    auto set_radius = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.SphereCollider::set_radius(System.Single)");
+    auto center = test_icall<GetVec>("UnityEngine.SphereCollider::get_center_Injected(UnityEngine.Vector3&)");
+    auto set_center = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.SphereCollider::set_center_Injected(UnityEngine.Vector3&)");
+    auto enabled = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Collider::get_enabled()");
+    auto trigger = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Collider::get_isTrigger()");
+    auto set_enabled = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Collider::set_enabled(System.Boolean)");
+    auto set_trigger = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Collider::set_isTrigger(System.Boolean)");
+    auto bounds = test_icall<GetVec>("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)");
+    auto closest = test_icall<void (*)(Il2CppObject*, const Vector3*, Vector3*)>(
+        "UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
+    if (g_failures) return;
+    auto* self = reinterpret_cast<Il2CppObject*>(&c);
+    Vector3 v{}, b[2]{};
+    center(self, &v);
+    expect(!enabled(self) && trigger(self) && radius(self) == 0.75f && v.x == 1 && v.y == 2 && v.z == 3,
+           "serialized sphere properties through managed receivers");
+    bounds(self, b);
+    expect(b[0].x == 0 && b[1].z == 0, "disabled sphere bounds are empty");
+    set_enabled(self, true);
+    set_trigger(self, false);
+    set_radius(self, 0.5f);
+    v = {1, 0, 0};
+    set_center(self, &v);
+    auto* t = c->game_object->transform();
+    t->local_scale = {-4, 2, 1};
+    t->set_rotation({0, 0, 0.70710678f, 0.70710678f});
+    bounds(self, b);
+    expect(enabled(self) && !trigger(self) && radius(self) == 0.5f, "sphere setters preserve local radius");
+    expect_near(b[0].x, 20, 0.0001, "sphere centre x");
+    expect_near(b[0].y, -4, 0.0001, "sphere centre follows signed scale and rotation");
+    for (auto extent : {b[1].x, b[1].y, b[1].z})
+        expect_near(extent, 2, 0.0001, "uniform sphere radius uses largest absolute scale");
+    Vector3 p{20, -4, 5};
+    closest(self, &p, &v);
+    expect_near(v.z, 2, 0.0001, "closest point on scaled sphere");
+    p.z = 1;
+    closest(self, &p, &v);
+    expect(v.z == 1, "interior point stays inside sphere");
+}
+
 void creation() {
     static int component, controller;
     managed::classes.component = reinterpret_cast<Il2CppClass*>(&component);
@@ -388,6 +447,20 @@ void creation() {
     expect(copy && copy != cap && !copy->enabled && copy->is_trigger && copy->shape.direction == 2 &&
            copy->shape.radius == 0.3f && copy->shape.height == 4 && copy->shape.center.z == 3,
            "Instantiate copies authored capsule properties");
+
+    static int sphere_type;
+    type = reinterpret_cast<Il2CppClass*>(&sphere_type);
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "SphereCollider"; };
+    auto* ball = fast_object_cast<SphereCollider>(player::add_component(go, type));
+    expect(ball && ball->shape.radius == 0.5f && ball->enabled && !ball->is_trigger, "AddComponent default sphere");
+    if (!ball) return;
+    ball->shape = {{1, 2, 3}, 0.3f};
+    ball->enabled = false;
+    ball->is_trigger = true;
+    auto* clone_ball = fast_object_cast<SphereCollider>(player::instantiate(ball));
+    expect(clone_ball && clone_ball != ball && !clone_ball->enabled && clone_ball->is_trigger &&
+           clone_ball->shape.radius == 0.3f && clone_ball->shape.center.y == 2,
+           "Instantiate copies authored sphere properties");
 }
 
 }  // namespace
@@ -411,6 +484,10 @@ int main() {
     auto* cap = fast_object_cast<CapsuleCollider>(assets::load(assets::db().find(level, 12)));
     expect(cap && cap->game_object && cap->game_object->transform(), "serialized capsule attaches to its GameObject");
     if (!g_failures) capsule_properties(cap);
+    auto* ball = fast_object_cast<SphereCollider>(assets::load(assets::db().find(level, 15)));
+    expect(ball && ball->game_object && ball->game_object->transform() && fast_object_cast<Behaviour>(ball) &&
+           fast_object_cast<Component>(ball), "serialized sphere attaches as a component and behaviour");
+    if (!g_failures) sphere_properties(ball);
     creation();
     physics3d::shutdown();
     return summary("physics3d_player");

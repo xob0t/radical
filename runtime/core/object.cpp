@@ -658,9 +658,12 @@ const char* class_id_name(ClassID id) {
         case ClassID::SpringJoint2D: return "SpringJoint2D";
         case ClassID::Light: return "Light";
         case ClassID::RenderSettings: return "RenderSettings";
+        case ClassID::LightmapSettings: return "LightmapSettings";
         case ClassID::BoxCollider: return "BoxCollider";
+        case ClassID::SphereCollider: return "SphereCollider";
         case ClassID::CapsuleCollider: return "CapsuleCollider";
         case ClassID::CharacterController: return "CharacterController";
+        case ClassID::NavMeshAgent: return "NavMeshAgent";
         case ClassID::ParticleSystem: return "ParticleSystem";
         case ClassID::ParticleSystemRenderer: return "ParticleSystemRenderer";
         case ClassID::Placeholder: return "Placeholder";
@@ -1014,8 +1017,10 @@ bool Object::is_component() const {
         case ClassID::PolygonCollider2D:
         case ClassID::BoxCollider2D:
         case ClassID::BoxCollider:
+        case ClassID::SphereCollider:
         case ClassID::CapsuleCollider:
         case ClassID::CharacterController:
+        case ClassID::NavMeshAgent:
         case ClassID::CompositeCollider2D:
         case ClassID::EdgeCollider2D:
         case ClassID::CapsuleCollider2D:
@@ -1050,6 +1055,8 @@ bool Object::is_component() const {
         case ClassID::RenderTexture:
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
+        case ClassID::RenderSettings:
+        case ClassID::LightmapSettings:
         case ClassID::AudioMixer:
         case ClassID::AudioMixerGroup:
         case ClassID::AudioMixerSnapshot:

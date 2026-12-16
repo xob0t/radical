@@ -459,6 +459,15 @@ Renderer::Rare& Renderer::ensure_rare() {
     return *rare_;
 }
 
+void Renderer::set_lightmap(Lightmap map, bool realtime) {
+    // Unity stores both indices as unsigned shorts. 0xffff means unassigned.
+    map.index = uint16_t(map.index);
+    if (map.index == 0xffff) map.index = -1;
+    if (!rare_ && map.is_default()) return;
+    Rare& state = ensure_rare();
+    (realtime ? state.realtime : state.baked) = map;
+}
+
 size_t Renderer::shared_material_count() const {
     if (!has_primary_shared_) return 0;
     return 1 + (rare_ ? rare_->extra_shared.size() : 0);
@@ -645,9 +654,12 @@ void Renderer::copy_rare_from(const Renderer& src) {
     has_custom_bounds = src.has_custom_bounds;
     if (src.rare_) {
         const Rare& sr = *src.rare_;
-        if (!sr.extra_shared.empty() || src.has_property_block || src.has_custom_bounds) {
+        if (!sr.extra_shared.empty() || src.has_property_block || src.has_custom_bounds ||
+            !sr.baked.is_default() || !sr.realtime.is_default()) {
             Rare& dr = ensure_rare();
             dr.extra_shared = sr.extra_shared;
+            dr.baked = sr.baked;
+            dr.realtime = sr.realtime;
             if (src.has_property_block) dr.property_block = sr.property_block;
             if (src.has_custom_bounds) {
                 dr.custom_bounds_center = sr.custom_bounds_center;
@@ -4034,6 +4046,8 @@ SER_TABLE(kSpriteTable, "Sprite", kSpriteFields);
     int32_t sorting_layer_id = 0;                                                                   \
     int32_t sorting_order = 0;                                                                      \
     int32_t mask_interaction = 0;                                                                   \
+    uint16_t baked_index = 0xffff, realtime_index = 0xffff;                                         \
+    Vec4Data baked_st{1, 1, 0, 0}, realtime_st{1, 1, 0, 0};                                         \
     std::vector<u::PPtr> materials
 
 #define RENDERER_FIELD_ENTRIES(T)                                                                   \
@@ -4046,6 +4060,10 @@ SER_TABLE(kSpriteTable, "Sprite", kSpriteFields);
     SER_FLD(T, "m_SortingLayerID", I32, sorting_layer_id),                                          \
     SER_FLD(T, "m_SortingOrder", I32, sorting_order),                                               \
     SER_FLD(T, "m_MaskInteraction", I32, mask_interaction),                                         \
+    SER_FLD(T, "m_LightmapIndex", U16, baked_index),                                                \
+    SER_FLD(T, "m_LightmapIndexDynamic", U16, realtime_index),                                      \
+    SER_STRUCT(T, "m_LightmapTilingOffset", baked_st, &kVec4Table),                                 \
+    SER_STRUCT(T, "m_LightmapTilingOffsetDynamic", realtime_st, &kVec4Table),                       \
     SER_ARRAY(T, "m_Materials", materials, &kPPtrVecOps)
 
 template <class D>
@@ -4058,6 +4076,10 @@ void apply_renderer_data(Renderer* r, ser::ObjectHandle h, const D& d) {
     r->sorting_layer_id = d.sorting_layer_id;
     r->sorting_order = d.sorting_order;
     r->mask_interaction = d.mask_interaction;
+    const auto& b = d.baked_st;
+    const auto& t = d.realtime_st;
+    r->set_lightmap({d.baked_index, {b.x, b.y, b.z, b.w}});
+    r->set_lightmap({d.realtime_index, {t.x, t.y, t.z, t.w}}, true);
     for (const u::PPtr& mp : d.materials) {
         r->push_shared_material(fast_object_cast<Material>(assets::load(h.file, mp)));
     }

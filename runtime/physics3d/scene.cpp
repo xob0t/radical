@@ -61,6 +61,12 @@ PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterOb
                      PxPairFlags& pair, const void*, PxU32) {
     if (!collide(a, b)) return PxFilterFlag::eSUPPRESS;
     pair = PxPairFlag::eCONTACT_DEFAULT;
+    // Only identified solid shapes participate in the player's collision messages.
+    // Controller proxies have no body ID and take part in simulation only.
+    if (a.word3 && b.word3)
+        pair |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
+                PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS |
+                PxPairFlag::ePRE_SOLVER_VELOCITY;
     // Continuous bodies sweep against statics. A continuous-dynamic body also sweeps
     // against other bodies that opted into sweep-based CCD.
     if ((a.word2 && PxGetFilterObjectType(attr_b) == PxFilterObjectType::eRIGID_STATIC) ||
@@ -83,6 +89,7 @@ struct ControllerFilter final : PxQueryFilterCallback, PxControllerFilterCallbac
 
     PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor*,
                                    PxHitFlags&) override {
+        if (shape->getQueryFilterData().word1) return PxQueryHitType::eNONE;
         return collide(self, shape->getSimulationFilterData()) ? PxQueryHitType::eBLOCK : PxQueryHitType::eNONE;
     }
     PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&) override {
@@ -128,10 +135,58 @@ std::shared_ptr<Sdk> acquire_sdk() {
 }
 
 BodyId body_id(const PxRigidActor& actor) { return BodyId(reinterpret_cast<uintptr_t>(actor.userData)); }
+uint32_t collider_id(const PxShape& shape) { return uint32_t(reinterpret_cast<uintptr_t>(shape.userData)); }
 
-PxQueryFilterData query_filter(uint32_t mask, InitialOverlap initial = InitialOverlap::Include) {
+// PhysX owns the streams until onContact returns. Copy values only and leave
+// managed dispatch until after fetchResults and Rigidbody write-back.
+struct ContactListener final : PxSimulationEventCallback {
+    std::vector<ContactReport> reports;
+    std::vector<PxContactPairPoint> points;
+
+    void onContact(const PxContactPairHeader& header, const PxContactPair* pairs, PxU32 count) override {
+        if (header.flags & (PxContactPairHeaderFlag::eREMOVED_ACTOR_0 | PxContactPairHeaderFlag::eREMOVED_ACTOR_1))
+            return;
+        const auto a = body_id(*header.actors[0]), b = body_id(*header.actors[1]);
+        PxVec3 relative(0);
+        // One set of pre-solver velocities per actor pair (one CCD pass).
+        if (header.extraDataStreamSize) {
+            PxContactPairExtraDataIterator data(header.extraDataStream, header.extraDataStreamSize);
+            if (data.nextItemSet() && data.preSolverVelocity) {
+                const auto* v = data.preSolverVelocity->linearVelocity;
+                relative = v[1] - v[0];
+            }
+        }
+        for (PxU32 i = 0; i < count; ++i) {
+            const auto& pair = pairs[i];
+            if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) continue;
+            ContactReport report{collider_id(*pair.shapes[0]), collider_id(*pair.shapes[1]), a, b,
+                                 pair.events.isSet(PxPairFlag::eNOTIFY_TOUCH_LOST), vec(relative), {}, {}};
+            if (!report.lost) {
+                points.resize(pair.contactCount);
+                const auto n = pair.extractContacts(points.data(), pair.contactCount);
+                report.contacts.reserve(n);
+                PxVec3 impulse(0);
+                for (PxU32 j = 0; j < n; ++j) {
+                    const auto& p = points[j];
+                    impulse += p.impulse;
+                    report.contacts.push_back({vec(p.position), vec(p.normal), p.separation});
+                }
+                report.impulse = vec(impulse);
+            }
+            reports.push_back(std::move(report));
+        }
+    }
+    void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
+    void onWake(PxActor**, PxU32) override {}
+    void onSleep(PxActor**, PxU32) override {}
+    void onTrigger(PxTriggerPair*, PxU32) override {}
+    void onAdvance(const PxRigidBody* const*, const PxTransform*, PxU32) override {}
+};
+
+PxQueryFilterData query_filter(QueryMask mask, InitialOverlap initial = InitialOverlap::Include) {
     PxQueryFilterData data;
-    data.data.word0 = mask;
+    data.data.word0 = mask.solids;
+    data.data.word1 = mask.triggers;
     if (initial == InitialOverlap::Exclude) data.flags |= PxQueryFlag::ePOSTFILTER;
     return data;
 }
@@ -150,9 +205,9 @@ struct CastFilter final : PxQueryFilterCallback {
     }
 };
 
-bool valid_cast(PxVec3& dir, float distance, uint32_t mask) {
+bool valid_cast(PxVec3& dir, float distance, QueryMask mask) {
     // PhysX treats all-zero query data as no filter, while an empty layer mask selects nothing.
-    if (!mask || !(distance > 0) || !std::isfinite(distance) || !dir.isFinite()) return false;
+    if (!(mask.solids | mask.triggers) || !(distance > 0) || !std::isfinite(distance) || !dir.isFinite()) return false;
     dir.normalize();
     return dir.isNormalized();
 }
@@ -160,12 +215,33 @@ bool valid_cast(PxVec3& dir, float distance, uint32_t mask) {
 Hit convert_hit(const PxLocationHit& h) {
     // A sweep starting in penetration can omit the contact point.
     return {body_id(*h.actor), h.distance, h.flags & PxHitFlag::ePOSITION ? vec(h.position) : Vector3{},
-            vec(h.normal), uint32_t(reinterpret_cast<uintptr_t>(h.shape->userData))};
+            vec(h.normal), collider_id(*h.shape)};
 }
 
 Hit convert_hit(const PxOverlapHit& h) {
-    return {body_id(*h.actor), 0, {}, {}, uint32_t(reinterpret_cast<uintptr_t>(h.shape->userData))};
+    return {body_id(*h.actor), 0, {}, {}, collider_id(*h.shape)};
 }
+
+struct TriggerHits final : PxOverlapCallback {
+    PxOverlapHit buffer[16];
+    const PxShape& source;
+    std::vector<TriggerPair>& pairs;
+
+    TriggerHits(const PxShape& source, std::vector<TriggerPair>& pairs)
+        : PxOverlapCallback(buffer, 16), source(source), pairs(pairs) {}
+
+    PxAgain processTouches(const PxOverlapHit* hits, PxU32 count) override {
+        const auto a = collider_id(source);
+        for (PxU32 i = 0; i < count; ++i) {
+            const auto& other = *hits[i].shape;
+            if (hits[i].actor == source.getActor() ||
+                !collide(source.getSimulationFilterData(), other.getSimulationFilterData())) continue;
+            const auto b = collider_id(other);
+            pairs.emplace_back(std::min(a, b), std::max(a, b));
+        }
+        return true;
+    }
+};
 
 template<class T>
 struct AllHits final : PxHitCallback<T> {
@@ -187,6 +263,7 @@ struct AllHits final : PxHitCallback<T> {
 struct Scene::Impl {
     std::shared_ptr<Sdk> sdk = acquire_sdk();
     Dispatcher dispatcher;
+    ContactListener contacts;
     Owned<PxScene> scene;
     std::unordered_map<BodyId, Owned<PxRigidActor>> actors;
     BodyId next = 1;
@@ -214,6 +291,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
     PxSceneDesc desc(w.sdk->physics->getTolerancesScale());
     desc.cpuDispatcher = &w.dispatcher;
     desc.filterShader = filter;
+    desc.simulationEventCallback = &w.contacts;
     desc.gravity = px(gravity);
     desc.flags |= PxSceneFlag::eENABLE_CCD;
     w.scene.reset(w.sdk->physics->createScene(desc));
@@ -224,7 +302,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
 BodyId Scene::add(const Body& body) {
-    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider};
+    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger};
     Dynamics d;
     d.kinematic = body.motion == Motion::Kinematic;
     if (body.motion == Motion::Dynamic) d.mass = body.mass;
@@ -250,6 +328,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
     if (!actor) return no_body;
     const bool sweep = d && !d->kinematic && (d->collision_mode == 1 || d->collision_mode == 2);
     const unsigned ccd = sweep ? d->collision_mode : 0;
+    bool has_solid = false;
     for (size_t i = 0; i < count; ++i) {
         const auto& part = shapes[i];
         Geometry geom;
@@ -259,13 +338,17 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         shape->setLocalPose(px(part.local) * geom.local);
         shape->userData = reinterpret_cast<void*>(uintptr_t(part.collider));
         const uint32_t layer = 1u << part.layer;
-        shape->setQueryFilterData(PxFilterData(layer, 0, 0, 0));
-        shape->setSimulationFilterData(PxFilterData(layer, part.collision_mask, ccd, 0));
+        // Triggers participate in queries only. The fixed step samples overlaps explicitly,
+        // including trigger/trigger pairs that PhysX 4.1 native trigger notifications omit.
+        if (part.trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
+        else has_solid = true;
+        shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : layer, part.trigger ? layer : 0, 0, 0));
+        shape->setSimulationFilterData(PxFilterData(layer, part.collision_mask, ccd, part.collider));
         if (!actor->attachShape(*shape)) return no_body;
     }
     if (d) {
         auto* rb = actor->is<PxRigidDynamic>();
-        if (!count) rb->setMass(d->mass);
+        if (!has_solid) rb->setMass(d->mass);
         else if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d->mass)) return no_body;
         rb->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, d->kinematic);
         rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, sweep);
@@ -390,10 +473,49 @@ bool Scene::set_gravity(Vector3 gravity) {
 }
 
 bool Scene::step(float seconds) {
+    impl_->contacts.reports.clear();
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
     impl_->scene->simulate(seconds);
     PxU32 error = 0;
     return impl_->scene->fetchResults(true, &error) && !error;
+}
+
+std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->contacts.reports); }
+
+bool Scene::has_body(BodyId id) const { return impl_->actors.count(id) != 0; }
+
+std::vector<TriggerPair> Scene::trigger_pairs() const {
+    std::vector<TriggerPair> pairs;
+    auto sample = [&](const PxShape& source, const PxGeometry& geometry, PxTransform pose) {
+        const auto mask = source.getSimulationFilterData().word1;
+        if (!mask) return;
+        // A moving trigger tests both kinds of shape. A moving solid only tests triggers.
+        auto data = query_filter({source.getQueryFilterData().word1 ? mask : 0, mask});
+        data.flags |= PxQueryFlag::eNO_BLOCK;
+        TriggerHits hits(source, pairs);
+        impl_->scene->overlap(geometry, pose, hits, data);
+    };
+
+    // Only moving actors initiate queries, excluding static/static pairs. Sample even sleeping
+    // actors so moving or resizing a static trigger is observed on the next step.
+    std::vector<PxShape*> shapes;
+    for (const auto& [id, actor] : impl_->actors) {
+        if (!actor->is<PxRigidDynamic>()) continue;
+        shapes.resize(actor->getNbShapes());
+        if (shapes.empty()) continue;
+        actor->getShapes(shapes.data(), PxU32(shapes.size()));
+        for (auto* shape : shapes)
+            sample(*shape, shape->getGeometry().any(), actor->getGlobalPose() * shape->getLocalPose());
+    }
+    for (const auto& [id, controller] : impl_->controllers) {
+        // Use the full upright capsule at the end of Move, not the smaller simulation proxy.
+        auto& c = static_cast<const PxCapsuleController&>(*controller);
+        sample(proxy(c), PxCapsuleGeometry(c.getRadius(), c.getHeight() * 0.5f),
+               PxTransform(px(centre(c)), PxQuat(PxHalfPi, PxVec3(0, 0, 1))));
+    }
+    std::sort(pairs.begin(), pairs.end());
+    pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+    return pairs;
 }
 
 ControllerId Scene::add_controller(const CapsuleController& c) {
@@ -422,6 +544,7 @@ ControllerId Scene::add_controller(const CapsuleController& c) {
     auto& shape = proxy(*controller);
     // The smaller simulation proxy has no BodyId and trails immediate motion until step().
     shape.setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, false);
+    shape.userData = reinterpret_cast<void*>(uintptr_t(c.collider));
     shape.setSimulationFilterData(PxFilterData(1u << c.layer, c.collision_mask, 0, 0));
     const auto id = ControllerId(w.next_controller++);
     w.controllers.emplace(id, std::move(controller));
@@ -453,7 +576,7 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
     return result;
 }
 
-std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float distance, QueryMask mask,
                                   InitialOverlap initial) const {
     auto dir = px(direction);
     if (!px(origin).isFinite() || !valid_cast(dir, distance, mask)) return {};
@@ -464,7 +587,7 @@ std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float dista
     return convert_hit(hits.block);
 }
 
-std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
                                 InitialOverlap initial) const {
     Geometry geom;
     auto dir = px(direction);
@@ -476,7 +599,7 @@ std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 directio
     return convert_hit(hits.block);
 }
 
-void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, QueryMask mask,
                         InitialOverlap initial, Visitor visit, void* context) const {
     auto dir = px(direction);
     if (!visit || !px(origin).isFinite() || !valid_cast(dir, distance, mask)) return;
@@ -488,7 +611,7 @@ void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, uint3
     impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
 }
 
-void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
                       InitialOverlap initial, Visitor visit, void* context) const {
     Geometry geom;
     auto dir = px(direction);
@@ -499,16 +622,16 @@ void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float d
     impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
 }
 
-void Scene::overlap_all(const Shape& shape, Pose pose, uint32_t mask, Visitor visit, void* context) const {
+void Scene::overlap_all(const Shape& shape, Pose pose, QueryMask mask, Visitor visit, void* context) const {
     Geometry geom;
-    if (!visit || !mask || !px(pose).isValid() || !geom.init(shape)) return;
+    if (!visit || !(mask.solids | mask.triggers) || !px(pose).isValid() || !geom.init(shape)) return;
     AllHits<PxOverlapHit> hits(visit, context);
     auto data = query_filter(mask);
     data.flags |= PxQueryFlag::eNO_BLOCK;
     impl_->scene->overlap(geom.value.any(), px(pose) * geom.local, hits, data);
 }
 
-std::vector<BodyId> Scene::overlap(const Shape& shape, Pose pose, uint32_t mask) const {
+std::vector<BodyId> Scene::overlap(const Shape& shape, Pose pose, QueryMask mask) const {
     std::vector<BodyId> ids;
     overlap_all(shape, pose, mask, [](void* ctx, const Hit& hit) {
         static_cast<std::vector<BodyId>*>(ctx)->push_back(hit.body);
