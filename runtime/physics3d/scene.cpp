@@ -324,6 +324,58 @@ bool Scene::set_velocity(BodyId id, Vector3 velocity) {
     return true;
 }
 
+bool Scene::accumulate(BodyId id, Forces& forces, ForceMode mode, Vector3 force, Vector3 torque,
+                       const Vector3* position) const {
+    auto* rb = impl_->moving(id, false);
+    if (!rb) return false;
+    auto f = px(force), t = px(torque);
+    const bool independent = mode == ForceMode::Acceleration || mode == ForceMode::VelocityChange;
+    if (!independent && mode != ForceMode::Force && mode != ForceMode::Impulse) return false;
+    if (position) {
+        // Unity converts mass-independent point forces to equivalent forces/impulses.
+        // Their moment still acts through the inertia tensor, unlike a direct angular acceleration.
+        if (independent) f *= rb->getMass();
+        const auto center = rb->getGlobalPose().transform(rb->getCMassLocalPose().p);
+        t = (px(*position) - center).cross(f);
+    }
+    if (!f.isFinite() || !t.isFinite() || (f.isZero() && t.isZero())) return false;
+    PxVec3 linear = f, angular = t;
+    if (position || !independent)
+        PxRigidBodyExt::computeVelocityDeltaFromImpulse(*rb, f, t, linear, angular);
+    auto& sum = mode == ForceMode::Force || mode == ForceMode::Acceleration
+                    ? forces.acceleration : forces.velocity_change;
+    linear += px(sum.linear);
+    angular += px(sum.angular);
+    if (!linear.isFinite() || !angular.isFinite()) return false;
+    sum = {vec(linear), vec(angular)};
+    forces.pending = true;
+    return true;
+}
+
+void Scene::apply(BodyId id, const Forces& forces) {
+    auto* rb = impl_->moving(id, false);
+    if (!rb) return;
+    auto submit = [rb](const Velocity& v, PxForceMode::Enum mode) {
+        if (!px(v.linear).isZero()) rb->addForce(px(v.linear), mode);
+        if (!px(v.angular).isZero()) rb->addTorque(px(v.angular), mode);
+    };
+    submit(forces.acceleration, PxForceMode::eACCELERATION);
+    submit(forces.velocity_change, PxForceMode::eVELOCITY_CHANGE);
+}
+
+bool Scene::sleeping(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    auto* rb = it == impl_->actors.end() ? nullptr : it->second->is<PxRigidDynamic>();
+    return rb && rb->isSleeping();
+}
+
+void Scene::set_sleeping(BodyId id, bool sleep) {
+    if (auto* rb = impl_->moving(id, false)) {
+        if (sleep) rb->putToSleep();
+        else rb->wakeUp();
+    }
+}
+
 bool Scene::move_kinematic(BodyId id, Pose target) {
     auto* rb = impl_->moving(id, true);
     if (!rb || !px(target).isValid()) return false;

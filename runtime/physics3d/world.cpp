@@ -189,7 +189,7 @@ void set_gravity(Vector3 gravity) {
     settings().gravity = gravity;
 }
 
-void sync_transforms() {
+static void sync_world(bool simulate) {
     const auto& live = controllers.view();
     bool boxes_changed, capsules_changed;
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
@@ -220,7 +220,7 @@ void sync_transforms() {
     auto remove = [](BodyId id) { if (id) world.scene->remove(id); };
     remove_missing(world.boxes, remove);
     remove_missing(world.capsules, remove);
-    world.bodies.sync(*world.scene);
+    world.bodies.sync(*world.scene, simulate);
     world.instance_epoch = instance_id_change_epoch();
     world.layer_epoch = layer_generation();
     for (auto* c : live) {
@@ -229,6 +229,8 @@ void sync_transforms() {
     }
     remove_missing(world.controllers, [](ControllerId id) { world.scene->remove_controller(id); });
 }
+
+void sync_transforms() { sync_world(false); }
 
 const Scene* query_scene() {
     // First use can precede the first fixed step. Keep casts on the synchronized
@@ -241,6 +243,22 @@ const Scene* query_scene() {
     return world.scene.get();
 }
 
+void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const Vector3* position) {
+    if (dynamics.kinematic || destroying || persistent_asset || !player::active_in_hierarchy_for_scripts(game_object) ||
+        game_object->destroying || !transform()) return;
+    // Scripts can run before the first physics step, after adding a body or after teleporting it.
+    // Reuse the synchronized actor for repeated calls, but keep the result on the component so
+    // another sync (even one that replaces the actor) cannot lose or reapply an impulse.
+    const auto* scene = query_scene();
+    auto id = world.bodies.synced_dynamic(*this);
+    if (!id) {
+        sync_transforms();
+        scene = world.scene.get();
+        id = world.bodies.synced_dynamic(*this);
+    }
+    if (scene && scene->accumulate(id, forces, mode, force, torque, position)) set_sleeping(false);
+}
+
 int32_t collider_instance_id(const Hit& hit) {
     auto it = world.colliders.find(hit.collider);
     return it == world.colliders.end() ? 0 : it->second;
@@ -249,7 +267,7 @@ int32_t collider_instance_id(const Hit& hit) {
 void fixed_update(float seconds) {
     // Games using colliders only as data need no SDK until the first query or explicit sync.
     if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;
-    sync_transforms();
+    sync_world(true);
     if (!world.scene) return;
     if (world.scene->step(seconds)) world.bodies.write_back(*world.scene);
     else RWARN("physics3d", "PhysX step failed");
