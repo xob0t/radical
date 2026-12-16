@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -262,6 +263,8 @@ struct Layer {
     int32_t blending = kLayerOverride;
     float default_weight = 1;
     bool synced_affects_timing = false;
+    // Sorted active Transform path hashes. A mask can exclude every path.
+    std::optional<std::vector<uint32_t>> skeleton_mask;
 };
 
 struct ControllerData {

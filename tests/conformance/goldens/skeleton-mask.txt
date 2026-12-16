@@ -1,0 +1,7 @@
+BEGIN skeleton-mask default
+base parent=f:40000000 selected=f:40000000 excluded=f:40000000 unlisted=f:40000000
+override parent=f:40000000 selected=f:41400000 excluded=f:40000000 unlisted=f:40000000
+additive parent=f:40000000 selected=f:40C00000 excluded=f:40000000 unlisted=f:40000000
+both parent=f:40000000 selected=f:41100000 excluded=f:40000000 unlisted=f:40000000
+single parent=f:00000000 selected=f:41400000
+END
