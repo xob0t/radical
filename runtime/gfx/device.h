@@ -435,6 +435,12 @@ public:
     virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
     virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
     virtual void draw(const DrawCall& call) = 0;
+    // Submits a draw and returns true iff the backend actually issued it (false when the backend rejects
+    // the draw early, e.g. GXM shader patching failure or D3D11 input-layout failure).
+    virtual bool draw_checked(const DrawCall& call) {
+        draw(call);
+        return true;
+    }
 
     // --- frame ---
     virtual void backbuffer_size(int& width, int& height) const = 0;

@@ -1094,6 +1094,7 @@ struct ActiveSpriteMaskState {
     SpriteMaskBitCache bit_cache;
     uint64_t stencil_epoch = 0;  // last observed device()->stencil_discard_epoch()
     bool dynamic = false;
+    bool static_valid = true;
 
     void clear() {
         cam = nullptr;
@@ -1104,6 +1105,7 @@ struct ActiveSpriteMaskState {
         bit_cache.reset();
         stencil_epoch = 0;
         dynamic = false;
+        static_valid = true;
     }
 };
 
@@ -1344,6 +1346,7 @@ struct MaskPlan {
 };
 
 bool plan_mask_test(const Renderer* r, MaskPlan& out);
+bool redraw_static_masks();
 bool materialize_mask_stencil(const MaskPlan& plan, StencilOverride& out, bool* out_drew_stencil = nullptr);
 
 // Collects the SpriteMasks `cam` sees and prepares g_masks.
@@ -1432,10 +1435,7 @@ void prepare_sprite_masks(Camera* cam, TransformWorldCache& tcache, const std::v
     gfx::Device* dev = device();
     if (g_masks.ranges.size() <= 4) {
         g_masks.dynamic = false;
-        for (const SeenSpriteMask& m : g_masks.seen) {
-            draw_sprite_mask(m.mask, m.sprite, m.world, g_masks.ranges[m.range_idx].bit, false);
-        }
-        g_masks.stencil_epoch = dev ? dev->stencil_discard_epoch() : 0;
+        redraw_static_masks();
         return;
     }
 
@@ -1521,6 +1521,72 @@ inline bool mask_plans_batch_compatible(const MaskPlan& a, const MaskPlan& b) {
     return a.dynamic_ranges_equal(b);
 }
 
+// Draws (or re-draws) all static (<= 4 ranges) masks into their fixed bits, verifying that no tile-based
+// stencil discard occurred across the full pass. Retries once after clearing post-discard writes; on persistent
+// discard or unrecoverable post-discard clear failure, marks g_masks.static_valid = false so callers fail closed.
+bool redraw_static_masks() {
+    gfx::Device* dev = device();
+    auto cur_epoch = [&]() -> uint64_t { return dev ? dev->stencil_discard_epoch() : 0; };
+    static std::vector<size_t> post_discard_indices;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint64_t attempt_epoch = cur_epoch();
+        uint64_t latest_epoch = attempt_epoch;
+        post_discard_indices.clear();
+
+        for (size_t idx = 0; idx < g_masks.seen.size(); ++idx) {
+            const uint64_t before = cur_epoch();
+            if (before != latest_epoch) {
+                latest_epoch = before;
+                post_discard_indices.clear();
+            }
+            const SeenSpriteMask& m = g_masks.seen[idx];
+            const uint8_t bit = g_masks.ranges[m.range_idx].bit;
+            const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, false);
+            const uint64_t after = cur_epoch();
+            if (after != latest_epoch) {
+                latest_epoch = after;
+                post_discard_indices.clear();
+                if (drew) post_discard_indices.push_back(idx);
+            } else if (latest_epoch != attempt_epoch && drew) {
+                post_discard_indices.push_back(idx);
+            }
+        }
+
+        const uint64_t final_epoch = cur_epoch();
+        if (final_epoch == attempt_epoch) {
+            g_masks.stencil_epoch = final_epoch;
+            g_masks.static_valid = true;
+            return true;
+        }
+
+        // Discard occurred mid-redraw: clear any post-discard writes before retrying (or failing closed).
+        bool clean_ok = true;
+        if (!post_discard_indices.empty() && final_epoch == latest_epoch) {
+            uint8_t written_bits = 0;
+            for (size_t idx : post_discard_indices) written_bits |= g_masks.ranges[g_masks.seen[idx].range_idx].bit;
+            if (!clear_sprite_mask_bits(g_masks.cam, written_bits)) {
+                for (size_t idx : post_discard_indices) {
+                    const SeenSpriteMask& m = g_masks.seen[idx];
+                    const uint8_t bit = g_masks.ranges[m.range_idx].bit;
+                    clean_ok &= draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/true);
+                }
+            }
+        }
+        const uint64_t post_clean_epoch = cur_epoch();
+        if (post_clean_epoch != final_epoch) clean_ok = true;  // hardware wiped stencil again
+        g_masks.stencil_epoch = post_clean_epoch;
+        if (!clean_ok) {
+            g_masks.static_valid = false;
+            return false;
+        }
+    }
+
+    g_masks.stencil_epoch = cur_epoch();
+    g_masks.static_valid = false;
+    return false;
+}
+
 // Detects mid-camera stencil discards from tile-based backends (Vita sceGxm non-storing scene splits) and
 // invalidates/re-draws cached SpriteMask stencil contents before the next masked renderer tests them.
 void sync_stencil_epoch() {
@@ -1529,10 +1595,7 @@ void sync_stencil_epoch() {
     if (cur == g_masks.stencil_epoch) return;
     g_masks.stencil_epoch = cur;
     if (!g_masks.dynamic) {
-        for (const SeenSpriteMask& m : g_masks.seen) {
-            draw_sprite_mask(m.mask, m.sprite, m.world, g_masks.ranges[m.range_idx].bit, false);
-        }
-        g_masks.stencil_epoch = dev ? dev->stencil_discard_epoch() : 0;
+        redraw_static_masks();
     } else {
         // Non-storing scene end resets hardware stencil to background 0, so every slot (including poisoned ones) is clean.
         g_masks.bit_cache.reset();
@@ -1541,7 +1604,7 @@ void sync_stencil_epoch() {
 
 // Materializes `plan` into the GPU stencil buffer (on the dynamic > 4 ranges path) and fills `out`.
 // Must only be called immediately before submitting a draw (never during batch lookahead).
-// Returns false if the renderer must not draw (invisible, or all stencil slots were poisoned on clear failure).
+// Returns false if the renderer must not draw (invisible, static masks invalid, or stencil slots poisoned/discarded).
 bool materialize_mask_stencil(const MaskPlan& plan, StencilOverride& out, bool* out_drew_stencil) {
     out = StencilOverride{};
     if (out_drew_stencil) *out_drew_stencil = false;
@@ -1550,6 +1613,10 @@ bool materialize_mask_stencil(const MaskPlan& plan, StencilOverride& out, bool* 
     sync_stencil_epoch();
     uint8_t bits = 0;
     if (!g_masks.dynamic) {
+        if (!g_masks.static_valid) {
+            out = StencilOverride{};
+            return false;  // fail closed: static mask redraw suffered persistent discard or unrecoverable clear
+        }
         bits = plan.static_bits;
     } else {
         static std::vector<uint32_t> active_scratch;
@@ -1558,59 +1625,122 @@ bool materialize_mask_stencil(const MaskPlan& plan, StencilOverride& out, bool* 
         } else {
             active_scratch = plan.extra_ranges;
         }
+        struct PostDiscardWrite {
+            uint32_t range_idx;
+            uint8_t bit;
+        };
+        static std::vector<PostDiscardWrite> post_discard_writes;
+
+        gfx::Device* dev = device();
+        auto cur_epoch = [&]() -> uint64_t { return dev ? dev->stencil_discard_epoch() : 0; };
         bool drew_any = false;
-        auto clear_slot = [&](uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool {
-            size_t mask_count = 0;
-            for (uint32_t r : old_ranges) {
-                mask_count += g_masks.range_offsets[r + 1] - g_masks.range_offsets[r];
-            }
-            bool tried_fullscreen = false;
-            if (mask_count > 4) {
-                tried_fullscreen = true;
-                if (clear_sprite_mask_bits(g_masks.cam, bit)) {
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const uint64_t attempt_epoch = cur_epoch();
+            uint64_t latest_epoch = attempt_epoch;
+            post_discard_writes.clear();
+
+            auto clear_slot = [&](uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool {
+                size_t mask_count = 0;
+                for (uint32_t r : old_ranges) {
+                    mask_count += g_masks.range_offsets[r + 1] - g_masks.range_offsets[r];
+                }
+                bool tried_fullscreen = false;
+                if (mask_count > 4) {
+                    tried_fullscreen = true;
+                    if (clear_sprite_mask_bits(g_masks.cam, bit)) {
+                        drew_any = true;
+                        return true;
+                    }
+                }
+                bool all_cleared = true;
+                for (uint32_t r : old_ranges) {
+                    const uint32_t begin = g_masks.range_offsets[r];
+                    const uint32_t end = g_masks.range_offsets[r + 1];
+                    for (uint32_t k = begin; k < end; ++k) {
+                        const SeenSpriteMask& m = g_masks.seen[g_masks.range_masks[k]];
+                        const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/true);
+                        drew_any |= drew;
+                        all_cleared &= drew;
+                    }
+                }
+                if (all_cleared) return true;
+                if (!tried_fullscreen && clear_sprite_mask_bits(g_masks.cam, bit)) {
                     drew_any = true;
                     return true;
                 }
-            }
-            bool all_cleared = true;
-            for (uint32_t r : old_ranges) {
-                const uint32_t begin = g_masks.range_offsets[r];
-                const uint32_t end = g_masks.range_offsets[r + 1];
+                RWARN_ONCE("render", "SpriteMask stencil bit clear failed: poisoning slot for this camera pass");
+                return false;
+            };
+            auto draw_range = [&](uint32_t range_idx, uint8_t bit) {
+                const uint64_t before = cur_epoch();
+                if (before != latest_epoch) {
+                    latest_epoch = before;
+                    post_discard_writes.clear();
+                }
+                bool range_drew = false;
+                const uint32_t begin = g_masks.range_offsets[range_idx];
+                const uint32_t end = g_masks.range_offsets[range_idx + 1];
                 for (uint32_t k = begin; k < end; ++k) {
                     const SeenSpriteMask& m = g_masks.seen[g_masks.range_masks[k]];
-                    const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/true);
+                    const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/false);
                     drew_any |= drew;
-                    all_cleared &= drew;
+                    range_drew |= drew;
+                }
+                const uint64_t after = cur_epoch();
+                if (after != latest_epoch) {
+                    latest_epoch = after;
+                    post_discard_writes.clear();
+                    if (range_drew) post_discard_writes.push_back({range_idx, bit});
+                } else if (latest_epoch != attempt_epoch && range_drew) {
+                    post_discard_writes.push_back({range_idx, bit});
+                }
+            };
+
+            bits = g_masks.bit_cache.materialize(active_scratch, clear_slot, draw_range);
+            const uint64_t final_epoch = cur_epoch();
+            if (final_epoch == attempt_epoch) {
+                g_masks.stencil_epoch = final_epoch;
+                break;
+            }
+
+            // A stencil discard occurred mid-materialization: clear (or poison) any physical bits written after
+            // the last discard before resetting the cache so stale post-discard pixels are never recycled.
+            uint8_t dirty_bits_to_poison = 0;
+            if (!post_discard_writes.empty() && final_epoch == latest_epoch) {
+                uint8_t written_bits = 0;
+                for (const PostDiscardWrite& w : post_discard_writes) written_bits |= w.bit;
+                if (!clear_sprite_mask_bits(g_masks.cam, written_bits)) {
+                    for (const PostDiscardWrite& w : post_discard_writes) {
+                        const uint32_t begin = g_masks.range_offsets[w.range_idx];
+                        const uint32_t end = g_masks.range_offsets[w.range_idx + 1];
+                        bool cleared = true;
+                        for (uint32_t k = begin; k < end; ++k) {
+                            const SeenSpriteMask& m = g_masks.seen[g_masks.range_masks[k]];
+                            cleared &= draw_sprite_mask(m.mask, m.sprite, m.world, w.bit, /*clear_mode=*/true);
+                        }
+                        if (!cleared) dirty_bits_to_poison |= w.bit;
+                    }
                 }
             }
-            if (all_cleared) return true;
-            if (!tried_fullscreen && clear_sprite_mask_bits(g_masks.cam, bit)) {
-                drew_any = true;
-                return true;
-            }
-            RWARN_ONCE("render", "SpriteMask stencil bit clear failed: poisoning slot for this camera pass");
-            return false;
-        };
-        auto draw_range = [&](uint32_t range_idx, uint8_t bit) {
-            const uint32_t begin = g_masks.range_offsets[range_idx];
-            const uint32_t end = g_masks.range_offsets[range_idx + 1];
-            for (uint32_t k = begin; k < end; ++k) {
-                const SeenSpriteMask& m = g_masks.seen[g_masks.range_masks[k]];
-                drew_any |= draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/false);
-            }
-        };
-        gfx::Device* dev = device();
-        bits = g_masks.bit_cache.materialize(active_scratch, clear_slot, draw_range);
-        // If a tile-based scene split discarded stencil while materializing, reset and retry once cleanly.
-        if (dev && dev->stencil_discard_epoch() != g_masks.stencil_epoch) {
-            g_masks.stencil_epoch = dev->stencil_discard_epoch();
+            const uint64_t post_clean_epoch = cur_epoch();
+            if (post_clean_epoch != final_epoch) dirty_bits_to_poison = 0;  // hardware wiped stencil again
+            g_masks.stencil_epoch = post_clean_epoch;
             g_masks.bit_cache.reset();
-            bits = g_masks.bit_cache.materialize(active_scratch, clear_slot, draw_range);
-            g_masks.stencil_epoch = dev->stencil_discard_epoch();
+            for (uint8_t b : {uint8_t(0x80), uint8_t(0x40), uint8_t(0x20), uint8_t(0x10)}) {
+                if (dirty_bits_to_poison & b) g_masks.bit_cache.poison_bit(b);
+            }
+
+            if (attempt + 1 == 2) {
+                // Second consecutive discard during materialization: fail closed rather than accepting incomplete masks.
+                bits = 0;
+                break;
+            }
         }
+
         if (out_drew_stencil) *out_drew_stencil = drew_any;
         if (!bits) {
-            // Fail closed: all 4 stencil slots were poisoned; never draw with stale or unmasked stencil state.
+            // Fail closed: all 4 stencil slots poisoned or persistent mid-materialization discard.
             out = StencilOverride{};
             return false;
         }

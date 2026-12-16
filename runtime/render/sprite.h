@@ -454,6 +454,15 @@ struct SpriteMaskBitCache {
         clock = 0;
     }
 
+    void poison_bit(uint8_t bit) {
+        for (int s = 0; s < 4; ++s) {
+            if (slots[s].bit == bit) {
+                slots[s].poisoned = true;
+                slots[s].ranges.clear();
+            }
+        }
+    }
+
     // Materializes all sorted, unique range indices in `active` into a subset of the four SpriteMask stencil bits and
     // returns their bitwise OR (0 if `active` is empty or all slots are poisoned and clearing failed).
     // - `clear_slot_fn(uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool` zeroes ONLY `bit` before reusing

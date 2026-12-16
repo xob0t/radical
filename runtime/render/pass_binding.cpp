@@ -990,7 +990,7 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
     }
 }
 
-void draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
+bool draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
                         const PairPrograms& programs, const Props& props, const DrawEnv& env, gfx::DrawCall geometry) {
     bind_stage_direct(dev, gfx::Stage::Vertex, vs, programs.vs, env, props);
     bind_stage_direct(dev, gfx::Stage::Fragment, ps, programs.ps, env, props);
@@ -999,7 +999,7 @@ void draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramV
     geometry.state = resolve_state(pass.state, props, env.into_texture);
     if (g_light_scissor_active) geometry.state.scissor = true;
     apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
-    dev->draw(geometry);
+    return dev->draw_checked(geometry);
 }
 
 }  // namespace
@@ -1020,8 +1020,7 @@ bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
     if (!vs || !ps) return false;
     PairPrograms programs = pair_programs(*vs, *ps, g_lit_spot_cookie);
     if (!programs.vs || !programs.ps) return false;
-    draw_pass_resolved(dev, pass, *vs, *ps, programs, props, env, geometry);
-    return true;
+    return draw_pass_resolved(dev, pass, *vs, *ps, programs, props, env, geometry);
 }
 
 }  // namespace detail
@@ -2508,7 +2507,7 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
     }
 }
 
-void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
+bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
                                 Material::PassDrawPlan& plan, const CamEnv& cam, Texture* sprite_main_tex,
                                 const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
                                 gfx::Program* replay_ps = nullptr) {
@@ -2608,16 +2607,16 @@ void submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     geometry.index_count = call.index_count;
     geometry.first_index = call.first_index;
     geometry.base_vertex = call.base_vertex;
-    dev->draw(geometry);
+    return dev->draw_checked(geometry);
 }
 
-void execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderData& sd, const ShaderPass& pass,
+bool execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderData& sd, const ShaderPass& pass,
                             Material::PassCache& pc, DrawPlanKind kind, Texture* sprite_main_tex, const Matrix4& world,
                             const gfx::DrawCall& call, bool world_is_identity = false) {
     const CamEnv* cam_ptr = nullptr;
     Material::PassDrawPlan& plan =
         ensure_and_update_pass_draw_plan(material, sd, pass, pc, kind, world, world_is_identity, cam_ptr);
-    submit_pass_draw_plan_body(dev, material, sd, pc, plan, *cam_ptr, sprite_main_tex, call);
+    return submit_pass_draw_plan_body(dev, material, sd, pc, plan, *cam_ptr, sprite_main_tex, call);
 }
 
 void build_sprite_override_sheet(PropertySheet& out, Texture* main_tex, Texture* alpha_tex,
@@ -3346,25 +3345,23 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
             draw_lit(material, sd, sub, *pc, call,
                      [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
                          if (!lpc.programs.vs || !lpc.programs.ps) return;
-                         drew = true;
                          if (plan)
-                             execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::Direct, nullptr, world, c);
+                             drew |= execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::Direct, nullptr,
+                                                            world, c);
                          else
-                             draw_pass_resolved(dev, pass, *lpc.vs, *lpc.ps, lpc.programs, props, env, c);
+                             drew |= draw_pass_resolved(dev, pass, *lpc.vs, *lpc.ps, lpc.programs, props, env, c);
                      });
             return drew;
         }
         if (pc->programs.vs && pc->programs.ps) {
             if (!override_props && draw_plan_enabled()) {
-                execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
-                                       DrawPlanKind::Direct, nullptr, world, call);
-            } else {
-                Props props{override_props, &material->props, &sd, nullptr};
-                DrawEnv env = make_env(world);
-                draw_pass_resolved(dev, sub->passes[size_t(pc->single_pass_index)], *pc->vs, *pc->ps, pc->programs,
-                                   props, env, call);
+                return execute_pass_draw_plan(dev, material, sd, sub->passes[size_t(pc->single_pass_index)], *pc,
+                                              DrawPlanKind::Direct, nullptr, world, call);
             }
-            return true;
+            Props props{override_props, &material->props, &sd, nullptr};
+            DrawEnv env = make_env(world);
+            return draw_pass_resolved(dev, sub->passes[size_t(pc->single_pass_index)], *pc->vs, *pc->ps, pc->programs,
+                                      props, env, call);
         }
         return false;
     }
@@ -3968,8 +3965,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
         geometry.vs = b.vs;
         geometry.ps = b.ps;
         geometry.state = b.state;
-        dev->draw(geometry);
-        return true;
+        return dev->draw_checked(geometry);
     }
 
     const ShaderData& sd = *material->shader->data;
@@ -4113,8 +4109,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     geometry.vs = b.vs;
     geometry.ps = b.ps;
     geometry.state = b.state;
-    dev->draw(geometry);
-    return true;
+    return dev->draw_checked(geometry);
 }
 
 #ifndef __vita__

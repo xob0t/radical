@@ -439,6 +439,11 @@ public:
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
     void draw(const DrawCall& call) override;
+    bool draw_checked(const DrawCall& call) override {
+        const uint64_t before = counters().draws;
+        draw(call);
+        return counters().draws > before;
+    }
 
     void backbuffer_size(int& width, int& height) const override {
         width = bb_width_;
