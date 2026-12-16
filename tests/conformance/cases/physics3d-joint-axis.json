@@ -1,0 +1,6 @@
+{
+  "probe": "physics3d-joint-axis",
+  "fps": 50,
+  "opt_in": true,
+  "xfail": "Unity 6 uses native receiver Joint bindings. The PC bridge implements Unity 2020 managed receivers."
+}

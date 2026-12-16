@@ -1,0 +1,7 @@
+BEGIN physics3d-joint-axis default
+connected 1
+control anchor=p:0 atPivot=1 posed=0
+axis anchor=p:0 atPivot=1 posed=0
+swing anchor=p:0 atPivot=1 posed=0
+manual anchor=p:0 atPivot=1 posed=0
+END

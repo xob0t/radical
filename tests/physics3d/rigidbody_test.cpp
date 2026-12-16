@@ -798,6 +798,65 @@ void joint_chain() {
     links[0]->game_object->set_active_self(false);
 }
 
+// Unity 2020.3.49f1, repeated with and without SyncTransforms before writing the axis.
+void joint_axis() {
+    using Obj = Il2CppObject*;
+    using Set = void (*)(Obj, const Vector3*);
+    auto axis = test_icall<Set>("UnityEngine.Joint::set_axis_Injected(UnityEngine.Vector3&)");
+    auto swing = test_icall<Set>("UnityEngine.CharacterJoint::set_swingAxis_Injected(UnityEngine.Vector3&)");
+    auto set_auto = test_icall<void (*)(Obj, bool)>("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolean)");
+    auto get_anchor = test_icall<void (*)(Obj, Vector3*)>("UnityEngine.Joint::get_connectedAnchor_Injected(UnityEngine.Vector3&)");
+    auto set_anchor = test_icall<Set>("UnityEngine.Joint::set_connectedAnchor_Injected(UnityEngine.Vector3&)");
+    auto kinematic = test_icall<void (*)(Obj, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
+    if (!axis || !swing || !set_auto || !get_anchor || !set_anchor || !kinematic) return;
+    auto* pivot = component<Rigidbody>(player::create_game_object("Pivot"));
+    pivot->dynamics.kinematic = true;
+    const Vector3 right{1, 0, 0}, up{0, 1, 0}, forward{0, 0, 1}, manual{.125f, 0, 0};
+    enum Edit { Axis, Swing, DisableAuto, World, Manual, Both, FreezeAnchor, RepeatAuto };
+    struct Case { Edit edit; float reported, physical; };
+    constexpr Case cases[] = {{Axis, .25f, 0}, {Swing, .25f, 0}, {DisableAuto, 0, 0}, {World, .25f, 0},
+                              {Manual, .125f, .125f}, {Both, .25f, 0}, {FreezeAnchor, .25f, .25f}, {RepeatAuto, 0, 0}};
+    for (const auto& c : cases) {
+        auto* go = player::create_game_object("Link");
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.kinematic = true;
+        rb->dynamics.use_gravity = false;
+        auto* joint = component<CharacterJoint>(go);
+        joint->settings.low.limit = joint->settings.high.limit = 0;
+        joint->settings.swing1.limit = joint->settings.swing2.limit = 0;
+        joint->connect(c.edit == World ? nullptr : pivot);
+        auto self = reinterpret_cast<Obj>(&joint);
+        if (c.edit == Manual || c.edit == RepeatAuto) set_auto(self, false);
+        fixed_update(dt);
+        go->transform()->set_position({.25f, 0, 0});
+        const auto pose = unity_math::from_euler_rad({60 * unity_math::kDeg2Rad, 0, 0});
+        go->transform()->set_rotation(pose);
+        if (c.edit == Swing) sync_transforms();
+        switch (c.edit) {
+            case Axis: axis(self, &right); break;
+            case Swing: swing(self, &up); break;
+            case DisableAuto:
+            case RepeatAuto: set_auto(self, false); break;
+            case World: axis(self, &forward); break;
+            case Manual: set_anchor(self, &manual); swing(self, &up); break;
+            case Both: axis(self, &right); swing(self, &up); break;
+            case FreezeAnchor: axis(self, &right); set_auto(self, false); break;
+        }
+        Vector3 reported{};
+        get_anchor(self, &reported);
+        expect_near(reported.x, c.reported, 1e-5, "joint reports configured anchor");
+        sync_transforms();
+        kinematic(reinterpret_cast<Obj>(&rb), false);
+        for (int k = 0; k < 26; ++k) fixed_update(dt);
+        expect_near(go->transform()->position().x, c.physical, 1e-4,
+                    "axis edits preserve the solver anchor until an anchor edit");
+        expect_near(std::abs(unity_math::qdot(go->transform()->rotation(), pose)), 1, 1e-5,
+                    "axis or automatic mode writes take the current orientation as rest");
+        go->set_active_self(false);
+    }
+    pivot->game_object->set_active_self(false);
+}
+
 void joint_anchors() {
     auto* support = component<Rigidbody>(player::create_game_object("Pivot"));
     support->dynamics.kinematic = true;
@@ -964,6 +1023,7 @@ int main() {
     capsule_contacts();
     sphere_contacts();
     hierarchy();
+    joint_axis();
     joint_anchors();
     joint_lifetime();
     creation();

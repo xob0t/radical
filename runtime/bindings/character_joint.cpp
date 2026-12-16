@@ -41,14 +41,14 @@ RADICAL_ICALL("UnityEngine.Joint::get_autoConfigureConnectedAnchor()", bool, get
 
 RADICAL_ICALL("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolean)", void, set_auto,
               (Il2CppObject* self, bool value)) {
-    if (auto* j = joint(self); j && j->auto_anchor != value) {
+    if (auto* j = joint(self)) {
         j->auto_anchor = value;
-        j->configure_anchor();
+        j->capture_frame();
         ++j->revision;
     }
 }
 
-#define STRUCT(cls, name, type, managed_type, field)                                                                \
+#define STRUCT(cls, name, type, managed_type, field, update)                                                        \
     RADICAL_ICALL("UnityEngine." #cls "::get_" #name "_Injected(UnityEngine." #managed_type "&)", void, get_##name, \
                   (Il2CppObject* self, type* out)) {                                                                \
         auto* j = joint(self);                                                                                      \
@@ -58,35 +58,22 @@ RADICAL_ICALL("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolea
                   (Il2CppObject* self, const type* v)) {                                                            \
         if (auto* j = joint(self); j && v) {                                                                       \
             j->settings.field = *v;                                                                                \
+            update;                                                                                                \
             ++j->revision;                                                                                          \
         }                                                                                                           \
     }
 
-STRUCT(Joint, axis, Vector3, Vector3, axis)
-STRUCT(Joint, connectedAnchor, Vector3, Vector3, connected_anchor)
-STRUCT(CharacterJoint, swingAxis, Vector3, Vector3, swing_axis)
-STRUCT(CharacterJoint, lowTwistLimit, JointLimit, SoftJointLimit, low)
-STRUCT(CharacterJoint, highTwistLimit, JointLimit, SoftJointLimit, high)
-STRUCT(CharacterJoint, swing1Limit, JointLimit, SoftJointLimit, swing1)
-STRUCT(CharacterJoint, swing2Limit, JointLimit, SoftJointLimit, swing2)
-STRUCT(CharacterJoint, twistLimitSpring, LimitSpring, SoftJointLimitSpring, twist_spring)
-STRUCT(CharacterJoint, swingLimitSpring, LimitSpring, SoftJointLimitSpring, swing_spring)
+STRUCT(Joint, axis, Vector3, Vector3, axis, j->reorient())
+STRUCT(CharacterJoint, swingAxis, Vector3, Vector3, swing_axis, j->reorient())
+STRUCT(Joint, anchor, Vector3, Vector3, anchor, j->configure_anchor())
+STRUCT(Joint, connectedAnchor, Vector3, Vector3, connected_anchor, j->configure_anchor())
+STRUCT(CharacterJoint, lowTwistLimit, JointLimit, SoftJointLimit, low, )
+STRUCT(CharacterJoint, highTwistLimit, JointLimit, SoftJointLimit, high, )
+STRUCT(CharacterJoint, swing1Limit, JointLimit, SoftJointLimit, swing1, )
+STRUCT(CharacterJoint, swing2Limit, JointLimit, SoftJointLimit, swing2, )
+STRUCT(CharacterJoint, twistLimitSpring, LimitSpring, SoftJointLimitSpring, twist_spring, )
+STRUCT(CharacterJoint, swingLimitSpring, LimitSpring, SoftJointLimitSpring, swing_spring, )
 #undef STRUCT
-
-RADICAL_ICALL("UnityEngine.Joint::get_anchor_Injected(UnityEngine.Vector3&)", void, get_anchor,
-              (Il2CppObject* self, Vector3* out)) {
-    auto* j = joint(self);
-    if (out) *out = j ? j->settings.anchor : Vector3{};
-}
-
-RADICAL_ICALL("UnityEngine.Joint::set_anchor_Injected(UnityEngine.Vector3&)", void, set_anchor,
-              (Il2CppObject* self, const Vector3* value)) {
-    if (auto* j = joint(self); j && value) {
-        j->settings.anchor = *value;
-        j->configure_anchor();
-        ++j->revision;
-    }
-}
 
 }  // namespace
 }  // namespace radical::physics3d

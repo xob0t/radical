@@ -258,7 +258,11 @@ Each joint uses a PhysX D6 constraint with locked translation. The owner's local
 swing axis define X and Y. The joint captures the relative rotation and automatic anchor
 when connected, or once scene loading or cloning has wired the bodies. Posing a
 [chain](../tests/conformance/probes/physics3d-joint-chain.md) before its first physics step
-or reassigning the same body preserves that frame. Positive owner spin reaches the low
+or reassigning the same body preserves that frame. In Unity 2020, writing
+[`axis`, `swingAxis` or `autoConfigureConnectedAnchor`](../tests/conformance/probes/physics3d-joint-axis.md)
+uses the current relative rotation as the new rest pose, even for a same-value write.
+Axis writes refresh the automatic `connectedAnchor` getter while the solver keeps its
+previous pivot until an anchor or connection edit. Positive owner spin reaches the low
 twist limit, as measured by the
 [Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
 Transform. On a jointed body, changing [`isKinematic` alone](../tests/conformance/probes/physics3d-joint-switch.md)

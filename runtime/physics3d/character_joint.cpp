@@ -135,11 +135,22 @@ void CharacterJoint::capture_frame() {
 }
 
 void CharacterJoint::configure_anchor() {
-    if (!auto_anchor || !game_object || !game_object->transform()) return;
-    const auto world = game_object->transform()->transform_point(settings.anchor);
-    if (world_connection) settings.connected_anchor = world;
-    else if (auto* rb = connected_body(); rb && rb->transform())
-        settings.connected_anchor = rb->transform()->inverse_transform_point(world);
+    if (auto_anchor && game_object && game_object->transform()) {
+        const auto world = game_object->transform()->transform_point(settings.anchor);
+        if (world_connection) settings.connected_anchor = world;
+        else if (auto* rb = connected_body(); rb && rb->transform())
+            settings.connected_anchor = rb->transform()->inverse_transform_point(world);
+    }
+    solver_anchor_ = settings.connected_anchor;
+}
+
+void CharacterJoint::reorient() {
+    // A Unity 2020 axis write refreshes the reported automatic anchor, but only
+    // the rotations of the existing constraint frames change in the solver.
+    const auto previous = solver_anchor_;
+    const auto owner = owner_creation_;
+    capture_frame();
+    if (owner && owner == owner_creation_) solver_anchor_ = previous;
 }
 
 void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
@@ -159,7 +170,7 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
         if (j->owner_creation_ != rb->creation) j->capture_frame();
         auto c = j->settings;
         c.anchor = scaled(c.anchor, t);
-        c.connected_anchor = scaled(c.connected_anchor, target);
+        c.connected_anchor = scaled(j->solver_anchor_, target);
         if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
             near(e.anchor, c.anchor) && near(e.connected_anchor, c.connected_anchor)) continue;
         if (e.id != no_joint) scene.remove_joint(e.id);
