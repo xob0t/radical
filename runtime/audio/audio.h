@@ -50,6 +50,23 @@ class AudioClip;
 
 namespace radical::audio {
 
+inline bool is_source_filter(ClassID id) {
+    return id == ClassID::AudioLowPassFilter || id == ClassID::AudioHighPassFilter;
+}
+
+class SourceFilter final : public Behaviour {
+public:
+    explicit SourceFilter(ClassID id);
+    ~SourceFilter() override;
+    void on_retire() override;
+    void set_cutoff(float hz);
+    float cutoff;
+    float resonance = 1;
+};
+
+// A filter was added, changed, enabled/disabled or removed.
+void refresh_filters(GameObject* go);
+
 // The AudioSource component.
 class AudioSourceComponent final : public Behaviour {
 public:
@@ -57,6 +74,7 @@ public:
     ~AudioSourceComponent() override;
     void on_retire() override;
     Source source;
+    bool bypass_effects = false;
     AudioClip* clip = nullptr;
     // Whether source.clip is `clip`'s data yet: set_source_clip leaves it to the source's first use.
     bool clip_resolved = true;
@@ -223,4 +241,5 @@ private:
 
 namespace radical {
 RADICAL_OBJECT_CAST_CLASS_ID(audio::AudioSourceComponent, ClassID::AudioSource);
+RADICAL_OBJECT_CAST_PRED(audio::SourceFilter, audio::is_source_filter);
 }  // namespace radical

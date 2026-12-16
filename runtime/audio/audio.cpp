@@ -631,7 +631,7 @@ struct SourceData {
     ser::unity::PPtr output_group, clip, resource;
     bool play_on_awake = true;
     float volume = 1, pitch = 1, pan = 0, doppler = 1;
-    bool loop = false, mute = false;
+    bool loop = false, mute = false, bypass_effects = false;
     int32_t priority = 128;
 };
 #define SF(path, kind, member) RADICAL_SER_FIELD_OPT(SourceData, path, kind, member)
@@ -647,6 +647,7 @@ const ser::Field kSourceFields[] = {
     SF("m_Pitch", F32, pitch),
     SF("Loop", Bool, loop),
     SF("Mute", Bool, mute),
+    SF("BypassEffects", Bool, bypass_effects),
     SF("Priority", I32, priority),
     SF("DopplerLevel", F32, doppler),
     SF("Pan2D", F32, pan),
@@ -666,6 +667,7 @@ Object* load_audio_source(ser::ObjectHandle h) {
     s->source.pan = std::isfinite(d.pan) ? std::clamp(d.pan, -1.0f, 1.0f) : 0.0f;
     s->source.loop = d.loop;
     s->source.mute = d.mute;
+    s->bypass_effects = d.bypass_effects;
     s->source.priority = std::clamp<int32_t>(d.priority, 0, 256);
     s->doppler_level = std::isfinite(d.doppler) ? std::clamp(d.doppler, 0.0f, 5.0f) : 1.0f;
     s->play_on_awake = d.play_on_awake;
@@ -690,7 +692,108 @@ Object* load_audio_source(ser::ObjectHandle h) {
 
 const bool g_source_factory = (assets::register_factory(ClassID::AudioSource, load_audio_source), true);
 
+// Unity stores low-pass frequency as a normalized distance curve. The 2D mixer uses its near end.
+struct FilterKey { float value = 1; };
+using FilterKeys = std::vector<FilterKey>;
+struct FilterData {
+    ser::unity::PPtr game_object;
+    bool enabled = true;
+    float cutoff = 5000, resonance = 1;
+    FilterKeys keys;
+};
+const ser::Field kFilterValue[] = {RADICAL_SER_FIELD(FilterKey, "value", F32, value)};
+const ser::FieldTable kFilterKey = {"Keyframe", kFilterValue, 1};
+const ser::ArrayOps kFilterKeys = {&kFilterKey, ser::vec_resize<FilterKeys>, ser::vec_at<FilterKeys>};
+const ser::Field kFilterFields[] = {
+    RADICAL_SER_STRUCT_OPT(FilterData, "m_GameObject", game_object, &ser::unity::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(FilterData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_FIELD_OPT(FilterData, "m_CutoffFrequency", F32, cutoff),
+    RADICAL_SER_FIELD_OPT(FilterData, "m_HighpassResonanceQ", F32, resonance),
+    RADICAL_SER_FIELD_OPT(FilterData, "m_LowpassResonanceQ", F32, resonance),
+    {"lowpassLevelCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(FilterData, keys), nullptr,
+     &kFilterKeys, true},
+};
+const ser::FieldTable kFilterTable = {"SourceFilter", kFilterFields, std::size(kFilterFields)};
+
+float lowpass_hz(float level) { return 10.0f + 21990.0f * std::clamp(level, 0.0f, 1.0f); }
+
+Object* load_source_filter(ser::ObjectHandle h) {
+    FilterData d;
+    if (!assets::db().load_into(h, kFilterTable, &d)) return nullptr;
+    auto* f = new SourceFilter(ClassID(h.class_id()));
+    f->managed_class = assets::engine_class(h.class_id());
+    f->enabled = d.enabled;
+    f->resonance = d.resonance;
+    if (f->class_id == ClassID::AudioHighPassFilter) f->cutoff = d.cutoff;
+    else if (!d.keys.empty()) f->cutoff = lowpass_hz(d.keys.front().value);
+    assets::adopt(h, f);
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    return f;
+}
+const bool g_filter_factories = (assets::register_factory(ClassID::AudioLowPassFilter, load_source_filter),
+                                 assets::register_factory(ClassID::AudioHighPassFilter, load_source_filter), true);
+
+SourceFilters filters_on(const GameObject* go) {
+    SourceFilters filters;
+    if (!go) return filters;
+    for (const Component* c : go->components) {
+        const auto* f = fast_object_cast<SourceFilter>(c);
+        if (!f || !f->enabled || f->destroyed) continue;
+        const float hz = std::isfinite(f->cutoff) ? std::clamp(f->cutoff, 10.0f, 22000.0f) : 0;
+        const float q = std::isfinite(f->resonance) ? std::clamp(f->resonance, 1.0f, 10.0f) : 1;
+        if (f->class_id == ClassID::AudioLowPassFilter) {
+            filters.low_hz = hz;
+            filters.low_q = q;
+        } else {
+            filters.high_hz = hz;
+            filters.high_q = q;
+        }
+    }
+    return filters;
+}
+
+void sync_filters(AudioSourceComponent* s, SourceFilters next) {
+    if (s->bypass_effects) next = {};
+    auto& current = s->source.filters;
+    if (current.low_hz == next.low_hz && current.high_hz == next.high_hz &&
+        current.low_q == next.low_q && current.high_q == next.high_q) return;
+    current = next;
+    if (g.mixer && (s->source.paused || g.mixer->is_playing(s->source))) g.mixer->update_params(s->source);
+}
+
 }  // namespace
+
+void refresh_filters(GameObject* go) {
+    if (!go || go->destroyed) return;
+    const SourceFilters filters = filters_on(go);
+    for (Component* c : go->components)
+        if (auto* s = fast_object_cast<AudioSourceComponent>(c); s && !s->destroyed) sync_filters(s, filters);
+}
+
+SourceFilter::SourceFilter(ClassID id)
+    : Behaviour(id, DeferRegister{}),
+      cutoff(id == ClassID::AudioLowPassFilter ? lowpass_hz(5000.0f / 22000.0f) : 5000.0f) {
+    register_object();
+}
+
+SourceFilter::~SourceFilter() {
+    begin_destroy();
+    if (!retired_) on_retire();
+}
+
+void SourceFilter::on_retire() {
+    GameObject* go = game_object;
+    Behaviour::on_retire();
+    refresh_filters(go);
+}
+
+void SourceFilter::set_cutoff(float hz) {
+    // Low-pass writes replace the curve with a single normalized key. High-pass stores the raw Hz.
+    const float value = class_id == ClassID::AudioLowPassFilter ? lowpass_hz((hz - 10.0f) / 21990.0f) : hz;
+    if (cutoff == value) return;
+    cutoff = value;
+    if (enabled) refresh_filters(game_object);
+}
 
 AudioSourceComponent::AudioSourceComponent() : Behaviour(ClassID::AudioSource, DeferRegister{}) {
     register_object();
@@ -884,7 +987,10 @@ const std::shared_ptr<const ClipAudio>& source_clip(AudioSourceComponent* s) {
 }
 
 void route_source(AudioSourceComponent* s) {
-    if (!s || s->output_group_id == s->routed_group_id || !g.mixer) return;
+    if (!s || !g.mixer) return;
+    // First play picks up scene and clone components in either attachment order.
+    sync_filters(s, filters_on(s->game_object));
+    if (s->output_group_id == s->routed_group_id) return;
     s->routed_group_id = s->output_group_id;
     g.mixer->set_source_bus(s->source, bus_for_group(s->output_group_id), 1.0f);
 }
