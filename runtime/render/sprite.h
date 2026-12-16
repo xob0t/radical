@@ -263,6 +263,18 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
 };
 
+// Component state only. No deformation or submission to the static mesh draw path.
+// Store instance IDs so a destroyed bone leaves a null slot without shifting vertex bone indices.
+class SkinnedMeshRenderer final : public Renderer {
+public:
+    SkinnedMeshRenderer() : Renderer(ClassID::SkinnedMeshRenderer, DeferRegister{}) { register_object(); }
+    ~SkinnedMeshRenderer() override { begin_destroy(); }
+
+    int32_t mesh_id = 0;
+    int32_t root_bone_id = 0;
+    std::vector<int32_t> bone_ids;
+};
+
 // UnityEngine.U2D.SpriteShapeRenderer: draws the geometry a SpriteShapeController writes into its buffers through the
 // SpriteShapeModule's API (GetSegments / GetChannels / GetBounds wrap these arrays as NativeArrays;
 // bindings/sprite.cpp). The vertices are one array per channel. As in Unity, each segment's vertices and indices
@@ -450,6 +462,7 @@ inline bool class_is_renderer_base(ClassID id) {
     switch (id) {
         case ClassID::SpriteRenderer:
         case ClassID::MeshRenderer:
+        case ClassID::SkinnedMeshRenderer:
         case ClassID::Renderer:
         case ClassID::SpriteShapeRenderer:
         case ClassID::SpriteMask:
@@ -467,6 +480,7 @@ RADICAL_OBJECT_CAST_PRED(render::Renderer, class_is_renderer_base);
 RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteRenderer, ClassID::SpriteRenderer);
 RADICAL_OBJECT_CAST_CLASS_ID(render::MeshFilter, ClassID::MeshFilter);
 RADICAL_OBJECT_CAST_CLASS_ID(render::MeshRenderer, ClassID::MeshRenderer);
+RADICAL_OBJECT_CAST_CLASS_ID(render::SkinnedMeshRenderer, ClassID::SkinnedMeshRenderer);
 RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteShapeRenderer, ClassID::SpriteShapeRenderer);
 RADICAL_OBJECT_CAST_CLASS_ID(render::SpriteMask, ClassID::SpriteMask);
 }  // namespace radical

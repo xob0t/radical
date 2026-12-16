@@ -295,6 +295,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 117: return {"UnityEngine", "Texture3D"};
         case 120: return {"UnityEngine", "LineRenderer"};
         case 128: return {"UnityEngine", "Font"};
+        case 137: return {"UnityEngine", "SkinnedMeshRenderer"};
 #ifdef RADICAL_PHYSICS3D
         case 143: return {"UnityEngine", "CharacterController"};
 #endif

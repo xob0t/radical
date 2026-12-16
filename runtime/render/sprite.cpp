@@ -3684,7 +3684,7 @@ void forget_texture_in_sprites(const Texture* t) {
         for (auto& st : sp->secondary_textures)
             if (st.texture == t) st.texture = nullptr;
     }
-    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::SpriteMask,
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
@@ -3702,7 +3702,7 @@ void forget_material_in_sprites(const Material* m) {
     if (!m) return;
     g_static_sprite_batches.evict_matching_material(m);
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
-    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SpriteMask,
+    for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::SpriteMask,
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {
         for (Object* o : objects_of_class_raw(cid)) {
@@ -3813,8 +3813,8 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
             if (has_tex) ss->forget_property_block_textures(textures);
         }
         if (has_tex || has_mat) {
-            for (ClassID cid : {ClassID::MeshRenderer, ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer,
-                                ClassID::LineRenderer, ClassID::TrailRenderer}) {
+            for (ClassID cid : {ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::ParticleSystemRenderer,
+                                ClassID::TilemapRenderer, ClassID::LineRenderer, ClassID::TrailRenderer}) {
                 for (Object* o : objects_of_class_raw(cid)) {
                     auto* r = static_cast<Renderer*>(o);
                     if (has_mat) r->forget_materials(materials);
@@ -4082,6 +4082,19 @@ const ser::Field kMeshRendererFields[] = {
 };
 SER_TABLE(kMeshRendererTable, "MeshRenderer", kMeshRendererFields);
 
+struct SkinnedMeshRendererData {
+    RENDERER_DATA_MEMBERS;
+    u::PPtr mesh, root_bone;
+    std::vector<u::PPtr> bones;
+};
+const ser::Field kSkinnedMeshRendererFields[] = {
+    RENDERER_FIELD_ENTRIES(SkinnedMeshRendererData),
+    SER_STRUCT(SkinnedMeshRendererData, "m_Mesh", mesh, &u::PPtr::kFields),
+    SER_STRUCT(SkinnedMeshRendererData, "m_RootBone", root_bone, &u::PPtr::kFields),
+    SER_ARRAY(SkinnedMeshRendererData, "m_Bones", bones, &kPPtrVecOps),
+};
+SER_TABLE(kSkinnedMeshRendererTable, "SkinnedMeshRenderer", kSkinnedMeshRendererFields);
+
 struct SpriteShapeRendererData {
     RENDERER_DATA_MEMBERS;
     u::Color color{1, 1, 1, 1};
@@ -4330,6 +4343,24 @@ Object* load_mesh_renderer(ser::ObjectHandle h) {
     return mr;
 }
 
+Object* load_skinned_mesh_renderer(ser::ObjectHandle h) {
+    SkinnedMeshRendererData d;
+    if (!assets::db().load_into(h, kSkinnedMeshRendererTable, &d)) return nullptr;
+
+    auto* skin = new SkinnedMeshRenderer();
+    assets::adopt(h, skin);
+    apply_renderer_data(skin, h, d);
+    if (auto* mesh = fast_object_cast<Mesh>(assets::load(h.file, d.mesh))) skin->mesh_id = mesh->instance_id;
+    auto bone_id = [&](const u::PPtr& p) {
+        auto* t = fast_object_cast<Transform>(assets::load(h.file, p));
+        return t ? t->instance_id : 0;
+    };
+    skin->root_bone_id = bone_id(d.root_bone);
+    skin->bone_ids.reserve(d.bones.size());
+    for (const auto& p : d.bones) skin->bone_ids.push_back(bone_id(p));
+    return skin;
+}
+
 // SpriteShapeRenderer: the Renderer's fields and its colour. Its geometry is the SpriteShapeController's to write.
 Object* load_sprite_shape_renderer(ser::ObjectHandle h) {
     SpriteShapeRendererData d;
@@ -4441,6 +4472,22 @@ Component* clone_mesh_renderer(const Component* src_c) {
     return dst;
 }
 
+Component* make_skinned_mesh_renderer() {
+    auto* skin = new SkinnedMeshRenderer();
+    skin->managed_class = assets::engine_class(int32_t(ClassID::SkinnedMeshRenderer));
+    return skin;
+}
+
+Component* clone_skinned_mesh_renderer(const Component* src_c) {
+    auto* src = static_cast<const SkinnedMeshRenderer*>(src_c);
+    auto* dst = static_cast<SkinnedMeshRenderer*>(make_skinned_mesh_renderer());
+    copy_renderer_fields(src, dst);
+    dst->mesh_id = src->mesh_id;
+    dst->root_bone_id = src->root_bone_id;
+    dst->bone_ids = src->bone_ids;
+    return dst;
+}
+
 Component* make_sprite_shape_renderer() {
     auto* ss = new SpriteShapeRenderer();
     ss->managed_class = assets::engine_class(int32_t(ClassID::SpriteShapeRenderer));
@@ -4484,11 +4531,14 @@ const bool g_registered = []() {
     assets::register_factory(ClassID::SpriteRenderer, load_sprite_renderer);
     assets::register_factory(ClassID::MeshFilter, load_mesh_filter);
     assets::register_factory(ClassID::MeshRenderer, load_mesh_renderer);
+    assets::register_factory(ClassID::SkinnedMeshRenderer, load_skinned_mesh_renderer);
     assets::register_factory(ClassID::SpriteMask, load_sprite_mask);
     assets::register_factory(ClassID::SpriteShapeRenderer, load_sprite_shape_renderer);
     player::register_component_maker("UnityEngine.SpriteRenderer", make_sprite_renderer, clone_sprite_renderer);
     player::register_component_maker("UnityEngine.MeshFilter", make_mesh_filter, clone_mesh_filter);
     player::register_component_maker("UnityEngine.MeshRenderer", make_mesh_renderer, clone_mesh_renderer);
+    player::register_component_maker("UnityEngine.SkinnedMeshRenderer", make_skinned_mesh_renderer,
+                                     clone_skinned_mesh_renderer);
     player::register_component_maker("UnityEngine.SpriteMask", make_sprite_mask, clone_sprite_mask);
     player::register_component_maker("UnityEngine.U2D.SpriteShapeRenderer", make_sprite_shape_renderer,
                                      clone_sprite_shape_renderer);
