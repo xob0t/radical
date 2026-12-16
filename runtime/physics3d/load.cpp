@@ -14,6 +14,46 @@ namespace {
 namespace ser = serialize;
 namespace u = ser::unity;
 
+struct CapsuleData {
+    u::PPtr game_object;
+    bool enabled = true;
+    bool is_trigger = false;
+    CapsuleShape shape;
+};
+const ser::Field kCapsuleFields[] = {
+    RADICAL_SER_STRUCT_OPT(CapsuleData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(CapsuleData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_FIELD_OPT(CapsuleData, "m_IsTrigger", Bool, is_trigger),
+    RADICAL_SER_STRUCT_OPT(CapsuleData, "m_Center", shape.center, &u::Vector3::kFields),
+    RADICAL_SER_FIELD_OPT(CapsuleData, "m_Radius", F32, shape.radius),
+    RADICAL_SER_FIELD_OPT(CapsuleData, "m_Height", F32, shape.height),
+    RADICAL_SER_FIELD_OPT(CapsuleData, "m_Direction", I32, shape.direction),
+};
+const ser::FieldTable kCapsuleTable{"CapsuleCollider", kCapsuleFields, std::size(kCapsuleFields)};
+
+Object* load_capsule(ser::ObjectHandle h) {
+    CapsuleData d;
+    if (!assets::db().load_into(h, kCapsuleTable, &d)) return nullptr;
+    auto* c = new CapsuleCollider();
+    c->managed_class = assets::engine_class(int32_t(ClassID::CapsuleCollider));
+    c->enabled = d.enabled;
+    c->is_trigger = d.is_trigger;
+    c->shape = d.shape;
+    assets::adopt(h, c);
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    return c;
+}
+
+Component* clone_capsule(const Component* src) {
+    auto* s = fast_object_cast<CapsuleCollider>(src);
+    if (!s) return nullptr;
+    auto* c = new CapsuleCollider();
+    c->enabled = s->enabled;
+    c->is_trigger = s->is_trigger;
+    c->shape = s->shape;
+    return c;
+}
+
 struct ControllerData {
     u::PPtr game_object;
     bool enabled = true;
@@ -56,6 +96,9 @@ Component* clone_controller(const Component* src) {
 }
 
 const bool g_registered = [] {
+    assets::register_factory(ClassID::CapsuleCollider, load_capsule);
+    player::register_component_maker("UnityEngine.CapsuleCollider", []() -> Component* { return new CapsuleCollider(); },
+                                     clone_capsule);
     assets::register_factory(ClassID::CharacterController, load_controller);
     player::register_component_maker("UnityEngine.CharacterController", make_controller, clone_controller);
     return true;

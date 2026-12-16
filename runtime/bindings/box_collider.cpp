@@ -190,17 +190,6 @@ RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(UnityEngine.Vector3&)"
               (Il2CppObject* self, const Vector3* value)) {
     box_collider_set_size(managed::cached_ptr(self), value);
 }
-RADICAL_ICALL("UnityEngine.Collider::get_isTrigger()", bool, collider_get_trigger_direct, (Il2CppObject* self)) {
-    return collider_get_is_trigger(managed::cached_ptr(self));
-}
-RADICAL_ICALL("UnityEngine.Collider::set_isTrigger(System.Boolean)", void, collider_set_trigger_direct,
-              (Il2CppObject* self, bool value)) {
-    collider_set_is_trigger(managed::cached_ptr(self), value);
-}
-RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", void, collider_get_bounds_direct,
-              (Il2CppObject* self, Vector3* ret)) {
-    collider_get_bounds(managed::cached_ptr(self), ret);
-}
 #endif
 
 }  // namespace radical

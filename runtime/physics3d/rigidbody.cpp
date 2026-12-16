@@ -5,7 +5,6 @@
 #include <tuple>
 
 #include "assets/assets.h"
-#include "bindings/box_collider.h"
 #include "core/class_cache.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -80,14 +79,24 @@ bool same(Quaternion a, Quaternion b) {
 
 bool same(Pose a, Pose b) { return same(a.position, b.position) && same(a.rotation, b.rotation); }
 
-bool same_box(const Attachment& a, const Attachment& b) {
-    // Lossy scale under a rotated parent can drift slightly during simulation.
-    auto near = [](Vector3 a, Vector3 b) {
-        return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f;
-    };
+// Lossy scale under a rotated parent can drift slightly during simulation.
+bool near(Vector3 a, Vector3 b) {
+    return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f;
+}
+
+bool same_shape(const Shape& a, const Shape& b) {
+    if (a.index() != b.index()) return false;
+    if (auto* box = std::get_if<Box>(&a)) return near(box->half_extents, std::get<Box>(b).half_extents);
+    if (auto* sphere = std::get_if<Sphere>(&a)) return std::abs(sphere->radius - std::get<Sphere>(b).radius) < 1e-5f;
+    const auto& x = std::get<Capsule>(a);
+    const auto& y = std::get<Capsule>(b);
+    return std::abs(x.radius - y.radius) < 1e-5f && std::abs(x.half_segment - y.half_segment) < 1e-5f;
+}
+
+bool same_attachment(const Attachment& a, const Attachment& b) {
     return a.collider == b.collider && a.layer == b.layer && a.collision_mask == b.collision_mask &&
-           near(std::get<Box>(a.shape).half_extents, std::get<Box>(b.shape).half_extents) &&
-           near(a.local.position, b.local.position) && same(a.local.rotation, b.local.rotation);
+           same_shape(a.shape, b.shape) && near(a.local.position, b.local.position) &&
+           same(a.local.rotation, b.local.rotation);
 }
 
 Vector3 scale(Vector3 a, Vector3 b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
@@ -104,20 +113,12 @@ Rigidbody* attached_rigidbody(Transform* t) {
 
 bool Rigidbodies::empty() const { return bodies.view().empty(); }
 
-bool Rigidbodies::attach(BoxCollider* box, Transform* t, uint32_t mask) {
-    auto* rb = attached_rigidbody(t);
-    if (!rb) return false;
-    // A disabled collision response must not turn an attached box into static geometry.
-    if (!rb->detect_collisions || rb->persistent_asset) return true;
-    const auto size = scale(box->size, t->lossy_scale());
-    const Box shape{{std::abs(size.x) * 0.5f, std::abs(size.y) * 0.5f, std::abs(size.z) * 0.5f}};
-    if (!(shape.half_extents.x > 0 && shape.half_extents.y > 0 && shape.half_extents.z > 0)) return true;
-
+void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part) {
     // Accumulate the child pose in body space. Avoid subtracting large world coordinates or
     // invalidating the compound every time the actor translates or rotates.
-    Pose local{box->center};
+    auto& local = part.local;
     const auto* root = rb->transform();
-    if (!root) return true;
+    if (!root) return;
     for (auto* child = t; child != root; child = child->parent) {
         auto p = rotate(child->local_rotation, scale(child->local_scale, local.position));
         auto offset = child->effective_local_position();
@@ -125,8 +126,7 @@ bool Rigidbodies::attach(BoxCollider* box, Transform* t, uint32_t mask) {
         local.rotation = child->local_rotation * local.rotation;
     }
     local.position = scale(local.position, root->lossy_scale());
-    actors_[rb->creation].pending.push_back({shape, local, unsigned(box->game_object->layer), mask, box->creation});
-    return true;
+    actors_[rb->creation].pending.push_back(part);
 }
 
 void Rigidbodies::sync(Scene& scene) {
@@ -141,7 +141,7 @@ void Rigidbodies::sync(Scene& scene) {
         const auto& d = rb->dynamics;
         Pose current{t->position(), t->rotation()};
         const bool rebuild = !entry.id || properties(d) != properties(entry.dynamics) ||
-            !std::equal(entry.shapes.begin(), entry.shapes.end(), entry.pending.begin(), entry.pending.end(), same_box);
+            !std::equal(entry.shapes.begin(), entry.shapes.end(), entry.pending.begin(), entry.pending.end(), same_attachment);
         if (rebuild) {
             if (entry.id) scene.remove(entry.id);
             entry.shapes.swap(entry.pending);

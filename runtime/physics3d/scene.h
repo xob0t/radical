@@ -32,6 +32,7 @@ struct Body {
     float mass = 1;  // kg, dynamic bodies
     unsigned layer = 0;  // 0..31
     uint32_t collision_mask = ~0u;  // both bodies must accept the other's layer
+    uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
 };
 
 // Local shapes on one actor. An empty list is valid for a moving body without a collider.

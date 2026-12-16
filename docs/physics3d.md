@@ -45,23 +45,27 @@ produce a VPK or establish device performance, stack usage or floating-point beh
 The [player bridge](../runtime/physics3d/world.cpp) shares one scene across loaded levels. It
 reads gravity and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
 [Unity 2020 bindings](../runtime/bindings/physics3d.cpp) take managed receivers, including
-on methods named `_Injected`. All three components support scene and prefab loading,
+on methods named `_Injected`. The components support scene and prefab loading,
 `AddComponent` and `Instantiate`.
 
 - `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
   back through the Transform in world space. The caller supplies gravity in the displacement.
   `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
   height scales along Y, and radius scales by the larger absolute X or Z scale.
+- `CapsuleCollider` uses its local X, Y or Z direction. Height includes both caps and scales
+  along that axis. The larger absolute scale across the other two axes determines the radius.
+  If the scaled height is at most the diameter, the resulting shape is a sphere. The centre
+  follows the full Transform, including signed scale. Bounds and closest points use the same geometry.
 - `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
   and each move also synchronize, including changes to parents, dimensions, layers and the
-  collision matrix. This scans live boxes, controllers and bodies on each sync. Moving a body
+  collision matrix. This scans live boxes, capsules, controllers and bodies on each sync. Moving a body
   updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
-  collision, and trigger boxes never block motion.
+  collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized solid boxes. The first query can create
+  against synchronized solid boxes and capsules. The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
-  poses. Call `Physics.SyncTransforms` to publish edits between steps. Box creation, retirement,
+  poses. Call `Physics.SyncTransforms` to publish edits between steps. Collider creation, retirement,
   layer changes and instance ID reassignment invalidate the query cache.
 - Cast masks are independent of simulation layers. Casts skip initial overlaps and report
   each hit with its collider instance ID, point, normal and travel distance. Multi-hit results
@@ -74,10 +78,10 @@ on methods named `_Injected`. All three components support scene and prefab load
 
 ### Rigidbody
 
-The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled solid box to
-the nearest Rigidbody on the same GameObject or an ancestor. Boxes without a body stay static.
-An actor can carry multiple boxes with their own offsets, rotations, layers and collision masks.
-A Rigidbody with no solid boxes or with `detectCollisions` off still moves.
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled solid box or capsule
+to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
+An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
+A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
 
 - Dynamic actors use project gravity unless `useGravity` is off. The [direct bindings](../runtime/bindings/rigidbody.cpp)
   expose mass, damping, constraints, solver iterations, collision detection mode, pose and

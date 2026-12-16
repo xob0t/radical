@@ -6,10 +6,6 @@
 #include "core/object.h"
 #include "physics3d/scene.h"
 
-namespace radical {
-class BoxCollider;
-}
-
 namespace radical::physics3d {
 
 class Rigidbody final : public Component {
@@ -33,7 +29,7 @@ Rigidbody* attached_rigidbody(Transform* t);
 class Rigidbodies {
 public:
     bool empty() const;
-    bool attach(BoxCollider* box, Transform* t, uint32_t mask);
+    void attach(Rigidbody* rb, Transform* t, Attachment part);
     void sync(Scene& scene);
     void write_back(const Scene& scene);
 
