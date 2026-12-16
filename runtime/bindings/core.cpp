@@ -171,6 +171,12 @@ RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(Sys
 
 // --- Object ------------------------------------------------------------------------------
 
+// Unity 2020 RaycastHit.collider resolves the instance ID directly to a managed wrapper.
+RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID(System.Int32)", Il2CppObject*,
+              object_find_from_instance_id_direct, (int32_t id)) {
+    return id ? managed::wrapper_of(find_object(id)) : nullptr;
+}
+
 // Object.FindObjectFromInstanceID: how RaycastHit2D.collider, Collision2D.collider and ContactPoint2D turn the
 // EntityIds native code wrote into objects (6000.3 passes the EntityId by reference). Null for destroyed objects.
 RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID_Injected(UnityEngine.EntityId&)", intptr_t,

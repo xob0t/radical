@@ -7,7 +7,6 @@
 #include "bindings/box_collider.h"
 #include "core/class_cache.h"
 #include "core/log.h"
-#include "physics3d/scene.h"
 #include "player/active.h"
 #include "player/player.h"
 
@@ -16,6 +15,7 @@ namespace {
 
 struct StaticBox {
     BodyId id = no_body;
+    int32_t instance_id = 0;
     uint64_t version = 0;
     Vector3 center{}, size{};
     unsigned layer = 0;
@@ -29,12 +29,15 @@ struct CapsuleEntry {
     bool seen = false;
 };
 
-// Keep only the creation serial in the scene index. A retired component can be freed between
+// Key components by creation serial. A retired component can be freed between
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
     std::unique_ptr<Scene> scene;
     std::unordered_map<uint32_t, StaticBox> boxes;
     std::unordered_map<uint32_t, CapsuleEntry> controllers;
+    std::unordered_map<BodyId, int32_t> colliders;
+    uint64_t instance_epoch = 0;
+    uint64_t layer_epoch = 0;
 };
 World world;
 std::optional<Settings> project;
@@ -51,6 +54,12 @@ Transform* active_transform(const Behaviour* c) {
 
 bool same(Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
+void remove_box(BodyId id) {
+    if (id == no_body) return;
+    world.colliders.erase(id);
+    world.scene->remove(id);
+}
+
 void sync_box(BoxCollider* box, Transform* t) {
     auto& entry = world.boxes[box->creation];
     entry.seen = true;
@@ -61,10 +70,10 @@ void sync_box(BoxCollider* box, Transform* t) {
     uint64_t version = 0;
     for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
     if (version == entry.version && same(box->center, entry.center) && same(box->size, entry.size) &&
-        layer == entry.layer && mask == entry.mask)
+        layer == entry.layer && mask == entry.mask && box->instance_id == entry.instance_id)
         return;
 
-    if (entry.id != no_body) world.scene->remove(entry.id);
+    remove_box(entry.id);
     const auto scale = t->lossy_scale();
     Body body;
     body.shape = Box{{std::abs(box->size.x * scale.x) * 0.5f, std::abs(box->size.y * scale.y) * 0.5f,
@@ -72,7 +81,8 @@ void sync_box(BoxCollider* box, Transform* t) {
     body.pose = {t->transform_point(box->center), t->rotation()};
     body.layer = layer;
     body.collision_mask = mask;
-    entry = {world.scene->add(body), version, box->center, box->size, layer, mask, true};
+    entry = {world.scene->add(body), box->instance_id, version, box->center, box->size, layer, mask, true};
+    if (entry.id != no_body) world.colliders.emplace(entry.id, box->instance_id);
 }
 
 void sync_controller(CharacterController* c, Transform* t) {
@@ -128,10 +138,9 @@ void set_gravity(Vector3 gravity) {
 }
 
 void sync_transforms() {
-    // This slice only needs a scene while it has controllers. In particular, games using
-    // BoxCollider purely as data need no SDK allocation or per-box work.
     const auto& live = controllers.view();
-    if (live.empty()) {
+    const auto& geometry = boxes.view();
+    if (live.empty() && geometry.empty()) {
         if (world.scene) world = {};
         return;
     }
@@ -142,11 +151,13 @@ void sync_transforms() {
             return;
         }
     }
-    for (auto* box : boxes.view()) {
+    for (auto* box : geometry) {
         if (box->is_trigger) continue;
         if (auto* t = active_transform(box)) sync_box(box, t);
     }
-    remove_missing(world.boxes, [](BodyId id) { world.scene->remove(id); });
+    remove_missing(world.boxes, remove_box);
+    world.instance_epoch = instance_id_change_epoch();
+    world.layer_epoch = layer_generation();
     for (auto* c : live) {
         if (auto* t = active_transform(c)) sync_controller(c, t);
         else c->collision_flags = 0;
@@ -154,7 +165,24 @@ void sync_transforms() {
     remove_missing(world.controllers, [](ControllerId id) { world.scene->remove_controller(id); });
 }
 
+const Scene* query_scene() {
+    // First use can precede the first fixed step. Keep casts on the synchronized
+    // poses, but never return a retired or reassigned collider between steps.
+    if (!world.scene || boxes.generation() != class_generation(ClassID::BoxCollider) ||
+        controllers.generation() != class_generation(ClassID::CharacterController) ||
+        world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation())
+        sync_transforms();
+    return world.scene.get();
+}
+
+int32_t collider_instance_id(BodyId id) {
+    auto it = world.colliders.find(id);
+    return it == world.colliders.end() ? 0 : it->second;
+}
+
 void fixed_update(float seconds) {
+    // Games using boxes only as data need no SDK until the first query or explicit sync.
+    if (!world.scene && controllers.view().empty()) return;
     sync_transforms();
     if (world.scene && !world.scene->step(seconds)) RWARN("physics3d", "PhysX step failed");
 }

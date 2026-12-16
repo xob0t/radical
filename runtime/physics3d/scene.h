@@ -40,6 +40,8 @@ struct Hit {
     Vector3 point, normal;
 };
 
+enum class InitialOverlap { Include, Exclude };
+
 enum class ControllerId : uint32_t {};  // scene-local, distinct from body IDs
 constexpr ControllerId no_controller{};
 
@@ -68,6 +70,7 @@ public:
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
 
+    bool empty() const;
     BodyId add(const Body& body);  // no_body on invalid input or failure
     bool remove(BodyId id);
     std::optional<Pose> pose(BodyId id) const;
@@ -84,10 +87,11 @@ public:
                                                   float min_distance = 0.0001f);
 
     // Query masks select layers independently of simulation filtering. Directions are normalized
-    // internally. Closest hits include initial overlaps (distance zero, point unspecified).
-    std::optional<Hit> raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask = ~0u) const;
+    // internally. By default, hits include initial overlaps (distance zero, point unspecified).
+    std::optional<Hit> raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask = ~0u,
+                               InitialOverlap initial = InitialOverlap::Include) const;
     std::optional<Hit> sweep(const Shape& shape, Pose start, Vector3 direction, float distance,
-                             uint32_t mask = ~0u) const;
+                             uint32_t mask = ~0u, InitialOverlap initial = InitialOverlap::Include) const;
     std::vector<BodyId> overlap(const Shape& shape, Pose pose, uint32_t mask = ~0u) const;
 
 private:
