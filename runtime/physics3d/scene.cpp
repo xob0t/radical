@@ -300,6 +300,7 @@ static PxCombineMode::Enum combine(Combine mode) {
 
 struct Scene::Impl {
     std::shared_ptr<Sdk> sdk = acquire_sdk();
+    float contact_offset = kDefaultContactOffset;
     Dispatcher dispatcher;
     ContactListener contacts;
     Owned<PxScene> scene;
@@ -338,6 +339,7 @@ struct Scene::Impl {
         Owned<PxShape> shape{sdk->physics->createShape(geometry, *m, true)};
         if (!shape) return false;
         shape->setLocalPose(local);
+        shape->setContactOffset(contact_offset);
         shape->userData = reinterpret_cast<void*>(uintptr_t(collider));
         const uint32_t bit = 1u << layer;
         // Triggers participate in queries only. The fixed step samples overlaps explicitly,
@@ -368,10 +370,11 @@ struct Scene::Impl {
 Scene::Scene() : impl_(std::make_unique<Impl>()) {}
 Scene::~Scene() = default;
 
-std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
-    if (!px(gravity).isFinite()) return {};
+std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset) {
+    if (!px(gravity).isFinite() || !std::isfinite(contact_offset) || contact_offset <= 0) return {};
     std::unique_ptr<Scene> result(new Scene);
     auto& w = *result->impl_;
+    w.contact_offset = contact_offset;
     if (!w.sdk->material) return {};
     PxSceneDesc desc(w.sdk->physics->getTolerancesScale());
     desc.cpuDispatcher = &w.dispatcher;
@@ -470,7 +473,8 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
     if (!w.next || !transform.isValid()) return no_body;
     auto valid = [](float value) { return value >= 0 && std::isfinite(value); };
     if (d && (!valid(d->mass) || d->mass == 0 || !valid(d->drag) || !valid(d->angular_drag) ||
-              !valid(d->max_angular_velocity) || !valid(d->sleep_threshold))) return no_body;
+              !valid(d->max_angular_velocity) || !valid(d->sleep_threshold) ||
+              !valid(d->max_depenetration_velocity) || d->max_depenetration_velocity == 0)) return no_body;
 
     auto& physics = *w.sdk->physics;
     Owned<PxRigidActor> actor;
@@ -506,6 +510,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         rb->setLinearDamping(d->drag);
         rb->setAngularDamping(d->angular_drag);
         rb->setMaxAngularVelocity(d->max_angular_velocity);
+        rb->setMaxDepenetrationVelocity(d->max_depenetration_velocity);
         rb->setSleepThreshold(d->sleep_threshold);
         rb->setSolverIterationCounts(std::clamp(d->iterations, 1, 255), std::clamp(d->velocity_iterations, 1, 255));
         rb->setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d->constraints >> 1) & (d->kinematic ? 63 : 7)));

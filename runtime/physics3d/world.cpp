@@ -542,7 +542,7 @@ static void sync_world(bool simulate) {
         return;
     }
     if (!world.scene) {
-        world.scene = Scene::create(settings().gravity);
+        world.scene = Scene::create(settings().gravity, settings().contact_offset);
         if (!world.scene) {
             RERROR("physics3d", "Could not create PhysX scene");
             return;

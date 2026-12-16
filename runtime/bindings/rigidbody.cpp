@@ -49,6 +49,8 @@ PROPERTY(mass, float, "System.Single", dynamics.mass, v > 0 && std::isfinite(v) 
 PROPERTY(drag, float, "System.Single", dynamics.drag, std::max(0.f, v))
 PROPERTY(angularDrag, float, "System.Single", dynamics.angular_drag, std::max(0.f, v))
 PROPERTY(maxAngularVelocity, float, "System.Single", dynamics.max_angular_velocity, std::max(0.f, v))
+PROPERTY(maxDepenetrationVelocity, float, "System.Single", dynamics.max_depenetration_velocity,
+         v > 0 && std::isfinite(v) ? v : rb->dynamics.max_depenetration_velocity)
 PROPERTY(sleepThreshold, float, "System.Single", dynamics.sleep_threshold, std::max(0.f, v))
 PROPERTY(useGravity, bool, "System.Boolean", dynamics.use_gravity, v)
 PROPERTY(detectCollisions, bool, "System.Boolean", detect_collisions, v)

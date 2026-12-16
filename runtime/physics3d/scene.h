@@ -67,6 +67,8 @@ struct Attachment {
     Surface surface{};
 };
 
+// PhysX 4.1 defaults for unit scale, retained when the player has no PhysicsManager fields.
+constexpr float kDefaultContactOffset = 0.02f;
 struct Dynamics {
     static constexpr int32_t freeze_rotation = 16 | 32 | 64;
     float mass = 1, drag = 0, angular_drag = 0.05f;
@@ -75,6 +77,7 @@ struct Dynamics {
     int32_t constraints = 0;  // translation XYZ bits 1..3, rotation XYZ bits 4..6
     int32_t collision_mode = 0;  // discrete, continuous, continuous dynamic, speculative
     bool use_gravity = true, kinematic = false;
+    float max_depenetration_velocity = 1e32f;
 
     Vector3 unlocked_rotation(Vector3 v) const {
         if (constraints & 16) v.x = 0;
@@ -172,7 +175,8 @@ struct ControllerMove {
 
 class Scene {
 public:
-    static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0});
+    static std::unique_ptr<Scene> create(Vector3 gravity = {0, -9.81f, 0},
+                                         float contact_offset = kDefaultContactOffset);
     ~Scene();
     Scene(const Scene&) = delete;
     Scene& operator=(const Scene&) = delete;
