@@ -606,6 +606,9 @@ bool load_scene(int index, LoadedScene& out) {
 #ifdef RADICAL_PHYSICS3D
                 } else if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(obj)) {
                     joint->capture_scene_order();
+                    // Unity registers active scene joints in file order. An inactive tree instead
+                    // submits its joints in sibling order when the parent is enabled.
+                    if (joint->game_object->active_in_hierarchy()) joint->source_order = o.path_id;
                     joint->capture_frame();
 #endif
                 } else if (obj->class_id == ClassID::Canvas) {
