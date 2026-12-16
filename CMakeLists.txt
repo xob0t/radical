@@ -917,7 +917,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     endif()
     if(RADICAL_NAVMESH AND NOT VITA)
       add_test(NAME navmesh_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
-               test navmesh-steering navmesh-arrival navmesh-carving --radical-exe $<TARGET_FILE:radical>)
+               test navmesh-steering navmesh-arrival navmesh-carving navmesh-triangulation --radical-exe $<TARGET_FILE:radical>)
       set_tests_properties(navmesh_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 300)
     endif()
     # The suite's case files, probe docs, declared probes and goldens agree; needs nothing built.

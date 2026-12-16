@@ -201,6 +201,31 @@ void deactivate(int scene) {
     if (surfaces.erase(scene)) ++generation;
 }
 
+Triangulation calculate_triangulation() {
+    Triangulation result;
+    for (const auto& [scene, surface] : surfaces) {
+        const dtNavMesh& mesh = surface->active_mesh().mesh;
+        for (int i = 0; i < mesh.getMaxTiles(); ++i) {
+            const auto* tile = mesh.getTile(i);
+            if (!tile->header) continue;
+            for (int j = 0; j < tile->header->polyCount; ++j) {
+                const auto& poly = tile->polys[j];
+                if (poly.getType() != DT_POLYTYPE_GROUND) continue;
+                // Unity repeats vertices at polygon boundaries and emits a fan in polygon order.
+                // The height-detail mesh can have extra vertices and a different triangulation.
+                const auto first = int32_t(result.vertices.size());
+                for (int k = 0; k < poly.vertCount; ++k)
+                    result.vertices.push_back(surface->world(tile->verts + 3 * poly.verts[k]));
+                for (int k = 2; k < poly.vertCount; ++k) {
+                    result.indices.insert(result.indices.end(), {first, first + k - 1, first + k});
+                    result.areas.push_back(poly.getArea());
+                }
+            }
+        }
+    }
+    return result;
+}
+
 uint64_t revision() { return generation; }
 
 void set_carve_boxes(const std::vector<CarveBox>& boxes) {
