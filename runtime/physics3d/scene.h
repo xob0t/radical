@@ -34,10 +34,33 @@ struct Body {
     uint32_t collision_mask = ~0u;  // both bodies must accept the other's layer
 };
 
+// Local shapes on one actor. An empty list is valid for a moving body without a collider.
+struct Attachment {
+    Shape shape;
+    Pose local{};
+    unsigned layer = 0;
+    uint32_t collision_mask = ~0u;
+    uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
+};
+
+struct Dynamics {
+    float mass = 1, drag = 0, angular_drag = 0.05f;
+    float max_angular_velocity = 7, sleep_threshold = 0.005f;
+    int32_t iterations = 6, velocity_iterations = 1;
+    int32_t constraints = 0;  // translation XYZ bits 1..3, rotation XYZ bits 4..6
+    int32_t collision_mode = 0;  // discrete, continuous, continuous dynamic, speculative
+    bool use_gravity = true, kinematic = false;
+};
+
+struct Velocity {
+    Vector3 linear{}, angular{};
+};
+
 struct Hit {
     BodyId body;
     float distance;
     Vector3 point, normal;
+    uint32_t collider = 0;
 };
 
 enum class ControllerId : uint32_t {};  // scene-local, distinct from body IDs
@@ -69,7 +92,11 @@ public:
     Scene& operator=(const Scene&) = delete;
 
     BodyId add(const Body& body);  // no_body on invalid input or failure
+    BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
+    bool set_pose(BodyId id, Pose pose);  // teleport a moving body
+    std::optional<Velocity> velocity(BodyId id) const;
+    bool set_angular_velocity(BodyId id, Vector3 velocity);  // dynamic, radians/s
     std::optional<Pose> pose(BodyId id) const;
     bool set_velocity(BodyId id, Vector3 velocity);  // dynamic, m/s
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
@@ -91,6 +118,7 @@ public:
     std::vector<BodyId> overlap(const Shape& shape, Pose pose, uint32_t mask = ~0u) const;
 
 private:
+    BodyId add_actor(Pose pose, const Dynamics* dynamics, const Attachment* shapes, size_t count);
     Scene();
     struct Impl;
     std::unique_ptr<Impl> impl_;

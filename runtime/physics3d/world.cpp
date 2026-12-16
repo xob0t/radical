@@ -7,6 +7,7 @@
 #include "bindings/box_collider.h"
 #include "core/class_cache.h"
 #include "core/log.h"
+#include "physics3d/rigidbody.h"
 #include "physics3d/scene.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -33,6 +34,7 @@ struct CapsuleEntry {
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
     std::unique_ptr<Scene> scene;
+    Rigidbodies bodies;
     std::unordered_map<uint32_t, StaticBox> boxes;
     std::unordered_map<uint32_t, CapsuleEntry> controllers;
 };
@@ -128,10 +130,9 @@ void set_gravity(Vector3 gravity) {
 }
 
 void sync_transforms() {
-    // This slice only needs a scene while it has controllers. In particular, games using
-    // BoxCollider purely as data need no SDK allocation or per-box work.
+    // Games using BoxCollider purely as data need no SDK allocation or per-box work.
     const auto& live = controllers.view();
-    if (live.empty()) {
+    if (live.empty() && world.bodies.empty()) {
         if (world.scene) world = {};
         return;
     }
@@ -144,9 +145,12 @@ void sync_transforms() {
     }
     for (auto* box : boxes.view()) {
         if (box->is_trigger) continue;
-        if (auto* t = active_transform(box)) sync_box(box, t);
+        if (auto* t = active_transform(box)) {
+            if (!world.bodies.attach(box, t, settings().layers[box->game_object->layer])) sync_box(box, t);
+        }
     }
     remove_missing(world.boxes, [](BodyId id) { world.scene->remove(id); });
+    world.bodies.sync(*world.scene);
     for (auto* c : live) {
         if (auto* t = active_transform(c)) sync_controller(c, t);
         else c->collision_flags = 0;
@@ -156,7 +160,9 @@ void sync_transforms() {
 
 void fixed_update(float seconds) {
     sync_transforms();
-    if (world.scene && !world.scene->step(seconds)) RWARN("physics3d", "PhysX step failed");
+    if (!world.scene) return;
+    if (world.scene->step(seconds)) world.bodies.write_back(*world.scene);
+    else RWARN("physics3d", "PhysX step failed");
 }
 
 int32_t move(CharacterController* c, Vector3 displacement) {
