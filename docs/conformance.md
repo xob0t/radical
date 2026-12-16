@@ -15,11 +15,12 @@ python -I tools/conformance/conformance.py docs       # prints the probe table a
 
 ## Unity 2020 PC comparison
 
-Use the separate Unity 2020.3.49f1 project to compare navigation one tick at a time.
+Use the separate Unity 2020.3.49f1 project to compare navigation and 3D physics one tick at a time.
 It shares the runner with the Unity 6 suite. The scenes, recorded traces and build
 directory are separate. No installed game or game assets are needed.
 
-Build Radical for Windows with `RADICAL_NAVMESH=ON`. Prepare the player and its
+Build Radical for Windows with `RADICAL_NAVMESH=ON` for the ramp cases and
+`RADICAL_PHYSICS3D=ON` for the joint cases. Prepare the player and its
 Mono arithmetic build once from the repository root.
 
 ```powershell
@@ -31,10 +32,11 @@ python -I tools/conformance/conformance.py build --unity-2020
 Use `--unity <path-to-Unity.exe>` on the player command if several editors are installed.
 The generated project is in `work/conformance-2020/unity-project`. The player and
 dn2cpp assembly come from the same C# sources and use the same baked scene.
-After a C++ change, rebuild Radical and rerun one case or all three.
+After a C++ change, rebuild Radical and rerun one case or the whole project.
 
 ```powershell
 python -I tools/conformance/conformance.py test ramp-descent --unity-2020
+python -I tools/conformance/conformance.py test joint-lifetime-forward joint-lifetime-reverse --unity-2020
 python -I tools/conformance/conformance.py test --unity-2020
 ```
 
@@ -45,9 +47,16 @@ first differing tick for each vector and its largest Euclidean error to separate
 a steering change from small differences in measured velocity. Raw traces are
 under `work/conformance-2020/runs/<case>/out.txt`.
 
-These are strict diagnostic comparisons. All three currently report differences,
-including small rounding differences on the unassisted slope. A nonzero exit
-keeps those differences visible. `check --unity-2020` only checks the manifest.
+The [joint lifetime probe](../tests/conformance/2020/probes/joint-lifetime.md)
+compares the first correction of a five-body fork after another group of joints
+was disabled, destroyed or reactivated. Forward and reverse sibling release
+provide controls for the effect of order on that correction.
+
+These are strict diagnostic comparisons. All three ramp cases currently report differences,
+including small rounding differences on the unassisted slope. The joint cases
+currently differ on destruction with a surviving joint and on reactivation
+within one step. A nonzero exit keeps those differences visible.
+`check --unity-2020` only checks the manifest.
 The checked-in Unity recordings are sufficient for routine comparisons. Run
 `goldens --unity-2020` only to record a deliberate probe change with the matching
 Unity player. Never replace a Unity recording with Radical output.

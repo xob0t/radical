@@ -1,0 +1,7 @@
+BEGIN joint-lifetime forward
+link 0 x p:1 y p:27
+link 1 x p:5 y p:10037
+link 2 x p:10006 y p:10600
+link 3 x p:-9995 y p:9980
+link 4 x p:9982 y p:20607
+END
