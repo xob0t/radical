@@ -660,7 +660,7 @@ struct SourceData {
     float volume = 1, pitch = 1, pan = 0, doppler = 1;
     float min_distance = 1, max_distance = 500;
     int32_t rolloff = 0;
-    AudioKeys blend_keys, rolloff_keys;
+    AudioKeys blend_keys, rolloff_keys, spread_keys;
     bool loop = false, mute = false, bypass_effects = false;
     int32_t priority = 128;
 };
@@ -686,6 +686,8 @@ const ser::Field kSourceFields[] = {
     {"panLevelCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(SourceData, blend_keys), nullptr,
      &kAudioKeys, true},
     {"rolloffCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(SourceData, rolloff_keys), nullptr,
+     &kAudioKeys, true},
+    {"spreadCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(SourceData, spread_keys), nullptr,
      &kAudioKeys, true},
     SF("Pan2D", F32, pan),
 };
@@ -714,6 +716,9 @@ Object* load_audio_source(ser::ObjectHandle h) {
     if (!d.blend_keys.empty() && std::isfinite(d.blend_keys.front().value))
         p.blend = std::clamp(d.blend_keys.front().value, 0.0f, 1.0f);
     if (d.blend_keys.size() > 1) p.blend_curve = audio_curve(std::move(d.blend_keys));
+    if (!d.spread_keys.empty() && std::isfinite(d.spread_keys.front().value))
+        p.spread = 360 * std::clamp(d.spread_keys.front().value, 0.0f, 1.0f);
+    if (d.spread_keys.size() > 1) p.spread_curve = audio_curve(std::move(d.spread_keys));
     // Most 2D sources also serialize the default ease-out. Share the implicit curve with AddComponent.
     const auto& keys = d.rolloff_keys;
     const bool default_curve = keys.size() == 2 && keys[0].time == 0 && keys[0].value == 1 &&
@@ -815,7 +820,7 @@ void sync_filters(AudioSourceComponent* s, SourceFilters next) {
 // Transform across frames or send scene objects to the mixer thread.
 struct Listener {
     int32_t id = 0;
-    Vector3 position{};
+    Vector3 position{}, right{}, forward{};
 };
 
 Listener active_listener() {
@@ -826,7 +831,10 @@ Listener active_listener() {
         if (!listener->enabled || listener->destroying || !go || go->persistent_asset || !go->active_in_hierarchy())
             continue;
         if (result.id && result.id < o->instance_id) continue;
-        if (auto* t = go->transform()) result = {o->instance_id, t->position()};
+        if (auto* t = go->transform()) {
+            const auto q = t->rotation();
+            result = {o->instance_id, t->position(), rotate(q, {1, 0, 0}), rotate(q, {0, 0, 1})};
+        }
     }
     return result;
 }
@@ -855,12 +863,29 @@ float distance_gain(const SpatialSettings& p, float distance, float normalized) 
     return p.min_distance / (p.min_distance + std::max(0.0f, distance - p.min_distance) * g.rolloff_scale);
 }
 
-void sync_spatial(AudioSourceComponent& s, Listener listener, float dt, bool starting) {
+// Rotate each input direction by half the spread around listener up. Keep the
+// vertical component in the distance so an overhead source pans to the centre.
+SpatialPan spatial_pan(const Listener& listener, const Vector3& offset, float distance, float blend, float spread) {
+    using namespace unity_math;
+    if (!(blend > 0)) return {};
+    if (!(distance > 0)) return {blend, 0, 0, spread > 0};
+    float x = dot(offset, listener.right) / distance, width = 0;
+    if (spread > 0) {
+        const auto half = detmath::sincos(spread * (0.5f * kDeg2Rad));
+        x *= half.c;
+        width = dot(offset, listener.forward) / distance * half.s;
+    }
+    if (!std::isfinite(x) || !std::isfinite(width)) return {};
+    return {blend, x - width, x + width, spread > 0};
+}
+
+void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, bool starting) {
     using namespace unity_math;
     auto& motion = s.motion;
     auto& source = s.source;
     const auto& p = s.spatial;
     float attenuation = 1, doppler = 1;
+    SpatialPan pan;
     auto* t = s.game_object ? s.game_object->transform() : nullptr;
     if (p.spatial() && listener.id && t) {
         const Vector3 pos = t->position();
@@ -869,6 +894,9 @@ void sync_spatial(AudioSourceComponent& s, Listener listener, float dt, bool sta
         const float normalized = p.max_distance > 0 ? std::min(distance / p.max_distance, 1.0f) : 1;
         const float blend = p.blend_curve ? std::clamp(p.blend_curve->evaluate(normalized), 0.0f, 1.0f) : p.blend;
         attenuation = (1 - blend) + blend * distance_gain(p, distance, normalized);
+        const float spread = p.spread_curve ? 360 * std::clamp(p.spread_curve->evaluate(normalized), 0.0f, 1.0f)
+                                            : p.spread;
+        pan = spatial_pan(listener, offset, distance, blend, spread);
 
         const bool fixed = fixed_velocity(s);
         if (motion.listener_id != listener.id || motion.fixed != fixed || (starting && !g.mixer->is_playing(source))) {
@@ -892,7 +920,10 @@ void sync_spatial(AudioSourceComponent& s, Listener listener, float dt, bool sta
     }
     if (!std::isfinite(attenuation)) attenuation = 1;
     if (!std::isfinite(doppler)) doppler = 1;
-    if (source.attenuation == attenuation && source.doppler == doppler) return;
+    const auto& old = source.spatial_pan;
+    if (source.attenuation == attenuation && source.doppler == doppler &&
+        old.blend == pan.blend && old.left == pan.left && old.right == pan.right && old.spread == pan.spread) return;
+    source.spatial_pan = pan;
     source.attenuation = attenuation;
     source.doppler = doppler;
     if (source.paused || g.mixer->is_playing(source)) g.mixer->update_params(source);
@@ -1167,6 +1198,7 @@ void update_frame(float delta_time, float unscaled_delta_time) {
             if (!s->source.paused && !g.mixer->is_playing(s->source)) {
                 s->motion = {};
                 s->source.attenuation = s->source.doppler = 1;
+                s->source.spatial_pan = {};
                 continue;
             }
             if (!searched) {

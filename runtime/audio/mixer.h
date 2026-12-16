@@ -246,6 +246,13 @@ struct SourceFilters {
     float low_q = 1, high_q = 1;
 };
 
+// Listener-relative lateral directions of the two input channels after spread.
+// A one-shot can have a different channel count than the main voice.
+struct SpatialPan {
+    float blend = 0, left = 0, right = 0;
+    bool spread = false;  // also selects stereo balance for the dry part of mono
+};
+
 // One AudioSource, main-thread side.
 struct Source {
     Source();
@@ -254,6 +261,7 @@ struct Source {
     float volume = 1, pitch = 1, pan = 0;
     // Main-thread spatial multipliers, independent of the script-visible volume and pitch.
     float attenuation = 1, doppler = 1;
+    SpatialPan spatial_pan;
     float effective_pitch() const;
     bool mute = false, loop = false, ignore_listener_pause = false;
     SourceFilters filters;

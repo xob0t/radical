@@ -72,7 +72,7 @@ void test_spatial(audio::Mixer& mixer) {
     position.set_position({0, 0, 4});
 
     // Unity 2020.3.49f1 AudioRenderer, 1 kHz mono sine on the listener's forward axis.
-    // Compare gain relative to the near-field level (the two mixers differ in mono downmix gain).
+    // The reference scales centred spatial mono by 1/sqrt(2) on each output.
     const int rate = mixer.rate(), frames = mixer.config().block;
     std::vector<int16_t> pcm(rate);
     for (int i = 0; i < rate; ++i) pcm[i] = int16_t(4096 * std::sin(6283.185307179586 * i / rate));
@@ -89,29 +89,32 @@ void test_spatial(audio::Mixer& mixer) {
         for (int i = 0; i < frames; ++i) power += out[2 * i] * out[2 * i];
         expect(std::abs(std::sqrt(2 * power / frames) * 8 - expected) < 0.006, message);
     };
+    auto check_spatial_gain = [&](double relative, const char* message) {
+        check_gain(relative * 0.70710678, message);
+    };
     auto tick = [] { audio::update_frame(0.02f, 0.02f); };
-    check_gain(0.5, "initial log gain at twice minDistance");
+    check_spatial_gain(0.5, "initial log gain at twice minDistance");
     position.set_position({0, 0, 20});
     tick();
-    check_gain(0.1, "log attenuation continues past maxDistance");
+    check_spatial_gain(0.1, "log attenuation continues past maxDistance");
     rolloff(src, 1);
     tick();
-    check_gain(0, "linear mode cuts off beyond maxDistance");
+    check_spatial_gain(0, "linear mode cuts off beyond maxDistance");
     blend(src, 0.5f);
     tick();
-    check_gain(0.5, "partial blend keeps the dry part at long range");
+    check_spatial_gain(0.5, "partial blend keeps the dry part at long range");
     blend(src, 1);
     position.set_position({0, 0, 4});
     tick();
-    check_gain(0.75, "linear distance uses both bounds");
+    check_spatial_gain(0.75, "linear distance uses both bounds");
     rolloff(src, 2);
     tick();
-    check_gain(0.648, "default custom curve uses distance divided by maxDistance");
+    check_spatial_gain(0.648, "default custom curve uses distance divided by maxDistance");
     auto curve = std::make_shared<NativeAnimationCurve>();
     curve->keys = {{0, 0.25f}, {1, 0.25f}};
     s.spatial.rolloff_curve = curve;
     tick();
-    check_gain(0.25, "authored custom curve");
+    check_spatial_gain(0.25, "authored custom curve");
     listener.enabled = false;
     tick();
     check_gain(1, "losing the listener clears attenuation");
@@ -184,15 +187,144 @@ void test_spatial(audio::Mixer& mixer) {
     position.set_position({0, 0, 2});
     audio::route_source(&s);
     mixer.play_one_shot(s.source, clip, 0.5f);
-    check_gain(0.25, "one-shot scale multiplies initial distance gain");
+    check_spatial_gain(0.25, "one-shot scale multiplies initial distance gain");
     position.set_position({0, 0, 6});
     tick();
-    check_gain(0.125, "live one-shot follows listener-relative distance");
+    check_spatial_gain(0.125, "live one-shot follows listener-relative distance");
     mixer.pause(s.source);
     blend(src, 0);
     tick();
     mixer.unpause(s.source);
     check_gain(0.5, "paused one-shot resumes dry after switching to 2D");
+    mixer.stop(s.source);
+}
+
+void test_panning(audio::Mixer& mixer) {
+    using Obj = Il2CppObject*;
+    using Set = void (*)(Obj, float);
+    using Get = float (*)(Obj);
+    auto spread = icall<Set>("UnityEngine.AudioSource::set_spread(System.Single)");
+    auto get_spread = icall<Get>("UnityEngine.AudioSource::get_spread()");
+    auto pan = icall<Set>("UnityEngine.AudioSource::set_panStereo(System.Single)");
+    auto get_pan = icall<Get>("UnityEngine.AudioSource::get_panStereo()");
+    auto blend = icall<Set>("UnityEngine.AudioSource::set_spatialBlend(System.Single)");
+    if (!spread || !get_spread || !pan || !get_pan || !blend) {
+        expect(false, "Unity 2020 direct panning icalls registered");
+        return;
+    }
+    GameObject emitter, receiver;
+    Transform position, listener_position;
+    Behaviour listener(ClassID::AudioListener);
+    audio::AudioSourceComponent s;
+    emitter.add_component(&position);
+    emitter.add_component(&s);
+    receiver.add_component(&listener_position);
+    receiver.add_component(&listener);
+    intptr_t native = intptr_t(&s);
+    Obj src = reinterpret_cast<Obj>(&native);
+    s.spatial.doppler_level = 0;
+    s.spatial.min_distance = 2;
+    s.spatial.max_distance = 10;
+    blend(src, 1);
+
+    // Unity 2020.3.49f1 AudioRenderer stereo output, 48 kHz. A different frequency per
+    // input lets us recover all four gains, including stereo crossfeed, in one block.
+    const int rate = mixer.rate(), frames = mixer.config().block;
+    constexpr double step = 3.141592653589793 / 16;
+    std::vector<int16_t> mono(rate), stereo(2 * rate);
+    for (int i = 0; i < rate; ++i) {
+        mono[i] = stereo[2 * i] = int16_t(4096 * std::sin(i * step));
+        stereo[2 * i + 1] = int16_t(4096 * std::sin(2 * i * step));
+    }
+    auto single = audio::ClipAudio::from_pcm16("mono", mono, 1, rate);
+    auto pair = audio::ClipAudio::from_pcm16("pair", stereo, 2, rate);
+    std::vector<float> out(2 * frames);
+    auto gain = [&](int channel, int harmonic) {
+        double re = 0, im = 0;
+        const int n = frames / 32 * 32;
+        for (int i = 0; i < n; ++i) {
+            re += out[2 * i + channel] * std::cos(harmonic * i * step);
+            im += out[2 * i + channel] * std::sin(harmonic * i * step);
+        }
+        return std::hypot(re, im) * 16 / n;
+    };
+    auto check = [&](double ll, double lr, double rl, double rr, const char* label) {
+        audio::update_frame(0.02f, 0.02f);
+        mixer.render(out.data(), frames);
+        mixer.render(out.data(), frames);
+        expect(std::abs(gain(0, 1) - ll) < 0.001 && std::abs(gain(0, 2) - lr) < 0.001 &&
+               std::abs(gain(1, 1) - rl) < 0.001 && std::abs(gain(1, 2) - rr) < 0.001, label);
+    };
+    position.set_position({1, 0, 1});
+    mixer.set_clip(s.source, pair);
+    mixer.set_loop(s.source, true);
+    audio::route_source(&s);
+    mixer.play(s.source);
+    check(.25882, .25882, .96593, .96593, "both inputs follow a 45 degree emitter");
+    listener_position.set_rotation({0, .70710678f, 0, .70710678f});
+    check(.96593, .96593, .25882, .25882, "listener yaw alone reverses the balance");
+    listener_position.set_rotation({0, 0, 0, 1});
+    position.set_position({1, 1.41421356f, 1});
+    check(.41144, .41144, .91144, .91144, "elevation reduces lateral separation");
+    position.set_position({0, 0, 1});
+    spread(src, 90);
+    check(.96593, .25882, .25882, .96593, "front spread separates stereo inputs");
+    position.set_position({0, 0, -1});
+    check(.25882, .96593, .96593, .25882, "rear spread reverses stereo inputs");
+    position.set_position({});
+    check(.70711, .70711, .70711, .70711, "coincident listener and emitter");
+    auto curve = std::make_shared<NativeAnimationCurve>();
+    curve->keys = {{0, 0}, {0.2f, 0.5f}};
+    s.spatial.spread_curve = curve;
+    position.set_position({0, 0, 2});
+    check(1, 0, 0, 1, "normalized spread curve at distance / maxDistance");
+    spread(src, 0);
+    pan(src, -0.5f);
+    blend(src, 0.5f);
+    position.set_position({2, 0, 0});
+    check(.5, 0, .5, .75, "panStereo affects the dry part only");
+    expect(get_pan(src) == -0.5f && get_spread(src) == 0 && !s.spatial.spread_curve,
+           "direct pan and spread readback, scalar replaces curve");
+    position.set_position({4, 0, 0});
+    check(.375, 0, .375, .5625, "blended distance gain scales the entire matrix");
+    listener.enabled = false;
+    check(1, 0, 0, .5, "listener loss restores dry stereo");
+    listener.enabled = true;
+    blend(src, 0);
+    check(1, 0, 0, .5, "2D retains the authored balance");
+    mixer.stop(s.source);
+
+    position.set_position({1, 0, 0});
+    blend(src, 1);
+    audio::route_source(&s);
+    mixer.play_one_shot(s.source, single, 1);
+    check(0, 0, 1, 0, "mono one-shot uses its own channel count");
+    position.set_position({0, 0, 1});
+    spread(src, 90);
+    check(.61237, 0, .61237, 0, "mono averages both spread projections");
+    blend(src, 0.5f);
+    check(.55619, 0, .43119, 0, "mono spread treats the dry part as two half-level inputs");
+    position.set_position({1, 0, 0});
+    spread(src, 0);
+    check(.43301, 0, .75, 0, "partial mono blend with panStereo");
+    mixer.stop(s.source);
+
+    // A left-only signal crosses over to the right from the very first block.
+    // Turning through 180 degrees ramps both coefficients over the same 64 frames.
+    for (int i = 0; i < rate; ++i) {
+        stereo[2 * i] = 4096;
+        stereo[2 * i + 1] = 0;
+    }
+    blend(src, 1);
+    audio::route_source(&s);
+    mixer.play_one_shot(s.source, audio::ClipAudio::from_pcm16("left", stereo, 2, rate), 1);
+    mixer.render(out.data(), frames);
+    expect(out[0] == 0 && out[1] == 0.125f, "one-shot starts with crossfeed before the first update");
+    listener_position.set_rotation({0, 1, 0, 0});
+    audio::update_frame(0.02f, 0.02f);
+    mixer.render(out.data(), frames);
+    expect(out[62] == 0.0625f && out[63] == 0.0625f && out[126] == 0.125f && out[127] == 0,
+           "crossfeed ramps in step with the matching channel");
     mixer.stop(s.source);
 }
 
@@ -340,6 +472,7 @@ int main() {
     }
     test_source_filters(*m);
     test_spatial(*m);
+    test_panning(*m);
     auto* s = new audio::AudioSourceComponent();
     const auto self = reinterpret_cast<intptr_t>(s);
     // A second of a 1 kHz-rate mono clip, attached as AudioSource.clip would leave it once resolved.

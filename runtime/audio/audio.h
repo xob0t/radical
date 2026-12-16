@@ -69,12 +69,12 @@ public:
 void refresh_filters(GameObject* go);
 
 struct SpatialSettings {
-    float blend = 0, doppler_level = 1;
+    float blend = 0, spread = 0, doppler_level = 1;
     float min_distance = 1, max_distance = 500;
     int32_t rolloff = 0;  // AudioRolloffMode: logarithmic, linear, custom
     int32_t velocity_mode = 0;  // AudioVelocityUpdateMode: auto, fixed, dynamic
-    // Immutable, shared by clones. A scalar spatialBlend write replaces the blend curve.
-    std::shared_ptr<const NativeAnimationCurve> blend_curve, rolloff_curve;
+    // Shared by clones. Scalar writes replace the corresponding curve. Spread keys are turns.
+    std::shared_ptr<const NativeAnimationCurve> blend_curve, rolloff_curve, spread_curve;
     bool spatial() const { return blend != 0 || blend_curve; }
 };
 

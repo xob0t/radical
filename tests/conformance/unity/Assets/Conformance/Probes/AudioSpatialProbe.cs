@@ -14,6 +14,8 @@ namespace RadicalConformance
             Conf.Add("velocity", (int)s.velocityUpdateMode);
             Conf.Add("doppler", Conf.F(s.dopplerLevel));
             Conf.Add("blend", Conf.F(s.spatialBlend));
+            Conf.Add("spread", Conf.F(s.spread));
+            Conf.Add("pan", Conf.F(s.panStereo));
             Conf.Add("min", Conf.F(s.minDistance));
             Conf.Add("max", Conf.F(s.maxDistance));
             Conf.End();
@@ -28,6 +30,8 @@ namespace RadicalConformance
             source.velocityUpdateMode = AudioVelocityUpdateMode.Fixed;
             source.dopplerLevel = 8;
             source.spatialBlend = 2;
+            source.spread = 400;
+            source.panStereo = 2;
             source.minDistance = 50;
             Settings("upper", source);
             var copy = Instantiate(source);
@@ -38,6 +42,8 @@ namespace RadicalConformance
             source.maxDistance = -1;
             source.dopplerLevel = -1;
             source.spatialBlend = -1;
+            source.spread = -10;
+            source.panStereo = -2;
             Settings("lower", source);
             Settings("copy", copy);
             Finish();

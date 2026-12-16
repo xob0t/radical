@@ -249,6 +249,26 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_panStereo_Injected(System.IntPtr,Sys
     m->update_params(s->source);
 }
 
+RADICAL_ICALL("UnityEngine.AudioSource::get_panStereo_Injected(System.IntPtr)", float, audio_source_get_pan_stereo,
+              (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->source.pan : 0.0f;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_spread_Injected(System.IntPtr,System.Single)", void,
+              audio_source_set_spread, (intptr_t self, float v)) {
+    if (auto* s = source_of(self)) {
+        s->spatial.spread = std::isnan(v) ? 0.0f : std::clamp(v, 0.0f, 360.0f);
+        s->spatial.spread_curve.reset();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_spread_Injected(System.IntPtr)", float, audio_source_get_spread,
+              (intptr_t self)) {
+    auto* s = source_of(self);
+    return s ? s->spatial.spread : 0.0f;
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::GetPitch_Injected(System.IntPtr)", float, audio_source_get_pitch,
               (intptr_t self)) {
     audio::MainCall timed;
@@ -531,6 +551,26 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake()", bool, audio_source_g
 RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake(System.Boolean)", void, audio_source_set_play_on_awake_direct,
               (Il2CppObject* self, bool awake)) {
     audio_source_set_play_on_awake(managed::cached_ptr(self), awake);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_panStereo()", float, audio_source_get_pan_stereo_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_pan_stereo(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_panStereo(System.Single)", void, audio_source_set_pan_stereo_direct,
+              (Il2CppObject* self, float v)) {
+    audio_source_set_pan_stereo(managed::cached_ptr(self), v);
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_spread()", float, audio_source_get_spread_direct,
+              (Il2CppObject* self)) {
+    return audio_source_get_spread(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_spread(System.Single)", void, audio_source_set_spread_direct,
+              (Il2CppObject* self, float v)) {
+    audio_source_set_spread(managed::cached_ptr(self), v);
 }
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_spatialBlend()", float, audio_source_get_spatial_blend_direct,
