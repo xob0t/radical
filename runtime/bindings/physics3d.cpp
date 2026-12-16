@@ -18,12 +18,17 @@ CharacterController* controller(Il2CppObject* self) {
     return object_cast<CharacterController>(managed::cached_ptr(self));
 }
 
+SphereCollider* sphere(Il2CppObject* self) {
+    return object_cast<SphereCollider>(managed::cached_ptr(self));
+}
+
 CapsuleCollider* capsule(Il2CppObject* self) {
     return object_cast<CapsuleCollider>(managed::cached_ptr(self));
 }
 
 Behaviour* native_collider(Object* obj) {
     if (auto* c = fast_object_cast<CharacterController>(obj)) return c;
+    if (auto* c = fast_object_cast<SphereCollider>(obj)) return c;
     if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return c;
     return fast_object_cast<BoxCollider>(obj);
 }
@@ -49,20 +54,13 @@ RADICAL_ICALL("UnityEngine.Collider::set_enabled(System.Boolean)", void, collide
     }
 }
 
-bool* trigger_flag(Il2CppObject* self) {
-    auto* obj = object_from_ptr(managed::cached_ptr(self));
-    if (auto* c = fast_object_cast<BoxCollider>(obj)) return &c->is_trigger;
-    if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return &c->is_trigger;
-    return nullptr;
-}
-
 RADICAL_ICALL("UnityEngine.Collider::get_isTrigger()", bool, collider_get_trigger, (Il2CppObject* self)) {
-    auto* flag = trigger_flag(self);
+    auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self)));
     return flag && *flag;
 }
 RADICAL_ICALL("UnityEngine.Collider::set_isTrigger(System.Boolean)", void, collider_set_trigger,
               (Il2CppObject* self, bool value)) {
-    if (auto* flag = trigger_flag(self)) *flag = value;
+    if (auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self)))) *flag = value;
 }
 
 struct WorldCapsule {
@@ -70,20 +68,26 @@ struct WorldCapsule {
     float radius, half_segment;
 };
 
-std::optional<WorldCapsule> world_capsule(const CapsuleCollider* c) {
+// A sphere is the zero-segment case for both bounds and closest points.
+std::optional<WorldCapsule> world_capsule(const Behaviour* c) {
     if (!c || c->is_destroyed() || !c->enabled || !c->game_object || !player::active_in_hierarchy(c->game_object))
         return {};
     const auto* t = c->game_object->transform();
     if (!t) return {};
-    auto g = scaled_capsule(c->shape, t->lossy_scale());
-    return WorldCapsule{t->transform_point(c->shape.center), rotate(t->rotation() * g.rotation, {0, 1, 0}),
-                        g.radius, g.half_segment};
+    if (auto* sphere = fast_object_cast<SphereCollider>(c))
+        return WorldCapsule{t->transform_point(sphere->shape.center), {}, scaled_radius(sphere->shape, t->lossy_scale()), 0};
+    if (auto* cap = fast_object_cast<CapsuleCollider>(c)) {
+        auto g = scaled_capsule(cap->shape, t->lossy_scale());
+        return WorldCapsule{t->transform_point(cap->shape.center), rotate(t->rotation() * g.rotation, {0, 1, 0}),
+                            g.radius, g.half_segment};
+    }
+    return {};
 }
 
 RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", void, collider_get_bounds,
               (Il2CppObject* self, Vector3* ret)) {
     if (!ret) return;
-    if (auto c = world_capsule(capsule(self))) {
+    if (auto c = world_capsule(collider(self))) {
         ret[0] = c->center;
         auto extent = [&](float axis) { return c->radius + c->half_segment * std::abs(axis); };
         ret[1] = {extent(c->axis.x), extent(c->axis.y), extent(c->axis.z)};
@@ -95,7 +99,7 @@ RADICAL_ICALL("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)", 
 RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
               collider_closest_point, (Il2CppObject* self, const Vector3* position, Vector3* ret)) {
     if (!ret || !position) return;
-    auto c = world_capsule(capsule(self));
+    auto c = world_capsule(collider(self));
     if (!c) {
         *ret = box_collider_closest_point(object_cast<BoxCollider>(managed::cached_ptr(self)), *position);
         return;
@@ -112,6 +116,24 @@ RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,
     const float scale = c->radius / distance;
     *ret = {c->center.x + t * a.x + scale * v.x, c->center.y + t * a.y + scale * v.y,
             c->center.z + t * a.z + scale * v.z};
+}
+
+RADICAL_ICALL("UnityEngine.SphereCollider::get_center_Injected(UnityEngine.Vector3&)", void, sphere_get_center,
+              (Il2CppObject* self, Vector3* ret)) {
+    auto* c = sphere(self);
+    if (ret) *ret = c ? c->shape.center : Vector3{};
+}
+RADICAL_ICALL("UnityEngine.SphereCollider::set_center_Injected(UnityEngine.Vector3&)", void, sphere_set_center,
+              (Il2CppObject* self, const Vector3* value)) {
+    if (auto* c = sphere(self); c && value) c->shape.center = *value;
+}
+RADICAL_ICALL("UnityEngine.SphereCollider::get_radius()", float, sphere_get_radius, (Il2CppObject* self)) {
+    auto* c = sphere(self);
+    return c ? c->shape.radius : 0.f;
+}
+RADICAL_ICALL("UnityEngine.SphereCollider::set_radius(System.Single)", void, sphere_set_radius,
+              (Il2CppObject* self, float value)) {
+    if (auto* c = sphere(self)) c->shape.radius = value;
 }
 
 RADICAL_ICALL("UnityEngine.CapsuleCollider::get_center_Injected(UnityEngine.Vector3&)", void, capsule_get_center,

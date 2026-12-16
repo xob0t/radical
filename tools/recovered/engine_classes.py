@@ -33,6 +33,7 @@ ENGINE_CLASSES = {
     91: "UnityEngine.RuntimeAnimatorController", 95: "UnityEngine.Animator", 96: "UnityEngine.TrailRenderer",
     104: "UnityEngine.RenderSettings", 108: "UnityEngine.Light", 114: "UnityEngine.MonoBehaviour",
     115: "UnityEngine.MonoScript", 117: "UnityEngine.Texture3D", 120: "UnityEngine.LineRenderer", 128: "UnityEngine.Font",
+    135: "UnityEngine.SphereCollider",
     136: "UnityEngine.CapsuleCollider", 137: "UnityEngine.SkinnedMeshRenderer", 143: "UnityEngine.CharacterController",
     157: "UnityEngine.LightmapSettings", 198: "UnityEngine.ParticleSystem", 199: "UnityEngine.ParticleSystemRenderer",
     195: "UnityEngine.AI.NavMeshAgent",

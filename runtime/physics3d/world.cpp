@@ -16,6 +16,17 @@
 
 namespace radical::physics3d {
 
+float scaled_radius(const SphereShape& shape, Vector3 scale) {
+    return shape.radius * std::max({std::abs(scale.x), std::abs(scale.y), std::abs(scale.z)});
+}
+
+bool* trigger_flag(Object* obj) {
+    if (auto* c = fast_object_cast<BoxCollider>(obj)) return &c->is_trigger;
+    if (auto* c = fast_object_cast<SphereCollider>(obj)) return &c->is_trigger;
+    if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return &c->is_trigger;
+    return nullptr;
+}
+
 CapsuleGeometry scaled_capsule(const CapsuleShape& shape, Vector3 scale) {
     const float x = std::abs(scale.x), y = std::abs(scale.y), z = std::abs(scale.z);
     constexpr float q = 0.70710678f;
@@ -63,6 +74,7 @@ struct World {
     std::unique_ptr<Scene> scene;
     Rigidbodies bodies;
     std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
+    std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
     std::unordered_map<uint32_t, ControllerEntry> controllers;
     std::unordered_map<uint32_t, int32_t> colliders;
@@ -75,6 +87,7 @@ struct World {
 World world;
 std::optional<Settings> project;
 ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
+ClassCache<SphereCollider> spheres(ClassID::SphereCollider);
 ClassCache<CapsuleCollider> capsules(ClassID::CapsuleCollider);
 ClassCache<CharacterController> controllers(ClassID::CharacterController);
 
@@ -89,6 +102,7 @@ Transform* active_transform(const Behaviour* c) {
 bool same(Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
 bool same(const BoxShape& a, const BoxShape& b) { return same(a.center, b.center) && same(a.size, b.size); }
+bool same(const SphereShape& a, const SphereShape& b) { return same(a.center, b.center) && a.radius == b.radius; }
 bool same(const CapsuleShape& a, const CapsuleShape& b) {
     return same(a.center, b.center) && a.radius == b.radius && a.height == b.height && a.direction == b.direction;
 }
@@ -98,6 +112,13 @@ bool geometry(const BoxShape& box, Vector3 scale, Attachment& part) {
                  std::abs(box.size.z * scale.z) * 0.5f};
     part.shape = Box{half};
     return half.x > 0 && half.y > 0 && half.z > 0;
+}
+
+bool geometry(const SphereShape& shape, Vector3 scale, Attachment& part) {
+    const float radius = scaled_radius(shape, scale);
+    if (!(radius > 0) || !std::isfinite(radius)) return false;
+    part.shape = Sphere{radius};
+    return true;
 }
 
 bool geometry(const CapsuleShape& shape, Vector3 scale, Attachment& part) {
@@ -205,15 +226,15 @@ Participant participant(uint32_t serial) {
     if (it == world.colliders.end()) return {};
     auto* obj = find_object(it->second);
     if (!obj || obj->creation != serial) return {};
-    // Only the three supported collider classes enter the reverse index.
+    // Only supported collider classes enter the reverse index.
     auto* c = static_cast<Behaviour*>(obj);
     auto* t = active_transform(c);
     if (!t) return {};
     if (fast_object_cast<CharacterController>(c)) return {c};
     auto* rb = attached_rigidbody(t);
     if (rb && (!rb->detect_collisions || rb->destroying || rb->game_object->destroying)) return {};
-    auto* box = fast_object_cast<BoxCollider>(c);
-    return {c, rb, box ? box->is_trigger : static_cast<CapsuleCollider*>(c)->is_trigger};
+    auto* trigger = trigger_flag(c);
+    return {c, rb, trigger && *trigger};
 }
 
 // A trigger sends to its own GameObject and its Rigidbody. A solid child sends
@@ -344,12 +365,14 @@ void set_gravity(Vector3 gravity) {
 }
 
 void sync_transforms() {
-    bool boxes_changed, capsules_changed, controllers_changed;
+    bool boxes_changed, spheres_changed, capsules_changed, controllers_changed;
     const auto& live = controllers.view(&controllers_changed);
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
     const auto& live_boxes = boxes.view(by_creation, &boxes_changed);
+    const auto& live_spheres = spheres.view(by_creation, &spheres_changed);
     const auto& live_capsules = capsules.view(by_creation, &capsules_changed);
-    if (live.empty() && live_boxes.empty() && live_capsules.empty() && world.bodies.empty()) {
+    if (live.empty() && live_boxes.empty() && live_spheres.empty() && live_capsules.empty() &&
+        world.bodies.empty()) {
         if (world.scene) world = {};
         return;
     }
@@ -361,20 +384,25 @@ void sync_transforms() {
         }
     }
     // Every PhysX shape carries its own creation serial, even when multiple shapes share an actor.
-    if (boxes_changed || capsules_changed || controllers_changed || world.instance_epoch != instance_id_change_epoch() ||
-        world.colliders.size() != live_boxes.size() + live_capsules.size() + live.size()) {
+    if (boxes_changed || spheres_changed || capsules_changed || controllers_changed ||
+        world.instance_epoch != instance_id_change_epoch() ||
+        world.colliders.size() != live_boxes.size() + live_spheres.size() + live_capsules.size() + live.size()) {
         world.colliders.clear();
         for (auto* c : live_boxes) world.colliders.emplace(c->creation, c->instance_id);
+        for (auto* c : live_spheres) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live_capsules) world.colliders.emplace(c->creation, c->instance_id);
         for (auto* c : live) world.colliders.emplace(c->creation, c->instance_id);
     }
     world.has_triggers = false;
     for (auto* box : live_boxes)
         sync_collider(box, BoxShape{box->center, box->size}, world.boxes);
+    for (auto* sphere : live_spheres)
+        sync_collider(sphere, sphere->shape, world.spheres);
     for (auto* capsule : live_capsules)
         sync_collider(capsule, capsule->shape, world.capsules);
     auto remove = [](BodyId id) { if (id) world.scene->remove(id); };
     remove_missing(world.boxes, remove);
+    remove_missing(world.spheres, remove);
     remove_missing(world.capsules, remove);
     world.bodies.sync(*world.scene);
     world.instance_epoch = instance_id_change_epoch();
@@ -391,6 +419,7 @@ const Scene* query_scene() {
     // First use can precede the first fixed step. Keep casts on the synchronized
     // poses, but never return a retired or reassigned collider between steps.
     if (!world.scene || boxes.generation() != class_generation(ClassID::BoxCollider) ||
+        spheres.generation() != class_generation(ClassID::SphereCollider) ||
         capsules.generation() != class_generation(ClassID::CapsuleCollider) ||
         controllers.generation() != class_generation(ClassID::CharacterController) ||
         world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation())

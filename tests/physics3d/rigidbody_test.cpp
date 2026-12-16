@@ -144,6 +144,30 @@ void capsule_contacts() {
     root->set_active_self(false);
 }
 
+void sphere_contacts() {
+    auto* floor = component<BoxCollider>(player::create_game_object("Platform"));
+    floor->center = {40, -0.5f, 0};
+    floor->size = {10, 1, 10};
+    auto* root = player::create_game_object("Compound");
+    root->transform()->set_position({40, 5, 0});
+    auto* body = component<Rigidbody>(root);
+    body->dynamics.constraints = 112;
+    component<BoxCollider>(root);
+    auto* child = player::create_game_object("Sphere");
+    child->transform()->set_parent(root->transform(), false);
+    child->transform()->local_scale = {1, -2, 3};
+    auto* ball = component<SphereCollider>(child);
+    ball->shape.center.y = 0.5f;
+    expect(attached_rigidbody(child->transform()) == body, "sphere belongs to ancestor body");
+    for (int i = 0; i < 100; ++i) fixed_update(dt);
+    expect_near(root->transform()->position().y, 2.5, 0.025, "scaled child sphere supports compound body");
+    ball->is_trigger = true;
+    for (int i = 0; i < 80; ++i) fixed_update(dt);
+    expect_near(root->transform()->position().y, 0.5, 0.025, "sphere trigger leaves only root box solid");
+    retire_object(floor);
+    root->set_active_self(false);
+}
+
 void hierarchy() {
     auto* child = player::create_game_object("Inner");
     auto* inner = component<Rigidbody>(child);
@@ -195,6 +219,7 @@ void creation() {
 int main() {
     simulate();
     capsule_contacts();
+    sphere_contacts();
     hierarchy();
     creation();
     physics3d::shutdown();
