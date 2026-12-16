@@ -38,6 +38,7 @@ public:
     Pose pose() const;
     void prepare_teleport();
     void set_sleeping(bool sleep);
+    void set_constraints(int32_t flags);
     void add_force(ForceMode mode, Vector3 force, Vector3 torque = {}, const Vector3* position = nullptr);
 };
 

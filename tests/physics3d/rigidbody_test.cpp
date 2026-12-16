@@ -149,6 +149,68 @@ void forces() {
     go->set_active_self(false);
 }
 
+void rotation_locks() {
+    using Set = void (*)(Il2CppObject*, const Vector3*);
+    using Constraints = void (*)(Il2CppObject*, int32_t);
+    auto angular = test_icall<Set>("UnityEngine.Rigidbody::set_angularVelocity_Injected(UnityEngine.Vector3&)");
+    auto constrain = test_icall<Constraints>("UnityEngine.Rigidbody::set_constraints(UnityEngine.RigidbodyConstraints)");
+    auto frozen = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)");
+    if (g_failures) return;
+    auto* go = player::create_game_object("Rotated body");
+    auto* child = player::create_game_object("Box");
+    child->transform()->set_parent(go->transform(), false);
+    component<BoxCollider>(child)->size = {1, 2, 3};
+    child->transform()->set_local_rotation({0, 0, 0.25881905f, 0.96592583f});
+    sync_transforms(); // Add the body to an already synchronized static collider.
+    auto* rb = component<Rigidbody>(go);
+    auto* self = reinterpret_cast<Il2CppObject*>(&rb);
+    rb->dynamics.mass = 3;
+    rb->dynamics.use_gravity = false;
+    rb->dynamics.angular_drag = 0;
+    auto& spin = rb->velocity.angular;
+    const Vector3 v{1, 2, 3};
+    go->transform()->set_rotation({0, 0, 0.5f, 0.8660254f}); // 60 + 30 degrees about Z
+    angular(self, &v);
+    constrain(self, 16);
+    expect_near(spin.x, 1, 1e-5, "changing X lock retains world X on a rotated body");
+    expect_near(spin.y, 0, 1e-5, "changing X lock removes existing principal X spin");
+    angular(self, &v);
+    expect(spin.x == 0 && spin.y == 2 && spin.z == 3, "direct spin assignment masks world X immediately");
+    constrain(self, 16);
+    expect(spin.y == 2, "repeating a lock does not project spin again");
+    fixed_update(dt);
+    expect_near(spin.y, 2, 1e-5, "explicit spin persists across the step");
+
+    frozen(self, true);
+    expect(spin.x == 0 && spin.y == 0 && spin.z == 0, "freezeRotation clears existing spin immediately");
+    frozen(self, false);
+    go->transform()->set_rotation({0, 0, 0, 1});
+    sync_transforms();
+    angular(self, &v);
+    constrain(self, 16);
+    expect_near(spin.x, -0.61602, 1e-5, "compound spin follows rotated principal axes");
+    expect_near(spin.y, 1.06699, 1e-5, "compound spin preserves unlocked component");
+    rb->set_sleeping(true);
+    rb->add_force(ForceMode::Impulse, {}, v);
+    frozen(self, true);
+    rb->add_force(ForceMode::Impulse, {}, v);
+    fixed_update(dt);
+    expect_near(spin.x, -0.24641, 1e-5, "queued impulse uses partial lock at call time");
+    expect_near(spin.z, 2.4, 1e-5, "full lock blocks the second impulse");
+    rb->set_sleeping(true);
+    rb->add_force(ForceMode::VelocityChange, {}, v);
+    rb->add_force(ForceMode::Acceleration, {}, v);
+    fixed_update(dt);
+    expect_near(spin.y, 2.04, 1e-5, "direct mass-independent torque bypasses frozen inertia");
+    rb->set_sleeping(true);
+    frozen(self, false);
+    go->transform()->set_rotation({0, 0, 0, 1});
+    rb->add_force(ForceMode::Impulse, {}, v);
+    fixed_update(dt);
+    expect_near(spin.z, 2.4, 1e-5, "unlock restores original moment without explicit sync");
+    go->set_active_self(false);
+}
+
 void constant_forces() {
     auto* go = player::create_game_object("Driven box");
     component<BoxCollider>(go)->size = {1, 2, 3};
@@ -654,6 +716,7 @@ void creation() {
 
 int main() {
     forces();
+    rotation_locks();
     constant_forces();
     interpolation();
     simulate();

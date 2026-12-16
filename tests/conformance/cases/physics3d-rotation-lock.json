@@ -1,0 +1,5 @@
+{
+  "probe": "physics3d-rotation-lock",
+  "fps": 50,
+  "opt_in": true
+}

@@ -196,6 +196,7 @@ BodyId Rigidbodies::synced_dynamic(const Rigidbody& rb) const {
     const auto& entry = it->second;
     auto* t = rb.transform();
     if (entry.pose_dirty || entry.dynamics.kinematic || entry.dynamics.mass != rb.dynamics.mass ||
+        entry.dynamics.constraints != rb.dynamics.constraints ||
         !same(entry.transform, {t->position(), t->rotation()})) return no_body;
     return entry.id;
 }

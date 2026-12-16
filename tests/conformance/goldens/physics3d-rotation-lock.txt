@@ -1,0 +1,9 @@
+BEGIN physics3d-rotation-lock default
+free p:687 p:0
+all p:403 p:0
+x p:687 p:0
+z p:403 p:0
+yaw90-x p:403 p:0
+yaw90-z p:687 p:0
+yaw45-x p:573 p:-121
+END

@@ -498,6 +498,11 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         auto* rb = actor->is<PxRigidDynamic>();
         if (!has_solid) rb->setMass(d->mass);
         else if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d->mass)) return no_body;
+        // Unity zeros locked principal moments. PhysX interprets zero as infinite
+        // inertia, so contacts, joints and torques all see the same restriction.
+        // SDK angular locks mask world-space velocity without changing inertia.
+        if (!d->kinematic && (d->constraints & Dynamics::freeze_rotation))
+            rb->setMassSpaceInertiaTensor(px(d->unlocked_rotation(vec(rb->getMassSpaceInertiaTensor()))));
         rb->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, d->kinematic);
         rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, ccd == 1 || ccd == 2);
         rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, ccd == 3);
@@ -508,7 +513,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         rb->setMaxDepenetrationVelocity(d->max_depenetration_velocity);
         rb->setSleepThreshold(d->sleep_threshold);
         rb->setSolverIterationCounts(std::clamp(d->iterations, 1, 255), std::clamp(d->velocity_iterations, 1, 255));
-        rb->setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d->constraints >> 1) & 63));
+        rb->setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d->constraints >> 1) & (d->kinematic ? 63 : 7)));
     }
     return w.insert(std::move(actor));
 }
@@ -622,6 +627,13 @@ std::optional<Velocity> Scene::velocity(BodyId id) const {
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return {};
     return Velocity{vec(rb->getLinearVelocity()), vec(rb->getAngularVelocity())};
+}
+
+Quaternion Scene::inertia_rotation(BodyId id) const {
+    auto* rb = impl_->moving(id, false);
+    if (!rb) return {0, 0, 0, 1};
+    const auto q = rb->getCMassLocalPose().q;
+    return {q.x, q.y, q.z, q.w};
 }
 
 bool Scene::set_angular_velocity(BodyId id, Vector3 velocity) {

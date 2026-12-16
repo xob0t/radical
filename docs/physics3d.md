@@ -145,6 +145,12 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   expose mass, damping, constraints, solver iterations, collision detection mode, pose and
   linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first
   order and updates velocities. Changes made directly to Transforms teleport the actors on sync.
+- [Rotation locks](../tests/conformance/probes/physics3d-rotation-lock.md) zero the corresponding
+  principal inverse moments of dynamic bodies. Those axes rotate with the body and can be tilted
+  by child colliders. Position locks use world axes. Changing constraints projects existing spin
+  onto the free principal axes. Unity 2020 masks explicit `angularVelocity` assignments in world
+  space. Direct `AddTorque` in `Acceleration` or `VelocityChange` mode bypasses inertia, including
+  rotation locks. Torque from a point force always uses inertia.
 - The [continuous collision probe](../tests/conformance/probes/physics3d-ccd.md) checks fast
   spheres against thin boxes. `ContinuousDynamic` sweeps against static, dynamic and kinematic
   bodies, including discrete targets. `Continuous` sweeps against statics and bodies using
@@ -197,11 +203,12 @@ checks this layout with actual PhysX contacts. The [Unity 6 probe](../tests/conf
 compares parameterless callbacks because that version uses a different contact stream layout.
 
 The [force probe](../tests/physics3d/ForceProbe.cs) supplies the reference values in the C++ test.
-It uses Unity 2020.3's editor because the Unity 6 conformance player has a different binding ABI
-and omits the 3D physics module. To repeat it, put the file in `Assets/Editor` of an empty project
+It uses Unity 2020.3's editor because Unity 6 uses a different Rigidbody binding ABI.
+To repeat it, put the file in `Assets/Editor` of an empty project
 under `work/` with `com.unity.modules.physics` enabled. Run the editor with
 `-batchmode -nographics -noaudio -quit -projectPath <project> -executeMethod ForceProbe.Run -logFile <log>`.
-The `FORCE` lines give world velocities after each simulation step and sleep state before it.
+The `FORCE` lines give world velocities after each simulation step, sleep state before it
+and the inertia and spin changes from setting rotation locks.
 
 ### CharacterJoint
 
