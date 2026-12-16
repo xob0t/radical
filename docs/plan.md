@@ -31,8 +31,11 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
 - **Static navigation (PC).** Configure with `-DRADICAL_NAVMESH=ON` to load Unity 2020 baked VAND v16 tiles through
   the scene's NavMeshSettings. [Navigation](../runtime/navigation/navmesh.h) uses Detour v1.6.0 for SamplePosition,
   CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
-  No runtime bake, links between surfaces, obstacle carving or agent simulation. The default PC build supports
-  empty-world queries and NavMeshPath lifetime without fetching Detour.
+  [NavMeshAgent](../runtime/navigation/agent.h) follows path corners on upright surfaces at PreUpdate.AIUpdate
+  and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Unity 2020 scripts can set
+  destinations, assign paths, warp and override velocity. No runtime bake, off-mesh links, crowd avoidance or
+  obstacle carving. The default PC build supports empty-world queries, NavMeshPath lifetime and serialized agent
+  settings without fetching Detour.
 
 The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and tests. Player integration is pending.
 

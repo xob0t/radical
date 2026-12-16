@@ -1,5 +1,6 @@
-# A path can be constructed and queried even in players without a navigation world.
-target_sources(radical_runtime PRIVATE runtime/navigation/bindings.cpp)
+# Paths and serialized agent settings are available even in players without a navigation world.
+target_sources(radical_runtime PRIVATE runtime/navigation/bindings.cpp runtime/navigation/agent.cpp
+  runtime/bindings/navmesh_agent.cpp)
 if(RADICAL_NAVMESH)
   radical_fetch_declare(recastnavigation
     GIT_REPOSITORY https://github.com/recastnavigation/recastnavigation.git
@@ -16,5 +17,6 @@ if(RADICAL_NAVMESH)
   target_compile_definitions(radical_runtime PUBLIC RADICAL_NAVMESH)
   target_link_libraries(radical_runtime PUBLIC radical_detour)
   target_sources(radical_runtime PRIVATE
-    runtime/navigation/tiles.cpp runtime/navigation/navmesh.cpp runtime/navigation/load.cpp)
+    runtime/navigation/tiles.cpp runtime/navigation/navmesh.cpp runtime/navigation/load.cpp
+    runtime/navigation/movement.cpp)
 endif()

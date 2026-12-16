@@ -38,6 +38,7 @@
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
 #ifdef RADICAL_NAVMESH
+#include "navigation/agent.h"
 #include "navigation/scene.h"
 #endif
 #ifdef RADICAL_PHYSICS3D
@@ -2677,6 +2678,10 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
                 // Play On Awake: an enabled source with it wakes with its GameObject (queued only, played after the
                 // frame's scripts: audio::update_frame).
                 if (activating) audio::note_awake(static_cast<audio::AudioSourceComponent*>(c));
+#ifdef RADICAL_NAVMESH
+            } else if (cid == ClassID::NavMeshAgent) {
+                if (!activating) static_cast<navigation::Agent*>(c)->detach();
+#endif
             } else if (cid == ClassID::PlayableDirector) {
                 has_directors = true;
             } else if (cid == ClassID::Rigidbody2D || class_is_collider2d_base(cid) || cid == ClassID::SpringJoint2D) {
@@ -3000,6 +3005,9 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     b->enabled = enabled;
     note_anim_target_write(b, AnimWriteDomain::BehaviourEnabled, from_animator);
     physics2d::behaviour_enabled_changed(b);
+#ifdef RADICAL_NAVMESH
+    if (!enabled && b->class_id == ClassID::NavMeshAgent) static_cast<navigation::Agent*>(b)->detach();
+#endif
     anim::behaviour_enabled_changed(b);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
     if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
@@ -4642,6 +4650,10 @@ int run(const Options& options) {
             profile::Scope timed(updates);
             player_loop::run_to(player_loop::Native::Physics2DUpdate);
             physics2d::frame_update(state.delta_time, state.time);
+#ifdef RADICAL_NAVMESH
+            player_loop::run_to(player_loop::Native::AIUpdate);
+            navigation::update_agents(state.delta_time);
+#endif
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);
             send_all(&Messages::update, "Update", where);
             player_loop::run_to(player_loop::Native::ScriptRunDelayedDynamicFrameRate);
@@ -4664,6 +4676,10 @@ int run(const Options& options) {
                 if (c_directors) sc.emplace(c_directors);
                 update_directors(where);
             }
+#ifdef RADICAL_NAVMESH
+            player_loop::run_to(player_loop::Native::AIUpdatePostScript);
+            navigation::sync_agents();
+#endif
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
             render::flush_animated_rect_transforms();

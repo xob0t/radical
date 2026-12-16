@@ -836,6 +836,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
   if(RADICAL_NAVMESH AND NOT VITA)
     radical_add_test(navmesh SOURCES tests/navigation/navmesh_test.cpp RUNTIME BUILD_DIR)
+    radical_add_test(navmesh_agent SOURCES tests/navigation/agent_test.cpp RUNTIME BUILD_DIR)
   endif()
   if(RADICAL_PHYSICS3D)
     radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d)

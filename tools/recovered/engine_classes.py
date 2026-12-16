@@ -35,6 +35,7 @@ ENGINE_CLASSES = {
     115: "UnityEngine.MonoScript", 117: "UnityEngine.Texture3D", 120: "UnityEngine.LineRenderer", 128: "UnityEngine.Font",
     136: "UnityEngine.CapsuleCollider", 137: "UnityEngine.SkinnedMeshRenderer", 143: "UnityEngine.CharacterController",
     157: "UnityEngine.LightmapSettings", 198: "UnityEngine.ParticleSystem", 199: "UnityEngine.ParticleSystemRenderer",
+    195: "UnityEngine.AI.NavMeshAgent",
     210: "UnityEngine.Rendering.SortingGroup", 212: "UnityEngine.SpriteRenderer", 213: "UnityEngine.Sprite",
     221: "UnityEngine.AnimatorOverrideController", 222: "UnityEngine.CanvasRenderer", 223: "UnityEngine.Canvas",
     224: "UnityEngine.RectTransform", 225: "UnityEngine.CanvasGroup", 241: "UnityEngine.Audio.AudioMixer",

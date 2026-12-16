@@ -304,6 +304,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 143: return {"UnityEngine", "CharacterController"};
 #endif
         case 157: return {"UnityEngine", "LightmapSettings"};
+        case 195: return {"UnityEngine.AI", "NavMeshAgent"};
         case 198: return {"UnityEngine", "ParticleSystem"};
         case 199: return {"UnityEngine", "ParticleSystemRenderer"};
         case 210: return {"UnityEngine.Rendering", "SortingGroup"};
