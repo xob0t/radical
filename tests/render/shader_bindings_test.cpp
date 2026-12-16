@@ -1,4 +1,5 @@
 // Direct Unity 2020 icalls use managed wrappers. The fake runtime keeps m_CachedPtr at offset zero.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -122,6 +123,22 @@ int main() {
     read_native(managed::cached_ptr(m), tint, &native);
     auto matches = [&](Color c) { return c.r == input.r && c.g == input.g && c.b == input.b && c.a == input.a; };
     expect(matches(direct) && matches(native), "the managed receiver and native pointer share all four color channels");
+
+    auto set_matrix = icall<void (*)(Obj, int32_t, const Matrix4*)>(
+        "UnityEngine.Material::SetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)");
+    auto get_matrix = icall<void (*)(Obj, int32_t, Matrix4*)>(
+        "UnityEngine.Material::GetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)");
+    auto read_matrix = icall<void (*)(intptr_t, int32_t, Matrix4*)>(
+        "UnityEngine.Material::GetMatrixImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Matrix4x4&)");
+    const int32_t basis = property_id("_Basis");
+    const Matrix4 matrix{{1, -2, 3, 4, 5, 6, -7, 8, 9, 10, 11, -12, 13, 14, 15, 0.5f}};
+    Matrix4 from_wrapper{}, from_native{};
+    set_matrix(m, basis, &matrix);
+    get_matrix(m, basis, &from_wrapper);
+    read_matrix(managed::cached_ptr(m), basis, &from_native);
+    expect(std::equal(matrix.m, matrix.m + 16, from_wrapper.m) && std::equal(matrix.m, matrix.m + 16, from_native.m),
+           "direct and native material reads preserve all 16 matrix elements in column order");
+
     Obj copy = wrapper();
     icall<void (*)(Obj, Obj)>("UnityEngine.Material::CreateWithMaterial(UnityEngine.Material,UnityEngine.Material)")(copy, m);
     expect(get_shader(copy) == s && get_tex(copy, t) == src && get_float(copy, g) == 2.5f, "copy constructor keeps values");

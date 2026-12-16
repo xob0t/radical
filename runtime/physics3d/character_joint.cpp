@@ -1,0 +1,174 @@
+#include "physics3d/character_joint.h"
+
+#include <cmath>
+
+#include "assets/assets.h"
+#include "core/class_cache.h"
+#include "player/player.h"
+#include "serialize/asset_db.h"
+#include "serialize/classes.h"
+
+namespace radical::physics3d {
+namespace {
+
+namespace ser = serialize;
+namespace u = ser::unity;
+
+const ser::Field kLimitFields[] = {
+    RADICAL_SER_FIELD_OPT(JointLimit, "limit", F32, limit),
+    RADICAL_SER_FIELD_OPT(JointLimit, "bounciness", F32, bounciness),
+    RADICAL_SER_FIELD_OPT(JointLimit, "contactDistance", F32, contact_distance),
+};
+const ser::FieldTable kLimit{"SoftJointLimit", kLimitFields, std::size(kLimitFields)};
+const ser::Field kSpringFields[] = {
+    RADICAL_SER_FIELD_OPT(LimitSpring, "spring", F32, spring),
+    RADICAL_SER_FIELD_OPT(LimitSpring, "damper", F32, damper),
+};
+const ser::FieldTable kSpring{"SoftJointLimitSpring", kSpringFields, std::size(kSpringFields)};
+
+struct JointData {
+    u::PPtr game_object, connected, articulation;
+    CharacterConstraint settings;
+    bool auto_anchor = true;
+};
+const ser::Field kFields[] = {
+    RADICAL_SER_STRUCT_OPT(JointData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_ConnectedBody", connected, &u::PPtr::kFields),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_ConnectedArticulationBody", articulation, &u::PPtr::kFields),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_Anchor", settings.anchor, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_Axis", settings.axis, &u::Vector3::kFields),
+    RADICAL_SER_FIELD_OPT(JointData, "m_AutoConfigureConnectedAnchor", Bool, auto_anchor),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_ConnectedAnchor", settings.connected_anchor, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_SwingAxis", settings.swing_axis, &u::Vector3::kFields),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_TwistLimitSpring", settings.twist_spring, &kSpring),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_LowTwistLimit", settings.low, &kLimit),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_HighTwistLimit", settings.high, &kLimit),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_SwingLimitSpring", settings.swing_spring, &kSpring),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_Swing1Limit", settings.swing1, &kLimit),
+    RADICAL_SER_STRUCT_OPT(JointData, "m_Swing2Limit", settings.swing2, &kLimit),
+    RADICAL_SER_FIELD_OPT(JointData, "m_EnableCollision", Bool, settings.collision),
+    RADICAL_SER_FIELD_OPT(JointData, "m_EnablePreprocessing", Bool, settings.preprocessing),
+    RADICAL_SER_FIELD_OPT(JointData, "m_EnableProjection", Bool, settings.projection),
+    RADICAL_SER_FIELD_OPT(JointData, "m_ProjectionDistance", F32, settings.projection_distance),
+    RADICAL_SER_FIELD_OPT(JointData, "m_ProjectionAngle", F32, settings.projection_angle),
+    RADICAL_SER_FIELD_OPT(JointData, "m_MassScale", F32, settings.mass_scale),
+    RADICAL_SER_FIELD_OPT(JointData, "m_ConnectedMassScale", F32, settings.connected_mass_scale),
+};
+const ser::FieldTable kTable{"CharacterJoint", kFields, std::size(kFields)};
+
+Object* load_joint(ser::ObjectHandle h) {
+    JointData d;
+    if (!assets::db().load_into(h, kTable, &d)) return nullptr;
+    auto* j = new CharacterJoint();
+    j->managed_class = assets::engine_class(int32_t(ClassID::CharacterJoint));
+    assets::adopt(h, j);
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    if (!d.connected.null()) j->connect(fast_object_cast<Rigidbody>(assets::load(h.file, d.connected)));
+    j->world_connection = d.connected.null() && d.articulation.null();
+    j->settings = d.settings;
+    j->auto_anchor = d.auto_anchor;
+    return j;
+}
+
+Component* clone_joint(const Component* src) {
+    auto* from = fast_object_cast<CharacterJoint>(src);
+    if (!from) return nullptr;
+    auto* j = new CharacterJoint();
+    j->connect(from->connected_body());  // remapped after the rest of the hierarchy is cloned
+    j->world_connection = from->world_connection;
+    j->settings = from->settings;
+    j->auto_anchor = from->auto_anchor;
+    return j;
+}
+
+const bool registered = [] {
+    assets::register_factory(ClassID::CharacterJoint, load_joint);
+    player::register_component_maker("UnityEngine.CharacterJoint", []() -> Component* { return new CharacterJoint(); },
+                                     clone_joint, [](Component* c) {
+                                         static_cast<CharacterJoint*>(c)->configure_anchor();
+                                     });
+    return true;
+}();
+
+ClassCache<CharacterJoint> joints(ClassID::CharacterJoint);
+
+Vector3 scaled(Vector3 anchor, Transform* t) {
+    if (!t) return anchor;
+    const auto scale = t->lossy_scale();
+    return {anchor.x * scale.x, anchor.y * scale.y, anchor.z * scale.z};
+}
+
+bool near(Vector3 a, Vector3 b) {
+    return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f;
+}
+
+}  // namespace
+
+Rigidbody* CharacterJoint::connected_body() const {
+    auto* rb = object_cast<Rigidbody>(connected_ptr_);
+    return rb && rb->creation == connected_creation_ && !rb->destroying ? rb : nullptr;
+}
+
+void CharacterJoint::connect(Rigidbody* body) {
+    connected_ptr_ = reinterpret_cast<intptr_t>(body);
+    connected_creation_ = body ? body->creation : 0;
+    world_connection = !body;
+    ++revision;
+    configure_anchor();
+}
+
+void CharacterJoint::configure_anchor() {
+    if (!auto_anchor || !game_object || !game_object->transform()) return;
+    const auto world = game_object->transform()->transform_point(settings.anchor);
+    if (world_connection) settings.connected_anchor = world;
+    else if (auto* rb = connected_body(); rb && rb->transform())
+        settings.connected_anchor = rb->transform()->inverse_transform_point(world);
+}
+
+void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
+    for (auto* j : joints.view()) {
+        if (j->destroying || j->persistent_asset || !j->game_object) continue;
+        auto* t = j->game_object->transform();
+        auto* rb = attached_rigidbody(t);
+        if (!rb || rb->game_object != j->game_object) continue;
+        auto* other = j->connected_body();
+        const BodyId owner = bodies.id(rb), connected = bodies.id(other);
+        if (!owner || (!connected && !j->world_connection) || owner == connected) continue;
+
+        auto& e = entries_[j->creation];
+        e.seen = true;
+        auto* target = other ? other->transform() : nullptr;
+        // Actor IDs change on shape, mass and kinematic edits. Keep the original joint
+        // frame unless a different Rigidbody component actually takes over.
+        if (e.owner_creation != rb->creation || e.connected_creation != (other ? other->creation : 0)) {
+            e.owner_creation = rb->creation;
+            e.connected_creation = other ? other->creation : 0;
+            const auto q = target ? target->rotation() : Quaternion{0, 0, 0, 1};
+            e.rest = Quaternion{-q.x, -q.y, -q.z, q.w} * t->rotation();
+            j->configure_anchor();
+        }
+        auto c = j->settings;
+        c.anchor = scaled(c.anchor, t);
+        c.connected_anchor = scaled(c.connected_anchor, target);
+        if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
+            near(e.anchor, c.anchor) && near(e.connected_anchor, c.connected_anchor)) continue;
+        if (e.id != no_joint) scene.remove_joint(e.id);
+        e.id = scene.add_character_joint(owner, connected, e.rest, c);
+        e.owner = owner;
+        e.connected = connected;
+        e.anchor = c.anchor;
+        e.connected_anchor = c.connected_anchor;
+        e.revision = j->revision;
+    }
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (!it->second.seen) {
+            scene.remove_joint(it->second.id);
+            it = entries_.erase(it);
+        } else {
+            it->second.seen = false;
+            ++it;
+        }
+    }
+}
+
+}  // namespace radical::physics3d

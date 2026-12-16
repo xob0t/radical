@@ -18,6 +18,9 @@
 
 namespace radical::render {
 
+class Light;
+struct PrepassLight;
+
 namespace texture_pack {
 struct ManifestPass;
 }  // namespace texture_pack
@@ -62,6 +65,8 @@ struct Queued {
     PropertySheet props;
     bool has_props;
     uint64_t order;
+    int cast_shadows = 1;
+    bool receive_shadows = true;
     // Non-null for batched quad runs submitted via quad_batch_flush() instead of a Mesh.
     std::shared_ptr<QuadBatchData> quad_data;
     uint32_t quad_first_vert = 0, quad_vert_count = 0;
@@ -147,6 +152,13 @@ struct Props {
     const PropertySheet* material = nullptr;
     const ShaderData* shader = nullptr;
     const Substitute* sub = nullptr;
+    const Substitute* second = nullptr;
+
+    const Substitute* substitution(int32_t prop) const {
+        if (prop < 0) return nullptr;
+        if (sub && sub->prop == prop) return sub;
+        return second && second->prop == prop ? second : nullptr;
+    }
 };
 
 struct CamEnv {
@@ -259,7 +271,7 @@ bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& 
 // Draws a ForwardBase pass as Unity's forward path does (pass_binding.cpp).
 void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
-                   const gfx::DrawCall& call);
+                   const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords = nullptr);
 bool pass_drawn_by_camera(const ShaderPass& p);
 
 // A mesh draw call and the attribute list it points at.
@@ -267,6 +279,18 @@ struct MeshCall {
     gfx::DrawCall call;
     gfx::VertexAttrib attribs[Mesh::kChannels];
 };
+
+#ifndef __vita__
+// A legacy pass group owns the camera depth until its final draws have been submitted.
+struct LegacyTargets {
+    gfx::Texture* buffer = nullptr;
+    gfx::Texture* normals = nullptr;
+};
+LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals);
+void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
+void flush_legacy_prepass();
+bool legacy_texture_pending(const gfx::Texture* texture);
+#endif
 
 inline bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
     return mesh && mesh->geometry(submesh, mc.call, mc.attribs);
@@ -282,6 +306,18 @@ struct Item {
     std::shared_ptr<Mesh> hold;
     Texture2D* stand_in = nullptr;
 };
+
+#ifndef __vita__
+struct LegacyShadow {
+    const Light* light = nullptr;
+    gfx::Texture* map = nullptr;
+    Matrix4 world_to_clip{};
+    Vector4 bias{};  // depth offset in clip units, normal offset in world units, map size
+};
+extern LegacyShadow g_legacy_shadow;
+void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
+void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode);
+#endif
 
 // --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------
 

@@ -1,6 +1,6 @@
 // Loads AnimationClip (74), AnimatorController (91) and AnimatorOverrideController (221) from serialized files.
 //
-// A player's clip keeps only Unity's runtime form ("muscle clip"): the editor curves (m_FloatCurves, m_PPtrCurves,
+// A non-legacy player's clip keeps only Unity's runtime form ("muscle clip"): the editor curves (m_FloatCurves, m_PPtrCurves,
 // ...) are empty, and every curve lives in m_MuscleClip.m_Clip as streamed (Hermite segments), dense (sampled) and
 // constant data, in that order, bound to the scene by m_ClipBindingConstant.genericBindings. The streamed data is a
 // list of frames: float time, int32 key count, then per key int32 curve index and four floats (the cubic's a, b, c
@@ -154,7 +154,62 @@ const ser::FieldTable kEventTable = {"AnimationEvent", kEventFields, sizeof kEve
 const ser::ArrayOps kEventVec = {&kEventTable, ser::vec_resize<std::vector<EventData>>,
                                  ser::vec_at<std::vector<EventData>>};
 
+// Legacy clips keep the authoring curves. Vector and quaternion keyframes share the
+// same fields (w is absent for vectors). Convert each channel to the normal streamed
+// sampler's cubic segments once at load time.
+struct LegacyKey {
+    float time = 0;
+    float value[4]{}, in[4]{}, out[4]{};
+};
+struct LegacyCurve {
+    std::string path, attribute;
+    std::vector<LegacyKey> keys;
+    int32_t class_id = 0;
+    u::PPtr script;
+};
+
+const ser::Field kChannels[] = {
+    {"x", ser::FieldKind::F32, 0}, {"y", ser::FieldKind::F32, 4}, {"z", ser::FieldKind::F32, 8},
+    {"w", ser::FieldKind::F32, 12, nullptr, nullptr, true},
+};
+const ser::FieldTable kChannelTable = {"channels", kChannels, std::size(kChannels)};
+const ser::Field kKeyFields[] = {
+    {"time", ser::FieldKind::F32, RADICAL_SER_OFF(LegacyKey, time)},
+    {"value", ser::FieldKind::Struct, RADICAL_SER_OFF(LegacyKey, value), &kChannelTable},
+    {"inSlope", ser::FieldKind::Struct, RADICAL_SER_OFF(LegacyKey, in), &kChannelTable},
+    {"outSlope", ser::FieldKind::Struct, RADICAL_SER_OFF(LegacyKey, out), &kChannelTable},
+};
+const ser::Field kScalarKeyFields[] = {
+    {"time", ser::FieldKind::F32, RADICAL_SER_OFF(LegacyKey, time)},
+    {"value", ser::FieldKind::F32, RADICAL_SER_OFF(LegacyKey, value)},
+    {"inSlope", ser::FieldKind::F32, RADICAL_SER_OFF(LegacyKey, in)},
+    {"outSlope", ser::FieldKind::F32, RADICAL_SER_OFF(LegacyKey, out)},
+};
+const ser::FieldTable kKeyTable = {"Keyframe", kKeyFields, std::size(kKeyFields)};
+const ser::FieldTable kScalarKeyTable = {"Keyframe", kScalarKeyFields, std::size(kScalarKeyFields)};
+using Keys = std::vector<LegacyKey>;
+const ser::ArrayOps kKeys = {&kKeyTable, ser::vec_resize<Keys>, ser::vec_at<Keys>};
+const ser::ArrayOps kScalarKeys = {&kScalarKeyTable, ser::vec_resize<Keys>, ser::vec_at<Keys>};
+const ser::Field kCurveFields[] = {
+    {"path", ser::FieldKind::String, RADICAL_SER_OFF(LegacyCurve, path)},
+    {"curve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(LegacyCurve, keys), nullptr, &kKeys},
+};
+const ser::Field kScalarCurveFields[] = {
+    {"path", ser::FieldKind::String, RADICAL_SER_OFF(LegacyCurve, path)},
+    {"curve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(LegacyCurve, keys), nullptr, &kScalarKeys},
+    {"attribute", ser::FieldKind::String, RADICAL_SER_OFF(LegacyCurve, attribute)},
+    {"classID", ser::FieldKind::I32, RADICAL_SER_OFF(LegacyCurve, class_id)},
+    {"script", ser::FieldKind::Struct, RADICAL_SER_OFF(LegacyCurve, script), &u::PPtr::kFields},
+};
+const ser::FieldTable kCurveTable = {"TransformCurve", kCurveFields, std::size(kCurveFields)};
+const ser::FieldTable kScalarCurveTable = {"FloatCurve", kScalarCurveFields, std::size(kScalarCurveFields)};
+using Curves = std::vector<LegacyCurve>;
+const ser::ArrayOps kCurves = {&kCurveTable, ser::vec_resize<Curves>, ser::vec_at<Curves>};
+const ser::ArrayOps kScalarCurves = {&kScalarCurveTable, ser::vec_resize<Curves>, ser::vec_at<Curves>};
+
 struct ClipRaw {
+    Curves position, rotation, scale, euler, floats;
+    int32_t wrap_mode = 0;
     std::string name;
     bool legacy = false;
     float sample_rate = 60.0f;
@@ -176,6 +231,12 @@ struct ClipRaw {
 const ser::Field kClipFields[] = {
     {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ClipRaw, name)},
     {"m_Legacy", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, legacy), nullptr, nullptr, true},
+    {"m_WrapMode", ser::FieldKind::I32, RADICAL_SER_OFF(ClipRaw, wrap_mode), nullptr, nullptr, true},
+    {"m_PositionCurves", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, position), nullptr, &kCurves, true},
+    {"m_RotationCurves", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, rotation), nullptr, &kCurves, true},
+    {"m_ScaleCurves", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, scale), nullptr, &kCurves, true},
+    {"m_EulerCurves", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, euler), nullptr, &kCurves, true},
+    {"m_FloatCurves", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, floats), nullptr, &kScalarCurves, true},
     {"m_SampleRate", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, sample_rate), nullptr, nullptr, true},
     {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, start_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, stop_time), nullptr, nullptr, true},
@@ -243,12 +304,60 @@ bool decode_streamed(const std::vector<uint32_t>& w, uint32_t curves, ClipData& 
     return true;
 }
 
+void convert_legacy(ClipRaw& r, ClipData& d) {
+    // The unused muscle header can carry a nominal one-second range.
+    d.start = d.stop = 0;
+    r.bindings.clear();
+    auto append = [&](const Curves& curves, uint32_t transform_attr) {
+        for (const auto& curve : curves) {
+            const Keys& keys = curve.keys;
+            if (keys.empty()) continue;
+            d.stop = std::max(d.stop, keys.back().time);
+            BindingData b;
+            b.path = crc32(curve.path);
+            b.type_id = transform_attr ? 4 : curve.class_id;
+            b.custom_type = transform_attr ? kCustomTransform : kCustomNone;
+            b.attribute = transform_attr ? transform_attr : crc32(curve.attribute);
+            b.script = curve.script;
+            r.bindings.push_back(b);
+            for (unsigned k = 0; k < curves_of(b); ++k) {
+                if (keys.front().time > 0)
+                    d.segs.push_back({0, 0, 0, 0, keys.front().value[k]});
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    const LegacyKey& key = keys[i];
+                    Segment s{key.time, 0, 0, 0, key.value[k]};
+                    if (i + 1 < keys.size()) {
+                        const LegacyKey& next = keys[i + 1];
+                        const float dt = next.time - key.time;
+                        // Infinite tangents are steps.
+                        if (dt > 0 && std::isfinite(key.out[k]) && std::isfinite(next.in[k])) {
+                            const float slope = (next.value[k] - s.d) / dt;
+                            s.c = key.out[k];
+                            s.b = (3 * slope - 2 * s.c - next.in[k]) / dt;
+                            s.a = (s.c + next.in[k] - 2 * slope) / (dt * dt);
+                        }
+                    }
+                    d.segs.push_back(s);
+                }
+                d.seg_begin.push_back(uint32_t(d.segs.size()));
+            }
+        }
+    };
+    append(r.position, kTransformPosition);
+    append(r.rotation, kTransformRotation);
+    append(r.euler, kTransformEuler);
+    append(r.scale, kTransformScale);
+    append(r.floats, 0);
+    d.streamed_count = d.continuous_streamed_count = uint32_t(d.seg_begin.size() - 1);
+}
+
 Object* load_animation_clip(ser::ObjectHandle h) {
     ClipRaw r;
     if (!assets::db().load_into(h, kClipTable, &r)) return nullptr;
     auto* c = new AnimationClip();
     c->name = r.name;
     c->legacy = r.legacy;
+    c->wrap_mode = r.wrap_mode;
     c->sample_rate = r.sample_rate > 0.0f ? r.sample_rate : 60.0f;
     c->length = std::max(0.0f, r.stop_time - r.start_time);
     c->loop_time = r.loop_time;
@@ -271,6 +380,12 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         d->dense_frames = d->dense_count ? int32_t(d->dense.size() / d->dense_count) : 0;
     }
     d->constants = std::move(r.constants);
+
+    if (r.legacy && d->curve_count() == 0) {
+        convert_legacy(r, *d);
+        c->length = d->stop;
+        c->loop_time = d->loop_time = r.wrap_mode == 2;
+    }
 
     uint32_t next = 0;
     d->bindings.reserve(r.bindings.size());

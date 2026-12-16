@@ -1,0 +1,4 @@
+BEGIN character-joint default
+connected lookup=1 body=1 anchor=f:40000000,f:00000000,f:00000000 collision=0
+twist nearLow=1 nearHigh=0
+END

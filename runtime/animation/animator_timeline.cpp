@@ -32,14 +32,22 @@ std::vector<int32_t>& timeline_animators() {
 // their weights, over the layers before it (the first over the defaults, so gaps and partial weights reach them).
 // Lifetime as in evaluate(): writes may run scripts that destroy the Animator or drop its timeline.
 void apply_timeline(Animator* a) {
-    const std::shared_ptr<TimelineRuntime> hold = a->timeline;
+    apply_layered_pose(a, a->timeline);
+}
+
+}  // namespace
+
+// Timeline and legacy Animation both supply a stack of weighted clip samples without a controller.
+void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& pose) {
+    const auto hold = pose;  // a callback may destroy the owner or release the timeline
     TimelineRuntime* tl = hold.get();
+    const bool legacy = a->class_id == ClassID::Animation;
     if (!tl || tl->rt.evaluating) return;
     tl->pending = false;
     AnimatorRuntime& rt = tl->rt;
     EvaluatingScope scope(&rt);
     const int32_t id = a->instance_id;
-    auto still_ours = [&]() { return find_object(id) == a && a->timeline.get() == tl; };
+    auto still_ours = [&]() { return find_object(id) == a && (legacy || pose.get() == tl); };
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root) return;
     if (!rt.bound) {
@@ -55,6 +63,7 @@ void apply_timeline(Animator* a) {
     std::vector<float>& values = scope.scratch->values;
     std::vector<int32_t>& touched = scope.scratch->touched;
     for (const std::vector<TimelineSample>& layer : tl->layers) {
+        const bool additive = !layer.empty() && layer.front().additive;
         const uint32_t layer_stamp = ++rt.stamp;
         touched.clear();
         for (const TimelineSample& smp : layer) {
@@ -82,6 +91,11 @@ void apply_timeline(Animator* a) {
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
             d.sample(smp.time, values.data());
+            auto& refs = scope.scratch->ref_values;
+            if (additive) {
+                refs.resize(d.curve_count());
+                d.sample(0, refs.data());
+            }
             // Timeline's root transform offsets (TimelineSample.root_offset): the root's position and rotation become
             // offset_pos + offset_rot * value, each channel the clip doesn't key starting from the root's rest value.
             int32_t root_ps = -1, root_qs = -1;
@@ -175,7 +189,18 @@ void apply_timeline(Animator* a) {
                 }
                 SlotBlend& sb = rt.slot_blends[size_t(si)];
                 if (sb.layer_stamp != layer_stamp) touched.push_back(si);
-                accumulate(s, sb, layer_stamp, v, nullptr, smp.weight, b.is_pptr, obj, 0);
+                float ref[4]{};
+                if (additive) {
+                    const float* first = &refs[b.first_curve];
+                    if (s.kind == Kind::Rotation && b.attribute == kTransformEuler) {
+                        const Quaternion q = euler_to_quat(first[0], first[1], first[2]);
+                        ref[0] = q.x, ref[1] = q.y, ref[2] = q.z, ref[3] = q.w;
+                    } else {
+                        std::copy_n(first, b.curves, ref);
+                        if (s.kind == Kind::Rotation) normalize_quat(ref);
+                    }
+                }
+                accumulate(s, sb, layer_stamp, v, additive ? ref : nullptr, smp.weight, b.is_pptr, obj, 0);
             }
             if (root_ps >= 0) {
                 Slot& s = rt.slots[size_t(root_ps)];
@@ -204,6 +229,9 @@ void apply_timeline(Animator* a) {
             } else {
                 std::memcpy(base, s.def, sizeof base);
                 base_obj = s.def_obj;
+                if (legacy) {
+                    if (Object* target = slot_target(s)) read_slot(s, target, base, &base_obj);
+                }
             }
             const float w = std::min(1.0f, sb.w);
             float res[4];
@@ -217,7 +245,17 @@ void apply_timeline(Animator* a) {
             } else {
                 float lv[4];
                 for (int i = 0; i < 4; i++) lv[i] = sb.w > 0 ? sb.acc[i] / sb.w : base[i];
-                if (s.kind == Kind::Rotation) {
+                if (additive) {
+                    float ref[4];
+                    for (int i = 0; i < 4; i++) ref[i] = sb.ref_acc[i] / sb.w;
+                    if (s.kind == Kind::Rotation) {
+                        normalize_quat(lv);
+                        normalize_quat(ref);
+                        add_relative_rotation(res, base, lv, ref, w);
+                    } else {
+                        for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - ref[i]) * w;
+                    }
+                } else if (s.kind == Kind::Rotation) {
                     normalize_quat(lv);
                     const float dot = base[0] * lv[0] + base[1] * lv[1] + base[2] * lv[2] + base[3] * lv[3];
                     const float sign = dot < 0 ? -1.0f : 1.0f;
@@ -242,6 +280,7 @@ void apply_timeline(Animator* a) {
         Object* o = slot_target(s);
         if (!o) continue;
         const bool animated = s.out_stamp == out_stamp;
+        if (legacy && !animated) continue;
         const SlotBlend& sb = rt.slot_blends[si];
         float v[4];
         std::memcpy(v, animated ? sb.out : s.def, sizeof v);
@@ -271,6 +310,8 @@ void apply_timeline(Animator* a) {
         }
     }
 }
+
+namespace {
 
 bool director_alive(int32_t id) {
     Object* o = find_object(id);

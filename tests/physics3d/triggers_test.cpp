@@ -1,0 +1,148 @@
+// Drive the fixed step and the real player dispatcher, substituting only the managed methods.
+#include <functional>
+#include <string>
+
+#include "bindings/box_collider.h"
+#include "physics3d/rigidbody.h"
+#include "physics3d/world.h"
+#include "listeners.h"
+#include "test_assert.h"
+
+using namespace radical;
+using namespace radical::physics3d;
+using namespace radical::test;
+
+namespace {
+
+struct Call {
+    MonoBehaviour* receiver;
+    std::string message;
+    Behaviour* other;
+};
+std::vector<Call> calls;
+std::function<void()> on_enter;
+
+void install_methods() {
+    using namespace il2cpp;
+    install_listeners();
+    il2cpp_runtime_invoke = [](const MethodInfo* method, void* self, void** args, Il2CppException**) -> Il2CppObject* {
+        auto* script = reinterpret_cast<MonoBehaviour*>(managed::cached_ptr(static_cast<Il2CppObject*>(self)));
+        auto* other = reinterpret_cast<Behaviour*>(managed::cached_ptr(static_cast<Il2CppObject*>(args[0])));
+        calls.push_back({script, il2cpp_method_get_name(method), other});
+        if (on_enter && calls.back().message == "OnTriggerEnter") on_enter();
+        return nullptr;
+    };
+}
+
+bool received(MonoBehaviour* mb, const char* message, Behaviour* other) {
+    for (const auto& call : calls)
+        if (call.receiver == mb && call.message == message && call.other == other) return true;
+    return false;
+}
+
+size_t step() {
+    calls.clear();
+    fixed_update(0.02f);
+    return calls.size();
+}
+
+void exercise() {
+    auto* zone = player::create_game_object("Zone");
+    auto* trigger = add<BoxCollider>(zone);
+    trigger->is_trigger = true;
+    auto* disabled = listen(zone);
+    disabled->enabled = false;
+    auto* root = player::create_game_object("Root");
+    auto* child = player::create_game_object("Child");
+    child->transform()->set_parent(root->transform(), false);
+    auto* capsule = add<CapsuleCollider>(child);
+    auto* parent_script = listen(root);
+    auto* child_script = listen(child);
+    sync_transforms();
+    expect(step() == 0, "static pairs do not generate messages");
+    auto* body = add<Rigidbody>(root);
+    body->dynamics.kinematic = true;
+    zone->layer = 31;
+    settings().layers[31] &= ~1u;
+    expect(step() == 0, "one-sided rejection by the trigger mask");
+    settings().layers[31] |= 1u;
+    settings().layers[0] &= ~(1u << 31);
+    expect(step() == 0, "one-sided rejection by the moving mask");
+    settings().layers[0] |= 1u << 31;
+    expect(step() == 4 && received(disabled, "OnTriggerEnter", capsule) &&
+           received(parent_script, "OnTriggerEnter", trigger) && received(parent_script, "OnTriggerStay", trigger),
+           "disabled script and solid child's Rigidbody receive Enter and Stay with other collider");
+    capsule->shape.radius = 0.4f;
+    expect(set_instance_id(capsule, 65432) && step() == 2 && received(disabled, "OnTriggerStay", capsule),
+           "rebuilding and reassigning an ID maintains the same overlap");
+    capsule->enabled = false;
+    sync_transforms();
+    capsule->enabled = true;
+    expect(step() == 4 && received(disabled, "OnTriggerEnter", capsule),
+           "explicit sync removes disabled collider even when it returns before the next step");
+    body->move_position = Vector3{5, 0, 0};
+    expect(step() == 2 && received(parent_script, "OnTriggerExit", trigger) && step() == 0,
+           "kinematic target exits after simulation, once");
+    capsule->is_trigger = true;
+    body->move_position = Vector3{};
+    expect(step() == 6 && received(child_script, "OnTriggerEnter", trigger) &&
+           received(parent_script, "OnTriggerEnter", trigger), "trigger child and its body both receive messages");
+    trigger->enabled = false;
+    expect(step() == 0, "disable silently removes a pair");
+    trigger->enabled = true;
+    body->detect_collisions = false;
+    expect(step() == 0, "detectCollisions excludes triggers");
+    body->detect_collisions = true;
+    on_enter = [&] {
+        retire_object(capsule);
+        sync_transforms();
+    };
+    expect(step() == 1 && received(disabled, "OnTriggerEnter", capsule),
+           "reentrant retirement suppresses remaining messages for this pair");
+    on_enter = {};
+    auto* replacement = add<CapsuleCollider>(child);
+    expect(set_instance_id(replacement, 65432) && step() == 4 && received(disabled, "OnTriggerEnter", replacement),
+           "new collider with reused instance ID gets fresh Enter");
+    retire_object(parent_script);
+    expect(step() == 1 && received(disabled, "OnTriggerStay", replacement), "retired scripts are skipped");
+    replacement->enabled = false;
+    expect(step() == 0, "disabled recipient drops its pair");
+
+    auto* ball = add<SphereCollider>(child);
+    auto attached = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Collider::get_attachedRigidbody()");
+    expect(attached && attached(managed::wrapper_of(ball)) == managed::wrapper_of(body),
+           "sphere attachedRigidbody resolves the parent wrapper");
+    ball->is_trigger = true;
+    child->transform()->local_scale = {1, 3, 1};
+    child->transform()->set_local_position({1.75f, 0, 0});
+    expect(step() == 4 && received(disabled, "OnTriggerEnter", ball) &&
+           received(child_script, "OnTriggerEnter", trigger), "scaled sphere trigger notifies both sides");
+    ball->shape.radius = 0.25f;
+    expect(step() == 2 && received(disabled, "OnTriggerExit", ball), "shrinking sphere exits the trigger");
+    retire_object(ball);
+    expect(step() == 0, "separated sphere does not send another exit");
+
+    auto* walker = player::create_game_object("Walker");
+    walker->transform()->set_position({-3, 0, 0});
+    auto* controller = add<CharacterController>(walker);
+    auto* walker_script = listen(walker);
+    expect(move(controller, {3, 0, 0}) == 0 && calls.empty(), "controller passes into trigger without blocking");
+    expect(step() == 4 && received(disabled, "OnTriggerEnter", controller) &&
+           received(walker_script, "OnTriggerEnter", trigger), "controller participates at the fixed step");
+    expect(move(controller, {3, 0, 0}) == 0 && step() == 2 && received(walker_script, "OnTriggerExit", trigger),
+           "controller leaves trigger without blocking");
+    // The trigger ends at x=0.5. Only the full movement capsule reaches it
+    // from x=0.95, even once the smaller query shape has caught up.
+    expect(move(controller, {-2.05f, 0, 0}) == 0 && step() == 4 &&
+           received(walker_script, "OnTriggerEnter", trigger) && step() == 2,
+           "trigger sampling retains the full controller radius");
+}
+
+}  // namespace
+
+int main() {
+    install_methods();
+    exercise();
+    shutdown();
+    return summary("physics3d_triggers");
+}

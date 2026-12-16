@@ -113,6 +113,7 @@ BoxCollider* box(intptr_t self) { return object_cast<BoxCollider>(self); }
 
 // --- Collider (Unity 6 native-pointer bindings) ------------------------------------------------------------------
 
+#ifndef RADICAL_PHYSICS3D  // The scene bindings handle all three collider types.
 RADICAL_ICALL("UnityEngine.Collider::get_enabled_Injected(System.IntPtr)", bool, collider_get_enabled, (intptr_t self)) {
     BoxCollider* c = box(self);
     return c && c->enabled;
@@ -122,6 +123,7 @@ RADICAL_ICALL("UnityEngine.Collider::set_enabled_Injected(System.IntPtr,System.B
               (intptr_t self, bool value)) {
     if (BoxCollider* c = box(self)) player::set_behaviour_enabled(c, value);
 }
+#endif
 
 RADICAL_ICALL("UnityEngine.Collider::get_isTrigger_Injected(System.IntPtr)", bool, collider_get_is_trigger,
               (intptr_t self)) {

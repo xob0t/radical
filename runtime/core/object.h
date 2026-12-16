@@ -885,6 +885,7 @@ inline bool class_is_component_base(ClassID id) {
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
         case ClassID::RenderSettings:
+        case ClassID::LightmapSettings:
         case ClassID::AudioMixer:
         case ClassID::AudioMixerGroup:
         case ClassID::AudioMixerSnapshot:
@@ -904,6 +905,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::Camera:
         case ClassID::AudioListener:
         case ClassID::AudioSource:
+        case ClassID::Animation:
         case ClassID::Animator:
         case ClassID::MonoBehaviour:
         case ClassID::PlayableDirector:
@@ -921,8 +923,10 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::SpringJoint2D:
         case ClassID::Light:
         case ClassID::BoxCollider:
+        case ClassID::SphereCollider:
         case ClassID::CapsuleCollider:
         case ClassID::CharacterController:
+        case ClassID::NavMeshAgent:
             return true;
         default:
             return false;

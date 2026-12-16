@@ -81,6 +81,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/geometry_pool.cpp
   runtime/render/image.cpp
   runtime/render/lighting.cpp
+  runtime/render/lightmap.cpp
   runtime/render/material.cpp
   runtime/render/mesh.cpp
   runtime/render/mesh_decode.cpp
@@ -92,6 +93,8 @@ target_sources(radical_runtime PRIVATE
   runtime/render/properties.cpp
   runtime/render/batching.cpp
   runtime/render/pass_binding.cpp
+  runtime/render/legacy_prepass.cpp
+  runtime/render/legacy_shadow.cpp
   runtime/render/renderer.cpp
   runtime/render/ring_space.cpp
   runtime/render/scene_collect.cpp
@@ -114,6 +117,7 @@ target_sources(radical_runtime PRIVATE
   runtime/bindings/ui.cpp
   runtime/bindings/gl.cpp
   runtime/bindings/light.cpp
+  runtime/bindings/lightmap.cpp
   runtime/bindings/radical.cpp
 )
 set_source_files_properties(runtime/render/image.cpp PROPERTIES INCLUDE_DIRECTORIES "${stb_SOURCE_DIR};${wuffs_SOURCE_DIR}/release/c")

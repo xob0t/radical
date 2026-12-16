@@ -17,10 +17,15 @@ public:
     int32_t interpolation = 0;
     bool detect_collisions = true;
     Velocity velocity;
+    Forces forces;
+    bool sleeping = false;
+    bool sleep_changed = false;
     std::optional<Vector3> move_position;
     std::optional<Quaternion> move_rotation;
 
     Transform* transform() const { return game_object ? game_object->transform() : nullptr; }
+    void set_sleeping(bool sleep);
+    void add_force(ForceMode mode, Vector3 force, Vector3 torque = {}, const Vector3* position = nullptr);
 };
 
 // Includes colliders on child objects up to the next Rigidbody.
@@ -29,8 +34,14 @@ Rigidbody* attached_rigidbody(Transform* t);
 class Rigidbodies {
 public:
     bool empty() const;
+    BodyId id(const Rigidbody* rb) const {
+        if (!rb) return no_body;
+        auto it = actors_.find(rb->creation);
+        return it == actors_.end() ? no_body : it->second.id;
+    }
     void attach(Rigidbody* rb, Transform* t, Attachment part);
-    void sync(Scene& scene);
+    BodyId synced_dynamic(const Rigidbody& rb) const;
+    void sync(Scene& scene, bool simulate);
     void write_back(const Scene& scene);
 
 private:

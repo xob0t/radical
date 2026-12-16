@@ -91,6 +91,8 @@ struct TextureDesc {
     // Never invoke memory-reclaim handlers if the fast heap cannot fit this allocation immediately
     // (used by optional prewarm so it never evicts existing GPU resources or triggers GPU waits).
     bool no_reclaim = false;
+    // D3D11 D32F targets read directly as textures after the depth pass.
+    bool sample_depth = false;
 };
 
 class Texture {
@@ -399,6 +401,10 @@ public:
     // --- state ---
     // color and depth may each be null. Both null: the window's back buffer and its depth.
     virtual void set_render_target(Texture* color, Texture* depth) = 0;
+    // Optional access to the back buffer's depth attachment, for passes sharing it with another colour target.
+    virtual Texture* backbuffer_depth() { return nullptr; }
+    // A sampleable copy of a depth attachment. Valid until the next snapshot, null if unsupported.
+    virtual Texture* snapshot_depth(Texture*) { return nullptr; }
     virtual void target_size(int& width, int& height) const = 0;  // of the current target
     virtual void set_viewport(const Viewport& v) = 0;
     virtual void set_scissor(const Viewport& v) = 0;

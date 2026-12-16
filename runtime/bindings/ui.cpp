@@ -243,11 +243,6 @@ RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera_Injected(System.IntPtr,System
     }
 }
 
-RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)", void, canvas_set_world_camera_direct,
-              (Il2CppObject* self, Il2CppObject* camera)) {
-    canvas_set_world_camera(managed::cached_ptr(self), managed::cached_ptr(camera));
-}
-
 RADICAL_ICALL("UnityEngine.Canvas::get_updateRectTransformForStandalone_Injected(System.IntPtr)", int32_t,
               canvas_get_update_rt_standalone, (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
@@ -288,6 +283,72 @@ RADICAL_ICALL("UnityEngine.Canvas::UpdateCanvasRectTransform_Injected(System.Int
               canvas_update_rect_transform, (intptr_t self, bool align_with_camera)) {
     (void)align_with_camera;
     if (auto* c = object_cast<Canvas>(self)) c->update_rect_transform(true);
+}
+
+// Unity 2020 passes managed wrappers and expects a wrapper back for the default material.
+RADICAL_ICALL("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)", void, canvas_set_world_camera_direct,
+              (Il2CppObject* self, Il2CppObject* camera)) {
+    canvas_set_world_camera(managed::cached_ptr(self), managed::cached_ptr(camera));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_renderMode()", int32_t, canvas_get_render_mode_direct, (Il2CppObject* self)) {
+    return canvas_get_render_mode(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_isRootCanvas()", bool, canvas_get_is_root_direct, (Il2CppObject* self)) {
+    return canvas_get_is_root(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_scaleFactor()", float, canvas_get_scale_factor_direct, (Il2CppObject* self)) {
+    return canvas_get_scale_factor(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_renderingDisplaySize_Injected(UnityEngine.Vector2&)", void,
+              canvas_get_rendering_display_size_direct, (Il2CppObject* self, Vector2* ret)) {
+    canvas_get_rendering_display_size(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor(System.Single)", void, canvas_set_scale_factor_direct,
+              (Il2CppObject* self, float value)) {
+    canvas_set_scale_factor(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_targetDisplay()", int32_t, canvas_get_target_display_direct,
+              (Il2CppObject* self)) {
+    return canvas_get_target_display(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_targetDisplay(System.Int32)", void, canvas_set_target_display_direct,
+              (Il2CppObject* self, int32_t value)) {
+    canvas_set_target_display(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_pixelPerfect()", bool, canvas_get_pixel_perfect_direct, (Il2CppObject* self)) {
+    return canvas_get_pixel_perfect(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_pixelPerfect(System.Boolean)", void, canvas_set_pixel_perfect_direct,
+              (Il2CppObject* self, bool value)) {
+    canvas_set_pixel_perfect(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_overridePixelPerfect()", bool, canvas_get_override_pixel_perfect_direct,
+              (Il2CppObject* self)) {
+    return canvas_get_override_pixel_perfect(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_overridePixelPerfect(System.Boolean)", void,
+              canvas_set_override_pixel_perfect_direct, (Il2CppObject* self, bool value)) {
+    canvas_set_override_pixel_perfect(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_overrideSorting()", bool, canvas_get_override_sorting_direct,
+              (Il2CppObject* self)) {
+    return canvas_get_override_sorting(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::GetDefaultCanvasMaterial()", Il2CppObject*, canvas_get_default_material_direct, ()) {
+    return managed::wrapper_of(default_canvas_material());
 }
 
 // --- CanvasGroup ---------------------------------------------------------------------------
@@ -689,6 +750,39 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::GetMesh_Injected(System.IntPtr)", int
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::Clear_Injected(System.IntPtr)", void, cr_clear, (intptr_t self)) {
     if (auto* cr = object_cast<CanvasRenderer>(self)) cr->clear();
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::get_cull()", bool, cr_get_cull_direct, (Il2CppObject* self)) {
+    return cr_get_cull(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::set_materialCount(System.Int32)", void, cr_set_material_count_direct,
+              (Il2CppObject* self, int32_t count)) {
+    cr_set_material_count(managed::cached_ptr(self), count);
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMaterial(UnityEngine.Material,System.Int32)", void, cr_set_material_direct,
+              (Il2CppObject* self, Il2CppObject* material, int32_t index)) {
+    cr_set_material(managed::cached_ptr(self), managed::cached_ptr(material), index);
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::SetTexture(UnityEngine.Texture)", void, cr_set_texture_direct,
+              (Il2CppObject* self, Il2CppObject* texture)) {
+    cr_set_texture(managed::cached_ptr(self), managed::cached_ptr(texture));
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::SetAlphaTexture(UnityEngine.Texture)", void, cr_set_alpha_texture_direct,
+              (Il2CppObject* self, Il2CppObject* texture)) {
+    cr_set_alpha_texture(managed::cached_ptr(self), managed::cached_ptr(texture));
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMesh(UnityEngine.Mesh)", void, cr_set_mesh_direct,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    cr_set_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
+}
+
+RADICAL_ICALL("UnityEngine.CanvasRenderer::Clear()", void, cr_clear_direct, (Il2CppObject* self)) {
+    cr_clear(managed::cached_ptr(self));
 }
 
 // --- RectTransformUtility -------------------------------------------------------------------

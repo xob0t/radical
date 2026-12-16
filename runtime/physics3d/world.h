@@ -8,6 +8,23 @@
 
 namespace radical::physics3d {
 
+struct SphereShape {
+    Vector3 center{};
+    float radius = 0.5f;
+};
+
+class SphereCollider final : public Behaviour {
+public:
+    SphereCollider() : Behaviour(ClassID::SphereCollider, DeferRegister{}) { register_object(); }
+    ~SphereCollider() override { begin_destroy(); }
+
+    bool is_trigger = false;
+    SphereShape shape;
+};
+
+float scaled_radius(const SphereShape& shape, Vector3 scale);
+bool* trigger_flag(Object* collider);
+
 struct CapsuleShape {
     Vector3 center{};
     float radius = 0.5f;
@@ -52,6 +69,7 @@ public:
 struct Settings {
     Vector3 gravity{0, -9.81f, 0};
     std::array<uint32_t, 32> layers;
+    bool queries_hit_triggers = true;
     Settings() { layers.fill(~0u); }
 };
 
@@ -61,6 +79,8 @@ void set_gravity(Vector3 gravity);
 void sync_transforms();
 const Scene* query_scene();
 int32_t collider_instance_id(const Hit& hit);
+Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,
+                                 Behaviour* other, Component* other_body);
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();
@@ -68,6 +88,7 @@ void shutdown();
 }  // namespace radical::physics3d
 
 namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics3d::SphereCollider, ClassID::SphereCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CapsuleCollider, ClassID::CapsuleCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CharacterController, ClassID::CharacterController);
 }

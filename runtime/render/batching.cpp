@@ -608,10 +608,17 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         cand.clear();
         Item& it = *k.it;
         Queued& q = *it.q;
+#ifndef __vita__
+        if (q.cast_shadows == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic) continue;
+        target.receive_shadows = q.receive_shadows;
+#endif
         target.layer = q.layer;
         target.bounds = q.quad_data ? nullptr : &queued_bounds;
         target.ctx = &q;
         if (q.quad_data) {
+#ifndef __vita__
+            flush_legacy_prepass();
+#endif
             flush_batch(batch);
             draw_quad_run(it, identity_env);
             continue;
@@ -631,13 +638,18 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
                 only = &pass;
             }
 #ifndef __vita__
-        // No forward pass to batch. Use the same legacy camera path as MeshRenderer, with the source UVs.
-        if (!passes && cam->rendering_path == Camera::DeferredLighting) {
+        // Mixed shaders may also have forward-only depth passes. Select the
+        // deferred pair before batching any of those passes, preserving UVs.
+        if (cam->rendering_path == Camera::DeferredLighting && !cam->orthographic && q.material->queue() <= 2500 &&
+            std::any_of(sub->passes.begin(), sub->passes.end(), [](const ShaderPass& pass) {
+                return pass.type == 0 && light_mode_of(pass) == LightMode::PrePassBase;
+            })) {
             flush_batch(batch);
             submit_mesh_draw(q.mesh, q.submesh, q.matrix, q.material, q.has_props ? &q.props : nullptr);
             release_item(it);
             continue;
         }
+        flush_legacy_prepass();
 #endif
         uint32_t vc = 0, ic = 0;
         if (!batching || passes != 1 || pass_drawn_lit(q.material, sd, *sub, *only, q.material->keywords) ||
@@ -687,6 +699,9 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         batch.indices = ic;
     }
     cand.clear();
+#ifndef __vita__
+    flush_legacy_prepass();
+#endif
     flush_batch(batch);
 }
 

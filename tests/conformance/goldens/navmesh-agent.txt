@@ -1,0 +1,14 @@
+BEGIN navmesh-agent default
+scene enabled=0 mesh=0 pending=0 type=0 mask=5 priority=23 avoidance=1
+size=f:3F400000,f:40200000,f:3F000000 motion=f:00000000,f:41800000,f:43340000 stop=f:3E800000
+auto=000 update=111
+changed enabled=0 mesh=0 pending=0 type=0 mask=5 priority=23 avoidance=1
+size=f:3F400000,f:40200000,f:3F000000 motion=f:40C80000,f:41800000,f:43340000 stop=f:3E800000
+auto=000 update=000
+clone enabled=0 mesh=0 pending=0 type=0 mask=5 priority=23 avoidance=1
+size=f:3F400000,f:40200000,f:3F000000 motion=f:40C80000,f:41800000,f:43340000 stop=f:3E800000
+auto=000 update=111
+added enabled=1 mesh=0 pending=0 type=0 mask=-1 priority=50 avoidance=4
+size=f:3F000000,f:40000000,f:00000000 motion=f:40600000,f:41000000,f:42F00000 stop=f:00000000
+auto=111 update=111
+END

@@ -7,6 +7,7 @@
 
 using namespace radical;
 using render::Light;
+using render::LightBakingOutput;
 using render::RenderSettings;
 
 namespace {
@@ -27,6 +28,24 @@ RenderSettings& rs() { return render::active_render_settings(); }
 }  // namespace
 
 // --- Light ---------------------------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Light::get_bakingOutput_Injected(System.IntPtr,UnityEngine.LightBakingOutput&)", void,
+              light_get_baking, (intptr_t self, LightBakingOutput* value)) {
+    Light* l = light(self);
+    if (value) *value = l ? l->baking : LightBakingOutput{};
+}
+RADICAL_ICALL("UnityEngine.Light::set_bakingOutput_Injected(System.IntPtr,UnityEngine.LightBakingOutput&)", void,
+              light_set_baking, (intptr_t self, const LightBakingOutput* value)) {
+    if (value) set_light(self, &Light::baking, *value);
+}
+RADICAL_ICALL("UnityEngine.Light::get_bakingOutput_Injected(UnityEngine.LightBakingOutput&)", void,
+              light_get_baking_direct, (Il2CppObject* self, LightBakingOutput* value)) {
+    light_get_baking(managed::cached_ptr(self), value);
+}
+RADICAL_ICALL("UnityEngine.Light::set_bakingOutput_Injected(UnityEngine.LightBakingOutput&)", void,
+              light_set_baking_direct, (Il2CppObject* self, const LightBakingOutput* value)) {
+    light_set_baking(managed::cached_ptr(self), value);
+}
 
 RADICAL_ICALL("UnityEngine.Light::get_type_Injected(System.IntPtr)", int32_t, light_get_type, (intptr_t self)) {
     Light* l = light(self);
@@ -143,7 +162,7 @@ RADICAL_ICALL("UnityEngine.Light::set_useColorTemperature_Injected(System.IntPtr
     set_light(self, &Light::use_color_temperature, v);
 }
 
-// Shadows are kept for the API; no shadow maps are drawn.
+// Legacy deferred lighting on PC supports one hard directional shadow map.
 RADICAL_ICALL("UnityEngine.Light::get_shadows_Injected(System.IntPtr)", int32_t, light_get_shadows, (intptr_t self)) {
     Light* l = light(self);
     return l ? l->shadows : 0;
@@ -209,6 +228,39 @@ RADICAL_ICALL("UnityEngine.Light::set_cookieSize2D_Injected(System.IntPtr,UnityE
               light_set_cookie_size_2d, (intptr_t self, const Vector2* v)) {
     if (v) set_light(self, &Light::cookie_size, v->x);
 }
+
+#ifndef __vita__
+// Unity 2020 passes a managed receiver, even for the injected Color accessors.
+// Forward to the native bindings so both paths invalidate the same lighting caches.
+#define DIRECT_LIGHT_PROPERTY(name, type, managed_type, field)                                                     \
+    RADICAL_ICALL("UnityEngine.Light::get_" #name "()", type, light_get_##field##_direct, (Il2CppObject* self)) { \
+        return light_get_##field(managed::cached_ptr(self));                                                      \
+    }                                                                                                             \
+    RADICAL_ICALL("UnityEngine.Light::set_" #name "(" managed_type ")", void, light_set_##field##_direct,          \
+                  (Il2CppObject* self, type value)) {                                                             \
+        light_set_##field(managed::cached_ptr(self), value);                                                      \
+    }
+
+DIRECT_LIGHT_PROPERTY(type, int32_t, "UnityEngine.LightType", type)
+DIRECT_LIGHT_PROPERTY(intensity, float, "System.Single", intensity)
+DIRECT_LIGHT_PROPERTY(range, float, "System.Single", range)
+DIRECT_LIGHT_PROPERTY(spotAngle, float, "System.Single", spot_angle)
+DIRECT_LIGHT_PROPERTY(shadows, int32_t, "UnityEngine.LightShadows", shadows)
+DIRECT_LIGHT_PROPERTY(shadowStrength, float, "System.Single", shadow_strength)
+DIRECT_LIGHT_PROPERTY(shadowBias, float, "System.Single", shadow_bias)
+DIRECT_LIGHT_PROPERTY(shadowNormalBias, float, "System.Single", shadow_normal_bias)
+DIRECT_LIGHT_PROPERTY(shadowNearPlane, float, "System.Single", shadow_near_plane)
+#undef DIRECT_LIGHT_PROPERTY
+
+RADICAL_ICALL("UnityEngine.Light::get_color_Injected(UnityEngine.Color&)", void, light_get_color_direct,
+              (Il2CppObject* self, Color* ret)) {
+    light_get_color(managed::cached_ptr(self), ret);
+}
+RADICAL_ICALL("UnityEngine.Light::set_color_Injected(UnityEngine.Color&)", void, light_set_color_direct,
+              (Il2CppObject* self, const Color* value)) {
+    light_set_color(managed::cached_ptr(self), value);
+}
+#endif
 
 // --- RenderSettings (the active scene's) ---------------------------------------------------------------------------
 

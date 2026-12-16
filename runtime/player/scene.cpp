@@ -14,6 +14,9 @@
 
 #include "assets/assets.h"
 #include "assets/scene.h"
+#ifdef RADICAL_NAVMESH
+#include "navigation/scene.h"
+#endif
 #include "assets/settings.h"
 #include "core/kernel_objects.h"
 #include "core/log.h"
@@ -22,6 +25,7 @@
 #include "player/player.h"
 #include "player/player_internal.h"
 #include "player/timing.h"
+#include "render/lightmap.h"
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
 #include "render/tilemap.h"
@@ -264,12 +268,17 @@ struct DeferActiveSceneChanged {
 
 }  // namespace
 
-void record_scene_standalone(int32_t handle, const std::vector<Object*>& objects) {
+void record_scene_standalone(int32_t handle, const std::vector<Object*>& objects,
+                             const std::vector<GameObject*>& game_objects) {
     if (objects.empty()) return;
     std::vector<int32_t>& ids = g_scene_standalone_ids[handle];
     ids.reserve(ids.size() + objects.size());
-    for (Object* o : objects)
-        if (o && !o->destroyed) ids.push_back(o->instance_id);
+    for (Object* o : objects) {
+        if (!o || o->destroyed) continue;
+        ids.push_back(o->instance_id);
+        if (o->class_id == ClassID::LightmapSettings)
+            render::add_scene_lightmaps(handle, *static_cast<render::LightmapSettings*>(o), game_objects);
+    }
 }
 
 namespace {
@@ -611,7 +620,11 @@ bool unload_scene_runtime(int32_t handle) {
     for (int32_t id : rem_ids) {
         if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go);
     }
+    render::remove_scene_lightmaps(handle);
     reclaim_scene_standalone(handle);
+#ifdef RADICAL_NAVMESH
+    navigation::deactivate(handle);
+#endif
     SceneRecord reported;
     reported.handle = handle;
     reported.name = name;
@@ -646,6 +659,7 @@ bool merge_scenes(int32_t source, int32_t destination) {
     for (GameObject* root : scene_root_game_objects(source)) move_game_object_to_scene(root, destination);
     // The destination is active before the source goes, so the unload doesn't pick some other loaded scene.
     if (g_active_scene_handle == source) g_active_scene_handle = destination;
+    render::merge_scene_lightmaps(source, destination);
     return unload_scene_runtime(source);
 }
 
@@ -697,6 +711,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         std::vector<int32_t> to_unload;
         for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
+        render::reset_lightmaps();
         unloaded_single_scenes = !to_unload.empty();
     }
     if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
@@ -716,7 +731,10 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     rec.loaded = true;
     g_scenes.push_back(rec);
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
-    record_scene_standalone(rec.handle, loaded.standalone_objects);
+    record_scene_standalone(rec.handle, loaded.standalone_objects, loaded.game_objects);
+#ifdef RADICAL_NAVMESH
+    navigation::activate(rec.handle, std::move(loaded.navmesh));
+#endif
     if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
     // Time.timeSinceLevelLoad (and the shaders' _Time) count from here after a Single load; additive loads leave it.

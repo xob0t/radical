@@ -9,7 +9,7 @@
 //   single segment, multi-segment a/b/c, leading/trailing/repeated slashes, empty path, missing path,
 //   is_active_only filtering, long path (>128 UTF-16 chars exercising SpanUtf8 heap fallback), and non-ASCII UTF-16.
 // - managed::return_object / bound_wrapper across >600 wrapped objects (spanning multiple kKeepChunk=256 chunks).
-// - Direct Transform icalls: points, vectors, directions and rotations under a scaled, rotated parent.
+// - Direct Transform icalls: points, vectors, directions, matrices and rotations under a scaled, rotated parent.
 // - Direct Renderer icalls: wrapper identity, material array ownership, instancing and visibility.
 #include <cstdint>
 #include <cstdio>
@@ -384,6 +384,19 @@ void test_direct_transform(Transform* t) {
     conversion("TransformDirection", input, {-2, 1, 3});
     conversion("InverseTransformDirection", {-2, 1, 3}, input);
 
+    using GetMatrix = void (*)(Il2CppObject*, render::Matrix4*);
+    auto local_to_world = registered_call<GetMatrix>(
+        "UnityEngine.Transform::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)");
+    auto world_to_local = registered_call<GetMatrix>(
+        "UnityEngine.Transform::get_worldToLocalMatrix_Injected(UnityEngine.Matrix4x4&)");
+    if (local_to_world && world_to_local) {
+        render::Matrix4 forward{}, inverse{};
+        local_to_world(self, &forward);
+        world_to_local(self, &inverse);
+        expect(near(forward.point(input), {4, 24, 42}), "direct localToWorldMatrix includes the scaled, rotated parent");
+        expect(near(inverse.point({4, 24, 42}), input), "direct worldToLocalMatrix inverts the full hierarchy");
+    }
+
     using Rotate = void (*)(Il2CppObject*, const Vector3*, float);
     auto turn = registered_call<Rotate>(
         "UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)");
@@ -432,6 +445,11 @@ void test_direct_renderer(render::SpriteRenderer* sr) {
     auto enabled = registered_call<Flag>("UnityEngine.Renderer::get_enabled()");
     auto enable = registered_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_enabled(System.Boolean)");
     auto visible = registered_call<Flag>("UnityEngine.Renderer::get_isVisible()");
+    auto cast = registered_call<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::get_shadowCastingMode()");
+    auto set_cast = registered_call<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Renderer::set_shadowCastingMode(UnityEngine.Rendering.ShadowCastingMode)");
+    auto receive = registered_call<Flag>("UnityEngine.Renderer::get_receiveShadows()");
+    auto set_receive = registered_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_receiveShadows(System.Boolean)");
     if (g_failures) return;
 
     auto* self = managed::wrapper_of(sr);
@@ -476,6 +494,13 @@ void test_direct_renderer(render::SpriteRenderer* sr) {
     auto* empty = array(materials(self));
     expect(!count(self) && empty && empty->items.empty(), "cleared renderer returns an empty managed array");
 
+    set_cast(self, 3);
+    set_receive(self, false);
+    expect(cast(self) == 3 && sr->shadow_casting_mode == 3 && !receive(self) && !sr->receive_shadows,
+           "direct renderer shadow properties update the native state");
+    set_cast(self, 1);
+    set_receive(self, true);
+    expect(cast(self) == 1 && receive(self), "direct renderer restores shadow casting and receiving");
     expect(enabled(self) && !visible(self), "enabled renderer starts unseen");
     sr->seen_frame = 1;
     expect(visible(self), "isVisible reads the native culling stamp");
