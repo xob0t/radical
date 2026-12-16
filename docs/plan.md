@@ -31,6 +31,8 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
 - **Static navigation (PC).** Configure with `-DRADICAL_NAVMESH=ON` to load Unity 2020 baked VAND v16 tiles through
   the scene's NavMeshSettings. [Navigation](../runtime/navigation/navmesh.h) uses Detour v1.6.0 for SamplePosition,
   CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
+  CalculateTriangulation returns world-space triangles from all active surfaces, including carved geometry,
+  with a separate vertex range per ground polygon and one area index per triangle.
   [NavMeshAgent](../runtime/navigation/agent.h) follows path corners on upright surfaces at PreUpdate.AIUpdate
   and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Movement carries velocity
   between ticks and turns with limited acceleration as the next path segment becomes visible. Unity 2020 scripts can set
