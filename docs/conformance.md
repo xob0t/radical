@@ -47,6 +47,10 @@ first differing tick for each vector and its largest Euclidean error to separate
 a steering change from small differences in measured velocity. Raw traces are
 under `work/conformance-2020/runs/<case>/out.txt`.
 
+The [edge projection probe](../tests/conformance/2020/probes/edge-projection.md)
+compares the exact float bits returned by `NavMesh.SamplePosition` at the inside
+corner of each lane, independently of agent steering.
+
 The [joint lifetime probe](../tests/conformance/2020/probes/joint-lifetime.md)
 compares the first correction of a five-body fork after another group of joints
 was disabled, destroyed or reactivated. Forward and reverse sibling release
