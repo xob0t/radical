@@ -1,0 +1,6 @@
+{
+  "probe": "joint-lifetime",
+  "case": "disable",
+  "fps": 50,
+  "build": "mono"
+}

@@ -1,0 +1,7 @@
+BEGIN joint-lifetime empty
+link 0 x p:21 y p:22
+link 1 x p:-2 y p:10022
+link 2 x p:10001 y p:10600
+link 3 x p:-10002 y p:10000
+link 4 x p:9982 y p:20607
+END

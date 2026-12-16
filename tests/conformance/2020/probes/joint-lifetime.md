@@ -1,0 +1,16 @@
+The first physics step after displacing one tip of a five-body fork by 0.125.
+The four locked CharacterJoints in the fork start inactive. First enable four
+unrelated sibling joints one by one, synchronizing after each to control their
+registration order. Activate a fifth, unrelated joint outside the group to keep
+the world populated, except in the `empty` case. Vary only the history before
+activating the fork. There is no contact between the fork and these other bodies.
+
+In Unity 2020.3.49f1, disabling children individually in `forward` order,
+disabling the parent (`disable`), destroying it immediately (`destroy`) and
+disabling and re-enabling it in one step (`toggle`) all produce the same first
+correction. Disabling children in `reverse` order, keeping the group active
+(`keep`) and destroying the group with no other actors present (`empty`) give
+a second distinct correction. For example, link 0 moves 0.0001 along X in the
+first set and 0.0021 in the second. The probe checks both coordinates on all
+five links at 1e-4 precision. Using siblings under one parent avoids relying on
+the order in which Unity tears down independent scene roots.
