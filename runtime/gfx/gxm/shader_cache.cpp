@@ -51,10 +51,11 @@ uniform float4 _WorldSpaceLightPos0;
 half4 main(float2 uv : TEXCOORD0, half4 color : COLOR0, float3 world_normal : TEXCOORD1,
            half3 indirect : TEXCOORD2, float4 pixel : WPOS) : COLOR {
     half4 c = (half4)tex2D(_MainTex, uv) * color;
+    half3 premul = c.rgb * c.a;
     half ndotl = max(half(0.0), dot((half3)world_normal, (half3)_WorldSpaceLightPos0.xyz));
-    half3 grid = (half3)tex2D(_Grid, pixel.xy * _GridST.xy + _GridST.zw).rgb * half(4.0);
-    half3 lit = (c.rgb * c.a) * ((half3)_LightColor0.rgb * ndotl + indirect + grid);
-    return half4(lit, c.a);
+    half3 base_lit = saturate(premul * ((half3)_LightColor0.rgb * ndotl + indirect));
+    half3 grid_lit = saturate(premul * ((half3)tex2D(_Grid, pixel.xy * _GridST.xy + _GridST.zw).rgb * half(4.0)));
+    return half4(base_lit + grid_lit, c.a);
 }
 )";
         j.key = cache_key(j.stage, j.source, j.defines);

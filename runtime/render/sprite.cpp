@@ -340,8 +340,9 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
     // Validate sorted UV extrema against the sprite's owned texture sub-rectangle.
     // For unpacked sprites, Unity's SpriteMeshType.Tight with extrude > 0 can extend outside
     // trimmed texture_rect (into rect), while float-sliced sheets can snap texture_rect slightly
-    // outside rect (and up to ~1 texel past texture bounds at sheet edges); use union(rect,
-    // texture_rect) bounded to at most 2 texels past [0, tex_dim] so corrupt UVs stay rejected.
+    // outside rect (and up to ~1 texel past texture bounds at clamped sheet edges). Bound any
+    // texture_rect expansion to at most 2 texels beyond each edge of rect so neighbouring cells
+    // on a sprite sheet can never be sampled, and allow texture-edge overshoot only on clamped axes.
     double lim_u0 = 0.0, lim_u1 = 1.0, lim_v0 = 0.0, lim_v1 = 1.0;
     const double tw = double(texture->width);
     const double th = double(texture->height);
@@ -349,6 +350,7 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
         const bool has_r = rect.width > 0.0f && rect.height > 0.0f;
         const bool has_tr = texture_rect.width > 0.0f && texture_rect.height > 0.0f;
         if (has_r || has_tr) {
+            constexpr double kExtrudePadPx = 2.0;
             double x0 = has_r ? double(rect.x) : double(texture_rect.x);
             double y0 = has_r ? double(rect.y) : double(texture_rect.y);
             double x1 = has_r ? double(rect.x) + double(rect.width)
@@ -356,16 +358,22 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
             double y1 = has_r ? double(rect.y) + double(rect.height)
                               : double(texture_rect.y) + double(texture_rect.height);
             if (has_r && has_tr) {
-                x0 = std::min(x0, double(texture_rect.x));
-                y0 = std::min(y0, double(texture_rect.y));
-                x1 = std::max(x1, double(texture_rect.x) + double(texture_rect.width));
-                y1 = std::max(y1, double(texture_rect.y) + double(texture_rect.height));
+                const double r_x0 = x0, r_y0 = y0, r_x1 = x1, r_y1 = y1;
+                const double tr_x0 = double(texture_rect.x);
+                const double tr_y0 = double(texture_rect.y);
+                const double tr_x1 = tr_x0 + double(texture_rect.width);
+                const double tr_y1 = tr_y0 + double(texture_rect.height);
+                x0 = std::max(r_x0 - kExtrudePadPx, std::min(r_x0, tr_x0));
+                y0 = std::max(r_y0 - kExtrudePadPx, std::min(r_y0, tr_y0));
+                x1 = std::min(r_x1 + kExtrudePadPx, std::max(r_x1, tr_x1));
+                y1 = std::min(r_y1 + kExtrudePadPx, std::max(r_y1, tr_y1));
             }
-            constexpr double kExtrudePadPx = 2.0;
-            lim_u0 = std::clamp(x0, -kExtrudePadPx, tw + kExtrudePadPx) / tw;
-            lim_u1 = std::clamp(x1, -kExtrudePadPx, tw + kExtrudePadPx) / tw;
-            lim_v0 = std::clamp(y0, -kExtrudePadPx, th + kExtrudePadPx) / th;
-            lim_v1 = std::clamp(y1, -kExtrudePadPx, th + kExtrudePadPx) / th;
+            const double pad_u = (texture->wrap_u == 1) ? kExtrudePadPx : 0.0;
+            const double pad_v = (texture->wrap_v == 1) ? kExtrudePadPx : 0.0;
+            lim_u0 = std::clamp(x0, -pad_u, tw + pad_u) / tw;
+            lim_u1 = std::clamp(x1, -pad_u, tw + pad_u) / tw;
+            lim_v0 = std::clamp(y0, -pad_v, th + pad_v) / th;
+            lim_v1 = std::clamp(y1, -pad_v, th + pad_v) / th;
             if (!(lim_u1 > lim_u0) || !(lim_v1 > lim_v0)) return reject();
         }
     } else {

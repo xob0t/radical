@@ -2831,7 +2831,10 @@ Program* GxmDevice::sprite_grid_base_program(Program* vs, Program* base, const P
                                              const BlendState& blend) {
     if (!vs || !base || lost_) return nullptr;
     auto& cache = static_cast<GxmProgram*>(base)->fp_cache;
-    if (!cache) return nullptr;
+    if (!cache) {
+        cache = std::make_unique<GxmProgram::FpCache>();
+        cache->epoch = fp_cache_epoch_;
+    }
     if (!cache->tried_grid_base) {
         cache->tried_grid_base = true;
         std::vector<uint8_t> blob;

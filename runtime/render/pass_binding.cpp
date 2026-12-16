@@ -3269,6 +3269,47 @@ const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane,
     return &e.grid;
 }
 
+// Fused single-pass blending is equivalent to ForwardBase (One/OneMinusSrcAlpha) + ForwardAdd (One/One)
+// only when the mesh covers each pixel at most once. Verify the sprite draws as a single non-overlapping
+// 2-triangle quad (two triangles sharing one diagonal edge with opposite vertices strictly on opposite
+// sides of that edge in XY).
+bool sprite_mesh_is_non_overlapping_quad(const Sprite& sp) {
+    const Sprite::MeshView dm = sp.draw_mesh();
+    if (dm.vertex_count != 4 || dm.index_count != 6 || !dm.positions || !dm.indices) return false;
+    const uint16_t t0[3] = {dm.indices[0], dm.indices[1], dm.indices[2]};
+    const uint16_t t1[3] = {dm.indices[3], dm.indices[4], dm.indices[5]};
+    for (int i = 0; i < 3; ++i) {
+        if (t0[i] >= 4 || t1[i] >= 4) return false;
+        if (t0[i] == t0[(i + 1) % 3] || t1[i] == t1[(i + 1) % 3]) return false;
+    }
+    uint16_t shared[2]{};
+    int n_shared = 0;
+    uint16_t opp0 = 4, opp1 = 4;
+    for (int i = 0; i < 3; ++i) {
+        bool in_t1 = (t0[i] == t1[0] || t0[i] == t1[1] || t0[i] == t1[2]);
+        if (in_t1) {
+            if (n_shared < 2) shared[n_shared] = t0[i];
+            ++n_shared;
+        } else {
+            opp0 = t0[i];
+        }
+    }
+    if (n_shared != 2 || opp0 >= 4) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (t1[i] != shared[0] && t1[i] != shared[1]) opp1 = t1[i];
+    }
+    if (opp1 >= 4 || opp1 == opp0) return false;
+    const Vector3& a = dm.positions[shared[0]];
+    const Vector3& b = dm.positions[shared[1]];
+    const Vector3& c = dm.positions[opp0];
+    const Vector3& d = dm.positions[opp1];
+    const double dx = double(b.x) - double(a.x);
+    const double dy = double(b.y) - double(a.y);
+    const double s0 = dx * (double(c.y) - double(a.y)) - dy * (double(c.x) - double(a.x));
+    const double s1 = dx * (double(d.y) - double(a.y)) - dy * (double(d.x) - double(a.x));
+    return std::isfinite(s0) && std::isfinite(s1) && ((s0 > 0.0 && s1 < 0.0) || (s0 < 0.0 && s1 > 0.0));
+}
+
 bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderData& sd, const SubShader* sub,
                      Material::LitPasses& lp, Material::PassCache& base, const ObjectLights& ol,
                      const CamEnv& cam, const gfx::DrawCall& c, bool fused) {
@@ -3289,11 +3330,12 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     // Snapping shifts the lighting sample by at most half a pixel per axis. The existing two-pixel
     // bounds pad covers it. Draw the original geometry with its original snapped base vertex program.
     // Two lights can save just one draw. Reject detailed meshes before inspecting their vertices.
-    const auto limit = ol.add_count == 2 ? SpritePlaneLimit::QuadGrid : grid_limit;
+    const auto limit = (fused || ol.add_count == 2) ? SpritePlaneLimit::QuadGrid : grid_limit;
     SpriteSpotPlane plane{};
     if (!sr || sr->is_destroyed() ||
         !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, limit))
         return false;
+    if (fused && (!sr->sprite || !sprite_mesh_is_non_overlapping_quad(*sr->sprite))) return false;
     // For just two lights, building a grid on smaller sprites can cost more than the saved draw.
     if (ol.add_count == 2 && !plane.covers_three_quarters(vp)) return false;
     gfx::PipelineState add_state{};
