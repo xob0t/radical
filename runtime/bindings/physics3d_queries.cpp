@@ -55,16 +55,31 @@ RaycastHit payload(const Hit& hit) {
     return {hit.point, hit.normal, ~0u, hit.distance, {}, collider_instance_id(hit)};
 }
 
-// Only solid colliders are synchronized. QueryTriggerInteraction has no effect on these.
-bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float distance, int32_t mask, RaycastHit* hit) {
+RADICAL_ICALL("UnityEngine.Physics::get_queriesHitTriggers()", bool, queries_hit_triggers, ()) {
+    return settings().queries_hit_triggers;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::set_queriesHitTriggers(System.Boolean)", void, set_queries_hit_triggers, (bool value)) {
+    settings().queries_hit_triggers = value;
+}
+
+QueryMask query_mask(uint32_t layers, int32_t interaction) {
+    // QueryTriggerInteraction.UseGlobal = 0, Ignore = 1, Collide = 2.
+    const bool include = interaction == 2 || (interaction == 0 && settings().queries_hit_triggers);
+    return {layers, include ? layers : 0};
+}
+
+bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float distance, int32_t mask,
+          int32_t interaction, RaycastHit* hit) {
     if (hit) *hit = {};
     if (!physics_scene_valid(handle) || !ray || !mask || !(distance > 0)) return false;
     const auto* scene = query_scene();
     if (!scene) return false;
     // Unity defaults to positive infinity. PhysX requires a finite length.
     distance = cast_distance(distance);
-    auto result = sphere ? scene->sweep(*sphere, Pose{ray->origin}, ray->direction, distance, mask, InitialOverlap::Exclude)
-                         : scene->raycast(ray->origin, ray->direction, distance, mask, InitialOverlap::Exclude);
+    const auto layers = query_mask(mask, interaction);
+    auto result = sphere ? scene->sweep(*sphere, Pose{ray->origin}, ray->direction, distance, layers, InitialOverlap::Exclude)
+                         : scene->raycast(ray->origin, ray->direction, distance, layers, InitialOverlap::Exclude);
     if (!result) return false;
     const auto value = payload(*result);
     if (!value.collider) return false;
@@ -73,37 +88,40 @@ bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float dis
 }
 
 RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_RaycastTest_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
-              bool, physics_raycast_test, (const int32_t* scene, const Ray* ray, float distance, int32_t mask, int32_t)) {
-    return cast(scene, ray, nullptr, distance, mask, nullptr);
+              bool, physics_raycast_test, (const int32_t* scene, const Ray* ray, float distance,
+                                           int32_t mask, int32_t interaction)) {
+    return cast(scene, ray, nullptr, distance, mask, interaction, nullptr);
 }
 
 RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)",
               bool, physics_raycast, (const int32_t* scene, const Ray* ray, float distance, RaycastHit* hit,
-                                     int32_t mask, int32_t)) {
-    return cast(scene, ray, nullptr, distance, mask, hit);
+                                     int32_t mask, int32_t interaction)) {
+    return cast(scene, ray, nullptr, distance, mask, interaction, hit);
 }
 
 RADICAL_ICALL("UnityEngine.PhysicsScene::Query_SphereCast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)",
               bool, physics_sphere_cast, (const int32_t* scene, const Vector3* origin, float radius,
-                                         const Vector3* direction, float distance, RaycastHit* hit, int32_t mask, int32_t)) {
+                                         const Vector3* direction, float distance, RaycastHit* hit,
+                                         int32_t mask, int32_t interaction)) {
     if (!origin || !direction) {
         if (hit) *hit = {};
         return false;
     }
     const Ray ray{*origin, *direction};
     const Sphere sphere{radius};
-    return cast(scene, &ray, &sphere, distance, mask, hit);
+    return cast(scene, &ray, &sphere, distance, mask, interaction, hit);
 }
 
 // Allocating calls return an empty managed array on a miss. Delay allocation
 // and wrapper creation until PhysX has returned from its query callbacks.
 RADICAL_ICALL("UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
               Il2CppArray*, physics_raycast_all, (const int32_t* handle, const Ray* ray, float distance,
-                                                  int32_t mask, int32_t)) {
+                                                  int32_t mask, int32_t interaction)) {
     std::vector<RaycastHit> values;
     const auto* scene = physics_scene_valid(handle) && ray && mask ? query_scene() : nullptr;
     if (scene) {
-        scene->raycast_all(ray->origin, ray->direction, cast_distance(distance), mask, InitialOverlap::Exclude,
+        scene->raycast_all(ray->origin, ray->direction, cast_distance(distance), query_mask(mask, interaction),
+            InitialOverlap::Exclude,
             [](void* ctx, const Hit& hit) {
                 auto value = payload(hit);
                 if (value.collider) static_cast<std::vector<RaycastHit>*>(ctx)->push_back(value);
@@ -119,11 +137,11 @@ RADICAL_ICALL("UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.Phy
 
 RADICAL_ICALL("UnityEngine.Physics::OverlapSphere_Internal_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
               Il2CppArray*, physics_overlap_sphere, (const int32_t* handle, const Vector3* center, float radius,
-                                                     int32_t mask, int32_t)) {
+                                                     int32_t mask, int32_t interaction)) {
     std::vector<int32_t> ids;
     const auto* scene = physics_scene_valid(handle) && center && mask ? query_scene() : nullptr;
     if (scene) {
-        scene->overlap_all(Sphere{radius}, Pose{*center}, mask, [](void* ctx, const Hit& hit) {
+        scene->overlap_all(Sphere{radius}, Pose{*center}, query_mask(mask, interaction), [](void* ctx, const Hit& hit) {
             if (auto id = collider_instance_id(hit)) static_cast<std::vector<int32_t>*>(ctx)->push_back(id);
             return true;
         }, &ids);
@@ -140,14 +158,15 @@ RADICAL_ICALL("UnityEngine.Physics::OverlapSphere_Internal_Injected(UnityEngine.
 RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_SphereCastNonAlloc_Injected(UnityEngine.PhysicsScene&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&,UnityEngine.RaycastHit[],System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
               int32_t, physics_sphere_cast_nonalloc, (const int32_t* handle, const Vector3* origin, float radius,
                                                        const Vector3* direction, Il2CppArray* results, float distance,
-                                                       int32_t mask, int32_t)) {
+                                                       int32_t mask, int32_t interaction)) {
     if (!physics_scene_valid(handle) || !origin || !direction || !results || !mask) return 0;
     const auto capacity = il2cpp::il2cpp_array_length(results);
     const auto* scene = capacity ? query_scene() : nullptr;
     if (!scene) return 0;
     struct Buffer { RaycastHit* values; uint32_t capacity, count; };
     Buffer out{static_cast<RaycastHit*>(managed::array_data(results)), capacity, 0};
-    scene->sweep_all(Sphere{radius}, Pose{*origin}, *direction, cast_distance(distance), mask, InitialOverlap::Exclude,
+    scene->sweep_all(Sphere{radius}, Pose{*origin}, *direction, cast_distance(distance), query_mask(mask, interaction),
+        InitialOverlap::Exclude,
         [](void* ctx, const Hit& hit) {
             auto& buffer = *static_cast<Buffer*>(ctx);
             auto value = payload(hit);

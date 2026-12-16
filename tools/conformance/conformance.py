@@ -75,7 +75,7 @@ def main_checkout():
 
 # A case file's fields (docs/conformance.md, "How a run works"); its id is the file's name.
 CASE_FIELDS = {"probe": str, "case": str, "fps": int, "ulps": int, "build": str, "golden": str, "graphics": bool,
-               "xfail": str}
+               "xfail": str, "opt_in": bool}
 BUILDS = ("default", "mono")
 
 
@@ -201,6 +201,7 @@ MANIFEST = {
         "com.unity.modules.audio": "1.0.0",
         "com.unity.modules.director": "1.0.0",
         "com.unity.modules.jsonserialize": "1.0.0",
+        "com.unity.modules.physics": "1.0.0",
         "com.unity.modules.physics2d": "1.0.0",
         "com.unity.modules.ui": "1.0.0",
     }
@@ -478,6 +479,8 @@ def cmd_test(a):
     current = managed_files(player)
     results = {"pass": [], "fail": [], "xfail": [], "xpass": [], "skip": []}
     for r in pick(a.ids):
+        if r.get("opt_in") and not a.ids:
+            continue
         rid, variant = r["id"], variants(r)
         golden_file = GOLDENS / f"{r.get('golden', rid)}.txt"
         ga = game_assembly(a, variant)

@@ -65,6 +65,31 @@ void compound() {
     CHECK(s->remove(free) && !s->velocity(free));
 }
 
+void trigger_pairs() {
+    auto s = Scene::create({});
+    CHECK(s);
+    // Two shapes on the same actor do not notify each other. Two different moving
+    // triggers overlap only once even though each can see the other.
+    Dynamics d;
+    auto actor = s->add_moving({}, d, {{unit, {}, 0, ~0u, 0}, {unit, {}, 0, ~0u, 2, true}});
+    auto moving = s->add({Capsule{0.3f, 0.5f}, {}, Motion::Dynamic, 1, 0, ~0u, 3, true});
+    CHECK(actor && moving && s->step(dt));
+    std::vector<TriggerPair> expected{{0, 3}, {2, 3}};
+    CHECK(s->trigger_pairs() == expected);
+    CHECK(s->remove(actor));
+    // More than one callback buffer of overlapping static solids. A trigger-only
+    // dynamic body still moves freely through them.
+    expected.clear();
+    for (uint32_t i = 4; i < 45; ++i) {
+        CHECK(s->add({unit, {}, Motion::Static, 1, 0, ~0u, i}));
+        expected.emplace_back(3, i);
+    }
+    CHECK(s->set_velocity(moving, {6, 0, 0}) && s->step(dt));
+    CHECK(s->trigger_pairs() == expected);
+    for (int i = 1; i < 20; ++i) CHECK(s->step(dt));
+    CHECK(near(s->pose(moving)->position.x, 2) && s->trigger_pairs().empty());
+}
+
 void continuous_collision() {
     auto s = Scene::create();
     CHECK(s->add({Box{{0.05f, 5, 5}}, {{2, 0, 0}}}));
@@ -344,6 +369,7 @@ void controller_lifetime() {
 int main() {
     dynamics();
     compound();
+    trigger_pairs();
     continuous_collision();
     queries();
     lifetime_and_validation();

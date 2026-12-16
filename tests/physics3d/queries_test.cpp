@@ -69,11 +69,20 @@ void exercise() {
     auto* near_box = box(4, 2);
     near_box->center = {0.5f, 0, 0};
     near_box->size = {2, 2, 2};
-    box(2, 2)->is_trigger = true;
+    auto* trigger = box(2, 2);
+    trigger->is_trigger = true;
     physics3d::settings().layers.fill(0);
     Hit hit{};
+    auto set_triggers = test_icall<void (*)(bool)>("UnityEngine.Physics::set_queriesHitTriggers(System.Boolean)");
+    auto get_triggers = test_icall<bool (*)()>("UnityEngine.Physics::get_queriesHitTriggers()");
+    if (g_failures) return;
+    expect(get_triggers() && raycast(&scene, &ray, INFINITY, &hit, -1, 0) && hit.collider == trigger->instance_id,
+           "default query includes triggers without a controller or fixed step");
+    set_triggers(false);
+    expect(!get_triggers() && sphere(&scene, &ray.origin, 0.25f, &ray.direction, 3, &hit, 4, 2) &&
+               hit.collider == trigger->instance_id, "Collide overrides queriesHitTriggers");
     expect(raycast(&scene, &ray, INFINITY, &hit, -1, 0) && !empty(&scene),
-           "first ray sees solids without a controller or fixed step");
+           "UseGlobal excludes triggers when queriesHitTriggers is false");
     expect(hit.collider == near_box->instance_id && find_object(hit.collider) == near_box,
            "closest hit is a Unity collider instance ID");
     expect(hit.point.x == 3.5f && hit.normal.x == -1 && hit.distance == 3.5f && hit.face == ~0u &&
@@ -123,7 +132,8 @@ void exercise() {
            "updated layer survives removal of the last controller");
     far_box->enabled = false;
     sync();
-    expect(empty(&scene) && !test(&scene, &ray, 10, -1, 0), "disabled boxes and triggers leave no solid geometry");
+    expect(!empty(&scene) && !test(&scene, &ray, 10, -1, 0) && test(&scene, &ray, 10, -1, 2),
+           "a scene containing only a trigger is nonempty");
 
     auto* parent = box(8, 0);
     auto* child = box(4, 0);
@@ -231,7 +241,13 @@ void exercise() {
     expect_near(hit.distance, 3.5, 0.001, "compound sphere radius");
     cap->is_trigger = true;
     sync();
-    expect(!test(&scene, &ray, 5, 1, 0), "trigger capsule is excluded from solid queries");
+    expect(!test(&scene, &ray, 5, 1, 0) && ray_all(&scene, &ray, 10, 1, 2) == buffer &&
+               results.capacity == 2 && both(), "Collide includes the compound trigger in RaycastAll");
+    set_triggers(true);
+    expect(!test(&scene, &ray, 5, 1, 1) && test(&scene, &ray, 5, 1, 0), "Ignore overrides the global setting");
+    results.capacity = 3;
+    expect(sweep_all(&scene, &ray.origin, 0.25f, &ray.direction, buffer, 10, 1, 1) == 1 &&
+               results.data[0].collider == parent->instance_id, "nonalloc sweep ignores child trigger");
     cap->is_trigger = false;
     sync();
     expect(test(&scene, &ray, 5, 1, 0), "solid capsule restored");
