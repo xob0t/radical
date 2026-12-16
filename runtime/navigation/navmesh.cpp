@@ -323,6 +323,33 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
     return true;
 }
 
+// A step just outside a corner can be closer to the next wall than to the
+// one the agent is sliding along. Let Detour restrict the search to reachable
+// portals, then project in the selected polygon with Unity's edge arithmetic.
+bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_type, Vector3& result) {
+    Nearest start(source);
+    Filter filter(area_mask);
+    start.search_agent(agent_type, filter);
+    if (!start.ref) return false;
+    auto& active = start.found->active_mesh();
+    const auto local = start.found->local(target);
+    const float end[]{local.x, local.y, local.z};
+    float point[3];
+    constexpr int max_visited = 16;
+    dtPolyRef visited[max_visited];
+    int count = 0;
+    const auto status = active.query.moveAlongSurface(start.ref, start.position, end, &filter, point,
+                                                       visited, &count, max_visited);
+    if (dtStatusFailed(status) || (status & DT_BUFFER_TOO_SMALL) || !count) return false;
+    const dtMeshTile* tile;
+    const dtPoly* poly;
+    active.mesh.getTileAndPolyByRefUnsafe(visited[count - 1], &tile, &poly);
+    bool over = false;
+    if (!project_detail(*tile, *poly, end, point, over)) return false;
+    result = start.found->world(point);
+    return true;
+}
+
 const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
                               Boundary* cache, float range) {
     Nearest start(point);
