@@ -357,7 +357,7 @@ void Agent::step(float dt) {
             // the destination must not slow a direct approach.
             if (corner + 1 < path.corners.size() && carried > 0 && !braking)
                 desired = avoid_walls(foot(position), next_velocity, desired, settings.avoidance_type,
-                                     int(settings.area_mask), settings.agent_type, &target_corner,
+                                     int(settings.area_mask), settings.agent_type,
                                      &boundary, speed + settings.radius, speed);
         }
 

@@ -1,0 +1,6 @@
+{
+  "probe": "wall-onset",
+  "case": "carved",
+  "fps": 60,
+  "build": "mono"
+}

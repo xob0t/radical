@@ -316,14 +316,14 @@ void wall_selection() {
     // the next scan. A quarter of (speed + radius) is 1.375 units.
     Boundary cache;
     auto approach = [&](float x, float range = 5.5f) {
-        return avoid_walls({x, 0, 1}, east, east, 4, -1, 0, nullptr, &cache, range).x;
+        return avoid_walls({x, 0, 1}, east, east, 4, -1, 0, &cache, range).x;
     };
     CHECK(approach(10.2f) == 5);
     // The nearest pair was appended in tile edge order. The next pair
     // displaced farther edges, so its second member wins the distance tie.
     CHECK(cache.count == 8);
-    CHECK(cache.edges[0].origin.z == -1 && cache.edges[1].origin.z == 1);
-    CHECK(cache.edges[2].origin.z == 1 && cache.edges[3].origin.z == -1);
+    CHECK(cache.edges[0].origin.z == 0 && cache.edges[1].origin.z == 2);
+    CHECK(cache.edges[2].origin.z == 2 && cache.edges[3].origin.z == 0);
     CHECK(approach(11.55f) == 5);
     CHECK(cache.center.x == 10.2f);
     CHECK(approach(11.6f) < 4);
@@ -338,6 +338,15 @@ void wall_selection() {
     activate(1, decode(b));
     CHECK(approach(12.3f, 5.25f) < 4);
     CHECK(cache.revision != before && cache.center.x == 12.3f);
+
+    // A cut at the opposite end of the corridor invalidates the cache once.
+    // The next approach must keep the same eight walls until the next scan.
+    set_carve_boxes({{{3, 0, 1}, {0.25f, 1, 0.25f}, {0, 0, 0, 1}}});
+    CHECK(cache.revision != revision());
+    CHECK(approach(10.2f) == 5 && cache.revision == revision());
+    CHECK(approach(11.55f) == 5 && cache.center.x == 10.2f);
+    CHECK(approach(11.6f) < 4 && cache.center.x == 11.6f);
+    set_carve_boxes({});
     deactivate(1);
 
     // A 5x5 grid reaches four outer walls in the first 13 polygons

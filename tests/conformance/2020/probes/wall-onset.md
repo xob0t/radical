@@ -1,3 +1,5 @@
 Eighteen walkers approach separate right-angle bends. The 0, 12 and 24 degree approaches cross a tile seam four metres before the turn. Each grade has six variants. The baseline turns left at speed 5 with radius 0.5. Variants 1 and 2 use radii 0.25 and 0.75, variant 3 uses speed 4, variant 4 turns right and variant 5 disables avoidance.
 
 Each lane reports the first tick when horizontal desired velocity differs from the preceding direct steering vector by over 0.1% (deflection) and over 5% (onset) of configured speed. Tick zero is path acquisition. A zero result means no crossing before the turn. These events separate slight corrections near the inner corner from stronger reactions to the wall ahead. Both ticks must match Unity exactly.
+
+The carved case moves a stationary box onto the floor two metres behind the first walker. It waits for the cut and checks that the centre is no longer walkable before starting the agents. Unity 2020 reports the same ticks as the 60 Hz control on every lane, including the lane with the cut.

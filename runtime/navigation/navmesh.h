@@ -63,8 +63,7 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type = -1,
                     const float* costs = nullptr);
 Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,
-                    const Vector3* target = nullptr, Boundary* cache = nullptr, float range = 0,
-                    float max_speed = 0);
+                    Boundary* cache = nullptr, float range = 0, float max_speed = 0);
 uint64_t revision();
 #endif
 

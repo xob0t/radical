@@ -356,9 +356,9 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
     Filter filter(area_mask);
     start.search_agent(agent_type, filter);
     if (!start.ref) return nullptr;
-    // Carving splits and reconnects polygons. Their new seams can crowd real walls
-    // out of the nearest eight, so retain per-step midpoint selection on those meshes.
-    if (start.found->carved || !(range > 0) || !std::isfinite(range)) cache = nullptr;
+    // A cut invalidates the old scan via generation. The rebuilt mesh uses
+    // the same wall selection and refresh distance as the original bake.
+    if (!(range > 0) || !std::isfinite(range)) cache = nullptr;
     if (!cache) range = speed;
     const Vector3 center{start.position[0], start.position[1], start.position[2]};
     // Keep the original mesh coordinates in the cache. Rebasing an already

@@ -55,17 +55,13 @@ void separate_walls(Boundary& boundary) {
 
 // Detour orders each boundary with walkable space on its right. Only test
 // outward crossings. A baked edge already includes the agent clearance.
-float wall_time(const Boundary& boundary, Vector3 v, const Vector3* corner = nullptr) {
+float wall_time(const Boundary& boundary, Vector3 v) {
     float first = INFINITY;
     for (int i = 0; i < boundary.count; ++i) {
         const auto& a = boundary.edges[i].origin;
         const auto& edge = boundary.edges[i].delta;
         const float denom = cross(v, edge).y;
         if (denom <= 1e-7f) continue;
-        // Carving can split walls at artificial seams. Skip the steering
-        // endpoint there, but keep both edges when testing samples.
-        if (corner && (length(sub(a, *corner)) < 1e-5f ||
-                       length(sub(add(a, edge), *corner)) < 1e-5f)) continue;
         // Match the ray/segment parameters in Unity. At a grazing endpoint
         // multiplying by the reciprocal can round to exactly 1 even if the
         // numerator is slightly larger than the denominator.
@@ -123,7 +119,7 @@ Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 curre
 }  // namespace
 
 Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,
-                    const Vector3* target, Boundary* cache, float range, float max_speed) {
+                    Boundary* cache, float range, float max_speed) {
     const float speed = unity_math::length(desired);
     if (quality < 1 || quality > 4 || !(speed > 0) || !std::isfinite(speed)) return desired;
     Boundary boundary;
@@ -132,10 +128,8 @@ Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality
     const auto& q = surface->rotation;
     const Quaternion inverse{-q.x, -q.y, -q.z, q.w};
     const Vector3 heading = rotate(inverse, desired);
-    if (!surface->carved) separate_walls(boundary);
-    Vector3 corner = target ? rotate(inverse, sub(*target, point)) : Vector3{};
-    corner.y = 0;
-    const float time = wall_time(boundary, heading, target && surface->carved ? &corner : nullptr);
+    separate_walls(boundary);
+    const float time = wall_time(boundary, heading);
     if (time >= 1) return desired;
     current.y = 0;
     if (!(max_speed > 0) || !std::isfinite(max_speed)) max_speed = speed;

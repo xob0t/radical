@@ -20,6 +20,14 @@ namespace RadicalConformance
                 RampSetup.Floor(new Vector3(x, 8 * grade, -5), 2.2f, 2, 0);
                 RampSetup.Floor(new Vector3(x + WallOnsetProbe.Turn(i) * 4.45f, 0, 5.5f), 11.1f, 3, 0);
             }
+            var box = new GameObject("CarveBox");
+            box.transform.position = Vector3.up * 20;
+            var obstacle = box.AddComponent<UnityEngine.AI.NavMeshObstacle>();
+            obstacle.shape = UnityEngine.AI.NavMeshObstacleShape.Box;
+            obstacle.size = new Vector3(0.5f, 2, 0.5f);
+            obstacle.carving = true;
+            obstacle.carveOnlyStationary = true;
+            obstacle.carvingTimeToStationary = 0;
             string path = ConformanceBuild.Gen + "/WallOnset.unity";
             EditorSceneManager.SaveScene(scene, path);
             UnityEditor.AI.NavMeshBuilder.BuildNavMesh();

@@ -1,0 +1,20 @@
+BEGIN wall-onset carved
+lane grade=0 variant=0 deflection=25 onset=54
+lane grade=0 variant=1 deflection=24 onset=54
+lane grade=0 variant=2 deflection=25 onset=54
+lane grade=0 variant=3 deflection=44 onset=81
+lane grade=0 variant=4 deflection=24 onset=54
+lane grade=0 variant=5 deflection=0 onset=0
+lane grade=12 variant=0 deflection=29 onset=57
+lane grade=12 variant=1 deflection=26 onset=57
+lane grade=12 variant=2 deflection=26 onset=57
+lane grade=12 variant=3 deflection=46 onset=85
+lane grade=12 variant=4 deflection=27 onset=56
+lane grade=12 variant=5 deflection=0 onset=0
+lane grade=24 variant=0 deflection=32 onset=64
+lane grade=24 variant=1 deflection=32 onset=64
+lane grade=24 variant=2 deflection=32 onset=64
+lane grade=24 variant=3 deflection=53 onset=92
+lane grade=24 variant=4 deflection=32 onset=65
+lane grade=24 variant=5 deflection=0 onset=0
+END

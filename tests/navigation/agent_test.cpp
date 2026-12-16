@@ -335,9 +335,8 @@ void wall_samples() {
     // Replay individual Unity 2020 ramp decisions with the preceding plan.
     // Use the measured XZ velocities so projection and acceleration errors
     // cannot mask a different ray intersection or velocity sample.
-    const Vector3 corner{-0.5f, 0, 0};
     auto sample = [&](Vector3 p, Vector3 current, Vector3 heading, Vector3 expected) {
-        const auto v = avoid_walls(p, current, heading, 4, -1, 0, &corner, nullptr, 0, 5);
+        const auto v = avoid_walls(p, current, heading, 4, -1, 0, nullptr, 0, 5);
         expect_near(v.x, expected.x, 1e-5, "grazing approach lateral velocity");
         expect_near(v.z, expected.z, 1e-5, "grazing approach forward velocity");
     };
@@ -353,6 +352,13 @@ void wall_samples() {
            {-1.6553277f, 0, 4.7180386f}, {-1.2652946f, 0, 2.4392996f});
     sample({-0.48271504f, 0, -0.05651776f}, {-0.4910869f, 0, 2.580912f},
            {-1.4090873f, 0, 4.6073847f}, {-0.8320656f, 0, 2.5462406f});
+    // A cut behind the approach leaves the grazing contact and the near-wall
+    // clearance at the other end of this polygon unchanged.
+    set_carve_boxes({{{0, 0, -8}, {0.25f, 1, 0.25f}, {0, 0, 0, 1}}});
+    sample({-0.238691643f, 0, -4.899538f}, flat, {-0.2662879f, 0, 4.992904f}, {-0.15263231f, 0, 4.898581f});
+    sample({-0.489267319f, 0, -0.03059044f}, {-0.7474834f, 0, 2.548519f},
+           {-1.6553277f, 0, 4.7180386f}, {-1.2652946f, 0, 2.4392996f});
+    set_carve_boxes({});
     deactivate(1);
 }
 
@@ -396,15 +402,9 @@ void wall_avoidance() {
             const Vector3 from{1.46f, 1, 4 + offset * side};
             Vector3 heading{2.64f, 0, -side * offset};
             heading = unity_math::scale(unity_math::normalized(heading), 5);
-            const auto v = avoid_walls(from, heading, heading, 4, -1, 0);
+            Boundary cache;
+            const auto v = avoid_walls(from, heading, heading, 4, -1, 0, &cache, 5.5f);
             check(unity_math::dot(v, heading) > 24.75f, "glancing turn keeps speed across carved seams");
-            // The collinear path also touches the near end of the box.
-            // On diagonal paths the far corner is the only contact.
-            if (offset == 0) continue;
-            const Vector3 corner{4.1f, 1, 4};
-            const auto tangent = avoid_walls(from, heading, heading, 4, -1, 0, &corner);
-            expect_near(tangent.x, heading.x, 1e-5, "contact at the steering endpoint leaves heading clear");
-            expect_near(tangent.z, heading.z, 1e-5, "no lateral step at a grazing endpoint");
         }
     }
     set_carve_boxes({});

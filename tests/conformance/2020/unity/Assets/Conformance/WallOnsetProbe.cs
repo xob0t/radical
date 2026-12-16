@@ -42,9 +42,22 @@ namespace RadicalConformance
                 SceneManager.LoadScene("WallOnset", LoadSceneMode.Additive);
                 return;
             }
+            bool carved = Conf.Case == "carved";
+            int start = carved ? 10 : 1;
+            if (carved && Frame <= start)
+            {
+                // Cut the floor behind the first walker. Verify the hole before
+                // comparing the bends elsewhere on the same NavMeshData.
+                var point = new Vector3(X(0), 0, -4.5f);
+                if (Frame == 1) GameObject.Find("CarveBox").transform.position = point + Vector3.up;
+                if (Frame < start) return;
+                NavMeshHit hit;
+                if (NavMesh.SamplePosition(point, out hit, 0.25f, NavMesh.AllAreas))
+                    Conf.Line("ERROR floor still walkable under box");
+            }
             for (int i = 0; i < Lanes; i++)
             {
-                if (Frame == 1) { StartLane(i); continue; }
+                if (Frame == start) { StartLane(i); continue; }
                 var a = agents[i];
                 if (a.pathPending || !a.hasPath) continue;
                 if (first[i] == 0) first[i] = Frame;
