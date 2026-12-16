@@ -1,0 +1,20 @@
+BEGIN navmesh-pause default
+1 added on=1 transform=p:0,p:833 next=p:0,p:833 after=p:833
+warp=1
+1 advancing=0
+1 placed on=1 transform=p:-30000,p:5000 next=p:-30000,p:833 after=p:5000
+1 moved on=1 transform=p:2500,p:6250 next=p:2500,p:833 after=p:6250
+1 warped on=1 transform=p:30000,p:7500 next=p:30000,p:833 after=p:7500
+2 advancing=0
+2 placed on=1 transform=p:-30000,p:5000 next=p:-30000,p:833 after=p:5000
+2 moved on=1 transform=p:2500,p:6250 next=p:2500,p:833 after=p:6250
+2 warped on=1 transform=p:30000,p:7500 next=p:30000,p:833 after=p:7500
+3 advancing=0
+3 placed on=1 transform=p:-30000,p:5000 next=p:-30000,p:833 after=p:5000
+3 moved on=1 transform=p:2500,p:6250 next=p:2500,p:833 after=p:6250
+3 warped on=1 transform=p:30000,p:7500 next=p:30000,p:833 after=p:7500
+4 advancing=1
+4 placed on=1 transform=p:-30000,p:833 next=p:-30000,p:833 after=p:833
+4 moved on=1 transform=p:2500,p:833 next=p:2500,p:833 after=p:833
+4 warped on=1 transform=p:30000,p:833 next=p:30000,p:833 after=p:833
+END

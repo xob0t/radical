@@ -61,7 +61,8 @@ Component* clone_agent(const Component* source) {
 
 const bool g_registered = [] {
     assets::register_factory(ClassID::NavMeshAgent, load_agent);
-    player::register_component_maker("UnityEngine.AI.NavMeshAgent", make_agent, clone_agent);
+    player::register_component_maker("UnityEngine.AI.NavMeshAgent", make_agent, clone_agent,
+                                     [](Component* c) { static_cast<Agent*>(c)->place_added(); });
     return true;
 }();
 
