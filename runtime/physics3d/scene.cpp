@@ -88,8 +88,7 @@ PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterOb
     // Controller proxies have no body ID and take part in simulation only.
     if (a.word3 && b.word3)
         pair |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
-                PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS |
-                PxPairFlag::ePRE_SOLVER_VELOCITY;
+                PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS;
     // Unity's ContinuousDynamic sweeps even against a discrete Rigidbody. Continuous
     // also sweeps against speculative bodies, including kinematic ones, and statics.
     auto sweeps = [](unsigned mode, unsigned other, PxFilterObjectAttributes attr) {
@@ -176,15 +175,14 @@ struct ContactListener final : PxSimulationEventCallback {
         if (header.flags & (PxContactPairHeaderFlag::eREMOVED_ACTOR_0 | PxContactPairHeaderFlag::eREMOVED_ACTOR_1))
             return;
         const auto a = body_id(*header.actors[0]), b = body_id(*header.actors[1]);
-        PxVec3 relative(0);
-        // One set of pre-solver velocities per actor pair (one CCD pass).
-        if (header.extraDataStreamSize) {
-            PxContactPairExtraDataIterator data(header.extraDataStream, header.extraDataStreamSize);
-            if (data.nextItemSet() && data.preSolverVelocity) {
-                const auto* v = data.preSolverVelocity->linearVelocity;
-                relative = v[1] - v[0];
-            }
-        }
+        // onContact runs before fetchResults swaps the public body state. Unity
+        // reports these step-entry velocities, excluding pending forces and
+        // kinematic targets. PhysX 4.1's pre-solver stream can be zero for CCD.
+        auto velocity = [](const PxRigidActor* actor) {
+            const auto* body = actor->is<PxRigidDynamic>();
+            return body ? body->getLinearVelocity() : PxVec3(0);
+        };
+        const auto relative = velocity(header.actors[1]) - velocity(header.actors[0]);
         for (PxU32 i = 0; i < count; ++i) {
             const auto& pair = pairs[i];
             if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) continue;

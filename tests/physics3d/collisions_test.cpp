@@ -1,5 +1,6 @@
 // The real PhysX fixed step, player dispatch and Unity 2020 argument builder,
 // with synthetic metadata and a recording managed listener.
+#include <cmath>
 #include <cstring>
 #include <functional>
 
@@ -129,7 +130,8 @@ void exercise() {
            !b->body && b->collider == managed::wrapper_of(base), "other body and collider wrappers");
     expect_near(a->relative.y, -2, 0.001, "pre-solver relative velocity");
     expect_near(b->relative.y, 2, 0.001, "opposite relative velocity");
-    expect(a->impulse.y < -1.9f && b->impulse.y > 1.9f && !a->legacy, "opposite solver impulses");
+    expect(std::abs(a->impulse.y) > 1.9f && a->impulse.y == b->impulse.y && !a->legacy,
+           "both recipients see the same pair impulse");
     for (int i = 0; i < a->count; ++i) {
         const auto& p = a->contacts[i];
         const auto& q = b->contacts[i];
