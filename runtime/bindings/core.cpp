@@ -1949,11 +1949,15 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate_Injected(System.IntPtr,Syste
     return evaluate_animation_curve(self, time);
 }
 
-RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
-              (Il2CppObject* self, float time)) {
+static intptr_t direct_curve_handle(Il2CppObject* self) {
     intptr_t ptr = 0;
     managed::instance_field(self, "m_Ptr", &ptr);
-    return evaluate_animation_curve(ptr, time);
+    return ptr;
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::Evaluate(System.Single)", float, anim_curve_evaluate_direct,
+              (Il2CppObject* self, float time)) {
+    return anim_curve_evaluate(direct_curve_handle(self), time);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_length_Injected(System.IntPtr)", int32_t, anim_curve_get_length,
@@ -1972,6 +1976,16 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.IntPtr,System.
     if (!c) return;
     std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) *ret = c->keys[size_t(index)];
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::get_length()", int32_t, anim_curve_get_length_direct,
+              (Il2CppObject* self)) {
+    return anim_curve_get_length(direct_curve_handle(self));
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::GetKey_Injected(System.Int32,UnityEngine.Keyframe&)", void,
+              anim_curve_get_key_direct, (Il2CppObject* self, int32_t index, NativeKeyframe* ret)) {
+    anim_curve_get_key(direct_curve_handle(self), index, ret);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::AddKey_Injected(System.IntPtr,System.Single,System.Single)", int32_t,
@@ -2022,6 +2036,23 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::RemoveKey_Injected(System.IntPtr,Syst
     if (!c) return;
     std::lock_guard<NativeAnimationCurve::Mutex> lock(c->mutex);
     if (index >= 0 && size_t(index) < c->keys.size()) c->keys.erase(c->keys.begin() + index);
+}
+
+RADICAL_ICALL("UnityEngine.AnimationCurve::GetKeys()", Il2CppArray*, anim_curve_get_keys_direct,
+              (Il2CppObject* self)) {
+    // Unity 2020 returns a managed copy. Snapshot before allocating so a GC
+    // or finalizer never runs under the curve lock.
+    std::vector<NativeKeyframe> keys;
+    if (auto curve = acquire_animation_curve(direct_curve_handle(self))) {
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(curve->mutex);
+        keys = curve->keys;
+    }
+    auto* element = managed::find_class("UnityEngine", "Keyframe");
+    if (!element) return nullptr;
+    auto* result = il2cpp::il2cpp_array_new(element, keys.size());
+    if (result && !keys.empty())
+        std::memcpy(managed::array_data(result), keys.data(), keys.size() * sizeof(NativeKeyframe));
+    return result;
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::get_keys_Injected(System.IntPtr,UnityEngine.Bindings.BlittableArrayWrapper&)",
