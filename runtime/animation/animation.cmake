@@ -4,6 +4,8 @@
 
 target_sources(radical_runtime PRIVATE
   runtime/animation/load.cpp
+  runtime/animation/legacy.cpp
+  runtime/bindings/legacy_animation.cpp
   runtime/animation/animator.cpp
   runtime/animation/animator_binding.cpp
   runtime/animation/animator_state_machine.cpp

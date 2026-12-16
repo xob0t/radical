@@ -172,6 +172,7 @@ struct TimelineSample {
     bool remove_start = false;
     Vector3 offset_pos{0, 0, 0};
     Quaternion offset_rot{0, 0, 0, 1};
+    bool additive = false;  // Legacy Animation: relative to the first sample.
 };
 // What a PlayableDirector's AnimationTracks give the Animator they are bound to this frame: each track's clips, then
 // its override tracks', track after track; each layer goes over the ones before it where it animates something.

@@ -883,7 +883,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
 }
 
 // Finds (or makes) the slot a binding drives, -1 when it binds to nothing.
-int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
+int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation) {
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     if (!root) return -1;

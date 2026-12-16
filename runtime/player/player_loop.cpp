@@ -152,6 +152,7 @@ const AnchorName kAnchors[] = {
     {"Update", "DirectorUpdate"},
     {"PreLateUpdate", "AIUpdatePostScript"},
     {"PreLateUpdate", "DirectorUpdateAnimationBegin"},
+    {"PreLateUpdate", "LegacyAnimationUpdate"},
     {"PreLateUpdate", "ParticleSystemBeginUpdateAll"},
     {"PreLateUpdate", "ScriptRunBehaviourLateUpdate"},
     {"PostLateUpdate", "ScriptRunDelayedDynamicFrameRate"},

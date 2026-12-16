@@ -37,6 +37,7 @@ enum class Native {
     DirectorUpdate,                        // Update: PlayableDirectors
     AIUpdatePostScript,                    // PreLateUpdate: script-driven Transform changes
     DirectorUpdateAnimationBegin,          // PreLateUpdate: Animators
+    LegacyAnimationUpdate,                 // PreLateUpdate: legacy Animation components
     ParticleSystemBeginUpdateAll,          // PreLateUpdate: particle systems
     ScriptRunBehaviourLateUpdate,          // PreLateUpdate: LateUpdate messages
     ScriptRunDelayedDynamicFrameRateLate,  // PostLateUpdate: the frame's last delayed calls (Start of what was turned on

@@ -290,6 +290,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 90: return {"UnityEngine", "Avatar"};
         case 91: return {"UnityEngine", "RuntimeAnimatorController"};
         case 95: return {"UnityEngine", "Animator"};
+        case 111: return {"UnityEngine", "Animation"};
         case 96: return {"UnityEngine", "TrailRenderer"};
         case 104: return {"UnityEngine", "RenderSettings"};
         case 108: return {"UnityEngine", "Light"};

@@ -926,6 +926,7 @@ RADICAL_ICALL("UnityEngine.AnimationClip::get_humanMotion_Injected(System.IntPtr
 RADICAL_ICALL("UnityEngine.AnimationClip::get_wrapMode_Injected(System.IntPtr)", int32_t, animation_clip_get_wrap_mode,
               (intptr_t self)) {
     AnimationClip* c = clip(self);
+    if (c && c->legacy) return c->wrap_mode;
     return c && c->loop_time ? 2 : 0;  // WrapMode.Loop / Default
 }
 

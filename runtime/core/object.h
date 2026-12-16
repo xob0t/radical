@@ -905,6 +905,7 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::Camera:
         case ClassID::AudioListener:
         case ClassID::AudioSource:
+        case ClassID::Animation:
         case ClassID::Animator:
         case ClassID::MonoBehaviour:
         case ClassID::PlayableDirector:

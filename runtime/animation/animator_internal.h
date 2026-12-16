@@ -491,7 +491,12 @@ struct TimelineRuntime {
 
 // ---- shared by the Animator's translation units ----------------------------------------------------------------
 
+void apply_layered_pose(Component* owner, const std::shared_ptr<TimelineRuntime>& pose);
+
 // animator.cpp
+void collect_events(const Component* a, const Contribution& c, std::vector<PendingEvent>& out);
+void dispatch_events(const std::vector<PendingEvent>& events, int32_t legacy_id = 0);
+void add_relative_rotation(float* out, const float* base, const float* value, const float* ref, float weight);
 Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
@@ -510,7 +515,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
 void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain);
 int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
                           uint32_t owner_anim_creation);
-int32_t bind_one(Animator* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
+int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);

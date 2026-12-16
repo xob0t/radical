@@ -20,6 +20,7 @@
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "animation/animation.h"
+#include "animation/legacy.h"
 #include "animation/data.h"
 #include "animation/timeline.h"
 #include "assets/assets.h"
@@ -3168,6 +3169,18 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     dst_c = db;
                     break;
                 }
+                case ClassID::Animation: {
+                    auto* src = static_cast<Animation*>(src_c);
+                    auto* dst = new Animation();
+                    dst->enabled = src->enabled;
+                    dst->wrap_mode = src->wrap_mode;
+                    dst->default_clip_id = src->default_clip_id;
+                    dst->play_automatically = src->play_automatically;
+                    // Share assets. Bind paths against the cloned hierarchy with fresh clocks and wrappers.
+                    for (const auto& s : src->states) dst->add_clip(s->clip());
+                    dst_c = dst;
+                    break;
+                }
                 case ClassID::Animator: {
                     auto* sa = static_cast<Animator*>(src_c);
                     auto* da = new Animator();
@@ -3653,6 +3666,12 @@ void for_each_native_ref(Object* o, F&& f) {
                     for (const auto& se : cfg.sub_emitters.raw()->emitters) by_id(se.system_id);
                 }
             }
+            break;
+        }
+        case ClassID::Animation: {
+            auto* a = static_cast<Animation*>(o);
+            by_id(a->default_clip_id);
+            for (const auto& s : a->states) by_id(s->clip_id);
             break;
         }
         case ClassID::Animator: {
@@ -4251,6 +4270,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::CapsuleCollider2D:
             return mask | kRefPhysMat2D;
         case ClassID::Tilemap:
+        case ClassID::Animation:
         case ClassID::Animator:
         case ClassID::AnimationClip:
         case ClassID::PlayableDirector:
@@ -4682,6 +4702,8 @@ int run(const Options& options) {
 #endif
             player_loop::run_to(player_loop::Native::DirectorUpdateAnimationBegin);
             update_animators();
+            player_loop::run_to(player_loop::Native::LegacyAnimationUpdate);
+            anim::update_legacy(state.delta_time);
             render::flush_animated_rect_transforms();
             player_loop::run_to(player_loop::Native::ParticleSystemBeginUpdateAll);
             icalls::set_phase(where + " ParticleSystem");
