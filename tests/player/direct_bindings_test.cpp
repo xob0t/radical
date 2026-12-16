@@ -191,6 +191,7 @@ void child_lookup() {
         "UnityEngine.GameObject::GetComponentInChildren(System.Type,System.Boolean)");
     auto main_camera = test_icall<Il2CppObject* (*)()>("UnityEngine.Camera::get_main()");
     auto main_handle = test_icall<intptr_t (*)()>("UnityEngine.Camera::get_main_Injected()");
+    auto current = test_icall<Il2CppObject* (*)()>("UnityEngine.Camera::get_current()");
     if (g_failures) return;
 
     auto* root = player::create_game_object("Rig");
@@ -236,6 +237,7 @@ void child_lookup() {
     expect(main_camera() == left, "first enabled tagged camera in creation order");
     a->enabled = false;
     expect(main_camera() == right, "skip disabled camera");
+    expect(!current(), "current camera is null outside rendering even when a main camera exists");
 }
 
 void parent_lookup() {

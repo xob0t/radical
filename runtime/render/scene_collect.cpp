@@ -35,7 +35,9 @@ namespace {
 // when a game has visibility messages.
 inline void note_culled_in(Renderer* r) {
     const detail::VisibilityState& v = detail::g_visibility;
-    if (!v.stamp || r->seen_frame == v.frame) return;
+    if (!v.stamp) return;
+    if (v.will_render) [[unlikely]] detail::visibility_will_render(r);
+    if (r->seen_frame == v.frame) return;
     r->seen_frame = v.frame;
     if (v.track && r->visible_slot < 0) [[unlikely]] detail::visibility_entered(r);
 }
@@ -974,8 +976,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     cull.sort_into(*perm_ptr, list);
     sc_cull.reset();
 
-    // The cull is over: OnBecameVisible for what it took in, then the caller's pre-draw work (OnPreRender, ...), as
-    // Unity orders them. Scripts that ran may have turned off or destroyed renderers on the list: not drawn then.
+    // OnBecameVisible and OnWillRenderObject precede OnPreRender and material binding. Any of them
+    // can disable or destroy an object on the list.
     {
         const uint64_t off_before = visibility_off_events();
         visibility_after_cull();
@@ -987,7 +989,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                                       [](const Drawable& d) {
                                           if (d.kind == Drawable::CanvasC) return d.obj->is_destroyed();
                                           auto* r = static_cast<const Renderer*>(d.obj);
-                                          return r->is_destroyed() || r->destroying || !r->enabled || !r->game_object ||
+                                          return r->is_destroyed() || r->destroying || !r->enabled || r->force_rendering_off ||
+                                                 !r->game_object ||
                                                  r->game_object->is_destroyed() ||
                                                  !r->game_object->active_in_hierarchy();
                                       }),

@@ -7,4 +7,5 @@ disabled, a mask cleared, a RenderTexture camera. `coroutine`: the messages retu
 tints its renderer and disables another that entered in the same cull. `render`: a disabled camera drawn with
 `Camera.Render` from Update. `reenable`: a renderer disabled and enabled between two cameras. `animation`: an
 AnimationClip's `m_Enabled`. `reader`: `isVisible` with no handler anywhere. `willrender`: `OnWillRenderObject` per
-camera
+camera. `willrender-mutate` covers a disabled watcher, a masked renderer, tinting before a draw, self-disable
+and destruction from the callback.

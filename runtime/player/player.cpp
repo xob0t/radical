@@ -105,6 +105,7 @@ struct Messages {
     const MethodInfo* on_application_focus = nullptr;
     const MethodInfo* on_application_pause = nullptr;
     const MethodInfo* on_application_quit = nullptr;
+    const MethodInfo* on_will_render_object = nullptr;
     const MethodInfo* on_became_visible = nullptr;
     const MethodInfo* on_became_invisible = nullptr;
     std::string full_name;
@@ -189,13 +190,14 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_application_focus = find_message(klass, "OnApplicationFocus", 1);
     m.on_application_pause = find_message(klass, "OnApplicationPause", 1);
     m.on_application_quit = find_message(klass, "OnApplicationQuit", 0);
+    m.on_will_render_object = find_message(klass, "OnWillRenderObject", 0);
     m.on_became_visible = find_message(klass, "OnBecameVisible", 0);
     m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
-    // The renderers' visible set and its messages are kept only for games that have them (render/visibility.h).
-    if (m.on_became_visible || m.on_became_invisible) {
-        // Before any render can need it: a script's Camera.Render may be the first.
+    // A script's Camera.Render can be the first cull. Enable only the lists its messages need.
+    if (m.on_became_visible || m.on_became_invisible || m.on_will_render_object) {
         render::set_visibility_message_hook(send_visibility_message);
-        render::visibility_track_became_messages();
+        if (m.on_became_visible || m.on_became_invisible) render::visibility_track_became_messages();
+        if (m.on_will_render_object) render::visibility_track_will_render();
     }
     if (m.default_ctor) m.ctor_slot = report::message_slot(m.full_name + "..ctor");
     if (m.awake) m.awake_slot = report::message_slot(m.full_name + ".Awake");
@@ -226,6 +228,7 @@ const Messages& messages_of(Il2CppClass* klass) {
         {"OnPostRender", m.on_post_render},
         {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus},
         {"OnApplicationPause", m.on_application_pause}, {"OnApplicationQuit", m.on_application_quit},
+        {"OnWillRenderObject", m.on_will_render_object},
         {"OnBecameVisible", m.on_became_visible}, {"OnBecameInvisible", m.on_became_invisible}};
     for (auto& p : all)
         if (p.second) found += std::string(found.empty() ? "" : " ") + p.first;
@@ -1083,12 +1086,13 @@ void init_camera_callbacks() {
     }
 }
 
-// OnBecameVisible / OnBecameInvisible (render/visibility.h) to every script on `go`, enabled or not, as Unity sends
-// them; one returning IEnumerator runs as a coroutine.
+// Only the per-camera callback requires enabled scripts. Snapshot recipients before any can mutate the object.
 void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
+    const bool will_render = which == render::VisibilityMessage::WillRenderObject;
     const bool visible = which == render::VisibilityMessage::BecameVisible;
-    const MethodInfo* Messages::*member = visible ? &Messages::on_became_visible : &Messages::on_became_invisible;
-    const char* name = visible ? "OnBecameVisible" : "OnBecameInvisible";
+    const MethodInfo* Messages::*member = will_render ? &Messages::on_will_render_object
+                                         : visible ? &Messages::on_became_visible : &Messages::on_became_invisible;
+    const char* name = will_render ? "OnWillRenderObject" : visible ? "OnBecameVisible" : "OnBecameInvisible";
     if (!go || go->is_destroyed()) return;
     int32_t ids[16];
     std::vector<int32_t> more;
@@ -1105,7 +1109,7 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
     const std::string saved = icalls::current_phase();
     auto deliver = [&](int32_t id) {
         MonoBehaviour* mb = live_mono_behaviour(id);
-        if (!mb || mb->destroyed) return;
+        if (!mb || mb->destroyed || (will_render && !active_and_enabled(mb))) return;
         const MethodInfo* m = messages_of(mb->managed_class).*member;
         if (!m) return;
         icalls::set_phase(managed::class_full_name(mb->managed_class.load()) + "." + name);

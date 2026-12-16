@@ -478,6 +478,10 @@ RADICAL_ICALL("UnityEngine.Camera::get_pixelRect_Injected(System.IntPtr,UnityEng
     *ret = c ? render::camera_pixel_rect(c) : Rect{0, 0, 0, 0};
 }
 
+RADICAL_ICALL("UnityEngine.Camera::get_current()", Il2CppObject*, camera_get_current_direct, ()) {
+    return managed::wrapper_of(render::current_camera());
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_currentInternal_Injected()", intptr_t, camera_get_current, ()) {
     return managed::return_object(render::current_camera());
 }

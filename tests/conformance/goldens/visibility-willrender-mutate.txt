@@ -1,0 +1,47 @@
+BEGIN visibility willrender-mutate
+A f=-1 Tint=0 Masked=0
+S f=-1 Tint=0 Masked=0
+U f=0 Tint=0 Masked=0
+L f=0 Tint=0 Masked=0
+M f=0 R:C1 Tint OnBecameVisible
+W f=0 R:C1 Tint camera=C1 isVisible=1
+U f=1 Tint=1 Masked=0
+L f=1 Tint=1 Masked=0
+U f=2 Tint=1 Masked=0
+L f=2 Tint=1 Masked=0
+U f=3 Tint=1 Masked=0
+L f=3 Tint=1 Masked=0
+W f=3 R:C1 Tint camera=C1 isVisible=1
+PIX f=3 red
+U f=4 Tint=1 Masked=0
+L f=4 Tint=1 Masked=0
+W f=4 R:C1 Tint camera=C1 isVisible=1
+PIX f=4 red
+U f=5 Tint=1 Masked=0
+L f=5 Tint=1 Masked=0
+W f=5 R:C1 Tint camera=C1 isVisible=1
+M f=5 R:C1 Tint OnBecameInvisible
+U f=6 Tint=0 Masked=0
+L f=6 Tint=0 Masked=0
+U f=7 Tint=0 Masked=0
+L f=7 Tint=0 Masked=0
+M f=7 R:C1 Tint OnBecameVisible
+W f=7 R:C1 Tint camera=C1 isVisible=1
+U f=8 Tint=1 Masked=0
+L f=8 Tint=1 Masked=0
+W f=8 R:C1 Tint camera=C1 isVisible=1
+U f=9 Tint=1 Masked=0
+L f=9 Tint=1 Masked=0
+W f=9 R:C1 Tint camera=C1 isVisible=1
+M f=9 F Tint OnBecameInvisible
+U f=10 gone=- Masked=0
+L f=10 gone=- Masked=0
+U f=11 gone=- Masked=0
+L f=11 gone=- Masked=0
+U f=12 gone=- Masked=0
+L f=12 gone=- Masked=0
+U f=13 gone=- Masked=0
+L f=13 gone=- Masked=0
+U f=14 gone=- Masked=0
+L f=14 gone=- Masked=0
+END
