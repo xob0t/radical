@@ -188,9 +188,10 @@ const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::O
 struct PrepassLight {
     Vector4 source;  // direction to light (w = 0) or position (w = inverse range squared)
     Vector4 color;   // RGB irradiance, W shadow strength for this receiver
+    Vector4 cone;    // spot axis and cotangent of the half angle, zero for other lights
 };
-const Light* prepass_shadow_light(uint32_t camera_mask, Matrix4& world_to_light);
-const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* shadow);
+const Light* prepass_shadow_light(uint32_t camera_mask, Light::Type type, Matrix4& world_to_light);
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* sun, const Light* spot);
 #endif
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();

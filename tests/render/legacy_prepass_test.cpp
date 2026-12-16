@@ -232,6 +232,58 @@ int main() {
     queue(0, 2);
     render_camera_scene(&camera);
     pixel(32, 32, 51, 51, 64, "point attenuation at reconstructed depth four");
+    // Unity 2020.3.49f1, 60-degree camera, 64-square HDR target, quad at Z=2.
+    // Compare the two light-buffer channels before material tint or albedo.
+    light.type = Light::Spot;
+    light.spot_angle = 40;
+    light.inner_spot_angle = 5;
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 128, 128, 64, "spot centre matches point falloff");
+    pixel(48, 32, 62, 17, 64, "spot cone attenuates diffuse and specular");
+    pixel(50, 32, 14, 3, 64, "spot penumbra near rim");
+    pixel(52, 32, 0, 0, 64, "outside spot cone");
+    light.spot_angle = 60;
+    camera.allow_hdr = false;
+    queue();
+    render_camera_scene(&camera);
+    pixel(58, 32, 50, 2, 64, "spot angle controls projected falloff in LDR");
+    camera.allow_hdr = true;
+    light.spot_angle = 150;
+    light.range = 4;
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 35, 35, 64, "wide spot uses squared world distance");
+    pixel(32, 56, 0, 0, 64, "spot respects authored back-facing normal");
+    light.range = 1.99f;
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 0, 0, 64, "spot range cutoff");
+    light.range = 10;
+    transform.set_local_rotation({0, 1, 0, 0});
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 0, 0, 64, "behind spot apex");
+    transform.set_local_rotation({0, 0, 0, 1});
+    queue(1);
+    render_camera_scene(&camera);
+    pixel(32, 32, 0, 0, 64, "spot excludes masked layer");
+    {
+        Texture2D cookie;
+        auto& scene = active_render_settings();
+        scene.spot_cookie_id = scene.default_spot_cookie_id = cookie.instance_id;
+        scene.changed();
+        queue();
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 128, 64, "built-in spot cookie uses the measured cone");
+        scene.default_spot_cookie_id = 0;
+        scene.changed();
+        queue();
+        render_camera_scene(&camera);
+        pixel(32, 32, 0, 0, 64, "custom cookie cannot leak unmasked spot light");
+        scene.spot_cookie_id = 0;
+        scene.changed();
+    }
     light.type = Light::Directional;
     light.intensity = 0.5f;
     int w, h;
@@ -374,6 +426,56 @@ int main() {
         blocker.m[14] = 1;
         shadow_scene();
         pixel(32, 32, 128, 127, 64, "blocker behind receiver does not shadow");
+        light.type = Light::Spot;
+        light.spot_angle = 90;
+        light.intensity = 1;
+        blocker.m[14] = -1;
+        gfx::inject_texture_failures(1);
+        shadow_scene();
+        pixel(32, 32, 128, 128, 64, "spot shadow allocation failure preserves illumination");
+        shadow_scene();
+        pixel(32, 32, 0, 0, 64, "spot shadow blocks both channels");
+        // The blocker at Z=1 has half-width .24. Its shadow reaches X=.48 at Z=2.
+        pixel(43, 32, 0, 0, 64, "perspective shadow expands beyond the caster");
+        pixel(48, 32, 118, 32, 64, "spot receiver outside projected blocker");
+        shadow_scene(false);
+        pixel(32, 32, 128, 128, 64, "spot receiver opts out");
+        shadow_scene(true, 1);
+        pixel(32, 32, 128, 128, 64, "spot ignores masked caster");
+        light.shadow_near_plane = 1.2f;
+        shadow_scene();
+        pixel(32, 32, 128, 128, 64, "spot near plane excludes blocker");
+        light.shadow_near_plane = 0.2f;
+        // Rotate a narrow spot from X=-2 toward the receiver. The blocker is
+        // halfway along that axis and entirely outside the camera frustum.
+        transform.set_local_position({-2, 0, 0});
+        transform.set_local_rotation({0, 0.38268343f, 0, 0.92387953f});
+        light.spot_angle = 30;
+        blocker.m[12] = -1;
+        shadow_scene();
+        pixel(32, 32, 0, 0, 64, "rotated spot sees off-camera caster");
+        shadow_scene(false);
+        pixel(32, 32, 60, 5, 64, "rotated spot illuminates the authored normal");
+        transform.set_local_position({});
+        transform.set_local_rotation({0, 0, 0, 1});
+        light.spot_angle = 90;
+        blocker.m[12] = 0;
+        {
+            Light fill;
+            fill.type = Light::Directional;
+            fill.intensity = 0.25f;
+            fill.shadows = 1;
+            sun.add_component(&fill);
+            shadow_scene();
+            pixel(32, 32, 0, 0, 64, "spot and directional shadows overlap");
+            pixel(43, 32, 64, 55, 64, "only the spot shadow reaches this receiver");
+            light.shadow_strength = 0.5f;
+            shadow_scene();
+            pixel(32, 32, 64, 64, 64, "spot strength leaves directional map intact");
+        }
+        light.shadow_strength = 1;
+        light.type = Light::Directional;
+        light.intensity = 0.5f;
     }
     {
         GameObject go, occluder;

@@ -316,6 +316,7 @@ struct LegacyShadow {
     float distance = 0;
 };
 extern LegacyShadow g_legacy_shadow;
+extern LegacyShadow g_legacy_spot_shadow;
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode);
 #endif

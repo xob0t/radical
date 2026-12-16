@@ -20,11 +20,14 @@ constexpr char kFragment[] = R"(
 Texture2D<float4> normals : register(t0);
 Texture2D<float> depths : register(t1);
 Texture2D<float> shadowMap : register(t2);
-struct Light { float4 source, color; };
+Texture2D<float> spotMap : register(t3);
+struct Light { float4 source, color, cone; };
 cbuffer Lighting : register(b0) {
     float4x4 clipToWorld;
     float4x4 worldToShadow;
+    float4x4 worldToSpot;
     float4 shadowBias;
+    float4 spotBias;
     float4 eye;
     float4 viewport;
     float4 luminance;
@@ -33,17 +36,21 @@ cbuffer Lighting : register(b0) {
 };
 // Reversed Z: a larger stored depth is closer to the light. Filter the comparison
 // results, since averaging blocker depths would invent surfaces between casters.
-float blocked(int2 texel, float z) {
-    return shadowMap.Load(int3(texel, 0)) > z ? 1.0 : 0.0;
+float blocked(Texture2D<float> map, int2 texel, float z) {
+    return map.Load(int3(texel, 0)) > z ? 1.0 : 0.0;
 }
-float shadowCoverage(float2 uv, float z) {
-    float2 texel = uv * shadowBias.z;
-    [branch] if (shadowBias.w == 0) return blocked(int2(texel), z);
+float shadowCoverage(Texture2D<float> map, float4 clip, float4 bias) {
+    if (clip.w <= 0 || clip.z < 0 || clip.z > clip.w) return 0;
+    float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+    if (any(uv < 0) || any(uv >= 1)) return 0;
+    float z = (clip.z + bias.x) / clip.w;
+    float2 texel = uv * bias.z;
+    [branch] if (bias.w == 0) return blocked(map, int2(texel), z);
     texel -= 0.5;
     int2 p = int2(floor(texel));
     float2 f = frac(texel);
-    return lerp(lerp(blocked(p, z), blocked(p + int2(1, 0), z), f.x),
-                lerp(blocked(p + int2(0, 1), z), blocked(p + int2(1, 1), z), f.x), f.y);
+    return lerp(lerp(blocked(map, p, z), blocked(map, p + int2(1, 0), z), f.x),
+                lerp(blocked(map, p + int2(0, 1), z), blocked(map, p + int2(1, 1), z), f.x), f.y);
 }
 float4 main(float4 p : SV_Position) : SV_Target {
     // ComputeScreenPos in the final pass addresses the viewport bottom-up. Texture targets
@@ -65,26 +72,39 @@ float4 main(float4 p : SV_Position) : SV_Target {
         float shadowFade = saturate(10 - distance(eye.xyz, world) * eye.w);
         for (int i = 0; i < count; ++i) {
             float4 source = lights[i].source;
+            float4 cone = lights[i].cone;
             float3 l = source.xyz;
             float atten = 1;
+            float axial = 1;
             if (source.w > 0) {
                 if (!haveDepth) continue;
                 l -= world;
                 float d2 = dot(l, l) * source.w;
                 if (d2 >= 1) continue;
                 atten = saturate((1 - d2) / 0.36) / (1 + 25 * d2);
+                if (cone.w > 0) {
+                    axial = dot(-l, cone.xyz);
+                    if (axial <= 0) continue;
+                    float radius = length(l + axial * cone.xyz) * cone.w / axial;
+                    if (radius >= 1) continue;
+                    // Unity 2020's default projected spot cookie. A quintic
+                    // fit to the measured radial profile, independent of range.
+                    float t = saturate((1.025 - radius) / 0.4);
+                    atten *= t * t * t * (10 + t * (6 * t - 15));
+                }
                 l = normalize(l);
             }
             float nl = saturate(dot(n, l));
             float strength = lights[i].color.w * shadowFade;
             if (haveDepth && strength > 0 && nl > 0) {
                 // Offset grazing receivers along the world normal, in shadow texels.
-                float3 offset = n * (shadowBias.y * sqrt(saturate(1 - nl * nl)));
-                float3 s = mul(worldToShadow, float4(world + offset, 1)).xyz;
-                float2 uv = s.xy * float2(0.5, -0.5) + 0.5;
-                if (all(uv >= 0) && all(uv < 1) && s.z >= 0 && s.z <= 1) {
-                    atten *= 1 - strength * shadowCoverage(uv, s.z + shadowBias.x);
-                }
+                float normalBias = cone.w > 0 ? spotBias.y * axial : shadowBias.y;
+                float3 offset = n * (normalBias * sqrt(saturate(1 - nl * nl)));
+                float4 receiver = float4(world + offset, 1);
+                if (cone.w > 0)
+                    atten *= 1 - strength * shadowCoverage(spotMap, mul(worldToSpot, receiver), spotBias);
+                else
+                    atten *= 1 - strength * shadowCoverage(shadowMap, mul(worldToShadow, receiver), shadowBias);
             }
             float diffuse = nl * atten;
             float nh = saturate(dot(n, normalize(view + l)));
@@ -98,8 +118,8 @@ float4 main(float4 p : SV_Position) : SV_Target {
 )";
 
 struct Constants {
-    Matrix4 clip_to_world, world_to_shadow;
-    Vector4 shadow_bias;
+    Matrix4 clip_to_world, world_to_shadow, world_to_spot;
+    Vector4 shadow_bias, spot_bias;
     Vector4 eye, viewport, luminance;
     int count, hdr, flip, have_depth;
     PrepassLight lights[32];
@@ -201,7 +221,7 @@ void Prepass::resolve() {
 void Prepass::draw_screen() {
     dev->set_viewport({0, 0, viewport.width, viewport.height});
     const bool local = std::any_of(lights.begin(), lights.end(), [](const PrepassLight& l) { return l.source.w > 0; });
-    const bool shadows = g_legacy_shadow.map && std::any_of(lights.begin(), lights.end(), [](const PrepassLight& l) {
+    const bool shadows = std::any_of(lights.begin(), lights.end(), [](const PrepassLight& l) {
         return l.color.w > 0;
     });
     gfx::Texture* snapshot = local || shadows ? dev->snapshot_depth(depth) : nullptr;
@@ -214,9 +234,13 @@ void Prepass::draw_screen() {
         dev->set_texture(gfx::Stage::Fragment, 2, g_legacy_shadow.map);
         cb.world_to_shadow = g_legacy_shadow.world_to_clip;
         cb.shadow_bias = g_legacy_shadow.bias;
+        dev->set_texture(gfx::Stage::Fragment, 3, g_legacy_spot_shadow.map);
+        cb.world_to_spot = g_legacy_spot_shadow.world_to_clip;
+        cb.spot_bias = g_legacy_spot_shadow.bias;
     }
     const Matrix4& inv = cam->view_inverse();
-    cb.eye = {inv.m[12], inv.m[13], inv.m[14], shadows ? 10.0f / g_legacy_shadow.distance : 0.0f};
+    const float distance = std::max(g_legacy_shadow.distance, g_legacy_spot_shadow.distance);
+    cb.eye = {inv.m[12], inv.m[13], inv.m[14], shadows ? 10.0f / distance : 0.0f};
     cb.viewport = {float(viewport.x), float(viewport.y), float(viewport.width), float(viewport.height)};
     cb.luminance = assets::settings().active_color_space == 1 ? Vector4{0.2126f, 0.7152f, 0.0722f, 0}
                                                              : Vector4{0.22f, 0.707f, 0.071f, 0};
@@ -254,7 +278,10 @@ void Prepass::draw_screen() {
     }
     dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
     dev->set_texture(gfx::Stage::Fragment, 1, nullptr);
-    if (shadows) dev->set_texture(gfx::Stage::Fragment, 2, nullptr);
+    if (shadows) {
+        dev->set_texture(gfx::Stage::Fragment, 2, nullptr);
+        dev->set_texture(gfx::Stage::Fragment, 3, nullptr);
+    }
 }
 
 }  // namespace

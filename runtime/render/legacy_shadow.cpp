@@ -1,4 +1,4 @@
-// One orthographic directional shadow map for perspective legacy deferred cameras.
+// Independent directional and spot maps for perspective legacy deferred cameras.
 #ifndef __vita__
 #include "assets/settings.h"
 #include "render/renderer_internal.h"
@@ -13,7 +13,7 @@
 
 namespace radical::render::detail {
 
-LegacyShadow g_legacy_shadow;
+LegacyShadow g_legacy_shadow, g_legacy_spot_shadow;
 
 namespace {
 
@@ -28,21 +28,23 @@ float4 main(float3 position : POSITION) : SV_Position {
 struct Resources {
     gfx::Device* dev = nullptr;
     std::unique_ptr<gfx::Program> vs;
-    std::unique_ptr<gfx::Texture> map;
+    std::unique_ptr<gfx::Texture> directional_map, spot_map;
+    Matrix4 world_to_clip;
 
-    bool prepare(gfx::Device* device) {
+    gfx::Texture* prepare(gfx::Device* device, bool spot) {
         if (dev != device) {
             *this = {};
             dev = device;
             vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kCaster);
         }
-        if (!vs) return false;
+        if (!vs) return nullptr;
+        auto& map = spot ? spot_map : directional_map;
         if (!map) {
             gfx::TextureDesc desc{kSize, kSize, 1, gfx::Format::D32F, true};
             desc.no_reclaim = desc.sample_depth = true;
             map = dev->create_texture(desc);
         }
-        return bool(map);
+        return map.get();
     }
 };
 Resources resources;
@@ -85,17 +87,10 @@ struct RestoreTarget {
     }
 };
 
-}  // namespace
-
-void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
-    g_legacy_shadow = {};
-    if (cam->rendering_path != Camera::DeferredLighting || cam->orthographic) return;
-    const float distance = std::min(assets::settings().shadow_distance, cam->far_clip);
-    if (!(distance > 0)) return;
-    gfx::Device* dev = device();
-    if (!dev || !(g_target_rt ? g_target_rt->depth.get() : dev->backbuffer_depth())) return;
+void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, float distance,
+                Light::Type type, LegacyShadow& shadow) {
     Matrix4 view;
-    const Light* light = prepass_shadow_light(cam->culling_mask, view);
+    const Light* light = prepass_shadow_light(cam->culling_mask, type, view);
     if (!light) return;
 
     const Transform* camera = cam->game_object ? cam->game_object->transform() : nullptr;
@@ -121,30 +116,51 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
         if (q.cast_shadows) casters.push_back({nullptr, &q, c, e});
     }
     if (receivers.lo.x > receivers.hi.x) return;
-    float near_z = FLT_MAX;
-    for (const Caster& caster : casters)
-        if (receivers.overlaps(caster)) near_z = std::min(near_z, caster.center.z - caster.extents.z);
-    if (near_z == FLT_MAX || !resources.prepare(dev)) return;
-
-    // Snap the light-space centre to whole texels. Leave room for normal offset and the rounding.
-    const Vector3 lo = receivers.lo, hi = receivers.hi;
-    const float texel = std::max({hi.x - lo.x, hi.y - lo.y, 0.001f}) / (kSize - 4);
-    const float cx = std::round((lo.x + hi.x) * 0.5f / texel) * texel;
-    const float cy = std::round((lo.y + hi.y) * 0.5f / texel) * texel;
-    const float half = texel * (kSize / 2);
-    near_z = std::min(near_z, lo.z) - std::max(light->shadow_near_plane, texel);
-    const float far_z = hi.z + texel;
+    const bool spot = type == Light::Spot;
+    Matrix4 projection;
+    float texel, depth_bias;
+    if (spot) {
+        // Off-axis receivers can have blockers nearer the axis. Keep the whole
+        // cone up to the last receiver, including casters outside the camera.
+        const float near_z = std::max(0.001f, light->shadow_near_plane);
+        const float far_z = std::min(light->range, receivers.hi.z);
+        if (!(far_z > near_z) || receivers.lo.z > light->range) return;
+        projection = Matrix4::perspective(std::clamp(light->spot_angle, 1.0f, 179.0f), 1, near_z, light->range);
+        const float half = far_z / projection.m[0];
+        if (receivers.lo.x > half || receivers.hi.x < -half || receivers.lo.y > half || receivers.hi.y < -half) return;
+        receivers = {{-half, -half, near_z}, {half, half, far_z}};
+        // One texel in world units per unit of light-space Z. Perspective
+        // depth has derivative near*far / ((far-near)*Z^2).
+        texel = 2 / (kSize * projection.m[0]);
+        depth_bias = texel * near_z * light->range / (light->range - near_z);
+    } else {
+        float near_z = FLT_MAX;
+        for (const Caster& caster : casters)
+            if (receivers.overlaps(caster)) near_z = std::min(near_z, caster.center.z - caster.extents.z);
+        if (near_z == FLT_MAX) return;
+        // Snap the light-space centre to whole texels. Leave room for normal offset and the rounding.
+        const Vector3 lo = receivers.lo, hi = receivers.hi;
+        texel = std::max({hi.x - lo.x, hi.y - lo.y, 0.001f}) / (kSize - 4);
+        const float cx = std::round((lo.x + hi.x) * 0.5f / texel) * texel;
+        const float cy = std::round((lo.y + hi.y) * 0.5f / texel) * texel;
+        const float half = texel * (kSize / 2);
+        near_z = std::min(near_z, lo.z) - std::max(light->shadow_near_plane, texel);
+        const float far_z = hi.z + texel;
+        projection = Matrix4::ortho(cx - half, cx + half, cy - half, cy + half, near_z, far_z);
+        depth_bias = texel / (far_z - near_z);
+    }
+    shadow.map = resources.prepare(dev, spot);
+    if (!shadow.map) return;
     // Light-local +Z is forward. Flip to GL view space, then use the camera's D3D convention.
-    const Matrix4 projection = Matrix4::ortho(cx - half, cx + half, cy - half, cy + half, near_z, far_z);
-    g_legacy_shadow.world_to_clip = gpu_projection(projection, true) * Matrix4::scale(1, 1, -1) * view;
-    g_legacy_shadow.bias = {std::max(light->shadow_bias, 0.0f) * texel / (far_z - near_z),
-                            std::max(light->shadow_normal_bias, 0.0f) * texel, kSize, light->shadows == 2 ? 1.0f : 0.0f};
-    g_legacy_shadow.distance = distance;
-    g_legacy_shadow.light = light;
-    g_legacy_shadow.map = resources.map.get();
+    shadow.world_to_clip = gpu_projection(projection, true) * Matrix4::scale(1, 1, -1) * view;
+    shadow.bias = {std::max(light->shadow_bias, 0.0f) * depth_bias,
+                   std::max(light->shadow_normal_bias, 0.0f) * texel, kSize, light->shadows == 2 ? 1.0f : 0.0f};
+    shadow.distance = distance;
+    shadow.light = light;
+    resources.world_to_clip = shadow.world_to_clip;
 
     RestoreTarget restore{dev};
-    dev->set_render_target(nullptr, resources.map.get());
+    dev->set_render_target(nullptr, shadow.map);
     dev->set_viewport({0, 0, kSize, kSize});
     const float empty[4] = {};
     dev->clear(false, empty, true, 0, false, 0);
@@ -152,6 +168,7 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     ScopedLightTarget scope(&target);
     for (const Caster& caster : casters) {
         if (!receivers.overlaps(caster)) continue;
+        if (spot && caster.center.z + caster.extents.z < receivers.lo.z) continue;
         if (const Renderer* r = caster.renderer) {
             target.casting = r->shadow_casting_mode;
             const Transform* t = r->render_transform();
@@ -164,8 +181,22 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     }
 }
 
+}  // namespace
+
+void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
+    g_legacy_shadow = {};
+    g_legacy_spot_shadow = {};
+    if (cam->rendering_path != Camera::DeferredLighting || cam->orthographic) return;
+    const float distance = std::min(assets::settings().shadow_distance, cam->far_clip);
+    if (!(distance > 0)) return;
+    gfx::Device* dev = device();
+    if (!dev || !(g_target_rt ? g_target_rt->depth.get() : dev->backbuffer_depth())) return;
+    render_map(cam, items, dev, distance, Light::Directional, g_legacy_shadow);
+    render_map(cam, items, dev, distance, Light::Spot, g_legacy_spot_shadow);
+}
+
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode) {
-    const Matrix4 mvp = g_legacy_shadow.world_to_clip * world;
+    const Matrix4 mvp = resources.world_to_clip * world;
     resources.dev->set_constants(gfx::Stage::Vertex, 0, &mvp, sizeof mvp);
     geometry.vs = resources.vs.get();
     geometry.ps = nullptr;

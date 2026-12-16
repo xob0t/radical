@@ -8,3 +8,14 @@ Unity 6 cannot exercise the positive rendering path. The native `legacy_prepass`
 checks direct diffuse and specular light, hard and soft shadows, shadow distance, cutouts,
 masks, depth and fallback on cameras that retain the legacy path. The `lighting` test covers
 variant selection.
+
+For the positive spot checks, a Unity 2020.3.49f1 editor fixture ran in batch mode on D3D11 with gamma
+colour space, HDR, no MSAA and a 64×64 floating-point target. Its 60° camera and white spotlight shared
+the origin and looked along +Z at a quad at Z=2. The base wrote (0.5, 0.5, 0, 0.25). The final returned
+the red and alpha channels of `_LightBuffer` at projected screen coordinates. The native test checks
+these values rounded to bytes with a three-level tolerance.
+
+With intensity 1, range 10 and a 40° cone, the diffuse and specular readings at Y=32 were
+(0.50293, 0.50146) at X=32, (0.24426, 0.06738) at X=48 and zero at X=52. A 90° cone and a
+0.48-square ShadowsOnly quad at Z=1 blocked X=32 and X=43, leaving X=48 at (0.46191, 0.12744).
+Half shadow strength gave (0.2515, 0.2507) at the centre.

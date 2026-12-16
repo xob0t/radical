@@ -81,8 +81,9 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
 subshader provides the legacy camera passes. On Windows D3D11, `MeshRenderer` and `Graphics.DrawMesh` draw
 `PrePassBase` into a normals and shininess texture with the camera's depth buffer. Adjacent compatible meshes
-share a screen-space lighting pass. Point lights and shadowed directional lights reconstruct world
-positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and specular alpha in linear HDR
+share a screen-space lighting pass. Point lights, spotlights and shadowed directional lights reconstruct world
+positions from a depth copy. Spotlights use point-light range attenuation and a radial approximation of
+Unity 2020's default projected cookie. The authored `PrePassFinal` samples diffuse RGB and specular alpha in linear HDR
 or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
 Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
 
@@ -92,7 +93,9 @@ follow the emitted quad and bend toward its corners according to Normal Directio
 particle renderer resolves separately before the transient geometry can be reused. Forward particle
 draws keep their compact vertex layouts and batching.
 
-The brightest eligible directional light set to Hard or Soft uses a single 2048-square reversed-Z depth map.
+The brightest eligible directional light and the brightest eligible spotlight set to Hard or Soft each
+use a 2048-square reversed-Z depth map. The spot map uses perspective projection from the light, with
+the authored cone angle, shadow near plane and range. Additional spotlights contribute unshadowed light.
 Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,
 rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
@@ -100,15 +103,15 @@ light's diffuse and specular terms. Bias scales with the map's world-space texel
 at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
 
 `QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
-retains script changes across switches. Zero disables the map. The map fits receivers within the camera's
+retains script changes across switches. Zero disables both maps. The directional map fits receivers within the camera's
 shadow range and still includes off-camera casters that project onto them. Per-pixel shadows fade linearly
 over the last 10% of the radial distance, capped by the camera far plane. The fade and filter approximate
 Unity's built-in shadows. This path does not implement cascades, projection modes, quality-level shadow
 mode or resolution overrides, alpha-tested silhouettes or custom shadow vertex programs.
 
 Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
-draws with zero direct light. An incomplete pair falls back to forward passes. Cookies, spot lights, a public
-camera normals texture and project-wide deferred path selection remain unsupported on this path.
+draws with zero direct light. An incomplete pair falls back to forward passes. Spotlights with custom cookies
+are skipped. A public camera normals texture and project-wide deferred path selection remain unsupported on this path.
 
 ### Baked lighting on PC
 
