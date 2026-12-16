@@ -1,0 +1,7 @@
+BEGIN skinned-renderer default
+scene renderer=1 material=1 mesh=1 root=1 bones=1
+clone renderer=1 material=1 mesh=1 root=1 bones=1
+shared 1
+empty 1
+assigned 1
+END

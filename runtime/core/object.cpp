@@ -624,6 +624,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::Font: return "Font";
         case ClassID::Material: return "Material";
         case ClassID::MeshRenderer: return "MeshRenderer";
+        case ClassID::SkinnedMeshRenderer: return "SkinnedMeshRenderer";
         case ClassID::Renderer: return "Renderer";
         case ClassID::Texture: return "Texture";
         case ClassID::Texture2D: return "Texture2D";
@@ -996,6 +997,7 @@ bool Object::is_component() const {
         case ClassID::PlayableDirector:
         case ClassID::Renderer:
         case ClassID::MeshRenderer:
+        case ClassID::SkinnedMeshRenderer:
         case ClassID::MeshFilter:
         case ClassID::SpriteRenderer:
         case ClassID::CanvasRenderer:
