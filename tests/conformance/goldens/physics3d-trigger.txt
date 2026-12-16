@@ -1,0 +1,12 @@
+BEGIN physics3d-trigger default
+step 1 zone body child
+step 2 zone enter-Child stay-Child body enter-Zone stay-Zone child
+step 3 zone stay-Child body stay-Zone child
+step 4 zone exit-Child body exit-Zone child
+step 5 zone enter-Child stay-Child body enter-Zone stay-Zone child
+step 6 zone body child
+step 7 zone enter-Child stay-Child body enter-Zone stay-Zone child
+step 8 zone body child
+step 9 zone enter-Child stay-Child body enter-Zone stay-Zone child enter-Zone stay-Zone
+step 10 zone stay-Child body stay-Zone child stay-Zone
+END

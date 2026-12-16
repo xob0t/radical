@@ -108,12 +108,14 @@ using Matrix = std::vector<uint32_t>;
 struct ManagerData {
     u::Vector3 gravity{0, -9.81f, 0};
     Matrix matrix;
+    bool queries_hit_triggers = true;
 };
 const ser::Field kRow[] = {{"", ser::FieldKind::U32, 0}};
 const ser::FieldTable kRowTable{"unsigned int", kRow, 1};
 const ser::ArrayOps kMatrix{&kRowTable, ser::vec_resize<Matrix>, ser::vec_at<Matrix>};
 const ser::Field kManagerFields[] = {
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_QueriesHitTriggers", Bool, queries_hit_triggers),
     RADICAL_SER_ARRAY_OPT(ManagerData, "m_LayerCollisionMatrix", matrix, &kMatrix),
 };
 const ser::FieldTable kManagerTable{"PhysicsManager", kManagerFields, std::size(kManagerFields)};
@@ -131,6 +133,7 @@ Settings load_settings() {
             RWARN("physics3d", "Could not read PhysicsManager, using defaults");
             break;
         }
+        result.queries_hit_triggers = d.queries_hit_triggers;
         result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
         std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());
         break;

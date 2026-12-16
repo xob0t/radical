@@ -52,6 +52,7 @@ public:
 struct Settings {
     Vector3 gravity{0, -9.81f, 0};
     std::array<uint32_t, 32> layers;
+    bool queries_hit_triggers = true;
     Settings() { layers.fill(~0u); }
 };
 

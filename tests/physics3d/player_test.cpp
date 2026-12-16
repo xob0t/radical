@@ -107,10 +107,12 @@ void make_scene(const std::filesystem::path& dir) {
     manager.vec("m_Gravity");
     manager.array("m_LayerCollisionMatrix");
     manager.node(3, "unsigned int", "data", 4);
+    manager.node(1, "bool", "m_QueriesHitTriggers", 1);
     Bytes settings;
     put(settings, Vector3{1, -15, 2});
     put(settings, 32);
     for (int i = 0; i < 32; ++i) put(settings, i == 8 ? ~(1u << 31) : ~0u);
+    settings += char(0);
     write_file(dir / "globalgamemanagers", {manager}, {{0, settings}});
 
     Type go(1, "GameObject"), transform(4, "Transform"), box(65, "BoxCollider"), cc(143, "CharacterController");
@@ -215,6 +217,7 @@ void exercise(CharacterController* c, BoxCollider* box) {
     expect(v.x == 12 && v.z == 8 && box->center.y == -0.5f, "serialized box dimensions");
     gravity(&v);
     expect(v.x == 1 && v.y == -15 && v.z == 2, "project gravity");
+    expect(!settings().queries_hit_triggers, "project query trigger setting");
     v.y = -11;
     set_gravity(&v);
     v = {};

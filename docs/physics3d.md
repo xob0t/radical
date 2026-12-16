@@ -3,7 +3,7 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders and Rigidbodies to PhysX. The scene library and its test can also be built independently.
+BoxColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its test can also be built independently.
 
 ## Build and test
 
@@ -11,7 +11,7 @@ On the PC, use a separate build folder so ordinary builds keep their existing se
 
 ```sh
 cmake -G Ninja -B work/physics3d -DRADICAL_PHYSICS3D=ON
-cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test -j2
+cmake --build work/physics3d --target radical radical_physics3d_test radical_physics3d_player_test radical_physics3d_queries_test radical_physics3d_rigidbody_test radical_physics3d_triggers_test -j2
 ctest --test-dir work/physics3d -R '^physics3d' --output-on-failure
 ```
 
@@ -63,7 +63,9 @@ on methods named `_Injected`. The components support scene and prefab loading,
   collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized solid boxes and capsules. The first query can create
+  against synchronized boxes and capsules. `QueryTriggerInteraction` selects triggers independently of
+  solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
+  The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
   poses. Call `Physics.SyncTransforms` to publish edits between steps. Collider creation, retirement,
   layer changes and instance ID reassignment invalidate the query cache.
@@ -76,9 +78,28 @@ on methods named `_Injected`. The components support scene and prefab loading,
   calls the registered bindings, including floor, wall, layer and lifecycle cases. The Unity 6
   conformance player uses a different binding ABI.
 
+### Triggers
+
+Trigger shapes participate in scene queries without affecting motion or mass properties.
+After each successful fixed step and Rigidbody write-back, PhysX overlaps identify pairs with
+at least one trigger and at least one Rigidbody or CharacterController. Both layers must permit
+the pair. Shapes on one actor never notify one another. The controller uses its full upright capsule
+at the end of movement. Crossing a trigger completely between steps can go undetected.
+
+The first overlapping step sends `OnTriggerEnter` and `OnTriggerStay`. Further overlapping steps send
+Stay, then separation sends `OnTriggerExit`. Disabling or destroying a collider drops its pairs silently.
+Each message passes the other collider. The trigger's GameObject and its attached Rigidbody receive it,
+once if they share a GameObject. A solid collider's Rigidbody receives it, or the collider's own
+GameObject if there is no body. Disabled scripts on active GameObjects can receive these messages.
+
+The [dispatch test](../tests/physics3d/triggers_test.cpp) covers callback-time removal, identity changes,
+layers and controllers. The [Unity probe](../tests/conformance/unity/Assets/Conformance/Probes/Trigger3DProbe.cs)
+checks fixed-step timing and compound routing. Its CTest uses the [conformance player](conformance.md)
+and skips when the player or its default Radical build is missing.
+
 ### Rigidbody
 
-The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled solid box or capsule
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box or capsule
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
 A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
@@ -92,7 +113,7 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   motion types without a controller in the scene.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
   manual inertia tensors and collision callbacks are outside this implementation. The player
-  also lacks mesh colliders, shear, `SimpleMove`, trigger and controller queries and the `autoSyncTransforms` switch.
+  also lacks mesh colliders, shear, `SimpleMove`, controller queries and the `autoSyncTransforms` switch.
 
 ## Scene contract
 
@@ -146,5 +167,5 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
 teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
-Events, mesh cooking, joints and CCD are future work. There is no claim of
+Solid collision callbacks, mesh cooking and joints are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.
