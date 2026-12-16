@@ -45,7 +45,9 @@ void separate_walls(Boundary& boundary) {
         auto& edge = boundary.edges[i];
         const float span = length(edge.delta);
         const float distance = cross(edge.origin, edge.delta).y;
-        if (distance < 0 || distance >= clearance * span) continue;
+        // At a snapped edge, rounding the projected point can leave it
+        // fractionally outside the polygon.
+        if (std::abs(distance) >= clearance * span) continue;
         const Vector3 normal{-edge.delta.z, 0, edge.delta.x};
         edge.origin = add(edge.origin, scale(normal, (clearance - distance / span) / span));
     }
