@@ -1,11 +1,17 @@
 BEGIN quality-level default
 last 5
 level 0 lights 0 sync 0 distance f:41700000 aniso 0
+cascades 1 resolution 0 projection 1 split2 f:3EAAAAAB split4 f:3D888889,f:3E4CCCCD,f:3EEEEEEF
 level 5 lights 4 sync 1 distance f:43160000 aniso 2
+cascades 4 resolution 2 projection 1 split2 f:3EAAAAAB split4 f:3D888889,f:3E4CCCCD,f:3EEEEEEF
 level 5 lights 17 sync 2 distance f:422A0000 aniso 1
+cascades 2 resolution 1 projection 0 split2 f:3E800000 split4 f:3DCCCCCD,f:3E99999A,f:3F19999A
 level 0 lights 0 sync 0 distance f:41700000 aniso 0
+cascades 1 resolution 0 projection 1 split2 f:3EAAAAAB split4 f:3D888889,f:3E4CCCCD,f:3EEEEEEF
 level 5 lights 17 sync 2 distance f:422A0000 aniso 1
+cascades 2 resolution 1 projection 0 split2 f:3E800000 split4 f:3DCCCCCD,f:3E99999A,f:3F19999A
 level 5 lights 17 sync 2 distance f:422A0000 aniso 1
+cascades 2 resolution 1 projection 0 split2 f:3E800000 split4 f:3DCCCCCD,f:3E99999A,f:3F19999A
 zero f:00000000
 negative f:00000000
 below 0

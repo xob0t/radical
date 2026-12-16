@@ -290,6 +290,13 @@ const Field kQualityLevelFields[] = {
     RF_OPT(QualitySettings::Level, "pixelLightCount", I32, pixel_light_count),
     RF_OPT(QualitySettings::Level, "shadowDistance", F32, shadow_distance),
     RF_OPT(QualitySettings::Level, "anisotropicTextures", I32, anisotropic_textures),
+    RF_OPT(QualitySettings::Level, "shadowCascades", I32, cascades.count),
+    RF_OPT(QualitySettings::Level, "shadowProjection", I32, cascades.projection),
+    RF_OPT(QualitySettings::Level, "shadowResolution", I32, cascades.resolution),
+    RF_OPT(QualitySettings::Level, "shadowCascade2Split", F32, cascades.split2),
+    RF_OPT(QualitySettings::Level, "shadowCascade4Split.x", F32, cascades.split4.x),
+    RF_OPT(QualitySettings::Level, "shadowCascade4Split.y", F32, cascades.split4.y),
+    RF_OPT(QualitySettings::Level, "shadowCascade4Split.z", F32, cascades.split4.z),
 };
 TABLE(QualitySettings::Level, "QualitySetting", kQualityLevelFields);
 namespace {

@@ -354,21 +354,25 @@ void run_unit_tests() {
         Settings s;
         expect(!s.select_quality(1, 2, 7) && s.vsync_count == 1, "missing quality profiles keep defaults");
         s.quality_levels = {{"Low", 0, 1, 15, 0}, {"High", 1, 10, 100, 2}};
+        s.quality_levels[1].cascades = {4, 1, 3, 0.25f, {0.1f, 0.3f, 0.6f}};
         s.shadow_distance = 15;
         s.anisotropic_filtering = 0;
         expect(s.select_quality(2, 0, 1) && s.quality_level == 1 && s.quality_name == "High" &&
                    s.vsync_count == 1 && s.pixel_light_count == 10 && s.shadow_distance == 100,
                "quality index clamps high");
+        expect(s.cascades.count == 4 && s.cascades.resolution == 3 && s.cascades.split4.z == 0.6f,
+               "profile applies its directional cascade settings");
+        s.cascades.count = 2;
         s.shadow_distance = 42.5f;
         expect(s.anisotropic_filtering == 2, "high profile forces anisotropic filtering");
         s.anisotropic_filtering = 1;
         expect(s.select_quality(1, 2, 17) && s.vsync_count == 2 && s.pixel_light_count == 17 && s.shadow_distance == 42.5f,
                "reselecting the current level keeps script overrides");
         expect(s.select_quality(-1, 2, 17) && s.quality_level == 0 && s.vsync_count == 0 && s.pixel_light_count == 1 &&
-                   s.shadow_distance == 15 && s.anisotropic_filtering == 0,
+                   s.shadow_distance == 15 && s.anisotropic_filtering == 0 && s.cascades.count == 1,
                "quality index clamps low");
         expect(s.select_quality(1, 0, 1) && s.vsync_count == 2 && s.pixel_light_count == 17 &&
-                   s.shadow_distance == 42.5f && s.anisotropic_filtering == 1,
+                   s.shadow_distance == 42.5f && s.anisotropic_filtering == 1 && s.cascades.count == 2,
                "switching back restores overrides for that profile");
     }
     const std::vector<uint8_t> schema_bytes = build_schema();
