@@ -15,6 +15,7 @@
 #include "player/screen.h"
 #include "player/timing.h"
 #include "render/lighting.h"
+#include "render/objects.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
@@ -172,12 +173,25 @@ RADICAL_ICALL("UnityEngine.QualitySettings::GetQualityLevel()", int32_t, quality
 RADICAL_ICALL("UnityEngine.QualitySettings::SetQualityLevel(System.Int32,System.Boolean)", void, quality_set_level,
               (int32_t index, bool /*apply_expensive_changes*/)) {
     // These settings apply even when expensive changes are disabled.
+    const auto previous_filtering = assets::settings().anisotropic_filtering;
     if (!assets::select_quality(index, state.vsync_count, render::pixel_light_count())) return;
     const auto& s = assets::settings();
+    if (previous_filtering != s.anisotropic_filtering) render::bump_texture_state_generation();
     state.vsync_count = s.vsync_count;
     render::set_pixel_light_count(s.pixel_light_count);
     RLOG("app", "QualitySettings level %d '%s', vSyncCount %d, pixelLightCount %d", s.quality_level,
          s.quality_name.c_str(), state.vsync_count, render::pixel_light_count());
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_anisotropicFiltering()", int32_t, quality_get_anisotropic, ()) {
+    return assets::settings().anisotropic_filtering;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_anisotropicFiltering(UnityEngine.AnisotropicFiltering)", void,
+              quality_set_anisotropic, (int32_t mode)) {
+    const auto previous = assets::settings().anisotropic_filtering;
+    assets::set_anisotropic_filtering(mode);
+    if (previous != assets::settings().anisotropic_filtering) render::bump_texture_state_generation();
 }
 
 RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowDistance()", float, quality_get_shadow_distance, ()) {

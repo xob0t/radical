@@ -107,6 +107,11 @@ rendering layers, shadow casting mode and receiver flags control participation. 
 light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
 at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
 
+On PC, `QualitySettings.anisotropicFiltering` selects the active profile's sampling policy. Disable uses
+isotropic filtering, Enable respects each texture's level and ForceEnable raises positive levels below 9
+to 9. Point filtering and an explicit texture level of zero opt out. Changing profiles preserves each
+profile's overrides and leaves `Texture.anisoLevel` intact.
+
 `QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
 retains script changes across switches. Zero disables both maps. The directional map fits receivers within the camera's
 shadow range and still includes off-camera casters that project onto them. Per-pixel shadows fade linearly

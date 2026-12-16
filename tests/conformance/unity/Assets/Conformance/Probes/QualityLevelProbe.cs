@@ -10,7 +10,8 @@ namespace RadicalConformance
             QualitySettings.SetQualityLevel(index, expensive);
             Conf.Line("level " + QualitySettings.GetQualityLevel()
                       + " lights " + QualitySettings.pixelLightCount + " sync " + QualitySettings.vSyncCount
-                      + " distance " + Conf.F(QualitySettings.shadowDistance));
+                      + " distance " + Conf.F(QualitySettings.shadowDistance)
+                      + " aniso " + (int)QualitySettings.anisotropicFiltering);
         }
 
         protected override void Step()
@@ -23,6 +24,7 @@ namespace RadicalConformance
             QualitySettings.pixelLightCount = 17;
             QualitySettings.vSyncCount = 2;
             QualitySettings.shadowDistance = 42.5f;
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
             Select(last, false);
             Select(-1, true);
             Select(last + 1, true);
@@ -31,6 +33,10 @@ namespace RadicalConformance
             Conf.Line("zero " + Conf.F(QualitySettings.shadowDistance));
             QualitySettings.shadowDistance = -2;
             Conf.Line("negative " + Conf.F(QualitySettings.shadowDistance));
+            QualitySettings.anisotropicFiltering = (AnisotropicFiltering)(-1);
+            Conf.Line("below " + (int)QualitySettings.anisotropicFiltering);
+            QualitySettings.anisotropicFiltering = (AnisotropicFiltering)3;
+            Conf.Line("above " + (int)QualitySettings.anisotropicFiltering);
             Finish();
         }
     }
