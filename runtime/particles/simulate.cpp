@@ -1854,7 +1854,13 @@ void play(ParticleSystem* ps) {
         ps->paused = false;
         if (ps->playing) return;
     }
-    if (ps->playing && ps->emitting) return;
+    // Replaying a live emitter rewinds the clock and bursts, but keeps the partial
+    // emission interval and random stream. Before the first particle or after Clear,
+    // Unity starts a fresh cycle instead. Resuming a pause above does neither.
+    if (ps->playing && ps->emitting && !ps->particles.empty()) {
+        set_time(ps, 0);
+        return;
+    }
     restart_cycle(ps);
     ps->playing = true;
     ps->emitting = true;

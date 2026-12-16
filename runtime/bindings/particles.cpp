@@ -238,8 +238,11 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::get_proceduralSimulationSupported_Inj
 RADICAL_ICALL("UnityEngine.ParticleSystem::Play_Injected(System.IntPtr,System.Boolean)", void, ps_play,
               (intptr_t self, bool with_children)) {
     for (ParticleSystem* ps : hierarchy(sys(self), with_children)) {
+        // A pending Play On Awake can start the system inside prepare_write.
+        // The same Play call must not consume a second automatic seed.
+        const bool was_playing = ps->playing;
         prepare_write(ps);
-        play(ps);
+        if (was_playing || !ps->playing) play(ps);
     }
 }
 
