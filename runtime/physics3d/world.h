@@ -1,0 +1,46 @@
+// Unity's shared 3D physics scene. The PC player only links this with RADICAL_PHYSICS3D.
+#pragma once
+
+#include <array>
+
+#include "core/object.h"
+
+namespace radical::physics3d {
+
+struct ControllerShape {
+    Vector3 center{};
+    float height = 2;
+    float radius = 0.5f;
+    float slope_limit = 45;
+    float step_offset = 0.3f;
+    float skin_width = 0.08f;
+    float min_move_distance = 0;
+};
+
+class CharacterController final : public Behaviour {
+public:
+    CharacterController() : Behaviour(ClassID::CharacterController, DeferRegister{}) { register_object(); }
+    ~CharacterController() override { begin_destroy(); }
+
+    ControllerShape shape;
+    int32_t collision_flags = 0;  // the last Move, never copied to a clone
+};
+
+struct Settings {
+    Vector3 gravity{0, -9.81f, 0};
+    std::array<uint32_t, 32> layers;
+    Settings() { layers.fill(~0u); }
+};
+
+Settings load_settings();
+Settings& settings();
+void sync_transforms();
+void fixed_update(float seconds);
+int32_t move(CharacterController* controller, Vector3 displacement);
+void shutdown();
+
+}  // namespace radical::physics3d
+
+namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CharacterController, ClassID::CharacterController);
+}

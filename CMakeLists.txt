@@ -334,9 +334,17 @@ include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen an
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
-option(RADICAL_PHYSICS3D "Build the standalone PhysX scene backend and its tests" OFF)
+option(RADICAL_PHYSICS3D "Build the PhysX backend and enable PC CharacterController support" OFF)
 if(RADICAL_PHYSICS3D)
   add_subdirectory(runtime/physics3d EXCLUDE_FROM_ALL)
+  if(WIN32 OR RADICAL_LINUX_X64)
+    target_compile_definitions(radical_runtime PRIVATE RADICAL_PHYSICS3D)
+    target_sources(radical_runtime PRIVATE
+      runtime/physics3d/load.cpp
+      runtime/physics3d/world.cpp
+      runtime/bindings/physics3d.cpp)
+    target_link_libraries(radical_runtime PUBLIC radical_physics3d)
+  endif()
 endif()
 include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
 include(runtime/text/text.cmake OPTIONAL)       # legacy text: Font, TextGenerator
