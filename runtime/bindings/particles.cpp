@@ -882,6 +882,18 @@ PSR_PROP(applyActiveColorSpace, bool, "System.Boolean", apply_active_color_space
 
 #undef PSR_PROP
 
+#ifndef __vita__
+RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_velocityScale()", float, psr_get_velocity_scale_direct,
+              (Il2CppObject* self)) {
+    return psr_get_velocityScale(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::set_velocityScale(System.Single)", void,
+              psr_set_velocity_scale_direct, (Il2CppObject* self, float v)) {
+    psr_set_velocityScale(managed::cached_ptr(self), v);
+}
+#endif
+
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,
               psr_get_maskInteraction, (intptr_t self)) {
     auto* r = object_cast<ParticleSystemRenderer>(self);
