@@ -91,6 +91,8 @@ struct TextureDesc {
     // Never invoke memory-reclaim handlers if the fast heap cannot fit this allocation immediately
     // (used by optional prewarm so it never evicts existing GPU resources or triggers GPU waits).
     bool no_reclaim = false;
+    // D3D11 D32F targets read directly as textures after the depth pass.
+    bool sample_depth = false;
 };
 
 class Texture {

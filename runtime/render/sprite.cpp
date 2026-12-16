@@ -2299,9 +2299,7 @@ StaticSpriteBatchCache g_static_sprite_batches;
 
 void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
-namespace {
-
-void draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
+void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
     const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
@@ -2337,6 +2335,8 @@ void draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
         submit_mesh_draw(mesh, first + s, world, mat, mpb, nullptr, stream);
     }
 }
+
+namespace {
 
 bool sprite_shape_cache_enabled() {
     static const bool on = env_switch("RADICAL_SHAPE_CACHE", true);

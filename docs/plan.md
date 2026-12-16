@@ -64,13 +64,20 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
 subshader provides the legacy camera passes. On Windows D3D11, `MeshRenderer` and `Graphics.DrawMesh` draw
 `PrePassBase` into a normals and shininess texture with the camera's depth buffer. Adjacent compatible meshes
-share a screen-space lighting pass. Directional lights use the view ray and point lights reconstruct world
+share a screen-space lighting pass. Point lights and shadowed directional lights reconstruct world
 positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and specular alpha in linear HDR
 or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
 Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
 
-Without matching lights, depth, scratch textures or the Windows shader compiler, the pair still draws with
-zero direct light. An incomplete pair falls back to forward passes. Shadows, cookies, spot lights, a public
+The brightest eligible directional light set to Hard uses a single 2048-square reversed-Z depth map.
+Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,
+rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
+light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
+at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
+Cascades, soft shadows, alpha-tested silhouettes and custom shadow vertex programs remain unsupported.
+
+Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
+draws with zero direct light. An incomplete pair falls back to forward passes. Cookies, spot lights, a public
 camera normals texture and project-wide deferred path selection remain unsupported on this path.
 
 ### Baked lighting on PC

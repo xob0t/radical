@@ -4171,7 +4171,7 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return false;
 
     static std::vector<PrepassLight> lights;
-    const LightBlock* ambient = prepass_lights(lights);
+    const LightBlock* ambient = prepass_lights(lights, g_legacy_shadow.light);
     Substitute buffer;
     buffer.prop = property_id("_LightBuffer");
     buffer.sampler.filter = gfx::Filter::Point;
@@ -4241,6 +4241,10 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     const std::vector<std::string>* baked_keywords = nullptr;
 #ifndef __vita__
     const LightTarget* target = light_target();
+    if (target && target->casting) {
+        if (material->queue() <= 2500) submit_shadow_caster(world, mc.call, target->casting);
+        return;
+    }
     const Renderer* renderer = target ? target->renderer : nullptr;
     const BakedLightmap map = baked_lightmap(renderer);
     PropertySheet values;

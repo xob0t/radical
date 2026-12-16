@@ -1040,6 +1040,9 @@ private:
 };
 
 void end_of_camera(Camera* cam) {
+#ifndef __vita__
+    g_legacy_shadow = {};
+#endif
     // Items for this camera are drawn once.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [&](const Queued& q) { return q.camera == cam; }),
                   g_queue.end());
@@ -1143,6 +1146,9 @@ void render_camera_scene(Camera* cam) {
     g_active = target;
     bind_device_target(target);
     set_pixel_viewport(camera_pixel_rect(cam));
+#ifndef __vita__
+    render_legacy_shadow(cam, items);
+#endif
     g_gl.view = camera_world_to_camera(cam);
     g_gl.proj = camera_projection(cam);
     g_gl.world = Matrix4::identity();
@@ -1389,6 +1395,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
             // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
             set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
+#ifndef __vita__
+            render_legacy_shadow(cam, items);
+#endif
             g_gl.view = camera_world_to_camera(cam);
             g_gl.proj = camera_projection(cam);
             g_gl.world = Matrix4::identity();
@@ -1746,13 +1755,15 @@ void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vecto
 }
 
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
-                const MaterialPropertyBlock* props) {
+                const MaterialPropertyBlock* props, int cast_shadows, bool receive_shadows) {
     render_counters().draw_mesh++;
     if (!mesh || mesh->is_destroyed() || !mat || mat->is_destroyed()) return;
     if (cam && cam->is_destroyed()) return;
     Queued q{};
     q.mesh = mesh;
     q.submesh = submesh;
+    q.cast_shadows = cast_shadows;
+    q.receive_shadows = receive_shadows;
     q.matrix = matrix;
     q.material = mat;
     q.layer = layer;

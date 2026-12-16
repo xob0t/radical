@@ -445,6 +445,11 @@ void test_direct_renderer(render::SpriteRenderer* sr) {
     auto enabled = registered_call<Flag>("UnityEngine.Renderer::get_enabled()");
     auto enable = registered_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_enabled(System.Boolean)");
     auto visible = registered_call<Flag>("UnityEngine.Renderer::get_isVisible()");
+    auto cast = registered_call<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::get_shadowCastingMode()");
+    auto set_cast = registered_call<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Renderer::set_shadowCastingMode(UnityEngine.Rendering.ShadowCastingMode)");
+    auto receive = registered_call<Flag>("UnityEngine.Renderer::get_receiveShadows()");
+    auto set_receive = registered_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_receiveShadows(System.Boolean)");
     if (g_failures) return;
 
     auto* self = managed::wrapper_of(sr);
@@ -489,6 +494,13 @@ void test_direct_renderer(render::SpriteRenderer* sr) {
     auto* empty = array(materials(self));
     expect(!count(self) && empty && empty->items.empty(), "cleared renderer returns an empty managed array");
 
+    set_cast(self, 3);
+    set_receive(self, false);
+    expect(cast(self) == 3 && sr->shadow_casting_mode == 3 && !receive(self) && !sr->receive_shadows,
+           "direct renderer shadow properties update the native state");
+    set_cast(self, 1);
+    set_receive(self, true);
+    expect(cast(self) == 1 && receive(self), "direct renderer restores shadow casting and receiving");
     expect(enabled(self) && !visible(self), "enabled renderer starts unseen");
     sr->seen_frame = 1;
     expect(visible(self), "isVisible reads the native culling stamp");

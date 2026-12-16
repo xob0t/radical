@@ -498,6 +498,17 @@ struct Drawable {
     uint32_t sub = 0;        // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
 };
 
+// Shared submission for the camera and its directional shadow map.
+void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world);
+#ifndef __vita__
+struct ShadowMesh {
+    const Renderer* renderer;
+    Vector3 center, extents;
+    bool visible;
+};
+void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out);
+#endif
+
 // Draws `cam`'s sorted scene `list` (sprite.cpp), batching what it can, under the SpriteMasks the camera sees.
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
