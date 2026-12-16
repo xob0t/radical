@@ -313,6 +313,30 @@ void carving() {
     deactivate(1);
 }
 
+void split_portal() {
+    auto b = floor_bake();
+    b.tiles.resize(2);
+    activate(1, decode(b));
+    // The cut leaves a strip below the box that reaches the tile boundary.
+    // Pull the path around the box, not all the way to the end of that strip.
+    const CarveBox box{{3.2f, 0, 1.5f}, {0.2f, 1, 0.1f}, {0, 0.70710678f, 0, 0.70710678f}};
+    set_carve_boxes({box});
+    const Vector3 east{3.9f, 0, 1.7f}, west{1.1f, 0, 1.7f};
+    for (bool reverse : {false, true}) {
+        Path path;
+        CHECK(calculate_path(reverse ? west : east, reverse ? east : west, -1, path));
+        CHECK(path.status == Status::Complete);
+        avoids(path, box, b.radius);
+        CHECK(path.corners.size() == 4);
+        const auto& left = path.corners[reverse ? 1 : 2];
+        const auto& right = path.corners[reverse ? 2 : 1];
+        CHECK(std::abs(left.x - 2.8f) < 0.01f && std::abs(left.z - 1) < 0.01f);
+        CHECK(std::abs(right.x - 3.6f) < 0.01f && std::abs(right.z - 1) < 0.01f);
+    }
+    set_carve_boxes({});
+    deactivate(1);
+}
+
 void obstacle_lifecycle() {
     activate(1, decode(floor_bake()));
     const Vector3 start{3, 0, 1};
@@ -429,6 +453,7 @@ int main() {
     obstacle_unload();
     queries();
     carving();
+    split_portal();
     carving_layers();
     obstacle_lifecycle();
     return 0;
