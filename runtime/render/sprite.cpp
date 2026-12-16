@@ -268,6 +268,66 @@ void Sprite::build_fallback_quad() {
     recompute_bounds();
 }
 
+bool Sprite::override_geometry(const Vector2* verts, size_t vcount, const uint16_t* tris, size_t icount) {
+    if (!verts || !tris || vcount == 0 || vcount > 65536u || icount == 0 || (icount % 3u) != 0)
+        return false;
+    if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
+        !std::isfinite(rect.width) || !std::isfinite(rect.height) ||
+        rect.width < 0.0f || rect.height < 0.0f)
+        return false;
+    for (size_t i = 0; i < vcount; ++i) {
+        if (!std::isfinite(verts[i].x) || !std::isfinite(verts[i].y)) return false;
+    }
+    for (size_t i = 0; i < icount; ++i) {
+        if (tris[i] >= vcount) return false;
+    }
+
+    const float ppu = (pixels_per_unit > 0.0f && std::isfinite(pixels_per_unit)) ? pixels_per_unit : 100.0f;
+    const float pivot_x = (std::isfinite(pivot_norm.x) ? pivot_norm.x : 0.5f) * rect.width;
+    const float pivot_y = (std::isfinite(pivot_norm.y) ? pivot_norm.y : 0.5f) * rect.height;
+    const bool has_tex = texture && !texture->is_destroyed() && texture->width > 0 && texture->height > 0;
+    const float tw = has_tex ? float(texture->width) : 0.0f;
+    const float th = has_tex ? float(texture->height) : 0.0f;
+    const bool has_uv_transform =
+        std::isfinite(uv_transform.x) && std::isfinite(uv_transform.y) &&
+        std::isfinite(uv_transform.z) && std::isfinite(uv_transform.w) &&
+        (uv_transform.x != 0.0f || uv_transform.z != 0.0f);
+    const uint32_t pack_rot = (settings_raw >> 2) & 0xFu;
+
+    std::vector<Vector3> new_positions(vcount);
+    std::vector<Vector2> new_uvs(vcount);
+    for (size_t i = 0; i < vcount; ++i) {
+        const float vx = std::clamp(verts[i].x, 0.0f, rect.width);
+        const float vy = std::clamp(verts[i].y, 0.0f, rect.height);
+        const float lx = (vx - pivot_x) / ppu;
+        const float ly = (vy - pivot_y) / ppu;
+        new_positions[i] = {lx, ly, 0.0f};
+        if (has_tex && has_uv_transform) {
+            float ux = lx, uy = ly;
+            if (pack_rot == 1) ux = -lx;
+            else if (pack_rot == 2) uy = -ly;
+            else if (pack_rot == 3) { ux = -lx; uy = -ly; }
+            else if (pack_rot == 4) { ux = ly; uy = -lx; }
+            new_uvs[i] = {(ux * uv_transform.x + uv_transform.y) / tw,
+                          (uy * uv_transform.z + uv_transform.w) / th};
+        } else if (has_tex) {
+            new_uvs[i] = {(rect.x + vx) / tw, (rect.y + vy) / th};
+        } else if (rect.width > 0.0f && rect.height > 0.0f) {
+            new_uvs[i] = {vx / rect.width, vy / rect.height};
+        } else {
+            new_uvs[i] = {0.0f, 0.0f};
+        }
+    }
+
+    release_gpu_geometry();
+    simplified_quad.reset();
+    positions = std::move(new_positions);
+    uvs = std::move(new_uvs);
+    indices.assign(tris, tris + icount);
+    recompute_bounds();
+    return true;
+}
+
 uint32_t Sprite::parse_rect_mesh_over(const char* v) {
     if (!v || v[0] < '0' || v[0] > '9') return 0u;
     uint32_t acc = 0;
