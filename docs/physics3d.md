@@ -203,12 +203,21 @@ Rebuilding an actor preserves the pair if its colliders and attached bodies stil
 CharacterController proxies do not generate these messages.
 
 The [Unity 2020 binding](../runtime/bindings/physics3d.cpp) creates a fresh `Collision` for
-each listening side. It carries the other collider and body, relative linear velocity from
-the pre-solver report when available, and the summed normal impulse on the recipient.
+each listening side. It carries the other collider and body. On Enter and Stay the relative
+velocity is the other body's linear velocity minus the recipient's at the start of the step.
+Queued forces and kinematic targets can change the resulting motion without changing that
+value. Both recipients see the same summed impulse, oriented by the contact pair order.
 `ContactPoint` records carry the world position, normal toward the recipient, separation
 and both collider IDs. Exit has an empty array. The [synthetic test](../tests/physics3d/collisions_test.cpp)
 checks this layout with actual PhysX contacts. The [Unity 6 probe](../tests/conformance/unity/Assets/Conformance/Probes/Collision3DProbe.cs)
 compares parameterless callbacks because that version uses a different contact stream layout.
+
+The [contact velocity probe](../tests/physics3d/ContactVelocityProbe.cs) checks a swept
+sphere against static, dynamic and kinematic boxes, including a queued impulse. Put the
+file in `Assets` in an empty Unity 2020.3 project under `work/` with
+`com.unity.modules.physics` enabled. Run the editor with
+`-batchmode -nographics -noaudio -quit -executeMethod ContactVelocityProbe.Run`.
+The [scene test](../tests/physics3d/scene_test.cpp) checks the measured values.
 
 The [force probe](../tests/physics3d/ForceProbe.cs) supplies the reference values in the C++ test.
 It uses Unity 2020.3's editor because Unity 6 uses a different Rigidbody binding ABI.

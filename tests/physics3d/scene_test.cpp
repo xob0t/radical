@@ -388,6 +388,49 @@ void continuous_collision() {
     CHECK(s->pose(id)->position.x < 1.6f);  // a discrete step would end beyond the wall
 }
 
+// Unity 2020.3 ContactVelocityProbe. The relative velocity is from the start
+// of the step, even when a pending impulse or target changes the collision.
+void continuous_reports() {
+    auto check = [](Motion target, bool kick, float relative, float impulse, float speed) {
+        auto s = Scene::create({});
+        Dynamics d;
+        d.collision_mode = target == Motion::Static ? 1 : 2;
+        d.mass = 2;
+        Attachment sphere{Sphere{0.25f}};
+        sphere.collider = 1;
+        const auto a = s->add_moving({{-1.05f, 0, 0}}, d, {sphere});
+        Attachment wall{Box{{0.05f, 5, 5}}};
+        wall.collider = 2;
+        Dynamics box;
+        box.mass = 4;
+        box.kinematic = target == Motion::Kinematic;
+        box.collision_mode = box.kinematic ? 3 : 1;
+        const auto b = target == Motion::Static ? s->add({wall.shape, {}, target, 1, 0, ~0u, wall.collider})
+                                                : s->add_moving({}, box, {wall});
+        CHECK(a && b && s->set_velocity(a, {100, 0, 0}));
+        if (target == Motion::Dynamic) CHECK(s->set_velocity(b, {-10, 0, 0}));
+        if (target == Motion::Kinematic) CHECK(s->move_kinematic(b, {{-0.2f, 0, 0}}));
+        if (kick) {
+            Forces forces;
+            CHECK(s->accumulate(a, forces, ForceMode::Impulse, {20, 0, 0}, {}, nullptr));
+            s->apply(a, forces);
+        }
+        CHECK(s->step(0.02f));
+        const auto reports = s->take_contacts();
+        CHECK(reports.size() == 1 && !reports.front().lost);
+        const auto& r = reports.front();
+        const float sign = r.actor_a == a ? -1.f : 1.f;
+        CHECK(near(r.relative_velocity.x, sign * relative));
+        CHECK(near(r.impulse.x, sign * impulse));
+        CHECK(near(s->velocity(a)->linear.x, speed));
+        if (target == Motion::Dynamic) CHECK(near(s->velocity(b)->linear.x, speed));
+    };
+    check(Motion::Static, false, 100, 200, 0);
+    check(Motion::Static, true, 100, 220, 0);
+    check(Motion::Dynamic, false, 110, 440.f / 3, 80.f / 3);
+    check(Motion::Kinematic, false, 100, 220, -10);
+}
+
 void continuous_pairs() {
     // At 100 m/s the sphere clears the box in one 20 ms step. The sweep must
     // produce a contact now, even if the box is a discrete Rigidbody.
@@ -711,6 +754,7 @@ int main() {
     character_joint();
     continuous_collision();
     continuous_pairs();
+    continuous_reports();
     queries();
     lifetime_and_validation();
     many_bodies();

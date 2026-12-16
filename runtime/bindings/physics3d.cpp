@@ -398,8 +398,9 @@ Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behavio
     managed::store_ref(obj, base + layout.body, other_body ? managed::wrapper_of(other_body) : nullptr);
     managed::store_ref(obj, base + layout.collider, managed::wrapper_of(other));
     auto oriented = [flip](Vector3 v) { return flip ? Vector3{-v.x, -v.y, -v.z} : v; };
-    const auto impulse = oriented(report.impulse), relative = oriented(report.relative_velocity);
-    std::memcpy(base + layout.impulse, &impulse, sizeof impulse);
+    // Unity exposes the pair impulse unchanged to both recipients.
+    const auto relative = oriented(report.relative_velocity);
+    std::memcpy(base + layout.impulse, &report.impulse, sizeof report.impulse);
     std::memcpy(base + layout.relative, &relative, sizeof relative);
     const auto count = int32_t(report.contacts.size());
     std::memcpy(base + layout.count, &count, sizeof count);
