@@ -202,6 +202,45 @@ void test_pause_loop_params_listener_delayed() {
     check(rig.l(at - 1) == 0 && rig.l(at) == s16(1), "PlayDelayed(0.01) starts 441 frames after the call");
 }
 
+void test_distortion_mix() {
+    constexpr int rate = 48000;
+    auto clip = ClipAudio::from_pcm16("dc", std::vector<int16_t>(4096, 4096), 1, rate);
+    Rig rig(rate, 3, 4);
+    Source a, b;
+    a.filters.distortion = .5f;
+    b.filters.distortion = .25f;
+    b.priority = 0;
+    rig.mixer.play_one_shot(a, clip, .5f);
+    rig.mixer.play_one_shot(b, clip, 1);
+    rig.mixer.play_one_shot(a, clip, .25f);  // virtual
+    rig.mixer.play_one_shot(a, clip, .5f);
+    rig.out.resize(4096);
+    {
+        TrackHeap heap;
+        rig.mixer.render(rig.out.data(), 2048);
+        check(heap.allocs() == 0 && heap.frees() == 0, "distorted sources mix without heap traffic");
+    }
+    check(std::abs(rig.l(0) - .4923077f) < 2e-6f && std::abs(rig.r(2047) - .4923077f) < 2e-6f,
+          "distortion groups overlapping shots by source and respects virtual voice priority");
+
+    // DistortionProbe.cs: sixth sample after a 1/16 to 1/8 step at 48 kHz.
+    for (bool after : {false, true}) {
+        Rig edge(rate);
+        Source s;
+        std::vector<int16_t> steps(1024, 4096);
+        std::fill_n(steps.begin(), 768, 2048);
+        s.clip = ClipAudio::from_pcm16("step", std::move(steps), 1, rate);
+        s.filters.distortion = .5f;
+        s.filters.low_hz = 1000;
+        s.filters.low_after = after;
+        edge.mixer.play(s);
+        edge.run(1024);
+        const float want = after ? .1677534f : .1678727f;
+        check(std::abs(edge.l(773) - want) < 2e-5f, "low-pass %s distortion at the step (got %.7f)",
+              after ? "after" : "before", double(edge.l(773)));
+    }
+}
+
 void test_voice_limits() {
     std::printf("Voice limits:\n");
     Rig rig(44100, 4, 6);
@@ -1343,6 +1382,7 @@ int main() {
     test_play_one_shot();
     test_pause_loop_params_listener_delayed();
     test_voice_limits();
+    test_distortion_mix();
     test_realtime_in_memory_stream();
     test_fsb5_bad_banks();
     vorbis_setup_tests();

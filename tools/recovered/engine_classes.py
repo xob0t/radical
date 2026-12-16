@@ -40,6 +40,7 @@ ENGINE_CLASSES = {
     136: "UnityEngine.CapsuleCollider", 137: "UnityEngine.SkinnedMeshRenderer", 143: "UnityEngine.CharacterController",
     144: "UnityEngine.CharacterJoint",
     165: "UnityEngine.AudioHighPassFilter", 169: "UnityEngine.AudioLowPassFilter",
+    170: "UnityEngine.AudioDistortionFilter",
     157: "UnityEngine.LightmapSettings", 198: "UnityEngine.ParticleSystem", 199: "UnityEngine.ParticleSystemRenderer",
     195: "UnityEngine.AI.NavMeshAgent",
     208: "UnityEngine.AI.NavMeshObstacle",

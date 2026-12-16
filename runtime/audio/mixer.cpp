@@ -333,12 +333,12 @@ struct VoiceFilters {
         params = p;
     }
 
-    void process(float& l, float& r) {
-        if (params.low_hz) {
+    void process(float& l, float& r, bool after = false) {
+        if (params.low_hz && params.low_after == after) {
             l = low2.tick(low1.tick(l, 0, false), 0, false);
             r = low2.tick(low1.tick(r, 1, false), 1, false);
         }
-        if (params.high_hz) {
+        if (params.high_hz && params.high_after == after) {
             l = high.tick(l, 0, true);
             r = high.tick(r, 1, true);
         }
@@ -390,6 +390,7 @@ struct Mixer::Voice {
     float volume = 1, scale = 1, pitch = 1;
     StereoGains pan{1, 0, 0, 1};
     VoiceFilters filters;
+    size_t next_distorted = 0;
     bool mute = false;
     int priority = 128;
     int bus_id = 0;
@@ -672,6 +673,7 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
         free_batch_count_++;
     }
     block_buf_.assign(size_t(config_.block) * 2, 0.0f);
+    distortion_buf_.resize(block_buf_.size());
     block_used_ = config_.block;
     buses_ = std::make_unique<Bus[]>(kMaxBuses);
     limiter_release_coeff_ = config_.rate > 0 ? std::exp(-1.0f / (0.100f * float(config_.rate))) : 0.0f;
@@ -1921,10 +1923,27 @@ void Mixer::mix_block(float* out) {
         stats_.virtual_blocks++;
     }
     if (order_count_ > stats_.peak_voices) stats_.peak_voices = order_count_;
+    // Link same-source voices for a single distortion pass. Keep their real/virtual
+    // slots in the sorted order, including when one-shots have different gains.
+    for (size_t i = order_count_; i > 0; --i) {
+        auto* v = order_[i - 1];
+        if (v->filters.params.distortion > 0)
+            v->next_distorted = std::exchange(v->src->first_distorted, i);
+    }
     for (size_t i = 0; i < order_count_; i++) {
         Voice* v = order_[i];
-        if (v->done) continue;
-        mix_voice(*v, out, now, n, int(i) < config_.real_voices);
+        if (v->done || (v->filters.params.distortion > 0 && !v->src->first_distorted)) continue;
+        const bool routed = v->bus_id > 0 && v->bus_id < kMaxBuses && buses_[v->bus_id].buf != nullptr;
+        float* dst = out;
+        if (routed) {
+            dst = buses_[v->bus_id].buf;
+            if (!bus_has_audio_[v->bus_id]) {
+                std::memset(dst, 0, size_t(n) * 2 * sizeof(float));
+                bus_has_audio_[v->bus_id] = true;
+            }
+        }
+        if (v->filters.params.distortion > 0) mix_distorted(*v, dst, now, n, routed);
+        else mix_voice(*v, dst, now, n, int(i) < config_.real_voices, routed);
     }
 
     // Retire finished voices; the main thread frees them (collect()).
@@ -2477,7 +2496,46 @@ bool Mixer::Voice::advance(bool loop_now) {
     return true;
 }
 
-void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
+void Mixer::mix_distorted(Voice& first, float* dst, int64_t now, int n, bool routed) {
+    float* sum = distortion_buf_.data();
+    std::fill_n(sum, size_t(n) * 2, 0.f);
+    size_t index = std::exchange(first.src->first_distorted, 0);
+    Voice* oldest = &first;
+    while (index) {
+        auto* voice = order_[index - 1];
+        if (voice->seq < oldest->seq) oldest = voice;
+        mix_voice(*voice, sum, now, n, int(index - 1) < config_.real_voices, routed);
+        index = voice->next_distorted;
+    }
+    auto& filters = oldest->filters;
+    const float d = filters.params.distortion;
+    for (int i = 0; i < n; ++i) {
+        // AudioRenderer measures (1+d)x / (1-d+2d|x|). Listener volume drives
+        // the curve. Its linear factor is already applied after the buses.
+        const float listener = i < kRampFrames
+            ? master_ + (master_target_ - master_) * (float(i + 1) / float(kRampFrames)) : master_target_;
+        auto shape = [d, listener](float x) {
+            return (1 + d) * x / ((1 - d) + 2 * d * listener * std::abs(x));
+        };
+        float l = shape(sum[2 * i]), r = shape(sum[2 * i + 1]);
+        filters.process(l, r, true);
+        dst[2 * i] += l;
+        dst[2 * i + 1] += r;
+    }
+    // A one-shot may end or be stolen. Keep the shared post-filter history
+    // on the remaining voices without disturbing their individual input filters.
+    if (filters.params.low_after || filters.params.high_after) {
+        for (Voice* v = &first; v; v = v->next_distorted ? order_[v->next_distorted - 1] : nullptr) {
+            if (filters.params.low_after) {
+                v->filters.low1 = filters.low1;
+                v->filters.low2 = filters.low2;
+            }
+            if (filters.params.high_after) v->filters.high = filters.high;
+        }
+    }
+}
+
+void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bool routed) {
     const int64_t k0 = v.started ? now : first_output(v, now);
     if (k0 >= now + n) return;
     const int s = int(k0 - now);
@@ -2536,15 +2594,6 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         }
     }
 
-    const bool routed = v.bus_id > 0 && v.bus_id < kMaxBuses && buses_[v.bus_id].buf != nullptr;
-    float* dst = out;
-    if (routed) {
-        dst = buses_[v.bus_id].buf;
-        if (!bus_has_audio_[v.bus_id]) {
-            std::memset(dst, 0, size_t(n) * 2 * sizeof(float));
-            bus_has_audio_[v.bus_id] = true;
-        }
-    }
     const float vol = (v.mute || !audible)
                           ? 0.0f
                           : (routed ? combine_voice_gain(v.volume, v.scale * v.bus_input_scale, 1.0f)

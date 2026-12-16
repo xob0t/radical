@@ -423,6 +423,89 @@ void test_source_filters(audio::Mixer& mixer) {
     mixer.stop(other.source);
 }
 
+void test_distortion(audio::Mixer& mixer) {
+    using Obj = Il2CppObject*;
+    auto level = icall<float (*)(Obj)>("UnityEngine.AudioDistortionFilter::get_distortionLevel()");
+    auto set = icall<void (*)(Obj, float)>("UnityEngine.AudioDistortionFilter::set_distortionLevel(System.Single)");
+    auto bypass = icall<void (*)(Obj, bool)>("UnityEngine.AudioSource::set_bypassEffects(System.Boolean)");
+    if (!level || !set || !bypass) {
+        expect(false, "Unity 2020 distortion icalls registered");
+        return;
+    }
+    GameObject go;
+    audio::AudioSourceComponent source;
+    auto* effect = new audio::SourceFilter(ClassID::AudioDistortionFilter);
+    go.add_component(&source);
+    go.add_component(effect);
+    intptr_t s = intptr_t(&source), f = intptr_t(effect);
+    auto src = reinterpret_cast<Obj>(&s), filter = reinterpret_cast<Obj>(&f);
+    expect(level(filter) == 0.5f, "distortion default");
+
+    // Stereo steps measured by DistortionProbe.cs at 48 kHz. Asymmetric signs
+    // expose shared channel state, and the quiet step distinguishes the drive cap.
+    const int frames = mixer.config().block;
+    std::vector<int16_t> pcm(size_t(frames) * 2);
+    for (int i = 0; i < frames; ++i) {
+        pcm[2 * i] = i == 0 ? 32 : 4096;
+        pcm[2 * i + 1] = -pcm[2 * i] / 2;
+    }
+    auto clip = audio::ClipAudio::from_pcm16("steps", pcm, 2, mixer.rate());
+    auto& voice = source.source;
+    mixer.set_clip(voice, clip);
+    mixer.set_loop(voice, true);
+    audio::route_source(&source);
+    mixer.play(voice);
+    std::vector<float> out(size_t(frames) * 2);
+    auto check = [&](float left, float right, const char* label) {
+        mixer.render(out.data(), frames);
+        expect(std::abs(out[2 * frames - 2] - left) < 2e-6f &&
+               std::abs(out[2 * frames - 1] - right) < 2e-6f, label);
+    };
+    check(.3f, -.1666667f, "distortion at the default level");
+    set(filter, .25f);
+    check(.1923077f, -.1f, "live distortion level change");
+    set(filter, -1);
+    expect(level(filter) == -1, "negative level reads back unmodified");
+    check(.125f, -.0625f, "negative level is dry");
+    set(filter, 2);
+    expect(level(filter) == 2, "overdrive level reads back unmodified");
+    check(.9996501f, -.9992504f, "level above one saturates like one");
+    expect(std::abs(out[0] - .9513290f) < 2e-6f, "maximum drive on a 1/1024 input");
+    bypass(src, true);
+    set(filter, .5f);
+    check(.125f, -.0625f, "bypass suppresses live distortion");
+    bypass(src, false);
+    voice.volume = .5f;
+    mixer.update_params(voice);
+    check(.1666667f, -.0882353f, "source volume precedes distortion");
+    voice.volume = 1;
+    voice.pan = .5f;
+    mixer.update_params(voice);
+    check(.1666667f, -.1666667f, "stereo pan precedes distortion");
+    voice.pan = 0;
+    mixer.update_params(voice);
+    mixer.set_listener_volume(.5f);
+    check(.1666667f, -.0882353f, "listener gain drives the distortion curve");
+    mixer.set_listener_volume(1);
+    player::set_behaviour_enabled(effect, false);
+    check(.125f, -.0625f, "disabled distortion is dry");
+    player::set_behaviour_enabled(effect, true);
+    mixer.stop(voice);
+    mixer.play_one_shot(voice, clip, .5f);
+    check(.1666667f, -.0882353f, "one-shot gain precedes distortion");
+    mixer.play_one_shot(voice, clip, .5f);
+    mixer.play_one_shot(voice, clip, .5f);
+    check(.3f, -.1666667f, "simultaneous one-shots distort their sum only once");
+    mixer.set_bus(3, 0, .5f, 1);
+    mixer.set_source_bus(voice, 3);
+    mixer.play(voice);
+    check(.15f, -.0833333f, "routed bus gain follows source distortion");
+    retire_object(effect);
+    flush_graveyard();
+    check(.0625f, -.03125f, "removing distortion leaves bus routing intact");
+    mixer.stop(voice);
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +554,7 @@ int main() {
         return 1;
     }
     test_source_filters(*m);
+    test_distortion(*m);
     test_spatial(*m);
     test_panning(*m);
     auto* s = new audio::AudioSourceComponent();

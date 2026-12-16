@@ -753,7 +753,7 @@ using FilterKeys = std::vector<FilterKey>;
 struct FilterData {
     ser::unity::PPtr game_object;
     bool enabled = true;
-    float cutoff = 5000, resonance = 1;
+    float cutoff = 5000, resonance = 1, distortion = 0.5f;
     FilterKeys keys;
 };
 const ser::Field kFilterValue[] = {RADICAL_SER_FIELD(FilterKey, "value", F32, value)};
@@ -763,6 +763,7 @@ const ser::Field kFilterFields[] = {
     RADICAL_SER_STRUCT_OPT(FilterData, "m_GameObject", game_object, &ser::unity::PPtr::kFields),
     RADICAL_SER_FIELD_OPT(FilterData, "m_Enabled", Bool, enabled),
     RADICAL_SER_FIELD_OPT(FilterData, "m_CutoffFrequency", F32, cutoff),
+    RADICAL_SER_FIELD_OPT(FilterData, "m_DistortionLevel", F32, distortion),
     RADICAL_SER_FIELD_OPT(FilterData, "m_HighpassResonanceQ", F32, resonance),
     RADICAL_SER_FIELD_OPT(FilterData, "m_LowpassResonanceQ", F32, resonance),
     {"lowpassLevelCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(FilterData, keys), nullptr,
@@ -779,6 +780,7 @@ Object* load_source_filter(ser::ObjectHandle h) {
     f->managed_class = assets::engine_class(h.class_id());
     f->enabled = d.enabled;
     f->resonance = d.resonance;
+    f->distortion = d.distortion;
     if (f->class_id == ClassID::AudioHighPassFilter) f->cutoff = d.cutoff;
     else if (!d.keys.empty()) f->cutoff = lowpass_hz(d.keys.front().value);
     assets::adopt(h, f);
@@ -786,6 +788,7 @@ Object* load_source_filter(ser::ObjectHandle h) {
     return f;
 }
 const bool g_filter_factories = (assets::register_factory(ClassID::AudioLowPassFilter, load_source_filter),
+                                 assets::register_factory(ClassID::AudioDistortionFilter, load_source_filter),
                                  assets::register_factory(ClassID::AudioHighPassFilter, load_source_filter), true);
 
 SourceFilters filters_on(const GameObject* go) {
@@ -794,14 +797,21 @@ SourceFilters filters_on(const GameObject* go) {
     for (const Component* c : go->components) {
         const auto* f = fast_object_cast<SourceFilter>(c);
         if (!f || !f->enabled || f->destroyed) continue;
+        if (f->class_id == ClassID::AudioDistortionFilter) {
+            // The getter retains the raw input. Only the DSP limits the drive.
+            filters.distortion = std::isfinite(f->distortion) ? std::clamp(f->distortion, 0.f, 0.9999f) : 0;
+            continue;
+        }
         const float hz = std::isfinite(f->cutoff) ? std::clamp(f->cutoff, 10.0f, 22000.0f) : 0;
         const float q = std::isfinite(f->resonance) ? std::clamp(f->resonance, 1.0f, 10.0f) : 1;
         if (f->class_id == ClassID::AudioLowPassFilter) {
             filters.low_hz = hz;
             filters.low_q = q;
+            filters.low_after = filters.distortion > 0;
         } else {
             filters.high_hz = hz;
             filters.high_q = q;
+            filters.high_after = filters.distortion > 0;
         }
     }
     return filters;
@@ -811,7 +821,8 @@ void sync_filters(AudioSourceComponent* s, SourceFilters next) {
     if (s->bypass_effects) next = {};
     auto& current = s->source.filters;
     if (current.low_hz == next.low_hz && current.high_hz == next.high_hz &&
-        current.low_q == next.low_q && current.high_q == next.high_q) return;
+        current.low_q == next.low_q && current.high_q == next.high_q && current.distortion == next.distortion &&
+        current.low_after == next.low_after && current.high_after == next.high_after) return;
     current = next;
     if (g.mixer && (s->source.paused || g.mixer->is_playing(s->source))) g.mixer->update_params(s->source);
 }
@@ -966,6 +977,12 @@ void SourceFilter::on_retire() {
     GameObject* go = game_object;
     Behaviour::on_retire();
     refresh_filters(go);
+}
+
+void SourceFilter::set_distortion(float level) {
+    if (distortion == level) return;
+    distortion = level;
+    if (enabled) refresh_filters(game_object);
 }
 
 void SourceFilter::set_cutoff(float hz) {
