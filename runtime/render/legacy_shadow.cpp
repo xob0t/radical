@@ -25,9 +25,28 @@ float4 main(float3 position : POSITION) : SV_Position {
 }
 )";
 
+constexpr char kCutoutVertex[] = R"(
+cbuffer Shadow : register(b0) { float4x4 objectToClip; };
+float4 main(float3 position : POSITION, float2 texcoord : TEXCOORD0, out float2 uv : TEXCOORD0) : SV_Position {
+    uv = texcoord;
+    return mul(objectToClip, float4(position, 1));
+}
+)";
+constexpr char kCutoutFragment[] = R"(
+Texture2D mainTex : register(t0);
+SamplerState mainSampler : register(s0);
+cbuffer Cutout : register(b0) { float4 st; float alpha; float cutoff; };
+// Keep the vertex signature's first register so TEXCOORD0 reads the second.
+void main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
+    clip(mainTex.Sample(mainSampler, uv * st.xy + st.zw).a * alpha - cutoff);
+}
+)";
+
 struct Resources {
     gfx::Device* dev = nullptr;
     std::unique_ptr<gfx::Program> vs;
+    std::unique_ptr<gfx::Program> cutout_vs, cutout_ps;
+    bool tried_cutout = false;
     std::unique_ptr<gfx::Texture> directional_map, spot_map;
     Matrix4 world_to_clip;
 
@@ -176,7 +195,7 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
         } else {
             const Queued& q = *caster.queued;
             target.casting = q.cast_shadows;
-            submit_mesh_draw(q.mesh, q.submesh, q.matrix, q.material, nullptr);
+            submit_mesh_draw(q.mesh, q.submesh, q.matrix, q.material, q.has_props ? &q.props : nullptr);
         }
     }
 }
@@ -195,17 +214,31 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     render_map(cam, items, dev, distance, Light::Spot, g_legacy_spot_shadow);
 }
 
-void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode) {
+void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout) {
     const Matrix4 mvp = resources.world_to_clip * world;
     resources.dev->set_constants(gfx::Stage::Vertex, 0, &mvp, sizeof mvp);
     geometry.vs = resources.vs.get();
     geometry.ps = nullptr;
+    if (cutout.texture && !resources.tried_cutout) {
+        resources.tried_cutout = true;
+        resources.cutout_vs = gfx::compile_hlsl(resources.dev, gfx::Stage::Vertex, kCutoutVertex);
+        resources.cutout_ps = gfx::compile_hlsl(resources.dev, gfx::Stage::Fragment, kCutoutFragment);
+    }
+    if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
+        geometry.vs = resources.cutout_vs.get();
+        geometry.ps = resources.cutout_ps.get();
+        const float params[8] = {cutout.st[0], cutout.st[1], cutout.st[2], cutout.st[3], cutout.alpha, cutout.cutoff};
+        resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
+        resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
+        resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
+    }
     geometry.state.ztest = 7;  // GreaterEqual, clear depth 0
     geometry.state.zwrite = true;
     geometry.state.front_ccw = true;
     geometry.state.cull = mode == 2 ? 0 : 2;  // TwoSided
     geometry.state.offset_factor = -0.5f;  // cover half a texel's depth slope
     resources.dev->draw(geometry);
+    if (geometry.ps) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
 }
 
 }  // namespace radical::render::detail

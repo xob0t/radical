@@ -98,7 +98,9 @@ The brightest eligible directional light and the brightest eligible spotlight se
 use a 2048-square reversed-Z depth map. The spot map uses perspective projection from the light, with
 the authored cone angle, shadow near plane and range. Additional spotlights contribute unshadowed light.
 Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
-Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,
+Casters use the scene mesh geometry, including static batch ranges. For a `TransparentCutout` render type or
+`_ALPHATEST_ON` keyword, both maps sample `_MainTex` at transformed UV0 and compare its alpha times
+`_Color.a` with `_Cutoff`. Other opaque materials cast solid silhouettes. The light and camera layer masks,
 rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
 light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
 at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
@@ -108,7 +110,7 @@ retains script changes across switches. Zero disables both maps. The directional
 shadow range and still includes off-camera casters that project onto them. Per-pixel shadows fade linearly
 over the last 10% of the radial distance, capped by the camera far plane. The fade and filter approximate
 Unity's built-in shadows. This path does not implement cascades, projection modes, quality-level shadow
-mode or resolution overrides, alpha-tested silhouettes or custom shadow vertex programs.
+mode or resolution overrides, or custom shadow caster programs.
 
 Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
 draws with zero direct light. An incomplete pair falls back to forward passes. Spotlights with custom cookies
