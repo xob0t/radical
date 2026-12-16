@@ -1,0 +1,5 @@
+{
+  "probe": "physics3d-interpolation",
+  "fps": 100,
+  "opt_in": true
+}

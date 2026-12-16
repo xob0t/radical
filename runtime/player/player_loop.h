@@ -24,11 +24,13 @@ enum class Native {
     WaitForLastPresentationAndUpdateTime,  // TimeUpdate: the frame's time
     UpdateInputManager,                    // EarlyUpdate: input latched for the frame
     ScriptRunDelayedStartupFrame,          // EarlyUpdate: Start
+    PhysicsResetInterpolatedTransformPosition,  // EarlyUpdate: restore fixed 3D poses
     FixedUpdateGroup,                      // FixedUpdate (the top-level system, looped once per fixed step)
     ScriptRunBehaviourFixedUpdate,         // FixedUpdate: FixedUpdate messages
     PhysicsFixedUpdate,                    // FixedUpdate: opt-in 3D physics
     Physics2DFixedUpdate,                  // FixedUpdate: the 2D physics step and its messages
     ScriptRunDelayedFixedFrameRate,        // FixedUpdate: WaitForFixedUpdate coroutines
+    PhysicsUpdate,                         // PreUpdate: present interpolated 3D poses
     Physics2DUpdate,                       // PreUpdate: the 2D physics step when simulationMode is Update
     AIUpdate,                              // PreUpdate: navigation before scripts
     ScriptRunBehaviourUpdate,              // Update: Update messages

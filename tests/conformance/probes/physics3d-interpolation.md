@@ -1,0 +1,1 @@
+Compares the fixed and displayed positions of a falling body and a moving kinematic body, including rotation, at twice the fixed update rate. Checks that Physics.SyncTransforms preserves the simulation pose. Requires RADICAL_PHYSICS3D.

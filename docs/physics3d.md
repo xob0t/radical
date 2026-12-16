@@ -159,7 +159,9 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   measures wake timing and velocity on a rotated box. Unity 2020.3.49f1 and 6000.3.23f1
   give the same results. The native test exercises the Unity 2020 bindings. Unity 6's native
   receiver signatures remain an expected difference in the conformance suite.
-- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, other joints,
+- `RigidbodyInterpolation.Interpolate` presents the last two simulation poses in PreUpdate. FixedUpdate,
+  Rigidbody pose getters and physics queries use the completed pose. `None` and the currently unsupported
+  `Extrapolate` display the latest fixed pose. Explosion forces, other joints,
   and manual inertia tensors are outside this implementation. The player
   also lacks shear for primitive colliders, `SimpleMove` and the `autoSyncTransforms` switch.
 

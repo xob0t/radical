@@ -4669,6 +4669,10 @@ int run(const Options& options) {
             deliver_focus(where);
         }
 
+#ifdef RADICAL_PHYSICS3D
+        player_loop::run_to(player_loop::Native::PhysicsResetInterpolatedTransformPosition);
+        physics3d::reset_interpolation();
+#endif
         // Fixed-step catch-up loop (timing::step_fixed_time): evaluates each step with the current
         // fixedDeltaTime, skips paused frames after the initial step, bounds per-frame work with
         // maximumDeltaTime across step changes, publishes fixedTime, and snapshots fixed_step_delta_time
@@ -4722,6 +4726,11 @@ int run(const Options& options) {
         player_loop::end_fixed_steps();
         {
             profile::Scope timed(updates);
+#ifdef RADICAL_PHYSICS3D
+            player_loop::run_to(player_loop::Native::PhysicsUpdate);
+            if (state.fixed_delta_time > 0)
+                physics3d::interpolate(float((state.time - state.fixed_time) / state.fixed_delta_time));
+#endif
             player_loop::run_to(player_loop::Native::Physics2DUpdate);
             physics2d::frame_update(state.delta_time, state.time);
 #ifdef RADICAL_NAVMESH
