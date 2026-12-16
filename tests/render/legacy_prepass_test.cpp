@@ -882,6 +882,133 @@ int main() {
         expect(calls == 2 && !current_camera(), "manual camera culls repeat and exclude the disabled renderer");
         set_visibility_message_hook(nullptr);
     }
+    {
+        // A mesh without TANGENT (or NORMAL) drawn through a surface-style PrePassBase shader must receive valid
+        // non-zero unit defaults rather than zeros whose normalize() poisons the G-buffer normal with NaN.
+        constexpr char tbn_vs[] = R"(
+cbuffer Camera : register(b0) { float4x4 mvp; float4 proj; };
+struct Out {
+    float4 pos : SV_Position;
+    float3 t : TEXCOORD0;
+    float3 b : TEXCOORD1;
+    float3 n : TEXCOORD2;
+    float2 uv : TEXCOORD3;
+};
+Out main(float3 pos : POSITION, float3 normal : NORMAL, float4 tangent : TANGENT) {
+    Out o;
+    o.pos = mul(mvp, float4(pos, 1));
+    o.n = normalize(normal);
+    o.t = normalize(tangent.xyz);
+    o.b = cross(o.n, o.t) * tangent.w;
+    o.uv = o.pos.xy / o.pos.w * float2(0.5, proj.x * 0.5) + 0.5;
+    return o;
+}
+)";
+        constexpr char tbn_base_ps[] = R"(
+cbuffer Surface : register(b0) { float4 tsNormal; };
+float4 main(float4 pos : SV_Position, float3 t : TEXCOORD0, float3 b : TEXCOORD1, float3 n : TEXCOORD2,
+            float2 uv : TEXCOORD3) : SV_Target {
+    float3 ts = any(tsNormal.xyz) ? tsNormal.xyz : float3(0.0, 0.0, 1.0);
+    float3 wn = normalize(t * ts.x + b * ts.y + n * ts.z);
+    return float4(wn * 0.5 + 0.5, 0.25);
+}
+)";
+        constexpr char tbn_norm_ps[] = R"(
+Texture2D cameraNormals : register(t0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 n = cameraNormals.Load(int3(pos.xy, 0));
+    return float4(n.rgb, 1.0);
+}
+)";
+        Shader tbn_shader;
+        tbn_shader.data = std::make_shared<ShaderData>();
+        auto& sd = *tbn_shader.data;
+        sd.ok = true;
+        sd.keyword_names = {"UNITY_HDR_ON", "READ_NORMALS"};
+        auto& passes = sd.subshaders.emplace_back().passes;
+        std::shared_ptr<gfx::Program> vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, tbn_vs);
+        std::shared_ptr<gfx::Program> base_ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, tbn_base_ps);
+        std::shared_ptr<gfx::Program> final_vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, vertex);
+        const std::string hdr_final = std::string("#define HDR\n") + final_source;
+        std::shared_ptr<gfx::Program> final_ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, hdr_final.c_str());
+        std::shared_ptr<gfx::Program> norm_ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, tbn_norm_ps);
+        if (!vs || !base_ps || !final_vs || !final_ps || !norm_ps) return 1;
+        {
+            auto& p = passes.emplace_back();
+            p.tags["LIGHTMODE"] = "PrePassBase";
+            p.state.cull.value = 0;
+            auto& vv = p.vs.variants.emplace_back();
+            vv.program = vs;
+            vv.cbs.push_back({-1, "", 0, 80, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                              {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
+            auto& pv = p.ps.variants.emplace_back();
+            pv.program = base_ps;
+            pv.cbs.push_back({-1, "", 0, 16, {{property_id("_TsNormal"), "_TsNormal", 0, 0, 4}}});
+        }
+        {
+            auto& p = passes.emplace_back();
+            p.tags["LIGHTMODE"] = "PrePassFinal";
+            p.state.cull.value = 0;
+            p.state.ztest.value = 3;
+            p.state.zwrite.value = 0;
+            auto& vv = p.vs.variants.emplace_back();
+            vv.program = final_vs;
+            vv.cbs.push_back({-1, "", 0, 80, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                              {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
+            {
+                auto& pv = p.ps.variants.emplace_back();
+                pv.keywords.push_back(0);
+                pv.program = final_ps;
+                pv.textures.push_back({property_id("_LightBuffer"), "_LightBuffer", 0, 0});
+            }
+            {
+                auto& pv = p.ps.variants.emplace_back();
+                pv.keywords = {0, 1};
+                pv.program = norm_ps;
+                pv.textures.push_back({property_id("_CameraNormalsTexture"), "_CameraNormalsTexture", 0, -1});
+            }
+        }
+        Material tbn_mat;
+        tbn_mat.shader = &tbn_shader;
+        camera.allow_hdr = true;
+        // 1. Mesh with POSITION + NORMAL but no TANGENT.
+        Mesh no_tangent;
+        const Vector3 normals_z[] = {{0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1}};
+        no_tangent.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(quad), 4);
+        no_tangent.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(normals_z), 4);
+        no_tangent.set_indices(-1, 0, indices, 6, true, 0);
+        queue_mesh(&no_tangent, 0, Matrix4::identity(), &tbn_mat, 0, &camera, nullptr);
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 127, 64, "PrePassBase mesh without TANGENT gets finite unit tangent");
+        // 2. Mesh with NORMAL parallel to default tangent (+X): cross(N, T) is zero, not NaN.
+        Mesh parallel_n;
+        const Vector3 normals_x[] = {{1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0}};
+        parallel_n.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(quad), 4);
+        parallel_n.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(normals_x), 4);
+        parallel_n.set_indices(-1, 0, indices, 6, true, 0);
+        transform.set_local_rotation({0, -0.70710678f, 0, 0.70710678f});  // light along -X -> L = (+1, 0, 0)
+        queue_mesh(&parallel_n, 0, Matrix4::identity(), &tbn_mat, 0, &camera, nullptr);
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 0, 64, "PrePassBase mesh with NORMAL parallel to default TANGENT stays finite");
+        transform.set_local_rotation({0, 0, 0, 1});
+        // 3. Mesh with POSITION only (no NORMAL and no TANGENT): verify exact default TBN basis
+        //    N = (0, 0, 1), T = (1, 0, 0), B = cross(N, T) * tangent.w = (0, 1, 0).
+        tbn_mat.keywords = {"READ_NORMALS"};
+        ++tbn_mat.keywords_version;
+        auto check_axis = [&](const float ts[4], int r, int g, int b, const char* label) {
+            MaterialPropertyBlock props;
+            props.props.set_vector(property_id("_TsNormal"), ts);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &tbn_mat, 0, &camera, &props);
+            render_camera_scene(&camera);
+            pixel(32, 32, r, g, b, label);
+        };
+        const float ts_n[4] = {0, 0, 1, 0};
+        const float ts_t[4] = {1, 0, 0, 0};
+        const float ts_b[4] = {0, 1, 0, 0};
+        check_axis(ts_n, 128, 128, 255, "missing NORMAL defaults to (0, 0, 1)");
+        check_axis(ts_t, 255, 128, 128, "missing TANGENT defaults to (1, 0, 0, 1)");
+        check_axis(ts_b, 128, 255, 128, "missing NORMAL+TANGENT yields bitangent (0, 1, 0)");
+    }
     camera.rendering_path = 1;
     queue();
     render_camera_scene(&camera);

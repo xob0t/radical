@@ -556,7 +556,7 @@ private:
         bool bound = false;
     };
     CB constants_[int(Stage::Count)][16];
-    ID3D11Buffer* defaults_ = nullptr;  // constant attributes: zeros, then (1,1,1,1) for COLOR
+    ID3D11Buffer* defaults_ = nullptr;  // constant attributes (kDefaultVertexAttribs) for missing channels
     // Fences: event queries not yet seen done, oldest first, and the newest fence seen done.
     std::vector<std::pair<uint64_t, ID3D11Query*>> fences_;
     std::vector<ID3D11Query*> spare_queries_;
@@ -815,13 +815,12 @@ bool D3D11Device::init(int width, int height, const char* title) {
 #endif
     if (!create_backbuffer_views(width, height)) return false;
 
-    // Constant vertex attributes for channels a mesh lacks: 16 bytes of zeros, then white.
-    const float defaults[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+    // Constant vertex attributes for channels a mesh lacks (zeros, white, default normal, default tangent).
     D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = sizeof defaults;
+    bd.ByteWidth = sizeof kDefaultVertexAttribs;
     bd.Usage = D3D11_USAGE_IMMUTABLE;
     bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-    D3D11_SUBRESOURCE_DATA init = {defaults, 0, 0};
+    D3D11_SUBRESOURCE_DATA init = {kDefaultVertexAttribs, 0, 0};
     dev_->CreateBuffer(&bd, &init, &defaults_);
 
 #ifdef _WIN32
@@ -1634,11 +1633,11 @@ ID3D11InputLayout* D3D11Device::input_layout(D3DProgram* vs, const VertexAttrib*
             slot = a->stream;
             offset = a->offset;
         } else {
-            // Missing channel: a constant from the defaults buffer, white for colours.
+            // Missing channel: a constant from the defaults buffer (white for Color, unit Normal/Tangent, else zero).
             default_slot = 15;
             fmt = DXGI_FORMAT_R32G32B32A32_FLOAT;
             slot = 15;
-            offset = in.semantic == Semantic::Color ? 16 : 0;
+            offset = default_vertex_attrib_offset(in.semantic);
         }
         const uint64_t packed = uint64_t(uint32_t(fmt)) | (uint64_t(slot & 0xffu) << 16) | (uint64_t(offset) << 24);
         key.elems[n] = packed;

@@ -144,6 +144,25 @@ public:
 // Vertex input semantics, by Unity's VertexAttribute order. A program lists the ones it reads.
 enum class Semantic : uint8_t { Position, Normal, Tangent, Color, TexCoord, BlendWeight, BlendIndices, Other };
 
+// Constant 4-float vertex attributes for channels a mesh lacks (bound with stride 0).
+// Non-zero unit defaults for Normal (0, 0, 1) and Tangent (1, 0, 0, 1) avoid normalize(0) -> NaN
+// in surface/PrePassBase shaders and form a right-handed basis (cross(N, T) * T.w = (0, 1, 0)).
+inline constexpr float kDefaultVertexAttribs[16] = {
+    0.f, 0.f, 0.f, 0.f,  // offset 0:  default (Position, TexCoord, ...)
+    1.f, 1.f, 1.f, 1.f,  // offset 16: Color (white)
+    0.f, 0.f, 1.f, 0.f,  // offset 32: Normal
+    1.f, 0.f, 0.f, 1.f,  // offset 48: Tangent
+};
+
+inline constexpr uint32_t default_vertex_attrib_offset(Semantic s) {
+    switch (s) {
+        case Semantic::Color: return 16;
+        case Semantic::Normal: return 32;
+        case Semantic::Tangent: return 48;
+        default: return 0;
+    }
+}
+
 struct ProgramInput {
     Semantic semantic = Semantic::Other;
     uint8_t index = 0;    // TEXCOORD index
