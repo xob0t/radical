@@ -1,0 +1,6 @@
+{
+  "probe": "physics3d-joint-switch",
+  "case": "filters",
+  "fps": 50,
+  "opt_in": true
+}

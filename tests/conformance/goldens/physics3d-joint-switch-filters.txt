@@ -1,0 +1,7 @@
+BEGIN physics3d-joint-switch filters
+pinned 1
+initial layer 0 discrete 1
+released 1 aligned 1
+released layer 2 continuousDynamic 1
+free p:2000
+END
