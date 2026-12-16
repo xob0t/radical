@@ -273,7 +273,7 @@ bool Sprite::override_geometry(const Vector2* verts, size_t vcount, const uint16
         return false;
     if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
         !std::isfinite(rect.width) || !std::isfinite(rect.height) ||
-        rect.width < 0.0f || rect.height < 0.0f)
+        !(rect.width > 0.0f) || !(rect.height > 0.0f))
         return false;
     for (size_t i = 0; i < vcount; ++i) {
         if (!std::isfinite(verts[i].x) || !std::isfinite(verts[i].y)) return false;
@@ -285,6 +285,7 @@ bool Sprite::override_geometry(const Vector2* verts, size_t vcount, const uint16
     const float ppu = (pixels_per_unit > 0.0f && std::isfinite(pixels_per_unit)) ? pixels_per_unit : 100.0f;
     const float pivot_x = (std::isfinite(pivot_norm.x) ? pivot_norm.x : 0.5f) * rect.width;
     const float pivot_y = (std::isfinite(pivot_norm.y) ? pivot_norm.y : 0.5f) * rect.height;
+    if (!std::isfinite(pivot_x) || !std::isfinite(pivot_y)) return false;
     const bool has_tex = texture && !texture->is_destroyed() && texture->width > 0 && texture->height > 0;
     const float tw = has_tex ? float(texture->width) : 0.0f;
     const float th = has_tex ? float(texture->height) : 0.0f;
@@ -296,35 +297,51 @@ bool Sprite::override_geometry(const Vector2* verts, size_t vcount, const uint16
 
     std::vector<Vector3> new_positions(vcount);
     std::vector<Vector2> new_uvs(vcount);
+    float lo_x = FLT_MAX, lo_y = FLT_MAX;
+    float hi_x = -FLT_MAX, hi_y = -FLT_MAX;
     for (size_t i = 0; i < vcount; ++i) {
         const float vx = std::clamp(verts[i].x, 0.0f, rect.width);
         const float vy = std::clamp(verts[i].y, 0.0f, rect.height);
         const float lx = (vx - pivot_x) / ppu;
         const float ly = (vy - pivot_y) / ppu;
+        if (!std::isfinite(lx) || !std::isfinite(ly)) return false;
         new_positions[i] = {lx, ly, 0.0f};
+        lo_x = std::min(lo_x, lx);
+        lo_y = std::min(lo_y, ly);
+        hi_x = std::max(hi_x, lx);
+        hi_y = std::max(hi_y, ly);
+        Vector2 uv{0.0f, 0.0f};
         if (has_tex && has_uv_transform) {
             float ux = lx, uy = ly;
             if (pack_rot == 1) ux = -lx;
             else if (pack_rot == 2) uy = -ly;
             else if (pack_rot == 3) { ux = -lx; uy = -ly; }
             else if (pack_rot == 4) { ux = ly; uy = -lx; }
-            new_uvs[i] = {(ux * uv_transform.x + uv_transform.y) / tw,
-                          (uy * uv_transform.z + uv_transform.w) / th};
+            uv = {(ux * uv_transform.x + uv_transform.y) / tw,
+                  (uy * uv_transform.z + uv_transform.w) / th};
         } else if (has_tex) {
-            new_uvs[i] = {(rect.x + vx) / tw, (rect.y + vy) / th};
-        } else if (rect.width > 0.0f && rect.height > 0.0f) {
-            new_uvs[i] = {vx / rect.width, vy / rect.height};
+            uv = {(rect.x + vx) / tw, (rect.y + vy) / th};
         } else {
-            new_uvs[i] = {0.0f, 0.0f};
+            uv = {vx / rect.width, vy / rect.height};
         }
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return false;
+        new_uvs[i] = uv;
     }
+    const float cx = (lo_x + hi_x) * 0.5f;
+    const float cy = (lo_y + hi_y) * 0.5f;
+    const float ex = (hi_x - lo_x) * 0.5f;
+    const float ey = (hi_y - lo_y) * 0.5f;
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(ex) || !std::isfinite(ey)) return false;
+
+    std::vector<uint16_t> new_indices(tris, tris + icount);
 
     release_gpu_geometry();
     simplified_quad.reset();
     positions = std::move(new_positions);
     uvs = std::move(new_uvs);
-    indices.assign(tris, tris + icount);
+    indices = std::move(new_indices);
     recompute_bounds();
+    invalidate_sprite_in_tilemaps(this);
     return true;
 }
 

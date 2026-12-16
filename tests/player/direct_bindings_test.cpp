@@ -729,11 +729,20 @@ void sprite_override_geometry() {
                sp->positions[2].x == 1.0f && sp->positions[2].y == 0.5f,
            "OverrideGeometry_Injected updates sprite vertices and triangles");
 
-    // Negative span length is rejected without corrupting existing geometry.
-    managed::ManagedSpanWrapper bad_span{v_inj, -1};
-    override_injected(handle, &bad_span, &t_span);
-    expect(sp->positions.size() == 3 && sp->indices.size() == 3,
-           "OverrideGeometry_Injected ignores negative span lengths");
+    // Negative span lengths (either vertices or triangles) are rejected without mutating existing geometry.
+    const std::vector<Vector3> saved_pos = sp->positions;
+    const std::vector<Vector2> saved_uv = sp->uvs;
+    const std::vector<uint16_t> saved_idx = sp->indices;
+    managed::ManagedSpanWrapper bad_v_span{v_inj, -1};
+    managed::ManagedSpanWrapper bad_t_span{t_inj, -1};
+    override_injected(handle, &bad_v_span, &t_span);
+    override_injected(handle, &v_span, &bad_t_span);
+    expect(sp->positions.size() == saved_pos.size() && sp->uvs.size() == saved_uv.size() &&
+               sp->indices.size() == saved_idx.size() &&
+               std::memcmp(sp->positions.data(), saved_pos.data(), saved_pos.size() * sizeof(Vector3)) == 0 &&
+               std::memcmp(sp->uvs.data(), saved_uv.data(), saved_uv.size() * sizeof(Vector2)) == 0 &&
+               std::memcmp(sp->indices.data(), saved_idx.data(), saved_idx.size() * sizeof(uint16_t)) == 0,
+           "OverrideGeometry_Injected ignores negative vertex or triangle span lengths");
 
     // Direct Unity 2020 binding accepts managed Vector2[] and UInt16[].
     struct MockVec2Array {

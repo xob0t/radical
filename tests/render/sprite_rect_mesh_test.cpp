@@ -395,22 +395,39 @@ void test_override_geometry() {
                "bounds_extents updated");
         const Sprite::MeshView dm = sp.draw_mesh();
         expect(dm.vertex_count == 4u && dm.index_count == 6u, "draw_mesh observes overridden quad");
+
+        // Smaller asymmetric replacement changes bounds_center and bounds_extents.
+        const Vector2 small_v[3] = {{0.0f, 0.0f}, {0.0f, 100.0f}, {200.0f, 50.0f}};
+        const uint16_t small_t[3] = {0, 1, 2};
+        expect(sp.override_geometry(small_v, 3, small_t, 3), "asymmetric replacement succeeds");
+        expect(nearf(sp.bounds_center.x, -1.56f) && nearf(sp.bounds_center.y, 0.5f),
+               "asymmetric bounds_center updated");
+        expect(nearf(sp.bounds_extents.x, 1.0f) && nearf(sp.bounds_extents.y, 0.5f),
+               "asymmetric bounds_extents updated");
     }
 
-    // 2. Runtime Sprite.Create sprite (uv_transform == 0) uses (rect.xy + v) / tex_size.
+    // 2. Runtime Sprite.Create sprite (uv_transform == 0) uses (rect.xy + v) / tex_size,
+    // and passing draw_mesh().indices from a simplified_quad aliases safely across reset.
     {
         Sprite sp;
         sp.texture = &tex;
         sp.rect = {128.0f, 64.0f, 256.0f, 128.0f};
         sp.pixels_per_unit = 64.0f;
         sp.pivot_norm = {0.25f, 0.5f};
-        const Vector2 verts[3] = {{0.0f, 0.0f}, {0.0f, 128.0f}, {256.0f, 64.0f}};
-        const uint16_t tris[3] = {0, 1, 2};
-        expect(sp.override_geometry(verts, 3, tris, 3), "runtime sprite override succeeds");
+        make_grid_sprite(sp, 10, 10, -1.0f, -1.0f, 3.0f, 1.0f, 128.0f / 2048.0f, 64.0f / 1024.0f,
+                         384.0f / 2048.0f, 192.0f / 1024.0f);
+        expect(sp.simplify_tight_mesh(64), "runtime sprite simplifies before aliasing test");
+        const Vector2 quad_v[4] = {{0.0f, 0.0f}, {0.0f, 128.0f}, {256.0f, 128.0f}, {256.0f, 0.0f}};
+        expect(sp.override_geometry(quad_v, 4, sp.draw_mesh().indices, sp.draw_mesh().index_count),
+               "override_geometry safely copies indices aliasing simplified_quad");
+        expect(sp.simplified_quad == nullptr && sp.indices.size() == 6 &&
+                   sp.indices[0] == 0 && sp.indices[1] == 1 && sp.indices[2] == 2 &&
+                   sp.indices[3] == 0 && sp.indices[4] == 2 && sp.indices[5] == 3,
+               "aliased simplified_quad indices preserved intact");
         expect(nearf(sp.positions[0].x, -1.0f) && nearf(sp.positions[0].y, -1.0f), "runtime v0 local pos");
-        expect(nearf(sp.positions[2].x, 3.0f) && nearf(sp.positions[2].y, 0.0f), "runtime v2 local pos");
+        expect(nearf(sp.positions[2].x, 3.0f) && nearf(sp.positions[2].y, 1.0f), "runtime v2 local pos");
         expect(nearf(sp.uvs[0].x, 128.0f / 2048.0f) && nearf(sp.uvs[0].y, 64.0f / 1024.0f), "runtime v0 uv");
-        expect(nearf(sp.uvs[2].x, 384.0f / 2048.0f) && nearf(sp.uvs[2].y, 128.0f / 1024.0f), "runtime v2 uv");
+        expect(nearf(sp.uvs[2].x, 384.0f / 2048.0f) && nearf(sp.uvs[2].y, 192.0f / 1024.0f), "runtime v2 uv");
     }
 
     // 3. Packed 90-degree rotated sprite uses pack_rot + uv_transform matching load_sprite.
@@ -430,7 +447,8 @@ void test_override_geometry() {
                "rotated atlas UV applies pack_rot == 4");
     }
 
-    // 4. Textureless sprite falls back to normalized rect UVs.
+    // 4. Textureless and destroyed-texture sprites fall back to normalized rect UVs;
+    // non-finite pivot_norm falls back to 0.5 and non-finite uv_transform falls back to rect mapping.
     {
         Sprite sp;
         sp.rect = {0.0f, 0.0f, 40.0f, 20.0f};
@@ -439,9 +457,45 @@ void test_override_geometry() {
         const uint16_t tris[3] = {0, 1, 2};
         expect(sp.override_geometry(verts, 3, tris, 3), "textureless sprite override succeeds");
         expect(nearf(sp.uvs[1].x, 0.5f) && nearf(sp.uvs[1].y, 1.0f), "textureless UV normalized to rect");
+
+        auto* dead_tex = new Texture2D();
+        dead_tex->width = 512;
+        dead_tex->height = 512;
+        radical::retire_object(dead_tex);
+        sp.texture = dead_tex;
+        expect(sp.override_geometry(verts, 3, tris, 3), "destroyed texture falls back cleanly");
+        expect(nearf(sp.uvs[1].x, 0.5f) && nearf(sp.uvs[1].y, 1.0f), "destroyed texture uses normalized rect UV");
+        sp.texture = nullptr;
+        radical::flush_graveyard();
+
+        sp.texture = &tex;
+        sp.rect = {100.0f, 50.0f, 40.0f, 20.0f};
+        sp.pivot_norm = {std::nanf(""), INFINITY};
+        sp.uv_transform = {std::nanf(""), 0.0f, 100.0f, 0.0f};
+        expect(sp.override_geometry(verts, 3, tris, 3), "non-finite pivot and uv_transform fall back cleanly");
+        expect(nearf(sp.positions[0].x, -1.0f) && nearf(sp.positions[0].y, -0.5f),
+               "non-finite pivot_norm falls back to 0.5");
+        expect(nearf(sp.uvs[1].x, 120.0f / 2048.0f) && nearf(sp.uvs[1].y, 70.0f / 1024.0f),
+               "non-finite uv_transform falls back to rect-based UVs");
     }
 
-    // 5. Invalid inputs fail closed without mutating existing geometry or versions.
+    // 5. Accepted 65536-vertex boundary with maximum uint16_t index 65535.
+    {
+        Sprite sp;
+        sp.texture = &tex;
+        sp.rect = {0.0f, 0.0f, 64.0f, 64.0f};
+        sp.pixels_per_unit = 64.0f;
+        std::vector<Vector2> big_v(65536, Vector2{0.0f, 0.0f});
+        big_v[1] = {0.0f, 64.0f};
+        big_v[65535] = {64.0f, 64.0f};
+        const uint16_t big_t[3] = {0, 1, 65535};
+        expect(sp.override_geometry(big_v.data(), big_v.size(), big_t, 3), "65536 vertices accepted");
+        expect(sp.positions.size() == 65536 && sp.indices[2] == 65535 &&
+                   nearf(sp.positions[65535].x, 0.5f) && nearf(sp.positions[65535].y, 0.5f),
+               "65536-vertex boundary preserves index 65535");
+    }
+
+    // 6. Invalid inputs and computed-geometry overflow fail closed without mutating state.
     {
         Sprite sp;
         sp.texture = &tex;
@@ -450,6 +504,8 @@ void test_override_geometry() {
         const std::vector<Vector3> orig_pos = sp.positions;
         const std::vector<Vector2> orig_uv = sp.uvs;
         const std::vector<uint16_t> orig_idx = sp.indices;
+        const Vector3 orig_center = sp.bounds_center;
+        const Vector3 orig_extents = sp.bounds_extents;
         const uint32_t orig_bver = sp.bounds_ver;
         const uint32_t orig_gver = sp.gpu_geo_.geo_ver;
 
@@ -470,9 +526,35 @@ void test_override_geometry() {
         expect(!sp.override_geometry(nan_v, 3, good_t, 3), "NaN vertex rejected");
         expect(!sp.override_geometry(inf_v, 3, good_t, 3), "Inf vertex rejected");
 
-        expect(sp.positions.size() == orig_pos.size() && sp.indices.size() == orig_idx.size() &&
+        // Zero-sized rectangles rejected.
+        sp.rect = {0.0f, 0.0f, 0.0f, 100.0f};
+        expect(!sp.override_geometry(good_v, 3, good_t, 3), "zero-width rect rejected");
+        sp.rect = {0.0f, 0.0f, 100.0f, 0.0f};
+        expect(!sp.override_geometry(good_v, 3, good_t, 3), "zero-height rect rejected");
+        sp.rect = {0.0f, 0.0f, 100.0f, 100.0f};
+
+        // Finite inputs that overflow computed positions, pivot or UVs are rejected before commit.
+        sp.pixels_per_unit = 1e-37f;
+        expect(!sp.override_geometry(good_v, 3, good_t, 3), "tiny PPU position overflow rejected");
+        sp.pixels_per_unit = 100.0f;
+
+        sp.pivot_norm = {1e38f, 0.5f};
+        expect(!sp.override_geometry(good_v, 3, good_t, 3), "huge pivot_norm overflow rejected");
+        sp.pivot_norm = {0.5f, 0.5f};
+
+        sp.uv_transform = {-3e38f, 3e38f, 100.0f, 0.0f};
+        expect(!sp.override_geometry(good_v, 3, good_t, 3), "huge uv_transform overflow rejected");
+        sp.uv_transform = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        expect(sp.positions.size() == orig_pos.size() && sp.uvs.size() == orig_uv.size() &&
+                   sp.indices.size() == orig_idx.size() &&
+                   std::memcmp(sp.positions.data(), orig_pos.data(), orig_pos.size() * sizeof(Vector3)) == 0 &&
+                   std::memcmp(sp.uvs.data(), orig_uv.data(), orig_uv.size() * sizeof(Vector2)) == 0 &&
+                   std::memcmp(sp.indices.data(), orig_idx.data(), orig_idx.size() * sizeof(uint16_t)) == 0 &&
+                   nearf(sp.bounds_center.x, orig_center.x) && nearf(sp.bounds_center.y, orig_center.y) &&
+                   nearf(sp.bounds_extents.x, orig_extents.x) && nearf(sp.bounds_extents.y, orig_extents.y) &&
                    sp.bounds_ver == orig_bver && sp.gpu_geo_.geo_ver == orig_gver,
-               "rejected overrides leave sprite untouched");
+               "rejected overrides leave all sprite arrays, bounds and versions untouched");
     }
 }
 

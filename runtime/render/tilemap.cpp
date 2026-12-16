@@ -2450,6 +2450,53 @@ void forget_sprites_in_tilemaps(const std::vector<const Sprite*>& sorted) {
     invalidate_tilemap_geometry();
 }
 
+void invalidate_sprite_in_tilemaps(const Sprite* s) {
+    if (!s) return;
+    std::vector<const Tilemap*> affected;
+    for (Object* o : objects_of_class_raw(ClassID::Tilemap)) {
+        auto* tm = static_cast<Tilemap*>(o);
+        bool hit = false;
+        for (const Sprite* sp : tm->sprites) {
+            if (sp == s) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) {
+            for (const auto& a : tm->anims) {
+                for (const Sprite* sp : a.sprites) {
+                    if (sp == s) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (hit) break;
+            }
+        }
+        if (hit) {
+            tm->touch_all();
+            affected.push_back(tm);
+        }
+    }
+    if (affected.empty()) return;
+    for (Object* o : objects_of_class_raw(ClassID::TilemapRenderer)) {
+        auto* r = static_cast<TilemapRenderer*>(o);
+        if (!r->cache) continue;
+        const Tilemap* cur = r->tilemap();
+        const Tilemap* cached = r->cache->tilemap;
+        const bool match =
+            (cur && std::find(affected.begin(), affected.end(), cur) != affected.end()) ||
+            (cached && std::find(affected.begin(), affected.end(), cached) != affected.end());
+        if (match) {
+            for (Cache::Chunk& ch : r->cache->chunks) free_geometry(*r->cache, ch);
+            r->cache->version = 0;
+            r->cache->tilemap = nullptr;
+            r->cache->prewarmed = false;
+            r->cache->last_view_valid = false;
+        }
+    }
+}
+
 // --- serialized loaders and component makers ---------------------------------------------------------------------
 
 namespace {
