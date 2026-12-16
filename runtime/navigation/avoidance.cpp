@@ -15,8 +15,8 @@ using namespace unity_math;
 // Unity's four avoidance qualities sample concentric rings in velocity space.
 // Alternate rings are offset by half a sector. Generate the unit patterns once.
 struct Pattern {
-    std::array<Vector3, 1 + 7 * 3> offsets{};
-    int count = 1, rounds;
+    std::array<Vector3, 7 * 3> offsets{};
+    int count = 0, rounds;
 
     Pattern(int sectors, int rings, int rounds) : rounds(rounds) {
         for (int ring = 0; ring < rings; ++ring) {
@@ -55,7 +55,9 @@ float wall_time(const Boundary& boundary, Vector3 v, const Vector3* corner = nul
 }
 
 float time_cost(float time) {
-    return time < 1 ? 10 * (1 / (0.1f + time) - 1 / 1.1f) : 0;
+    // Keep the common cost for a clear ray. Subtracting it changes the
+    // tie between symmetric samples at the first glancing contact.
+    return 10 / (0.1f + std::min(time, 1.f));
 }
 
 Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 current, int quality,
@@ -70,7 +72,8 @@ Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 curre
     // On slopes the ring radii and velocity cap still use the configured speed.
     float spread = 0.3f * speed / length(desired);
     // A distant contact can leave the original heading as the best coarse
-    // sample. Refine around that direction, without a lateral bias.
+    // sample. Refine around that direction, without a lateral bias. The
+    // biased centre locates the rings but isn't itself a candidate.
     Vector3 best = desired;
     float best_cost = 0.5f * length(sub(current, desired)) / speed + time_cost(time);
     for (int round = 0; round < pattern.rounds; ++round) {
