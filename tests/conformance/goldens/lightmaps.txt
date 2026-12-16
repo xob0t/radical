@@ -1,0 +1,8 @@
+BEGIN lightmaps default
+default baked=-1 f:3F800000,f:3F800000,f:00000000,f:00000000 realtime=-1 f:3F800000,f:3F800000,f:00000000,f:00000000
+maps=2 mode=1 empty=1 color=1 dir=1 mask=1
+copy=1
+set baked=1 f:3E800000,f:3F000000,f:3E000000,f:BF000000 realtime=3 f:3F400000,f:3F800000,f:00000000,f:3F000000
+reserved baked=65534 f:3E800000,f:3F000000,f:3E000000,f:BF000000 realtime=-1 f:3F400000,f:3F800000,f:00000000,f:3F000000
+clear=0
+END

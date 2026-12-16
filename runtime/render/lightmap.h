@@ -22,4 +22,31 @@ struct BakedLightmap {
 // A null color means no usable baked map. The texture pointers are borrowed for this draw.
 BakedLightmap baked_lightmap(const Renderer* renderer);
 
+// Keep instance IDs so explicit texture destruction cannot leave dangling pointers.
+// A scene owns its entries until unload. Script replacements last until the next Single load.
+struct LightmapData {
+    int32_t color_id = 0, direction_id = 0, shadow_mask_id = 0;
+    int32_t scene = 0;  // positive scene handle, 0 script-owned, -1 vacant
+    Texture2D* color() const;
+    Texture2D* direction() const;
+    Texture2D* shadow_mask() const;
+};
+
+class LightmapSettings final : public Object {
+public:
+    LightmapSettings() : Object(ClassID::LightmapSettings, DeferRegister{}) { register_object(); }
+    ~LightmapSettings() override { begin_destroy(); }
+    int32_t mode = 0;
+    std::vector<LightmapData> maps;  // transferred to the global array when the scene becomes live
+};
+
+const std::vector<LightmapData>& lightmaps();
+void set_lightmaps(std::vector<LightmapData> maps);
+int32_t lightmaps_mode();
+void set_lightmaps_mode(int32_t mode);
+void reset_lightmaps();
+void add_scene_lightmaps(int32_t handle, LightmapSettings& settings, const std::vector<GameObject*>& objects);
+void remove_scene_lightmaps(int32_t handle);
+void merge_scene_lightmaps(int32_t source, int32_t destination);
+
 }  // namespace radical::render
