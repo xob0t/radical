@@ -12,7 +12,7 @@ namespace RadicalConformance
         {
             if (Frame == 0)
             {
-                target = new RenderTexture(64, 64, 24, RenderTextureFormat.ARGB32);
+                target = new RenderTexture(65, 65, 24, RenderTextureFormat.ARGB32);
                 target.Create();
                 var camera = GetComponent<Camera>();
                 Conf.Line("path " + (int)camera.renderingPath);
@@ -28,11 +28,11 @@ namespace RadicalConformance
                 camera.targetTexture = target;
                 return;
             }
-            var read = new Texture2D(64, 64, TextureFormat.RGBA32, false);
+            var read = new Texture2D(65, 65, TextureFormat.RGBA32, false);
             RenderTexture.active = target;
-            read.ReadPixels(new Rect(0, 0, 64, 64), 0, 0, false);
+            read.ReadPixels(new Rect(0, 0, 65, 65), 0, 0, false);
             RenderTexture.active = null;
-            Color32 pixel = read.GetPixels32()[32 * 64 + 32];
+            Color32 pixel = read.GetPixels32()[32 * 65 + 32];
             Conf.Line("centre " + pixel.r + " " + pixel.g + " " + pixel.b);
             Finish();
         }

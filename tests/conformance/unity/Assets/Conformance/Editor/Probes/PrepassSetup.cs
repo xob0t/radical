@@ -15,6 +15,9 @@ namespace RadicalConformance
             camera.clearFlags = CameraClearFlags.SolidColor;
             camera.backgroundColor = Color.red;
 
+            var sun = Child(probe.transform, "Sun").AddComponent<Light>();
+            sun.type = LightType.Directional;
+            sun.transform.localRotation = Quaternion.Euler(0, -60, 0);
             var mat = new Material(Shader.Find("Hidden/Conformance/Prepass"));
             Save(mat, "Prepass.mat");
             var quad = Child(probe.transform, "Quad");
