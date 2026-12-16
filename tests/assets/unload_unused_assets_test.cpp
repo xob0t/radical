@@ -39,6 +39,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/lighting.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"
@@ -690,7 +691,15 @@ int main() {
         // Loaded scene standalone stays kept while its scene is loaded.
         auto* scene_standalone = new render::Texture2D();
         scene_standalone->from_scene_file = true;
-        const int32_t s_standalone = player::add_empty_scene_for_test("StandaloneScene", {scene_standalone});
+        auto* settings = new render::RenderSettings();
+        settings->from_scene_file = true;
+        auto* sky = new render::Material();
+        auto* sky_tex = new render::Texture2D();
+        sky->persistent_asset = sky_tex->persistent_asset = true;
+        sky->props.set_texture(render::property_id("_MainTex"), sky_tex);
+        const int32_t sky_id = sky->instance_id, sky_tex_id = sky_tex->instance_id;
+        settings->skybox_id = sky_id;
+        const int32_t s_standalone = player::add_empty_scene_for_test("StandaloneScene", {scene_standalone, settings});
 
         // Unreferenced control asset MUST be unloaded.
         auto* unreferenced = new render::Texture2D();
@@ -699,6 +708,14 @@ int main() {
 
         player::unload_unused_assets("test-reachability");
         expect(find_object(unref_id) == nullptr, "unreferenced sibling texture is unloaded");
+        expect(settings->skybox() == sky && find_object(sky_tex_id) == sky_tex,
+               "loaded RenderSettings keep the skybox material and its texture alive");
+        auto* replacement = new render::Material();
+        settings->skybox_id = replacement->instance_id;
+        retire_object(replacement);
+        flush_graveyard();
+        expect(!settings->skybox(), "destroyed skybox resolves to null after the graveyard is flushed");
+        settings->skybox_id = sky_id;
         expect(!sr_tex->is_destroyed() && !sr_alpha->is_destroyed() && !sr_sec->is_destroyed() &&
                    !sr_mat_tex->is_destroyed() && !sr_pb_tex->is_destroyed() && !sr_mat->is_destroyed() &&
                    !sr_sp->is_destroyed(),
@@ -729,6 +746,7 @@ int main() {
         player::unload_scene_runtime(s_standalone);
         player::unload_scene_runtime(s_live);
         player::unload_unused_assets("test-after-scene-unload");
+        expect(!find_object(sky_id) && !find_object(sky_tex_id), "scene unload releases the skybox and its texture");
         expect(!find_object(sr_tex_id) && !find_object(anim_tex_id) && !find_object(tm_prefab_tex_id) &&
                    !find_object(standalone_id),
                "after unloading the scenes, previously referenced assets are unloaded");
