@@ -613,6 +613,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::AudioClip: return "AudioClip";
         case ClassID::AnimatorController: return "AnimatorController";
         case ClassID::Animator: return "Animator";
+        case ClassID::Animation: return "Animation";
         case ClassID::MonoBehaviour: return "MonoBehaviour";
         case ClassID::MonoScript: return "MonoScript";
         case ClassID::AnimatorOverrideController: return "AnimatorOverrideController";
@@ -996,6 +997,7 @@ bool Object::is_component() const {
         case ClassID::MonoBehaviour:
         case ClassID::AudioListener:
         case ClassID::AudioSource:
+        case ClassID::Animation:
         case ClassID::Animator:
         case ClassID::RectTransform:
         case ClassID::PlayableDirector:

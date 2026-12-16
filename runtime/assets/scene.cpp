@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "animation/legacy.h"
 #include "animation/objects.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
@@ -238,6 +239,42 @@ Object* load_playable_director(ser::ObjectHandle h) {
     }
     attach(h, d.game_object);
     return pd;
+}
+
+struct AnimationData {
+    u::PPtr game_object, clip;
+    std::vector<u::PPtr> clips;
+    int32_t wrap_mode = 0;
+    bool enabled = true, autoplay = true;
+};
+const ser::ArrayOps kClips = {&u::PPtr::kFields, ser::vec_resize<std::vector<u::PPtr>>,
+                             ser::vec_at<std::vector<u::PPtr>>};
+const ser::Field kAnimationFields[] = {
+    {"m_GameObject", ser::FieldKind::Struct, RADICAL_SER_OFF(AnimationData, game_object), &u::PPtr::kFields},
+    {"m_Enabled", ser::FieldKind::Bool, RADICAL_SER_OFF(AnimationData, enabled)},
+    {"m_Animation", ser::FieldKind::Struct, RADICAL_SER_OFF(AnimationData, clip), &u::PPtr::kFields},
+    {"m_Animations", ser::FieldKind::Array, RADICAL_SER_OFF(AnimationData, clips), nullptr, &kClips},
+    {"m_WrapMode", ser::FieldKind::I32, RADICAL_SER_OFF(AnimationData, wrap_mode), nullptr, nullptr, true},
+    {"m_PlayAutomatically", ser::FieldKind::Bool, RADICAL_SER_OFF(AnimationData, autoplay)},
+};
+const ser::FieldTable kAnimationTable = {"Animation", kAnimationFields, std::size(kAnimationFields)};
+
+Object* load_animation(ser::ObjectHandle h) {
+    AnimationData d;
+    if (!db().load_into(h, kAnimationTable, &d)) return nullptr;
+    auto* a = new Animation();
+    a->managed_class = engine_class(111);
+    a->enabled = d.enabled;
+    a->play_automatically = d.autoplay;
+    a->wrap_mode = d.wrap_mode;
+    adopt(h, a);
+    for (const auto& ref : d.clips) a->add_clip(fast_object_cast<AnimationClip>(load(h.file, ref)));
+    if (auto* clip = fast_object_cast<AnimationClip>(load(h.file, d.clip))) {
+        a->default_clip_id = clip->instance_id;
+        a->add_clip(clip);
+    }
+    attach(h, d.game_object);
+    return a;
 }
 
 struct AnimatorData {
@@ -472,6 +509,7 @@ const bool g_registered = (register_factory(ClassID::GameObject, load_game_objec
                            register_factory(ClassID::RectTransform, load_rect_transform),
                            register_factory(ClassID::Camera, load_camera),
                            register_factory(ClassID::AudioListener, load_audio_listener),
+                           register_factory(ClassID::Animation, load_animation),
                            register_factory(ClassID::Animator, load_animator),
                            register_factory(ClassID::PlayableDirector, load_playable_director),
                            register_factory(ClassID::MonoBehaviour, load_mono_behaviour), true);

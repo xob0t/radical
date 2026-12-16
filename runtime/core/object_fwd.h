@@ -23,6 +23,7 @@ enum class ClassID : int32_t {
     AudioClip = 83,
     AnimatorController = 91,
     Animator = 95,
+    Animation = 111,
     MonoBehaviour = 114,
     MonoScript = 115,
     AnimatorOverrideController = 221,

@@ -30,6 +30,7 @@ public:
     float length = 0.0f;
     float sample_rate = 60.0f;
     bool legacy = false;
+    int32_t wrap_mode = 0;
     bool loop_time = false;
     // Curves, bindings and events (animation/data.h); null for a clip with none. Shared and immutable once loaded.
     std::shared_ptr<const anim::ClipData> data;
