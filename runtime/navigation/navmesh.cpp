@@ -23,16 +23,35 @@ struct Filter final : dtQueryFilter {
     uint32_t mask;
 };
 
-// Unity 2020 computes barycentric weights from dot products in the detail
-// triangle's stored order. Detour 1.6 uses a cross product instead. The small
-// height difference is amplified when an agent measures velocity from two
-// projected positions. Keep Detour's result outside the polygon and on degenerate faces.
-float detail_height(const dtMeshTile& tile, const dtPoly& poly, const float* point, float fallback) {
+// Unity 2020 computes face heights with dot-product barycentrics and snaps
+// to edges with weighted endpoints. Even a one-ULP change in the projected
+// position feeds back into measured velocity and subsequent wall avoidance.
+bool project_detail(const dtMeshTile& tile, const dtPoly& poly, const float* point, float* result, bool& over) {
     const auto& detail = tile.detailMeshes[&poly - tile.polys];
     auto vertex = [&](int index) {
         if (index < poly.vertCount) return tile.verts + 3 * poly.verts[index];
         return tile.detailVerts + 3 * (detail.vertBase + index - poly.vertCount);
     };
+    float corners[3 * DT_VERTS_PER_POLYGON];
+    for (int i = 0; i < poly.vertCount; ++i) dtVcopy(corners + 3 * i, vertex(i));
+    over = dtPointInPolygon(point, corners, poly.vertCount);
+    if (!over) {
+        float best = INFINITY;
+        for (int i = 0; i < detail.triCount; ++i) {
+            const auto* tri = tile.detailTris + 4 * (detail.triBase + i);
+            for (int j = 2, next = 0; next < 3; j = next++) {
+                if (!(dtGetDetailTriEdgeFlags(tri[3], j) & DT_DETAIL_EDGE_BOUNDARY)) continue;
+                const float* a = vertex(tri[j]);
+                const float* b = vertex(tri[next]);
+                float t;
+                const float d = dtDistancePtSegSqr2D(point, a, b, t);
+                if (d >= best) continue;
+                best = d;
+                for (int k = 0; k < 3; ++k) result[k] = (1 - t) * a[k] + t * b[k];
+            }
+        }
+        return std::isfinite(best);
+    }
     for (int i = 0; i < detail.triCount; ++i) {
         const auto* tri = tile.detailTris + 4 * (detail.triBase + i);
         const float* a = vertex(tri[0]);
@@ -48,9 +67,12 @@ float detail_height(const dtMeshTile& tile, const dtPoly& poly, const float* poi
         const float inv = 1.f / det;
         const float s = (vv * up - uv * vp) * inv;
         const float t = (uu * vp - uv * up) * inv;
-        if (s >= 0 && t >= 0 && s + t <= 1) return a[1] + u[1] * s + v[1] * t;
+        if (s >= 0 && t >= 0 && s + t <= 1) {
+            dtVset(result, point[0], a[1] + u[1] * s + v[1] * t, point[2]);
+            return true;
+        }
     }
-    return fallback;
+    return false;
 }
 
 // Unity first projects along the surface's vertical axis, then searches in all directions.
@@ -71,8 +93,9 @@ struct Nearest final : dtPolyQuery {
     void consider(dtPolyRef candidate, const dtMeshTile& tile, const dtPoly& poly) {
         float p[3];
         bool over = false;
-        if (dtStatusFailed(current->active_mesh().query.closestPointOnPoly(candidate, point, p, &over))) return;
-        if (over) p[1] = detail_height(tile, poly, point, p[1]);
+        // Retain Detour's fallback for thin triangles and gaps in the detail mesh.
+        if (!project_detail(tile, poly, point, p, over) &&
+            dtStatusFailed(current->active_mesh().query.closestPointOnPoly(candidate, point, p, &over))) return;
         // BV queries use quantized, tile-clamped boxes and can include out-of-range edges.
         for (int i = 0; i < 3; ++i)
             if (std::abs(point[i] - p[i]) > extent[i]) return;
