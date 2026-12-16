@@ -29,6 +29,8 @@ public:
 
 #ifdef RADICAL_NAVMESH
     bool on_mesh();
+    void place_added();
+    Vector3 next_position();
     bool warp(Vector3 target);
     void move(Vector3 delta);
     void set_next_position(Vector3 target);
@@ -60,6 +62,7 @@ private:
     void write_position();
     void advance_corners();
     bool bound = false, manual = false, path_stale = false;
+    bool projection_pending = false;
     uint64_t mesh_revision = 0;
     int agent_type = 0;
     uint32_t area_mask = 0;
@@ -69,6 +72,7 @@ private:
     size_t corner = 0;
 #else
     bool on_mesh() const { return false; }
+    void place_added() {}
     void set_update_position(bool value) { update_position = value; }
 #endif
 };

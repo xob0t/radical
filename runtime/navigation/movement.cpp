@@ -59,6 +59,7 @@ void Agent::write_position() {
     Transform* t = game_object->transform();
     t->set_position(position);
     last_transform = t->position();
+    projection_pending = false;
 }
 
 void Agent::set_update_position(bool value) {
@@ -90,7 +91,21 @@ void Agent::bind() {
     agent_type = settings.agent_type;
     offset = settings.base_offset;
     bound = true;
-    write_position();
+    // A loaded agent already has a projected simulation position while paused. Its
+    // authored Transform remains visible until the first advancing AIUpdate.
+    last_transform = game_object->transform()->position();
+    projection_pending = true;
+}
+
+void Agent::place_added() {
+    // AddComponent places an active agent immediately.
+    if (on_mesh()) write_position();
+}
+
+Vector3 Agent::next_position() {
+    if (!on_mesh()) return {};
+    sync_transform();
+    return bound ? position : Vector3{};
 }
 
 bool Agent::on_mesh() {
@@ -138,6 +153,9 @@ bool Agent::warp(Vector3 target) {
     if (!active() || !project(target, position)) return false;
     reset_path();
     manual = false;
+    // Warp moves the Transform to the requested point, even with updatePosition off.
+    // Its projected point is reported separately by nextPosition.
+    game_object->transform()->set_position(target);
     bind();
     return true;
 }
@@ -279,7 +297,8 @@ void Agent::sync_transform() {
         detach();
         return;
     }
-    write_position();
+    last_transform = current;
+    projection_pending = true;
     if (has_path()) pending = true;
 }
 
@@ -287,6 +306,7 @@ void Agent::step(float dt) {
     if (!on_mesh()) return;
     sync_transform();
     if (!bound || !(dt > 0)) return;
+    if (projection_pending) write_position();
     // Queue requests until AIUpdate so scripts can observe pathPending and replace the target during Update.
     if (pending) {
         Path result;

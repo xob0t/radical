@@ -1,0 +1,5 @@
+{
+  "probe": "navmesh-pause",
+  "fps": 50,
+  "opt_in": true
+}

@@ -34,7 +34,9 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
   CalculateTriangulation returns world-space triangles from all active surfaces, including carved geometry,
   with a separate vertex range per ground polygon and one area index per triangle.
   [NavMeshAgent](../runtime/navigation/agent.h) follows path corners on upright surfaces at PreUpdate.AIUpdate
-  and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Movement carries velocity
+  and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. During a pause, scene
+  agents, Transform edits and Warp expose projected nextPosition while the Transform keeps its requested
+  position until the first advancing tick. AddComponent places active agents immediately. Movement carries velocity
   between ticks and turns with limited acceleration as the next path segment becomes visible. On approaches
   to bends, [static wall avoidance](../runtime/navigation/avoidance.cpp) samples velocities against nearby
   connected boundaries. The ranking approximates Unity's single-agent steering. Unity 2020 scripts can set
