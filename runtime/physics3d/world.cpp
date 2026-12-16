@@ -58,6 +58,7 @@ struct StaticCollider {
 
 struct ControllerEntry {
     ControllerId id = no_controller;
+    BodyId query_body = no_body;
     CapsuleController capsule;
     bool seen = false;
 };
@@ -173,6 +174,11 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     entry.id = world.scene->add(body);
 }
 
+void remove_controller(const ControllerEntry& entry) {
+    if (entry.query_body) world.scene->remove(entry.query_body);
+    if (entry.id != no_controller) world.scene->remove_controller(entry.id);
+}
+
 void sync_controller(CharacterController* c, Transform* t) {
     auto& entry = world.controllers[c->creation];
     entry.seen = true;
@@ -196,15 +202,29 @@ void sync_controller(CharacterController* c, Transform* t) {
         old.slope_limit_degrees == next.slope_limit_degrees && old.layer == next.layer &&
         old.collision_mask == next.collision_mask)
         return;
-    if (entry.id != no_controller) world.scene->remove_controller(entry.id);
-    entry = {world.scene->add_controller(next), next, true};
+    remove_controller(entry);
+    entry = {world.scene->add_controller(next), no_body, next, true};
+    if (entry.id == no_controller) return;
+
+    // Unity queries see 80% of both dimensions (physics3d-controller probe).
+    // A zero simulation mask keeps the query body out of contacts, controller
+    // sweeps and trigger pairs. Movement and triggers still use the full capsule.
+    constexpr float query_scale = 0.8f;
+    Body body;
+    body.shape = Capsule{query_scale * next.radius, query_scale * (next.height * 0.5f - next.radius)};
+    body.pose.position = next.position;
+    body.motion = Motion::Kinematic;
+    body.layer = next.layer;
+    body.collision_mask = 0;
+    body.collider = next.collider;
+    entry.query_body = world.scene->add(body);
 }
 
 template <class Map, class Remove>
 void remove_missing(Map& entries, Remove remove) {
     for (auto it = entries.begin(); it != entries.end();) {
         if (!it->second.seen) {
-            remove(it->second.id);
+            remove(it->second);
             it = entries.erase(it);
         } else {
             it->second.seen = false;
@@ -400,7 +420,7 @@ void sync_transforms() {
         sync_collider(sphere, sphere->shape, world.spheres);
     for (auto* capsule : live_capsules)
         sync_collider(capsule, capsule->shape, world.capsules);
-    auto remove = [](BodyId id) { if (id) world.scene->remove(id); };
+    auto remove = [](const auto& entry) { if (entry.id) world.scene->remove(entry.id); };
     remove_missing(world.boxes, remove);
     remove_missing(world.spheres, remove);
     remove_missing(world.capsules, remove);
@@ -411,7 +431,7 @@ void sync_transforms() {
         if (auto* t = active_transform(c)) sync_controller(c, t);
         else c->collision_flags = 0;
     }
-    remove_missing(world.controllers, [](ControllerId id) { world.scene->remove_controller(id); });
+    remove_missing(world.controllers, remove_controller);
     forget_inactive_pairs();
 }
 
@@ -422,8 +442,17 @@ const Scene* query_scene() {
         spheres.generation() != class_generation(ClassID::SphereCollider) ||
         capsules.generation() != class_generation(ClassID::CapsuleCollider) ||
         controllers.generation() != class_generation(ClassID::CharacterController) ||
-        world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation())
+        world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation()) {
         sync_transforms();
+    } else {
+        // Enable and hierarchy changes do not change the class generation.
+        for (auto* c : controllers.view()) {
+            if (bool(active_transform(c)) != (world.controllers.count(c->creation) != 0)) {
+                sync_transforms();
+                break;
+            }
+        }
+    }
     return world.scene.get();
 }
 
@@ -466,6 +495,9 @@ int32_t move(CharacterController* c, Vector3 displacement) {
     const auto pos = t->position();
     const auto p = result->position;
     if (!same(old, p)) {
+        // Move updates the Transform immediately, but even SyncTransforms
+        // leaves queries at the previous pose until the next simulation step.
+        world.scene->move_kinematic(entry.query_body, {p});
         t->set_position({pos.x + (p.x - old.x), pos.y + (p.y - old.y), pos.z + (p.z - old.z)});
         // Use the actual post-write transform for change detection (parent-space rounding).
         entry.capsule.position = t->transform_point(c->shape.center);

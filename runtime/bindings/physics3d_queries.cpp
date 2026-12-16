@@ -3,6 +3,7 @@
 #include <cstring>
 #include <limits>
 
+#include "bindings/marshal.h"
 #include "physics3d/world.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -114,9 +115,8 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Query_SphereCast_Injected(UnityEngine.P
 
 // Allocating calls return an empty managed array on a miss. Delay allocation
 // and wrapper creation until PhysX has returned from its query callbacks.
-RADICAL_ICALL("UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
-              Il2CppArray*, physics_raycast_all, (const int32_t* handle, const Ray* ray, float distance,
-                                                  int32_t mask, int32_t interaction)) {
+std::vector<RaycastHit> raycast_all(const int32_t* handle, const Ray* ray, float distance,
+                                    int32_t mask, int32_t interaction) {
     std::vector<RaycastHit> values;
     const auto* scene = physics_scene_valid(handle) && ray && mask ? query_scene() : nullptr;
     if (scene) {
@@ -128,6 +128,19 @@ RADICAL_ICALL("UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.Phy
                 return true;
             }, &values);
     }
+    return values;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction,UnityEngine.Bindings.BlittableArrayWrapper&)",
+              void, physics_raycast_all_native, (const int32_t* handle, const Ray* ray, float distance,
+                                                  int32_t mask, int32_t interaction, managed::BlittableArrayWrapper* out)) {
+    bindings::fill_blittable_array(out, raycast_all(handle, ray, distance, mask, interaction));
+}
+
+RADICAL_ICALL("UnityEngine.Physics::Internal_RaycastAll_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
+              Il2CppArray*, physics_raycast_all, (const int32_t* handle, const Ray* ray, float distance,
+                                                  int32_t mask, int32_t interaction)) {
+    auto values = raycast_all(handle, ray, distance, mask, interaction);
     auto* k = managed::find_class("UnityEngine", "RaycastHit");
     auto* result = k ? il2cpp::il2cpp_array_new(k, values.size()) : nullptr;
     if (result && !values.empty())
