@@ -81,7 +81,7 @@ RADICAL_ICALL("UnityEngine.Physics::get_gravity_Injected(UnityEngine.Vector3&)",
 
 RADICAL_ICALL("UnityEngine.Physics::set_gravity_Injected(UnityEngine.Vector3&)", void, physics_set_gravity,
               (const Vector3* value)) {
-    if (value) settings().gravity = *value;
+    if (value) set_gravity(*value);
 }
 
 RADICAL_ICALL("UnityEngine.Physics::IgnoreLayerCollision(System.Int32,System.Int32,System.Boolean)", void,

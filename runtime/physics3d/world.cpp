@@ -121,6 +121,12 @@ Settings& settings() {
     return *project;
 }
 
+void set_gravity(Vector3 gravity) {
+    if (!std::isfinite(gravity.x) || !std::isfinite(gravity.y) || !std::isfinite(gravity.z)) return;
+    if (world.scene) world.scene->set_gravity(gravity);
+    settings().gravity = gravity;
+}
+
 void sync_transforms() {
     // This slice only needs a scene while it has controllers. In particular, games using
     // BoxCollider purely as data need no SDK allocation or per-box work.

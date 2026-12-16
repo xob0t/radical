@@ -154,6 +154,10 @@ void exercise(CharacterController* c, BoxCollider* box) {
     auto height = test_icall<Get>("UnityEngine.CharacterController::get_height()");
     auto radius = test_icall<Get>("UnityEngine.CharacterController::get_radius()");
     auto center = test_icall<GetVec>("UnityEngine.CharacterController::get_center_Injected(UnityEngine.Vector3&)");
+    auto set_height = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CharacterController::set_height(System.Single)");
+    auto set_radius = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CharacterController::set_radius(System.Single)");
+    auto set_center = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.CharacterController::set_center_Injected(UnityEngine.Vector3&)");
     auto gravity = test_icall<void (*)(Vector3*)>("UnityEngine.Physics::get_gravity_Injected(UnityEngine.Vector3&)");
     auto set_gravity = test_icall<void (*)(const Vector3*)>("UnityEngine.Physics::set_gravity_Injected(UnityEngine.Vector3&)");
     auto enabled = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Collider::set_enabled(System.Boolean)");
@@ -169,8 +173,9 @@ void exercise(CharacterController* c, BoxCollider* box) {
     if (g_failures) return;
 
     // m_CachedPtr is at offset zero before managed::init.
-    auto* self = reinterpret_cast<Il2CppObject*>(&c);
-    auto* floor = reinterpret_cast<Il2CppObject*>(&box);
+    intptr_t controller_ptr = intptr_t(c), box_ptr = intptr_t(box);
+    auto* self = reinterpret_cast<Il2CppObject*>(&controller_ptr);
+    auto* floor = reinterpret_cast<Il2CppObject*>(&box_ptr);
     Vector3 v{};
     center(self, &v);
     expect(height(self) == 2.4f && radius(self) == 0.35f && v.y == 1.2f, "direct controller properties");
@@ -201,7 +206,17 @@ void exercise(CharacterController* c, BoxCollider* box) {
     expect_near(t->position().y, 0.05, 0.003, "world-space feet preserve skin clearance and offset center");
     expect(slide({1, -0.2f, 0}) == 4 && grounded(self), "move along floor stays grounded");
     expect_near(t->position().x, 1, 0.001, "world motion under scaled parent");
+    fixed_update(0.02f);
+    expect(grounded(self), "fixed tick preserves last Move");
     expect(slide({0, 1, 0}) == 0 && !grounded(self), "jump clears last-move flags");
+    set_height(self, 1.5f);
+    v = {0, 0.5f, 0};
+    set_center(self, &v);
+    expect(slide({0, -2, 0}) == 4, "resized controller lands");
+    expect_near(t->position().y, 0.3, 0.003, "new center and height affect the sweep");
+    set_height(self, 2.4f);
+    v.y = 1.2f;
+    set_center(self, &v);
     box->game_object->layer = 8;
     expect(drop() == 0 && t->position().y < -3, "box matrix row rejects controller layer 31");
     box->game_object->layer = 7;
@@ -231,9 +246,10 @@ void exercise(CharacterController* c, BoxCollider* box) {
     support->set_rotation({0, 0, 0.70710678f, 0.70710678f});
     v = {12, 2, 8};
     resize(floor, &v);
+    set_radius(self, 0.45f);
     t->set_position({0, 0, 0});
     expect(slide({5, 0, 0}) == 1 && !grounded(self), "rotated floor is a wall and reports Sides");
-    expect_near(t->position().x, 1.1, 0.003, "rotated offset and resized half extents");
+    expect_near(t->position().x, 1, 0.003, "rotated offset, resized half extents and new radius");
     support->set_position({0, 0, 0});
     support->set_rotation({0, 0, 0, 1});
     expect(drop() == 4, "restored floor");

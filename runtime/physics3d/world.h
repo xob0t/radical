@@ -34,6 +34,7 @@ struct Settings {
 
 Settings load_settings();
 Settings& settings();
+void set_gravity(Vector3 gravity);
 void sync_transforms();
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);

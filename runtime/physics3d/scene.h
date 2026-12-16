@@ -73,6 +73,7 @@ public:
     std::optional<Pose> pose(BodyId id) const;
     bool set_velocity(BodyId id, Vector3 velocity);  // dynamic, m/s
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
+    bool set_gravity(Vector3 gravity);
     bool step(float seconds);  // one synchronous step, including fetchResults
 
     ControllerId add_controller(const CapsuleController& capsule);  // no_controller on failure

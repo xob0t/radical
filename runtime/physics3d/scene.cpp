@@ -242,6 +242,12 @@ bool Scene::move_kinematic(BodyId id, Pose target) {
     return true;
 }
 
+bool Scene::set_gravity(Vector3 gravity) {
+    if (!px(gravity).isFinite()) return false;
+    impl_->scene->setGravity(px(gravity));
+    return true;
+}
+
 bool Scene::step(float seconds) {
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
     impl_->scene->simulate(seconds);
