@@ -709,6 +709,13 @@ RADICAL_ICALL("UnityEngine.Renderer::get_isPartOfStaticBatch_Injected(System.Int
     return mr && mr->batch_count != 0;
 }
 
+#ifndef __vita__
+RADICAL_ICALL("UnityEngine.Renderer::get_isPartOfStaticBatch()", bool, renderer_is_part_of_static_batch_direct,
+              (Il2CppObject* self)) {
+    return renderer_is_part_of_static_batch(managed::cached_ptr(self));
+}
+#endif
+
 RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
               renderer_get_l2w, (intptr_t self, Matrix4* ret)) {
     auto* r = object_cast<Renderer>(self);

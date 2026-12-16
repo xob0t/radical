@@ -556,6 +556,15 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll_Injected(UnityEngine.Bi
     return object_array(out, managed::classes.object);
 }
 
+#ifndef __vita__
+RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::LoadAll(System.String,System.Type)", Il2CppArray*,
+              resources_load_all_direct, (Il2CppString* path, Il2CppReflectionType* type)) {
+    ManagedSpanWrapper span{};
+    if (path) span = {il2cpp::il2cpp_string_chars(path), il2cpp::il2cpp_string_length(path)};
+    return resources_load_all(&span, type);
+}
+#endif
+
 RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindObjectsOfTypeAll(System.Type)", Il2CppArray*,
               resources_find_objects_of_type_all, (Il2CppReflectionType* type)) {
     Il2CppClass* k = class_of(type);
