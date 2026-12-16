@@ -69,6 +69,7 @@ struct StaticCollider {
     uint32_t mask = 0;
     bool trigger = false;
     bool seen = false;
+    Surface surface{};
 };
 
 struct ControllerEntry {
@@ -206,23 +207,25 @@ void sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
     const bool changed = version != entry.version || entry.shape.revision != mesh.revision();
+    const auto surface = c->material.value_or(settings().default_material);
     world.has_triggers |= c->is_trigger;
     if (!rb && entry.id && !changed && layer == entry.layer && mask == entry.mask &&
-        entry.trigger == c->is_trigger) return;
+        entry.trigger == c->is_trigger && entry.surface == surface) return;
     if (entry.id) world.scene->remove(entry.id);
     if (changed) entry.shape = {mesh.revision(), convex_geometry(mesh, *t)};
     entry.version = version;
     entry.layer = layer;
     entry.mask = mask;
     entry.trigger = c->is_trigger;
+    entry.surface = surface;
     entry.id = no_body;
     const auto& shape = entry.shape.geometry;
     if (!shape.valid()) return;
     if (rb) {
-        world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger});
+        world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger, surface});
     } else {
         entry.id = world.scene->add({shape, {t->position(), t->rotation()}, Motion::Static,
-                                     1, layer, mask, c->creation, c->is_trigger});
+                                     1, layer, mask, c->creation, c->is_trigger, surface});
     }
 }
 
@@ -241,10 +244,12 @@ void sync_mesh(MeshCollider* c) {
     const auto version = transform_version(t);
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
-    if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask)
+    const auto surface = c->material.value_or(settings().default_material);
+    if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
+        entry.surface == surface)
         return;
     if (entry.id) world.scene->remove(entry.id);
-    entry = {no_body, version, mesh->revision(), layer, mask, false, true};
+    entry = {no_body, version, mesh->revision(), layer, mask, false, true, surface};
 
     const auto* positions = mesh->channel(0);
     if (!positions || !mesh->has_cpu_data() || positions->count() < 3) return;
@@ -269,7 +274,7 @@ void sync_mesh(MeshCollider* c) {
     if (det < 0) {
         for (size_t i = 0; i < data.indices.size(); i += 3) std::swap(data.indices[i + 1], data.indices[i + 2]);
     }
-    entry.id = world.scene->add_static_mesh(data, {t->position()}, layer, mask, c->creation);
+    entry.id = world.scene->add_static_mesh(data, {t->position()}, layer, mask, c->creation, surface);
 }
 
 template<class C, class T>
@@ -281,6 +286,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     part.collision_mask = settings().layers[part.layer];
     part.collider = c->creation;
     part.trigger = c->is_trigger;
+    part.surface = c->material.value_or(settings().default_material);
     world.has_triggers |= part.trigger;
     part.local.position = shape.center;
     if (auto* rb = attached_rigidbody(t)) {
@@ -295,11 +301,11 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     // Transform versions use one monotonic counter, including reparenting. Avoid rebuilding unchanged statics.
     const auto version = transform_version(t);
     if (version == entry.version && same(shape, entry.shape) && part.layer == entry.layer &&
-        part.collision_mask == entry.mask && part.trigger == entry.trigger)
+        part.collision_mask == entry.mask && part.trigger == entry.trigger && part.surface == entry.surface)
         return;
 
     if (entry.id) world.scene->remove(entry.id);
-    entry = {no_body, version, shape, part.layer, part.collision_mask, part.trigger, true};
+    entry = {no_body, version, shape, part.layer, part.collision_mask, part.trigger, true, part.surface};
     if (!geometry(shape, t->lossy_scale(), part)) return;
     Body body;
     body.shape = part.shape;
@@ -308,6 +314,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     body.collision_mask = part.collision_mask;
     body.collider = part.collider;
     body.trigger = part.trigger;
+    body.surface = part.surface;
     entry.id = world.scene->add(body);
 }
 

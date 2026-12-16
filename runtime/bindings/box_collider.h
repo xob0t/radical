@@ -2,6 +2,9 @@
 #pragma once
 
 #include "core/object.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/material.h"
+#endif
 
 namespace radical {
 
@@ -12,6 +15,9 @@ public:
     bool is_trigger = false;
     Vector3 center{0, 0, 0};
     Vector3 size{1, 1, 1};
+#ifdef RADICAL_PHYSICS3D
+    std::optional<physics3d::Surface> material;
+#endif
 };
 
 // Whether the collider is in the physics scene, as Unity counts it: enabled, on an active GameObject.

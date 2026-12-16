@@ -44,11 +44,17 @@ produce a VPK or establish device performance, stack usage or floating-point beh
 ## PC player
 
 The [player bridge](../runtime/physics3d/world.cpp) shares one scene across loaded levels. It
-reads gravity and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
+reads gravity, the default contact material and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
 [Unity 2020 bindings](../runtime/bindings/physics3d.cpp) take managed receivers, including
 on methods named `_Injected`. The components support scene and prefab loading,
 `AddComponent` and `Instantiate`.
 
+- Box, sphere, capsule and mesh colliders retain authored static and dynamic friction,
+  bounciness and both combine modes from class 134 (`PhysicMaterial` in Unity 2020,
+  `PhysicsMaterial` in Unity 6). Each shape on a compound body uses its collider's
+  material. A missing reference inherits the project default. Without either material,
+  friction is 0.6, restitution is zero and both combine modes are Average. Clones copy
+  the authored values. Runtime material mutation is unsupported.
 - `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
   back through the Transform in world space. The caller supplies gravity in the displacement.
   `collisionFlags` and `isGrounded` describe the last move. The controller's `velocity` is the
@@ -219,7 +225,8 @@ Create, use and destroy scenes on one thread. Live scenes share the SDK. Each sc
 actors and can be destroyed independently. Supply positions in metres, positive shape dimensions
 and unit quaternions. `add` takes one centred box, sphere or Y-axis capsule. `add_moving`
 takes a list of local shapes and returns a single body ID. Ray and sweep hits also carry the
-hit shape's optional collider identifier. All shapes use a shared material (static and dynamic friction 0.6, zero restitution). Call `step` once per fixed interval.
+hit shape's optional collider identifier. Shapes with identical surface values share a PhysX material within the scene.
+Call `step` once per fixed interval.
 It completes the simulation and fetches results before returning.
 
 Each of the 32 layers has one bit. Both bodies' masks must admit the other layer for contact.

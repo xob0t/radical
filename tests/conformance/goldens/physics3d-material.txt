@@ -1,0 +1,7 @@
+BEGIN physics3d-material default
+average p:5400 p:13800
+minimum p:5160 p:14208
+multiply p:5128 p:14252
+maximum p:5640 p:13248
+priority p:5128 p:14252
+END
