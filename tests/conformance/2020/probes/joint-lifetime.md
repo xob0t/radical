@@ -20,3 +20,11 @@ pairs after registration. Destroying the group immediately or at the end of the
 frame matches the `pair-order` control, which disables the flat siblings in order
 1, 0, 3, 2. Both runs allow a populated simulation step after destruction before
 activating the fork.
+
+The `scene-forward` and `scene-reverse` cases load a replacement scene in Single
+mode. The runner, the inactive fork and a spare marker survive via
+`DontDestroyOnLoad`. The editor sorts four initially active joints by their
+serialized IDs and distributes them alternately between two scene roots.
+Disabling them in ascending or descending ID order reproduces the corresponding
+flat control. Explicit disable order avoids relying on which independent root
+Unity destroys first during scene unload.
