@@ -4145,7 +4145,7 @@ static void bind_lightmap(const BakedLightmap& map, const Renderer* renderer, Pr
 // A legacy deferred camera can still use an opaque mesh's own final shader without a light accumulation
 // pass. Run its base shader for depth (including clip/discard), never writing its normals to camera colour.
 // With no per-pixel lights to accumulate the pair can run together, in the ordinary opaque queue.
-static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
+static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
                                 const std::vector<std::string>& keywords, const DrawEnv& env,
                                 const gfx::DrawCall& geometry, const std::vector<std::string>* baked_keywords) {
     const ShaderPass *base = nullptr, *final = nullptr;
@@ -4154,17 +4154,16 @@ static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
         switch (light_mode_of(pass)) {
             case LightMode::PrePassBase: base = &pass; break;
             case LightMode::PrePassFinal: final = &pass; break;
-            case LightMode::ForwardAdd: return;
             default: break;
         }
     }
-    if (!base || !final) return;
+    if (!base || !final) return false;
 
     std::vector<std::string> kw = baked_keywords ? *baked_keywords : keywords;
     if (!baked_keywords) kw.emplace_back("LIGHTPROBE_SH");
     if (camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm) kw.emplace_back("UNITY_HDR_ON");
     const ProgramVariant* ps = select_variant(sd, final->ps, kw);
-    if (!ps) return;
+    if (!ps) return false;
     // Match the variant actually available after shader stripping. Zero direct light (including specular)
     // is all zeros in HDR and exp2(-0) in the logarithmic LDR buffer. Keep the binding local to this draw.
     const bool hdr = std::any_of(ps->keywords.begin(), ps->keywords.end(), [&](uint16_t k) {
@@ -4173,21 +4172,22 @@ static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     Substitute buffer;
     buffer.prop = property_id("_LightBuffer");
     buffer.gpu = default_texture(hdr ? "black" : "white");
-    if (!buffer.gpu) return;
+    if (!buffer.gpu) return false;
     Props lit = props;
     lit.sub = &buffer;
 
     // Resolve both programs before committing depth. A missing final variant must not create an occluder.
     PreparedPass depth, colour;
     ScopedPendingPass pin(&depth);
-    if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return;
+    if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return false;
     depth.state.blend.write_mask = 0;
     g_lit_block = object_lights().base;
     const bool ready = prepare_pass(sd, *final, lit, kw, env, colour);
     g_lit_block = nullptr;
-    if (!ready) return;
+    if (!ready) return false;
     submit_pass(depth, geometry);
     submit_pass(colour, geometry);
+    return true;
 }
 #endif
 
@@ -4226,8 +4226,7 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
         baked_keywords = &baked;
     }
     if (g_current && g_current->rendering_path == Camera::DeferredLighting && !g_current->orthographic &&
-        material->queue() <= 2500 && std::none_of(sub->passes.begin(), sub->passes.end(), pass_drawn_by_camera)) {
-        draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call, baked_keywords);
+        material->queue() <= 2500 && draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call, baked_keywords)) {
         return;
     }
 #endif
