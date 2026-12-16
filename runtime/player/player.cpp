@@ -4674,6 +4674,7 @@ int run(const Options& options) {
                 tick_coroutines(WaitKind::FixedUpdate, where);
             }
             flush_pending_destroys(fixed_pass_destroys);
+            audio::update_fixed(step_dt);
             player_loop::end_fixed_step();
             state_hash::fixed_step(frame, steps);  // RADICAL_STATE_HASH=fixed only
             steps++;

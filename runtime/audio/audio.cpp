@@ -20,11 +20,13 @@
 #include "audio/output.h"
 #include "audio/reverb.h"
 #include "audio/worker_log.h"
+#include "core/animation_curve.h"
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "core/native_thread.h"
 #include "core/platform.h"
 #include "core/profile.h"
+#include "core/unity_math.h"
 #include "player/first_use.h"
 #include "player/player.h"
 #include "player/timing.h"
@@ -41,6 +43,7 @@ namespace ser = serialize;
 // AudioManager (globalgamemanagers, class 11): the fields the mixer uses.
 struct AudioManagerData {
     float volume = 1;
+    float rolloff_scale = 1, doppler_factor = 1;
     int32_t sample_rate = 0;
     int32_t dsp_buffer_size = 0;
     int32_t virtual_voices = 512;
@@ -51,6 +54,8 @@ struct AudioManagerData {
     ser::Field { path, ser::FieldKind::kind, static_cast<uint32_t>(offsetof(AudioManagerData, member)), nullptr, nullptr, true }
 const ser::Field kAudioManagerFields[] = {
     AF("m_Volume", F32, volume),
+    AF("Rolloff Scale", F32, rolloff_scale),
+    AF("Doppler Factor", F32, doppler_factor),
     AF("m_SampleRate", I32, sample_rate),
     AF("m_DSPBufferSize", I32, dsp_buffer_size),
     AF("m_VirtualVoiceCount", I32, virtual_voices),
@@ -83,6 +88,7 @@ std::string env(const char* name) {
 
 struct Engine {
     bool tried = false;
+    float rolloff_scale = 1, doppler_factor = 1;
     bool frame_driven = false;
     // A frame-driven null output: what a real-time run does off the main thread (the mix, opening streams, reading
     // the clips its loader reads) is left out of the frame's work (end_frame), so a deterministic run's frame times
@@ -306,6 +312,8 @@ void start() {
         ~Timed() { g_frame.start_seconds += platform::now() - t0; }
     } timed{t_start};
     const AudioManagerData am = read_audio_manager();
+    if (std::isfinite(am.rolloff_scale)) g.rolloff_scale = std::max(am.rolloff_scale, 0.0f);
+    if (std::isfinite(am.doppler_factor)) g.doppler_factor = std::max(am.doppler_factor, 0.0f);
     const OutputConfig out_cfg = resolve_output_config(am, true);
     const std::string& kind = out_cfg.kind;
     const std::string& wav_path = out_cfg.wav_path;
@@ -625,12 +633,34 @@ namespace {
 
 // AudioSource from a scene or a prefab: the fields the mixer plays by. Unity 6.3 keeps the clip in m_Resource (an
 // AudioResource), earlier versions in m_audioClip.
+using AudioKeys = std::vector<NativeKeyframe>;
+const ser::Field kAudioKeyFields[] = {
+    RADICAL_SER_FIELD(NativeKeyframe, "time", F32, time),
+    RADICAL_SER_FIELD(NativeKeyframe, "value", F32, value),
+    RADICAL_SER_FIELD(NativeKeyframe, "inSlope", F32, in_tangent),
+    RADICAL_SER_FIELD(NativeKeyframe, "outSlope", F32, out_tangent),
+    RADICAL_SER_FIELD_OPT(NativeKeyframe, "weightedMode", I32, weighted_mode),
+    RADICAL_SER_FIELD_OPT(NativeKeyframe, "inWeight", F32, in_weight),
+    RADICAL_SER_FIELD_OPT(NativeKeyframe, "outWeight", F32, out_weight),
+};
+const ser::FieldTable kAudioKey = {"Keyframe", kAudioKeyFields, std::size(kAudioKeyFields)};
+const ser::ArrayOps kAudioKeys = {&kAudioKey, ser::vec_resize<AudioKeys>, ser::vec_at<AudioKeys>};
+
+std::shared_ptr<const NativeAnimationCurve> audio_curve(AudioKeys keys) {
+    auto curve = std::make_shared<NativeAnimationCurve>();
+    curve->keys = std::move(keys);
+    return curve;
+}
+
 struct SourceData {
     ser::unity::PPtr game_object;
     bool enabled = true;
     ser::unity::PPtr output_group, clip, resource;
     bool play_on_awake = true;
     float volume = 1, pitch = 1, pan = 0, doppler = 1;
+    float min_distance = 1, max_distance = 500;
+    int32_t rolloff = 0;
+    AudioKeys blend_keys, rolloff_keys;
     bool loop = false, mute = false, bypass_effects = false;
     int32_t priority = 128;
 };
@@ -650,6 +680,13 @@ const ser::Field kSourceFields[] = {
     SF("BypassEffects", Bool, bypass_effects),
     SF("Priority", I32, priority),
     SF("DopplerLevel", F32, doppler),
+    SF("MinDistance", F32, min_distance),
+    SF("MaxDistance", F32, max_distance),
+    SF("rolloffMode", I32, rolloff),
+    {"panLevelCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(SourceData, blend_keys), nullptr,
+     &kAudioKeys, true},
+    {"rolloffCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(SourceData, rolloff_keys), nullptr,
+     &kAudioKeys, true},
     SF("Pan2D", F32, pan),
 };
 #undef SF
@@ -669,7 +706,20 @@ Object* load_audio_source(ser::ObjectHandle h) {
     s->source.mute = d.mute;
     s->bypass_effects = d.bypass_effects;
     s->source.priority = std::clamp<int32_t>(d.priority, 0, 256);
-    s->doppler_level = std::isfinite(d.doppler) ? std::clamp(d.doppler, 0.0f, 5.0f) : 1.0f;
+    auto& p = s->spatial;
+    p.doppler_level = std::isfinite(d.doppler) ? std::clamp(d.doppler, 0.0f, 5.0f) : 1.0f;
+    p.rolloff = d.rolloff;
+    if (std::isfinite(d.max_distance)) p.max_distance = std::max(0.0f, d.max_distance);
+    if (std::isfinite(d.min_distance)) p.min_distance = std::clamp(d.min_distance, 0.0f, p.max_distance);
+    if (!d.blend_keys.empty() && std::isfinite(d.blend_keys.front().value))
+        p.blend = std::clamp(d.blend_keys.front().value, 0.0f, 1.0f);
+    if (d.blend_keys.size() > 1) p.blend_curve = audio_curve(std::move(d.blend_keys));
+    // Most 2D sources also serialize the default ease-out. Share the implicit curve with AddComponent.
+    const auto& keys = d.rolloff_keys;
+    const bool default_curve = keys.size() == 2 && keys[0].time == 0 && keys[0].value == 1 &&
+        keys[0].out_tangent == 0 && keys[0].weighted_mode == 0 && keys[1].time == 1 &&
+        keys[1].value == 0 && keys[1].in_tangent == 0 && keys[1].weighted_mode == 0;
+    if (!keys.empty() && !default_curve) p.rolloff_curve = audio_curve(std::move(d.rolloff_keys));
     s->play_on_awake = d.play_on_awake;
     assets::adopt(h, s);
     // The clip: an AudioClip in either field (an AudioRandomContainer resource isn't modelled).
@@ -761,7 +811,107 @@ void sync_filters(AudioSourceComponent* s, SourceFilters next) {
     if (g.mixer && (s->source.paused || g.mixer->is_playing(s->source))) g.mixer->update_params(s->source);
 }
 
+// Resolve once per frame, and only if a spatial voice needs a listener. Never retain a
+// Transform across frames or send scene objects to the mixer thread.
+struct Listener {
+    int32_t id = 0;
+    Vector3 position{};
+};
+
+Listener active_listener() {
+    Listener result;
+    for (auto* o : objects_of_class_raw(ClassID::AudioListener)) {
+        auto* listener = static_cast<Behaviour*>(o);
+        auto* go = listener->game_object;
+        if (!listener->enabled || listener->destroying || !go || go->persistent_asset || !go->active_in_hierarchy())
+            continue;
+        if (result.id && result.id < o->instance_id) continue;
+        if (auto* t = go->transform()) result = {o->instance_id, t->position()};
+    }
+    return result;
+}
+
+bool fixed_velocity(const AudioSourceComponent& s) {
+    if (s.spatial.velocity_mode != 0) return s.spatial.velocity_mode == 1;
+    for (auto* c : s.game_object->components)
+        if (c && (c->class_id == ClassID::Rigidbody || c->class_id == ClassID::Rigidbody2D)) return true;
+    return false;
+}
+
+float distance_gain(const SpatialSettings& p, float distance, float normalized) {
+    if (p.rolloff == 2) {
+        if (p.rolloff_curve) return std::clamp(p.rolloff_curve->evaluate(normalized), 0.0f, 1.0f);
+        // Default custom curve on AddComponent: two flat tangents, 1 at zero to 0 at max.
+        return 1 - normalized * normalized * (3 - 2 * normalized);
+    }
+    if (p.rolloff == 1) {
+        if (distance <= p.min_distance) return 1;
+        if (distance >= p.max_distance) return 0;
+        return (p.max_distance - distance) / (p.max_distance - p.min_distance);
+    }
+    // Unity 2020's logarithmic mode continues to fall beyond maxDistance. The project
+    // rolloff scale multiplies only the part of the distance beyond minDistance.
+    if (p.min_distance == 0) return 0;
+    return p.min_distance / (p.min_distance + std::max(0.0f, distance - p.min_distance) * g.rolloff_scale);
+}
+
+void sync_spatial(AudioSourceComponent& s, Listener listener, float dt, bool starting) {
+    using namespace unity_math;
+    auto& motion = s.motion;
+    auto& source = s.source;
+    const auto& p = s.spatial;
+    float attenuation = 1, doppler = 1;
+    auto* t = s.game_object ? s.game_object->transform() : nullptr;
+    if (p.spatial() && listener.id && t) {
+        const Vector3 pos = t->position();
+        const Vector3 offset = sub(pos, listener.position);
+        const float distance = length(offset);
+        const float normalized = p.max_distance > 0 ? std::min(distance / p.max_distance, 1.0f) : 1;
+        const float blend = p.blend_curve ? std::clamp(p.blend_curve->evaluate(normalized), 0.0f, 1.0f) : p.blend;
+        attenuation = (1 - blend) + blend * distance_gain(p, distance, normalized);
+
+        const bool fixed = fixed_velocity(s);
+        if (motion.listener_id != listener.id || motion.fixed != fixed || (starting && !g.mixer->is_playing(source))) {
+            motion = {listener.id, fixed, pos, {}, listener.position};
+        } else if (starting) {
+            // A new one-shot shares the live source's pitch. Don't consume this frame's motion twice.
+            doppler = source.doppler;
+        } else {
+            if (dt > 0 && distance > 0 && p.doppler_level > 0) {
+                const Vector3 velocity = fixed ? motion.velocity : scale(sub(pos, motion.position), 1 / dt);
+                const Vector3 listener_velocity = scale(sub(listener.position, motion.listener_position), 1 / dt);
+                const float radial = dot(sub(velocity, listener_velocity), offset) / distance;
+                // Offline Unity 2020 tone sweeps: linear shift at 340 units/s, scaled by spatial blend.
+                doppler = std::max(0.0f, 1 - radial * (blend * p.doppler_level * g.doppler_factor / 340.0f));
+            }
+            if (!fixed) motion.position = pos;
+            motion.listener_position = listener.position;
+        }
+    } else {
+        motion = {};
+    }
+    if (!std::isfinite(attenuation)) attenuation = 1;
+    if (!std::isfinite(doppler)) doppler = 1;
+    if (source.attenuation == attenuation && source.doppler == doppler) return;
+    source.attenuation = attenuation;
+    source.doppler = doppler;
+    if (source.paused || g.mixer->is_playing(source)) g.mixer->update_params(source);
+}
+
 }  // namespace
+
+void update_fixed(float dt) {
+    if (!g.mixer || dt <= 0) return;
+    for (auto* s : g_sources) {
+        auto& m = s->motion;
+        if (!m.fixed || !s->game_object) continue;
+        if (auto* t = s->game_object->transform()) {
+            const Vector3 pos = t->position();
+            m.velocity = unity_math::scale(unity_math::sub(pos, m.position), 1 / dt);
+            m.position = pos;
+        }
+    }
+}
 
 void refresh_filters(GameObject* go) {
     if (!go || go->destroyed) return;
@@ -990,6 +1140,8 @@ void route_source(AudioSourceComponent* s) {
     if (!s || !g.mixer) return;
     // First play picks up scene and clone components in either attachment order.
     sync_filters(s, filters_on(s->game_object));
+    if (s->spatial.spatial() || s->motion.listener_id)
+        sync_spatial(*s, s->spatial.spatial() ? active_listener() : Listener{}, 0, true);
     if (s->output_group_id == s->routed_group_id) return;
     s->routed_group_id = s->output_group_id;
     g.mixer->set_source_bus(s->source, bus_for_group(s->output_group_id), 1.0f);
@@ -1007,6 +1159,23 @@ void note_awake(AudioSourceComponent* s) {
 void update_frame(float delta_time, float unscaled_delta_time) {
     update_mixers(delta_time, unscaled_delta_time);
     if (g.mixer) g.mixer->flush_staged();  // the frame's bus effect edits, each whole
+    if (g.mixer) {
+        Listener listener;
+        bool searched = false;
+        for (auto* s : g_sources) {
+            if (!s->spatial.spatial() && !s->motion.listener_id) continue;
+            if (!s->source.paused && !g.mixer->is_playing(s->source)) {
+                s->motion = {};
+                s->source.attenuation = s->source.doppler = 1;
+                continue;
+            }
+            if (!searched) {
+                listener = active_listener();
+                searched = true;
+            }
+            sync_spatial(*s, listener, s->source.paused ? 0 : delta_time, false);
+        }
+    }
     // Play On Awake. Unity plays a source when it is added to the audio manager (created, enabled or activated);
     // scripts that then play, stop or reclip it override that, which awake_touched stands for here. The queue holds
     // only sources that woke since the last frame, so a frame where none did costs nothing.

@@ -252,6 +252,9 @@ struct Source {
     // Properties.
     std::shared_ptr<const ClipAudio> clip;
     float volume = 1, pitch = 1, pan = 0;
+    // Main-thread spatial multipliers, independent of the script-visible volume and pitch.
+    float attenuation = 1, doppler = 1;
+    float effective_pitch() const;
     bool mute = false, loop = false, ignore_listener_pause = false;
     SourceFilters filters;
     int priority = 128;
@@ -496,7 +499,7 @@ private:
     void mix_block(float* out);
     void mix_voice(Voice& v, float* out, int64_t now, int n, bool audible);
     void process_buses(float* out, int n);
-    // A voice's pitch: its own (clamped to 0..3) times its buses' up the chain, at most kMaxVoicePitch (mixer thread).
+    // Source pitch including Doppler, times its buses up the chain, at most kMaxVoicePitch (mixer thread).
     float voice_pitch(const Voice& v) const;
     static constexpr float kMaxVoicePitch = 256.0f;
     void rebuild_bus_order();

@@ -1,0 +1,8 @@
+BEGIN audio-spatial default
+defaults rolloff=0 velocity=0 doppler=f:3F800000 blend=f:00000000 min=f:3F800000 max=f:43FA0000
+loaded rolloff=1 velocity=0 doppler=f:3FC00000 blend=f:3F200000 min=f:40000000 max=f:41200000
+upper rolloff=2 velocity=1 doppler=f:40A00000 blend=f:3F800000 min=f:41200000 max=f:41200000
+crossed rolloff=2 velocity=2 doppler=f:40A00000 blend=f:3F800000 min=f:41200000 max=f:41200000
+lower rolloff=2 velocity=2 doppler=f:00000000 blend=f:00000000 min=f:00000000 max=f:00000000
+copy rolloff=2 velocity=0 doppler=f:40A00000 blend=f:3F800000 min=f:41200000 max=f:41200000
+END
