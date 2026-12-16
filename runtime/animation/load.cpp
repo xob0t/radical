@@ -17,6 +17,7 @@
 #include "assets/assets.h"
 #include "core/log.h"
 #include "core/object.h"
+#include "core/unity_math.h"
 #include "serialize/asset_db.h"
 #include "serialize/serialized_file.h"
 #include "core/mutex.h"
@@ -114,6 +115,14 @@ const ser::FieldTable kPPtrTable = {"PPtr", kPPtrElem, 1};
 const ser::ArrayOps kPPtrVec = {&kPPtrTable, ser::vec_resize<std::vector<u::PPtr>>, ser::vec_at<std::vector<u::PPtr>>};
 
 // ---- AnimationClip ----
+
+const ser::Field kEndpointFields[] = {
+    {"m_Start", ser::FieldKind::F32, RADICAL_SER_OFF(CurveEndpoints, start)},
+    {"m_Stop", ser::FieldKind::F32, RADICAL_SER_OFF(CurveEndpoints, stop)},
+};
+const ser::FieldTable kEndpointTable = {"ValueDelta", kEndpointFields, 2};
+const ser::ArrayOps kEndpointVec = {&kEndpointTable, ser::vec_resize<std::vector<CurveEndpoints>>,
+                                    ser::vec_at<std::vector<CurveEndpoints>>};
 
 struct BindingData {
     uint32_t path = 0, attribute = 0;
@@ -214,7 +223,8 @@ struct ClipRaw {
     bool legacy = false;
     float sample_rate = 60.0f;
     float start_time = 0, stop_time = 0;
-    bool loop_time = false;
+    bool loop_time = false, loop_blend = false;
+    std::vector<CurveEndpoints> endpoints;
     std::vector<uint32_t> streamed;
     uint32_t streamed_curves = 0;
     uint32_t discrete_curves = 0;
@@ -241,6 +251,9 @@ const ser::Field kClipFields[] = {
     {"m_MuscleClip.m_StartTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, start_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_StopTime", ser::FieldKind::F32, RADICAL_SER_OFF(ClipRaw, stop_time), nullptr, nullptr, true},
     {"m_MuscleClip.m_LoopTime", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, loop_time), nullptr, nullptr, true},
+    {"m_MuscleClip.m_LoopBlend", ser::FieldKind::Bool, RADICAL_SER_OFF(ClipRaw, loop_blend), nullptr, nullptr, true},
+    {"m_MuscleClip.m_ValueArrayDelta", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, endpoints), nullptr, &kEndpointVec,
+     true},
     {CLIP "m_StreamedClip.data", ser::FieldKind::Array, RADICAL_SER_OFF(ClipRaw, streamed), nullptr, &kU32Vec, true},
     {CLIP "m_StreamedClip.curveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipRaw, streamed_curves), nullptr, nullptr, true},
     {CLIP "m_StreamedClip.discreteCurveCount", ser::FieldKind::U32, RADICAL_SER_OFF(ClipRaw, discrete_curves), nullptr, nullptr,
@@ -413,6 +426,7 @@ Object* load_animation_clip(ser::ObjectHandle h) {
               r.name.c_str(), next, d->curve_count(), d->streamed_count, d->dense_count, d->constants.size());
         ok = false;
     }
+    if (ok && !r.legacy && r.loop_blend) d->prepare_loop_pose(r.endpoints);
     d->file = h.file;
     d->pptrs.reserve(r.pptrs.size());
     for (const u::PPtr& p : r.pptrs) d->pptrs.push_back({p.file_id, p.path_id});
@@ -1056,6 +1070,62 @@ Il2CppClass* ClipData::resolve_binding_script(size_t binding_index) const {
         return sk;
     }
     return binding_scripts[binding_index];
+}
+
+static bool rotation_binding(const Binding& b) {
+    return b.curves == 4 || (b.curves == 3 && b.attribute == kTransformEuler);
+}
+
+void ClipData::prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints) {
+    loop_deltas.clear();
+    if (!loop_time || !(stop > start) || endpoints.size() != curve_count()) return;
+
+    // Unity stores the original endpoints in curve order, even for resampled or compressed tracks.
+    loop_deltas.resize(bindings.size());
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const Binding& b = bindings[i];
+        if (b.is_pptr || b.is_int) continue;
+        const CurveEndpoints* c = endpoints.data() + b.first_curve;
+        if (rotation_binding(b)) {
+            if (std::all_of(c, c + b.curves, [](CurveEndpoints v) { return v.start == v.stop; })) continue;
+            Quaternion first, last;
+            if (b.curves == 4) {
+                first = {c[0].start, c[1].start, c[2].start, c[3].start};
+                last = {c[0].stop, c[1].stop, c[2].stop, c[3].stop};
+            } else {
+                constexpr float rad = unity_math::kDeg2Rad;
+                first = unity_math::from_euler_rad({c[0].start * rad, c[1].start * rad, c[2].start * rad});
+                last = unity_math::from_euler_rad({c[0].stop * rad, c[1].stop * rad, c[2].stop * rad});
+            }
+            const Quaternion q = unity_math::inverse(last) * first;
+            loop_deltas[i] = {q.x, q.y, q.z, q.w};
+        } else {
+            Vector4& d = loop_deltas[i];
+            d.x = c[0].start - c[0].stop;
+            if (b.curves == 3) {
+                d.y = c[1].start - c[1].stop;
+                d.z = c[2].start - c[2].stop;
+            }
+        }
+    }
+}
+
+void ClipData::apply_loop_pose(size_t binding, float phase, float* value) const {
+    const Vector4& d = loop_deltas[binding];
+    if (d.x == 0 && d.y == 0 && d.z == 0) return;  // unchanged or discrete
+    const Binding& b = bindings[binding];
+    if (rotation_binding(b)) {
+        // Unity scales only the vector part of the relative rotation, leaving w fixed.
+        const Quaternion q{value[0], value[1], value[2], value[3]};
+        const Quaternion r = unity_math::qnormalize(q * Quaternion{phase * d.x, phase * d.y, phase * d.z, d.w});
+        value[0] = r.x, value[1] = r.y, value[2] = r.z, value[3] = r.w;
+    } else {
+        value[0] += phase * d.x;
+        if (b.curves == 3) {
+            value[1] += phase * d.y;
+            value[2] += phase * d.z;
+        }
+    }
 }
 
 float ClipData::sample_curve(uint32_t curve, float t) const {

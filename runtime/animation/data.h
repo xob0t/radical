@@ -85,6 +85,10 @@ struct Event {
     int32_t message_options = 0;  // SendMessageOptions: 0 RequireReceiver, 1 DontRequireReceiver
 };
 
+struct CurveEndpoints {
+    float start, stop;
+};
+
 struct ClipData {
     float start = 0, stop = 0;  // the muscle clip's time range (seconds)
     bool loop_time = false;
@@ -101,6 +105,8 @@ struct ClipData {
     std::vector<float> constants;
     std::vector<Binding> bindings;
     std::vector<Event> events;
+    // Loop Pose stores one end-to-start correction per binding, after Euler conversion.
+    std::vector<Vector4> loop_deltas;
     bool has_root_curve = false;  // a position curve on the Animator's own Transform (generic root motion)
     int32_t root_binding = -1;
 
@@ -122,6 +128,10 @@ struct ClipData {
     uint32_t curve_count() const { return streamed_count + dense_count + uint32_t(constants.size()); }
     // Values of every curve at clip-local time t (seconds from `start`), into out[curve_count()].
     void sample(float t, float* out) const;
+    // Pose sampling uses clip-local time after wrapping. Root motion still reads the raw curves.
+    void prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints);
+    float loop_phase(float t) const { return loop_deltas.empty() ? 0.0f : t / (stop - start); }
+    void apply_loop_pose(size_t binding, float phase, float* value) const;
     // One curve's value at time t.
     float sample_curve(uint32_t curve, float t) const;
     // The object pptrCurveMapping[index] names (loaded on first use), or null.

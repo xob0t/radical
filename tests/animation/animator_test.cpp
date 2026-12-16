@@ -526,6 +526,55 @@ int main() {
     expect(!anim::has_state(a, 0, int32_t(h("Nope"))) && anim::has_state(a, 0, int32_t(h("Base Layer.Run"))),
            "HasState by short name and full path");
 
+    // Loop Pose uses each contributing clip's own phase and endpoints before weighting.
+    {
+        auto make_fade = [&](bool corrected) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = h("body");
+            b.attribute = h("m_Color.a");
+            b.type_id = 212;
+            d->bindings.push_back(b);
+            add_streamed_curve(*d, {{0, 0.25f}, {1, 0.75f}, {2, 0.75f}}, true);
+            auto* clip = make_clip(corrected ? "Corrected" : "Uncorrected", 2, true, d);
+            if (corrected) {
+                d->prepare_loop_pose({});
+                expect(d->loop_phase(1) == 0, "loop pose ignores missing endpoint data");
+                d->prepare_loop_pose({{0.25f, 0.75f}});
+            }
+            return clip;
+        };
+        auto* blend_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        blend_ctrl->clips = {make_fade(true), make_fade(false)};
+        auto data = std::make_shared<anim::ControllerData>();
+        data->parameters.push_back({h("Weight"), anim::kParamFloat, 0.25f});
+        data->layers.emplace_back();
+        auto blend = state("LoopBlend", 0);
+        anim::BlendNode node, left, right;
+        node.type = anim::kBlend1D;
+        node.param_x = h("Weight");
+        node.children = {1, 2};
+        node.thresholds = {0, 1};
+        left.clip_index = 0;
+        right.clip_index = 1;
+        blend.blend_trees[0].nodes = {node, left, right};
+        data->state_machines.emplace_back().states.push_back(blend);
+        blend_ctrl->data = data;
+        auto* actor = make_go("loop", nullptr);
+        auto* sprite = new render::SpriteRenderer();
+        make_go("body", actor->transform())->add_component(sprite);
+        auto* animator = new Animator();
+        actor->add_component(animator);
+        animator->controller = blend_ctrl;
+        animator->ensure_initialized();
+        for (float nt : {0.5f, 1.5f, -0.5f}) {
+            anim::play(animator, int32_t(h("LoopBlend")), 0, nt, false);
+            anim::update_one(animator, 0);
+            expect(near(sprite->color.a, 0.75f * 0.5f + 0.25f * 0.75f),
+                   "loop pose corrects only the opted-in clip across positive and negative cycles");
+        }
+    }
+
     // 5. Root motion: a root position curve moving 2 units/s along x.
     GameObject* mover = make_go("mover", nullptr);
     auto move_data = std::make_shared<anim::ClipData>();
@@ -544,6 +593,8 @@ int main() {
         move_data->root_binding = 0;
     }
     AnimationClip* move = make_clip("Move", 1.0f, true, move_data);
+    move_data->prepare_loop_pose({{0, 2}, {0, 0}, {0, 0}});
+    expect(near(move_data->sample_curve(0, 0.5f), 1.0f), "loop pose preserves raw root displacement");
     auto* move_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
     move_ctrl->clips = {move};
     {
@@ -1058,6 +1109,12 @@ int main() {
                "timeline: removeStartOffset plays from the first frame, turned by the track's Euler rotation");
         expect(std::fabs(q.x * want_q.x + q.y * want_q.y + q.z * want_q.z + q.w * want_q.w) > 0.9999f,
                "timeline: a position-only clip turns the root's rest rotation by the offset (30 + 90 degrees)");
+        path_data->loop_time = path->loop_time = true;
+        path_data->prepare_loop_pose({{1, 1}, {7, 12}, {0, 0}});
+        anim::set_timeline_pose(ca, cdir->instance_id, Layers{{sample(tr, {0, 0, 0}, {0, 0, 0}, true, 0.5f)}});
+        anim::apply_timeline_now(ca);
+        p = cam->transform()->local_position;
+        expect(near(p.x, 0) && near(p.y, -5), "timeline: loop pose precedes root offsets and start removal");
         anim::release_timeline(ca, cdir->instance_id);
 
         // A rotation-only clip still gets the translation, from the root's rest position.

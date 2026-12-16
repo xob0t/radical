@@ -1,0 +1,5 @@
+{
+  "probe": "animator-loop-pose",
+  "fps": 50,
+  "ulps": 32
+}

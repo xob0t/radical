@@ -1,0 +1,18 @@
+BEGIN animator-loop-pose default
+pose flags=0 quarter=1 root=f:3F400000 x=f:3FC00000 scale=f:3FA80000 alpha=f:3EC00000 qx=f:3DD72767 qy=f:3CDF0688 qz=f:3E8BE2ED qw=f:3F74B00E eulerY=f:3F098C78
+pose flags=0 quarter=2 root=f:3FC00000 x=f:40000000 scale=f:40000000 alpha=f:3F000000 qx=f:3DDAEC1D qy=f:BE24AF99 qz=f:3F00EE5B qw=f:3F5790FA eulerY=f:3F3504F4
+pose flags=0 quarter=3 root=f:40100000 x=f:40200000 scale=f:402C0000 alpha=f:3F200000 qx=f:3EFB849D qy=f:3C84024C qz=f:3E2177B3 qw=f:3F5B421B eulerY=f:3F57E881
+pose flags=0 quarter=4 root=f:40400000 x=f:40400000 scale=f:40400000 alpha=f:3F400000 qx=f:3F3A8F68 qy=f:3E40C16A qz=f:BE710E50 qw=f:3F1D6889 eulerY=f:3F708FB3
+pose flags=1 quarter=1 root=f:3F400000 x=f:3FC00000 scale=f:3FA80000 alpha=f:3EC00000 qx=f:3DD72767 qy=f:3CDF0688 qz=f:3E8BE2ED qw=f:3F74B00E eulerY=f:3F098C78
+pose flags=1 quarter=2 root=f:3FC00000 x=f:40000000 scale=f:40000000 alpha=f:3F000000 qx=f:3DDAEC1D qy=f:BE24AF99 qz=f:3F00EE5B qw=f:3F5790FA eulerY=f:3F3504F4
+pose flags=1 quarter=3 root=f:40100000 x=f:40200000 scale=f:402C0000 alpha=f:3F200000 qx=f:3EFB849D qy=f:3C84024C qz=f:3E2177B3 qw=f:3F5B421B eulerY=f:3F57E881
+pose flags=1 quarter=4 root=f:00000000 x=f:3F800000 scale=f:3F800000 alpha=f:3E800000 qx=f:3DBD9198 qy=f:3E599D8D qz=f:3C773C8E qw=f:3F78FF61 eulerY=f:3EAF1D42
+pose flags=2 quarter=1 root=f:3F400000 x=f:3FC00000 scale=f:3FA80000 alpha=f:3EC00000 qx=f:3DD72767 qy=f:3CDF0688 qz=f:3E8BE2ED qw=f:3F74B00E eulerY=f:3F098C78
+pose flags=2 quarter=2 root=f:3FC00000 x=f:40000000 scale=f:40000000 alpha=f:3F000000 qx=f:3DDAEC1D qy=f:BE24AF99 qz=f:3F00EE5B qw=f:3F5790FA eulerY=f:3F3504F4
+pose flags=2 quarter=3 root=f:40100000 x=f:40200000 scale=f:402C0000 alpha=f:3F200000 qx=f:3EFB849D qy=f:3C84024C qz=f:3E2177B3 qw=f:3F5B421B eulerY=f:3F57E881
+pose flags=2 quarter=4 root=f:40400000 x=f:40400000 scale=f:40400000 alpha=f:3F400000 qx=f:3F3A8F68 qy=f:3E40C16A qz=f:BE710E50 qw=f:3F1D6889 eulerY=f:3F708FB3
+pose flags=3 quarter=1 root=f:00000000 x=f:3F800000 scale=f:3F500000 alpha=f:3E800000 qx=f:BE02FBF3 qy=f:BD4DAF63 qz=f:3E9BA5E8 qw=f:3F715561 eulerY=f:3E8C5897
+pose flags=3 quarter=2 root=f:00000000 x=f:3F800000 scale=f:3F800000 alpha=f:3E800000 qx=f:BE92428B qy=f:BEC5C1A1 qz=f:3EDC05C1 qw=f:3F43B9D8 eulerY=f:3E7B5F62
+pose flags=3 quarter=3 root=f:00000000 x=f:3F800000 scale=f:3F980000 alpha=f:3E800000 qx=f:BDF23F8C qy=f:BE0D6097 qz=f:3E4D2722 qw=f:3F76741D eulerY=f:3E8AA056
+pose flags=3 quarter=4 root=f:00000000 x=f:3F800000 scale=f:3F800000 alpha=f:3E800000 qx=f:3DBD9198 qy=f:3E599D8D qz=f:3C773C8E qw=f:3F78FF61 eulerY=f:3EAF1D42
+END
