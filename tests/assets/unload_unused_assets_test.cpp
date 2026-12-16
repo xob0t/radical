@@ -39,6 +39,7 @@
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/lightmap.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"
@@ -186,6 +187,27 @@ std::vector<uint8_t> build_schema() {
         {4, "int", "size", 4, 0},
         {4, "char", "data", 1, 0},
     };
+    const std::vector<NodeSpec> renderer_nodes = {
+        {0, "MeshRenderer", "Base", 20, 0},
+        {1, "UInt16", "m_LightmapIndex", 2, 0},
+        {1, "UInt16", "m_LightmapIndexDynamic", 2, 0},
+        {1, "Vector4f", "m_LightmapTilingOffset", 16, 0},
+        {2, "float", "x", 4, 0}, {2, "float", "y", 4, 0},
+        {2, "float", "z", 4, 0}, {2, "float", "w", 4, 0},
+    };
+    std::vector<NodeSpec> lightmap_nodes = {
+        {0, "LightmapSettings", "Base", -1, 0},
+        {1, "vector", "m_Lightmaps", -1, 0},
+        {2, "Array", "Array", -1, 0},
+        {3, "int", "size", 4, 0},
+        {3, "LightmapData", "data", 36, 0},
+    };
+    for (const char* name : {"m_Lightmap", "m_DirLightmap", "m_ShadowMask"}) {
+        lightmap_nodes.push_back({4, "PPtr<Texture2D>", name, 12, 0});
+        lightmap_nodes.push_back({5, "int", "m_FileID", 4, 0});
+        lightmap_nodes.push_back({5, "SInt64", "m_PathID", 8, 0});
+    }
+    lightmap_nodes.push_back({1, "int", "m_LightmapsMode", 4, 0});
     const std::vector<NodeSpec> text_nodes = {
         {0, "TextAsset", "Base", -1, 0},
         {1, "string", "m_Name", -1, 0},
@@ -225,7 +247,9 @@ std::vector<uint8_t> build_schema() {
         const std::vector<NodeSpec>* nodes;
     };
     const ClassDef classes[] = {
+        {23, "MeshRenderer", &renderer_nodes},
         {28, "Texture2D", &tex_nodes},
+        {157, "LightmapSettings", &lightmap_nodes},
         {49, "TextAsset", &text_nodes},
         {141, "BuildSettings", &bs_nodes},
     };
@@ -817,6 +841,43 @@ int main() {
                 expect(!rt->unload_asset_data(), "and the written texture is a script's now: UnloadAsset keeps it");
             }
         }
+
+        // Two baked slots with a hole, a renderer using slot 1 and three distinct scene-local texture PPtrs.
+        std::vector<uint8_t> renderer, maps;
+        push_le16(renderer, 1);
+        push_le16(renderer, 0xffff);
+        for (uint32_t bits : {0x3f000000u, 0x3e800000u, 0xbe000000u, 0x3f400000u}) push_le32(renderer, bits);
+        push_le32(maps, 2);
+        for (int path : {0, 0, 0, 3, 4, 5}) {
+            push_le32(maps, 0);
+            push_le64(maps, path);
+        }
+        push_le32(maps, 1);
+        write_bytes(data_dir / "level0", build_serialized_file({
+            {1, 23, renderer}, {2, 157, maps},
+            {3, 28, make_texture2d_payload("Color", 4, 4, rgba)},
+            {4, 28, make_texture2d_payload("Direction", 4, 4, rgba)},
+            {5, 28, make_texture2d_payload("Mask", 4, 4, rgba)},
+        }));
+        auto* level = assets::db().file("level0");
+        assets::SceneLoadScope scope(level);
+        auto load = [&](int path) { return assets::load(assets::db().find(level, path)); };
+        auto* surface = dynamic_cast<render::MeshRenderer*>(load(1));
+        auto* settings = dynamic_cast<render::LightmapSettings*>(load(2));
+        auto* color = load(3);
+        auto* direction = load(4);
+        auto* mask = load(5);
+        const int32_t scene = player::add_empty_scene_for_test("Lightmaps", {surface, settings, color, direction, mask});
+        auto baked = render::baked_lightmap(surface);
+        expect(surface && surface->lightmap(true).index == -1 && baked.scale_offset.x == 0.5f &&
+                   baked.scale_offset.y == 0.25f && baked.scale_offset.z == -0.125f && baked.scale_offset.w == 0.75f,
+               "MeshRenderer deserializes the atlas transform and unassigned realtime index");
+        expect(settings && render::lightmaps().size() == 2 && !render::lightmaps()[0].color() && baked.mode == 1 &&
+                   color && direction && mask && baked.color == color && baked.direction == direction &&
+                   baked.shadow_mask == mask,
+               "scene resolves all three baked texture PPtrs without compacting empty slots");
+        player::unload_scene_runtime(scene);
+        expect(render::lightmaps().empty(), "unload clears the scene lightmap array");
 
         // Clean up reloaded assets so subsequent tests start clean.
         player::unload_unused_assets("test-reload-cleanup");

@@ -655,6 +655,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::SpringJoint2D: return "SpringJoint2D";
         case ClassID::Light: return "Light";
         case ClassID::RenderSettings: return "RenderSettings";
+        case ClassID::LightmapSettings: return "LightmapSettings";
         case ClassID::BoxCollider: return "BoxCollider";
         case ClassID::ParticleSystem: return "ParticleSystem";
         case ClassID::ParticleSystemRenderer: return "ParticleSystemRenderer";
@@ -1041,6 +1042,8 @@ bool Object::is_component() const {
         case ClassID::RenderTexture:
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
+        case ClassID::RenderSettings:
+        case ClassID::LightmapSettings:
         case ClassID::AudioMixer:
         case ClassID::AudioMixerGroup:
         case ClassID::AudioMixerSnapshot:
