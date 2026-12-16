@@ -21,7 +21,7 @@ public:
 
 class Rigidbody final : public Component {
 public:
-    Rigidbody() : Component(ClassID::Rigidbody, DeferRegister{}) { register_object(); }
+    explicit Rigidbody(const Dynamics& authored = {});
     ~Rigidbody() override { begin_destroy(); }
 
     Dynamics dynamics;

@@ -128,6 +128,13 @@ to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
 A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
 
+- The [project defaults probe](../tests/conformance/probes/physics3d-defaults.md) checks when
+  solid shapes make contact and how fast an overlap resolves. Shapes use
+  `defaultContactOffset` from `PhysicsManager`. Character controllers keep their own `skinWidth`.
+  New, loaded and cloned bodies inherit the project solver iteration counts and
+  `defaultMaxDepenetrationVelocity`. Per-body overrides survive actor rebuilds.
+  Missing settings retain the previous 0.02 shape offset, 6 position and 1 velocity
+  iterations and effectively unlimited separation speed.
 - Dynamic actors use project gravity unless `useGravity` is off. The [direct bindings](../runtime/bindings/rigidbody.cpp)
   expose mass, damping, constraints, solver iterations, collision detection mode, pose and
   linear and angular velocity. Each fixed step writes world poses back to Transforms in parent-first

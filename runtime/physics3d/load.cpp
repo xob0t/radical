@@ -1,6 +1,7 @@
 #include "physics3d/world.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "assets/assets.h"
 #include "core/log.h"
@@ -167,6 +168,8 @@ const bool g_registered = [] {
 
 using Matrix = std::vector<uint32_t>;
 struct ManagerData {
+    float contact_offset = 0, max_depenetration_velocity = 0;
+    int32_t iterations = Dynamics{}.iterations, velocity_iterations = Dynamics{}.velocity_iterations;
     u::Vector3 gravity{0, -9.81f, 0};
     Matrix matrix;
     bool queries_hit_triggers = true;
@@ -175,6 +178,10 @@ const ser::Field kRow[] = {{"", ser::FieldKind::U32, 0}};
 const ser::FieldTable kRowTable{"unsigned int", kRow, 1};
 const ser::ArrayOps kMatrix{&kRowTable, ser::vec_resize<Matrix>, ser::vec_at<Matrix>};
 const ser::Field kManagerFields[] = {
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultContactOffset", F32, contact_offset),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultMaxDepenetrationVelocity", F32, max_depenetration_velocity),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverIterations", I32, iterations),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverVelocityIterations", I32, velocity_iterations),
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_QueriesHitTriggers", Bool, queries_hit_triggers),
     RADICAL_SER_ARRAY_OPT(ManagerData, "m_LayerCollisionMatrix", matrix, &kMatrix),
@@ -194,6 +201,12 @@ Settings load_settings() {
             RWARN("physics3d", "Could not read PhysicsManager, using defaults");
             break;
         }
+        if (d.contact_offset > 0 && std::isfinite(d.contact_offset)) result.contact_offset = d.contact_offset;
+        auto& body = result.body_defaults;
+        if (d.max_depenetration_velocity > 0 && std::isfinite(d.max_depenetration_velocity))
+            body.max_depenetration_velocity = d.max_depenetration_velocity;
+        body.iterations = std::clamp(d.iterations, 1, 255);
+        body.velocity_iterations = std::clamp(d.velocity_iterations, 1, 255);
         result.queries_hit_triggers = d.queries_hit_triggers;
         result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
         std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());

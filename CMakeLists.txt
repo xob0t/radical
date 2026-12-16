@@ -912,7 +912,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     if(RADICAL_PHYSICS3D)
       add_test(NAME physics3d_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
                test physics3d-trigger physics3d-sphere physics3d-collision physics3d-controller physics3d-mesh physics3d-ccd
-               --radical-exe $<TARGET_FILE:radical>)
+               physics3d-defaults --radical-exe $<TARGET_FILE:radical>)
       set_tests_properties(physics3d_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 300)
     endif()
     if(RADICAL_NAVMESH AND NOT VITA)

@@ -144,6 +144,26 @@ void convex_mesh() {
 }
 #endif
 
+void project_defaults() {
+    CHECK(!Scene::create({}, 0) && !Scene::create({}, inf));
+    auto check = [](std::unique_ptr<Scene> s, float y, float cap, bool contact, float expected_y) {
+        CHECK(s && s->add({unit, {}, Motion::Static, 1, 0, ~0u, 1}));
+        Dynamics d;
+        d.use_gravity = false;
+        d.max_depenetration_velocity = cap;
+        auto ball = s->add_moving({{0, y, 0}}, d, {{Sphere{0.5f}, {}, 0, ~0u, 2}});
+        CHECK(ball && s->step(0.02f));
+        CHECK(!s->take_contacts().empty() == contact);
+        CHECK(near(s->pose(ball)->position.y, expected_y));
+    };
+    // Solid pairs report contact within the sum of their offsets.
+    check(Scene::create(), 1.025f, 10, true, 1.025f);
+    check(Scene::create({}, 0.01f), 1.015f, 10, true, 1.015f);
+    check(Scene::create({}, 0.01f), 1.025f, 10, false, 1.025f);
+    check(Scene::create({}, 0.01f), 0.6f, 10, true, 0.8f);
+    check(Scene::create({}, 0.0125f), 0.6f, 3.5f, true, 0.67f);
+}
+
 void dynamics() {
     auto s = Scene::create();
     CHECK(s);
@@ -584,6 +604,7 @@ int main() {
     mesh_collision();
     convex_mesh();
 #endif
+    project_defaults();
     dynamics();
     compound();
     trigger_pairs();

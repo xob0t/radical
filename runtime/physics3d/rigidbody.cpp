@@ -6,12 +6,24 @@
 
 #include "assets/assets.h"
 #include "core/class_cache.h"
+#include "physics3d/world.h"
 #include "player/active.h"
 #include "player/player.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
 
 namespace radical::physics3d {
+
+Rigidbody::Rigidbody(const Dynamics& authored)
+    : Component(ClassID::Rigidbody, DeferRegister{}), dynamics(authored) {
+    // Unity initializes these runtime-only properties on creation, including Instantiate.
+    const auto& defaults = settings().body_defaults;
+    dynamics.iterations = defaults.iterations;
+    dynamics.velocity_iterations = defaults.velocity_iterations;
+    dynamics.max_depenetration_velocity = defaults.max_depenetration_velocity;
+    register_object();
+}
+
 namespace {
 
 namespace ser = serialize;
@@ -39,9 +51,8 @@ const ser::FieldTable kBodyTable{"Rigidbody", kFields, std::size(kFields)};
 Object* load_body(ser::ObjectHandle h) {
     BodyData data;
     if (!assets::db().load_into(h, kBodyTable, &data)) return nullptr;
-    auto* rb = new Rigidbody();
+    auto* rb = new Rigidbody(data.dynamics);
     rb->managed_class = assets::engine_class(int32_t(ClassID::Rigidbody));
-    rb->dynamics = data.dynamics;
     rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = data.interpolation;
     assets::adopt(h, rb);
@@ -52,9 +63,8 @@ Object* load_body(ser::ObjectHandle h) {
 Component* clone_body(const Component* src) {
     auto* from = fast_object_cast<Rigidbody>(src);
     if (!from) return nullptr;
-    auto* rb = new Rigidbody();
+    auto* rb = new Rigidbody(from->dynamics);
     // Only authored properties are serialized. Velocity, targets and detectCollisions are runtime state.
-    rb->dynamics = from->dynamics;
     rb->sleeping = rb->dynamics.kinematic;
     rb->interpolation = from->interpolation;
     return rb;
@@ -119,7 +129,7 @@ const bool registered = [] {
 ClassCache<Rigidbody> bodies(ClassID::Rigidbody);
 
 auto properties(const Dynamics& d) {
-    return std::tie(d.mass, d.drag, d.angular_drag, d.max_angular_velocity, d.sleep_threshold,
+    return std::tie(d.mass, d.drag, d.angular_drag, d.max_angular_velocity, d.max_depenetration_velocity, d.sleep_threshold,
                     d.iterations, d.velocity_iterations, d.constraints, d.collision_mode, d.use_gravity, d.kinematic);
 }
 

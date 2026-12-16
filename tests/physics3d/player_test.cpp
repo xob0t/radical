@@ -105,11 +105,19 @@ Bytes ref(int64_t pid) {
 
 void make_scene(const std::filesystem::path& dir) {
     Type manager(55, "PhysicsManager");
+    manager.node(1, "float", "m_DefaultContactOffset", 4);
+    manager.node(1, "float", "m_DefaultMaxDepenetrationVelocity", 4);
+    manager.node(1, "int", "m_DefaultSolverIterations", 4);
+    manager.node(1, "int", "m_DefaultSolverVelocityIterations", 4);
     manager.vec("m_Gravity");
     manager.array("m_LayerCollisionMatrix");
     manager.node(3, "unsigned int", "data", 4);
     manager.node(1, "bool", "m_QueriesHitTriggers", 1);
     Bytes settings;
+    put(settings, 0.0125f);
+    put(settings, 3.5f);
+    put(settings, 11);
+    put(settings, 4);
     put(settings, Vector3{1, -15, 2});
     put(settings, 32);
     for (int i = 0; i < 32; ++i) put(settings, i == 8 ? ~(1u << 31) : ~0u);
@@ -464,6 +472,55 @@ void sphere_properties(SphereCollider* c) {
     expect(v.z == 1, "interior point stays inside sphere");
 }
 
+void project_defaults(Rigidbody* loaded) {
+    auto offset = test_icall<float (*)()>("UnityEngine.Physics::get_defaultContactOffset()");
+    auto cap = test_icall<float (*)()>("UnityEngine.Physics::get_defaultMaxDepenetrationVelocity()");
+    auto iterations = test_icall<int (*)()>("UnityEngine.Physics::get_defaultSolverIterations()");
+    auto velocity_iterations = test_icall<int (*)()>("UnityEngine.Physics::get_defaultSolverVelocityIterations()");
+    using SetInt = void (*)(Il2CppObject*, int);
+    auto set_iterations = test_icall<SetInt>("UnityEngine.Rigidbody::set_solverIterations(System.Int32)");
+    auto set_velocity_iterations = test_icall<SetInt>("UnityEngine.Rigidbody::set_solverVelocityIterations(System.Int32)");
+    auto set_cap = test_icall<void (*)(Il2CppObject*, float)>(
+        "UnityEngine.Rigidbody::set_maxDepenetrationVelocity(System.Single)");
+    auto get_cap = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Rigidbody::get_maxDepenetrationVelocity()");
+    if (g_failures) return;
+    expect(offset() == 0.0125f && cap() == 3.5f && iterations() == 11 && velocity_iterations() == 4,
+           "Physics exposes authored project defaults");
+    auto inherited = [](Rigidbody* rb) {
+        return rb && rb->dynamics.iterations == 11 && rb->dynamics.velocity_iterations == 4 &&
+               rb->dynamics.max_depenetration_velocity == 3.5f;
+    };
+    expect(inherited(loaded), "loaded Rigidbody inherits solver settings");
+    static int body_type;
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "Rigidbody"; };
+    auto* go = player::create_game_object("Runtime body");
+    auto* rb = fast_object_cast<Rigidbody>(player::add_component(go, reinterpret_cast<Il2CppClass*>(&body_type)));
+    expect(inherited(rb), "AddComponent inherits solver settings");
+    if (!rb) return;
+    auto* floor = player::create_game_object("Static box");
+    floor->transform()->set_position({100, 0, 0});
+    floor->add_component(new BoxCollider());
+    go->add_component(new SphereCollider());
+    rb->dynamics.use_gravity = false;
+    go->transform()->set_position({100, 0.6f, 0});
+    fixed_update(0.02f);
+    expect_near(go->transform()->position().y, 0.67, 0.001, "project cap limits first-step separation");
+    intptr_t ptr = intptr_t(rb);
+    auto* self = reinterpret_cast<Il2CppObject*>(&ptr);
+    set_cap(self, 2);
+    go->transform()->set_position({100, 0.6f, 0});
+    rb->velocity = {};
+    fixed_update(0.02f);
+    expect_near(go->transform()->position().y, 0.64, 0.001, "changing only the body cap updates the actor");
+    set_iterations(self, 9);
+    set_velocity_iterations(self, 2);
+    sync_transforms();
+    expect(rb->dynamics.iterations == 9 && rb->dynamics.velocity_iterations == 2 && get_cap(self) == 2,
+           "runtime overrides survive actor rebuild");
+    expect(inherited(fast_object_cast<Rigidbody>(player::instantiate(rb))),
+           "Instantiate starts with project defaults for runtime-only solver properties");
+}
+
 void creation() {
     static int component, controller;
     managed::classes.component = reinterpret_cast<Il2CppClass*>(&component);
@@ -520,6 +577,10 @@ void creation() {
 }  // namespace
 
 int main() {
+    const auto fallback = load_settings();
+    expect(fallback.contact_offset == 0.02f && fallback.body_defaults.iterations == 6 &&
+           fallback.body_defaults.velocity_iterations == 1 && fallback.body_defaults.max_depenetration_velocity == 1e32f,
+           "missing manager retains prior PhysX and Rigidbody defaults");
     TempDir tmp("physics3d_player_");
     make_scene(tmp.path());
     if (!assets::open(tmp.string(), "")) return 1;
@@ -555,6 +616,7 @@ int main() {
            fast_object_cast<Component>(ball), "serialized sphere attaches as a component and behaviour");
     if (!g_failures) sphere_properties(ball);
     creation();
+    project_defaults(rb);
     physics3d::shutdown();
     return summary("physics3d_player");
 }

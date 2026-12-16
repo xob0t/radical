@@ -1,0 +1,1 @@
+Read the project's Physics defaults. Compare the first fixed step for two gaps straddling the sum of the colliders' contact offsets and for a deep overlap limited by the maximum depenetration speed. Requires RADICAL_PHYSICS3D.
