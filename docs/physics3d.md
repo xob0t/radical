@@ -63,12 +63,18 @@ on methods named `_Injected`. The components support scene and prefab loading,
   collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized boxes and capsules. `QueryTriggerInteraction` selects triggers independently of
+  against synchronized boxes, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
   solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
   The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
   poses. Call `Physics.SyncTransforms` to publish edits between steps. Collider creation, retirement,
   layer changes and instance ID reassignment invalidate the query cache.
+- The [controller probe](../tests/conformance/unity/Assets/Conformance/Probes/Controller3DProbe.cs)
+  measures a query capsule with 80% of the controller's world radius and height in Unity 6000.3.23f1.
+  `Move` changes the Transform immediately. Queries keep seeing the previous position, even after
+  `Physics.SyncTransforms`, until the next physics step. A separate kinematic body with a zero
+  collision mask follows this timing. It reports the controller's collider ID and cannot block
+  movement or send trigger messages. The SDK proxy remains excluded from queries.
 - Cast masks are independent of simulation layers. Casts skip initial overlaps and report
   each hit with its collider instance ID, point, normal and travel distance. Multi-hit results
   have unspecified order. Allocating queries return a typed empty array on a miss.
@@ -113,7 +119,7 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   motion types without a controller in the scene.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
   manual inertia tensors and collision callbacks are outside this implementation. The player
-  also lacks mesh colliders, shear, `SimpleMove`, controller queries and the `autoSyncTransforms` switch.
+  also lacks mesh colliders, shear, `SimpleMove` and the `autoSyncTransforms` switch.
 
 ## Scene contract
 

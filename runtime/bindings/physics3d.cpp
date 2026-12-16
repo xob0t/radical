@@ -1,4 +1,4 @@
-// Unity 2020 internal calls. Instance methods take a managed wrapper as their first argument.
+// Unity 2020 instance methods take a managed wrapper. Unity 6 passes the native pointer.
 #include <algorithm>
 #include <cmath>
 
@@ -21,24 +21,33 @@ CapsuleCollider* capsule(Il2CppObject* self) {
     return object_cast<CapsuleCollider>(managed::cached_ptr(self));
 }
 
-Behaviour* collider(Il2CppObject* self) {
-    auto* obj = object_from_ptr(managed::cached_ptr(self));
+Behaviour* collider(intptr_t self) {
+    auto* obj = object_from_ptr(self);
     if (auto* c = fast_object_cast<CharacterController>(obj)) return c;
     if (auto* c = fast_object_cast<CapsuleCollider>(obj)) return c;
     return fast_object_cast<BoxCollider>(obj);
 }
 
-RADICAL_ICALL("UnityEngine.Collider::get_enabled()", bool, collider_enabled, (Il2CppObject* self)) {
+RADICAL_ICALL("UnityEngine.Collider::get_enabled_Injected(System.IntPtr)", bool, collider_enabled_native, (intptr_t self)) {
     auto* c = collider(self);
     return c && c->enabled;
 }
 
-RADICAL_ICALL("UnityEngine.Collider::set_enabled(System.Boolean)", void, collider_set_enabled,
-              (Il2CppObject* self, bool value)) {
+RADICAL_ICALL("UnityEngine.Collider::set_enabled_Injected(System.IntPtr,System.Boolean)", void, collider_set_enabled_native,
+              (intptr_t self, bool value)) {
     if (auto* c = collider(self)) {
         player::set_behaviour_enabled(c, value);
         if (auto* cc = fast_object_cast<CharacterController>(c); cc && !value) cc->collision_flags = 0;
     }
+}
+
+RADICAL_ICALL("UnityEngine.Collider::get_enabled()", bool, collider_enabled, (Il2CppObject* self)) {
+    return collider_enabled_native(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Collider::set_enabled(System.Boolean)", void, collider_set_enabled,
+              (Il2CppObject* self, bool value)) {
+    collider_set_enabled_native(managed::cached_ptr(self), value);
 }
 
 bool* trigger_flag(Il2CppObject* self) {
@@ -172,6 +181,21 @@ RADICAL_ICALL("UnityEngine.CharacterController::set_center_Injected(UnityEngine.
 RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)", int32_t, cc_move,
               (Il2CppObject* self, const Vector3* motion)) {
     return motion ? move(controller(self), *motion) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(System.IntPtr,UnityEngine.Vector3&)", int32_t,
+              cc_move_native, (intptr_t self, const Vector3* motion)) {
+    return motion ? move(object_cast<CharacterController>(self), *motion) : 0;
+}
+
+RADICAL_ICALL("UnityEngine.CharacterController::set_radius_Injected(System.IntPtr,System.Single)", void,
+              cc_set_radius_native, (intptr_t self, float value)) {
+    if (auto* c = object_cast<CharacterController>(self)) c->shape.radius = value;
+}
+
+RADICAL_ICALL("UnityEngine.CharacterController::set_height_Injected(System.IntPtr,System.Single)", void,
+              cc_set_height_native, (intptr_t self, float value)) {
+    if (auto* c = object_cast<CharacterController>(self)) c->shape.height = value;
 }
 
 RADICAL_ICALL("UnityEngine.CharacterController::get_collisionFlags()", int32_t, cc_flags, (Il2CppObject* self)) {

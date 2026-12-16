@@ -152,6 +152,11 @@ void exercise() {
            received(walker_script, "OnTriggerEnter", trigger), "controller participates at the fixed step");
     expect(move(controller, {3, 0, 0}) == 0 && step() == 2 && received(walker_script, "OnTriggerExit", trigger),
            "controller leaves trigger without blocking");
+    // The trigger ends at x=0.5. Only the full movement capsule reaches it
+    // from x=0.95, even once the smaller query shape has caught up.
+    expect(move(controller, {-2.05f, 0, 0}) == 0 && step() == 4 &&
+           received(walker_script, "OnTriggerEnter", trigger) && step() == 2,
+           "trigger sampling retains the full controller radius");
 }
 
 }  // namespace

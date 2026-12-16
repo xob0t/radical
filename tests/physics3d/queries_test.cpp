@@ -253,6 +253,68 @@ void exercise() {
     expect(test(&scene, &ray, 5, 1, 0), "solid capsule restored");
     retire_object(cap);
     expect(!test(&scene, &ray, 5, 1, 0), "retirement invalidates capsule query identity");
+
+    // A controller in front of the remaining box. Movement uses the full
+    // capsule, queries see the smaller shape measured by the Unity probe.
+    auto* walker = player::create_game_object("Walker");
+    walker->layer = 31;
+    walker->transform()->set_position({3, 0, 0});
+    auto* cc = new physics3d::CharacterController();
+    walker->add_component(cc);
+    expect(raycast(&scene, &ray, 10, &hit, -1, 1) && hit.collider == cc->instance_id &&
+           find_object(hit.collider) == cc, "controller is a solid query hit even with simulation masked off");
+    expect_near(hit.distance, 2.6, 0.001, "controller radius excludes skin and follows Unity query scale");
+    expect_near(hit.point.x, 2.6, 0.001, "controller surface point");
+    expect_near(hit.normal.x, -1, 0.001, "controller surface normal");
+    expect(sphere(&scene, &ray.origin, 0.25f, &ray.direction, 10, &hit, high, 2) &&
+           hit.collider == cc->instance_id, "closest sphere cast identifies the controller");
+    expect_near(hit.distance, 2.35, 0.001, "controller sweep distance");
+    const Ray within{{3, 0, 0}, ray.direction};
+    expect(!test(&scene, &within, 10, high, 0) && raycast(&scene, &within, 10, &hit, -1, 1) &&
+           hit.collider == parent->instance_id, "ray skips the enclosing controller and continues");
+    expect(sphere(&scene, &within.origin, 0.25f, &ray.direction, 10, &hit, -1, 1) &&
+           hit.collider == parent->instance_id, "initial controller overlap does not hide a farther sweep hit");
+    expect(set_instance_id(cc, 123459) && ray_all(&scene, &ray, 10, high, 0) == buffer &&
+           results.capacity == 1 && results.data[0].collider == 123459, "one ray hit with the reassigned controller ID");
+    results.capacity = 3;
+    expect(sweep_all(&scene, &ray.origin, 0.25f, &ray.direction, buffer, 10, high, 1) == 1 &&
+           results.data[0].collider == cc->instance_id, "nonalloc sweep returns the controller once");
+    expect(sweep_all(&scene, &within.origin, 0.25f, &ray.direction, buffer, 10, high, 1) == 0,
+           "multi sweep skips the initial controller overlap");
+
+    physics3d::settings().layers.fill(~0u);
+    const Ray moved{{0, 0, 4}, ray.direction};
+    expect(physics3d::move(cc, {0, 0, 2}) == 0 && physics3d::move(cc, {0, 0, 2}) == 0 &&
+           walker->transform()->position().z == 4, "successive moves do not collide with the query shape");
+    expect(test(&scene, &ray, 5, high, 0) && !test(&scene, &moved, 5, high, 0),
+           "Move updates the transform before query geometry");
+    sync();
+    expect(test(&scene, &ray, 5, high, 0) && !test(&scene, &moved, 5, high, 0),
+           "SyncTransforms preserves pending controller motion");
+    physics3d::fixed_update(0.02f);
+    expect(!test(&scene, &ray, 5, high, 0) && ray_all(&scene, &moved, 5, high, 2) == buffer &&
+           results.capacity == 1 && results.data[0].collider == cc->instance_id,
+           "step publishes only the last target without a duplicate SDK proxy");
+    walker->layer = 2;
+    bump_layer_generation();
+    expect(!test(&scene, &moved, 5, high, 2) && test(&scene, &moved, 5, 4, 1),
+           "query layer changes without a fixed step");
+    walker->transform()->local_scale = {-2, 3, 1};
+    cc->shape.center = {0.5f, 0, 0};
+    sync();
+    expect(raycast(&scene, &moved, 5, &hit, 4, 1) && hit.collider == cc->instance_id,
+           "scaled controller with a signed center offset");
+    expect_near(hit.distance, 1.2, 0.001, "query scale applies after world-space radius scaling");
+    player::set_behaviour_enabled(cc, false);
+    expect(!test(&scene, &moved, 5, 4, 1), "disabled controller immediately leaves queries");
+    player::set_behaviour_enabled(cc, true);
+    expect(test(&scene, &moved, 5, 4, 1), "re-enabled controller immediately rejoins queries");
+    player::set_active(walker, false);
+    expect(!test(&scene, &moved, 5, 4, 1), "inactive controller leaves queries");
+    player::set_active(walker, true);
+    expect(test(&scene, &moved, 5, 4, 1), "reactivated controller rejoins queries");
+    retire_object(cc);
+    expect(!test(&scene, &moved, 5, 4, 1), "retired controller leaves no query geometry");
 }
 
 }  // namespace
