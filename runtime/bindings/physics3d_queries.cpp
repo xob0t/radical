@@ -56,7 +56,7 @@ bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float dis
     auto result = sphere ? scene->sweep(*sphere, Pose{ray->origin}, ray->direction, distance, mask, InitialOverlap::Exclude)
                          : scene->raycast(ray->origin, ray->direction, distance, mask, InitialOverlap::Exclude);
     if (!result) return false;
-    const auto id = collider_instance_id(result->body);
+    const auto id = collider_instance_id(*result);
     if (!id) return false;
     if (hit) *hit = {result->point, result->normal, ~0u, result->distance, {}, id};
     return true;

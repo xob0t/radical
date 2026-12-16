@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "bindings/box_collider.h"
+#include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
 #include "test_assert.h"
@@ -116,6 +117,19 @@ void exercise() {
     far_box->enabled = false;
     sync();
     expect(empty(&scene) && !test(&scene, &ray, 10, -1, 0), "disabled boxes and triggers leave no solid geometry");
+
+    auto* parent = box(8, 0);
+    auto* child = box(4, 0);
+    parent->game_object->add_component(new physics3d::Rigidbody());
+    child->game_object->transform()->set_parent(parent->game_object->transform(), true);
+    sync();
+    expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == child->instance_id && hit.distance == 3.5f,
+           "ray resolves the nearer child shape on a compound body");
+    expect(set_instance_id(child, 123457) && sphere(&scene, &ray.origin, 0.25f, &ray.direction, 10, &hit, 1, 0) &&
+               hit.collider == 123457, "sweep follows a compound collider instance ID change");
+    retire_object(child);
+    expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == parent->instance_id && hit.distance == 7.5f,
+           "retired child leaves only the root shape queryable");
 }
 
 }  // namespace
