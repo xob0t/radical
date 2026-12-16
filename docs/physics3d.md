@@ -261,7 +261,9 @@ anchors, automatic anchor configuration, axes, twist and swing limits and their 
 collision and preprocessing. An explicit null body attaches to the world. A missing, inactive
 or retired body suspends the constraint.
 
-Within each scene root, joints active at load enter PhysX in serialized path ID order.
+Joints active at load enter PhysX in serialized path ID order across the whole scene.
+The [Unity 2020 probe](../tests/conformance/2020/probes/joint-lifetime.md) interleaves
+four active joints across two roots and releases them in each direction.
 Joints in an inactive hierarchy enter in sibling order when the hierarchy becomes active.
 The [scene probe](../tests/conformance/probes/physics3d-joint-scene-order.md) checks both
 orders by enabling a second chain after the first group releases its constraints.

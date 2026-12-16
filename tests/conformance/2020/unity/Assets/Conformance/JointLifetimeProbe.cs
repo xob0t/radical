@@ -1,4 +1,5 @@
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace RadicalConformance
 {
@@ -9,9 +10,24 @@ namespace RadicalConformance
         int step;
         Transform fork, group;
 
+        bool SceneCase { get { return Conf.Case == "scene-forward" || Conf.Case == "scene-reverse"; } }
+
+        protected override void Step()
+        {
+            if (Frame != 0 || !SceneCase) return;
+            DontDestroyOnLoad(Runner.Instance.gameObject);
+            DontDestroyOnLoad(Runner.Instance.probes.gameObject);
+            SceneManager.LoadScene("InterleavedJoints", LoadSceneMode.Single);
+        }
+
         void FixedUpdate()
         {
-            if (step == 0)
+            if (step == 0 && SceneCase)
+            {
+                if (GameObject.Find("OrderedJoint0") == null) return;
+                fork = transform.GetChild(0);
+            }
+            else if (step == 0)
             {
                 fork = transform.GetChild(0);
                 group = transform.GetChild(1);
@@ -31,7 +47,13 @@ namespace RadicalConformance
             if (step == 1 && Conf.Case != "empty") transform.GetChild(2).gameObject.SetActive(true);
             if (step == 2)
             {
-                if (Conf.Case == "forward" || Conf.Case == "reverse")
+                if (SceneCase)
+                {
+                    // Control the release order independently of the scene's root order.
+                    for (int i = 0; i < 4; ++i)
+                        GameObject.Find("OrderedJoint" + (Conf.Case == "scene-forward" ? i : 3 - i)).SetActive(false);
+                }
+                else if (Conf.Case == "forward" || Conf.Case == "reverse")
                 {
                     for (int i = 0; i < group.childCount; ++i)
                         group.GetChild(Conf.Case == "forward" ? i : group.childCount - 1 - i).gameObject.SetActive(false);

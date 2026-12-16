@@ -592,6 +592,9 @@ bool load_scene(int index, LoadedScene& out) {
         // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
         // (a Placeholder) only gets its game_object when that GameObject loads.
         std::unordered_set<Object*> seen_standalone;
+#ifdef RADICAL_PHYSICS3D
+        uint32_t active_joint_group = 0;
+#endif
         for (const ser::ObjectInfo& o : f->objects()) {
             Object* obj = load(ser::ObjectHandle{f, &o});
             if (!obj || obj->persistent_asset || fast_object_cast<GameObject>(obj)) continue;
@@ -606,9 +609,13 @@ bool load_scene(int index, LoadedScene& out) {
 #ifdef RADICAL_PHYSICS3D
                 } else if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(obj)) {
                     joint->capture_scene_order();
-                    // Unity registers active scene joints in file order. An inactive tree instead
-                    // submits its joints in sibling order when the parent is enabled.
-                    if (joint->game_object->active_in_hierarchy()) joint->source_order = o.path_id;
+                    // At load, active joints register in file order across the entire scene.
+                    // Inactive branches keep their hierarchy order for later activation.
+                    if (joint->game_object->active_in_hierarchy()) {
+                        if (!active_joint_group) active_joint_group = joint->creation;
+                        joint->group_creation = active_joint_group;
+                        joint->source_order = o.path_id;
+                    }
                     joint->capture_frame();
 #endif
                 } else if (obj->class_id == ClassID::Canvas) {
