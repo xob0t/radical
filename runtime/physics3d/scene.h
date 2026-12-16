@@ -22,6 +22,14 @@ struct Sphere { float radius; };
 struct Capsule { float radius, half_segment; };  // local Y, excluding the round ends
 using Shape = std::variant<Box, Sphere, Capsule>;
 
+#ifndef __vita__
+// Actor-local positions with scale already applied. Index triples define the front faces.
+struct TriangleMesh {
+    std::vector<Vector3> vertices;
+    std::vector<uint32_t> indices;
+};
+#endif
+
 enum class Motion { Static, Dynamic, Kinematic };
 using BodyId = uint32_t;  // scene-local, never reused within a scene
 constexpr BodyId no_body = 0;
@@ -151,6 +159,11 @@ public:
 
     bool empty() const;
     BodyId add(const Body& body);  // no_body on invalid input or failure
+#ifndef __vita__
+    // Cooks a static solid synchronously. The caller may discard the arrays on return.
+    BodyId add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
+                           uint32_t collider);
+#endif
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body

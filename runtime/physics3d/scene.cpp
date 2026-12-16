@@ -122,6 +122,9 @@ struct Sdk {
     Owned<PxPhysics> physics{foundation ? PxCreateBasePhysics(PX_PHYSICS_VERSION, *foundation, PxTolerancesScale())
                                         : nullptr};
     Owned<PxMaterial> material{physics ? physics->createMaterial(0.6f, 0.6f, 0) : nullptr};
+#ifndef __vita__
+    Owned<PxCooking> cooking;  // created on the first mesh, released before physics and foundation
+#endif
 };
 
 std::shared_ptr<Sdk> acquire_sdk() {
@@ -278,6 +281,30 @@ struct Scene::Impl {
     std::unordered_map<ControllerId, Owned<PxController>> controllers;
     uint32_t next_controller = 1;
 
+    bool attach(PxRigidActor& actor, const PxGeometry& geometry, const PxTransform& local, unsigned layer,
+                uint32_t mask, uint32_t collider, bool trigger, unsigned ccd) {
+        Owned<PxShape> shape{sdk->physics->createShape(geometry, *sdk->material, true)};
+        if (!shape) return false;
+        shape->setLocalPose(local);
+        shape->userData = reinterpret_cast<void*>(uintptr_t(collider));
+        const uint32_t bit = 1u << layer;
+        // Triggers participate in queries only. The fixed step samples overlaps explicitly,
+        // including trigger/trigger pairs that PhysX 4.1 native trigger notifications omit.
+        if (trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
+        shape->setQueryFilterData(PxFilterData(trigger ? 0 : bit, trigger ? bit : 0, 0, 0));
+        shape->setSimulationFilterData(PxFilterData(bit, mask, ccd, collider));
+        return actor.attachShape(*shape);
+    }
+
+    BodyId insert(Owned<PxRigidActor> actor) {
+        const BodyId id = next++;
+        actor->userData = reinterpret_cast<void*>(uintptr_t(id));
+        scene->addActor(*actor);
+        if (!actor->getScene()) return no_body;
+        actors.emplace(id, std::move(actor));
+        return id;
+    }
+
     PxRigidDynamic* moving(BodyId id, bool kinematic) const {
         auto it = actors.find(id);
         if (it == actors.end()) return nullptr;
@@ -319,6 +346,52 @@ BodyId Scene::add_moving(Pose pose, const Dynamics& d, const std::vector<Attachm
     return add_actor(pose, &d, shapes.data(), shapes.size());
 }
 
+#ifndef __vita__
+BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
+                              uint32_t collider) {
+    auto& w = *impl_;
+    const auto transform = px(pose);
+    if (!w.next || !transform.isValid() || layer >= 32 || mesh.vertices.size() < 3 ||
+        mesh.vertices.size() > UINT32_MAX || mesh.indices.empty() || mesh.indices.size() % 3 ||
+        mesh.indices.size() > UINT32_MAX) return no_body;
+    for (auto v : mesh.vertices)
+        if (!px(v).isFinite()) return no_body;
+    // Cooking can clean individual degenerate faces, but reports an internal error if none survive.
+    bool has_area = false;
+    for (size_t i = 0; i < mesh.indices.size(); i += 3) {
+        const auto a = mesh.indices[i], b = mesh.indices[i + 1], c = mesh.indices[i + 2];
+        if (a >= mesh.vertices.size() || b >= mesh.vertices.size() || c >= mesh.vertices.size()) return no_body;
+        const auto origin = px(mesh.vertices[a]);
+        const float area2 = (px(mesh.vertices[b]) - origin).cross(px(mesh.vertices[c]) - origin).magnitudeSquared();
+        if (!std::isfinite(area2)) return no_body;
+        if (area2 > 0) has_area = true;
+    }
+    if (!has_area) return no_body;
+
+    PxTriangleMeshDesc desc;
+    desc.points.count = PxU32(mesh.vertices.size());
+    desc.points.stride = sizeof(Vector3);
+    desc.points.data = mesh.vertices.data();
+    desc.triangles.count = PxU32(mesh.indices.size() / 3);
+    desc.triangles.stride = 3 * sizeof(uint32_t);
+    desc.triangles.data = mesh.indices.data();
+
+    auto& physics = *w.sdk->physics;
+    auto& cooking = w.sdk->cooking;
+    if (!cooking)
+        cooking.reset(PxCreateCooking(PX_PHYSICS_VERSION, *w.sdk->foundation,
+                                      PxCookingParams(physics.getTolerancesScale())));
+    if (!cooking) return no_body;
+    Owned<PxTriangleMesh> cooked{cooking->createTriangleMesh(desc, physics.getPhysicsInsertionCallback())};
+    if (!cooked) return no_body;
+    // The attached shape retains its own mesh reference until actor removal.
+    Owned<PxRigidActor> actor{physics.createRigidStatic(transform)};
+    if (!actor || !w.attach(*actor, PxTriangleMeshGeometry(cooked.get()), PxTransform(PxIdentity),
+                            layer, collision_mask, collider, false, 0)) return no_body;
+    return w.insert(std::move(actor));
+}
+#endif
+
 BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, size_t count) {
     auto& w = *impl_;
     const auto transform = px(pose);
@@ -339,18 +412,9 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         const auto& part = shapes[i];
         Geometry geom;
         if (part.layer >= 32 || !px(part.local).isValid() || !geom.init(part.shape)) return no_body;
-        Owned<PxShape> shape{physics.createShape(geom.value.any(), *w.sdk->material, true)};
-        if (!shape) return no_body;
-        shape->setLocalPose(px(part.local) * geom.local);
-        shape->userData = reinterpret_cast<void*>(uintptr_t(part.collider));
-        const uint32_t layer = 1u << part.layer;
-        // Triggers participate in queries only. The fixed step samples overlaps explicitly,
-        // including trigger/trigger pairs that PhysX 4.1 native trigger notifications omit.
-        if (part.trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
-        else has_solid = true;
-        shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : layer, part.trigger ? layer : 0, 0, 0));
-        shape->setSimulationFilterData(PxFilterData(layer, part.collision_mask, ccd, part.collider));
-        if (!actor->attachShape(*shape)) return no_body;
+        if (!w.attach(*actor, geom.value.any(), px(part.local) * geom.local, part.layer,
+                      part.collision_mask, part.collider, part.trigger, ccd)) return no_body;
+        if (!part.trigger) has_solid = true;
     }
     if (d) {
         auto* rb = actor->is<PxRigidDynamic>();
@@ -367,12 +431,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         rb->setSolverIterationCounts(std::clamp(d->iterations, 1, 255), std::clamp(d->velocity_iterations, 1, 255));
         rb->setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d->constraints >> 1) & 63));
     }
-    const BodyId id = w.next++;
-    actor->userData = reinterpret_cast<void*>(uintptr_t(id));
-    w.scene->addActor(*actor);
-    if (!actor->getScene()) return no_body;
-    w.actors.emplace(id, std::move(actor));
-    return id;
+    return w.insert(std::move(actor));
 }
 
 bool Scene::remove(BodyId id) {

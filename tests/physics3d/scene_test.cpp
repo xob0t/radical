@@ -23,6 +23,97 @@ constexpr Box unit{{0.5f, 0.5f, 0.5f}};
 
 bool near(float a, float b, float tolerance = 0.001f) { return std::abs(a - b) < tolerance; }
 
+#ifndef __vita__
+// Upward-facing ring with a two-metre opening in the middle.
+TriangleMesh walkway() {
+    return {{{-4, 0, -3}, {-4, 0, 3}, {4, 0, 3}, {4, 0, -3},
+             {-1, 0, -1}, {-1, 0, 1}, {1, 0, 1}, {1, 0, -1}},
+            {0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7}};
+}
+
+void mesh_queries() {
+    auto s = Scene::create();
+    constexpr float h = 0.70710678f;
+    const Pose pose{{10, 2, 0}, {0, h, 0, h}};
+    const auto id = s->add_static_mesh(walkway(), pose, 31, 0, 72);
+    CHECK(id && !s->set_pose(id, {}) && !s->velocity(id));
+    // Queries see the rotated surface even though its simulation mask is empty.
+    const Vector3 origin{10, 5, 3.5f};
+    auto hit = s->raycast(origin, down, 5, high_bit);
+    CHECK(hit && hit->body == id && hit->collider == 72 && near(hit->distance, 3));
+    CHECK(near(hit->normal.y, 1) && near(hit->point.y, 2));
+    CHECK(!s->raycast(origin, down, 5, QueryMask(0, high_bit)));
+    CHECK(!s->raycast(origin, down, 5, ~high_bit));
+    CHECK(!s->raycast({10, 0, 3.5f}, {0, 1, 0}, 5));  // back face
+    hit = s->sweep(Sphere{0.25f}, {origin}, down, 5, high_bit);
+    CHECK(hit && hit->body == id && hit->collider == 72 && near(hit->distance, 2.75f));
+    CHECK(s->overlap(unit, {{10, 2, 3.5f}}, high_bit) == std::vector<BodyId>{id});
+    CHECK(!s->raycast({10, 5, 0}, down, 5));
+    CHECK(!s->sweep(Sphere{0.25f}, {{10, 5, 0}}, down, 5));
+    CHECK(s->overlap(unit, {{10, 2, 0}}).empty());
+    CHECK(s->remove(id) && !s->remove(id) && s->empty() && !s->raycast(origin, down, 5));
+}
+
+void mesh_collision() {
+    auto s = Scene::create();
+    const auto floor = s->add_static_mesh(walkway(), {}, 31, 1, 42);
+    const auto ball = s->add({Sphere{0.25f}, {{2, 2, 0}}, Motion::Dynamic, 1, 0, high_bit, 55});
+    const auto hole = s->add({Sphere{0.25f}, {{0, 2, 0}}, Motion::Dynamic, 1, 0, high_bit});
+    const auto ignored = s->add({Sphere{0.25f}, {{-2, 2, 0}}, Motion::Dynamic, 1, 1, high_bit});
+    CHECK(floor && ball && hole && ignored);
+    bool touched = false;
+    for (int i = 0; i < 90; ++i) {
+        CHECK(s->step(dt));
+        for (const auto& report : s->take_contacts()) {
+            CHECK((report.actor_a == floor && report.first == 42 && report.actor_b == ball && report.second == 55) ||
+                  (report.actor_b == floor && report.second == 42 && report.actor_a == ball && report.first == 55));
+            if (!report.contacts.empty()) touched = true;
+        }
+    }
+    CHECK(touched && near(s->pose(ball)->position.y, 0.25f, 0.02f));
+    CHECK(s->pose(hole)->position.y < -5 && s->pose(ignored)->position.y < -5);
+
+    CapsuleController c{{-1.5f, 2, 2}};
+    c.collision_mask = high_bit;
+    c.layer = 1;
+    const auto ghost = s->add_controller(c);
+    CHECK(ghost != no_controller && !s->move_controller(ghost, down, dt)->grounded());
+    CHECK(s->remove_controller(ghost));
+    c.layer = 0;
+    const auto id = s->add_controller(c);
+    CHECK(id != no_controller && s->move_controller(id, down, dt)->grounded());
+    for (int i = 0; i < 30; ++i) {
+        auto move = s->move_controller(id, {0.1f, -0.05f, 0}, dt);
+        CHECK(move && move->grounded() && near(move->position.y, 1.05f));
+    }
+    CHECK(near(s->controller_position(id)->x, 1.5f));
+    CHECK(s->remove(floor));
+    auto move = s->move_controller(id, down, dt);
+    CHECK(move && !move->grounded() && move->position.y < 0);
+}
+
+void mesh_validation() {
+    auto s = Scene::create();
+    auto mesh = walkway();
+    CHECK(!s->add_static_mesh({}, {}, 0, ~0u, 0));
+    CHECK(!s->add_static_mesh(mesh, {}, 32, ~0u, 0));
+    CHECK(!s->add_static_mesh(mesh, {{0, inf, 0}}, 0, ~0u, 0));
+    mesh.indices.clear();
+    CHECK(!s->add_static_mesh(mesh, {}, 0, ~0u, 0));
+    mesh.indices = {0, 1, 2, 3};
+    CHECK(!s->add_static_mesh(mesh, {}, 0, ~0u, 0));
+    mesh.indices = {0, 1, 2, 3, 4, 8};
+    CHECK(!s->add_static_mesh(mesh, {}, 0, ~0u, 0));
+    mesh.indices = {1, 1, 1};
+    CHECK(!s->add_static_mesh(mesh, {}, 0, ~0u, 0));
+    mesh.indices = {1, 1, 1, 0, 1, 2};
+    mesh.vertices[0].z = inf;
+    CHECK(!s->add_static_mesh(mesh, {}, 0, ~0u, 0));
+    mesh.vertices[0].z = -3;
+    CHECK(s->empty() && s->add_static_mesh(mesh, {}, 0, ~0u, 0));
+}
+#endif
+
 void dynamics() {
     auto s = Scene::create();
     CHECK(s);
@@ -417,6 +508,11 @@ void controller_lifetime() {
 }  // namespace
 
 int main() {
+#ifndef __vita__
+    mesh_validation();
+    mesh_queries();
+    mesh_collision();
+#endif
     dynamics();
     compound();
     trigger_pairs();
