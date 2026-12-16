@@ -2159,6 +2159,15 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
             rt->depth_format != depth_format || rt->msaa != msaa || rt->dimension != dimension ||
             rt->volume_depth != volume_depth || rt->creation_flags != flags)
             continue;
+        // GetTemporary resets sampling on every checkout, even when it returns the
+        // same object. A previous blit may have changed any of these settings.
+        if (rt->wrap_u != 1 || rt->wrap_v != 1 || rt->filter != 1 || rt->aniso != 0 || rt->mip_bias != 0) {
+            rt->wrap_u = rt->wrap_v = 1;
+            rt->filter = 1;
+            rt->aniso = 0;
+            rt->mip_bias = 0;
+            bump_texture_state_generation();
+        }
         rt->temporary_in_use = true;
         rt->temporary_last_used = g_frame;
         return rt;
@@ -2178,6 +2187,7 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
     rt->volume_depth = volume_depth;
     rt->srgb = fmt::is_srgb(color_format);
     rt->temporary = true;
+    rt->aniso = 0;  // Temporary targets opt out of forced anisotropic filtering.
     rt->temporary_in_use = true;
     rt->temporary_last_used = g_frame;
     rt->managed_class = render_classes().render_texture;

@@ -114,6 +114,10 @@ isotropic filtering, Enable respects each texture's level and ForceEnable raises
 to 9. Point filtering and an explicit texture level of zero opt out. Changing profiles preserves each
 profile's overrides and leaves `Texture.anisoLevel` intact.
 
+New render textures clamp at the edges. Assets can override the sampling settings. Each
+`RenderTexture.GetTemporary` checkout restores bilinear filtering, clamp on both axes and
+anisotropy level zero, even when the pool returns the same object.
+
 `QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
 retains script changes across switches. Zero disables both maps. The single directional map fits receivers
 within the camera's shadow range into a 2048-square target. Off-camera casters can shadow visible receivers.
