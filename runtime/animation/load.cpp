@@ -541,6 +541,7 @@ struct ControllerRaw {
     std::vector<uint8_t> bool_values;
     std::vector<TosData> tos;
     std::vector<u::PPtr> clips;
+    std::vector<u::PPtr> behaviours;
 };
 const ser::Field kControllerFields[] = {
     {"m_Name", ser::FieldKind::String, RADICAL_SER_OFF(ControllerRaw, name)},
@@ -557,6 +558,7 @@ const ser::Field kControllerFields[] = {
      &kU8Vec, true},
     {"m_TOS", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, tos), nullptr, &kTosVec, true},
     {"m_AnimationClips", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, clips), nullptr, &kPPtrVec, true},
+    {"m_StateMachineBehaviours", ser::FieldKind::Array, RADICAL_SER_OFF(ControllerRaw, behaviours), nullptr, &kPPtrVec, true},
 };
 const ser::FieldTable kControllerTable = {"AnimatorController", kControllerFields,
                                           sizeof kControllerFields / sizeof kControllerFields[0]};
@@ -596,6 +598,10 @@ Object* load_animator_controller(ser::ObjectHandle h) {
     for (const u::PPtr& p : r.clips) ctrl->clips.push_back(fast_object_cast<AnimationClip>(assets::load(h.file, p)));
 
     auto d = std::make_shared<ControllerData>();
+    for (const u::PPtr& p : r.behaviours) {
+        auto* mb = fast_object_cast<MonoBehaviour>(assets::load(h.file, p));
+        if (mb && !mb->game_object) d->behaviour_ids.push_back(mb->instance_id);
+    }
     for (TosData& t : r.tos) d->names.emplace(t.first, std::move(t.second));
     for (const ValueData& v : r.values) {
         Parameter p;

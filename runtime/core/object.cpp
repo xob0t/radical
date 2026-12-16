@@ -1437,7 +1437,13 @@ Object* Animator::avatar() const { return avatar_id ? find_object(avatar_id) : n
 
 void Animator::set_avatar(Object* o) { avatar_id = (o && !o->destroyed) ? o->instance_id : 0; }
 
+void Animator::clear_behaviour_instances() {
+    for (const auto& entry : behaviour_instances) retire_object(find_object(entry.second));
+    behaviour_instances.clear();
+}
+
 void Animator::on_retire() {
+    clear_behaviour_instances();
     bind_cache.reset();
     const bool had_go = game_object != nullptr;
     Component::on_retire();
@@ -1445,6 +1451,7 @@ void Animator::on_retire() {
 }
 
 Animator::~Animator() {
+    clear_behaviour_instances();
     bind_cache.reset();
     destroying = true;
     destroyed = true;
