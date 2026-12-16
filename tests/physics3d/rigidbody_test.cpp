@@ -325,6 +325,7 @@ void interpolation() {
     auto position = test_icall<GetVec>("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)");
     auto rotation = test_icall<GetQuat>("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)");
     auto teleport = test_icall<SetVec>("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)");
+    auto kinematic = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
     if (g_failures) return;
 
     auto* child = player::create_game_object("Independent child");
@@ -338,7 +339,7 @@ void interpolation() {
     auto* self = reinterpret_cast<Il2CppObject*>(&rb);
     component<BoxCollider>(go);
     rb->interpolation = 1;
-    rb->dynamics.kinematic = true;
+    kinematic(self, true);
     rb->move_position = {104, 0, 0};
     rb->move_rotation = {0, 1, 0, 0};
     fixed_update(dt);
@@ -356,13 +357,17 @@ void interpolation() {
     expect(query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4).has_value() &&
            !query_scene()->raycast({101, 2, 0}, {0, -1, 0}, 4), "auto-sync queries ignore interpolation");
     settings().auto_sync_transforms = false;
+    go->layer = 8;
     sync_transforms();
+    expect(!query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4, {1, 0}) &&
+           query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4, {1u << 8, 0}),
+           "layer change updates query filters at the fixed pose");
     expect(query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4).has_value(), "sync preserves fixed collider");
     expect(!query_scene()->raycast({101, 2, 0}, {0, -1, 0}, 4), "no collider at displayed position");
     reset_interpolation();
     expect_near(t->position().x, 104, 1e-4, "EarlyUpdate restores fixed pose");
     interpolate(0.75f);
-    expect_near(t->position().x, 103, 1e-4, "render-only frame reuses same interval");
+    expect_near(t->position().x, 103, 1e-4, "layer change keeps interpolation across render-only frames");
     const Vector3 displayed = t->position();
     teleport(self, &displayed);
     position(self, &p);
@@ -374,7 +379,8 @@ void interpolation() {
     expect_near(std::abs(t->rotation().y), 1, 1e-4, "position edit does not bake displayed rotation");
     fixed_update(dt);
     expect_near(t->position().x, 110, 1e-4, "script teleport reaches actor");
-    rb->dynamics.kinematic = false;
+    // The public setter also wakes a stationary kinematic actor on release.
+    kinematic(self, false);
     rb->velocity.linear = {5, 0, 0};
     fixed_update(dt);
     fixed_update(dt);

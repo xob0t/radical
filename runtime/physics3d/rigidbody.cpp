@@ -160,8 +160,8 @@ bool same_shape(const Shape& a, const Shape& b) {
     return std::abs(x.radius - y.radius) < 1e-5f && std::abs(x.half_segment - y.half_segment) < 1e-5f;
 }
 
-bool same_attachment(const Attachment& a, const Attachment& b) {
-    return a.collider == b.collider && a.trigger == b.trigger && a.layer == b.layer && a.collision_mask == b.collision_mask &&
+bool same_geometry(const Attachment& a, const Attachment& b) {
+    return a.collider == b.collider && a.trigger == b.trigger &&
            a.surface == b.surface && same_shape(a.shape, b.shape) && near(a.local.position, b.local.position) &&
            same(a.local.rotation, b.local.rotation);
 }
@@ -278,9 +278,17 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         const bool edited = entry.pose_dirty || !same(visible, entry.transform);
         entry.pose_dirty = false;
         const auto current = entry.simulation_pose(visible);
-        const bool shapes_changed = !std::equal(entry.shapes.begin(), entry.shapes.end(),
-                                                entry.pending.begin(), entry.pending.end(), same_attachment);
-        const bool rebuild = !entry.id || properties(d) != properties(entry.dynamics) || shapes_changed;
+        bool geometry_changed = entry.shapes.size() != entry.pending.size();
+        bool filter_changed = false;
+        for (size_t i = 0; !geometry_changed && i < entry.shapes.size(); ++i) {
+            const auto& a = entry.shapes[i];
+            const auto& b = entry.pending[i];
+            geometry_changed = !same_geometry(a, b);
+            filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
+        }
+        const bool shapes_changed = geometry_changed || filter_changed;
+        const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
+        const bool rebuild = body_changed || shapes_changed;
         if (rebuild) {
             if (entry.id) scene.remove(entry.id);
             entry.shapes.swap(entry.pending);
@@ -296,7 +304,9 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         entry.pending.clear();
         entry.transform = visible;
         entry.fixed = current;
-        if (edited || rebuild || rb->interpolation != 1) entry.previous.reset();
+        // A filter-only rebuild publishes new query and simulation masks without
+        // changing either endpoint of the displayed interpolation interval.
+        if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
         if (simulate && rb->interpolation == 1) entry.previous = current;
         if (!entry.id) continue;
         if (!d.kinematic) {
@@ -414,8 +424,14 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 const auto p = a.position, q = target.position;
                 target.position = {p.x + (q.x - p.x) * fraction, p.y + (q.y - p.y) * fraction,
                                    p.z + (q.z - p.z) * fraction};
-                if (!same(a.rotation, target.rotation))
-                    target.rotation = unity_math::slerp_unclamped(a.rotation, target.rotation, fraction);
+                if (!same(a.rotation, target.rotation)) {
+                    // Unity uses normalized linear interpolation for small physics
+                    // turns. The quarter-step probe brackets the switch at 36.38 to 36.40 degrees.
+                    const auto& b = target.rotation;
+                    target.rotation = std::abs(unity_math::qdot(a.rotation, b)) > 0.95f
+                        ? unity_math::lerp_unclamped(a.rotation, b, fraction)
+                        : unity_math::slerp_unclamped(a.rotation, b, fraction);
+                }
             } else if (!t->parent) continue;
         }
         targets.push_back({hierarchy_depth(t), t, &e, target});
