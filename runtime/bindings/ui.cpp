@@ -303,6 +303,45 @@ RADICAL_ICALL("UnityEngine.Canvas::get_scaleFactor()", float, canvas_get_scale_f
     return canvas_get_scale_factor(managed::cached_ptr(self));
 }
 
+RADICAL_ICALL("UnityEngine.Canvas::get_renderingDisplaySize_Injected(UnityEngine.Vector2&)", void,
+              canvas_get_rendering_display_size_direct, (Il2CppObject* self, Vector2* ret)) {
+    canvas_get_rendering_display_size(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_scaleFactor(System.Single)", void, canvas_set_scale_factor_direct,
+              (Il2CppObject* self, float value)) {
+    canvas_set_scale_factor(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_targetDisplay()", int32_t, canvas_get_target_display_direct,
+              (Il2CppObject* self)) {
+    return canvas_get_target_display(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_targetDisplay(System.Int32)", void, canvas_set_target_display_direct,
+              (Il2CppObject* self, int32_t value)) {
+    canvas_set_target_display(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_pixelPerfect()", bool, canvas_get_pixel_perfect_direct, (Il2CppObject* self)) {
+    return canvas_get_pixel_perfect(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_pixelPerfect(System.Boolean)", void, canvas_set_pixel_perfect_direct,
+              (Il2CppObject* self, bool value)) {
+    canvas_set_pixel_perfect(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::get_overridePixelPerfect()", bool, canvas_get_override_pixel_perfect_direct,
+              (Il2CppObject* self)) {
+    return canvas_get_override_pixel_perfect(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Canvas::set_overridePixelPerfect(System.Boolean)", void,
+              canvas_set_override_pixel_perfect_direct, (Il2CppObject* self, bool value)) {
+    canvas_set_override_pixel_perfect(managed::cached_ptr(self), value);
+}
+
 RADICAL_ICALL("UnityEngine.Canvas::get_overrideSorting()", bool, canvas_get_override_sorting_direct,
               (Il2CppObject* self)) {
     return canvas_get_override_sorting(managed::cached_ptr(self));
