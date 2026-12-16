@@ -4142,11 +4142,7 @@ static void bind_lightmap(const BakedLightmap& map, const Renderer* renderer, Pr
     values.set_vector(decode, params);
 }
 
-// Resolve both authored programs before committing depth. A missing final must not create an occluder.
-static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
-                                const std::vector<std::string>& keywords, const DrawEnv& env,
-                                const gfx::DrawCall& geometry, const std::vector<std::string>* baked_keywords) {
-    const ShaderPass *base = nullptr, *final = nullptr;
+static bool legacy_passes(const SubShader& sub, const ShaderPass*& base, const ShaderPass*& final) {
     for (const ShaderPass& pass : sub.passes) {
         if (pass.type != 0) continue;
         switch (light_mode_of(pass)) {
@@ -4155,7 +4151,25 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
             default: break;
         }
     }
-    if (!base || !final) return false;
+    return base && final;
+}
+
+bool particle_uses_legacy_prepass(Material* material) {
+    if (!g_current || g_current->rendering_path != Camera::DeferredLighting || g_current->orthographic ||
+        !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
+        !material->shader->data || material->queue() > 2500)
+        return false;
+    const SubShader* sub = material->shader->data->active();
+    const ShaderPass *base = nullptr, *final = nullptr;
+    return sub && legacy_passes(*sub, base, final);
+}
+
+// Resolve both authored programs before committing depth. A missing final must not create an occluder.
+static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
+                                const std::vector<std::string>& keywords, const DrawEnv& env,
+                                const gfx::DrawCall& geometry, const std::vector<std::string>* baked_keywords) {
+    const ShaderPass *base = nullptr, *final = nullptr;
+    if (!legacy_passes(sub, base, final)) return false;
 
     std::vector<std::string> kw = baked_keywords ? *baked_keywords : keywords;
     if (!baked_keywords) kw.emplace_back("LIGHTPROBE_SH");
@@ -4214,6 +4228,17 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
         submit_pass(colour, geometry);
     }
     return true;
+}
+
+bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call) {
+    const ShaderData& sd = *material->shader->data;
+    const Props props{&overrides, &material->props, &sd, nullptr};
+    const auto* keywords = merge_keywords(material->keywords, nullptr);
+    const bool drawn = draw_legacy_prepass(sd, *sd.active(), props, *keywords, make_env(Matrix4::identity()), call, nullptr);
+    // Particle vertices and indices are transient. Restore camera depth before another particle can recycle
+    // the ring or issue a forward draw, and while the renderer's light and stencil masks are still in scope.
+    flush_legacy_prepass();
+    return drawn;
 }
 #endif
 

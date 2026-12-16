@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "particles/particles.h"
 #include "render/camera.h"
 #include "render/formats.h"
 #include "render/lighting.h"
@@ -63,13 +64,33 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 )";
 
-bool make_shader(gfx::Device* dev, Shader& shader) {
+constexpr char particle_vertex[] = R"(
+cbuffer Camera : register(b0) { float4x4 mvp; float4 proj; };
+float4 main(float3 pos : POSITION, float3 normal : NORMAL, float4 color : COLOR,
+            out float4 encoded : TEXCOORD0) : SV_Position {
+    encoded = float4(normal * 0.5 + 0.5, color.a);
+    return mul(mvp, float4(pos, 1));
+}
+)";
+constexpr char particle_base[] = R"(
+float4 main(float4 pos : SV_Position, float4 encoded : TEXCOORD0) : SV_Target { return encoded; }
+)";
+constexpr char particle_final[] = R"(
+Texture2D cameraNormals : register(t0);
+cbuffer Parameters : register(b0) { float offset; };
+float4 main(float4 pos : SV_Position, float4 encoded : TEXCOORD0) : SV_Target {
+    float4 n = cameraNormals.Load(int3(pos.xy, 0));
+    return float4(n.r, n.g, n.b + offset, 1);
+}
+)";
+
+bool make_shader(gfx::Device* dev, Shader& shader, bool particles = false) {
     shader.data = std::make_shared<ShaderData>();
     auto& sd = *shader.data;
     sd.ok = true;
     sd.keyword_names = {"UNITY_HDR_ON", "LIGHTMAP_ON"};
     auto& passes = sd.subshaders.emplace_back().passes;
-    std::shared_ptr<gfx::Program> vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, vertex);
+    std::shared_ptr<gfx::Program> vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, particles ? particle_vertex : vertex);
     if (!vs) return false;
     for (const char* mode : {"PrePassBase", "PrePassFinal"}) {
         auto& pass = passes.emplace_back();
@@ -81,11 +102,18 @@ bool make_shader(gfx::Device* dev, Shader& shader) {
                                         {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
     }
     auto& normal = passes.front().ps.variants.emplace_back();
-    normal.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, base);
+    normal.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, particles ? particle_base : base);
     if (!normal.program) return false;
     auto& final = passes.back();
     final.state.ztest.value = 3;
     final.state.zwrite.value = 0;
+    if (particles) {
+        auto& v = final.ps.variants.emplace_back();
+        v.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, particle_final);
+        v.textures.push_back({property_id("_CameraNormalsTexture"), "_CameraNormalsTexture", 0, -1});
+        v.cbs.push_back({-1, "", 0, 16, {{property_id("_Offset"), "_Offset", 0, 0, 1}}});
+        return v.program != nullptr;
+    }
     for (int i = 0; i < 4; ++i) {
         auto& v = final.ps.variants.emplace_back();
         std::string source;
@@ -412,6 +440,67 @@ int main() {
         pixel(w / 2, h / 2, 128, 127, 64, "same camera without shadows restores direct light");
         camera.target_texture = &target;
         camera.rect = {0, 0, 1, 1};
+    }
+    {
+        Shader particle_shader;
+        if (!make_shader(dev, particle_shader, true)) return 1;
+        Material particle_mat;
+        particle_mat.shader = &particle_shader;
+        GameObject go;
+        Transform transform;
+        particles::ParticleSystem ps;
+        particles::ParticleSystemRenderer pr;
+        go.add_component(&transform);
+        go.add_component(&ps);
+        go.add_component(&pr);
+        pr.set_shared_material(0, &particle_mat);
+        ps.edit().main.simulation_space = 1;
+        particles::Particle p{};
+        p.position = {0, 0, 2};
+        p.start_color = 0xffffffffu;
+        p.lifetime = p.start_lifetime = 1;
+        p.start_size = {1, 1, 1};
+        ps.particles.push_back(p);
+        particles::sync_nonempty(&ps);
+        camera.rendering_path = 1;
+        render_camera_scene(&camera);
+        pixel(32, 32, 255, 0, 0, "forward particle pass cache excludes deferred-only shader");
+        camera.rendering_path = Camera::DeferredLighting;
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 128, 0, "billboard normal faces camera after forward camera");
+        particle_mat.render_queue = 3000;
+        render_camera_scene(&camera);
+        pixel(32, 32, 255, 0, 0, "transparent queue excludes legacy particle pairs");
+        particle_mat.render_queue = 2450;
+        pr.edit_property_block().set_float(property_id("_Offset"), 0.75f);
+        queue(0, 1);
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 128, 191, "deferred particle keeps overrides and occludes deeper geometry");
+        queue(0, -1);
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 127, 64, "nearer mesh occludes particle");
+        pr.clear_property_block();
+        Mesh fragment;
+        const Vector3 positions[] = {{-0.5f, -0.5f, 0}, {-0.5f, 0.5f, 0}, {0.5f, 0.5f, 0}, {0.5f, -0.5f, 0}};
+        const Vector3 normals[] = {{1, 0, -1}, {1, 0, -1}, {1, 0, -1}, {1, 0, -1}};
+        fragment.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(positions), 4);
+        fragment.set_indices(-1, 0, indices, 6, true, 0);
+        pr.render_mode = 4;
+        pr.mesh_id = fragment.instance_id;
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 128, 0, "procedural mesh particles derive normals from triangle winding");
+        fragment.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(normals), 4);
+        ps.edit().main.size3d = true;
+        ps.particles[0].start_size = {2, 1, 1};
+        render_camera_scene(&camera);
+        pixel(32, 32, 185, 128, 13, "mesh particle normal uses inverse transpose for nonuniform size");
+        ps.particles[0].rotation = 1.57079633f;
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 70, 13, "particle rotation rotates the authored mesh normal");
+        camera.orthographic = true;
+        render_camera_scene(&camera);
+        pixel(32, 32, 255, 0, 0, "orthographic camera excludes deferred-only particle pairs");
+        camera.orthographic = false;
     }
     camera.rendering_path = 1;
     queue();

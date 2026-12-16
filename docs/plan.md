@@ -82,6 +82,12 @@ positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and
 or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
 Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
 
+For the same camera and material passes, mesh and billboard particles in queues up to 2500 use the
+camera depth buffer. Mesh normals follow particle rotation and nonuniform size. Billboard normals
+follow the emitted quad and bend toward its corners according to Normal Direction. Each deferred
+particle renderer resolves separately before the transient geometry can be reused. Forward particle
+draws keep their compact vertex layouts and batching.
+
 The brightest eligible directional light set to Hard or Soft uses a single 2048-square reversed-Z depth map.
 Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,

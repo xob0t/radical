@@ -706,7 +706,7 @@ void SceneCull::cull_particles(const std::vector<particles::ParticleSystem*>& no
             pr->persistent_asset)
             continue;
         Material* mat = pr->active_material_0();
-        if (!mat || !material_has_drawable_pass(mat, true)) continue;
+        if (!particle_uses_legacy_prepass(mat) && !material_has_drawable_pass(mat, true)) continue;
         if (frustum.valid) {
             bool known_visible = false;
             if (use_fast) {
