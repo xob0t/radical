@@ -104,6 +104,16 @@ Bytes ref(int64_t pid) {
 }
 
 void make_scene(const std::filesystem::path& dir) {
+    Type material(134, "PhysicMaterial");
+    for (auto name : {"dynamicFriction", "staticFriction", "bounciness"}) material.node(1, "float", name, 4);
+    for (auto name : {"frictionCombine", "bounceCombine"}) material.node(1, "int", name, 4);
+    Bytes project_material, override_material;
+    for (float value : {0.1f, 0.3f, 0.5f}) put(project_material, value);
+    put(project_material, 1);  // Multiply
+    put(project_material, 0);  // Average
+    for (float value : {0.2f, 0.9f, 0.75f}) put(override_material, value);
+    put(override_material, 2);  // Minimum
+    put(override_material, 3);  // Maximum
     Type manager(55, "PhysicsManager");
     manager.node(1, "float", "m_DefaultContactOffset", 4);
     manager.node(1, "float", "m_DefaultMaxDepenetrationVelocity", 4);
@@ -113,6 +123,7 @@ void make_scene(const std::filesystem::path& dir) {
     manager.array("m_LayerCollisionMatrix");
     manager.node(3, "unsigned int", "data", 4);
     manager.node(1, "bool", "m_QueriesHitTriggers", 1);
+    manager.reference(1, "m_DefaultMaterial");
     Bytes settings;
     put(settings, 0.0125f);
     put(settings, 3.5f);
@@ -122,7 +133,8 @@ void make_scene(const std::filesystem::path& dir) {
     put(settings, 32);
     for (int i = 0; i < 32; ++i) put(settings, i == 8 ? ~(1u << 31) : ~0u);
     settings += char(0);
-    write_file(dir / "globalgamemanagers", {manager}, {{0, settings}});
+    settings += ref(2);
+    write_file(dir / "globalgamemanagers", {manager, material}, {{0, settings}, {1, project_material}});
 
     Type go(1, "GameObject"), transform(4, "Transform"), box(65, "BoxCollider"), cc(143, "CharacterController");
     go.array("m_Component");
@@ -146,9 +158,10 @@ void make_scene(const std::filesystem::path& dir) {
         type->reference(1, "m_GameObject");
         type->node(1, "bool", "m_Enabled", 1);
     }
+    box.reference(1, "m_Material");
     box.vec("m_Size");
     box.vec("m_Center");
-    Bytes floor = ref(1) + char(1);
+    Bytes floor = ref(1) + char(1) + ref(20);
     put(floor, Vector3{12, 1, 8});
     put(floor, Vector3{0, -0.5f, 0});
     for (auto field : {"m_Height", "m_Radius", "m_SlopeLimit", "m_StepOffset", "m_SkinWidth", "m_MinMoveDistance"})
@@ -179,7 +192,7 @@ void make_scene(const std::filesystem::path& dir) {
     capsule.node(1, "float", "m_Height", 4);
     capsule.node(1, "int", "m_Direction", 4);
     capsule.vec("m_Center");
-    Bytes cap = ref(10) + ref(0) + Bytes{1, 0, 0, 0}, cap_t = ref(10);
+    Bytes cap = ref(10) + ref(20) + Bytes{1, 0, 0, 0}, cap_t = ref(10);
     put(cap_t, Vector3{10, 0, 0});
     put(cap, 0.25f);
     put(cap, 3.f);
@@ -222,11 +235,34 @@ void make_scene(const std::filesystem::path& dir) {
     for (auto field : {"m_Force", "m_RelativeForce", "m_Torque", "m_RelativeTorque"}) force.vec(field);
     Bytes f = ref(7) + Bytes(4, 0);
     for (float v : {1.f, 2.f, 3.f, 4.f}) put(f, Vector3{v, -v, 2 * v});
-    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint, force},
+    Type mesh(64, "MeshCollider");
+    mesh.reference(1, "m_Material");
+    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint, force, material, mesh},
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
                 {0, object(8, 0, 19)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
                 {0, object(14, 3)}, {1, ball_t}, {6, ball},
-                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}});
+                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}, {9, override_material}, {10, ref(20)}});
+}
+
+void material_response(const Surface& authored) {
+    auto rebound = [&](float x, std::optional<Surface> material) {
+        auto* ground = player::create_game_object("Ground");
+        ground->transform()->set_position({x, -0.5f, 0});
+        auto* box = new BoxCollider();
+        box->material = material;
+        ground->add_component(box);
+        auto* go = player::create_game_object("Ball");
+        go->transform()->set_position({x, 0.5f, 0});
+        go->add_component(new SphereCollider());
+        auto* rb = new Rigidbody();
+        rb->dynamics.use_gravity = false;
+        rb->velocity.linear.y = -4;
+        go->add_component(rb);
+        fixed_update(0.02f);
+        return rb->velocity.linear.y;
+    };
+    expect_near(rebound(80, {}), 2.f, 0.001f, "unassigned colliders use the project material for contact");
+    expect_near(rebound(90, authored), 3.f, 0.001f, "explicit material overrides the project default");
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -554,8 +590,10 @@ void creation() {
     cap->shape = {{1, 2, 3}, 0.3f, 4, 2};
     cap->enabled = false;
     cap->is_trigger = true;
+    cap->material = settings().default_material;
     auto* copy = fast_object_cast<CapsuleCollider>(player::instantiate(cap));
-    expect(copy && copy != cap && !copy->enabled && copy->is_trigger && copy->shape.direction == 2 &&
+    expect(copy && copy != cap && !copy->enabled && copy->is_trigger && copy->material == cap->material &&
+           copy->shape.direction == 2 &&
            copy->shape.radius == 0.3f && copy->shape.height == 4 && copy->shape.center.z == 3,
            "Instantiate copies authored capsule properties");
 
@@ -568,18 +606,31 @@ void creation() {
     ball->shape = {{1, 2, 3}, 0.3f};
     ball->enabled = false;
     ball->is_trigger = true;
+    ball->material = Surface{};
     auto* clone_ball = fast_object_cast<SphereCollider>(player::instantiate(ball));
     expect(clone_ball && clone_ball != ball && !clone_ball->enabled && clone_ball->is_trigger &&
-           clone_ball->shape.radius == 0.3f && clone_ball->shape.center.y == 2,
+           clone_ball->shape.radius == 0.3f && clone_ball->shape.center.y == 2 && clone_ball->material == ball->material,
            "Instantiate copies authored sphere properties");
+
+    static int box_type, mesh_type;
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "BoxCollider"; };
+    auto* box = fast_object_cast<BoxCollider>(player::add_component(go, reinterpret_cast<Il2CppClass*>(&box_type)));
+    if (box) box->material = settings().default_material;
+    auto* clone_box = fast_object_cast<BoxCollider>(player::instantiate(box));
+    expect(clone_box && clone_box->material == settings().default_material, "Instantiate copies box material");
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "MeshCollider"; };
+    auto* mesh = fast_object_cast<MeshCollider>(player::add_component(go, reinterpret_cast<Il2CppClass*>(&mesh_type)));
+    if (mesh) mesh->material = settings().default_material;
+    auto* clone_mesh = fast_object_cast<MeshCollider>(player::instantiate(mesh));
+    expect(clone_mesh && clone_mesh->material == settings().default_material, "Instantiate copies mesh material");
 }
 
 }  // namespace
 
 int main() {
-    const auto fallback = load_settings();
-    expect(fallback.contact_offset == 0.02f && fallback.body_defaults.iterations == 6 &&
-           fallback.body_defaults.velocity_iterations == 1 && fallback.body_defaults.max_depenetration_velocity == 1e32f,
+    const auto missing = load_settings();
+    expect(missing.contact_offset == 0.02f && missing.body_defaults.iterations == 6 &&
+           missing.body_defaults.velocity_iterations == 1 && missing.body_defaults.max_depenetration_velocity == 1e32f,
            "missing manager retains prior PhysX and Rigidbody defaults");
     TempDir tmp("physics3d_player_");
     make_scene(tmp.path());
@@ -587,6 +638,12 @@ int main() {
     auto* level = assets::db().file("level0");
     if (!level) return 1;
     auto* box = fast_object_cast<BoxCollider>(assets::load(assets::db().find(level, 3)));
+    const Surface authored{0.9f, 0.2f, 0.75f, Combine::Minimum, Combine::Maximum};
+    const Surface fallback{0.3f, 0.1f, 0.5f, Combine::Multiply, Combine::Average};
+    auto* mesh = fast_object_cast<MeshCollider>(assets::load(assets::db().find(level, 21)));
+    expect(settings().default_material == fallback, "PhysicsManager default PhysicMaterial pointer");
+    expect(box && box->material == authored && mesh && mesh->material == authored,
+           "box and mesh read shared Unity 2020 material properties");
     auto* c = fast_object_cast<CharacterController>(assets::load(assets::db().find(level, 6)));
     expect(box && c && box->game_object && c->game_object && box->game_object->transform() && c->game_object->transform(),
            "serialized colliders and transforms attach to their GameObjects");
@@ -609,12 +666,15 @@ int main() {
            force->values.relative_force.y == -2 && force->values.torque.z == 6 && force->values.relative_torque.x == 4,
            "serialized ConstantForce, enabled state and all four vectors");
     auto* cap = fast_object_cast<CapsuleCollider>(assets::load(assets::db().find(level, 12)));
+    expect(cap && cap->material == authored, "capsule reads shared material");
     expect(cap && cap->game_object && cap->game_object->transform(), "serialized capsule attaches to its GameObject");
     if (!g_failures) capsule_properties(cap);
     auto* ball = fast_object_cast<SphereCollider>(assets::load(assets::db().find(level, 15)));
+    expect(ball && !ball->material, "null material inherits the project default");
     expect(ball && ball->game_object && ball->game_object->transform() && fast_object_cast<Behaviour>(ball) &&
            fast_object_cast<Component>(ball), "serialized sphere attaches as a component and behaviour");
     if (!g_failures) sphere_properties(ball);
+    material_response(authored);
     creation();
     project_defaults(rb);
     physics3d::shutdown();

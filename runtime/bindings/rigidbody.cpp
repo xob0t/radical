@@ -100,7 +100,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::AddForce_Injected(UnityEngine.Vector3&,Uni
 RADICAL_ICALL("UnityEngine.Rigidbody::AddRelativeForce_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
               rb_add_relative_force, (Il2CppObject* self, const Vector3* force, ForceMode mode)) {
     if (auto* rb = body(self); rb && force && rb->transform())
-        rb->add_force(mode, rotate(rb->transform()->rotation(), *force));
+        rb->add_force(mode, rotate(rb->pose().rotation, *force));
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::AddTorque_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
@@ -111,7 +111,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::AddTorque_Injected(UnityEngine.Vector3&,Un
 RADICAL_ICALL("UnityEngine.Rigidbody::AddRelativeTorque_Injected(UnityEngine.Vector3&,UnityEngine.ForceMode)", void,
               rb_add_relative_torque, (Il2CppObject* self, const Vector3* torque, ForceMode mode)) {
     if (auto* rb = body(self); rb && torque && rb->transform())
-        rb->add_force(mode, {}, rotate(rb->transform()->rotation(), *torque));
+        rb->add_force(mode, {}, rotate(rb->pose().rotation, *torque));
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::AddForceAtPosition_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,UnityEngine.ForceMode)",
@@ -153,12 +153,13 @@ VELOCITY(angularVelocity, angular)
 RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", void, rb_position,
               (Il2CppObject* self, Vector3* out)) {
     auto* rb = body(self);
-    if (out) *out = rb && rb->transform() ? rb->transform()->position() : Vector3{};
+    if (out) *out = rb ? rb->pose().position : Vector3{};
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)", void, rb_set_position,
               (Il2CppObject* self, const Vector3* value)) {
     if (auto* rb = body(self); rb && value && rb->transform()) {
+        rb->prepare_teleport();
         rb->transform()->set_position(*value);
         rb->set_sleeping(false);
         rb->move_position.reset();
@@ -168,12 +169,13 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&
 RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)", void, rb_rotation,
               (Il2CppObject* self, Quaternion* out)) {
     auto* rb = body(self);
-    if (out) *out = rb && rb->transform() ? rb->transform()->rotation() : Quaternion{0, 0, 0, 1};
+    if (out) *out = rb ? rb->pose().rotation : Quaternion{0, 0, 0, 1};
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaternion&)", void, rb_set_rotation,
               (Il2CppObject* self, const Quaternion* value)) {
     if (auto* rb = body(self); rb && value && rb->transform()) {
+        rb->prepare_teleport();
         rb->transform()->set_rotation(*value);
         rb->set_sleeping(false);
         rb->move_rotation.reset();
@@ -188,6 +190,29 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&
 RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaternion&)", void, rb_move_rotation,
               (Il2CppObject* self, const Quaternion* value)) {
     if (auto* rb = body(self); rb && value) rb->move_rotation = *value;
+}
+
+// Unity 6 passes the native body pointer for these same pose operations.
+RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_position_native, (intptr_t self, Vector3* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->pose().position : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
+              rb_rotation_native, (intptr_t self, Quaternion* out)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    if (out) *out = rb ? rb->pose().rotation : Quaternion{0, 0, 0, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              rb_move_position_native, (intptr_t self, const Vector3* value)) {
+    if (auto* rb = object_cast<Rigidbody>(self); rb && value) rb->move_position = *value;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
+              rb_move_rotation_native, (intptr_t self, const Quaternion* value)) {
+    if (auto* rb = object_cast<Rigidbody>(self); rb && value) rb->move_rotation = *value;
 }
 
 }  // namespace

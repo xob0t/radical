@@ -64,6 +64,9 @@ namespace u = serialize::unity;
 
 struct BoxData {
     u::PPtr game_object;
+#ifdef RADICAL_PHYSICS3D
+    u::PPtr material;
+#endif
     bool enabled = true;
     bool is_trigger = false;
     u::Vector3 center{0, 0, 0};
@@ -71,6 +74,9 @@ struct BoxData {
 };
 const ser::Field kBoxFields[] = {
     RADICAL_SER_STRUCT_OPT(BoxData, "m_GameObject", game_object, &u::PPtr::kFields),
+#ifdef RADICAL_PHYSICS3D
+    RADICAL_SER_STRUCT_OPT(BoxData, "m_Material", material, &u::PPtr::kFields),
+#endif
     RADICAL_SER_FIELD_OPT(BoxData, "m_Enabled", Bool, enabled),
     RADICAL_SER_FIELD_OPT(BoxData, "m_IsTrigger", Bool, is_trigger),
     RADICAL_SER_STRUCT_OPT(BoxData, "m_Center", center, &u::Vector3::kFields),
@@ -87,6 +93,9 @@ Object* load_box(ser::ObjectHandle h) {
     c->is_trigger = d.is_trigger;
     c->center = {d.center.x, d.center.y, d.center.z};
     c->size = {d.size.x, d.size.y, d.size.z};
+#ifdef RADICAL_PHYSICS3D
+    c->material = physics3d::load_surface(h.file, d.material);
+#endif
     assets::adopt(h, c);
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     return c;
@@ -102,6 +111,9 @@ Component* clone_box(const Component* src) {
     c->is_trigger = s->is_trigger;
     c->center = s->center;
     c->size = s->size;
+#ifdef RADICAL_PHYSICS3D
+    c->material = s->material;
+#endif
     return c;
 }
 

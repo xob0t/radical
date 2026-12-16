@@ -6,6 +6,7 @@
 
 #include "assets/assets.h"
 #include "core/class_cache.h"
+#include "core/unity_math.h"
 #include "physics3d/world.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -161,7 +162,7 @@ bool same_shape(const Shape& a, const Shape& b) {
 
 bool same_attachment(const Attachment& a, const Attachment& b) {
     return a.collider == b.collider && a.trigger == b.trigger && a.layer == b.layer && a.collision_mask == b.collision_mask &&
-           same_shape(a.shape, b.shape) && near(a.local.position, b.local.position) &&
+           a.surface == b.surface && same_shape(a.shape, b.shape) && near(a.local.position, b.local.position) &&
            same(a.local.rotation, b.local.rotation);
 }
 
@@ -194,7 +195,7 @@ BodyId Rigidbodies::synced_dynamic(const Rigidbody& rb) const {
     if (it == actors_.end()) return no_body;
     const auto& entry = it->second;
     auto* t = rb.transform();
-    if (entry.dynamics.kinematic || entry.dynamics.mass != rb.dynamics.mass ||
+    if (entry.pose_dirty || entry.dynamics.kinematic || entry.dynamics.mass != rb.dynamics.mass ||
         !same(entry.transform, {t->position(), t->rotation()})) return no_body;
     return entry.id;
 }
@@ -215,6 +216,39 @@ void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part) {
     actors_[rb->creation].pending.push_back(part);
 }
 
+Pose Rigidbodies::Entry::simulation_pose(Pose current) const {
+    // A script may edit just one component of a displayed pose before SyncTransforms.
+    if (displayed) {
+        if (same(current.position, transform.position)) current.position = fixed.position;
+        if (same(current.rotation, transform.rotation)) current.rotation = fixed.rotation;
+    }
+    return current;
+}
+
+Pose Rigidbodies::pose(const Rigidbody& rb) const {
+    auto* t = rb.transform();
+    if (!t) return {};
+    Pose current{t->position(), t->rotation()};
+    auto it = actors_.find(rb.creation);
+    return it == actors_.end() ? current : it->second.simulation_pose(current);
+}
+
+void Rigidbodies::prepare_teleport(Rigidbody& rb) {
+    auto it = actors_.find(rb.creation);
+    if (it == actors_.end()) return;
+    auto& e = it->second;
+    e.previous.reset();
+    if (!e.displayed) return;
+    // Assigning the displayed position or rotation through Rigidbody is still a
+    // teleport. Restore the other channel before the setter replaces its own.
+    auto* t = rb.transform();
+    const Pose target = e.simulation_pose({t->position(), t->rotation()});
+    if (!same(t->position(), target.position)) t->set_position(target.position);
+    if (!same(t->rotation(), target.rotation)) t->set_rotation(target.rotation);
+    e.displayed = false;
+    e.pose_dirty = true;
+}
+
 void Rigidbodies::sync(Scene& scene, bool simulate) {
     for (auto* rb : bodies.view()) {
         auto* go = rb->game_object;
@@ -227,7 +261,10 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         auto& entry = actors_[rb->creation];
         entry.seen = true;
         const auto& d = rb->dynamics;
-        Pose current{t->position(), t->rotation()};
+        const Pose visible{t->position(), t->rotation()};
+        const bool edited = entry.pose_dirty || !same(visible, entry.transform);
+        entry.pose_dirty = false;
+        const auto current = entry.simulation_pose(visible);
         const bool shapes_changed = !std::equal(entry.shapes.begin(), entry.shapes.end(),
                                                 entry.pending.begin(), entry.pending.end(), same_attachment);
         const bool rebuild = !entry.id || properties(d) != properties(entry.dynamics) || shapes_changed;
@@ -237,11 +274,14 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             entry.id = scene.add_moving(current, d, entry.shapes);
             entry.dynamics = d;
             entry.velocity = {};
-        } else if (!same(current, entry.transform)) {
+        } else if (edited) {
             scene.set_pose(entry.id, current);
         }
         entry.pending.clear();
-        entry.transform = current;
+        entry.transform = visible;
+        entry.fixed = current;
+        if (edited || rebuild || rb->interpolation != 1) entry.previous.reset();
+        if (simulate && rb->interpolation == 1) entry.previous = current;
         if (!entry.id) continue;
         if (!d.kinematic) {
             if (!same(entry.velocity.linear, rb->velocity.linear)) scene.set_velocity(entry.id, rb->velocity.linear);
@@ -277,16 +317,23 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
     }
 }
 
+namespace {
+unsigned hierarchy_depth(Transform* t) {
+    unsigned depth = 0;
+    for (auto* p = t->parent; p; p = p->parent) ++depth;
+    return depth;
+}
+}  // namespace
+
 void Rigidbodies::write_back(const Scene& scene) {
+    has_history_ = false;
     // Nested bodies are independent actors. Resolve parent world poses before converting a
     // child's result back to local space, regardless of serialized component order.
     std::vector<std::pair<unsigned, Rigidbody*>> order;
     order.reserve(actors_.size());
     for (auto* rb : bodies.view()) {
         if (!actors_.count(rb->creation)) continue;
-        unsigned depth = 0;
-        for (auto* p = rb->transform()->parent; p; p = p->parent) ++depth;
-        order.emplace_back(depth, rb);
+        order.emplace_back(hierarchy_depth(rb->transform()), rb);
     }
     std::sort(order.begin(), order.end(), [](auto a, auto b) { return a.first < b.first; });
     for (auto [depth, rb] : order) {
@@ -297,10 +344,72 @@ void Rigidbodies::write_back(const Scene& scene) {
         t->set_position(pose->position);
         t->set_rotation(pose->rotation);
         entry.transform = {t->position(), t->rotation()};
+        entry.fixed = *pose;
+        entry.displayed = false;
+        has_history_ |= entry.previous.has_value();
         if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
         rb->sleeping = scene.sleeping(entry.id);
         rb->move_position.reset();
         rb->move_rotation.reset();
+    }
+}
+
+void Rigidbodies::interpolate(float fraction) {
+    if (!has_history_) return;
+    apply_poses(false, std::clamp(fraction, 0.f, 1.f));
+    presenting_ = true;
+}
+
+void Rigidbodies::reset_interpolation() {
+    if (!presenting_) return;
+    apply_poses(true, 0);
+    presenting_ = false;
+}
+
+void Rigidbodies::apply_poses(bool restore, float fraction) {
+    // Collect world targets before changing any Transform. A child with interpolation
+    // disabled must also stay at its own world pose while the parent is displayed.
+    struct Target {
+        unsigned depth;
+        Transform* t;
+        Entry* entry;
+        Pose pose;
+    };
+    std::vector<Target> targets;
+    targets.reserve(actors_.size());
+    for (auto* rb : bodies.view()) {
+        auto it = actors_.find(rb->creation);
+        if (it == actors_.end() || rb->destroying || !rb->transform()) continue;
+        auto& e = it->second;
+        if (!e.id || (restore && !e.displayed) || e.pose_dirty) continue;
+        auto* t = rb->transform();
+        Pose current{t->position(), t->rotation()};
+        if (!same(current, e.transform)) {
+            e.previous.reset();
+            if (!restore) continue;  // unsynchronized script edit after the step
+            e.pose_dirty = true;
+        }
+        Pose target = e.simulation_pose(current);
+        if (!restore) {
+            if (!player::active_in_hierarchy_for_scripts(rb->game_object)) continue;
+            e.fixed = target;
+            if (rb->interpolation == 1 && e.previous) {
+                const auto& a = *e.previous;
+                const auto p = a.position, q = target.position;
+                target.position = {p.x + (q.x - p.x) * fraction, p.y + (q.y - p.y) * fraction,
+                                   p.z + (q.z - p.z) * fraction};
+                if (!same(a.rotation, target.rotation))
+                    target.rotation = unity_math::slerp_unclamped(a.rotation, target.rotation, fraction);
+            } else if (!t->parent) continue;
+        }
+        targets.push_back({hierarchy_depth(t), t, &e, target});
+    }
+    std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
+    for (auto& [depth, t, entry, target] : targets) {
+        if (!same(t->position(), target.position)) t->set_position(target.position);
+        if (!same(t->rotation(), target.rotation)) t->set_rotation(target.rotation);
+        entry->transform = {t->position(), t->rotation()};
+        entry->displayed = !restore;
     }
 }
 

@@ -16,6 +16,7 @@ public:
     int32_t mesh_id = 0;
     bool convex = false;
     bool is_trigger = false;
+    std::optional<Surface> material;
 };
 
 struct SphereShape {
@@ -30,6 +31,7 @@ public:
 
     bool is_trigger = false;
     SphereShape shape;
+    std::optional<Surface> material;
 };
 
 float scaled_radius(const SphereShape& shape, Vector3 scale);
@@ -49,6 +51,7 @@ public:
 
     bool is_trigger = false;
     CapsuleShape shape;
+    std::optional<Surface> material;
 };
 
 struct CapsuleGeometry {
@@ -83,6 +86,7 @@ struct Settings {
     Vector3 gravity{0, -9.81f, 0};
     std::array<uint32_t, 32> layers;
     bool queries_hit_triggers = true;
+    Surface default_material{};
     Settings() { layers.fill(~0u); }
 };
 
@@ -97,6 +101,8 @@ Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behavio
 // ConstantForce participates in ScriptRunBehaviourFixedUpdate, before the later PhysX step.
 bool prepare_constant_forces();
 void apply_constant_forces();
+void reset_interpolation();
+void interpolate(float fraction);
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();

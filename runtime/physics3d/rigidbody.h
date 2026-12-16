@@ -35,6 +35,8 @@ public:
     std::optional<Quaternion> move_rotation;
 
     Transform* transform() const { return game_object ? game_object->transform() : nullptr; }
+    Pose pose() const;
+    void prepare_teleport();
     void set_sleeping(bool sleep);
     void add_force(ForceMode mode, Vector3 force, Vector3 torque = {}, const Vector3* position = nullptr);
 };
@@ -54,16 +56,28 @@ public:
     BodyId synced_dynamic(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate);
     void write_back(const Scene& scene);
+    Pose pose(const Rigidbody& rb) const;
+    void prepare_teleport(Rigidbody& rb);
+    void interpolate(float fraction);
+    void reset_interpolation();
 
 private:
     struct Entry {
         BodyId id = no_body;
         Dynamics dynamics;
         Velocity velocity;
-        Pose transform;
+        Pose transform;  // last Transform readback, including parent-space rounding
+        Pose fixed;      // simulation pose before presentation
+        std::optional<Pose> previous;
+        bool displayed = false;
+        bool pose_dirty = false;
+        Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
         bool seen = false;
     };
+    bool has_history_ = false;
+    bool presenting_ = false;
+    void apply_poses(bool restore, float fraction);
     std::unordered_map<uint32_t, Entry> actors_;  // component creation serials, never raw pointers
 };
 

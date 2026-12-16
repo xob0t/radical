@@ -342,7 +342,8 @@ option(RADICAL_PHYSICS3D "Build the PhysX backend and enable PC CharacterControl
 if(RADICAL_PHYSICS3D)
   add_subdirectory(runtime/physics3d EXCLUDE_FROM_ALL)
   if(WIN32 OR RADICAL_LINUX_X64)
-    target_compile_definitions(radical_runtime PRIVATE RADICAL_PHYSICS3D)
+    # Consumers that construct BoxCollider must see the same optional material field.
+    target_compile_definitions(radical_runtime PUBLIC RADICAL_PHYSICS3D)
     target_sources(radical_runtime PRIVATE
       runtime/physics3d/character_joint.cpp
       runtime/bindings/character_joint.cpp
@@ -911,8 +912,8 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     set_tests_properties(unity_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 1800)
     if(RADICAL_PHYSICS3D)
       add_test(NAME physics3d_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
-               test physics3d-trigger physics3d-sphere physics3d-collision physics3d-controller physics3d-mesh physics3d-ccd
-               physics3d-defaults --radical-exe $<TARGET_FILE:radical>)
+               test physics3d-material physics3d-trigger physics3d-sphere physics3d-collision physics3d-controller physics3d-mesh
+               physics3d-ccd physics3d-defaults physics3d-interpolation --radical-exe $<TARGET_FILE:radical>)
       set_tests_properties(physics3d_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 300)
     endif()
     if(RADICAL_NAVMESH AND NOT VITA)
