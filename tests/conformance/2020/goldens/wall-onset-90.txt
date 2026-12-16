@@ -1,0 +1,20 @@
+BEGIN wall-onset default
+lane grade=0 variant=0 deflection=36 onset=81
+lane grade=0 variant=1 deflection=38 onset=81
+lane grade=0 variant=2 deflection=36 onset=81
+lane grade=0 variant=3 deflection=65 onset=120
+lane grade=0 variant=4 deflection=36 onset=81
+lane grade=0 variant=5 deflection=0 onset=0
+lane grade=12 variant=0 deflection=39 onset=86
+lane grade=12 variant=1 deflection=39 onset=86
+lane grade=12 variant=2 deflection=39 onset=86
+lane grade=12 variant=3 deflection=68 onset=126
+lane grade=12 variant=4 deflection=39 onset=84
+lane grade=12 variant=5 deflection=0 onset=0
+lane grade=24 variant=0 deflection=47 onset=95
+lane grade=24 variant=1 deflection=47 onset=102
+lane grade=24 variant=2 deflection=47 onset=95
+lane grade=24 variant=3 deflection=79 onset=138
+lane grade=24 variant=4 deflection=47 onset=96
+lane grade=24 variant=5 deflection=0 onset=0
+END

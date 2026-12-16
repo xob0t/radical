@@ -1,0 +1,5 @@
+{
+  "probe": "wall-onset",
+  "fps": 60,
+  "build": "mono"
+}

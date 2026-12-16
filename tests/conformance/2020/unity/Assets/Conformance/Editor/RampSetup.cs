@@ -6,7 +6,7 @@ namespace RadicalConformance
 {
     static class RampSetup
     {
-        static void Floor(Vector3 top, float width, float length, float angle)
+        internal static void Floor(Vector3 top, float width, float length, float angle)
         {
             var box = GameObject.CreatePrimitive(PrimitiveType.Cube);
             box.transform.rotation = Quaternion.Euler(angle, 0, 0);
