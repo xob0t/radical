@@ -310,7 +310,7 @@ struct Item {
 #ifndef __vita__
 struct ShadowTile {
     Matrix4 world_to_clip{};
-    Vector4 bias{};  // depth offset in clip units, normal offset in world units, tile size, soft flag
+    Vector4 bias{};  // caster depth bias (<= 0), caster normal bias, tile size, soft flag
     Vector4 split{};  // StableFit sphere (xyz, radius squared), or CloseFit far plane
 };
 struct LegacyShadow {
