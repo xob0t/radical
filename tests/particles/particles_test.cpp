@@ -92,6 +92,74 @@ Curve linear01() {
     return c;
 }
 
+void test_direct_playback() {
+    using Control = void (*)(Il2CppObject*, bool);
+    using Flag = bool (*)(Il2CppObject*);
+    const auto start = test::test_icall<Control>("UnityEngine.ParticleSystem::Play(System.Boolean)");
+    const auto pause = test::test_icall<Control>("UnityEngine.ParticleSystem::Pause(System.Boolean)");
+    const auto clear = test::test_icall<Control>("UnityEngine.ParticleSystem::Clear(System.Boolean)");
+    const auto stop = test::test_icall<void (*)(Il2CppObject*, bool, int32_t)>(
+        "UnityEngine.ParticleSystem::Stop(System.Boolean,UnityEngine.ParticleSystemStopBehavior)");
+    const auto alive = test::test_icall<bool (*)(Il2CppObject*, bool)>("UnityEngine.ParticleSystem::IsAlive(System.Boolean)");
+    const auto playing = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isPlaying()");
+    const auto emitting = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isEmitting()");
+    const auto paused = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isPaused()");
+    const auto stopped = test::test_icall<Flag>("UnityEngine.ParticleSystem::get_isStopped()");
+    const auto count = test::test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.ParticleSystem::get_particleCount()");
+    const auto time = test::test_icall<float (*)(Il2CppObject*)>("UnityEngine.ParticleSystem::get_time()");
+    const auto seek = test::test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.ParticleSystem::set_time(System.Single)");
+    const auto awake = test::test_icall<bool (*)(Il2CppObject**)>(
+        "UnityEngine.ParticleSystem/MainModule::get_playOnAwake_Injected(UnityEngine.ParticleSystem/MainModule&)");
+    const auto set_awake = test::test_icall<void (*)(Il2CppObject**, bool)>(
+        "UnityEngine.ParticleSystem/MainModule::set_playOnAwake_Injected(UnityEngine.ParticleSystem/MainModule&,System.Boolean)");
+    const auto space = test::test_icall<int32_t (*)(Il2CppObject**)>(
+        "UnityEngine.ParticleSystem/MainModule::get_simulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&)");
+    const auto set_space = test::test_icall<void (*)(Il2CppObject**, int32_t)>(
+        "UnityEngine.ParticleSystem/MainModule::set_simulationSpace_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystemSimulationSpace)");
+    if (!(start && pause && clear && stop && alive && playing && emitting && paused && stopped && count && time &&
+          seek && awake && set_awake && space && set_space)) {
+        expect(false, "Unity 2020 playback and main module registrations");
+        return;
+    }
+
+    auto* root = make_system("direct");
+    auto* child = make_system("child");
+    player::set_parent(child->game_object->transform(), root->game_object->transform(), false);
+    // Without managed::init the wrapper's cached pointer is at offset zero. MainModule holds the wrapper.
+    intptr_t cached = reinterpret_cast<intptr_t>(root);
+    auto* self = reinterpret_cast<Il2CppObject*>(&cached);
+    set_awake(&self, true);
+    set_space(&self, 1);
+    expect(awake(&self) && root->cfg().main.play_on_awake && space(&self) == 1 &&
+               root->cfg().main.simulation_space == 1 && !child->cfg().main.play_on_awake,
+           "Unity 2020: ref MainModule updates the wrapped system");
+    set_awake(&self, false);
+    start(self, false);
+    seek(self, 1.25f);
+    expect(playing(self) && emitting(self) && !child->playing && time(self) == 1.25f && root->time == 1.25f,
+           "Unity 2020: Play(false) and time use the managed receiver");
+    pause(self, false);
+    expect(paused(self) && !playing(self) && alive(self, false), "Unity 2020: paused system stays alive");
+    start(self, true);
+    emit(root, 2);
+    emit(child, 1);
+    expect(playing(self) && child->playing && count(self) == 2, "Unity 2020: Play(true) also starts children");
+    stop(self, true, 1);
+    clear(self, false);
+    expect(count(self) == 0 && !alive(self, false) && alive(self, true) && child->particle_count() == 1,
+           "Unity 2020: Clear(false) leaves a live child visible to IsAlive(true)");
+    clear(self, true);
+    expect(!alive(self, true) && child->particle_count() == 0, "Unity 2020: Clear(true) reaches children");
+    stop(self, true, 0);
+    expect(stopped(self) && !child->playing, "Unity 2020: Stop reaches both systems");
+
+    cached = 0;
+    start(self, true);
+    set_awake(&self, true);
+    expect(!alive(self, true) && !awake(&self) && space(&self) == 0 && !root->cfg().main.play_on_awake,
+           "Unity 2020: detached wrappers read defaults and ignore writes");
+}
+
 }  // namespace
 
 int main() {
@@ -325,6 +393,8 @@ int main() {
         run(ps, 0.1f);
         expect_count(ps, 0, "a burst before the time set is skipped");
     }
+
+    test_direct_playback();
 
     // --- Shapes ---------------------------------------------------------------------------------------------------
     auto shaped = [](const char* name, int32_t type) {
