@@ -879,6 +879,7 @@ inline bool class_is_component_base(ClassID id) {
         case ClassID::Material:
         case ClassID::Texture:
         case ClassID::Texture2D:
+        case ClassID::Cubemap:
         case ClassID::Mesh:
         case ClassID::Shader:
         case ClassID::RenderTexture:

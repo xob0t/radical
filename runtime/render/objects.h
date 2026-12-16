@@ -175,6 +175,19 @@ private:
     bool stream_upload(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
 };
 
+class Cubemap final : public Texture {
+public:
+    Cubemap() : Texture(ClassID::Cubemap, DeferRegister{}) { register_object(); }
+    ~Cubemap() override;
+    void on_retire() override;
+    gfx::Texture* gpu() override;
+    serialize::ObjectRef source;
+
+private:
+    std::unique_ptr<gfx::Texture> tex;
+    int64_t upload_failed_frame = INT64_MIN;
+};
+
 struct RenderTextureDescriptor {
     int32_t width = 0, height = 0, msaa = 1, volume = 1, mips = 1, gformat = 0, stencil = 0, depth = 0, dimension = 2,
             shadow = 2, vr = 0, memoryless = 0;
@@ -562,10 +575,12 @@ private:
 
 namespace radical {
 inline bool class_is_texture_base(ClassID id) {
-    return id == ClassID::Texture2D || id == ClassID::RenderTexture || id == ClassID::Texture;
+    return id == ClassID::Texture2D || id == ClassID::Cubemap ||
+           id == ClassID::RenderTexture || id == ClassID::Texture;
 }
 RADICAL_OBJECT_CAST_PRED(render::Texture, class_is_texture_base);
 RADICAL_OBJECT_CAST_CLASS_ID(render::Texture2D, ClassID::Texture2D);
+RADICAL_OBJECT_CAST_CLASS_ID(render::Cubemap, ClassID::Cubemap);
 RADICAL_OBJECT_CAST_CLASS_ID(render::RenderTexture, ClassID::RenderTexture);
 RADICAL_OBJECT_CAST_CLASS_ID(render::Mesh, ClassID::Mesh);
 RADICAL_OBJECT_CAST_CLASS_ID(render::Shader, ClassID::Shader);

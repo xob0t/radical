@@ -21,6 +21,10 @@
 #include "serialize/classes.h"
 #include "serialize/io.h"
 #include "test_assert.h"
+#ifdef _WIN32
+#include "test_env.h"
+#include "gfx/d3d11/hlsl.h"
+#endif
 
 namespace fs = std::filesystem;
 using namespace radical;
@@ -120,6 +124,8 @@ std::vector<uint8_t> build_schema() {
         {1, "int", "m_TextureFormat", 4, 0},
         {1, "int", "m_MipCount", 4, 0},
         {1, "bool", "m_IsReadable", 1, 0x4000},
+        {1, "int", "m_ImageCount", 4, 0},
+        {1, "int", "m_TextureDimension", 4, 0},
         {1, "GLTextureSettings", "m_TextureSettings", -1, 0},
         {2, "int", "m_FilterMode", 4, 0},
         {2, "int", "m_Aniso", 4, 0},
@@ -138,6 +144,8 @@ std::vector<uint8_t> build_schema() {
         {4, "char", "data", 1, 1},
     };
 
+    auto cube_nodes = tex_nodes;
+    cube_nodes.front().type = "Cubemap";
     const std::vector<NodeSpec> font_nodes = {
         {0, "Font", "Base", -1, 0},
         {1, "string", "m_Name", -1, 0x8000},
@@ -157,6 +165,7 @@ std::vector<uint8_t> build_schema() {
     };
     const ClassDef classes[] = {
         {28, "Texture2D", &tex_nodes},
+        {89, "Cubemap", &cube_nodes},
         {128, "Font", &font_nodes},
         {141, "BuildSettings", &bs_nodes},
     };
@@ -256,16 +265,18 @@ std::vector<uint8_t> build_serialized_file(const std::vector<ObjSpec>& objs) {
 std::vector<uint8_t> make_texture2d_payload(const std::string& name, int width, int height, int32_t tex_fmt, int mips,
                                             bool readable, const std::vector<uint8_t>& image_bytes,
                                             const std::string& stream_path = "", uint64_t stream_offset = 0,
-                                            uint32_t stream_size = 0) {
+                                            uint32_t stream_size = 0, uint32_t image_count = 1) {
     std::vector<uint8_t> b;
     push_unity_str(b, name);
     push_le32(b, uint32_t(width));
     push_le32(b, uint32_t(height));
-    push_le32(b, uint32_t(stream_size ? stream_size : image_bytes.size()));
+    push_le32(b, uint32_t(stream_size ? stream_size : image_bytes.size()) / image_count);
     push_le32(b, uint32_t(tex_fmt));
     push_le32(b, uint32_t(mips));
     b.push_back(readable ? 1 : 0);
     while (b.size() % 4) b.push_back(0);
+    push_le32(b, image_count);
+    push_le32(b, 2);  // m_TextureDimension can be 2 even for class 89
     push_le32(b, 1);  // filter
     push_le32(b, 1);  // aniso
     push_le32(b, 0);  // mip_bias
@@ -421,9 +432,115 @@ void write_file(const fs::path& p, const std::vector<uint8_t>& bytes) {
     out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
 }
 
+#ifdef _WIN32
+// Use the same synthetic serialized files as the CPU tests. The twelve pixels read
+// back from the material are the six axis directions at mip 0, then again at mip 1.
+int test_cubemap() {
+    using namespace radical::render;
+    test::set_env("RADICAL_WINDOW", "hidden");
+    test::set_env("RADICAL_AUDIO", "null");
+    auto* dev = device();
+    if (!dev) return 77;
+
+    std::vector<uint8_t> argb, expected(12 * 4);
+    for (int face = 0; face < 6; ++face) {
+        for (int mip = 0; mip < 2; ++mip) {
+            const uint8_t r = uint8_t(30 * face + 1), g = mip ? 207 : 37, b = uint8_t(240 - face);
+            for (int i = 0; i < (mip ? 1 : 4); ++i) argb.insert(argb.end(), {255, r, g, b});
+            const size_t pixel = (mip * 6 + face) * 4;
+            expected[pixel] = r;
+            expected[pixel + 1] = g;
+            expected[pixel + 2] = b;
+            expected[pixel + 3] = 255;
+        }
+    }
+    test::TempDir tmp("radical_cubemap_test_");
+    const auto root = tmp.path();
+    write_file(root / "6000.3.23f1.bin", build_schema());
+    write_file(root / "globalgamemanagers", build_serialized_file({{1, 141, {0, 0, 0, 0}}}));
+    std::vector<uint8_t> stream(16, 0);
+    stream.insert(stream.end(), argb.begin(), argb.end());
+    // Distinguish the second draw from a stale binding of the inline cube.
+    for (size_t i = 16; i < stream.size(); i += 4) stream[i] = 123;
+    write_file(root / "cube.resS", stream);
+    write_file(root / "sharedassets0.assets", build_serialized_file({
+        {1, 89, make_texture2d_payload("Inline", 2, 2, fmt::tex::ARGB32, 2, false, argb, "", 0, 0, 6)},
+        {2, 89, make_texture2d_payload("Stream", 2, 2, fmt::tex::ARGB32, 2, false, {},
+                                       "cube.resS", 16, uint32_t(argb.size()), 6)},
+        {3, 89, make_texture2d_payload("Short", 2, 2, fmt::tex::ARGB32, 2, false, {},
+                                       "cube.resS", 16, uint32_t(argb.size() - 4), 6)},
+        {4, 89, make_texture2d_payload("OneImage", 2, 2, fmt::tex::ARGB32, 2, false, argb)},
+    }));
+    if (!assets::open(root.string(), root.string())) return 1;
+    auto* file = assets::db().file("sharedassets0.assets");
+    if (!file) return 1;
+    auto load = [&](int id) { return fast_object_cast<Texture>(assets::load(assets::db().find(file, id))); };
+    auto* short_cube = load(3);
+    expect(short_cube && !short_cube->gpu(), "truncated final face is never exposed");
+    expect(!load(4), "one image cannot form a cubemap");
+
+    Shader shader;
+    shader.data = std::make_shared<ShaderData>();
+    shader.data->ok = true;
+    auto& pass = shader.data->subshaders.emplace_back().passes.emplace_back();
+    pass.state.cull.value = 0;
+    pass.state.zwrite.value = 0;
+    auto& vs = pass.vs.variants.emplace_back();
+    vs.program = gfx::compile_hlsl(dev, gfx::Stage::Vertex, R"(
+        float4 main(float3 p : POSITION) : SV_Position { return float4(p.xy * 2 - 1, 0, 1); }
+    )");
+    auto& ps = pass.ps.variants.emplace_back();
+    ps.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, R"(
+        TextureCube env : register(t1);
+        SamplerState samp : register(s1);
+        float4 main(float4 p : SV_Position) : SV_Target {
+            static const float3 axes[6] = {
+                float3(1,0,0), float3(-1,0,0), float3(0,1,0),
+                float3(0,-1,0), float3(0,0,1), float3(0,0,-1)
+            };
+            return env.SampleLevel(samp, axes[(int)p.x % 6], p.x >= 6 ? 1 : 0);
+        }
+    )");
+    if (!vs.program || !ps.program) return 1;
+    const auto prop = property_id("_Environment");
+    ps.textures.push_back({prop, "_Environment", 1, 1, 4});
+    Material mat;
+    mat.shader = &shader;
+    for (int id : {1, 2}) {
+        auto* cube = load(id);
+        if (!cube || !fast_object_cast<Cubemap>(cube) || fast_object_cast<Texture2D>(cube)) return 1;
+        expect(cube == load(id) && cube->width == 2 && cube->height == 2 && cube->mip_count == 2,
+               "class 89 keeps its identity and header");
+        mat.props.set_texture(prop, cube);
+        assets::db().release_object_table(file);
+        RenderTexture target;
+        target.width = 12;
+        target.height = 1;
+        target.color_format = fmt::R8G8B8A8_UNorm;
+        if (!target.create()) return 1;
+        blit(nullptr, &target, &mat, 0);
+        std::vector<uint8_t> pixels;
+        if (id == 2)
+            for (size_t i = 3; i < expected.size(); i += 4) expected[i] = 123;
+        expect(dev->read_pixels(target.color.get(), 0, 0, 12, 1, pixels) && pixels == expected,
+               id == 1 ? "inline ARGB32 faces and mips" : "streamed ARGB32 faces and mips");
+        expect(file->object_table_released(), "lazy cube read restores the released object table");
+        if (!file->ensure_object_table()) return 1;
+    }
+    std::printf("cubemap tests: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "cubemap") == 0) return test_cubemap();
+#else
+    (void)argc;
+    (void)argv;
+#endif
     // 1. ByteReader::Stream unit test: scalars, strings, cstr, large skip with zero I/O, large direct read.
     {
         std::vector<uint8_t> buf;

@@ -630,6 +630,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::Renderer: return "Renderer";
         case ClassID::Texture: return "Texture";
         case ClassID::Texture2D: return "Texture2D";
+        case ClassID::Cubemap: return "Cubemap";
         case ClassID::MeshFilter: return "MeshFilter";
         case ClassID::Mesh: return "Mesh";
         case ClassID::Shader: return "Shader";
@@ -1054,6 +1055,7 @@ bool Object::is_component() const {
         case ClassID::Material:
         case ClassID::Texture:
         case ClassID::Texture2D:
+        case ClassID::Cubemap:
         case ClassID::Mesh:
         case ClassID::Shader:
         case ClassID::RenderTexture:
