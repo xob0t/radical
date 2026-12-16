@@ -29,6 +29,17 @@ class Material;
 class Renderer;
 class SpriteRenderer;
 
+// Also the managed LightBakingOutput layout in Unity 2020 and Unity 6.
+struct LightBakingOutput {
+    enum BakeType : int32_t { Mixed = 1, Baked = 2, Realtime = 4 };
+    int32_t probe_index = -1;
+    int32_t mask_channel = -1;
+    int32_t bake_type = Realtime;
+    int32_t mixed_mode = 2;
+    bool is_baked = false;
+};
+static_assert(sizeof(LightBakingOutput) == 20);
+
 class Light final : public Behaviour {
 public:
     Light();
@@ -45,6 +56,7 @@ public:
     float bounce_intensity = 1.0f;
     float color_temperature = 6570.0f;
     bool use_color_temperature = false;
+    LightBakingOutput baking;
     int32_t render_mode = Auto;
     uint32_t culling_mask = 0xffffffffu;
     uint32_t rendering_layer_mask = 1;
