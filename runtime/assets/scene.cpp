@@ -614,6 +614,12 @@ bool load_scene(int index, LoadedScene& out) {
                     auto* cv = static_cast<render::Canvas*>(obj);
                     render::reset_canvas_enable_order(cv);
                     render::sync_canvas_enable_order(cv);
+                } else if (obj->class_id == ClassID::Camera) {
+                    // Stamp initially-active scene cameras in serialized file order; inactive/disabled cameras
+                    // stay at enable_order = 0 until they activate and receive a later sequence number.
+                    auto* cam = static_cast<Camera*>(obj);
+                    reset_camera_enable_order(cam);
+                    sync_camera_enable_order(cam);
                 }
             } else if (seen_standalone.insert(obj).second) {
                 // Everything but GameObjects and attached components, including ScriptableObjects embedded in the scene

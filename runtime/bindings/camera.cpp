@@ -40,10 +40,16 @@ Camera* main_camera() {
 }
 
 std::vector<Camera*> enabled_cameras() {
-    // Camera.allCameras and Camera.main list enabled cameras on active-in-hierarchy GameObjects.
+    // Camera.allCameras lists enabled cameras on active-in-hierarchy GameObjects in Unity's
+    // RenderManager::m_Cameras order (depth ascending, then enable_order).
     std::vector<Camera*> out;
-    for (Camera* c : cached_cameras_view())
-        if (is_enabled_camera(c)) out.push_back(c);
+    for (Camera* c : cached_cameras_view()) {
+        if (is_enabled_camera(c)) {
+            if (c->enable_order == 0) sync_camera_enable_order(c);
+            out.push_back(c);
+        }
+    }
+    std::sort(out.begin(), out.end(), camera_depth_order_less);
     return out;
 }
 
@@ -89,7 +95,10 @@ RADICAL_ICALL("UnityEngine.Camera::get_depth_Injected(System.IntPtr)", float, ca
 
 RADICAL_ICALL("UnityEngine.Camera::set_depth_Injected(System.IntPtr,System.Single)", void, camera_set_depth,
               (intptr_t self, float v)) {
-    if (Camera* c = object_cast<Camera>(self)) c->depth = v;
+    if (Camera* c = object_cast<Camera>(self)) {
+        c->depth = v;
+        restamp_camera_enable_order(c);
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Camera::get_orthographicSize_Injected(System.IntPtr)", float, camera_get_ortho_size,

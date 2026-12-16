@@ -463,6 +463,7 @@ uint8_t activity_observer_bit(const Component* c) {
             return GameObject::kObserverSceneRenderer;
         case ClassID::Animator: return GameObject::kObserverAnimator;
         case ClassID::Canvas: return GameObject::kObserverCanvas;
+        case ClassID::Camera: return GameObject::kObserverCamera;
         default: return 0;
     }
 }
@@ -1154,8 +1155,10 @@ void propagate_active_to_children(Transform* root, bool root_active, bool force)
             overflow.emplace_back(tr, active);
         }
     };
-    for (Transform* ch : root->children)
-        if (ch) push(ch, root_active);
+    // Push children in reverse order so the LIFO stack visits the subtree in forward pre-order DFS,
+    // matching Unity's recursive activation order for activity observers (e.g. sibling Cameras/Canvases).
+    for (size_t i = root->children.size(); i-- > 0;)
+        if (Transform* ch = root->children[i]) push(ch, root_active);
     while (!overflow.empty() || inline_n > 0) {
         std::pair<Transform*, bool> item;
         if (!overflow.empty()) {
@@ -1173,8 +1176,8 @@ void propagate_active_to_children(Transform* root, bool root_active, bool force)
             if (g->active_in_hierarchy() == node_active && !force) continue;
             g->apply_active_in_hierarchy(node_active);
         }
-        for (Transform* ch : node->children)
-            if (ch) push(ch, node_active);
+        for (size_t i = node->children.size(); i-- > 0;)
+            if (Transform* ch = node->children[i]) push(ch, node_active);
     }
 }
 
@@ -1227,11 +1230,14 @@ void notify_ui_structure_changed_for(const GameObject* go) {
 
 namespace {
 std::atomic<uint32_t> g_activation_seq{0};
+std::atomic<uint64_t> g_camera_enable_seq{0};
 // The number a refresh_active_in_hierarchy call gives every GameObject it activates (0: none taken yet).
 thread_local uint32_t t_activation_batch = 0;
 }  // namespace
 
 uint32_t next_activation_seq() noexcept { return g_activation_seq.fetch_add(1, std::memory_order_relaxed) + 1; }
+
+uint64_t next_camera_enable_seq() noexcept { return g_camera_enable_seq.fetch_add(1, std::memory_order_relaxed) + 1; }
 
 namespace {
 // The GameObjects one activation activated (marked with its batch number), numbered in hierarchy order. Only activated

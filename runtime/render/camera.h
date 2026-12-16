@@ -11,8 +11,16 @@ namespace radical {
 
 class Camera final : public Behaviour {
 public:
-    Camera() : Behaviour(ClassID::Camera, DeferRegister{}) { register_object(); }
+    inline Camera();
     ~Camera() override { begin_destroy(); }
+    void on_retire() override {
+        enable_order = 0;
+        Behaviour::on_retire();
+    }
+    // Monotonic sequence stamped when this camera becomes active-and-enabled (or re-inserted via
+    // Camera.depth), cleared to 0 when inactive, disabled, or retired. Matches Unity's
+    // RenderManager::AddCamera order for equal-depth cameras (both rendering and Camera.allCameras).
+    uint64_t enable_order = 0;
     float depth = 0;
     float field_of_view = 60.0f;
     float orthographic_size = 5;
@@ -72,5 +80,71 @@ public:
 };
 
 RADICAL_OBJECT_CAST_CLASS_ID(Camera, ClassID::Camera);
+
+inline bool camera_is_active_and_enabled(const Camera* c) {
+    return c && !c->is_destroyed() && !c->destroying && !c->persistent_asset && c->enabled && c->game_object &&
+           !c->game_object->is_destroyed() && !c->game_object->destroying && !c->game_object->persistent_asset &&
+           c->game_object->active_in_hierarchy();
+}
+
+inline void reset_camera_enable_order(Camera* c) {
+    if (c) c->enable_order = 0;
+}
+
+inline bool sync_camera_enable_order(Camera* c) {
+    if (!c) return false;
+    if (camera_is_active_and_enabled(c)) {
+        if (c->enable_order == 0) c->enable_order = next_camera_enable_seq();
+        return true;
+    }
+    c->enable_order = 0;
+    return false;
+}
+
+inline void restamp_camera_enable_order(Camera* c) {
+    if (!c) return;
+    if (camera_is_active_and_enabled(c)) {
+        c->enable_order = next_camera_enable_seq();
+    } else {
+        c->enable_order = 0;
+    }
+}
+
+// Unity's RenderManager::m_Cameras order: depth ascending, then enable_order (AddCamera order),
+// with creation order as final deterministic tie-breaker.
+inline bool camera_depth_order_less(const Camera* a, const Camera* b) {
+    if (a->depth != b->depth) return a->depth < b->depth;
+    if (a->enable_order != b->enable_order) return a->enable_order < b->enable_order;
+    return a->creation < b->creation;
+}
+
+inline void on_camera_activity_changed(GameObject* go) {
+    if (!go || !go->has_activity_observer(GameObject::kObserverCamera)) return;
+    for (Component* c : go->components) {
+        if (c && c->class_id == ClassID::Camera) sync_camera_enable_order(static_cast<Camera*>(c));
+    }
+}
+
+inline void on_camera_attached_or_unlinked(Component* c) {
+    if (!c || c->class_id != ClassID::Camera) return;
+    sync_camera_enable_order(static_cast<Camera*>(c));
+}
+
+inline void ensure_camera_hooks() {
+    static const bool installed = []() {
+        add_game_object_activity_hook(on_camera_activity_changed);
+        add_component_attach_hook(on_camera_attached_or_unlinked);
+        for (Object* o : objects_of_class_raw(ClassID::Camera)) {
+            if (o) sync_camera_enable_order(static_cast<Camera*>(o));
+        }
+        return true;
+    }();
+    (void)installed;
+}
+
+inline Camera::Camera() : Behaviour(ClassID::Camera, DeferRegister{}) {
+    ensure_camera_hooks();
+    register_object();
+}
 
 }  // namespace radical

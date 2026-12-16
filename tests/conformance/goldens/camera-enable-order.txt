@@ -1,0 +1,17 @@
+BEGIN camera-enable-order default
+all0 CamB,CamA
+f0 render=CamB,CamA px=FF0000
+all1 CamA,CamB
+f1 render=CamA,CamB px=00FF00
+all2 CamB,CamA
+f2 render=CamB,CamA px=FF0000
+all3 CamA,CamB
+f3 render=CamA,CamB px=00FF00
+all4a CamB,CamA
+all4b CamA,CamB
+all4c CamB,CamA
+all4 CamB,CamA
+f4 render=CamB,CamA px=FF0000
+all5 CamB,CamA,Child0,Child1
+f5 render=CamB,CamA,Child0,Child1 px=FFFFFF
+END
