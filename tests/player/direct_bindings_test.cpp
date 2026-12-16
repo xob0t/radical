@@ -259,6 +259,29 @@ void camera() {
     expect(!c->target_texture && !get(self), "clear camera target");
 }
 
+void camera_viewport() {
+    auto depth = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Camera::get_depth()");
+    auto set_depth = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.Camera::set_depth(System.Single)");
+    auto mask = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_cullingMask()");
+    auto set_mask = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Camera::set_cullingMask(System.Int32)");
+    using RectCall = void (*)(Il2CppObject*, Rect*);
+    auto get_rect = test_icall<RectCall>("UnityEngine.Camera::get_rect_Injected(UnityEngine.Rect&)");
+    auto set_rect = test_icall<RectCall>("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)");
+    if (g_failures) return;
+
+    auto* c = new Camera();
+    auto* self = wrap(c);
+    set_depth(self, -2.5f);
+    set_mask(self, -5);
+    Rect viewport{0.25f, 0.125f, 0.5f, 0.75f}, actual{};
+    set_rect(self, &viewport);
+    get_rect(self, &actual);
+    expect(depth(self) == -2.5f && c->depth == -2.5f, "fractional negative camera depth");
+    expect(mask(self) == -5 && c->culling_mask == 0xfffffffbu, "signed culling mask retains layer 31");
+    expect(actual.x == viewport.x && actual.y == viewport.y && actual.width == viewport.width &&
+           actual.height == viewport.height && c->rect.width == viewport.width, "normalized viewport round trip");
+}
+
 void camera_projection() {
     using Get = float (*)(Il2CppObject*);
     using Set = void (*)(Il2CppObject*, float);
@@ -426,6 +449,7 @@ int main() {
     child_lookup();
     parent_lookup();
     camera();
+    camera_viewport();
     camera_projection();
     animator();
     resource_request();
