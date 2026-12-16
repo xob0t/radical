@@ -115,10 +115,17 @@ RADICAL_ICALL("UnityEngine.Sprite::get_border_Injected(System.IntPtr,UnityEngine
     if (ret) *ret = s ? s->border : Vector4{0, 0, 0, 0};
 }
 
-RADICAL_ICALL("UnityEngine.Sprite::get_texture_Injected(System.IntPtr)", intptr_t, sprite_get_texture, (intptr_t self)) {
+static Texture2D* sprite_texture(intptr_t self) {
     auto* s = object_cast<Sprite>(self);
-    Texture2D* tex = (s && s->texture && !s->texture->is_destroyed()) ? s->texture : nullptr;
-    return managed::return_object(tex);
+    return (s && s->texture && !s->texture->is_destroyed()) ? s->texture : nullptr;
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_texture_Injected(System.IntPtr)", intptr_t, sprite_get_texture, (intptr_t self)) {
+    return managed::return_object(sprite_texture(self));
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::get_texture()", Il2CppObject*, sprite_get_texture_direct, (Il2CppObject* self)) {
+    return managed::wrapper_of(sprite_texture(managed::cached_ptr(self)));
 }
 
 RADICAL_ICALL("UnityEngine.Sprite::get_extrude_Injected(System.IntPtr)", uint32_t, sprite_get_extrude, (intptr_t self)) {

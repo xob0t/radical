@@ -11,9 +11,11 @@
 #include "render/camera.h"
 #include "render/lighting.h"
 #include "render/objects.h"
+#include "render/sprite.h"
 #include "render/ui.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "text/font.h"
 
 using namespace radical;
 using namespace radical::test;
@@ -287,6 +289,16 @@ void canvas_layout() {
     auto root = test_icall<Flag>("UnityEngine.Canvas::get_isRootCanvas()");
     auto mode = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_renderMode()");
     auto scale = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Canvas::get_scaleFactor()");
+    auto set_scale = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.Canvas::set_scaleFactor(System.Single)");
+    auto size = test_icall<void (*)(Il2CppObject*, Vector2*)>(
+        "UnityEngine.Canvas::get_renderingDisplaySize_Injected(UnityEngine.Vector2&)");
+    auto display = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_targetDisplay()");
+    auto set_display = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Canvas::set_targetDisplay(System.Int32)");
+    using SetFlag = void (*)(Il2CppObject*, bool);
+    auto perfect = test_icall<Flag>("UnityEngine.Canvas::get_pixelPerfect()");
+    auto set_perfect = test_icall<SetFlag>("UnityEngine.Canvas::set_pixelPerfect(System.Boolean)");
+    auto override_perfect = test_icall<Flag>("UnityEngine.Canvas::get_overridePixelPerfect()");
+    auto set_override = test_icall<SetFlag>("UnityEngine.Canvas::set_overridePixelPerfect(System.Boolean)");
     auto sorting = test_icall<Flag>("UnityEngine.Canvas::get_overrideSorting()");
     auto rect = test_icall<void (*)(Il2CppObject*, Rect*)>("UnityEngine.RectTransform::get_rect_Injected(UnityEngine.Rect&)");
     if (g_failures) return;
@@ -299,10 +311,22 @@ void canvas_layout() {
     parent->add_component(canvas);
     child->add_component(nested);
     canvas->render_mode = 2;
-    canvas->scale_factor = 1.5f;
+    set_scale(wrap(canvas), 1.5f);
     nested->override_sorting = true;
     expect(root(wrap(canvas)) && !root(wrap(nested)) && mode(wrap(nested)) == 2, "nested canvas uses root render mode");
     expect(scale(wrap(canvas)) == 1.5f && sorting(wrap(nested)) && !sorting(wrap(canvas)), "canvas scale and sorting");
+
+    set_display(wrap(canvas), 2);
+    expect(display(wrap(canvas)) == 2 && canvas->target_display == 2, "canvas display index");
+    Vector2 pixels{-1, -1};
+    size(wrap(nested), &pixels);
+    auto dims = canvas->pixel_rect();
+    expect(pixels.x == dims.width && pixels.y == dims.height, "nested canvas returns root display dimensions");
+    set_perfect(wrap(canvas), true);
+    set_perfect(wrap(nested), false);
+    expect(perfect(wrap(nested)) && !override_perfect(wrap(nested)), "nested canvas inherits pixel snapping");
+    set_override(wrap(nested), true);
+    expect(!perfect(wrap(nested)) && perfect(wrap(canvas)), "nested override only changes the child");
 
     auto* rt = new RectTransform();
     rt->size_delta = {80, 32};
@@ -310,6 +334,28 @@ void canvas_layout() {
     Rect r{};
     rect(wrap(rt), &r);
     expect(r.x == -20 && r.y == -24 && r.width == 80 && r.height == 32, "rect out parameter includes the pivot");
+}
+
+void ui_assets() {
+    using Get = Il2CppObject* (*)(Il2CppObject*);
+    auto texture = test_icall<Get>("UnityEngine.Sprite::get_texture()");
+    auto material = test_icall<Get>("UnityEngine.Font::get_material()");
+    auto set_material = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Font::set_material(UnityEngine.Material)");
+    if (g_failures) return;
+
+    auto* sprite = new render::Sprite();
+    auto* image = wrap(sprite);
+    expect(!texture(image), "empty sprite has no texture");
+    sprite->texture = new render::Texture2D();
+    auto* tex = wrap(sprite->texture);
+    expect(texture(image) == tex, "sprite returns the managed texture wrapper");
+    auto* font = wrap(new text::Font());
+    auto* mat = wrap(new render::Material());
+    set_material(font, mat);
+    expect(material(font) == mat, "font returns the assigned material wrapper");
+    set_material(font, nullptr);
+    expect(!material(font), "clearing the font material drops the reference");
 }
 
 void canvas_renderer() {
@@ -604,6 +650,7 @@ int main() {
     animator();
     resource_request();
     canvas_layout();
+    ui_assets();
     canvas_renderer();
     return summary("direct bindings");
 }
