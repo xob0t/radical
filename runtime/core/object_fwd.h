@@ -74,6 +74,7 @@ enum class ClassID : int32_t {
     RenderSettings = 104,
     // 3D colliders as data (bindings/box_collider.cpp).
     BoxCollider = 65,
+    NavMeshAgent = 195,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,
     ParticleSystemRenderer = 199,
