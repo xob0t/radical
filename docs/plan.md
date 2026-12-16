@@ -32,7 +32,8 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
   the scene's NavMeshSettings. [Navigation](../runtime/navigation/navmesh.h) uses Detour v1.6.0 for SamplePosition,
   CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
   [NavMeshAgent](../runtime/navigation/agent.h) follows path corners on upright surfaces at PreUpdate.AIUpdate
-  and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Unity 2020 scripts can set
+  and synchronizes script changes to Transforms at PreLateUpdate.AIUpdatePostScript. Movement carries velocity
+  between ticks and turns with limited acceleration as the next path segment becomes visible. Unity 2020 scripts can set
   destinations, assign paths, warp and override velocity. No runtime bake, off-mesh links, crowd avoidance or
   obstacle carving. The default PC build supports empty-world queries, NavMeshPath lifetime and serialized agent
   settings without fetching Detour.
