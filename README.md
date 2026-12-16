@@ -13,14 +13,14 @@ Radical plays Unity games on the PS Vita and PC without Unity. It takes the file
 - **Unity can't build for the Vita any more.** The last version that can is Unity 2018.2. Games made with newer Unity, such as Unity 6, can't be exported to the Vita at all. Porting one the usual way means downgrading the whole project to 2018 and rebuilding it with Unity's closed Vita engine and Sony's SDK.
 - **Radical runs the game as it shipped.** No downgrade, no Unity project and no Unity Vita module: it reads the game's own Unity 6 files directly and builds with the open-source Vita toolchain.
 - **The engine is open, so it can be fixed for the Vita.** When a game is slow or broken on the Vita's small CPU and memory, we change the engine itself: shaders compiled ahead of time, textures packed for the Vita, loading work kept out of gameplay frames.
-- **It's aimed at beating Unity's own Vita player.** Speed and memory are measured against the real game and Unity's Vita builds scene by scene. A like-for-like comparison on a real PS Vita is still in progress.
+- **It beats Unity's own Vita player.** Speed and memory are measured against the real game and Unity's Vita builds scene by scene. On a real PS Vita running Rubinite, Radical runs boss fights at 52.6–59.9 fps (median 59.8 fps) against 15.9–37.9 fps on Unity 2018.2's Vita player (~2.2× faster), boots in 58% of the time, and leaves more free memory ([comparison](https://github.com/xob0t/rubinite-radical/blob/main/docs/vs-unity.md)).
 - **One fix helps every game.** Engine improvements carry over to every game ported with Radical; game-specific changes stay in each game's port.
 
 ## Game ports
 
 - **[Mother Russia Bleeds](https://github.com/xob0t/mrb-radical)** ([Web VPK builder](https://xob0t.github.io/mrb-radical/)) — Full game playable end to end (all 34 story levels, Level 8-6, 10 Survival arenas, saves, native controls, LiveArea and 34 trophies).
 - **[Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical)** ([Web VPK builder](https://xob0t.github.io/t2d-radical/)) — Menus, opening cutscene, Level 1, pause and saves (full campaign in progress).
-- **[Rubinite](https://github.com/xob0t/rubinite-radical)** — Title menu, tutorial, church hub and all 14 boss fights (in progress).
+- **[Rubinite](https://github.com/xob0t/rubinite-radical)** — Fully playable on PS Vita (story, tutorial, church hub, all 14 boss fights, native controls, LiveArea and 33 trophies) at ~60 fps in most scenes (~2.2× Unity 2018.2's Vita player), with a few fights dipping fps briefly in certain moments.
 
 ## Getting started
 
