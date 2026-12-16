@@ -307,6 +307,9 @@ int main() {
         expect_count(ps, 60, "the burst's second cycle");
         run(ps, 1.0f);
         expect_count(ps, 90, "three cycles and no more");
+        play(ps);
+        step(ps, 0.02f);
+        expect_count(ps, 120, "Play with live particles schedules the initial burst again");
     }
     {
         ParticleSystem* ps = make_system("max");
@@ -389,6 +392,30 @@ int main() {
         expect_count(ps, 0, "Clear");
         emit(ps, 7);
         expect_count(ps, 7, "Emit(7)");
+    }
+    {
+        ParticleSystem* ps = make_system("replay");
+        auto& c = ps->edit();
+        c.main.auto_random_seed = false;
+        c.main.random_seed = 12345;
+        c.emission.rate_over_time = MinMaxCurve(10.0f);
+        constexpr float dt = 1.0f / 64.0f;
+        play(ps);
+        run(ps, 11 * dt, dt);
+        expect_count(ps, 1, "one live particle before replay");
+        const uint32_t first = ps->particles.empty() ? 0 : ps->particles.front().seed;
+        play(ps);
+        expect(ps->time == 0 && ps->particle_count() == 1, "Play rewinds a live emitter without clearing it");
+        run(ps, 2 * dt, dt);
+        expect_count(ps, 2, "Play with live particles preserves the partial emission interval");
+        set_time(ps, 0);
+        clear(ps);
+        play(ps);
+        run(ps, 6 * dt, dt);
+        expect_count(ps, 0, "Play after Clear restarts the emission interval");
+        step(ps, dt);
+        expect(ps->particle_count() == 1 && ps->particles.front().seed == first,
+               "Play after Clear restarts the fixed seed sequence");
     }
     {
         ParticleSystem* ps = make_system("simulate");

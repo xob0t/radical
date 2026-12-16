@@ -1,0 +1,17 @@
+BEGIN particle-replay default
+initial frame=7 time=f:3DE00000 emitting=1 count=1 sameSeed=1 sameVelocity=1
+early frame=7 time=f:3D000000 emitting=1 count=0
+paused frame=7 time=f:3DE00000 emitting=1 count=1 sameSeed=1 sameVelocity=1
+running frame=11 time=f:00000000 emitting=1 count=0
+stopped frame=11 time=f:00000000 emitting=1 count=0
+cleared frame=11 time=f:00000000 emitting=1 count=0
+live frame=11 time=f:00000000 emitting=1 count=1 sameSeed=1 sameVelocity=1
+running frame=13 time=f:3D000000 emitting=1 count=0
+stopped frame=13 time=f:3D000000 emitting=1 count=0
+cleared frame=13 time=f:3D000000 emitting=1 count=1 sameSeed=0 sameVelocity=0
+live frame=13 time=f:3D000000 emitting=1 count=2 sameSeed=0 sameVelocity=0
+running frame=18 time=f:3DE00000 emitting=1 count=1 sameSeed=1 sameVelocity=1
+stopped frame=18 time=f:3DE00000 emitting=1 count=1 sameSeed=1 sameVelocity=1
+cleared frame=18 time=f:3DE00000 emitting=1 count=1 sameSeed=0 sameVelocity=0
+live frame=18 time=f:3DE00000 emitting=1 count=2 sameSeed=0 sameVelocity=0
+END
