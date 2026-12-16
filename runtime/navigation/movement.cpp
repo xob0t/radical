@@ -295,15 +295,25 @@ void Agent::step(float dt) {
     } else if (!has_path() || stopped || path_stale) {
         velocity = desired = next_velocity = {};
     } else {
-        const float available = remaining_distance() - std::max(0.f, settings.stopping_distance);
-        if (available <= 0.001f) {
-            corner = path.corners.size();
-            velocity = desired = next_velocity = {};
-            return;
-        }
         const float accel = std::max(0.f, settings.acceleration);
         float speed = std::max(0.f, settings.speed);
-        if (settings.auto_braking) speed = std::min(speed, std::sqrt(2 * accel * available));
+        const float carried = length(next_velocity);
+        const float distance_to_move = carried * dt;
+        const float goal_distance = distance(foot(position), path.corners.back());
+
+        // Unity scales the two-radius braking range with the fraction of cruising
+        // speed already reached. Use direct distance to the endpoint, even around a
+        // corner. A fresh request from rest can accelerate inside this range.
+        const bool braking = settings.auto_braking && speed > 0 &&
+                             goal_distance * speed < 2 * settings.radius * carried;
+        if (braking && goal_distance > 0) {
+            // Recompute the deceleration required to arrive at rest each tick.
+            speed = std::max(0.f, carried - dt * carried * carried / (2 * goal_distance));
+        } else if (goal_distance < settings.stopping_distance) {
+            // Outside automatic braking the stopping distance requests zero
+            // speed. The agent keeps its path and sheds momentum normally.
+            speed = 0;
+        }
         desired = scale(normalized(sub(steering_target(), foot(position))), speed);
         // Unity's avoidance solver steers horizontally, including on a slope.
         if (settings.avoidance_type != 0) desired.y = 0;
@@ -311,10 +321,12 @@ void Agent::step(float dt) {
         // AIUpdate translates with the previous tick's planned velocity. Accelerate the
         // vector for the next tick from the unrounded plan, even for tiny time steps.
         const Vector3 start = position;
-        const float distance_to_move = length(next_velocity) * dt;
-        Vector3 delta = scale(next_velocity, dt);
-        if (distance_to_move > available) delta = scale(delta, available / distance_to_move);
-        if (!project(add(position, delta), position)) {
+        // Snap only on the final leg. An intermediate corner may still separate
+        // two nearby points on opposite sides of an obstacle.
+        bool arriving = corner + 1 == path.corners.size() && distance_to_move >= goal_distance;
+        const Vector3 target = arriving ? add(path.corners.back(), {0, settings.base_offset, 0})
+                                       : add(position, scale(next_velocity, dt));
+        if (!project(target, position)) {
             reset_path();
             return;
         }
@@ -326,11 +338,20 @@ void Agent::step(float dt) {
                 segment.status != Status::Complete || segment.corners.size() > 2) {
                 position = start;
                 next_velocity = {};
+                arriving = false;
             }
+        }
+        if (arriving) {
+            corner = path.corners.size();
+            velocity = desired = next_velocity = {};
+            write_position();
+            return;
         }
         const Vector3 change = sub(desired, next_velocity);
         const float magnitude = length(change);
-        if (magnitude <= accel * dt) next_velocity = desired;
+        // Automatic braking supplies its own deceleration, which can exceed
+        // the acceleration limit used for ordinary steering.
+        if (braking || magnitude <= accel * dt) next_velocity = desired;
         else next_velocity = add(next_velocity, scale(change, accel * dt / magnitude));
         advance_corners();
         velocity = scale(sub(position, start), 1 / dt);
