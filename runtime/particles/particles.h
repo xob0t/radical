@@ -418,8 +418,8 @@ struct Particle {
     Vector3 velocity;           // start velocity plus gravity, forces and drag so far
     Vector3 animated_velocity;  // velocity over lifetime and noise, this step
     Vector3 start_size;
-    float rotation;             // radians (z)
-    float angular_velocity;     // radians per second (z), from start
+    Vector3 rotation;           // radians (x, y, z); z is 2D rotation
+    Vector3 angular_velocity;   // radians per second (x, y, z), from start
     float lifetime;             // remaining seconds
     float start_lifetime;
     uint32_t start_color;       // RGBA8, r in the low byte

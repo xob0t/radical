@@ -423,6 +423,7 @@ void ensure_sprite_sheet_cache(const TextureSheetModule& ts) {
     int32_t new_first_tex_id = 0;
     float ax_hi = 0.0f, ay_hi = 0.0f;
     float min_px = 0.5f, max_px = 0.5f, min_py = 0.5f, max_py = 0.5f;
+    float ref_w = 0.0f;
     bool any_missing = false;
     for (size_t i = 0; i < ts.sprite_ids.size(); i++) {
         ResolvedSpriteFrame rf;
@@ -436,10 +437,16 @@ void ensure_sprite_sheet_cache(const TextureSheetModule& ts) {
             }
             const Vector4 uv = sp->outer_uvs();
             rf.u0 = uv.x; rf.v0 = uv.y; rf.u1 = uv.z; rf.v1 = uv.w;
-            const float w = sp->rect.width, h = sp->rect.height;
-            if (w > 0.0f && h > 0.0f) {
-                if (w >= h) rf.aspect_y = h / w;
-                else rf.aspect_x = w / h;
+            // Unity's Sprites-mode TextureSheetAnimation uses each sprite's tight textureRect (when valid, else rect),
+            // scaled relative to the first live sprite's world width (width / ppu).
+            const Rect& sr = (sp->texture_rect.width > 0.0f && sp->texture_rect.height > 0.0f) ? sp->texture_rect : sp->rect;
+            if (sr.width > 0.0f && sr.height > 0.0f) {
+                const float ppu = sp->pixels_per_unit > 0.0f ? sp->pixels_per_unit : 100.0f;
+                const float sw = sr.width / ppu;
+                const float sh = sr.height / ppu;
+                if (ref_w <= 0.0f) ref_w = sw;
+                rf.aspect_x = sw / ref_w;
+                rf.aspect_y = sh / ref_w;
             }
             rf.px = sp->pivot_norm.x;
             rf.py = sp->pivot_norm.y;
@@ -459,8 +466,8 @@ void ensure_sprite_sheet_cache(const TextureSheetModule& ts) {
     ts.cache_first_tex = new_first_tex;
     ts.cache_first_tex_id = new_first_tex_id;
     if (changed) ++ts.cache_content_version;
-    ts.cache_max_ax = any_missing ? 1.0f : (ax_hi > 0.0f ? ax_hi : 1.0f);
-    ts.cache_max_ay = any_missing ? 1.0f : (ay_hi > 0.0f ? ay_hi : 1.0f);
+    ts.cache_max_ax = any_missing ? std::max(1.0f, ax_hi) : (ax_hi > 0.0f ? ax_hi : 1.0f);
+    ts.cache_max_ay = any_missing ? std::max(1.0f, ay_hi) : (ay_hi > 0.0f ? ay_hi : 1.0f);
     ts.cache_min_px = min_px;
     ts.cache_max_px = max_px;
     ts.cache_min_py = min_py;
@@ -935,30 +942,25 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
     const float scx = std::fabs(f.scale.x), scy = std::fabs(f.scale.y);
     const bool stretched = r->render_mode == 1;
 
-    // Worst-case quad reach per unit (sx, sy) across the renderer pivot and any Sprites-mode texture sheet.
-    // build_quads() places corners at wp + rr * sx * (r->pivot.x - (px - 0.5) +- 0.5) + uu * sy * (...).
-    float reach_x = 0.5f + std::fabs(r->pivot.x);
-    float reach_y = 0.5f + std::fabs(r->pivot.y);
+    // Worst-case quad reach per unit pre-aspect (sx, sy) across the renderer pivot and any Sprites-mode texture sheet.
+    // Renderer pivot scales by pre-aspect particle size; sprite half-extents and sprite pivot scale by post-aspect size.
     float max_ax = 1.0f, max_ay = 1.0f;
+    float sprite_piv_x = 0.0f, sprite_piv_y = 0.0f;
     const TextureSheetModule& ts = c.texture_sheet.get();
     if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
         ensure_sprite_sheet_cache(ts);
         max_ax = ts.cache_max_ax;
         max_ay = ts.cache_max_ay;
-        reach_x = std::max(reach_x, 0.5f + std::max(std::fabs(r->pivot.x - (ts.cache_min_px - 0.5f)),
-                                                    std::fabs(r->pivot.x - (ts.cache_max_px - 0.5f))));
-        reach_y = std::max(reach_y, 0.5f + std::max(std::fabs(r->pivot.y - (ts.cache_min_py - 0.5f)),
-                                                    std::fabs(r->pivot.y - (ts.cache_max_py - 0.5f))));
+        sprite_piv_x = std::max(std::fabs(ts.cache_min_px - 0.5f), std::fabs(ts.cache_max_px - 0.5f));
+        sprite_piv_y = std::max(std::fabs(ts.cache_min_py - 0.5f), std::fabs(ts.cache_max_py - 0.5f));
     }
+    const float reach_x = std::fabs(r->pivot.x) + max_ax * (0.5f + sprite_piv_x);
+    const float reach_y = std::fabs(r->pivot.y) + max_ay * (0.5f + sprite_piv_y);
 
-    const float sx_scale = scx * max_ax;
-    const float sy_scale = scy * max_ay;
     const bool uniform_size = !stretched && !c.main.size3d && (!size_mod.enabled || !size_mod.separate_axes) &&
                               (!size_speed.enabled || !size_speed.separate_axes);
     const float diag_factor =
-        uniform_size ? std::sqrt((sx_scale * reach_x) * (sx_scale * reach_x) +
-                                 (sy_scale * reach_y) * (sy_scale * reach_y)) *
-                           1.001f
+        uniform_size ? std::sqrt((scx * reach_x) * (scx * reach_x) + (scy * reach_y) * (scy * reach_y)) * 1.001f
                      : 0.0f;
     const bool need_t = size_mod.enabled && (size_mod.x.varies() || (size_mod.separate_axes && size_mod.y.varies()));
     const bool need_speed = size_speed.enabled || stretched;
@@ -1000,13 +1002,13 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
                 sy *= size_speed.separate_axes ? size_speed.y.eval(fr, ssy_rand ? rand01(p.seed, kSaltSizeSpeedY) : 0.0f)
                                                : mx;
             }
-            sx = std::fabs(sx) * sx_scale;
-            sy = std::fabs(sy) * sy_scale;
+            sx = std::fabs(sx) * scx;
+            sy = std::fabs(sy) * scy;
             float hx, hy;
             if (stretched) {
                 // Stretched billboard is centred on wp with half-axes (len/2, sy/2).
-                hx = 0.5f * (sx * abs_len_scale + speed * abs_vel_scale);
-                hy = 0.5f * sy;
+                hx = 0.5f * (sx * max_ax * abs_len_scale + speed * abs_vel_scale);
+                hy = 0.5f * sy * max_ay;
             } else {
                 hx = sx * reach_x;
                 hy = sy * reach_y;
@@ -1053,6 +1055,72 @@ struct OrthoSizeBounds {
     float min_raw_size = std::numeric_limits<float>::infinity();
     float max_raw_size = 0.0f;
 };
+
+// Orthonormal basis for ParticleSystemRenderSpace.Velocity (m_RenderAlignment = 4).
+// Camera-independent: aligns +Z along world velocity using world +Z as reference up for billboards and world +Y
+// for meshes, falling back to identity when velocity is zero (matches Unity 6000.3.23f1 BakeMesh).
+inline void velocity_alignment_basis(const Vector3& wvel, bool is_mesh, Vector3& right, Vector3& up, Vector3& fwd) {
+    const float vl = length(wvel);
+    if (!(vl > 1e-6f)) {
+        right = {1.0f, 0.0f, 0.0f};
+        up = {0.0f, 1.0f, 0.0f};
+        fwd = {0.0f, 0.0f, 1.0f};
+        return;
+    }
+    fwd = wvel * (1.0f / vl);
+    if (is_mesh) {
+        const Vector3 rv{fwd.z, 0.0f, -fwd.x};  // cross((0, 1, 0), fwd)
+        const float rl = length(rv);
+        if (rl > 1e-6f) {
+            right = rv * (1.0f / rl);
+            up = cross(fwd, right);
+        } else {
+            right = {1.0f, 0.0f, 0.0f};
+            up = {0.0f, 0.0f, fwd.y >= 0.0f ? -1.0f : 1.0f};
+        }
+    } else {
+        const Vector3 rv{-fwd.y, fwd.x, 0.0f};  // cross((0, 0, 1), fwd)
+        const float rl = length(rv);
+        if (rl > 1e-6f) {
+            right = rv * (1.0f / rl);
+            up = cross(fwd, right);
+        } else {
+            right = {1.0f, 0.0f, 0.0f};
+            up = {0.0f, fwd.z >= 0.0f ? 1.0f : -1.0f, 0.0f};
+        }
+    }
+}
+
+// Applies Unity's ZXY Euler particle rotation (Ry * Rx * Rz) inside the alignment basis [right, up, fwd].
+// Billboards negate Euler angles (positive Z turns clockwise as seen by the camera); Mesh mode uses positive angles.
+inline void apply_particle_rotation(const Vector3& right, const Vector3& up, const Vector3& fwd, const Vector3& rot,
+                                    bool is_mesh, Vector3& rr, Vector3& uu, Vector3& ff) {
+    if (rot.x == 0.0f && rot.y == 0.0f) {
+        ff = fwd;
+        if (rot.z == 0.0f) {
+            rr = right;
+            uu = up;
+            return;
+        }
+        const float a = is_mesh ? rot.z : -rot.z;
+        const float ca = std::cos(a), sa = std::sin(a);
+        rr = right * ca + up * sa;
+        uu = up * ca - right * sa;
+        return;
+    }
+    const float ex = is_mesh ? rot.x : -rot.x;
+    const float ey = is_mesh ? rot.y : -rot.y;
+    const float ez = is_mesh ? rot.z : -rot.z;
+    const float cx = std::cos(ex), sx = std::sin(ex);
+    const float cy = std::cos(ey), sy = std::sin(ey);
+    const float cz = std::cos(ez), sz = std::sin(ez);
+    const Vector3 c0{cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz};
+    const Vector3 c1{-cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz};
+    const Vector3 c2{sy * cx, -sx, cy * cx};
+    rr = right * c0.x + up * c0.y + fwd * c0.z;
+    uu = right * c1.x + up * c1.y + fwd * c1.z;
+    ff = right * c2.x + up * c2.y + fwd * c2.z;
+}
 
 // Appends world-space vertices for a quad or, with `mt`, a mesh per particle. Returns the first sprite of a
 // Sprites-mode texture sheet (its texture draws), or null.
@@ -1121,7 +1189,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const bool size_speed_y_rand = size_speed.enabled && size_speed.separate_axes && size_speed.y.needs_random();
 
     const bool stretched = (r->render_mode == 1);
-    const bool need_wvel = stretched;
+    const bool velocity_aligned = (!stretched && r->render_mode != 2 && r->render_mode != 3 && r->render_alignment == 4);
+    const bool need_wvel = stretched || velocity_aligned;
     const bool need_speed = col_speed.enabled || size_speed.enabled || (cull && stretched) ||
                             (sheet && frames > 1 && ts.time_mode == 1);
     const bool need_t =
@@ -1137,18 +1206,18 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const bool ortho_has_hi = cam.ortho && ortho_vh > 0.0f && r->max_particle_size > 0.0f;
     const bool ortho_has_lo = cam.ortho && ortho_vh > 0.0f && r->min_particle_size > 0.0f;
 
-    // Conservative per-particle bounding radius factors covering pivot, sprite-sheet pivots,
+    // Conservative per-particle bounding radius factors covering renderer pivot, sprite-sheet aspect/pivots,
     // stretched velocity/length scale, rotation, and mesh vertex extents.
-    float pivot_reach_x = std::fabs(r->pivot.x);
-    float pivot_reach_y = std::fabs(r->pivot.y);
+    float sheet_max_ax = 1.0f, sheet_max_ay = 1.0f;
+    float sprite_piv_x = 0.0f, sprite_piv_y = 0.0f;
     if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
-        pivot_reach_x = std::max(pivot_reach_x, std::max(std::fabs(r->pivot.x - (ts.cache_min_px - 0.5f)),
-                                                         std::fabs(r->pivot.x - (ts.cache_max_px - 0.5f))));
-        pivot_reach_y = std::max(pivot_reach_y, std::max(std::fabs(r->pivot.y - (ts.cache_min_py - 0.5f)),
-                                                         std::fabs(r->pivot.y - (ts.cache_max_py - 0.5f))));
+        sheet_max_ax = ts.cache_max_ax;
+        sheet_max_ay = ts.cache_max_ay;
+        sprite_piv_x = std::max(std::fabs(ts.cache_min_px - 0.5f), std::fabs(ts.cache_max_px - 0.5f));
+        sprite_piv_y = std::max(std::fabs(ts.cache_min_py - 0.5f), std::fabs(ts.cache_max_py - 0.5f));
     }
-    const float cull_reach_x = (mt ? mt->max_abs_x : 0.5f) + pivot_reach_x;
-    const float cull_reach_y = (mt ? mt->max_abs_y : 0.5f) + pivot_reach_y;
+    const float cull_reach_x = std::fabs(r->pivot.x) + sheet_max_ax * ((mt ? mt->max_abs_x : 0.5f) + sprite_piv_x);
+    const float cull_reach_y = std::fabs(r->pivot.y) + sheet_max_ay * ((mt ? mt->max_abs_y : 0.5f) + sprite_piv_y);
     const float abs_len_scale = std::fabs(r->length_scale);
     const float abs_vel_scale = std::fabs(r->velocity_scale);
 
@@ -1156,14 +1225,15 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         const float asx = std::fabs(sx);
         const float asy = std::fabs(sy);
         if (stretched) {
-            const float hx = 0.5f * (asx * abs_len_scale + speed * abs_vel_scale);
-            const float hy = 0.5f * asy;
+            const float hx = 0.5f * (asx * sheet_max_ax * abs_len_scale + speed * abs_vel_scale);
+            const float hy = 0.5f * asy * sheet_max_ay;
             return (hx + hy) * 1.001f;
         }
         if (mt) {
             const float hx = asx * cull_reach_x;
             const float hy = asy * cull_reach_y;
-            const float hz = mt->has_z ? (c.main.size3d ? std::fabs(p.start_size.z) * abs_scz : asx) * mt->max_abs_z
+            const float hz = mt->has_z ? (c.main.size3d ? std::fabs(p.start_size.z) * abs_scz : asx * sheet_max_ax) *
+                                             mt->max_abs_z
                                        : 0.0f;
             return (hx + hy + hz) * 1.001f;
         }
@@ -1337,13 +1407,15 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     const bool any_flip = flip_x_on || flip_y_on || sheet_flip_u || sheet_flip_v;
     const bool per_particle_facing = (!stretched && r->render_mode == 0 && r->render_alignment == 3 && !cam.ortho);
 
-    // Hoist billboard basis when invariant across particles in the system.
+    // Hoist alignment basis when invariant across particles in the system.
     Vector3 base_right = cam.right, base_up = cam.up;
-    if (!stretched && !per_particle_facing) {
+    Vector3 base_fwd = mt ? cam.forward : Vector3{-cam.forward.x, -cam.forward.y, -cam.forward.z};
+    if (!stretched && !per_particle_facing && !velocity_aligned) {
         switch (r->render_mode) {
             case 2:
                 base_right = {1, 0, 0};
                 base_up = {0, 0, 1};
+                base_fwd = {0, -1, 0};
                 break;
             case 3: {
                 Vector3 fwd = cam.forward;
@@ -1352,20 +1424,23 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 fwd = fl > 1e-6f ? fwd * (1.0f / fl) : Vector3{0, 0, 1};
                 base_up = {0, 1, 0};
                 base_right = cross(base_up, fwd);
+                base_fwd = {-fwd.x, -fwd.y, -fwd.z};
                 break;
             }
             default:
                 if (r->render_alignment == 1) {  // World
                     base_right = {1, 0, 0};
                     base_up = {0, 1, 0};
+                    base_fwd = {0, 0, 1};
                 } else if (r->render_alignment == 2) {  // Local
                     base_right = f.emitter_rot * Vector3{1, 0, 0};
                     base_up = f.emitter_rot * Vector3{0, 1, 0};
+                    base_fwd = f.emitter_rot * Vector3{0, 0, 1};
                 }
                 break;
         }
     }
-    const bool xy_billboard = !kLit && !mt && !stretched && !per_particle_facing &&
+    const bool xy_billboard = !kLit && !mt && !stretched && !per_particle_facing && !velocity_aligned &&
                               base_right.x == 1.0f && base_right.y == 0.0f && base_right.z == 0.0f &&
                               base_up.x == 0.0f && base_up.y == 1.0f && base_up.z == 0.0f;
 
@@ -1494,7 +1569,9 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             out_col = color;
         }
 
-        // UVs: the frame's rectangle.
+        // UVs: the frame's rectangle. Keep pre-aspect size for renderer pivot (Unity scales renderer pivot by raw
+        // particle size, while sprite pivot and quad extents use the post-aspect sprite size).
+        const float sx_raw = sx, sy_raw = sy;
         float u0, v0, u1, v1;
         float px, py;  // the quad's pivot (sprites)
         if (!sheet) {
@@ -1569,14 +1646,14 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         }
 
         // The quad's corners.
-        if (xy_billboard) {
-            const float ox = r->pivot.x - (px - 0.5f);
-            const float oy = r->pivot.y - (py - 0.5f);
+        if (xy_billboard && p.rotation.x == 0.0f && p.rotation.y == 0.0f) {
+            const float off_x = sx_raw * r->pivot.x - sx * (px - 0.5f);
+            const float off_y = sy_raw * r->pivot.y - sy * (py - 0.5f);
             const float hx = sx * 0.5f, hy = sy * 0.5f;
             const float z = wp.z;
-            if (p.rotation == 0.0f) {
-                const float cx = (ox != 0.0f) ? (wp.x + sx * ox) : wp.x;
-                const float cy = (oy != 0.0f) ? (wp.y + sy * oy) : wp.y;
+            if (p.rotation.z == 0.0f) {
+                const float cx = wp.x + off_x;
+                const float cy = wp.y + off_y;
                 const float x0 = cx - hx, x1 = cx + hx;
                 const float y0 = cy - hy, y1 = cy + hy;
                 dst[0] = {{x0, y0, z}, out_col, {u0, v0}};
@@ -1584,18 +1661,16 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 dst[2] = {{x1, y1, z}, out_col, {u1, v1}};
                 dst[3] = {{x1, y0, z}, out_col, {u1, v0}};
             } else {
-                const float a = -p.rotation;
+                const float a = -p.rotation.z;
                 const float ca = std::cos(a), sa = std::sin(a);
                 float cx = wp.x, cy = wp.y;
-                if (ox != 0.0f) {
-                    const float d = sx * ox;
-                    cx += ca * d;
-                    cy += sa * d;
+                if (off_x != 0.0f) {
+                    cx += ca * off_x;
+                    cy += sa * off_x;
                 }
-                if (oy != 0.0f) {
-                    const float d = sy * oy;
-                    cx -= sa * d;
-                    cy += ca * d;
+                if (off_y != 0.0f) {
+                    cx -= sa * off_y;
+                    cy += ca * off_y;
                 }
                 const float ax_x = ca * hx, ax_y = sa * hx;
                 const float ay_x = -sa * hy, ay_y = ca * hy;
@@ -1611,6 +1686,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         }
 
         Vector3 ax, ay;
+        Vector3 ff_rot = base_fwd;
         Vector3 center = wp;
         if (stretched) {  // Stretched billboard: along the velocity on screen
             const Vector3 v = wvel * r->velocity_scale;
@@ -1625,31 +1701,26 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             const Vector3 side = cross(cam.forward, dir);
             ax = dir * (len * 0.5f);  // u along the velocity, centred on the particle
             ay = side * (sy * 0.5f);
+            ff_rot = cam.forward;
         } else {
-            Vector3 right = base_right, up = base_up;
+            Vector3 right = base_right, up = base_up, fwd = base_fwd;
             if (per_particle_facing) {
                 const Vector3 to = normalized(wp - cam.pos);
                 right = normalized(cross(cam.up, to));
                 up = cross(to, right);
+                fwd = {-to.x, -to.y, -to.z};
+            } else if (velocity_aligned) {
+                velocity_alignment_basis(wvel, mt != nullptr, right, up, fwd);
             }
-            // Rotation: positive turns clockwise as seen by the camera.
             Vector3 rr, uu;
-            if (p.rotation == 0.0f) {
-                rr = right;
-                uu = up;
-            } else {
-                const float a = -p.rotation;
-                const float ca = std::cos(a), sa = std::sin(a);
-                rr = right * ca + up * sa;
-                uu = up * ca - right * sa;
-            }
+            apply_particle_rotation(right, up, fwd, p.rotation, mt != nullptr, rr, uu, ff_rot);
             ax = rr * (sx * 0.5f);
             ay = uu * (sy * 0.5f);
-            // Sprite pivot, then the renderer's pivot (in particle sizes).
-            const float ox = r->pivot.x - (px - 0.5f);
-            const float oy = r->pivot.y - (py - 0.5f);
-            if (ox != 0.0f) center = center + rr * (sx * ox);
-            if (oy != 0.0f) center = center + uu * (sy * oy);
+            // Sprite pivot (post-aspect) and renderer pivot (pre-aspect).
+            const float off_x = sx_raw * r->pivot.x - sx * (px - 0.5f);
+            const float off_y = sy_raw * r->pivot.y - sy * (py - 0.5f);
+            if (off_x != 0.0f) center = center + rr * off_x;
+            if (off_y != 0.0f) center = center + uu * off_y;
         }
         if (mt) {
             // ax and ay are half the particle's size along the basis: a mesh vertex x of 0.5 lands where the
@@ -1657,10 +1728,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             const float du = u1 - u0, dv = v1 - v0;
             Vector3 az{0, 0, 0};
             if (mt->has_z || kLit) {
-                const float sz = c.main.size3d ? p.start_size.z * std::fabs(f.scale.z) : sx;
-                const Vector3 n3 = cross(ax, ay);
-                const float nl = length(n3);
-                if (nl > 0.0f) az = n3 * (sz / nl);
+                const float sz = c.main.size3d ? p.start_size.z * abs_scz : sx;
+                az = ff_rot * sz;
             }
             // Inverse transpose of the three orthogonal (scaled) particle basis columns.
             Vector3 nx{}, ny{}, nz{};
@@ -1943,9 +2012,10 @@ uint8_t compute_cam_deps(const ParticleSystemRenderer* r, size_t particle_count,
         if (r->render_alignment == 3) {  // Facing
             if (r->render_mode == 0) deps |= kCamOrthoFlag;
             if (r->render_mode == 0 && !cam_ortho) deps |= (kCamPos | kCamUp);
-            else deps |= (kCamRight | kCamUp);
-        } else if (r->render_alignment != 1 && r->render_alignment != 2) {  // View / Velocity / default
-            deps |= (kCamRight | kCamUp);
+            else deps |= (kCamRight | kCamUp | kCamForward);
+        } else if (r->render_alignment != 1 && r->render_alignment != 2 &&
+                   r->render_alignment != 4) {  // View / default (World, Local, Velocity are camera-independent)
+            deps |= (kCamRight | kCamUp | kCamForward);
         }
     }
     return deps;

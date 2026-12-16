@@ -240,7 +240,7 @@ constexpr double kAccumSlack = 1e-4;
 enum Salt : uint32_t {
     kSaltVelX = 1, kSaltVelY, kSaltVelZ, kSaltOrbX, kSaltOrbY, kSaltOrbZ, kSaltRadial, kSaltSpeedMod, kSaltLimit,
     kSaltDrag, kSaltForceX, kSaltForceY, kSaltForceZ, kSaltRotX, kSaltRotY, kSaltRot, kSaltRotSpeed, kSaltNoise,
-    kSaltNoiseStrength, kSaltGravity,
+    kSaltNoiseStrength, kSaltGravity, kSaltRotSpeedX, kSaltRotSpeedY,
 };
 
 // --- Auto random seeds ----------------------------------------------------------------------------------------------
@@ -830,8 +830,14 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         p.start_size = {s, s, s};
     }
     if (inherit_size) p.start_size = mul(p.start_size, *inherit_size);
-    p.rotation = eval_with_rng(m.start_rotation, tn, r);
-    if (sp.align_to_dir) p.rotation += detmath::atan2(sdir.x, sdir.y);
+    if (m.rotation3d) {
+        p.rotation = {eval_with_rng(m.start_rotation_x, tn, r),
+                      eval_with_rng(m.start_rotation_y, tn, r),
+                      eval_with_rng(m.start_rotation, tn, r)};
+    } else {
+        p.rotation = {0.0f, 0.0f, eval_with_rng(m.start_rotation, tn, r)};
+    }
+    if (sp.align_to_dir) p.rotation.z += detmath::atan2(sdir.x, sdir.y);
     if (sp.start_color_const && inherit_color == 0xffffffffu) {
         r.next();
         p.start_color = sp.start_color_packed;
@@ -840,7 +846,7 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         if (inherit_color != 0xffffffffu) col = mul_color(col, inherit_color);
         p.start_color = pack_color(col);
     }
-    p.angular_velocity = 0;
+    p.angular_velocity = {0.0f, 0.0f, 0.0f};
     p.start_lifetime = life;
     p.lifetime = life;
     p.fresh = true;
@@ -864,7 +870,11 @@ void spawn(ParticleSystem* ps, const Frame& f, PreparedSpawn& sp, float tn, floa
         if (!sp.emitter_vel_zero) p.velocity = p.velocity + f.world_to_sim * (ps->emitter_velocity * k);
     }
     p.animated_velocity = {0, 0, 0};
-    if (flipped(p, m.flip_rotation)) p.rotation = -p.rotation;
+    if (flipped(p, m.flip_rotation)) {
+        p.rotation.x = -p.rotation.x;
+        p.rotation.y = -p.rotation.y;
+        p.rotation.z = -p.rotation.z;
+    }
     // Spread across the step: move it on by its age, as if born earlier.
     if (age > 0) {
         p.position = p.position + p.velocity * age;
@@ -1001,8 +1011,9 @@ struct PreparedUpdate {
     float noise_const_sx = 0.0f;
     float noise_const_sy = 0.0f;
 
+    bool rot_sep = false;
     bool rot_const = false;
-    float rot_const_val = 0.0f;
+    Vector3 rot_const_vec{0.0f, 0.0f, 0.0f};
     float rbs_span = 0.0f;
 
     float flip_rotation = 0.0f;
@@ -1141,8 +1152,14 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
     }
 
     if (pu.rot) {
-        pu.rot_const = pu.rot->z.mode == kConstant;
-        pu.rot_const_val = pu.rot_const ? pu.rot->z.scalar : 0.0f;
+        pu.rot_sep = pu.rot->separate_axes;
+        pu.rot_const = pu.rot_sep
+                           ? (pu.rot->x.mode == kConstant && pu.rot->y.mode == kConstant && pu.rot->z.mode == kConstant)
+                           : (pu.rot->z.mode == kConstant);
+        if (pu.rot_const) {
+            pu.rot_const_vec = pu.rot_sep ? Vector3{pu.rot->x.scalar, pu.rot->y.scalar, pu.rot->z.scalar}
+                                          : Vector3{0.0f, 0.0f, pu.rot->z.scalar};
+        }
     }
     if (pu.rbs) {
         pu.rbs_span = pu.rbs->range.y - pu.rbs->range.x;
@@ -1184,7 +1201,7 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         const Vector3 const_av = pu.vel_const_av;
         const float step_scale = pu.const_step_scale;
         const bool rot_on = pu.rot != nullptr;
-        const float rot_val = pu.rot_const_val;
+        const Vector3 rot_val = pu.rot_const_vec;
         const float flip_rot = pu.flip_rotation;
         for (size_t i = 0; i < v.size();) {
             Particle& p = v[i];
@@ -1203,9 +1220,12 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             } else {
                 p.position = p.position + p.velocity * step_scale;
             }
-            float angular = p.angular_velocity;
-            if (rot_on) angular += rot_val;
-            if (angular != 0) p.rotation += (flipped(p, flip_rot) ? -angular : angular) * dt;
+            Vector3 angular = p.angular_velocity;
+            if (rot_on) angular = angular + rot_val;
+            if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
+                const float dir = flipped(p, flip_rot) ? -dt : dt;
+                p.rotation = p.rotation + angular * dir;
+            }
             i++;
         }
         if (v.empty()) set_listed_nonempty(ps, false);
@@ -1419,18 +1439,32 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         } else {
             p.position = p.position + p.velocity * step_scale;
         }
-        float angular = p.angular_velocity;
+        Vector3 angular = p.angular_velocity;
         if (pu.rot) {
-            angular += pu.rot_const ? pu.rot_const_val
-                                    : pu.rot->z.eval(t, pu.rot->z.needs_random() ? rand01(s, kSaltRot) : 0.0f);
+            if (pu.rot_const) {
+                angular = angular + pu.rot_const_vec;
+            } else {
+                if (pu.rot_sep) {
+                    angular.x += pu.rot->x.eval(t, pu.rot->x.needs_random() ? rand01(s, kSaltRotX) : 0.0f);
+                    angular.y += pu.rot->y.eval(t, pu.rot->y.needs_random() ? rand01(s, kSaltRotY) : 0.0f);
+                }
+                angular.z += pu.rot->z.eval(t, pu.rot->z.needs_random() ? rand01(s, kSaltRot) : 0.0f);
+            }
         }
         if (pu.rbs) {
             const RotationBySpeedModule& rbs = *pu.rbs;
             const float speed = has_av ? length(p.velocity + av) : length(p.velocity);
             const float fr = pu.rbs_span > 0 ? std::clamp((speed - rbs.range.x) / pu.rbs_span, 0.0f, 1.0f) : 0;
-            angular += rbs.z.eval(fr, rbs.z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f);
+            if (rbs.separate_axes) {
+                angular.x += rbs.x.eval(fr, rbs.x.needs_random() ? rand01(s, kSaltRotSpeedX) : 0.0f);
+                angular.y += rbs.y.eval(fr, rbs.y.needs_random() ? rand01(s, kSaltRotSpeedY) : 0.0f);
+            }
+            angular.z += rbs.z.eval(fr, rbs.z.needs_random() ? rand01(s, kSaltRotSpeed) : 0.0f);
         }
-        if (angular != 0) p.rotation += (flipped(p, flip_rotation) ? -angular : angular) * dt;
+        if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
+            const float dir = flipped(p, flip_rotation) ? -dt : dt;
+            p.rotation = p.rotation + angular * dir;
+        }
         if (n_birth) {
             // Birth sub-emitters follow the particle: their schedule over its age, along its path this step.
             const Vector3 from = f.to_world(pos_before), to = f.to_world(p.position);
@@ -1967,8 +2001,10 @@ void step_impl(ParticleSystem* ps, float dt, const Vector3* frame_velocity, cons
                 }
                 p.animated_velocity = {0, 0, 0};
                 p.position = p.position + p.velocity * dt;
-                if (p.angular_velocity != 0)
-                    p.rotation += (flipped(p, flip_rot) ? -p.angular_velocity : p.angular_velocity) * dt;
+                if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || p.angular_velocity.z != 0.0f) {
+                    const float dir = flipped(p, flip_rot) ? -dt : dt;
+                    p.rotation = p.rotation + p.angular_velocity * dir;
+                }
                 i++;
             }
             if (v.empty()) set_listed_nonempty(ps, false);
