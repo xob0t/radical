@@ -37,6 +37,9 @@
 #include "input/input.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/world.h"
+#endif
 #include "player/active.h"
 #include "player/first_use.h"
 #include "player/player_loop.h"
@@ -4562,6 +4565,10 @@ int run(const Options& options) {
             send_all(&Messages::fixed_update, "FixedUpdate", steps ? where + " step " + std::to_string(steps) : where);
             anim::update_fixed(step_dt, state.time_scale);  // FixedUpdate.DirectorFixedUpdate
             render::flush_animated_rect_transforms();
+#ifdef RADICAL_PHYSICS3D
+            player_loop::run_to(player_loop::Native::PhysicsFixedUpdate);
+            physics3d::fixed_update(step_dt);
+#endif
             player_loop::run_to(player_loop::Native::Physics2DFixedUpdate);
             icalls::set_phase(where + " Physics2D");
             {
@@ -4713,6 +4720,9 @@ int run(const Options& options) {
     flush_graveyard_and_prune_ticks();
     save_player_prefs();
     audio::shutdown();
+#ifdef RADICAL_PHYSICS3D
+    physics3d::shutdown();
+#endif
     first_use::shutdown();
     stats::run_end();
     state_hash::shutdown();

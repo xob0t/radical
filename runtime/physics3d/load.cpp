@@ -1,0 +1,98 @@
+#include "physics3d/world.h"
+
+#include <algorithm>
+
+#include "assets/assets.h"
+#include "core/log.h"
+#include "player/player.h"
+#include "serialize/asset_db.h"
+#include "serialize/classes.h"
+
+namespace radical::physics3d {
+namespace {
+
+namespace ser = serialize;
+namespace u = ser::unity;
+
+struct ControllerData {
+    u::PPtr game_object;
+    bool enabled = true;
+    ControllerShape shape;
+};
+const ser::Field kControllerFields[] = {
+    RADICAL_SER_STRUCT_OPT(ControllerData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_Enabled", Bool, enabled),
+    RADICAL_SER_STRUCT_OPT(ControllerData, "m_Center", shape.center, &u::Vector3::kFields),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_Radius", F32, shape.radius),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_Height", F32, shape.height),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_SlopeLimit", F32, shape.slope_limit),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_StepOffset", F32, shape.step_offset),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_SkinWidth", F32, shape.skin_width),
+    RADICAL_SER_FIELD_OPT(ControllerData, "m_MinMoveDistance", F32, shape.min_move_distance),
+};
+const ser::FieldTable kControllerTable{"CharacterController", kControllerFields, std::size(kControllerFields)};
+
+Object* load_controller(ser::ObjectHandle h) {
+    ControllerData d;
+    if (!assets::db().load_into(h, kControllerTable, &d)) return nullptr;
+    auto* c = new CharacterController();
+    c->managed_class = assets::engine_class(int32_t(ClassID::CharacterController));
+    c->enabled = d.enabled;
+    c->shape = d.shape;
+    assets::adopt(h, c);
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    return c;
+}
+
+Component* make_controller() { return new CharacterController(); }
+
+Component* clone_controller(const Component* src) {
+    auto* s = fast_object_cast<CharacterController>(src);
+    if (!s) return nullptr;
+    auto* c = new CharacterController();
+    c->enabled = s->enabled;
+    c->shape = s->shape;
+    return c;
+}
+
+const bool g_registered = [] {
+    assets::register_factory(ClassID::CharacterController, load_controller);
+    player::register_component_maker("UnityEngine.CharacterController", make_controller, clone_controller);
+    return true;
+}();
+
+using Matrix = std::vector<uint32_t>;
+struct ManagerData {
+    u::Vector3 gravity{0, -9.81f, 0};
+    Matrix matrix;
+};
+const ser::Field kRow[] = {{"", ser::FieldKind::U32, 0}};
+const ser::FieldTable kRowTable{"unsigned int", kRow, 1};
+const ser::ArrayOps kMatrix{&kRowTable, ser::vec_resize<Matrix>, ser::vec_at<Matrix>};
+const ser::Field kManagerFields[] = {
+    RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
+    RADICAL_SER_ARRAY_OPT(ManagerData, "m_LayerCollisionMatrix", matrix, &kMatrix),
+};
+const ser::FieldTable kManagerTable{"PhysicsManager", kManagerFields, std::size(kManagerFields)};
+
+}  // namespace
+
+Settings load_settings() {
+    Settings result;
+    auto* ggm = assets::is_open() ? assets::db().file("globalgamemanagers") : nullptr;
+    if (!ggm) return result;
+    for (const auto& o : ggm->objects()) {
+        if (ggm->object_class_id(o) != 55) continue;  // PhysicsManager
+        ManagerData d;
+        if (!assets::db().load_into(ser::ObjectHandle{ggm, &o}, kManagerTable, &d)) {
+            RWARN("physics3d", "Could not read PhysicsManager, using defaults");
+            break;
+        }
+        result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
+        std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());
+        break;
+    }
+    return result;
+}
+
+}  // namespace radical::physics3d
