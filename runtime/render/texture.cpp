@@ -1270,6 +1270,8 @@ struct RenderTextureData {
     int32_t color_format = fmt::R8G8B8A8_UNorm;
     int32_t depth_format = fmt::None;
     bool use_mipmap = false;
+    int32_t filter = 1, aniso = 1, wrap_u = 1, wrap_v = 1;
+    float mip_bias = 0;
 };
 const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Name", String, name),
@@ -1278,6 +1280,11 @@ const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_ColorFormat", I32, color_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthStencilFormat", I32, depth_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_MipMap", Bool, use_mipmap),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_FilterMode", I32, filter),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_Aniso", I32, aniso),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_MipBias", F32, mip_bias),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapU|m_TextureSettings.m_WrapMode", I32, wrap_u),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_TextureSettings.m_WrapV|m_TextureSettings.m_WrapMode", I32, wrap_v),
 };
 const serialize::FieldTable kRenderTextureTable = {
     "RenderTexture", kRenderTextureFields,
@@ -1293,6 +1300,11 @@ Object* load_render_texture(serialize::ObjectHandle h) {
     rt->color_format = d.color_format;
     rt->depth_format = d.depth_format;
     rt->use_mipmap = d.use_mipmap;
+    rt->filter = d.filter;
+    rt->aniso = d.aniso;
+    rt->mip_bias = d.mip_bias;
+    rt->wrap_u = d.wrap_u;
+    rt->wrap_v = d.wrap_v;
     rt->managed_class = render_classes().render_texture;
     return rt;
 }

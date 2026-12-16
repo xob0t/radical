@@ -197,7 +197,10 @@ struct RenderTextureDescriptor {
 
 class RenderTexture final : public Texture {
 public:
-    RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) { register_object(); }
+    RenderTexture() : Texture(ClassID::RenderTexture, DeferRegister{}) {
+        wrap_u = wrap_v = 1;  // Clamp. Texture2D starts at Repeat.
+        register_object();
+    }
     ~RenderTexture() override;
     void on_retire() override;
     int32_t color_format = 8;   // GraphicsFormat, None for depth-only

@@ -283,6 +283,13 @@ void render_buffers() {
     a.depth_format = fmt::D24_UNorm_S8_UInt;
     auto temporary = [] { return get_temporary(4, 8, fmt::R8G8B8A8_UNorm, fmt::None, 1, 1, 0, 2, 1); };
     auto* b = temporary();
+    const auto defaults = [](const RenderTexture& rt, int aniso) {
+        return rt.wrap_u == 1 && rt.wrap_v == 1 && rt.filter == 1 && rt.aniso == aniso && rt.mip_bias == 0;
+    };
+    check(defaults(a, 1), "new render target clamps both axes");
+    check(defaults(*b, 0), "temporary clamps and opts out of forced anisotropy");
+    a.wrap_u = a.wrap_v = 0;
+    a.filter = 0;
     Pair first = buffers(&a), second = buffers(b);
     check(first.color.id == a.instance_id && first.depth.id == a.instance_id &&
               first.color.token && first.depth.token && first.color.token != first.depth.token,
@@ -335,6 +342,7 @@ void render_buffers() {
     set(&first.color, &first.depth, 0, -1, 0);
     check(!active_target() && !a.is_created(), "old pair cannot resurrect a released target");
     Pair fresh = buffers(&a);
+    check(a.wrap_u == 0 && a.wrap_v == 0 && a.filter == 0, "release and recreation keep explicit sampling");
     set(&first.color, &first.depth, 0, -1, 0);
     check(!active_target(), "old pair stays invalid after recreation");
     a.width = 16;
@@ -344,10 +352,16 @@ void render_buffers() {
     fresh = buffers(&a);
     set(&fresh.color, &fresh.depth, 0, -1, 0);
     check(active_target() == &a && a.is_created(), "new pair can bind again");
+    b->wrap_u = 2;
+    b->wrap_v = 0;
+    b->filter = 0;
+    b->aniso = 4;
+    b->mip_bias = 0.5f;
     release_temporary(b);
     set(&second.color, &second.depth, 0, -1, 0);
     check(active_target() == &a, "returned temporary rejected");
     check(temporary() == b, "same temporary checked out again");
+    check(defaults(*b, 0), "checkout resets both wrap axes, filter, anisotropy and mip bias");
     Pair reused = buffers(b);
     set(&second.color, &second.depth, 0, -1, 0);
     check(active_target() == &a, "old pair rejected after pool reuse");

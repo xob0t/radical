@@ -1,0 +1,8 @@
+BEGIN rt-sampling default
+texture wrap=0 filter=1 aniso=1
+target wrap=1 filter=1 aniso=1
+authored wrap=0 filter=0 aniso=3
+temporary wrap=1 filter=1 aniso=0
+modified wrap=2 filter=0 aniso=4
+next wrap=1 filter=1 aniso=0
+END
