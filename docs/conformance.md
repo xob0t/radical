@@ -50,14 +50,18 @@ under `work/conformance-2020/runs/<case>/out.txt`.
 The [joint lifetime probe](../tests/conformance/2020/probes/joint-lifetime.md)
 compares the first correction of a five-body fork after another group of joints
 was disabled, destroyed or reactivated. Forward and reverse sibling release
-provide controls for the effect of order on that correction.
+provide controls for the effect of order on that correction. The
+[stack probe](../tests/conformance/2020/probes/release-stack.md) checks the same
+destruction order through the resulting contacts between boxes.
 
 The [wall approach probe](../tests/conformance/2020/probes/wall-onset.md)
 compares the first small correction and the first substantial change in desired
 velocity. The two runs cover 36 approaches across three grades and two frame rates.
 
-The comparisons are strict. The joint case with immediate destruction and a
-surviving joint still differs. A nonzero exit keeps differences visible.
+The comparisons are strict. Both explicit pair-order controls match. The PC
+runtime still differs on joint destruction with a surviving joint, on nested
+joint destruction and on both stack cases that destroy a hierarchy. A nonzero
+exit keeps differences visible.
 `check --unity-2020` only checks the manifest.
 The checked-in Unity recordings are sufficient for routine comparisons. Run
 `goldens --unity-2020` only to record a deliberate probe change with the matching

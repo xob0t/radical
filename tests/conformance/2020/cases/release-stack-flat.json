@@ -1,0 +1,6 @@
+{
+  "probe": "release-stack",
+  "case": "flat",
+  "fps": 50,
+  "build": "mono"
+}

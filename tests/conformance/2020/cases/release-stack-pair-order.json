@@ -1,0 +1,6 @@
+{
+  "probe": "release-stack",
+  "case": "pair-order",
+  "fps": 50,
+  "build": "mono"
+}
