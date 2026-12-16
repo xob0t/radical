@@ -351,6 +351,10 @@ void interpolation() {
     rotation(self, &q);
     expect_near(p.x, 104, 1e-4, "managed position reads actual actor");
     expect_near(std::abs(q.y), 1, 1e-4, "managed rotation reads actual actor");
+    settings().auto_sync_transforms = true;
+    expect(query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4).has_value() &&
+           !query_scene()->raycast({101, 2, 0}, {0, -1, 0}, 4), "auto-sync queries ignore interpolation");
+    settings().auto_sync_transforms = false;
     sync_transforms();
     expect(query_scene()->raycast({104, 2, 0}, {0, -1, 0}, 4).has_value(), "sync preserves fixed collider");
     expect(!query_scene()->raycast({101, 2, 0}, {0, -1, 0}, 4), "no collider at displayed position");
@@ -386,6 +390,18 @@ void interpolation() {
     reset_interpolation();
     interpolate(0.75f);
     expect_near(t->position().x, 115, 1e-4, "sync of explicit Transform edit discards old interval");
+    t->set_position({120, 0, 0});
+    position(self, &p);
+    expect_near(p.x, 115, 1e-4, "body read waits for sync while automatic sync is disabled");
+    settings().auto_sync_transforms = true;
+    position(self, &p);
+    settings().auto_sync_transforms = false;
+    expect_near(p.x, 120, 1e-4, "body read publishes a pending Transform edit");
+    expect(query_scene()->raycast({120, 2, 0}, {0, -1, 0}, 4).has_value(),
+           "automatic body read also updates the query actor");
+    teleport(self, &to);
+    position(self, &p);
+    expect_near(p.x, 110, 1e-4, "non-interpolated direct teleport remains immediately readable");
     go->set_active_self(false);
     sync_transforms();
     reset_interpolation();

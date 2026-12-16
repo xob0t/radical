@@ -163,7 +163,7 @@ VELOCITY(angularVelocity, angular, rb->dynamics.unlocked_rotation(*v))
 RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", void, rb_position,
               (Il2CppObject* self, Vector3* out)) {
     auto* rb = body(self);
-    if (out) *out = rb ? rb->pose().position : Vector3{};
+    if (out) *out = rb ? rb->query_pose().position : Vector3{};
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)", void, rb_set_position,
@@ -179,7 +179,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&
 RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)", void, rb_rotation,
               (Il2CppObject* self, Quaternion* out)) {
     auto* rb = body(self);
-    if (out) *out = rb ? rb->pose().rotation : Quaternion{0, 0, 0, 1};
+    if (out) *out = rb ? rb->query_pose().rotation : Quaternion{0, 0, 0, 1};
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaternion&)", void, rb_set_rotation,
@@ -206,13 +206,13 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaterni
 RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               rb_position_native, (intptr_t self, Vector3* out)) {
     auto* rb = object_cast<Rigidbody>(self);
-    if (out) *out = rb ? rb->pose().position : Vector3{};
+    if (out) *out = rb ? rb->query_pose().position : Vector3{};
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               rb_rotation_native, (intptr_t self, Quaternion* out)) {
     auto* rb = object_cast<Rigidbody>(self);
-    if (out) *out = rb ? rb->pose().rotation : Quaternion{0, 0, 0, 1};
+    if (out) *out = rb ? rb->query_pose().rotation : Quaternion{0, 0, 0, 1};
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,

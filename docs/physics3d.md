@@ -84,13 +84,21 @@ on methods named `_Injected`. The components support scene and prefab loading,
   collision matrix. This scans live meshes, boxes, spheres, capsules, controllers and bodies on each sync. Moving a body
   updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger colliders never block motion.
+- [Automatic sync](../tests/conformance/probes/physics3d-auto-sync.md) follows
+  `PhysicsManager.m_AutoSyncTransforms` and the runtime `Physics.autoSyncTransforms` setting.
+  It defaults to false. When enabled, scene queries, Rigidbody pose reads and Unity 2020
+  collider bounds and closest-point reads publish pending Transform edits, including
+  edits made before enabling. A setting change alone leaves
+  the edits pending. The player watches physics Transforms and their ancestors, so repeated
+  queries with no relevant movement reuse the scene. Explicit sync and fixed steps still run
+  independently of this setting.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
   against synchronized static triangle meshes, convex hulls, boxes, spheres, capsules and CharacterControllers. `QueryTriggerInteraction` selects triggers independently of
   solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
   The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
-  poses. Call `Physics.SyncTransforms` to publish edits between steps. Collider creation, retirement,
+  poses. With automatic sync off, call `Physics.SyncTransforms` to publish edits between steps. Collider creation, retirement,
   layer changes and instance ID reassignment invalidate the query cache.
 - The [controller probe](../tests/conformance/unity/Assets/Conformance/Probes/Controller3DProbe.cs)
   measures a query capsule with 80% of the controller's world radius and height in Unity 6000.3.23f1.

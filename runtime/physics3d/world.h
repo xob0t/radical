@@ -86,6 +86,7 @@ struct Settings {
     Vector3 gravity{0, -9.81f, 0};
     std::array<uint32_t, 32> layers;
     bool queries_hit_triggers = true;
+    bool auto_sync_transforms = false;
     Surface default_material{};
     Settings() { layers.fill(~0u); }
 };
@@ -94,6 +95,7 @@ Settings load_settings();
 Settings& settings();
 void set_gravity(Vector3 gravity);
 void sync_transforms();
+void sync_transforms_if_needed();
 const Scene* query_scene();
 int32_t collider_instance_id(const Hit& hit);
 Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,

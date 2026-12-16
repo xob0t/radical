@@ -192,6 +192,11 @@ void exercise() {
     auto empty = test_icall<bool (*)(const int32_t*)>(
         "UnityEngine.PhysicsScene::IsEmpty_Internal_Injected(UnityEngine.PhysicsScene&)");
     auto sync = test_icall<void (*)()>("UnityEngine.Physics::SyncTransforms()");
+    auto get_auto = test_icall<bool (*)()>("UnityEngine.Physics::get_autoSyncTransforms()");
+    auto set_auto = test_icall<void (*)(bool)>("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)");
+    auto bounds = test_icall<void (*)(Il2CppObject*, Vector3*)>("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)");
+    auto closest = test_icall<void (*)(Il2CppObject*, const Vector3*, Vector3*)>(
+        "UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
     auto test = test_icall<bool (*)(const int32_t*, const Ray*, float, int32_t, int32_t)>(
         "UnityEngine.PhysicsScene::Internal_RaycastTest_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
     auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
@@ -258,6 +263,39 @@ void exercise() {
 
     near_box->game_object->transform()->set_position({20, 0, 0});
     expect(test(&scene, &ray, 4, 4, 1), "repeated queries reuse the synchronized poses");
+    expect(!get_auto(), "automatic sync defaults off");
+    set_auto(true);
+    expect(get_auto() && !test(&scene, &ray, 4, 4, 1), "enabling publishes a prior edit at the first query");
+    auto* near_t = near_box->game_object->transform();
+    auto* other_t = player::create_game_object("Unrelated")->transform();
+    const auto before = Transform::physics3d_change_generation.load();
+    other_t->set_position({4, 0, 0});
+    expect(Transform::physics3d_change_generation.load() == before, "unrelated writes leave query poses clean");
+    near_t->set_parent(other_t, false);
+    near_t->set_local_position({});
+    expect(sphere(&scene, &ray.origin, 0.25f, &ray.direction, 4, &hit, 4, 1) &&
+           hit.collider == near_box->instance_id, "sphere cast sees reparented collider");
+    other_t->local_position.x = 20;
+    other_t->mark_transform_changed_from_animator();
+    expect(!test(&scene, &ray, 4, 4, 1), "animated ancestor moves the collider between queries");
+    other_t->set_position({4, 0, 0});
+    expect(test(&scene, &ray, 4, 4, 1), "new parent is watched after sync");
+    Vector3 result[2]{};
+    auto* wrapper = reinterpret_cast<Il2CppObject*>(&trigger);
+    other_t->set_position({20, 0, 0});
+    bounds(wrapper, result);
+    set_auto(false);
+    expect(!test(&scene, &ray, 4, 4, 1), "bounds read publishes other pending poses");
+    set_auto(true);
+    other_t->set_position({4, 0, 0});
+    closest(wrapper, &ray.origin, result);
+    set_auto(false);
+    expect(test(&scene, &ray, 4, 4, 1), "closest point publishes other pending poses");
+    set_auto(true);
+    near_t->set_parent(nullptr, true);
+    near_t->set_position({20, 0, 0});
+    set_auto(false);
+    expect(test(&scene, &ray, 4, 4, 1), "disabling before a query defers pending edits");
     sync();
     expect(!test(&scene, &ray, 4, 4, 1), "explicit sync replaces moved geometry");
     near_box->game_object->transform()->set_position({4, 0, 0});
@@ -455,10 +493,12 @@ void exercise() {
 
     physics3d::settings().layers.fill(~0u);
     const Ray moved{{0, 0, 4}, ray.direction};
+    set_auto(true);
     expect(physics3d::move(cc, {0, 0, 2}) == 0 && physics3d::move(cc, {0, 0, 2}) == 0 &&
            walker->transform()->position().z == 4, "successive moves do not collide with the query shape");
     expect(test(&scene, &ray, 5, high, 0) && !test(&scene, &moved, 5, high, 0),
-           "Move updates the transform before query geometry");
+           "automatic sync preserves the controller's pending kinematic target");
+    set_auto(false);
     sync();
     expect(test(&scene, &ray, 5, high, 0) && !test(&scene, &moved, 5, high, 0),
            "SyncTransforms preserves pending controller motion");

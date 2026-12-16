@@ -412,16 +412,25 @@ public:
     mutable uint64_t cached_world_version = 0;
     mutable uint64_t cached_world_epoch = 0;
 
-    void mark_transform_changed() noexcept {
-        transform_version = bump_transform_change_generation();
-        if (anim_bound) bump_anim_write_epoch(AnimWriteDomain::Transform);
-        if (physics_subtree_count != 0) mark_physics_dirty();
-        if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
-        if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
+#ifdef RADICAL_PHYSICS3D
+    // Physics3D samples this generation on demand. Keep it independent of
+    // Physics2D's dirty list, which the 2D simulation drains separately.
+    static inline std::atomic<uint64_t> physics3d_change_generation{1};
+    void watch_physics3d() noexcept {
+        // Visit the full chain even on a previously watched, reparented subtree.
+        // Former ancestors can cause conservative invalidations after reparenting.
+        for (auto* t = this; t; t = t->parent) t->physics3d_watched = true;
     }
-    void mark_transform_changed_from_animator() noexcept {
+#endif
+
+    void mark_transform_changed() noexcept { mark_transform_changed_impl(anim_bound); }
+    void mark_transform_changed_from_animator() noexcept { mark_transform_changed_impl(anim_shared); }
+    void mark_transform_changed_impl(bool notify_animator) noexcept {
         transform_version = bump_transform_change_generation();
-        if (anim_shared) bump_anim_write_epoch(AnimWriteDomain::Transform);
+#ifdef RADICAL_PHYSICS3D
+        if (physics3d_watched) physics3d_change_generation.fetch_add(1, std::memory_order_relaxed);
+#endif
+        if (notify_animator) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) mark_physics_dirty();
         if (__builtin_expect(ui_transform_watched, 0)) notify_ui_transform_changed(this);
         if (__builtin_expect(canvas_drive_watched, 0)) bump_canvas_drive_generation();
@@ -461,6 +470,9 @@ public:
     // True while this Transform is a driven root Canvas RectTransform, one of its ancestors, or a
     // ScreenSpace-Camera Canvas's worldCamera Transform (or one of its ancestors). Fits in tail padding.
     bool canvas_drive_watched = false;
+#ifdef RADICAL_PHYSICS3D
+    bool physics3d_watched = false;
+#endif
     void bump_subtree_structure() noexcept {
         for (Transform* cur = this; cur; cur = cur->parent) {
             if (++cur->subtree_structure_version == 0) cur->subtree_structure_version = 1;

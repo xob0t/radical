@@ -104,6 +104,7 @@ struct World {
     bool has_triggers = false;
     uint64_t instance_epoch = 0;
     uint64_t layer_epoch = 0;
+    uint64_t transform_epoch = 0;
 };
 World world;
 std::optional<Settings> project;
@@ -234,6 +235,7 @@ void sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidb
 void sync_mesh(MeshCollider* c) {
     auto* t = active_transform(c);
     if (!t) return;
+    t->watch_physics3d();
     auto* mesh = fast_object_cast<render::Mesh>(find_object(c->mesh_id));
     if (!mesh || mesh->is_destroyed()) return;
     auto* rb = attached_rigidbody(t);
@@ -281,6 +283,7 @@ template<class C, class T>
 void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticCollider<T>>& statics) {
     auto* t = active_transform(c);
     if (!t) return;
+    t->watch_physics3d();
     Attachment part;
     part.layer = c->game_object->layer;
     part.collision_mask = settings().layers[part.layer];
@@ -324,6 +327,7 @@ void remove_controller(const ControllerEntry& entry) {
 }
 
 void sync_controller(CharacterController* c, Transform* t) {
+    t->watch_physics3d();
     auto& entry = world.controllers[c->creation];
     entry.seen = true;
     const auto& shape = c->shape;
@@ -529,6 +533,7 @@ void set_gravity(Vector3 gravity) {
 }
 
 static void sync_world(bool simulate) {
+    world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     bool meshes_changed, boxes_changed, spheres_changed, capsules_changed, controllers_changed;
     const auto& live = controllers.view(&controllers_changed);
     auto by_creation = [](const auto* a, const auto* b) { return a->creation < b->creation; };
@@ -592,14 +597,24 @@ static void sync_world(bool simulate) {
 
 void sync_transforms() { sync_world(false); }
 
+static bool pending_auto_sync() {
+    return settings().auto_sync_transforms &&
+           world.transform_epoch != Transform::physics3d_change_generation.load(std::memory_order_relaxed);
+}
+
+void sync_transforms_if_needed() {
+    if (pending_auto_sync()) sync_transforms();
+}
+
 const Scene* query_scene() {
-    // First use can precede the first fixed step. Keep casts on the synchronized
-    // poses, but never return a retired or reassigned collider between steps.
+    // Track writes while disabled. The first query after enabling publishes
+    // earlier edits, even when no Transform has changed since the flag was set.
     if (!world.scene || meshes.generation() != class_generation(ClassID::MeshCollider) ||
         boxes.generation() != class_generation(ClassID::BoxCollider) ||
         spheres.generation() != class_generation(ClassID::SphereCollider) ||
         capsules.generation() != class_generation(ClassID::CapsuleCollider) ||
         controllers.generation() != class_generation(ClassID::CharacterController) ||
+        pending_auto_sync() ||
         world.instance_epoch != instance_id_change_epoch() || world.layer_epoch != layer_generation()) {
         sync_transforms();
     } else {
@@ -688,6 +703,10 @@ int32_t collider_instance_id(const Hit& hit) {
 }
 
 Pose Rigidbody::pose() const { return world.bodies.pose(*this); }
+Pose Rigidbody::query_pose() const {
+    sync_transforms_if_needed();
+    return world.bodies.pose(*this, true);
+}
 void Rigidbody::prepare_teleport() { world.bodies.prepare_teleport(*this); }
 
 void reset_interpolation() { world.bodies.reset_interpolation(); }
@@ -703,6 +722,8 @@ void fixed_update(float seconds) {
         return;
     }
     world.bodies.write_back(*world.scene);
+    // The actors already have these poses. Later callback edits must remain visible.
+    world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     auto triggers = world.has_triggers ? world.scene->trigger_pairs() : std::vector<TriggerPair>{};
     dispatch_collisions();
     dispatch_triggers(triggers);

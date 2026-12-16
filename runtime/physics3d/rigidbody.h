@@ -36,6 +36,7 @@ public:
 
     Transform* transform() const { return game_object ? game_object->transform() : nullptr; }
     Pose pose() const;
+    Pose query_pose() const;
     void prepare_teleport();
     void set_sleeping(bool sleep);
     void set_constraints(int32_t flags);
@@ -57,7 +58,7 @@ public:
     BodyId synced_dynamic(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate);
     void write_back(const Scene& scene);
-    Pose pose(const Rigidbody& rb) const;
+    Pose pose(const Rigidbody& rb, bool synchronized = false) const;
     void prepare_teleport(Rigidbody& rb);
     void interpolate(float fraction);
     void reset_interpolation();

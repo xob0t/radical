@@ -200,6 +200,7 @@ struct ManagerData {
     u::Vector3 gravity{0, -9.81f, 0};
     Matrix matrix;
     bool queries_hit_triggers = true;
+    bool auto_sync_transforms = false;
     u::PPtr default_material;
 };
 const ser::Field kRow[] = {{"", ser::FieldKind::U32, 0}};
@@ -212,6 +213,7 @@ const ser::Field kManagerFields[] = {
     RADICAL_SER_FIELD_OPT(ManagerData, "m_DefaultSolverVelocityIterations", I32, velocity_iterations),
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_QueriesHitTriggers", Bool, queries_hit_triggers),
+    RADICAL_SER_FIELD_OPT(ManagerData, "m_AutoSyncTransforms", Bool, auto_sync_transforms),
     RADICAL_SER_ARRAY_OPT(ManagerData, "m_LayerCollisionMatrix", matrix, &kMatrix),
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_DefaultMaterial", default_material, &u::PPtr::kFields),
 };
@@ -251,6 +253,7 @@ Settings load_settings() {
         body.iterations = std::clamp(d.iterations, 1, 255);
         body.velocity_iterations = std::clamp(d.velocity_iterations, 1, 255);
         result.queries_hit_triggers = d.queries_hit_triggers;
+        result.auto_sync_transforms = d.auto_sync_transforms;
         result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
         std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());
         if (auto m = load_surface(ggm, d.default_material)) result.default_material = *m;
