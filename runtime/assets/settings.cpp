@@ -212,6 +212,7 @@ Settings read_settings(ser::AssetDatabase& d) {
             s.quality_name = level.name;
             s.pixel_light_count = level.pixel_light_count;
             s.shadow_distance = level.shadow_distance;
+            s.anisotropic_filtering = level.anisotropic_textures;
         }
     } else {
         RWARN("settings", "no QualitySettings");
@@ -280,6 +281,11 @@ void set_shadow_distance(float distance) {
     g_settings.shadow_distance = std::max(0.0f, distance);
 }
 
+void set_anisotropic_filtering(int32_t mode) {
+    (void)settings();
+    g_settings.anisotropic_filtering = std::clamp(mode, 0, 2);
+}
+
 bool Settings::select_quality(int32_t index, int32_t live_vsync, int32_t live_lights) {
     if (quality_levels.empty()) return false;
     if (quality_level >= 0 && size_t(quality_level) < quality_levels.size()) {
@@ -287,6 +293,7 @@ bool Settings::select_quality(int32_t index, int32_t live_vsync, int32_t live_li
         old.vsync_count = live_vsync;
         old.pixel_light_count = live_lights;
         old.shadow_distance = shadow_distance;
+        old.anisotropic_textures = anisotropic_filtering;
     }
     quality_level = std::clamp(index, 0, int32_t(quality_levels.size() - 1));
     const auto& level = quality_levels[size_t(quality_level)];
@@ -294,6 +301,7 @@ bool Settings::select_quality(int32_t index, int32_t live_vsync, int32_t live_li
     vsync_count = level.vsync_count;
     pixel_light_count = level.pixel_light_count;
     shadow_distance = level.shadow_distance;
+    anisotropic_filtering = level.anisotropic_textures;
     return true;
 }
 

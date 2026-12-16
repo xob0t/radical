@@ -180,7 +180,10 @@ RADICAL_ICALL("UnityEngine.Texture::get_anisoLevel_Injected(System.IntPtr)", int
 
 RADICAL_ICALL("UnityEngine.Texture::set_anisoLevel_Injected(System.IntPtr,System.Int32)", void, texture_set_aniso,
               (intptr_t self, int32_t v)) {
-    if (Texture* t = object_cast<Texture>(self)) t->aniso = v;
+    if (Texture* t = object_cast<Texture>(self); t && t->aniso != v) {
+        t->aniso = v;
+        bump_texture_state_generation();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Texture::get_mipmapCount_Injected(System.IntPtr)", int32_t, texture_get_mipmap_count,
@@ -217,6 +220,15 @@ RADICAL_ICALL("UnityEngine.Texture::set_filterMode(UnityEngine.FilterMode)", voi
 
 RADICAL_ICALL("UnityEngine.Texture::get_filterMode()", int32_t, texture_get_filter_direct, (Il2CppObject* self)) {
     return texture_get_filter_mode(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Texture::get_anisoLevel()", int32_t, texture_get_aniso_direct, (Il2CppObject* self)) {
+    return texture_get_aniso(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Texture::set_anisoLevel(System.Int32)", void, texture_set_aniso_direct,
+              (Il2CppObject* self, int32_t value)) {
+    texture_set_aniso(managed::cached_ptr(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.Texture::set_wrapMode(UnityEngine.TextureWrapMode)", void, texture_set_wrap_direct,
@@ -637,6 +649,12 @@ RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,Unit
         std::memcpy(&t->pixels[at], &rgba[size_t(r) * row], row);
     }
     t->dirty = true;
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)",
+              void, texture2d_read_pixels_direct,
+              (Il2CppObject* self, const Rect* source, int32_t x, int32_t y, bool recalculate_mips)) {
+    texture2d_read_pixels(managed::cached_ptr(self), source, x, y, recalculate_mips);
 }
 
 // GetPixelData / GetRawTextureData<T>: a pointer to the texture's data, which the script may write before Apply.

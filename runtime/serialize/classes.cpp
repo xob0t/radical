@@ -289,6 +289,7 @@ const Field kQualityLevelFields[] = {
     RF(QualitySettings::Level, "vSyncCount", I32, vsync_count),
     RF_OPT(QualitySettings::Level, "pixelLightCount", I32, pixel_light_count),
     RF_OPT(QualitySettings::Level, "shadowDistance", F32, shadow_distance),
+    RF_OPT(QualitySettings::Level, "anisotropicTextures", I32, anisotropic_textures),
 };
 TABLE(QualitySettings::Level, "QualitySetting", kQualityLevelFields);
 namespace {

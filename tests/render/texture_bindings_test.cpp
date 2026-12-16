@@ -106,6 +106,33 @@ void formats() {
         check(!supported(rgba, usage) && compatible(rgba, usage) == fmt::None, "invalid FormatUsage");
 }
 
+void anisotropy() {
+    auto set_mode = icall<void (*)(int32_t)>(
+        "UnityEngine.QualitySettings::set_anisotropicFiltering(UnityEngine.AnisotropicFiltering)");
+    auto mode = icall<int32_t (*)()>("UnityEngine.QualitySettings::get_anisotropicFiltering()");
+    auto set = icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Texture::set_anisoLevel(System.Int32)");
+    auto get = icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Texture::get_anisoLevel()");
+    Texture2D tex;
+    intptr_t ptr = reinterpret_cast<intptr_t>(&tex);
+    auto* obj = reinterpret_cast<Il2CppObject*>(&ptr);
+    const int saved = mode();
+    set(obj, 4);
+    set_mode(-1);
+    check(mode() == 0 && tex.sampler().aniso == 1 && get(obj) == 4, "disabled keeps the authored level");
+    set_mode(1);
+    check(tex.sampler().aniso == 4, "enabled uses the texture level");
+    set_mode(3);
+    check(mode() == 2 && tex.sampler().aniso == 9 && get(obj) == 4, "force raises only the effective level");
+    set(obj, 16);
+    check(tex.sampler().aniso == 16, "force preserves higher anisotropy");
+    set(obj, 0);
+    check(tex.sampler().aniso == 1 && get(obj) == 0, "zero opts out of forced anisotropy");
+    set(obj, 1);
+    tex.filter = 0;
+    check(tex.sampler().filter == gfx::Filter::Point && tex.sampler().aniso == 1, "force leaves point sampling alone");
+    set_mode(saved);
+}
+
 void pixels() {
     auto create = icall<bool (*)(Il2CppObject*, int32_t, int32_t, int32_t, int32_t, int32_t, intptr_t)>(
         "UnityEngine.Texture2D::Internal_CreateImpl(UnityEngine.Texture2D,System.Int32,System.Int32,System.Int32,UnityEngine.Experimental.Rendering.GraphicsFormat,UnityEngine.Experimental.Rendering.TextureCreationFlags,System.IntPtr)");
@@ -269,6 +296,15 @@ void render_buffers() {
           "depthless target and viewport");
     clear(false, true, &green, 1);
 
+    Texture2D readback;
+    readback.reinitialize(2, 1, false, 0);
+    auto read = icall<void (*)(Il2CppObject*, const Rect*, int32_t, int32_t, bool)>(
+        "UnityEngine.Texture2D::ReadPixelsImpl_Injected(UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)");
+    intptr_t ptr = reinterpret_cast<intptr_t>(&readback);
+    const Rect sample{2, 3, 1, 1};
+    read(reinterpret_cast<Il2CppObject*>(&ptr), &sample, 1, 0, false);
+    check(readback.pixels[1] == 0 && readback.pixels[5] == 255, "direct ReadPixels copies a sample at the offset");
+
     Pair empty = buffers(nullptr);
     check(!empty.color.id && !empty.color.token && !empty.depth.id && !empty.depth.token, "missing owner");
     set(&empty.color, &empty.depth, 0, -1, 0);
@@ -330,6 +366,7 @@ int main(int argc, char**) {
     modern = argc > 1;
     install_runtime();
     formats();
+    anisotropy();
     pixels();
     targets();
     render_buffers();

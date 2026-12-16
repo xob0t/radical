@@ -263,6 +263,7 @@ struct QualitySettings {
         int32_t vsync_count = 1;
         int32_t pixel_light_count = 4;
         float shadow_distance = 150.0f;
+        int32_t anisotropic_textures = 1;  // Disable, Enable (per texture), ForceEnable
         static const FieldTable kFields;
     };
     std::vector<Level> levels;

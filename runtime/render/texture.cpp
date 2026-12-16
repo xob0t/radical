@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "assets/assets.h"
+#include "assets/settings.h"
 #include "core/log.h"
 #include "core/platform.h"
 #include "core/profile.h"
@@ -58,6 +59,15 @@ gfx::Sampler Texture::sampler() const {
     s.wrap_u = gfx::Wrap(std::clamp(wrap_u, 0, 3));
     s.wrap_v = gfx::Wrap(std::clamp(wrap_v, 0, 3));
     s.aniso = uint8_t(std::clamp(aniso, 1, 16));
+#ifndef __vita__
+    // The quality override changes sampling without changing Texture.anisoLevel.
+    // Zero opts out of ForceEnable, including on textures with no mip chain.
+    if (aniso > 0 && s.filter != gfx::Filter::Point) {
+        const int mode = assets::settings().anisotropic_filtering;
+        if (mode == 0) s.aniso = 1;
+        else if (mode == 2 && s.aniso < 9) s.aniso = 9;
+    }
+#endif
     if (mip_count <= 1 && s.filter == gfx::Filter::Trilinear) s.filter = gfx::Filter::Bilinear;
     return s;
 }
