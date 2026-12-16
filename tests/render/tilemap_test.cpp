@@ -1379,6 +1379,61 @@ void test_cell_index_stress() {
     expect(idx.empty() && idx.find(Tilemap::key({1 - 500, 7 - 56, -1})) == Tilemap::kNone, "CellIndex clear empties table");
 }
 
+void test_override_geometry_invalidates_tilemap() {
+    Scene s = make_scene();
+    Scene other = make_scene();
+
+    // Build chunks for both tilemaps.
+    tilemap_prepare_view(s.r, view(0, 0), 1, true);
+    tilemap_prepare_view(other.r, view(0, 0), 1, true);
+    expect(tilemap_cache_stats(s.r).built == 4 && tilemap_cache_stats(s.r).builds == 4,
+           "override_geometry tilemap: static chunks built");
+    expect(tilemap_cache_stats(other.r).built == 4 && tilemap_cache_stats(other.r).builds == 4,
+           "override_geometry tilemap: unrelated chunks built");
+
+    Vector3 before_c{}, before_e{};
+    s.r->compute_local_bounds(before_c, before_e);
+
+    // Override static tile sprite to half size [0..8] x [0..8] (rect is 16x16, ppu 16 -> [-0.5..0] local).
+    const Vector2 half_v[4] = {{0, 0}, {0, 8}, {8, 8}, {8, 0}};
+    const uint16_t quad_t[6] = {0, 1, 2, 0, 2, 3};
+    expect(s.sp->override_geometry(half_v, 4, quad_t, 6), "override_geometry on static tile sprite succeeds");
+    expect(tilemap_cache_stats(s.r).built == 0, "override_geometry drops affected static tilemap chunks");
+    expect(tilemap_cache_stats(other.r).built == 4, "override_geometry preserves unrelated tilemap chunks");
+
+    tilemap_prepare_view(s.r, view(0, 0), 2, true);
+    expect(tilemap_cache_stats(s.r).built == 4 && tilemap_cache_stats(s.r).builds == 8,
+           "affected static tilemap rebuilds chunks after override_geometry");
+    Vector3 after_c{}, after_e{};
+    s.r->compute_local_bounds(after_c, after_e);
+    expect(after_e.x < before_e.x - 0.1f && after_e.y < before_e.y - 0.1f,
+           "rebuilt static tilemap local bounds reflect overridden sprite geometry");
+
+    // Animated tile frame sprite override also invalidates cached animated chunks and snapshots.
+    Sprite* f0 = unit_sprite();
+    Sprite* f1 = unit_sprite();
+    Tilemap::Anim anim;
+    anim.sprites = {f0, f1};
+    anim.speed = 1.0f;
+    s.tm->anims.push_back(anim);
+    s.tm->cell({0, 0, 0}).anim = 0;
+    s.tm->touch_cell({0, 0, 0});
+    tilemap_prepare_view(s.r, view(0, 0), 3, true);
+    const uint64_t builds_before_anim = tilemap_cache_stats(s.r).builds;
+    expect(tilemap_cache_stats(s.r).built == 4, "animated chunk built before override_geometry");
+
+    expect(f1->override_geometry(half_v, 4, quad_t, 6), "override_geometry on animated frame sprite succeeds");
+    expect(tilemap_cache_stats(s.r).built == 0, "override_geometry on animated frame drops affected tilemap chunks");
+    tilemap_prepare_view(s.r, view(0, 0), 4, true);
+    expect(tilemap_cache_stats(s.r).built == 4 && tilemap_cache_stats(s.r).builds == builds_before_anim + 4,
+           "animated tilemap rebuilds chunks after frame sprite override_geometry");
+
+    free_scene(s);
+    free_scene(other);
+    retire_object(f0);
+    retire_object(f1);
+}
+
 }  // namespace
 
 int main() {
@@ -1393,6 +1448,7 @@ int main() {
     test_anim_snapshot_cache();
     test_secondary_texture_batching_and_16_frame_cache();
     test_cell_index_stress();
+    test_override_geometry_invalidates_tilemap();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

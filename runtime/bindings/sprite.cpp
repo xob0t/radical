@@ -219,6 +219,26 @@ RADICAL_ICALL("UnityEngine.Sprite::get_uv_Injected(System.IntPtr)", Il2CppArray*
     return arr;
 }
 
+RADICAL_ICALL("UnityEngine.Sprite::OverrideGeometry_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)",
+              void, sprite_override_geometry_injected,
+              (intptr_t self, ManagedSpanWrapper* vertices, ManagedSpanWrapper* triangles)) {
+    auto* s = object_cast<Sprite>(self);
+    if (!s || !vertices || !triangles || vertices->length < 0 || triangles->length < 0) return;
+    s->override_geometry(static_cast<const Vector2*>(vertices->begin), size_t(vertices->length),
+                         static_cast<const uint16_t*>(triangles->begin), size_t(triangles->length));
+}
+
+RADICAL_ICALL("UnityEngine.Sprite::OverrideGeometry(UnityEngine.Vector2[],System.UInt16[])",
+              void, sprite_override_geometry_direct,
+              (Il2CppObject* self, Il2CppArray* vertices, Il2CppArray* triangles)) {
+    auto* s = object_cast<Sprite>(managed::cached_ptr(self));
+    if (!s || !vertices || !triangles) return;
+    const uint32_t vcount = il2cpp::il2cpp_array_length(vertices);
+    const uint32_t icount = il2cpp::il2cpp_array_length(triangles);
+    s->override_geometry(static_cast<const Vector2*>(managed::array_data(vertices)), vcount,
+                         static_cast<const uint16_t*>(managed::array_data(triangles)), icount);
+}
+
 RADICAL_ICALL("UnityEngine.Sprite::CreateSprite_Injected(System.IntPtr,UnityEngine.Rect&,UnityEngine.Vector2&,System.Single,System.UInt32,UnityEngine.SpriteMeshType,UnityEngine.Vector4&,System.Boolean,UnityEngine.SecondarySpriteTexture[])",
               intptr_t, sprite_create,
               (intptr_t tex, const Rect* rect, const Vector2* pivot, float ppu, uint32_t extrude, int32_t mesh_type,

@@ -789,6 +789,76 @@ void resource_request() {
     expect(handles == before, "a request destroyed while pending releases both handles exactly once");
 }
 
+void sprite_override_geometry() {
+    auto override_injected =
+        test_icall<void (*)(intptr_t, managed::ManagedSpanWrapper*, managed::ManagedSpanWrapper*)>(
+            "UnityEngine.Sprite::OverrideGeometry_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.Bindings.ManagedSpanWrapper&)");
+    auto override_direct = test_icall<void (*)(Il2CppObject*, Il2CppArray*, Il2CppArray*)>(
+        "UnityEngine.Sprite::OverrideGeometry(UnityEngine.Vector2[],System.UInt16[])");
+    if (g_failures) return;
+
+    auto* tex = new render::Texture2D();
+    tex->width = 512;
+    tex->height = 256;
+    auto* sp = new render::Sprite();
+    sp->texture = tex;
+    sp->rect = {64.0f, 32.0f, 128.0f, 64.0f};
+    sp->pixels_per_unit = 64.0f;
+    sp->pivot_norm = {0.5f, 0.5f};
+    sp->build_fallback_quad();
+    auto* wrapper = wrap(sp);
+    const intptr_t handle = managed::cached_ptr(wrapper);
+
+    Vector2 v_inj[3] = {{0.0f, 0.0f}, {0.0f, 64.0f}, {128.0f, 64.0f}};
+    uint16_t t_inj[3] = {0, 1, 2};
+    managed::ManagedSpanWrapper v_span{v_inj, 3};
+    managed::ManagedSpanWrapper t_span{t_inj, 3};
+    override_injected(handle, &v_span, &t_span);
+    expect(sp->positions.size() == 3 && sp->indices.size() == 3 &&
+               sp->positions[0].x == -1.0f && sp->positions[0].y == -0.5f &&
+               sp->positions[2].x == 1.0f && sp->positions[2].y == 0.5f,
+           "OverrideGeometry_Injected updates sprite vertices and triangles");
+
+    // Negative span lengths (either vertices or triangles) are rejected without mutating existing geometry.
+    const std::vector<Vector3> saved_pos = sp->positions;
+    const std::vector<Vector2> saved_uv = sp->uvs;
+    const std::vector<uint16_t> saved_idx = sp->indices;
+    managed::ManagedSpanWrapper bad_v_span{v_inj, -1};
+    managed::ManagedSpanWrapper bad_t_span{t_inj, -1};
+    override_injected(handle, &bad_v_span, &t_span);
+    override_injected(handle, &v_span, &bad_t_span);
+    expect(sp->positions.size() == saved_pos.size() && sp->uvs.size() == saved_uv.size() &&
+               sp->indices.size() == saved_idx.size() &&
+               std::memcmp(sp->positions.data(), saved_pos.data(), saved_pos.size() * sizeof(Vector3)) == 0 &&
+               std::memcmp(sp->uvs.data(), saved_uv.data(), saved_uv.size() * sizeof(Vector2)) == 0 &&
+               std::memcmp(sp->indices.data(), saved_idx.data(), saved_idx.size() * sizeof(uint16_t)) == 0,
+           "OverrideGeometry_Injected ignores negative vertex or triangle span lengths");
+
+    // Direct Unity 2020 binding accepts managed Vector2[] and UInt16[].
+    struct MockVec2Array {
+        uint32_t len;
+        Vector2 data[4];
+    } v_arr{4, {{0.0f, 0.0f}, {0.0f, 64.0f}, {128.0f, 64.0f}, {128.0f, 0.0f}}};
+    struct MockU16Array {
+        uint32_t len;
+        uint16_t data[6];
+    } t_arr{6, {0, 1, 2, 0, 2, 3}};
+    auto prev_len = il2cpp::il2cpp_array_length;
+    auto prev_data = il2cpp::il2cpp_array_data_ptr;
+    il2cpp::il2cpp_array_length = [](Il2CppArray* arr) -> uint32_t {
+        return *reinterpret_cast<const uint32_t*>(arr);
+    };
+    il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* arr) -> void* {
+        return reinterpret_cast<uint8_t*>(arr) + sizeof(uint32_t);
+    };
+    override_direct(wrapper, reinterpret_cast<Il2CppArray*>(&v_arr), reinterpret_cast<Il2CppArray*>(&t_arr));
+    il2cpp::il2cpp_array_length = prev_len;
+    il2cpp::il2cpp_array_data_ptr = prev_data;
+    expect(sp->positions.size() == 4 && sp->indices.size() == 6 &&
+               sp->uvs[0].x == 64.0f / 512.0f && sp->uvs[2].y == 96.0f / 256.0f,
+           "OverrideGeometry direct binding updates vertices, UVs and indices");
+}
+
 }  // namespace
 
 int main() {
@@ -806,6 +876,7 @@ int main() {
     light_properties();
     animator();
     resource_request();
+    sprite_override_geometry();
     canvas_layout();
     ui_assets();
     canvas_renderer();

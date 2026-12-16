@@ -87,6 +87,10 @@ public:
     Vector4 padding() const;
     void build_fallback_quad();
     void recompute_bounds();
+    // Replaces the sprite's canonical mesh geometry (positions, UVs, indices) from vertices in
+    // sprite-rect pixel space [0..rect.width] x [0..rect.height] and triangle indices, matching
+    // Unity's Sprite.OverrideGeometry. Invalid inputs leave the existing geometry unchanged.
+    bool override_geometry(const Vector2* verts, size_t vcount, const uint16_t* tris, size_t icount);
     // Builds a render-only 4-vertex, 2-triangle bounding quad for complex (> max_verts) unpacked or
     // rect-packed, non-polygon, unrotated, Z==0 planar, uniform-winding, affine-UV tight sprite meshes
     // whose UVs lie inside the effective sprite rectangle. Canonical positions/uvs/indices stay untouched.
