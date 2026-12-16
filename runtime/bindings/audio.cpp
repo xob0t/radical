@@ -35,6 +35,7 @@ Component* clone_audio_source(const Component* src_c) {
         dst->source.pitch = src->source.pitch;
         dst->source.pan = src->source.pan;
         dst->source.mute = src->source.mute;
+        dst->bypass_effects = src->bypass_effects;
         dst->source.loop = src->source.loop;
         dst->source.ignore_listener_pause = src->source.ignore_listener_pause;
         dst->source.priority = src->source.priority;
@@ -52,8 +53,24 @@ Component* clone_audio_source(const Component* src_c) {
     return dst;
 }
 
-const bool g_registered =
-    (player::register_component_maker("UnityEngine.AudioSource", make_audio_source, clone_audio_source), true);
+Component* clone_source_filter(const Component* c) {
+    const auto* src = static_cast<const audio::SourceFilter*>(c);
+    auto* dst = new audio::SourceFilter(src->class_id);
+    dst->enabled = src->enabled;
+    dst->cutoff = src->cutoff;
+    dst->resonance = src->resonance;
+    return dst;
+}
+
+const bool g_registered = [] {
+    player::register_component_maker("UnityEngine.AudioSource", make_audio_source, clone_audio_source);
+    auto added = [](Component* c) { audio::refresh_filters(c->game_object); };
+    player::register_component_maker("UnityEngine.AudioLowPassFilter",
+        []() -> Component* { return new audio::SourceFilter(ClassID::AudioLowPassFilter); }, clone_source_filter, added);
+    player::register_component_maker("UnityEngine.AudioHighPassFilter",
+        []() -> Component* { return new audio::SourceFilter(ClassID::AudioHighPassFilter); }, clone_source_filter, added);
+    return true;
+}();
 
 // Play events go to the log: the first 32, or all with RADICAL_AUDIO_LOG=1.
 void note_play(const char* what, AudioSourceComponent* s, const AudioClip* clip, double arg) {
@@ -74,6 +91,41 @@ void note_play(const char* what, AudioSourceComponent* s, const AudioClip* clip,
 }
 
 }  // namespace
+
+RADICAL_ICALL("UnityEngine.AudioSource::get_bypassEffects_Injected(System.IntPtr)", bool, source_get_bypass,
+              (intptr_t self)) {
+    auto* s = source_of(self);
+    return s && s->bypass_effects;
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_bypassEffects_Injected(System.IntPtr,System.Boolean)", void, source_set_bypass,
+              (intptr_t self, bool bypass)) {
+    auto* s = source_of(self);
+    if (!s || s->bypass_effects == bypass) return;
+    s->bypass_effects = bypass;
+    audio::refresh_filters(s->game_object);
+}
+
+RADICAL_ICALL("UnityEngine.AudioLowPassFilter::get_cutoffFrequency_Injected(System.IntPtr)", float, low_get_cutoff,
+              (intptr_t self)) {
+    auto* f = object_cast<audio::SourceFilter>(self);
+    return f ? f->cutoff : 0;
+}
+
+RADICAL_ICALL("UnityEngine.AudioLowPassFilter::set_cutoffFrequency_Injected(System.IntPtr,System.Single)", void,
+              low_set_cutoff, (intptr_t self, float hz)) {
+    if (auto* f = object_cast<audio::SourceFilter>(self)) f->set_cutoff(hz);
+}
+
+RADICAL_ICALL("UnityEngine.AudioHighPassFilter::get_cutoffFrequency_Injected(System.IntPtr)", float, high_get_cutoff,
+              (intptr_t self)) {
+    return low_get_cutoff(self);
+}
+
+RADICAL_ICALL("UnityEngine.AudioHighPassFilter::set_cutoffFrequency_Injected(System.IntPtr,System.Single)", void,
+              high_set_cutoff, (intptr_t self, float hz)) {
+    low_set_cutoff(self, hz);
+}
 
 // Play() and the obsolete Play(ulong delay): delay in samples at 44.1 kHz.
 RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper_Injected(System.IntPtr,System.UInt64)", void, audio_source_play_helper,
@@ -347,6 +399,35 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_generatorObject_Injected(System.IntP
 
 // Unity 2020 passes managed wrappers to instance calls and to the static pitch and playback helpers.
 // A direct object result is the managed wrapper itself (the injected generator getter returns a handle).
+RADICAL_ICALL("UnityEngine.AudioSource::get_bypassEffects()", bool, source_get_bypass_direct, (Il2CppObject* self)) {
+    return source_get_bypass(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioSource::set_bypassEffects(System.Boolean)", void, source_set_bypass_direct,
+              (Il2CppObject* self, bool bypass)) {
+    source_set_bypass(managed::cached_ptr(self), bypass);
+}
+
+RADICAL_ICALL("UnityEngine.AudioLowPassFilter::get_cutoffFrequency()", float, low_get_cutoff_direct,
+              (Il2CppObject* self)) {
+    return low_get_cutoff(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioLowPassFilter::set_cutoffFrequency(System.Single)", void, low_set_cutoff_direct,
+              (Il2CppObject* self, float hz)) {
+    low_set_cutoff(managed::cached_ptr(self), hz);
+}
+
+RADICAL_ICALL("UnityEngine.AudioHighPassFilter::get_cutoffFrequency()", float, high_get_cutoff_direct,
+              (Il2CppObject* self)) {
+    return high_get_cutoff(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioHighPassFilter::set_cutoffFrequency(System.Single)", void, high_set_cutoff_direct,
+              (Il2CppObject* self, float hz)) {
+    high_set_cutoff(managed::cached_ptr(self), hz);
+}
+
 RADICAL_ICALL("UnityEngine.AudioSource::get_clip()", Il2CppObject*, audio_source_get_clip_direct, (Il2CppObject* self)) {
     audio::MainCall timed;
     auto* s = source_of(managed::cached_ptr(self));

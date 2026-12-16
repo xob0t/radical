@@ -121,10 +121,11 @@ void make_scene(const std::filesystem::path& dir) {
     go.node(3, "ComponentPair", "data", 12);
     go.reference(4, "component");
     go.node(1, "unsigned int", "m_Layer", 4);
-    auto object = [](int first, int layer) {
+    auto object = [](int first, int layer, int extra = 0) {
         Bytes data;
-        put(data, 2);
+        put(data, extra ? 3 : 2);
         data += ref(first) + ref(first + 1);
+        if (extra) data += ref(extra);
         put(data, layer);
         return data;
     };
@@ -207,11 +208,17 @@ void make_scene(const std::filesystem::path& dir) {
     put(j, Vector3{1, 0, 0});
     for (float v : {-35.f, 0.2f, 2.f}) put(j, v);
     j += char(1);
-    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint},
+    Type force(75, "ConstantForce");
+    force.reference(1, "m_GameObject");
+    force.node(1, "UInt8", "m_Enabled", 1, 0x4000);
+    for (auto field : {"m_Force", "m_RelativeForce", "m_Torque", "m_RelativeTorque"}) force.vec(field);
+    Bytes f = ref(7) + Bytes(4, 0);
+    for (float v : {1.f, 2.f, 3.f, 4.f}) put(f, Vector3{v, -v, 2 * v});
+    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, sphere, joint, force},
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
-                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
+                {0, object(8, 0, 19)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
                 {0, object(14, 3)}, {1, ball_t}, {6, ball},
-                {0, object(17, 0)}, {1, joint_t}, {7, j}});
+                {0, object(17, 0)}, {1, joint_t}, {7, j}, {8, f}});
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -220,6 +227,7 @@ void exercise(CharacterController* c, BoxCollider* box) {
     auto height = test_icall<Get>("UnityEngine.CharacterController::get_height()");
     auto radius = test_icall<Get>("UnityEngine.CharacterController::get_radius()");
     auto center = test_icall<GetVec>("UnityEngine.CharacterController::get_center_Injected(UnityEngine.Vector3&)");
+    auto velocity = test_icall<GetVec>("UnityEngine.CharacterController::get_velocity_Injected(UnityEngine.Vector3&)");
     auto set_height = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CharacterController::set_height(System.Single)");
     auto set_radius = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CharacterController::set_radius(System.Single)");
     auto set_center = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
@@ -269,13 +277,34 @@ void exercise(CharacterController* c, BoxCollider* box) {
         return slide({0, -8, 0});
     };
     fixed_update(0.02f);
+    const float saved_dt = player::state.delta_time;
+    player::state.delta_time = 0.25f;
+    velocity(self, &v);
+    expect(v.x == 0 && v.y == 0 && v.z == 0, "controller starts at rest");
     expect(!grounded(self) && drop() == 4 && grounded(self) && flags(self) == 4, "Move lands and reports Below");
     expect_near(t->position().y, 0.05, 0.003, "world-space feet preserve skin clearance and offset center");
+    velocity(self, &v);
+    expect_near(v.y, (t->position().y - 4) / 0.25f, 0.001, "velocity uses actual travel after collision");
     expect(slide({1, -0.2f, 0}) == 4 && grounded(self), "move along floor stays grounded");
     expect_near(t->position().x, 1, 0.001, "world motion under scaled parent");
     fixed_update(0.02f);
+    velocity(self, &v);
+    expect_near(v.x, 4, 0.001, "velocity preserves the last Move in world units across a fixed tick");
+    expect_near(v.y, 0, 0.01, "the floor clips downward velocity");
     expect(grounded(self), "fixed tick preserves last Move");
+    player::state.delta_time = 0;
     expect(slide({0, 1, 0}) == 0 && !grounded(self), "jump clears last-move flags");
+    velocity(self, &v);
+    expect_near(v.y, 1, 0.001, "paused Move reports the actual displacement");
+    player::state.delta_time = saved_dt;
+    const float saved_step = player::state.fixed_step_delta_time;
+    player::state.in_fixed_update = true;
+    player::state.fixed_step_delta_time = 0.02f;
+    slide({0, 0.1f, 0});
+    velocity(self, &v);
+    expect_near(v.y, 5, 0.001, "Move in FixedUpdate uses the fixed step");
+    player::state.fixed_step_delta_time = saved_step;
+    player::state.in_fixed_update = false;
     set_height(self, 1.5f);
     v = {0, 0.5f, 0};
     set_center(self, &v);
@@ -451,7 +480,10 @@ void creation() {
     if (!c) return;
     c->shape.radius = 0.27f;
     c->collision_flags = 4;
+    c->velocity = {3, 4, 5};
     auto* clone = fast_object_cast<CharacterController>(player::instantiate(c));
+    expect(clone && clone->velocity.x == 0 && clone->velocity.y == 0 && clone->velocity.z == 0,
+           "a controller clone starts at rest");
     expect(clone && clone != c && clone->shape.radius == 0.27f && clone->collision_flags == 0,
            "Instantiate copies dimensions and starts without contacts");
 
@@ -510,6 +542,11 @@ int main() {
            rb->dynamics.drag == 0.2f && rb->dynamics.angular_drag == 0.3f && !rb->dynamics.use_gravity &&
            rb->dynamics.kinematic && rb->interpolation == 2 && rb->dynamics.constraints == 112 &&
            rb->dynamics.collision_mode == 3, "serialized Rigidbody and attached Transform");
+    auto* force = fast_object_cast<ConstantForce>(assets::load(assets::db().find(level, 19)));
+    expect(force && rb && force->game_object == rb->game_object && force->is_component() &&
+           fast_object_cast<Behaviour>(force) && !force->enabled && force->values.force.x == 1 &&
+           force->values.relative_force.y == -2 && force->values.torque.z == 6 && force->values.relative_torque.x == 4,
+           "serialized ConstantForce, enabled state and all four vectors");
     auto* cap = fast_object_cast<CapsuleCollider>(assets::load(assets::db().find(level, 12)));
     expect(cap && cap->game_object && cap->game_object->transform(), "serialized capsule attaches to its GameObject");
     if (!g_failures) capsule_properties(cap);

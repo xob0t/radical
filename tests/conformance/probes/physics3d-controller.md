@@ -1,1 +1,1 @@
-CharacterController scene queries before and immediately after Move, including the capsule surface, layer selection, collider identity, initial overlaps, disable and destruction. Requires RADICAL_PHYSICS3D.
+CharacterController scene queries before and immediately after Move, including the capsule surface, layer selection, collider identity, initial overlaps, disable and destruction. Check velocity after movement, a fixed step, reactivation, multiple moves and stopping. At zero time scale Unity returns the displacement itself. Requires RADICAL_PHYSICS3D.

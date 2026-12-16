@@ -74,6 +74,7 @@ public:
 
     ControllerShape shape;
     int32_t collision_flags = 0;  // the last Move, never copied to a clone
+    Vector3 velocity{};  // world displacement of the last Move per scaled second
 };
 
 struct Settings {
@@ -91,6 +92,9 @@ const Scene* query_scene();
 int32_t collider_instance_id(const Hit& hit);
 Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,
                                  Behaviour* other, Component* other_body);
+// ConstantForce participates in ScriptRunBehaviourFixedUpdate, before the later PhysX step.
+bool prepare_constant_forces();
+void apply_constant_forces();
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();

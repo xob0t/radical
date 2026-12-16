@@ -8,6 +8,17 @@
 
 namespace radical::physics3d {
 
+class ConstantForce final : public Behaviour {
+public:
+    ConstantForce() : Behaviour(ClassID::ConstantForce, DeferRegister{}) { register_object(); }
+    ~ConstantForce() override { begin_destroy(); }
+
+    struct Values {
+        Vector3 force{}, relative_force{}, torque{}, relative_torque{};
+    } values;
+    std::optional<uint32_t> fixed_activation;  // GameObject activation at the start of FixedUpdate
+};
+
 class Rigidbody final : public Component {
 public:
     Rigidbody() : Component(ClassID::Rigidbody, DeferRegister{}) { register_object(); }
@@ -59,5 +70,6 @@ private:
 }  // namespace radical::physics3d
 
 namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics3d::ConstantForce, ClassID::ConstantForce);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::Rigidbody, ClassID::Rigidbody);
 }

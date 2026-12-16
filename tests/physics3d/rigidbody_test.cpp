@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <string>
 
 #include "bindings/box_collider.h"
 #include "physics3d/character_joint.h"
@@ -144,6 +145,112 @@ void forces() {
     torque(self, &z, ForceMode::Impulse);
     fixed_update(dt);
     expect_near(rb->velocity.angular.z, 6, 1e-5, "body without shapes has unit inertia");
+    go->set_active_self(false);
+}
+
+void constant_forces() {
+    auto* go = player::create_game_object("Driven box");
+    component<BoxCollider>(go)->size = {1, 2, 3};
+    auto* rb = component<Rigidbody>(go);
+    rb->dynamics.mass = 2;
+    rb->dynamics.use_gravity = false;
+    rb->dynamics.angular_drag = 0;
+    auto* c = component<ConstantForce>(go);
+    auto* self = reinterpret_cast<Il2CppObject*>(&c);
+    auto enabled = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Behaviour::set_enabled(System.Boolean)");
+    using Set = void (*)(Il2CppObject*, const Vector3*);
+    using Get = void (*)(Il2CppObject*, Vector3*);
+    auto set = [&](std::string name, Vector3 v) {
+        const auto suffix = name + "_Injected(UnityEngine.Vector3&)";
+        auto write = test_icall<Set>(("UnityEngine.ConstantForce::set_" + suffix).c_str());
+        auto read = test_icall<Get>(("UnityEngine.ConstantForce::get_" + suffix).c_str());
+        if (!write || !read) return;
+        write(self, &v);
+        Vector3 result{};
+        read(self, &result);
+        expect(result.x == v.x && result.y == v.y && result.z == v.z, "ConstantForce vector round trip");
+    };
+    if (!enabled) return;
+    auto submit = [] { if (prepare_constant_forces()) apply_constant_forces(); };
+    auto step = [&] { submit(); fixed_update(dt); };
+
+    // ConstantForceProbe.cs in Unity 2020.3.49f1. Default-order scripts run between submit and simulation.
+    sync_transforms();
+    rb->set_sleeping(true);
+    submit();
+    set("force", {0, 4, 0});
+    expect(rb->sleeping, "setter and zero vectors leave the body asleep");
+    fixed_update(dt);
+    submit();
+    expect(!rb->sleeping && rb->velocity.linear.y == 0, "next pass wakes before integration");
+    go->transform()->set_rotation({0, .70710678f, 0, .70710678f});
+    set("relativeForce", {0, 0, 6});
+    set("torque", {0, 2, 0});
+    set("relativeTorque", {0, 0, 3});
+    sync_transforms();
+    sync_transforms();
+    fixed_update(dt);
+    expect_near(rb->velocity.linear.y, .04, 1e-5, "sync does not repeat constant force");
+    expect(rb->velocity.linear.x == 0 && rb->velocity.angular.y == 0, "late edits wait for next pass");
+    submit();
+    enabled(self, false);
+    fixed_update(dt);
+    expect_near(rb->velocity.linear.x, .06, 1e-5, "relative force follows new rotation");
+    expect_near(rb->velocity.linear.y, .08, 1e-5, "world force repeats and survives disable after submission");
+    expect_near(rb->velocity.angular.x, .072, 1e-5, "relative torque uses rotated box inertia");
+    expect_near(rb->velocity.angular.y, .024, 1e-5, "world torque uses principal inertia");
+    rb->set_sleeping(true);
+    step();
+    expect(rb->sleeping, "disabled component stops applying");
+    enabled(self, true);
+    submit();
+    rb->set_sleeping(true);
+    fixed_update(dt);
+    expect(rb->sleeping && rb->velocity.linear.y == 0, "Sleep clears this step's submission");
+    submit();
+    expect(!rb->sleeping, "constant force wakes again next step");
+    fixed_update(dt);
+
+    rb->set_sleeping(true);
+    prepare_constant_forces();
+    enabled(self, false);
+    enabled(self, true);
+    apply_constant_forces();
+    expect(rb->sleeping, "re-enable during early script waits until next pass");
+    prepare_constant_forces();
+    go->set_active_self(false);
+    go->set_active_self(true);
+    apply_constant_forces();
+    expect(rb->sleeping, "reactivation skips the current pass");
+    go->set_active_self(false);
+    step();
+    go->set_active_self(true);
+    c->persistent_asset = true;
+    step();
+    expect(rb->velocity.linear.y == 0, "inactive and prefab forces stay out of simulation");
+    c->persistent_asset = false;
+    rb->dynamics.kinematic = true;
+    step();
+    rb->dynamics.kinematic = false;
+    rb->add_force(ForceMode::Impulse, {0, 2, 0});
+    step();
+    expect_near(rb->velocity.linear.y, 1.04, 1e-5, "resumes once with script impulse and no kinematic backlog");
+    go->transform()->set_rotation({0, 0, 0, 1});
+    rb->set_sleeping(true);
+    c->values = {{1, 0, 0}, {-1, 0, 0}, {}, {}};
+    step();
+    expect(!rb->sleeping && rb->velocity.linear.x == 0, "opposing nonzero forces wake even when they cancel");
+    c->values = {{0, 4, 0}, {}, {}, {}};
+    prepare_constant_forces();
+    retire_object(c);
+    apply_constant_forces();
+    fixed_update(dt);
+    expect(rb->velocity.linear.y == 0, "removal before submission cancels the pass");
+    auto* child = player::create_game_object("No body");
+    child->transform()->set_parent(go->transform(), false);
+    component<ConstantForce>(child)->values.force = {0, 10, 0};
+    step();
+    expect(rb->velocity.linear.y == 0, "no force on ancestor body");
     go->set_active_self(false);
 }
 
@@ -423,12 +530,26 @@ void creation() {
     expect(clone && clone != rb && clone->dynamics.mass == 7 && clone->velocity.linear.x == 0,
            "Instantiate copies authored properties without simulation state");
 
-    static int character_class, joint_class;
-    auto* character = reinterpret_cast<Il2CppClass*>(&character_class);
-    auto* base_joint = reinterpret_cast<Il2CppClass*>(&joint_class);
+    static int force_class, character_class, joint_class;
+    auto* force_type = reinterpret_cast<Il2CppClass*>(&force_class);
     il2cpp::il2cpp_class_get_name = [](Il2CppClass* c) {
+        if (c == reinterpret_cast<Il2CppClass*>(&force_class)) return "ConstantForce";
         return c == reinterpret_cast<Il2CppClass*>(&character_class) ? "CharacterJoint" : "Rigidbody";
     };
+    auto* force = fast_object_cast<ConstantForce>(player::add_component(go, force_type));
+    expect(force && force->enabled && force->values.force.x == 0 && player::get_component(go, force_type) == force,
+           "AddComponent and GetComponent find the enabled ConstantForce");
+    expect(go->components.size() == 3, "existing Rigidbody satisfies ConstantForce requirement");
+    if (!force) return;
+    force->enabled = false;
+    force->values = {{1, 0, 0}, {0, 2, 0}, {0, 0, 3}, {4, 0, 0}};
+    auto* cloned_force = fast_object_cast<ConstantForce>(player::instantiate(force));
+    expect(cloned_force && cloned_force != force && !cloned_force->enabled && cloned_force->values.force.x == 1 &&
+           cloned_force->values.relative_force.y == 2 && cloned_force->values.torque.z == 3 &&
+           cloned_force->values.relative_torque.x == 4, "Instantiate copies enabled state and independent force vectors");
+
+    auto* character = reinterpret_cast<Il2CppClass*>(&character_class);
+    auto* base_joint = reinterpret_cast<Il2CppClass*>(&joint_class);
     il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* c, Il2CppClass* base, bool) {
         return base == managed::classes.component || (c == reinterpret_cast<Il2CppClass*>(&character_class) &&
                base == reinterpret_cast<Il2CppClass*>(&joint_class));
@@ -446,12 +567,19 @@ void creation() {
         player::get_component_in_children(copy->game_object, base_joint, true)) : nullptr;
     expect(nested && nested != j && nested->connected_body() == copy && nested->settings.swing1.limit == 45,
            "Instantiate remaps the connected body inside the cloned hierarchy");
+
+    auto* driven = player::create_game_object("Requires a body");
+    driven->transform()->set_parent(go->transform(), false);
+    player::add_component(driven, force_type);
+    auto* required = attached_rigidbody(driven->transform());
+    expect(required && required->game_object == driven, "ConstantForce adds its own body without attribute metadata");
 }
 
 }  // namespace
 
 int main() {
     forces();
+    constant_forces();
     simulate();
     capsule_contacts();
     sphere_contacts();

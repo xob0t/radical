@@ -53,6 +53,9 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
   - **Mesh mode** repeats submesh 0 of the renderer's mesh for each particle. It needs CPU data for positions and triangle or quad indices. Quads split into triangles. UV0 maps into the texture sheet frame and the particle supplies the colour. The [loader](../runtime/particles/load.cpp) reads `m_Mesh` only for renderers saved in Mesh mode.
   - **`BakeMesh`** uses the camera for the view and skips frustum culling. It writes billboards or meshes as one triangle list even when the renderer is disabled. `None` and Mesh mode without a usable mesh draw nothing and bake an empty mesh. Drawing and baking consider only the first particles that fit within 65,532 vertices per renderer (16,383 billboards), before sorting or culling. See the [particle tests](../tests/particles/particles_test.cpp).
 - **Audio.** Clean-room multi-subsound RIFF/FSB5 parser for PCM, Vorbis and IMA ADPCM (rebuilding Vorbis setup headers at run time with `libvorbis`, with no tables from FMOD or vgmstream), float mixer with `AudioSource` pitch/scheduling and Play On Awake (scene and prefab `AudioSource`s load with their settings), `dspTime`, per-bus routing and dynamics DSP (compressor, limiter, sidechain), Unity's `AudioMixer` (groups' volume, pitch and mute as buses, snapshots and their transitions, exposed parameters through `SetFloat`/`GetFloat`/`ClearFloat`, mixers playing into another's group; not its effects, [audio_mixer.h](../runtime/audio/audio_mixer.h)), and a 0 dBFS stereo-linked output peak limiter, async background loading/streaming and `preloadAudioData` priming, outputting through WASAPI on Windows, `sceAudioOut` on the Vita, and null/WAV on headless Linux.
+  `AudioLowPassFilter` and `AudioHighPassFilter` on an `AudioSource`'s GameObject process playback and one-shots
+  before bus routing unless the source sets `bypassEffects`. The 2D mixer uses the first key of a serialized
+  low-pass distance curve. Listener filters and runtime custom cutoff curves are unsupported.
   Radical's own mixer supports bus reverb and sends. Effects serialized in Unity `AudioMixer` assets do not yet drive that processing.
 - **Input.** Legacy `Input` manager with `InputManager` axes, Win32 + XInput on Windows, headless/scripted input on Linux (`input_headless.cpp`), and `sceCtrl` + `sceTouch` (with mouse simulation) on the Vita, plus deterministic input scripts for automated runs.
 - **First-use loads.** A port records what its routes load for the first time on a game frame (`RADICAL_FIRST_USE_TRACE`), merges the traces into a list with `tools/first_use.py`, and ships it with its data. Radical then reads those objects and texels ahead, loads the ones whose loads run no game code, makes the shader variants and opens the audio banks during the scene's own load ([first-use.md](first-use.md); the recording cycle is in [run-harness.md](run-harness.md#first-use-lists)).
@@ -69,12 +72,19 @@ positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and
 or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
 Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
 
-The brightest eligible directional light set to Hard uses a single 2048-square reversed-Z depth map.
+The brightest eligible directional light set to Hard or Soft uses a single 2048-square reversed-Z depth map.
+Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Opaque casters use the scene mesh geometry, including static batch ranges. The light and camera layer masks,
 rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
 light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
 at the receiver. Without a shadow map or camera depth copy, direct directional lighting stays unshadowed.
-Cascades, soft shadows, alpha-tested silhouettes and custom shadow vertex programs remain unsupported.
+
+`QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
+retains script changes across switches. Zero disables the map. The map fits receivers within the camera's
+shadow range and still includes off-camera casters that project onto them. Per-pixel shadows fade linearly
+over the last 10% of the radial distance, capped by the camera far plane. The fade and filter approximate
+Unity's built-in shadows. This path does not implement cascades, projection modes, quality-level shadow
+mode or resolution overrides, alpha-tested silhouettes or custom shadow vertex programs.
 
 Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
 draws with zero direct light. An incomplete pair falls back to forward passes. Cookies, spot lights, a public

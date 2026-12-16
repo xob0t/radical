@@ -1,7 +1,4 @@
-// Engine components a runtime may not model: an AudioLowPassFilter (enabled in the data) and an AudioHighPassFilter
-// (disabled in the data) beside an AudioSource. GetComponent<T>() finds each, enabled and isActiveAndEnabled read
-// the data's state, and a write is read back; the same on an Instantiate copy, which keeps each filter's enabled state.
-// A game's GetComponent<AudioLowPassFilter>() that comes back null throws on its next line.
+// Source filters and a component the runtime doesn't model (AudioEchoFilter).
 using UnityEngine;
 
 namespace RadicalConformance
@@ -21,6 +18,15 @@ namespace RadicalConformance
                 Conf.Add("enabled", Conf.B(b.enabled));
                 Conf.Add("activeAndEnabled", Conf.B(b.isActiveAndEnabled));
             }
+            Conf.End();
+        }
+
+        void Settings(string tag, GameObject go)
+        {
+            Conf.Begin(tag);
+            Conf.Add("low", Conf.F(go.GetComponent<AudioLowPassFilter>().cutoffFrequency));
+            Conf.Add("high", Conf.F(go.GetComponent<AudioHighPassFilter>().cutoffFrequency));
+            Conf.Add("bypass", Conf.B(go.GetComponent<AudioSource>().bypassEffects));
             Conf.End();
         }
 
@@ -44,6 +50,28 @@ namespace RadicalConformance
             if (copyHigh != null) copyHigh.enabled = true;
             Log("copy-lowpass-after", copyLow);
             Log("copy-highpass-after", copyHigh);
+            var echo = target.GetComponent<AudioEchoFilter>();
+            Log("echo", echo);
+            echo.enabled = true;
+            Log("echo-after", echo);
+            Log("copy-echo", copy.GetComponent<AudioEchoFilter>());
+            Settings("loaded", target);
+            low.cutoffFrequency = 1234.5f;
+            high.cutoffFrequency = 789;
+            target.GetComponent<AudioSource>().bypassEffects = false;
+            Settings("changed", target);
+            Settings("copy", copy);
+            var added = new GameObject("Added");
+            added.AddComponent<AudioSource>();
+            var a = added.AddComponent<AudioLowPassFilter>();
+            var b = added.AddComponent<AudioHighPassFilter>();
+            Settings("defaults", added);
+            a.cutoffFrequency = b.cutoffFrequency = -1;
+            Settings("below", added);
+            a.cutoffFrequency = b.cutoffFrequency = 30000;
+            Settings("above", added);
+            DestroyImmediate(a);
+            Log("removed", added.GetComponent<AudioLowPassFilter>());
             Finish();
         }
     }

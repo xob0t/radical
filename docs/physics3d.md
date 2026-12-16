@@ -3,7 +3,7 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders, SphereColliders, CapsuleColliders, MeshColliders, Rigidbodies and CharacterJoints to PhysX. The scene library and its
+BoxColliders, SphereColliders, CapsuleColliders, MeshColliders, Rigidbodies, ConstantForces and CharacterJoints to PhysX. The scene library and its
 test can also be built independently.
 
 ## Build and test
@@ -51,7 +51,9 @@ on methods named `_Injected`. The components support scene and prefab loading,
 
 - `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
   back through the Transform in world space. The caller supplies gravity in the displacement.
-  `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
+  `collisionFlags` and `isGrounded` describe the last move. The controller's `velocity` is the
+  actual world displacement after collision divided by the scaled step. At zero delta time
+  Unity reports the displacement itself. Parent motion is excluded. The centre uses the full Transform,
   height scales along Y, and radius scales by the larger absolute X or Z scale.
 - A static, nonconvex `MeshCollider` cooks the triangle submeshes of its shared mesh, including
   base vertex offsets. The full transform preserves mirrored faces and parent scale. The actor is
@@ -141,6 +143,17 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   at the next fixed step, even across intervening syncs and mass changes.
 - `IsSleeping` reflects automatic sleep after simulation and immediate `Sleep` and `WakeUp`
   requests. Sleep clears velocity and pending forces. A nonzero force or torque wakes the body.
+- `ConstantForce` (class 75) submits forces once per `ScriptRunBehaviourFixedUpdate`, after
+  negative-order scripts and before default-order scripts. It uses the dynamic Rigidbody on the
+  same GameObject. `AddComponent` supplies a missing body even when the managed build cannot
+  read `RequireComponent`. World and relative force and torque use `ForceMode.Force`. Relative vectors
+  rotate with the body at submission, independent of scale. The setters just store vectors.
+  Disabling the component stops future submissions. `Sleep` can still clear the current one.
+  An early script that enables a component must wait until the next pass for its first submission.
+  The [probe](../tests/conformance/unity/Assets/Conformance/Probes/ConstantForceProbe.cs)
+  measures wake timing and velocity on a rotated box. Unity 2020.3.49f1 and 6000.3.23f1
+  give the same results. The native test exercises the Unity 2020 bindings. Unity 6's native
+  receiver signatures remain an expected difference in the conformance suite.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, other joints,
   and manual inertia tensors are outside this implementation. The player
   also lacks shear for primitive colliders, `SimpleMove` and the `autoSyncTransforms` switch.

@@ -9,7 +9,8 @@ namespace RadicalConformance
         {
             QualitySettings.SetQualityLevel(index, expensive);
             Conf.Line("level " + QualitySettings.GetQualityLevel()
-                      + " lights " + QualitySettings.pixelLightCount + " sync " + QualitySettings.vSyncCount);
+                      + " lights " + QualitySettings.pixelLightCount + " sync " + QualitySettings.vSyncCount
+                      + " distance " + Conf.F(QualitySettings.shadowDistance));
         }
 
         protected override void Step()
@@ -21,10 +22,15 @@ namespace RadicalConformance
             Select(last, false);
             QualitySettings.pixelLightCount = 17;
             QualitySettings.vSyncCount = 2;
+            QualitySettings.shadowDistance = 42.5f;
             Select(last, false);
             Select(-1, true);
             Select(last + 1, true);
             Select(start, true);
+            QualitySettings.shadowDistance = 0;
+            Conf.Line("zero " + Conf.F(QualitySettings.shadowDistance));
+            QualitySettings.shadowDistance = -2;
+            Conf.Line("negative " + Conf.F(QualitySettings.shadowDistance));
             Finish();
         }
     }

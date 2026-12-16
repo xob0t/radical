@@ -1,5 +1,6 @@
-// One orthographic hard shadow map for perspective legacy deferred cameras.
+// One orthographic directional shadow map for perspective legacy deferred cameras.
 #ifndef __vita__
+#include "assets/settings.h"
 #include "render/renderer_internal.h"
 #include "render/lighting.h"
 #include "render/camera.h"
@@ -55,9 +56,16 @@ struct Caster {
 // Fit XY only to receivers. Distant casters cannot dilute the resolution of the visible scene.
 struct Bounds {
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    void include(Vector3 c, Vector3 e) {
-        lo = {std::min(lo.x, c.x - e.x), std::min(lo.y, c.y - e.y), std::min(lo.z, c.z - e.z)};
-        hi = {std::max(hi.x, c.x + e.x), std::max(hi.y, c.y + e.y), std::max(hi.z, c.z + e.z)};
+    void include(Vector3 c, Vector3 e, Vector3 eye, float distance) {
+        // Conservatively clip each receiver to the box around the camera's shadow sphere.
+        // Keep upstream casters outside that box if they project into it.
+        Vector3 a{std::max(c.x - e.x, eye.x - distance), std::max(c.y - e.y, eye.y - distance),
+                  std::max(c.z - e.z, eye.z - distance)};
+        Vector3 b{std::min(c.x + e.x, eye.x + distance), std::min(c.y + e.y, eye.y + distance),
+                  std::min(c.z + e.z, eye.z + distance)};
+        if (a.x > b.x || a.y > b.y || a.z > b.z) return;
+        lo = {std::min(lo.x, a.x), std::min(lo.y, a.y), std::min(lo.z, a.z)};
+        hi = {std::max(hi.x, b.x), std::max(hi.y, b.y), std::max(hi.z, b.z)};
     }
     bool overlaps(const Caster& caster) const {
         const Vector3 c = caster.center, e = caster.extents;
@@ -82,12 +90,16 @@ struct RestoreTarget {
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     g_legacy_shadow = {};
     if (cam->rendering_path != Camera::DeferredLighting || cam->orthographic) return;
+    const float distance = std::min(assets::settings().shadow_distance, cam->far_clip);
+    if (!(distance > 0)) return;
     gfx::Device* dev = device();
     if (!dev || !(g_target_rt ? g_target_rt->depth.get() : dev->backbuffer_depth())) return;
     Matrix4 view;
     const Light* light = prepass_shadow_light(cam->culling_mask, view);
     if (!light) return;
 
+    const Transform* camera = cam->game_object ? cam->game_object->transform() : nullptr;
+    const Vector3 eye = view.point(camera ? camera->position() : Vector3{});
     Bounds receivers;
     std::vector<Caster> casters;
     std::vector<ShadowMesh> meshes;
@@ -96,7 +108,7 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
         Vector3 c, e;
         transform_aabb(view, m.center, m.extents, c, e);
         const Renderer* r = m.renderer;
-        if (m.visible && r->receive_shadows && r->shadow_casting_mode != 3) receivers.include(c, e);
+        if (m.visible && r->receive_shadows && r->shadow_casting_mode != 3) receivers.include(c, e, eye, distance);
         if (r->shadow_casting_mode) casters.push_back({r, nullptr, c, e});
     }
     for (const Item& item : items) {
@@ -105,7 +117,7 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
             !(light->culling_mask & cam->culling_mask & (1u << (q.layer & 31)))) continue;
         Vector3 c, e;
         transform_aabb(view * q.matrix, q.mesh->center, q.mesh->extents, c, e);
-        if (q.receive_shadows && q.cast_shadows != 3) receivers.include(c, e);
+        if (q.receive_shadows && q.cast_shadows != 3) receivers.include(c, e, eye, distance);
         if (q.cast_shadows) casters.push_back({nullptr, &q, c, e});
     }
     if (receivers.lo.x > receivers.hi.x) return;
@@ -126,7 +138,8 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     const Matrix4 projection = Matrix4::ortho(cx - half, cx + half, cy - half, cy + half, near_z, far_z);
     g_legacy_shadow.world_to_clip = gpu_projection(projection, true) * Matrix4::scale(1, 1, -1) * view;
     g_legacy_shadow.bias = {std::max(light->shadow_bias, 0.0f) * texel / (far_z - near_z),
-                            std::max(light->shadow_normal_bias, 0.0f) * texel, kSize, 0};
+                            std::max(light->shadow_normal_bias, 0.0f) * texel, kSize, light->shadows == 2 ? 1.0f : 0.0f};
+    g_legacy_shadow.distance = distance;
     g_legacy_shadow.light = light;
     g_legacy_shadow.map = resources.map.get();
 

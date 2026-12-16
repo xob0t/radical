@@ -7,4 +7,14 @@ copy-lowpass found=1 type=UnityEngine.AudioLowPassFilter enabled=1 activeAndEnab
 copy-highpass found=1 type=UnityEngine.AudioHighPassFilter enabled=0 activeAndEnabled=0
 copy-lowpass-after found=1 type=UnityEngine.AudioLowPassFilter enabled=0 activeAndEnabled=0
 copy-highpass-after found=1 type=UnityEngine.AudioHighPassFilter enabled=1 activeAndEnabled=1
+echo found=1 type=UnityEngine.AudioEchoFilter enabled=0 activeAndEnabled=0
+echo-after found=1 type=UnityEngine.AudioEchoFilter enabled=1 activeAndEnabled=1
+copy-echo found=1 type=UnityEngine.AudioEchoFilter enabled=0 activeAndEnabled=0
+loaded low=f:45ABE000 high=f:43E40000 bypass=1
+changed low=f:449A5000 high=f:44454000 bypass=0
+copy low=f:45ABE000 high=f:43E40000 bypass=1
+defaults low=f:459C7DD2 high=f:459C4000 bypass=0
+below low=f:41200000 high=f:BF800000 bypass=0
+above low=f:46ABE000 high=f:46EA6000 bypass=0
+removed found=0
 END

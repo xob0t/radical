@@ -111,6 +111,7 @@ ClassCache<BoxCollider> boxes(ClassID::BoxCollider);
 ClassCache<SphereCollider> spheres(ClassID::SphereCollider);
 ClassCache<CapsuleCollider> capsules(ClassID::CapsuleCollider);
 ClassCache<CharacterController> controllers(ClassID::CharacterController);
+ClassCache<ConstantForce> constant_forces(ClassID::ConstantForce);
 
 Transform* active_transform(const Behaviour* c) {
     auto* go = c->game_object;
@@ -622,6 +623,39 @@ void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const V
     if (scene && scene->accumulate(id, forces, mode, force, torque, position)) set_sleeping(false);
 }
 
+bool prepare_constant_forces() {
+    // Components enabled by an early FixedUpdate join on the next pass. Keep no pointers
+    // across script calls, which can also destroy or replace either component.
+    bool pending = false;
+    for (auto* c : constant_forces.view()) {
+        if (active_transform(c)) {
+            c->fixed_activation = c->game_object->activation_seq;
+            pending = true;
+        } else {
+            c->fixed_activation.reset();
+        }
+    }
+    return pending;
+}
+
+void apply_constant_forces() {
+    for (auto* c : constant_forces.view()) {
+        auto* t = active_transform(c);
+        if (!t || c->fixed_activation != c->game_object->activation_seq) continue;
+        c->fixed_activation.reset();
+        auto* rb = attached_rigidbody(t);
+        if (!rb || rb->game_object != c->game_object) continue;
+        // Separate submissions also wake the body when opposing forces cancel.
+        const auto& v = c->values;
+        if (!same(v.force, {}) || !same(v.torque, {}))
+            rb->add_force(ForceMode::Force, v.force, v.torque);
+        if (!same(v.relative_force, {}) || !same(v.relative_torque, {})) {
+            const auto q = t->rotation();
+            rb->add_force(ForceMode::Force, rotate(q, v.relative_force), rotate(q, v.relative_torque));
+        }
+    }
+}
+
 int32_t collider_instance_id(const Hit& hit) {
     auto it = world.colliders.find(hit.collider);
     return it == world.colliders.end() ? 0 : it->second;
@@ -660,11 +694,14 @@ int32_t move(CharacterController* c, Vector3 displacement) {
     const auto old = entry.capsule.position;
     const auto pos = t->position();
     const auto p = result->position;
+    const Vector3 delta{p.x - old.x, p.y - old.y, p.z - old.z};
+    // Unity returns the displacement itself when scaled time is paused.
+    c->velocity = dt > 0 ? Vector3{delta.x / dt, delta.y / dt, delta.z / dt} : delta;
     if (!same(old, p)) {
         // Move updates the Transform immediately, but even SyncTransforms
         // leaves queries at the previous pose until the next simulation step.
         world.scene->move_kinematic(entry.query_body, {p});
-        t->set_position({pos.x + (p.x - old.x), pos.y + (p.y - old.y), pos.z + (p.z - old.z)});
+        t->set_position({pos.x + delta.x, pos.y + delta.y, pos.z + delta.z});
         // Use the actual post-write transform for change detection (parent-space rounding).
         entry.capsule.position = t->transform_point(c->shape.center);
     }

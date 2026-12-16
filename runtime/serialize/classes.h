@@ -173,6 +173,13 @@ struct Texture2D {
     static const FieldTable kFields;
 };
 
+// A Cubemap has the Texture2D header and pixel storage. Its trailing m_SourceTextures
+// are import references, not the faces sampled by a player.
+struct Cubemap : Texture2D {
+    static constexpr int32_t kClassId = 89;
+    static const FieldTable kFields;
+};
+
 struct Shader {
     static constexpr int32_t kClassId = 48;
     std::string name;  // m_ParsedForm.m_Name: the shader's own name, e.g. "Unlit/CRTShader"
@@ -255,6 +262,7 @@ struct QualitySettings {
         std::string name;
         int32_t vsync_count = 1;
         int32_t pixel_light_count = 4;
+        float shadow_distance = 150.0f;
         static const FieldTable kFields;
     };
     std::vector<Level> levels;

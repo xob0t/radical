@@ -11,6 +11,24 @@ namespace {
 
 Rigidbody* body(Il2CppObject* self) { return object_cast<Rigidbody>(managed::cached_ptr(self)); }
 
+ConstantForce* constant_force(Il2CppObject* self) { return object_cast<ConstantForce>(managed::cached_ptr(self)); }
+
+#define FORCE_VECTOR(name, field)                                                                                    \
+    RADICAL_ICALL("UnityEngine.ConstantForce::get_" #name "_Injected(UnityEngine.Vector3&)", void, cf_get_##name,    \
+                  (Il2CppObject* self, Vector3* out)) {                                                              \
+        auto* c = constant_force(self);                                                                              \
+        if (out) *out = c ? c->values.field : Vector3{};                                                             \
+    }                                                                                                                \
+    RADICAL_ICALL("UnityEngine.ConstantForce::set_" #name "_Injected(UnityEngine.Vector3&)", void, cf_set_##name,    \
+                  (Il2CppObject* self, const Vector3* v)) {                                                          \
+        if (auto* c = constant_force(self); c && v) c->values.field = *v;                                            \
+    }
+FORCE_VECTOR(force, force)
+FORCE_VECTOR(relativeForce, relative_force)
+FORCE_VECTOR(torque, torque)
+FORCE_VECTOR(relativeTorque, relative_torque)
+#undef FORCE_VECTOR
+
 RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, collider_body, (Il2CppObject* self)) {
     auto* c = object_cast<Component>(managed::cached_ptr(self));
     auto* rb = c && c->game_object ? attached_rigidbody(c->game_object->transform()) : nullptr;

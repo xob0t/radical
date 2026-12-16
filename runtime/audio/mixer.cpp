@@ -284,6 +284,68 @@ void Mixer::set_fail_worker_starts_for_tests(bool fail_streamer, bool fail_loade
     g_fail_loader_start_for_tests.store(fail_loader, std::memory_order_release);
 }
 
+namespace {
+// Two-pole state variable filter with trapezoidal integration. Changing cutoff keeps the two
+// integrators per channel, so frequent writes need no history reconstruction or restart.
+struct FilterStage {
+    float g = 0, damping = 0, scale = 0;
+    float band[2]{}, low[2]{};
+
+    void tune(float tangent, float q) {
+        g = tangent;
+        damping = 1.0f / q;
+        scale = 1.0f / (1.0f + g * (g + damping));
+    }
+
+    float tick(float x, int ch, bool highpass) {
+        const float high = (x - (damping + g) * band[ch] - low[ch]) * scale;
+        const float b = band[ch] + g * high;
+        const float l = low[ch] + g * b;
+        band[ch] = b + g * high;
+        low[ch] = l + g * b;
+        return highpass ? high : l;
+    }
+};
+
+// Unity 2020 AudioRenderer tone sweeps: a fourth-order Butterworth low-pass (resonance
+// multiplies both pole pairs' Q) and a second-order high-pass. Work at the output rate.
+struct VoiceFilters {
+    SourceFilters params;
+    FilterStage low1, low2, high;
+
+    void configure(const SourceFilters& p, int rate) {
+        auto tangent = [rate](float hz) {
+            return std::tan(3.14159265f * std::min(hz / float(rate), 0.499f));
+        };
+        if (p.low_hz != params.low_hz || p.low_q != params.low_q) {
+            if (p.low_hz > 0) {
+                const float g = tangent(p.low_hz);
+                low1.tune(g, 0.5411961f * p.low_q);
+                low2.tune(g, 1.3065630f * p.low_q);
+            } else {
+                low1 = low2 = {};
+            }
+        }
+        if (p.high_hz != params.high_hz || p.high_q != params.high_q) {
+            if (p.high_hz > 0) high.tune(tangent(p.high_hz), p.high_q);
+            else high = {};
+        }
+        params = p;
+    }
+
+    void process(float& l, float& r) {
+        if (params.low_hz) {
+            l = low2.tick(low1.tick(l, 0, false), 0, false);
+            r = low2.tick(low1.tick(r, 1, false), 1, false);
+        }
+        if (params.high_hz) {
+            l = high.tick(l, 0, true);
+            r = high.tick(r, 1, true);
+        }
+    }
+};
+}  // namespace
+
 struct Mixer::Voice {
     std::shared_ptr<SourceShared> src;
     uint32_t serial = 0;
@@ -298,6 +360,7 @@ struct Mixer::Voice {
     int64_t end_at = INT64_MAX;
     bool started = false, paused = false, ignore_listener_pause = false, done = false;
     float volume = 1, scale = 1, pitch = 1, pan = 0;
+    VoiceFilters filters;
     bool mute = false;
     int priority = 128;
     int bus_id = 0;
@@ -539,6 +602,7 @@ struct Mixer::Command {
     uint32_t seek = 0;  // SetStream: the source's seek
     double at = -1;     // DSP frame (fractional for scheduled starts)
     float volume = 1, pitch = 1, pan = 0;
+    SourceFilters filters;
     bool mute = false, stop_one_shots = true, ignore_listener_pause = false, paused = false;
     int priority = 128;
     int bus_id = 0, parent_bus_id = 0;
@@ -1099,6 +1163,7 @@ void Mixer::play(Source& s, When when, double value) {
     v->bus_id = s.bus_id;
     v->bus_input_scale = s.bus_input_scale;
     v->reset_stream(stream, start);
+    v->filters.configure(s.filters, config_.rate);
     Command c(Command::Play);
     c.src = s.shared;
     c.serial = s.serial;
@@ -1134,6 +1199,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     v->record = record_play(clip, 0, v->due, true, false, config_.frame_driven && decode_flag);
     if (!config_.frame_driven && decode_flag) queue_decode(clip);
     v->reset_stream(stream, 0);
+    v->filters.configure(s.filters, config_.rate);
     Command c(Command::OneShot);
     c.src = s.shared;
     c.serial = s.oneshot_serial;
@@ -1198,6 +1264,7 @@ void Mixer::update_params(Source& s) {
     Command c(Command::Params);
     c.src = s.shared;
     c.volume = s.volume;
+    c.filters = s.filters;
     c.pitch = s.pitch;
     c.pan = s.pan;
     c.mute = s.mute;
@@ -1554,6 +1621,7 @@ void Mixer::apply(Command& c) {
                 Voice* v = voices_[i];
                 if (v->src == c.src) {
                     v->volume = c.volume;
+                    v->filters.configure(c.filters, config_.rate);
                     v->pitch = c.pitch;
                     v->pan = c.pan;
                     v->mute = c.mute;
@@ -2496,8 +2564,9 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
             v.next_wrapped = false;
         }
         const float f = float(v.frac) * (1.0f / 4294967296.0f);
-        const float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
-        const float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
+        float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
+        float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
+        v.filters.process(l, r);
         float gl = tl, gr = tr;
         if (ramp && i - s < kRampFrames) {
             const float t = float(i - s + 1) / float(kRampFrames);

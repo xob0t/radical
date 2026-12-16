@@ -275,6 +275,17 @@ RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(System.IntPtr,Unit
     return motion ? move(object_cast<CharacterController>(self), *motion) : 0;
 }
 
+RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
+              cc_get_velocity_native, (intptr_t self, Vector3* ret)) {
+    auto* c = object_cast<CharacterController>(self);
+    if (ret) *ret = c ? c->velocity : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(UnityEngine.Vector3&)", void, cc_get_velocity,
+              (Il2CppObject* self, Vector3* ret)) {
+    cc_get_velocity_native(managed::cached_ptr(self), ret);
+}
+
 RADICAL_ICALL("UnityEngine.CharacterController::set_radius_Injected(System.IntPtr,System.Single)", void,
               cc_set_radius_native, (intptr_t self, float value)) {
     if (auto* c = object_cast<CharacterController>(self)) c->shape.radius = value;

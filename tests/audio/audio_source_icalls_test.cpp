@@ -11,6 +11,7 @@
 #include "audio/audio.h"
 #include "audio/clip.h"
 #include "audio/mixer.h"
+#include "player/player.h"
 #include "scripting/icalls.h"
 
 using namespace radical;
@@ -29,11 +30,107 @@ F icall(const char* name) {
     return reinterpret_cast<F>(icalls::registered_for_test(name));
 }
 
+void test_source_filters(audio::Mixer& mixer) {
+    using Obj = Il2CppObject*;
+    using Set = void (*)(Obj, float);
+    using Get = float (*)(Obj);
+    auto set_low = icall<Set>("UnityEngine.AudioLowPassFilter::set_cutoffFrequency(System.Single)");
+    auto set_high = icall<Set>("UnityEngine.AudioHighPassFilter::set_cutoffFrequency(System.Single)");
+    auto low = icall<Get>("UnityEngine.AudioLowPassFilter::get_cutoffFrequency()");
+    auto high = icall<Get>("UnityEngine.AudioHighPassFilter::get_cutoffFrequency()");
+    auto bypass = icall<void (*)(Obj, bool)>("UnityEngine.AudioSource::set_bypassEffects(System.Boolean)");
+    auto bypassed = icall<bool (*)(Obj)>("UnityEngine.AudioSource::get_bypassEffects()");
+    if (!set_low || !set_high || !low || !high || !bypass || !bypassed) {
+        expect(false, "Unity 2020 source filter icalls registered");
+        return;
+    }
+    GameObject go;
+    audio::AudioSourceComponent source;
+    audio::SourceFilter lp(ClassID::AudioLowPassFilter);
+    auto* hp = new audio::SourceFilter(ClassID::AudioHighPassFilter);
+    go.add_component(&source);
+    go.add_component(&lp);
+    go.add_component(hp);
+    hp->enabled = false;
+    // Before managed::init, the wrapper's m_CachedPtr is at offset zero.
+    intptr_t l = intptr_t(&lp), h = intptr_t(hp), s = intptr_t(&source);
+    Obj a = reinterpret_cast<Obj>(&l), b = reinterpret_cast<Obj>(&h), src = reinterpret_cast<Obj>(&s);
+    set_low(a, -1);
+    set_high(b, -1);
+    expect(low(a) == 10 && high(b) == -1 && !bypassed(src), "only low-pass clamps the reported cutoff");
+
+    // Unity 2020.3 AudioRenderer, separate listener, 1 kHz sine at 48 kHz. Compare steady-state RMS
+    // relative to bypass. Keep the right channel silent to catch shared channel history.
+    const int rate = mixer.rate();
+    std::vector<int16_t> pcm(size_t(rate) * 2);
+    for (int i = 0; i < rate; ++i) pcm[2 * i] = int16_t(4096 * std::sin(6283.185307179586 * i / rate));
+    auto clip = audio::ClipAudio::from_pcm16("sine", pcm, 2, rate);
+    mixer.set_clip(source.source, clip);
+    mixer.set_loop(source.source, true);
+    mixer.set_bus(2, 0, 0.5f, 1.0f);
+    mixer.set_source_bus(source.source, 2);
+    set_low(a, 500);
+    audio::route_source(&source);
+    mixer.play(source.source);
+    const int frames = mixer.config().block;
+    std::vector<float> output(size_t(frames) * 2);
+    auto gain = [&] {
+        mixer.render(output.data(), frames);
+        mixer.render(output.data(), frames);
+        double sum = 0;
+        for (int i = 0; i < frames; ++i) {
+            if (output[2 * i + 1] != 0) return -1.0;
+            sum += output[2 * i] * output[2 * i];
+        }
+        return std::sqrt(2 * sum / frames) * 16;  // 1/8 amplitude, 1/2 bus gain
+    };
+    expect(std::abs(gain() - 0.0621) < 0.003, "500 Hz low-pass on a routed stereo source");
+    set_low(a, 1000);
+    expect(std::abs(gain() - 0.7071) < 0.01, "live low-pass cutoff at the tone frequency");
+    set_high(b, 2000);
+    player::set_behaviour_enabled(hp, true);
+    expect(std::abs(gain() - 0.1942) < 0.005, "both filters in series");
+    player::set_behaviour_enabled(&lp, false);
+    expect(std::abs(gain() - 0.2747) < 0.005, "2 kHz high-pass after disabling low-pass");
+    bypass(src, true);
+    expect(bypassed(src) && std::abs(gain() - 1) < 0.01, "source bypass keeps the bus gain");
+    set_high(b, 500);
+    mixer.stop(source.source);
+    mixer.play_one_shot(source.source, clip, 1);
+    expect(std::abs(gain() - 1) < 0.01, "one-shot inherits bypass");
+    bypass(src, false);
+    expect(std::abs(gain() - 1.1094) < 0.015, "live one-shot picks up the cutoff written during bypass");
+    retire_object(hp);
+    flush_graveyard();
+    expect(std::abs(gain() - 1) < 0.01, "removing the last enabled filter restores dry output");
+    mixer.stop(source.source);
+
+    // Two AudioSources share the same filter, but bypassing it affects only one. Their
+    // synchronized sine waves would cancel if both went through the same processing.
+    audio::AudioSourceComponent other;
+    go.add_component(&other);
+    other.bypass_effects = true;
+    mixer.set_source_bus(other.source, 2);
+    for (auto& x : pcm) x = -x;
+    auto inverse = audio::ClipAudio::from_pcm16("inverse", pcm, 2, rate);
+    set_low(a, 100);
+    player::set_behaviour_enabled(&lp, true);
+    audio::route_source(&other);
+    mixer.play(source.source);
+    mixer.play_one_shot(other.source, inverse, 1);
+    expect(std::abs(gain() - 1) < 0.01, "another source on the same object can bypass independently");
+    bypass(src, true);
+    expect(gain() == 0, "both bypassed sources mix dry on the same bus");
+    mixer.stop(source.source);
+    mixer.stop(other.source);
+}
+
 }  // namespace
 
 int main() {
     radical::test::set_env("RADICAL_AUDIO", "null");
     radical::test::set_env("RADICAL_AUDIO_CLOCK", "frames");
+    radical::test::set_env("RADICAL_AUDIO_RATE", "48000");
     using SetI = void (*)(intptr_t, int32_t);
     using GetI = int32_t (*)(intptr_t);
     using SetF = void (*)(intptr_t, float);
@@ -75,6 +172,7 @@ int main() {
         expect(false, "the null mixer starts");
         return 1;
     }
+    test_source_filters(*m);
     auto* s = new audio::AudioSourceComponent();
     const auto self = reinterpret_cast<intptr_t>(s);
     // A second of a 1 kHz-rate mono clip, attached as AudioSource.clip would leave it once resolved.

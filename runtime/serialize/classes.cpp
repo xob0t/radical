@@ -189,6 +189,7 @@ const Field kTexture2DFields[] = {
     RF_STRUCT(Texture2D, "m_StreamData", stream_data, StreamRef),
 };
 TABLE(Texture2D, "Texture2D", kTexture2DFields);
+TABLE(Cubemap, "Cubemap", kTexture2DFields);
 
 const Field kShaderFields[] = {
     RF(Shader, "m_ParsedForm.m_Name|m_Name", String, name),
@@ -287,6 +288,7 @@ const Field kQualityLevelFields[] = {
     RF(QualitySettings::Level, "name", String, name),
     RF(QualitySettings::Level, "vSyncCount", I32, vsync_count),
     RF_OPT(QualitySettings::Level, "pixelLightCount", I32, pixel_light_count),
+    RF_OPT(QualitySettings::Level, "shadowDistance", F32, shadow_distance),
 };
 TABLE(QualitySettings::Level, "QualitySetting", kQualityLevelFields);
 namespace {
@@ -358,6 +360,7 @@ const char* bound_class_name(int32_t class_id) {
     case MonoScript::kClassId: return "MonoScript";
     case TextAsset::kClassId: return "TextAsset";
     case Texture2D::kClassId: return "Texture2D";
+    case Cubemap::kClassId: return "Cubemap";
     case Shader::kClassId: return "Shader";
     case Material::kClassId: return "Material";
     case Mesh::kClassId: return "Mesh";

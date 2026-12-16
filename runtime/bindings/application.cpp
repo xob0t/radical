@@ -171,13 +171,22 @@ RADICAL_ICALL("UnityEngine.QualitySettings::GetQualityLevel()", int32_t, quality
 
 RADICAL_ICALL("UnityEngine.QualitySettings::SetQualityLevel(System.Int32,System.Boolean)", void, quality_set_level,
               (int32_t index, bool /*apply_expensive_changes*/)) {
-    // Both represented settings apply even when expensive changes are disabled.
+    // These settings apply even when expensive changes are disabled.
     if (!assets::select_quality(index, state.vsync_count, render::pixel_light_count())) return;
     const auto& s = assets::settings();
     state.vsync_count = s.vsync_count;
     render::set_pixel_light_count(s.pixel_light_count);
     RLOG("app", "QualitySettings level %d '%s', vSyncCount %d, pixelLightCount %d", s.quality_level,
          s.quality_name.c_str(), state.vsync_count, render::pixel_light_count());
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowDistance()", float, quality_get_shadow_distance, ()) {
+    return assets::settings().shadow_distance;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowDistance(System.Single)", void, quality_set_shadow_distance,
+              (float value)) {
+    assets::set_shadow_distance(value);
 }
 
 RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {
