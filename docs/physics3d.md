@@ -220,12 +220,15 @@ collision and preprocessing. An explicit null body attaches to the world. A miss
 or retired body suspends the constraint.
 
 Each joint uses a PhysX D6 constraint with locked translation. The owner's local twist axis and
-swing axis define X and Y. The connected frame preserves their relative orientation at first
-sync. Positive owner spin reaches the low twist limit, as measured by the
+swing axis define X and Y. The joint captures the relative rotation and automatic anchor
+when connected, or once scene loading or cloning has wired the bodies. Posing a
+[chain](../tests/conformance/probes/physics3d-joint-chain.md) before its first physics step
+or reassigning the same body preserves that frame. Positive owner spin reaches the low
+twist limit, as measured by the
 [Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
-Transform. Automatic anchors align at connection time. Replacing either actor after a mass,
-collider or kinematic edit preserves the reference pose. Removing an actor releases its
-constraints before the actor itself. Removing a joint releases it on the next sync.
+Transform. Replacing either actor after a mass, collider or kinematic edit preserves the
+reference pose. Removing an actor releases its constraints before the actor itself. Removing
+a joint releases it on the next sync.
 
 Serialized projection tolerances and inverse mass scales also reach PhysX. D6 shares restitution
 and contact distance across a limit pair or cone, so the bridge uses the larger of the two

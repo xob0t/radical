@@ -1,4 +1,7 @@
 #include "assets/scene.h"
+#ifdef RADICAL_PHYSICS3D
+#include "physics3d/character_joint.h"
+#endif
 #ifdef RADICAL_NAVMESH
 #include "navigation/scene.h"
 #endif
@@ -600,6 +603,10 @@ bool load_scene(int index, LoadedScene& out) {
                         mb->load_order = ++next_load_order;
                         out.scripts.push_back(mb);
                     }
+#ifdef RADICAL_PHYSICS3D
+                } else if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(obj)) {
+                    joint->capture_frame();
+#endif
                 } else if (obj->class_id == ClassID::Canvas) {
                     // Stamp scene canvases in serialized file order rather than recursive transform-load creation
                     // order from pass 1; Unity leaves equal-sortingOrder overlay order undocumented, and this
