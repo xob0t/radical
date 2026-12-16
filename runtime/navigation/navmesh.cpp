@@ -91,6 +91,76 @@ struct Nearest final : dtPolyQuery {
     }
 };
 
+bool pull_path(const dtNavMeshQuery& query, const float* start, const float* finish,
+               const std::vector<dtPolyRef>& corridor, std::vector<float>& points,
+               std::vector<dtPolyRef>* refs = nullptr) {
+    const int count = int(corridor.size());
+    points.resize(3 * (count + 2));
+    if (refs) refs->resize(count + 2);
+    int n = 0;
+    const auto status = query.findStraightPath(start, finish, corridor.data(), count, points.data(),
+                                               nullptr, refs ? refs->data() : nullptr, &n, count + 2);
+    points.resize(3 * n);
+    if (refs) refs->resize(n);
+    return dtStatusSucceed(status) && !(status & (DT_PARTIAL_RESULT | DT_BUFFER_TOO_SMALL)) && n;
+}
+
+double path_length(const std::vector<float>& points) {
+    double length = 0;
+    for (size_t i = 3; i < points.size(); i += 3)
+        length += dtVdist(&points[i-3], &points[i]);
+    return length;
+}
+
+// Cutting a polygon can split its exit portal between two pieces. Detour's
+// search visits the neighbour through the first piece and keeps that portal's
+// midpoint, even when the funnel then turns at the end of an artificial seam.
+// Try crossing via the other piece. Both links must exist and the sequence
+// of baked polygons (and hence the area choices) must stay the same.
+void repair_portals(const CarvedMesh& carved, const float* start, const float* finish, const std::vector<dtPolyRef>& refs,
+                    std::vector<dtPolyRef>& corridor, std::vector<float>& points) {
+    if (refs.size() <= 2) return;
+    std::vector<float> trial;
+    double best = path_length(points);
+    // Each corner identifies the polygon entered. Walk the original bends
+    // backwards so inserting a piece never moves an unvisited portal.
+    size_t i = corridor.size() - 1;
+    for (size_t corner = refs.size() - 2; corner > 0; --corner) {
+        const auto b = refs[corner];
+        while (i > 0 && corridor[i] != b) --i;
+        if (i == 0) break;
+        const auto a = corridor[i-1];
+        const auto from = carved.baked_ref(a), to = carved.baked_ref(b);
+        if (from == to) continue;
+        const dtMeshTile* tile;
+        const dtPoly* poly;
+        carved.mesh.getTileAndPolyByRefUnsafe(a, &tile, &poly);
+        for (unsigned j = poly->firstLink; j != DT_NULL_LINK; j = tile->links[j].next) {
+            const auto via = tile->links[j].ref;
+            if (via == b) continue;
+            const auto source = carved.baked_ref(via);
+            if (source != from && source != to) continue;
+            const dtMeshTile* via_tile;
+            const dtPoly* via_poly;
+            carved.mesh.getTileAndPolyByRefUnsafe(via, &via_tile, &via_poly);
+            unsigned k = via_poly->firstLink;
+            while (k != DT_NULL_LINK && via_tile->links[k].ref != b) k = via_tile->links[k].next;
+            if (k == DT_NULL_LINK || std::find(corridor.begin(), corridor.end(), via) != corridor.end()) continue;
+
+            corridor.insert(corridor.begin() + i, via);
+            if (pull_path(carved.query, start, finish, corridor, trial)) {
+                const double length = path_length(trial);
+                if (length < best) {
+                    best = length;
+                    points.swap(trial);
+                    break;
+                }
+            }
+            corridor.erase(corridor.begin() + i);
+        }
+    }
+}
+
 bool find_route(Surface& s, QueryMesh& active, const Filter& filter, dtPolyRef first, dtPolyRef goal,
                 const float* start, const float* end, Path& path) {
     std::vector<dtPolyRef> corridor(active.nodes);
@@ -104,10 +174,13 @@ bool find_route(Surface& s, QueryMesh& active, const Filter& filter, dtPolyRef f
     if (complete) dtVcopy(finish, end);
     else if (dtStatusFailed(active.query.closestPointOnPoly(last, end, finish, nullptr))) return false;
 
-    std::vector<float> points(3 * (count + 2));
-    int n = 0;
-    if (dtStatusFailed(active.query.findStraightPath(start, finish, corridor.data(), count, points.data(),
-                                                     nullptr, nullptr, &n, count + 2)) || !n) return false;
+    corridor.resize(count);
+    std::vector<float> points;
+    std::vector<dtPolyRef> refs;
+    const bool carved = &active == s.carved.get();
+    if (!pull_path(active.query, start, finish, corridor, points, carved ? &refs : nullptr)) return false;
+    if (carved) repair_portals(*s.carved, start, finish, refs, corridor, points);
+    const int n = int(points.size() / 3);
     if (s.carved && &active == &s && (!complete || !path_clear(s, obstacles, points.data(), n))) return false;
     path.status = complete ? Status::Complete : Status::Partial;
     path.corners.reserve(n);
