@@ -7,6 +7,7 @@
 #include "animation/data.h"
 #include "animation/objects.h"
 #include "gfx/caps.h"
+#include "particles/particles.h"
 #include "player/player.h"
 #include "render/camera.h"
 #include "render/lighting.h"
@@ -642,6 +643,44 @@ void animator() {
     expect(!behaviour(self, type) && !managed::cached_ptr(marker) && !source->destroyed, "only owned instances retire");
 }
 
+void scene_bindings() {
+    auto batched = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.Renderer::get_isPartOfStaticBatch()");
+    auto get = test_icall<float (*)(Il2CppObject*)>("UnityEngine.ParticleSystemRenderer::get_velocityScale()");
+    auto set = test_icall<void (*)(Il2CppObject*, float)>(
+        "UnityEngine.ParticleSystemRenderer::set_velocityScale(System.Single)");
+    auto injected = test_icall<float (*)(intptr_t)>(
+        "UnityEngine.ParticleSystemRenderer::get_velocityScale_Injected(System.IntPtr)");
+    auto load_all = test_icall<Il2CppArray* (*)(Il2CppString*, Il2CppReflectionType*)>(
+        "UnityEngine.ResourcesAPIInternal::LoadAll(System.String,System.Type)");
+    if (g_failures) return;
+
+    auto* mesh = new render::MeshRenderer();
+    auto* renderer = wrap(mesh);
+    mesh->batch_root_id = 42;
+    expect(!batched(renderer), "a batch root alone does not make a renderer batched");
+    mesh->batch_count = 2;
+    expect(batched(renderer), "a nonempty static batch is visible through the managed receiver");
+
+    auto* psr = new particles::ParticleSystemRenderer();
+    auto* self = wrap(psr);
+    psr->velocity_scale = 0.75f;
+    expect(!batched(self) && get(self) == 0.75f, "particle renderer reads its authored velocity scale");
+    set(self, 2.25f);
+    expect(get(self) == 2.25f && injected(managed::cached_ptr(self)) == 2.25f,
+           "both velocity scale bindings read the same updated value");
+
+    // Even a miss with a more specific type returns a managed UnityEngine.Object[].
+    managed::classes.object = klass(object_type);
+    static int empty_array;
+    il2cpp::il2cpp_array_new = [](Il2CppClass* elem, uintptr_t n) -> Il2CppArray* {
+        expect(elem == klass(object_type) && n == 0, "LoadAll allocates an empty Object array");
+        return reinterpret_cast<Il2CppArray*>(&empty_array);
+    };
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
+    expect(load_all(il2cpp::il2cpp_string_new(u8"Missing/Caméra"), type) == reinterpret_cast<Il2CppArray*>(&empty_array),
+           "LoadAll returns the managed array directly");
+}
+
 void resource_request() {
     auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String,System.Type)");
@@ -678,5 +717,6 @@ int main() {
     canvas_layout();
     ui_assets();
     canvas_renderer();
+    scene_bindings();
     return summary("direct bindings");
 }

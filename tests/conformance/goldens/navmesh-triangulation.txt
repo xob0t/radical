@@ -1,0 +1,28 @@
+BEGIN navmesh-triangulation default
+vertices 0 indices 0 areas 0
+vertices 16 indices 24 areas 8
+v p:6667 p:20833 p:0
+v p:60000 p:20833 p:0
+v p:60000 p:20833 p:-33333
+v p:6667 p:20833 p:-33333
+v p:60000 p:20833 p:0
+v p:115000 p:20833 p:0
+v p:115000 p:20833 p:-33333
+v p:60000 p:20833 p:-33333
+v p:60000 p:20833 p:35000
+v p:60000 p:20833 p:0
+v p:6667 p:20833 p:0
+v p:6667 p:20833 p:35000
+v p:60000 p:20833 p:35000
+v p:115000 p:20833 p:35000
+v p:115000 p:20833 p:0
+v p:60000 p:20833 p:0
+tri 0 1 2 area 0
+tri 0 2 3 area 0
+tri 4 5 6 area 2
+tri 4 6 7 area 2
+tri 8 9 10 area 0
+tri 8 10 11 area 0
+tri 12 13 14 area 2
+tri 12 14 15 area 2
+END

@@ -221,6 +221,50 @@ void queries() {
 
 constexpr Quaternion identity{0, 0, 0, 1};
 
+void triangulation() {
+    CHECK(icalls::registered_for_test(
+        "UnityEngine.AI.NavMesh::CalculateTriangulation_Injected(UnityEngine.AI.NavMeshTriangulation&)"));
+    const auto empty = calculate_triangulation();
+    CHECK(empty.vertices.empty() && empty.indices.empty() && empty.areas.empty());
+
+    auto b = floor_bake();
+    b.tiles = {tile(1, 0, 0, 31)};
+    activate(1, decode(b));
+    b.agent_type = 19;
+    b.position = {10, 3, 12};
+    b.rotation = {0, 1, 0, 0};
+    b.tiles = {tile(1, 0, 0, 4, 0, 1)};
+    activate(2, decode(b));
+    const auto both = calculate_triangulation();
+    CHECK(both.vertices.size() == 8);
+    CHECK(both.indices == std::vector<int32_t>({0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7}));
+    CHECK(both.areas == std::vector<int32_t>({31, 31, 4, 4}));
+    CHECK(both.vertices[4].x == 8 && both.vertices[4].y == 3 && both.vertices[4].z == 12);
+    CHECK(both.vertices[6].x == 6 && both.vertices[6].y == 4 && both.vertices[6].z == 10);
+    deactivate(2);
+
+    // Carve a square hole with a 0.5 half extent after expanding by the baked agent radius.
+    set_carve_boxes({{{3, 0, 1}, {0.2f, 1, 0.2f}, identity}});
+    const auto cut = calculate_triangulation();
+    CHECK(cut.indices.size() == cut.areas.size() * 3);
+    float area = 0;
+    for (size_t i = 0; i < cut.areas.size(); ++i) {
+        CHECK(cut.areas[i] == 31);
+        const auto& a = cut.vertices.at(cut.indices[3*i]);
+        const auto& b = cut.vertices.at(cut.indices[3*i+1]);
+        const auto& c = cut.vertices.at(cut.indices[3*i+2]);
+        area += ((b.z-a.z)*(c.x-a.x) - (b.x-a.x)*(c.z-a.z)) * 0.5f;
+    }
+    CHECK(std::abs(area - 3) < 1e-5f);
+    set_carve_boxes({{{3, 0, 1}, {1, 1, 1}, identity}});
+    CHECK(calculate_triangulation().vertices.empty());
+    set_carve_boxes({});
+    CHECK(calculate_triangulation().vertices.size() == 4);
+    deactivate(1);
+    CHECK(calculate_triangulation().vertices.empty());
+    CHECK(both.vertices.size() == 8 && both.areas.back() == 4);
+}
+
 // Intersect each segment with the open footprint, allowing for float roundoff
 // at a corner. Checking corners alone would miss a shortcut through the hole.
 void avoids(const Path& p, CarveBox box, float radius) {
@@ -469,6 +513,7 @@ int main() {
     malformed();
     obstacle_unload();
     queries();
+    triangulation();
     carving();
     split_portal();
     carving_layers();

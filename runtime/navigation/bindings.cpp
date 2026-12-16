@@ -16,6 +16,36 @@ namespace {
 using managed::BlittableArrayWrapper;
 using managed::ManagedSpanWrapper;
 
+// NavMeshTriangulation is a managed value type with three array references in both Unity 2020 and 6.
+struct ManagedTriangulation {
+    Il2CppArray* vertices;
+    Il2CppArray* indices;
+    Il2CppArray* areas;
+};
+
+template<class T>
+Il2CppArray* copy_array(Il2CppClass* element, const std::vector<T>& values) {
+    if (!element) return nullptr;
+    auto* array = il2cpp::il2cpp_array_new(element, values.size());
+    if (array && !values.empty())
+        std::memcpy(managed::array_data(array), values.data(), values.size() * sizeof(T));
+    return array;
+}
+
+RADICAL_ICALL("UnityEngine.AI.NavMesh::CalculateTriangulation_Injected(UnityEngine.AI.NavMeshTriangulation&)",
+              void, triangulate, (ManagedTriangulation* result)) {
+    if (!result) return;
+#ifdef RADICAL_NAVMESH
+    const auto mesh = calculate_triangulation();
+#else
+    const Triangulation mesh;
+#endif
+    auto* integer = managed::find_class("System", "Int32");
+    result->vertices = copy_array(managed::find_class("UnityEngine", "Vector3"), mesh.vertices);
+    result->indices = copy_array(integer, mesh.indices);
+    result->areas = copy_array(integer, mesh.areas);
+}
+
 // DestroyNavMeshPath runs on the finalizer thread. Hold a reference through each call, including
 // managed array allocation, even if the managed wrapper becomes unreachable in the meantime.
 std::mutex path_mutex;

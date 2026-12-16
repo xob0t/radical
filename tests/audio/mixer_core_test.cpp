@@ -66,6 +66,58 @@ void test_play_scheduled_intro_loop() {
     }
 }
 
+void test_fast_resampling(bool frame_driven) {
+    // One Doppler spike can exhaust the 4096-frame PCM ring before a 1024-frame output block ends.
+    // Back at normal speed the cursor must still match the ramp, including across a loop.
+    Rig rig(frame_driven ? Rig::cfg(48000, 32, 512) : RtRig::cfg(48000));
+    Source s;
+    constexpr int length = 7001;
+    s.clip = ramp_clip("fast", length, 48000, 0);
+    s.loop = true;
+    s.doppler = 6;
+    rig.mixer.play(s);
+    check(wait_for([&] { return s.stream && s.stream->opened(); }), "PCM opened before rendering");
+    rig.run(1024);
+    s.doppler = 1;
+    rig.mixer.update_params(s);
+    rig.run(1024);
+    int bad = 0;
+    for (int i = 0; i < 2048; i++) {
+        const int frame = i < 1024 ? i * 6 : 6144 + i - 1024;
+        const float expected = s16(frame % length + 1);
+        if (rig.l(i) != expected || rig.r(i) != -expected) bad++;
+    }
+    const auto underruns = rig.mixer.stats().underruns.load();
+    check(!bad && !underruns, "6x then 1x PCM loop (%s): %d mismatched stereo frames, %llu underruns",
+          frame_driven ? "frame-driven" : "real-time", bad, (unsigned long long)underruns);
+}
+
+void test_fast_vorbis() {
+    // In frame-driven mode even compressed streams are filled synchronously. Force two refills
+    // inside the first block, then check the natural end in the second.
+    auto cfg = Rig::cfg(44100, 32, 512);
+    cfg.memory_buffer_ms = 250;
+    Rig rig(cfg);
+    constexpr int length = 30000;
+    auto bank = std::make_shared<MemoryBytes>(make_vorbis_bank(length, 0, nullptr));
+    std::string error;
+    auto clip = ClipAudio::load("fast Vorbis", bank, LoadType::CompressedInMemory, &error);
+    const auto ref = clip ? decode_all(*clip, 0) : std::vector<float>();
+    Source s;
+    s.pitch = 3;
+    s.doppler = 8;
+    rig.mixer.play_one_shot(s, clip, 1);
+    rig.run(2048);
+    bool exact = ref.size() >= 2 * length;
+    for (int i = 0; exact && i < 2048; i++) {
+        const int frame = 24 * i;
+        exact = rig.l(i) == (frame < length ? ref[2 * frame] : 0) &&
+                rig.r(i) == (frame < length ? ref[2 * frame + 1] : 0);
+    }
+    check(exact && !rig.mixer.is_playing(s) && !rig.mixer.stats().underruns.load(),
+          "24x frame-driven Vorbis matches the decoded reference and ends on time");
+}
+
 void test_play_stop_position() {
     std::printf("Play, isPlaying, Stop, time:\n");
     Rig rig(44100);
@@ -1284,6 +1336,9 @@ void test_bus_reverb_and_sends() {
 
 int main() {
     test_play_scheduled_intro_loop();
+    test_fast_resampling(true);
+    test_fast_resampling(false);
+    test_fast_vorbis();
     test_play_stop_position();
     test_play_one_shot();
     test_pause_loop_params_listener_delayed();

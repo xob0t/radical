@@ -29,7 +29,14 @@ struct Path {
 // Keep the result alive if a managed finalizer runs during an agent binding.
 std::shared_ptr<Path> managed_path(Il2CppObject* object);
 
+struct Triangulation {
+    std::vector<Vector3> vertices;
+    std::vector<int32_t> indices, areas;
+};
+
 #ifdef RADICAL_NAVMESH
+Triangulation calculate_triangulation();
+
 // Replace the world-space set of stationary obstacles. An empty set restores the bake.
 struct CarveBox {
     Vector3 center;

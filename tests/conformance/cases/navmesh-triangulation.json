@@ -1,0 +1,5 @@
+{
+  "probe": "navmesh-triangulation",
+  "fps": 50,
+  "opt_in": true
+}
