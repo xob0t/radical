@@ -355,6 +355,34 @@ RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,Syst
     }
 }
 
+RADICAL_ICALL("UnityEngine.Camera::get_depth()", float, camera_get_depth_direct, (Il2CppObject* self)) {
+    return camera_get_depth(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_depth(System.Single)", void, camera_set_depth_direct,
+              (Il2CppObject* self, float value)) {
+    camera_set_depth(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_cullingMask()", int32_t, camera_get_culling_mask_direct, (Il2CppObject* self)) {
+    return camera_get_culling_mask(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_cullingMask(System.Int32)", void, camera_set_culling_mask_direct,
+              (Il2CppObject* self, int32_t value)) {
+    camera_set_culling_mask(managed::cached_ptr(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::get_rect_Injected(UnityEngine.Rect&)", void, camera_get_rect_direct,
+              (Il2CppObject* self, Rect* ret)) {
+    camera_get_rect(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)", void, camera_set_rect_direct,
+              (Il2CppObject* self, Rect* value)) {
+    camera_set_rect(managed::cached_ptr(self), value);
+}
+
 RADICAL_ICALL("UnityEngine.Camera::get_renderingPath()", int32_t, camera_get_rendering_path_direct,
               (Il2CppObject* self)) {
     return camera_get_rendering_path(managed::cached_ptr(self));
