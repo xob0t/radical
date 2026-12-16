@@ -1,5 +1,3 @@
 BEGIN navmesh-boundary-refresh default
-turn radius=f:3E800000 ticks=33
 turn radius=f:3F000000 ticks=35
-turn radius=f:3F400000 ticks=37
 END

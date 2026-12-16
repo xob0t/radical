@@ -7,7 +7,7 @@ namespace RadicalConformance
     [ConformanceProbe("navmesh-boundary-refresh")]
     public class NavMeshBoundaryRefreshProbe : Probe
     {
-        public override int Frames { get { return 421; } }
+        public override int Frames { get { return 141; } }
         NavMeshAgent agent;
         int crossed, slowed;
 
@@ -32,21 +32,20 @@ namespace RadicalConformance
                 SceneManager.LoadScene("NavMeshBoundaryRefresh", LoadSceneMode.Additive);
                 return;
             }
-            int tick = (Frame - 1) % 140;
-            if (tick == 0) Begin(Frame == 1 ? 0.25f : Frame == 141 ? 0.5f : 0.75f);
+            if (Frame == 1) Begin(Conf.Case == "small" ? 0.25f : Conf.Case == "large" ? 0.75f : 0.5f);
             else if (agent.hasPath && !agent.pathPending)
             {
-                if (crossed < 0 && agent.nextPosition.x >= 8) crossed = tick;
-                if (slowed < 0 && agent.desiredVelocity.magnitude < 4.75f) slowed = tick;
+                if (crossed < 0 && agent.nextPosition.x >= 8) crossed = Frame;
+                if (slowed < 0 && agent.desiredVelocity.magnitude < 4.75f) slowed = Frame;
             }
-            if (tick == 139)
+            if (Frame == Frames - 1)
             {
                 Conf.Begin("turn");
                 Conf.Add("radius", Conf.F(agent.radius));
                 Conf.Add("ticks", crossed >= 0 && slowed >= 0 ? slowed - crossed : -1);
                 Conf.End();
                 Destroy(agent.gameObject);
-                if (Frame == Frames - 1) Finish();
+                Finish();
             }
         }
     }

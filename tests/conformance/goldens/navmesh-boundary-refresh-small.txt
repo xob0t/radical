@@ -1,0 +1,3 @@
+BEGIN navmesh-boundary-refresh small
+turn radius=f:3E800000 ticks=33
+END

@@ -1,0 +1,3 @@
+BEGIN navmesh-boundary-refresh large
+turn radius=f:3F400000 ticks=37
+END
