@@ -228,9 +228,10 @@ void exclude_from_frame_work(double seconds) {
 bool step_fixed_time() {
     if (!(state.fixed_delta_time > 0)) return false;
     const int64_t step = fixed_delta_ticks();
-    // Paused frames skip FixedUpdate entirely, even if fixedDeltaTime was lowered with a
-    // leftover partial-step remainder from an earlier frame.
-    if (!(g_frame_time_scale > 0.0f)) return false;
+    // Unity delivers the time-zero step even when Awake paused the clock.
+    // Later paused frames skip FixedUpdate, including after a fixedDeltaTime reduction.
+    const bool initial = state.fixed_steps == 0;
+    if (!initial && !(g_frame_time_scale > 0.0f)) return false;
     // Bound fixed-step work per frame consistently with maximumDeltaTime across step changes.
     // On a constant fixedDeltaTime = f schedule, the prior leftover r < f - 1e-9 and this frame's
     // delta <= M, so before the final due step n, (n - 1) * f = g_frame_fixed_elapsed < M; allowing
@@ -239,17 +240,18 @@ bool step_fixed_time() {
     // shrunk-step catch-up burst to maximumDeltaTime + one step per frame.
     // Deterministic time doesn't cap the frame's delta, so neither does it cap the catch-up.
     if (!g_capture_frame && g_frame_fixed_elapsed > to_ticks(state.maximum_delta_time)) return false;
-    // The first fixed step runs at time 0 (when time moves); every subsequent step evaluates
+    // The first fixed step runs at time 0. Every subsequent step evaluates
     // state.fixed_time + current state.fixed_delta_time so changing Time.fixedDeltaTime (e.g.
     // scaling it with Time.timeScale during a hit-stop) takes effect immediately rather than
     // waiting on a step time pre-committed with the old fixedDeltaTime.
     // In ticks, so a step lands on a frame exactly as in Unity (a 50 fps frame is 2822399 ticks, a 0.016 step
     // 2257920: five steps outlast four frames by 4 ticks, and the fifth waits for the next frame).
     const int64_t time = ticks_of(state.time);
-    const int64_t advance = state.fixed_steps == 0 ? 0 : step;
-    const int64_t next = state.fixed_steps == 0 ? 0 : ticks_of(state.fixed_time) + advance;
-    const bool due = next < time || (next == time && state.time_scale > 0);
-    if (!due) return false;
+    const int64_t advance = initial ? 0 : step;
+    const int64_t next = initial ? 0 : ticks_of(state.fixed_time) + advance;
+    // Start can pause after the frame clock was sampled. A step already due at
+    // the end of this frame still runs in that case.
+    if (next > time) return false;
     // Publish Time.fixedTime and snapshot this step's delta before FixedUpdate dispatch.
     state.fixed_time = from_ticks(next);
     state.fixed_step_delta_time = state.fixed_delta_time;

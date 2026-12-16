@@ -1,0 +1,5 @@
+{
+  "probe": "time",
+  "case": "paused",
+  "fps": 60
+}

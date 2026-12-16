@@ -106,28 +106,28 @@ int main() {
         state.fixed_steps = 0;
     };
 
-    // Frame 0 with timeScale 0 (paused in Awake): no fixed step runs at time 0.
+    // Unity runs the initial step on frame 0 even when Awake paused the clock.
     reset_clock(0.02f, 0.0f);
-    player::timing::advance_frame_time(0, 0.0f);
-    expect(drain_steps() == 0 && state.fixed_steps == 0, "timeScale 0 at frame 0 runs 0 fixed steps");
-
-    // Unpausing at time 0 runs the initial step at fixed_time = 0.
-    state.time_scale = 1.0f;
-    player::timing::advance_frame_time(1, 0.0f);
+    player::timing::advance_frame_time(0, 0.016f);
     expect(drain_steps() == 1 && near(state.fixed_time, 0.0) && state.fixed_steps == 1,
-           "frame 0 runs 1 fixed step at fixed_time 0");
+           "paused startup runs one fixed step at zero");
+    player::timing::advance_frame_time(1, 0.016f);
+    expect(drain_steps() == 0 && near(state.time, 0.0), "no repeated steps while paused");
+    state.time_scale = 1.0f;
+    player::timing::advance_frame_time(2, 0.0f);
+    expect(drain_steps() == 0 && state.fixed_steps == 1, "unpause does not replay the startup step");
 
-    // Changing fixedDeltaTime from TimeManager's 0.02 to 0.016 after frame 0 takes effect immediately on frame 1.
+    // Changing fixedDeltaTime from 0.02 to 0.016 takes effect on the next frame.
     state.fixed_delta_time = 0.016f;
-    player::timing::advance_frame_time(2, 0.016f);
+    player::timing::advance_frame_time(3, 0.016f);
     expect(drain_steps() == 1 && near(state.fixed_time, 0.016),
-           "reducing fixedDeltaTime 0.02 -> 0.016 runs frame 1 at 0.016 instead of waiting for 0.02");
+           "reducing fixedDeltaTime 0.02 -> 0.016 runs the next frame at 0.016 instead of waiting for 0.02");
 
     // Entering a slow-motion hit-stop (timeScale = 0.2, fixedDeltaTime = 0.016 * 0.2 = 0.0032, 50 fps frame = 0.02 s):
     // game time advances 0.004 s; with current fixedDeltaTime, 1 step runs at 0.016 + 0.0032 = 0.0192 (never skipped).
     state.time_scale = 0.2f;
     state.fixed_delta_time = 0.016f * 0.2f;
-    player::timing::advance_frame_time(3, 0.020f);  // 0.020 s -> 0.004 s game time (total 0.020)
+    player::timing::advance_frame_time(4, 0.020f);  // 0.020 s -> 0.004 s game time (total 0.020)
     expect(drain_steps() == 1 && near(state.fixed_time, 0.016 + 0.016 * 0.2),
            "entering hit-stop runs 1 fixed step at current scaled fixedDeltaTime (no skipped step)");
 
@@ -135,9 +135,17 @@ int main() {
     // next due is 0.0192 + 0.016 = 0.0352 <= 0.040 -> exactly 1 step (no 2-step burst from stale 0.0032 commit).
     state.time_scale = 1.0f;
     state.fixed_delta_time = 0.016f;
-    player::timing::advance_frame_time(4, 0.020f);  // 0.040
+    player::timing::advance_frame_time(5, 0.020f);  // 0.040
     expect(drain_steps() == 1 && near(state.fixed_time, 0.016 + 0.016 * 0.2 + 0.016),
            "exiting hit-stop runs 1 fixed step at restored fixedDeltaTime (no post-hit-stop burst)");
+
+    // Pausing in Start happens after this frame's advance, unlike pausing in Awake.
+    reset_clock(0.02f);
+    player::timing::advance_frame_time(0, 0.02f);
+    state.time_scale = 0.0f;
+    expect(drain_steps() == 2 && near(state.fixed_time, 0.02), "Start pause keeps both steps already due");
+    player::timing::advance_frame_time(1, 0.02f);
+    expect(drain_steps() == 0, "Start pause applies from the following frame");
 
     // Paused frame (sampled timeScale 0): accumulating a partial step, pausing, and lowering
     // fixedDeltaTime must run zero fixed steps on the paused frame.

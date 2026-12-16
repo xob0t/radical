@@ -3,4 +3,4 @@
 from the first frame, plus `frameCount`, `inFixedTimeStep` and a `maximumDeltaTime` below the frame's delta (Unity
 raises it to `fixedDeltaTime`, and under `captureFramerate` it caps neither `deltaTime` nor the FixedUpdates).
 `relative` counts frames from the first one whose time is past 0 and logs only what doesn't depend on where the clock
-started
+started. `paused` sets the scale to zero in `Awake` and resumes at half speed after three frames.
