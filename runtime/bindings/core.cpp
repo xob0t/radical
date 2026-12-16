@@ -1389,6 +1389,16 @@ RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(System.IntPtr,U
 }
 
 // Unity 2020 instance calls pass the managed Transform as the implicit receiver.
+RADICAL_ICALL("UnityEngine.Transform::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              transform_get_l2w_direct, (Il2CppObject* self, render::Matrix4* ret)) {
+    transform_get_l2w(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::get_worldToLocalMatrix_Injected(UnityEngine.Matrix4x4&)", void,
+              transform_get_w2l_direct, (Il2CppObject* self, render::Matrix4* ret)) {
+    transform_get_w2l(managed::cached_ptr(self), ret);
+}
+
 RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
               void, transform_transform_point_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
     transform_transform_point(managed::cached_ptr(self), value, ret);
