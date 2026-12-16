@@ -3132,6 +3132,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                     dc->clear_flags = sc->clear_flags;
                     dc->culling_mask = sc->culling_mask;
                     dc->allow_hdr = sc->allow_hdr;
+                    dc->rendering_path = sc->rendering_path;
                     dc->field_of_view = sc->field_of_view;
                     dc->aspect = sc->aspect;
                     dc->use_physical_properties = sc->use_physical_properties;

@@ -111,8 +111,8 @@ struct LightBlock {
     gfx::Sampler sampler_b0;
 };
 
-// A pass's LightMode, as the forward path draws it.
-enum class LightMode : int8_t { Unlit, ForwardBase, ForwardAdd, NotDrawn };
+// A pass's LightMode, as the camera draws it.
+enum class LightMode : int8_t { Unlit, ForwardBase, ForwardAdd, PrePassBase, PrePassFinal, NotDrawn };
 struct ShaderPass;
 LightMode light_mode_of(const ShaderPass& pass);
 
