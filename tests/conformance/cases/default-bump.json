@@ -1,0 +1,5 @@
+{
+  "probe": "default-bump",
+  "fps": 50,
+  "graphics": true
+}
