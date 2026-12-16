@@ -261,6 +261,14 @@ void carving() {
     CHECK(calculate_path(left, right, INT32_MIN, path) && path.status == Status::Partial);
     CHECK(std::abs(path.corners.back().x-2.6f) < 1e-5f);
 
+    // Splitting a large polygon changes Detour's portal midpoints. The straight
+    // line below this rotated box stays clear, even across the tile boundary.
+    const CarveBox offset{{3.1f, 0, 1}, box.half_extents, {0, std::sin(0.3f), 0, std::cos(0.3f)}};
+    set_carve_boxes({offset});
+    CHECK(calculate_path({1.1f, 0, 0.2f}, {3.9f, 0, 0.2f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() == 2);
+    avoids(path, offset, b.radius);
+
     // A rotated box crosses the tile portal, leaving a passage on each side.
     const CarveBox portal{{2, 0, 1}, {0.08f, 0.5f, 0.25f}, {0, 0.38268343f, 0, 0.92387953f}};
     const Vector3 west{1.1f, 0, 1};

@@ -29,9 +29,16 @@ struct QueryMesh {
     int nodes = 0;
 };
 
+struct CarvedMesh : QueryMesh {
+    std::vector<std::vector<dtPolyRef>> sources;
+    dtPolyRef baked_ref(dtPolyRef ref) const {
+        return sources[mesh.decodePolyIdTile(ref)][mesh.decodePolyIdPoly(ref)];
+    }
+};
+
 struct Surface : QueryMesh {
-    std::unique_ptr<QueryMesh> carved;
-    QueryMesh& active_mesh() { return carved ? *carved : *this; }
+    std::unique_ptr<CarvedMesh> carved;
+    QueryMesh& active_mesh() { return carved ? static_cast<QueryMesh&>(*carved) : *this; }
 
     int agent_type = 0;
     float height = 0, radius = 0;
@@ -50,6 +57,7 @@ struct Surface : QueryMesh {
 };
 
 std::unique_ptr<Surface> decode(const Bake& bake);
-std::unique_ptr<QueryMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes);
+bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count);
+std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes);
 
 }  // namespace radical::navigation
