@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 
+#include "bindings/marshal.h"
 #include "core/det_math.h"
 #include "core/math.h"
 #include "core/unity_math.h"
@@ -43,6 +44,20 @@ um::RandomState& rng() {
 void radical::player::random_state_words(uint32_t out[4]) {
     const um::RandomState& st = rng();
     for (int i = 0; i < 4; i++) out[i] = st.s[i];
+}
+
+RADICAL_ICALL("UnityEngine.Bounds::Contains_Injected(UnityEngine.Bounds&,UnityEngine.Vector3&)", bool,
+              bounds_contains, (const bindings::Bounds* bounds, const Vector3* point)) {
+    const auto& c = bounds->center;
+    const auto& e = bounds->extents;
+    return point->x >= c.x - e.x && point->x <= c.x + e.x &&
+           point->y >= c.y - e.y && point->y <= c.y + e.y &&
+           point->z >= c.z - e.z && point->z <= c.z + e.z;
+}
+
+RADICAL_ICALL("UnityEngine.Bounds::Internal_Contains(UnityEngine.Vector3&)", bool,
+              bounds_internal_contains, (const bindings::Bounds* self, const Vector3* point)) {
+    return bounds_contains(self, point);
 }
 
 // --- Quaternion -----------------------------------------------------------------------------------
