@@ -536,7 +536,11 @@ gfx::Texture* default_texture(const std::string& name) {
     uint8_t px[4] = {128, 128, 128, 128};
     if (key == "white") px[0] = px[1] = px[2] = px[3] = 255;
     else if (key == "black") px[0] = px[1] = px[2] = px[3] = 0;
-    else if (key == "bump") { px[0] = 128; px[1] = 128; px[2] = 255; px[3] = 128; }
+    else if (key == "bump") {
+        // Unity rounds both axes down to 127. UnpackNormal multiplies red by alpha before remapping X.
+        px[0] = px[1] = 127;
+        px[2] = px[3] = 255;
+    }
     else if (key == "red") { px[0] = 255; px[1] = px[2] = px[3] = 0; }
     gfx::Device* dev = device();
     std::unique_ptr<gfx::Texture> t;

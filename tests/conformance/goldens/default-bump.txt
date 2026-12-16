@@ -1,0 +1,5 @@
+BEGIN default-bump default
+unset raw 127 127 255 255 normal 127 127 255
+assigned raw 255 255 255 255 normal 255 255 127
+cleared raw 127 127 255 255 normal 127 127 255
+END
