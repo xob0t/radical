@@ -1628,7 +1628,7 @@ int main() {
                 make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
                 make_sprite_go(sc, full_sp, kPalette[k], mat_trans, 5.0f, kLayerDefault, k * 10 + 5, 1);
             }
-            render_scene_into(cam);
+            render::render_camera_scene(cam);
             bool all_ok = true;
             for (int k = 0; k < 8; ++k) {
                 uint8_t s[4] = {};
@@ -1646,7 +1646,7 @@ int main() {
                     make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
                 }
                 make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, target * 10 + 5, 2);
-                render_scene_into(cam);
+                render::render_camera_scene(cam);
                 for (int k = 0; k < 8; ++k) {
                     uint8_t s[4] = {};
                     if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
@@ -1669,7 +1669,7 @@ int main() {
                     make_strip_mask(sc, k, mat_mask, k, 100);  // distinct back bounds -> 6 distinct ranges all holding 50
                 }
                 make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 50, 1);
-                render_scene_into(cam);
+                render::render_camera_scene(cam);
                 bool ok = true;
                 for (int k = 0; k < 8; ++k) {
                     uint8_t s[4] = {};
@@ -1684,7 +1684,7 @@ int main() {
                     make_strip_mask(sc, k, mat_mask, k, 100);
                 }
                 make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 50, 2);
-                render_scene_into(cam);
+                render::render_camera_scene(cam);
                 bool ok = true;
                 for (int k = 0; k < 8; ++k) {
                     uint8_t s[4] = {};
@@ -1708,7 +1708,7 @@ int main() {
             }
             // Ungrouped VisibleInsideMask sprite must not be unmasked by any grouped mask.
             make_sprite_go(sc, full_sp, kPalette[7], mat_trans, 5.0f, kLayerDefault, 5, 1);
-            render_scene_into(cam);
+            render::render_camera_scene(cam);
             bool ok = true;
             for (int k = 0; k < 8; ++k) {
                 uint8_t s[4] = {};
@@ -1732,7 +1732,7 @@ int main() {
                 make_strip_mask(sc, k, mat_mask_z, k * 10, k * 10 + 10, nullptr, 5.0f);
                 make_sprite_go(sc, full_sp, kPalette[k], mat_trans_ztest, 1.0f, kLayerDefault, k * 10 + 5, 1);
             }
-            render_scene_into(cam);
+            render::render_camera_scene(cam);
             bool ok = true;
             for (int k = 0; k < 8; ++k) {
                 uint8_t s[4] = {};
@@ -1756,7 +1756,7 @@ int main() {
                 GameObject* full_mask = make_left_mask_go(sc, full_sp, mat_mask, false);
                 full_mask->transform()->local_position = {0.0f, 0.0f, 5.0f};
                 make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 1);
-                render_scene_into(cam);
+                render::render_camera_scene(cam);
             }
             // Pass 2: Don't Clear camera with 6 distinct ranges; draw Red only in range 5 (strip 5).
             // Leftover 0x80 from Pass 1 must be cleared so strips 0..4 and 6..7 stay green!
@@ -1767,7 +1767,7 @@ int main() {
                     make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
                 }
                 make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 55, 1);
-                render_scene_into(cam);
+                render::render_camera_scene(cam);
                 cam->clear_flags = 2;  // restore SolidColor
                 bool ok = true;
                 for (int k = 0; k < 8; ++k) {
@@ -1858,6 +1858,133 @@ int main() {
                 expect(ok && draws_delta == 8,
                        ">4 SpriteMask ranges: ParticleSystemRenderer batch lookahead merges pair (8 draws) without evicting its 4 stencil bits");
             }
+        }
+
+        // 5m.8: Real GPU union-slot eviction: 5 simultaneously overlapping masks populate slot 0 (0x80), then 4
+        // subsequent distinct ranges evict slot 0; a full-screen sprite testing the reused bit must NOT inherit
+        // any stale pixels from the evicted 5-range union.
+        auto run_union_eviction = [&](const char* label) {
+            SceneScope sc;
+            // 5 overlapping ranges holding order 10 (strips 0..4) -> unioned into slot 0 (0x80).
+            for (int k = 0; k < 5; ++k) make_strip_mask(sc, k, mat_mask, k, 15);
+            // 4 subsequent disjoint ranges: orders 20 (slot 1), 30 (slot 2), 40 (slot 3), 50 (evicts LRU slot 0!).
+            make_strip_mask(sc, 5, mat_mask, 15, 25);
+            make_strip_mask(sc, 6, mat_mask, 25, 35);
+            make_strip_mask(sc, 7, mat_mask, 35, 45);
+            make_strip_mask(sc, 7, mat_mask, 45, 55);
+
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 10, 1);           // strips 0..4 -> Red
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 20, 1);         // strip 5 -> Green
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 30, 1);          // strip 6 -> Blue
+            make_sprite_go(sc, full_sp, kPalette[3], mat_trans, 5.0f, kLayerDefault, 40, 1);    // strip 7 -> Yellow
+            make_sprite_go(sc, full_sp, kPalette[4], mat_trans, 5.0f, kLayerDefault, 50, 1);    // strip 7 ONLY -> Magenta
+
+            render::render_camera_scene(cam);
+            bool ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                    ok = false;
+                    break;
+                }
+                const bool want = (k < 5)    ? is_red(s)
+                                  : (k == 5) ? is_green(s)
+                                  : (k == 6) ? is_blue(s)
+                                             : matches_color(s, kPalette[4]);
+                if (!want) ok = false;
+            }
+            expect(ok, label);
+        };
+        run_union_eviction(">4 SpriteMask ranges: evicting a 5-range union slot leaves zero stale pixels on reused bit");
+
+        // 5m.9: Failed fullscreen clear fallback: when default_sprite_material() has a ShaderData with missing/null
+        // GPU programs (so clear_sprite_mask_bits cannot actually emit a draw), evicting a >4-mask union slot MUST
+        // NOT falsely report success and MUST fall back to geometry-redraw clearing with zero stale bit leakage.
+        {
+            render::Material* def_mat = render::default_sprite_material();
+            render::Shader* saved_shader = def_mat->shader;
+
+            auto* broken_sh = new render::Shader();
+            broken_sh->name = "Test/NullPrograms";
+            auto sd = std::make_shared<render::ShaderData>();
+            sd->name = broken_sh->name;
+            sd->ok = true;
+            render::SubShader sub;
+            render::ShaderPass pass;
+            render::ProgramVariant empty_vs, empty_ps;
+            empty_vs.materialized = true;  // program == nullptr -> cannot draw
+            empty_ps.materialized = true;  // program == nullptr -> cannot draw
+            pass.vs.variants.push_back(std::move(empty_vs));
+            pass.ps.variants.push_back(std::move(empty_ps));
+            sub.passes.push_back(std::move(pass));
+            sd->subshaders.push_back(std::move(sub));
+            broken_sh->data = std::move(sd);
+
+            def_mat->shader = broken_sh;
+            run_union_eviction(
+                ">4 SpriteMask ranges: failed fullscreen clear (null shader programs) falls back to geometry clear cleanly");
+
+            def_mat->shader = saved_shader;
+            retire_object(broken_sh);
+            flush_graveyard();
+        }
+
+        // 5m.10: Cached tinted SpriteShapeRenderer with transient vertex ring rollover during dynamic mask draw.
+        // The SpriteShapeRenderer uses a prepared cached mesh + non-white constant color (upload_transient_constant_color).
+        // Materializing its 6th mask range submits >4 MiB of uncached transient mask vertices, forcing g_ring[0] to
+        // replace its underlying GPU buffer; mask materialization must happen BEFORE constant-color upload so col_buf
+        // is never left dangling.
+        {
+            SceneScope sc;
+            // Dense uncached mask sprite: 30,000 vertices (~600 KiB transient VB per draw) with 2 real triangles covering strip 5.
+            // Setting simplified_quad forces draw_sprite_mask onto the canonical transient upload path.
+            auto* heavy_sp = new render::Sprite();
+            heavy_sp->rect = {0, 0, 1.25f, 10.0f};
+            heavy_sp->pixels_per_unit = 1.0f;
+            heavy_sp->pivot_norm = {0.5f, 0.5f};
+            heavy_sp->positions.resize(30000, {0.0f, 0.0f, 0.0f});
+            heavy_sp->positions[0] = {-0.625f, -5.0f, 0.0f};
+            heavy_sp->positions[1] = {-0.625f, 5.0f, 0.0f};
+            heavy_sp->positions[2] = {0.625f, 5.0f, 0.0f};
+            heavy_sp->positions[3] = {0.625f, -5.0f, 0.0f};
+            heavy_sp->uvs.resize(30000, {0.5f, 0.5f});
+            heavy_sp->indices = {0, 1, 2, 0, 2, 3};
+            heavy_sp->recompute_bounds();
+            heavy_sp->simplified_quad = std::make_unique<render::Sprite::SimpleQuad>();
+
+            // Ranges 0..4 (strips 0..4) + range 5 (8 heavy masks on strip 5 -> 8 * 600 KiB = 4.8 MiB > 4 MiB ring!).
+            for (int k = 0; k < 5; ++k) make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
+            for (int m = 0; m < 8; ++m) {
+                GameObject* hm = make_left_mask_go(sc, heavy_sp, mat_mask, true, kLayerDefault, 50, kLayerDefault, 60);
+                hm->transform()->local_position = {strip_world_x(5), 0.0f, 5.0f};
+            }
+
+            // First masked drawable at order 5 (range 0) gets pre-warmed; the SpriteShapeRenderer at order 55
+            // (range 5) triggers mid-scene materialization & ring rollover inside draw_sprite_shape_renderer!
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 5, 1);
+            GameObject* shape_go = make_shape_go(sc, kPalette[4], mat_trans, 5.0f, kLayerDefault, 55, 1);
+            render::SpriteShapeRenderer* ss = nullptr;
+            for (Component* c : shape_go->components)
+                if (c && c->class_id == ClassID::SpriteShapeRenderer) ss = static_cast<render::SpriteShapeRenderer*>(c);
+            ss->prepared = true;  // enters cached geometry_pool + upload_transient_constant_color path
+
+            const uint64_t bufs_before = gfx::counters().buffers_created;
+            render::render_camera_scene(cam);
+            const bool rolled_over = gfx::counters().buffers_created > bufs_before;
+            bool ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                    ok = false;
+                    break;
+                }
+                const bool want = (k == 0) ? is_red(s) : (k == 5 ? matches_color(s, kPalette[4]) : is_bg(s));
+                if (!want) ok = false;
+            }
+            expect(ok && rolled_over,
+                   ">4 SpriteMask ranges: cached tinted SpriteShapeRenderer survives transient ring rollover during dynamic mask draw");
+            retire_object(heavy_sp);
+            flush_graveyard();
         }
 
         retire_object(strip_sp);

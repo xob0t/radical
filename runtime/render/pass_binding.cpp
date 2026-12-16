@@ -1007,20 +1007,21 @@ void draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramV
 namespace detail {
 
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
-void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
+bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry) {
     if (pass.type == 2) {
         grab(pass);
-        return;
+        return true;
     }
     gfx::Device* dev = device();
-    if (!dev || pass.type != 0) return;
+    if (!dev || pass.type != 0) return false;
     const ProgramVariant* vs = select_variant(sd, pass.vs, keywords);
     const ProgramVariant* ps = select_variant(sd, pass.ps, keywords);
-    if (!vs || !ps) return;
+    if (!vs || !ps) return false;
     PairPrograms programs = pair_programs(*vs, *ps, g_lit_spot_cookie);
-    if (!programs.vs || !programs.ps) return;
+    if (!programs.vs || !programs.ps) return false;
     draw_pass_resolved(dev, pass, *vs, *ps, programs, props, env, geometry);
+    return true;
 }
 
 }  // namespace detail
@@ -1114,13 +1115,12 @@ bool variant_reads_vertex_lights(const ProgramVariant* vs) {
 // Draws a ForwardBase pass as Unity's forward path does: the base pass with the object's ambient, main directional
 // light and vertex lights, then the shader's ForwardAdd pass once per further per-pixel light, each with that light's
 // keyword. The slow path (no compiled plan); the plans' is draw_lit.
-void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
+bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
                    const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords) {
     // A baked base can be the only source of light, even with black ambient and no active lights.
     if (!baked_keywords && !pass_drawn_lit(mat, sd, sub, base, keywords)) {
-        draw_pass(sd, base, props, keywords, env, call);
-        return;
+        return draw_pass(sd, base, props, keywords, env, call);
     }
     static std::vector<std::string> kw;
     OnePassLightMode op_mode = OnePassLightMode::Off;
@@ -1147,7 +1147,7 @@ void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
     g_lit_block = ol.base;
     g_light_scissor_active = false;
     g_lit_spot_cookie = false;
-    draw_pass(sd, base, props, kw, env, c);
+    bool drew = draw_pass(sd, base, props, kw, env, c);
     if (const ShaderPass* add = ol.add_count ? add_pass_of(sub) : nullptr) {
         const CamEnv& cam = env.cam ? *env.cam : current_cam_env();
         for (uint32_t i = 0; i < ol.add_count; i++) {
@@ -1156,12 +1156,13 @@ void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
             kw.emplace_back(add_kind_keyword(ol.add_kind[i]));
             g_lit_block = ol.add[i];
             g_lit_spot_cookie = (ol.add_kind[i] == AddKind::SpotCookie);
-            draw_pass(sd, *add, props, kw, env, c);
+            drew |= draw_pass(sd, *add, props, kw, env, c);
         }
     }
     g_lit_spot_cookie = false;
     g_light_scissor_active = false;
     g_lit_block = nullptr;
+    return drew;
 }
 
 bool pass_drawn_by_camera(const ShaderPass& p) {
@@ -3341,14 +3342,17 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
             const bool plan = !override_props && draw_plan_enabled();
             Props props{override_props, &material->props, &sd, nullptr};
             DrawEnv env = plan ? DrawEnv{} : make_env(world);
+            bool drew = false;
             draw_lit(material, sd, sub, *pc, call,
                      [&](const ShaderPass& pass, Material::PassCache& lpc, const gfx::DrawCall& c) {
+                         if (!lpc.programs.vs || !lpc.programs.ps) return;
+                         drew = true;
                          if (plan)
                              execute_pass_draw_plan(dev, material, sd, pass, lpc, DrawPlanKind::Direct, nullptr, world, c);
                          else
                              draw_pass_resolved(dev, pass, *lpc.vs, *lpc.ps, lpc.programs, props, env, c);
                      });
-            return true;
+            return drew;
         }
         if (pc->programs.vs && pc->programs.ps) {
             if (!override_props && draw_plan_enabled()) {
@@ -3360,21 +3364,23 @@ bool submit_draw_call(Material* material, const PropertySheet* override_props,
                 draw_pass_resolved(dev, sub->passes[size_t(pc->single_pass_index)], *pc->vs, *pc->ps, pc->programs,
                                    props, env, call);
             }
+            return true;
         }
-        return true;
+        return false;
     }
     Props props{override_props, &material->props, &sd, nullptr};
     DrawEnv env = make_env(world);
     const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
+    bool drew = false;
     for (const ShaderPass& pass : sub->passes) {
         if (camera_pass_only && !pass_drawn_by_camera(pass)) continue;
         if (camera_pass_only && light_mode_of(pass) == LightMode::ForwardBase) {
-            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, call);
+            drew |= draw_pass_lit(material, sd, *sub, pass, props, *kws, env, call);
             continue;
         }
-        draw_pass(sd, pass, props, *kws, env, call);
+        drew |= draw_pass(sd, pass, props, *kws, env, call);
     }
-    return true;
+    return drew;
 }
 
 bool submit_plain_sprite_draw(Material* material, Texture* main_tex, const Matrix4& world, const gfx::DrawCall& call,
