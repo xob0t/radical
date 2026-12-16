@@ -326,7 +326,9 @@ void wall_selection() {
     CHECK(approach(12.1f) < 4);
     CHECK(cache.center.x == 12.1f);  // new polygon before the distance threshold
     CHECK(approach(12.2f, 5.25f) < 4);
-    CHECK(cache.center.x == 12.2f);
+    CHECK(cache.center.x == 12.1f);  // changing speed alone keeps the cached segments
+    approach(13.f, 3.5f);
+    CHECK(cache.center.x == 13.f);  // current range, not the range at the last scan
     const auto before = cache.revision;
     activate(1, decode(b));
     CHECK(approach(12.3f, 5.25f) < 4);

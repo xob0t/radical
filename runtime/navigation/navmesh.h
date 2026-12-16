@@ -38,14 +38,13 @@ struct Triangulation {
 Triangulation calculate_triangulation();
 
 struct Surface;
-// Edges relative to the query point, in the surface's horizontal plane.
+// Horizontal surface coordinates in the cache, relative to the agent in the returned query.
 struct Boundary {
     struct Edge { Vector3 origin, delta; float distance_sq; };
     static constexpr int capacity = 8;
     Edge edges[capacity]{};
     int count = 0;
     Vector3 center{};
-    float range = 0;
     int area_mask = 0;
     uint64_t revision = 0, polygon = 0;
     const Surface* surface = nullptr;

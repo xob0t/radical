@@ -343,8 +343,9 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
         }
     };
     if (cache && cache->revision == generation && cache->surface == start.found &&
-        cache->polygon == start.ref && cache->area_mask == area_mask && cache->range == range) {
-        // Measure displacement in 3D even on ramps. Contacts are tested in the horizontal plane.
+        cache->polygon == start.ref && cache->area_mask == area_mask) {
+        // Speed changes update the 3D displacement threshold immediately.
+        // They do not by themselves replace the walls selected at the last scan.
         auto offset = unity_math::sub(cache->center, center);
         if (unity_math::dot(offset, offset) <= range * range / 16) {
             boundary = *cache;
@@ -386,7 +387,6 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
     if (cache) {
         *cache = boundary;
         cache->center = center;
-        cache->range = range;
         cache->area_mask = area_mask;
         cache->revision = generation;
         cache->surface = start.found;
