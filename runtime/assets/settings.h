@@ -42,6 +42,7 @@ struct Settings {
     std::vector<serialize::unity::QualitySettings::Level> quality_levels;
     int32_t vsync_count = 1;
     int32_t pixel_light_count = 4;  // the current level's pixelLightCount
+    float shadow_distance = 150.0f;
     bool select_quality(int32_t index, int32_t live_vsync, int32_t live_lights);
     // GraphicsSettings, the desktop tier (Tier3): HDR cameras (allowHDR) draw in HDR only with useHDR, into hdrMode's
     // format (CameraHDRMode: 1 FP16, 2 R11G11B10).
@@ -62,6 +63,7 @@ Settings read_settings(serialize::AssetDatabase& db);
 
 // Reads the settings (once; later calls return the same). Defaults stay where data is missing.
 const Settings& settings();
+void set_shadow_distance(float distance);
 
 // Save current player overrides and select a profile. Returns false when no profiles were loaded.
 bool select_quality(int32_t index, int32_t live_vsync, int32_t live_lights);

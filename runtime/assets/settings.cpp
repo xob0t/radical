@@ -205,11 +205,13 @@ Settings read_settings(ser::AssetDatabase& d) {
     if (const u::QualitySettings* qs = d.get<u::QualitySettings>(manager(d, u::QualitySettings::kClassId))) {
         s.quality_level = qs->current_quality;
         s.quality_levels = qs->levels;
-        if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
-            s.quality_name = qs->levels[size_t(qs->current_quality)].name;
         s.vsync_count = qs->current_vsync();
-        if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size())
-            s.pixel_light_count = qs->levels[size_t(qs->current_quality)].pixel_light_count;
+        if (qs->current_quality >= 0 && size_t(qs->current_quality) < qs->levels.size()) {
+            const auto& level = qs->levels[size_t(qs->current_quality)];
+            s.quality_name = level.name;
+            s.pixel_light_count = level.pixel_light_count;
+            s.shadow_distance = level.shadow_distance;
+        }
     } else {
         RWARN("settings", "no QualitySettings");
     }
@@ -272,18 +274,25 @@ const Settings& settings() {
     return g_settings;
 }
 
+void set_shadow_distance(float distance) {
+    (void)settings();
+    g_settings.shadow_distance = std::max(0.0f, distance);
+}
+
 bool Settings::select_quality(int32_t index, int32_t live_vsync, int32_t live_lights) {
     if (quality_levels.empty()) return false;
     if (quality_level >= 0 && size_t(quality_level) < quality_levels.size()) {
         auto& old = quality_levels[size_t(quality_level)];
         old.vsync_count = live_vsync;
         old.pixel_light_count = live_lights;
+        old.shadow_distance = shadow_distance;
     }
     quality_level = std::clamp(index, 0, int32_t(quality_levels.size() - 1));
     const auto& level = quality_levels[size_t(quality_level)];
     quality_name = level.name;
     vsync_count = level.vsync_count;
     pixel_light_count = level.pixel_light_count;
+    shadow_distance = level.shadow_distance;
     return true;
 }
 

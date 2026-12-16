@@ -312,7 +312,8 @@ struct LegacyShadow {
     const Light* light = nullptr;
     gfx::Texture* map = nullptr;
     Matrix4 world_to_clip{};
-    Vector4 bias{};  // depth offset in clip units, normal offset in world units, map size
+    Vector4 bias{};  // depth offset in clip units, normal offset in world units, map size, soft flag
+    float distance = 0;
 };
 extern LegacyShadow g_legacy_shadow;
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);

@@ -31,6 +31,20 @@ cbuffer Lighting : register(b0) {
     int count, hdr, flip, haveDepth;
     Light lights[32];
 };
+// Reversed Z: a larger stored depth is closer to the light. Filter the comparison
+// results, since averaging blocker depths would invent surfaces between casters.
+float blocked(int2 texel, float z) {
+    return shadowMap.Load(int3(texel, 0)) > z ? 1.0 : 0.0;
+}
+float shadowCoverage(float2 uv, float z) {
+    float2 texel = uv * shadowBias.z;
+    [branch] if (shadowBias.w == 0) return blocked(int2(texel), z);
+    texel -= 0.5;
+    int2 p = int2(floor(texel));
+    float2 f = frac(texel);
+    return lerp(lerp(blocked(p, z), blocked(p + int2(1, 0), z), f.x),
+                lerp(blocked(p + int2(0, 1), z), blocked(p + int2(1, 1), z), f.x), f.y);
+}
 float4 main(float4 p : SV_Position) : SV_Target {
     // ComputeScreenPos in the final pass addresses the viewport bottom-up. Texture targets
     // already have an inverted projection, while the back buffer needs its rows reversed.
@@ -47,6 +61,8 @@ float4 main(float4 p : SV_Position) : SV_Target {
         float4 h = mul(clipToWorld, float4(ndc, z, 1));
         float3 world = h.xyz / h.w;
         float3 view = normalize(eye.xyz - world);
+        // Fade over the last tenth of the shadow distance, before normal bias.
+        float shadowFade = saturate(10 - distance(eye.xyz, world) * eye.w);
         for (int i = 0; i < count; ++i) {
             float4 source = lights[i].source;
             float3 l = source.xyz;
@@ -60,16 +76,14 @@ float4 main(float4 p : SV_Position) : SV_Target {
                 l = normalize(l);
             }
             float nl = saturate(dot(n, l));
-            float strength = lights[i].color.w;
+            float strength = lights[i].color.w * shadowFade;
             if (haveDepth && strength > 0 && nl > 0) {
                 // Offset grazing receivers along the world normal, in shadow texels.
                 float3 offset = n * (shadowBias.y * sqrt(saturate(1 - nl * nl)));
                 float3 s = mul(worldToShadow, float4(world + offset, 1)).xyz;
                 float2 uv = s.xy * float2(0.5, -0.5) + 0.5;
                 if (all(uv >= 0) && all(uv < 1) && s.z >= 0 && s.z <= 1) {
-                    float blocker = shadowMap.Load(int3(uv * shadowBias.z, 0));
-                    // Reversed Z: a larger stored depth is closer to the light.
-                    if (blocker > s.z + shadowBias.x) atten *= 1 - strength;
+                    atten *= 1 - strength * shadowCoverage(uv, s.z + shadowBias.x);
                 }
             }
             float diffuse = nl * atten;
@@ -202,7 +216,7 @@ void Prepass::draw_screen() {
         cb.shadow_bias = g_legacy_shadow.bias;
     }
     const Matrix4& inv = cam->view_inverse();
-    cb.eye = {inv.m[12], inv.m[13], inv.m[14], 1};
+    cb.eye = {inv.m[12], inv.m[13], inv.m[14], shadows ? 10.0f / g_legacy_shadow.distance : 0.0f};
     cb.viewport = {float(viewport.x), float(viewport.y), float(viewport.width), float(viewport.height)};
     cb.luminance = assets::settings().active_color_space == 1 ? Vector4{0.2126f, 0.7152f, 0.0722f, 0}
                                                              : Vector4{0.22f, 0.707f, 0.071f, 0};
