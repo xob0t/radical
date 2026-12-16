@@ -41,8 +41,10 @@ float4 main(float3 pos : POSITION, out float2 uv : TEXCOORD0) : SV_Position {
 )";
 
 constexpr char base[] = R"(
+cbuffer Surface : register(b0) { float4 testNormal; };
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     clip(uv.x - 0.125);
+    if (any(testNormal)) return float4(testNormal.xyz * 0.5 + 0.5, testNormal.w);
     return float4(0.5, 0.5, uv.y > 0.65, 0.25);
 }
 )";
@@ -106,6 +108,8 @@ bool make_shader(gfx::Device* dev, Shader& shader, bool particles = false) {
     auto& normal = passes.front().ps.variants.emplace_back();
     normal.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, particles ? particle_base : base);
     if (!normal.program) return false;
+    if (!particles)
+        normal.cbs.push_back({-1, "", 0, 16, {{property_id("_TestNormal"), "_TestNormal", 0, 0, 4}}});
     auto& final = passes.back();
     final.state.ztest.value = 3;
     final.state.zwrite.value = 0;
@@ -186,7 +190,8 @@ int main() {
     };
     auto pixel = [&](int x, int y, int r, int g, int b, const char* label) {
         std::vector<uint8_t> px;
-        bool ok = dev->read_pixels(camera.target_texture ? target.color.get() : nullptr, x, y, 1, 1, px);
+        auto* rt = static_cast<RenderTexture*>(camera.target_texture);
+        bool ok = dev->read_pixels(rt ? rt->color.get() : nullptr, x, y, 1, 1, px);
         ok = ok && px.size() == 4 && std::abs(int(px[0]) - r) <= 3 && std::abs(int(px[1]) - g) <= 3 &&
              std::abs(int(px[2]) - b) <= 3;
         if (!ok && px.size() == 4) std::printf("got %u %u %u, expected %d %d %d\n", px[0], px[1], px[2], r, g, b);
@@ -695,7 +700,7 @@ int main() {
         pixel(32, 32, 0, 0, 64, "off-camera caster shadows a visible receiver");
         caster.shadow_casting_mode = 0;
         render_camera_scene(&camera);
-        pixel(32, 32, 90, 7, 64, "casting Off keeps tilted directional lighting");
+        pixel(32, 32, 90, 10, 64, "casting Off keeps tilted directional lighting");
         Mesh reversed;
         const uint32_t back[] = {0, 2, 1, 0, 3, 2};
         reversed.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(quad), 4);
@@ -703,7 +708,7 @@ int main() {
         caster_filter.shared_mesh = &reversed;
         caster.shadow_casting_mode = 1;
         render_camera_scene(&camera);
-        pixel(32, 32, 90, 7, 64, "single-sided caster culls its back face");
+        pixel(32, 32, 90, 10, 64, "single-sided caster culls its back face");
         caster.shadow_casting_mode = 2;
         render_camera_scene(&camera);
         pixel(32, 32, 0, 0, 64, "TwoSided includes back faces");
@@ -721,6 +726,68 @@ int main() {
         pixel(w / 2, h / 2, 128, 127, 64, "same camera without shadows restores direct light");
         camera.target_texture = &target;
         camera.rect = {0, 0, 1, 1};
+    }
+    {
+        // Unity 2020 D3D11 fixture. The centre ray of an odd-sized target looks along +Z.
+        RenderTexture odd;
+        odd.width = odd.height = 65;
+        odd.color_format = target.color_format;
+        odd.depth_format = target.depth_format;
+        if (!odd.create()) return 1;
+        camera.target_texture = &odd;
+        light.intensity = 1;
+        light.range = 10;
+        light.spot_angle = 90;
+        auto highlight = [&](float angle, Vector4 normal, float strength = 0) {
+            const float half = angle * 3.14159265f / 360;
+            const Quaternion rotation{0, -std::sin(half), 0, std::cos(half)};
+            Vector3 origin = rotate(rotation, {0, 0, -2});
+            origin.z += 2;
+            transform.set_local_rotation(rotation);
+            transform.set_local_position(origin);
+            light.shadows = strength > 0 ? 1 : 0;
+            light.shadow_strength = strength;
+            if (strength > 0) {
+                Matrix4 block = Matrix4::trs(origin, rotation, {0.04f, 0.04f, 0.5f});
+                queue_mesh(&mesh, 0, block, &mat, 0, &camera, nullptr, 3, true);
+            }
+            MaterialPropertyBlock props;
+            const float values[] = {normal.x, normal.y, normal.z, normal.w};
+            props.props.set_vector(property_id("_TestNormal"), values);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &props, 0, true);
+            render_camera_scene(&camera);
+        };
+        const Vector4 tilted{0.3f, 0, -0.8f, 0.25f};
+        const Vector4 grazing{0.9659258f, 0, -0.258819f, 0.25f};
+        const Vector4 away{0.3420201f, 0, -0.9396926f, 0.0625f};
+        for (bool hdr : {false, true}) {
+            camera.allow_hdr = hdr;
+            highlight(60, tilted);
+            pixel(32, 32, 197, 164, 64, "tilted normal keeps specular independent of diffuse");
+            highlight(150, grazing);
+            pixel(32, 32, 65, 254, 64, "grazing half-vector gives a full highlight");
+            highlight(120, away);
+            pixel(32, 32, 0, 30, 64, "back-facing normal retains specular");
+            highlight(120, away, 0.5f);
+            pixel(32, 32, 0, 15, 64, "partial shadow attenuates back-facing specular");
+            highlight(120, away, 1);
+            pixel(32, 32, 0, 0, 64, "full shadow blocks back-facing specular");
+        }
+        highlight(60, tilted, 0.5f);
+        pixel(32, 32, 98, 82, 64, "partial shadow attenuates both channels once");
+        light.type = Light::Point;
+        highlight(60, tilted);
+        pixel(32, 32, 99, 83, 64, "point falloff attenuates both channels once");
+        light.type = Light::Spot;
+        highlight(120, away, 0.5f);
+        pixel(32, 32, 0, 8, 64, "spot shadow attenuates back-facing specular");
+        transform.set_local_rotation({0, 0, 0, 1});
+        transform.set_local_position({});
+        light.type = Light::Directional;
+        light.shadows = 0;
+        light.shadow_strength = 1;
+        light.intensity = 0.5f;
+        camera.target_texture = &target;
     }
     {
         Shader particle_shader;

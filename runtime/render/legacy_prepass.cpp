@@ -117,7 +117,7 @@ float4 main(float4 p : SV_Position) : SV_Target {
             }
             float nl = saturate(dot(n, l));
             float strength = lights[i].color.w * (cone.w > 0 ? shadowFade : sunFade);
-            if (haveDepth && strength > 0 && nl > 0) {
+            if (haveDepth && strength > 0) {
                 // Offset grazing receivers along the world normal, in shadow texels.
                 float normalBias = cone.w > 0 ? spot.bias.y * axial : cascade[tile].bias.y;
                 float3 offset = n * (normalBias * sqrt(saturate(1 - nl * nl)));
@@ -128,11 +128,12 @@ float4 main(float4 p : SV_Position) : SV_Target {
                     atten *= 1 - strength * shadowCoverage(shadowMap, mul(cascade[tile].worldToClip, receiver),
                                                             cascade[tile].bias, tiles > 1 ? tile : -1);
             }
-            float diffuse = nl * atten;
+            // The legacy light buffer stores the Blinn highlight independently of
+            // Lambert diffuse. Even at zero N dot L the highlight can receive a shadow.
             float nh = saturate(dot(n, normalize(view + l)));
             float spec = pow(nh, max(1e-4, ns.a * 128));
-            float3 rgb = lights[i].color.rgb * diffuse;
-            sum += float4(rgb, dot(rgb, luminance.xyz) * spec);
+            float3 color = lights[i].color.rgb;
+            sum += float4(color * (nl * atten), dot(color, luminance.xyz) * (spec * atten));
         }
     }
     return hdr ? sum : exp2(-sum);

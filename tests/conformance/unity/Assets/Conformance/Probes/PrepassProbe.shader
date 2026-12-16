@@ -14,7 +14,7 @@ Shader "Hidden/Conformance/Prepass"
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
-            float4 frag() : SV_Target { return float4(0.5, 0.5, 0, 0); }
+            float4 frag() : SV_Target { return float4(0.65, 0.5, 0.1, 0.25); }
             ENDCG
         }
         Pass
@@ -26,7 +26,11 @@ Shader "Hidden/Conformance/Prepass"
             #pragma vertex vert
             #pragma fragment frag
             sampler2D _LightBuffer;
-            float4 frag() : SV_Target { return float4(0, tex2D(_LightBuffer, 0.5).r, 1, 1); }
+            float4 frag() : SV_Target
+            {
+                float4 light = tex2D(_LightBuffer, 0.5);
+                return float4(light.r, light.a, 1, 1);
+            }
             ENDCG
         }
     }
