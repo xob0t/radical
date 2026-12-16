@@ -391,6 +391,29 @@ int main() {
         active_render_settings().ambient_sky = {0, 0, 0, 1};
         active_render_settings().changed();
 
+        {
+            auto* sun = make_light(Light::Directional, {}, 10, 1);
+            auto* baked = make_light(Light::Directional, {}, 10, 5);
+            auto* point = make_light(Light::Point, {0, 0, -2}, 12, 1);
+            baked->baking.is_baked = point->baking.is_baked = true;
+            baked->baking.bake_type = point->baking.bake_type = LightBakingOutput::Baked;
+            BoxCtx small{{0, 0, 0}, {1, 1, 0}};
+            LightTarget lt{nullptr, 0, box_bounds, &small};
+            ScopedLightTarget slt(&lt);
+            begin_camera_lighting();
+            const auto a = object_lights(OnePassLightMode::Off);
+            expect(a.base && a.base->light_color[0] == sun->intensity && !a.add_count && baked->enabled,
+                   "baked lights stay enabled without displacing or adding to realtime lights");
+            point->baking.bake_type = LightBakingOutput::Mixed;
+            baked->baking.is_baked = false;
+            note_light_changed();
+            begin_camera_lighting();
+            const auto b = object_lights(OnePassLightMode::Off);
+            expect(b.base && b.base->light_color[0] == baked->intensity && b.add_count == 2,
+                   "mixed lights and lights without completed baking still contribute");
+            clear_created();
+        }
+
         // 1. 6 point lights on a small sprite -> 4 packed in vertex lights + 2 folded into SH, 0 ForwardAdd.
         {
             for (int k = 0; k < 6; k++) {

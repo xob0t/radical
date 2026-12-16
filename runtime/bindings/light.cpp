@@ -7,6 +7,7 @@
 
 using namespace radical;
 using render::Light;
+using render::LightBakingOutput;
 using render::RenderSettings;
 
 namespace {
@@ -27,6 +28,24 @@ RenderSettings& rs() { return render::active_render_settings(); }
 }  // namespace
 
 // --- Light ---------------------------------------------------------------------------------------------------------
+
+RADICAL_ICALL("UnityEngine.Light::get_bakingOutput_Injected(System.IntPtr,UnityEngine.LightBakingOutput&)", void,
+              light_get_baking, (intptr_t self, LightBakingOutput* value)) {
+    Light* l = light(self);
+    if (value) *value = l ? l->baking : LightBakingOutput{};
+}
+RADICAL_ICALL("UnityEngine.Light::set_bakingOutput_Injected(System.IntPtr,UnityEngine.LightBakingOutput&)", void,
+              light_set_baking, (intptr_t self, const LightBakingOutput* value)) {
+    if (value) set_light(self, &Light::baking, *value);
+}
+RADICAL_ICALL("UnityEngine.Light::get_bakingOutput_Injected(UnityEngine.LightBakingOutput&)", void,
+              light_get_baking_direct, (Il2CppObject* self, LightBakingOutput* value)) {
+    light_get_baking(managed::cached_ptr(self), value);
+}
+RADICAL_ICALL("UnityEngine.Light::set_bakingOutput_Injected(UnityEngine.LightBakingOutput&)", void,
+              light_set_baking_direct, (Il2CppObject* self, const LightBakingOutput* value)) {
+    light_set_baking(managed::cached_ptr(self), value);
+}
 
 RADICAL_ICALL("UnityEngine.Light::get_type_Injected(System.IntPtr)", int32_t, light_get_type, (intptr_t self)) {
     Light* l = light(self);
