@@ -292,10 +292,11 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         if (rebuild) {
             // Recreating just one actor reorders its constraints relative to the
             // rest of a joint chain, changing the result of a finite solver pass.
+            // Unjointed bodies keep the rebuild path to preserve contact ordering.
             auto switched = entry.dynamics;
             switched.kinematic = d.kinematic;
             if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
-                scene.switch_kinematic(entry.id, d)) {
+                scene.has_joint(entry.id) && scene.switch_kinematic(entry.id, d)) {
                 if (edited) scene.set_pose(entry.id, current);
                 entry.velocity = scene.velocity(entry.id).value_or(Velocity{});
             } else {

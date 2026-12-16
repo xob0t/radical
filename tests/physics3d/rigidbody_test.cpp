@@ -652,6 +652,8 @@ void joint_switch() {
         joint->connect(links[parent[i]]);
     }
     fixed_update(1.f / 60);
+    auto hub = [] { return query_scene()->raycast({0, 1, -1}, {0, 0, 1}, 2); };
+    const auto pinned = hub();
     for (int i = 0; i < 9; ++i) {
         links[i]->transform()->set_position({rest[i].x + (7 * i % 5 - 2) / 64.f,
                                              rest[i].y + (3 * i % 7 - 3) / 128.f, (i % 3 - 1) / 64.f});
@@ -663,10 +665,16 @@ void joint_switch() {
         links[i]->velocity.angular = {float(i % 2 * 4 - 2), float(i % 3 - 1), (7 * i % 5 - 2) * 1.5f};
     }
     fixed_update(1.f / 60);
+    const auto released = hub();
+    expect(pinned && released && pinned->body == released->body, "release preserves the jointed actor");
     expect_near(links[0]->transform()->position().x, -.05027627, 1e-5, "released fork root");
     expect_near(links[2]->velocity.linear.x, -.766019, 1e-4, "released hub velocity");
     expect_near(links[5]->velocity.angular.z, -4.288027, 1e-4, "released branch spin");
     expect_near(links[8]->transform()->position().z, .00821706, 1e-5, "released fork tip");
+    change(reinterpret_cast<Il2CppObject*>(&links[2]), true);
+    sync_transforms();
+    const auto repinned = hub();
+    expect(released && repinned && released->body == repinned->body, "repin preserves the jointed actor");
     for (auto* link : links) link->game_object->set_active_self(false);
     fixed_update(dt);
 }
@@ -702,7 +710,8 @@ void kinematic_motion() {
     expect_near(rb->velocity.angular.x, 0, 1e-5, "released local Z lock blocks tilt");
     expect_near(rb->velocity.angular.z, 0, 1e-5, "release applies the principal Z lock before an impulse");
     const auto released = hit();
-    expect(first && released && first->body == released->body, "switch keeps the same actor");
+    expect(first && released && first->collider == released->collider && first->body != released->body,
+           "an isolated sphere rebuilds the actor and keeps its collider identity on release");
     expect_near(rb->transform()->position().x, .2, 1e-5, "pending kinematic target discarded");
     expect_near(rb->velocity.angular.y, 3.996, 1e-4, "completed rotation continues with angular damping");
     change(self, true);
@@ -725,7 +734,7 @@ void kinematic_motion() {
     rb->transform()->set_position({0, 0, 0});
     sync_transforms();
     const auto pinned = hit();
-    expect(first && pinned && first->body == pinned->body, "repin retains actor and applies pose edits");
+    expect(first && pinned && first->collider == pinned->collider, "repin applies pose edits to the same collider");
     rb->move_position = {5, 0, 0};
     sync_transforms();
     change(self, false);

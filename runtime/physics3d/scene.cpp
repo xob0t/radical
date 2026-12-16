@@ -627,6 +627,12 @@ std::optional<Pose> Scene::pose(BodyId id) const {
     return Pose{vec(p.p), {p.q.x, p.q.y, p.q.z, p.q.w}};
 }
 
+bool Scene::has_joint(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    // PhysX counts attached constraint shaders at both endpoints, excluding contacts.
+    return it != impl_->actors.end() && it->second->getNbConstraints() != 0;
+}
+
 bool Scene::switch_kinematic(BodyId id, const Dynamics& d) {
     auto* rb = impl_->moving(id, !d.kinematic);
     if (!rb) return false;

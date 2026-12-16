@@ -261,10 +261,12 @@ when connected, or once scene loading or cloning has wired the bodies. Posing a
 or reassigning the same body preserves that frame. Positive owner spin reaches the low
 twist limit, as measured by the
 [Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
-Transform. A change to [`isKinematic` alone](../tests/conformance/probes/physics3d-joint-switch.md)
+Transform. On a jointed body, changing [`isKinematic` alone](../tests/conformance/probes/physics3d-joint-switch.md)
 keeps the actor and its constraints in place. Rebuilding only the joints on a changed body
-would reorder them relative to other branches and change the first solver step. Entering
-kinematic mode clears dynamic motion. Releasing the body retains velocity from its last
+would reorder them relative to other branches and change the first solver step. Bodies without
+joints keep the existing rebuild path to preserve contact ordering.
+
+For both paths, entering kinematic mode clears dynamic motion. Release retains velocity from the last
 completed move and cancels pending targets. Explicit velocity assignments after release take
 precedence. Mass or collider changes still replace the actor and preserve the reference pose.
 Removing an actor releases its constraints first. Removing a joint releases it on the next sync.
