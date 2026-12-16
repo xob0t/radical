@@ -7,6 +7,8 @@ namespace RadicalConformance
     {
         const int Mask = 1 << 8;
         CharacterController c;
+        float moved;
+        public override int Frames { get { return 3; } }
         readonly Vector3 target = Vector3.forward * 4;
 
         static bool Visible(Vector3 center, int mask)
@@ -31,8 +33,19 @@ namespace RadicalConformance
 
         protected override void Step()
         {
+            if (Frame == 2)
+            {
+                c.Move(Vector3.forward);
+                Conf.Line("paused " + Conf.P(Time.deltaTime) + " " + Conf.F(c.velocity.z));
+                Time.timeScale = 1f;
+                Object.DestroyImmediate(c);
+                Conf.Line("destroyed " + Conf.B(Visible(target, Mask)));
+                Finish();
+                return;
+            }
             if (Frame == 1)
             {
+                Conf.Line("velocity retained " + Conf.B(c.velocity.z == moved));
                 Positions("stepped");
                 Surface(target);
                 var hits = Physics.RaycastAll(target - 3 * Vector3.right, Vector3.right, 6, Mask);
@@ -43,9 +56,13 @@ namespace RadicalConformance
                 Conf.Line("disabled " + Conf.B(Visible(target, Mask)));
                 c.enabled = true;
                 Conf.Line("enabled " + Conf.B(Visible(target, Mask)));
-                Object.DestroyImmediate(c);
-                Conf.Line("destroyed " + Conf.B(Visible(target, Mask)));
-                Finish();
+                Conf.Line("velocity enabled " + Conf.B(c.velocity.z == moved));
+                c.Move(Vector3.right);
+                c.Move(0.25f * Vector3.forward);
+                Conf.Line("velocity last " + Conf.P(c.velocity.x) + " " + Conf.P(c.velocity.z * Time.deltaTime));
+                c.Move(Vector3.zero);
+                Conf.Line("velocity stopped " + Conf.P(c.velocity.z));
+                Time.timeScale = 0f;
                 return;
             }
             if (Frame != 0) return;
@@ -66,7 +83,10 @@ namespace RadicalConformance
             var zero = Vector3.zero;
             Conf.Line("inside " + Conf.B(Physics.Raycast(zero, x, 6, Mask)) + " " +
                       Conf.B(Physics.SphereCast(zero, 0.25f, x, out hit, 6, Mask)));
+            Conf.Line("velocity initial " + Conf.P(c.velocity.z));
             c.Move(target);
+            moved = c.velocity.z;
+            Conf.Line("velocity moved " + Conf.P(moved * Time.deltaTime));
             Positions("moved");
             Physics.SyncTransforms();
             Positions("synced");

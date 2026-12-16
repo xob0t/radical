@@ -64,6 +64,7 @@ public:
 
     ControllerShape shape;
     int32_t collision_flags = 0;  // the last Move, never copied to a clone
+    Vector3 velocity{};  // world displacement of the last Move per scaled second
 };
 
 struct Settings {

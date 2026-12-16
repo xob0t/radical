@@ -51,7 +51,9 @@ on methods named `_Injected`. The components support scene and prefab loading,
 
 - `CharacterController.Move` immediately sweeps the upright capsule and writes the displacement
   back through the Transform in world space. The caller supplies gravity in the displacement.
-  `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
+  `collisionFlags` and `isGrounded` describe the last move. The controller's `velocity` is the
+  actual world displacement after collision divided by the scaled step. At zero delta time
+  Unity reports the displacement itself. Parent motion is excluded. The centre uses the full Transform,
   height scales along Y, and radius scales by the larger absolute X or Z scale.
 - `SphereCollider` transforms its local centre with the full signed Transform. Its world radius
   uses the largest absolute axis of the lossy scale. Bounds, closest points, simulation and
