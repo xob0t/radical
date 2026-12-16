@@ -1,0 +1,5 @@
+{
+  "probe": "material-friction-inverted",
+  "fps": 60,
+  "build": "mono"
+}

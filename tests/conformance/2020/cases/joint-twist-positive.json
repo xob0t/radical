@@ -1,0 +1,6 @@
+{
+  "probe": "joint-cone-contact",
+  "case": "twist-positive",
+  "fps": 60,
+  "build": "mono"
+}
