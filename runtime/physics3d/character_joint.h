@@ -35,7 +35,7 @@ private:
 
 class CharacterJoints {
 public:
-    void sync(Scene& scene, const Rigidbodies& bodies);
+    void sync(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals);
 
 private:
     struct Entry {

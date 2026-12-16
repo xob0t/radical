@@ -7,6 +7,7 @@
 #include "assets/assets.h"
 #include "core/class_cache.h"
 #include "core/unity_math.h"
+#include "physics3d/remove_missing.h"
 #include "physics3d/world.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -261,7 +262,7 @@ void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
     it->second.detect_collisions = rb.detect_collisions;
 }
 
-void Rigidbodies::sync(Scene& scene, bool simulate) {
+void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     for (auto* rb : bodies.view()) {
         auto* go = rb->game_object;
         if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
@@ -344,15 +345,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             }
         }
     }
-    for (auto it = actors_.begin(); it != actors_.end();) {
-        if (!it->second.seen) {
-            scene.remove(it->second.id);
-            it = actors_.erase(it);
-        } else {
-            it->second.seen = false;
-            ++it;
-        }
-    }
+    removals.collect(actors_);
 }
 
 namespace {

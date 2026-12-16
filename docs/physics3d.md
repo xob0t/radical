@@ -49,6 +49,13 @@ reads gravity, the default contact material and the 32 layer masks from `Physics
 on methods named `_Injected`. The components support scene and prefab loading,
 `AddComponent` and `Instantiate`.
 
+When a sync finds missing components, the bridge releases them in the order they were
+first disabled or destroyed since the previous sync. Components without a lifecycle
+notification fall back to creation order. PhysX reuses released slots on subsequent steps.
+The [removal probe](../tests/conformance/probes/physics3d-removal.md) checks that creating
+empty GameObjects cannot change later contacts through hash table order. A component
+reactivated before sync keeps its existing actor if its geometry is unchanged.
+
 - Box, sphere, capsule and mesh colliders retain authored static and dynamic friction,
   bounciness and both combine modes from class 134 (`PhysicMaterial` in Unity 2020,
   `PhysicsMaterial` in Unity 6). Each shape on a compound body uses its collider's

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -24,6 +25,82 @@ T* component(GameObject* go) {
     auto* c = new T();
     go->add_component(c);
     return c;
+}
+
+enum class Removal { Destroy, Deactivate, Parent, Collider, Mixed };
+
+void removal_order(Removal how, int count, int gaps, bool reverse = false) {
+    physics3d::shutdown();
+    settings().contact_offset = .01f;
+    auto box = [](Vector3 position, bool moving) {
+        auto* go = player::create_game_object("Box");
+        go->transform()->set_position(position);
+        if (moving) component<Rigidbody>(go);
+        component<BoxCollider>(go);
+        return go;
+    };
+    auto* floor = box({0, -.5f, 0}, false);
+    floor->transform()->local_scale = {60, 1, 60};
+    auto* root = player::create_game_object("Root");
+    std::vector<GameObject*> temporary;
+    for (int i = 0; i < count; ++i) {
+        if (i == 2) {
+            for (int j = 0; j < gaps; ++j) player::destroy_immediate(player::create_game_object("Empty"));
+        }
+        // Statics enter the scene first, then moving bodies.
+        const bool moving = how == Removal::Mixed ? i >= count / 2 : count != 6;
+        temporary.push_back(box({100.f + 2 * i, 1, 0}, moving));
+    }
+    if (reverse) std::reverse(temporary.begin(), temporary.end());
+    if (how == Removal::Parent) {
+        for (auto* go : temporary) player::set_parent(go->transform(), root->transform(), true);
+    }
+    sync_transforms();
+    fixed_update(dt);
+    if (how == Removal::Parent) {
+        player::set_active(root, false);
+    } else {
+        for (auto* go : temporary) {
+            if (how == Removal::Destroy) player::destroy_immediate(go);
+            else if (how == Removal::Collider)
+                player::set_behaviour_enabled(static_cast<BoxCollider*>(go->components.back()), false);
+            else player::set_active(go, false);
+        }
+    }
+    fixed_update(dt);
+
+    // Unity 2020.3.49f1 and Unity 6 reuse the released shape slots on the next step.
+    // A different release order changes the later stack even though it is far away.
+    GameObject* stack[8];
+    for (int i = 0; i < 8; ++i) stack[i] = box({.01f * i, .55f + 1.01f * i, 0}, true);
+    for (int i = 0; i < 40; ++i) fixed_update(dt);
+    auto top = stack[7]->transform()->position();
+    Vector3 expected = count == 6 ? Vector3{.10419f, 7.470605f, .01838f} : Vector3{.109238f, 7.471886f, -.076014f};
+    if (reverse) expected = {.164520f, 7.47209f, .118183f};
+    expect_near(top.x, expected.x, 1e-4, "stack after ordered removal, x");
+    expect_near(top.y, expected.y, 1e-4, "stack after ordered removal, y");
+    expect_near(top.z, expected.z, 1e-4, "stack after ordered removal, z");
+    for (auto* go : stack) player::destroy_immediate(go);
+    player::destroy_immediate(floor);
+    if (how != Removal::Destroy && how != Removal::Parent)
+        for (auto* go : temporary) player::destroy_immediate(go);
+    player::destroy_immediate(root);
+}
+
+void reactivated_before_sync() {
+    physics3d::shutdown();
+    auto* go = player::create_game_object("Box");
+    component<BoxCollider>(go);
+    component<Rigidbody>(go);
+    sync_transforms();
+    auto hit = [] { return query_scene()->raycast({0, 0, -2}, {0, 0, 1}, 4); };
+    const auto before = hit();
+    player::set_active(go, false);
+    player::set_active(go, true);
+    sync_transforms();
+    const auto after = hit();
+    expect(before && after && before->body == after->body, "a pending disable alone cannot retire a live actor");
+    player::destroy_immediate(go);
 }
 
 void forces() {
@@ -1009,6 +1086,16 @@ void creation() {
 }  // namespace
 
 int main() {
+    removal_order(Removal::Destroy, 6, 0);
+    removal_order(Removal::Destroy, 64, 0);
+    removal_order(Removal::Deactivate, 64, 11);
+    removal_order(Removal::Deactivate, 64, 11, true);
+    removal_order(Removal::Destroy, 64, 0, true);
+    removal_order(Removal::Parent, 64, 11, true);
+    removal_order(Removal::Collider, 6, 0, true);
+    removal_order(Removal::Mixed, 64, 0, true);
+    reactivated_before_sync();
+    physics3d::shutdown();
     joint_chain();
     // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.
     physics3d::shutdown();
