@@ -5,7 +5,6 @@
 #include <array>
 #include <cmath>
 
-#include "DetourLocalBoundary.h"
 #include "core/unity_math.h"
 
 namespace radical::navigation {
@@ -32,15 +31,18 @@ struct Pattern {
 
 // Detour orders each boundary with walkable space on its right. Only test
 // outward crossings. A baked edge already includes the agent clearance.
-float wall_time(const dtLocalBoundary& boundary, Vector3 v) {
-    const float* pos = boundary.getCenter();
+float wall_time(const Boundary& boundary, Vector3 v, const Vector3* corner = nullptr) {
     float first = INFINITY;
-    for (int i = 0; i < boundary.getSegmentCount(); ++i) {
-        const float* s = boundary.getSegment(i);
-        const Vector3 a{s[0] - pos[0], 0, s[2] - pos[2]};
-        const Vector3 edge{s[3] - s[0], 0, s[5] - s[2]};
+    for (int i = 0; i < boundary.count; ++i) {
+        const auto& a = boundary.edges[i].origin;
+        const auto& edge = boundary.edges[i].delta;
         const float denom = cross(v, edge).y;
         if (denom <= 1e-7f) continue;
+        // A funnel leg can graze a wall exactly at its endpoint. Continue
+        // looking for a wall beyond the turn, and keep both edges when
+        // testing alternate velocities.
+        if (corner && (length(sub(a, *corner)) < 1e-5f ||
+                       length(sub(add(a, edge), *corner)) < 1e-5f)) continue;
         const float time = cross(a, edge).y;
         const float along = cross(a, v).y;
         if (time >= 0 && time <= denom && along >= 0 && along <= denom)
@@ -49,7 +51,7 @@ float wall_time(const dtLocalBoundary& boundary, Vector3 v) {
     return first;
 }
 
-Vector3 choose_velocity(const dtLocalBoundary& boundary, Vector3 desired, Vector3 current, int quality) {
+Vector3 choose_velocity(const Boundary& boundary, Vector3 desired, Vector3 current, int quality) {
     static const Pattern patterns[] = {{5, 2, 1}, {5, 2, 2}, {7, 2, 3}, {7, 3, 3}};
     const Pattern& pattern = patterns[quality - 1];
     const float speed = length(desired);
@@ -84,16 +86,19 @@ Vector3 choose_velocity(const dtLocalBoundary& boundary, Vector3 desired, Vector
 
 }  // namespace
 
-Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type) {
+Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,
+                    const Vector3* target) {
     const float range = unity_math::length(desired);
     if (quality < 1 || quality > 4 || !(range > 0) || !std::isfinite(range)) return desired;
-    dtLocalBoundary boundary;
+    Boundary boundary;
     const Surface* surface = local_boundary(boundary, point, range, area_mask, agent_type);
-    if (!surface || !boundary.getSegmentCount()) return desired;
+    if (!surface || !boundary.count) return desired;
     const auto& q = surface->rotation;
     const Quaternion inverse{-q.x, -q.y, -q.z, q.w};
     const Vector3 heading = rotate(inverse, desired);
-    if (wall_time(boundary, heading) > 1) return desired;
+    Vector3 corner = target ? rotate(inverse, sub(*target, point)) : Vector3{};
+    corner.y = 0;
+    if (wall_time(boundary, heading, target ? &corner : nullptr) > 1) return desired;
     current.y = 0;
     return rotate(q, choose_velocity(boundary, heading, rotate(inverse, current), quality));
 }

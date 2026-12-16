@@ -309,6 +309,13 @@ void wall_avoidance() {
             heading = unity_math::scale(unity_math::normalized(heading), 5);
             const auto v = avoid_walls(from, heading, heading, 4, -1, 0);
             check(unity_math::dot(v, heading) > 24.75f, "glancing turn keeps speed across carved seams");
+            // The collinear path also touches the near end of the box.
+            // On diagonal paths the far corner is the only contact.
+            if (offset == 0) continue;
+            const Vector3 corner{4.1f, 1, 4};
+            const auto tangent = avoid_walls(from, heading, heading, 4, -1, 0, &corner);
+            expect_near(tangent.x, heading.x, 1e-5, "contact at the steering endpoint leaves heading clear");
+            expect_near(tangent.z, heading.z, 1e-5, "no lateral step at a grazing endpoint");
         }
     }
     set_carve_boxes({});

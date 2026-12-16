@@ -287,6 +287,20 @@ void avoids(const Path& p, CarveBox box, float radius) {
     }
 }
 
+void wall_selection() {
+    auto b = floor_bake();
+    b.tiles.clear();
+    // Six tiles in a corridor. The side edges initially fill the local
+    // boundary, then the end wall displaces one of the trailing segments.
+    for (int i = 1; i <= 6; ++i)
+        b.tiles.push_back(tile(i, 0, (i > 1 ? 16 : 0) | (i < 6 ? 1 : 0)));
+    activate(1, decode(b));
+    const Vector3 east{5, 0, 0};
+    CHECK(avoid_walls({10.2f, 0, 1}, east, east, 4, -1, 0).x == 5);
+    CHECK(avoid_walls({10.6f, 0, 1}, east, east, 4, -1, 0).x < 4);
+    deactivate(1);
+}
+
 void carving() {
     auto b = floor_bake();
     const Vector3 left{2.1f, 0, 1}, right{3.9f, 0, 1}, center{3, 0, 1};
@@ -514,6 +528,7 @@ int main() {
     obstacle_unload();
     queries();
     triangulation();
+    wall_selection();
     carving();
     split_portal();
     carving_layers();
