@@ -58,12 +58,15 @@ on methods named `_Injected`. All three components support scene and prefab load
   updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger boxes never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
-  raycasts and closest sphere casts against synchronized solid boxes. The first query can create
+  raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
+  against synchronized solid boxes. The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
   poses. Call `Physics.SyncTransforms` to publish edits between steps. Box creation, retirement,
   layer changes and instance ID reassignment invalidate the query cache.
 - Cast masks are independent of simulation layers. Casts skip initial overlaps and report
-  the closest remaining hit with its collider instance ID, point, normal and travel distance.
+  each hit with its collider instance ID, point, normal and travel distance. Multi-hit results
+  have unspecified order. Allocating queries return a typed empty array on a miss.
+  The non-allocating sweep stops at capacity and leaves unused elements unchanged.
   The [query tests](../tests/physics3d/queries_test.cpp) exercise the Unity 2020 payload and masks.
 - The [player test](../tests/physics3d/player_test.cpp) uses synthetic serialized files and
   calls the registered bindings, including floor, wall, layer and lifecycle cases. The Unity 6
@@ -85,7 +88,7 @@ A Rigidbody with no solid boxes or with `detectCollisions` off still moves.
   motion types without a controller in the scene.
 - `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
   manual inertia tensors and collision callbacks are outside this implementation. The player
-  also lacks mesh colliders, shear, `SimpleMove`, trigger, controller and multi-hit queries and the `autoSyncTransforms` switch.
+  also lacks mesh colliders, shear, `SimpleMove`, trigger and controller queries and the `autoSyncTransforms` switch.
 
 ## Scene contract
 
