@@ -7,7 +7,7 @@ namespace RadicalConformance
     [ConformanceProbe("navmesh-boundary")]
     public class NavMeshBoundaryProbe : Probe
     {
-        public override int Frames { get { return 154; } }
+        public override int Frames { get { return 187; } }
         NavMeshAgent agent;
         bool bend, slowed, resumed;
         float minimum;
@@ -48,6 +48,34 @@ namespace RadicalConformance
             Destroy(agent.gameObject);
         }
 
+        Vector3 firstTarget;
+
+        // Plan at rest, then travel eight equal steps toward the first corner.
+        // Derive speed from the baked path so the gap does not depend on the bake.
+        void Approach(int tick, float gap, bool straight)
+        {
+            if (tick == 0)
+            {
+                Begin(false, straight);
+                agent.speed = 0;
+                agent.acceleration = 3000;
+            }
+            if (tick == 1)
+            {
+                firstTarget = agent.steeringTarget;
+                float distance = Vector3.Distance(firstTarget, agent.nextPosition);
+                agent.speed = (distance - gap) / (8 * Time.deltaTime);
+            }
+            if (tick == 10)
+            {
+                float left = Vector3.Distance(firstTarget, agent.nextPosition);
+                bool changed = Vector3.Distance(firstTarget, agent.steeringTarget) > 0.05f;
+                Conf.Line((straight ? "goal" : "corner") + " gap " + Conf.P(left) +
+                          " changed " + Conf.B(changed) + " path " + Conf.B(agent.hasPath));
+                Destroy(agent.gameObject);
+            }
+        }
+
         protected override void Step()
         {
             if (Frame == 0) SceneManager.LoadScene("NavMeshBoundary", LoadSceneMode.Additive);
@@ -56,12 +84,15 @@ namespace RadicalConformance
             else if (Frame == 86) Begin(false, false);
             else if (Frame == 121) End("disabled");
             else if (Frame == 122) Begin(true, true);
-            else if (Frame == 153)
-            {
-                End("clear");
-                Finish();
-            }
+            else if (Frame == 153) End("clear");
             else if (Frame < 153) Observe();
+            else if (Frame < 165) Approach(Frame - 154, 0.012f, false);
+            else if (Frame < 176) Approach(Frame - 165, 0.008f, false);
+            else
+            {
+                Approach(Frame - 176, 0.008f, true);
+                if (Frame == 186) Finish();
+            }
         }
     }
 }

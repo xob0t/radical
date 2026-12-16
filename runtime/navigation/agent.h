@@ -48,6 +48,7 @@ public:
     Vector3 path_end() const { return has_path() ? path.corners.back() : position; }
     float remaining_distance() const;
     bool has_path() const { return corner < path.corners.size(); }
+    bool reports_path() const;
     bool stale() const;
     Status status() const { return path.status; }
 

@@ -382,6 +382,32 @@ void arrival() {
     expect_near(a.velocity.x, 3.6, 1e-4, "coast down under acceleration limit");
 }
 
+void corner_distance() {
+    Actor actor;
+    auto& a = actor.a;
+    a.settings.speed = 4;
+    a.settings.acceleration = 100;
+    a.settings.auto_braking = false;
+    a.settings.avoidance_type = 0;
+    const Vector3 start{1, 1, 4}, bend{2, 1, 4}, end{2, 2, 8};
+    for (float gap : {0.011f, 0.009f}) {
+        check(a.warp(start) && a.set_path({Status::Complete, {start, bend, end}}), "approach a right angle");
+        update_agents(0.1f);
+        update_agents((1 - gap) / a.settings.speed);
+        expect_near(a.position.x, 2 - gap, 1e-5, "turn leaves the carried displacement intact");
+        check(a.steering_target().z == (gap < 0.01f ? end.z : bend.z), "switch targets within a centimetre");
+    }
+    // Unity 2020 retains the route even when hasPath temporarily goes false.
+    check(a.warp(start) && a.set_destination(bend), "approach a goal without braking");
+    update_agents(0.1f);
+    update_agents(0.248f);
+    expect_near(a.remaining_distance(), 0.008f, 1e-5, "nearby goal still has remaining distance");
+    check(!a.reports_path() && a.copy_path().corners.size() == 2, "hasPath hides the last centimetre");
+    update_agents(0.025f);
+    expect_near(a.position.x, 2.092f, 1e-5, "coast beyond the goal");
+    check(a.reports_path(), "hasPath returns beyond the goal");
+}
+
 void corners() {
     Actor actor;
     auto& a = actor.a;
@@ -425,6 +451,7 @@ int main() {
     steering();
     wall_avoidance();
     arrival();
+    corner_distance();
     corners();
     changing_obstacles();
     lifecycle();
