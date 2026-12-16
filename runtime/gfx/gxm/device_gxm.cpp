@@ -1141,7 +1141,7 @@ private:
     SceGxmFragmentProgram* clear_fp_depth_ = nullptr;
     float* clear_vertices_ = nullptr;
     uint16_t* linear_indices_ = nullptr;  // 0..65535 for non-indexed draws
-    float* default_attribs_ = nullptr;    // (0,0,0,0) then (1,1,1,1): missing vertex channels
+    float* default_attribs_ = nullptr;    // kDefaultVertexAttribs: missing vertex channels
     std::unique_ptr<GxmTexture> fallback_texture_;
     TransientObjectPool<GridTexture> grid_tex_pool_;
 
@@ -1386,8 +1386,7 @@ bool GxmDevice::init() {
     const float quad[12] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
     std::memcpy(clear_vertices_, quad, sizeof quad);
     default_attribs_ = clear_vertices_ + 12;
-    const float defs[8] = {0, 0, 0, 0, 1, 1, 1, 1};
-    std::memcpy(default_attribs_, defs, sizeof defs);
+    std::memcpy(default_attribs_, kDefaultVertexAttribs, sizeof kDefaultVertexAttribs);
 
     fence_word_ = sceGxmGetNotificationRegion();
     *fence_word_ = 1;  // the sentinel scene 1: complete
@@ -2761,7 +2760,7 @@ SceGxmVertexProgram* GxmDevice::vertex_program(GxmProgram* vs, const DrawCall& c
         if (!ok) {
             ga.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
             ga.componentCount = 4;
-            ga.offset = in.semantic == Semantic::Color ? 16 : 0;  // white for colours, else zero
+            ga.offset = uint16_t(default_vertex_attrib_offset(in.semantic));
         }
         if (call_to_gxm[call_stream] < 0) {
             call_to_gxm[call_stream] = int(ns);
