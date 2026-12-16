@@ -332,6 +332,19 @@ void check_input_bindings(std::string_view name, float smooth, float raw, std::u
     expect(result && result->text == text, "direct inputString returns this frame's text, including empty");
 }
 
+void check_named_key(const char16_t* name, int code) {
+    using Direct = bool (*)(Il2CppString*);
+    auto held = test::test_icall<Direct>("UnityEngine.Input::GetKeyString(System.String)");
+    auto down = test::test_icall<Direct>("UnityEngine.Input::GetKeyDownString(System.String)");
+    auto up = test::test_icall<Direct>("UnityEngine.Input::GetKeyUpString(System.String)");
+    if (!held || !down || !up) return;
+
+    Il2CppString key{name};
+    expect_eq(held(&key), input::get_key(code), "direct GetKeyString matches held state");
+    expect_eq(down(&key), input::get_key_down(code), "direct GetKeyDownString matches press edge");
+    expect_eq(up(&key), input::get_key_up(code), "direct GetKeyUpString matches release edge");
+}
+
 void test_input_script_playback(const std::string& script_path) {
     il2cpp::il2cpp_string_length = [](Il2CppString* s) { return int32_t(s->text.size()); };
     il2cpp::il2cpp_string_chars = [](Il2CppString* s) { return reinterpret_cast<Il2CppChar*>(s->text.data()); };
@@ -361,6 +374,8 @@ void test_input_script_playback(const std::string& script_path) {
            "script frame 0: Space down");
     expect(input::input_string() == u"hi #1\U0001F600", "script frame 0: quoted text preserves spaces and '#'");
     check_input_bindings("Horizontal", -0.15f, -1.0f, u"hi #1\U0001F600");
+    check_named_key(u"space", kSpace);
+    check_named_key(u"return", kReturn);
 
     // Frame 1: up Space, tap Return 2 (down on frame 1, up on frame 3)
     input::begin_frame(1, 0.05f);
@@ -370,11 +385,14 @@ void test_input_script_playback(const std::string& script_path) {
     check_input_bindings("Horizontal", 0, 0, u"");
     expect(input::get_key(kReturn) && input::get_key_down(kReturn) && !input::get_key_up(kReturn),
            "script frame 1: tap Return goes down");
+    check_named_key(u"space", kSpace);
+    check_named_key(u"return", kReturn);
 
     // Frame 2: Return still held; mouse 120 340, mousedown 0, scroll -2 1, axis joystick1 0 0.75, button joystick1 3 down
     input::begin_frame(2, 0.05f);
     expect(input::get_key(kReturn) && !input::get_key_down(kReturn) && !input::get_key_up(kReturn),
            "script frame 2: tap Return held on middle frame");
+    check_named_key(u"return", kReturn);
     float mx = 0, my = 0, sx = 0, sy = 0;
     input::get_mouse_position(mx, my);
     input::mouse_scroll_delta(sx, sy);
@@ -391,6 +409,7 @@ void test_input_script_playback(const std::string& script_path) {
     // Frame 3: tap Return ends (frame 1 + 2), mouseup 0
     input::begin_frame(3, 0.05f);
     expect(!input::get_key(kReturn) && input::get_key_up(kReturn), "script frame 3: tap Return released after 2 frames");
+    check_named_key(u"return", kReturn);
     expect(!input::get_mouse_button(0) && input::get_mouse_button_up(0), "script frame 3: mouseup 0");
     input::mouse_scroll_delta(sx, sy);
     expect_near(sx, 0.0f, 1e-5f, "scroll dx resets next frame");
@@ -399,6 +418,7 @@ void test_input_script_playback(const std::string& script_path) {
     // Frame 4: `end` releases all held buttons/axes and disconnects script-named joystick.
     input::begin_frame(4, 0.05f);
     expect(!input::script_active(), "script frame 4: `end` deactivates script");
+    check_named_key(u"return", kReturn);
     expect(!input::get_key(kJoy1Btn3) && input::get_key_up(kJoy1Btn3),
            "script `end` releases held joystick buttons");
     expect_near(input::get_axis("JoyX", false), 0.0f, 1e-5f, "script `end` zeroes joystick axes");
@@ -963,6 +983,8 @@ int run_focus_order_script_check(const char* script_path) {
     radical::test::set_env("RADICAL_INPUT_SCRIPT", script_path);
     input::init();
     expect(!input::script_failed() && input::script_active(), "focus-order script parses cleanly");
+    auto focused = test::test_icall<bool (*)()>("UnityEngine.Application::get_isFocused()");
+    if (!focused) return 1;
 
     // Open the hidden D3D11 window on Windows so `down <Key>` posts real WM_KEYDOWN messages via
     // PostMessageW (hidden_window.cpp forces RADICAL_WINDOW=hidden).
@@ -980,11 +1002,13 @@ int run_focus_order_script_check(const char* script_path) {
     const int kA = input::keycode_from_enum_name("A");
     const int kReturn = input::keycode_from_enum_name("Return");
     input::Touch t{};
+    expect(focused(), "hidden window starts focused");
 
     // Frame 0: `down Space`, `backtouch 0 down 0.5 0.5`, then `focus 0` on the same frame.
     // Queued WM_KEYDOWN(Space) must be delivered BEFORE `focus 0` calls release_all(), so Space
     // reads Down+Up with GetKey false (never leaked as held!) and backtouch 0 reads Canceled.
     input::begin_frame(0, 0.016f);
+    expect(!focused(), "frame 0: focus 0 clears Application.isFocused");
     expect(!input::get_key(kSpace) && input::get_key_down(kSpace) && input::get_key_up(kSpace),
            "same-frame down Space + focus 0: Space flushed and released (not leaked as held)");
     expect_eq(input::back_touch_count(), 1, "same-frame backtouch + focus 0: contact latched as Canceled");
@@ -993,6 +1017,7 @@ int run_focus_order_script_check(const char* script_path) {
 
     // Frame 1: `focus 1` then `down A` -> A is held and previous canceled backtouch is cleared.
     input::begin_frame(1, 0.016f);
+    expect(focused(), "frame 1: focus 1 restores Application.isFocused");
     expect(!input::get_key(kSpace), "frame 1: Space stays released");
     expect(input::get_key(kA) && input::get_key_down(kA) && !input::get_key_up(kA),
            "frame 1: focus 1 + down A holds A");

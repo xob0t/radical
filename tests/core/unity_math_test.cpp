@@ -47,6 +47,19 @@ void euler_round_trips() {
     expect(near(rotate(um::from_euler_rad({0, 0, 90 * D}), {1, 0, 0}), {0, 1, 0}), "Euler(0,0,90) * right = up");
 }
 
+void ortho_normalize() {
+    Vector3 n{3, 4, 0}, t{4, 2, 3};
+    um::ortho_normalize(n, t);
+    expect(near(n, {0.6f, 0.8f, 0}) && near(t, um::normalized({1.6f, -1.2f, 3})),
+           "OrthoNormalize keeps the normal and projects the tangent");
+    n = t = {0, 0, 0};
+    um::ortho_normalize(n, t);
+    expect(near(n, {1, 0, 0}) && near(t, {0, 1, 0}), "OrthoNormalize supplies axes for zero inputs");
+    n = t = {0, 0, 2};
+    um::ortho_normalize(n, t);
+    expect(near(n, {0, 0, 1}) && near(t, {0, -1, 0}), "OrthoNormalize chooses a tangent for parallel inputs");
+}
+
 void inverse_and_look() {
     Quaternion q = um::from_euler_rad({10 * D, 20 * D, 30 * D});
     Quaternion id = q * um::inverse(q);
@@ -218,6 +231,7 @@ int main() {
     matrices();
     edge_cases();
     euler_round_trips();
+    ortho_normalize();
     inverse_and_look();
     interpolation();
     mathf();

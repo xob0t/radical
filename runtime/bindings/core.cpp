@@ -171,6 +171,12 @@ RADICAL_ICALL("UnityEngine.Bindings.BindingsAllocator::FreeNativeOwnedMemory(Sys
 
 // --- Object ------------------------------------------------------------------------------
 
+// Unity 2020 RaycastHit.collider resolves the instance ID directly to a managed wrapper.
+RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID(System.Int32)", Il2CppObject*,
+              object_find_from_instance_id_direct, (int32_t id)) {
+    return id ? managed::wrapper_of(find_object(id)) : nullptr;
+}
+
 // Object.FindObjectFromInstanceID: how RaycastHit2D.collider, Collision2D.collider and ContactPoint2D turn the
 // EntityIds native code wrote into objects (6000.3 passes the EntityId by reference). Null for destroyed objects.
 RADICAL_ICALL("UnityEngine.Object::FindObjectFromInstanceID_Injected(UnityEngine.EntityId&)", intptr_t,
@@ -686,6 +692,38 @@ RADICAL_ICALL("UnityEngine.Object::DontDestroyOnLoad(UnityEngine.Object)", void,
 RADICAL_ICALL("UnityEngine.GameObject::get_tag()", Il2CppString*, game_object_tag_direct, (Il2CppObject* self)) {
     auto* go = object_cast<GameObject>(managed::cached_ptr(self));
     return il2cpp::il2cpp_string_new((go ? go->tag() : tag_from_id(0)).c_str());
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_tag(System.String)", void, game_object_set_tag_direct,
+              (Il2CppObject* self, Il2CppString* tag)) {
+    auto span = name_span(tag);
+    game_object_set_tag(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::CompareTag(System.String)", bool, game_object_compare_tag_direct,
+              (Il2CppObject* self, Il2CppString* tag)) {
+    auto span = name_span(tag);
+    return game_object_compare_tag(managed::cached_ptr(self), &span);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::get_layer()", int32_t, game_object_get_layer_direct, (Il2CppObject* self)) {
+    return game_object_get_layer(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::set_layer(System.Int32)", void, game_object_set_layer_direct,
+              (Il2CppObject* self, int32_t layer)) {
+    game_object_set_layer(managed::cached_ptr(self), layer);
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::NameToLayer(System.String)", int32_t, layer_mask_name_to_layer_direct,
+              (Il2CppString* name)) {
+    auto span = name_span(name);
+    return layer_mask_name_to_layer(&span);
+}
+
+RADICAL_ICALL("UnityEngine.LayerMask::LayerToName(System.Int32)", Il2CppString*, layer_mask_layer_to_name_direct,
+              (int32_t layer)) {
+    return il2cpp::il2cpp_string_new(assets::layer_to_name(assets::settings(), layer).c_str());
 }
 
 RADICAL_ICALL("UnityEngine.GameObject::Internal_CreateGameObject(UnityEngine.GameObject,System.String)", void,
@@ -1257,6 +1295,85 @@ RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(System.Int
         if (p) t->set_position(*p);
         if (r) t->set_rotation(*r);
     }
+}
+
+// Rotate(axis, degrees, space) supplies a world axis and radians. RotateAround(point, axis, degrees)
+// has already moved the position in managed code before calling this same rotation step.
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_internal, (intptr_t self, const Vector3* axis, float radians)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || !axis) return;
+    t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around, (intptr_t self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(self, axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_local, (intptr_t self, const Vector3* axis, float radians)) {
+    Transform* t = object_cast<Transform>(self);
+    if (!t || !axis) return;
+    // The obsolete RotateAroundLocal uses parent-space axes, unlike Rotate(..., Space.Self).
+    Quaternion q = unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->local_rotation);
+    transform_set_local_rotation(self, &q);
+}
+
+// Unity 2020 instance calls pass the managed Transform as the implicit receiver.
+RADICAL_ICALL("UnityEngine.Transform::TransformPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_point_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_transform_point(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_point_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_inverse_transform_point(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformDirection_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_direction_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_transform_direction(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformDirection_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_direction_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_inverse_transform_direction(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::TransformVector_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_transform_vector_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_transform_vector(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::InverseTransformVector_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_inverse_transform_vector_direct, (Il2CppObject* self, const Vector3* value, Vector3* ret)) {
+    transform_inverse_transform_vector(managed::cached_ptr(self), value, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)",
+              void, transform_set_pos_rot_direct, (Il2CppObject* self, const Vector3* p, const Quaternion* r)) {
+    transform_set_pos_rot(managed::cached_ptr(self), p, r);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, transform_look_at_direct, (Il2CppObject* self, const Vector3* target, const Vector3* up)) {
+    transform_look_at(managed::cached_ptr(self), target, up);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_internal_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around_internal(managed::cached_ptr(self), axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAround_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around(managed::cached_ptr(self), axis, radians);
+}
+
+RADICAL_ICALL("UnityEngine.Transform::RotateAroundLocal_Injected(UnityEngine.Vector3&,System.Single)",
+              void, transform_rotate_around_local_direct, (Il2CppObject* self, const Vector3* axis, float radians)) {
+    transform_rotate_around_local(managed::cached_ptr(self), axis, radians);
 }
 
 RADICAL_ICALL("UnityEngine.Transform::GetPositionAndRotation_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Quaternion&)",

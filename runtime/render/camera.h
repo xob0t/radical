@@ -28,6 +28,8 @@ public:
     // Camera.allowHDR: with image effects, the camera draws into a half-float target where the device has them
     // (render::camera_effect_format).
     bool allow_hdr = true;
+    static constexpr int32_t DeferredLighting = 2;
+    int32_t rendering_path = -1;  // RenderingPath.UsePlayerSettings
     bool use_physical_properties = false;
     // Camera.depthTextureMode (DepthTextureMode flags: 1 Depth, 2 DepthNormals, 4 MotionVectors); never serialized.
     // Depth sets _CameraDepthTexture before the camera draws (render::camera_depth_texture).

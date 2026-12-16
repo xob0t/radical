@@ -168,6 +168,8 @@ LightMode light_mode_of(const ShaderPass& pass) {
         const char* v = t.second.c_str();
         if (strcasecmp(v, "ForwardBase") == 0) m = LightMode::ForwardBase;
         else if (strcasecmp(v, "ForwardAdd") == 0) m = LightMode::ForwardAdd;
+        else if (strcasecmp(v, "PrePassBase") == 0) m = LightMode::PrePassBase;
+        else if (strcasecmp(v, "PrePassFinal") == 0) m = LightMode::PrePassFinal;
         else if (strcasecmp(v, "Always") == 0 || strcasecmp(v, "SRPDefaultUnlit") == 0) m = LightMode::Unlit;
         else m = LightMode::NotDrawn;
         break;

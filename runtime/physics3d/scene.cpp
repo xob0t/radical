@@ -122,11 +122,24 @@ std::shared_ptr<Sdk> acquire_sdk() {
 
 BodyId body_id(const PxRigidActor& actor) { return BodyId(reinterpret_cast<uintptr_t>(actor.userData)); }
 
-PxQueryFilterData query_filter(uint32_t mask) {
+PxQueryFilterData query_filter(uint32_t mask, InitialOverlap initial = InitialOverlap::Include) {
     PxQueryFilterData data;
     data.data.word0 = mask;
+    if (initial == InitialOverlap::Exclude) data.flags |= PxQueryFlag::ePOSTFILTER;
     return data;
 }
+
+// Reject initial overlaps before PhysX chooses the closest block. Discarding the
+// result afterwards would hide any other collider farther along the cast.
+struct CastFilter final : PxQueryFilterCallback {
+    PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape*, const PxRigidActor*, PxHitFlags&) override {
+        return PxQueryHitType::eBLOCK;
+    }
+    PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit& hit) override {
+        return static_cast<const PxLocationHit&>(hit).hadInitialOverlap() ? PxQueryHitType::eNONE
+                                                                         : PxQueryHitType::eBLOCK;
+    }
+};
 
 bool valid_cast(PxVec3& dir, float distance, uint32_t mask) {
     // PhysX treats all-zero query data as no filter, while an empty layer mask selects nothing.
@@ -188,6 +201,8 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
     return result;
 }
 
+bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
+
 BodyId Scene::add(const Body& body) {
     auto& w = *impl_;
     Geometry geom;
@@ -239,6 +254,12 @@ bool Scene::move_kinematic(BodyId id, Pose target) {
     auto* rb = impl_->moving(id, true);
     if (!rb || !px(target).isValid()) return false;
     rb->setKinematicTarget(px(target));
+    return true;
+}
+
+bool Scene::set_gravity(Vector3 gravity) {
+    if (!px(gravity).isFinite()) return false;
+    impl_->scene->setGravity(px(gravity));
     return true;
 }
 
@@ -306,21 +327,26 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
     return result;
 }
 
-std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask) const {
+std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float distance, uint32_t mask,
+                                  InitialOverlap initial) const {
     auto dir = px(direction);
     if (!px(origin).isFinite() || !valid_cast(dir, distance, mask)) return {};
     PxRaycastBuffer hits;
-    if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, query_filter(mask))) return {};
+    CastFilter filter;
+    if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, query_filter(mask, initial),
+                               &filter)) return {};
     return closest(hits.block);
 }
 
-std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask) const {
+std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, uint32_t mask,
+                                InitialOverlap initial) const {
     Geometry geom;
     auto dir = px(direction);
     if (!px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return {};
     PxSweepBuffer hits;
+    CastFilter filter;
     if (!impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits,
-                             PxHitFlag::eDEFAULT, query_filter(mask))) return {};
+                             PxHitFlag::eDEFAULT, query_filter(mask, initial), &filter)) return {};
     return closest(hits.block);
 }
 

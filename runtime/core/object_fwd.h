@@ -73,8 +73,9 @@ enum class ClassID : int32_t {
     // Lighting (runtime/render/lighting.h).
     Light = 108,
     RenderSettings = 104,
-    // 3D colliders as data (bindings/box_collider.cpp).
+    // 3D colliders.
     BoxCollider = 65,
+    CharacterController = 143,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,
     ParticleSystemRenderer = 199,
