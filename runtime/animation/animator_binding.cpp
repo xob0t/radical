@@ -295,6 +295,20 @@ bool go_has_on_animator_move(GameObject* go) {
 
 namespace {
 
+void capture_default(const AnimatorRuntime& rt, Slot& s, Object* target) {
+    // A parameter's default belongs to the controller. Rebinding must never
+    // turn a previous sample or a script value into the new default.
+    if (s.kind == Kind::AnimatorFloat) s.def[0] = rt.data->parameters[s.index].default_float;
+    else read_slot(s, target, s.def, &s.def_obj);
+}
+
+int32_t float_parameter(const ControllerData* data, const Binding& b) {
+    if (b.type_id != int32_t(ClassID::Animator) || b.path || b.custom_type || b.is_pptr || b.is_int || !data)
+        return -1;
+    const int32_t index = data->parameter_index(b.attribute);
+    return index >= 0 && data->parameters[size_t(index)].type == kParamFloat ? index : -1;
+}
+
 void log_unbound(const Binding& b, const char* why) {
     const uint64_t key = (uint64_t(uint32_t(b.type_id)) << 40) ^ (uint64_t(b.custom_type) << 32) ^ b.attribute;
     RLOG_ONCE_KEY("anim", key, "binding of class %d attribute %08x (custom %u%s) not animated: %s", b.type_id,
@@ -328,6 +342,11 @@ void read_slot(const Slot& s, Object* o, float v[4], int32_t* obj) {
         case Kind::Active: v[0] = static_cast<GameObject*>(o)->active_self() ? 1.0f : 0.0f; break;
         case Kind::BehaviourEnabled: v[0] = static_cast<Behaviour*>(o)->enabled ? 1.0f : 0.0f; break;
         case Kind::RendererEnabled: v[0] = static_cast<render::Renderer*>(o)->enabled ? 1.0f : 0.0f; break;
+        case Kind::AnimatorFloat: {
+            const auto* rt = static_cast<Animator*>(o)->runtime.get();
+            if (rt && s.index < rt->fval.size()) v[0] = rt->fval[s.index];
+            break;
+        }
         case Kind::FloatField:
             v[0] = *reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(o) + s.offset);
             break;
@@ -528,6 +547,13 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
             const bool on = float_to_bool(v[0]);
             if (r->enabled == on) return false;
             render::set_renderer_enabled(r, on, from_animator);  // turning off: OnBecameInvisible at once (render/visibility.h)
+            return true;
+        }
+        case Kind::AnimatorFloat: {
+            auto* rt = static_cast<Animator*>(o)->runtime.get();
+            if (!rt || s.index >= rt->fval.size() || rt->fval[s.index] == v[0]) return false;
+            rt->fval[s.index] = v[0];
+            ++rt->param_version;
             return true;
         }
         case Kind::FloatField: {
@@ -796,6 +822,9 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
         } else if (b.attribute == kEnabled && comp->class_id != ClassID::Placeholder &&
                    (fast_object_cast<Behaviour>(comp) || is_renderer(comp))) {
             s.kind = is_renderer(comp) ? Kind::RendererEnabled : Kind::BehaviourEnabled;
+        } else if (int32_t i = float_parameter(rt.data.get(), b); i >= 0 && comp->creation == owner_anim_creation) {
+            s.kind = Kind::AnimatorFloat;
+            s.index = uint32_t(i);
         } else if (auto it = properties().find(prop_key(cid, b.attribute)); it != properties().end()) {
             if (it->second.is_field) {
                 s.kind = Kind::FloatField;
@@ -844,7 +873,7 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
     const SlotKey key{s.target, attr, uint8_t(s.kind), key_custom, 0};
     const int32_t existing = rt.slot_keys.find(key);
     if (existing >= 0) return existing;
-    read_slot(s, target, s.def, &s.def_obj);
+    capture_default(rt, s, target);
     rt.slots.push_back(s);
     rt.slot_blends.emplace_back();
     const int32_t index = int32_t(rt.slots.size() - 1);
@@ -1067,6 +1096,10 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
             auto [uit, inserted] = seen.emplace(uk, int32_t(plan->unique.size()));
             if (inserted) {
                 plan->unique.push_back({b, sk, -1});
+                if (int32_t i = float_parameter(plan->data, b); i >= 0) {
+                    if (plan->curve_parameters.empty()) plan->curve_parameters.resize(plan->data->parameters.size());
+                    plan->curve_parameters[size_t(i)] = 1;
+                }
                 if (b.path != 0) plan->unique_paths.push_back(b.path);
             }
             map.push_back(uit->second);
@@ -1208,7 +1241,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                     s.key_attr = st.key_attr;
                     s.key_custom_type = st.key_custom_type;
                     if (s.target_ptr && !s.target_ptr->destroyed && !s.target_ptr->destroying) {
-                        read_slot(s, s.target_ptr, s.def, &s.def_obj);
+                        capture_default(rt, s, s.target_ptr);
                         if (s.write_domain < kAnimWriteDomainCount)
                             register_bound_target(a->creation, s.target_ptr, AnimWriteDomain(s.write_domain));
                     }

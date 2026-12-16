@@ -1,0 +1,5 @@
+{
+  "probe": "animator-curves",
+  "fps": 50,
+  "ulps": 32
+}

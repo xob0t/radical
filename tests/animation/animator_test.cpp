@@ -206,6 +206,62 @@ Animator* make_animator(const char* name, RuntimeAnimatorController* c) {
     return a;
 }
 
+void test_parameter_curves() {
+    auto data = std::make_shared<anim::ClipData>();
+    const uint32_t output = h("Output"), input = h("Input");
+    data->bindings.push_back({0, output, int32_t(ClassID::Animator)});
+    add_streamed_curve(*data, {{0, 4}, {1, 8}}, true);
+    auto* ramp = make_clip("Ramp", 1, false, data);
+    auto* gap = event_clip("Gap", 1, false, {});
+    anim::StateMachine sm;
+    sm.states = {state("Gap", 0), state("Ramp", 1), state("Hold", 0)};
+    sm.states[2].write_defaults = false;
+    auto* c = make_ctrl({gap, ramp}, {{output, anim::kParamFloat, 2}, {input, anim::kParamFloat}},
+                        {sm}, {anim::Layer{}});
+    auto* a = make_animator("First", c);
+    auto* other = make_animator("Second", c);
+    expect(anim::parameter_controlled_by_curve(a, output) && !anim::parameter_controlled_by_curve(a, input),
+           "clip controls its float even before the first update and in an unkeyed state");
+    anim::set_float(a, output, 19);
+    anim::set_float(a, input, 7);
+    expect(near(anim::get_float(a, output), 2) && near(anim::get_float(a, input), 7),
+           "only ordinary parameters take script writes");
+    auto sample = [&](const char* name, float time) {
+        anim::play(a, h(name), 0, time, false);
+        anim::update_one(a, 0);
+        return anim::get_float(a, output);
+    };
+    expect(near(sample("Ramp", .25f), 5), "streamed parameter curve at quarter time");
+    anim::set_float_damp(a, output, 23, .1f, .2f);
+    expect(near(anim::get_float(a, output), 5) && near(anim::get_float(other, output), 2),
+           "curve ignores damped writes and leaves other Animators alone");
+    expect(near(sample("Hold", 0), 5), "Write Defaults off retains the curve value");
+    expect(near(sample("Gap", 0), 2), "Write Defaults on restores the parameter default");
+    anim::reset(a);
+    expect(near(sample("Ramp", .5f), 6), "a cached binding writes to the fresh runtime");
+    anim::cross_fade(a, h("Gap"), .5f, 0, 0, 0, true);
+    anim::update_one(a, 0);
+    anim::update_one(a, .25f);
+    expect(near(anim::get_float(a, output), 4.5f), "transition blends the moving curve with the default");
+    auto* swap = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+    swap->base_controller = c;
+    swap->overrides.set_override(ramp, gap);
+    anim::set_controller(a, swap);
+    expect(near(anim::get_float(a, output), 2) && !anim::parameter_controlled_by_curve(a, output),
+           "overriding the last curve releases control at the controller default");
+    anim::set_float(a, output, 21);
+    expect(near(sample("Ramp", .25f), 21), "a removed curve cannot overwrite a script value");
+    swap->overrides.set_override(ramp, nullptr);
+    expect(anim::parameter_controlled_by_curve(a, output) && near(sample("Ramp", .25f), 5),
+           "restoring an override restores curve control");
+    player::destroy_immediate(a->game_object);
+    player::destroy_immediate(other->game_object);
+    delete swap;
+    delete c;
+    delete gap;
+    delete ramp;
+}
+
 void test_skeleton_masks() {
     auto motion = [](float from, float to) {
         auto d = std::make_shared<anim::ClipData>();
@@ -357,6 +413,7 @@ int main() {
     anim::set_event_observer_for_test(on_event);
     test_freeform_weights();
     test_skeleton_masks();
+    test_parameter_curves();
 
     // The scene: root (Animator) / body (SpriteRenderer).
     GameObject* root = make_go("root", nullptr);

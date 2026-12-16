@@ -278,6 +278,34 @@ AnimatorRuntime* runtime_fast(Animator* a, uint64_t asset_epoch) {
 
 AnimatorRuntime* runtime(Animator* a) { return runtime_fast(a, anim_asset_retire_epoch()); }
 
+// Parameter control covers the effective clips of the entire controller, even
+// before the first evaluation or while playing a state with no keyed floats.
+static const CompiledControllerBindings* parameter_plan(Animator* a, AnimatorRuntime& rt) {
+    auto* ctrl = a->controller;
+    const auto* plan = ctrl->binding_plan.get();
+    if (!plan || plan->data != rt.data.get() || plan->anim_asset_epoch != anim_asset_retire_epoch() ||
+        (plan->is_override ? (plan->chain_sigs.size() != 2 || plan->owner != ctrl->base_controller ||
+                              plan->chain_sigs.front().override_version != ctrl->overrides.version())
+                           : (plan->owner != ctrl || !ctrl->overrides.empty())))
+        plan = compiled_controller_bindings(ctrl).get();  // held by the controller
+
+    // An override can remove the last clip driving a parameter. Release it at
+    // its authored default and remove the stale slot before the next script write.
+    const auto* previous = rt.compiled_plan.get();
+    if (previous && plan && previous != plan && !rt.evaluating &&
+        previous->curve_parameters != plan->curve_parameters) {
+        for (size_t i = 0; i < previous->curve_parameters.size(); ++i) {
+            if (!previous->curve_parameters[i] || plan->controls(i)) continue;
+            rt.fval[i] = rt.data->parameters[i].default_float;
+            ++rt.param_version;
+        }
+        std::vector<Slot> old_slots;
+        rebind_kept(a, rt, old_slots);
+        return rt.compiled_plan.get();
+    }
+    return plan;
+}
+
 // ---- evaluation ----
 
 void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, std::vector<Leaf>& leaves,
@@ -664,6 +692,8 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
     if (!rt || rt->evaluating) return false;
+    if (rt->compiled_plan && (rt->compiled_plan->is_override || a->controller != rt->compiled_plan->owner))
+        parameter_plan(a, *rt);
     EvaluatingScope scope(rt);
     bool ran_scripts = false;
     const int32_t id = a->instance_id;
@@ -2339,12 +2369,23 @@ int32_t param_for(Animator* a, AnimatorRuntime*& rt, int32_t hash, uint32_t want
     return ok ? i : -1;
 }
 
+bool curve_controls(Animator* a, AnimatorRuntime& rt, size_t index) {
+    const auto* plan = parameter_plan(a, rt);
+    return plan && plan->controls(index);
+}
+
 }  // namespace
+
+bool parameter_controlled_by_curve(Animator* a, int32_t hash) {
+    auto* rt = runtime(a);
+    const int32_t i = rt ? rt->data->parameter_index(uint32_t(hash)) : -1;
+    return i >= 0 && curve_controls(a, *rt, size_t(i));
+}
 
 bool set_float(Animator* a, int32_t hash, float v) {
     AnimatorRuntime* rt;
     const int32_t i = param_for(a, rt, hash, kParamFloat, "SetFloat");
-    if (i < 0) return false;
+    if (i < 0 || curve_controls(a, *rt, size_t(i))) return false;
     const float prev = rt->fval[size_t(i)];
     rt->fval[size_t(i)] = v;
     if (prev != v) rt->param_version++;
@@ -2388,7 +2429,9 @@ bool set_trigger(Animator* a, int32_t hash, bool v) {
 
 float get_float(Animator* a, int32_t hash) {
     AnimatorRuntime* rt = runtime(a);
-    return rt ? param_float(*rt, uint32_t(hash)) : 0.0f;
+    if (!rt) return 0;
+    if (rt->compiled_plan && !rt->compiled_plan->curve_parameters.empty()) parameter_plan(a, *rt);
+    return param_float(*rt, uint32_t(hash));
 }
 
 int32_t get_int(Animator* a, int32_t hash) {
@@ -2406,7 +2449,7 @@ bool get_bool(Animator* a, int32_t hash) {
 void set_float_damp(Animator* a, int32_t hash, float v, float damp_time, float delta_time) {
     AnimatorRuntime* rt;
     const int32_t i = param_for(a, rt, hash, kParamFloat, "SetFloat");
-    if (i < 0) return;
+    if (i < 0 || curve_controls(a, *rt, size_t(i))) return;
     float& cur = rt->fval[size_t(i)];
     const float prev = cur;
     if (damp_time <= 0.0f || delta_time <= 0.0f) {

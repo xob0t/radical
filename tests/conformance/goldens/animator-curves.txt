@@ -1,0 +1,14 @@
+BEGIN animator-curves default
+start value=f:40000000 id=f:40000000 curve=1 byID=1 mix=0
+writeGap value=f:40000000 id=f:40000000 curve=1 byID=1 mix=0
+Gap value=f:40000000 id=f:40000000 curve=1 byID=1 mix=0
+Ramp value=f:40A00000 id=f:40A00000 curve=1 byID=1 mix=0
+writeRamp value=f:40A00000 id=f:40A00000 curve=1 byID=1 mix=0
+advance value=f:40C00000 id=f:40C00000 curve=1 byID=1 mix=0
+Hold value=f:40C00000 id=f:40C00000 curve=1 byID=1 mix=0
+Gap value=f:40000000 id=f:40000000 curve=1 byID=1 mix=0
+Blend value=f:40F00000 id=f:40F00000 curve=1 byID=1 mix=0
+High value=f:41400000 id=f:41400000 curve=1 byID=1 mix=0
+fade value=f:40E00000 id=f:40E00000 curve=1 byID=1 mix=0
+end value=f:40000000 id=f:40000000 curve=1 byID=1 mix=0
+END

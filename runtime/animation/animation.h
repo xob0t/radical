@@ -139,6 +139,7 @@ bool set_int(Animator* a, int32_t hash, int32_t v);
 bool set_bool(Animator* a, int32_t hash, bool v);
 bool set_trigger(Animator* a, int32_t hash, bool v);  // SetTrigger (true) / ResetTrigger (false)
 float get_float(Animator* a, int32_t hash);
+bool parameter_controlled_by_curve(Animator* a, int32_t hash);
 int32_t get_int(Animator* a, int32_t hash);
 bool get_bool(Animator* a, int32_t hash);  // bools and triggers
 // SetFloat(name, value, dampTime, deltaTime): eases towards the value.
