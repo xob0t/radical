@@ -52,6 +52,15 @@ static_assert(offsetof(ParticleVert, pos) == 0);
 static_assert(offsetof(ParticleVert, col) == 12);
 static_assert(offsetof(ParticleVert, uv) == 28);
 
+// Legacy deferred passes consume world-space normals in both their base and final vertex programs.
+struct LitParticleVert {
+    Vector3 pos;
+    Color col;
+    Vector2 uv;
+    Vector3 normal{};
+};
+static_assert(offsetof(LitParticleVert, normal) == sizeof(ParticleVert));
+
 struct ParticleVert24 {
     Vector3 pos;
     uint32_t col;
@@ -232,6 +241,7 @@ struct MeshTemplate {
     float max_abs_y = 0.0f;
     float max_abs_z = 0.0f;
     std::vector<Vector3> pos;
+    std::vector<Vector3> normals;
     std::vector<Vector2> uv;
     std::vector<uint16_t> indices;
     size_t nv() const { return pos.size(); }
@@ -243,12 +253,12 @@ uint64_t g_mesh_template_use[kMeshTemplates] = {};
 uint64_t g_mesh_template_clock = 0;
 ScratchBuf<uint16_t> g_mesh_indices;
 
-const MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
+MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     render::Mesh* m = r->mesh_id ? fast_object_cast<render::Mesh>(find_object(r->mesh_id)) : nullptr;
     if (!m || m->is_destroyed()) return nullptr;
     size_t slot = 0;
     for (size_t i = 0; i < kMeshTemplates; i++) {
-        const MeshTemplate& c = g_mesh_templates[i];
+        MeshTemplate& c = g_mesh_templates[i];
         if (c.mesh_id == m->instance_id && c.revision == m->revision()) {
             g_mesh_template_use[i] = ++g_mesh_template_clock;
             return c.ok ? &c : nullptr;
@@ -299,6 +309,27 @@ const MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     t.ok = !t.indices.empty();
     return t.ok ? &t : nullptr;
 }
+
+#ifndef __vita__
+// Populate only on the first deferred draw of a mesh revision. Procedural meshes may omit normals.
+void ensure_mesh_normals(MeshTemplate& mt) {
+    if (!mt.normals.empty()) return;
+    mt.normals.resize(mt.nv());
+    auto* mesh = fast_object_cast<render::Mesh>(find_object(mt.mesh_id));
+    std::vector<uint8_t> bytes;
+    if (mesh && mesh->has_channel(1) && mesh->read_channel(1, gfx::AttribFormat::Float32, 3, bytes) &&
+        bytes.size() == mt.nv() * sizeof(Vector3)) {
+        std::memcpy(mt.normals.data(), bytes.data(), bytes.size());
+        return;
+    }
+    for (size_t i = 0; i < mt.indices.size(); i += 3) {
+        const auto* ix = &mt.indices[i];
+        const Vector3 a = mt.pos[ix[0]];
+        const Vector3 n = cross(mt.pos[ix[1]] - a, mt.pos[ix[2]] - a);
+        for (int k = 0; k < 3; ++k) mt.normals[ix[k]] = mt.normals[ix[k]] + n;
+    }
+}
+#endif
 
 // Shared static quad index buffer (0,1,2, 0,2,3, ...), allocated once in render::geometry pool.
 struct QuadIndexCache {
@@ -1031,6 +1062,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                                         const MeshTemplate* mt = nullptr, OrthoSizeBounds* out_ortho_bounds = nullptr,
                                         const ParticleFrustum* frustum = nullptr, bool* out_culled_any = nullptr) {
     constexpr bool kPackedColor = std::is_same_v<VertT, ParticleVert24>;
+    constexpr bool kLit = std::is_same_v<VertT, LitParticleVert>;
     const SystemConfig& c = ps->cfg();
     const size_t n = std::min<size_t>(ps->particles.size(), max_count);
     const bool sorted = (r->sort_mode != 0 && n > 1);
@@ -1333,7 +1365,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 break;
         }
     }
-    const bool xy_billboard = !mt && !stretched && !per_particle_facing &&
+    const bool xy_billboard = !kLit && !mt && !stretched && !per_particle_facing &&
                               base_right.x == 1.0f && base_right.y == 0.0f && base_right.z == 0.0f &&
                               base_up.x == 0.0f && base_up.y == 1.0f && base_up.z == 0.0f;
 
@@ -1624,11 +1656,22 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
             // billboard's right edge would.
             const float du = u1 - u0, dv = v1 - v0;
             Vector3 az{0, 0, 0};
-            if (mt->has_z) {
+            if (mt->has_z || kLit) {
                 const float sz = c.main.size3d ? p.start_size.z * std::fabs(f.scale.z) : sx;
                 const Vector3 n3 = cross(ax, ay);
                 const float nl = length(n3);
                 if (nl > 0.0f) az = n3 * (sz / nl);
+            }
+            // Inverse transpose of the three orthogonal (scaled) particle basis columns.
+            Vector3 nx{}, ny{}, nz{};
+            if constexpr (kLit) {
+                auto inverse_axis = [](Vector3 v) {
+                    const float d = dot(v, v);
+                    return d > 0.0f ? v * (1.0f / d) : Vector3{};
+                };
+                nx = inverse_axis(ax * 2.0f);
+                ny = inverse_axis(ay * 2.0f);
+                nz = inverse_axis(az);
             }
             const Vector3* mp = mt->pos.data();
             const Vector2* muv = mt->uv.data();
@@ -1637,6 +1680,10 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 Vector3 pos = center + ax * (2.0f * q.x) + ay * (2.0f * q.y);
                 if (q.z != 0.0f) pos = pos + az * q.z;
                 dst[v] = {pos, out_col, {u0 + muv[v].x * du, v0 + muv[v].y * dv}};
+                if constexpr (kLit) {
+                    const Vector3 n = mt->normals[v];
+                    dst[v].normal = normalized(nx * n.x + ny * n.y + nz * n.z);
+                }
             }
             dst += verts_per;
             continue;
@@ -1647,6 +1694,15 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
         dst[1] = {c_m_ax + ay, out_col, {u0, v1}};
         dst[2] = {c_p_ax + ay, out_col, {u1, v1}};
         dst[3] = {c_p_ax - ay, out_col, {u1, v0}};
+        if constexpr (kLit) {
+            // The front face follows the emitted winding. Normal Direction bends its corners outward.
+            const Vector3 face = normalized(cross(ay, ax));
+            const float bias = std::clamp(r->normal_direction, 0.0f, 1.0f);
+            for (int k = 0; k < 4; ++k) {
+                const Vector3 outward = normalized(dst[k].pos - center);
+                dst[k].normal = normalized(face * bias + outward * (1.0f - bias));
+            }
+        }
         dst += 4;
     }
     if (cull_tested) {
@@ -1663,7 +1719,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     return first_sprite;
 }
 
-// Submits pre-uploaded particle GPU buffers (one interleaved stream, ParticleVert or ParticleVert24) with 16-bit
+// Submits pre-uploaded particle GPU buffers (one interleaved stream) with 16-bit
 // indices. Used by both fresh uploads and same-frame multi-camera cache hits.
 void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_tex, const render::PropertySheet* pb,
                               gfx::Buffer* vb, uint32_t vb_off, size_t vert_stride, bool packed_color, gfx::Buffer* ib,
@@ -1691,8 +1747,9 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
     call.index_count = index_count;
     call.topology = gfx::Topology::Triangles;
 
+    const bool lit = vert_stride == sizeof(LitParticleVert);
     const bool has_pb = pb && !pb->all().empty();
-    if (!has_pb) {
+    if (!lit && !has_pb) {
         render::submit_plain_particle_draw(mat, override_tex, call);
         return;
     }
@@ -1700,11 +1757,23 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
     const bool need_rc = !mat->props.find(prop_renderer_color());
     const bool need_fl = !mat->props.find(prop_flip());
     static render::PropertySheet overrides;
-    overrides = *pb;
+    if (has_pb) overrides = *pb;
+    else overrides.clear();
     if (!overrides.find(prop_main_tex()) && override_tex) overrides.set_texture(prop_main_tex(), override_tex);
     const float one[4] = {1, 1, 1, 1};
     if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
     if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
+#ifndef __vita__
+    if (lit) {
+        static const gfx::VertexAttrib attribs[] = {
+            kParticleAttribsF32[0], kParticleAttribsF32[1], kParticleAttribsF32[2],
+            {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, 0, offsetof(LitParticleVert, normal)},
+        };
+        call.attribs = attribs;
+        call.attrib_count = 4;
+        if (render::submit_legacy_particle_draw(mat, overrides, call)) return;
+    }
+#endif
     render::submit_draw_call(mat, &overrides, nullptr, render::Matrix4::identity(), true, call);
 }
 
@@ -2056,7 +2125,8 @@ void draw_mesh_particles_impl(const ParticleSystemRenderer* r, const ParticleSys
     const size_t max_particles = std::min<size_t>(kMaxBatchQuads * 4 / nv, ps->particles.size());
     if (max_particles == 0) return;
 
-    const bool use_cache = multicam_cache_enabled();
+    // The multi-camera cache only stores forward layouts.
+    const bool use_cache = !std::is_same_v<VertT, LitParticleVert> && multicam_cache_enabled();
     gfx::Device* dev = render::device();
     if (use_cache && dev) {
         g_geom_cache.sync(dev, render::transient_ring_epoch(gfx::BufferKind::Vertex));
@@ -2369,7 +2439,7 @@ ParticleBatchKey particle_batch_key(const ParticleSystemRenderer* r) {
     if (!ps || ps->particles.empty()) return k;
     render::Material* mat = r->active_material(0);
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
-    if (!render::material_has_drawable_pass(mat, true)) return k;
+    if (render::particle_uses_legacy_prepass(mat) || !render::material_has_drawable_pass(mat, true)) return k;
     const TextureSheetModule& ts = ps->cfg().texture_sheet.get();
     render::Texture* override_tex = nullptr;
     if (ts.enabled && ts.mode == 1 && !ts.sprite_ids.empty()) {
@@ -2389,13 +2459,36 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     ParticleSystem* ps = system_of(r);
     render::Material* mat = r->active_material(0);
     if (!mat || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
-    if (!render::material_has_drawable_pass(mat, true)) return;
+    const bool lit = render::particle_uses_legacy_prepass(mat);
+    if (!lit && !render::material_has_drawable_pass(mat, true)) return;
     Frame f;
     if (!make_render_frame(ps, r->render_alignment, f)) return;
     const Camera* cur_cam = render::current_camera();
     CameraBasis cam;
     ParticleFrustum frustum;
     resolve_camera_view(cur_cam, cam, frustum);
+#ifndef __vita__
+    if (lit) {
+        static ScratchBuf<LitParticleVert> verts;
+        if (r->render_mode == 4) {
+            MeshTemplate* mt = mesh_template(r);
+            if (!mt) return;
+            ensure_mesh_normals(*mt);
+            draw_mesh_particles_impl(r, ps, mat, f, cam, frustum, *mt, verts);
+        } else {
+            verts.clear();
+            const auto* sprite = append_quads_impl(r, ps, f, cam, kMaxBatchQuads, verts, nullptr, nullptr,
+                                                   frustum.valid ? &frustum : nullptr);
+            render::Texture* tex = sprite ? sprite->texture : nullptr;
+            if (tex && tex->is_destroyed()) tex = nullptr;
+            gfx::Buffer *vb, *ib;
+            uint32_t offset, first;
+            upload_and_submit_particle_verts(mat, tex, r->property_block_if_any(), verts.data(), sizeof(LitParticleVert),
+                                             false, verts.size() / 4, 0, nullptr, 0, vb, offset, ib, first);
+        }
+        return;
+    }
+#endif
     const bool use_u8 = system_uses_unorm8_color(ps->cfg());
     if (r->render_mode == 4) {
         draw_mesh_particles(r, ps, mat, f, cam, frustum, use_u8);
