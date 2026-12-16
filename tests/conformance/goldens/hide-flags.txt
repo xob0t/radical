@@ -1,0 +1,5 @@
+BEGIN hide-flags default
+created default=0 kept=61 other=1
+sweep kept=1 other=0 remaining=29
+sweep kept=0 other=0
+END

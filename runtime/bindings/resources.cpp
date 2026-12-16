@@ -598,6 +598,10 @@ RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, 
     return player::create_completed_async_op();
 }
 
+RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets()", Il2CppObject*, resources_unload_unused_direct, ()) {
+    return make_operation("AsyncOperation", resources_unload_unused);
+}
+
 // --- AsyncOperation ------------------------------------------------------------------------------
 
 // Earlier bindings pass the managed AsyncOperation. Unlike UnityEngine.Object this wrapper

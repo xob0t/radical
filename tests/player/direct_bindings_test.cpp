@@ -681,6 +681,40 @@ void scene_bindings() {
            "LoadAll returns the managed array directly");
 }
 
+void hide_flags() {
+    auto get = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Object::get_hideFlags()");
+    auto set = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Object::set_hideFlags(UnityEngine.HideFlags)");
+    auto unload = test_icall<Il2CppObject* (*)()>("UnityEngine.Resources::UnloadUnusedAssets()");
+    auto done = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AsyncOperation::get_isDone()");
+    if (g_failures) return;
+
+    auto sweep = [&] {
+        auto* op = unload();
+        auto* wrapper = reinterpret_cast<Wrapper*>(op);
+        expect(wrapper && wrapper->klass == klass(async_type) && wrapper->operation && done(op),
+               "UnloadUnusedAssets returns a completed AsyncOperation");
+        if (wrapper) player::async_op_destroy(wrapper->operation);
+    };
+    auto* mesh = new render::Mesh();
+    const auto id = mesh->instance_id;
+    auto* self = wrap(mesh);
+    expect(get(self) == 0, "new mesh has no hide flags");
+    set(self, 61);  // HideAndDontSave
+    expect(get(self) == 61 && mesh->hide_flags == 61, "direct flags reach the native mesh");
+    managed::release_wrapper(mesh);  // Drop the mock managed root before each sweep.
+    set(self, 0);
+    expect(get(self) == 0 && mesh->hide_flags == 61, "detached wrapper cannot change hide flags");
+    sweep();
+    expect(find_object(id) == mesh, "HideAndDontSave keeps an otherwise unused mesh");
+    if (!find_object(id)) return;
+    self = wrap(mesh);
+    set(self, get(self) & ~32);  // DontUnloadUnusedAsset
+    expect(get(self) == 29, "clearing DontUnloadUnusedAsset preserves the other flags");
+    managed::release_wrapper(mesh);
+    sweep();
+    expect(!find_object(id), "remaining hide flags do not root an unused mesh");
+}
+
 void resource_request() {
     auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String,System.Type)");
@@ -703,6 +737,7 @@ void resource_request() {
 
 int main() {
     install_runtime();
+    hide_flags();
     layers_and_tags();
     scene_name();
     hierarchy();
