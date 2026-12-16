@@ -3646,6 +3646,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* a = static_cast<Animator*>(o);
             f(a->controller);
             by_id(a->avatar_id);
+            for (const auto& instance : a->behaviour_instances) by_id(instance.second);
             using FnPtr = std::remove_reference_t<decltype(f)>*;
             anim::for_each_saved_asset_id(
                 a,
@@ -3659,6 +3660,8 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::AnimatorOverrideController: {
             auto* c = static_cast<RuntimeAnimatorController*>(o);
             f(c->base_controller);
+            if (c->data)
+                for (int32_t id : c->data->behaviour_ids) by_id(id);
             for (AnimationClip* clip : c->clips) f(clip);
             for (const auto& [from, to] : c->overrides) {
                 f(from);
@@ -4213,7 +4216,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
             return mask | kRefTransform | kRefSprite | kRefComponent | kRefTexture;
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
-            return kRefAnim;
+            return kRefAnim | kRefOther;  // StateMachineBehaviour templates
         case ClassID::AudioSource:
             return mask | kRefAudioClip;
         case ClassID::Material:

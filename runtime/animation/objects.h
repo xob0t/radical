@@ -153,6 +153,10 @@ public:
     ~Animator() override;
     void on_retire() override;
     RuntimeAnimatorController* controller = nullptr;
+    // Controller template ID to per-Animator ScriptableObject ID. A rebind can drop the playing state
+    // without disconnecting scripts that already hold a behaviour.
+    std::vector<std::pair<int32_t, int32_t>> behaviour_instances;
+    void clear_behaviour_instances();
     // Keyed by instance id, like PlayableDirector::playable_asset_id: an avatar retired or freed by the graveyard
     // reads as null instead of dangling.
     int32_t avatar_id = 0;
