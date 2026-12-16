@@ -56,6 +56,14 @@ The [removal probe](../tests/conformance/probes/physics3d-removal.md) checks tha
 empty GameObjects cannot change later contacts through hash table order. A component
 reactivated before sync keeps its existing actor if its geometry is unchanged.
 
+Destroying a hierarchy retires children before their parent, in sibling order.
+`RemovalBatch::flush` releases all pending joints (in recorded lifecycle order) before
+pending actors so removing a shared body cannot retire attached joints in hash order,
+including across `SetActive(false)` or separate destroys in the same step. The
+[stack probe](../tests/conformance/2020/probes/release-stack.md) compares sibling groups
+with parent-child pairs. Empty scenes skip the PhysX step, so released slots become
+reusable only after a step with an actor present.
+
 - Box, sphere, capsule and mesh colliders retain authored static and dynamic friction,
   bounciness and both combine modes from class 134 (`PhysicMaterial` in Unity 2020,
   `PhysicsMaterial` in Unity 6). Each shape on a compound body uses its collider's

@@ -27,7 +27,7 @@ T* component(GameObject* go) {
     return c;
 }
 
-enum class Removal { Destroy, Deactivate, Parent, Collider, Mixed };
+enum class Removal { Destroy, DestroyParent, DestroyPairs, Deactivate, Parent, Collider, Mixed };
 
 void removal_order(Removal how, int count, int gaps, bool reverse = false) {
     physics3d::shutdown();
@@ -52,12 +52,18 @@ void removal_order(Removal how, int count, int gaps, bool reverse = false) {
         temporary.push_back(box({100.f + 2 * i, 1, 0}, moving));
     }
     if (reverse) std::reverse(temporary.begin(), temporary.end());
-    if (how == Removal::Parent) {
-        for (auto* go : temporary) player::set_parent(go->transform(), root->transform(), true);
+    const bool destroy_parent = how == Removal::DestroyParent || how == Removal::DestroyPairs;
+    if (how == Removal::Parent || destroy_parent) {
+        for (int i = 0; i < count; ++i) {
+            auto* parent = how == Removal::DestroyPairs && i % 2 ? temporary[i - 1] : root;
+            player::set_parent(temporary[i]->transform(), parent->transform(), true);
+        }
     }
     sync_transforms();
     fixed_update(dt);
-    if (how == Removal::Parent) {
+    if (destroy_parent) {
+        player::destroy_immediate(root);
+    } else if (how == Removal::Parent) {
         player::set_active(root, false);
     } else {
         for (auto* go : temporary) {
@@ -77,11 +83,14 @@ void removal_order(Removal how, int count, int gaps, bool reverse = false) {
     auto top = stack[7]->transform()->position();
     Vector3 expected = count == 6 ? Vector3{.10419f, 7.470605f, .01838f} : Vector3{.109238f, 7.471886f, -.076014f};
     if (reverse) expected = {.164520f, 7.47209f, .118183f};
+    // ReleaseStackProbe.cs, Unity 2020.3.49f1. Each child leaves before its parent.
+    if (how == Removal::DestroyPairs) expected = {.1833f, 7.4717f, -.0690f};
     expect_near(top.x, expected.x, 1e-4, "stack after ordered removal, x");
     expect_near(top.y, expected.y, 1e-4, "stack after ordered removal, y");
     expect_near(top.z, expected.z, 1e-4, "stack after ordered removal, z");
     for (auto* go : stack) player::destroy_immediate(go);
     player::destroy_immediate(floor);
+    if (destroy_parent) return;
     if (how != Removal::Destroy && how != Removal::Parent)
         for (auto* go : temporary) player::destroy_immediate(go);
     player::destroy_immediate(root);
@@ -146,6 +155,61 @@ void reactivated_joints() {
     fixed_update(dt);
     expect_near(links[0]->transform()->position().x, .0001, .0001, "first solve after joint reactivation, root");
     expect_near(links[3]->transform()->position().y, .998, .0001, "first solve after joint reactivation, branch");
+    player::destroy_immediate(root);
+}
+
+// JointLifetimeProbe.cs (multi-destroy), Unity 2020.3.49f1. Destroying a shared
+// connected body before its joints in the same step still retires the joints in
+// their lifecycle order rather than the scene map's hash order.
+void shared_body_destroy_order() {
+    physics3d::shutdown();
+    auto body = [](GameObject* parent, Vector3 position) {
+        auto* go = player::create_game_object("Link");
+        if (parent) player::set_parent(go->transform(), parent->transform(), false);
+        go->transform()->set_position(position);
+        component<SphereCollider>(go)->shape.radius = .125f;
+        auto* rb = component<Rigidbody>(go);
+        rb->dynamics.use_gravity = false;
+        return rb;
+    };
+    auto* root = player::create_game_object("Root");
+    auto* shared = body(nullptr, {10, 0, 0});
+    sync_transforms();
+    GameObject* conn[4];
+    for (int i = 0; i < 4; ++i) {
+        auto* rb = body(nullptr, {11.f + i, 0, 0});
+        component<CharacterJoint>(rb->game_object)->connect(shared);
+        conn[i] = rb->game_object;
+        sync_transforms();
+    }
+    fixed_update(dt);
+    auto* survivor = body(root, {20, 0, 0});
+    component<CharacterJoint>(survivor->game_object);
+    fixed_update(dt);
+
+    player::destroy_immediate(shared->game_object);
+    for (auto* go : conn) player::destroy_immediate(go);
+    fixed_update(dt);
+    fixed_update(dt);
+
+    constexpr int parent[] = {-1, 0, 1, 1, 2};
+    constexpr Vector3 rest[] = {{}, {0, 1, 0}, {1, 1, 0}, {-1, 1, 0}, {1, 2, 0}};
+    Rigidbody* links[5];
+    for (int i = 0; i < 5; ++i) {
+        links[i] = body(root, rest[i]);
+        if (!i) continue;
+        auto* j = component<CharacterJoint>(links[i]->game_object);
+        j->settings.low.limit = j->settings.high.limit = 0;
+        j->settings.swing1.limit = j->settings.swing2.limit = 0;
+        j->connect(links[parent[i]]);
+    }
+    fixed_update(dt);
+    links[4]->transform()->set_position({1, 2.125f, 0});
+    sync_transforms();
+    fixed_update(dt);
+    expect_near(links[0]->transform()->position().x, .0001, .0001, "shared-body multi-destroy, root x");
+    expect_near(links[0]->transform()->position().y, .0027, .0001, "shared-body multi-destroy, root y");
+    expect_near(links[3]->transform()->position().y, .9980, .0001, "shared-body multi-destroy, branch y");
     player::destroy_immediate(root);
 }
 
@@ -1170,6 +1234,8 @@ void creation() {
 int main() {
     removal_order(Removal::Destroy, 6, 0);
     removal_order(Removal::Destroy, 64, 0);
+    removal_order(Removal::DestroyParent, 64, 0);
+    removal_order(Removal::DestroyPairs, 64, 0);
     removal_order(Removal::Deactivate, 64, 11);
     removal_order(Removal::Deactivate, 64, 11, true);
     removal_order(Removal::Destroy, 64, 0, true);
@@ -1178,6 +1244,7 @@ int main() {
     removal_order(Removal::Mixed, 64, 0, true);
     reactivated_before_sync();
     reactivated_joints();
+    shared_body_destroy_order();
     physics3d::shutdown();
     joint_chain();
     // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.

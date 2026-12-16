@@ -48,7 +48,13 @@ public:
 
     void flush(Scene& scene) {
         if (pending_.empty() && order_.empty()) return;
-        std::sort(pending_.begin(), pending_.end(), [](const Item& a, const Item& b) { return a.order < b.order; });
+        // Release pending joints before actors so removing a shared body never
+        // retires attached joints in hash order, even across SetActive(false) or
+        // separate destroys in the same step.
+        std::sort(pending_.begin(), pending_.end(), [](const Item& a, const Item& b) {
+            const bool aj = a.joint != no_joint, bj = b.joint != no_joint;
+            return aj != bj ? aj : a.order < b.order;
+        });
         for (const auto& r : pending_) {
             if (r.body) scene.remove(r.body);
             if (r.controller != no_controller) scene.remove_controller(r.controller);

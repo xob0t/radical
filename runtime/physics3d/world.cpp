@@ -544,6 +544,21 @@ void note_disabled(const GameObject* go) {
         if (c && !c->destroyed) note_disabled(c);
 }
 
+// Destroy releases children before parents, preserving sibling order in each branch.
+// RemovalBatch::flush releases pending joints before actors in this recorded order.
+static void note_destroyed(const GameObject* go) {
+    const auto* t = go->transform();
+    if (!t) return;
+    for (auto* child : t->children)
+        if (child && child->game_object) note_destroyed(child->game_object);
+    note_disabled(go);
+}
+
+void note_destroyed_hierarchy(const GameObject* root) {
+    if (!world.scene) return;
+    note_destroyed(root);
+}
+
 static void sync_world(bool simulate) {
     world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     bool meshes_changed, boxes_changed, spheres_changed, capsules_changed, controllers_changed;
@@ -739,7 +754,9 @@ void fixed_update(float seconds) {
     // Games using colliders only as data need no SDK until the first query or explicit sync.
     if (!world.scene && controllers.view().empty() && world.bodies.empty()) return;
     sync_world(true);
-    if (!world.scene) return;
+    // An empty scene skips the simulation and fetch. PhysX returns released constraint IDs
+    // to the pool at fetch, so even an otherwise idle step would reorder the next joint group.
+    if (!world.scene || world.scene->empty()) return;
     if (!world.scene->step(seconds)) {
         RWARN("physics3d", "PhysX step failed");
         return;
