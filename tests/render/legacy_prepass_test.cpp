@@ -13,6 +13,7 @@
 #include "render/lightmap.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "render/shader.h"
 #include "render/sprite.h"
 #include "render/visibility.h"
@@ -346,6 +347,99 @@ int main() {
         shadow_scene();
         pixel(32, 32, 0, 0, 64, "directional shadow suppresses diffuse and specular");
         pixel(48, 32, 128, 92, 64, "no self-shadow outside blocker");
+        {
+            // Unity 2020.3 D3D11, 512-square target, 60 degree perspective, shadow distance 100.
+            // Read back unity_ShadowSplitSpheres, _LightSplitsFar and the depth atlas dimensions
+            // in a LightEvent.BeforeScreenspaceMask command buffer.
+            auto& quality = settings.cascades;
+            assets::set_shadow_distance(100);
+            quality = {4, 1, 2, 0.25f, {0.1f, 0.3f, 0.6f}};
+            RenderTexture large;
+            large.width = large.height = 512;
+            camera.target_texture = &large;
+            render::detail::Queued q{};
+            q.mesh = &mesh;
+            q.material = &mat;
+            q.matrix = Matrix4::identity();
+            std::vector<render::detail::Item> items(1);
+            items[0].q = &q;
+            const auto& sun_map = render::detail::g_legacy_shadow;
+            auto inspect = [&](int count, int width, int height) {
+                render::detail::render_legacy_shadow(&camera, items);
+                return sun_map.count == count && sun_map.map && sun_map.map->desc.width == width &&
+                       sun_map.map->desc.height == height;
+            };
+            expect(inspect(4, 1024, 1024), "four square tiles on High");
+            const auto* tiles = sun_map.tiles;
+            expect(sun_map.stable && std::abs(tiles[0].split.z - 6.42231f) < 0.001f &&
+                       std::abs(tiles[0].split.w - 37.54269f) < 0.01f &&
+                       std::abs(tiles[1].split.z - 21.62032f) < 0.001f &&
+                       std::abs(tiles[2].split.z - 42.94064f) < 0.001f &&
+                       std::abs(tiles[3].split.z - 71.36773f) < 0.001f &&
+                       std::abs(tiles[3].split.w - 3395.569f) < 0.1f &&
+                       std::abs(tiles[0].world_to_clip.m[0] * 0.25f - 0.04002f) < 0.00002f,
+                   "stable sphere centres, squared radii and padded atlas transform match Unity");
+            quality.count = 2;
+            expect(inspect(2, 1024, 512) && std::abs(tiles[0].split.z - 15.30578f) < 0.001f &&
+                       std::abs(tiles[0].split.w - 225.2334f) < 0.01f, "two stable tiles share a single atlas row");
+            camera.aspect = 16.0f / 9;
+            expect(inspect(2, 1024, 512) && std::abs(tiles[1].split.z - 56.90936f) < 0.001f &&
+                       std::abs(tiles[1].split.w - 4491.495f) < 0.1f, "widescreen StableFit uses the frustum diagonal");
+            camera.aspect = 0;
+            quality.projection = 0;
+            expect(inspect(2, 1024, 512) && !sun_map.stable && std::abs(tiles[0].split.w - 25.225f) < 0.001f,
+                   "CloseFit splits from camera near to shadow distance");
+            camera_pose.set_local_position({-3, 2, 2});
+            camera_pose.set_local_rotation({0, 0.70710678f, 0, 0.70710678f});
+            expect(inspect(2, 1024, 512) && std::abs(tiles[0].split.x - 1) < 0.001f &&
+                       std::abs(tiles[0].split.w - 22.225f) < 0.001f, "CloseFit depth follows the camera pose");
+            camera_pose.set_local_rotation({0, 0, 0, 1});
+            camera_pose.set_local_position({});
+            quality.count = 4;
+            quality.resolution = 1;
+            expect(inspect(4, 512, 512) && std::abs(tiles[0].split.w - 10.27f) < 0.001f &&
+                       std::abs(tiles[1].split.w - 30.21f) < 0.001f && std::abs(tiles[2].split.w - 60.12f) < 0.001f &&
+                       tiles[3].split.w == 100, "four CloseFit planes on Medium");
+            quality.split4.y = 0;
+            expect(inspect(1, 2048, 2048), "unordered splits fall back to a single map");
+            camera.target_texture = &target;
+            quality = {4, 0, 3, 0.25f, {0.1f, 0.3f, 0.6f}};
+            auto at_depth = [&](float z) {
+                Matrix4 occluder = Matrix4::scale(0.04f * z, 0.04f * z, 1);
+                occluder.m[14] = -1;
+                Matrix4 receiver = Matrix4::scale(z, z, 1);
+                receiver.m[14] = z - 2;
+                queue_mesh(&mesh, 0, occluder, &mat, 0, &camera, nullptr, 3, true);
+                queue_mesh(&mesh, 0, receiver, &mat, 0, &camera, nullptr, 0, true);
+                render_camera_scene(&camera);
+            };
+            // Only the selected CloseFit tile has a receiver. The upstream blocker at z=1
+            // must still draw in that tile, even when the first three are empty.
+            for (float z : {2.f, 18.f, 46.f, 80.f}) {
+                at_depth(z);
+                pixel(32, 32, 0, 0, 64, "CloseFit receiver samples its own tile");
+                pixel(48, 32, 128, 92, 64, "outside the blocker in each tile");
+            }
+            at_depth(90);
+            pixel(32, 32, 64, 64, 64, "CloseFit shadow fades at axial distance 90 of 100");
+            quality.projection = 1;
+            at_depth(90);
+            pixel(32, 32, 64, 64, 64, "StableFit shadow fades relative to its offset centre");
+            light.shadows = 2;
+            at_depth(80);
+            pixel(32, 32, 0, 0, 64, "soft fourth stable cascade with off-slice caster");
+            quality.count = 2;
+            gfx::inject_texture_failures(1);
+            at_depth(80);
+            pixel(32, 32, 128, 127, 64, "failed atlas resize leaves direct light");
+            at_depth(80);
+            pixel(32, 32, 0, 0, 64, "second stable cascade recovers on next draw");
+            quality = {};
+            light.shadows = 1;
+            assets::set_shadow_distance(150);
+            shadow_scene();
+            pixel(32, 32, 0, 0, 64, "single-map rendering resumes after cascades");
+        }
         const auto before = gfx::counters().draws;
         assets::set_shadow_distance(-2);
         shadow_scene();

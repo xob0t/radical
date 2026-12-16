@@ -22,12 +22,14 @@ Texture2D<float> depths : register(t1);
 Texture2D<float> shadowMap : register(t2);
 Texture2D<float> spotMap : register(t3);
 struct Light { float4 source, color, cone; };
+struct Tile { float4x4 worldToClip; float4 bias, split; };
 cbuffer Lighting : register(b0) {
     float4x4 clipToWorld;
-    float4x4 worldToShadow;
-    float4x4 worldToSpot;
-    float4 shadowBias;
-    float4 spotBias;
+    Tile cascade[4];
+    Tile spot;
+    float4 cascadeFade;
+    int tiles, stable;
+    float2 padding;
     float4 eye;
     float4 viewport;
     float4 luminance;
@@ -39,12 +41,16 @@ cbuffer Lighting : register(b0) {
 float blocked(Texture2D<float> map, int2 texel, float z) {
     return map.Load(int3(texel, 0)) > z ? 1.0 : 0.0;
 }
-float shadowCoverage(Texture2D<float> map, float4 clip, float4 bias) {
+float shadowCoverage(Texture2D<float> map, float4 clip, float4 bias, int tile) {
     if (clip.w <= 0 || clip.z < 0 || clip.z > clip.w) return 0;
     float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
     if (any(uv < 0) || any(uv >= 1)) return 0;
     float z = (clip.z + bias.x) / clip.w;
     float2 texel = uv * bias.z;
+    if (tile >= 0) {
+        // Each quadrant is a separate map, including the four taps at a soft edge.
+        texel = clamp(texel, 0.5, bias.z - 0.5) + int2(tile & 1, tile >> 1) * bias.z;
+    }
     [branch] if (bias.w == 0) return blocked(map, int2(texel), z);
     texel -= 0.5;
     int2 p = int2(floor(texel));
@@ -68,8 +74,23 @@ float4 main(float4 p : SV_Position) : SV_Target {
         float4 h = mul(clipToWorld, float4(ndc, z, 1));
         float3 world = h.xyz / h.w;
         float3 view = normalize(eye.xyz - world);
-        // Fade over the last tenth of the shadow distance, before normal bias.
+        // Single-map shadows fade over the last tenth, before normal bias.
         float shadowFade = saturate(10 - distance(eye.xyz, world) * eye.w);
+        float sunFade = shadowFade;
+        int tile = 0;
+        if (tiles > 1) {
+            // Both cascade modes fade across the last fifth of shadowDistance.
+            float d = stable ? distance(cascadeFade.xyz, world) + cascadeFade.w
+                             : dot(cascadeFade, float4(world, 1));
+            sunFade = saturate(5 - d * (0.5 * eye.w));
+            // StableFit spheres overlap. The nearest containing sphere wins.
+            for (; tile < tiles; ++tile) {
+                float4 s = cascade[tile].split;
+                float3 delta = world - s.xyz;
+                if (stable ? dot(delta, delta) < s.w : dot(s.xyz, world) < s.w) break;
+            }
+            if (tile == tiles) { sunFade = 0; tile = 0; }
+        }
         for (int i = 0; i < count; ++i) {
             float4 source = lights[i].source;
             float4 cone = lights[i].cone;
@@ -95,16 +116,17 @@ float4 main(float4 p : SV_Position) : SV_Target {
                 l = normalize(l);
             }
             float nl = saturate(dot(n, l));
-            float strength = lights[i].color.w * shadowFade;
+            float strength = lights[i].color.w * (cone.w > 0 ? shadowFade : sunFade);
             if (haveDepth && strength > 0 && nl > 0) {
                 // Offset grazing receivers along the world normal, in shadow texels.
-                float normalBias = cone.w > 0 ? spotBias.y * axial : shadowBias.y;
+                float normalBias = cone.w > 0 ? spot.bias.y * axial : cascade[tile].bias.y;
                 float3 offset = n * (normalBias * sqrt(saturate(1 - nl * nl)));
                 float4 receiver = float4(world + offset, 1);
                 if (cone.w > 0)
-                    atten *= 1 - strength * shadowCoverage(spotMap, mul(worldToSpot, receiver), spotBias);
+                    atten *= 1 - strength * shadowCoverage(spotMap, mul(spot.worldToClip, receiver), spot.bias, -1);
                 else
-                    atten *= 1 - strength * shadowCoverage(shadowMap, mul(worldToShadow, receiver), shadowBias);
+                    atten *= 1 - strength * shadowCoverage(shadowMap, mul(cascade[tile].worldToClip, receiver),
+                                                            cascade[tile].bias, tiles > 1 ? tile : -1);
             }
             float diffuse = nl * atten;
             float nh = saturate(dot(n, normalize(view + l)));
@@ -118,8 +140,10 @@ float4 main(float4 p : SV_Position) : SV_Target {
 )";
 
 struct Constants {
-    Matrix4 clip_to_world, world_to_shadow, world_to_spot;
-    Vector4 shadow_bias, spot_bias;
+    Matrix4 clip_to_world;
+    ShadowTile cascade[4], spot;
+    Vector4 cascade_fade;
+    int tiles, stable, padding[2];
     Vector4 eye, viewport, luminance;
     int count, hdr, flip, have_depth;
     PrepassLight lights[32];
@@ -232,11 +256,12 @@ void Prepass::draw_screen() {
     cb.clip_to_world = cam->vp.inverse();
     if (shadows && snapshot) {
         dev->set_texture(gfx::Stage::Fragment, 2, g_legacy_shadow.map);
-        cb.world_to_shadow = g_legacy_shadow.world_to_clip;
-        cb.shadow_bias = g_legacy_shadow.bias;
+        cb.tiles = g_legacy_shadow.count;
+        cb.stable = g_legacy_shadow.stable;
+        cb.cascade_fade = g_legacy_shadow.fade;
+        std::copy_n(g_legacy_shadow.tiles, cb.tiles, cb.cascade);
         dev->set_texture(gfx::Stage::Fragment, 3, g_legacy_spot_shadow.map);
-        cb.world_to_spot = g_legacy_spot_shadow.world_to_clip;
-        cb.spot_bias = g_legacy_spot_shadow.bias;
+        cb.spot = g_legacy_spot_shadow.tiles[0];
     }
     const Matrix4& inv = cam->view_inverse();
     const float distance = std::max(g_legacy_shadow.distance, g_legacy_spot_shadow.distance);

@@ -97,7 +97,7 @@ particle renderer resolves separately before the transient geometry can be reuse
 draws keep their compact vertex layouts and batching.
 
 The brightest eligible directional light and the brightest eligible spotlight set to Hard or Soft each
-use a 2048-square reversed-Z depth map. The spot map uses perspective projection from the light, with
+use a reversed-Z depth map. The 2048-square spot map uses perspective projection from the light, with
 the authored cone angle, shadow near plane and range. Additional spotlights contribute unshadowed light.
 Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Casters use the scene mesh geometry, including static batch ranges. For a `TransparentCutout` render type or
@@ -113,11 +113,18 @@ to 9. Point filtering and an explicit texture level of zero opt out. Changing pr
 profile's overrides and leaves `Texture.anisoLevel` intact.
 
 `QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
-retains script changes across switches. Zero disables both maps. The directional map fits receivers within the camera's
-shadow range and still includes off-camera casters that project onto them. Per-pixel shadows fade linearly
-over the last 10% of the radial distance, capped by the camera far plane. The fade and filter approximate
-Unity's built-in shadows. This path does not implement cascades, projection modes, quality-level shadow
-mode or resolution overrides, or custom shadow caster programs.
+retains script changes across switches. Zero disables both maps. The single directional map fits receivers
+within the camera's shadow range into a 2048-square target. Off-camera casters can shadow visible receivers.
+Single-map shadows fade over the last 10% of the radial distance, capped by the camera far plane.
+
+With two or four directional cascades, the active profile's split ratios divide the range from the near plane.
+CloseFit uses view depth and fits each slice to the receivers. StableFit uses overlapping bounding spheres
+with texel-snapped projections. The camera's longer dimension and shadow resolution determine the width
+of the atlas, up to 4096 pixels. Two tiles share one row and four use two rows. The shader selects the
+nearest containing tile before applying normal bias and filters within that tile. Cascaded shadows fade
+over the final 20% of the distance along the view axis or from the StableFit centre. The projection fit, fade
+and soft filter approximate Unity's built-in shadows. Quality-level shadow mode, per-light resolution
+overrides and custom shadow caster programs remain unsupported.
 
 Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
 draws with zero direct light. An incomplete pair falls back to forward passes. Spotlights with custom cookies

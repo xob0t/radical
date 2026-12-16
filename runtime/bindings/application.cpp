@@ -203,6 +203,64 @@ RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowDistance(System.Single)", 
     assets::set_shadow_distance(value);
 }
 
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowCascades()", int32_t, quality_get_cascades, ()) {
+    return assets::settings().cascades.count;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowCascades(System.Int32)", void, quality_set_cascades,
+              (int32_t count)) {
+    auto value = assets::settings().cascades;
+    value.count = count >= 4 ? 4 : count >= 2 ? 2 : 1;
+    assets::set_shadow_cascades(value);
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowProjection()", int32_t, quality_get_projection, ()) {
+    return assets::settings().cascades.projection;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowProjection(UnityEngine.ShadowProjection)", void,
+              quality_set_projection, (int32_t mode)) {
+    auto value = assets::settings().cascades;
+    value.projection = std::clamp(mode, 0, 1);
+    assets::set_shadow_cascades(value);
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowResolution()", int32_t, quality_get_shadow_resolution, ()) {
+    return assets::settings().cascades.resolution;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowResolution(UnityEngine.ShadowResolution)", void,
+              quality_set_shadow_resolution, (int32_t mode)) {
+    auto value = assets::settings().cascades;
+    value.resolution = std::clamp(mode, 0, 3);
+    assets::set_shadow_cascades(value);
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowCascade2Split()", float, quality_get_split2, ()) {
+    return assets::settings().cascades.split2;
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowCascade2Split(System.Single)", void, quality_set_split2,
+              (float split)) {
+    auto value = assets::settings().cascades;
+    value.split2 = std::clamp(split, 0.0f, 1.0f);
+    assets::set_shadow_cascades(value);
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::get_shadowCascade4Split_Injected(UnityEngine.Vector3&)", void,
+              quality_get_split4, (Vector3* out)) {
+    const auto& split = assets::settings().cascades.split4;
+    *out = {split.x, split.y, split.z};
+}
+
+RADICAL_ICALL("UnityEngine.QualitySettings::set_shadowCascade4Split_Injected(UnityEngine.Vector3&)", void,
+              quality_set_split4, (const Vector3* split)) {
+    auto value = assets::settings().cascades;
+    value.split4 = {std::clamp(split->x, 0.0f, 1.0f), std::clamp(split->y, 0.0f, 1.0f),
+                    std::clamp(split->z, 0.0f, 1.0f)};
+    assets::set_shadow_cascades(value);
+}
+
 RADICAL_ICALL("UnityEngine.QualitySettings::set_vSyncCount(System.Int32)", void, quality_set_vsync_count, (int32_t value)) {
     RLOG("app", "QualitySettings.vSyncCount = %d", value);
     state.vsync_count = value;

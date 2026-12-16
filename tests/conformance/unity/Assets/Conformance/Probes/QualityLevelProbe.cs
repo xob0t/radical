@@ -12,6 +12,11 @@ namespace RadicalConformance
                       + " lights " + QualitySettings.pixelLightCount + " sync " + QualitySettings.vSyncCount
                       + " distance " + Conf.F(QualitySettings.shadowDistance)
                       + " aniso " + (int)QualitySettings.anisotropicFiltering);
+            Conf.Line("cascades " + QualitySettings.shadowCascades
+                      + " resolution " + (int)QualitySettings.shadowResolution
+                      + " projection " + (int)QualitySettings.shadowProjection
+                      + " split2 " + Conf.F(QualitySettings.shadowCascade2Split)
+                      + " split4 " + Conf.V(QualitySettings.shadowCascade4Split));
         }
 
         protected override void Step()
@@ -24,6 +29,11 @@ namespace RadicalConformance
             QualitySettings.pixelLightCount = 17;
             QualitySettings.vSyncCount = 2;
             QualitySettings.shadowDistance = 42.5f;
+            QualitySettings.shadowCascades = 2;
+            QualitySettings.shadowResolution = ShadowResolution.Medium;
+            QualitySettings.shadowProjection = ShadowProjection.CloseFit;
+            QualitySettings.shadowCascade2Split = 0.25f;
+            QualitySettings.shadowCascade4Split = new Vector3(0.1f, 0.3f, 0.6f);
             QualitySettings.anisotropicFiltering = AnisotropicFiltering.Enable;
             Select(last, false);
             Select(-1, true);

@@ -258,12 +258,20 @@ struct TimeManager {
 struct QualitySettings {
     static constexpr int32_t kClassId = 47;
     int32_t current_quality = 0;
+    struct Cascades {
+        int32_t count = 1;
+        int32_t projection = 1;  // CloseFit, StableFit
+        int32_t resolution = 2;  // Low, Medium, High, VeryHigh
+        float split2 = 1.0f / 3;
+        Vector3 split4{1.0f / 15, 0.2f, 7.0f / 15};
+    };
     struct Level {
         std::string name;
         int32_t vsync_count = 1;
         int32_t pixel_light_count = 4;
         float shadow_distance = 150.0f;
         int32_t anisotropic_textures = 1;  // Disable, Enable (per texture), ForceEnable
+        Cascades cascades{};
         static const FieldTable kFields;
     };
     std::vector<Level> levels;

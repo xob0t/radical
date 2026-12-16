@@ -308,11 +308,18 @@ struct Item {
 };
 
 #ifndef __vita__
+struct ShadowTile {
+    Matrix4 world_to_clip{};
+    Vector4 bias{};  // depth offset in clip units, normal offset in world units, tile size, soft flag
+    Vector4 split{};  // StableFit sphere (xyz, radius squared), or CloseFit far plane
+};
 struct LegacyShadow {
     const Light* light = nullptr;
     gfx::Texture* map = nullptr;
-    Matrix4 world_to_clip{};
-    Vector4 bias{};  // depth offset in clip units, normal offset in world units, map size, soft flag
+    ShadowTile tiles[4]{};
+    int count = 1;
+    bool stable = false;
+    Vector4 fade{};  // centre and eye offset (StableFit), or view plane (CloseFit)
     float distance = 0;
 };
 extern LegacyShadow g_legacy_shadow;
