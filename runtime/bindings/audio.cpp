@@ -453,8 +453,13 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_time_Injected(System.IntPtr)", float
     if (!s || !m) return 0.0f;
     const std::shared_ptr<const audio::ClipAudio>& clip = audio::source_clip(s);
     if (!clip || clip->rate() <= 0) return 0.0f;
-    const int64_t frame = m->position(s->source);
-    return frame <= 0 ? 0.0f : float(double(frame) / double(clip->rate()));
+    int64_t frame = m->position(s->source);
+    if (frame <= 0) return 0.0f;
+    // Mixer::set_position leaves seeks on deferred clips unclamped until open; bound known-length clips
+    // to [0, length - 1] to match ready clips while leaving unknown-length streams (length == 0) intact.
+    const int64_t len = clip->length();
+    if (len > 0 && frame >= len) frame = len - 1;
+    return float(double(frame) / double(clip->rate()));
 }
 
 // AudioSource.time: seconds into the clip.

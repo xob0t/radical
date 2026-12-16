@@ -813,6 +813,26 @@ int main(int argc, char** argv) {
             expect(std::fabs(t_inj - 0.25f) < 0.002f && std::fabs(t_dir - 0.25f) < 0.002f,
                    "AudioSource.get_time returns playback time in seconds");
             expect(get_t(0) == 0.0f, "AudioSource.get_time on null handle returns 0");
+
+            // Deferred clip with known declared length: seeking past end clamps get_time to (length - 1) / rate.
+            auto* def_known = new audio::AudioSourceComponent();
+            def_known->clip_resolved = true;
+            m->set_clip(def_known->source,
+                        audio::ClipAudio::deferred("def_known", audio::LoadType::Streaming, 1, 1000, 1000,
+                                                   [](std::string*, double*) { return nullptr; }));
+            set_t(reinterpret_cast<intptr_t>(def_known), 5.0f);
+            expect(std::fabs(get_t(reinterpret_cast<intptr_t>(def_known)) - 0.999f) < 0.002f,
+                   "AudioSource.get_time clamps known-length deferred clip to duration");
+
+            // Deferred clip with unknown declared length (0): seeking stays unclamped until stream opens.
+            auto* def_unknown = new audio::AudioSourceComponent();
+            def_unknown->clip_resolved = true;
+            m->set_clip(def_unknown->source,
+                        audio::ClipAudio::deferred("def_unknown", audio::LoadType::Streaming, 1, 1000, 0,
+                                                   [](std::string*, double*) { return nullptr; }));
+            set_t(reinterpret_cast<intptr_t>(def_unknown), 2.5f);
+            expect(std::fabs(get_t(reinterpret_cast<intptr_t>(def_unknown)) - 2.5f) < 0.002f,
+                   "AudioSource.get_time leaves unknown-length deferred stream unclamped");
         }
     }
 
