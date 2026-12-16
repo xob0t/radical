@@ -2108,9 +2108,54 @@ void set_controller(Animator* a, RuntimeAnimatorController* c) {
     write_defaults(a);
     if (find_object(id) != a) return;
     hold.reset();
+    if (!a->controller || !c || data_ptr_of(a->controller) != data_ptr_of(c)) a->clear_behaviour_instances();
     a->controller = c;
     drop_runtime(a->runtime);
     a->ensure_initialized();
+}
+
+std::vector<int32_t> behaviour_ids(Animator* a, Il2CppClass* type, bool first) {
+    std::vector<int32_t> result;
+    if (!a || !type) return result;
+    const auto data = data_of(a->controller);
+    if (!data) return result;
+    const int32_t owner = a->instance_id;
+    for (int32_t id : data->behaviour_ids) {
+        auto* source = fast_object_cast<MonoBehaviour>(find_object(id));
+        if (!source || !managed::is_subclass(source->managed_class.load(), type)) continue;
+        auto& instances = a->behaviour_instances;
+        auto matches = [id](const auto& item) { return item.first == id; };
+        auto it = std::find_if(instances.begin(), instances.end(), matches);
+        if (it == instances.end()) {
+            static Il2CppClass* attr = managed::find_class("UnityEngine", "SharedBetweenAnimatorsAttribute");
+            bool shared = false;
+            if (attr) managed::for_each_class_attribute(source->managed_class.load(), attr,
+                                                        [&](Il2CppObject*) { shared = true; });
+            if (shared) {
+                result.push_back(id);
+                if (first) break;
+                continue;
+            }
+            // The script constructor may re-enter this lookup, replace the controller or destroy the Animator.
+            instances.emplace_back(id, 0);
+            Object* copy = player::instantiate(source);
+            if (find_object(owner) != a || data_ptr_of(a->controller) != data.get()) {
+                retire_object(copy);
+                return {};
+            }
+            it = std::find_if(instances.begin(), instances.end(), matches);
+            if (it == instances.end() || it->second) {
+                retire_object(copy);
+                return {};
+            }
+            if (copy) it->second = copy->instance_id;
+        }
+        if (find_object(it->second)) {
+            result.push_back(it->second);
+            if (first) break;
+        }
+    }
+    return result;
 }
 
 bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out) {

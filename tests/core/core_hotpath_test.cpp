@@ -9,6 +9,7 @@
 //   single segment, multi-segment a/b/c, leading/trailing/repeated slashes, empty path, missing path,
 //   is_active_only filtering, long path (>128 UTF-16 chars exercising SpanUtf8 heap fallback), and non-ASCII UTF-16.
 // - managed::return_object / bound_wrapper across >600 wrapped objects (spanning multiple kKeepChunk=256 chunks).
+// - Direct Transform icalls: points, vectors, directions and rotations under a scaled, rotated parent.
 // - Direct Renderer icalls: wrapper identity, material array ownership, instancing and visibility.
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,7 @@
 
 #include "core/object.h"
 #include "core/profile.h"
+#include "core/unity_math.h"
 #include "physics2d/physics2d.h"
 #include "player/player.h"
 #include "render/camera.h"
@@ -121,7 +123,9 @@ FakeClass g_box_collider2d{"UnityEngine", "BoxCollider2D", &g_collider2d};
 FakeClass g_circle_collider2d{"UnityEngine", "CircleCollider2D", &g_collider2d};
 FakeClass g_rigidbody2d{"UnityEngine", "Rigidbody2D", &g_comp};
 FakeClass g_canvas_group{"UnityEngine", "CanvasGroup", &g_behaviour};
-FakeClass g_unmodelled_renderer{"UnityEngine", "SkinnedMeshRenderer", &g_renderer};
+FakeClass g_unmodelled_renderer{"UnityEngine", "BillboardRenderer", &g_renderer};
+FakeClass g_skinned{"UnityEngine", "SkinnedMeshRenderer", &g_renderer};
+FakeClass g_mesh{"UnityEngine", "Mesh", &g_u_obj};
 
 // Interfaces & MonoBehaviour subclasses.
 FakeClass g_iface_layout{"UnityEngine.UI", "ILayoutElement", nullptr, true};
@@ -138,7 +142,7 @@ std::vector<FakeClass*> g_all_classes = {
     &g_sys_obj,          &g_u_obj,           &g_go,              &g_comp,         &g_transform,
     &g_rect_transform,   &g_behaviour,       &g_mono_behaviour,  &g_camera,       &g_renderer,
     &g_sprite_renderer,  &g_collider2d,      &g_box_collider2d,  &g_circle_collider2d,
-    &g_rigidbody2d,      &g_canvas_group,    &g_unmodelled_renderer,
+    &g_rigidbody2d,      &g_canvas_group,    &g_unmodelled_renderer, &g_skinned, &g_mesh,
     &g_iface_layout,     &g_iface_raycast,   &g_script_base,     &g_script_derived,
     &g_script_other,     &g_obj_array,       &g_list_class,      &g_material,
 };
@@ -300,10 +304,113 @@ Object* unwrap_handle(intptr_t h) {
 }
 
 template <class F>
-F renderer_call(const char* name) {
+F registered_call(const char* name) {
     auto* fn = icalls::registered_for_test(name);
     if (!fn) expect(false, name);
     return reinterpret_cast<F>(fn);
+}
+
+void test_direct_skinned_renderer() {
+    using Get = Il2CppObject* (*)(Il2CppObject*);
+    using Set = void (*)(Il2CppObject*, Il2CppObject*);
+    auto mesh = registered_call<Get>("UnityEngine.SkinnedMeshRenderer::get_sharedMesh()");
+    auto set_mesh = registered_call<Set>("UnityEngine.SkinnedMeshRenderer::set_sharedMesh(UnityEngine.Mesh)");
+    auto root = registered_call<Get>("UnityEngine.SkinnedMeshRenderer::get_rootBone()");
+    auto set_root = registered_call<Set>("UnityEngine.SkinnedMeshRenderer::set_rootBone(UnityEngine.Transform)");
+    auto bones = registered_call<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.SkinnedMeshRenderer::get_bones()");
+    auto set_bones = registered_call<void (*)(Il2CppObject*, Il2CppArray*)>(
+        "UnityEngine.SkinnedMeshRenderer::set_bones(UnityEngine.Transform[])");
+    auto materials = registered_call<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Renderer::GetSharedMaterialArray()");
+    if (g_failures) return;
+
+    render::SkinnedMeshRenderer skin;
+    skin.managed_class = as_il2cpp(&g_skinned);
+    auto* self = managed::wrapper_of(&skin);
+    render::Material mat;
+    mat.managed_class = as_il2cpp(&g_material);
+    skin.push_shared_material(&mat);
+    auto array = [](Il2CppArray* a) { return reinterpret_cast<FakeArray*>(a); };
+    expect(array(materials(self))->items == std::vector<Il2CppObject*>{managed::wrapper_of(&mat)},
+           "Renderer.sharedMaterials includes the skinned renderer's first slot");
+    expect(array(bones(self))->items.empty(), "new skinned renderer has an empty bone array");
+    {
+        render::Mesh source;
+        source.managed_class = as_il2cpp(&g_mesh);
+        Transform joint;
+        joint.managed_class = as_il2cpp(&g_transform);
+        auto* t = managed::wrapper_of(&joint);
+        set_mesh(self, managed::wrapper_of(&source));
+        set_root(self, t);
+        expect(mesh(self) == managed::wrapper_of(&source) && root(self) == t, "direct mesh and root wrapper identity");
+        auto* input = il2cpp::il2cpp_array_new(managed::classes.transform, 3);
+        array(input)->items = {t, nullptr, t};
+        set_bones(self, input);
+        array(input)->items[0] = nullptr;
+        auto* snapshot = array(bones(self));
+        expect(snapshot->element == &g_transform && snapshot->items == std::vector<Il2CppObject*>{t, nullptr, t},
+               "bones copies ordered Transform references, including null and duplicate entries");
+        snapshot->items[2] = nullptr;
+        expect(array(bones(self))->items[2] == t, "each bones read produces an independent snapshot");
+    }
+    expect(!mesh(self) && !root(self) && array(bones(self))->items == std::vector<Il2CppObject*>(3),
+           "destroyed mesh and bone references become null without changing slot indices");
+}
+
+void test_direct_transform(Transform* t) {
+    namespace um = unity_math;
+    auto near = [](Vector3 a, Vector3 b) { return um::length(um::sub(a, b)) < 1e-4f; };
+    auto* self = managed::wrapper_of(t);
+    const float quarter_turn = um::kPi / 2;
+    const Quaternion roll = um::axis_angle({0, 0, 1}, quarter_turn);
+    t->parent->local_rotation = roll;
+    t->parent->local_scale = {2, 3, 4};
+    t->parent->set_position({10, 20, 30});
+    t->set_local_position({1, 0, 0});
+    const Vector3 input{1, 2, 3};
+    auto conversion = [&](const char* name, Vector3 from, Vector3 expected) {
+        using Convert = void (*)(Il2CppObject*, const Vector3*, Vector3*);
+        const std::string key = std::string("UnityEngine.Transform::") + name +
+                                "_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)";
+        if (auto fn = registered_call<Convert>(key.c_str())) {
+            Vector3 result{};
+            fn(self, &from, &result);
+            expect(near(result, expected), name);
+        }
+    };
+    conversion("TransformPoint", input, {4, 24, 42});
+    conversion("InverseTransformPoint", {4, 24, 42}, input);
+    conversion("TransformVector", input, {-6, 2, 12});
+    conversion("InverseTransformVector", {-6, 2, 12}, input);
+    conversion("TransformDirection", input, {-2, 1, 3});
+    conversion("InverseTransformDirection", {-2, 1, 3}, input);
+
+    using Rotate = void (*)(Il2CppObject*, const Vector3*, float);
+    auto turn = registered_call<Rotate>(
+        "UnityEngine.Transform::RotateAroundInternal_Injected(UnityEngine.Vector3&,System.Single)");
+    auto world = registered_call<Rotate>(
+        "UnityEngine.Transform::RotateAround_Injected(UnityEngine.Vector3&,System.Single)");
+    auto local = registered_call<Rotate>(
+        "UnityEngine.Transform::RotateAroundLocal_Injected(UnityEngine.Vector3&,System.Single)");
+    auto set = registered_call<void (*)(Il2CppObject*, const Vector3*, const Quaternion*)>(
+        "UnityEngine.Transform::SetPositionAndRotation_Injected(UnityEngine.Vector3&,UnityEngine.Quaternion&)");
+    auto look = registered_call<void (*)(Il2CppObject*, const Vector3*, const Vector3*)>(
+        "UnityEngine.Transform::Internal_LookAt_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
+    if (!turn || !world || !local || !set || !look) return;
+
+    const Vector3 axis{0, 2, 0}, forward{0, 0, 1};
+    // Rotate the child relative to the parent too, so parent, world and self axes all differ.
+    const Quaternion half_turn{0, 0, 1, 0};
+    for (auto rotate_axis : {turn, world, local}) {
+        set(self, &input, &half_turn);
+        rotate_axis(self, &axis, quarter_turn);
+        const Vector3 expected = rotate_axis == local ? Vector3{0, 1, 0} : Vector3{1, 0, 0};
+        expect(near(t->transform_direction(forward), expected) && near(t->position(), input),
+               "axis rotation uses radians in the requested space and keeps the position");
+    }
+    const Vector3 target{1, 2, -1};
+    look(self, &target, &axis);
+    expect(near(t->transform_direction(forward), {0, 0, -1}) && near(t->transform_direction(axis), axis),
+           "direct LookAt uses the world target and up");
 }
 
 void test_direct_renderer(render::SpriteRenderer* sr) {
@@ -311,20 +418,20 @@ void test_direct_renderer(render::SpriteRenderer* sr) {
     using GetArray = Il2CppArray* (*)(Il2CppObject*);
     using ArrayCall = void (*)(Il2CppObject*, Il2CppArray*);
     using Flag = bool (*)(Il2CppObject*);
-    auto shared = renderer_call<Get>("UnityEngine.Renderer::GetSharedMaterial()");
-    auto material = renderer_call<Get>("UnityEngine.Renderer::GetMaterial()");
-    auto set = renderer_call<void (*)(Il2CppObject*, Il2CppObject*)>(
+    auto shared = registered_call<Get>("UnityEngine.Renderer::GetSharedMaterial()");
+    auto material = registered_call<Get>("UnityEngine.Renderer::GetMaterial()");
+    auto set = registered_call<void (*)(Il2CppObject*, Il2CppObject*)>(
         "UnityEngine.Renderer::SetMaterial(UnityEngine.Material)");
-    auto injected = renderer_call<intptr_t (*)(intptr_t)>("UnityEngine.Renderer::GetMaterial_Injected(System.IntPtr)");
-    auto count = renderer_call<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::GetMaterialCount()");
-    auto shared_array = renderer_call<GetArray>("UnityEngine.Renderer::GetSharedMaterialArray()");
-    auto materials = renderer_call<GetArray>("UnityEngine.Renderer::GetMaterialArray()");
-    auto assign = renderer_call<ArrayCall>("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[])");
-    auto copy = renderer_call<ArrayCall>("UnityEngine.Renderer::CopyMaterialArray(UnityEngine.Material[])");
-    auto copy_shared = renderer_call<ArrayCall>("UnityEngine.Renderer::CopySharedMaterialArray(UnityEngine.Material[])");
-    auto enabled = renderer_call<Flag>("UnityEngine.Renderer::get_enabled()");
-    auto enable = renderer_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_enabled(System.Boolean)");
-    auto visible = renderer_call<Flag>("UnityEngine.Renderer::get_isVisible()");
+    auto injected = registered_call<intptr_t (*)(intptr_t)>("UnityEngine.Renderer::GetMaterial_Injected(System.IntPtr)");
+    auto count = registered_call<int32_t (*)(Il2CppObject*)>("UnityEngine.Renderer::GetMaterialCount()");
+    auto shared_array = registered_call<GetArray>("UnityEngine.Renderer::GetSharedMaterialArray()");
+    auto materials = registered_call<GetArray>("UnityEngine.Renderer::GetMaterialArray()");
+    auto assign = registered_call<ArrayCall>("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[])");
+    auto copy = registered_call<ArrayCall>("UnityEngine.Renderer::CopyMaterialArray(UnityEngine.Material[])");
+    auto copy_shared = registered_call<ArrayCall>("UnityEngine.Renderer::CopySharedMaterialArray(UnityEngine.Material[])");
+    auto enabled = registered_call<Flag>("UnityEngine.Renderer::get_enabled()");
+    auto enable = registered_call<void (*)(Il2CppObject*, bool)>("UnityEngine.Renderer::set_enabled(System.Boolean)");
+    auto visible = registered_call<Flag>("UnityEngine.Renderer::get_isVisible()");
     if (g_failures) return;
 
     auto* self = managed::wrapper_of(sr);
@@ -446,7 +553,7 @@ int main() {
     expect(run_query(g_transform) == std::vector<Component*>{rt}, "GetComponentsForList: Transform matches RectTransform");
     // Base classes: Renderer (native + Placeholder), Collider2D (Box + Circle), Behaviour
     expect(run_query(g_renderer) == std::vector<Component*>({sr, ph}),
-           "GetComponentsForList: Renderer matches SpriteRenderer + Placeholder SkinnedMeshRenderer");
+           "GetComponentsForList: Renderer matches SpriteRenderer + Placeholder BillboardRenderer");
     expect(run_query(g_collider2d) == std::vector<Component*>({box, circle}),
            "GetComponentsForList: Collider2D matches BoxCollider2D + CircleCollider2D");
     expect(run_query(g_behaviour) == std::vector<Component*>({cam, box, circle, cg, mb_base, mb_derived, mb_other}),
@@ -599,7 +706,7 @@ int main() {
     const std::string long_seg2(70, 'y');  // total path 141 > SpanUtf8's 128-byte stack buffer
     Transform* long1 = make_node(long_seg1, root);
     Transform* long2 = make_node(long_seg2, long1);
-    // Non-ASCII UTF-8 node name: "café_日本語"
+    // Non-ASCII UTF-8 node name: "cafГ©_ж—Ґжњ¬иЄћ"
     const std::string utf8_name = "caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
     Transform* utf8_node = make_node(utf8_name, root);
 
@@ -645,7 +752,9 @@ int main() {
         for (Placeholder* p : wrapped) delete p;
     }
 
+    test_direct_transform(make_node("Child", make_node("Parent", nullptr)));
     test_direct_renderer(sr);
+    test_direct_skinned_renderer();
     for (void* p : g_alloc_fixed) std::free(p);
     std::printf("core_hotpath: %s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

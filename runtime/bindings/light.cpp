@@ -212,6 +212,22 @@ RADICAL_ICALL("UnityEngine.Light::set_cookieSize2D_Injected(System.IntPtr,UnityE
 
 // --- RenderSettings (the active scene's) ---------------------------------------------------------------------------
 
+RADICAL_ICALL("UnityEngine.RenderSettings::get_skybox_Injected()", intptr_t, render_settings_get_skybox, ()) {
+    return managed::return_object(rs().skybox());
+}
+RADICAL_ICALL("UnityEngine.RenderSettings::set_skybox_Injected(System.IntPtr)", void, render_settings_set_skybox,
+              (intptr_t value)) {
+    auto* m = object_cast<render::Material>(value);
+    rs().skybox_id = m ? m->instance_id : 0;
+}
+RADICAL_ICALL("UnityEngine.RenderSettings::get_skybox()", Il2CppObject*, render_settings_get_skybox_direct, ()) {
+    return managed::wrapper_of(rs().skybox());
+}
+RADICAL_ICALL("UnityEngine.RenderSettings::set_skybox(UnityEngine.Material)", void, render_settings_set_skybox_direct,
+              (Il2CppObject* value)) {
+    render_settings_set_skybox(managed::cached_ptr(value));
+}
+
 RADICAL_ICALL("UnityEngine.RenderSettings::get_ambientMode()", int32_t, render_settings_get_ambient_mode, ()) {
     return rs().ambient_mode;
 }

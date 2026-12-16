@@ -921,6 +921,8 @@ inline bool class_is_behaviour_base(ClassID id) {
         case ClassID::SpringJoint2D:
         case ClassID::Light:
         case ClassID::BoxCollider:
+        case ClassID::CapsuleCollider:
+        case ClassID::CharacterController:
             return true;
         default:
             return false;

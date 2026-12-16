@@ -9,6 +9,7 @@
 
 #include "core/object.h"
 #include "gfx/device.h"
+#include "render/matrix.h"
 #include "render/properties.h"
 #include "render/shader.h"
 #include "serialize/object_handle.h"
@@ -252,6 +253,8 @@ struct MeshBlob {
     const uint8_t* data() const { return reinterpret_cast<const uint8_t*>(this + 1); }
     size_t element_bytes() const { return gfx::attrib_format_bytes(format) * dim; }
     uint32_t count() const { return uint32_t(size / element_bytes()); }  // elements (vertices or indices)
+    // Up to four components, zero padded. Requires CPU data and a valid vertex index.
+    void read_floats(size_t vertex, float (&out)[4]) const;
     int topology() const { return kind - Indices; }
 };
 static_assert(sizeof(MeshBlob) == 24, "MeshBlob header");
@@ -288,6 +291,8 @@ public:
     bool has_channel(int ch) const { return ch >= 0 && ch < kChannels && ((channel_mask_ >> ch) & 1); }
     // The channel's blob (its format, dimension and, while readable, its data); null if absent.
     const MeshBlob* channel(int ch) const;
+    const std::vector<Matrix4>& bind_poses() const;
+    void set_bind_poses(const std::vector<Matrix4>& poses);
     // SetArrayForChannel: count elements of format x dim. count 0 removes the channel (all
     // vertices, for the position channel). Other channels must match the vertex count. New
     // positions recalculate the bounds when asked (Unity's default); otherwise the submeshes'
@@ -305,7 +310,7 @@ public:
     // GetIndices, as given to set_indices (quads stay quads); false if not readable.
     bool get_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
     // For the engine's own CPU users (the batcher, texture pack copies): the data whatever `readable` says, while the
-    // CPU copies exist. A serialized mesh that isn't readable keeps them; UploadMeshData(true) drops them.
+    // CPU copies exist. Non-readable serialized meshes and CPU-skinned meshes retain them.
     bool has_cpu_data() const;
     bool read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<uint8_t>& out) const;
     bool read_indices(int submesh, bool apply_base_vertex, std::vector<uint32_t>& out) const;
@@ -331,12 +336,13 @@ public:
     void recalculate_bounds();
     void recalculate_normals();
     void clear(bool keep_layout);
-    // UploadMeshData: makes the device copies now; with no_longer_readable, frees the CPU data.
+    // UploadMeshData: makes device copies now. Drop CPU data unless needed for deformation.
     void upload_mesh_data(bool no_longer_readable);
 
     // A draw of one submesh from the device copies (made now if needed). False if the mesh has
     // nothing to draw there. attribs is where the call's attribute list is stored.
-    bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels]);
+    bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
+                  const gfx::VertexStream* skinned = nullptr);
 
     // Heap bytes this mesh holds alone: the object and what it owns (not the shared blobs).
     HeapBytes native_bytes() const;
@@ -358,6 +364,7 @@ private:
         std::vector<MeshBlob*> channels;
         std::vector<SubMesh> submeshes;
         std::vector<Bounds> submesh_bounds;  // empty while they follow from the data
+        std::vector<Matrix4> bind_poses;
         serialize::ObjectRef source;
     };
 

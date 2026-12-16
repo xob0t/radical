@@ -1,0 +1,126 @@
+// Unity 2020 direct icalls use managed receivers, including the injected struct accessors.
+#include "physics3d/rigidbody.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace radical::physics3d {
+namespace {
+
+Rigidbody* body(Il2CppObject* self) { return object_cast<Rigidbody>(managed::cached_ptr(self)); }
+
+RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, collider_body, (Il2CppObject* self)) {
+    auto* c = object_cast<Component>(managed::cached_ptr(self));
+    auto* rb = c && c->game_object ? attached_rigidbody(c->game_object->transform()) : nullptr;
+    return rb ? managed::wrapper_of(rb) : nullptr;
+}
+
+#define PROPERTY(name, type, managed_type, field, value)                                                           \
+    RADICAL_ICALL("UnityEngine.Rigidbody::get_" #name "()", type, rb_get_##name, (Il2CppObject* self)) {            \
+        auto* rb = body(self);                                                                                     \
+        return rb ? rb->field : type{};                                                                            \
+    }                                                                                                              \
+    RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "(" managed_type ")", void, rb_set_##name,                    \
+                  (Il2CppObject* self, type v)) {                                                                  \
+        if (auto* rb = body(self)) rb->field = (value);                                                            \
+    }
+
+PROPERTY(mass, float, "System.Single", dynamics.mass, v > 0 && std::isfinite(v) ? v : rb->dynamics.mass)
+PROPERTY(drag, float, "System.Single", dynamics.drag, std::max(0.f, v))
+PROPERTY(angularDrag, float, "System.Single", dynamics.angular_drag, std::max(0.f, v))
+PROPERTY(maxAngularVelocity, float, "System.Single", dynamics.max_angular_velocity, std::max(0.f, v))
+PROPERTY(sleepThreshold, float, "System.Single", dynamics.sleep_threshold, std::max(0.f, v))
+PROPERTY(useGravity, bool, "System.Boolean", dynamics.use_gravity, v)
+PROPERTY(detectCollisions, bool, "System.Boolean", detect_collisions, v)
+PROPERTY(solverIterations, int32_t, "System.Int32", dynamics.iterations, std::clamp(v, 1, 255))
+PROPERTY(solverVelocityIterations, int32_t, "System.Int32", dynamics.velocity_iterations, std::clamp(v, 1, 255))
+PROPERTY(interpolation, int32_t, "UnityEngine.RigidbodyInterpolation", interpolation, v)
+PROPERTY(constraints, int32_t, "UnityEngine.RigidbodyConstraints", dynamics.constraints, v)
+PROPERTY(collisionDetectionMode, int32_t, "UnityEngine.CollisionDetectionMode", dynamics.collision_mode, v)
+#undef PROPERTY
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_isKinematic()", bool, rb_kinematic, (Il2CppObject* self)) {
+    auto* rb = body(self);
+    return rb && rb->dynamics.kinematic;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", void, rb_set_kinematic,
+              (Il2CppObject* self, bool value)) {
+    if (auto* rb = body(self); rb && rb->dynamics.kinematic != value) {
+        rb->dynamics.kinematic = value;
+        rb->velocity = {};
+        rb->move_position.reset();
+        rb->move_rotation.reset();
+    }
+}
+
+constexpr int freeze_rotation = 16 | 32 | 64;
+RADICAL_ICALL("UnityEngine.Rigidbody::get_freezeRotation()", bool, rb_frozen, (Il2CppObject* self)) {
+    auto* rb = body(self);
+    return rb && (rb->dynamics.constraints & freeze_rotation) == freeze_rotation;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void, rb_set_frozen,
+              (Il2CppObject* self, bool value)) {
+    if (auto* rb = body(self)) {
+        auto& flags = rb->dynamics.constraints;
+        flags = value ? flags | freeze_rotation : flags & ~freeze_rotation;
+    }
+}
+
+#define VELOCITY(name, field)                                                                                      \
+    RADICAL_ICALL("UnityEngine.Rigidbody::get_" #name "_Injected(UnityEngine.Vector3&)", void, rb_get_##name,       \
+                  (Il2CppObject* self, Vector3* out)) {                                                            \
+        auto* rb = body(self);                                                                                     \
+        if (out) *out = rb ? rb->velocity.field : Vector3{};                                                       \
+    }                                                                                                              \
+    RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "_Injected(UnityEngine.Vector3&)", void, rb_set_##name,       \
+                  (Il2CppObject* self, const Vector3* v)) {                                                        \
+        if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) rb->velocity.field = *v;                    \
+    }
+VELOCITY(velocity, linear)
+VELOCITY(angularVelocity, angular)
+#undef VELOCITY
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", void, rb_position,
+              (Il2CppObject* self, Vector3* out)) {
+    auto* rb = body(self);
+    if (out) *out = rb && rb->transform() ? rb->transform()->position() : Vector3{};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)", void, rb_set_position,
+              (Il2CppObject* self, const Vector3* value)) {
+    if (auto* rb = body(self); rb && value && rb->transform()) {
+        rb->transform()->set_position(*value);
+        rb->move_position.reset();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)", void, rb_rotation,
+              (Il2CppObject* self, Quaternion* out)) {
+    auto* rb = body(self);
+    if (out) *out = rb && rb->transform() ? rb->transform()->rotation() : Quaternion{0, 0, 0, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaternion&)", void, rb_set_rotation,
+              (Il2CppObject* self, const Quaternion* value)) {
+    if (auto* rb = body(self); rb && value && rb->transform()) {
+        rb->transform()->set_rotation(*value);
+        rb->move_rotation.reset();
+    }
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)", void, rb_move_position,
+              (Il2CppObject* self, const Vector3* value)) {
+    if (auto* rb = body(self); rb && value) rb->move_position = *value;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaternion&)", void, rb_move_rotation,
+              (Il2CppObject* self, const Quaternion* value)) {
+    if (auto* rb = body(self); rb && value) rb->move_rotation = *value;
+}
+
+}  // namespace
+}  // namespace radical::physics3d

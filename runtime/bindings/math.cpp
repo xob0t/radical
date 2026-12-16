@@ -151,6 +151,11 @@ RADICAL_ICALL("UnityEngine.Quaternion::Internal_ToAxisAngleRad(UnityEngine.Quate
 
 // --- Vector3 --------------------------------------------------------------------------------------
 
+RADICAL_ICALL("UnityEngine.Vector3::OrthoNormalize2(UnityEngine.Vector3&,UnityEngine.Vector3&)",
+              void, vector3_ortho_normalize2, (Vector3* normal, Vector3* tangent)) {
+    um::ortho_normalize(*normal, *tangent);
+}
+
 RADICAL_ICALL("UnityEngine.Vector3::Internal_Slerp_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&,System.Single,UnityEngine.Vector3&)",
               void, vector3_slerp, (const Vector3* a, const Vector3* b, float t, Vector3* ret)) {
     *ret = um::slerp(*a, *b, um::clamp01(t));

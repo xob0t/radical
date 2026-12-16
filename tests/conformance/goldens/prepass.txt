@@ -1,0 +1,4 @@
+BEGIN prepass default
+path 1
+centre 255 0 0
+END
