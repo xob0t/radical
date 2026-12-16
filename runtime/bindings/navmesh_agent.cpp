@@ -66,10 +66,21 @@ RADICAL_ICALL(AGENT "SamplePathPosition(System.Int32,System.Single,UnityEngine.A
     return a && hit && a->sample_path(mask, limit, *hit);
 }
 
+RADICAL_ICALL(AGENT "SetDestination_Injected(System.IntPtr,UnityEngine.Vector3&)", bool, set_destination_native,
+              (intptr_t self, const Vector3* value)) {
+    auto* a = object_cast<Agent>(self);
+    return a && value && a->set_destination(*value);
+}
+
 #define VECTOR_GET(name, expr)                                                                                \
     RADICAL_ICALL(AGENT "get_" #name "_Injected(UnityEngine.Vector3&)", void, get_##name,                      \
                   (Il2CppObject* self, Vector3* out)) {                                                       \
         auto* a = agent(self);                                                                                \
+        if (out) *out = a ? (expr) : Vector3{};                                                              \
+    }                                                                                                         \
+    RADICAL_ICALL(AGENT "get_" #name "_Injected(System.IntPtr,UnityEngine.Vector3&)", void, get_##name##_native, \
+                  (intptr_t self, Vector3* out)) {                                                            \
+        auto* a = object_cast<Agent>(self);                                                                   \
         if (out) *out = a ? (expr) : Vector3{};                                                              \
     }
 VECTOR_GET(velocity, a->velocity)

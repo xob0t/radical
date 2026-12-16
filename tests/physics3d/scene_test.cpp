@@ -271,6 +271,46 @@ void continuous_collision() {
     CHECK(s->pose(id)->position.x < 1.6f);  // a discrete step would end beyond the wall
 }
 
+void continuous_pairs() {
+    // At 100 m/s the sphere clears the box in one 20 ms step. The sweep must
+    // produce a contact now, even if the box is a discrete Rigidbody.
+    auto check = [](int mode, int target_mode, Motion motion, float expected_x, float expected_vx,
+                    float target_x = 0) {
+        auto s = Scene::create({0, 0, 0});
+        Dynamics sphere, box;
+        sphere.collision_mode = mode;
+        box.collision_mode = target_mode;
+        box.kinematic = motion == Motion::Kinematic;
+        Attachment ball{Sphere{0.1f}}, wall{Box{{0.05f, 1, 1}}};
+        ball.collider = 1;
+        wall.collider = 2;
+        const auto a = s->add_moving({{-1, 0, 0}}, sphere, {ball});
+        const auto b = s->add_moving({}, box, {wall});
+        CHECK(a && b && s->set_velocity(a, {100, 0, 0}));
+        if (target_x != 0) CHECK(s->move_kinematic(b, {{target_x, 0, 0}}));
+        CHECK(s->step(0.02f));
+        const auto reports = s->take_contacts();
+        if (expected_x < 0) {
+            CHECK(reports.size() == 1 && !reports.front().lost && !reports.front().contacts.empty());
+        } else {
+            CHECK(reports.empty());
+        }
+        CHECK(near(s->pose(a)->position.x, expected_x));
+        CHECK(near(s->velocity(a)->linear.x, expected_vx));
+    };
+    constexpr int discrete = 0, continuous = 1, dynamic = 2, speculative = 3;
+    check(dynamic, discrete, Motion::Dynamic, -0.15f, 50);
+    check(dynamic, discrete, Motion::Kinematic, -0.15f, 0);
+    check(dynamic, speculative, Motion::Kinematic, -0.15f, 0);
+    check(dynamic, speculative, Motion::Kinematic, -0.32f, -25, -0.5f);
+    check(continuous, speculative, Motion::Dynamic, -0.15f, 50);
+    check(continuous, speculative, Motion::Kinematic, -0.15f, 0);
+    check(continuous, continuous, Motion::Kinematic, -0.15f, 0);  // falls back to speculative
+    check(continuous, discrete, Motion::Kinematic, 1, 100);
+    check(continuous, continuous, Motion::Dynamic, 1, 100);
+    check(discrete, speculative, Motion::Kinematic, 1, 100);
+}
+
 void queries() {
     auto s = Scene::create();
     CHECK(s);
@@ -549,6 +589,7 @@ int main() {
     trigger_pairs();
     character_joint();
     continuous_collision();
+    continuous_pairs();
     queries();
     lifetime_and_validation();
     many_bodies();

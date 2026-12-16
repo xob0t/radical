@@ -70,8 +70,7 @@ void Agent::reset_path() {
     path = {};
     corner = 0;
     path_stale = pending = false;
-    velocity = desired = {};
-    travel_speed = 0;
+    velocity = desired = next_velocity = {};
 }
 
 void Agent::detach() {
@@ -161,7 +160,21 @@ float Agent::remaining_distance() const {
 }
 
 void Agent::advance_corners() {
-    while (has_path() && distance(foot(position), steering_target()) <= 0.001f) ++corner;
+    const Vector3 point = foot(position);
+    while (has_path()) {
+        const Vector3 target = steering_target();
+        if (distance(point, target) > 0.001f) {
+            if (corner == 0 || corner + 1 == path.corners.size()) break;
+            // With inertia the agent need not touch a corner. Once it crosses the
+            // outgoing segment's line in XZ the next leg is visible around the turn.
+            const Vector3 outgoing = sub(path.corners[corner + 1], target);
+            const Vector3 incoming = sub(target, path.corners[corner - 1]);
+            const float turn = cross(incoming, outgoing).y;
+            const float side = cross(sub(target, point), outgoing).y;
+            if (turn == 0 ? dot(sub(target, point), incoming) > 0 : turn * side > 0) break;
+        }
+        ++corner;
+    }
 }
 
 bool Agent::set_path(const Path& value) {
@@ -248,7 +261,7 @@ void Agent::sync_transform() {
 void Agent::step(float dt) {
     if (!on_mesh()) return;
     sync_transform();
-    if (!bound) return;
+    if (!bound || !(dt > 0)) return;
     // Queue requests until AIUpdate so scripts can observe pathPending and replace the target during Update.
     if (pending) {
         Path result;
@@ -259,45 +272,43 @@ void Agent::step(float dt) {
             requested = target;
         }
     }
-    if (!(dt > 0)) return;
     if (manual) {
         manual = false;
         const Vector3 start = position;
         desired = manual_velocity;
         move(scale(desired, dt));
         velocity = scale(sub(position, start), 1 / dt);
-        travel_speed = length(velocity);
+        next_velocity = velocity;
     } else if (!has_path() || stopped || path_stale) {
-        velocity = desired = {};
-        travel_speed = 0;
+        velocity = desired = next_velocity = {};
     } else {
         const float available = remaining_distance() - std::max(0.f, settings.stopping_distance);
         if (available <= 0.001f) {
             corner = path.corners.size();
-            velocity = desired = {};
-            travel_speed = 0;
+            velocity = desired = next_velocity = {};
             return;
         }
         const float accel = std::max(0.f, settings.acceleration);
         float speed = std::max(0.f, settings.speed);
         if (settings.auto_braking) speed = std::min(speed, std::sqrt(2 * accel * available));
-        // At small scaled time steps the displacement can round to zero. Don't lose accumulated acceleration.
-        travel_speed += std::clamp(speed - travel_speed, -accel * dt, accel * dt);
         desired = scale(normalized(sub(steering_target(), foot(position))), speed);
-        float budget = std::min(travel_speed * dt, available);
+        // Unity's avoidance solver steers horizontally, including on a slope.
+        if (settings.avoidance_type != 0) desired.y = 0;
+
+        // AIUpdate translates with the previous tick's planned velocity. Accelerate the
+        // vector for the next tick from the unrounded plan, even for tiny time steps.
         const Vector3 start = position;
-        while (has_path() && budget > 0) {
-            const Vector3 offset = sub(steering_target(), foot(position));
-            const float span = length(offset);
-            const float step = std::min(budget, span);
-            if (!project(add(position, scale(normalized(offset), step)), position)) {
-                reset_path();
-                return;
-            }
-            budget -= step;
-            if (step < span) break;
-            ++corner;
+        const float distance_to_move = length(next_velocity) * dt;
+        Vector3 delta = scale(next_velocity, dt);
+        if (distance_to_move > available) delta = scale(delta, available / distance_to_move);
+        if (!project(add(position, delta), position)) {
+            reset_path();
+            return;
         }
+        const Vector3 change = sub(desired, next_velocity);
+        const float magnitude = length(change);
+        if (magnitude <= accel * dt) next_velocity = desired;
+        else next_velocity = add(next_velocity, scale(change, accel * dt / magnitude));
         advance_corners();
         velocity = scale(sub(position, start), 1 / dt);
         write_position();

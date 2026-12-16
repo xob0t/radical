@@ -62,8 +62,8 @@ private:
     uint64_t mesh_revision = 0;
     int agent_type = 0;
     uint32_t area_mask = 0;
-    float offset = 0, travel_speed = 0;
-    Vector3 requested{}, manual_velocity{}, last_transform{};
+    float offset = 0;
+    Vector3 requested{}, manual_velocity{}, last_transform{}, next_velocity{};
     Path path;
     size_t corner = 0;
 #else

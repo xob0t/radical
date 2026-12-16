@@ -1,0 +1,15 @@
+BEGIN navmesh-steering default
+start 1
+2 pos p:0,p:0 velocity p:0,p:0 desired p:40000,p:0
+3 pos p:40,p:0 velocity p:2000,p:0 desired p:40000,p:0
+4 pos p:120,p:0 velocity p:4000,p:0 desired p:40000,p:0
+5 pos p:240,p:0 velocity p:6000,p:0 desired p:40000,p:0
+turn 1
+26 pos p:11600,p:0 velocity p:40000,p:0 desired p:40000,p:0
+27 pos p:11800,p:0 velocity p:40000,p:0 desired p:0,p:40000
+28 pos p:11998,p:2 velocity p:39646,p:354 desired p:-100,p:40000
+29 pos p:12195,p:5 velocity p:39292,p:707 desired p:-199,p:40000
+34 pos p:13150,p:49 velocity p:37516,p:2465 desired p:-682,p:39994
+35 pos p:13894,p:106 velocity p:37159,p:2816 desired p:-776,p:39992
+51 pos p:21801,p:4710 velocity p:13444,p:24286 desired p:-5199,p:39661
+END
