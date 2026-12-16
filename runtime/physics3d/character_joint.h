@@ -12,6 +12,10 @@ public:
     CharacterConstraint settings;  // anchors in Transform space until sync
     bool auto_anchor = true;
     uint32_t revision = 1;
+    // Instantiate visits the hierarchy in depth-first order. PhysX needs the original
+    // serialized order within each copy, even when cloning a clone.
+    int64_t prefab_path_id = 0;
+    uint32_t clone_root_creation = 0;
 
     Rigidbody* connected_body() const;
     // Deserialization and cloning can resolve a reference before transforms are wired.

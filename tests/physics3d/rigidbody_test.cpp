@@ -628,7 +628,7 @@ void collision_detection() {
 
 // Unity 2020.3.49f1. Recreating the hub changes the solve order of its four joints
 // relative to the outer links. Compare the very first step, before the errors settle.
-void joint_switch() {
+void joint_switch(bool prefab) {
     auto change = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
     if (!change) return;
     constexpr int parent[] = {-1, 0, 1, 2, 2, 2, 3, 4, 5};
@@ -645,8 +645,17 @@ void joint_switch() {
         d.use_gravity = false;
         d.mass = mass[i];
         d.iterations = 7;
-        if (i == 0) continue;
-        auto* joint = component<CharacterJoint>(go);
+    }
+    // A prefab's hierarchy can visit the branches in a different order from the
+    // serialized joints. Both orders must reproduce the same first correction.
+    constexpr int hierarchy[] = {1, 2, 5, 8, 4, 7, 3, 6};
+    for (int k = 0; k < 8; ++k) {
+        const int i = prefab ? hierarchy[k] : k + 1;
+        auto* joint = component<CharacterJoint>(links[i]->game_object);
+        if (prefab) {
+            joint->prefab_path_id = 100 + i;
+            joint->clone_root_creation = links[0]->game_object->creation;
+        }
         joint->settings.low.limit = joint->settings.high.limit = 0;
         joint->settings.swing1.limit = joint->settings.swing2.limit = 0;
         joint->connect(links[parent[i]]);
@@ -934,11 +943,14 @@ void creation() {
     if (!j) return;
     j->connect(rb);
     j->settings.swing1.limit = 45;
+    j->prefab_path_id = 123;
     auto* copy = fast_object_cast<Rigidbody>(player::instantiate(rb));
     auto* nested = copy ? fast_object_cast<CharacterJoint>(
         player::get_component_in_children(copy->game_object, base_joint, true)) : nullptr;
     expect(nested && nested != j && nested->connected_body() == copy && nested->settings.swing1.limit == 45,
            "Instantiate remaps the connected body inside the cloned hierarchy");
+    expect(nested && nested->prefab_path_id == 123 && nested->clone_root_creation == copy->game_object->creation,
+           "Instantiate groups the original joint order under the new root");
 
     auto* driven = player::create_game_object("Requires a body");
     driven->transform()->set_parent(go->transform(), false);
@@ -953,7 +965,9 @@ int main() {
     joint_chain();
     // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.
     physics3d::shutdown();
-    joint_switch();
+    joint_switch(false);
+    physics3d::shutdown();
+    joint_switch(true);
     kinematic_motion();
     collision_detection();
     forces();

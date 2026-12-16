@@ -1,6 +1,7 @@
 #include "physics3d/character_joint.h"
 
 #include <cmath>
+#include <tuple>
 
 #include "assets/assets.h"
 #include "core/class_cache.h"
@@ -62,6 +63,7 @@ Object* load_joint(ser::ObjectHandle h) {
     auto* j = new CharacterJoint();
     j->managed_class = assets::engine_class(int32_t(ClassID::CharacterJoint));
     assets::adopt(h, j);
+    if (j->persistent_asset) j->prefab_path_id = h.path_id();
     j->settings = d.settings;
     j->auto_anchor = d.auto_anchor;
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
@@ -76,6 +78,7 @@ Component* clone_joint(const Component* src) {
     auto* j = new CharacterJoint();
     j->restore_connection(from->connected_body(), from->world_connection);
     j->settings = from->settings;
+    j->prefab_path_id = from->prefab_path_id;
     j->auto_anchor = from->auto_anchor;
     return j;
 }
@@ -143,7 +146,13 @@ void CharacterJoint::configure_anchor() {
 }
 
 void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
-    for (auto* j : joints.view()) {
+    // D6 insertion order affects the iterative solve. Keep each prefab copy together
+    // and recover its serialized joint order without changing component creation.
+    auto order = [](const CharacterJoint* j) {
+        return std::tuple{j->clone_root_creation ? j->clone_root_creation : j->creation,
+                          j->prefab_path_id, j->creation};
+    };
+    for (auto* j : joints.view([&](auto* a, auto* b) { return order(a) < order(b); })) {
         if (j->destroying || j->persistent_asset || !j->game_object) continue;
         auto* t = j->game_object->transform();
         auto* rb = attached_rigidbody(t);

@@ -254,6 +254,10 @@ anchors, automatic anchor configuration, axes, twist and swing limits and their 
 collision and preprocessing. An explicit null body attaches to the world. A missing, inactive
 or retired body suspends the constraint.
 
+For instantiated prefabs, PhysX receives each copy's joints in source path ID order.
+The order affects the first solver step on branched chains. Cloning still creates the
+components in hierarchy order, and runtime joints keep their creation order.
+
 Each joint uses a PhysX D6 constraint with locked translation. The owner's local twist axis and
 swing axis define X and Y. The joint captures the relative rotation and automatic anchor
 when connected, or once scene loading or cloning has wired the bodies. Posing a
