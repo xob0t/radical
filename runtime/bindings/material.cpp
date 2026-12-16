@@ -374,7 +374,7 @@ RADICAL_ICALL("UnityEngine.Material::GetFloatImpl(System.Int32)", float, materia
     return material_get_float(managed::cached_ptr(self), name);
 }
 
-// The Color is still passed by reference in 2020, but the receiver is a managed Material.
+// Color and Matrix4x4 are still passed by reference in 2020, with a managed Material receiver.
 RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
               material_set_color_direct, (Il2CppObject* self, int32_t name, const Color* color)) {
     material_set_color(managed::cached_ptr(self), name, color);
@@ -383,6 +383,16 @@ RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEng
 RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
               material_get_color_direct, (Il2CppObject* self, int32_t name, Color* ret)) {
     material_get_color(managed::cached_ptr(self), name, ret);
+}
+
+RADICAL_ICALL("UnityEngine.Material::SetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)", void,
+              material_set_matrix_direct, (Il2CppObject* self, int32_t name, const Matrix4* mat)) {
+    material_set_matrix(managed::cached_ptr(self), name, mat);
+}
+
+RADICAL_ICALL("UnityEngine.Material::GetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)", void,
+              material_get_matrix_direct, (Il2CppObject* self, int32_t name, Matrix4* ret)) {
+    material_get_matrix(managed::cached_ptr(self), name, ret);
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl(System.Int32,UnityEngine.Texture)", void, material_set_texture_direct,

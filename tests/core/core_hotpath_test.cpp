@@ -9,7 +9,7 @@
 //   single segment, multi-segment a/b/c, leading/trailing/repeated slashes, empty path, missing path,
 //   is_active_only filtering, long path (>128 UTF-16 chars exercising SpanUtf8 heap fallback), and non-ASCII UTF-16.
 // - managed::return_object / bound_wrapper across >600 wrapped objects (spanning multiple kKeepChunk=256 chunks).
-// - Direct Transform icalls: points, vectors, directions and rotations under a scaled, rotated parent.
+// - Direct Transform icalls: points, vectors, directions, matrices and rotations under a scaled, rotated parent.
 // - Direct Renderer icalls: wrapper identity, material array ownership, instancing and visibility.
 #include <cstdint>
 #include <cstdio>
@@ -383,6 +383,19 @@ void test_direct_transform(Transform* t) {
     conversion("InverseTransformVector", {-6, 2, 12}, input);
     conversion("TransformDirection", input, {-2, 1, 3});
     conversion("InverseTransformDirection", {-2, 1, 3}, input);
+
+    using GetMatrix = void (*)(Il2CppObject*, render::Matrix4*);
+    auto local_to_world = registered_call<GetMatrix>(
+        "UnityEngine.Transform::get_localToWorldMatrix_Injected(UnityEngine.Matrix4x4&)");
+    auto world_to_local = registered_call<GetMatrix>(
+        "UnityEngine.Transform::get_worldToLocalMatrix_Injected(UnityEngine.Matrix4x4&)");
+    if (local_to_world && world_to_local) {
+        render::Matrix4 forward{}, inverse{};
+        local_to_world(self, &forward);
+        world_to_local(self, &inverse);
+        expect(near(forward.point(input), {4, 24, 42}), "direct localToWorldMatrix includes the scaled, rotated parent");
+        expect(near(inverse.point({4, 24, 42}), input), "direct worldToLocalMatrix inverts the full hierarchy");
+    }
 
     using Rotate = void (*)(Il2CppObject*, const Vector3*, float);
     auto turn = registered_call<Rotate>(
