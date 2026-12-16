@@ -1796,6 +1796,52 @@ int main() {
                 retire_object(folded);
             }
 
+            // Pixel snapping can fold a valid unsnapped quad across its diagonal; verify fusion
+            // rejects it while still accepting normal axis-aligned pixel-snapped quads.
+            {
+                Sprite* orig_sp = sr0->sprite;
+                const auto saved_vs_kw = base_vs.key.keywords;
+                const auto saved_add_kw = vs.key.keywords;
+                base_vs.key.keywords.push_back("PIXELSNAP_ON");
+                vs.key.keywords.push_back("PIXELSNAP_ON");
+
+                // Normal axis-aligned quad under PIXELSNAP_ON stays fused.
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                run();
+                expect(dev.draw_calls == 1 && dev.grid_base_requests == 1 && !dev.grid_requests,
+                       "fused sprite-grid-base accepts axis-aligned quad under PIXELSNAP_ON");
+
+                // Projected vertices (100.49, 99.51), (500, 100), (500.49, 299.51), (300, 199.4)
+                // pass the unsnapped opposite-side check but fold after pixel rounding.
+                // Under ortho(-10, 10, -6, 6) into 960x544, ndc_x = (px - 480) / 480 -> world_x = ndc_x * 10,
+                // ndc_y = (py - 272) / 272 -> world_y = -ndc_y * 6 (into_texture Y-flip).
+                auto px_to_world = [](float px, float py) -> Vector3 {
+                    return {((px - 480.0f) / 480.0f) * 10.0f, -((py - 272.0f) / 272.0f) * 6.0f, 0.0f};
+                };
+                auto* snap_fold = new Sprite();
+                snap_fold->positions = {px_to_world(100.49f, 99.51f), px_to_world(500.0f, 100.0f),
+                                        px_to_world(500.49f, 299.51f), px_to_world(300.0f, 199.4f)};
+                snap_fold->uvs = {{0, 0}, {1, 0}, {1, 1}, {0.5f, 0.5f}};
+                snap_fold->indices = {0, 1, 2, 0, 2, 3};
+                snap_fold->bounds_center = {0, 0, 0};
+                snap_fold->bounds_extents = {10, 6, 0.01f};
+                sr0->sprite = snap_fold;
+                mat_diff->pass_cache_.reset();
+                dev.draw_calls = 0;
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::identity(), draw);
+                expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                           dev.programs[1] == dev.grid_program,
+                       "fused sprite-grid-base rejects quad that folds under PIXELSNAP_ON rounding");
+
+                sr0->sprite = orig_sp;
+                retire_object(snap_fold);
+                base_vs.key.keywords = saved_vs_kw;
+                vs.key.keywords = saved_add_kw;
+            }
+
             // CPU SpriteLightGrid cache regressions: nested footprint reuse, light mutation,
             // camera target flip, projection/viewport change, Z plane change, and >8-slot eviction.
             {
@@ -1848,10 +1894,13 @@ int main() {
                        "light grid cache: projection change recomputes grid matching fresh computation");
                 set_render_matrices(camera_world_to_camera(cam), proj0, Matrix4::identity());
 
-                // 5) Z plane change and >8-slot LRU eviction.
+                // 5) Z plane change and observable 8-slot LRU eviction:
+                // Seed 8 distinct Z planes (z = 1..8) with large {8, 5, 1} footprints, refresh z=1
+                // so z=2 becomes the LRU entry, then insert z=9 to evict z=2 while retaining z=1.
                 bool z_evict_ok = true;
-                for (int zi = 0; zi < 10; ++zi) {
-                    const float z = 0.5f * float(zi + 1);
+                int large_w = 0, large_h = 0;
+                for (int zi = 1; zi <= 8; ++zi) {
+                    const float z = 0.5f * float(zi);
                     t0->local_position.z = z;
                     t0->mark_transform_changed();
                     const Matrix4 wz = Matrix4::trs({-1, 0, z}, {0, 0, 0, 1}, {8, 5, 1});
@@ -1863,22 +1912,43 @@ int main() {
                         z_evict_ok = false;
                         break;
                     }
+                    if (zi == 1) {
+                        large_w = dev.last_grid_w;
+                        large_h = dev.last_grid_h;
+                    }
                 }
-                // Re-visit first evicted Z plane (z = 0.5f) after 10 slots overflowed the 8-slot cache.
+                // Refresh z=0.5 (slot 1) so z=1.0 (slot 2) is now the LRU victim.
                 t0->local_position.z = 0.5f;
                 t0->mark_transform_changed();
-                {
-                    const Matrix4 w_first = Matrix4::trs({-1, 0, 0.5f}, {0, 0, 0, 1}, {8, 5, 1});
-                    dev.draw_calls = 0;
-                    submit_plain_sprite_draw(mat_diff, tex, w_first, draw);
-                    SpriteLightGrid ref_first;
-                    if (!compute_ref(w_first, proj0, true, {0, 0, 960, 544}, ref_first) ||
-                        dev.last_grid_bytes != ref_first.bytes)
-                        z_evict_ok = false;
-                }
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0.5f}, {0, 0, 0, 1}, {8, 5, 1}), draw);
+                // Insert 9th distinct Z plane (z=4.5) to evict z=1.0 while keeping z=0.5.
+                t0->local_position.z = 4.5f;
+                t0->mark_transform_changed();
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 4.5f}, {0, 0, 0, 1}, {8, 5, 1}), draw);
+                // Probe nested small footprint at retained z=0.5: must reuse the cached large dimensions.
+                t0->local_position.z = 0.5f;
+                t0->mark_transform_changed();
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0.5f}, {0, 0, 0, 1}, {4, 2.5f, 1}), draw);
+                const bool kept_lru_refreshed = (dev.last_grid_w == large_w && dev.last_grid_h == large_h);
+                // Probe nested small footprint at evicted z=1.0: must recompute strictly smaller dimensions.
+                t0->local_position.z = 1.0f;
+                t0->mark_transform_changed();
+                const Matrix4 w_evicted_small = Matrix4::trs({-1, 0, 1.0f}, {0, 0, 0, 1}, {4, 2.5f, 1});
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, w_evicted_small, draw);
+                SpriteLightGrid ref_small;
+                const bool evicted_recomputed =
+                    compute_ref(w_evicted_small, proj0, true, {0, 0, 960, 544}, ref_small) &&
+                    dev.last_grid_w == ref_small.w && dev.last_grid_h == ref_small.h &&
+                    (dev.last_grid_w < large_w || dev.last_grid_h < large_h) &&
+                    dev.last_grid_bytes == ref_small.bytes;
                 t0->local_position.z = 0.0f;
                 t0->mark_transform_changed();
-                expect(z_evict_ok, "light grid cache: Z changes and >8-slot LRU eviction match fresh computation");
+                expect(z_evict_ok && kept_lru_refreshed && evicted_recomputed,
+                       "light grid cache: Z changes and observable 8-slot LRU eviction match fresh computation");
             }
 
             // Missing _LightColor0 falls back cleanly to 2-pass sprite-grid.

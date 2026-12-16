@@ -3272,8 +3272,10 @@ const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane,
 // Fused single-pass blending is equivalent to ForwardBase (One/OneMinusSrcAlpha) + ForwardAdd (One/One)
 // only when the mesh covers each pixel at most once. Verify the sprite draws as a single non-overlapping
 // 2-triangle quad (two triangles sharing one diagonal edge with opposite vertices strictly on opposite
-// sides of that edge in XY).
-bool sprite_mesh_is_non_overlapping_quad(const Sprite& sp) {
+// sides of that edge in XY). When PIXELSNAP_ON is active, also validate the projected screen-space
+// vertices after pixel rounding so snapping cannot fold a concave/skewed quad across its diagonal.
+bool sprite_mesh_is_non_overlapping_quad(const Sprite& sp, const SpriteRenderer& sr, const Matrix4& world,
+                                         const Matrix4& cam_vp, int target_w, int target_h, bool pixel_snap) {
     const Sprite::MeshView dm = sp.draw_mesh();
     if (dm.vertex_count != 4 || dm.index_count != 6 || !dm.positions || !dm.indices) return false;
     const uint16_t t0[3] = {dm.indices[0], dm.indices[1], dm.indices[2]};
@@ -3307,7 +3309,48 @@ bool sprite_mesh_is_non_overlapping_quad(const Sprite& sp) {
     const double dy = double(b.y) - double(a.y);
     const double s0 = dx * (double(c.y) - double(a.y)) - dy * (double(c.x) - double(a.x));
     const double s1 = dx * (double(d.y) - double(a.y)) - dy * (double(d.x) - double(a.x));
-    return std::isfinite(s0) && std::isfinite(s1) && ((s0 > 0.0 && s1 < 0.0) || (s0 < 0.0 && s1 > 0.0));
+    if (!std::isfinite(s0) || !std::isfinite(s1) || !((s0 > 0.0 && s1 < 0.0) || (s0 < 0.0 && s1 > 0.0)))
+        return false;
+    if (!pixel_snap) return true;
+    // Project through MVP and apply builtin_cg.cpp's PIXELSNAP_ON rounding: round(ndc.xy * half_size).
+    const Matrix4 mvp = cam_vp * world;
+    const double hx = double(target_w) * 0.5;
+    const double hy = double(target_h) * 0.5;
+    double px[4]{}, py[4]{};
+    const float fx = sr.flip_x ? -1.0f : 1.0f;
+    const float fy = sr.flip_y ? -1.0f : 1.0f;
+    for (int i = 0; i < 4; ++i) {
+        const double lx = double(dm.positions[i].x) * fx;
+        const double ly = double(dm.positions[i].y) * fy;
+        const double lz = double(dm.positions[i].z);
+        const double cx = mvp.m[0] * lx + mvp.m[4] * ly + mvp.m[8] * lz + mvp.m[12];
+        const double cy = mvp.m[1] * lx + mvp.m[5] * ly + mvp.m[9] * lz + mvp.m[13];
+        const double cw = mvp.m[3] * lx + mvp.m[7] * ly + mvp.m[11] * lz + mvp.m[15];
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw) || !(cw > 1e-6)) return false;
+        px[i] = (cx / cw) * hx;
+        py[i] = (cy / cw) * hy;
+    }
+    const double qa_x = std::round(px[shared[0]]), qa_y = std::round(py[shared[0]]);
+    const double qb_x = std::round(px[shared[1]]), qb_y = std::round(py[shared[1]]);
+    const double qc_x = std::round(px[opp0]), qc_y = std::round(py[opp0]);
+    const double qd_x = std::round(px[opp1]), qd_y = std::round(py[opp1]);
+    // Axis-aligned screen rectangles preserve shared X/Y coordinates under any rounding tie-break,
+    // so they cannot fold as long as both snapped dimensions are nonzero.
+    const bool aa_rect =
+        (std::fabs(px[opp0] - px[shared[0]]) < 1e-4 && std::fabs(py[opp0] - py[shared[1]]) < 1e-4 &&
+         std::fabs(px[opp1] - px[shared[1]]) < 1e-4 && std::fabs(py[opp1] - py[shared[0]]) < 1e-4) ||
+        (std::fabs(px[opp0] - px[shared[1]]) < 1e-4 && std::fabs(py[opp0] - py[shared[0]]) < 1e-4 &&
+         std::fabs(px[opp1] - px[shared[0]]) < 1e-4 && std::fabs(py[opp1] - py[shared[1]]) < 1e-4);
+    const double qdx = qb_x - qa_x;
+    const double qdy = qb_y - qa_y;
+    const double qs0 = qdx * (qc_y - qa_y) - qdy * (qc_x - qa_x);
+    const double qs1 = qdx * (qd_y - qa_y) - qdy * (qd_x - qa_x);
+    if (!((qs0 > 0.0 && qs1 < 0.0) || (qs0 < 0.0 && qs1 > 0.0))) return false;
+    if (aa_rect) return true;
+    // General snapped quad: require margin exceeding worst-case +/- 0.5 px tie-break perturbation.
+    const double m0 = 0.5 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qc_x - qa_x) + std::fabs(qc_y - qa_y)) + 1.0;
+    const double m1 = 0.5 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qd_x - qa_x) + std::fabs(qd_y - qa_y)) + 1.0;
+    return std::fabs(qs0) > m0 && std::fabs(qs1) > m1;
 }
 
 bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderData& sd, const SubShader* sub,
@@ -3335,7 +3378,12 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     if (!sr || sr->is_destroyed() ||
         !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, limit))
         return false;
-    if (fused && (!sr->sprite || !sprite_mesh_is_non_overlapping_quad(*sr->sprite))) return false;
+    const bool pixel_snap =
+        base.vs && std::find(base.vs->key.keywords.begin(), base.vs->key.keywords.end(), "PIXELSNAP_ON") !=
+                       base.vs->key.keywords.end();
+    if (fused && (!sr->sprite || !sprite_mesh_is_non_overlapping_quad(*sr->sprite, *sr, sprite.world, cam.vp,
+                                                                      cam.target_w, cam.target_h, pixel_snap)))
+        return false;
     // For just two lights, building a grid on smaller sprites can cost more than the saved draw.
     if (ol.add_count == 2 && !plane.covers_three_quarters(vp)) return false;
     gfx::PipelineState add_state{};
