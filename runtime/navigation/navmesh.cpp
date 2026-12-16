@@ -334,15 +334,21 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
     if (start.found->carved || !(range > 0) || !std::isfinite(range)) cache = nullptr;
     if (!cache) range = speed;
     const Vector3 center{start.position[0], start.position[1], start.position[2]};
+    // Keep the original mesh coordinates in the cache. Rebasing an already
+    // rounded relative vector can flip whether a tangent hits an endpoint.
+    auto relative_to_agent = [&] {
+        for (int i = 0; i < boundary.count; ++i) {
+            boundary.edges[i].origin.x -= center.x;
+            boundary.edges[i].origin.z -= center.z;
+        }
+    };
     if (cache && cache->revision == generation && cache->surface == start.found &&
         cache->polygon == start.ref && cache->area_mask == area_mask && cache->range == range) {
         // Measure displacement in 3D even on ramps. Contacts are tested in the horizontal plane.
         auto offset = unity_math::sub(cache->center, center);
         if (unity_math::dot(offset, offset) <= range * range / 16) {
             boundary = *cache;
-            offset.y = 0;
-            for (int i = 0; i < boundary.count; ++i)
-                boundary.edges[i].origin = unity_math::add(boundary.edges[i].origin, offset);
+            relative_to_agent();
             return start.found;
         }
     }
@@ -362,10 +368,11 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
             float t;
             float d = dtDistancePtSegSqr2D(start.position, s, s + 3, t);
             if (d > range * range) continue;
-            const Vector3 a{s[0] - start.position[0], 0, s[2] - start.position[2]};
+            const Vector3 a{s[0], 0, s[2]};
             const Vector3 delta{s[3] - s[0], 0, s[5] - s[2]};
             if (!cache) {
-                const float x = a.x + delta.x * 0.5f, z = a.z + delta.z * 0.5f;
+                const float x = a.x - center.x + delta.x * 0.5f;
+                const float z = a.z - center.z + delta.z * 0.5f;
                 d = x * x + z * z;
             }
             int k = boundary.count;
@@ -385,6 +392,7 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
         cache->surface = start.found;
         cache->polygon = start.ref;
     }
+    relative_to_agent();
     return start.found;
 }
 
