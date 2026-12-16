@@ -1,0 +1,7 @@
+BEGIN resource-request hold
+request queued done=0
+release requestDone=0
+scene complete
+resume queued done=1
+complete queued done=1 progress=f:3F800000 asset=1 boot=0
+END

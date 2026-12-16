@@ -261,6 +261,7 @@ bool merge_scenes(int32_t source, int32_t destination);
 
 // AsyncOperation native handles (owned by the player; safe across GC finalizer calls).
 intptr_t create_completed_async_op();
+intptr_t queue_resource_request();
 void async_op_set_managed(intptr_t op_id, Il2CppObject* self);
 void async_op_destroy(intptr_t op_id);
 bool async_op_is_done(intptr_t op_id);

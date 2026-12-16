@@ -9,6 +9,7 @@
 #include "gfx/caps.h"
 #include "particles/particles.h"
 #include "player/player.h"
+#include "player/player_internal.h"
 #include "render/camera.h"
 #include "render/lighting.h"
 #include "render/objects.h"
@@ -38,6 +39,7 @@ struct List {
 };
 
 int object_type, async_type, request_type, camera_type, ptr_field, list_type, items_field, size_field;
+int handles;
 Il2CppClass* klass(int& token) { return reinterpret_cast<Il2CppClass*>(&token); }
 
 void install_runtime() {
@@ -98,10 +100,20 @@ void install_runtime() {
         else
             *static_cast<intptr_t*>(out) = reinterpret_cast<Wrapper*>(self)->operation;
     };
+    il2cpp::il2cpp_class_get_parent = [](Il2CppClass* k) {
+        return k == klass(request_type) ? klass(async_type) : nullptr;
+    };
     // Handles must be distinct from wrappers to catch accidental Unity 6 handle returns.
-    il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* { return new Il2CppObject*(obj); };
+    il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> void* {
+        ++handles;
+        return new Il2CppObject*(obj);
+    };
     il2cpp::il2cpp_gchandle_new_weakref = il2cpp::il2cpp_gchandle_new;
-    il2cpp::il2cpp_gchandle_free = [](void* h) { delete static_cast<Il2CppObject**>(h); };
+    il2cpp::il2cpp_gchandle_get_target = [](void* h) { return *static_cast<Il2CppObject**>(h); };
+    il2cpp::il2cpp_gchandle_free = [](void* h) {
+        --handles;
+        delete static_cast<Il2CppObject**>(h);
+    };
 }
 
 Il2CppObject* wrap(Object* o, int& type = object_type) {
@@ -737,16 +749,31 @@ void resource_request() {
     auto done = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AsyncOperation::get_isDone()");
     if (g_failures) return;
 
-    // No assets open. Even a miss produces a completed request with a real native ID.
+    // No assets open. Even a miss must keep the wrapper alive until the completion pass.
+    player::tick_async_scene_ops("drain previous operations");
+    const int before = handles;
     auto* request = load(nullptr, nullptr);
     auto* wrapper = reinterpret_cast<Wrapper*>(request);
     expect(wrapper && wrapper->klass == klass(request_type), "LoadAsync returns a ResourceRequest");
     if (!wrapper) return;
     auto id = wrapper->operation;
     player::async_op_set_priority(id, 7);
-    expect(id && player::async_op_get_priority(id) == 7 && done(request), "request owns a completed operation");
+    expect(id && player::async_op_get_priority(id) == 7 && !done(request), "request starts pending");
+    expect(handles == before + 2, "pending request has a weak and a strong handle");
+    player::tick_async_scene_ops("startup", true);
+    expect(done(request) && player::async_op_progress(id) == 1, "boot requests complete before Start");
+    expect(handles == before + 1, "completion releases the strong handle");
     player::async_op_destroy(id);
+    player::tick_async_scene_ops("frame 0");
+    expect(handles == before, "destroy releases the remaining handle on the player thread");
     expect(player::async_op_get_priority(id) == 0, "operation can be released");
+
+    auto* abandoned = reinterpret_cast<Wrapper*>(load(nullptr, nullptr));
+    expect(abandoned && abandoned->operation, "a second request owns its own operation");
+    if (!abandoned) return;
+    player::async_op_destroy(abandoned->operation);
+    player::tick_async_scene_ops("frame 1");
+    expect(handles == before, "a request destroyed while pending releases both handles exactly once");
 }
 
 }  // namespace
