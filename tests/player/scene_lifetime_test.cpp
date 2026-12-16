@@ -415,7 +415,6 @@ int main() {
     }
 
     flush_graveyard();
-    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     // Time since level load: reset by a Single load, not by an additive one; the shaders' _Time follows it.
     {
         player::state.time = 10;
@@ -427,9 +426,19 @@ int main() {
         player::state.time = 13;
         expect(player::state.time_since_level_load() == 3 && render::shader_time() == 3.0f,
                "an additive load doesn't reset them");
-        player::load_empty_scene_for_test("Clock2", 0, nullptr);
-        expect(render::shader_time() == 0.0f, "the next Single load does");
+        player::state.time_scale = 0;
+        player::set_active_scene_changed_observer_for_test([](int32_t, int32_t) {
+            expect(player::state.time_since_level_load() == 0 && render::shader_time() == 0.0f,
+                   "activeSceneChanged sees the reset clock during a paused Single load");
+        });
+        player::load_empty_scene_for_test("Clock2", 0, [](int32_t) {
+            expect(player::state.time_since_level_load() == 3 && render::shader_time() == 3.0f,
+                   "the new scene's Awake and OnEnable still see the previous level clock");
+        });
+        player::set_active_scene_changed_observer_for_test(nullptr);
+        expect(render::shader_time() == 0.0f, "the next Single load resets the clock");
     }
 
+    std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;
 }

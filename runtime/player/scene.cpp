@@ -752,8 +752,6 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
 #endif
     if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
-    // Time.timeSinceLevelLoad (and the shaders' _Time) count from here after a Single load; additive loads leave it.
-    if (load_mode == 0) state.level_load_time = state.time;
     RLOG("scene", "%s",
          scene_load_log_line(idx, rec.name, load_mode, rec.handle, loaded.game_objects.size(), loaded.scripts.size(),
                              g_coro_frame)
@@ -768,6 +766,9 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         if (MonoBehaviour* mb = live_mono_behaviour(id)) awake_and_enable(mb);
     }
     if (after_awake) after_awake(rec.handle);
+    // Awake and OnEnable still see the previous level's clock. A Single load resets
+    // timeSinceLevelLoad and shader _Time before activeSceneChanged, even while paused.
+    if (load_mode == 0) state.level_load_time = state.time;
     // A Single load (or an additive load into an empty scene list) made this scene active: reported here, after
     // Awake/OnEnable and before sceneLoaded.
     defer_active.release();

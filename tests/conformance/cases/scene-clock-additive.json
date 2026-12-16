@@ -1,0 +1,5 @@
+{
+  "probe": "scene-clock",
+  "case": "additive",
+  "fps": 50
+}

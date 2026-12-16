@@ -1,0 +1,8 @@
+BEGIN scene-clock single
+Awake clock=original paused=0
+OnEnable clock=original paused=0
+activeSceneChanged clock=zero paused=0
+sceneLoaded clock=zero paused=0
+Start clock=zero paused=0
+Update clock=zero paused=0
+END
