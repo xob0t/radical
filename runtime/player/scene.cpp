@@ -14,6 +14,9 @@
 
 #include "assets/assets.h"
 #include "assets/scene.h"
+#ifdef RADICAL_NAVMESH
+#include "navigation/scene.h"
+#endif
 #include "assets/settings.h"
 #include "core/kernel_objects.h"
 #include "core/log.h"
@@ -612,6 +615,9 @@ bool unload_scene_runtime(int32_t handle) {
         if (GameObject* go = live_game_object(id); go && go->scene_handle == handle) destroy_immediate(go);
     }
     reclaim_scene_standalone(handle);
+#ifdef RADICAL_NAVMESH
+    navigation::deactivate(handle);
+#endif
     SceneRecord reported;
     reported.handle = handle;
     reported.name = name;
@@ -717,6 +723,9 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     g_scenes.push_back(rec);
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects);
+#ifdef RADICAL_NAVMESH
+    navigation::activate(rec.handle, std::move(loaded.navmesh));
+#endif
     if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");
     if (load_mode == 0 || !scene_is_loaded(g_active_scene_handle)) g_active_scene_handle = rec.handle;
     // Time.timeSinceLevelLoad (and the shaders' _Time) count from here after a Single load; additive loads leave it.

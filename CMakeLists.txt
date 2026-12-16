@@ -334,6 +334,10 @@ include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen an
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
+if(NOT VITA)
+  option(RADICAL_NAVMESH "Read and query baked Unity NavMesh tiles with Detour" OFF)
+  include(runtime/navigation/navigation.cmake)
+endif()
 option(RADICAL_PHYSICS3D "Build the standalone PhysX scene backend and its tests" OFF)
 if(RADICAL_PHYSICS3D)
   add_subdirectory(runtime/physics3d EXCLUDE_FROM_ALL)
@@ -817,6 +821,9 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     runtime/gfx/caps.cpp)
   # Physics2D: polygon decomposition alone, then the world against the whole engine with no managed runtime loaded.
   radical_add_test(physics2d_geometry SOURCES tests/physics2d/geometry_test.cpp runtime/physics2d/geometry.cpp)
+  if(RADICAL_NAVMESH AND NOT VITA)
+    radical_add_test(navmesh SOURCES tests/navigation/navmesh_test.cpp RUNTIME BUILD_DIR)
+  endif()
   if(RADICAL_PHYSICS3D)
     radical_add_test(physics3d SOURCES tests/physics3d/scene_test.cpp LIBS radical_physics3d)
   endif()

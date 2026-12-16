@@ -1,4 +1,7 @@
 #include "assets/scene.h"
+#ifdef RADICAL_NAVMESH
+#include "navigation/scene.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -534,6 +537,10 @@ bool load_scene(int index, LoadedScene& out) {
                 ~SceneFileGuard() { g_loading_scene_file = prev; }
             } file_guard{prev_file};
             for (const ser::ObjectInfo& o : f->objects()) {
+#ifdef RADICAL_NAVMESH
+                if (f->object_class_id(o) == navigation::kNavMeshSettings)
+                    out.navmesh = navigation::load_settings({f, &o});
+#endif
                 Object* obj = load(ser::ObjectHandle{f, &o});
                 if (auto* go = fast_object_cast<GameObject>(obj)) out.game_objects.push_back(go);
             }
