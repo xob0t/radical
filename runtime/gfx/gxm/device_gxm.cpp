@@ -747,12 +747,18 @@ public:
     void set_scissor(const Viewport& v) override;
     void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) override;
     void discard_depth_stencil(Texture* depth) override;
+    uint64_t stencil_discard_epoch() const override { return stencil_discard_epoch_; }
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
     void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                  uint64_t content_version) override;
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
     void draw(const DrawCall& call) override;
+    bool draw_checked(const DrawCall& call) override {
+        const uint64_t before = counters().draws;
+        draw(call);
+        return counters().draws > before;
+    }
 
     void backbuffer_size(int& width, int& height) const override {
         width = kDisplayWidth;
@@ -929,6 +935,7 @@ private:
     // logged, and the surface keeps both from its next scene on.
     void check_lost(bool tests_depth, bool tests_stencil);
     size_t stencil_state_calls_ = 0, kept_scenes_ = 0, loaded_scenes_ = 0, dropped_scenes_ = 0, lost_tests_ = 0;
+    uint64_t stencil_discard_epoch_ = 0;
     // Clears without a triangle (RADICAL_GXM_LAZY_CLEARS=1; off by default until the console probes have run it): a
     // depth/stencil clear to the background
     // waits for the first draw that tests or writes it (gxm_surface_keep.h, defer_background_clear), and a full-target
@@ -3181,7 +3188,11 @@ bool GxmDevice::end_scene() {
     gxm::end_scene_pending(scene_keep_);
     // A scene that didn't store leaves nothing for the next one to load: what it held that differed from the
     // background is lost, and the next scene starts from the background.
-    if (gxm::end_scene_keep(scene_keep_, scene_stores_)) dropped_scenes_++;
+    const bool had_stencil_live = scene_keep_ && scene_keep_->stencil_live;
+    if (gxm::end_scene_keep(scene_keep_, scene_stores_)) {
+        dropped_scenes_++;
+        if (had_stencil_live) ++stencil_discard_epoch_;
+    }
     scene_keep_ = nullptr;
     scene_stencil_ = false;
     scene_stores_ = false;

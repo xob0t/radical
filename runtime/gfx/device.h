@@ -421,6 +421,10 @@ public:
     // dead after the current pass (e.g. at present() or release_temporary()) so the next scene on it
     // does not force-load stale depth/stencil tiles. Backends that always keep depth/stencil ignore it.
     virtual void discard_depth_stencil(Texture* /*depth*/) {}
+    // Monotonic counter incremented by tile-based backends (sceGxm) whenever an ended non-storing scene
+    // discards live stencil contents on a surface, so stencil-caching renderers (e.g. SpriteMask) can
+    // invalidate cached bits and re-materialize cleanly.
+    virtual uint64_t stencil_discard_epoch() const { return 0; }
     // Constants for one slot (constant buffer register), copied at the call.
     virtual void set_constants(Stage stage, int slot, const void* data, size_t size) = 0;
     // Versioned variant of set_constants: when content_version != 0, it uniquely identifies the
@@ -434,6 +438,12 @@ public:
     virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
     virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
     virtual void draw(const DrawCall& call) = 0;
+    // Submits a draw and returns true iff the backend actually issued it (false when the backend rejects
+    // the draw early, e.g. GXM shader patching failure or D3D11 input-layout failure).
+    virtual bool draw_checked(const DrawCall& call) {
+        draw(call);
+        return true;
+    }
 
     // --- frame ---
     virtual void backbuffer_size(int& width, int& height) const = 0;

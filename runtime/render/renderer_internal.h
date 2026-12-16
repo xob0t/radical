@@ -263,13 +263,15 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
 // Sends a prepared pass and draws geometry with it.
 void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry);
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
-void draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
+// Returns true iff a GPU geometry draw was actually emitted (GrabPass returns false).
+bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry);
 // Whether a camera pass is drawn lit for this camera (pass_binding.cpp).
 bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& pass,
                     const std::vector<std::string>& keywords);
 // Draws a ForwardBase pass as Unity's forward path does (pass_binding.cpp).
-void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
+// Returns true iff at least one pass actually emitted a GPU draw.
+bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
                    const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords = nullptr);
 bool pass_drawn_by_camera(const ShaderPass& p);

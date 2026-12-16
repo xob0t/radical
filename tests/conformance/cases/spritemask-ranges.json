@@ -1,0 +1,6 @@
+{
+  "probe": "spritemask-ranges",
+  "case": "default",
+  "fps": 50,
+  "graphics": true
+}

@@ -1581,6 +1581,437 @@ int main() {
         }
     }
 
+    // 5m. Unlimited SpriteMask sorting ranges (> 4 distinct ranges on one camera via dynamic 4-bit LRU cache):
+    //     disjoint ranges (Inside & Outside), 5+ overlapping ranges unioned into 1 bit, SortingGroup isolation,
+    //     mid-scene opaque depth write vs dynamic mask write/clear, Don't Clear camera, and batch lookahead safety
+    //     for both SpriteRenderer and ParticleSystemRenderer.
+    {
+        render::Sprite* strip_sp = make_quad_sprite(1.25f, 10.0f);  // 8 strips cover [-5, +5]
+        auto strip_world_x = [](int k) { return -5.0f + (float(k) + 0.5f) * 1.25f; };
+        auto strip_px_x = [](int k) { return k * 8 + 4; };
+        auto make_strip_mask = [&](SceneScope& sc, int strip_k, render::Material* mat, int32_t back_order,
+                                   int32_t front_order, Transform* parent = nullptr, float z = 5.0f) {
+            GameObject* go = make_left_mask_go(sc, strip_sp, mat, true, kLayerDefault, back_order, kLayerDefault,
+                                               front_order, parent);
+            go->transform()->local_position = {strip_world_x(strip_k), 0.0f, z};
+            return go;
+        };
+        auto make_group = [&](SceneScope& sc) {
+            auto* go = new GameObject();
+            go->add_component(new Transform());
+            auto* sg = new Placeholder();
+            sg->component = true;
+            sg->serialized_class_id = 210;  // Unity ClassID::SortingGroup
+            go->add_component(sg);
+            go->set_active_self(true);
+            return sc.track(go);
+        };
+        const Color kPalette[8] = {
+            {1.0f, 0.0f, 0.0f, 1.0f},  // 0: red
+            {0.0f, 1.0f, 0.0f, 1.0f},  // 1: green
+            {0.0f, 0.0f, 1.0f, 1.0f},  // 2: blue
+            {1.0f, 1.0f, 0.0f, 1.0f},  // 3: yellow
+            {1.0f, 0.0f, 1.0f, 1.0f},  // 4: magenta
+            {0.0f, 1.0f, 1.0f, 1.0f},  // 5: cyan
+            {1.0f, 0.5f, 0.0f, 1.0f},  // 6: orange
+            {0.5f, 0.0f, 1.0f, 1.0f},  // 7: purple
+        };
+        auto matches_color = [](const uint8_t s[4], Color c) {
+            return is_rgb(s, int(std::lround(c.r * 255.0f)), int(std::lround(c.g * 255.0f)),
+                          int(std::lround(c.b * 255.0f)));
+        };
+
+        // 5m.1: 8 distinct non-overlapping custom-range SpriteMasks on one camera (VisibleInsideMask).
+        {
+            SceneScope sc;
+            for (int k = 0; k < 8; ++k) {
+                make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
+                make_sprite_go(sc, full_sp, kPalette[k], mat_trans, 5.0f, kLayerDefault, k * 10 + 5, 1);
+            }
+            render::render_camera_scene(cam);
+            bool all_ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s) || !matches_color(s, kPalette[k])) all_ok = false;
+            }
+            expect(all_ok, ">4 SpriteMask ranges: all 8 disjoint custom ranges mask VisibleInsideMask accurately");
+        }
+
+        // 5m.2: 8 distinct non-overlapping custom-range SpriteMasks on one camera (VisibleOutsideMask).
+        {
+            bool all_ok = true;
+            for (int target = 0; target < 8; ++target) {
+                SceneScope sc;
+                for (int k = 0; k < 8; ++k) {
+                    make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
+                }
+                make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, target * 10 + 5, 2);
+                render::render_camera_scene(cam);
+                for (int k = 0; k < 8; ++k) {
+                    uint8_t s[4] = {};
+                    if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                        all_ok = false;
+                        break;
+                    }
+                    const bool want_ok = (k == target) ? is_bg(s) : is_red(s);
+                    if (!want_ok) all_ok = false;
+                }
+            }
+            expect(all_ok, ">4 SpriteMask ranges: all 8 disjoint custom ranges mask VisibleOutsideMask accurately");
+        }
+
+        // 5m.3: 6 simultaneously overlapping custom-range SpriteMasks covering the SAME renderer (UnionSet).
+        {
+            // VisibleInsideMask: visible inside all 6 strips (0..5), clipped in strips 6..7.
+            {
+                SceneScope sc;
+                for (int k = 0; k < 6; ++k) {
+                    make_strip_mask(sc, k, mat_mask, k, 100);  // distinct back bounds -> 6 distinct ranges all holding 50
+                }
+                make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 50, 1);
+                render::render_camera_scene(cam);
+                bool ok = true;
+                for (int k = 0; k < 8; ++k) {
+                    uint8_t s[4] = {};
+                    if (!read_rt_px(rt, strip_px_x(k), 32, s) || !(k < 6 ? is_red(s) : is_bg(s))) ok = false;
+                }
+                expect(ok, ">4 overlapping ranges (6 simultaneous): VisibleInsideMask shows union of all 6 masks");
+            }
+            // VisibleOutsideMask: clipped inside all 6 strips (0..5), visible in strips 6..7.
+            {
+                SceneScope sc;
+                for (int k = 0; k < 6; ++k) {
+                    make_strip_mask(sc, k, mat_mask, k, 100);
+                }
+                make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 50, 2);
+                render::render_camera_scene(cam);
+                bool ok = true;
+                for (int k = 0; k < 8; ++k) {
+                    uint8_t s[4] = {};
+                    if (!read_rt_px(rt, strip_px_x(k), 32, s) || !(k < 6 ? is_bg(s) : is_green(s))) ok = false;
+                }
+                expect(ok, ">4 overlapping ranges (6 simultaneous): VisibleOutsideMask hides union of all 6 masks");
+            }
+        }
+
+        // 5m.4: Interleaved SortingGroups with >4 ranges (6 ranges across 3 groups sharing identical sorting orders).
+        {
+            SceneScope sc;
+            GameObject* groups[3] = {make_group(sc), make_group(sc), make_group(sc)};
+            for (int g = 0; g < 3; ++g) {
+                make_strip_mask(sc, g * 2 + 0, mat_mask, 0, 10, groups[g]->transform());
+                make_strip_mask(sc, g * 2 + 1, mat_mask, 10, 20, groups[g]->transform());
+                make_sprite_go(sc, full_sp, kPalette[g * 2 + 0], mat_trans, 5.0f, kLayerDefault, 5, 1,
+                               groups[g]->transform());
+                make_sprite_go(sc, full_sp, kPalette[g * 2 + 1], mat_trans, 5.0f, kLayerDefault, 15, 1,
+                               groups[g]->transform());
+            }
+            // Ungrouped VisibleInsideMask sprite must not be unmasked by any grouped mask.
+            make_sprite_go(sc, full_sp, kPalette[7], mat_trans, 5.0f, kLayerDefault, 5, 1);
+            render::render_camera_scene(cam);
+            bool ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                    ok = false;
+                    break;
+                }
+                if (k < 6 ? !matches_color(s, kPalette[k]) : !is_bg(s)) ok = false;
+            }
+            expect(ok, ">4 SpriteMask ranges: 6 ranges across 3 SortingGroups isolate accurately");
+        }
+
+        // 5m.5: Mid-scene opaque depth write (z=2) before dynamic 5th+ mask write/clear (z=5, ztest=LEqual material).
+        {
+            SceneScope sc;
+            render::Material* mat_mask_z = make_material(prog, "Test/MaskLEqual", 3000, 4.0f, 1.0f);
+            // Opaque full-screen quad at z=2 writes depth before any transparent (queue=3000) sprite draws.
+            make_sprite_go(sc, full_sp, kBlue, mat_opaque_z, 2.0f, kLayerDefault, 0, 0);
+            // 6 distinct masks placed BEHIND opaque depth (z=5), with masked transparent sprites IN FRONT (z=1).
+            for (int k = 0; k < 6; ++k) {
+                make_strip_mask(sc, k, mat_mask_z, k * 10, k * 10 + 10, nullptr, 5.0f);
+                make_sprite_go(sc, full_sp, kPalette[k], mat_trans_ztest, 1.0f, kLayerDefault, k * 10 + 5, 1);
+            }
+            render::render_camera_scene(cam);
+            bool ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                    ok = false;
+                    break;
+                }
+                if (k < 6 ? !matches_color(s, kPalette[k]) : !is_blue(s)) ok = false;
+            }
+            expect(ok, ">4 SpriteMask ranges: mid-scene opaque depth write does not break dynamic mask write or clear");
+            retire_object(mat_mask_z->shader);
+            retire_object(mat_mask_z);
+            flush_graveyard();
+        }
+
+        // 5m.6: Don't Clear (clear_flags == 4) camera with >4 ranges clears leftover SpriteMask bits up front.
+        {
+            // Pass 1: fill RT with green AND leave stencil bit 0x80 set across the ENTIRE screen.
+            {
+                SceneScope sc;
+                GameObject* full_mask = make_left_mask_go(sc, full_sp, mat_mask, false);
+                full_mask->transform()->local_position = {0.0f, 0.0f, 5.0f};
+                make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 0, 1);
+                render::render_camera_scene(cam);
+            }
+            // Pass 2: Don't Clear camera with 6 distinct ranges; draw Red only in range 5 (strip 5).
+            // Leftover 0x80 from Pass 1 must be cleared so strips 0..4 and 6..7 stay green!
+            {
+                SceneScope sc;
+                cam->clear_flags = 4;  // Don't Clear
+                for (int k = 0; k < 6; ++k) {
+                    make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
+                }
+                make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 55, 1);
+                render::render_camera_scene(cam);
+                cam->clear_flags = 2;  // restore SolidColor
+                bool ok = true;
+                for (int k = 0; k < 8; ++k) {
+                    uint8_t s[4] = {};
+                    if (!read_rt_px(rt, strip_px_x(k), 32, s) || !(k == 5 ? is_red(s) : is_green(s))) ok = false;
+                }
+                expect(ok, ">4 SpriteMask ranges: Don't Clear camera clears stale SpriteMask stencil bits up front");
+            }
+        }
+
+        // 5m.7: Batch lookahead safety with >4 ranges (SpriteRenderer & ParticleSystemRenderer).
+        // Two consecutive renderers at order 10 match 4 simultaneous ranges (strips 0..3, occupying all 4 cache slots);
+        // the immediately following renderer at order 20 matches range 4 (strip 4). If lookahead mutated the cache
+        // before the first batch drew, range 4 would evict one of strips 0..3 before the pair rendered!
+        {
+            // SpriteRenderer batch lookahead safety (with a canonical-transform batchable material so draw_sprite_item
+            // enters the CPU-transform batching lookahead loop and merges the pair into 1 batched draw):
+            {
+                SceneScope sc;
+                render::Material* mat_batch = make_material(prog, "Test/TransBatch", 3000, 8.0f, 0.0f);
+                auto& vv = mat_batch->shader->data->subshaders[0].passes[0].vs.variants[0];
+                vv.canonical_mvp_transform = true;
+                vv.canonical_mvp_transform_with_flip = true;
+                vv.canonical_transform_order[0] = 0;
+                vv.canonical_transform_order[1] = 1;
+                vv.canonical_transform_order[2] = 2;
+
+                // 4 overlapping ranges holding order 10 (strips 0..3), plus 2 disjoint ranges (strips 4, 5) -> 6 ranges.
+                for (int k = 0; k < 4; ++k) make_strip_mask(sc, k, mat_mask, k, 15);
+                make_strip_mask(sc, 4, mat_mask, 15, 25);
+                make_strip_mask(sc, 5, mat_mask, 25, 35);
+
+                // Two consecutive sprites at order 10 (eligible to batch into 1 draw; both covered by strips 0..3).
+                GameObject* s0 = make_sprite_go(sc, half_sp, kRed, mat_batch, 5.0f, kLayerDefault, 10, 1);
+                s0->transform()->local_position = {-2.5f, 0.0f, 5.0f};  // covers left half (strips 0..3)
+                GameObject* s1 = make_sprite_go(sc, half_sp, kRed, mat_batch, 5.0f, kLayerDefault, 10, 1);
+                s1->transform()->local_position = {-2.5f, 0.0f, 5.0f};  // consecutive compatible neighbour
+                // Immediately following sprite at order 20 (range 4 -> strip 4; breaks batch).
+                make_sprite_go(sc, full_sp, kGreen, mat_batch, 5.0f, kLayerDefault, 20, 1);
+
+                const uint64_t draws_before = gfx::counters().draws;
+                render::render_camera_scene(cam);
+                const uint64_t draws_delta = gfx::counters().draws - draws_before;
+                bool ok = true;
+                for (int k = 0; k < 8; ++k) {
+                    uint8_t s[4] = {};
+                    if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                        ok = false;
+                        break;
+                    }
+                    const bool want = (k < 4) ? is_red(s) : (k == 4 ? is_green(s) : is_bg(s));
+                    if (!want) ok = false;
+                }
+                // Expected draws: 4 mask writes (ranges 0..3) + 1 batched sprite draw (s0+s1) +
+                //                 1 mask clear (LRU slot) + 1 mask write (range 4) + 1 sprite draw (s2) = 8.
+                expect(ok && draws_delta == 8,
+                       ">4 SpriteMask ranges: SpriteRenderer batch lookahead merges pair (8 draws) without evicting its 4 stencil bits");
+                retire_object(mat_batch->shader);
+                retire_object(mat_batch);
+                flush_graveyard();
+            }
+
+            // ParticleSystemRenderer batch lookahead safety:
+            {
+                SceneScope sc;
+                for (int k = 0; k < 4; ++k) make_strip_mask(sc, k, mat_mask, k, 15);
+                make_strip_mask(sc, 4, mat_mask, 15, 25);
+                make_strip_mask(sc, 5, mat_mask, 25, 35);
+
+                make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 10, 1);
+                make_particle_go(sc, kRed, mat_trans, 5.0f, kLayerDefault, 10, 1);
+                make_particle_go(sc, kGreen, mat_trans, 5.0f, kLayerDefault, 20, 1);
+
+                const uint64_t draws_before = gfx::counters().draws;
+                render::render_camera_scene(cam);
+                const uint64_t draws_delta = gfx::counters().draws - draws_before;
+                bool ok = true;
+                for (int k = 0; k < 8; ++k) {
+                    uint8_t s[4] = {};
+                    if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                        ok = false;
+                        break;
+                    }
+                    const bool want = (k < 4) ? is_red(s) : (k == 4 ? is_green(s) : is_bg(s));
+                    if (!want) ok = false;
+                }
+                // Expected draws: 4 mask writes + 1 batched particle draw + 1 mask clear + 1 mask write + 1 particle draw = 8.
+                expect(ok && draws_delta == 8,
+                       ">4 SpriteMask ranges: ParticleSystemRenderer batch lookahead merges pair (8 draws) without evicting its 4 stencil bits");
+            }
+        }
+
+        // 5m.8: Real GPU union-slot eviction: 5 simultaneously overlapping masks populate slot 0 (0x80), then 4
+        // subsequent distinct ranges evict slot 0; a full-screen sprite testing the reused bit must NOT inherit
+        // any stale pixels from the evicted 5-range union.
+        auto run_union_eviction = [&](const char* label) {
+            SceneScope sc;
+            // 5 overlapping ranges holding order 10 (strips 0..4) -> unioned into slot 0 (0x80).
+            for (int k = 0; k < 5; ++k) make_strip_mask(sc, k, mat_mask, k, 15);
+            // 4 subsequent disjoint ranges: orders 20 (slot 1), 30 (slot 2), 40 (slot 3), 50 (evicts LRU slot 0!).
+            make_strip_mask(sc, 5, mat_mask, 15, 25);
+            make_strip_mask(sc, 6, mat_mask, 25, 35);
+            make_strip_mask(sc, 7, mat_mask, 35, 45);
+            make_strip_mask(sc, 7, mat_mask, 45, 55);
+
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 10, 1);           // strips 0..4 -> Red
+            make_sprite_go(sc, full_sp, kGreen, mat_trans, 5.0f, kLayerDefault, 20, 1);         // strip 5 -> Green
+            make_sprite_go(sc, full_sp, kBlue, mat_trans, 5.0f, kLayerDefault, 30, 1);          // strip 6 -> Blue
+            make_sprite_go(sc, full_sp, kPalette[3], mat_trans, 5.0f, kLayerDefault, 40, 1);    // strip 7 -> Yellow
+            make_sprite_go(sc, full_sp, kPalette[4], mat_trans, 5.0f, kLayerDefault, 50, 1);    // strip 7 ONLY -> Magenta
+
+            render::render_camera_scene(cam);
+            bool ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                    ok = false;
+                    break;
+                }
+                const bool want = (k < 5)    ? is_red(s)
+                                  : (k == 5) ? is_green(s)
+                                  : (k == 6) ? is_blue(s)
+                                             : matches_color(s, kPalette[4]);
+                if (!want) ok = false;
+            }
+            expect(ok, label);
+        };
+        run_union_eviction(">4 SpriteMask ranges: evicting a 5-range union slot leaves zero stale pixels on reused bit");
+
+        // 5m.9: Failed fullscreen clear fallback: when default_sprite_material() has a ShaderData with missing/null
+        // GPU programs (so clear_sprite_mask_bits cannot actually emit a draw), evicting a >4-mask union slot MUST
+        // NOT falsely report success and MUST fall back to geometry-redraw clearing with zero stale bit leakage.
+        {
+            render::Material* def_mat = render::default_sprite_material();
+            render::Shader* saved_shader = def_mat->shader;
+
+            auto* broken_sh = new render::Shader();
+            broken_sh->name = "Test/NullPrograms";
+            auto sd = std::make_shared<render::ShaderData>();
+            sd->name = broken_sh->name;
+            sd->ok = true;
+            render::SubShader sub;
+            render::ShaderPass pass;
+            render::ProgramVariant empty_vs, empty_ps;
+            empty_vs.materialized = true;  // program == nullptr -> cannot draw
+            empty_ps.materialized = true;  // program == nullptr -> cannot draw
+            pass.vs.variants.push_back(std::move(empty_vs));
+            pass.ps.variants.push_back(std::move(empty_ps));
+            sub.passes.push_back(std::move(pass));
+            sd->subshaders.push_back(std::move(sub));
+            broken_sh->data = std::move(sd);
+
+            def_mat->shader = broken_sh;
+            run_union_eviction(
+                ">4 SpriteMask ranges: failed fullscreen clear (null shader programs) falls back to geometry clear cleanly");
+
+            def_mat->shader = saved_shader;
+            retire_object(broken_sh);
+            flush_graveyard();
+        }
+
+        // 5m.10: Cached tinted SpriteShapeRenderer with transient vertex ring rollover during dynamic mask draw.
+        // The SpriteShapeRenderer uses a prepared cached mesh + non-white constant color (upload_transient_constant_color).
+        // Materializing its 6th mask range submits >4 MiB of uncached transient mask vertices, forcing g_ring[0] to
+        // replace its underlying GPU buffer; mask materialization must happen BEFORE constant-color upload so col_buf
+        // is never left dangling.
+        {
+            SceneScope sc;
+            // Dense uncached mask sprite: 30,000 vertices (~600 KiB transient VB per draw) with 2 real triangles covering strip 5.
+            // Setting simplified_quad forces draw_sprite_mask onto the canonical transient upload path.
+            auto* heavy_sp = new render::Sprite();
+            heavy_sp->rect = {0, 0, 1.25f, 10.0f};
+            heavy_sp->pixels_per_unit = 1.0f;
+            heavy_sp->pivot_norm = {0.5f, 0.5f};
+            heavy_sp->positions.resize(30000, {0.0f, 0.0f, 0.0f});
+            heavy_sp->positions[0] = {-0.625f, -5.0f, 0.0f};
+            heavy_sp->positions[1] = {-0.625f, 5.0f, 0.0f};
+            heavy_sp->positions[2] = {0.625f, 5.0f, 0.0f};
+            heavy_sp->positions[3] = {0.625f, -5.0f, 0.0f};
+            heavy_sp->uvs.resize(30000, {0.5f, 0.5f});
+            heavy_sp->indices = {0, 1, 2, 0, 2, 3};
+            heavy_sp->recompute_bounds();
+            heavy_sp->simplified_quad = std::make_unique<render::Sprite::SimpleQuad>();
+
+            // Ranges 0..4 (strips 0..4) + range 5 (8 heavy masks on strip 5 -> 8 * 600 KiB = 4.8 MiB > 4 MiB ring!).
+            for (int k = 0; k < 5; ++k) make_strip_mask(sc, k, mat_mask, k * 10, k * 10 + 10);
+            for (int m = 0; m < 8; ++m) {
+                GameObject* hm = make_left_mask_go(sc, heavy_sp, mat_mask, true, kLayerDefault, 50, kLayerDefault, 60);
+                hm->transform()->local_position = {strip_world_x(5), 0.0f, 5.0f};
+            }
+
+            // First masked drawable at order 5 (range 0) gets pre-warmed; the SpriteShapeRenderer at order 55
+            // (range 5) triggers mid-scene materialization & ring rollover inside draw_sprite_shape_renderer!
+            make_sprite_go(sc, full_sp, kRed, mat_trans, 5.0f, kLayerDefault, 5, 1);
+            GameObject* shape_go = make_shape_go(sc, kPalette[4], mat_trans, 5.0f, kLayerDefault, 55, 1);
+            render::SpriteShapeRenderer* ss = nullptr;
+            for (Component* c : shape_go->components)
+                if (c && c->class_id == ClassID::SpriteShapeRenderer) ss = static_cast<render::SpriteShapeRenderer*>(c);
+            ss->prepared = true;  // enters cached geometry_pool + upload_transient_constant_color path
+            // Pre-populate static geometry_pool VB/IB before sampling buffers_created so the delta proves
+            // strictly transient vertex ring replacement (not initial geometry_pool page creation).
+            gfx::Buffer *pre_vb = nullptr, *pre_ib = nullptr;
+            uint32_t pre_vb_off = 0, pre_ib_off = 0;
+            const bool shape_cached = ss->ensure_gpu_geometry(pre_vb, pre_vb_off, pre_ib, pre_ib_off);
+
+            const uint64_t bufs_before = gfx::counters().buffers_created;
+            render::render_camera_scene(cam);
+            const bool rolled_over = gfx::counters().buffers_created > bufs_before;
+            bool ok = true;
+            for (int k = 0; k < 8; ++k) {
+                uint8_t s[4] = {};
+                if (!read_rt_px(rt, strip_px_x(k), 32, s)) {
+                    ok = false;
+                    break;
+                }
+                const bool want = (k == 0) ? is_red(s) : (k == 5 ? matches_color(s, kPalette[4]) : is_bg(s));
+                if (!want) ok = false;
+            }
+            expect(shape_cached && ok && rolled_over,
+                   ">4 SpriteMask ranges: cached tinted SpriteShapeRenderer survives transient ring rollover during dynamic mask draw");
+            retire_object(heavy_sp);
+            flush_graveyard();
+        }
+
+        // 5m.11: Successful fullscreen clear via clear_sprite_mask_bits when default_sprite_material() has a working
+        // shader: evicting a 5-range union slot uses 1 fullscreen quad clear (15 draws total) instead of 5 mask redraws (19 draws).
+        {
+            render::Material* def_mat = render::default_sprite_material();
+            render::Shader* saved_shader = def_mat->shader;
+            def_mat->shader = mat_trans->shader;
+            const uint64_t draws_before = gfx::counters().draws;
+            run_union_eviction(
+                ">4 SpriteMask ranges: successful fullscreen clear evicts 5-range union with zero stale pixels");
+            const uint64_t draws_delta = gfx::counters().draws - draws_before;
+            // Expected draws: 5 union writes + 1 sprite + 3*(1 mask + 1 sprite) + 1 fullscreen clear + 1 mask + 1 sprite = 15.
+            expect(draws_delta == 15,
+                   ">4 SpriteMask ranges: working default_sprite_material uses 1 fullscreen quad clear (15 draws, not 19)");
+            def_mat->shader = saved_shader;
+        }
+
+        retire_object(strip_sp);
+        flush_graveyard();
+    }
+
     // Clean up persistent test objects.
     player::destroy_immediate(cam->game_object);
     flush_graveyard();

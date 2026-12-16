@@ -1,0 +1,7 @@
+{
+  "probe": "spritemask-ranges",
+  "case": "opaque-depth",
+  "fps": 50,
+  "graphics": true,
+  "xfail": "Radical writes SpriteMask stencil with depth test disabled (and pre-draws <=4 ranges before opaque draws), whereas Unity's Sprites/Mask depth-tests against earlier opaque geometry"
+}

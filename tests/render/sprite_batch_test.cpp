@@ -190,6 +190,31 @@ struct CountingDevice final : gfx::Device {
         if (stage == gfx::Stage::Vertex && !next_vs_inputs.empty()) p->inputs = next_vs_inputs;
         return p;
     }
+    uint64_t mock_stencil_discard_epoch = 0;
+    int discard_stencil_after_draw = -1;
+    bool discard_on_every_stencil_write = false;
+    bool reject_stencil_clear_draws = false;
+    int stencil_clear_draws = 0;
+    int stencil_test_draws = 0;
+    uint8_t stencil_clear_write_mask_or = 0;
+    gfx::Program* reject_ps_once = nullptr;
+    gfx::Program* reject_clear_ps = nullptr;
+    std::vector<gfx::Program*> stencil_clear_ps;
+    uint64_t stencil_discard_epoch() const override { return mock_stencil_discard_epoch; }
+    bool draw_checked(const gfx::DrawCall& c) override {
+        if (reject_ps_once && c.ps == reject_ps_once) {
+            reject_ps_once = nullptr;
+            return false;
+        }
+        if (reject_stencil_clear_draws && c.state.stencil.enabled && c.state.stencil.front.pass == 1) {
+            return false;
+        }
+        if (reject_clear_ps && c.ps == reject_clear_ps && c.state.stencil.enabled && c.state.stencil.front.pass == 1) {
+            return false;
+        }
+        draw(c);
+        return true;
+    }
     void set_render_target(gfx::Texture*, gfx::Texture*) override {}
     void target_size(int& w, int& h) const override { w = 64; h = 64; }
     void set_viewport(const gfx::Viewport&) override {}
@@ -225,6 +250,21 @@ struct CountingDevice final : gfx::Device {
         last_stream0_offset = c.stream_count > 0 ? c.streams[0].offset : 0;
         last_index_count = c.index_count;
         drawn_ps_tex0.push_back(last_ps_tex[0]);
+        if (c.state.stencil.enabled) {
+            if (c.state.stencil.write_mask != 0 && c.state.stencil.front.pass == 1) {
+                ++stencil_clear_draws;
+                stencil_clear_write_mask_or |= c.state.stencil.write_mask;
+                stencil_clear_ps.push_back(c.ps);
+            } else if (c.state.stencil.write_mask == 0) {
+                ++stencil_test_draws;
+            }
+        }
+        if (discard_stencil_after_draw > 0 && draw_calls == discard_stencil_after_draw) {
+            ++mock_stencil_discard_epoch;
+        } else if (discard_on_every_stencil_write && c.state.stencil.enabled && c.state.stencil.write_mask != 0 &&
+                   c.state.stencil.front.pass == 2) {
+            ++mock_stencil_discard_epoch;
+        }
     }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
     void resize(int, int) override {}
@@ -4037,6 +4077,232 @@ int main() {
                 expect_eq(dev.draw_calls, 2, "16c: mismatched mask interaction splits batch (2 inside + 1 outside)");
                 expect_eq(dev.last_index_count, 6u, "16c: trailing VisibleOutsideMask sprite draws 6 indices");
                 expect_eq(int(dev.last_state.stencil.front.comp), 3, "16c: VisibleOutsideMask uses Equal (3)");
+
+                // 16c2. Mid-camera stencil_discard_epoch() increment (tile-based GXM non-storing scene split)
+                // invalidates both static (<= 4) and dynamic (> 4) SpriteMask caches and forces clean re-materialization.
+                {
+                    sm->set_shared_material(0, mat_m);  // give mask a drawable shader so mask writes emit GPU draws
+                    // Use 2 separate-interaction sprites (inside then outside) so they draw in 2 separate calls.
+                    srm0->mask_interaction = 1;
+                    srm0->sorting_order = 5;
+                    srm1->enabled = false;
+                    srm2->mask_interaction = 2;
+                    srm2->sorting_order = 6;
+                    sm->is_custom_range_active = true;
+                    sm->back_sorting_order = 0;
+                    sm->front_sorting_order = 10;
+
+                    // Static path (<= 4 ranges): 1 mask draw + 2 sprite draws = 3 without discard;
+                    // discarding after draw #2 (sprite 0) forces 1 static mask redraw before sprite 2 -> 4 draws.
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = -1;
+                    render_camera_scene_components(cam16, 223);
+                    expect_eq(dev.draw_calls, 3, "16c2: static mask path without discard emits 3 draws (1 mask + 2 sprites)");
+
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = 2;
+                    render_camera_scene_components(cam16, 224);
+                    dev.discard_stencil_after_draw = -1;
+                    expect_eq(dev.draw_calls, 4, "16c2: static mask path re-draws mask after stencil_discard_epoch bump (4 draws)");
+
+                    // Dynamic path (> 4 ranges): add 4 more custom-range masks (5 total ranges).
+                    std::vector<Object*> extra_objs;
+                    for (int k = 1; k <= 4; ++k) {
+                        auto* mgo = new GameObject();
+                        mgo->add_component(new Transform());
+                        auto* esm = new SpriteMask();
+                        mgo->add_component(esm);
+                        esm->sprite = sp_m;
+                        esm->set_shared_material(0, mat_m);
+                        esm->enabled = true;
+                        esm->is_custom_range_active = true;
+                        esm->back_sorting_order = k * 10;
+                        esm->front_sorting_order = k * 10 + 10;
+                        extra_objs.push_back(esm);
+                        extra_objs.push_back(mgo);
+                    }
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = -1;
+                    render_camera_scene_components(cam16, 225);
+                    expect_eq(dev.draw_calls, 3, "16c2: dynamic mask path without discard emits 3 draws (1 pre-warm + 2 sprites)");
+
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = 2;
+                    render_camera_scene_components(cam16, 226);
+                    dev.discard_stencil_after_draw = -1;
+                    expect_eq(dev.draw_calls, 4, "16c2: dynamic mask path resets bit cache and re-materializes after stencil_discard_epoch bump (4 draws)");
+
+                    // 16c3. Mid-materialization discard on dynamic (>4 ranges) path:
+                    // Range 0 (0,10] + Range 1 (1,10] both cover srm0 (order 5); ranges 2..4 keep dynamic path active.
+                    // Discard right after draw #1 (range 0 -> 0x80) causes range 1 to write post-discard into 0x40;
+                    // retry must explicitly clear 0x40 (StencilOp::Zero) before resetting and re-materializing.
+                    auto* esm1 = static_cast<SpriteMask*>(extra_objs[0]);
+                    esm1->back_sorting_order = 1;
+                    esm1->front_sorting_order = 10;
+                    srm2->enabled = false;
+
+                    dev.draw_calls = 0;
+                    dev.stencil_clear_draws = 0;
+                    dev.stencil_test_draws = 0;
+                    dev.stencil_clear_write_mask_or = 0;
+                    dev.discard_stencil_after_draw = 1;
+                    render_camera_scene_components(cam16, 227);
+                    dev.discard_stencil_after_draw = -1;
+                    // Discard fires inside draw #1 (range 0 -> 0x80), so both range 0 (0x80, potentially in new scene)
+                    // and range 1 (0x40, post-discard) are conservatively cleared before resetting and retrying.
+                    expect_eq(dev.stencil_clear_draws, 2,
+                              "16c3: mid-materialization discard clears both post-discard bits before retrying");
+                    expect_eq(int(dev.stencil_clear_write_mask_or), 0xc0,
+                              "16c3: post-discard cleanup clears bits 0x80 and 0x40");
+                    expect_eq(dev.stencil_test_draws, 1,
+                              "16c3: masked sprite draws after clean retry completes");
+
+                    // Persistent discard during dynamic materialization: both attempts discard -> fails closed (0 sprite draws).
+                    dev.draw_calls = 0;
+                    dev.stencil_test_draws = 0;
+                    dev.discard_on_every_stencil_write = true;
+                    render_camera_scene_components(cam16, 228);
+                    dev.discard_on_every_stencil_write = false;
+                    expect_eq(dev.stencil_test_draws, 0,
+                              "16c3: persistent discard during dynamic materialization fails closed (0 sprite draws)");
+
+                    // 16c5. Backend draw rejection (draw_checked returns false on stencil clears) poisons slots
+                    // instead of recycling stale bits; 5th range fails closed rather than drawing with stale stencil.
+                    esm1->back_sorting_order = 10;
+                    esm1->front_sorting_order = 20;
+                    std::vector<Object*> five_objs;
+                    for (int k = 0; k < 5; ++k) {
+                        auto [g, r] = make_masked_sr(float(k - 2), 1, k * 10 + 5, false);
+                        five_objs.push_back(r);
+                        five_objs.push_back(g);
+                    }
+                    srm0->enabled = false;
+                    dev.draw_calls = 0;
+                    dev.stencil_test_draws = 0;
+                    dev.reject_stencil_clear_draws = true;
+                    render_camera_scene_components(cam16, 229);
+                    dev.reject_stencil_clear_draws = false;
+                    expect_eq(dev.stencil_test_draws, 4,
+                              "16c5: backend clear rejection poisons all 4 slots so 5th range fails closed (4 sprite draws, not 5)");
+
+                    // 16c6. Fallback mask write records exact writer material (default_sprite_material):
+                    // eviction clear MUST use default_sprite_material (NOT downgrade to narrower mat_m), and if
+                    // default_sprite_material is rejected on clear, slot 0 MUST be poisoned rather than downgraded.
+                    {
+                        auto* sh_def = new Shader();
+                        sh_def->data = std::make_shared<ShaderData>();
+                        SubShader sub_d;
+                        ShaderPass pass_d;
+                        pass_d.vs.variants.push_back(make_canonical_vs16());
+                        gfx::Program* ps_def_raw = nullptr;
+                        {
+                            ProgramVariant ps;
+                            ps.materialized = true;
+                            auto prog = std::shared_ptr<gfx::Program>(
+                                dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+                            ps_def_raw = prog.get();
+                            ps.program = std::move(prog);
+                            TexBinding tb;
+                            tb.prop = property_id("_MainTex");
+                            tb.name = "_MainTex";
+                            tb.slot = 0;
+                            ps.textures.push_back(tb);
+                            pass_d.ps.variants.push_back(std::move(ps));
+                        }
+                        sub_d.passes.push_back(std::move(pass_d));
+                        sh_def->data->subshaders.push_back(std::move(sub_d));
+
+                        gfx::Program* ps_mask_raw = sh_m->data->subshaders[0].passes[0].ps.variants[0].program.get();
+                        Material* def_mat = default_sprite_material();
+                        Shader* saved_def_sh = def_mat->shader;
+                        def_mat->shader = sh_def;
+
+                        // Subtest A: first mat_m write (range 0 -> slot 0x80) is rejected -> falls back to def_mat.
+                        // When range 4 evicts slot 0x80, eviction clear MUST use ps_def_raw (NOT ps_mask_raw!).
+                        dev.draw_calls = 0;
+                        dev.stencil_clear_draws = 0;
+                        dev.stencil_test_draws = 0;
+                        dev.stencil_clear_write_mask_or = 0;
+                        dev.stencil_clear_ps.clear();
+                        dev.reject_ps_once = ps_mask_raw;
+                        dev.reject_clear_ps = nullptr;
+                        render_camera_scene_components(cam16, 232);
+                        expect_eq(dev.stencil_clear_draws, 1, "16c6a: evicting fallback-written slot 0 emits 1 clear");
+                        expect(dev.stencil_clear_ps.size() == 1 && dev.stencil_clear_ps[0] == ps_def_raw,
+                               "16c6a: eviction clear uses exact fallback material (default_sprite_material), not alpha-clipped mask material");
+                        expect_eq(int(dev.stencil_clear_write_mask_or), 0x80,
+                                  "16c6a: evicted LRU slot 0 (0x80) cleanly");
+                        expect_eq(dev.stencil_test_draws, 5, "16c6a: all 5 masked sprites draw cleanly");
+
+                        // Subtest B: first mat_m write falls back to def_mat, AND def_mat clears are rejected.
+                        // Even though ps_mask_raw would succeed, slot 0 (0x80) MUST NOT downgrade to ps_mask_raw;
+                        // it must be poisoned and slot 1 (0x40, written by ps_mask_raw) evicted cleanly instead!
+                        dev.draw_calls = 0;
+                        dev.stencil_clear_draws = 0;
+                        dev.stencil_test_draws = 0;
+                        dev.stencil_clear_write_mask_or = 0;
+                        dev.stencil_clear_ps.clear();
+                        dev.reject_ps_once = ps_mask_raw;
+                        dev.reject_clear_ps = ps_def_raw;
+                        render_camera_scene_components(cam16, 233);
+                        dev.reject_clear_ps = nullptr;
+                        expect_eq(dev.stencil_clear_draws, 1,
+                                  "16c6b: slot 0 clear failure poisons 0x80 and evicts clean slot 1 (0x40)");
+                        expect(dev.stencil_clear_ps.size() == 1 && dev.stencil_clear_ps[0] == ps_mask_raw &&
+                                   dev.stencil_clear_write_mask_or == 0x40,
+                               "16c6b: slot 0 (0x80) never downgraded to ps_mask_raw; clean slot 1 (0x40) cleared with its own writer");
+                        expect_eq(dev.stencil_test_draws, 5,
+                                  "16c6b: 5th sprite still renders cleanly using non-poisoned slot 1 (0x40)");
+
+                        def_mat->shader = saved_def_sh;
+                        retire_object(sh_def);
+                    }
+                    for (Object* o : five_objs) retire_object(o);
+
+                    for (Object* o : extra_objs) retire_object(o);
+                    srm0->enabled = true;
+                    srm1->enabled = false;
+                    srm2->enabled = false;
+
+                    // 16c4. Mid-redraw discard on static (<=4 ranges) path: 2 static masks (ranges 0 & 1).
+                    auto* m2_go = new GameObject();
+                    m2_go->add_component(new Transform());
+                    auto* sm2 = new SpriteMask();
+                    m2_go->add_component(sm2);
+                    sm2->sprite = sp_m;
+                    sm2->set_shared_material(0, mat_m);
+                    sm2->enabled = true;
+                    sm2->is_custom_range_active = true;
+                    sm2->back_sorting_order = 1;
+                    sm2->front_sorting_order = 10;
+
+                    dev.draw_calls = 0;
+                    dev.stencil_clear_draws = 0;
+                    dev.stencil_test_draws = 0;
+                    dev.stencil_clear_write_mask_or = 0;
+                    dev.discard_stencil_after_draw = 1;
+                    render_camera_scene_components(cam16, 230);
+                    dev.discard_stencil_after_draw = -1;
+                    expect_eq(dev.stencil_clear_draws, 2,
+                              "16c4: static mid-redraw discard clears both post-discard masks before retrying");
+                    expect_eq(int(dev.stencil_clear_write_mask_or), 0xc0,
+                              "16c4: static post-discard cleanup clears bits 0x80 and 0x40");
+                    expect_eq(dev.stencil_test_draws, 1,
+                              "16c4: static path draws masked sprite after clean retry");
+
+                    dev.draw_calls = 0;
+                    dev.stencil_test_draws = 0;
+                    dev.discard_on_every_stencil_write = true;
+                    render_camera_scene_components(cam16, 231);
+                    dev.discard_on_every_stencil_write = false;
+                    expect_eq(dev.stencil_test_draws, 0,
+                              "16c4: persistent discard on static path fails closed (0 sprite draws)");
+
+                    retire_object(sm2);
+                    retire_object(m2_go);
+                    srm1->enabled = true;
+                    srm2->enabled = true;
+                }
 
                 for (Object* o :
                      std::initializer_list<Object*>{srm0, gm0, srm1, gm1, srm2, gm2, sm, mask_go, sp_m, mat_m, sh_m})

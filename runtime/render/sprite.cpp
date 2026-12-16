@@ -1181,11 +1181,68 @@ namespace {
 
 // ---- SpriteMask ----
 //
-// Before a camera draws its scene, the SpriteMasks it sees write their shapes (alpha above the mask's cutoff) into
-// the stencil's top four bits, one bit per sorting range (sprite.h). A renderer with a mask interaction then tests
-// the bits of its ranges: VisibleInsideMask draws where one is set, VisibleOutsideMask where none is. Only a camera
-// that draws a mask-interacting renderer and sees a mask does any of this.
-std::vector<SpriteMaskRange> g_mask_ranges;  // this camera's, while it draws
+// Two-tier SpriteMask stencil execution per camera (sprite.h):
+// - Fast path (<= 4 distinct visible sorting ranges): pre-draws all visible masks once before the scene list into
+//   static stencil bits 0x80, 0x40, 0x20, 0x10 with zero mid-scene clears or redraws.
+// - Dynamic path (> 4 distinct visible sorting ranges): keeps all visible masks grouped by range and materializes
+//   ranges on demand into a 4-bit LRU slot cache (SpriteMaskBitCache), clearing and redrawing evicted bits (or
+//   unioning 5+ overlapping ranges for one renderer into a single bit). Only kSpriteMaskBits (0xf0) are ever written
+//   or cleared, keeping the low 4 bits free for uGUI's Mask.
+struct SeenSpriteMask {
+    const SpriteMask* mask = nullptr;
+    const Sprite* sprite = nullptr;
+    Matrix4 world;
+    uint32_t range_idx = 0;
+};
+
+struct MaskWriteRecord {
+    uint32_t seen_idx = 0;
+    Material* mat = nullptr;  // exact material that wrote this mask (clear must match it, never downgrade)
+};
+
+inline int sprite_mask_slot_index(uint8_t bit) {
+    switch (bit) {
+        case 0x80: return 0;
+        case 0x40: return 1;
+        case 0x20: return 2;
+        case 0x10: return 3;
+        default: return -1;
+    }
+}
+
+struct ActiveSpriteMaskState {
+    Camera* cam = nullptr;
+    std::vector<SpriteMaskRange> ranges;
+    // Retained on both paths so mid-camera stencil discard (tile-based GXM scene splits) can re-materialize cleanly:
+    std::vector<SeenSpriteMask> seen;
+    // Populated only on the dynamic path (ranges.size() > 4):
+    std::vector<uint32_t> range_offsets;  // CSR offsets into `range_masks` (size = ranges.size() + 1)
+    std::vector<uint32_t> range_masks;    // indices into `seen`, grouped by range_idx
+    SpriteMaskBitCache bit_cache;
+    std::vector<MaskWriteRecord> slot_writes[4];  // exact {seen_idx, material} writes currently live per slot bit
+    uint64_t stencil_epoch = 0;  // last observed device()->stencil_discard_epoch()
+    bool dynamic = false;
+    bool static_valid = true;
+
+    void reset_dynamic_cache() {
+        bit_cache.reset();
+        for (auto& w : slot_writes) w.clear();
+    }
+
+    void clear() {
+        cam = nullptr;
+        ranges.clear();
+        seen.clear();
+        range_offsets.clear();
+        range_masks.clear();
+        reset_dynamic_cache();
+        stencil_epoch = 0;
+        dynamic = false;
+        static_valid = true;
+    }
+};
+
+ActiveSpriteMaskState g_masks;  // this camera's, while it draws
 
 int64_t sorting_key(int32_t layer_id, int32_t order) {
     return (int64_t(assets::sorting_layer_order(uint32_t(layer_id))) << 32) + int64_t(order);
@@ -1225,8 +1282,13 @@ bool submit_with(TransientDraw& draw, Material* mat, const StencilOverride& st) 
     return drew;
 }
 
-void draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, const Matrix4& world, uint8_t bit) {
-    if (sp->positions.empty() || sp->indices.empty()) return;
+bool draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, const Matrix4& world, uint8_t bit,
+                      bool clear_mode = false, Material* exact_clear_mat = nullptr,
+                      Material** out_used_mat = nullptr) {
+    if (out_used_mat) *out_used_mat = nullptr;
+    if (sp->positions.empty() || sp->indices.empty()) return false;
+    const uint8_t mask_bit = uint8_t(bit & kSpriteMaskBits);
+    if (!mask_bit) return false;
     static PropertySheet props;
     props.clear();
     Texture* tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
@@ -1240,12 +1302,15 @@ void draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, const Matrix4& wor
     props.set_float(cutoff, sm->alpha_cutoff);
     StencilOverride write;
     write.stencil.enabled = true;
-    write.stencil.ref = bit;
+    write.stencil.ref = clear_mode ? 0 : mask_bit;
     write.stencil.read_mask = 0xff;
-    write.stencil.write_mask = bit;
-    write.stencil.front = {8, 2, 0, 0};  // Always; Replace on pass
+    write.stencil.write_mask = mask_bit;
+    // Always; Zero on clear, Replace on write. depth_off keeps mid-scene dynamic masks identical to pre-pass masks
+    // even after opaque draws have populated the depth buffer, and ensures clear covers 100% of written pixels.
+    write.stencil.front = clear_mode ? gfx::StencilFace{8, 1, 1, 1} : gfx::StencilFace{8, 2, 0, 0};
     write.stencil.back = write.stencil.front;
     write.color_off = true;
+    write.depth_off = true;
     Material* mat = sm->active_material(0);
     gfx::Buffer* vb = nullptr;
     gfx::Buffer* ib = nullptr;
@@ -1272,9 +1337,20 @@ void draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, const Matrix4& wor
             set_stencil_override(nullptr);
             return drew;
         };
-        if (mat && !mat->is_destroyed() && submit_cached(mat)) return;
-        if (Material* fallback = default_sprite_material(); fallback && fallback != mat) submit_cached(fallback);
-        return;
+        if (clear_mode && exact_clear_mat) {
+            if (exact_clear_mat->is_destroyed() || !submit_cached(exact_clear_mat)) return false;
+            if (out_used_mat) *out_used_mat = exact_clear_mat;
+            return true;
+        }
+        if (mat && !mat->is_destroyed() && submit_cached(mat)) {
+            if (out_used_mat) *out_used_mat = mat;
+            return true;
+        }
+        if (Material* fallback = default_sprite_material(); fallback && fallback != mat && submit_cached(fallback)) {
+            if (out_used_mat) *out_used_mat = fallback;
+            return true;
+        }
+        return false;
     }
     const size_t vcount = sp->positions.size();
     TransientStream streams[2];
@@ -1294,26 +1370,75 @@ void draw_sprite_mask(const SpriteMask* sm, const Sprite* sp, const Matrix4& wor
     draw.indices = sp->indices.data();
     draw.index_count = uint32_t(sp->indices.size());
     draw.camera_pass_only = true;
+    // On clear with an explicit writer material, use ONLY that material (never downgrade a whole-mesh fallback write
+    // to a narrower alpha-clipped material).
+    if (clear_mode && exact_clear_mat) {
+        if (exact_clear_mat->is_destroyed() || !submit_with(draw, exact_clear_mat, write)) return false;
+        if (out_used_mat) *out_used_mat = exact_clear_mat;
+        return true;
+    }
     // The mask's own material (Sprites/Mask: clip(alpha - _Cutoff)); where it doesn't draw (missing, or no
     // program for this device), the default sprite material, which masks the sprite's whole mesh.
-    if (mat && !mat->is_destroyed() && submit_with(draw, mat, write)) return;
-    if (Material* fallback = default_sprite_material(); fallback && fallback != mat) submit_with(draw, fallback, write);
+    if (mat && !mat->is_destroyed() && submit_with(draw, mat, write)) {
+        if (out_used_mat) *out_used_mat = mat;
+        return true;
+    }
+    if (Material* fallback = default_sprite_material(); fallback && fallback != mat && submit_with(draw, fallback, write)) {
+        if (out_used_mat) *out_used_mat = fallback;
+        return true;
+    }
+    return false;
 }
 
-// Clears SpriteMask's stencil bits over the whole target, leaving the others: a camera that doesn't clear its
-// stencil keeps what earlier draws wrote there, and last frame's masks.
-void clear_sprite_mask_bits(Camera* cam) {
-    Material* mat = default_sprite_material();
-    if (!mat) return;
-    // The camera's view volume at its middle depth, in world space: four corners of the NDC square at z = 0.
-    const Matrix4 inv = (camera_projection(cam) * camera_world_to_camera(cam)).inverse();
+// Clears the specified subset of SpriteMask's stencil bits over the whole target, leaving all other bits untouched.
+// Returns true ONLY when a full-viewport clear quad was actually emitted to the device.
+bool clear_sprite_mask_bits(Camera* cam, uint8_t bits = kSpriteMaskBits, Material* fallback_mat = nullptr) {
+    const uint8_t mask_bits = uint8_t(bits & kSpriteMaskBits);
+    if (!mask_bits) return true;
+    auto can_draw = [](Material* m) { return material_has_drawable_pass(m, true); };
+    Material* def = default_sprite_material();
+    Material* mat = can_draw(def) ? def : (can_draw(fallback_mat) ? fallback_mat : nullptr);
+    if (!mat) return false;
+    // The camera's view volume at its middle depth, in world space: slightly oversized NDC square at z = 0
+    // (OpenGL-style [-1, 1] clip space -> 0.5 in D3D/GXM [0, 1]) for conservative outward coverage.
+    const Matrix4 vp = camera_projection(cam) * camera_world_to_camera(cam);
+    const Matrix4 inv = vp.inverse();
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(inv.m[i])) return false;
+    }
+    // Matrix4::inverse() returns identity on singular matrices; verify vp * inv == I within tolerance.
+    const Matrix4 prod = vp * inv;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            const float expected = (r == c) ? 1.0f : 0.0f;
+            if (!std::isfinite(prod.at(r, c)) || std::fabs(prod.at(r, c) - expected) > 1e-3f) return false;
+        }
+    }
     static Vector3 corners[4];
-    static const float ndc[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    static constexpr float kOversize = 1.01f;
+    static constexpr float ndc[4][2] = {
+        {-kOversize, -kOversize}, {kOversize, -kOversize}, {kOversize, kOversize}, {-kOversize, kOversize}};
     for (int i = 0; i < 4; i++) {
         float v[4];
         for (int r = 0; r < 4; r++) v[r] = inv.at(r, 0) * ndc[i][0] + inv.at(r, 1) * ndc[i][1] + inv.at(r, 3);
-        const float w = v[3] != 0 ? v[3] : 1;
-        corners[i] = {v[0] / w, v[1] / w, v[2] / w};
+        if (!std::isfinite(v[3]) || std::fabs(v[3]) <= 1e-6f) return false;
+        const float iw = 1.0f / v[3];
+        corners[i] = {v[0] * iw, v[1] * iw, v[2] * iw};
+        if (!std::isfinite(corners[i].x) || !std::isfinite(corners[i].y) || !std::isfinite(corners[i].z)) return false;
+        // Re-project through vp and verify conservative outward coverage of [-1, 1]^2 inside the clip volume.
+        float clip[4];
+        for (int r = 0; r < 4; r++) {
+            clip[r] = vp.at(r, 0) * corners[i].x + vp.at(r, 1) * corners[i].y + vp.at(r, 2) * corners[i].z + vp.at(r, 3);
+        }
+        if (!std::isfinite(clip[0]) || !std::isfinite(clip[1]) || !std::isfinite(clip[2]) || !std::isfinite(clip[3]) ||
+            clip[3] <= 1e-6f)
+            return false;
+        const float rx = clip[0] / clip[3];
+        const float ry = clip[1] / clip[3];
+        const float rz = clip[2] / clip[3];
+        const float sx = ndc[i][0] < 0.0f ? -1.0f : 1.0f;
+        const float sy = ndc[i][1] < 0.0f ? -1.0f : 1.0f;
+        if (rx * sx < 1.0f || ry * sy < 1.0f || rz < -0.99f || rz > 0.99f) return false;
     }
     static const Vector2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
     static const Color colors[4] = {{1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}, {1, 1, 1, 1}};
@@ -1334,11 +1459,13 @@ void clear_sprite_mask_bits(Camera* cam) {
     static PropertySheet props;
     props.clear();
     props.set_texture(prop_main_tex(), white_texture());
+    static const int32_t cutoff = property_id("_Cutoff");
+    props.set_float(cutoff, 0.0f);
     StencilOverride clear;
     clear.stencil.enabled = true;
     clear.stencil.ref = 0;
     clear.stencil.read_mask = 0xff;
-    clear.stencil.write_mask = kSpriteMaskBits;
+    clear.stencil.write_mask = mask_bits;
     clear.stencil.front = {8, 1, 1, 1};  // Always; Zero
     clear.stencil.back = clear.stencil.front;
     clear.color_off = true;
@@ -1350,12 +1477,44 @@ void clear_sprite_mask_bits(Camera* cam) {
     draw.indices = indices;
     draw.index_count = 6;
     draw.camera_pass_only = true;
-    submit_with(draw, mat, clear);
+    if (submit_with(draw, mat, clear)) return true;
+    if (mat != fallback_mat && can_draw(fallback_mat)) return submit_with(draw, fallback_mat, clear);
+    return false;
 }
 
-// The masks `cam` sees, into the stencil; g_mask_ranges says which bit each range got.
-void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
-    g_mask_ranges.clear();
+// Pure read-only mask query for a renderer (NEVER mutates the GPU stencil buffer or SpriteMaskBitCache).
+// Safe to call during batch lookahead without risking eviction of the current batch's stencil bits.
+struct MaskPlan {
+    int32_t interaction = 0;
+    bool visible = true;
+    bool tested = false;
+    uint8_t static_bits = 0;
+    uint32_t inline_ranges[4] = {};
+    uint32_t range_count = 0;
+    std::vector<uint32_t> extra_ranges;  // only populated when range_count > 4 (stores all range_count indices)
+
+    bool dynamic_ranges_equal(const MaskPlan& o) const {
+        if (range_count != o.range_count) return false;
+        if (range_count <= 4) {
+            for (uint32_t i = 0; i < range_count; ++i)
+                if (inline_ranges[i] != o.inline_ranges[i]) return false;
+            return true;
+        }
+        return extra_ranges == o.extra_ranges;
+    }
+};
+
+bool plan_mask_test(const Renderer* r, MaskPlan& out);
+bool redraw_static_masks();
+bool materialize_mask_stencil(const MaskPlan& plan, StencilOverride& out, bool* out_drew_stencil = nullptr);
+
+// Collects the SpriteMasks `cam` sees and prepares g_masks.
+// <= 4 distinct sorting ranges: pre-draws all masks into static bits 0x80..0x10 (zero mid-scene work).
+// > 4 distinct sorting ranges: indexes masks by range for on-demand 4-bit LRU materialization during scene draw,
+// and pre-warms the first masked drawable BEFORE any opaque draws run so tile-based GPUs (Vita sceGxm) enable
+// stencil retention before depth becomes live (matching the <= 4 fast path).
+void prepare_sprite_masks(Camera* cam, TransformWorldCache& tcache, const std::vector<Drawable>& list) {
+    g_masks.clear();
     const bool use_fast = cull_cache_enabled();
     if (use_fast) {
         if (g_active_masks.empty_in_mask(cam->culling_mask)) return;
@@ -1363,11 +1522,6 @@ void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
         g_cache_masks.refresh(ClassID::SpriteMask);
         if (g_cache_masks.empty()) return;
     }
-    struct Seen {
-        const SpriteMask* mask;
-        const Sprite* sprite;
-        Matrix4 world;
-    };
     const bool ortho_cull = cam->orthographic && cam->game_object && cam->game_object->transform();
     Vector3 cam_pos{0, 0, 0};
     float hh = 0.0f, hw = 0.0f;
@@ -1376,7 +1530,8 @@ void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
         hh = cam->orthographic_size;
         hw = hh * camera_aspect(cam);
     }
-    std::vector<Seen> seen;
+    static std::vector<SeenSpriteMask> seen;
+    seen.clear();
     auto visit_mask = [&](Component* comp) {
         auto* sm = static_cast<SpriteMask*>(comp);
         if (!sm || sm->is_destroyed() || !sm->enabled || sm->force_rendering_off) return;
@@ -1393,7 +1548,7 @@ void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
             transform_aabb(world, lc, le, wc, we);
             if (std::fabs(wc.x - cam_pos.x) > hw + we.x || std::fabs(wc.y - cam_pos.y) > hh + we.y) return;
         }
-        seen.push_back({sm, sp, world});
+        seen.push_back({sm, sp, world, 0});
     };
     if (use_fast) {
         static std::vector<Renderer*> active_masks;
@@ -1403,49 +1558,371 @@ void draw_sprite_masks(Camera* cam, TransformWorldCache& tcache) {
         g_cache_masks.for_each_in_mask(cam->culling_mask, visit_mask);
     }
     if (seen.empty()) return;
-    // A camera that cleared its stencil starts at zero; one that didn't (Don't Clear) gets SpriteMask's bits cleared.
-    if (cam->clear_flags == 4) clear_sprite_mask_bits(cam);
-    bool dropped = false;
-    for (const Seen& m : seen) {
+
+    // A camera that cleared its stencil starts at zero; one that didn't (Don't Clear) must clear SpriteMask's bits
+    // before any mask writes or tests rely on them. If clearing fails (no drawable shader or singular VP), abort
+    // mask activation so renderers never read uninitialized garbage stencil bits.
+    if (cam->clear_flags == 4) {
+        bool cleared = clear_sprite_mask_bits(cam, kSpriteMaskBits);
+        if (!cleared) {
+            for (const SeenSpriteMask& m : seen) {
+                Material* mat = m.mask->active_material(0);
+                if (mat && clear_sprite_mask_bits(cam, kSpriteMaskBits, mat)) {
+                    cleared = true;
+                    break;
+                }
+            }
+        }
+        if (!cleared) {
+            RWARN_ONCE("render", "Don't Clear camera could not clear SpriteMask stencil bits: skipping masks");
+            return;
+        }
+    }
+
+    for (SeenSpriteMask& m : seen) {
         int64_t back = INT64_MIN, front = INT64_MAX;
         if (m.mask->is_custom_range_active) {
             back = sorting_key(m.mask->back_sorting_layer_id, m.mask->back_sorting_order);
             front = sorting_key(m.mask->front_sorting_layer_id, m.mask->front_sorting_order);
         }
-        const uint8_t bit = sprite_mask_range_bit(g_mask_ranges, back, front, sorting_group_of(m.mask->game_object),
-                                                  m.mask->game_object->instance_id);
-        if (!bit) {
-            dropped = true;
-            continue;
-        }
-        draw_sprite_mask(m.mask, m.sprite, m.world, bit);
+        m.range_idx = sprite_mask_range_add(g_masks.ranges, back, front, sorting_group_of(m.mask->game_object),
+                                            m.mask->game_object->instance_id);
     }
-    if (dropped) {
-        RWARN_ONCE("render", "more than four SpriteMask sorting ranges on one camera: the masks of the others aren't drawn");
+
+    g_masks.cam = cam;
+    g_masks.seen = seen;
+    gfx::Device* dev = device();
+    if (g_masks.ranges.size() <= 4) {
+        g_masks.dynamic = false;
+        redraw_static_masks();
+        return;
+    }
+
+    // Dynamic path (> 4 distinct sorting ranges): group visible masks by range for O(masks in range) draw/clear.
+    g_masks.dynamic = true;
+    const size_t nr = g_masks.ranges.size();
+    g_masks.range_offsets.assign(nr + 1, 0);
+    for (const SeenSpriteMask& m : g_masks.seen) g_masks.range_offsets[m.range_idx + 1]++;
+    for (size_t r = 0; r < nr; ++r) g_masks.range_offsets[r + 1] += g_masks.range_offsets[r];
+    g_masks.range_masks.resize(g_masks.seen.size());
+    static std::vector<uint32_t> write_pos;
+    write_pos.assign(g_masks.range_offsets.begin(), g_masks.range_offsets.begin() + ptrdiff_t(nr));
+    for (uint32_t idx = 0; idx < uint32_t(g_masks.seen.size()); ++idx) {
+        const uint32_t r = g_masks.seen[idx].range_idx;
+        g_masks.range_masks[write_pos[r]++] = idx;
+    }
+    g_masks.reset_dynamic_cache();
+    g_masks.stencil_epoch = dev ? dev->stencil_discard_epoch() : 0;
+
+    // Pre-warm the first stencil-testing drawable whose mask actually emits a GPU draw BEFORE any opaque draws run.
+    // This emits a stencil write while depth is still clean, so tile-based GPUs (Vita sceGxm) start a stencil-retaining
+    // scene before opaque depth writes occur (matching the <= 4 fast path) and eliminates the first cold cache miss.
+    for (const Drawable& d : list) {
+        if (d.kind != Drawable::SpriteR && d.kind != Drawable::ParticleR && d.kind != Drawable::TilemapR &&
+            d.kind != Drawable::ShapeR && d.kind != Drawable::LineR && d.kind != Drawable::TrailR)
+            continue;
+        auto* r = static_cast<const Renderer*>(d.obj);
+        if (r->mask_interaction != 1 && r->mask_interaction != 2) continue;
+        MaskPlan prewarm_plan;
+        if (plan_mask_test(r, prewarm_plan) && prewarm_plan.tested) {
+            StencilOverride prewarm_st;
+            bool drew_stencil = false;
+            materialize_mask_stencil(prewarm_plan, prewarm_st, &drew_stencil);
+            if (drew_stencil) break;
+        }
     }
 }
 
-inline bool stencil_state_equal(const gfx::StencilState& a, const gfx::StencilState& b) {
-    if (a.enabled != b.enabled) return false;
-    if (!a.enabled) return true;
-    return a.ref == b.ref && a.read_mask == b.read_mask && a.write_mask == b.write_mask &&
-           a.front.comp == b.front.comp && a.front.pass == b.front.pass && a.front.fail == b.front.fail &&
-           a.front.zfail == b.front.zfail && a.back.comp == b.back.comp && a.back.pass == b.back.pass &&
-           a.back.fail == b.back.fail && a.back.zfail == b.back.zfail;
+bool plan_mask_test(const Renderer* r, MaskPlan& out) {
+    out.interaction = r->mask_interaction;
+    out.visible = true;
+    out.tested = false;
+    out.static_bits = 0;
+    out.range_count = 0;
+    if (!out.extra_ranges.empty()) out.extra_ranges.clear();
+    if (r->mask_interaction != 1 && r->mask_interaction != 2) return true;
+    if (g_masks.ranges.empty()) {
+        out.visible = (r->mask_interaction == 2);
+        return out.visible;
+    }
+    const int64_t key = sorting_key(r->sorting_layer_id, r->sorting_order);
+    const int32_t group = sorting_group_of(r->game_object);
+    const int32_t go_id = r->game_object ? r->game_object->instance_id : 0;
+    if (!g_masks.dynamic) {
+        gfx::StencilState st;
+        out.visible = sprite_mask_stencil(r->mask_interaction, key, group, g_masks.ranges, &st, go_id);
+        out.tested = st.enabled;
+        out.static_bits = st.enabled ? st.read_mask : 0;
+        return out.visible;
+    }
+    static std::vector<uint32_t> active_scratch;
+    sprite_mask_active_ranges(key, group, g_masks.ranges, active_scratch, go_id);
+    out.range_count = uint32_t(active_scratch.size());
+    if (out.range_count == 0) {
+        out.visible = (r->mask_interaction == 2);
+        return out.visible;
+    }
+    if (out.range_count <= 4) {
+        for (uint32_t i = 0; i < out.range_count; ++i) out.inline_ranges[i] = active_scratch[i];
+    } else {
+        out.extra_ranges = active_scratch;
+    }
+    out.tested = true;
+    return true;
+}
+
+inline bool mask_plans_batch_compatible(const MaskPlan& a, const MaskPlan& b) {
+    if (!a.visible || !b.visible) return false;
+    if (a.tested != b.tested) return false;
+    if (!a.tested) return true;
+    if (a.interaction != b.interaction) return false;
+    if (!g_masks.dynamic) return a.static_bits == b.static_bits;
+    return a.dynamic_ranges_equal(b);
+}
+
+// Draws (or re-draws) all static (<= 4 ranges) masks into their fixed bits, verifying that no tile-based
+// stencil discard occurred across the full pass. Retries once after clearing post-discard writes; on persistent
+// discard or unrecoverable post-discard clear failure, marks g_masks.static_valid = false so callers fail closed.
+bool redraw_static_masks() {
+    gfx::Device* dev = device();
+    auto cur_epoch = [&]() -> uint64_t { return dev ? dev->stencil_discard_epoch() : 0; };
+    static std::vector<MaskWriteRecord> post_discard_writes;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint64_t attempt_epoch = cur_epoch();
+        uint64_t latest_epoch = attempt_epoch;
+        post_discard_writes.clear();
+
+        for (uint32_t idx = 0; idx < uint32_t(g_masks.seen.size()); ++idx) {
+            const uint64_t before = cur_epoch();
+            if (before != latest_epoch) {
+                latest_epoch = before;
+                post_discard_writes.clear();
+            }
+            const SeenSpriteMask& m = g_masks.seen[idx];
+            const uint8_t bit = g_masks.ranges[m.range_idx].bit;
+            Material* used_mat = nullptr;
+            const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, false, nullptr, &used_mat);
+            const uint64_t after = cur_epoch();
+            if (after != latest_epoch) {
+                latest_epoch = after;
+                post_discard_writes.clear();
+                if (drew) post_discard_writes.push_back({idx, used_mat});
+            } else if (latest_epoch != attempt_epoch && drew) {
+                post_discard_writes.push_back({idx, used_mat});
+            }
+        }
+
+        const uint64_t final_epoch = cur_epoch();
+        if (final_epoch == attempt_epoch) {
+            g_masks.stencil_epoch = final_epoch;
+            g_masks.static_valid = true;
+            return true;
+        }
+
+        // Discard occurred mid-redraw: clear any post-discard writes with their exact writer material before retrying.
+        bool clean_ok = true;
+        if (!post_discard_writes.empty() && final_epoch == latest_epoch) {
+            uint8_t written_bits = 0;
+            for (const MaskWriteRecord& w : post_discard_writes)
+                written_bits |= g_masks.ranges[g_masks.seen[w.seen_idx].range_idx].bit;
+            if (!clear_sprite_mask_bits(g_masks.cam, written_bits)) {
+                for (const MaskWriteRecord& w : post_discard_writes) {
+                    const SeenSpriteMask& m = g_masks.seen[w.seen_idx];
+                    const uint8_t bit = g_masks.ranges[m.range_idx].bit;
+                    clean_ok &= draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/true,
+                                                 /*exact_clear_mat=*/w.mat);
+                }
+            }
+        }
+        const uint64_t post_clean_epoch = cur_epoch();
+        if (post_clean_epoch != final_epoch) clean_ok = true;  // hardware wiped stencil again
+        g_masks.stencil_epoch = post_clean_epoch;
+        if (!clean_ok) {
+            g_masks.static_valid = false;
+            return false;
+        }
+    }
+
+    g_masks.stencil_epoch = cur_epoch();
+    g_masks.static_valid = false;
+    return false;
+}
+
+// Detects mid-camera stencil discards from tile-based backends (Vita sceGxm non-storing scene splits) and
+// invalidates/re-draws cached SpriteMask stencil contents before the next masked renderer tests them.
+void sync_stencil_epoch() {
+    gfx::Device* dev = device();
+    const uint64_t cur = dev ? dev->stencil_discard_epoch() : 0;
+    if (cur == g_masks.stencil_epoch) return;
+    g_masks.stencil_epoch = cur;
+    if (!g_masks.dynamic) {
+        redraw_static_masks();
+    } else {
+        // Non-storing scene end resets hardware stencil to background 0, so every slot (including poisoned ones) is clean.
+        g_masks.reset_dynamic_cache();
+    }
+}
+
+// Materializes `plan` into the GPU stencil buffer (on the dynamic > 4 ranges path) and fills `out`.
+// Must only be called immediately before submitting a draw (never during batch lookahead).
+// Returns false if the renderer must not draw (invisible, static masks invalid, or stencil slots poisoned/discarded).
+bool materialize_mask_stencil(const MaskPlan& plan, StencilOverride& out, bool* out_drew_stencil) {
+    out = StencilOverride{};
+    if (out_drew_stencil) *out_drew_stencil = false;
+    if (!plan.visible) return false;
+    if (!plan.tested) return true;
+    sync_stencil_epoch();
+    uint8_t bits = 0;
+    if (!g_masks.dynamic) {
+        if (!g_masks.static_valid) {
+            out = StencilOverride{};
+            return false;  // fail closed: static mask redraw suffered persistent discard or unrecoverable clear
+        }
+        bits = plan.static_bits;
+    } else {
+        static std::vector<uint32_t> active_scratch;
+        if (plan.range_count <= 4) {
+            active_scratch.assign(plan.inline_ranges, plan.inline_ranges + plan.range_count);
+        } else {
+            active_scratch = plan.extra_ranges;
+        }
+        struct PostDiscardWrite {
+            uint32_t seen_idx = 0;
+            uint8_t bit = 0;
+            Material* mat = nullptr;
+        };
+        static std::vector<PostDiscardWrite> post_discard_writes;
+
+        gfx::Device* dev = device();
+        auto cur_epoch = [&]() -> uint64_t { return dev ? dev->stencil_discard_epoch() : 0; };
+        bool drew_any = false;
+
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const uint64_t attempt_epoch = cur_epoch();
+            uint64_t latest_epoch = attempt_epoch;
+            post_discard_writes.clear();
+
+            auto clear_slot = [&](uint8_t bit, const std::vector<uint32_t>& /*old_ranges*/) -> bool {
+                const int s = sprite_mask_slot_index(bit);
+                if (s < 0) return false;
+                auto& writes = g_masks.slot_writes[s];
+                if (writes.empty()) return true;
+                bool tried_fullscreen = false;
+                if (writes.size() > 4) {
+                    tried_fullscreen = true;
+                    if (clear_sprite_mask_bits(g_masks.cam, bit)) {
+                        drew_any = true;
+                        writes.clear();
+                        return true;
+                    }
+                }
+                bool all_cleared = true;
+                for (const MaskWriteRecord& rec : writes) {
+                    const SeenSpriteMask& m = g_masks.seen[rec.seen_idx];
+                    const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/true,
+                                                       /*exact_clear_mat=*/rec.mat);
+                    drew_any |= drew;
+                    all_cleared &= drew;
+                }
+                if (all_cleared) {
+                    writes.clear();
+                    return true;
+                }
+                if (!tried_fullscreen && clear_sprite_mask_bits(g_masks.cam, bit)) {
+                    drew_any = true;
+                    writes.clear();
+                    return true;
+                }
+                writes.clear();
+                RWARN_ONCE("render", "SpriteMask stencil bit clear failed: poisoning slot for this camera pass");
+                return false;
+            };
+            auto draw_range = [&](uint32_t range_idx, uint8_t bit) {
+                const int s = sprite_mask_slot_index(bit);
+                const uint32_t begin = g_masks.range_offsets[range_idx];
+                const uint32_t end = g_masks.range_offsets[range_idx + 1];
+                for (uint32_t k = begin; k < end; ++k) {
+                    const uint64_t before = cur_epoch();
+                    if (before != latest_epoch) {
+                        latest_epoch = before;
+                        post_discard_writes.clear();
+                    }
+                    const uint32_t seen_idx = g_masks.range_masks[k];
+                    const SeenSpriteMask& m = g_masks.seen[seen_idx];
+                    Material* used_mat = nullptr;
+                    const bool drew = draw_sprite_mask(m.mask, m.sprite, m.world, bit, /*clear_mode=*/false, nullptr,
+                                                       &used_mat);
+                    if (drew) {
+                        drew_any = true;
+                        if (s >= 0) g_masks.slot_writes[s].push_back({seen_idx, used_mat});
+                    }
+                    const uint64_t after = cur_epoch();
+                    if (after != latest_epoch) {
+                        latest_epoch = after;
+                        post_discard_writes.clear();
+                        if (drew) post_discard_writes.push_back({seen_idx, bit, used_mat});
+                    } else if (latest_epoch != attempt_epoch && drew) {
+                        post_discard_writes.push_back({seen_idx, bit, used_mat});
+                    }
+                }
+            };
+
+            bits = g_masks.bit_cache.materialize(active_scratch, clear_slot, draw_range);
+            const uint64_t final_epoch = cur_epoch();
+            if (final_epoch == attempt_epoch) {
+                g_masks.stencil_epoch = final_epoch;
+                break;
+            }
+
+            // A stencil discard occurred mid-materialization: clear (or poison) any physical bits written after
+            // the last discard using their exact writer material before resetting the cache.
+            uint8_t dirty_bits_to_poison = 0;
+            if (!post_discard_writes.empty() && final_epoch == latest_epoch) {
+                uint8_t written_bits = 0;
+                for (const PostDiscardWrite& w : post_discard_writes) written_bits |= w.bit;
+                if (!clear_sprite_mask_bits(g_masks.cam, written_bits)) {
+                    for (const PostDiscardWrite& w : post_discard_writes) {
+                        const SeenSpriteMask& m = g_masks.seen[w.seen_idx];
+                        if (!draw_sprite_mask(m.mask, m.sprite, m.world, w.bit, /*clear_mode=*/true,
+                                              /*exact_clear_mat=*/w.mat)) {
+                            dirty_bits_to_poison |= w.bit;
+                        }
+                    }
+                }
+            }
+            const uint64_t post_clean_epoch = cur_epoch();
+            if (post_clean_epoch != final_epoch) dirty_bits_to_poison = 0;  // hardware wiped stencil again
+            g_masks.stencil_epoch = post_clean_epoch;
+            g_masks.reset_dynamic_cache();
+            for (uint8_t b : {uint8_t(0x80), uint8_t(0x40), uint8_t(0x20), uint8_t(0x10)}) {
+                if (dirty_bits_to_poison & b) g_masks.bit_cache.poison_bit(b);
+            }
+
+            if (attempt + 1 == 2) {
+                // Second consecutive discard during materialization: fail closed rather than accepting incomplete masks.
+                bits = 0;
+                break;
+            }
+        }
+
+        if (out_drew_stencil) *out_drew_stencil = drew_any;
+        if (!bits) {
+            // Fail closed: all 4 stencil slots poisoned or persistent mid-materialization discard.
+            out = StencilOverride{};
+            return false;
+        }
+    }
+    return sprite_mask_stencil_for_bits(plan.interaction, bits, &out.stencil);
 }
 
 bool mask_test(const Renderer* r, StencilOverride& out) {
-    if (r->mask_interaction != 1 && r->mask_interaction != 2) {
-        out.stencil = gfx::StencilState{};
-        return true;
+    MaskPlan plan;
+    if (!plan_mask_test(r, plan)) {
+        out = StencilOverride{};
+        return false;
     }
-    if (g_mask_ranges.empty()) {
-        out.stencil = gfx::StencilState{};
-        return r->mask_interaction == 2;
-    }
-    return sprite_mask_stencil(r->mask_interaction, sorting_key(r->sorting_layer_id, r->sorting_order),
-                               sorting_group_of(r->game_object), g_mask_ranges, &out.stencil,
-                               r->game_object ? r->game_object->instance_id : 0);
+    return materialize_mask_stencil(plan, out);
 }
 
 // Draws `draw_fn` under the renderer's mask test: nothing when it can't show.
@@ -1463,7 +1940,8 @@ void with_mask_test(const Renderer* r, F&& draw_fn) {
 }
 
 void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Material* resolved_mat = nullptr,
-                          const StencilOverride* pretested_stencil = nullptr) {
+                          const StencilOverride* pretested_stencil = nullptr,
+                          const MaskPlan* preplanned_mask = nullptr) {
     if (!sr || sr->is_destroyed() || !sr->enabled || sr->force_rendering_off) return;
     if (!sr->sprite || sr->sprite->is_destroyed() || !sr->game_object) return;
 
@@ -1476,6 +1954,9 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     const StencilOverride* active_stencil = nullptr;
     if (pretested_stencil) {
         if (pretested_stencil->stencil.enabled) active_stencil = pretested_stencil;
+    } else if (preplanned_mask) {
+        if (!materialize_mask_stencil(*preplanned_mask, local_stencil)) return;
+        if (local_stencil.stencil.enabled) active_stencil = &local_stencil;
     } else if (sr->mask_interaction == 1 || sr->mask_interaction == 2) {
         if (!mask_test(sr, local_stencil)) return;
         if (local_stencil.stencil.enabled) active_stencil = &local_stencil;
@@ -2466,17 +2947,30 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
     static std::vector<Color> scratch_col;
     static PropertySheet overrides;
 
+    MaskPlan mask_plan;
+    if (!plan_mask_test(ss, mask_plan)) return;
+    StencilOverride masked_stencil;
+    bool mask_materialized = false;
+    bool mask_ok = true;
+    auto ensure_mask_materialized = [&]() -> bool {
+        if (!mask_materialized) {
+            mask_ok = materialize_mask_stencil(mask_plan, masked_stencil);
+            mask_materialized = true;
+        }
+        return mask_ok;
+    };
+
     // Fast path for Prepare()-committed shapes: bind cached geometry_pool VB + IB directly with zero
     // per-frame index validation, vertex staging, or transient geometry copies.
     if (ss->prepared && sprite_shape_cache_enabled()) {
-        StencilOverride masked_stencil;
-        const bool masked = ss->mask_interaction == 1 || ss->mask_interaction == 2;
-        if (masked && !mask_test(ss, masked_stencil)) return;
         gfx::Buffer* vb = nullptr;
         gfx::Buffer* ib = nullptr;
         uint32_t vb_off = 0, ib_off = 0;
         if (ss->ensure_gpu_geometry(vb, vb_off, ib, ib_off)) {
             if (ss->gpu_geo_.segments.empty()) return;
+            // Materialize dynamic masks BEFORE any transient vertex ring upload (upload_transient_constant_color)
+            // because transient mask draws/clears can roll over and replace the transient ring buffer.
+            if (!ensure_mask_materialized()) return;
             const bool has_colors = ss->gpu_geo_.has_colors;
             const bool white_tint = !has_colors && ss->color.r == 1.0f && ss->color.g == 1.0f &&
                                     ss->color.b == 1.0f && ss->color.a == 1.0f;
@@ -2651,7 +3145,10 @@ void draw_sprite_shape_renderer(const SpriteShapeRenderer* ss, const Matrix4& wo
         draw.index32 = false;
         draw.topology = gfx::Topology::Triangles;
         draw.camera_pass_only = true;
-        with_mask_test(ss, [&] { submit_transient_draw(draw); });
+        if (!ensure_mask_materialized()) return;
+        if (masked_stencil.stencil.enabled) set_stencil_override(&masked_stencil);
+        submit_transient_draw(draw);
+        if (masked_stencil.stencil.enabled) set_stencil_override(nullptr);
     }
 }
 
@@ -3378,26 +3875,21 @@ inline bool is_xy_planar_affine(BatchTransform transform) {
 void SceneDraw::draw_sprite_item(size_t& i) {
     const Drawable& d = list[i];
     auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
-    StencilOverride st0;
-    if (sr0->mask_interaction == 1 || sr0->mask_interaction == 2) {
-        if (!mask_test(sr0, st0)) return;
-    }
-    const StencilOverride* stencil_ovr = st0.stencil.enabled ? &st0 : nullptr;
+    // Pure read-only mask planning: NEVER mutate the dynamic stencil bit cache during batch lookahead.
+    MaskPlan plan0;
+    if (!plan_mask_test(sr0, plan0)) return;
     Material* mat0 = sr0->active_material_0();
     if (!mat0) mat0 = default_sprite_material();
     if (mat0 && i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
         auto* sr1 = static_cast<SpriteRenderer*>(list[i + 1].obj);
-        StencilOverride st1;
-        bool sr1_vis = true;
-        if (sr1->mask_interaction == 1 || sr1->mask_interaction == 2) {
-            sr1_vis = mask_test(sr1, st1);
-        }
+        MaskPlan plan1;
+        const bool sr1_vis = plan_mask_test(sr1, plan1);
         Material* mat1 = sr1_vis ? sr1->active_material_0() : nullptr;
         if (sr1_vis && !mat1) mat1 = default_sprite_material();
         const bool mat01_same_ptr = (mat1 == mat0);
         const bool mat01_equiv = sr1_vis && (mat01_same_ptr || materials_draw_equivalent(mat1, mat0));
         uint8_t xform_order[3] = {1, 0, 2};
-        if (mat01_equiv && stencil_state_equal(st0.stencil, st1.stencil) &&
+        if (mat01_equiv && mask_plans_batch_compatible(plan0, plan1) &&
             sr0->sprite && sr1->sprite &&
             (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
              !sr1->sprite->texture) &&
@@ -3436,14 +3928,11 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                          run_indices * sizeof(uint16_t) > StaticSpriteBatchCache::kMaxChunkVbBytes);
                     if (!pair_too_large && run_verts <= 65535u) {
                         size_t end = i + 2;
+                        MaskPlan plann;
                         while (end < list.size() && list[end].kind == Drawable::SpriteR) {
                             pf_upto(end);
                             auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
-                            StencilOverride stn;
-                            if (sr->mask_interaction == 1 || sr->mask_interaction == 2) {
-                                if (!mask_test(sr, stn)) break;
-                            }
-                            if (!stencil_state_equal(st0.stencil, stn.stencil)) break;
+                            if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann)) break;
                             Material* matn = sr->active_material_0();
                             if (!matn) matn = default_sprite_material();
                             const bool next_same_mat_ptr = run_same_mat_ptr && (matn == k0.mat);
@@ -3481,6 +3970,13 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             ++end;
                         }
 
+                        StencilOverride st0;
+                        if (!materialize_mask_stencil(plan0, st0)) {
+                            i = end - 1;
+                            return;
+                        }
+                        const StencilOverride* stencil_ovr = st0.stencil.enabled ? &st0 : nullptr;
+
                         bool handled = false;
                         if (allow_static_batch && run_same_mat_ptr && run_verts <= 65535u) {
                             handled = draw_static_sprite_run(k0, xform_order, i, end, run_non_simple,
@@ -3495,7 +3991,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                     }
                 }
             }
-        } else if (mat01_equiv && stencil_state_equal(st0.stencil, st1.stencil) &&
+        } else if (mat01_equiv && mask_plans_batch_compatible(plan0, plan1) &&
                    sr0->sprite && sr1->sprite &&
                    (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
                     !sr1->sprite->texture)) {
@@ -3526,14 +4022,12 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                 size_t run_verts = sv0 + sv1;
                                 if (run_verts <= 65535u) {
                                     size_t end = i + 2;
+                                    MaskPlan plann;
                                     while (end < list.size() && list[end].kind == Drawable::SpriteR) {
                                         pf_upto(end);
                                         auto* sr = static_cast<SpriteRenderer*>(list[end].obj);
-                                        StencilOverride stn;
-                                        if (sr->mask_interaction == 1 || sr->mask_interaction == 2) {
-                                            if (!mask_test(sr, stn)) break;
-                                        }
-                                        if (!stencil_state_equal(st0.stencil, stn.stencil)) break;
+                                        if (!plan_mask_test(sr, plann) || !mask_plans_batch_compatible(plan0, plann))
+                                            break;
                                         Material* matn = sr->active_material_0();
                                         if (!matn) matn = default_sprite_material();
                                         if (matn != k0.mat && !materials_draw_equivalent(matn, k0.mat)) break;
@@ -3552,6 +4046,12 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                         ++end;
                                     }
                                     lt0.renderer = sr0;
+                                    StencilOverride st0;
+                                    if (!materialize_mask_stencil(plan0, st0)) {
+                                        i = end - 1;
+                                        return;
+                                    }
+                                    const StencilOverride* stencil_ovr = st0.stencil.enabled ? &st0 : nullptr;
                                     static constexpr uint8_t kLitOrder[3] = {0, 1, 2};
                                     draw_dynamic_sprite_run(k0, kLitOrder, i, end, stencil_ovr);
                                     i = end - 1;
@@ -3564,7 +4064,7 @@ void SceneDraw::draw_sprite_item(size_t& i) {
             }
         }
     }
-    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0, &st0);
+    draw_sprite_renderer(sr0, tcache.world_at(d.world_idx), mat0, nullptr, &plan0);
 }
 
 void SceneDraw::draw_line_item(size_t& i) {
@@ -3626,56 +4126,53 @@ void SceneDraw::draw_trail_item(size_t& i) {
 void SceneDraw::draw_particle_item(size_t& i) {
     const Drawable& d = list[i];
     auto* pr0 = static_cast<particles::ParticleSystemRenderer*>(d.obj);
+    // Pure read-only mask planning: NEVER mutate the dynamic stencil bit cache during batch lookahead.
+    MaskPlan plan0;
+    if (!plan_mask_test(pr0, plan0)) return;
     if (i + 1 < list.size() && list[i + 1].kind == Drawable::ParticleR) {
         const particles::ParticleBatchKey k0 = particles::particle_batch_key(pr0);
         if (k0.ok && material_allows_geometry_batching(k0.mat, nullptr, true)) {
-            const bool masked_run = (k0.mask_interaction == 1 || k0.mask_interaction == 2);
-            StencilOverride m0{};
-            const bool m0_shown = !masked_run || mask_test(pr0, m0);
-            if (m0_shown) {
-                auto face_same = [](const gfx::StencilFace& a, const gfx::StencilFace& b) {
-                    return a.comp == b.comp && a.pass == b.pass && a.fail == b.fail && a.zfail == b.zfail;
-                };
-                auto stencil_same = [&](const gfx::StencilState& a, const gfx::StencilState& b) {
-                    return a.enabled == b.enabled && a.ref == b.ref && a.read_mask == b.read_mask &&
-                           a.write_mask == b.write_mask && face_same(a.front, b.front) &&
-                           face_same(a.back, b.back);
-                };
-                auto mask_matches = [&](const particles::ParticleSystemRenderer* pr) {
-                    if (!masked_run) return true;
-                    StencilOverride mn{};
-                    return mask_test(pr, mn) && stencil_same(m0.stencil, mn.stencil);
-                };
-                auto* pr1 = static_cast<particles::ParticleSystemRenderer*>(list[i + 1].obj);
-                const particles::ParticleBatchKey k1 = particles::particle_batch_key(pr1);
-                if (k1.ok && k1.mat == k0.mat && k1.override_tex == k0.override_tex &&
-                    k1.mask_interaction == k0.mask_interaction && mask_matches(pr1)) {
-                    run_particles.clear();
-                    run_particles.push_back(pr0);
-                    run_particles.push_back(pr1);
-                    size_t end = i + 2;
-                    while (end < list.size() && list[end].kind == Drawable::ParticleR) {
-                        auto* pr = static_cast<particles::ParticleSystemRenderer*>(list[end].obj);
-                        const particles::ParticleBatchKey kn = particles::particle_batch_key(pr);
-                        if (!kn.ok || kn.mat != k0.mat || kn.override_tex != k0.override_tex ||
-                            kn.mask_interaction != k0.mask_interaction || !mask_matches(pr))
-                            break;
-                        run_particles.push_back(pr);
-                        ++end;
-                    }
-                    if (masked_run && m0.stencil.enabled) set_stencil_override(&m0);
-                    particles::draw_renderer_batch(run_particles.data(), run_particles.size(), &k0);
-                    if (masked_run && m0.stencil.enabled) set_stencil_override(nullptr);
+            MaskPlan plann;
+            auto mask_matches = [&](const particles::ParticleSystemRenderer* pr) {
+                return plan_mask_test(pr, plann) && mask_plans_batch_compatible(plan0, plann);
+            };
+            auto* pr1 = static_cast<particles::ParticleSystemRenderer*>(list[i + 1].obj);
+            const particles::ParticleBatchKey k1 = particles::particle_batch_key(pr1);
+            if (k1.ok && k1.mat == k0.mat && k1.override_tex == k0.override_tex &&
+                k1.mask_interaction == k0.mask_interaction && mask_matches(pr1)) {
+                run_particles.clear();
+                run_particles.push_back(pr0);
+                run_particles.push_back(pr1);
+                size_t end = i + 2;
+                while (end < list.size() && list[end].kind == Drawable::ParticleR) {
+                    auto* pr = static_cast<particles::ParticleSystemRenderer*>(list[end].obj);
+                    const particles::ParticleBatchKey kn = particles::particle_batch_key(pr);
+                    if (!kn.ok || kn.mat != k0.mat || kn.override_tex != k0.override_tex ||
+                        kn.mask_interaction != k0.mask_interaction || !mask_matches(pr))
+                        break;
+                    run_particles.push_back(pr);
+                    ++end;
+                }
+                StencilOverride m0;
+                if (!materialize_mask_stencil(plan0, m0)) {
                     run_particles.clear();
                     i = end - 1;
                     return;
                 }
-            } else {
+                if (m0.stencil.enabled) set_stencil_override(&m0);
+                particles::draw_renderer_batch(run_particles.data(), run_particles.size(), &k0);
+                if (m0.stencil.enabled) set_stencil_override(nullptr);
+                run_particles.clear();
+                i = end - 1;
                 return;
             }
         }
     }
-    with_mask_test(pr0, [&] { particles::draw_renderer(pr0); });
+    StencilOverride m0;
+    if (!materialize_mask_stencil(plan0, m0)) return;
+    if (m0.stencil.enabled) set_stencil_override(&m0);
+    particles::draw_renderer(pr0);
+    if (m0.stencil.enabled) set_stencil_override(nullptr);
 }
 
 void SceneDraw::draw_tilemap_item(size_t& i) {
@@ -3698,8 +4195,16 @@ void SceneDraw::draw_tilemap_item(size_t& i) {
 
 void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
                              const Vector3& fwd, bool use_fast, bool use_shared) {
-    // The masks this camera sees, into the stencil, before anything they mask; only when it draws a renderer
-    // that interacts with masks. Meanwhile SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
+    struct ScopedMaskState {
+        ~ScopedMaskState() {
+            g_masks.clear();
+            set_reserved_stencil_bits(0);
+        }
+    } scoped_mask_state;
+
+    // The masks this camera sees, into the stencil (or indexed for dynamic 4-bit LRU materialization when > 4
+    // distinct sorting ranges are visible); only when it draws a renderer that interacts with masks. Meanwhile
+    // SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
     bool masked = false;
     bool has_masks = false;
     if (use_fast) {
@@ -3721,8 +4226,8 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     if (masked) {
         static profile::Counter* const c_masks = profile::counter("render: sprite_masks");
         profile::Scope sc_masks(c_masks);
-        draw_sprite_masks(cam, tcache);
-        if (!g_mask_ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
+        prepare_sprite_masks(cam, tcache, list);
+        if (!g_masks.ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
     }
     static profile::Counter* const c_kind[8] = {
         profile::counter("render: scene_sprites"),  profile::counter("render: scene_meshes"),
@@ -3781,42 +4286,67 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
         if (kind == Drawable::MeshR) flush_legacy_prepass();
 #endif
     }
-    g_mask_ranges.clear();
-    set_reserved_stencil_bits(0);
 }
 
 // --- SpriteMask rules -----------------------------------------------------------------------
 
-uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
-                              int32_t owner) {
-    SpriteMaskRange* r = nullptr;
-    for (SpriteMaskRange& m : ranges)
-        if (m.back == back && m.front == front && m.group == group) r = &m;
-    if (!r) {
-        static const uint8_t kBits[4] = {0x80, 0x40, 0x20, 0x10};
-        if (ranges.size() >= 4) return 0;
-        ranges.emplace_back();
-        r = &ranges.back();
-        r->back = back;
-        r->front = front;
-        r->group = group;
-        r->bit = kBits[ranges.size() - 1];
+uint32_t sprite_mask_range_add(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
+                               int32_t owner) {
+    for (uint32_t i = 0; i < uint32_t(ranges.size()); ++i) {
+        SpriteMaskRange& m = ranges[i];
+        if (m.back == back && m.front == front && m.group == group) {
+            if (owner && std::find(m.owners.begin(), m.owners.end(), owner) == m.owners.end())
+                m.owners.push_back(owner);
+            return i;
+        }
     }
-    if (owner && std::find(r->owners.begin(), r->owners.end(), owner) == r->owners.end()) r->owners.push_back(owner);
-    return r->bit;
+    static constexpr uint8_t kBits[4] = {0x80, 0x40, 0x20, 0x10};
+    const uint32_t idx = uint32_t(ranges.size());
+    ranges.emplace_back();
+    SpriteMaskRange& r = ranges.back();
+    r.back = back;
+    r.front = front;
+    r.group = group;
+    r.bit = (idx < 4) ? kBits[idx] : 0;
+    if (owner) r.owners.push_back(owner);
+    return idx;
 }
 
-bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
-                         gfx::StencilState* out, int32_t game_object) {
+uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
+                              int32_t owner) {
+    for (SpriteMaskRange& m : ranges) {
+        if (m.back == back && m.front == front && m.group == group) {
+            if (owner && std::find(m.owners.begin(), m.owners.end(), owner) == m.owners.end())
+                m.owners.push_back(owner);
+            return m.bit;
+        }
+    }
+    if (ranges.size() >= 4) return 0;
+    const uint32_t idx = sprite_mask_range_add(ranges, back, front, group, owner);
+    return ranges[idx].bit;
+}
+
+namespace {
+inline bool sprite_mask_range_holds(const SpriteMaskRange& m, int64_t key, int32_t group, int32_t game_object) {
+    if (m.group != group || key > m.front) return false;
+    if (m.back < key) return true;
+    return key == m.back && game_object &&
+           std::find(m.owners.begin(), m.owners.end(), game_object) != m.owners.end();
+}
+}  // namespace
+
+void sprite_mask_active_ranges(int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
+                               std::vector<uint32_t>& out, int32_t game_object) {
+    out.clear();
+    for (uint32_t i = 0; i < uint32_t(ranges.size()); ++i) {
+        if (sprite_mask_range_holds(ranges[i], key, group, game_object)) out.push_back(i);
+    }
+}
+
+bool sprite_mask_stencil_for_bits(int32_t interaction, uint8_t bits, gfx::StencilState* out) {
     *out = gfx::StencilState{};
     if (interaction != 1 && interaction != 2) return true;
-    uint8_t bits = 0;
-    for (const SpriteMaskRange& m : ranges) {
-        if (m.group != group || key > m.front) continue;
-        const bool at_own_back = key == m.back && game_object &&
-                                 std::find(m.owners.begin(), m.owners.end(), game_object) != m.owners.end();
-        if (m.back < key || at_own_back) bits |= m.bit;
-    }
+    bits = uint8_t(bits & kSpriteMaskBits);
     if (!bits) return interaction == 2;
     out->enabled = true;
     out->ref = 0;
@@ -3826,6 +4356,17 @@ bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const 
     out->front = {comp, 0, 0, 0};
     out->back = out->front;
     return true;
+}
+
+bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
+                         gfx::StencilState* out, int32_t game_object) {
+    *out = gfx::StencilState{};
+    if (interaction != 1 && interaction != 2) return true;
+    uint8_t bits = 0;
+    for (const SpriteMaskRange& m : ranges) {
+        if (sprite_mask_range_holds(m, key, group, game_object)) bits |= m.bit;
+    }
+    return sprite_mask_stencil_for_bits(interaction, bits, out);
 }
 
 // --- reference cleanup ----------------------------------------------------------------------

@@ -393,30 +393,180 @@ public:
 
 // SpriteMask stencil rules (render_camera_scene_components): the stencil's top four bits are SpriteMask's
 // (kSpriteMaskBits; uGUI's Mask keeps the low four). Masks with the same sorting range in the same SortingGroup
-// share a bit; a range past the fourth gets none (its masks aren't drawn), so no renderer ever tests a mask
-// outside its range. A renderer with a mask interaction tests the bits of the ranges of its own SortingGroup (0:
-// none) that hold its sorting key (back < key <= front, Unity's documented range). A heuristic matching observed
-// behaviour, not documented: the back bound also holds a renderer that shares its GameObject with one of the range's
-// masks (a shipped game's drop shadow, VisibleOutsideMask beside a mask of the same sprite at its back bound, never
-// shows). The likely real rule is draw order: a mask's stencil draws are entries in the sorted queue, so a renderer
-// that ties with them on every sort key and sorts after them is inside. A shared range bit means every mask with the
-// same range counts for such a renderer.
+// share a range entry. Cameras with at most 4 distinct visible ranges take the static fast path: each range gets
+// one fixed bit (0x80, 0x40, 0x20, 0x10) drawn once before the scene list. Cameras with more than 4 distinct
+// visible ranges use a dynamic 4-bit LRU slot cache (SpriteMaskBitCache) during scene drawing, clearing and
+// redrawing evicted bits on demand (or unioning 5+ overlapping ranges for one renderer into a single bit).
+// A renderer with a mask interaction tests the ranges of its own SortingGroup (0: none) that hold its sorting key
+// (back < key <= front, Unity's documented range). A heuristic matching observed behaviour, not documented: the
+// back bound also holds a renderer that shares its GameObject with one of the range's masks (a shipped game's drop
+// shadow, VisibleOutsideMask beside a mask of the same sprite at its back bound, never shows). The likely real rule
+// is draw order: a mask's stencil draws are entries in the sorted queue, so a renderer that ties with them on every
+// sort key and sorts after them is inside.
 constexpr uint8_t kSpriteMaskBits = 0xf0;
 struct SpriteMaskRange {
     int64_t back = INT64_MIN, front = INT64_MAX;  // sorting keys: (layer order << 32) + order; no custom range: all
     int32_t group = 0;                            // the nearest SortingGroup's instance id, 0 for none
-    uint8_t bit = 0;
-    std::vector<int32_t> owners;  // the GameObjects (instance ids) of the range's masks
+    uint8_t bit = 0;                              // static bit on the <= 4 fast path (0x80..0x10), 0 past the 4th
+    std::vector<int32_t> owners;                  // the GameObjects (instance ids) of the range's masks
 };
-// The bit of the range (back, front] in `group`, adding it to `ranges` if it is new, and `owner` (the mask's
-// GameObject, 0: none) to its owners; 0 when the four bits are taken.
+// Registers (or finds) the range (back, front] in `group` in `ranges` (unlimited count), adds `owner` (the mask's
+// GameObject, 0: none) to its owners, and returns its 0-based index in `ranges`. The first four ranges receive static
+// bits 0x80, 0x40, 0x20, 0x10 for the <= 4 fast path; ranges past the fourth have bit == 0 and are materialized on
+// demand by SpriteMaskBitCache.
+uint32_t sprite_mask_range_add(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
+                               int32_t owner = 0);
+// Static-path helper: registers (back, front] in `group` (up to 4 ranges) and returns its static bit, or 0 once all
+// four static bits are taken.
 uint8_t sprite_mask_range_bit(std::vector<SpriteMaskRange>& ranges, int64_t back, int64_t front, int32_t group,
                               int32_t owner = 0);
-// The stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key` in `group`, for a renderer
-// on `game_object` (instance id, 0: none): false when the renderer can't show (inside, and no range holds it); `out`
-// left disabled when it shows without a test.
+// Collects into `out` (in sorted ascending order) the indices into `ranges` that hold `key` in `group` (back < key
+// <= front, or key == back when `game_object` is one of the range's owners). Pure read-only.
+void sprite_mask_active_ranges(int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
+                               std::vector<uint32_t>& out, int32_t game_object = 0);
+// Builds the stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) against the resolved stencil
+// bitmask `bits` (subset of kSpriteMaskBits): returns false when the renderer can't show (inside, and `bits == 0`),
+// otherwise true with `out` left disabled when it shows untested.
+bool sprite_mask_stencil_for_bits(int32_t interaction, uint8_t bits, gfx::StencilState* out);
+// The static-path stencil test for `interaction` (1 VisibleInsideMask, 2 VisibleOutsideMask) at `key` in `group`, for
+// a renderer on `game_object` (instance id, 0: none): false when the renderer can't show (inside, and no range holds
+// it); `out` left disabled when it shows without a test.
 bool sprite_mask_stencil(int32_t interaction, int64_t key, int32_t group, const std::vector<SpriteMaskRange>& ranges,
                          gfx::StencilState* out, int32_t game_object = 0);
+
+// Dynamic 4-bit LRU stencil slot cache for cameras with > 4 distinct SpriteMask sorting ranges.
+// Manages only the four bits in kSpriteMaskBits (0x80, 0x40, 0x20, 0x10), preserving the low four bits for uGUI Mask.
+struct SpriteMaskBitCache {
+    struct Slot {
+        uint8_t bit = 0;
+        std::vector<uint32_t> ranges;  // sorted range indices currently OR'd into `bit`; empty => known 0 everywhere
+        uint64_t last_use = 0;
+        bool poisoned = false;  // set when clearing this bit failed; never reused until reset()
+    };
+
+    Slot slots[4] = {{0x80, {}, 0, false}, {0x40, {}, 0, false}, {0x20, {}, 0, false}, {0x10, {}, 0, false}};
+    uint64_t clock = 0;
+
+    void reset() {
+        static constexpr uint8_t kBits[4] = {0x80, 0x40, 0x20, 0x10};
+        for (int i = 0; i < 4; ++i) {
+            slots[i].bit = kBits[i];
+            slots[i].ranges.clear();
+            slots[i].last_use = 0;
+            slots[i].poisoned = false;
+        }
+        clock = 0;
+    }
+
+    void poison_bit(uint8_t bit) {
+        for (int s = 0; s < 4; ++s) {
+            if (slots[s].bit == bit) {
+                slots[s].poisoned = true;
+                slots[s].ranges.clear();
+            }
+        }
+    }
+
+    // Materializes all sorted, unique range indices in `active` into a subset of the four SpriteMask stencil bits and
+    // returns their bitwise OR (0 if `active` is empty or all slots are poisoned and clearing failed).
+    // - `clear_slot_fn(uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool` zeroes ONLY `bit` before reusing
+    //   a non-empty slot and returns true ONLY when `bit` is guaranteed cleared. Returning false poisons that slot so
+    //   stale stencil contents are never reused during this camera pass.
+    // - `draw_range_fn(uint32_t range_idx, uint8_t bit)` ORs every visible mask of `range_idx` into `bit`.
+    template <class ClearFn, class DrawFn>
+    uint8_t materialize(const std::vector<uint32_t>& active, ClearFn&& clear_slot_fn, DrawFn&& draw_range_fn) {
+        if (active.empty()) return 0;
+
+        // 1. Exact slot hit (single range or previously built union of the exact same active set).
+        for (int s = 0; s < 4; ++s) {
+            if (!slots[s].poisoned && slots[s].ranges == active) {
+                slots[s].last_use = ++clock;
+                return slots[s].bit;
+            }
+        }
+
+        auto pick_victim = [&](const bool pinned[4]) -> int {
+            int victim = -1;
+            for (int s = 0; s < 4; ++s) {
+                if (pinned[s] || slots[s].poisoned) continue;
+                if (slots[s].ranges.empty()) return s;
+                if (victim < 0 || slots[s].last_use < slots[victim].last_use) victim = s;
+            }
+            return victim;
+        };
+
+        auto acquire_clean_slot = [&](const bool pinned[4]) -> int {
+            for (;;) {
+                const int v = pick_victim(pinned);
+                if (v < 0) return -1;
+                if (slots[v].ranges.empty()) return v;
+                if (clear_slot_fn(slots[v].bit, slots[v].ranges)) {
+                    slots[v].ranges.clear();
+                    return v;
+                }
+                // Clear failed: poison this bit permanently for the rest of this camera pass so stale pixels
+                // cannot contaminate any other range, and retry with another non-poisoned slot.
+                slots[v].poisoned = true;
+                slots[v].ranges.clear();
+            }
+        };
+
+        size_t clean_slots = 0;
+        for (int s = 0; s < 4; ++s)
+            if (!slots[s].poisoned) ++clean_slots;
+        if (clean_slots == 0) return 0;
+
+        // 2. 1..4 active ranges (when enough non-poisoned slots exist): pin existing single-range slots, populate
+        //    missing ones into empty/LRU unpinned clean slots. If clearing fails mid-way leaving too few clean slots,
+        //    fall through to step 3 to union `active` into a remaining clean slot (or fail closed if none remain).
+        if (active.size() <= clean_slots) {
+            bool pinned[4] = {false, false, false, false};
+            int slot_for[4] = {-1, -1, -1, -1};
+            const size_t n = active.size();
+            for (size_t k = 0; k < n; ++k) {
+                for (int s = 0; s < 4; ++s) {
+                    if (!slots[s].poisoned && slots[s].ranges.size() == 1 && slots[s].ranges[0] == active[k]) {
+                        pinned[s] = true;
+                        slot_for[k] = s;
+                        break;
+                    }
+                }
+            }
+            bool all_allocated = true;
+            for (size_t k = 0; k < n; ++k) {
+                if (slot_for[k] >= 0) continue;
+                const int v = acquire_clean_slot(pinned);
+                if (v < 0) {
+                    all_allocated = false;
+                    break;
+                }
+                draw_range_fn(active[k], slots[v].bit);
+                slots[v].ranges.push_back(active[k]);
+                pinned[v] = true;
+                slot_for[k] = v;
+            }
+            if (all_allocated) {
+                uint8_t bits = 0;
+                const uint64_t use = ++clock;
+                for (size_t k = 0; k < n; ++k) {
+                    const int s = slot_for[k];
+                    slots[s].last_use = use;
+                    bits |= slots[s].bit;
+                }
+                return bits;
+            }
+        }
+
+        // 3. 5+ simultaneously overlapping ranges (or > clean_slots after poisoning): union all into one clean slot.
+        const bool none_pinned[4] = {false, false, false, false};
+        const int v = acquire_clean_slot(none_pinned);
+        if (v < 0) return 0;  // fail closed: all 4 slots poisoned
+        for (uint32_t idx : active) draw_range_fn(idx, slots[v].bit);
+        slots[v].ranges = active;
+        slots[v].last_use = ++clock;
+        return slots[v].bit;
+    }
+};
 
 // Copies the fields every Renderer has (AddComponent and Instantiate copies).
 void copy_renderer_fields(const Renderer* src, Renderer* dst);

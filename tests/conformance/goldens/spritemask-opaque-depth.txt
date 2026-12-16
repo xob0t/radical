@@ -1,0 +1,3 @@
+BEGIN spritemask-ranges opaque-depth
+opaque_depth left=0000FF right=0000FF
+END
