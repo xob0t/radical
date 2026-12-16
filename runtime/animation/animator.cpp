@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -2198,9 +2199,12 @@ bool state_info(Animator* a, int32_t layer, bool next, StateInfo* out) {
     out->path_hash = int32_t(st->path_hash);
     out->full_path_hash = int32_t(st->full_path_hash);
     out->normalized_time = p.time;
-    out->length = len;
     out->speed = st->speed;
     out->speed_multiplier = state_speed_multiplier(*rt, *st);
+    // The machine advances using the unscaled motion length. The public state
+    // reports seconds per cycle at the current state speed, even in reverse.
+    const float rate = std::fabs(out->speed * out->speed_multiplier);
+    out->length = rate == 0 ? std::numeric_limits<float>::infinity() : len / rate;
     out->tag_hash = int32_t(st->tag_hash);
     out->loop = (loop || st->loop) ? 1 : 0;
     return true;

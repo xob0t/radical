@@ -1,0 +1,8 @@
+BEGIN blend-duration default
+blend mix=f:00000000 rate=f:3F800000 length=f:3F000000 phase=f:3E800000
+blend mix=f:3F000000 rate=f:3F800000 length=f:3F000000 phase=f:3E800000
+blend mix=f:3F800000 rate=f:3F800000 length=f:3F000000 phase=f:3E800000
+blend mix=f:3F800000 rate=f:3F000000 length=f:3F800000 phase=f:3E000000
+blend mix=f:3F800000 rate=f:00000000 length=f:7F800000 phase=f:00000000
+blend mix=f:3F800000 rate=f:BF800000 length=f:3F000000 phase=f:BE800000
+END

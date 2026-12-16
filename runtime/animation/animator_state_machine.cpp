@@ -193,7 +193,9 @@ void collect_leaves(const AnimatorRuntime& rt, const BlendTree& tree, uint32_t n
     if (node >= tree.nodes.size() || depth > 16 || weight <= 0.0f) return;
     const BlendNode& n = tree.nodes[node];
     if (n.children.empty()) {
-        out.push_back({n.clip_index, weight, n.cycle_offset});
+        // m_Duration stores the reciprocal child playback rate. A missing value
+        // leaves the original clip duration intact.
+        out.push_back({n.clip_index, weight, n.cycle_offset, n.duration != 0 ? std::fabs(n.duration) : 1.0f});
         return;
     }
     const size_t k = n.children.size();
@@ -328,7 +330,7 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
         AnimationClip* c =
             a->controller ? resolve_clip_fast(a->controller, rt_mut, l.clip_index, asset_epoch) : nullptr;
         if (!c) continue;
-        len += l.weight * c->length;
+        len += l.weight * (c->length * l.duration_scale);
         wsum += l.weight;
         any_loop = any_loop || c->loop_time;
     }
