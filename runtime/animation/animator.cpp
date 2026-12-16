@@ -309,7 +309,7 @@ static const CompiledControllerBindings* parameter_plan(Animator* a, AnimatorRun
 // ---- evaluation ----
 
 void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, std::vector<Leaf>& leaves,
-            uint64_t asset_epoch = 0) {
+            float& layer_weight, uint64_t asset_epoch) {
     out.list.clear();
     out.state_weight[0] = 1, out.state_weight[1] = 0;
     out.state_wd[0] = out.state_wd[1] = true;
@@ -323,7 +323,21 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
         const State* st = state_at(*sm, p.state);
         if (!st) return;
         const BlendTree* tree = st->tree(motion_set);
-        if (!tree || tree->nodes.empty()) return;
+        if (!tree || tree->nodes.empty()) {
+            // An empty upper state with Write Defaults fades the whole layer
+            // against the pose below. With Write Defaults off, Unity instead
+            // mixes in the bind pose, as for a clip missing this binding.
+            // Dropped states (which == 2) contribute events only.
+            if (layer > 0 && which < 2 && m->in_transition) {
+                if (st->write_defaults) {
+                    layer_weight *= out.state_weight[1 - which];
+                    out.state_wd[which] = false;
+                } else {
+                    out.state_wd[which] = true;
+                }
+            }
+            return;
+        }
         float offset = st->cycle_offset;
         if (st->cycle_offset_param != 0xffffffffu && st->cycle_offset_param != 0)
             offset = param_float_at(rt, resolve_param_index(*rt.data, st->cycle_offset_param, st->cycle_offset_param_index));
@@ -1000,10 +1014,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     }
 
     for (size_t l = 0; !used_single_fast_path && l < nlayers; l++) {
-        const float lw = rt->layer_weights[l];
+        float lw = rt->layer_weights[l];
         const bool composes = l == 0 || lw > 0.0f;  // a layer at weight 0 changes nothing
         if (!composes) continue;
-        gather(a, *rt, int32_t(l), motions, scope.scratch->leaves, asset_epoch);
+        gather(a, *rt, int32_t(l), motions, scope.scratch->leaves, lw, asset_epoch);
         if (l == 0) base_wd = motions.wd_weight;
         // Fast path: layer-0-only composing, single full-weight clip (e.g. root motion).
         if (l == 0 && single_unmasked && motions.list.size() == 1) {
