@@ -414,19 +414,54 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
     // Require a valid texture with positive dimensions; a missing texture substitutes opaque white, which
     // would turn a perforated tight mesh into a solid white rectangle.
     if (!texture || texture->is_destroyed() || texture->width <= 0 || texture->height <= 0) return reject();
-    // Validate sorted UV extrema against the sprite's owned texture sub-rectangle (rect for unpacked sprites,
-    // texture_rect for rect-packed atlas sprites) so the bounding quad never samples outside the sprite's
-    // sub-rect. Unpacked tight meshes with extrude > 0 can legally extend slightly outside trimmed
-    // texture_rect while remaining strictly inside rect.
+    // Validate sorted UV extrema against the sprite's owned texture sub-rectangle.
+    // For unpacked sprites, Unity's SpriteMeshType.Tight with extrude > 0 can extend outside
+    // trimmed texture_rect (into rect), while float-sliced sprites touching a texture boundary
+    // (within < 1 texel of 0 or tex_dim, where no adjacent sheet cell can exist) can snap
+    // texture_rect to tex_dim or up to 2 texels past it on Clamp-wrapped axes. Never expand
+    // internal edges beyond rect, so contiguous sprite-sheet cells cannot bleed into the quad.
     double lim_u0 = 0.0, lim_u1 = 1.0, lim_v0 = 0.0, lim_v1 = 1.0;
-    const Rect& r = (!is_packed() && rect.width > 0.0f && rect.height > 0.0f)
-                        ? rect
-                        : ((texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect);
-    if (r.width > 0.0f && r.height > 0.0f) {
-        lim_u0 = std::clamp(double(r.x) / double(texture->width), 0.0, 1.0);
-        lim_u1 = std::clamp(double(r.x + r.width) / double(texture->width), 0.0, 1.0);
-        lim_v0 = std::clamp(double(r.y) / double(texture->height), 0.0, 1.0);
-        lim_v1 = std::clamp(double(r.y + r.height) / double(texture->height), 0.0, 1.0);
+    const double tw = double(texture->width);
+    const double th = double(texture->height);
+    if (!is_packed()) {
+        const bool has_r = rect.width > 0.0f && rect.height > 0.0f;
+        const bool has_tr = texture_rect.width > 0.0f && texture_rect.height > 0.0f;
+        if (has_r || has_tr) {
+            constexpr double kExtrudePadPx = 2.0;
+            double x0 = has_r ? double(rect.x) : double(texture_rect.x);
+            double y0 = has_r ? double(rect.y) : double(texture_rect.y);
+            double x1 = has_r ? double(rect.x) + double(rect.width)
+                              : double(texture_rect.x) + double(texture_rect.width);
+            double y1 = has_r ? double(rect.y) + double(rect.height)
+                              : double(texture_rect.y) + double(texture_rect.height);
+            const double pad_u = (texture->wrap_u == 1) ? kExtrudePadPx : 0.0;
+            const double pad_v = (texture->wrap_v == 1) ? kExtrudePadPx : 0.0;
+            if (has_r && has_tr) {
+                const double tr_x0 = double(texture_rect.x);
+                const double tr_y0 = double(texture_rect.y);
+                const double tr_x1 = tr_x0 + double(texture_rect.width);
+                const double tr_y1 = tr_y0 + double(texture_rect.height);
+                // Only permit boundary rounding/extrusion on edges already touching the texture border
+                // (< 1 texel remaining), where no neighbouring sprite cell can exist.
+                if (x0 < 1.0) x0 = std::max(-pad_u, std::min(x0, tr_x0));
+                if (y0 < 1.0) y0 = std::max(-pad_v, std::min(y0, tr_y0));
+                if (x1 > tw - 1.0) x1 = std::min(tw + pad_u, std::max(x1, tr_x1));
+                if (y1 > th - 1.0) y1 = std::min(th + pad_v, std::max(y1, tr_y1));
+            }
+            lim_u0 = std::clamp(x0, -pad_u, tw + pad_u) / tw;
+            lim_u1 = std::clamp(x1, -pad_u, tw + pad_u) / tw;
+            lim_v0 = std::clamp(y0, -pad_v, th + pad_v) / th;
+            lim_v1 = std::clamp(y1, -pad_v, th + pad_v) / th;
+            if (!(lim_u1 > lim_u0) || !(lim_v1 > lim_v0)) return reject();
+        }
+    } else {
+        const Rect& r = (texture_rect.width > 0.0f && texture_rect.height > 0.0f) ? texture_rect : rect;
+        if (r.width > 0.0f && r.height > 0.0f) {
+            lim_u0 = std::clamp(double(r.x) / tw, 0.0, 1.0);
+            lim_u1 = std::clamp(double(r.x + r.width) / tw, 0.0, 1.0);
+            lim_v0 = std::clamp(double(r.y) / th, 0.0, 1.0);
+            lim_v1 = std::clamp(double(r.y + r.height) / th, 0.0, 1.0);
+        }
     }
     const double u_min = std::min(u_lo_d, u_hi_d);
     const double u_max = std::max(u_lo_d, u_hi_d);

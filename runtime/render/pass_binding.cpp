@@ -3179,12 +3179,193 @@ struct SpriteSpotDraw {
     }
 };
 
+// Reuse lattice-aligned CPU light grids across sprites sharing camera, viewport, sprite Z and
+// exact additive light blocks. Stores plain CPU bytes only (never device textures).
+struct LightGridCacheEntry {
+    bool valid = false;
+    uint64_t stamp = 0;
+    Matrix4 cam_vp{};
+    gfx::Viewport vp{};
+    float z = 0.0f;
+    int step = 0;
+    unsigned add_count = 0;
+    AddKind kinds[32]{};
+    struct LightSig {
+        float pos[4];
+        float color[4];
+        float m[16];
+    } lights[32]{};
+    SpriteLightGrid grid;
+
+    bool key_matches(const Matrix4& cvp, const gfx::Viewport& v, float pz, int st, const ObjectLights& ol) const {
+        if (!valid || step != st || add_count != ol.add_count || std::memcmp(&z, &pz, sizeof(float)) != 0 ||
+            vp.x != v.x || vp.y != v.y || vp.width != v.width || vp.height != v.height ||
+            std::memcmp(cam_vp.m, cvp.m, sizeof(cam_vp.m)) != 0)
+            return false;
+        for (unsigned i = 0; i < add_count; ++i) {
+            if (kinds[i] != ol.add_kind[i]) return false;
+            const auto& l = *ol.add[i];
+            if (std::memcmp(lights[i].pos, l.light_pos, sizeof(l.light_pos)) != 0 ||
+                std::memcmp(lights[i].color, l.light_color, sizeof(l.light_color)) != 0 ||
+                std::memcmp(lights[i].m, l.world_to_light, sizeof(l.world_to_light)) != 0)
+                return false;
+        }
+        return true;
+    }
+
+    bool covers(const gfx::Viewport& vis) const {
+        const int rx = vis.x / step * step;
+        const int ry = vis.y / step * step;
+        const int rw = (vis.width + vis.x - rx + step - 1) / step + 1;
+        const int rh = (vis.height + vis.y - ry + step - 1) / step + 1;
+        return rx >= grid.x && ry >= grid.y &&
+               rx + (rw - 1) * step <= grid.x + (grid.w - 1) * step &&
+               ry + (rh - 1) * step <= grid.y + (grid.h - 1) * step;
+    }
+};
+
+const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane, const Matrix4& cam_vp,
+                                                   const gfx::Viewport& vp, const ObjectLights& ol, int step) {
+    constexpr size_t kSlots = 8;
+    static LightGridCacheEntry cache[kSlots];
+    static uint64_t clock = 0;
+    const float pz = plane.lo.z;
+    size_t same_key_slot = kSlots;
+    size_t victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < kSlots; ++i) {
+        if (cache[i].key_matches(cam_vp, vp, pz, step, ol)) {
+            if (cache[i].covers(plane.visible)) {
+                cache[i].stamp = ++clock;
+                return &cache[i].grid;
+            }
+            same_key_slot = i;
+        }
+        if (!cache[i].valid) {
+            victim = i;
+            oldest = 0;
+        } else if (cache[i].stamp < oldest) {
+            oldest = cache[i].stamp;
+            victim = i;
+        }
+    }
+    const size_t slot = same_key_slot < kSlots ? same_key_slot : victim;
+    auto& e = cache[slot];
+    if (!e.grid.compute(plane, cam_vp, vp, ol, step)) return nullptr;
+    e.valid = true;
+    e.stamp = ++clock;
+    e.cam_vp = cam_vp;
+    e.vp = vp;
+    e.z = pz;
+    e.step = step;
+    e.add_count = ol.add_count;
+    for (unsigned i = 0; i < ol.add_count; ++i) {
+        e.kinds[i] = ol.add_kind[i];
+        const auto& l = *ol.add[i];
+        std::memcpy(e.lights[i].pos, l.light_pos, sizeof(l.light_pos));
+        std::memcpy(e.lights[i].color, l.light_color, sizeof(l.light_color));
+        std::memcpy(e.lights[i].m, l.world_to_light, sizeof(l.world_to_light));
+    }
+    return &e.grid;
+}
+
+// Fused single-pass blending is equivalent to ForwardBase (One/OneMinusSrcAlpha) + ForwardAdd (One/One)
+// only when the mesh covers each pixel at most once. Verify the sprite draws as a single non-overlapping
+// 2-triangle quad (two triangles sharing one diagonal edge with opposite vertices strictly on opposite
+// sides of that edge in XY). When PIXELSNAP_ON is active, also validate the projected screen-space
+// vertices after pixel rounding so snapping cannot fold a concave/skewed quad across its diagonal.
+bool sprite_mesh_is_non_overlapping_quad(const Sprite& sp, const SpriteRenderer& sr, const Matrix4& world,
+                                         const Matrix4& cam_vp, int target_w, int target_h, bool pixel_snap) {
+    const Sprite::MeshView dm = sp.draw_mesh();
+    if (dm.vertex_count != 4 || dm.index_count != 6 || !dm.positions || !dm.indices) return false;
+    const uint16_t t0[3] = {dm.indices[0], dm.indices[1], dm.indices[2]};
+    const uint16_t t1[3] = {dm.indices[3], dm.indices[4], dm.indices[5]};
+    for (int i = 0; i < 3; ++i) {
+        if (t0[i] >= 4 || t1[i] >= 4) return false;
+        if (t0[i] == t0[(i + 1) % 3] || t1[i] == t1[(i + 1) % 3]) return false;
+    }
+    uint16_t shared[2]{};
+    int n_shared = 0;
+    uint16_t opp0 = 4, opp1 = 4;
+    for (int i = 0; i < 3; ++i) {
+        bool in_t1 = (t0[i] == t1[0] || t0[i] == t1[1] || t0[i] == t1[2]);
+        if (in_t1) {
+            if (n_shared < 2) shared[n_shared] = t0[i];
+            ++n_shared;
+        } else {
+            opp0 = t0[i];
+        }
+    }
+    if (n_shared != 2 || opp0 >= 4) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (t1[i] != shared[0] && t1[i] != shared[1]) opp1 = t1[i];
+    }
+    if (opp1 >= 4 || opp1 == opp0) return false;
+    const Vector3& a = dm.positions[shared[0]];
+    const Vector3& b = dm.positions[shared[1]];
+    const Vector3& c = dm.positions[opp0];
+    const Vector3& d = dm.positions[opp1];
+    const double dx = double(b.x) - double(a.x);
+    const double dy = double(b.y) - double(a.y);
+    const double s0 = dx * (double(c.y) - double(a.y)) - dy * (double(c.x) - double(a.x));
+    const double s1 = dx * (double(d.y) - double(a.y)) - dy * (double(d.x) - double(a.x));
+    if (!std::isfinite(s0) || !std::isfinite(s1) || !((s0 > 0.0 && s1 < 0.0) || (s0 < 0.0 && s1 > 0.0)))
+        return false;
+    if (!pixel_snap) return true;
+    // Project through MVP and apply builtin_cg.cpp's PIXELSNAP_ON rounding: round(ndc.xy * half_size).
+    const Matrix4 mvp = cam_vp * world;
+    const double hx = double(target_w) * 0.5;
+    const double hy = double(target_h) * 0.5;
+    double px[4]{}, py[4]{};
+    const float fx = sr.flip_x ? -1.0f : 1.0f;
+    const float fy = sr.flip_y ? -1.0f : 1.0f;
+    for (int i = 0; i < 4; ++i) {
+        const double lx = double(dm.positions[i].x) * fx;
+        const double ly = double(dm.positions[i].y) * fy;
+        const double lz = double(dm.positions[i].z);
+        const double cx = mvp.m[0] * lx + mvp.m[4] * ly + mvp.m[8] * lz + mvp.m[12];
+        const double cy = mvp.m[1] * lx + mvp.m[5] * ly + mvp.m[9] * lz + mvp.m[13];
+        const double cw = mvp.m[3] * lx + mvp.m[7] * ly + mvp.m[11] * lz + mvp.m[15];
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw) || !(cw > 1e-6)) return false;
+        px[i] = (cx / cw) * hx;
+        py[i] = (cy / cw) * hy;
+    }
+    const double qa_x = std::round(px[shared[0]]), qa_y = std::round(py[shared[0]]);
+    const double qb_x = std::round(px[shared[1]]), qb_y = std::round(py[shared[1]]);
+    const double qc_x = std::round(px[opp0]), qc_y = std::round(py[opp0]);
+    const double qd_x = std::round(px[opp1]), qd_y = std::round(py[opp1]);
+    // Axis-aligned ortho rectangles (no XY shear/perspective in MVP and exact bit-identical local X/Y
+    // on shared edges) evaluate identical float32 screen X/Y on each edge, so rounding cannot fold
+    // them as long as snapped dimensions are nonzero.
+    const bool ortho_axis_aligned_mvp =
+        std::fabs(mvp.m[1]) == 0.0f && std::fabs(mvp.m[4]) == 0.0f &&
+        std::fabs(mvp.m[3]) == 0.0f && std::fabs(mvp.m[7]) == 0.0f;
+    const bool local_aa_rect =
+        (c.x == a.x && c.y == b.y && d.x == b.x && d.y == a.y) ||
+        (c.x == b.x && c.y == a.y && d.x == a.x && d.y == b.y);
+    const bool aa_rect = ortho_axis_aligned_mvp && local_aa_rect;
+    const double qdx = qb_x - qa_x;
+    const double qdy = qb_y - qa_y;
+    const double qs0 = qdx * (qc_y - qa_y) - qdy * (qc_x - qa_x);
+    const double qs1 = qdx * (qd_y - qa_y) - qdy * (qd_x - qa_x);
+    if (!((qs0 > 0.0 && qs1 < 0.0) || (qs0 < 0.0 && qs1 > 0.0))) return false;
+    if (aa_rect) return std::fabs(px[shared[1]] - px[shared[0]]) > 1.0 && std::fabs(py[shared[1]] - py[shared[0]]) > 1.0;
+    // General snapped quad: each rounded vertex can disagree by up to +/- 1 px per axis between CPU
+    // double and GPU float32 rounding (difference vectors by +/- 2 px), bounding cross-product error
+    // strictly by 2 * (|qdx| + |qdy| + |qcx| + |qcy|) + 8 via the triangle inequality.
+    const double m0 = 2.0 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qc_x - qa_x) + std::fabs(qc_y - qa_y)) + 8.0;
+    const double m1 = 2.0 * (std::fabs(qdx) + std::fabs(qdy) + std::fabs(qd_x - qa_x) + std::fabs(qd_y - qa_y)) + 8.0;
+    return std::fabs(qs0) > m0 && std::fabs(qs1) > m1;
+}
+
 bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderData& sd, const SubShader* sub,
                      Material::LitPasses& lp, Material::PassCache& base, const ObjectLights& ol,
-                     const CamEnv& cam, const gfx::DrawCall& c) {
+                     const CamEnv& cam, const gfx::DrawCall& c, bool fused) {
     auto* dev = device();
     const int step = dev->sprite_grid_spacing();
     if (!step) return false;
+    static const bool allow_fused = env_switch("RADICAL_GRID_FUSED", true);
+    if (fused && !allow_fused) return false;
     static const auto grid_limit =
         env_switch("RADICAL_GRID_COMPLEX", false) ? SpritePlaneLimit::ComplexGrid : SpritePlaneLimit::Grid;
     static const unsigned min_lights = env_switch("RADICAL_GRID_TWO", false) ? 2u : 3u;
@@ -3197,14 +3378,20 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     // Snapping shifts the lighting sample by at most half a pixel per axis. The existing two-pixel
     // bounds pad covers it. Draw the original geometry with its original snapped base vertex program.
     // Two lights can save just one draw. Reject detailed meshes before inspecting their vertices.
-    const auto limit = ol.add_count == 2 ? SpritePlaneLimit::QuadGrid : grid_limit;
+    const auto limit = (fused || ol.add_count == 2) ? SpritePlaneLimit::QuadGrid : grid_limit;
     SpriteSpotPlane plane{};
     if (!sr || sr->is_destroyed() ||
         !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, limit))
         return false;
+    const bool pixel_snap =
+        base.vs && std::find(base.vs->key.keywords.begin(), base.vs->key.keywords.end(), "PIXELSNAP_ON") !=
+                       base.vs->key.keywords.end();
+    if (fused && (!sr->sprite || !sprite_mesh_is_non_overlapping_quad(*sr->sprite, *sr, sprite.world, cam.vp,
+                                                                      cam.target_w, cam.target_h, pixel_snap)))
+        return false;
     // For just two lights, building a grid on smaller sprites can cost more than the saved draw.
     if (ol.add_count == 2 && !plane.covers_three_quarters(vp)) return false;
-    gfx::PipelineState state{};
+    gfx::PipelineState add_state{};
     bool seen[2]{};
     for (unsigned i = 0; i < ol.add_count; ++i) {
         const auto kind = ol.add_kind[i];
@@ -3221,10 +3408,36 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
         const auto& blend = st.blend;
         if (st.zwrite || st.stencil.enabled || st.scissor || blend.src != 1 || blend.dst != 1 || blend.op ||
             blend.src_alpha != 1 || blend.dst_alpha != 1 || blend.op_alpha || blend.write_mask != 15) return false;
-        if (i && (st.ztest != state.ztest || st.cull != state.cull || st.front_ccw != state.front_ccw ||
-                  st.depth_clip != state.depth_clip || st.offset_factor != state.offset_factor ||
-                  st.offset_units != state.offset_units)) return false;
-        state = st;
+        if (i && (st.ztest != add_state.ztest || st.cull != add_state.cull || st.front_ccw != add_state.front_ccw ||
+                  st.depth_clip != add_state.depth_clip || st.offset_factor != add_state.offset_factor ||
+                  st.offset_units != add_state.offset_units)) return false;
+        add_state = st;
+    }
+    if (fused) {
+        g_lit_block = ol.base;
+        const CamEnv* base_cam;
+        ensure_and_update_pass_draw_plan(material, sd, sub->passes[size_t(base.single_pass_index)], base,
+                                         DrawPlanKind::PlainSprite, sprite.world, false, base_cam);
+    }
+    if (!base.plan_sprite) return false;
+    gfx::PipelineState draw_state = add_state;
+    if (fused) {
+        const auto& bst = base.plan_sprite->base_state;
+        const auto& bb = bst.blend;
+        if (bst.zwrite || bst.stencil.enabled || bst.scissor || bb.src != 1 || bb.dst != 10 || bb.op ||
+            bb.src_alpha != 1 || bb.dst_alpha != 10 || bb.op_alpha || bb.write_mask != 15)
+            return false;
+        if (bst.ztest != add_state.ztest || bst.cull != add_state.cull || bst.front_ccw != add_state.front_ccw ||
+            bst.depth_clip != add_state.depth_clip || bst.offset_factor != add_state.offset_factor ||
+            bst.offset_units != add_state.offset_units)
+            return false;
+        bool has_light_color = false, has_light_pos = false;
+        for (const auto& k : base.ps->layout.constants) {
+            if (k.name == "_LightColor0") has_light_color = true;
+            if (k.name == "_WorldSpaceLightPos0") has_light_pos = true;
+        }
+        if (!has_light_color || !has_light_pos) return false;
+        draw_state = bst;
     }
     // The base draw plan will bind its own resources again after the grid bindings.
     for (const auto& t : base.ps->layout.textures)
@@ -3237,21 +3450,23 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
         if (k.slot == 7 || k.name == "_GridST") return false;
     for (const auto& s : base.plan_sprite->inline_samplers)
         if (s.stage == gfx::Stage::Fragment && s.slot == 15) return false;
-    auto* ps = dev->sprite_grid_program(base.programs.vs, base.programs.ps, base.ps->layout, state.blend);
+    auto* ps = fused
+                   ? dev->sprite_grid_base_program(base.programs.vs, base.programs.ps, base.ps->layout, draw_state.blend)
+                   : dev->sprite_grid_program(base.programs.vs, base.programs.ps, base.ps->layout, draw_state.blend);
     if (!ps) return false;
-    static SpriteLightGrid grid;
-    if (!grid.compute(plane, cam.vp, vp, ol, step)) return false;
-    auto tex = dev->sprite_grid_texture(grid.w, grid.h, grid.bytes.data());
+    const SpriteLightGrid* grid = compute_or_reuse_light_grid(plane, cam.vp, vp, ol, step);
+    if (!grid) return false;
+    auto tex = dev->sprite_grid_texture(grid->w, grid->h, grid->bytes.data());
     if (!tex || !dev->target_opaque(vp)) return false;
     // WPOS is in device pixels. Map each screen-space node to the centre of its texel.
-    const float tr[] = {1.f / (grid.w * step), 1.f / (grid.h * step),
-                        (.5f - float(grid.x) / step) / grid.w, (.5f - float(grid.y) / step) / grid.h};
+    const float tr[] = {1.f / (grid->w * step), 1.f / (grid->h * step),
+                        (.5f - float(grid->x) / step) / grid->w, (.5f - float(grid->y) / step) / grid->h};
     dev->set_texture(gfx::Stage::Fragment, 15, tex.get());
     dev->set_sampler(gfx::Stage::Fragment, 15, {gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp});
     dev->set_constants(gfx::Stage::Fragment, 7, tr, 16);
     g_lit_block = ol.base;
     g_light_scissor_active = false;
-    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, sprite.main_tex, c, &state, ps);
+    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, sprite.main_tex, c, &draw_state, ps);
     dev->set_texture(gfx::Stage::Fragment, 15, nullptr);
     return true;
 }
@@ -3277,13 +3492,18 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
     Material::PassCache* b = lit_entry(lp, material, sd, sub, ol.vertex_lights ? 1 : 0);
     if (b) {
+        if (ol.add_count && lp.add_index >= 0 && sprite &&
+            draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, current_cam_env(), c, true)) {
+            g_lit_block = nullptr;
+            return;
+        }
         g_lit_block = ol.base;
         g_light_scissor_active = false;
         exec(sub->passes[size_t(base_index)], *b, c);
     }
     if (ol.add_count && lp.add_index >= 0) {
         const CamEnv& cam = current_cam_env();
-        if (sprite && b && b->plan_sprite && draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, cam, c)) {
+        if (sprite && b && b->plan_sprite && draw_light_grid(*sprite, material, sd, sub, lp, *b, ol, cam, c, false)) {
             g_lit_block = nullptr;
             return;
         }

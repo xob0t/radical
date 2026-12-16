@@ -37,6 +37,33 @@ half4 main(float2 uv : TEXCOORD0, half4 color : COLOR0, float4 pixel : WPOS) : C
     return job;
 }
 
+const CgCompileJob& sprite_grid_base_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<sprite-grid-base> fragment";
+        j.source = R"(
+uniform sampler2D _MainTex;
+uniform sampler2D _Grid;
+uniform float4 _GridST;
+uniform float4 _LightColor0;
+uniform float4 _WorldSpaceLightPos0;
+half4 main(float2 uv : TEXCOORD0, half4 color : COLOR0, float3 world_normal : TEXCOORD1,
+           half3 indirect : TEXCOORD2, float4 pixel : WPOS) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, uv) * color;
+    half3 premul = c.rgb * c.a;
+    half ndotl = max(half(0.0), dot((half3)world_normal, (half3)_WorldSpaceLightPos0.xyz));
+    half3 base_lit = saturate(premul * ((half3)_LightColor0.rgb * ndotl + indirect));
+    half3 grid_lit = saturate(premul * ((half3)tex2D(_Grid, pixel.xy * _GridST.xy + _GridST.zw).rgb * half(4.0)));
+    return half4(base_lit + grid_lit, c.a);
+}
+)";
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
 const CgCompileJob& sprite_alpha_job() {
     // Only the alpha channel is enabled. Keep the base pass's full half4 sample and tint multiply.
     static const CgCompileJob job = [] {

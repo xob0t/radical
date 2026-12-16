@@ -816,8 +816,12 @@ int main() {
             gfx::Program* replay = nullptr;
             int replay_requests = 0;
             bool opaque = false, split_scene = false;
-            int spacing = 0, grid_requests = 0;
+            int spacing = 0, grid_requests = 0, grid_base_requests = 0, grid_uploads = 0;
+            int last_grid_w = 0, last_grid_h = 0;
+            std::vector<uint8_t> last_grid_bytes;
+            std::vector<uint8_t> last_frag_cb0;
             gfx::Program* grid_program = nullptr;
+            gfx::Program* grid_base_program = nullptr;
             bool upload = false;
             int sprite_grid_spacing() const override { return spacing; }
             gfx::Program* sprite_grid_program(gfx::Program* v, gfx::Program* base, const gfx::ProgramLayout&,
@@ -828,9 +832,23 @@ int main() {
                        "sprite grid patches against the base pair with additive blending");
                 return grid_program;
             }
+            gfx::Program* sprite_grid_base_program(gfx::Program* v, gfx::Program* base, const gfx::ProgramLayout&,
+                                                   const gfx::BlendState& blend) override {
+                ++grid_base_requests;
+                expect(draw_calls == 0 && v != nullptr && base != nullptr &&
+                           blend.src == 1 && blend.dst == 10 && blend.src_alpha == 1 && blend.dst_alpha == 10 &&
+                           blend.write_mask == 15,
+                       "fused sprite grid patches before base draw with premultiplied alpha blending");
+                return grid_base_program;
+            }
             std::unique_ptr<gfx::Texture> sprite_grid_texture(int w, int h, const uint8_t* data) override {
                 expect(w > 1 && w <= 61 && h > 1 && h <= 35 && data, "sprite grid upload dimensions");
-                return upload ? std::make_unique<gfx::Texture>() : nullptr;
+                ++grid_uploads;
+                if (!upload) return nullptr;
+                last_grid_w = w;
+                last_grid_h = h;
+                last_grid_bytes.assign(data, data + size_t(w) * size_t(h) * 4);
+                return std::make_unique<gfx::Texture>();
             }
             mutable gfx::Viewport queried{};
             bool target_opaque(const gfx::Viewport& v) const override {
@@ -892,6 +910,9 @@ int main() {
             Vector2 uv1{};
             gfx::Texture* maps[3]{};
             void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+                if (stage == gfx::Stage::Fragment && slot == 0 && data && size)
+                    last_frag_cb0.assign(static_cast<const uint8_t*>(data),
+                                         static_cast<const uint8_t*>(data) + size);
                 if (slot == 7 && size == sizeof(Vector4))
                     std::memcpy(stage == gfx::Stage::Vertex ? &atlas : &decode, data, size);
             }
@@ -1637,6 +1658,347 @@ int main() {
         expect(dev.draw_calls == 2 && dev.programs[1] == dev.grid_program && dev.vertices[1] == dev.vertices[0] &&
                    dev.states[1].front_ccw && !dev.replay_requests && !dev.states[1].scissor,
                "into_texture: opaque RT uses sprite light grid with front_ccw");
+        // Fused single-pass sprite-grid-base collapses ForwardBase + 3 additive lights into 1 draw call.
+        {
+            const auto saved_base_consts = base_ps.layout.constants;
+            const auto saved_base_cbs = base_ps.cbs;
+            const auto saved_src = passes[0].state.src.value;
+            const auto saved_dst = passes[0].state.dst.value;
+            const auto saved_src_a = passes[0].state.src_alpha.value;
+            const auto saved_dst_a = passes[0].state.dst_alpha.value;
+            const auto saved_zw = passes[0].state.zwrite.value;
+            passes[0].state.src.value = 1;
+            passes[0].state.dst.value = 10;
+            passes[0].state.src_alpha.value = 1;
+            passes[0].state.dst_alpha.value = 10;
+            passes[0].state.zwrite.value = 0;
+            // Match actual CB0 layout: _LightColor0 at 144, _WorldSpaceLightPos0 at 160.
+            {
+                CBParam lp;
+                lp.prop = property_id("_WorldSpaceLightPos0");
+                lp.name = "_WorldSpaceLightPos0";
+                lp.offset = 160;
+                lp.rows = 4;
+                lp.columns = 1;
+                base_ps.cbs[0].params.push_back(lp);
+                base_ps.param_meta_ready = false;
+            }
+            base_ps.layout.constants.push_back({"_LightColor0", 0, 144, 16});
+            base_ps.layout.constants.push_back({"_WorldSpaceLightPos0", 0, 160, 16});
+            auto fused_prog = std::make_unique<gfx::Program>();
+            dev.grid_base_program = fused_prog.get();
+
+            // Helper to compute fresh reference SpriteLightGrid for current state and world matrix.
+            auto compute_ref = [&](const Matrix4& world, const Matrix4& proj, bool into_tex,
+                                   const gfx::Viewport& vp_ref, SpriteLightGrid& ref_out) {
+                const Matrix4 view = camera_world_to_camera(cam);
+                const Matrix4 cam_vp = gpu_projection(proj, into_tex) * view;
+                SpriteSpotPlane pl{};
+                if (!sprite_spot_plane(*sr0, world, cam_vp, vp_ref, 960, 544, pl, SpritePlaneLimit::QuadGrid))
+                    return false;
+                const ObjectLights& ol_ref = object_lights(OnePassLightMode::Off);
+                return ref_out.compute(pl, cam_vp, vp_ref, ol_ref, dev.spacing);
+            };
+
+            // Add an active directional light to verify uploaded _LightColor0 and _WorldSpaceLightPos0 in CB0.
+            auto* dir_go = new GameObject();
+            auto* dir_tr = new Transform();
+            dir_go->add_component(dir_tr);
+            auto* dir_light = new Light();
+            dir_light->type = Light::Directional;
+            dir_light->color = {0.8f, 0.4f, 0.2f, 1.0f};
+            dir_light->intensity = 1.0f;
+            dir_go->add_component(dir_light);
+            note_light_changed();
+            begin_camera_lighting();
+
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            dev.last_frag_cb0.clear();
+            dev.last_grid_bytes.clear();
+            dev.decode = {};
+            run();
+            expect(dev.draw_calls == 1 && dev.grid_base_requests == 1 && !dev.grid_requests &&
+                       dev.programs[0] == fused_prog.get() && dev.states[0].front_ccw &&
+                       dev.states[0].blend.src == 1 && dev.states[0].blend.dst == 10 && !dev.states[0].scissor,
+                   "fused sprite-grid-base replaces base + 3 additive lights with 1 draw on opaque RT");
+            if (dev.last_frag_cb0.size() >= 176) {
+                const ObjectLights& ol_base = object_lights(OnePassLightMode::Off);
+                float lc[4]{}, lp[4]{};
+                std::memcpy(lc, dev.last_frag_cb0.data() + 144, 16);
+                std::memcpy(lp, dev.last_frag_cb0.data() + 160, 16);
+                expect(ol_base.base && ol_base.base->light_color[0] > 0.5f &&
+                           near(lc[0], ol_base.base->light_color[0], 1e-5f) &&
+                           near(lc[1], ol_base.base->light_color[1], 1e-5f) &&
+                           near(lc[2], ol_base.base->light_color[2], 1e-5f) &&
+                           near(lp[0], ol_base.base->light_pos[0], 1e-5f) &&
+                           near(lp[1], ol_base.base->light_pos[1], 1e-5f) &&
+                           near(lp[2], ol_base.base->light_pos[2], 1e-5f) &&
+                           near(lp[3], ol_base.base->light_pos[3], 1e-5f),
+                       "fused sprite-grid-base uploads base _LightColor0 and _WorldSpaceLightPos0 at CB0 offsets 144/160");
+            } else {
+                expect(false, "fused sprite-grid-base uploaded fragment CB0");
+            }
+            {
+                SpriteLightGrid ref;
+                const Matrix4 world0 = Matrix4::trs({-1, 0, 0}, {0, 0, 0, 1}, {8, 5, 1});
+                const Matrix4 proj0 = Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100);
+                const bool ok_ref = compute_ref(world0, proj0, true, {0, 0, 960, 544}, ref);
+                expect(ok_ref && dev.last_grid_w == ref.w && dev.last_grid_h == ref.h &&
+                           dev.last_grid_bytes == ref.bytes,
+                       "fused sprite-grid-base uploaded grid bytes match fresh SpriteLightGrid::compute");
+                const float exp_sx = 1.f / (ref.w * dev.spacing);
+                const float exp_sy = 1.f / (ref.h * dev.spacing);
+                const float exp_ox = (.5f - float(ref.x) / dev.spacing) / ref.w;
+                const float exp_oy = (.5f - float(ref.y) / dev.spacing) / ref.h;
+                expect(near(dev.decode.x, exp_sx, 1e-6f) && near(dev.decode.y, exp_sy, 1e-6f) &&
+                           near(dev.decode.z, exp_ox, 1e-6f) && near(dev.decode.w, exp_oy, 1e-6f),
+                       "fused sprite-grid-base uploads exact _GridST UV transform");
+            }
+
+            // Missing fused program falls back cleanly to 2-pass sprite-grid.
+            dev.grid_base_program = nullptr;
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 2 && dev.grid_base_requests == 1 && dev.grid_requests == 1 &&
+                       dev.programs[1] == dev.grid_program,
+                   "fused sprite-grid-base falls back to 2-pass grid when fused program is unavailable");
+            dev.grid_base_program = fused_prog.get();
+
+            // Failed grid texture upload falls back cleanly without drawing fused.
+            dev.upload = false;
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 4 && dev.grid_base_requests == 1 && dev.grid_requests == 1,
+                   "fused sprite-grid-base falls back cleanly when grid texture upload fails");
+            dev.upload = true;
+
+            // Overlapping 2-triangle mesh (folded quad: opposite vertices on same side of shared diagonal)
+            // is rejected by fused and falls back to 2-pass sprite-grid.
+            {
+                Sprite* orig_sp = sr0->sprite;
+                auto* folded = new Sprite();
+                folded->positions = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0.8f, 0.2f, 0}};
+                folded->uvs = {{0, 0}, {1, 0}, {1, 1}, {0.8f, 0.2f}};
+                folded->indices = {0, 1, 2, 0, 2, 3};  // v1=(1,0) and v3=(0.8,0.2) both on right side of (0,0)->(1,1)
+                folded->bounds_center = {0.5f, 0.5f, 0};
+                folded->bounds_extents = {0.5f, 0.5f, 0.01f};
+                sr0->sprite = folded;
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                run();
+                expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                           dev.programs[1] == dev.grid_program,
+                       "fused sprite-grid-base rejects overlapping 2-triangle quad and falls back to 2-pass grid");
+                sr0->sprite = orig_sp;
+                retire_object(folded);
+            }
+
+            // Pixel snapping can fold a valid unsnapped quad across its diagonal; verify fusion
+            // rejects it while still accepting normal axis-aligned pixel-snapped quads.
+            {
+                Sprite* orig_sp = sr0->sprite;
+                const auto saved_vs_kw = base_vs.key.keywords;
+                const auto saved_add_kw = vs.key.keywords;
+                base_vs.key.keywords.push_back("PIXELSNAP_ON");
+                vs.key.keywords.push_back("PIXELSNAP_ON");
+
+                // Normal axis-aligned quad under PIXELSNAP_ON stays fused.
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                run();
+                expect(dev.draw_calls == 1 && dev.grid_base_requests == 1 && !dev.grid_requests,
+                       "fused sprite-grid-base accepts axis-aligned quad under PIXELSNAP_ON");
+
+                // Projected vertices (100.49, 99.51), (500, 100), (500.49, 299.51), (300, 199.4)
+                // pass the unsnapped opposite-side check but fold after pixel rounding.
+                // Under ortho(-10, 10, -6, 6) into 960x544, ndc_x = (px - 480) / 480 -> world_x = ndc_x * 10,
+                // ndc_y = (py - 272) / 272 -> world_y = -ndc_y * 6 (into_texture Y-flip).
+                auto px_to_world = [](float px, float py) -> Vector3 {
+                    return {((px - 480.0f) / 480.0f) * 10.0f, -((py - 272.0f) / 272.0f) * 6.0f, 0.0f};
+                };
+                auto* snap_fold = new Sprite();
+                snap_fold->positions = {px_to_world(100.49f, 99.51f), px_to_world(500.0f, 100.0f),
+                                        px_to_world(500.49f, 299.51f), px_to_world(300.0f, 199.4f)};
+                snap_fold->uvs = {{0, 0}, {1, 0}, {1, 1}, {0.5f, 0.5f}};
+                snap_fold->indices = {0, 1, 2, 0, 2, 3};
+                snap_fold->bounds_center = {0, 0, 0};
+                snap_fold->bounds_extents = {10, 6, 0.01f};
+                sr0->sprite = snap_fold;
+                mat_diff->pass_cache_.reset();
+                dev.draw_calls = 0;
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::identity(), draw);
+                expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                           dev.programs[1] == dev.grid_program,
+                       "fused sprite-grid-base rejects quad that folds under PIXELSNAP_ON rounding");
+
+                // Centered pixel coordinates (-200,5), (200,-195), (200,55), (-181,7.5):
+                // CPU double round(7.5)->8 gives cross product +250, while GPU float32 round->7 gives -150 (folded).
+                auto centered_to_world = [](float cx, float cy) -> Vector3 {
+                    return {(cx / 480.0f) * 10.0f, -(cy / 272.0f) * 6.0f, 0.0f};
+                };
+                snap_fold->positions = {centered_to_world(-200.0f, 5.0f), centered_to_world(200.0f, -195.0f),
+                                        centered_to_world(200.0f, 55.0f), centered_to_world(-181.0f, 7.5f)};
+                mat_diff->pass_cache_.reset();
+                dev.draw_calls = 0;
+                dev.grid_base_requests = 0;
+                dev.grid_requests = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::identity(), draw);
+                expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                           dev.programs[1] == dev.grid_program,
+                       "fused sprite-grid-base rejects quad vulnerable to +/-1 px CPU/GPU PIXELSNAP_ON disagreement");
+
+                sr0->sprite = orig_sp;
+                retire_object(snap_fold);
+                base_vs.key.keywords = saved_vs_kw;
+                vs.key.keywords = saved_add_kw;
+            }
+
+            // CPU SpriteLightGrid cache regressions: nested footprint reuse, light mutation,
+            // camera target flip, projection/viewport change, Z plane change, and >8-slot eviction.
+            {
+                const Matrix4 proj0 = Matrix4::ortho(-10, 10, -6, 6, 0.1f, 100);
+                // Seed cache with the full {8, 5, 1} sprite first.
+                run();
+                // 1) Nested smaller footprint at same Z reuses the larger cached grid (wider lattice covering sub-rect).
+                const int prev_w = dev.last_grid_w, prev_h = dev.last_grid_h;
+                const auto prev_bytes = dev.last_grid_bytes;
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0}, {0, 0, 0, 1}, {4, 2.5f, 1}), draw);
+                expect(dev.draw_calls == 1 && dev.last_grid_w == prev_w && dev.last_grid_h == prev_h &&
+                           dev.last_grid_bytes == prev_bytes,
+                       "light grid cache: nested smaller footprint reuses larger cached grid");
+
+                // 2) Light mutation invalidates cache and matches fresh computation.
+                const float saved_int = wide_spot->intensity;
+                wide_spot->intensity = 0.85f;
+                note_light_changed();
+                begin_camera_lighting();
+                run();
+                SpriteLightGrid ref_mut;
+                const Matrix4 world0 = Matrix4::trs({-1, 0, 0}, {0, 0, 0, 1}, {8, 5, 1});
+                expect(compute_ref(world0, proj0, true, {0, 0, 960, 544}, ref_mut) &&
+                           dev.last_grid_bytes == ref_mut.bytes && dev.last_grid_bytes != prev_bytes,
+                       "light grid cache: light mutation recomputes grid matching fresh computation");
+                wide_spot->intensity = saved_int;
+                note_light_changed();
+                begin_camera_lighting();
+
+                // 3) Camera flip (offscreen RT -> backbuffer) invalidates cache and matches fresh computation.
+                set_active_target(nullptr);
+                set_render_matrices(camera_world_to_camera(cam), proj0, Matrix4::identity());
+                run();
+                SpriteLightGrid ref_bb;
+                expect(compute_ref(world0, proj0, false, {0, 0, 960, 544}, ref_bb) &&
+                           dev.last_grid_w == ref_bb.w && dev.last_grid_h == ref_bb.h &&
+                           dev.last_grid_bytes == ref_bb.bytes,
+                       "light grid cache: camera target flip recomputes grid matching fresh computation");
+                set_active_target(rt);
+
+                // 4) Projection / viewport change invalidates cache and matches fresh computation.
+                const Matrix4 proj_wide = Matrix4::ortho(-14, 14, -8, 8, 0.1f, 100);
+                set_render_matrices(camera_world_to_camera(cam), proj_wide, Matrix4::identity());
+                run();
+                SpriteLightGrid ref_proj;
+                expect(compute_ref(world0, proj_wide, true, {0, 0, 960, 544}, ref_proj) &&
+                           dev.last_grid_w == ref_proj.w && dev.last_grid_h == ref_proj.h &&
+                           dev.last_grid_bytes == ref_proj.bytes,
+                       "light grid cache: projection change recomputes grid matching fresh computation");
+                set_render_matrices(camera_world_to_camera(cam), proj0, Matrix4::identity());
+
+                // 5) Z plane change and observable 8-slot LRU eviction:
+                // Seed 8 distinct Z planes (z = 1..8) with large {8, 5, 1} footprints, refresh z=1
+                // so z=2 becomes the LRU entry, then insert z=9 to evict z=2 while retaining z=1.
+                bool z_evict_ok = true;
+                int large_w = 0, large_h = 0;
+                for (int zi = 1; zi <= 8; ++zi) {
+                    const float z = 0.5f * float(zi);
+                    t0->local_position.z = z;
+                    t0->mark_transform_changed();
+                    const Matrix4 wz = Matrix4::trs({-1, 0, z}, {0, 0, 0, 1}, {8, 5, 1});
+                    dev.draw_calls = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, wz, draw);
+                    SpriteLightGrid ref_z;
+                    if (!compute_ref(wz, proj0, true, {0, 0, 960, 544}, ref_z) ||
+                        dev.last_grid_bytes != ref_z.bytes) {
+                        z_evict_ok = false;
+                        break;
+                    }
+                    if (zi == 1) {
+                        large_w = dev.last_grid_w;
+                        large_h = dev.last_grid_h;
+                    }
+                }
+                // Refresh z=0.5 (slot 1) so z=1.0 (slot 2) is now the LRU victim.
+                t0->local_position.z = 0.5f;
+                t0->mark_transform_changed();
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0.5f}, {0, 0, 0, 1}, {8, 5, 1}), draw);
+                // Insert 9th distinct Z plane (z=4.5) to evict z=1.0 while keeping z=0.5.
+                t0->local_position.z = 4.5f;
+                t0->mark_transform_changed();
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 4.5f}, {0, 0, 0, 1}, {8, 5, 1}), draw);
+                // Probe nested small footprint at retained z=0.5: must reuse the cached large dimensions.
+                t0->local_position.z = 0.5f;
+                t0->mark_transform_changed();
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, Matrix4::trs({-1, 0, 0.5f}, {0, 0, 0, 1}, {4, 2.5f, 1}), draw);
+                const bool kept_lru_refreshed = (dev.last_grid_w == large_w && dev.last_grid_h == large_h);
+                // Probe nested small footprint at evicted z=1.0: must recompute strictly smaller dimensions.
+                t0->local_position.z = 1.0f;
+                t0->mark_transform_changed();
+                const Matrix4 w_evicted_small = Matrix4::trs({-1, 0, 1.0f}, {0, 0, 0, 1}, {4, 2.5f, 1});
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, w_evicted_small, draw);
+                SpriteLightGrid ref_small;
+                const bool evicted_recomputed =
+                    compute_ref(w_evicted_small, proj0, true, {0, 0, 960, 544}, ref_small) &&
+                    dev.last_grid_w == ref_small.w && dev.last_grid_h == ref_small.h &&
+                    (dev.last_grid_w < large_w || dev.last_grid_h < large_h) &&
+                    dev.last_grid_bytes == ref_small.bytes;
+                t0->local_position.z = 0.0f;
+                t0->mark_transform_changed();
+                expect(z_evict_ok && kept_lru_refreshed && evicted_recomputed,
+                       "light grid cache: Z changes and observable 8-slot LRU eviction match fresh computation");
+            }
+
+            // Missing _LightColor0 falls back cleanly to 2-pass sprite-grid.
+            base_ps.layout.constants = saved_base_consts;
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                       dev.programs[1] == dev.grid_program,
+                   "fused sprite-grid-base falls back to 2-pass grid when base light uniforms are absent");
+            // Non-premultiplied base blend falls back cleanly to 2-pass sprite-grid.
+            base_ps.layout.constants.push_back({"_LightColor0", 0, 144, 16});
+            base_ps.layout.constants.push_back({"_WorldSpaceLightPos0", 0, 160, 16});
+            passes[0].state.src.value = 5;  // SrcAlpha instead of One
+            dev.grid_base_requests = 0;
+            dev.grid_requests = 0;
+            run();
+            expect(dev.draw_calls == 2 && !dev.grid_base_requests && dev.grid_requests == 1 &&
+                       dev.programs[1] == dev.grid_program,
+                   "fused sprite-grid-base falls back to 2-pass grid when base blend is not premultiplied");
+            dir_go->set_active_self(false);
+            retire_object(dir_go);
+            note_light_changed();
+            begin_camera_lighting();
+            dev.grid_base_program = nullptr;
+            base_ps.layout.constants = saved_base_consts;
+            base_ps.cbs = saved_base_cbs;
+            base_ps.param_meta_ready = false;
+            passes[0].state.src.value = saved_src;
+            passes[0].state.dst.value = saved_dst;
+            passes[0].state.src_alpha.value = saved_src_a;
+            passes[0].state.dst_alpha.value = saved_dst_a;
+            passes[0].state.zwrite.value = saved_zw;
+        }
         dev.spacing = 0;
         wide_go->set_active_self(false);
         note_light_changed();

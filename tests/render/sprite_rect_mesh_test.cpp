@@ -257,6 +257,74 @@ void test_subrect_containment_and_missing_uvs() {
     sp.texture_rect = {0, 0, 0, 0};
     make_grid_sprite(sp, 8, 8, -1.0f, -1.0f, 1.0f, 1.0f, 0.24992f, 0.25f, 0.24998f, 0.50f);
     expect(!sp.simplify_tight_mesh(64), "post-clamp degenerate UV span rejected");
+
+    // Unpacked float-sliced sprites: internal sheet edges must NOT expand past rect (so adjacent
+    // contiguous cells can never bleed), while edges already touching a texture boundary (< 1 px
+    // from 0 or tex_dim) may use texture_rect up to tex_dim (or +2 px on Clamp-wrapped axes).
+    {
+        Texture2D sheet;
+        sheet.width = 2048;
+        sheet.height = 886;
+        sheet.wrap_u = 1;  // Clamp
+        sheet.wrap_v = 1;
+        Sprite fs;
+        fs.texture = &sheet;
+        // Internal cell whose texture_rect extends +1.16 px into adjacent cell -> rejected.
+        fs.rect = {511.8446f, 443.0f, 511.8446f, 443.0f};
+        fs.texture_rect = {511.8446f, 459.0429f, 513.0f, 413.8810f};
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         511.8446f / 2048.0f, 459.0429f / 886.0f,
+                         1024.8446f / 2048.0f, 872.9239f / 886.0f);
+        expect(!fs.simplify_tight_mesh(64),
+               "internal unpacked sheet cell with texture_rect > rect rejected to prevent neighbour bleed");
+
+        // Edge cell touching texture right boundary (2047.38 on 2048, < 1 px remaining):
+        // accepted on Clamp textures, rejected on Repeat textures (which would sample the opposite edge).
+        fs.rect = {1535.5338f, 443.0f, 511.8446f, 443.0f};
+        fs.texture_rect = {1535.5338f, 459.0429f, 513.0f, 413.8810f};
+        sheet.wrap_u = 0;  // Repeat
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         1535.5338f / 2048.0f, 459.0429f / 886.0f,
+                         2048.5338f / 2048.0f, 872.9239f / 886.0f);
+        expect(!fs.simplify_tight_mesh(64), "repeat-wrapped edge cell extruded past texture width rejected");
+        sheet.wrap_u = 1;  // Clamp
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         1535.5338f / 2048.0f, 459.0429f / 886.0f,
+                         2048.5338f / 2048.0f, 872.9239f / 886.0f);
+        expect(fs.simplify_tight_mesh(64), "clamped texture-edge cell extruded <=2px past texture width accepted");
+
+        // Full-width texture with sub-pixel rounding at right border (2047.44 -> 2048.0 on Repeat):
+        // stays within [0, tw] so safe even on Repeat wrap.
+        sheet.wrap_u = 0;
+        fs.rect = {0.0f, 0.0f, 2047.44f, 886.0f};
+        fs.texture_rect = {0.0f, 0.0f, 2048.0f, 886.0f};
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.0f, 3.4f, 5.7f, 0.0f, 0.0f, 1.0f, 1.0f);
+        expect(fs.simplify_tight_mesh(64), "texture-edge cell snapping to tex_dim stays inside [0,1] on Repeat");
+        sheet.wrap_u = 1;
+
+        // Contiguous integer sprite sheet: 1-pixel overrun into adjacent cell (257/512 vs rect end 256) rejected.
+        Texture2D sheet512;
+        sheet512.width = 512;
+        sheet512.height = 512;
+        sheet512.wrap_u = 1;
+        sheet512.wrap_v = 1;
+        Sprite neighbor;
+        neighbor.texture = &sheet512;
+        neighbor.rect = {128.0f, 128.0f, 128.0f, 128.0f};
+        neighbor.texture_rect = {128.0f, 128.0f, 129.0f, 128.0f};  // +1 px into adjacent cell at x=256
+        make_grid_sprite(neighbor, 10, 10, -1.0f, -1.0f, 1.0f, 1.0f,
+                         128.0f / 512.0f, 128.0f / 512.0f, 257.0f / 512.0f, 256.0f / 512.0f);
+        expect(!neighbor.simplify_tight_mesh(64),
+               "contiguous sheet cell with +1px texture_rect overrun into adjacent cell rejected");
+
+        // Corrupt texture_rect far outside texture (>2px pad) still rejects out-of-bounds UVs.
+        fs.rect = {1535.5338f, 443.0f, 511.8446f, 443.0f};
+        fs.texture_rect = {1535.5338f, 459.0429f, 600.0f, 413.8810f};
+        make_grid_sprite(fs, 10, 10, -3.0f, 0.2f, 3.4f, 5.7f,
+                         1535.5338f / 2048.0f, 459.0429f / 886.0f,
+                         2100.0f / 2048.0f, 872.9239f / 886.0f);
+        expect(!fs.simplify_tight_mesh(64), "UVs >2px outside texture width still rejected");
+    }
 }
 
 void test_geometry_and_winding_rejections() {
