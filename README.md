@@ -22,8 +22,9 @@ Radical plays Unity games on the PS Vita and PC without Unity. It takes the file
 | --- | --- | --- |
 | [Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical) | All 19 levels with Unity's IL2CPP, through Level 1 with `dn2cpp` | Menus, opening cutscene, Level 1, pause and saves |
 | [Rubinite](https://github.com/xob0t/rubinite-radical) | Story, tutorial and all 14 boss fights | Title menu, tutorial, church hub and all 14 boss fights |
+| [Mother Russia Bleeds](https://github.com/xob0t/mrb-radical) | All 49 scenes (34 story levels, Level 8-6, 10 Survival arenas, menus and credits) with `dn2cpp` | All 49 scenes, persistent saves, native Vita controls, LiveArea and 34 trophies |
 
-Both games also build on [Linux](docs/linux.md), where Radical runs headless for automated tests.
+T2D and Rubinite also build on [Linux](docs/linux.md), where Radical runs headless for automated tests.
 
 ## Getting started
 
