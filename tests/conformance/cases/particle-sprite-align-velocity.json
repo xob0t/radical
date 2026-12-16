@@ -1,0 +1,6 @@
+{
+  "probe": "particle-sprite-align",
+  "case": "velocity",
+  "fps": 50,
+  "ulps": 16
+}

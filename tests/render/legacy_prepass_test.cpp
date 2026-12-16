@@ -842,9 +842,9 @@ int main() {
         ps.particles[0].start_size = {2, 1, 1};
         render_camera_scene(&camera);
         pixel(32, 32, 185, 128, 13, "mesh particle normal uses inverse transpose for nonuniform size");
-        ps.particles[0].rotation = 1.57079633f;
+        ps.particles[0].rotation = {0.0f, 0.0f, 1.57079633f};
         render_camera_scene(&camera);
-        pixel(32, 32, 128, 70, 13, "particle rotation rotates the authored mesh normal");
+        pixel(32, 32, 128, 185, 13, "particle rotation rotates the authored mesh normal");
         camera.orthographic = true;
         render_camera_scene(&camera);
         pixel(32, 32, 255, 0, 0, "orthographic camera excludes deferred-only particle pairs");

@@ -217,7 +217,11 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::set_useAutoRandomSeed_Injected(System
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_has3DParticleRotations_Injected(System.IntPtr)", bool, ps_has_3d_rot,
               (intptr_t self)) {
     ParticleSystem* ps = sys(self);
-    return ps && ps->cfg().main.rotation3d;
+    if (!ps) return false;
+    const SystemConfig& c = ps->cfg();
+    return c.main.rotation3d ||
+           (c.rotation && c.rotation.raw()->enabled && c.rotation.raw()->separate_axes) ||
+           (c.rotation_by_speed && c.rotation_by_speed.raw()->enabled && c.rotation_by_speed.raw()->separate_axes);
 }
 
 RADICAL_ICALL("UnityEngine.ParticleSystem::get_hasNonUniformParticleSizes_Injected(System.IntPtr)", bool,
@@ -303,8 +307,8 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::GetParticles_Injected(System.IntPtr,U
         m.animated_velocity = p.animated_velocity;
         m.initial_velocity = p.velocity;
         m.axis_of_rotation = {0, 0, 1};
-        m.rotation = {0, 0, p.rotation};
-        m.angular_velocity = {0, 0, p.angular_velocity};
+        m.rotation = p.rotation;
+        m.angular_velocity = p.angular_velocity;
         m.start_size = p.start_size;
         m.start_color = p.start_color;
         m.random_seed = p.seed;
@@ -334,8 +338,8 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
         p.velocity = m.velocity;
         p.animated_velocity = m.animated_velocity;
         p.start_size = m.start_size;
-        p.rotation = m.rotation.z;
-        p.angular_velocity = m.angular_velocity.z;
+        p.rotation = m.rotation;
+        p.angular_velocity = m.angular_velocity;
         p.lifetime = m.lifetime;
         p.start_lifetime = m.start_lifetime > 0 ? m.start_lifetime : std::max(m.lifetime, 1e-4f);
         p.start_color = m.start_color;

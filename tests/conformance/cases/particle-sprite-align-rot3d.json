@@ -1,0 +1,6 @@
+{
+  "probe": "particle-sprite-align",
+  "case": "rot3d",
+  "fps": 50,
+  "ulps": 32
+}

@@ -1784,7 +1784,7 @@ int main() {
             p.velocity = vel;
             p.start_size = {2.0f, 2.0f, 2.0f};
             p.start_color = 0xffffffffu;
-            p.rotation = rot;
+            p.rotation = {0.0f, 0.0f, rot};
             p.start_lifetime = 1.0f;
             p.lifetime = 1.0f - age;
             p.seed = 42u;
@@ -2669,7 +2669,7 @@ int main() {
         sp_wide->pivot_norm = {0.5f, 0.5f};
         auto* sp_tall = new render::Sprite();
         sp_tall->texture = tex;
-        sp_tall->rect = {0, 0, 32, 64};  // aspect (0.5, 1)
+        sp_tall->rect = {0, 0, 32, 64};  // Unity normalizes Sprites mode by first sprite's width: aspect (1, 2)
         sp_tall->pivot_norm = {0.5f, 0.5f};
         GameObject* gs = make_go("sheet_cache", {0, 0, 0});
         auto* pss = new ParticleSystem();
@@ -2710,7 +2710,7 @@ int main() {
         raw_pos.clear();
         mesh_cache->get_channel(0, gfx::AttribFormat::Float32, 3, raw_pos);
         quad_span(w3, h3);
-        expect(near(w1, 2.0f) && near(h1, 1.0f) && near(w2, 1.0f) && near(h2, 2.0f) && near(w3, 2.0f) && near(h3, 2.0f),
+        expect(near(w1, 2.0f) && near(h1, 1.0f) && near(w2, 2.0f) && near(h2, 4.0f) && near(w3, 2.0f) && near(h3, 2.0f),
                "TextureSheetModule sprite cache invalidates on sprite_ids edit and sprite retirement");
 
         for (GameObject* g : {ga, gb, gn, gs}) {
@@ -3289,7 +3289,7 @@ int main() {
             ps_fc->particles.push_back(make_p({-4.0f, 2.0f, 0.0f}, 1.0f, {0, 0, 0}, 2));   // inside cam1
             ps_fc->particles.push_back(make_p({5.3f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 3));    // straddles cam1 right edge
             Particle p_rot = make_p({5.6f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 4);
-            p_rot.rotation = 0.78539816f;  // 45 deg
+            p_rot.rotation = {0.0f, 0.0f, 0.78539816f};  // 45 deg
             ps_fc->particles.push_back(p_rot);                                             // straddles with 45 deg rot
             ps_fc->particles.push_back(make_p({-20.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 5));  // outside both
             ps_fc->particles.push_back(make_p({20.0f, 0.0f, 0.0f}, 1.0f, {0, 0, 0}, 6));   // inside cam2 only
@@ -3574,6 +3574,272 @@ int main() {
         retire_object(mat);
         retire_object(sh);
         flush_graveyard();
+    }
+
+    // --- Tight-cropped Sprites-mode TextureSheetAnimation, Velocity alignment, and 3D rotations ---------------------
+    {
+        auto read_pos = [](render::Mesh* m) {
+            std::vector<uint8_t> raw;
+            m->get_channel(0, gfx::AttribFormat::Float32, 3, raw);
+            std::vector<Vector3> out(raw.size() / sizeof(Vector3));
+            if (!out.empty()) std::memcpy(out.data(), raw.data(), raw.size());
+            return out;
+        };
+        auto read_uv = [](render::Mesh* m) {
+            std::vector<uint8_t> raw;
+            m->get_channel(4, gfx::AttribFormat::Float32, 2, raw);
+            std::vector<Vector2> out(raw.size() / sizeof(Vector2));
+            if (!out.empty()) std::memcpy(out.data(), raw.data(), raw.size());
+            return out;
+        };
+
+        // 1. Tight-cropped & multi-sprite TextureSheetAnimation sizing and renderer/sprite pivots.
+        {
+            auto* tex = new render::Texture2D();
+            tex->width = 320;
+            tex->height = 64;
+            auto* sp_full = new render::Sprite();
+            sp_full->texture = tex;
+            sp_full->rect = {0, 0, 160, 64};
+            sp_full->texture_rect = {0, 0, 160, 64};
+            sp_full->pivot_norm = {0.5f, 0.5f};
+
+            auto* sp_crop = new render::Sprite();
+            sp_crop->texture = tex;
+            sp_crop->rect = {160, 0, 160, 64};
+            sp_crop->texture_rect = {180, 12, 32, 8};
+            sp_crop->texture_rect_offset = {20, 12};
+            sp_crop->pivot_norm = {0.5f, 0.5f};
+
+            auto* sp_crop_piv = new render::Sprite();
+            sp_crop_piv->texture = tex;
+            sp_crop_piv->rect = {160, 0, 160, 64};
+            sp_crop_piv->texture_rect = {180, 12, 32, 16};
+            sp_crop_piv->texture_rect_offset = {20, 12};
+            sp_crop_piv->pivot_norm = {0.25f, 0.75f};
+
+            ParticleSystem* ps = make_system("sprite-crop");
+            auto* pr = new ParticleSystemRenderer();
+            ps->game_object->add_component(pr);
+            pr->max_particle_size = 10.0f;
+            ps->edit().main.simulation_space = 1;
+            ps->edit().main.start_size = MinMaxCurve(2.0f);
+            TextureSheetModule& ts = ps->edit().texture_sheet.ensure();
+            ts.enabled = true;
+            ts.mode = 1;
+            ts.frame_over_time = MinMaxCurve(0.0f);
+            ts.start_frame = MinMaxCurve(0.0f);
+            ts.sprite_ids = {sp_crop->instance_id};
+            play(ps);
+            emit(ps, 1);
+            auto* mesh = new render::Mesh();
+
+            // Single tight-cropped 32x8 inside 160x64: aspect follows texture_rect (1, 8/32 = 0.25), not rect (1, 0.4).
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto v = read_pos(mesh);
+            expect(v.size() == 4 && near(v[2].x - v[0].x, 2.0f) && near(v[2].y - v[0].y, 0.5f),
+                   "single tight-cropped sprite uses texture_rect aspect (2 x 0.5, not 2 x 0.8)");
+
+            // Renderer pivot scales by pre-aspect particle size (2.0), not post-aspect sprite height (0.5).
+            pr->pivot = {0.5f, -0.25f, 0.0f};
+            bake_mesh(pr, nullptr, 3, mesh);
+            v = read_pos(mesh);
+            expect(v.size() == 4 && near(0.5f * (v[0].x + v[2].x), 1.0f) && near(0.5f * (v[0].y + v[2].y), -0.5f),
+                   "renderer pivot applies in pre-aspect particle size");
+            pr->pivot = {0.0f, 0.0f, 0.0f};
+
+            // Off-center sprite pivot (0.25, 0.75) on tight-cropped 32x16 sprite (size 2 x 1).
+            ps->edit().texture_sheet.ensure().sprite_ids = {sp_crop_piv->instance_id};
+            bake_mesh(pr, nullptr, 3, mesh);
+            v = read_pos(mesh);
+            expect(v.size() == 4 && near(v[0].x, -0.5f) && near(v[2].x, 1.5f) && near(v[0].y, -0.75f) &&
+                       near(v[2].y, 0.25f),
+                   "tight-cropped sprite with custom pivot places quad via normalized sprite pivot");
+
+            // Multi-sprite [Full 160x64, Tight 32x8]: frame 1 shrinks to (32/160, 8/160) * startSize = (0.4, 0.1).
+            TextureSheetModule& ts2 = ps->edit().texture_sheet.ensure();
+            ts2.sprite_ids = {sp_full->instance_id, sp_crop->instance_id};
+            ts2.start_frame = MinMaxCurve(0.5f);
+            bake_mesh(pr, nullptr, 3, mesh);
+            v = read_pos(mesh);
+            auto uv = read_uv(mesh);
+            expect(v.size() == 4 && near(v[2].x - v[0].x, 0.4f) && near(v[2].y - v[0].y, 0.1f) &&
+                       near(uv[0].x, 180.0f / 320.0f) && near(uv[2].x, 212.0f / 320.0f),
+                   "multi-sprite tight-cropped frame scales by texture_rect / sprites[0].texture_rect.width");
+
+            // Reversed [Tight 32x8, Full 160x64]: frame 1 scales up to (160/32, 64/32) * 2 = (10, 4), and bounds cover it.
+            ps->edit().texture_sheet.ensure().sprite_ids = {sp_crop->instance_id, sp_full->instance_id};
+            bake_mesh(pr, nullptr, 3, mesh);
+            v = read_pos(mesh);
+            Vector3 bc{}, be{};
+            const bool got_bounds = renderer_world_bounds(pr, bc, be);
+            expect(v.size() == 4 && near(v[2].x - v[0].x, 10.0f) && near(v[2].y - v[0].y, 4.0f) && got_bounds &&
+                       be.x >= 5.0f && be.y >= 2.0f,
+                   "multi-sprite frame larger than sprite[0] scales up and expands renderer_world_bounds");
+
+            retire_object(mesh);
+            for (Component* c : ps->game_object->components) retire_object(c);
+            retire_object(ps->game_object);
+            retire_object(sp_full);
+            retire_object(sp_crop);
+            retire_object(sp_crop_piv);
+            retire_object(tex);
+            flush_graveyard();
+        }
+
+        // 2. ParticleSystemRenderSpace.Velocity (render_alignment == 4) + startRotation3D = (pi/2, pi/2, 0).
+        {
+            constexpr float kHalfPi = 1.57079632679f;
+            ParticleSystem* ps = make_system("vel-align");
+            auto* pr = new ParticleSystemRenderer();
+            ps->game_object->add_component(pr);
+            pr->render_mode = 0;
+            pr->render_alignment = 4;  // Velocity
+            pr->max_particle_size = 10.0f;
+            SystemConfig& cfg = ps->edit();
+            cfg.main.simulation_space = 1;
+            cfg.main.size3d = true;
+            cfg.main.start_size = MinMaxCurve(2.0f);
+            cfg.main.start_size_y = MinMaxCurve(1.0f);
+            cfg.main.start_size_z = MinMaxCurve(1.0f);
+            cfg.main.rotation3d = true;
+            cfg.main.start_rotation_x = MinMaxCurve(kHalfPi);
+            cfg.main.start_rotation_y = MinMaxCurve(kHalfPi);
+            cfg.main.start_rotation = MinMaxCurve(0.0f);
+            play(ps);
+            emit(ps, 1);
+
+            auto* mesh = new render::Mesh();
+            const Vector3 xy_vels[4] = {{1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {1, 1, 0}};
+            bool xy_ok = true;
+            for (const Vector3& vel : xy_vels) {
+                ps->particles[0].position = {0, 0, 0};
+                ps->particles[0].velocity = vel;
+                bake_mesh(pr, nullptr, 3, mesh);
+                auto v = read_pos(mesh);
+                if (v.size() != 4) { xy_ok = false; break; }
+                // Quad corners: 0=(bl), 1=(tl), 2=(tr), 3=(br). +X edge is v[3]-v[0] (length 2), +Y is v[1]-v[0] (length 1).
+                const Vector3 ex = {v[3].x - v[0].x, v[3].y - v[0].y, v[3].z - v[0].z};
+                const Vector3 ey = {v[1].x - v[0].x, v[1].y - v[0].y, v[1].z - v[0].z};
+                const Vector3 dir = normalized(vel);
+                const Vector3 n = normalized(cross(ex, ey));
+                // Faces Z camera (all z == 0, normal == +Z) and +X aligns along velocity!
+                if (!near(v[0].z, 0.0f) || !near(v[2].z, 0.0f) || !near(n.z, 1.0f, 1e-3f) ||
+                    !near(ex.x, dir.x * 2.0f, 1e-3f) || !near(ex.y, dir.y * 2.0f, 1e-3f) ||
+                    !near(length(ey), 1.0f, 1e-3f)) {
+                    xy_ok = false;
+                }
+            }
+            expect(xy_ok,
+                   "Velocity alignment + startRotation3D(pi/2,pi/2,0) faces XY camera with +X along velocity");
+
+            // Zero-velocity fallback uses identity alignment basis: with rot=(pi/2,pi/2,0), +X maps to +Z, +Y maps to +X.
+            ps->particles[0].velocity = {0, 0, 0};
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto vz = read_pos(mesh);
+            expect(vz.size() == 4 && near(vz[3].z - vz[0].z, 2.0f) && near(vz[1].x - vz[0].x, 1.0f),
+                   "Velocity alignment zero-velocity fallback uses identity basis before 3D rotation");
+
+            // Collinear velocity (0, 0, -1) with zero rotation stays orthonormal without NaN.
+            ps->particles[0].rotation = {0, 0, 0};
+            ps->particles[0].velocity = {0, 0, -1};
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto vnz = read_pos(mesh);
+            expect(vnz.size() == 4 && near(vnz[3].x - vnz[0].x, 2.0f) && near(vnz[1].y - vnz[0].y, -1.0f) &&
+                       near(vnz[0].z, 0.0f),
+                   "Velocity alignment handles collinear -Z velocity cleanly");
+
+            // Camera independence: rotated camera produces identical vertices for Velocity alignment.
+            GameObject* cam_go = make_go("vel-cam", {-10, 0, 0});
+            cam_go->transform()->local_rotation = {0.0f, std::sin(kHalfPi * 0.5f), 0.0f, std::cos(kHalfPi * 0.5f)};
+            auto* cam = new Camera();
+            cam->orthographic = true;
+            cam->orthographic_size = 5.0f;
+            cam_go->add_component(cam);
+            ps->particles[0].velocity = {1, 1, 1};
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto v_id = read_pos(mesh);
+            bake_mesh(pr, cam, 3, mesh);
+            auto v_rot = read_pos(mesh);
+            bool cam_indep = (v_id.size() == 4 && v_rot.size() == 4);
+            for (size_t i = 0; cam_indep && i < 4; i++) {
+                if (!near(v_id[i].x, v_rot[i].x) || !near(v_id[i].y, v_rot[i].y) || !near(v_id[i].z, v_rot[i].z))
+                    cam_indep = false;
+            }
+            expect(cam_indep, "Velocity alignment is camera-independent");
+
+            // 3. 3D start rotations on World, Local, View alignments + 3D RotationOverLifetime & RotationBySpeed.
+            constexpr float kDeg2Rad = 3.14159265359f / 180.0f;
+            ps->particles[0].rotation = {30.0f * kDeg2Rad, 45.0f * kDeg2Rad, 60.0f * kDeg2Rad};
+            pr->render_alignment = 1;  // World
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto vw = read_pos(mesh);
+            // World: +X axis = 2*(0.047368, -0.75, 0.65974), +Y axis = (0.789149, 0.433012, 0.435595)
+            const Vector3 wx = {vw[3].x - vw[0].x, vw[3].y - vw[0].y, vw[3].z - vw[0].z};
+            const Vector3 wy = {vw[1].x - vw[0].x, vw[1].y - vw[0].y, vw[1].z - vw[0].z};
+            expect(vw.size() == 4 && near(wx.x, 0.094736f, 2e-3f) && near(wx.y, -1.5f, 2e-3f) &&
+                       near(wx.z, 1.31948f, 2e-3f) && near(wy.x, 0.789149f, 2e-3f) && near(wy.y, 0.433012f, 2e-3f) &&
+                       near(wy.z, 0.435595f, 2e-3f),
+                   "3D rotation on World alignment matches Unity ZXY Euler convention");
+
+            // View alignment negates Z relative to World on identity camera.
+            pr->render_alignment = 0;  // View
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto vv = read_pos(mesh);
+            const Vector3 vx = {vv[3].x - vv[0].x, vv[3].y - vv[0].y, vv[3].z - vv[0].z};
+            expect(vv.size() == 4 && near(vx.x, wx.x, 2e-3f) && near(vx.y, wx.y, 2e-3f) && near(vx.z, -wx.z, 2e-3f),
+                   "3D rotation on View alignment uses camera view-facing basis");
+
+            // Local alignment composes emitter rotation (90 deg about Z) with 3D particle rotation.
+            pr->render_alignment = 2;  // Local
+            ps->game_object->transform()->local_rotation = {0.0f, 0.0f, std::sin(kHalfPi * 0.5f),
+                                                            std::cos(kHalfPi * 0.5f)};
+            bake_mesh(pr, nullptr, 3, mesh);
+            auto vl = read_pos(mesh);
+            const Vector3 lx = {vl[3].x - vl[0].x, vl[3].y - vl[0].y, vl[3].z - vl[0].z};
+            expect(vl.size() == 4 && near(lx.x, -wx.y, 2e-3f) && near(lx.y, wx.x, 2e-3f) && near(lx.z, wx.z, 2e-3f),
+                   "3D rotation on Local alignment composes with emitter rotation");
+
+            // RotationOverLifetime + RotationBySpeed separateAxes integrate all 3 axes.
+            ps->particles.clear();
+            SystemConfig& rc = ps->edit();
+            rc.main.start_rotation_x = MinMaxCurve(0.0f);
+            rc.main.start_rotation_y = MinMaxCurve(0.0f);
+            rc.main.start_rotation = MinMaxCurve(0.0f);
+            RotationModule& rol = rc.rotation.ensure();
+            rol.enabled = true;
+            rol.separate_axes = true;
+            rol.x = MinMaxCurve(1.0f);
+            rol.y = MinMaxCurve(2.0f);
+            rol.z = MinMaxCurve(3.0f);
+            emit(ps, 1);
+            step(ps, 0.25f);
+            expect(ps->particle_count() == 1 && near(ps->particles[0].rotation.x, 0.25f) &&
+                       near(ps->particles[0].rotation.y, 0.50f) && near(ps->particles[0].rotation.z, 0.75f),
+                   "RotationOverLifetime separateAxes integrates x, y, z rotations");
+
+            rol.enabled = false;
+            RotationBySpeedModule& rbs = rc.rotation_by_speed.ensure();
+            rbs.enabled = true;
+            rbs.separate_axes = true;
+            rbs.range = {0.0f, 2.0f};
+            rbs.x = MinMaxCurve(4.0f);
+            rbs.y = MinMaxCurve(6.0f);
+            rbs.z = MinMaxCurve(8.0f);
+            ps->particles[0].rotation = {0, 0, 0};
+            ps->particles[0].velocity = {1, 0, 0};
+            step(ps, 0.5f);
+            expect(ps->particle_count() == 1 && near(ps->particles[0].rotation.x, 2.0f) &&
+                       near(ps->particles[0].rotation.y, 3.0f) && near(ps->particles[0].rotation.z, 4.0f),
+                   "RotationBySpeed separateAxes integrates x, y, z rotations");
+
+            retire_object(mesh);
+            for (Component* c : cam_go->components) retire_object(c);
+            retire_object(cam_go);
+            for (Component* c : ps->game_object->components) retire_object(c);
+            retire_object(ps->game_object);
+            flush_graveyard();
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
