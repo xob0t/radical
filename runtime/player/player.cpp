@@ -1955,6 +1955,7 @@ void send_hierarchy_message(GameObject* root, const char* message) {
 void apply_settings() {
     if (!assets::is_open()) return;
     const assets::Settings& s = assets::settings();
+    timing::use_float_timestep(s.float_timestep);
     if (s.fixed_delta_time >= 0.0001) timing::set_fixed_delta_time(s.fixed_delta_time);
     state.fixed_step_delta_time = state.fixed_delta_time;
     state.maximum_delta_time = s.maximum_delta_time;

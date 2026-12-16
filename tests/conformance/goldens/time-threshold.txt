@@ -1,0 +1,5 @@
+BEGIN time threshold
+99 elapsed>0.5 0 fixed 30
+100 elapsed>0.5 0 fixed 31
+101 elapsed>0.5 1 fixed 31
+END
