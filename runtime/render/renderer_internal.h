@@ -259,7 +259,7 @@ bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& 
 // Draws a ForwardBase pass as Unity's forward path does (pass_binding.cpp).
 void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
-                   const gfx::DrawCall& call);
+                   const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords = nullptr);
 bool pass_drawn_by_camera(const ShaderPass& p);
 
 // A mesh draw call and the attribute list it points at.

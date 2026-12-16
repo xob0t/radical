@@ -32,6 +32,7 @@
 #include "render/geometry_pool.h"
 #include "render/image.h"
 #include "render/lighting.h"
+#include "render/lightmap.h"
 #include "render/material.h"
 #include "render/ring_space.h"
 #include "render/sprite.h"
@@ -1115,14 +1116,15 @@ bool variant_reads_vertex_lights(const ProgramVariant* vs) {
 // keyword. The slow path (no compiled plan); the plans' is draw_lit.
 void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
-                   const gfx::DrawCall& call) {
-    if (!pass_drawn_lit(mat, sd, sub, base, keywords)) {
+                   const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords) {
+    // A baked base can be the only source of light, even with black ambient and no active lights.
+    if (!baked_keywords && !pass_drawn_lit(mat, sd, sub, base, keywords)) {
         draw_pass(sd, base, props, keywords, env, call);
         return;
     }
     static std::vector<std::string> kw;
     OnePassLightMode op_mode = OnePassLightMode::Off;
-    if (sprite_onepass_lights_enabled()) {
+    if (!baked_keywords && sprite_onepass_lights_enabled()) {
         kw.assign(keywords.begin(), keywords.end());
         add_base_keywords(kw, true);
         const ProgramVariant* vl_vs = select_variant(sd, base.vs, kw);
@@ -1135,8 +1137,13 @@ void draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& s
     gfx::DrawCall nc;
     gfx::VertexAttrib na[18];
     const gfx::DrawCall& c = with_default_normals(call, nc, na);
-    kw.assign(keywords.begin(), keywords.end());
-    add_base_keywords(kw, ol.vertex_lights);
+    if (baked_keywords) {
+        kw = *baked_keywords;
+        kw.emplace_back("DIRECTIONAL");
+    } else {
+        kw.assign(keywords.begin(), keywords.end());
+        add_base_keywords(kw, ol.vertex_lights);
+    }
     g_lit_block = ol.base;
     g_light_scissor_active = false;
     g_lit_spot_cookie = false;
@@ -4105,12 +4112,42 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
 }
 
 #ifndef __vita__
+// Unity's PC lightmap decoder takes an RGBM multiplier and exponent. Full HDR maps already
+// contain radiance. The shader does the decoding, including the alpha channel on RGBM maps.
+static void bind_lightmap(const BakedLightmap& map, const Renderer* renderer, PropertySheet& values,
+                          std::vector<std::string>& keywords) {
+    static const int32_t color = property_id("unity_Lightmap"), direction = property_id("unity_LightmapInd"),
+                         mask = property_id("unity_ShadowMask"), transform = property_id("unity_LightmapST"),
+                         decode = property_id("unity_Lightmap_HDR");
+    keywords.emplace_back("LIGHTMAP_ON");
+    values.set_texture(color, map.color);
+    if (map.mode == 1 && map.direction) {
+        keywords.emplace_back("DIRLIGHTMAP_COMBINED");
+        values.set_texture(direction, map.direction);
+    }
+    if (map.shadow_mask) {
+        keywords.emplace_back("SHADOWS_SHADOWMASK");
+        values.set_texture(mask, map.shadow_mask);
+    }
+    // Mesh channel 5 supplies TEXCOORD1. A static batch has already transformed those UVs
+    // into atlas space, even though each renderer still reports its original scale/offset.
+    const auto* mesh = fast_object_cast<MeshRenderer>(renderer);
+    const Vector4 st = mesh && mesh->batch_count ? Vector4{1, 1, 0, 0} : map.scale_offset;
+    const float atlas[4] = {st.x, st.y, st.z, st.w};
+    values.set_vector(transform, atlas);
+    const int format = map.color->texture_format;
+    const bool hdr = format == fmt::tex::BC6H || format == fmt::tex::RGBAHalf || format == fmt::tex::RGBAFloat;
+    const bool linear = assets::settings().active_color_space == 1;
+    const float params[4] = {hdr ? 1.0f : (linear ? 34.493242f : 5.0f), !hdr && linear ? 2.2f : 1.0f, 0, 0};
+    values.set_vector(decode, params);
+}
+
 // A legacy deferred camera can still use an opaque mesh's own final shader without a light accumulation
 // pass. Run its base shader for depth (including clip/discard), never writing its normals to camera colour.
 // With no per-pixel lights to accumulate the pair can run together, in the ordinary opaque queue.
 static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
                                 const std::vector<std::string>& keywords, const DrawEnv& env,
-                                const gfx::DrawCall& geometry) {
+                                const gfx::DrawCall& geometry, const std::vector<std::string>* baked_keywords) {
     const ShaderPass *base = nullptr, *final = nullptr;
     for (const ShaderPass& pass : sub.passes) {
         if (pass.type != 0) continue;
@@ -4123,8 +4160,8 @@ static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     }
     if (!base || !final) return;
 
-    std::vector<std::string> kw = keywords;
-    kw.emplace_back("LIGHTPROBE_SH");
+    std::vector<std::string> kw = baked_keywords ? *baked_keywords : keywords;
+    if (!baked_keywords) kw.emplace_back("LIGHTPROBE_SH");
     if (camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm) kw.emplace_back("UNITY_HDR_ON");
     const ProgramVariant* ps = select_variant(sd, final->ps, kw);
     if (!ps) return;
@@ -4174,20 +4211,33 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     Props props{override_props, &material->props, &sd, nullptr};
     DrawEnv env = make_env(world);
+    const std::vector<std::string>* baked_keywords = nullptr;
 #ifndef __vita__
+    const LightTarget* target = light_target();
+    const Renderer* renderer = target ? target->renderer : nullptr;
+    const BakedLightmap map = baked_lightmap(renderer);
+    PropertySheet values;
+    std::vector<std::string> baked;
+    if (map.color) {
+        if (override_props) values = *override_props;
+        baked = *kws;
+        bind_lightmap(map, renderer, values, baked);
+        props.mpb = &values;
+        baked_keywords = &baked;
+    }
     if (g_current && g_current->rendering_path == Camera::DeferredLighting && !g_current->orthographic &&
         material->queue() <= 2500 && std::none_of(sub->passes.begin(), sub->passes.end(), pass_drawn_by_camera)) {
-        draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call);
+        draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call, baked_keywords);
         return;
     }
 #endif
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;
         if (light_mode_of(pass) == LightMode::ForwardBase) {
-            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, mc.call);
+            draw_pass_lit(material, sd, *sub, pass, props, *kws, env, mc.call, baked_keywords);
             continue;
         }
-        draw_pass(sd, pass, props, *kws, env, mc.call);
+        draw_pass(sd, pass, props, baked_keywords ? *baked_keywords : *kws, env, mc.call);
     }
 }
 
