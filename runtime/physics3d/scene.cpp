@@ -224,7 +224,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
 BodyId Scene::add(const Body& body) {
-    const Attachment shape{body.shape, {}, body.layer, body.collision_mask};
+    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider};
     Dynamics d;
     d.kinematic = body.motion == Motion::Kinematic;
     if (body.motion == Motion::Dynamic) d.mass = body.mass;

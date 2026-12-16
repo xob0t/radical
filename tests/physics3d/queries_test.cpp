@@ -175,6 +175,68 @@ void exercise() {
     retire_object(child);
     expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == parent->instance_id && hit.distance == 7.5f,
            "retired child leaves only the root shape queryable");
+
+    auto* cap = new physics3d::CapsuleCollider();
+    auto* go = player::create_game_object("Capsule");
+    go->add_component(cap);
+    auto* t = go->transform();
+    t->local_scale = {-2, 3, 4};
+    t->set_position({6, 0, 0});
+    cap->shape = {{1, 0, 0}, 0.25f, 2, 2};
+    const Ray side{{0, 0, 2}, ray.direction};
+    expect(raycast(&scene, &side, 10, &hit, 1, 0) && hit.collider == cap->instance_id,
+           "new static Z capsule invalidates query scene and extends along Z");
+    expect_near(hit.distance, 3.25, 0.001, "signed centre scale and larger transverse radius");
+    cap->shape.direction = 0;
+    sync();
+    expect(!test(&scene, &side, 10, 1, 0) && raycast(&scene, &ray, 10, &hit, 1, 0) &&
+           hit.collider == cap->instance_id, "changing direction rebuilds static geometry");
+    expect_near(hit.distance, 2, 0.001, "scaled capsule total height includes both round ends");
+    cap->shape.height = 0.5f;
+    sync();
+    expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == cap->instance_id,
+           "height below the scaled diameter produces a sphere");
+    expect_near(hit.distance, 3, 0.001, "sphere keeps the scaled radius");
+
+    // The child's Z axis rotates onto X. Its authored centre puts it at x=4, ahead of the root box at x=8.
+    cap->shape = {{0, 0, 1}, 0.25f, 4, 2};
+    t->set_parent(parent->game_object->transform(), false);
+    t->local_scale = {1, 2, 1};
+    t->set_local_position({-5, 0, 0});
+    t->set_rotation({0, 0.70710678f, 0, 0.70710678f});
+    sync();
+    expect(sphere(&scene, &ray.origin, 0.25f, &ray.direction, 10, &hit, 1, 0) && hit.collider == cap->instance_id,
+           "closest sweep identifies a rotated capsule child");
+    expect_near(hit.distance, 1.75, 0.002, "child offset, rotation and centre in body space");
+    auto both = [&] {
+        return (results.data[0].collider == cap->instance_id && results.data[1].collider == parent->instance_id) ||
+               (results.data[1].collider == cap->instance_id && results.data[0].collider == parent->instance_id);
+    };
+    expect(ray_all(&scene, &ray, 10, 1, 0) == buffer && results.capacity == 2 && both(),
+           "RaycastAll resolves both shapes after static-to-compound transfer");
+    expect(set_instance_id(cap, 123458) &&
+           sweep_all(&scene, &ray.origin, 0.25f, &ray.direction, buffer, 10, 1, 0) == 2 && both(),
+           "multi sweep tracks capsule ID reassignment on a mixed compound");
+    int32_t overlapped = 0;
+    physics3d::query_scene()->overlap_all(physics3d::Sphere{0.25f}, {{4, 0, 0}}, 1,
+        [](void* out, const physics3d::Hit& hit) {
+            *static_cast<int32_t*>(out) = physics3d::collider_instance_id(hit);
+            return true;
+        }, &overlapped);
+    expect(overlapped == cap->instance_id, "overlap resolves the capsule child");
+    cap->shape.height = 0.5f;
+    sync();
+    expect(raycast(&scene, &ray, 10, &hit, 1, 0) && hit.collider == cap->instance_id,
+           "compound rebuilds across capsule and sphere geometry types");
+    expect_near(hit.distance, 3.5, 0.001, "compound sphere radius");
+    cap->is_trigger = true;
+    sync();
+    expect(!test(&scene, &ray, 5, 1, 0), "trigger capsule is excluded from solid queries");
+    cap->is_trigger = false;
+    sync();
+    expect(test(&scene, &ray, 5, 1, 0), "solid capsule restored");
+    retire_object(cap);
+    expect(!test(&scene, &ray, 5, 1, 0), "retirement invalidates capsule query identity");
 }
 
 }  // namespace
