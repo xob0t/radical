@@ -126,12 +126,12 @@ RADICAL_ICALL("UnityEngine.Animator::ResetTriggerID_Injected(System.IntPtr,Syste
     anim::set_trigger(animator(self), id, false);
 }
 RADICAL_ICALL("UnityEngine.Animator::IsParameterControlledByCurveString_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&)",
-              bool, animator_param_by_curve_s, (intptr_t, ManagedSpanWrapper*)) {
-    return false;
+              bool, animator_param_by_curve_s, (intptr_t self, ManagedSpanWrapper* name)) {
+    return anim::parameter_controlled_by_curve(animator(self), hash_of(name));
 }
 RADICAL_ICALL("UnityEngine.Animator::IsParameterControlledByCurveID_Injected(System.IntPtr,System.Int32)", bool,
-              animator_param_by_curve_id, (intptr_t, int32_t)) {
-    return false;
+              animator_param_by_curve_id, (intptr_t self, int32_t id)) {
+    return anim::parameter_controlled_by_curve(animator(self), id);
 }
 
 namespace {

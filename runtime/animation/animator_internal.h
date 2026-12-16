@@ -66,6 +66,7 @@ enum class Kind : uint8_t {
     Active,
     BehaviourEnabled,
     RendererEnabled,
+    AnimatorFloat,  // clip-driven float parameter at `index`
     FloatField,  // direct float member at byte offset `offset` from Object*
     Registered,
     Material,
@@ -295,6 +296,8 @@ struct CompiledControllerBindings {
     std::vector<AnimationClip*> resolved_clips;              // indexed by clip_index (live clip or null)
     std::vector<std::vector<int32_t>> clip_index_to_unique;  // indexed by clip_index -> unique indices
     std::vector<UniqueBinding> unique;
+    std::vector<uint8_t> curve_parameters;  // indexed like ControllerData::parameters, empty if none
+    bool controls(size_t i) const { return i < curve_parameters.size() && curve_parameters[i]; }
     std::vector<uint32_t> unique_paths;  // sorted ascending, non-zero path hashes
     uint64_t path_bloom0 = 0;
     uint64_t path_bloom1 = 0;
