@@ -45,7 +45,7 @@ float shadowCoverage(Texture2D<float> map, float4 clip, float4 bias, int tile) {
     if (clip.w <= 0 || clip.z < 0 || clip.z > clip.w) return 0;
     float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
     if (any(uv < 0) || any(uv >= 1)) return 0;
-    float z = (clip.z + bias.x) / clip.w;
+    float z = clip.z / clip.w;
     float2 texel = uv * bias.z;
     if (tile >= 0) {
         // Each quadrant is a separate map, including the four taps at a soft edge.
@@ -96,7 +96,6 @@ float4 main(float4 p : SV_Position) : SV_Target {
             float4 cone = lights[i].cone;
             float3 l = source.xyz;
             float atten = 1;
-            float axial = 1;
             if (source.w > 0) {
                 if (!haveDepth) continue;
                 l -= world;
@@ -104,7 +103,7 @@ float4 main(float4 p : SV_Position) : SV_Target {
                 if (d2 >= 1) continue;
                 atten = saturate((1 - d2) / 0.36) / (1 + 25 * d2);
                 if (cone.w > 0) {
-                    axial = dot(-l, cone.xyz);
+                    float axial = dot(-l, cone.xyz);
                     if (axial <= 0) continue;
                     float radius = length(l + axial * cone.xyz) * cone.w / axial;
                     if (radius >= 1) continue;
@@ -118,10 +117,7 @@ float4 main(float4 p : SV_Position) : SV_Target {
             float nl = saturate(dot(n, l));
             float strength = lights[i].color.w * (cone.w > 0 ? shadowFade : sunFade);
             if (haveDepth && strength > 0) {
-                // Offset grazing receivers along the world normal, in shadow texels.
-                float normalBias = cone.w > 0 ? spot.bias.y * axial : cascade[tile].bias.y;
-                float3 offset = n * (normalBias * sqrt(saturate(1 - nl * nl)));
-                float4 receiver = float4(world + offset, 1);
+                float4 receiver = float4(world, 1);
                 if (cone.w > 0)
                     atten *= 1 - strength * shadowCoverage(spotMap, mul(spot.worldToClip, receiver), spot.bias, -1);
                 else

@@ -712,6 +712,19 @@ int main() {
         caster.shadow_casting_mode = 2;
         render_camera_scene(&camera);
         pixel(32, 32, 0, 0, 64, "TwoSided includes back faces");
+        // Negative-scale single-sided caster flips winding so its front face still casts,
+        // while a back-facing mesh stays culled.
+        ct.local_scale = {-0.08f, 0.08f, 1};
+        ct.mark_transform_changed();
+        caster_filter.shared_mesh = &mesh;
+        caster.shadow_casting_mode = 1;
+        render_camera_scene(&camera);
+        pixel(32, 32, 0, 0, 64, "negative-scale single-sided caster keeps front face");
+        caster_filter.shared_mesh = &reversed;
+        render_camera_scene(&camera);
+        pixel(32, 32, 90, 10, 64, "negative-scale back-facing caster stays culled");
+        ct.local_scale = {0.08f, 0.08f, 1};
+        ct.mark_transform_changed();
         transform.local_rotation = {0, 0, 0, 1};
         transform.mark_transform_changed();
         ct.set_local_position({0, 0, -1});
@@ -726,6 +739,130 @@ int main() {
         pixel(w / 2, h / 2, 128, 127, 64, "same camera without shadows restores direct light");
         camera.target_texture = &target;
         camera.rect = {0, 0, 1, 1};
+    }
+    {
+        // Tilted directional receiver with zero normal bias and 0.01 m depth bias:
+        // verify zero self-shadow acne on a diagonal slope (both hard and soft shadows),
+        // world-unit depth bias thresholds (directional and spot), and caster-side normalBias.
+        light.type = Light::Directional;
+        light.intensity = 0.5f;
+        light.shadow_strength = 1;
+        light.shadow_normal_bias = 0;
+        light.shadow_bias = 0.01f;
+        MaterialPropertyBlock front_normal;
+        const float z_neg[] = {0, 0, -1, 0.25f};
+        front_normal.props.set_vector(property_id("_TestNormal"), z_neg);
+        // Diagonal light direction (X and Y slopes equal in the shadow map).
+        transform.set_local_rotation({0.3f, 0.3f, 0, 0.9055385f});
+        for (int mode : {1, 2}) {
+            light.shadows = mode;
+            Matrix4 wide = Matrix4::scale(5, 5, 1);
+            queue_mesh(&mesh, 0, wide, &mat, 0, &camera, &front_normal, 1, true);
+            render_camera_scene(&camera);
+            std::vector<uint8_t> block;
+            bool clean = dev->read_pixels(target.color.get(), 16, 16, 32, 32, block) && block.size() == 32 * 32 * 4;
+            for (size_t i = 0; clean && i < block.size(); i += 4)
+                clean = std::abs(int(block[i]) - 82) <= 3;
+            expect(clean, mode == 1 ? "hard directional shadow has no diagonal self-shadow acne"
+                                    : "soft directional shadow has no diagonal self-shadow acne");
+        }
+        // World-unit depth bias threshold (0.05 m) over a deep shadow frustum (20 m).
+        transform.set_local_rotation({0, 0, 0, 1});
+        light.shadows = 1;
+        light.shadow_bias = 0.05f;
+        light.shadow_normal_bias = 0;
+        auto check_threshold = [&](float offset, int expected_r, int expected_g, const char* label) {
+            Matrix4 far_bg = Matrix4::identity();
+            far_bg.m[14] = 18;
+            Matrix4 thin = Matrix4::scale(0.08f, 0.08f, 1);
+            thin.m[14] = offset;
+            queue_mesh(&mesh, 0, thin, &mat, 0, &camera, nullptr, 3, true);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &front_normal, 1, true);
+            if (light.type == Light::Directional)
+                queue_mesh(&mesh, 0, far_bg, &mat, 0, &camera, &front_normal, 1, true);
+            render_camera_scene(&camera);
+            pixel(32, 32, expected_r, expected_g, 64, label);
+        };
+        check_threshold(-0.02f, 128, 127, "directional 0.05 m bias clears 2 cm blocker over deep frustum");
+        check_threshold(-0.08f, 0, 0, "directional 0.05 m bias keeps 8 cm blocker over deep frustum");
+        light.type = Light::Spot;
+        light.intensity = 1;
+        light.range = 10;
+        light.spot_angle = 90;
+        light.shadow_near_plane = 0.2f;
+        check_threshold(-0.02f, 128, 128, "spot 0.05 m bias clears 2 cm blocker");
+        check_threshold(-0.08f, 0, 0, "spot 0.05 m bias keeps 8 cm blocker");
+
+        // Caster-side normalBias: a vertical box casting onto a plane at 45 degrees shrinks
+        // symmetrically around the caster rather than translating sideways along the receiver normal.
+        light.type = Light::Directional;
+        light.intensity = 0.5f;
+        light.shadow_bias = 0;
+        transform.set_local_rotation({0, 0.38268343f, 0, 0.92387953f});
+        Mesh box;
+        const float h = 0.25f;
+        const Vector3 bpos[] = {
+            {-h, -h, -h}, {-h, h, -h}, {h, h, -h}, {h, -h, -h},  // -Z
+            {h, -h, h}, {h, h, h}, {-h, h, h}, {-h, -h, h},      // +Z
+            {-h, -h, h}, {-h, h, h}, {-h, h, -h}, {-h, -h, -h},  // -X
+            {h, -h, -h}, {h, h, -h}, {h, h, h}, {h, -h, h},      // +X
+            {-h, h, -h}, {-h, h, h}, {h, h, h}, {h, h, -h},      // +Y
+            {-h, -h, h}, {-h, -h, -h}, {h, -h, -h}, {h, -h, h},  // -Y
+        };
+        const Vector3 bnorm[] = {
+            {0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1},
+            {0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1},
+            {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0},
+            {1, 0, 0}, {1, 0, 0}, {1, 0, 0}, {1, 0, 0},
+            {0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0},
+            {0, -1, 0}, {0, -1, 0}, {0, -1, 0}, {0, -1, 0},
+        };
+        uint32_t bindices[36];
+        for (uint32_t f = 0; f < 6; ++f) {
+            bindices[f * 6 + 0] = f * 4 + 0;
+            bindices[f * 6 + 1] = f * 4 + 1;
+            bindices[f * 6 + 2] = f * 4 + 2;
+            bindices[f * 6 + 3] = f * 4 + 0;
+            bindices[f * 6 + 4] = f * 4 + 2;
+            bindices[f * 6 + 5] = f * 4 + 3;
+        }
+        box.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(bpos), 24);
+        box.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(bnorm), 24);
+        box.set_indices(-1, 0, bindices, 36, true, 0);
+        auto draw_box = [&](float sx, float normal_bias) {
+            light.shadow_normal_bias = normal_bias;
+            Matrix4 pose = Matrix4::scale(sx, 1, 1);
+            pose.m[12] = -1;
+            pose.m[14] = 1;
+            queue_mesh(&box, 0, pose, &mat, 0, &camera, nullptr, 3, true);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &front_normal, 0, true);
+            render_camera_scene(&camera);
+        };
+        // At z=2 with 60 deg FOV on 64 px, pixels 19 and 44 sit symmetrically at world x = +-0.451,
+        // inside the unshrunk shadow [-0.50, +0.50] and outside the normal-biased shadow [-0.417, +0.417].
+        auto diffuse_pixel = [&](int x, int y, int expected_r, const char* label) {
+            std::vector<uint8_t> px;
+            bool ok = dev->read_pixels(target.color.get(), x, y, 1, 1, px) && px.size() == 4 &&
+                      std::abs(int(px[0]) - expected_r) <= 3;
+            if (!ok && px.size() == 4) std::printf("got r=%u, expected %d\n", px[0], expected_r);
+            expect(ok, label);
+        };
+        draw_box(1, 0);
+        diffuse_pixel(32, 32, 0, "box shadow covers centre at zero normal bias");
+        diffuse_pixel(19, 32, 0, "box shadow covers left edge at zero normal bias");
+        diffuse_pixel(44, 32, 0, "box shadow covers right edge at zero normal bias");
+        draw_box(1, 40);
+        diffuse_pixel(32, 32, 0, "caster normal bias keeps shadow interior");
+        diffuse_pixel(19, 32, 90, "caster normal bias shrinks left shadow edge inward");
+        diffuse_pixel(44, 32, 90, "caster normal bias shrinks right shadow edge inward");
+        draw_box(-1, 40);
+        diffuse_pixel(32, 32, 0, "negative-scale box with normal bias keeps interior");
+        diffuse_pixel(19, 32, 90, "negative-scale box shrinks left edge via inverse-transpose normal");
+        diffuse_pixel(44, 32, 90, "negative-scale box shrinks right edge via inverse-transpose normal");
+        transform.set_local_rotation({0, 0, 0, 1});
+        light.shadow_bias = 0.05f;
+        light.shadow_normal_bias = 0.4f;
+        light.shadows = 0;
     }
     {
         // Unity 2020 D3D11 fixture. The centre ray of an odd-sized target looks along +Z.

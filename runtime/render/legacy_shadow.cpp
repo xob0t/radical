@@ -18,20 +18,57 @@ LegacyShadow g_legacy_shadow, g_legacy_spot_shadow;
 namespace {
 
 constexpr int kSize = 2048;
-constexpr char kCaster[] = R"(
-cbuffer Shadow : register(b0) { float4x4 objectToClip; };
-float4 main(float3 position : POSITION) : SV_Position {
-    return mul(objectToClip, float4(position, 1));
+
+#define RADICAL_SHADOW_CASTER_COMMON R"(
+cbuffer Shadow : register(b0) {
+    float4x4 objectToWorld;
+    float4x4 worldToObject;
+    float4x4 worldToClip;
+    float4 lightPos;   // directional: (toLight, 0); spot: (position, 1)
+    float4 lightFwd;   // light forward axis in world space
+    float4 shadowBias; // x: depthBias (<= 0), y: clampNear, z: normalBias, w: 0
+};
+float4 casterPos(float3 position, float3 normal) {
+    float3 wPos = mul(objectToWorld, float4(position, 1)).xyz;
+    if (shadowBias.z != 0) {
+        float3 wNormal = mul(normal, (float3x3)worldToObject);
+        float n2 = dot(wNormal, wNormal);
+        if (n2 > 1e-12) {
+            wNormal *= rsqrt(n2);
+            float3 toLight = lightPos.xyz - wPos * lightPos.w;
+            float l2 = dot(toLight, toLight);
+            if (l2 > 1e-12) {
+                float shadowCos = dot(wNormal, toLight * rsqrt(l2));
+                float shadowSine = sqrt(saturate(1 - shadowCos * shadowCos));
+                float scale = lightPos.w > 0 ? max(dot(wPos - lightPos.xyz, lightFwd.xyz), 0.0) : 1.0;
+                wPos -= wNormal * (shadowBias.z * scale * shadowSine);
+            }
+        }
+    }
+    float4 clipPos = mul(worldToClip, float4(wPos, 1));
+    if (shadowBias.x < 0 && clipPos.w > 0)
+        clipPos.z += max(-1.0, shadowBias.x / clipPos.w);
+    float clamped = min(clipPos.z, clipPos.w);
+    clipPos.z = lerp(clipPos.z, clamped, shadowBias.y);
+    return clipPos;
+}
+)"
+
+constexpr char kCaster[] = RADICAL_SHADOW_CASTER_COMMON R"(
+float4 main(float3 position : POSITION, float3 normal : NORMAL) : SV_Position {
+    return casterPos(position, normal);
 }
 )";
 
-constexpr char kCutoutVertex[] = R"(
-cbuffer Shadow : register(b0) { float4x4 objectToClip; };
-float4 main(float3 position : POSITION, float2 texcoord : TEXCOORD0, out float2 uv : TEXCOORD0) : SV_Position {
+constexpr char kCutoutVertex[] = RADICAL_SHADOW_CASTER_COMMON R"(
+float4 main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord : TEXCOORD0,
+            out float2 uv : TEXCOORD0) : SV_Position {
     uv = texcoord;
-    return mul(objectToClip, float4(position, 1));
+    return casterPos(position, normal);
 }
 )";
+
+#undef RADICAL_SHADOW_CASTER_COMMON
 constexpr char kCutoutFragment[] = R"(
 Texture2D mainTex : register(t0);
 SamplerState mainSampler : register(s0);
@@ -42,6 +79,15 @@ void main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
 }
 )";
 
+struct CasterConstants {
+    Matrix4 object_to_world;
+    Matrix4 world_to_object;
+    Matrix4 world_to_clip;
+    Vector4 light_pos;
+    Vector4 light_fwd;
+    Vector4 shadow_bias;
+};
+
 struct Resources {
     gfx::Device* dev = nullptr;
     std::unique_ptr<gfx::Program> vs;
@@ -49,6 +95,10 @@ struct Resources {
     bool tried_cutout = false;
     std::unique_ptr<gfx::Texture> directional_map, spot_map;
     Matrix4 world_to_clip;
+    Vector4 light_pos;
+    Vector4 light_fwd;
+    Vector4 bias;
+    bool spot = false;
 
     gfx::Texture* prepare(gfx::Device* device, bool spot, int width, int height) {
         if (dev != device) {
@@ -200,9 +250,11 @@ bool prepare_tile(const Light& light, const Matrix4& view, const std::vector<Cas
         if (receivers.lo.x > half || receivers.hi.x < -half || receivers.lo.y > half || receivers.hi.y < -half) return false;
         receivers = {{-half, -half, near_z}, {half, half, far_z}};
         // One texel in world units per unit of light-space Z. Perspective
-        // depth has derivative near*far / ((far-near)*Z^2).
+        // depth has derivative -near*far / ((far-near)*Z^2), so dividing a
+        // world-unit depth bias by clip.w in the caster vertex shader gives
+        // a constant world-space offset at every distance.
         texel = 2 / (size * projection.m[0]);
-        depth_bias = texel * near_z * light.range / (light.range - near_z);
+        depth_bias = near_z * light.range / (light.range - near_z);
     } else {
         float near_z = FLT_MAX;
         for (const Caster& caster : casters)
@@ -220,11 +272,12 @@ bool prepare_tile(const Light& light, const Matrix4& view, const std::vector<Cas
         near_z = std::min(near_z, receivers.lo.z) - std::max(light.shadow_near_plane, texel);
         const float far_z = receivers.hi.z + texel;
         projection = Matrix4::ortho(cx - half, cx + half, cy - half, cy + half, near_z, far_z);
-        depth_bias = texel / (far_z - near_z);
+        // Light.shadowBias is in world units; map it to reversed-Z [0, 1] depth.
+        depth_bias = 1.0f / (far_z - near_z);
     }
     // Light-local +Z is forward. Flip to GL view space, then use the camera's D3D convention.
     tile.world_to_clip = gpu_projection(projection, true) * Matrix4::scale(1, 1, -1) * view;
-    tile.bias = {std::max(light.shadow_bias, 0.0f) * depth_bias, std::max(light.shadow_normal_bias, 0.0f) * texel,
+    tile.bias = {-std::max(light.shadow_bias, 0.0f) * depth_bias, std::max(light.shadow_normal_bias, 0.0f) * texel,
                  float(size), light.shadows == 2 ? 1.0f : 0.0f};
     return true;
 }
@@ -280,9 +333,19 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     dev->clear(false, empty, true, 0, false, 0);
     LightTarget target;
     ScopedLightTarget scope(&target);
+    const Vector3 fwd{view.at(2, 0), view.at(2, 1), view.at(2, 2)};
+    if (spot) {
+        const Vector3 pos = view.inverse().point({0, 0, 0});
+        resources.light_pos = {pos.x, pos.y, pos.z, 1.0f};
+    } else {
+        resources.light_pos = {-fwd.x, -fwd.y, -fwd.z, 0.0f};
+    }
+    resources.light_fwd = {fwd.x, fwd.y, fwd.z, 0.0f};
+    resources.spot = spot;
     for (int i = 0; i < shadow.count; ++i) {
         if (!shadow.tiles[i].bias.z) continue;
         resources.world_to_clip = shadow.tiles[i].world_to_clip;
+        resources.bias = shadow.tiles[i].bias;
         dev->set_viewport({(i & 1) * size, (i >> 1) * size, size, size});
         for (const Caster& caster : casters) {
             if (!ranges[i].overlaps(caster)) continue;
@@ -315,8 +378,23 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
 }
 
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout) {
-    const Matrix4 mvp = resources.world_to_clip * world;
-    resources.dev->set_constants(gfx::Stage::Vertex, 0, &mvp, sizeof mvp);
+    bool has_normal = false;
+    for (int i = 0; i < geometry.attrib_count; ++i) {
+        if (geometry.attribs[i].semantic == gfx::Semantic::Normal) {
+            has_normal = true;
+            break;
+        }
+    }
+    const float normal_bias = has_normal ? resources.bias.y : 0.0f;
+    const CasterConstants cb{
+        world,
+        normal_bias != 0.0f ? world.inverse() : Matrix4::identity(),
+        resources.world_to_clip,
+        resources.light_pos,
+        resources.light_fwd,
+        {resources.bias.x, resources.spot ? 0.0f : 1.0f, normal_bias, 0.0f},
+    };
+    resources.dev->set_constants(gfx::Stage::Vertex, 0, &cb, sizeof cb);
     geometry.vs = resources.vs.get();
     geometry.ps = nullptr;
     if (cutout.texture && !resources.tried_cutout) {
@@ -332,11 +410,15 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
         resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
         resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
     }
+    const float det3 =
+        world.m[0] * (world.m[5] * world.m[10] - world.m[9] * world.m[6]) -
+        world.m[4] * (world.m[1] * world.m[10] - world.m[9] * world.m[2]) +
+        world.m[8] * (world.m[1] * world.m[6] - world.m[5] * world.m[2]);
     geometry.state.ztest = 7;  // GreaterEqual, clear depth 0
     geometry.state.zwrite = true;
-    geometry.state.front_ccw = true;
+    geometry.state.front_ccw = det3 >= 0.0f;
     geometry.state.cull = mode == 2 ? 0 : 2;  // TwoSided
-    geometry.state.offset_factor = -0.5f;  // cover half a texel's depth slope
+    geometry.state.offset_factor = resources.bias.w > 0 ? -1.5f : -1.0f;
     resources.dev->draw(geometry);
     if (geometry.ps) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
 }
