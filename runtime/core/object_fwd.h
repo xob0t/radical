@@ -73,6 +73,7 @@ enum class ClassID : int32_t {
     // Lighting (runtime/render/lighting.h).
     Light = 108,
     RenderSettings = 104,
+    LightmapSettings = 157,
     // Physics3D.
     Rigidbody = 54,
     BoxCollider = 65,

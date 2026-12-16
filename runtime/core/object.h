@@ -885,6 +885,7 @@ inline bool class_is_component_base(ClassID id) {
         case ClassID::Sprite:
         case ClassID::PhysicsMaterial2D:
         case ClassID::RenderSettings:
+        case ClassID::LightmapSettings:
         case ClassID::AudioMixer:
         case ClassID::AudioMixerGroup:
         case ClassID::AudioMixerSnapshot:

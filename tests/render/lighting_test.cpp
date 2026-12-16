@@ -1,5 +1,6 @@
 // Unity's forward-lighting helpers (render/lighting.h): the point-light falloff, the spherical harmonics as ShadeSH9
 // reads them, a spot light's unity_WorldToLight, and which lights a renderer gets per pixel, per vertex and in SH.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -11,7 +12,9 @@
 #include "core/object.h"
 #include "gfx/device.h"
 #include "render/camera.h"
+#include "render/formats.h"
 #include "render/lighting.h"
+#include "render/lightmap.h"
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/program_source.h"
@@ -862,15 +865,31 @@ int main() {
             gfx::Viewport current_clip{}, clips[4]{};
             void set_scissor(const gfx::Viewport& v) override { current_clip = v; }
             void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
-            void set_constants(gfx::Stage, int, const void*, size_t) override {}
+            Vector4 atlas{}, decode{};
+            Vector2 uv1{};
+            gfx::Texture* maps[3]{};
+            void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+                if (slot == 7 && size == sizeof(Vector4))
+                    std::memcpy(stage == gfx::Stage::Vertex ? &atlas : &decode, data, size);
+            }
             gfx::Texture* spot_texture = nullptr;
             gfx::Texture* main_texture = nullptr;
             void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
                 if (stage == gfx::Stage::Fragment && slot == 0) main_texture = t;
                 if (stage == gfx::Stage::Fragment && slot == 1) spot_texture = t;
+                if (stage == gfx::Stage::Fragment && slot >= 2 && slot <= 4) maps[slot - 2] = t;
             }
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override {
+                for (int i = 0; i < c.attrib_count; ++i) {
+                    const auto& a = c.attribs[i];
+                    if (a.semantic != gfx::Semantic::TexCoord || a.index != 1 || a.format != gfx::AttribFormat::Float32 ||
+                        a.dim != 2) continue;
+                    const auto& stream = c.streams[a.stream];
+                    const auto& data = static_cast<DummyBuf*>(stream.buffer)->data;
+                    const size_t at = stream.offset + a.offset;
+                    if (at + sizeof uv1 <= data.size()) std::memcpy(&uv1, data.data() + at, sizeof uv1);
+                }
                 if (draw_calls < 4) {
                     states[draw_calls] = c.state;
                     programs[draw_calls] = c.ps;
@@ -963,9 +982,116 @@ int main() {
             passes[0].state.zwrite.value = 0;
             expect(draw() == 0, "prepass: a non-writing base cannot seed depth");
             passes[0].state.zwrite.value = 1;
+
+            // A MeshRenderer can share this same material with an unbaked Graphics.DrawMesh.
+            const Vector2 uv[] = {{0.75f, 0.25f}, {0, 1}, {1, 0}};
+            mesh.set_channel(5, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(uv), 3);
+            GameObject go;
+            Transform tr;
+            MeshFilter filter;
+            MeshRenderer renderer;
+            filter.shared_mesh = &mesh;
+            renderer.set_shared_material(0, &mat);
+            renderer.edit_property_block() = block.props;
+            go.add_component(&tr);
+            go.add_component(&filter);
+            go.add_component(&renderer);
+            Texture2D color, direction, mask;
+            for (auto* t : {&color, &direction, &mask}) {
+                t->width = t->height = 1;
+                t->texture_format = 4;
+                t->pixels.assign(4, 127);
+            }
+            set_lightmaps({{color.instance_id, direction.instance_id, mask.instance_id}, {mask.instance_id}, {}});
+            set_lightmaps_mode(1);
+            const Vector4 st{0.5f, 0.25f, -0.01f, 0.7f};
+            renderer.set_lightmap({0, st});
+            shader.data->keyword_names = {"UNITY_HDR_ON", "LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED",
+                                          "SHADOWS_SHADOWMASK", "LIGHTPROBE_SH", "DIRECTIONAL"};
+            auto add_baked = [&](ShaderPass& pass, std::vector<uint16_t> keys) {
+                auto& vs = pass.vs.variants.emplace_back();
+                auto& ps = pass.ps.variants.emplace_back();
+                vs.program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+                ps.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+                vs.keywords = ps.keywords = keys;
+                vs.cbs.push_back({-1, "", 7, 16, {{property_id("unity_LightmapST"), "unity_LightmapST", 0, 0, 4}}});
+                ps.cbs.push_back({-1, "", 7, 16, {{property_id("unity_Lightmap_HDR"), "unity_Lightmap_HDR", 0, 0, 4}}});
+                ps.textures = passes[1].ps.variants[0].textures;
+                ps.textures.push_back({property_id("unity_Lightmap"), "unity_Lightmap", 2, 2});
+                if (std::find(keys.begin(), keys.end(), 2) != keys.end())
+                    ps.textures.push_back({property_id("unity_LightmapInd"), "unity_LightmapInd", 3, -1});
+                if (std::find(keys.begin(), keys.end(), 3) != keys.end())
+                    ps.textures.push_back({property_id("unity_ShadowMask"), "unity_ShadowMask", 4, 4});
+            };
+            add_baked(passes[1], {0, 1});
+            add_baked(passes[1], {0, 1, 2, 3});
+            add_baked(passes[1], {0, 1, 2, 3, 4});
+            auto draw_scene = [&] {
+                dev.draw_calls = 0;
+                dev.maps[0] = dev.maps[1] = dev.maps[2] = nullptr;
+                dev.main_texture = dev.spot_texture = nullptr;
+                dev.atlas = dev.decode = {};
+                dev.uv1 = {};
+                render_camera_scene(&camera);
+                return dev.draw_calls;
+            };
+            expect(draw_scene() == 2 && dev.vertices[1] == passes[1].vs.variants[2].program.get() &&
+                       dev.programs[1] == variants[3].program.get() && dev.spot_texture == default_texture("black"),
+                   "lightmap: directional masked HDR final without probe SH");
+            expect(dev.main_texture == texture.gpu() && dev.maps[0] == color.gpu() && dev.maps[1] == direction.gpu() &&
+                       dev.maps[2] == mask.gpu() && near(dev.decode.x, 5) && near(dev.decode.y, 1),
+                   "lightmap: property block, color, direction, shadow mask and gamma RGBM decoder");
+            expect(near(dev.uv1.x, uv[0].x) && near(dev.uv1.y, uv[0].y) && near(dev.atlas.x, st.x) &&
+                       near(dev.atlas.y, st.y) && near(dev.atlas.z, st.z) && near(dev.atlas.w, st.w),
+                   "lightmap: local TEXCOORD1 and authored atlas transform");
+            renderer.batch_count = 1;
+            renderer.set_lightmap({1, st});
+            expect(draw_scene() == 2 && dev.programs[1] == variants[2].program.get() && dev.maps[0] == mask.gpu() &&
+                       near(dev.atlas.x, 1) && near(dev.atlas.y, 1) && near(dev.atlas.z, 0) && near(dev.atlas.w, 0),
+                   "lightmap: static UVs already in atlas space, missing direction selects color only");
+            renderer.batch_count = 0;
+            renderer.set_lightmap({2, st});
+            expect(draw_scene() == 2 && dev.programs[1] == variants[1].program.get() && !dev.maps[0],
+                   "lightmap: missing color restores unbaked final");
             add_pass("ForwardBase");
+            add_baked(passes.back(), {1, 5});
+            add_baked(passes.back(), {1, 2, 5});
+            add_baked(passes.back(), {1, 3, 5});
+            camera.rendering_path = 1;  // Forward
+            renderer.set_lightmap({0, st});
+            set_lightmaps_mode(0);
+            expect(draw_scene() == 1 && dev.programs[0] == passes.back().ps.variants[3].program.get() &&
+                       dev.maps[0] == color.gpu() && !dev.maps[1] && dev.maps[2] == mask.gpu() && near(dev.atlas.z, st.z),
+                   "lightmap: non-directional forward pass with mask and no realtime lights");
+            set_lightmaps_mode(1);
+            set_lightmaps({{color.instance_id, direction.instance_id}});
+            color.texture_format = fmt::tex::BC6H;
+            expect(draw_scene() == 1 && dev.programs[0] == passes.back().ps.variants[2].program.get() &&
+                       dev.maps[1] == direction.gpu() && !dev.maps[2] && near(dev.decode.x, 1) && near(dev.decode.y, 1),
+                   "lightmap: forward directional without a mask, full HDR needs no RGBM multiplier");
+            expect(renderer.property_block_if_any() && !renderer.property_block_if_any()->find(property_id("unity_Lightmap")) &&
+                       mat.keywords.empty() &&
+                       !global_properties().find(property_id("unity_Lightmap")),
+                   "lightmap: per-draw bindings leave renderer, material and globals alone");
+            go.set_active_self(false);
             expect(draw() == 1 && dev.programs[0] == passes.back().ps.variants[0].program.get(),
-                   "prepass: an existing forward pass wins");
+                   "prepass: forward camera uses the queued draw without a renderer lightmap");
+            // A forward-only depth pass need not clip the same pixels as the
+            // deferred pair. It must not seed the depth buffer on this path.
+            add_pass("Always");
+            passes.back().state.col_mask.value = 0;
+            add_pass("ForwardAdd");
+            std::rotate(passes.begin(), passes.begin() + 2, passes.end());
+            std::swap(passes[0], passes[1]);
+            camera.rendering_path = Camera::DeferredLighting;
+            expect(draw() == 2 && dev.programs[0] == passes[3].ps.variants[0].program.get() &&
+                       dev.states[0].blend.write_mask == 0 && dev.programs[1] == passes[4].ps.variants[1].program.get(),
+                   "prepass: mixed shader selects only the deferred pair");
+            passes[3].state.zwrite.value = 0;
+            expect(draw() >= 2 && dev.programs[0] == passes[0].ps.variants[0].program.get() &&
+                       dev.programs[1] == passes[1].ps.variants[0].program.get(),
+                   "prepass: incomplete pair falls back to forward without writing partial depth");
+            reset_lightmaps();
             dev.draw_calls = 0;
         }
         set_sprite_onepass_lights_for_test(1);
