@@ -202,6 +202,44 @@ void test_pause_loop_params_listener_delayed() {
     check(rig.l(at - 1) == 0 && rig.l(at) == s16(1), "PlayDelayed(0.01) starts 441 frames after the call");
 }
 
+void test_zone_send() {
+    constexpr int rate = 48000;
+    for (bool off : {false, true}) {
+        auto config = Rig::cfg(rate, 32, 512);
+        config.reverbs_off = off;
+        Rig rig(config);
+        Source source;
+        source.zone_send = .5f;
+        source.filters.distortion = .5f;
+        ReverbParams room;
+        room.independent_levels = true;
+        room.dry_db = -100;
+        room.wet_db = -10;
+        room.early_delay_ms = 100;
+        rig.mixer.set_zone(&room);
+        auto impulse = ClipAudio::from_pcm16("impulse", std::vector<int16_t>{4096, 0}, 1, rate);
+        rig.mixer.play_one_shot(source, impulse, .5f);
+        rig.mixer.play_one_shot(source, impulse, .5f);
+        rig.out.resize(16384);
+        {
+            TrackHeap heap;
+            rig.mixer.render(rig.out.data(), 8192);
+            check(heap.allocs() == 0 && heap.frees() == 0, "zone return mixes without heap traffic");
+        }
+        check(std::abs(rig.l(0) - .3f) < 2e-6f, "zone send preserves distorted one-shots");
+        check(off ? rig.l(4799) == 0 : std::abs(rig.l(4799)) > 1e-6f,
+              "an enabled zone rings after the voices finish, and reverb off stays dry");
+        rig.mixer.set_zone(nullptr);
+        {
+            TrackHeap heap;
+            rig.mixer.render(rig.out.data(), 8192);
+            check(heap.allocs() == 0 && heap.frees() == 0, "zone teardown returns buffers to the main thread");
+        }
+        check(std::all_of(rig.out.begin(), rig.out.end(), [](float v) { return v == 0; }),
+              "removing a zone clears its tail");
+    }
+}
+
 void test_distortion_mix() {
     constexpr int rate = 48000;
     auto clip = ClipAudio::from_pcm16("dc", std::vector<int16_t>(4096, 4096), 1, rate);
@@ -1383,6 +1421,7 @@ int main() {
     test_pause_loop_params_listener_delayed();
     test_voice_limits();
     test_distortion_mix();
+    test_zone_send();
     test_realtime_in_memory_stream();
     test_fsb5_bad_banks();
     vorbis_setup_tests();

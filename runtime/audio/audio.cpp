@@ -1,6 +1,7 @@
 #include "audio/audio.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -88,6 +89,7 @@ std::string env(const char* name) {
 
 struct Engine {
     bool tried = false;
+    std::array<float, 14> zone_values{};
     float rolloff_scale = 1, doppler_factor = 1;
     bool frame_driven = false;
     // A frame-driven null output: what a real-time run does off the main thread (the mix, opening streams, reading
@@ -660,7 +662,8 @@ struct SourceData {
     float volume = 1, pitch = 1, pan = 0, doppler = 1;
     float min_distance = 1, max_distance = 500;
     int32_t rolloff = 0;
-    AudioKeys blend_keys, rolloff_keys, spread_keys;
+    AudioKeys blend_keys, rolloff_keys, spread_keys, zone_keys;
+    bool bypass_listener = false, bypass_zones = false;
     bool loop = false, mute = false, bypass_effects = false;
     int32_t priority = 128;
 };
@@ -678,6 +681,10 @@ const ser::Field kSourceFields[] = {
     SF("Loop", Bool, loop),
     SF("Mute", Bool, mute),
     SF("BypassEffects", Bool, bypass_effects),
+    SF("BypassListenerEffects", Bool, bypass_listener),
+    SF("BypassReverbZones", Bool, bypass_zones),
+    {"reverbZoneMixCustomCurve.m_Curve", ser::FieldKind::Array, RADICAL_SER_OFF(SourceData, zone_keys), nullptr,
+     &kAudioKeys, true},
     SF("Priority", I32, priority),
     SF("DopplerLevel", F32, doppler),
     SF("MinDistance", F32, min_distance),
@@ -707,10 +714,15 @@ Object* load_audio_source(ser::ObjectHandle h) {
     s->source.loop = d.loop;
     s->source.mute = d.mute;
     s->bypass_effects = d.bypass_effects;
+    s->bypass_listener_effects = d.bypass_listener;
+    s->bypass_reverb_zones = d.bypass_zones;
     s->source.priority = std::clamp<int32_t>(d.priority, 0, 256);
     auto& p = s->spatial;
     p.doppler_level = std::isfinite(d.doppler) ? std::clamp(d.doppler, 0.0f, 5.0f) : 1.0f;
     p.rolloff = d.rolloff;
+    if (!d.zone_keys.empty() && std::isfinite(d.zone_keys.front().value))
+        p.zone_mix = std::clamp(d.zone_keys.front().value, 0.f, 1.1f);
+    if (d.zone_keys.size() > 1) p.zone_curve = audio_curve(std::move(d.zone_keys));
     if (std::isfinite(d.max_distance)) p.max_distance = std::max(0.0f, d.max_distance);
     if (std::isfinite(d.min_distance)) p.min_distance = std::clamp(d.min_distance, 0.0f, p.max_distance);
     if (!d.blend_keys.empty() && std::isfinite(d.blend_keys.front().value))
@@ -746,6 +758,40 @@ Object* load_audio_source(ser::ObjectHandle h) {
 }
 
 const bool g_source_factory = (assets::register_factory(ClassID::AudioSource, load_audio_source), true);
+
+struct ZoneData {
+    ser::unity::PPtr game_object;
+    bool enabled = true;
+    ZoneSettings settings;
+};
+#define ZF(path, kind, member) RADICAL_SER_FIELD_OPT(ZoneData, path, kind, settings.member)
+const ser::Field kZoneFields[] = {
+    RADICAL_SER_STRUCT_OPT(ZoneData, "m_GameObject", game_object, &ser::unity::PPtr::kFields),
+    RADICAL_SER_FIELD_OPT(ZoneData, "m_Enabled", Bool, enabled),
+    ZF("m_MinDistance", F32, min_distance), ZF("m_MaxDistance", F32, max_distance),
+    ZF("m_ReverbPreset", I32, preset), ZF("m_Room", I32, room),
+    ZF("m_RoomHF", I32, room_hf), ZF("m_RoomLF", I32, room_lf),
+    ZF("m_DecayTime", F32, decay), ZF("m_DecayHFRatio", F32, ratio),
+    ZF("m_Reflections", I32, reflections), ZF("m_ReflectionsDelay", F32, early),
+    ZF("m_Reverb", I32, reverb), ZF("m_ReverbDelay", F32, late),
+    ZF("m_Diffusion", F32, diffusion), ZF("m_Density", F32, density),
+    ZF("m_HFReference", F32, hf_ref), ZF("m_LFReference", F32, lf_ref),
+};
+#undef ZF
+const ser::FieldTable kZoneTable = {"AudioReverbZone", kZoneFields, std::size(kZoneFields)};
+
+Object* load_zone(ser::ObjectHandle h) {
+    ZoneData d;
+    if (!assets::db().load_into(h, kZoneTable, &d)) return nullptr;
+    auto* z = new AudioReverbZone();
+    z->managed_class = assets::engine_class(h.class_id());
+    z->enabled = d.enabled;
+    z->settings = d.settings;
+    assets::adopt(h, z);
+    if (!d.game_object.null()) assets::load(h.file, d.game_object);
+    return z;
+}
+const bool g_zone_factory = (assets::register_factory(ClassID::AudioReverbZone, load_zone), true);
 
 // Unity stores low-pass frequency as a normalized distance curve. The 2D mixer uses its near end.
 struct FilterKey { float value = 1; };
@@ -850,6 +896,58 @@ Listener active_listener() {
     return result;
 }
 
+// Approximation to the normalized Room and Generic impulse norms measured by ZoneProbe.cs.
+// The first reflection's delay, in contrast, scales linearly across the transition.
+float zone_gain(float weight) {
+    constexpr float gains[] = {0, .0157f, .039f, .082f, .128f, .196f, .243f, .43f, 1};
+    const float x = weight * 8;
+    const int i = std::min(int(x), 7);
+    return gains[i] + (x - i) * (gains[i + 1] - gains[i]);
+}
+
+void sync_zone(Listener& listener, bool& searched) {
+    if (g.mixer->config().reverbs_off) return;
+    std::array<float, 14> values{};
+    // A single shared tank. In overlaps use the strongest zone, breaking ties by instance id.
+    float best = 0;
+    int32_t id = 0;
+    for (auto* o : objects_of_class_raw(ClassID::AudioReverbZone)) {
+        auto* zone = static_cast<AudioReverbZone*>(o);
+        auto* go = zone->game_object;
+        if (!zone->enabled || zone->destroying || !go || go->persistent_asset || !go->active_in_hierarchy()) continue;
+        const auto& p = zone->settings;
+        auto* t = go->transform();
+        if (!t || !p.preset) continue;
+        if (!searched) {
+            listener = active_listener();
+            searched = true;
+        }
+        if (!listener.id) break;
+        const float distance = unity_math::length(unity_math::sub(t->position(), listener.position));
+        if (!(distance < p.max_distance)) continue;
+        const float w = distance <= p.min_distance ? 1 : (p.max_distance - distance) / (p.max_distance - p.min_distance);
+        if (!(w > 0 && w <= 1) || w < best || (w == best && zone->instance_id > id)) continue;
+        best = w;
+        id = zone->instance_id;
+        // The return has its own -100 dB dry floor in Unity. The original voice stays on its usual bus.
+        values = {-10000, p.room + 2000.f * std::log10(zone_gain(w)), float(p.room_hf), p.decay, p.ratio,
+                  float(p.reflections), p.early * w, float(p.reverb), p.late * w, p.diffusion, p.density,
+                  p.hf_ref, float(p.room_lf), p.lf_ref};
+    }
+    if (g.zone_values == values) return;
+    g.zone_values = values;
+    if (best > 0) {
+        auto params = unity_reverb_params(values);
+        // Approximate late level correction (dB) fitted to ZoneProbe's 0.1 to 5 second decay sweep.
+        // Short zones have less tail energy than a bus using the same normalized tank.
+        const float decay = std::clamp(params.decay_ms, 100.f, 20000.f) * .001f;
+        params.late_db += std::min(0.f, .3f - 1.6f / (.125f + decay));
+        g.mixer->set_zone(&params);
+    } else {
+        g.mixer->set_zone(nullptr);
+    }
+}
+
 bool fixed_velocity(const AudioSourceComponent& s) {
     if (s.spatial.velocity_mode != 0) return s.spatial.velocity_mode == 1;
     for (auto* c : s.game_object->components)
@@ -895,7 +993,7 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     auto& motion = s.motion;
     auto& source = s.source;
     const auto& p = s.spatial;
-    float attenuation = 1, doppler = 1;
+    float attenuation = 1, doppler = 1, mix = p.zone_mix;
     SpatialPan pan;
     auto* t = s.game_object ? s.game_object->transform() : nullptr;
     if (p.spatial() && listener.id && t) {
@@ -903,6 +1001,7 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
         const Vector3 offset = sub(pos, listener.position);
         const float distance = length(offset);
         const float normalized = p.max_distance > 0 ? std::min(distance / p.max_distance, 1.0f) : 1;
+        if (p.zone_curve) mix = p.zone_curve->evaluate(normalized);
         const float blend = p.blend_curve ? std::clamp(p.blend_curve->evaluate(normalized), 0.0f, 1.0f) : p.blend;
         attenuation = (1 - blend) + blend * distance_gain(p, distance, normalized);
         const float spread = p.spread_curve ? 360 * std::clamp(p.spread_curve->evaluate(normalized), 0.0f, 1.0f)
@@ -931,9 +1030,13 @@ void sync_spatial(AudioSourceComponent& s, const Listener& listener, float dt, b
     }
     if (!std::isfinite(attenuation)) attenuation = 1;
     if (!std::isfinite(doppler)) doppler = 1;
+    // Linear through unity gain. The final 0.1 adds up to 10 dB (AudioRenderer).
+    mix = s.bypass_reverb_zones || !std::isfinite(mix) ? 0 : std::clamp(mix, 0.f, 1.1f);
+    const float send = mix <= 1 ? mix : std::pow(10.f, 5 * (mix - 1));
     const auto& old = source.spatial_pan;
-    if (source.attenuation == attenuation && source.doppler == doppler &&
+    if (source.zone_send == send && source.attenuation == attenuation && source.doppler == doppler &&
         old.blend == pan.blend && old.left == pan.left && old.right == pan.right && old.spread == pan.spread) return;
+    source.zone_send = send;
     source.spatial_pan = pan;
     source.attenuation = attenuation;
     source.doppler = doppler;
@@ -1188,8 +1291,7 @@ void route_source(AudioSourceComponent* s) {
     if (!s || !g.mixer) return;
     // First play picks up scene and clone components in either attachment order.
     sync_filters(s, filters_on(s->game_object));
-    if (s->spatial.spatial() || s->motion.listener_id)
-        sync_spatial(*s, s->spatial.spatial() ? active_listener() : Listener{}, 0, true);
+    sync_spatial(*s, s->spatial.spatial() ? active_listener() : Listener{}, 0, true);
     if (s->output_group_id == s->routed_group_id) return;
     s->routed_group_id = s->output_group_id;
     g.mixer->set_source_bus(s->source, bus_for_group(s->output_group_id), 1.0f);
@@ -1210,6 +1312,7 @@ void update_frame(float delta_time, float unscaled_delta_time) {
     if (g.mixer) {
         Listener listener;
         bool searched = false;
+        sync_zone(listener, searched);
         for (auto* s : g_sources) {
             if (!s->spatial.spatial() && !s->motion.listener_id) continue;
             if (!s->source.paused && !g.mixer->is_playing(s->source)) {

@@ -612,6 +612,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::AudioSource: return "AudioSource";
         case ClassID::AudioHighPassFilter: return "AudioHighPassFilter";
         case ClassID::AudioLowPassFilter: return "AudioLowPassFilter";
+        case ClassID::AudioReverbZone: return "AudioReverbZone";
         case ClassID::AudioDistortionFilter: return "AudioDistortionFilter";
         case ClassID::AudioClip: return "AudioClip";
         case ClassID::AnimatorController: return "AnimatorController";
@@ -1010,6 +1011,7 @@ bool Object::is_component() const {
         case ClassID::AudioSource:
         case ClassID::AudioHighPassFilter:
         case ClassID::AudioLowPassFilter:
+        case ClassID::AudioReverbZone:
         case ClassID::AudioDistortionFilter:
         case ClassID::Animation:
         case ClassID::Animator:

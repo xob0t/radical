@@ -390,6 +390,7 @@ struct Mixer::Voice {
     float volume = 1, scale = 1, pitch = 1;
     StereoGains pan{1, 0, 0, 1};
     VoiceFilters filters;
+    float zone_send = 0;
     size_t next_distorted = 0;
     bool mute = false;
     int priority = 128;
@@ -619,6 +620,7 @@ struct Mixer::Command {
         ScheduleStart,
         ScheduleEnd,
         Listener,
+        Zone,
         BusSet,
         BusEffects,
         SetSourceBus,
@@ -636,6 +638,7 @@ struct Mixer::Command {
     float volume = 1, pitch = 1, pan = 0;
     SpatialPan spatial_pan;
     SourceFilters filters;
+    float zone_send = 0;
     bool mute = false, stop_one_shots = true, ignore_listener_pause = false, paused = false;
     int priority = 128;
     int bus_id = 0, parent_bus_id = 0;
@@ -1198,6 +1201,7 @@ void Mixer::play(Source& s, When when, double value) {
     v->bus_input_scale = s.bus_input_scale;
     v->reset_stream(stream, start);
     v->filters.configure(s.filters, config_.rate);
+    v->zone_send = s.zone_send;
     Command c(Command::Play);
     c.src = s.shared;
     c.serial = s.serial;
@@ -1234,6 +1238,7 @@ void Mixer::play_one_shot(Source& s, const std::shared_ptr<const ClipAudio>& cli
     if (!config_.frame_driven && decode_flag) queue_decode(clip);
     v->reset_stream(stream, 0);
     v->filters.configure(s.filters, config_.rate);
+    v->zone_send = s.zone_send;
     Command c(Command::OneShot);
     c.src = s.shared;
     c.serial = s.oneshot_serial;
@@ -1299,6 +1304,7 @@ void Mixer::update_params(Source& s) {
     c.src = s.shared;
     c.volume = s.volume * s.attenuation;
     c.filters = s.filters;
+    c.zone_send = s.zone_send;
     c.pitch = s.effective_pitch();
     c.pan = s.pan;
     c.spatial_pan = s.spatial_pan;
@@ -1399,6 +1405,22 @@ void Mixer::set_listener_pause(bool paused) {
     Command c(Command::Listener);
     c.volume = listener_volume_;
     c.paused = listener_paused_;
+    push(std::move(c));
+}
+
+void Mixer::set_zone(const ReverbParams* params) {
+    if (config_.reverbs_off || (!params && !zone_active_)) return;
+    Command c(Command::Zone);
+    if (params) {
+        c.effects[0].reverb = *params;
+        c.effect_count = 1;
+        if (!zone_active_) {
+            // Independent levels reserve both delays' full range for subsequent live edits.
+            c.reverbs[0] = std::make_unique<Reverb>(config_.rate, *params);
+            c.bus_buf = std::make_unique<float[]>(size_t(config_.block) * 2);
+        }
+    }
+    zone_active_ = params != nullptr;
     push(std::move(c));
 }
 
@@ -1657,6 +1679,7 @@ void Mixer::apply(Command& c) {
                 if (v->src == c.src) {
                     v->volume = c.volume;
                     v->filters.configure(c.filters, config_.rate);
+                    v->zone_send = c.zone_send;
                     v->pitch = c.pitch;
                     v->pan = pan_gains(c.pan, c.spatial_pan, v->channels == 1);
                     v->mute = c.mute;
@@ -1710,6 +1733,15 @@ void Mixer::apply(Command& c) {
             if (paused_all_ != c.paused) {
                 paused_all_ = c.paused;
                 worst_valid_ = false;
+            }
+            break;
+        case Command::Zone:
+            if (c.effect_count && zone_) {
+                zone_->configure(c.effects[0].reverb);
+            } else {
+                // Return the removed zone's buffers to collect() with this command batch.
+                zone_.swap(c.reverbs[0]);
+                zone_buf_.swap(c.bus_buf);
             }
             break;
         case Command::BusSet:
@@ -1865,6 +1897,8 @@ void Mixer::mix_block(float* out) {
         done_tail_ = batch;
     }
     std::memset(out, 0, size_t(n) * 2 * sizeof(float));
+    bool zone_input = false;
+    if (zone_) std::fill_n(zone_buf_.get(), size_t(n) * 2, 0.f);
     if (configured_bus_count_ > 0) std::memset(bus_has_audio_, 0, sizeof(bus_has_audio_));
 
     // Voice limits: virtual_voices is enforced on admission in apply(), so voices_ never exceeds voice_cap_.
@@ -1942,8 +1976,22 @@ void Mixer::mix_block(float* out) {
                 bus_has_audio_[v->bus_id] = true;
             }
         }
-        if (v->filters.params.distortion > 0) mix_distorted(*v, dst, now, n, routed);
-        else mix_voice(*v, dst, now, n, int(i) < config_.real_voices, routed);
+        const bool send = zone_ && v->zone_send > 0;
+        zone_input |= send;
+        if (v->filters.params.distortion > 0) {
+            mix_distorted(*v, dst, now, n, routed);
+        } else if (send) {
+            // Stage only voices that need a second destination. This buffer is idle for clean voices.
+            float* buf = distortion_buf_.data();
+            std::fill_n(buf, size_t(n) * 2, 0.f);
+            mix_voice(*v, buf, now, n, int(i) < config_.real_voices, routed);
+            for (int j = 0; j < n * 2; ++j) {
+                dst[j] += buf[j];
+                zone_buf_[j] += buf[j] * v->zone_send;
+            }
+        } else {
+            mix_voice(*v, dst, now, n, int(i) < config_.real_voices, routed);
+        }
     }
 
     // Retire finished voices; the main thread frees them (collect()).
@@ -1969,6 +2017,10 @@ void Mixer::mix_block(float* out) {
     }
 
     if (configured_bus_count_ > 0) process_buses(out, n);
+    if (zone_ && (zone_input || zone_->ringing())) {
+        zone_->process(zone_buf_.get(), n);
+        for (int j = 0; j < n * 2; ++j) out[j] += zone_buf_[j];
+    }
 
     // Listener volume, ramped.
     if (master_ != master_target_ || master_ != 1.0f) {
@@ -2519,6 +2571,10 @@ void Mixer::mix_distorted(Voice& first, float* dst, int64_t now, int n, bool rou
         };
         float l = shape(sum[2 * i]), r = shape(sum[2 * i + 1]);
         filters.process(l, r, true);
+        if (zone_ && first.zone_send > 0) {
+            zone_buf_[2 * i] += l * first.zone_send;
+            zone_buf_[2 * i + 1] += r * first.zone_send;
+        }
         dst[2 * i] += l;
         dst[2 * i + 1] += r;
     }

@@ -313,6 +313,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 157: return {"UnityEngine", "LightmapSettings"};
         case 165: return {"UnityEngine", "AudioHighPassFilter"};
         case 169: return {"UnityEngine", "AudioLowPassFilter"};
+        case 167: return {"UnityEngine", "AudioReverbZone"};
         case 170: return {"UnityEngine", "AudioDistortionFilter"};
         case 195: return {"UnityEngine.AI", "NavMeshAgent"};
         case 208: return {"UnityEngine.AI", "NavMeshObstacle"};

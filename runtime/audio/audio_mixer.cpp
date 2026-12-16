@@ -29,10 +29,12 @@ float db_to_gain(float db) {
     return std::pow(10.0f, std::min(db, 20.0f) / 20.0f);
 }
 
+}  // namespace
+
 // Unity's type 17 parameter slots, measured with individually exposed controls in a 2020.3 player.
-ReverbParams reverb_params(const AudioMixer::SfxReverb& fx) {
+ReverbParams unity_reverb_params(const std::array<float, 14>& values) {
     const auto& [dry, room, room_hf, decay, ratio, reflections, early, late, delay, diffusion, density,
-                 hf_ref, room_lf, lf_ref] = fx.sent;
+                 hf_ref, room_lf, lf_ref] = values;
     ReverbParams p;
     p.independent_levels = true;
     p.dry_db = dry * 0.01f;
@@ -57,6 +59,8 @@ ReverbParams reverb_params(const AudioMixer::SfxReverb& fx) {
     return p;
 }
 
+namespace {
+
 void set_group_bus(Mixer& mx, AudioMixer::Group& g, int parent, float gain) {
     mx.set_bus(g.bus, parent, g.post_fader ? 1.0f : gain, g.post_fader ? gain : 1.0f);
     g.sent_gain = gain;
@@ -78,7 +82,7 @@ void sync_reverbs(Mixer& mx, const AudioMixer& mixer, AudioMixer::Group& g, bool
     for (const auto& fx : g.reverbs) {
         Mixer::BusEffect effect;
         effect.kind = Mixer::BusEffect::Kind::Reverb;
-        effect.reverb = reverb_params(fx);
+        effect.reverb = unity_reverb_params(fx.sent);
         mx.add_bus_effect(g.bus, effect);
     }
 }
