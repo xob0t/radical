@@ -37,6 +37,32 @@ PxTransform px(Pose p) {
     return {px(p.position), PxQuat(q.x, q.y, q.z, q.w)};
 }
 
+unsigned collision_mode(const Dynamics& d) {
+    // PhysX kinematics only support speculative CCD. Use the same mode in the pair filter.
+    return d.kinematic && (d.collision_mode == 1 || d.collision_mode == 2) ? 3 : d.collision_mode;
+}
+
+void configure_motion(PxRigidDynamic& rb, const Dynamics& d) {
+    // Swap the mode and both CCD flags together. Sweep CCD cannot coexist with
+    // either kinematic motion or speculative CCD, even between two SDK calls.
+    auto flags = rb.getRigidBodyFlags();
+    flags.clear(PxRigidBodyFlag::eKINEMATIC);
+    flags.clear(PxRigidBodyFlag::eENABLE_CCD);
+    flags.clear(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD);
+    const unsigned ccd = collision_mode(d);
+    if (d.kinematic) flags |= PxRigidBodyFlag::eKINEMATIC;
+    if (ccd == 1 || ccd == 2) flags |= PxRigidBodyFlag::eENABLE_CCD;
+    if (ccd == 3) flags |= PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD;
+    rb.setRigidBodyFlags(flags);
+
+    // PhysX restores mass properties on release. Zero the locked principal
+    // moments for dynamic contacts, joints and torques. SDK angular locks
+    // alone mask world-space velocity without changing inertia.
+    if (!d.kinematic && (d.constraints & Dynamics::freeze_rotation))
+        rb.setMassSpaceInertiaTensor(px(d.unlocked_rotation(vec(rb.getMassSpaceInertiaTensor()))));
+    rb.setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d.constraints >> 1) & (d.kinematic ? 63 : 7)));
+}
+
 struct Geometry {
     PxGeometryHolder value;
     PxTransform local{PxIdentity};
@@ -479,10 +505,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
     if (d) actor.reset(physics.createRigidDynamic(transform));
     else actor.reset(physics.createRigidStatic(transform));
     if (!actor) return no_body;
-    // PhysX kinematics can only use speculative CCD. Keep that mode in the
-    // filter as well, so a sweep-enabled partner can opt into contact detection.
-    unsigned ccd = d ? d->collision_mode : 0;
-    if (d && d->kinematic && (ccd == 1 || ccd == 2)) ccd = 3;
+    const unsigned ccd = d ? collision_mode(*d) : 0;
     bool has_solid = false;
     for (size_t i = 0; i < count; ++i) {
         const auto& part = shapes[i];
@@ -496,14 +519,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         auto* rb = actor->is<PxRigidDynamic>();
         if (!has_solid) rb->setMass(d->mass);
         else if (!PxRigidBodyExt::setMassAndUpdateInertia(*rb, d->mass)) return no_body;
-        // Unity zeros locked principal moments. PhysX interprets zero as infinite
-        // inertia, so contacts, joints and torques all see the same restriction.
-        // SDK angular locks mask world-space velocity without changing inertia.
-        if (!d->kinematic && (d->constraints & Dynamics::freeze_rotation))
-            rb->setMassSpaceInertiaTensor(px(d->unlocked_rotation(vec(rb->getMassSpaceInertiaTensor()))));
-        rb->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, d->kinematic);
-        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, ccd == 1 || ccd == 2);
-        rb->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, ccd == 3);
+        configure_motion(*rb, *d);
         rb->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, !d->use_gravity);
         rb->setLinearDamping(d->drag);
         rb->setAngularDamping(d->angular_drag);
@@ -511,7 +527,6 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         rb->setMaxDepenetrationVelocity(d->max_depenetration_velocity);
         rb->setSleepThreshold(d->sleep_threshold);
         rb->setSolverIterationCounts(std::clamp(d->iterations, 1, 255), std::clamp(d->velocity_iterations, 1, 255));
-        rb->setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d->constraints >> 1) & (d->kinematic ? 63 : 7)));
     }
     return w.insert(std::move(actor));
 }
@@ -610,6 +625,29 @@ std::optional<Pose> Scene::pose(BodyId id) const {
     if (it == impl_->actors.end()) return {};
     const auto p = it->second->getGlobalPose();
     return Pose{vec(p.p), {p.q.x, p.q.y, p.q.z, p.q.w}};
+}
+
+bool Scene::has_joint(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    // PhysX counts attached constraint shaders at both endpoints, excluding contacts.
+    return it != impl_->actors.end() && it->second->getNbConstraints() != 0;
+}
+
+bool Scene::switch_kinematic(BodyId id, const Dynamics& d) {
+    auto* rb = impl_->moving(id, !d.kinematic);
+    if (!rb) return false;
+    configure_motion(*rb, d);
+    if (d.collision_mode == 1 || d.collision_mode == 2) {
+        const auto count = rb->getNbShapes();
+        for (PxU32 i = 0; i < count; ++i) {
+            PxShape* shape = nullptr;
+            if (!rb->getShapes(&shape, 1, i)) continue;
+            auto filter = shape->getSimulationFilterData();
+            filter.word2 = collision_mode(d);
+            shape->setSimulationFilterData(filter);
+        }
+    }
+    return true;
 }
 
 void Scene::set_detect_collisions(BodyId id, bool enabled) {

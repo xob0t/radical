@@ -1,0 +1,5 @@
+BEGIN physics3d-joint-switch default
+pinned 1
+released 1 aligned 1
+free p:2000
+END

@@ -85,17 +85,33 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_isKinematic()", bool, rb_kinematic, (I
     return rb && rb->dynamics.kinematic;
 }
 
-RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", void, rb_set_kinematic,
-              (Il2CppObject* self, bool value)) {
-    if (auto* rb = body(self); rb && rb->dynamics.kinematic != value) {
+void set_kinematic(Rigidbody* rb, bool value) {
+    if (rb && rb->dynamics.kinematic != value) {
         rb->dynamics.kinematic = value;
-        rb->velocity = {};
+        // Release inherits the last simulated move, never an unconsumed target.
+        if (value) rb->velocity = {};
         rb->forces = {};
         rb->sleeping = value;
         rb->sleep_changed = !value;
         rb->move_position.reset();
         rb->move_rotation.reset();
     }
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", void, rb_set_kinematic,
+              (Il2CppObject* self, bool value)) {
+    set_kinematic(body(self), value);
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_isKinematic_Injected(System.IntPtr)", bool, rb_kinematic_native,
+              (intptr_t self)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    return rb && rb->dynamics.kinematic;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic_Injected(System.IntPtr,System.Boolean)", void,
+              rb_set_kinematic_native, (intptr_t self, bool value)) {
+    set_kinematic(object_cast<Rigidbody>(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::Sleep()", void, rb_sleep, (Il2CppObject* self)) {

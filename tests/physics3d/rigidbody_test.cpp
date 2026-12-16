@@ -626,6 +626,125 @@ void collision_detection() {
     fixed_update(dt);
 }
 
+// Unity 2020.3.49f1. Recreating the hub changes the solve order of its four joints
+// relative to the outer links. Compare the very first step, before the errors settle.
+void joint_switch() {
+    auto change = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
+    if (!change) return;
+    constexpr int parent[] = {-1, 0, 1, 2, 2, 2, 3, 4, 5};
+    constexpr float mass[] = {6, 2, 9, 1, 1, 2, 2, 3, 1};
+    constexpr Vector3 rest[] = {{}, {0, .5f, 0}, {0, 1, 0}, {-.5f, 1, 0}, {.5f, 1, 0},
+                                {0, 1.5f, 0}, {-1, 1, 0}, {1, 1, 0}, {0, 2, 0}};
+    Rigidbody* links[9];
+    for (int i = 0; i < 9; ++i) {
+        auto* go = player::create_game_object("Link");
+        go->transform()->set_position(rest[i]);
+        component<SphereCollider>(go)->shape = {{0, .0625f, 0}, .125f};
+        auto& d = (links[i] = component<Rigidbody>(go))->dynamics;
+        d.kinematic = i == 2;
+        d.use_gravity = false;
+        d.mass = mass[i];
+        d.iterations = 7;
+        if (i == 0) continue;
+        auto* joint = component<CharacterJoint>(go);
+        joint->settings.low.limit = joint->settings.high.limit = 0;
+        joint->settings.swing1.limit = joint->settings.swing2.limit = 0;
+        joint->connect(links[parent[i]]);
+    }
+    fixed_update(1.f / 60);
+    auto hub = [] { return query_scene()->raycast({0, 1, -1}, {0, 0, 1}, 2); };
+    const auto pinned = hub();
+    for (int i = 0; i < 9; ++i) {
+        links[i]->transform()->set_position({rest[i].x + (7 * i % 5 - 2) / 64.f,
+                                             rest[i].y + (3 * i % 7 - 3) / 128.f, (i % 3 - 1) / 64.f});
+    }
+    sync_transforms();
+    change(reinterpret_cast<Il2CppObject*>(&links[2]), false);
+    for (int i = 0; i < 9; ++i) {
+        links[i]->velocity.linear = {float(i % 2 * 2 - 1), float(i % 3 - 1), (7 * i % 5 - 2) * .5f};
+        links[i]->velocity.angular = {float(i % 2 * 4 - 2), float(i % 3 - 1), (7 * i % 5 - 2) * 1.5f};
+    }
+    fixed_update(1.f / 60);
+    const auto released = hub();
+    expect(pinned && released && pinned->body == released->body, "release preserves the jointed actor");
+    expect_near(links[0]->transform()->position().x, -.05027627, 1e-5, "released fork root");
+    expect_near(links[2]->velocity.linear.x, -.766019, 1e-4, "released hub velocity");
+    expect_near(links[5]->velocity.angular.z, -4.288027, 1e-4, "released branch spin");
+    expect_near(links[8]->transform()->position().z, .00821706, 1e-5, "released fork tip");
+    change(reinterpret_cast<Il2CppObject*>(&links[2]), true);
+    sync_transforms();
+    const auto repinned = hub();
+    expect(released && repinned && released->body == repinned->body, "repin preserves the jointed actor");
+    for (auto* link : links) link->game_object->set_active_self(false);
+    fixed_update(dt);
+}
+
+void kinematic_motion() {
+    using Obj = Il2CppObject*;
+    auto change = test_icall<void (*)(Obj, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
+    auto set = test_icall<void (*)(Obj, const Vector3*)>("UnityEngine.Rigidbody::set_velocity_Injected(UnityEngine.Vector3&)");
+    auto spin = test_icall<void (*)(Obj, const Vector3*)>("UnityEngine.Rigidbody::set_angularVelocity_Injected(UnityEngine.Vector3&)");
+    if (!change || !set || !spin) return;
+    auto* go = player::create_game_object("Moving sphere");
+    auto* rb = component<Rigidbody>(go);
+    component<SphereCollider>(go);
+    rb->dynamics.use_gravity = false;
+    rb->dynamics.kinematic = true;
+    rb->dynamics.collision_mode = 2;
+    rb->dynamics.constraints = 64;
+    auto self = reinterpret_cast<Obj>(&rb);
+    auto hit = [] { return query_scene()->raycast({0, 0, -2}, {0, 0, 1}, 4); };
+    sync_transforms();
+    const auto first = hit();
+    rb->move_position = {.1f, 0, 0};
+    rb->move_rotation = unity_math::from_euler_rad({0, .08f, 0});
+    fixed_update(dt);
+    rb->move_position = {2, 0, 0};
+    rb->move_rotation = {0, 0, 0, 1};
+    sync_transforms();
+    change(self, false);
+    expect_near(rb->velocity.linear.x, 5, 1e-4, "release keeps completed kinematic translation");
+    expect_near(rb->velocity.angular.y, 4, 1e-4, "release keeps completed kinematic spin");
+    rb->add_force(ForceMode::Impulse, {}, rotate(rb->transform()->rotation(), {0, 0, 1}));
+    fixed_update(dt);
+    expect_near(rb->velocity.angular.x, 0, 1e-5, "released local Z lock blocks tilt");
+    expect_near(rb->velocity.angular.z, 0, 1e-5, "release applies the principal Z lock before an impulse");
+    const auto released = hit();
+    expect(first && released && first->collider == released->collider && first->body != released->body,
+           "an isolated sphere rebuilds the actor and keeps its collider identity on release");
+    expect_near(rb->transform()->position().x, .2, 1e-5, "pending kinematic target discarded");
+    expect_near(rb->velocity.angular.y, 3.996, 1e-4, "completed rotation continues with angular damping");
+    change(self, true);
+    expect(rb->velocity.linear.x == 0 && rb->velocity.angular.y == 0, "entering kinematic clears dynamic motion");
+    rb->move_position = {.3f, 0, 0};
+    rb->move_rotation = {0, 0, 0, 1};
+    fixed_update(dt);
+    rb->set_detect_collisions(false);
+    change(self, false);
+    const Vector3 zero{}, rise{0, 1, 0};
+    set(self, &rise);
+    spin(self, &zero);
+    fixed_update(dt);
+    expect(!hit(), "switch keeps detection disabled");
+    expect_near(rb->transform()->position().x, .3, 1e-5, "user velocity replaces inherited translation");
+    expect_near(rb->transform()->position().y, dt, 1e-5, "new velocity integrates immediately");
+    expect_near(rb->velocity.angular.y, 0, 1e-5, "explicit zero clears inherited spin");
+    rb->set_detect_collisions(true);
+    change(self, true);
+    rb->transform()->set_position({0, 0, 0});
+    sync_transforms();
+    const auto pinned = hit();
+    expect(first && pinned && first->collider == pinned->collider, "repin applies pose edits to the same collider");
+    rb->move_position = {5, 0, 0};
+    sync_transforms();
+    change(self, false);
+    change(self, true);
+    fixed_update(dt);
+    expect_near(rb->transform()->position().x, 0, 1e-5, "repin cannot revive a canceled target");
+    go->set_active_self(false);
+    fixed_update(dt);
+}
+
 // Unity 2020.3, four links at rest along Y. Move the kinematic chain between connecting
 // the joints and its first physics step. Each limit is relative to the original link pose.
 void joint_chain() {
@@ -832,6 +951,10 @@ void creation() {
 
 int main() {
     joint_chain();
+    // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.
+    physics3d::shutdown();
+    joint_switch();
+    kinematic_motion();
     collision_detection();
     forces();
     rotation_locks();

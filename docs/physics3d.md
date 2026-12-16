@@ -261,9 +261,15 @@ when connected, or once scene loading or cloning has wired the bodies. Posing a
 or reassigning the same body preserves that frame. Positive owner spin reaches the low
 twist limit, as measured by the
 [Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
-Transform. Replacing either actor after a mass, collider or kinematic edit preserves the
-reference pose. Removing an actor releases its constraints before the actor itself. Removing
-a joint releases it on the next sync.
+Transform. On a jointed body, changing [`isKinematic` alone](../tests/conformance/probes/physics3d-joint-switch.md)
+keeps the actor and its constraints in place. Rebuilding only the joints on a changed body
+would reorder them relative to other branches and change the first solver step. Bodies without
+joints keep the existing rebuild path to preserve contact ordering.
+
+For both paths, entering kinematic mode clears dynamic motion. Release retains velocity from the last
+completed move and cancels pending targets. Explicit velocity assignments after release take
+precedence. Mass or collider changes still replace the actor and preserve the reference pose.
+Removing an actor releases its constraints first. Removing a joint releases it on the next sync.
 
 Serialized projection tolerances and inverse mass scales also reach PhysX. D6 shares restitution
 and contact distance across a limit pair or cone, so the bridge uses the larger of the two
