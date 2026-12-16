@@ -1,0 +1,6 @@
+BEGIN physics3d-defaults default
+offset f:3C23D70A solver 6 1 cap f:41200000
+near p:10150 enter
+far p:10250
+overlap p:8000 enter
+END

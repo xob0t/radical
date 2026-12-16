@@ -305,6 +305,22 @@ RADICAL_ICALL("UnityEngine.CharacterController::get_isGrounded()", bool, cc_grou
     return (cc_flags(self) & ControllerMove::Below) != 0;
 }
 
+RADICAL_ICALL("UnityEngine.Physics::get_defaultContactOffset()", float, default_contact_offset, ()) {
+    return settings().contact_offset;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::get_defaultMaxDepenetrationVelocity()", float, default_depenetration, ()) {
+    return settings().body_defaults.max_depenetration_velocity;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::get_defaultSolverIterations()", int32_t, default_iterations, ()) {
+    return settings().body_defaults.iterations;
+}
+
+RADICAL_ICALL("UnityEngine.Physics::get_defaultSolverVelocityIterations()", int32_t, default_velocity_iterations, ()) {
+    return settings().body_defaults.velocity_iterations;
+}
+
 RADICAL_ICALL("UnityEngine.Physics::get_gravity_Injected(UnityEngine.Vector3&)", void, physics_gravity, (Vector3* ret)) {
     if (ret) *ret = settings().gravity;
 }
