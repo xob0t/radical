@@ -31,9 +31,11 @@ public:
     int free_calls = 0;
     int bad_frees = 0;
     int32_t next_uid = 1;
+    std::vector<size_t> attempted_sizes;
 
     BlockHandle alloc_block(size_t size, bool own, bool /*quiet*/) override {
         alloc_calls++;
+        attempted_sizes.push_back(size);
         if (own) own_alloc_calls++;
         if (live_bytes + size > max_bytes) return {};
         auto* mem = static_cast<uint8_t*>(std::malloc(size));
@@ -418,6 +420,97 @@ void test_may_rename_upload() {
     heap.free(held, held_got);
 }
 
+void test_shared_block_stepdown_uses_kernel_tail() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    constexpr size_t kM = 1024 * 1024;
+    // Simulate Vita CDRAM with 42 MiB available: two 16 MiB blocks leave a 10 MiB tail (< 16 MiB).
+    FakeBackend be;
+    be.max_bytes = 42 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    size_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    // Fill two 16 MiB blocks with 15 MiB each (only 1 MiB free in each, so neither fits >=1.5 MiB).
+    uint8_t* a0 = heap.alloc(7500 * 1024, 64, g0);
+    uint8_t* a1 = heap.alloc(7500 * 1024, 64, g1);
+    uint8_t* b0 = heap.alloc(7500 * 1024, 64, g2);
+    uint8_t* b1 = heap.alloc(7500 * 1024, 64, g3);
+    expect(a0 && a1 && b0 && b1 && heap.stats().blocks == 2 && heap.stats().reserved == 32 * kM,
+           "two 16 MiB blocks hold four 7.3 MiB allocations");
+
+    // Request a 3.52 MiB RenderTexture (< 8 MiB own threshold): 16 MiB fails, step-down opens 8 MiB shared block.
+    be.attempted_sizes.clear();
+    size_t rt_got = 0;
+    uint8_t* rt = heap.alloc(3600 * 1024, 64, rt_got);
+    expect(rt != nullptr && rt_got == 3600 * 1024, "3.52 MiB RT succeeds from 10 MiB tail via 8 MiB step-down block");
+    expect(be.attempted_sizes == std::vector<size_t>({16 * kM, 8 * kM}),
+           "8 MiB step-down tries 16 MiB then 8 MiB");
+    expect(heap.stats().blocks == 3 && heap.stats().reserved == 40 * kM, "opened 8 MiB shared block cleanly");
+
+    // A second 3.52 MiB RT fits inside the same 8 MiB shared block with zero extra kernel blocks.
+    const int calls_before = be.alloc_calls;
+    size_t rt2_got = 0;
+    uint8_t* rt2 = heap.alloc(3600 * 1024, 64, rt2_got);
+    expect(rt2 != nullptr && be.alloc_calls == calls_before, "second 3.52 MiB RT fits inside the 8 MiB shared block");
+
+    // Freeing one stepped-down allocation allows reuse of that span without opening another kernel block.
+    heap.free(rt, rt_got);
+    rt = nullptr;
+    size_t rt3_got = 0;
+    uint8_t* rt3 = heap.alloc(3600 * 1024, 64, rt3_got);
+    expect(rt3 != nullptr && be.alloc_calls == calls_before, "freed stepped-down span is reused with no new block");
+
+    // Freeing all allocations in the stepped-down block marks it empty and releasable.
+    heap.free(rt2, rt2_got);
+    heap.free(rt3, rt3_got);
+    expect(heap.release_empty_shared() == 8 * kM && heap.stats().blocks == 2,
+           "empty stepped-down shared block releases cleanly back to backend");
+
+    // Exact granule-aligned tail fallback: 3600 KiB aligns up to 3840 KiB (15 * 256 KiB).
+    // With 3840 KiB left above the two 16 MiB blocks, 16 -> 8 -> 4 MiB all fail and 3840 KiB succeeds.
+    be.max_bytes = 32 * kM + 3840 * 1024;
+    be.attempted_sizes.clear();
+    size_t exact_got = 0;
+    uint8_t* exact = heap.alloc(3600 * 1024, 64, exact_got);
+    expect(exact != nullptr && exact_got == 3600 * 1024, "3600 KiB succeeds via exact granule-aligned 3840 KiB tail");
+    expect(be.attempted_sizes == std::vector<size_t>({16 * kM, 8 * kM, 4 * kM, 3840 * 1024}),
+           "exact-tail fallback tries 16 MiB -> 8 MiB -> 4 MiB -> 3840 KiB");
+    expect(heap.stats().blocks == 3 && heap.stats().reserved == 32 * kM + 3840 * 1024,
+           "exact-tail block reserved exact 3840 KiB");
+
+    // Free and reallocate inside the exact-tail block to verify reuse before releasing it.
+    const int calls_exact = be.alloc_calls;
+    heap.free(exact, exact_got);
+    size_t exact2_got = 0;
+    uint8_t* exact2 = heap.alloc(3600 * 1024, 64, exact2_got);
+    expect(exact2 != nullptr && be.alloc_calls == calls_exact, "freed exact-tail block is reused without new backend alloc");
+    heap.free(exact2, exact2_got);
+    expect(heap.release_empty_shared() == 3840 * 1024 && heap.stats().blocks == 2,
+           "empty exact-tail block releases cleanly");
+
+    // Terminal failure: only 3584 KiB remains (< 3840 KiB aligned request). All step-down attempts fail
+    // and leave heap stats and backend live bytes unchanged.
+    be.max_bytes = 32 * kM + 3584 * 1024;
+    const HeapStats st_before = heap.stats();
+    const size_t live_before = be.live_bytes;
+    be.attempted_sizes.clear();
+    size_t fail_got = 1234;
+    uint8_t* fail = heap.alloc(3600 * 1024, 64, fail_got);
+    expect(fail == nullptr, "3600 KiB fails when kernel tail is only 3584 KiB");
+    expect(be.attempted_sizes == std::vector<size_t>({16 * kM, 8 * kM, 4 * kM, 3840 * 1024}),
+           "terminal failure exhausts 16 MiB -> 8 MiB -> 4 MiB -> 3840 KiB");
+    expect(heap.stats().blocks == st_before.blocks && heap.stats().reserved == st_before.reserved &&
+               heap.stats().used == st_before.used && be.live_bytes == live_before,
+           "terminal failure leaves heap stats and backend allocations unchanged");
+
+    heap.free(a0, g0);
+    heap.free(a1, g1);
+    heap.free(b0, g2);
+    heap.free(b1, g3);
+    expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "all memory freed cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +525,7 @@ int main() {
     test_can_fit_shared();
     test_can_prewarm_cdram();
     test_may_rename_upload();
+    test_shared_block_stepdown_uses_kernel_tail();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
