@@ -139,8 +139,13 @@ void set_carve_boxes(const std::vector<CarveBox>& boxes) {
     };
     if (std::equal(boxes.begin(), boxes.end(), obstacles.begin(), obstacles.end(), same)) return;
     obstacles = boxes;
-    for (auto& [scene, s] : surfaces) s->carved = carve(*s, obstacles);
-    ++generation;
+    bool changed = false;
+    for (auto& [scene, s] : surfaces) {
+        auto next = carve(*s, obstacles);
+        if (s->carved || next) changed = true;
+        s->carved = std::move(next);
+    }
+    if (changed) ++generation;
 }
 
 bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit, int agent_type) {

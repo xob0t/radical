@@ -361,6 +361,28 @@ void obstacle_lifecycle() {
     deactivate(1);
 }
 
+void obstacle_unload() {
+    const int floor = player::add_empty_scene_for_test("Ground");
+    activate(floor, decode(floor_bake()));
+    const int props = player::add_empty_scene_for_test("Props");
+    auto* go = new GameObject();
+    go->scene_handle = props;
+    auto* transform = new Transform();
+    auto* obstacle = new Obstacle();
+    go->add_component(transform);
+    go->add_component(obstacle);
+    const Vector3 center{3, 0, 1};
+    transform->set_position(center);
+    obstacle->settings.shape = 1;
+    obstacle->settings.carve = true;
+    update_obstacles(0);
+    Hit hit;
+    CHECK(!sample_position(center, 0.1f, -1, hit));
+    CHECK(player::unload_scene_runtime(props));
+    CHECK(sample_position(center, 0.1f, -1, hit));
+    CHECK(player::unload_scene_runtime(floor));
+}
+
 void carving_layers() {
     auto b = floor_bake();
     b.position = {10, 0, 5};
@@ -404,6 +426,7 @@ void carving_layers() {
 
 int main() {
     malformed();
+    obstacle_unload();
     queries();
     carving();
     carving_layers();

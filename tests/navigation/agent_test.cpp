@@ -170,6 +170,36 @@ void path_following() {
     check(!a.pending && !a.has_path() && a.position.x == 3, "reset cancels pending movement");
 }
 
+void changing_obstacles() {
+    Actor actor;
+    Agent& a = actor.a;
+    a.settings.auto_repath = false;
+    a.settings.speed = 6;
+    a.settings.acceleration = 100;
+    check(a.set_destination({7, 1, 4}), "route before carving");
+    update_agents(0.25f);
+    const auto before = revision();
+    CarveBox box{{40, 1, 4}, {0.1f, 1, 0.3f}, {0, 0, 0, 1}};
+    set_carve_boxes({box});
+    check(revision() == before, "boxes outside the surface leave it unchanged");
+    box.center = {4, 1, 1};
+    set_carve_boxes({box});
+    update_agents(0.25f);
+    check(!a.stale() && a.position.x > 2, "a remote cut keeps the route with auto-repath disabled");
+    const float x = a.position.x;
+    box.center = {x + 0.75f, 1, 4};
+    set_carve_boxes({box});
+    update_agents(0.25f);
+    check(a.stale() && a.position.x == x, "an intersecting cut invalidates the old route");
+    set_carve_boxes({});
+    a.settings.auto_repath = true;
+    update_agents(0.25f);
+    set_carve_boxes({box});
+    update_agents(0.25f);
+    check(a.has_path() && a.position.x < box.center.x, "carried velocity cannot cross the new cut");
+    set_carve_boxes({});
+}
+
 void lifecycle() {
     Actor actor;
     Agent& a = actor.a;
@@ -278,6 +308,7 @@ int main() {
     path_following();
     steering();
     corners();
+    changing_obstacles();
     lifecycle();
     return summary("navmesh_agent");
 }
