@@ -31,6 +31,11 @@ struct ReverbParams {
     float early_late_mix = 50.0f;      // [0, 100] %: 0 = early reflections only, 100 = late reverb only
     float wet_db = -6.0f;              // [-80, 20] dB
     float dry_db = 0.0f;               // [-80, 20] dB
+
+    // Unity's mixer has independent levels instead of early_late_mix. The default keeps the port DSP mix law.
+    bool independent_levels = false;
+    float reflections_db = 0.0f;
+    float late_db = 0.0f;
 };
 
 class Reverb {
@@ -51,7 +56,7 @@ public:
     // In place on `n` interleaved stereo frames: dry * input + wet * reverb(input).
     void process(float* stereo, int n);
     // The tank still sounds: the input was non-silent within the pre-delay and the longest line, or the last output
-    // was above -100 dB. A bus with a ringing reverb is processed even when nothing plays into it, for its tail.
+    // was above -100 dB (-140 dB with Unity automation). A bus with a ringing reverb is processed even when nothing plays into it, for its tail.
     bool ringing() const;
     // The pre-delay it was sized for, in frames; and what a Reverb made for `p` at `rate` would be sized for.
     int pre_capacity() const { return pre_len_; }
@@ -116,7 +121,7 @@ private:
     int tap_at_[kTaps] = {};
     float tap_l_[kTaps] = {}, tap_r_[kTaps] = {};
     float early_gain_ = 0.5f, late_gain_ = 0.5f, wet_ = 0.0f, dry_ = 1.0f;
-    float out_peak_ = 0.0f;
+    float out_peak_ = 0.0f, silence_ = 1e-5f;
     int64_t quiet_frames_ = INT64_MAX / 2;  // frames since the input last carried sound
 };
 
