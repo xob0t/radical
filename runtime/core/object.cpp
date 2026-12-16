@@ -645,6 +645,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::LineRenderer: return "LineRenderer";
         case ClassID::TrailRenderer: return "TrailRenderer";
         case ClassID::Tilemap: return "Tilemap";
+        case ClassID::CharacterJoint: return "CharacterJoint";
         case ClassID::Rigidbody: return "Rigidbody";
         case ClassID::Rigidbody2D: return "Rigidbody2D";
         case ClassID::CircleCollider2D: return "CircleCollider2D";
@@ -1008,6 +1009,7 @@ bool Object::is_component() const {
         case ClassID::Canvas:
         case ClassID::CanvasGroup:
         case ClassID::SpriteMask:
+        case ClassID::CharacterJoint:
         case ClassID::Rigidbody:
         case ClassID::Rigidbody2D:
         case ClassID::CircleCollider2D:

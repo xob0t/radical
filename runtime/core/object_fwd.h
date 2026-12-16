@@ -78,6 +78,7 @@ enum class ClassID : int32_t {
     BoxCollider = 65,
     CapsuleCollider = 136,
     CharacterController = 143,
+    CharacterJoint = 144,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,
     ParticleSystemRenderer = 199,

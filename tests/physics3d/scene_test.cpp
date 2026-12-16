@@ -65,6 +65,56 @@ void compound() {
     CHECK(s->remove(free) && !s->velocity(free));
 }
 
+void character_joint() {
+    const Quaternion identity{0, 0, 0, 1};
+    for (bool collide : {false, true}) {
+        auto s = Scene::create({0, 0, 0});
+        auto parent = s->add({Sphere{0.5f}, {}, Motion::Kinematic});
+        auto child = s->add({Sphere{0.5f}, {{0.8f, 0, 0}}, Motion::Dynamic});
+        CharacterConstraint c;
+        c.anchor = {0, 1, 0};
+        c.connected_anchor = {0.8f, 1, 0};
+        c.collision = collide;
+        CHECK(s->add_character_joint(child, child, identity, c) == no_joint);
+        auto id = s->add_character_joint(child, parent, identity, c);
+        CHECK(id != no_joint);
+        for (int i = 0; i < 30; ++i) CHECK(s->step(dt));
+        // Off-centre pivot lets contact rotate the overlapping spheres apart.
+        CHECK(collide ? s->pose(child)->position.x > 0.96f : near(s->pose(child)->position.x, 0.8f));
+        CHECK(s->remove(parent) && !s->remove_joint(id));
+        CHECK(s->add_character_joint(child, parent, identity, c) == no_joint);
+        CHECK(s->remove(child) && s->empty());
+    }
+
+    // A non-default twist axis, one locked swing and one limited swing against the world.
+    auto spin = [&](Vector3 velocity) {
+        auto s = Scene::create();
+        auto child = s->add({unit, {}, Motion::Dynamic});
+        CharacterConstraint c;
+        c.axis = {0, 0, 1};
+        c.swing_axis = {1, 0, 0};
+        c.low.limit = -10;
+        c.high.limit = 60;
+        c.swing1.limit = 35;
+        c.swing2.limit = 0;
+        auto id = s->add_character_joint(child, no_body, identity, c);
+        CHECK(id != no_joint);
+        for (int i = 0; i < 45; ++i) {
+            CHECK(s->set_angular_velocity(child, velocity));
+            CHECK(s->step(dt));
+        }
+        auto pose = s->pose(child).value();
+        CHECK(near(pose.position.y, 0));
+        CHECK(s->remove_joint(id) && !s->remove_joint(id));
+        CHECK(s->step(dt) && s->pose(child)->position.y < 0);
+        return 2 * std::acos(std::min(1.f, pose.rotation.w)) * 57.29578f;
+    };
+    CHECK(near(spin({0, 0, 3}), 10, 3));
+    CHECK(near(spin({0, 0, -3}), 60, 3));
+    CHECK(near(spin({3, 0, 0}), 35, 3));
+    CHECK(near(spin({0, 3, 0}), 0, 1));
+}
+
 void continuous_collision() {
     auto s = Scene::create();
     CHECK(s->add({Box{{0.05f, 5, 5}}, {{2, 0, 0}}}));
@@ -344,6 +394,7 @@ void controller_lifetime() {
 int main() {
     dynamics();
     compound();
+    character_joint();
     continuous_collision();
     queries();
     lifetime_and_validation();

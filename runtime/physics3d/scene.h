@@ -57,6 +57,26 @@ struct Velocity {
     Vector3 linear{}, angular{};
 };
 
+enum class JointId : uint32_t {};
+constexpr JointId no_joint{};
+
+// Unity angular values are in degrees, including the limit contact distances.
+struct JointLimit {
+    float limit = 0, bounciness = 0, contact_distance = 0;
+};
+struct LimitSpring {
+    float spring = 0, damper = 0;
+};
+struct CharacterConstraint {
+    Vector3 anchor{}, connected_anchor{};  // metres in actor space, or world space for a null connection
+    Vector3 axis{1, 0, 0}, swing_axis{0, 1, 0};
+    JointLimit low{-20}, high{20}, swing1{20}, swing2{20};
+    LimitSpring twist_spring, swing_spring;
+    bool collision = false, preprocessing = true, projection = false;
+    float projection_distance = 0.1f, projection_angle = 180;
+    float mass_scale = 1, connected_mass_scale = 1;
+};
+
 struct Hit {
     BodyId body;
     float distance;
@@ -106,6 +126,11 @@ public:
     bool move_kinematic(BodyId id, Pose target);    // reached on the next step
     bool set_gravity(Vector3 gravity);
     bool step(float seconds);  // one synchronous step, including fetchResults
+
+    // Rest rotation maps the owner's local axes to the connected body's space.
+    // Removing either actor also releases its joints.
+    JointId add_character_joint(BodyId owner, BodyId connected, Quaternion rest, const CharacterConstraint& joint);
+    bool remove_joint(JointId id);
 
     ControllerId add_controller(const CapsuleController& capsule);  // no_controller on failure
     bool remove_controller(ControllerId id);

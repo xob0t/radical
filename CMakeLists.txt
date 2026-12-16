@@ -340,6 +340,8 @@ if(RADICAL_PHYSICS3D)
   if(WIN32 OR RADICAL_LINUX_X64)
     target_compile_definitions(radical_runtime PRIVATE RADICAL_PHYSICS3D)
     target_sources(radical_runtime PRIVATE
+      runtime/physics3d/character_joint.cpp
+      runtime/bindings/character_joint.cpp
       runtime/physics3d/load.cpp
       runtime/physics3d/rigidbody.cpp
       runtime/physics3d/world.cpp

@@ -29,6 +29,11 @@ Rigidbody* attached_rigidbody(Transform* t);
 class Rigidbodies {
 public:
     bool empty() const;
+    BodyId id(const Rigidbody* rb) const {
+        if (!rb) return no_body;
+        auto it = actors_.find(rb->creation);
+        return it == actors_.end() ? no_body : it->second.id;
+    }
     void attach(Rigidbody* rb, Transform* t, Attachment part);
     void sync(Scene& scene);
     void write_back(const Scene& scene);

@@ -302,6 +302,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
 #ifdef RADICAL_PHYSICS3D
         case 136: return {"UnityEngine", "CapsuleCollider"};
         case 143: return {"UnityEngine", "CharacterController"};
+        case 144: return {"UnityEngine", "CharacterJoint"};
 #endif
         case 157: return {"UnityEngine", "LightmapSettings"};
         case 198: return {"UnityEngine", "ParticleSystem"};

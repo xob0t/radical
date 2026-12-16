@@ -3,7 +3,7 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders and Rigidbodies to PhysX. The scene library and its test can also be built independently.
+BoxColliders, Rigidbodies and CharacterJoints to PhysX. The scene library and its test can also be built independently.
 
 ## Build and test
 
@@ -90,9 +90,34 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
 - Kinematic actors follow Transform changes and accept `MovePosition` and `MoveRotation` targets
   for the next step. The [Rigidbody test](../tests/physics3d/rigidbody_test.cpp) exercises both
   motion types without a controller in the scene.
-- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces, joints,
+- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Forces,
   manual inertia tensors and collision callbacks are outside this implementation. The player
   also lacks mesh colliders, shear, `SimpleMove`, trigger and controller queries and the `autoSyncTransforms` switch.
+
+### CharacterJoint
+
+The [component](../runtime/physics3d/character_joint.cpp) loads class 144 and resolves its
+`m_ConnectedBody` reference. `Instantiate` remaps references inside the clone. The
+[Unity 2020 bindings](../runtime/bindings/character_joint.cpp) support `Joint.connectedBody`,
+anchors, automatic anchor configuration, axes, twist and swing limits and their springs,
+collision and preprocessing. An explicit null body attaches to the world. A missing, inactive
+or retired body suspends the constraint.
+
+Each joint uses a PhysX D6 constraint with locked translation. The owner's local twist axis and
+swing axis define X and Y. The connected frame preserves their relative orientation at first
+sync. Positive owner spin reaches the low twist limit, as measured by the
+[Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
+Transform. Automatic anchors align at connection time. Replacing either actor after a mass,
+collider or kinematic edit preserves the reference pose. Removing an actor releases its
+constraints before the actor itself. Removing a joint releases it on the next sync.
+
+Serialized projection tolerances and inverse mass scales also reach PhysX. D6 shares restitution
+and contact distance across a limit pair or cone, so the bridge uses the larger of the two
+values. When neither specifies a positive distance, PhysX computes its usual margin from
+the range. A zero swing limit locks that axis. Break forces, force reporting, articulation bodies,
+other joint types and Unity 6 joint bindings remain unsupported. The Unity 6 probe records the
+reference behaviour with an expected difference. The [native tests](../tests/physics3d/rigidbody_test.cpp)
+exercise the Unity 2020 calling convention.
 
 ## Scene contract
 
@@ -146,5 +171,5 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
 teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
-Events, mesh cooking, joints and CCD are future work. There is no claim of
+Events, mesh cooking and other joint types are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.

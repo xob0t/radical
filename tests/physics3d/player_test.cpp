@@ -4,6 +4,7 @@
 
 #include "assets/assets.h"
 #include "bindings/box_collider.h"
+#include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
@@ -173,9 +174,30 @@ void make_scene(const std::filesystem::path& dir) {
     put(cap, 3.f);
     put(cap, 2);
     put(cap, Vector3{1, 2, 3});
-    write_file(dir / "level0", {go, transform, box, cc, rb, capsule},
+    Type joint(144, "CharacterJoint");
+    joint.reference(1, "m_GameObject");
+    joint.reference(1, "m_ConnectedBody");
+    joint.vec("m_Anchor");
+    joint.vec("m_Axis");
+    joint.node(1, "bool", "m_AutoConfigureConnectedAnchor", 1, 0x4000);
+    joint.vec("m_ConnectedAnchor");
+    joint.vec("m_SwingAxis");
+    joint.node(1, "SoftJointLimit", "m_LowTwistLimit", 12);
+    for (auto field : {"limit", "bounciness", "contactDistance"}) joint.node(2, "float", field, 4);
+    joint.node(1, "bool", "m_EnableCollision", 1);
+    Bytes j = ref(13) + ref(9), joint_t = ref(13);
+    put(joint_t, Vector3{0, 6, 0});
+    put(j, Vector3{0, 1, 0});
+    put(j, Vector3{0, 0, 1});
+    j += Bytes(4, 0);
+    put(j, Vector3{0, -1, 0});
+    put(j, Vector3{1, 0, 0});
+    for (float v : {-35.f, 0.2f, 2.f}) put(j, v);
+    j += char(1);
+    write_file(dir / "level0", {go, transform, box, cc, rb, capsule, joint},
                {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
-                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap}});
+                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap},
+                {0, object(14, 0)}, {1, joint_t}, {6, j}});
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -403,7 +425,14 @@ int main() {
     expect(box && c && box->game_object && c->game_object && box->game_object->transform() && c->game_object->transform(),
            "serialized colliders and transforms attach to their GameObjects");
     if (!g_failures) exercise(c, box);
+    // Load the joint first so resolving m_ConnectedBody must also load its Rigidbody.
+    auto* joint = fast_object_cast<CharacterJoint>(assets::load(assets::db().find(level, 15)));
     auto* rb = fast_object_cast<Rigidbody>(assets::load(assets::db().find(level, 9)));
+    expect(joint && joint->game_object && joint->game_object->transform() && joint->connected_body() == rb &&
+           !joint->auto_anchor && joint->settings.anchor.y == 1 && joint->settings.connected_anchor.y == -1 &&
+           joint->settings.axis.z == 1 && joint->settings.swing_axis.x == 1 && joint->settings.low.limit == -35 &&
+           joint->settings.low.bounciness == 0.2f && joint->settings.low.contact_distance == 2 &&
+           joint->settings.collision, "serialized CharacterJoint, nested limit and connected Rigidbody PPtr");
     expect(rb && rb->transform() && rb->transform()->position().y == 8 && rb->dynamics.mass == 5 &&
            rb->dynamics.drag == 0.2f && rb->dynamics.angular_drag == 0.3f && !rb->dynamics.use_gravity &&
            rb->dynamics.kinematic && rb->interpolation == 2 && rb->dynamics.constraints == 112 &&

@@ -190,6 +190,12 @@ struct Scene::Impl {
     Owned<PxScene> scene;
     std::unordered_map<BodyId, Owned<PxRigidActor>> actors;
     BodyId next = 1;
+    struct Joint {
+        BodyId owner, connected;
+        Owned<PxD6Joint> constraint;
+    };
+    std::unordered_map<JointId, Joint> joints;
+    uint32_t next_joint = 1;
     // Reverse destruction order releases controllers before their manager, actors and scene.
     Owned<PxControllerManager> manager;
     std::unordered_map<ControllerId, Owned<PxController>> controllers;
@@ -286,7 +292,94 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
     return id;
 }
 
-bool Scene::remove(BodyId id) { return impl_->actors.erase(id) != 0; }
+bool Scene::remove(BodyId id) {
+    auto& w = *impl_;
+    auto actor = w.actors.find(id);
+    if (actor == w.actors.end()) return false;
+    if (actor->second->is<PxRigidDynamic>()) {
+        for (auto it = w.joints.begin(); it != w.joints.end();) {
+            if (it->second.owner == id || it->second.connected == id) it = w.joints.erase(it);
+            else ++it;
+        }
+    }
+    w.actors.erase(actor);
+    return true;
+}
+
+bool Scene::remove_joint(JointId id) { return impl_->joints.erase(id) != 0; }
+
+JointId Scene::add_character_joint(BodyId owner, BodyId connected, Quaternion rest, const CharacterConstraint& c) {
+    auto& w = *impl_;
+    auto actor = [&](BodyId id) -> PxRigidDynamic* {
+        auto it = w.actors.find(id);
+        return it == w.actors.end() ? nullptr : it->second->is<PxRigidDynamic>();
+    };
+    auto* a = actor(owner);
+    auto* b = actor(connected);
+    if (!w.next_joint || !a || a == b || (connected && !b)) return no_joint;
+
+    // X is twist. Orthogonalize swing 1 against it, including degenerate authoring axes.
+    PxVec3 x = px(c.axis).getNormalized();
+    if (!x.isNormalized()) x = PxVec3(1, 0, 0);
+    PxVec3 z = x.cross(px(c.swing_axis)).getNormalized();
+    if (!z.isNormalized())
+        z = x.cross(PxAbs(x.y) < 0.9f ? PxVec3(0, 1, 0) : PxVec3(0, 0, 1)).getNormalized();
+    const PxQuat basis(PxMat33(x, z.cross(x), z));
+    const PxTransform local(px(c.anchor), basis);
+    const PxTransform other(px(c.connected_anchor), PxQuat(rest.x, rest.y, rest.z, rest.w) * basis);
+    if (!local.isValid() || !other.isValid()) return no_joint;
+
+    // D6 measures actor 1 relative to 0. Positive owner spin hits Unity's low twist limit.
+    Owned<PxD6Joint> joint(PxD6JointCreate(*w.sdk->physics, a, local, b, other));
+    if (!joint) return no_joint;
+    const float rad = PxPi / 180.f;
+    auto tune = [rad](PxJointLimitParameters& p, LimitSpring spring, JointLimit l, JointLimit h) {
+        p.stiffness = std::max(0.f, spring.spring);
+        p.damping = std::max(0.f, spring.damper);
+        // PhysX shares these parameters across both ends of a pair / axes of a cone.
+        p.restitution = std::clamp(std::max(l.bounciness, h.bounciness), 0.f, 1.f);
+        // With no authored margin use PhysX's range-dependent default. A literal zero
+        // activates the hard stop only after a fast body has crossed the limit.
+        const float distance = std::max(l.contact_distance, h.contact_distance);
+        if (distance > 0) p.contactDistance = distance * rad;
+    };
+    // D6 starts with all six axes locked. A zero swing range locks only that axis.
+    const float low = std::clamp(c.low.limit, -180.f, 180.f);
+    const float high = std::clamp(c.high.limit, -180.f, 180.f);
+    if (low < high) {
+        PxJointAngularLimitPair twist(low * rad, high * rad);
+        tune(twist, c.twist_spring, c.low, c.high);
+        if (!twist.isValid()) return no_joint;
+        joint->setTwistLimit(twist);
+        joint->setMotion(PxD6Axis::eTWIST, PxD6Motion::eLIMITED);
+    }
+    if (c.swing1.limit > 0 || c.swing2.limit > 0) {
+        // Both cone radii must be strictly between zero and pi, even for a locked axis.
+        auto radius = [rad](float degrees) { return std::clamp(degrees, 0.01f, 179.99f) * rad; };
+        const float y = c.swing1.limit > 0 ? c.swing1.limit : c.swing2.limit;
+        const float z = c.swing2.limit > 0 ? c.swing2.limit : c.swing1.limit;
+        PxJointLimitCone swing(radius(y), radius(z));
+        tune(swing, c.swing_spring, c.swing1, c.swing2);
+        if (!swing.isValid()) return no_joint;
+        joint->setSwingLimit(swing);
+        if (c.swing1.limit > 0) joint->setMotion(PxD6Axis::eSWING1, PxD6Motion::eLIMITED);
+        if (c.swing2.limit > 0) joint->setMotion(PxD6Axis::eSWING2, PxD6Motion::eLIMITED);
+    }
+    joint->setConstraintFlag(PxConstraintFlag::eCOLLISION_ENABLED, c.collision);
+    joint->setConstraintFlag(PxConstraintFlag::eDISABLE_PREPROCESSING, !c.preprocessing);
+    if (c.projection) {
+        joint->setProjectionLinearTolerance(std::max(0.f, c.projection_distance));
+        joint->setProjectionAngularTolerance(std::clamp(c.projection_angle, 0.f, 180.f) * rad);
+        joint->setConstraintFlag(PxConstraintFlag::ePROJECTION, true);
+    }
+    joint->setInvMassScale0(std::max(0.f, c.mass_scale));
+    joint->setInvInertiaScale0(std::max(0.f, c.mass_scale));
+    joint->setInvMassScale1(std::max(0.f, c.connected_mass_scale));
+    joint->setInvInertiaScale1(std::max(0.f, c.connected_mass_scale));
+    const JointId id{w.next_joint++};
+    w.joints.emplace(id, Impl::Joint{owner, connected, std::move(joint)});
+    return id;
+}
 
 std::optional<Pose> Scene::pose(BodyId id) const {
     auto it = impl_->actors.find(id);
