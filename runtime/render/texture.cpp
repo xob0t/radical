@@ -141,9 +141,6 @@ void end_render_forget_batch() {
     if (!textures.empty() || !materials.empty() || !meshes.empty() || !sprites.empty()) {
         forget_assets_in_sprites(textures, materials, meshes, sprites);
     }
-    if (!meshes.empty()) {
-        for (const Mesh* m : meshes) particles::forget_mesh(m);
-    }
 }
 
 void forget_texture(Texture* t) {
@@ -178,13 +175,15 @@ void forget_material(Material* m) {
 
 void forget_mesh(Mesh* m) {
     if (!m) return;
+    // Scan the tiny 8-slot particle mesh-template cache immediately while `m` is guaranteed alive
+    // (particles::forget_mesh reads `m->instance_id`, unlike pointer-only batched helpers).
+    particles::forget_mesh(m);
     if (g_render_forget_batch > 0) {
         g_meshes_to_forget.push_back(m);
         return;
     }
     forget_mesh_in_ui(m);
     forget_mesh_in_sprites(m);
-    particles::forget_mesh(m);
 }
 
 void forget_camera_in_render(Camera* c) {

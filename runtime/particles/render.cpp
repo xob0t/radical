@@ -132,7 +132,9 @@ bool min_max_gradient_is_ldr(const MinMaxGradient& mg) {
 }
 
 inline uint32_t pack_unorm8_color(const Color& c) {
-    auto b = [](float v) -> uint32_t { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    auto b = [](float v) -> uint32_t {
+        return v > 0.0f ? (v < 1.0f ? uint32_t(v * 255.0f + 0.5f) : 255u) : 0u;
+    };
     return b(c.r) | (b(c.g) << 8) | (b(c.b) << 16) | (b(c.a) << 24);
 }
 
@@ -1642,7 +1644,7 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 out_col = p.start_color;
             } else if (col_mod.enabled && col_mod_grad && col_mod_pg.white_rgb && !col_speed.enabled) {
                 const float a = float(p.start_color >> 24) * col_mod_pg.eval_alpha(t);
-                const uint32_t a8 = uint32_t(std::clamp(a, 0.0f, 255.0f) + 0.5f);
+                const uint32_t a8 = a > 0.0f ? (a < 255.0f ? uint32_t(a + 0.5f) : 255u) : 0u;
                 out_col = (p.start_color & 0x00ffffffu) | (a8 << 24);
             } else {
                 Color color = unpack(p.start_color);
