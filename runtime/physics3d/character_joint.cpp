@@ -143,7 +143,7 @@ void CharacterJoint::configure_anchor() {
         settings.connected_anchor = rb->transform()->inverse_transform_point(world);
 }
 
-void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
+void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals) {
     for (auto* j : joints.view()) {
         if (j->destroying || j->persistent_asset || !j->game_object) continue;
         auto* t = j->game_object->transform();
@@ -171,7 +171,7 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies) {
         e.connected_anchor = c.connected_anchor;
         e.revision = j->revision;
     }
-    remove_missing(entries_, [&](const Entry& entry) { scene.remove_joint(entry.id); });
+    removals.collect(entries_);
 }
 
 }  // namespace radical::physics3d

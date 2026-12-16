@@ -92,6 +92,7 @@ struct World {
     std::unique_ptr<Scene> scene;
     Rigidbodies bodies;
     CharacterJoints joints;
+    RemovalBatch removals;
     std::unordered_map<uint32_t, StaticCollider<uint64_t>> meshes;  // geometry revision
     std::unordered_map<uint32_t, StaticCollider<ConvexShape>> convexes;
     std::unordered_multimap<uint64_t, HullEntry> hulls;  // shared across instances of one mesh revision
@@ -519,6 +520,30 @@ void set_gravity(Vector3 gravity) {
     settings().gravity = gravity;
 }
 
+void note_disabled(const Component* c) {
+    if (!world.scene) return;
+    switch (c->class_id) {
+        case ClassID::Rigidbody:
+        case ClassID::CharacterJoint:
+        case ClassID::MeshCollider:
+        case ClassID::BoxCollider:
+        case ClassID::SphereCollider:
+        case ClassID::CapsuleCollider:
+        case ClassID::CharacterController:
+            world.removals.disabled(c->creation);
+            break;
+        default: break;
+    }
+}
+
+void note_disabled(const GameObject* go) {
+    // Every synchronized actor marks its Transform. Skip unrelated hierarchies.
+    const auto* t = go->transform();
+    if (!t || !t->physics3d_watched) return;
+    for (const auto* c : go->components)
+        if (c && !c->destroyed) note_disabled(c);
+}
+
 static void sync_world(bool simulate) {
     world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     bool meshes_changed, boxes_changed, spheres_changed, capsules_changed, controllers_changed;
@@ -560,25 +585,25 @@ static void sync_world(bool simulate) {
         sync_collider(sphere, sphere->shape, world.spheres);
     for (auto* capsule : live_capsules)
         sync_collider(capsule, capsule->shape, world.capsules);
-    auto remove = [](const auto& entry) { if (entry.id) world.scene->remove(entry.id); };
-    remove_missing(world.meshes, remove);
-    remove_missing(world.convexes, remove);
-    remove_missing(world.boxes, remove);
-    remove_missing(world.spheres, remove);
-    remove_missing(world.capsules, remove);
-    world.bodies.sync(*world.scene, simulate);
+    world.removals.collect(world.meshes);
+    world.removals.collect(world.convexes);
+    world.removals.collect(world.boxes);
+    world.removals.collect(world.spheres);
+    world.removals.collect(world.capsules);
+    world.bodies.sync(*world.scene, simulate, world.removals);
     for (auto it = world.hulls.begin(); it != world.hulls.end();) {
         if (it->second.hull.use_count() == 1) it = world.hulls.erase(it);
         else ++it;
     }
-    world.joints.sync(*world.scene, world.bodies);
+    world.joints.sync(*world.scene, world.bodies, world.removals);
     world.instance_epoch = instance_id_change_epoch();
     world.layer_epoch = layer_generation();
     for (auto* c : live) {
         if (auto* t = active_transform(c)) sync_controller(c, t);
         else c->collision_flags = 0;
     }
-    remove_missing(world.controllers, remove_controller);
+    world.removals.collect(world.controllers);
+    world.removals.flush(*world.scene);
     forget_inactive_pairs();
 }
 

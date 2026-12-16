@@ -94,6 +94,9 @@ struct Settings {
 Settings load_settings();
 Settings& settings();
 void set_gravity(Vector3 gravity);
+// Records relative order only. The next normal sync decides what has left the scene.
+void note_disabled(const Component* c);
+void note_disabled(const GameObject* go);
 void sync_transforms();
 void sync_transforms_if_needed();
 const Scene* query_scene();

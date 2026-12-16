@@ -1,25 +1,66 @@
 #pragma once
 
 #include <algorithm>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
+
+#include "physics3d/scene.h"
 
 namespace radical::physics3d {
 
-// PhysX reuses released slots on later steps. Retire a batch in component creation
-// order so unrelated object IDs cannot change the solver order through hash buckets.
-// Keep the usual no-removal path allocation-free.
-template<class Map, class Remove>
-void remove_missing(Map& entries, Remove remove) {
-    std::vector<typename Map::iterator> missing;
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (!it->second.seen) missing.push_back(it);
-        else it->second.seen = false;
+// PhysX reuses released slots on later steps. Record lifecycle order by creation
+// serial (objects can be freed before the next sync), then only release entries
+// that are still missing. No allocation on the usual no-removal path.
+class RemovalBatch {
+public:
+    // A later destroy can report the same actor again before sync. Keep its first exit.
+    void disabled(uint32_t serial) { order_.try_emplace(serial, order_.size()); }
+
+    template<class Map>
+    void collect(Map& entries) {
+        for (auto it = entries.begin(); it != entries.end();) {
+            auto& entry = it->second;
+            if (entry.seen) {
+                entry.seen = false;
+                ++it;
+                continue;
+            }
+            const auto pos = order_.find(it->first);
+            // Changes without a lifecycle notification retain a stable creation-order fallback.
+            const uint64_t order = pos == order_.end() ? (uint64_t{1} << 32) + it->first : pos->second;
+            pending_.push_back({order, entry.id});
+            if constexpr (std::is_same_v<decltype(entry.id), ControllerId>)
+                pending_.back().body = entry.query_body;
+            it = entries.erase(it);
+        }
     }
-    std::sort(missing.begin(), missing.end(), [](auto a, auto b) { return a->first < b->first; });
-    for (auto it : missing) {
-        remove(it->second);
-        entries.erase(it);
+
+    void flush(Scene& scene) {
+        if (pending_.empty() && order_.empty()) return;
+        std::sort(pending_.begin(), pending_.end(), [](const Item& a, const Item& b) { return a.order < b.order; });
+        for (const auto& r : pending_) {
+            if (r.body) scene.remove(r.body);
+            if (r.controller != no_controller) scene.remove_controller(r.controller);
+            if (r.joint != no_joint) scene.remove_joint(r.joint);
+        }
+        pending_.clear();
+        if (!order_.empty()) order_.clear();
     }
-}
+
+private:
+    struct Item {
+        uint64_t order;
+        BodyId body = no_body;
+        ControllerId controller = no_controller;
+        JointId joint = no_joint;
+
+        Item(uint64_t order, BodyId body) : order(order), body(body) {}
+        Item(uint64_t order, ControllerId controller) : order(order), controller(controller) {}
+        Item(uint64_t order, JointId joint) : order(order), joint(joint) {}
+    };
+    std::unordered_map<uint32_t, uint32_t> order_;
+    std::vector<Item> pending_;
+};
 
 }  // namespace radical::physics3d

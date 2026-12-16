@@ -262,7 +262,7 @@ void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
     it->second.detect_collisions = rb.detect_collisions;
 }
 
-void Rigidbodies::sync(Scene& scene, bool simulate) {
+void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     for (auto* rb : bodies.view()) {
         auto* go = rb->game_object;
         if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
@@ -345,7 +345,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             }
         }
     }
-    remove_missing(actors_, [&](const Entry& entry) { scene.remove(entry.id); });
+    removals.collect(actors_);
 }
 
 namespace {
