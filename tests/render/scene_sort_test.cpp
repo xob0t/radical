@@ -529,6 +529,18 @@ int main() {
         go->set_active_self(true);
         expect(render_and_sample_lr(cam, rt, left, right) && is_green(left) && is_bg(right),
                "skinned mesh: reactivation restores the draw");
+        // The fixed bounds and joint start outside the camera. Moving only the joint brings
+        // the quad back into view, so the dynamic bounds must be evaluated before culling.
+        root->set_local_position({100, 0, 0});
+        skin->update_when_offscreen = true;
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+               "skinned mesh: dynamic bounds can leave the camera");
+        joint->set_local_position({-94, 0, 0});
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_green(right),
+               "skinned mesh: offscreen joint motion restores the draw with the root outside");
+        skin->update_when_offscreen = false;
+        expect(render_and_sample_lr(cam, rt, left, right) && is_bg(left) && is_bg(right),
+               "skinned mesh: disabling offscreen updates restores fixed culling");
     }
 
     // =========================================================================

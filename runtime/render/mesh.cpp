@@ -1091,6 +1091,7 @@ void Mesh::clear(bool keep_layout) {
     if (extra_) {
         extra_->submesh_bounds.clear();
         extra_->bind_poses.clear();
+        extra_->bone_bounds.clear();
     }
     center = extents = {0, 0, 0};
 }
@@ -1203,6 +1204,7 @@ HeapBytes Mesh::native_bytes() const {
         h.add(extra_->submeshes.capacity() * sizeof(SubMesh));
         h.add(extra_->submesh_bounds.capacity() * sizeof(Bounds));
         h.add(extra_->bind_poses.capacity() * sizeof(Matrix4));
+        h.add(extra_->bone_bounds.capacity() * sizeof(BoneBounds));
     }
     // Uninterned and device-only copies belong to this mesh alone.
     for (int ch = 0; ch < kChannels; ch++)
@@ -1230,6 +1232,7 @@ struct MeshRead {
     int32_t vertex_count = 0;
     std::vector<SerializedMesh::Channel> channels;
     std::vector<Matrix4> bind_poses;
+    std::vector<BoneBounds> bone_bounds;
     std::vector<uint8_t> vertex_data;
     ser::unity::StreamRef stream;
     int32_t index_format = 0;
@@ -1272,11 +1275,19 @@ const ser::Field kBindPoseFields[] = {
 const ser::FieldTable kBindPoseTable = {"Matrix4x4f", kBindPoseFields, 16};
 const ser::ArrayOps kBindPoseVec = {&kBindPoseTable, ser::vec_resize<std::vector<Matrix4>>,
                                     ser::vec_at<std::vector<Matrix4>>};
+const ser::Field kBoneBoundsFields[] = {
+    RADICAL_SER_STRUCT(BoneBounds, "m_Min", lo, &ser::unity::Vector3::kFields),
+    RADICAL_SER_STRUCT(BoneBounds, "m_Max", hi, &ser::unity::Vector3::kFields),
+};
+const ser::FieldTable kBoneBoundsTable = {"MinMaxAABB", kBoneBoundsFields, 2};
+const ser::ArrayOps kBoneBoundsVec = {&kBoneBoundsTable, ser::vec_resize<std::vector<BoneBounds>>,
+                                      ser::vec_at<std::vector<BoneBounds>>};
 #endif
 
 const ser::Field kMeshFields[] = {
 #ifndef __vita__
     RADICAL_SER_ARRAY_OPT(MeshRead, "m_BindPose", bind_poses, &kBindPoseVec),
+    RADICAL_SER_ARRAY_OPT(MeshRead, "m_BonesAABB", bone_bounds, &kBoneBoundsVec),
 #endif
     {"m_Name", ser::FieldKind::String, MESH_OFF(MeshRead, name), nullptr, nullptr, true},
     {"m_MeshCompression", ser::FieldKind::I32, MESH_OFF(MeshRead, compression), nullptr, nullptr, true},
@@ -1312,6 +1323,7 @@ bool read_serialized_mesh(ser::ObjectHandle h, std::string& name, SerializedMesh
     s.vertex_count = d.vertex_count;
     s.channels = std::move(d.channels);
     s.bind_poses = std::move(d.bind_poses);
+    s.bone_bounds = std::move(d.bone_bounds);
     s.vertex_data = std::move(d.vertex_data);
     if (!d.stream.empty() && !assets::db().read_stream(d.stream, s.vertex_data)) {
         RWARN("mesh", "mesh asset '%s': its streamed vertex data (%s) can't be read", name.c_str(), d.stream.path.c_str());

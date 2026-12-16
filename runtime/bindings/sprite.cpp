@@ -888,6 +888,38 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::GetSecondaryTextureProperties_Injecte
 
 // --- SkinnedMeshRenderer --------------------------------------------------------------------
 
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_updateWhenOffscreen_Injected(System.IntPtr)", bool,
+              skinned_get_offscreen, (intptr_t self)) {
+    auto* skin = object_cast<SkinnedMeshRenderer>(self);
+    return skin && skin->update_when_offscreen;
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_updateWhenOffscreen_Injected(System.IntPtr,System.Boolean)", void,
+              skinned_set_offscreen, (intptr_t self, bool value)) {
+    if (auto* skin = object_cast<SkinnedMeshRenderer>(self)) skin->update_when_offscreen = value;
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_updateWhenOffscreen()", bool, skinned_get_offscreen_direct,
+              (Il2CppObject* self)) {
+    return skinned_get_offscreen(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_updateWhenOffscreen(System.Boolean)", void,
+              skinned_set_offscreen_direct, (Il2CppObject* self, bool value)) {
+    skinned_set_offscreen(managed::cached_ptr(self), value);
+}
+
+// Unity 2020 exposes localBounds on SkinnedMeshRenderer via this pair.
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::GetLocalAABB_Injected(UnityEngine.Bounds&)", void,
+              skinned_get_local_aabb, (Il2CppObject* self, Bounds* ret)) {
+    renderer_get_local_bounds(managed::cached_ptr(self), ret);
+}
+
+RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::SetLocalAABB_Injected(UnityEngine.Bounds&)", void,
+              skinned_set_local_aabb, (Il2CppObject* self, const Bounds* value)) {
+    renderer_set_local_bounds(managed::cached_ptr(self), value);
+}
+
 static Mesh* skinned_mesh(intptr_t self) {
     auto* skin = object_cast<SkinnedMeshRenderer>(self);
     return skin ? fast_object_cast<Mesh>(find_object(skin->mesh_id)) : nullptr;

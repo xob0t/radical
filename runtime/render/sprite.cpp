@@ -4143,12 +4143,14 @@ SER_TABLE(kMeshRendererTable, "MeshRenderer", kMeshRendererFields);
 
 struct SkinnedMeshRendererData {
     RENDERER_DATA_MEMBERS;
+    bool update_when_offscreen = false;
     u::PPtr mesh, root_bone;
     std::vector<u::PPtr> bones;
     u::Vector3 center, extents;
 };
 const ser::Field kSkinnedMeshRendererFields[] = {
     RENDERER_FIELD_ENTRIES(SkinnedMeshRendererData),
+    SER_FLD(SkinnedMeshRendererData, "m_UpdateWhenOffscreen", Bool, update_when_offscreen),
     SER_STRUCT(SkinnedMeshRendererData, "m_Mesh", mesh, &u::PPtr::kFields),
     SER_STRUCT(SkinnedMeshRendererData, "m_RootBone", root_bone, &u::PPtr::kFields),
     SER_ARRAY(SkinnedMeshRendererData, "m_Bones", bones, &kPPtrVecOps),
@@ -4412,6 +4414,7 @@ Object* load_skinned_mesh_renderer(ser::ObjectHandle h) {
     auto* skin = new SkinnedMeshRenderer();
     assets::adopt(h, skin);
     apply_renderer_data(skin, h, d);
+    skin->update_when_offscreen = d.update_when_offscreen;
     skin->set_custom_bounds({d.center.x, d.center.y, d.center.z}, {d.extents.x, d.extents.y, d.extents.z});
     if (auto* mesh = fast_object_cast<Mesh>(assets::load(h.file, d.mesh))) skin->mesh_id = mesh->instance_id;
     auto bone_id = [&](const u::PPtr& p) {
@@ -4548,6 +4551,7 @@ Component* clone_skinned_mesh_renderer(const Component* src_c) {
     dst->mesh_id = src->mesh_id;
     dst->root_bone_id = src->root_bone_id;
     dst->bone_ids = src->bone_ids;
+    dst->update_when_offscreen = src->update_when_offscreen;
     return dst;
 }
 

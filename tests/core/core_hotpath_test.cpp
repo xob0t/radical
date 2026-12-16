@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bindings/marshal.h"
 #include "core/object.h"
 #include "core/profile.h"
 #include "core/unity_math.h"
@@ -320,12 +321,29 @@ void test_direct_skinned_renderer() {
     auto bones = registered_call<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.SkinnedMeshRenderer::get_bones()");
     auto set_bones = registered_call<void (*)(Il2CppObject*, Il2CppArray*)>(
         "UnityEngine.SkinnedMeshRenderer::set_bones(UnityEngine.Transform[])");
+    auto offscreen = registered_call<bool (*)(Il2CppObject*)>(
+        "UnityEngine.SkinnedMeshRenderer::get_updateWhenOffscreen()");
+    auto set_offscreen = registered_call<void (*)(Il2CppObject*, bool)>(
+        "UnityEngine.SkinnedMeshRenderer::set_updateWhenOffscreen(System.Boolean)");
+    auto local = registered_call<void (*)(Il2CppObject*, bindings::Bounds*)>(
+        "UnityEngine.SkinnedMeshRenderer::GetLocalAABB_Injected(UnityEngine.Bounds&)");
+    auto set_local = registered_call<void (*)(Il2CppObject*, const bindings::Bounds*)>(
+        "UnityEngine.SkinnedMeshRenderer::SetLocalAABB_Injected(UnityEngine.Bounds&)");
     auto materials = registered_call<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Renderer::GetSharedMaterialArray()");
     if (g_failures) return;
 
     render::SkinnedMeshRenderer skin;
     skin.managed_class = as_il2cpp(&g_skinned);
     auto* self = managed::wrapper_of(&skin);
+    expect(!offscreen(self), "new skinned renderer defaults to fixed bounds");
+    bindings::Bounds authored{{2, 3, 4}, {5, 6, 7}}, got{};
+    set_local(self, &authored);
+    set_offscreen(self, true);
+    expect(offscreen(self) && skin.update_when_offscreen, "direct setter enables offscreen updates");
+    set_offscreen(self, false);
+    expect(!offscreen(self), "direct setter disables offscreen updates");
+    local(self, &got);
+    expect(got.center.y == 3 && got.extents.z == 7, "direct local bounds survive the toggle");
     render::Material mat;
     mat.managed_class = as_il2cpp(&g_material);
     skin.push_shared_material(&mat);

@@ -215,6 +215,17 @@ int main() {
         b.set_local_position({18, 0, 0});
         expect(deform() && out[0].position.x == 6 && out[0].normal.y == 1,
                "skin: weighted translation moves the position only, including the last influence");
+        skin.mesh_id = mesh.instance_id;
+        skin.update_when_offscreen = true;
+        Vector3 center, extents;
+        skin.compute_local_bounds(center, extents);
+        expect(center.x == 15 && extents.x == 2, "skin: each influencing bone bounds the full vertex");
+        auto binds = s.bind_poses;
+        binds[1].at(0, 3) = -2;
+        mesh.set_bind_poses(binds);
+        skin.compute_local_bounds(center, extents);
+        expect(center.x == 16 && extents.x == 3, "skin: changing bind poses rebuilds the bone boxes");
+        mesh.set_bind_poses(s.bind_poses);
         skin.bone_ids[1] = 0;
         a.local_rotation = {0, 0, 0.70710678f, 0.70710678f};
         a.mark_transform_changed();
@@ -223,8 +234,37 @@ int main() {
                "skin: joint rotation, normal, tangent handedness and missing joint renormalization");
         skin.bone_ids = {0, b.instance_id};
         expect(deform() && out[0].position.x == 7, "skin: losing joint zero keeps the second index stable");
+        skin.compute_local_bounds(center, extents);
+        expect(center.x == 9 && extents.x == 8, "skin: a null slot uses identity and keeps the next bone's index");
+        skin.bone_ids = {0, 0};
+        skin.set_custom_bounds({5, 0, 0}, {7, 1, 1});
+        skin.compute_local_bounds(center, extents);
+        expect(center.x == 5 && extents.x == 7, "skin: no palette preserves the authored bounds");
         skin.bone_ids.clear();
         expect(!deform(), "skin: no palette cannot reuse a previous draw");
+    }
+
+    {
+        SerializedMesh s = five_vertices();
+        s.bind_poses.assign(2, Matrix4::identity());
+        s.bone_bounds = {{{0, 0, 0}, {0, 0, 0}}, {{0, 4, 0}, {0, 4, 0}}};
+        Mesh mesh;
+        expect(decode_serialized_mesh(s, &mesh, nullptr), "skin: decode stored bone boxes");
+        Transform root, joint;
+        root.local_rotation = {0, 0, 0.38268343f, 0.92387953f};
+        SkinnedMeshRenderer skin;
+        skin.mesh_id = mesh.instance_id;
+        skin.root_bone_id = root.instance_id;
+        skin.bone_ids = {joint.instance_id, joint.instance_id};
+        skin.set_custom_bounds({}, {1, 1, 1});
+        skin.update_when_offscreen = true;
+        Vector3 c, e;
+        skin.compute_world_bounds(c, e);
+        expect(c.y == 2 && e.y == 2 && e.x == 0, "skin: world union avoids inflating a rotated root's local box");
+        skin.update_when_offscreen = false;
+        root.set_local_position({3, 0, 0});
+        skin.compute_world_bounds(c, e);
+        expect(c.x == 3 && c.y == 0, "skin: root motion invalidates the previous world bounds after switching off");
     }
 
     if (g_failures) std::printf("%d failure(s)\n", g_failures);

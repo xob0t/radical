@@ -16,7 +16,8 @@ namespace RadicalConformance
             mesh.bindposes = new[] { Matrix4x4.identity, Matrix4x4.identity };
             var a = new BoneWeight { weight0 = 1 };
             var b = new BoneWeight { weight0 = 1, boneIndex0 = 1 };
-            mesh.boneWeights = new[] { a, b, a };
+            var both = new BoneWeight { weight0 = 0.5f, weight1 = 0.5f, boneIndex1 = 1 };
+            mesh.boneWeights = new[] { a, b, both };
             Save(mesh, "SkinnedTriangle.asset");
             var mat = new Material(Shader.Find("Sprites/Default"));
             Save(mat, "SkinnedTriangle.mat");
@@ -27,6 +28,8 @@ namespace RadicalConformance
             skin.rootBone = rig.transform;
             skin.bones = new[] { joint, rig.transform };
             skin.localBounds = new Bounds(new Vector3(1, 2, 3), new Vector3(4, 6, 8));
+            var dynamicSkin = Object.Instantiate(skin, probe.transform);
+            dynamicSkin.updateWhenOffscreen = true;
         }
     }
 }
