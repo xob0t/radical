@@ -1340,8 +1340,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(System.Int
 
 // Rotate(axis, degrees, space) supplies a world axis and radians. RotateAround(point, axis, degrees)
 // has already moved the position in managed code before calling this same rotation step.
-RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
-              void, transform_rotate_around_internal, (intptr_t self, const Vector3* axis, float radians)) {
+static void transform_rotate_around_internal(intptr_t self, const Vector3* axis, float radians) {
     Transform* t = object_cast<Transform>(self);
     if (!t || !axis) return;
     t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));
