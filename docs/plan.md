@@ -38,9 +38,11 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
   accepts stationary world-space boxes through `set_carve_boxes`. It uses yaw relative to the surface, expands
   each footprint by the baked radius and cuts where the baked agent's height overlaps the box. Changing the
   list rebuilds affected surfaces from the original bake and invalidates agent paths. Clearing it restores
-  the original tiles. This is a native API. No obstacle component, runtime bake, off-mesh links or crowd
-  avoidance yet. The default PC build supports empty-world queries, NavMeshPath lifetime and serialized agent
-  settings without fetching Detour.
+  the original tiles. At AIUpdate, active [NavMeshObstacle](../runtime/navigation/obstacle.cpp) components
+  submit their authored carving boxes before agents replan. Transform changes respect the movement threshold
+  and the stationary delay. Capsule obstacles, scripted obstacle properties, runtime baking, off-mesh links
+  and crowd avoidance remain unsupported. The default PC build supports empty-world queries, NavMeshPath
+  lifetime and serialized agent and obstacle settings without fetching Detour.
 
 The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and tests. Player integration is pending.
 

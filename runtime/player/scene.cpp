@@ -15,6 +15,7 @@
 #include "assets/assets.h"
 #include "assets/scene.h"
 #ifdef RADICAL_NAVMESH
+#include "navigation/obstacle.h"
 #include "navigation/scene.h"
 #endif
 #include "assets/settings.h"
@@ -624,6 +625,7 @@ bool unload_scene_runtime(int32_t handle) {
     reclaim_scene_standalone(handle);
 #ifdef RADICAL_NAVMESH
     navigation::deactivate(handle);
+    navigation::update_obstacles(0);  // sceneUnloaded can query surviving additive surfaces
 #endif
     SceneRecord reported;
     reported.handle = handle;
@@ -733,6 +735,7 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects, loaded.game_objects);
 #ifdef RADICAL_NAVMESH
+    navigation::update_obstacles(0);  // include the newly assigned scene before Awake queries
     navigation::activate(rec.handle, std::move(loaded.navmesh));
 #endif
     if (unloaded_single_scenes) unload_unused_assets("LoadScene(Single)");

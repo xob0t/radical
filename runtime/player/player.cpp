@@ -40,6 +40,7 @@
 #include "physics2d/physics2d.h"
 #ifdef RADICAL_NAVMESH
 #include "navigation/agent.h"
+#include "navigation/obstacle.h"
 #include "navigation/scene.h"
 #endif
 #ifdef RADICAL_PHYSICS3D
@@ -4720,6 +4721,7 @@ int run(const Options& options) {
             physics2d::frame_update(state.delta_time, state.time);
 #ifdef RADICAL_NAVMESH
             player_loop::run_to(player_loop::Native::AIUpdate);
+            navigation::update_obstacles(state.delta_time);
             navigation::update_agents(state.delta_time);
 #endif
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourUpdate);

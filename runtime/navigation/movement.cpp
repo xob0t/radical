@@ -113,7 +113,20 @@ bool Agent::on_mesh() {
         return false;
     }
     if (stale()) {
-        path_stale = true;
+        // A carve can change a remote part of this surface. With auto-repath
+        // off, keep the existing corners if every remaining segment is valid.
+        bool keep = !settings.auto_repath && !path_stale && area_mask == settings.area_mask &&
+                    agent_type == settings.agent_type;
+        Vector3 from = foot(position);
+        for (size_t i = corner; keep && i < path.corners.size(); ++i) {
+            const Vector3 to = path.corners[i];
+            Path segment;
+            keep = calculate_path(from, to, int(area_mask), segment, agent_type) &&
+                   segment.status == Status::Complete && segment.corners.size() <= 2 &&
+                   distance(to, segment.corners.back()) < 0.001f;
+            from = to;
+        }
+        path_stale = !keep;
         if (settings.auto_repath) pending = true;
     }
     bind();
@@ -304,6 +317,16 @@ void Agent::step(float dt) {
         if (!project(add(position, delta), position)) {
             reset_path();
             return;
+        }
+        // A long step can land beyond a thin cut while carrying velocity
+        // from the previous route. Check connectivity before crossing a gap.
+        if (distance_to_move > settings.radius) {
+            Path segment;
+            if (!calculate_path(foot(start), foot(position), int(settings.area_mask), segment, settings.agent_type) ||
+                segment.status != Status::Complete || segment.corners.size() > 2) {
+                position = start;
+                next_velocity = {};
+            }
         }
         const Vector3 change = sub(desired, next_velocity);
         const float magnitude = length(change);

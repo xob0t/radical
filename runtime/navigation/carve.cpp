@@ -295,7 +295,31 @@ bool add_tile(QueryMesh& result, const Tile& tile, const std::vector<dtLink>& li
 
 }  // namespace
 
-std::unique_ptr<QueryMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes) {
+// Test the actual funnel segments, not just their containing polygons. Use
+// the full XZ footprint even on slopes, where corner heights do not describe
+// the intervening detail triangles. An uncertain route uses the carved query.
+bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count) {
+    for (const auto& box : boxes) {
+        const auto cutter = local_box(surface, box);
+        for (int i = 1; i < count; ++i) {
+            const Point a = point(points + 3*(i-1)), b = point(points + 3*i);
+            double lo = 0, hi = 1;
+            for (int j = 0; j < 4; ++j) {
+                const double da = cutter[j].distance(a), db = cutter[j].distance(b);
+                if (da > 0 && db > 0) {
+                    hi = -1;
+                    break;
+                }
+                if (da > 0) lo = std::max(lo, da / (da-db));
+                if (db > 0) hi = std::min(hi, da / (da-db));
+            }
+            if (lo <= hi) return false;
+        }
+    }
+    return true;
+}
+
+std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes) {
     if (boxes.empty()) return {};
     std::vector<Cutter> cutters;
     for (const auto& b : boxes) cutters.push_back(local_box(surface, b));
@@ -321,27 +345,32 @@ std::unique_ptr<QueryMesh> carve(const Surface& surface, const std::vector<Carve
 
     // As in decode(), leave ten salt bits in a 32-bit Detour reference. A
     // failed rebuild must not expose the original walkable floor through boxes.
-    auto result = std::make_unique<QueryMesh>();
+    auto result = std::make_unique<CarvedMesh>();
     if (dtIlog2(dtNextPow2(params.maxTiles)) + dtIlog2(dtNextPow2(params.maxPolys)) > 22 ||
         dtStatusFailed(result->mesh.init(&params))) {
         RWARN("navmesh", "cannot allocate carved mesh");
-        return std::make_unique<QueryMesh>();
+        return std::make_unique<CarvedMesh>();
     }
     for (int i = 0; i < params.maxTiles; ++i) tiles[i].base = result->mesh.encodePolyId(1, i, 0);
+    result->sources.reserve(tiles.size());
     for (const auto& tile : tiles) {
+        auto& refs = result->sources.emplace_back();
         if (tile.pieces.empty()) continue;
+        const auto base = surface.mesh.getPolyRefBase(tile.baked);
+        refs.reserve(tile.pieces.size());
+        for (const auto& piece : tile.pieces) refs.push_back(base | dtPolyRef(piece.source));
         std::vector<unsigned> heads;
         const auto links = portals(surface.mesh, tile, tiles, heads);
         if (!add_tile(*result, tile, links, heads)) {
             RWARN("navmesh", "cannot build carved tile");
-            return std::make_unique<QueryMesh>();
+            return std::make_unique<CarvedMesh>();
         }
     }
     if (result->nodes) {
         result->nodes = std::max(4, result->nodes);
         if (dtStatusFailed(result->query.init(&result->mesh, result->nodes))) {
             RWARN("navmesh", "cannot allocate carved query");
-            return std::make_unique<QueryMesh>();
+            return std::make_unique<CarvedMesh>();
         }
     }
     return result;

@@ -91,6 +91,30 @@ struct Nearest final : dtPolyQuery {
     }
 };
 
+bool find_route(Surface& s, QueryMesh& active, const Filter& filter, dtPolyRef first, dtPolyRef goal,
+                const float* start, const float* end, Path& path) {
+    std::vector<dtPolyRef> corridor(active.nodes);
+    int count = 0;
+    const dtStatus result = active.query.findPath(first, goal, start, end, &filter,
+                                                  corridor.data(), &count, active.nodes);
+    if (dtStatusFailed(result) || !count) return false;
+    const auto last = corridor[count - 1];
+    const bool complete = last == goal;
+    float finish[3];
+    if (complete) dtVcopy(finish, end);
+    else if (dtStatusFailed(active.query.closestPointOnPoly(last, end, finish, nullptr))) return false;
+
+    std::vector<float> points(3 * (count + 2));
+    int n = 0;
+    if (dtStatusFailed(active.query.findStraightPath(start, finish, corridor.data(), count, points.data(),
+                                                     nullptr, nullptr, &n, count + 2)) || !n) return false;
+    if (s.carved && &active == &s && (!complete || !path_clear(s, obstacles, points.data(), n))) return false;
+    path.status = complete ? Status::Complete : Status::Partial;
+    path.corners.reserve(n);
+    for (int i = 0; i < n; ++i) path.corners.push_back(s.world(points.data() + 3 * i));
+    return true;
+}
+
 }  // namespace
 
 void activate(int scene, std::shared_ptr<Surface> s) {
@@ -115,8 +139,13 @@ void set_carve_boxes(const std::vector<CarveBox>& boxes) {
     };
     if (std::equal(boxes.begin(), boxes.end(), obstacles.begin(), obstacles.end(), same)) return;
     obstacles = boxes;
-    for (auto& [scene, s] : surfaces) s->carved = carve(*s, obstacles);
-    ++generation;
+    bool changed = false;
+    for (auto& [scene, s] : surfaces) {
+        auto next = carve(*s, obstacles);
+        if (s->carved || next) changed = true;
+        s->carved = std::move(next);
+    }
+    if (changed) ++generation;
 }
 
 bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit, int agent_type) {
@@ -151,26 +180,12 @@ bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, i
         const float cost = costs ? costs[i] : s.costs[i];
         if (std::isfinite(cost) && cost >= 1) filter.setAreaCost(i, cost);
     }
-    auto& active = s.active_mesh();
-    std::vector<dtPolyRef> corridor(active.nodes);
-    int count = 0;
-    const dtStatus result = active.query.findPath(start.ref, end.ref, start.position, end.position, &filter,
-                                                  corridor.data(), &count, active.nodes);
-    if (dtStatusFailed(result) || !count) return false;
-    const auto last = corridor[count - 1];
-    const bool complete = last == end.ref;
-    float finish[3];
-    if (complete) dtVcopy(finish, end.position);
-    else if (dtStatusFailed(active.query.closestPointOnPoly(last, end.position, finish, nullptr))) return false;
-
-    std::vector<float> points(3 * (count + 2));
-    int n = 0;
-    if (dtStatusFailed(active.query.findStraightPath(start.position, finish, corridor.data(), count, points.data(),
-                                                     nullptr, nullptr, &n, count + 2)) || !n) return false;
-    path.status = complete ? Status::Complete : Status::Partial;
-    path.corners.reserve(n);
-    for (int i = 0; i < n; ++i) path.corners.push_back(s.world(points.data() + 3 * i));
-    return true;
+    // Clipping changes portal midpoints and can bias Detour toward a longer
+    // corridor even when the original route remains unobstructed. Keep the
+    // carved projections, including endpoints snapped to a new boundary.
+    if (s.carved && find_route(s, s, filter, s.carved->baked_ref(start.ref), s.carved->baked_ref(end.ref),
+                               start.position, end.position, path)) return true;
+    return find_route(s, s.active_mesh(), filter, start.ref, end.ref, start.position, end.position, path);
 }
 
 }  // namespace radical::navigation

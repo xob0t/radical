@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "navigation/surface.h"
+#include "navigation/obstacle.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -260,6 +261,14 @@ void carving() {
     CHECK(calculate_path(left, right, INT32_MIN, path) && path.status == Status::Partial);
     CHECK(std::abs(path.corners.back().x-2.6f) < 1e-5f);
 
+    // Splitting a large polygon changes Detour's portal midpoints. The straight
+    // line below this rotated box stays clear, even across the tile boundary.
+    const CarveBox offset{{3.1f, 0, 1}, box.half_extents, {0, std::sin(0.3f), 0, std::cos(0.3f)}};
+    set_carve_boxes({offset});
+    CHECK(calculate_path({1.1f, 0, 0.2f}, {3.9f, 0, 0.2f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() == 2);
+    avoids(path, offset, b.radius);
+
     // A rotated box crosses the tile portal, leaving a passage on each side.
     const CarveBox portal{{2, 0, 1}, {0.08f, 0.5f, 0.25f}, {0, 0.38268343f, 0, 0.92387953f}};
     const Vector3 west{1.1f, 0, 1};
@@ -302,6 +311,76 @@ void carving() {
     CHECK(calculate_path(west, right, -1, path) && path.status == Status::Complete && path.corners.size() == 2);
     CHECK(sample_position(center, 0, -1, hit));
     deactivate(1);
+}
+
+void obstacle_lifecycle() {
+    activate(1, decode(floor_bake()));
+    const Vector3 start{3, 0, 1};
+    Hit hit;
+    {
+        Transform transform;
+        Obstacle obstacle;
+        GameObject go;
+        go.add_component(&transform);
+        go.add_component(&obstacle);
+        transform.local_scale = {-2, 1, 1};
+        transform.set_position({3.5f, 0.5f, 1});
+        obstacle.settings.center = {0.25f, 0, 0};
+        obstacle.settings.extents = {0.1f, 0.5f, 0.3f};
+        obstacle.settings.shape = 1;
+        update_obstacles(0);
+        CHECK(sample_position(start, 0, -1, hit));
+        obstacle.settings.carve = true;
+        update_obstacles(0);
+        CHECK(!sample_position(start, 0.45f, -1, hit));
+        const auto before = revision();
+        transform.set_position({3.55f, 0.5f, 1});
+        update_obstacles(0.25f);
+        CHECK(revision() == before);
+        transform.set_position({3.5f, 0.5f, 3});
+        update_obstacles(0.25f);
+        CHECK(sample_position(start, 0, -1, hit));
+        const Vector3 end{3, 0, 3};
+        update_obstacles(0.25f);
+        CHECK(sample_position(end, 0, -1, hit));
+        update_obstacles(0.25f);
+        CHECK(!sample_position(end, 0.3f, -1, hit));
+        obstacle.enabled = false;
+        update_obstacles(0);
+        CHECK(sample_position(end, 0, -1, hit));
+        obstacle.enabled = true;
+        obstacle.settings.only_stationary = false;
+        update_obstacles(0);
+        transform.set_position({3.5f, 0.5f, 1});
+        update_obstacles(0);
+        CHECK(!sample_position(start, 0.3f, -1, hit));
+        CHECK(sample_position(end, 0, -1, hit));
+    }
+    update_obstacles(0);
+    CHECK(sample_position(start, 0, -1, hit));
+    deactivate(1);
+}
+
+void obstacle_unload() {
+    const int floor = player::add_empty_scene_for_test("Ground");
+    activate(floor, decode(floor_bake()));
+    const int props = player::add_empty_scene_for_test("Props");
+    auto* go = new GameObject();
+    go->scene_handle = props;
+    auto* transform = new Transform();
+    auto* obstacle = new Obstacle();
+    go->add_component(transform);
+    go->add_component(obstacle);
+    const Vector3 center{3, 0, 1};
+    transform->set_position(center);
+    obstacle->settings.shape = 1;
+    obstacle->settings.carve = true;
+    update_obstacles(0);
+    Hit hit;
+    CHECK(!sample_position(center, 0.1f, -1, hit));
+    CHECK(player::unload_scene_runtime(props));
+    CHECK(sample_position(center, 0.1f, -1, hit));
+    CHECK(player::unload_scene_runtime(floor));
 }
 
 void carving_layers() {
@@ -347,8 +426,10 @@ void carving_layers() {
 
 int main() {
     malformed();
+    obstacle_unload();
     queries();
     carving();
     carving_layers();
+    obstacle_lifecycle();
     return 0;
 }

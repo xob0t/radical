@@ -1,0 +1,8 @@
+BEGIN navmesh-carving default
+11 origin 0 moved 1 complete 1 detour 1
+14 origin 1 moved 1 complete 1 detour 0
+25 origin 1 moved 0 complete 1 detour 0
+30 origin 1 moved 1 complete 1 detour 0
+46 origin 1 moved 0 complete 1 detour 0
+55 origin 1 moved 1 complete 1 detour 0
+END
