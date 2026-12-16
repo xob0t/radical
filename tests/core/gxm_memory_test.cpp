@@ -418,6 +418,57 @@ void test_may_rename_upload() {
     heap.free(held, held_got);
 }
 
+void test_shared_block_stepdown_uses_kernel_tail() {
+    constexpr size_t kBlock = 16 * 1024 * 1024;
+    constexpr size_t kGranule = 256 * 1024;
+    constexpr size_t kM = 1024 * 1024;
+    // Simulate Vita CDRAM with 42 MiB available: two 16 MiB blocks leave a 10 MiB tail (< 16 MiB).
+    FakeBackend be;
+    be.max_bytes = 42 * kM;
+    GxmHeap heap(be, kBlock, kGranule, "CDRAM");
+
+    size_t g0 = 0, g1 = 0, g2 = 0, g3 = 0;
+    // Fill two 16 MiB blocks with 15 MiB each (only 1 MiB free in each, so neither fits >=1.5 MiB).
+    uint8_t* a0 = heap.alloc(7500 * 1024, 64, g0);
+    uint8_t* a1 = heap.alloc(7500 * 1024, 64, g1);
+    uint8_t* b0 = heap.alloc(7500 * 1024, 64, g2);
+    uint8_t* b1 = heap.alloc(7500 * 1024, 64, g3);
+    expect(a0 && a1 && b0 && b1 && heap.stats().blocks == 2 && heap.stats().reserved == 32 * kM,
+           "two 16 MiB blocks hold four 7.3 MiB allocations");
+
+    // Request a 3.52 MiB RenderTexture (< 8 MiB own threshold): 16 MiB fails, step-down opens 8 MiB shared block.
+    size_t rt_got = 0;
+    uint8_t* rt = heap.alloc(3600 * 1024, 64, rt_got);
+    expect(rt != nullptr && rt_got == 3600 * 1024, "3.52 MiB RT succeeds from 10 MiB tail via 8 MiB step-down block");
+    expect(heap.stats().blocks == 3 && heap.stats().reserved == 40 * kM, "opened 8 MiB shared block cleanly");
+
+    // A second 3.52 MiB RT fits inside the same 8 MiB shared block with zero extra kernel blocks.
+    const int calls_before = be.alloc_calls;
+    size_t rt2_got = 0;
+    uint8_t* rt2 = heap.alloc(3600 * 1024, 64, rt2_got);
+    expect(rt2 != nullptr && be.alloc_calls == calls_before, "second 3.52 MiB RT fits inside the 8 MiB shared block");
+
+    // A further 1.5 MiB allocation opens a right-sized 1.5 MiB / 2 MiB block from the remaining 2 MiB tail.
+    size_t tail_got = 0;
+    uint8_t* tail = heap.alloc(1536 * 1024, 64, tail_got);
+    expect(tail != nullptr && heap.stats().blocks == 4 && heap.stats().reserved == 42 * kM,
+           "step-down reaches exact remaining 2 MiB tail");
+
+    // Freeing all allocations in the stepped-down blocks marks them empty and releasable.
+    heap.free(rt, rt_got);
+    heap.free(rt2, rt2_got);
+    heap.free(tail, tail_got);
+    expect(heap.release_empty_shared() == 10 * kM && heap.stats().blocks == 2,
+           "empty stepped-down shared blocks release cleanly back to backend");
+
+    heap.free(a0, g0);
+    heap.free(a1, g1);
+    heap.free(b0, g2);
+    heap.free(b1, g3);
+    expect(heap.release_empty_shared() == 32 * kM && be.live_bytes == 0 && be.bad_frees == 0,
+           "all memory freed cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -432,6 +483,7 @@ int main() {
     test_can_fit_shared();
     test_can_prewarm_cdram();
     test_may_rename_upload();
+    test_shared_block_stepdown_uses_kernel_tail();
     std::printf("gxm memory: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

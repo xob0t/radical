@@ -147,7 +147,7 @@ public:
                     note_alloc(got);
                     return p;
                 }
-        if (Block* b = new_block_with_retry(block_size_, false)) {
+        if (Block* b = new_shared_block(size)) {
             if (uint8_t* p = fit(*b, size, align)) {
                 got = size;
                 note_alloc(got);
@@ -214,7 +214,8 @@ public:
     // Empty prewarmed blocks stay reclaimable via release_empty_shared(). Returns stats_.reserved.
     size_t prewarm(size_t target_reserved) {
         // An ordinary prewarm reaching the reserve would itself have opened that block.
-        if (!blocks_.empty() && blocks_.back()->upload_reserve && target_reserved > stats_.reserved - block_size_)
+        if (!blocks_.empty() && blocks_.back()->upload_reserve &&
+            target_reserved > stats_.reserved - blocks_.back()->size)
             blocks_.back()->upload_reserve = false;
         while (stats_.reserved < target_reserved) {
             if (limit_ && uint64_t(stats_.reserved) + uint64_t(block_size_) > uint64_t(limit_)) break;
@@ -325,11 +326,31 @@ private:
         return b;
     }
 
-    Block* new_block_with_retry(size_t size, bool own) {
+    Block* new_block_with_retry(size_t size, bool own, bool quiet_final = false) {
         const bool can_release = has_empty_shared();
-        if (Block* b = new_block(size, own, can_release)) return b;
-        if (can_release && release_empty_shared() > 0) return new_block(size, own, false);
+        if (Block* b = new_block(size, own, can_release || quiet_final)) return b;
+        if (can_release && release_empty_shared() > 0) return new_block(size, own, quiet_final);
         return nullptr;
+    }
+
+    // Opens a shared block of `block_size_`, stepping down by halves to `align_up(min_size, granule_)`
+    // when the OS partition has less than a full `block_size_` left (e.g. Vita's <16 MiB CDRAM tail).
+    Block* new_shared_block(size_t min_size) {
+        const size_t min_block = align_up_size(min_size, granule_);
+        const bool can_step_down = min_block > 0 && min_block < block_size_;
+        if (Block* b = new_block_with_retry(block_size_, false, can_step_down)) return b;
+        if (!can_step_down) return nullptr;
+        size_t cand = align_up_size(block_size_ / 2, granule_);
+        if (cand >= block_size_) cand = min_block;
+        if (cand < min_block) cand = min_block;
+        for (;;) {
+            const bool is_last = (cand <= min_block);
+            if (Block* b = new_block(cand, false, !is_last)) return b;
+            if (is_last) return nullptr;
+            size_t next = align_up_size(cand / 2, granule_);
+            if (next < min_block || next >= cand) next = min_block;
+            cand = next;
+        }
     }
 
     void release_block(size_t i) {
