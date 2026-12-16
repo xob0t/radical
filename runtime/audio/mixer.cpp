@@ -374,7 +374,7 @@ struct Mixer::Voice {
     int64_t cur_index = 0;
     int64_t first_frame = 0;  // where the stream starts
     double due = 0;           // the output frame it was asked to start at: the clock at its Play, or its schedule
-    bool primed = false, next_wrapped = false;
+    bool primed = false, next_wrapped = false, mixer_fills = false;
     uint32_t record = 0;      // its StartRecord's index + 1 (0: none)
     // A wrapped first frame set aside when the loop was turned off at the boundary, in case it
     // is turned on again before the end.
@@ -393,6 +393,9 @@ struct Mixer::Voice {
             if (missing > 0) missing -= int64_t(stream->skip(size_t(missing)));
             chunk_len = missing > 0 ? 0 : int(stream->read(chunk, kChunk));
             chunk_pos = 0;
+            // High pitch or a high clip rate can consume more than a full ring in one DSP block.
+            // Only the decoder's owner may refill here. Worker streams still keep time through stalls.
+            if (!chunk_len && mixer_fills && stream->fill()) chunk_len = int(stream->read(chunk, kChunk));
             if (chunk_len == 0) {
                 out[0] = out[1] = 0;
                 missing++;
@@ -1860,6 +1863,7 @@ void Mixer::mix_block(float* out) {
             // stream starts (clamped to the clip).
             v->channels = st.channels();
             v->clip_rate = st.clip()->rate();
+            v->mixer_fills = config_.frame_driven || !st.streamer_filled();
             v->length = st.clip()->length();
             v->first_frame = v->cur_index = st.first_frame();
             if (!v->started) {
@@ -2472,9 +2476,7 @@ void Mixer::mix_voice(Voice& v, float* out, int64_t now, int n, bool audible) {
         const int64_t left = v.length - (v.primed ? v.cur_index + 2 : v.first_frame);
         need = std::min<uint64_t>(need, uint64_t(std::max<int64_t>(0, left)));
     }
-    if (st.opened() && (!st.streamer_filled() || config_.frame_driven)) {
-        if (v.buffered() < need) st.fill();
-    }
+    if (v.mixer_fills && v.buffered() < need) st.fill();
     // A stream that is behind doesn't hold the voice: its cursor keeps time with the DSP clock
     // (silence for what is missing, dropped when it arrives), so scheduled joins still land.
     const int64_t missing_before = v.missing;
