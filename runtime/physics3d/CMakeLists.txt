@@ -39,8 +39,8 @@ foreach(lib IN LISTS px_targets)
   target_compile_options(${lib} PRIVATE -fno-strict-aliasing -fno-rtti -fno-exceptions -ffunction-sections -fdata-sections -Wno-invalid-offsetof)
   get_target_property(src ${lib} SOURCES)
   if(lib STREQUAL PhysXExtensions)
-    # Body inertia and the overlap helper called by the character controller.
-    list(FILTER src INCLUDE REGEX "/Ext(RigidBody|TriangleMesh)Ext\\.cpp$")
+    # Body inertia, controller overlaps and the D6 constraint used by CharacterJoint.
+    list(FILTER src INCLUDE REGEX "/Ext(RigidBodyExt|TriangleMeshExt|Joint|D6Joint)\\.cpp$")
   elseif(MINGW)
     list(FILTER src EXCLUDE REGEX "\\.rc$|/NpWindowsDelayLoadHook.cpp$")
   endif()

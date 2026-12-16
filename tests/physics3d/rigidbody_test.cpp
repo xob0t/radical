@@ -1,4 +1,7 @@
+#include <cstdlib>
+
 #include "bindings/box_collider.h"
+#include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
@@ -316,6 +319,89 @@ void hierarchy() {
     expect(!attached_rigidbody(box->game_object->transform()), "detached box becomes static");
 }
 
+void joint_anchors() {
+    auto* support = component<Rigidbody>(player::create_game_object("Pivot"));
+    support->dynamics.kinematic = true;
+    support->transform()->set_position({30, 0, 0});
+    support->transform()->local_scale = {2, 2, 2};
+    support->transform()->set_rotation({0, 0, 0.70710678f, 0.70710678f});
+    auto* go = player::create_game_object("Link");
+    auto* body = component<Rigidbody>(go);
+    body->transform()->set_position({30, 2, 0});
+    body->transform()->local_scale = {3, 3, 3};
+    auto* j = component<CharacterJoint>(go);
+    j->auto_anchor = false;
+    j->settings.anchor = {0, 1, 0};
+    j->settings.connected_anchor = {1, 0, 0};
+    j->settings.low.limit = j->settings.high.limit = 0;
+    j->settings.swing1.limit = j->settings.swing2.limit = 0;
+    j->connect(support);
+    for (int i = 0; i < 40; ++i) fixed_update(dt);
+    expect_near(body->transform()->position().y, -1, 0.01, "manual anchors use both scales and support rotation");
+    support->move_position = {32, 0, 0};
+    for (int i = 0; i < 20; ++i) fixed_update(dt);
+    expect_near(body->transform()->position().x, 32, 0.01, "connected body motion moves the anchor");
+    go->set_active_self(false);
+    support->game_object->set_active_self(false);
+}
+
+void joint_lifetime() {
+    using Obj = Il2CppObject*;
+    auto connect = test_icall<void (*)(Obj, Obj)>("UnityEngine.Joint::set_connectedBody(UnityEngine.Rigidbody)");
+    auto connected = test_icall<Obj (*)(Obj)>("UnityEngine.Joint::get_connectedBody()");
+    auto anchor = test_icall<void (*)(Obj, Vector3*)>("UnityEngine.Joint::get_connectedAnchor_Injected(UnityEngine.Vector3&)");
+    auto low = test_icall<void (*)(Obj, const JointLimit*)>(
+        "UnityEngine.CharacterJoint::set_lowTwistLimit_Injected(UnityEngine.SoftJointLimit&)");
+    auto high = test_icall<void (*)(Obj, const JointLimit*)>(
+        "UnityEngine.CharacterJoint::set_highTwistLimit_Injected(UnityEngine.SoftJointLimit&)");
+    if (g_failures) return;
+    il2cpp::il2cpp_object_get_class = [](Obj) -> Il2CppClass* { return nullptr; };
+    il2cpp::il2cpp_gc_alloc_fixed = [](size_t n) { return std::calloc(1, n); };
+    il2cpp::il2cpp_gc_wbarrier_set_field = [](Obj, void** p, void* v) { *p = v; };
+
+    auto* support = component<Rigidbody>(player::create_game_object("Support"));
+    support->dynamics.kinematic = true;
+    support->transform()->set_position({60, 20, 0});
+    support->transform()->local_scale = {2, 2, 2};
+    auto* go = player::create_game_object("Joint owner");
+    auto* body = component<Rigidbody>(go);
+    body->transform()->set_position({64, 20, 0});
+    body->transform()->set_rotation({0, 0, 0.70710678f, 0.70710678f});
+    auto* j = component<CharacterJoint>(go);
+    auto self = reinterpret_cast<Obj>(&j);
+    intptr_t wrapper = 0;
+    auto target = reinterpret_cast<Obj>(&wrapper);
+    managed::bind_wrapper(support, target);
+    connect(self, target);
+    Vector3 out{};
+    anchor(self, &out);
+    expect(connected(self) == target && out.x == 2 && out.y == 0, "connected wrapper and scaled auto anchor");
+    JointLimit lo{-10}, hi{60};
+    low(self, &lo);
+    high(self, &hi);
+    for (int i = 0; i < 30; ++i) {
+        if (i == 10) body->dynamics.mass = 2;
+        if (i == 20) support->dynamics.mass = 2;
+        body->velocity.angular = {0, 3, 0};  // local X is world Y
+        fixed_update(dt);
+    }
+    auto forward = body->transform()->transform_direction({0, 0, 1});
+    expect_near(forward.x, std::sin(10.f * 0.017453293f), 0.05, "actor replacements preserve the rest rotation");
+    expect_near(body->transform()->position().y, 20, 0.01, "joint still holds against gravity after both rebuilds");
+    retire_object(support);
+    expect(!connected(self), "retired connected body has no wrapper");
+    for (int i = 0; i < 12; ++i) fixed_update(dt);
+    expect(body->transform()->position().y < 19.8f, "missing actor does not become a world connection");
+    connect(self, nullptr);
+    float y = body->transform()->position().y;
+    for (int i = 0; i < 12; ++i) fixed_update(dt);
+    expect_near(body->transform()->position().y, y, 0.01, "explicit null anchors to the world");
+    retire_object(j);
+    for (int i = 0; i < 12; ++i) fixed_update(dt);
+    expect(body->transform()->position().y < y - 0.2f, "component removal releases constraint");
+    go->set_active_self(false);
+}
+
 void creation() {
     static int component_class, rigidbody_class;
     managed::classes.component = reinterpret_cast<Il2CppClass*>(&component_class);
@@ -336,6 +422,30 @@ void creation() {
     auto* clone = fast_object_cast<Rigidbody>(player::instantiate(rb));
     expect(clone && clone != rb && clone->dynamics.mass == 7 && clone->velocity.linear.x == 0,
            "Instantiate copies authored properties without simulation state");
+
+    static int character_class, joint_class;
+    auto* character = reinterpret_cast<Il2CppClass*>(&character_class);
+    auto* base_joint = reinterpret_cast<Il2CppClass*>(&joint_class);
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass* c) {
+        return c == reinterpret_cast<Il2CppClass*>(&character_class) ? "CharacterJoint" : "Rigidbody";
+    };
+    il2cpp::il2cpp_class_is_subclass_of = [](Il2CppClass* c, Il2CppClass* base, bool) {
+        return base == managed::classes.component || (c == reinterpret_cast<Il2CppClass*>(&character_class) &&
+               base == reinterpret_cast<Il2CppClass*>(&joint_class));
+    };
+    auto* child = player::create_game_object("Child");
+    child->transform()->set_parent(go->transform(), false);
+    player::add_component(child, type);
+    auto* j = fast_object_cast<CharacterJoint>(player::add_component(child, character));
+    expect(j && player::get_component(child, base_joint) == j, "GetComponent<Joint> finds a CharacterJoint");
+    if (!j) return;
+    j->connect(rb);
+    j->settings.swing1.limit = 45;
+    auto* copy = fast_object_cast<Rigidbody>(player::instantiate(rb));
+    auto* nested = copy ? fast_object_cast<CharacterJoint>(
+        player::get_component_in_children(copy->game_object, base_joint, true)) : nullptr;
+    expect(nested && nested != j && nested->connected_body() == copy && nested->settings.swing1.limit == 45,
+           "Instantiate remaps the connected body inside the cloned hierarchy");
 }
 
 }  // namespace
@@ -346,6 +456,8 @@ int main() {
     capsule_contacts();
     sphere_contacts();
     hierarchy();
+    joint_anchors();
+    joint_lifetime();
     creation();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");

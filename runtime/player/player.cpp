@@ -43,6 +43,7 @@
 #include "navigation/scene.h"
 #endif
 #ifdef RADICAL_PHYSICS3D
+#include "physics3d/character_joint.h"
 #include "physics3d/world.h"
 #endif
 #include "player/active.h"
@@ -3353,6 +3354,15 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 particles::remap_references(static_cast<particles::ParticleSystem*>(c), remap_instance_id, &clone_map);
                 continue;
             }
+#ifdef RADICAL_PHYSICS3D
+            if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(c)) {
+                if (auto* body = joint->connected_body()) {
+                    if (auto* copy = fast_object_cast<physics3d::Rigidbody>(clone_map.find_or_null(body)))
+                        joint->connect(copy);
+                }
+                continue;
+            }
+#endif
             if (c->class_id == ClassID::SpringJoint2D) {
                 auto* j = static_cast<physics2d::Joint2D*>(c);
                 j->connected_body_id = remap_instance_id(j->connected_body_id, &clone_map);

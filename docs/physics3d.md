@@ -3,7 +3,7 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders, SphereColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its
+BoxColliders, SphereColliders, CapsuleColliders Rigidbodies and CharacterJoints to PhysX. The scene library and its
 test can also be built independently.
 
 ## Build and test
@@ -130,7 +130,7 @@ A Rigidbody with no solid colliders or with `detectCollisions` off still moves.
   at the next fixed step, even across intervening syncs and mass changes.
 - `IsSleeping` reflects automatic sleep after simulation and immediate `Sleep` and `WakeUp`
   requests. Sleep clears velocity and pending forces. A nonzero force or torque wakes the body.
-- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, joints,
+- `interpolation` is stored and returned. Rendering uses the latest fixed pose. Explosion forces, other joints,
   and manual inertia tensors are outside this implementation. The player
   also lacks mesh colliders, shear, `SimpleMove` and the `autoSyncTransforms` switch.
 
@@ -158,6 +158,31 @@ and omits the 3D physics module. To repeat it, put the file in `Assets/Editor` o
 under `work/` with `com.unity.modules.physics` enabled. Run the editor with
 `-batchmode -nographics -noaudio -quit -projectPath <project> -executeMethod ForceProbe.Run -logFile <log>`.
 The `FORCE` lines give world velocities after each simulation step and sleep state before it.
+
+### CharacterJoint
+
+The [component](../runtime/physics3d/character_joint.cpp) loads class 144 and resolves its
+`m_ConnectedBody` reference. `Instantiate` remaps references inside the clone. The
+[Unity 2020 bindings](../runtime/bindings/character_joint.cpp) support `Joint.connectedBody`,
+anchors, automatic anchor configuration, axes, twist and swing limits and their springs,
+collision and preprocessing. An explicit null body attaches to the world. A missing, inactive
+or retired body suspends the constraint.
+
+Each joint uses a PhysX D6 constraint with locked translation. The owner's local twist axis and
+swing axis define X and Y. The connected frame preserves their relative orientation at first
+sync. Positive owner spin reaches the low twist limit, as measured by the
+[Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
+Transform. Automatic anchors align at connection time. Replacing either actor after a mass,
+collider or kinematic edit preserves the reference pose. Removing an actor releases its
+constraints before the actor itself. Removing a joint releases it on the next sync.
+
+Serialized projection tolerances and inverse mass scales also reach PhysX. D6 shares restitution
+and contact distance across a limit pair or cone, so the bridge uses the larger of the two
+values. When neither specifies a positive distance, PhysX computes its usual margin from
+the range. A zero swing limit locks that axis. Break forces, force reporting, articulation bodies,
+other joint types and Unity 6 joint bindings remain unsupported. The Unity 6 probe records the
+reference behaviour with an expected difference. The [native tests](../tests/physics3d/rigidbody_test.cpp)
+exercise the Unity 2020 calling convention.
 
 ## Scene contract
 
@@ -211,5 +236,5 @@ if (auto move = scene->move_controller(id, {0.1f, -0.05f, 0}, 1.0f / 60)) {
 
 Start clear of other shapes. There is no explicit controller depenetration pass, resizing,
 teleport, or hit callback API. The player replaces a controller when it resizes or teleports.
-Mesh cooking and joints are future work. There is no claim of
+Mesh cooking and other joint types are future work. There is no claim of
 Unity parity or cross-platform bitwise determinism.

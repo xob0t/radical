@@ -81,6 +81,7 @@ enum class ClassID : int32_t {
     SphereCollider = 135,
     CapsuleCollider = 136,
     CharacterController = 143,
+    CharacterJoint = 144,
     // Navigation.
     NavMeshAgent = 195,
     // ParticleSystem (runtime/particles).

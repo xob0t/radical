@@ -8,6 +8,7 @@
 #include "bindings/box_collider.h"
 #include "core/class_cache.h"
 #include "core/log.h"
+#include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/scene.h"
 #include "player/active.h"
@@ -74,6 +75,7 @@ struct Touch {
 struct World {
     std::unique_ptr<Scene> scene;
     Rigidbodies bodies;
+    CharacterJoints joints;
     std::unordered_map<uint32_t, StaticCollider<BoxShape>> boxes;
     std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
@@ -425,6 +427,7 @@ static void sync_world(bool simulate) {
     remove_missing(world.spheres, remove);
     remove_missing(world.capsules, remove);
     world.bodies.sync(*world.scene, simulate);
+    world.joints.sync(*world.scene, world.bodies);
     world.instance_epoch = instance_id_change_epoch();
     world.layer_epoch = layer_generation();
     for (auto* c : live) {
