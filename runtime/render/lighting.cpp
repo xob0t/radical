@@ -1761,20 +1761,36 @@ bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vect
 }
 
 #ifndef __vita__
-const LightBlock* prepass_lights(std::vector<PrepassLight>& lights) {
+const Light* prepass_shadow_light(uint32_t camera_mask, Matrix4& world_to_light) {
+    const FrameLight* best = nullptr;
+    for (const FrameLight& l : frame_lights().lights) {
+        if (l.type != Light::Directional || l.light->shadows != 1 || !(l.light->shadow_strength > 0) ||
+            !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
+        if (!best || l.luminance > best->luminance) best = &l;
+    }
+    if (!best) return nullptr;
+    // A directional light has orientation but no origin.
+    world_to_light = best->world_to_local;
+    world_to_light.m[12] = world_to_light.m[13] = world_to_light.m[14] = 0;
+    return best->light;
+}
+
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* shadow) {
     const FrameLights& f = frame_lights();
     const Renderer* r = g_target ? g_target->renderer : nullptr;
     const int layer = r && r->game_object ? r->game_object->layer : g_target ? g_target->layer : 0;
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     const uint32_t rendering_mask = r ? r->rendering_layer_mask : 1;
+    const bool receive = r ? r->receive_shadows : g_target && g_target->receive_shadows;
     lights.clear();
     for (const FrameLight& l : f.lights) {
         if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_mask)) continue;
         if (l.type != Light::Directional && l.type != Light::Point) continue;
         const bool point = l.type == Light::Point;
         const Vector3& v = point ? l.pos : l.to_light;
+        const float strength = receive && shadow == l.light ? std::clamp(shadow->shadow_strength, 0.0f, 1.0f) : 0;
         lights.push_back({{v.x, v.y, v.z, point ? 1.0f / (l.range * l.range) : 0.0f},
-                          {l.color[0], l.color[1], l.color[2], 1}});
+                          {l.color[0], l.color[1], l.color[2], strength}});
     }
     LightBlock ambient;
     fill_ambient(ambient, f, f.ambient);

@@ -18,6 +18,7 @@
 
 namespace radical::render {
 
+class Light;
 struct PrepassLight;
 
 namespace texture_pack {
@@ -64,6 +65,8 @@ struct Queued {
     PropertySheet props;
     bool has_props;
     uint64_t order;
+    int cast_shadows = 1;
+    bool receive_shadows = true;
     // Non-null for batched quad runs submitted via quad_batch_flush() instead of a Mesh.
     std::shared_ptr<QuadBatchData> quad_data;
     uint32_t quad_first_vert = 0, quad_vert_count = 0;
@@ -303,6 +306,18 @@ struct Item {
     std::shared_ptr<Mesh> hold;
     Texture2D* stand_in = nullptr;
 };
+
+#ifndef __vita__
+struct LegacyShadow {
+    const Light* light = nullptr;
+    gfx::Texture* map = nullptr;
+    Matrix4 world_to_clip{};
+    Vector4 bias{};  // depth offset in clip units, normal offset in world units, map size
+};
+extern LegacyShadow g_legacy_shadow;
+void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
+void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode);
+#endif
 
 // --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------
 

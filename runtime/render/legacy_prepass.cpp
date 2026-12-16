@@ -19,9 +19,12 @@ float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
 constexpr char kFragment[] = R"(
 Texture2D<float4> normals : register(t0);
 Texture2D<float> depths : register(t1);
+Texture2D<float> shadowMap : register(t2);
 struct Light { float4 source, color; };
 cbuffer Lighting : register(b0) {
     float4x4 clipToWorld;
+    float4x4 worldToShadow;
+    float4 shadowBias;
     float4 eye;
     float4 viewport;
     float4 luminance;
@@ -56,7 +59,20 @@ float4 main(float4 p : SV_Position) : SV_Target {
                 atten = saturate((1 - d2) / 0.36) / (1 + 25 * d2);
                 l = normalize(l);
             }
-            float diffuse = saturate(dot(n, l)) * atten;
+            float nl = saturate(dot(n, l));
+            float strength = lights[i].color.w;
+            if (haveDepth && strength > 0 && nl > 0) {
+                // Offset grazing receivers along the world normal, in shadow texels.
+                float3 offset = n * (shadowBias.y * sqrt(saturate(1 - nl * nl)));
+                float3 s = mul(worldToShadow, float4(world + offset, 1)).xyz;
+                float2 uv = s.xy * float2(0.5, -0.5) + 0.5;
+                if (all(uv >= 0) && all(uv < 1) && s.z >= 0 && s.z <= 1) {
+                    float blocker = shadowMap.Load(int3(uv * shadowBias.z, 0));
+                    // Reversed Z: a larger stored depth is closer to the light.
+                    if (blocker > s.z + shadowBias.x) atten *= 1 - strength;
+                }
+            }
+            float diffuse = nl * atten;
             float nh = saturate(dot(n, normalize(view + l)));
             float spec = pow(nh, max(1e-4, ns.a * 128));
             float3 rgb = lights[i].color.rgb * diffuse;
@@ -68,7 +84,8 @@ float4 main(float4 p : SV_Position) : SV_Target {
 )";
 
 struct Constants {
-    Matrix4 clip_to_world;
+    Matrix4 clip_to_world, world_to_shadow;
+    Vector4 shadow_bias;
     Vector4 eye, viewport, luminance;
     int count, hdr, flip, have_depth;
     PrepassLight lights[32];
@@ -170,12 +187,20 @@ void Prepass::resolve() {
 void Prepass::draw_screen() {
     dev->set_viewport({0, 0, viewport.width, viewport.height});
     const bool local = std::any_of(lights.begin(), lights.end(), [](const PrepassLight& l) { return l.source.w > 0; });
-    gfx::Texture* snapshot = local ? dev->snapshot_depth(depth) : nullptr;
+    const bool shadows = g_legacy_shadow.map && std::any_of(lights.begin(), lights.end(), [](const PrepassLight& l) {
+        return l.color.w > 0;
+    });
+    gfx::Texture* snapshot = local || shadows ? dev->snapshot_depth(depth) : nullptr;
     dev->set_texture(gfx::Stage::Fragment, 0, normals.get());
     dev->set_texture(gfx::Stage::Fragment, 1, snapshot);
 
     Constants cb{};
     cb.clip_to_world = cam->vp.inverse();
+    if (shadows && snapshot) {
+        dev->set_texture(gfx::Stage::Fragment, 2, g_legacy_shadow.map);
+        cb.world_to_shadow = g_legacy_shadow.world_to_clip;
+        cb.shadow_bias = g_legacy_shadow.bias;
+    }
     const Matrix4& inv = cam->view_inverse();
     cb.eye = {inv.m[12], inv.m[13], inv.m[14], 1};
     cb.viewport = {float(viewport.x), float(viewport.y), float(viewport.width), float(viewport.height)};
@@ -215,6 +240,7 @@ void Prepass::draw_screen() {
     }
     dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
     dev->set_texture(gfx::Stage::Fragment, 1, nullptr);
+    if (shadows) dev->set_texture(gfx::Stage::Fragment, 2, nullptr);
 }
 
 }  // namespace

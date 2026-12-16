@@ -114,7 +114,7 @@ void blit_multi_tap(Texture* src, RenderTexture* dst, Material* mat, const Vecto
 // Graphics.DrawMesh: queued for the frame's cameras (camera null: every camera that draws
 // the layer).
 void queue_mesh(Mesh* mesh, int submesh, const Matrix4& matrix, Material* mat, int layer, Camera* cam,
-                const MaterialPropertyBlock* props);
+                const MaterialPropertyBlock* props, int cast_shadows = 1, bool receive_shadows = true);
 // Drops what is queued for no camera in particular before the frame ends (probes).
 void discard_frame_queue();
 

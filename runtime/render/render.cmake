@@ -93,6 +93,7 @@ target_sources(radical_runtime PRIVATE
   runtime/render/batching.cpp
   runtime/render/pass_binding.cpp
   runtime/render/legacy_prepass.cpp
+  runtime/render/legacy_shadow.cpp
   runtime/render/renderer.cpp
   runtime/render/ring_space.cpp
   runtime/render/scene_collect.cpp

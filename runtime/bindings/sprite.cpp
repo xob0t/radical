@@ -623,6 +623,49 @@ RADICAL_ICALL("UnityEngine.Renderer::set_rendererPriority_Injected(System.IntPtr
     if (auto* r = object_cast<Renderer>(self)) r->renderer_priority = v;
 }
 
+RADICAL_ICALL("UnityEngine.Renderer::get_shadowCastingMode_Injected(System.IntPtr)", int32_t, renderer_get_cast,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r ? r->shadow_casting_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_shadowCastingMode_Injected(System.IntPtr,UnityEngine.Rendering.ShadowCastingMode)",
+              void, renderer_set_cast, (intptr_t self, int32_t v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->shadow_casting_mode = v;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_receiveShadows_Injected(System.IntPtr)", bool, renderer_get_receive,
+              (intptr_t self)) {
+    auto* r = object_cast<Renderer>(self);
+    return r && r->receive_shadows;
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_receiveShadows_Injected(System.IntPtr,System.Boolean)", void,
+              renderer_set_receive, (intptr_t self, bool v)) {
+    if (auto* r = object_cast<Renderer>(self)) r->receive_shadows = v;
+}
+
+#ifndef __vita__
+// Older players pass the managed Renderer as the receiver.
+RADICAL_ICALL("UnityEngine.Renderer::get_shadowCastingMode()", int32_t, renderer_get_cast_direct, (Il2CppObject* self)) {
+    return renderer_get_cast(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_shadowCastingMode(UnityEngine.Rendering.ShadowCastingMode)", void,
+              renderer_set_cast_direct, (Il2CppObject* self, int32_t v)) {
+    renderer_set_cast(managed::cached_ptr(self), v);
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::get_receiveShadows()", bool, renderer_get_receive_direct, (Il2CppObject* self)) {
+    return renderer_get_receive(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.Renderer::set_receiveShadows(System.Boolean)", void, renderer_set_receive_direct,
+              (Il2CppObject* self, bool v)) {
+    renderer_set_receive(managed::cached_ptr(self), v);
+}
+#endif
+
 RADICAL_ICALL("UnityEngine.Renderer::get_renderingLayerMask_Injected(System.IntPtr)", uint32_t, renderer_get_layer_mask,
               (intptr_t self)) {
     auto* r = object_cast<Renderer>(self);

@@ -47,7 +47,7 @@ public:
     int32_t render_mode = Auto;
     uint32_t culling_mask = 0xffffffffu;
     uint32_t rendering_layer_mask = 1;
-    int32_t shadows = 0;  // LightShadows: 0 None, 1 Hard, 2 Soft (kept for the API; no shadows are drawn)
+    int32_t shadows = 0;  // LightShadows: 0 None, 1 Hard, 2 Soft
     float shadow_strength = 1.0f;
     float shadow_bias = 0.05f;
     float shadow_normal_bias = 0.4f;
@@ -140,6 +140,10 @@ struct LightTarget {
     // only directional lights light it).
     void (*bounds)(const void* ctx, Vector3& center, Vector3& extents) = nullptr;
     const void* ctx = nullptr;
+#ifndef __vita__
+    bool receive_shadows = true;  // Graphics.DrawMesh
+    int casting = 0;              // nonzero only while submitting geometry to the shadow map
+#endif
 };
 void set_light_target(const LightTarget* t);
 const LightTarget* light_target();
@@ -168,9 +172,10 @@ const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::O
 // shader gets ambient only, so light already in the buffer cannot also be folded into its SH.
 struct PrepassLight {
     Vector4 source;  // direction to light (w = 0) or position (w = inverse range squared)
-    Vector4 color;
+    Vector4 color;   // RGB irradiance, W shadow strength for this receiver
 };
-const LightBlock* prepass_lights(std::vector<PrepassLight>& lights);
+const Light* prepass_shadow_light(uint32_t camera_mask, Matrix4& world_to_light);
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* shadow);
 #endif
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();

@@ -98,7 +98,7 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMesh_Injected(System.IntPtr,Sy
                intptr_t props, int32_t cast_shadows, bool receive_shadows, intptr_t probe_anchor, int32_t light_probe_usage,
                intptr_t lppv)) {
     queue_mesh(object_cast<Mesh>(mesh), submesh, *matrix, object_cast<Material>(material), layer, object_cast<Camera>(camera),
-               property_block(props));
+               property_block(props), cast_shadows, receive_shadows);
 }
 
 RADICAL_ICALL("UnityEngine.Graphics::Internal_DrawMeshNow1_Injected(System.IntPtr,System.Int32,UnityEngine.Vector3&,UnityEngine.Quaternion&)",

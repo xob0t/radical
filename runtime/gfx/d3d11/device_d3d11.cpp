@@ -979,6 +979,11 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
     td.Usage = D3D11_USAGE_DEFAULT;
     if (depth) {
         td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        if (desc.sample_depth) {
+            if (desc.format != Format::D32F) return nullptr;
+            td.Format = DXGI_FORMAT_R32_TYPELESS;
+            td.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+        }
     } else {
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         // Mipped colour textures can render, so GenerateMips works on them (A8_UNORM is SRV-only on some adapters).
@@ -995,7 +1000,17 @@ std::unique_ptr<Texture> D3D11Device::create_texture(const TextureDesc& desc, co
         return nullptr;
     }
     if (depth) {
-        dev_->CreateDepthStencilView(t->tex, nullptr, &t->dsv);
+        D3D11_DEPTH_STENCIL_VIEW_DESC ds{};
+        ds.Format = fmt;
+        ds.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        if (FAILED(dev_->CreateDepthStencilView(t->tex, desc.sample_depth ? &ds : nullptr, &t->dsv))) return nullptr;
+        if (desc.sample_depth) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R32_FLOAT;
+            srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels = 1;
+            if (FAILED(dev_->CreateShaderResourceView(t->tex, &srv, &t->srv))) return nullptr;
+        }
     } else {
         dev_->CreateShaderResourceView(t->tex, nullptr, &t->srv);
         if (td.BindFlags & D3D11_BIND_RENDER_TARGET) {

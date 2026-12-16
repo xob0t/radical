@@ -143,7 +143,7 @@ RADICAL_ICALL("UnityEngine.Light::set_useColorTemperature_Injected(System.IntPtr
     set_light(self, &Light::use_color_temperature, v);
 }
 
-// Shadows are kept for the API; no shadow maps are drawn.
+// Legacy deferred lighting on PC supports one hard directional shadow map.
 RADICAL_ICALL("UnityEngine.Light::get_shadows_Injected(System.IntPtr)", int32_t, light_get_shadows, (intptr_t self)) {
     Light* l = light(self);
     return l ? l->shadows : 0;

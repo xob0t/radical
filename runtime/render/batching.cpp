@@ -608,6 +608,10 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         cand.clear();
         Item& it = *k.it;
         Queued& q = *it.q;
+#ifndef __vita__
+        if (q.cast_shadows == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic) continue;
+        target.receive_shadows = q.receive_shadows;
+#endif
         target.layer = q.layer;
         target.bounds = q.quad_data ? nullptr : &queued_bounds;
         target.ctx = &q;
