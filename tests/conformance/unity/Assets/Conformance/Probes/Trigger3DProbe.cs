@@ -18,7 +18,13 @@ namespace RadicalConformance
             body = new GameObject("Body").AddComponent<Trigger3DLog>();
             child = new GameObject("Child").AddComponent<Trigger3DLog>();
             child.transform.SetParent(body.transform);
-            visitor = child.gameObject.AddComponent<BoxCollider>();
+            if (Conf.Case == "sphere")
+            {
+                child.gameObject.AddComponent<SphereCollider>();
+                child.transform.localPosition = Vector3.right * 1.75f;
+                body.gameObject.AddComponent<Rigidbody>();
+            }
+            else visitor = child.gameObject.AddComponent<BoxCollider>();
         }
 
         // Report each recipient separately so callback ordering across objects is immaterial.
@@ -28,6 +34,18 @@ namespace RadicalConformance
             {
                 Conf.Line("step " + step + " zone" + zone.events + " body" + body.events + " child" + child.events);
                 zone.events = body.events = child.events = "";
+            }
+            if (Conf.Case == "sphere")
+            {
+                // Only a radius scaled by the largest absolute axis spans the gap along X.
+                switch (++step)
+                {
+                    case 2: child.transform.localScale = new Vector3(1, -3, 1); break;
+                    case 4: child.transform.localScale = Vector3.one; break;
+                    case 5: child.transform.localScale = new Vector3(1, 1, 3); break;
+                    case 6: Finish(); break;
+                }
+                return;
             }
             switch (++step)
             {

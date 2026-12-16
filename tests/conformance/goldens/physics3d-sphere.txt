@@ -1,0 +1,7 @@
+BEGIN physics3d-trigger sphere
+step 1 zone body child
+step 2 zone enter-Child stay-Child body enter-Zone stay-Zone child
+step 3 zone stay-Child body stay-Zone child
+step 4 zone exit-Child body exit-Zone child
+step 5 zone enter-Child stay-Child body enter-Zone stay-Zone child
+END

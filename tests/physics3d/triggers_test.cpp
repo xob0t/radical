@@ -143,6 +143,20 @@ void exercise() {
     replacement->enabled = false;
     expect(step() == 0, "disabled recipient drops its pair");
 
+    auto* ball = add<SphereCollider>(child);
+    auto attached = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Collider::get_attachedRigidbody()");
+    expect(attached && attached(managed::wrapper_of(ball)) == managed::wrapper_of(body),
+           "sphere attachedRigidbody resolves the parent wrapper");
+    ball->is_trigger = true;
+    child->transform()->local_scale = {1, 3, 1};
+    child->transform()->set_local_position({1.75f, 0, 0});
+    expect(step() == 4 && received(disabled, "OnTriggerEnter", ball) &&
+           received(child_script, "OnTriggerEnter", trigger), "scaled sphere trigger notifies both sides");
+    ball->shape.radius = 0.25f;
+    expect(step() == 2 && received(disabled, "OnTriggerExit", ball), "shrinking sphere exits the trigger");
+    retire_object(ball);
+    expect(step() == 0, "separated sphere does not send another exit");
+
     auto* walker = player::create_game_object("Walker");
     walker->transform()->set_position({-3, 0, 0});
     auto* controller = add<CharacterController>(walker);

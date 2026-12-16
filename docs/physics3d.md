@@ -3,7 +3,8 @@
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
 compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
-BoxColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its test can also be built independently.
+BoxColliders, SphereColliders, CapsuleColliders and Rigidbodies to PhysX. The scene library and its
+test can also be built independently.
 
 ## Build and test
 
@@ -52,18 +53,21 @@ on methods named `_Injected`. The components support scene and prefab loading,
   back through the Transform in world space. The caller supplies gravity in the displacement.
   `collisionFlags` and `isGrounded` describe the last move. The centre uses the full Transform,
   height scales along Y, and radius scales by the larger absolute X or Z scale.
+- `SphereCollider` transforms its local centre with the full signed Transform. Its world radius
+  uses the largest absolute axis of the lossy scale. Bounds, closest points, simulation and
+  queries all use that radius.
 - `CapsuleCollider` uses its local X, Y or Z direction. Height includes both caps and scales
   along that axis. The larger absolute scale across the other two axes determines the radius.
   If the scaled height is at most the diameter, the resulting shape is a sphere. The centre
   follows the full Transform, including signed scale. Bounds and closest points use the same geometry.
 - `FixedUpdate.PhysicsFixedUpdate` synchronizes transforms and steps PhysX. `Physics.SyncTransforms`
   and each move also synchronize, including changes to parents, dimensions, layers and the
-  collision matrix. This scans live boxes, capsules, controllers and bodies on each sync. Moving a body
+  collision matrix. This scans live boxes, spheres, capsules, controllers and bodies on each sync. Moving a body
   updates its pose. Editing its physical properties or attached shapes rebuilds its actor. Inactive, disabled, prefab and retired objects stay out of
   collision, and trigger colliders never block motion.
 - [Default scene queries](../runtime/bindings/physics3d_queries.cpp) support boolean and closest
   raycasts, closest sphere casts, `RaycastAll`, `SphereCastNonAlloc` and `OverlapSphere`
-  against synchronized boxes and capsules. `QueryTriggerInteraction` selects triggers independently of
+  against synchronized boxes, spheres and capsules. `QueryTriggerInteraction` selects triggers independently of
   solids. `UseGlobal` follows `Physics.queriesHitTriggers` (from PhysicsManager, default true).
   The first query can create
   the scene before a fixed step, even without a controller. Repeated casts reuse synchronized
@@ -94,12 +98,13 @@ GameObject if there is no body. Disabled scripts on active GameObjects can recei
 
 The [dispatch test](../tests/physics3d/triggers_test.cpp) covers callback-time removal, identity changes,
 layers and controllers. The [Unity probe](../tests/conformance/unity/Assets/Conformance/Probes/Trigger3DProbe.cs)
-checks fixed-step timing and compound routing. Its CTest uses the [conformance player](conformance.md)
-and skips when the player or its default Radical build is missing.
+checks fixed-step timing, compound routing and a sphere entering and leaving a trigger as its scale
+changes. Its CTest uses the [conformance player](conformance.md) and skips when the player or its
+default Radical build is missing.
 
 ### Rigidbody
 
-The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box or capsule
+The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere or capsule
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
 A Rigidbody with no solid colliders or with `detectCollisions` off still moves.

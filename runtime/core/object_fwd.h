@@ -76,6 +76,7 @@ enum class ClassID : int32_t {
     // Physics3D.
     Rigidbody = 54,
     BoxCollider = 65,
+    SphereCollider = 135,
     CapsuleCollider = 136,
     CharacterController = 143,
     // ParticleSystem (runtime/particles).

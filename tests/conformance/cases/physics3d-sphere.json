@@ -1,0 +1,6 @@
+{
+  "probe": "physics3d-trigger",
+  "case": "sphere",
+  "fps": 50,
+  "opt_in": true
+}

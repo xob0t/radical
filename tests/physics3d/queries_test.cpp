@@ -253,6 +253,30 @@ void exercise() {
     expect(test(&scene, &ray, 5, 1, 0), "solid capsule restored");
     retire_object(cap);
     expect(!test(&scene, &ray, 5, 1, 0), "retirement invalidates capsule query identity");
+
+    auto* ball = new physics3d::SphereCollider();
+    auto* ball_go = player::create_game_object("Sphere");
+    ball_go->add_component(ball);
+    auto* ball_t = ball_go->transform();
+    ball_t->local_scale = {-2, 1, 4};
+    ball_t->set_position({6, 0, 0});
+    ball->shape = {{1, 0, 0}, 0.25f};
+    expect(raycast(&scene, &ray, 5, &hit, 1, 0) && hit.collider == ball->instance_id,
+           "new static sphere invalidates query scene");
+    expect_near(hit.distance, 3, 0.001, "sphere uses signed centre and maximum axis scale");
+    ball->shape.radius = 0.5f;
+    sync();
+    expect(raycast(&scene, &ray, 5, &hit, 1, 0) && hit.distance == 2, "radius edit rebuilds static sphere");
+    ball_t->set_parent(parent->game_object->transform(), false);
+    ball_t->set_local_position({-2, 0, 0});
+    ball->is_trigger = true;
+    sync();
+    expect(!test(&scene, &ray, 5, 1, 1) && set_instance_id(ball, 123459) &&
+           sphere(&scene, &ray.origin, 0.25f, &ray.direction, 5, &hit, 1, 2) && hit.collider == 123459,
+           "compound sphere respects trigger filtering and reports its reassigned ID");
+    expect_near(hit.distance, 1.75, 0.002, "compound sphere sweep accounts for both radii");
+    retire_object(ball);
+    expect(!test(&scene, &ray, 5, 1, 2), "retired sphere leaves no static or compound shape");
 }
 
 }  // namespace
