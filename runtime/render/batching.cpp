@@ -612,6 +612,9 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         target.bounds = q.quad_data ? nullptr : &queued_bounds;
         target.ctx = &q;
         if (q.quad_data) {
+#ifndef __vita__
+            flush_legacy_prepass();
+#endif
             flush_batch(batch);
             draw_quad_run(it, identity_env);
             continue;
@@ -642,6 +645,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
             release_item(it);
             continue;
         }
+        flush_legacy_prepass();
 #endif
         uint32_t vc = 0, ic = 0;
         if (!batching || passes != 1 || pass_drawn_lit(q.material, sd, *sub, *only, q.material->keywords) ||
@@ -691,6 +695,9 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         batch.indices = ic;
     }
     cand.clear();
+#ifndef __vita__
+    flush_legacy_prepass();
+#endif
     flush_batch(batch);
 }
 

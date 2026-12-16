@@ -2244,6 +2244,9 @@ void forget_textures_in_renderer(const std::vector<const Texture*>& sorted) {
 
 bool texture_pending_draw(const gfx::Texture* t) {
     if (!t) return false;
+#ifndef __vita__
+    if (legacy_texture_pending(t)) return true;
+#endif
     for (const PreparedPass* pp : g_pending_passes) {
         if (!pp) continue;
         for (const PreparedPass::Tex& tx : pp->textures) {

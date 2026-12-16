@@ -426,6 +426,8 @@ public:
     std::unique_ptr<Program> create_program(Stage stage, const void* blob, size_t size, const ProgramLayout* layout) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
+    Texture* backbuffer_depth() override { return &bb_depth_; }
+    Texture* snapshot_depth(Texture*) override;
     void target_size(int& width, int& height) const override;
     void set_viewport(const Viewport& v) override;
     void set_scissor(const Viewport& v) override;
@@ -513,6 +515,7 @@ private:
     ID3D11RenderTargetView* bb_rtv_ = nullptr;
     ID3D11Texture2D* bb_tex_ = nullptr;
     D3DTexture bb_depth_;
+    std::unique_ptr<D3DTexture> depth_copy_;
     int bb_width_ = 0, bb_height_ = 0;
 
     D3DTexture* color_ = nullptr;  // null: back buffer
@@ -1222,6 +1225,44 @@ void D3D11Device::forget_texture(const D3DTexture* t) {
                 bound_[st][slot] = nullptr;
                 bound_srv_id_[st][slot] = 0;
             }
+}
+
+// Only create a typeless resource when a pass actually samples depth. Ordinary targets (including
+// the swap chain depth attachment) keep their original formats, views and binding flags.
+Texture* D3D11Device::snapshot_depth(Texture* depth) {
+    if (!depth) return nullptr;
+    const TextureDesc& d = depth->desc;
+    if (!depth_copy_ || depth_copy_->desc.width != d.width || depth_copy_->desc.height != d.height ||
+        depth_copy_->desc.format != d.format) {
+        D3D11_TEXTURE2D_DESC td{};
+        static_cast<D3DTexture*>(depth)->tex->GetDesc(&td);
+        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        view.Texture2D.MipLevels = 1;
+        switch (d.format) {
+            case Format::D16: td.Format = DXGI_FORMAT_R16_TYPELESS; view.Format = DXGI_FORMAT_R16_UNORM; break;
+            case Format::D24S8:
+                td.Format = DXGI_FORMAT_R24G8_TYPELESS;
+                view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+                break;
+            case Format::D32F: td.Format = DXGI_FORMAT_R32_TYPELESS; view.Format = DXGI_FORMAT_R32_FLOAT; break;
+            case Format::D32FS8:
+                td.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+                view.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+                break;
+            default: return nullptr;
+        }
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        auto copy = std::make_unique<D3DTexture>();
+        copy->owner = this;
+        copy->desc = d;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &copy->tex)) ||
+            FAILED(dev_->CreateShaderResourceView(copy->tex, &view, &copy->srv))) return nullptr;
+        depth_copy_ = std::move(copy);
+    }
+    bind_targets();
+    ctx_->CopyResource(depth_copy_->tex, static_cast<D3DTexture*>(depth)->tex);
+    return depth_copy_.get();
 }
 
 void D3D11Device::set_render_target(Texture* color, Texture* depth) {

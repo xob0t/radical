@@ -1,0 +1,253 @@
+// Pixel tests for players that retain RenderingPath.DeferredLighting. No Unity shaders or data.
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "assets/settings.h"
+#include "render/camera.h"
+#include "render/formats.h"
+#include "render/lighting.h"
+#include "render/lightmap.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "render/shader.h"
+#include "render/sprite.h"
+#include "test_env.h"
+#include "gfx/d3d11/hlsl.h"
+
+using namespace radical;
+using namespace radical::render;
+
+namespace {
+
+int failures = 0;
+void expect(bool ok, const char* what) {
+    std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+    failures += !ok;
+}
+
+constexpr char vertex[] = R"(
+cbuffer Camera : register(b0) { float4x4 mvp; float4 proj; };
+float4 main(float3 pos : POSITION, out float2 uv : TEXCOORD0) : SV_Position {
+    float4 p = mul(mvp, float4(pos, 1));
+    uv = p.xy / p.w * float2(0.5, proj.x * 0.5) + 0.5;
+    return p;
+}
+)";
+
+constexpr char base[] = R"(
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    clip(uv.x - 0.125);
+    return float4(0.5, 0.5, uv.y > 0.65, 0.25);
+}
+)";
+
+constexpr char final_source[] = R"(
+Texture2D bufferTex : register(t0);
+SamplerState samp : register(s0);
+Texture2D atlas : register(t1);
+Texture2D cameraNormals : register(t2);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 light = bufferTex.Sample(samp, uv);
+#ifndef HDR
+    light = -log2(max(light, 0.001));
+#endif
+#ifdef BAKED
+    float4 ns = cameraNormals.Sample(samp, uv);
+    return float4(light.r, ns.a, atlas.Load(int3(0, 0, 0)).r * (1 - ns.b), 1);
+#else
+    return float4(light.r, light.a, 0.25, 1);
+#endif
+}
+)";
+
+bool make_shader(gfx::Device* dev, Shader& shader) {
+    shader.data = std::make_shared<ShaderData>();
+    auto& sd = *shader.data;
+    sd.ok = true;
+    sd.keyword_names = {"UNITY_HDR_ON", "LIGHTMAP_ON"};
+    auto& passes = sd.subshaders.emplace_back().passes;
+    std::shared_ptr<gfx::Program> vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, vertex);
+    if (!vs) return false;
+    for (const char* mode : {"PrePassBase", "PrePassFinal"}) {
+        auto& pass = passes.emplace_back();
+        pass.tags["LIGHTMODE"] = mode;
+        pass.state.cull.value = 0;
+        auto& v = pass.vs.variants.emplace_back();
+        v.program = vs;
+        v.cbs.push_back({-1, "", 0, 80, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                        {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
+    }
+    auto& normal = passes.front().ps.variants.emplace_back();
+    normal.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, base);
+    if (!normal.program) return false;
+    auto& final = passes.back();
+    final.state.ztest.value = 3;
+    final.state.zwrite.value = 0;
+    for (int i = 0; i < 4; ++i) {
+        auto& v = final.ps.variants.emplace_back();
+        std::string source;
+        v.textures.push_back({property_id("_LightBuffer"), "_LightBuffer", 0, 0});
+        if (i & 1) {
+            v.keywords.push_back(0);
+            source += "#define HDR\n";
+        }
+        if (i & 2) {
+            v.keywords.push_back(1);
+            source += "#define BAKED\n";
+            v.textures.push_back({property_id("unity_Lightmap"), "unity_Lightmap", 1, -1});
+            v.textures.push_back({property_id("_CameraNormalsTexture"), "_CameraNormalsTexture", 2, -1});
+        }
+        source += final_source;
+        v.program = gfx::compile_hlsl(dev, gfx::Stage::Fragment, source.c_str());
+        if (!v.program) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    test::set_env("RADICAL_WINDOW", "hidden");
+    test::set_env("RADICAL_AUDIO", "null");
+    auto* dev = device();
+    if (!dev) return 77;
+    Shader shader;
+    if (!make_shader(dev, shader)) return 1;
+    auto& settings = const_cast<assets::Settings&>(assets::settings());
+    settings.tier_use_hdr = true;
+    settings.active_color_space = 0;
+    RenderTexture target;
+    target.width = target.height = 64;
+    target.color_format = fmt::R8G8B8A8_UNorm;
+    target.depth_format = fmt::D24_UNorm_S8_UInt;
+    if (!target.create()) return 1;
+    Camera camera;
+    camera.target_texture = &target;
+    camera.orthographic = false;
+    camera.allow_hdr = false;
+    camera.rendering_path = Camera::DeferredLighting;
+    camera.background = {1, 0, 0, 1};
+    Mesh mesh;
+    const Vector3 quad[] = {{-3, -3, 2}, {-3, 3, 2}, {3, 3, 2}, {3, -3, 2}};
+    const uint32_t indices[] = {0, 1, 2, 0, 2, 3};
+    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(quad), 4);
+    mesh.set_indices(-1, 0, indices, 6, true, 0);
+    Material mat;
+    mat.shader = &shader;
+    GameObject sun;
+    Transform transform;
+    Light light;
+    sun.add_component(&transform);
+    sun.add_component(&light);
+    light.type = Light::Directional;
+    light.intensity = 0.5f;
+    light.culling_mask = 1;
+    auto queue = [&](int layer = 0, float z = 0) {
+        Matrix4 world = Matrix4::identity();
+        world.m[14] = z;
+        queue_mesh(&mesh, 0, world, &mat, layer, &camera, nullptr);
+    };
+    auto pixel = [&](int x, int y, int r, int g, int b, const char* label) {
+        std::vector<uint8_t> px;
+        bool ok = dev->read_pixels(camera.target_texture ? target.color.get() : nullptr, x, y, 1, 1, px);
+        ok = ok && px.size() == 4 && std::abs(int(px[0]) - r) <= 3 && std::abs(int(px[1]) - g) <= 3 &&
+             std::abs(int(px[2]) - b) <= 3;
+        if (!ok && px.size() == 4) std::printf("got %u %u %u, expected %d %d %d\n", px[0], px[1], px[2], r, g, b);
+        expect(ok, label);
+    };
+    queue();
+    queue(0, 1);
+    const auto start = gfx::counters().draws;
+    render_camera_scene(&camera);
+    expect(gfx::counters().draws == start + 5, "two bases share one resolve before their two finals");
+    pixel(32, 32, 128, 127, 64, "LDR decoded diffuse and specular");
+    pixel(32, 56, 0, 0, 64, "authored back-facing normal");
+    pixel(2, 32, 255, 0, 0, "base clip leaves camera clear");
+    // Cross the shader's fixed-size group boundary. Extra groups multiply logarithmic
+    // values, including alpha, but add linear values.
+    {
+        Light extra[32];
+        for (Light& l : extra) {
+            l.type = Light::Directional;
+            l.intensity = 1.0f / 128;
+            sun.add_component(&l);
+        }
+        for (bool hdr : {false, true}) {
+            camera.allow_hdr = hdr;
+            queue();
+            render_camera_scene(&camera);
+            pixel(32, 32, 191, 190, 64, hdr ? "additive HDR groups" : "multiplicative LDR groups");
+        }
+    }
+    camera.allow_hdr = true;
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 128, 127, 64, "linear HDR illumination");
+    queue(0, 1);
+    queue(1);
+    render_camera_scene(&camera);
+    pixel(32, 32, 0, 0, 64, "near excluded layer occludes lit background");
+    light.type = Light::Point;
+    light.range = 10;
+    light.intensity = 1;
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 128, 127, 64, "point attenuation at reconstructed depth two");
+    queue(0, 2);
+    render_camera_scene(&camera);
+    pixel(32, 32, 51, 51, 64, "point attenuation at reconstructed depth four");
+    light.type = Light::Directional;
+    light.intensity = 0.5f;
+    int w, h;
+    dev->backbuffer_size(w, h);
+    {
+        GameObject go;
+        Transform tr;
+        MeshFilter filter;
+        MeshRenderer renderer;
+        filter.shared_mesh = &mesh;
+        renderer.set_shared_material(0, &mat);
+        go.add_component(&tr);
+        go.add_component(&filter);
+        go.add_component(&renderer);
+        Texture2D atlas;
+        atlas.width = atlas.height = 1;
+        atlas.texture_format = fmt::tex::RGBA32;
+        atlas.pixels.assign(4, 190);
+        set_lightmaps({{atlas.instance_id}});
+        renderer.set_lightmap({0, {1, 1, 0, 0}});
+        render_camera_scene(&camera);
+        pixel(32, 32, 128, 64, 190, "lightmapped mesh gets atlas, shininess and direct light");
+        renderer.rendering_layer_mask = 2;
+        render_camera_scene(&camera);
+        pixel(32, 32, 0, 64, 190, "renderer light mask excludes direct light only");
+        pixel(32, 56, 0, 64, 0, "authored normals available with no matching realtime light");
+        camera.target_texture = nullptr;
+        camera.rect = {0.25f, 0.25f, 0.5f, 0.5f};
+        render_camera_scene(&camera);
+        pixel(w / 2, h / 3, 0, 64, 0, "projected normals for back buffer subviewport");
+        pixel(w / 2, 2 * h / 3, 0, 64, 190, "projected normals preserve orientation without lights");
+        reset_lightmaps();
+    }
+    queue();
+    render_camera_scene(&camera);
+    pixel(w / 2, h / 2, 128, 127, 64, "back buffer depth and subviewport");
+    pixel(w / 2, h / 3, 0, 0, 64, "back buffer screen UV orientation");
+    camera.target_texture = &target;
+    camera.rect = {0, 0, 1, 1};
+    gfx::inject_texture_failures(1);
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 0, 0, 64, "failed scratch allocation uses zero light and authored final");
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 128, 127, 64, "next draw recovers and restores camera target");
+    camera.rendering_path = 1;
+    queue();
+    render_camera_scene(&camera);
+    pixel(32, 32, 255, 0, 0, "forward camera ignores the pair");
+    return failures ? 1 : 0;
+}

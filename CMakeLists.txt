@@ -659,6 +659,10 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(sprite_mask SOURCES tests/render/sprite_mask_test.cpp RUNTIME)
   # Forward lighting: falloff, spherical harmonics, spot matrix, and pixel/vertex/SH light assignment.
   radical_add_test(lighting SOURCES tests/render/lighting_test.cpp RUNTIME)
+  if(WIN32)
+    radical_add_test(legacy_prepass SOURCES tests/render/legacy_prepass_test.cpp RUNTIME BUILD_DIR GPU)
+    set_tests_properties(legacy_prepass PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   radical_add_test(lightmap SOURCES tests/render/lightmap_test.cpp RUNTIME BUILD_DIR)
   # Light grid cell clamping, 4-wide NEON chunking parity, GridTexture pool, and CullCache reuse in object_lights().
   radical_add_test(light_grid SOURCES tests/render/light_grid_test.cpp RUNTIME)
