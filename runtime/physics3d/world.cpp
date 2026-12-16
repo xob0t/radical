@@ -549,11 +549,14 @@ int32_t move(CharacterController* c, Vector3 displacement) {
     const auto old = entry.capsule.position;
     const auto pos = t->position();
     const auto p = result->position;
+    const Vector3 delta{p.x - old.x, p.y - old.y, p.z - old.z};
+    // Unity returns the displacement itself when scaled time is paused.
+    c->velocity = dt > 0 ? Vector3{delta.x / dt, delta.y / dt, delta.z / dt} : delta;
     if (!same(old, p)) {
         // Move updates the Transform immediately, but even SyncTransforms
         // leaves queries at the previous pose until the next simulation step.
         world.scene->move_kinematic(entry.query_body, {p});
-        t->set_position({pos.x + (p.x - old.x), pos.y + (p.y - old.y), pos.z + (p.z - old.z)});
+        t->set_position({pos.x + delta.x, pos.y + delta.y, pos.z + delta.z});
         // Use the actual post-write transform for change detection (parent-space rounding).
         entry.capsule.position = t->transform_point(c->shape.center);
     }

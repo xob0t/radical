@@ -227,6 +227,7 @@ void exercise(CharacterController* c, BoxCollider* box) {
     auto height = test_icall<Get>("UnityEngine.CharacterController::get_height()");
     auto radius = test_icall<Get>("UnityEngine.CharacterController::get_radius()");
     auto center = test_icall<GetVec>("UnityEngine.CharacterController::get_center_Injected(UnityEngine.Vector3&)");
+    auto velocity = test_icall<GetVec>("UnityEngine.CharacterController::get_velocity_Injected(UnityEngine.Vector3&)");
     auto set_height = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CharacterController::set_height(System.Single)");
     auto set_radius = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.CharacterController::set_radius(System.Single)");
     auto set_center = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
@@ -276,13 +277,34 @@ void exercise(CharacterController* c, BoxCollider* box) {
         return slide({0, -8, 0});
     };
     fixed_update(0.02f);
+    const float saved_dt = player::state.delta_time;
+    player::state.delta_time = 0.25f;
+    velocity(self, &v);
+    expect(v.x == 0 && v.y == 0 && v.z == 0, "controller starts at rest");
     expect(!grounded(self) && drop() == 4 && grounded(self) && flags(self) == 4, "Move lands and reports Below");
     expect_near(t->position().y, 0.05, 0.003, "world-space feet preserve skin clearance and offset center");
+    velocity(self, &v);
+    expect_near(v.y, (t->position().y - 4) / 0.25f, 0.001, "velocity uses actual travel after collision");
     expect(slide({1, -0.2f, 0}) == 4 && grounded(self), "move along floor stays grounded");
     expect_near(t->position().x, 1, 0.001, "world motion under scaled parent");
     fixed_update(0.02f);
+    velocity(self, &v);
+    expect_near(v.x, 4, 0.001, "velocity preserves the last Move in world units across a fixed tick");
+    expect_near(v.y, 0, 0.01, "the floor clips downward velocity");
     expect(grounded(self), "fixed tick preserves last Move");
+    player::state.delta_time = 0;
     expect(slide({0, 1, 0}) == 0 && !grounded(self), "jump clears last-move flags");
+    velocity(self, &v);
+    expect_near(v.y, 1, 0.001, "paused Move reports the actual displacement");
+    player::state.delta_time = saved_dt;
+    const float saved_step = player::state.fixed_step_delta_time;
+    player::state.in_fixed_update = true;
+    player::state.fixed_step_delta_time = 0.02f;
+    slide({0, 0.1f, 0});
+    velocity(self, &v);
+    expect_near(v.y, 5, 0.001, "Move in FixedUpdate uses the fixed step");
+    player::state.fixed_step_delta_time = saved_step;
+    player::state.in_fixed_update = false;
     set_height(self, 1.5f);
     v = {0, 0.5f, 0};
     set_center(self, &v);
@@ -458,7 +480,10 @@ void creation() {
     if (!c) return;
     c->shape.radius = 0.27f;
     c->collision_flags = 4;
+    c->velocity = {3, 4, 5};
     auto* clone = fast_object_cast<CharacterController>(player::instantiate(c));
+    expect(clone && clone->velocity.x == 0 && clone->velocity.y == 0 && clone->velocity.z == 0,
+           "a controller clone starts at rest");
     expect(clone && clone != c && clone->shape.radius == 0.27f && clone->collision_flags == 0,
            "Instantiate copies dimensions and starts without contacts");
 
