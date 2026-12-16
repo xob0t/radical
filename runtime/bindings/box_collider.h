@@ -1,4 +1,4 @@
-// BoxCollider (3D) as data (bindings/box_collider.cpp): a 2D game's 3D box shapes, read by scripts, not simulated.
+// BoxCollider data shared by script accessors and the optional PhysX scene.
 #pragma once
 
 #include "core/object.h"

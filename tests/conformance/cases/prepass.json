@@ -1,0 +1,5 @@
+{
+  "probe": "prepass",
+  "fps": 50,
+  "graphics": true
+}

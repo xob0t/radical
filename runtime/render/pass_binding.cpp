@@ -105,7 +105,7 @@ const LightIds& light_ids() {
     return ids;
 }
 
-// The light block of the lit pass being drawn (render/lighting.h); null outside ForwardBase/ForwardAdd draws.
+// The light block of the lit pass being drawn (render/lighting.h), including ambient for PrePassFinal.
 const LightBlock* g_lit_block = nullptr;
 const LightBlock kNoLights{};
 // True while drawing a ForwardAdd pass clipped to its light's projected screen-space scissor rect.
@@ -4104,6 +4104,56 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     return true;
 }
 
+#ifndef __vita__
+// A legacy deferred camera can still use an opaque mesh's own final shader without a light accumulation
+// pass. Run its base shader for depth (including clip/discard), never writing its normals to camera colour.
+// With no per-pixel lights to accumulate the pair can run together, in the ordinary opaque queue.
+static void draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
+                                const std::vector<std::string>& keywords, const DrawEnv& env,
+                                const gfx::DrawCall& geometry) {
+    const ShaderPass *base = nullptr, *final = nullptr;
+    for (const ShaderPass& pass : sub.passes) {
+        if (pass.type != 0) continue;
+        switch (light_mode_of(pass)) {
+            case LightMode::PrePassBase: base = &pass; break;
+            case LightMode::PrePassFinal: final = &pass; break;
+            case LightMode::ForwardAdd: return;
+            default: break;
+        }
+    }
+    if (!base || !final) return;
+
+    std::vector<std::string> kw = keywords;
+    kw.emplace_back("LIGHTPROBE_SH");
+    if (camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm) kw.emplace_back("UNITY_HDR_ON");
+    const ProgramVariant* ps = select_variant(sd, final->ps, kw);
+    if (!ps) return;
+    // Match the variant actually available after shader stripping. Zero direct light (including specular)
+    // is all zeros in HDR and exp2(-0) in the logarithmic LDR buffer. Keep the binding local to this draw.
+    const bool hdr = std::any_of(ps->keywords.begin(), ps->keywords.end(), [&](uint16_t k) {
+        return k < sd.keyword_names.size() && sd.keyword_names[k] == "UNITY_HDR_ON";
+    });
+    Substitute buffer;
+    buffer.prop = property_id("_LightBuffer");
+    buffer.gpu = default_texture(hdr ? "black" : "white");
+    if (!buffer.gpu) return;
+    Props lit = props;
+    lit.sub = &buffer;
+
+    // Resolve both programs before committing depth. A missing final variant must not create an occluder.
+    PreparedPass depth, colour;
+    ScopedPendingPass pin(&depth);
+    if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return;
+    depth.state.blend.write_mask = 0;
+    g_lit_block = object_lights().base;
+    const bool ready = prepare_pass(sd, *final, lit, kw, env, colour);
+    g_lit_block = nullptr;
+    if (!ready) return;
+    submit_pass(depth, geometry);
+    submit_pass(colour, geometry);
+}
+#endif
+
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords) {
     if (!device() || !mesh || mesh->is_destroyed() || !material || material->is_destroyed() || !material->shader ||
@@ -4124,6 +4174,13 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     const std::vector<std::string>* kws = merge_keywords(material->keywords, extra_keywords);
     Props props{override_props, &material->props, &sd, nullptr};
     DrawEnv env = make_env(world);
+#ifndef __vita__
+    if (g_current && g_current->rendering_path == Camera::DeferredLighting && !g_current->orthographic &&
+        material->queue() <= 2500 && std::none_of(sub->passes.begin(), sub->passes.end(), pass_drawn_by_camera)) {
+        draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call);
+        return;
+    }
+#endif
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;
         if (light_mode_of(pass) == LightMode::ForwardBase) {

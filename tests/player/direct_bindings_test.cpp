@@ -80,6 +80,35 @@ Il2CppObject* wrap(Object* o, int& type = object_type) {
     return managed::wrapper_of(o);
 }
 
+void layers_and_tags() {
+    auto set_layer = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.GameObject::set_layer(System.Int32)");
+    auto get_layer = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.GameObject::get_layer()");
+    auto from_name = test_icall<int32_t (*)(Il2CppString*)>("UnityEngine.LayerMask::NameToLayer(System.String)");
+    auto to_name = test_icall<Il2CppString* (*)(int32_t)>("UnityEngine.LayerMask::LayerToName(System.Int32)");
+    auto set_tag = test_icall<void (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.GameObject::set_tag(System.String)");
+    auto compare = test_icall<bool (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.GameObject::CompareTag(System.String)");
+    if (g_failures) return;
+
+    auto* go = player::create_game_object("Tagged");
+    auto* self = wrap(go);
+    const auto initial = layer_generation();
+    set_layer(self, 31);
+    expect(get_layer(self) == 31 && go->layer == 31 && initial != layer_generation(), "direct layer invalidates caches");
+    const auto changed = layer_generation();
+    set_layer(self, 31);
+    expect(layer_generation() == changed, "same layer leaves caches valid");
+    expect(from_name(il2cpp::il2cpp_string_new("Unknown")) == -1, "missing layer name");
+    auto* missing = to_name(32);
+    expect(missing && managed::to_utf8(missing).empty(), "missing layer returns a managed empty string");
+
+    Il2CppChar tag[] = {'A', 0x03bb, 0};
+    auto* value = reinterpret_cast<Il2CppString*>(tag);
+    set_tag(self, value);
+    expect(compare(self, value) && go->tag() == "A\xce\xbb", "managed UTF-16 tag round trip");
+    expect(!compare(self, il2cpp::il2cpp_string_new("Absent")) && find_tag_id("Absent") < 0,
+           "CompareTag does not intern unknown tags");
+}
+
 void scene_name() {
     auto name = test_icall<Il2CppString* (*)(int32_t)>(
         "UnityEngine.SceneManagement.Scene::GetNameInternal(System.Int32)");
@@ -90,6 +119,7 @@ void scene_name() {
 }
 
 void hierarchy() {
+    auto from_id = test_icall<Il2CppObject* (*)(int32_t)>("UnityEngine.Object::FindObjectFromInstanceID(System.Int32)");
     using Find = Il2CppObject* (*)(Il2CppString*);
     auto find = test_icall<Find>("UnityEngine.GameObject::Find(System.String)");
     auto by_tag = test_icall<Find>("UnityEngine.GameObject::FindGameObjectWithTag(System.String)");
@@ -107,6 +137,7 @@ void hierarchy() {
     auto* child = player::create_game_object("Eye");
     child->set_tag("Lens");
     auto* go = wrap(child);
+    expect(from_id(child->instance_id) == go && !from_id(0), "instance ID resolves to the managed wrapper");
     auto* parent = wrap(root->transform());
     auto* t = wrap(child->transform());
     root->transform()->set_position({5, 0, 0});
@@ -284,6 +315,7 @@ void resource_request() {
 
 int main() {
     install_runtime();
+    layers_and_tags();
     scene_name();
     hierarchy();
     child_lookup();

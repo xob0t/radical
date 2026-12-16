@@ -1,0 +1,3 @@
+BEGIN application-focus default
+focused=1
+END

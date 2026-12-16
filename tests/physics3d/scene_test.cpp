@@ -101,6 +101,8 @@ void lifetime_and_validation() {
     CHECK(!second->set_velocity(no_body, {}) && !second->set_velocity(id, {inf, 0, 0}));
     CHECK(second->set_velocity(id, {3, 0, 0}));
     CHECK(second->step(dt) && near(second->pose(id)->position.x, 3 * dt));
+    CHECK(second->set_gravity({0, -12, 0}) && !second->set_gravity({0, inf, 0}));
+    CHECK(second->step(dt) && near(second->pose(id)->position.y, -12 * dt * dt, 0.0001f));
     CHECK(!second->raycast({0, 1, 0}, {}, 2));
     CHECK(!second->raycast({0, 1, 0}, down, -1));
     CHECK(!second->sweep(unit, {{0, 2, 0}}, {0, -inf, 0}, 10));

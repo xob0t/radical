@@ -833,11 +833,19 @@ RADICAL_ICALL("UnityEngine.SpriteRenderer::GetSecondaryTextureProperties_Injecte
 
 // --- MeshFilter -----------------------------------------------------------------------------
 
+static Mesh* mesh_filter_shared_mesh(intptr_t self) {
+    auto* mf = object_cast<MeshFilter>(self);
+    return mf && mf->shared_mesh && !mf->shared_mesh->is_destroyed() ? mf->shared_mesh : nullptr;
+}
+
+static Mesh* mesh_filter_active_mesh(intptr_t self) {
+    auto* mf = object_cast<MeshFilter>(self);
+    return mf ? mf->active_mesh() : nullptr;
+}
+
 RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_shared_mesh,
               (intptr_t self)) {
-    auto* mf = object_cast<MeshFilter>(self);
-    Mesh* m = (mf && mf->shared_mesh && !mf->shared_mesh->is_destroyed()) ? mf->shared_mesh : nullptr;
-    return managed::return_object(m);
+    return managed::return_object(mesh_filter_shared_mesh(self));
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh_Injected(System.IntPtr,System.IntPtr)", void,
@@ -849,8 +857,7 @@ RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh_Injected(System.IntPtr,Sys
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::get_mesh_Injected(System.IntPtr)", intptr_t, mesh_filter_get_mesh, (intptr_t self)) {
-    auto* mf = object_cast<MeshFilter>(self);
-    return managed::return_object(mf ? mf->active_mesh() : nullptr);
+    return managed::return_object(mesh_filter_active_mesh(self));
 }
 
 RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh_Injected(System.IntPtr,System.IntPtr)", void, mesh_filter_set_mesh,
@@ -859,6 +866,26 @@ RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh_Injected(System.IntPtr,System.In
         mf->instanced_mesh = object_cast<Mesh>(mesh);
         if (!mf->shared_mesh) mf->shared_mesh = mf->instanced_mesh;
     }
+}
+
+// Unity 2020 passes and returns managed Mesh wrappers directly.
+RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh()", Il2CppObject*, mesh_filter_get_shared_mesh_direct,
+              (Il2CppObject* self)) {
+    return managed::wrapper_of(mesh_filter_shared_mesh(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh(UnityEngine.Mesh)", void, mesh_filter_set_shared_mesh_direct,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    mesh_filter_set_shared_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::get_mesh()", Il2CppObject*, mesh_filter_get_mesh_direct, (Il2CppObject* self)) {
+    return managed::wrapper_of(mesh_filter_active_mesh(managed::cached_ptr(self)));
+}
+
+RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh(UnityEngine.Mesh)", void, mesh_filter_set_mesh_direct,
+              (Il2CppObject* self, Il2CppObject* mesh)) {
+    mesh_filter_set_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
 }
 
 // --- SpriteMask -----------------------------------------------------------------------------

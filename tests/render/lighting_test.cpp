@@ -782,6 +782,7 @@ int main() {
             std::vector<uint8_t> data;
         };
         struct CountingDev final : gfx::Device {
+            bool hdr_targets() const override { return true; }
             int draw_calls = 0;
             gfx::PipelineState states[4]{};
             gfx::Program* programs[4]{};
@@ -863,7 +864,9 @@ int main() {
             void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
             void set_constants(gfx::Stage, int, const void*, size_t) override {}
             gfx::Texture* spot_texture = nullptr;
+            gfx::Texture* main_texture = nullptr;
             void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
+                if (stage == gfx::Stage::Fragment && slot == 0) main_texture = t;
                 if (stage == gfx::Stage::Fragment && slot == 1) spot_texture = t;
             }
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
@@ -886,6 +889,85 @@ int main() {
 
         CountingDev dev;
         set_device_for_test(&dev);
+        {
+            Camera camera;
+            camera.orthographic = false;
+            camera.allow_hdr = false;
+            Mesh mesh;
+            const Vector3 points[] = {{0, 0, 1}, {0, 1, 1}, {1, 0, 1}};
+            const uint32_t indices[] = {0, 1, 2};
+            mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(points), 3);
+            mesh.set_indices(-1, 0, indices, 3, true, 0);
+            Shader shader;
+            shader.data = std::make_shared<ShaderData>();
+            shader.data->ok = true;
+            shader.data->keyword_names = {"UNITY_HDR_ON"};
+            auto& passes = shader.data->subshaders.emplace_back().passes;
+            auto add_pass = [&](const char* mode) {
+                ShaderPass& pass = passes.emplace_back();
+                pass.tags["LIGHTMODE"] = mode;
+                pass.vs.variants.emplace_back().program = dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr);
+                pass.ps.variants.emplace_back().program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+            };
+            add_pass("PREPASSBASE");
+            add_pass("PrePassFinal");
+            passes[1].state.zwrite.value = 0;
+            passes[1].state.ztest.value = 3;
+            auto& variants = passes[1].ps.variants;
+            variants[0].textures = {{property_id("_MainTex"), "_MainTex", 0, 0},
+                                    {property_id("_LightBuffer"), "_LightBuffer", 1, 1}};
+            Texture2D texture;
+            texture.width = texture.height = 1;
+            texture.texture_format = 4;
+            texture.pixels.assign(4, 23);
+            Material mat;
+            mat.shader = &shader;
+            MaterialPropertyBlock block;
+            block.props.set_texture(property_id("_MainTex"), &texture);
+            mat.props.set_texture(property_id("_LightBuffer"), &texture);
+            auto draw = [&] {
+                dev.draw_calls = 0;
+                dev.main_texture = dev.spot_texture = nullptr;
+                queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &block);
+                render_camera_scene(&camera);
+                return dev.draw_calls;
+            };
+            expect(draw() == 0, "prepass: no fallback on default cameras");
+            camera.rendering_path = Camera::DeferredLighting;
+            expect(draw() == 2 && dev.states[0].zwrite && !dev.states[0].blend.write_mask &&
+                       !dev.states[1].zwrite && dev.states[1].ztest == 3 && dev.states[1].blend.write_mask == 15 &&
+                       dev.programs[0] == passes[0].ps.variants[0].program.get() &&
+                       dev.programs[1] == variants[0].program.get(),
+                   "prepass: depth-only base, authored equal-depth final");
+            expect(dev.main_texture == texture.gpu() && dev.spot_texture == default_texture("white"),
+                   "prepass: keeps property block and binds zero logarithmic light");
+            camera.allow_hdr = true;
+            expect(draw() == 2 && dev.spot_texture == default_texture("white"),
+                   "prepass: an HDR camera with a stripped HDR variant still gets logarithmic light");
+            auto& hdr = variants.emplace_back();
+            hdr.program = dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr);
+            hdr.textures = variants[0].textures;
+            hdr.keywords = {0};
+            passes[1].ps.cache = std::make_shared<VariantCache>();
+            expect(draw() == 2 && dev.programs[1] == hdr.program.get() && dev.spot_texture == default_texture("black"),
+                   "prepass: zero linear light for the selected HDR variant");
+            mat.render_queue = 2501;
+            expect(draw() == 0, "prepass: transparent queue excluded");
+            mat.render_queue = -1;
+            camera.orthographic = true;
+            expect(draw() == 0, "prepass: orthographic cameras stay forward");
+            camera.orthographic = false;
+            auto program = std::move(hdr.program);
+            expect(draw() == 0, "prepass: missing final program leaves depth untouched");
+            hdr.program = std::move(program);
+            passes[0].state.zwrite.value = 0;
+            expect(draw() == 0, "prepass: a non-writing base cannot seed depth");
+            passes[0].state.zwrite.value = 1;
+            add_pass("ForwardBase");
+            expect(draw() == 1 && dev.programs[0] == passes.back().ps.variants[0].program.get(),
+                   "prepass: an existing forward pass wins");
+            dev.draw_calls = 0;
+        }
         set_sprite_onepass_lights_for_test(1);
         const int32_t saved_plc = pixel_light_count();
         set_pixel_light_count(4);
