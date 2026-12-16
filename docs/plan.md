@@ -28,6 +28,12 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
 
 ## Engine
 
+- **Static navigation (PC).** Configure with `-DRADICAL_NAVMESH=ON` to load Unity 2020 baked VAND v16 tiles through
+  the scene's NavMeshSettings. [Navigation](../runtime/navigation/navmesh.h) uses Detour v1.6.0 for SamplePosition,
+  CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
+  No runtime bake, links between surfaces, obstacle carving or agent simulation. The default PC build supports
+  empty-world queries and NavMeshPath lifetime without fetching Detour.
+
 The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and tests. Player integration is pending.
 
 - **Serialized files.** Versions 15 to 22 plus UnityFS bundles, tested on Unity 6000.0 and 6000.3 (including `app.info` fallback for `PlayerSettings` and `TagManager` sorting layers). Players strip type trees, so `tools/typetrees/gen_schema.py` writes per-version schemas from UnityPy's TPK into `work/typetrees/`. Each supported engine class compiles its type tree into a read program so unknown or renamed fields are skipped or defaulted. `MonoBehaviour` fields come from scripting metadata and Unity's serialization rules. Objects load lazily by PPtr, and `Destroy` / `DestroyImmediate` retire objects into a graveyard freed at safe points while clearing `m_CachedPtr` for Unity's fake-null semantics. The `bundle_and_typetree` test covers bundles with synthetic files. To run a game's own files through the bundle reader by hand, `tools/typetrees/make_test_bundle.py` packs them into a small LZ4 UnityFS bundle with small blocks, so members straddle block boundaries. Its output comes from game files, so it goes under `work/`.

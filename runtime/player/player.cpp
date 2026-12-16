@@ -37,6 +37,9 @@
 #include "input/input.h"
 #include "particles/particles.h"
 #include "physics2d/physics2d.h"
+#ifdef RADICAL_NAVMESH
+#include "navigation/scene.h"
+#endif
 #ifdef RADICAL_PHYSICS3D
 #include "physics3d/world.h"
 #endif
@@ -4463,6 +4466,9 @@ int run(const Options& options) {
         g_reported_active_scene = rec.handle;
         for (GameObject* go : scene.game_objects) go->scene_handle = rec.handle;
         record_scene_standalone(rec.handle, scene.standalone_objects, scene.game_objects);
+#ifdef RADICAL_NAVMESH
+        navigation::activate(rec.handle, std::move(scene.navmesh));
+#endif
         scene_scripts = scene.scripts;
         initial_scene_gos = scene.game_objects;
         initial_scene_standalone = scene.standalone_objects;
