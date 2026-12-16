@@ -18,6 +18,8 @@
 
 namespace radical::render {
 
+struct PrepassLight;
+
 namespace texture_pack {
 struct ManifestPass;
 }  // namespace texture_pack
@@ -147,6 +149,13 @@ struct Props {
     const PropertySheet* material = nullptr;
     const ShaderData* shader = nullptr;
     const Substitute* sub = nullptr;
+    const Substitute* second = nullptr;
+
+    const Substitute* substitution(int32_t prop) const {
+        if (prop < 0) return nullptr;
+        if (sub && sub->prop == prop) return sub;
+        return second && second->prop == prop ? second : nullptr;
+    }
 };
 
 struct CamEnv {
@@ -267,6 +276,18 @@ struct MeshCall {
     gfx::DrawCall call;
     gfx::VertexAttrib attribs[Mesh::kChannels];
 };
+
+#ifndef __vita__
+// A legacy pass group owns the camera depth until its final draws have been submitted.
+struct LegacyTargets {
+    gfx::Texture* buffer = nullptr;
+    gfx::Texture* normals = nullptr;
+};
+LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals);
+void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
+void flush_legacy_prepass();
+bool legacy_texture_pending(const gfx::Texture* texture);
+#endif
 
 inline bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
     return mesh && mesh->geometry(submesh, mc.call, mc.attribs);

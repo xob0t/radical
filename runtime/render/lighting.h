@@ -178,6 +178,15 @@ enum class OnePassLightMode : uint8_t {
 
 // The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
 const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::Off);
+#ifndef __vita__
+// Legacy deferred lights are per pixel regardless of the forward pixel-light budget. The final
+// shader gets ambient only, so light already in the buffer cannot also be folded into its SH.
+struct PrepassLight {
+    Vector4 source;  // direction to light (w = 0) or position (w = inverse range squared)
+    Vector4 color;
+};
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights);
+#endif
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();
 

@@ -26,6 +26,7 @@
 #include "render/lighting.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "render/skinning.h"
 #include "render/tilemap.h"
 #include "render/ui.h"
@@ -3664,6 +3665,9 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             }
             i++;
         }
+#ifndef __vita__
+        if (kind == Drawable::MeshR) flush_legacy_prepass();
+#endif
     }
     g_mask_ranges.clear();
     set_reserved_stencil_bits(0);

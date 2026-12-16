@@ -816,9 +816,9 @@ void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, 
             out.textures.push_back({stage, tb.slot, lt ? lt : default_for(p.shader, tb.prop), tb.sampler_slot, ls});
             continue;
         }
-        if (p.sub && p.sub->prop >= 0 && tb.prop == p.sub->prop) {
-            gfx::Texture* g = p.sub->gpu ? p.sub->gpu : default_for(p.shader, tb.prop);
-            out.textures.push_back({stage, tb.slot, g, tb.sampler_slot, p.sub->sampler});
+        if (const Substitute* sub = p.substitution(tb.prop)) {
+            gfx::Texture* g = sub->gpu ? sub->gpu : default_for(p.shader, tb.prop);
+            out.textures.push_back({stage, tb.slot, g, tb.sampler_slot, sub->sampler});
             continue;
         }
         Texture* t = texture_of(tb.prop, p);
@@ -968,10 +968,10 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
             if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, ls);
             continue;
         }
-        if (p.sub && p.sub->prop >= 0 && tb.prop == p.sub->prop) {
-            gfx::Texture* g = p.sub->gpu ? p.sub->gpu : default_for(p.shader, tb.prop);
+        if (const Substitute* sub = p.substitution(tb.prop)) {
+            gfx::Texture* g = sub->gpu ? sub->gpu : default_for(p.shader, tb.prop);
             dev->set_texture(stage, tb.slot, g);
-            if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, p.sub->sampler);
+            if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, sub->sampler);
             continue;
         }
         Texture* t = texture_of(tb.prop, p);
@@ -4142,9 +4142,7 @@ static void bind_lightmap(const BakedLightmap& map, const Renderer* renderer, Pr
     values.set_vector(decode, params);
 }
 
-// A legacy deferred camera can still use an opaque mesh's own final shader without a light accumulation
-// pass. Run its base shader for depth (including clip/discard), never writing its normals to camera colour.
-// With no per-pixel lights to accumulate the pair can run together, in the ordinary opaque queue.
+// Resolve both authored programs before committing depth. A missing final must not create an occluder.
 static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
                                 const std::vector<std::string>& keywords, const DrawEnv& env,
                                 const gfx::DrawCall& geometry, const std::vector<std::string>* baked_keywords) {
@@ -4164,29 +4162,57 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     if (camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm) kw.emplace_back("UNITY_HDR_ON");
     const ProgramVariant* ps = select_variant(sd, final->ps, kw);
     if (!ps) return false;
-    // Match the variant actually available after shader stripping. Zero direct light (including specular)
-    // is all zeros in HDR and exp2(-0) in the logarithmic LDR buffer. Keep the binding local to this draw.
+    // Match the fragment variant actually available after shader stripping.
     const bool hdr = std::any_of(ps->keywords.begin(), ps->keywords.end(), [&](uint16_t k) {
         return k < sd.keyword_names.size() && sd.keyword_names[k] == "UNITY_HDR_ON";
     });
-    Substitute buffer;
-    buffer.prop = property_id("_LightBuffer");
-    buffer.gpu = default_texture(hdr ? "black" : "white");
-    if (!buffer.gpu) return false;
-    Props lit = props;
-    lit.sub = &buffer;
-
-    // Resolve both programs before committing depth. A missing final variant must not create an occluder.
     PreparedPass depth, colour;
     ScopedPendingPass pin(&depth);
     if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return false;
-    depth.state.blend.write_mask = 0;
-    g_lit_block = object_lights().base;
+
+    static std::vector<PrepassLight> lights;
+    const LightBlock* ambient = prepass_lights(lights);
+    Substitute buffer;
+    buffer.prop = property_id("_LightBuffer");
+    buffer.sampler.filter = gfx::Filter::Point;
+    buffer.sampler.wrap_u = buffer.sampler.wrap_v = gfx::Wrap::Clamp;
+    Substitute normals;
+    normals.prop = property_id("_CameraNormalsTexture");
+    normals.sampler = buffer.sampler;
+    auto reads = [&](int32_t id) {
+        return std::any_of(ps->textures.begin(), ps->textures.end(), [&](const TexBinding& t) { return t.prop == id; });
+    };
+    // A directional lightmap can need the authored normal even with no realtime lights.
+    if (!reads(buffer.prop)) lights.clear();
+    const bool sample_normals = reads(normals.prop);
+    if ((sample_normals || !lights.empty()) && (depth.state.blend.write_mask & 14) == 14) {
+        const LegacyTargets targets = legacy_targets(*env.cam, lights, hdr, sample_normals);
+        buffer.gpu = targets.buffer;
+        normals.gpu = targets.normals;
+    }
+    if (!normals.gpu) flush_legacy_prepass();
+    if (!buffer.gpu) buffer.gpu = default_texture(hdr ? "black" : "white");
+    if (!buffer.gpu) return false;
+    Props lit = props;
+    lit.sub = &buffer;
+    lit.second = normals.gpu ? &normals : nullptr;
+
+    g_lit_block = ambient;
     const bool ready = prepare_pass(sd, *final, lit, kw, env, colour);
     g_lit_block = nullptr;
     if (!ready) return false;
-    submit_pass(depth, geometry);
-    submit_pass(colour, geometry);
+    if (normals.gpu) {
+        // Stencil and non-equality finals can depend on a preceding final's side effects.
+        const bool separate = depth.state.stencil.enabled || colour.state.stencil.enabled ||
+                              colour.state.ztest != 3 || colour.state.zwrite;
+        if (separate) flush_legacy_prepass();
+        submit_legacy_prepass(depth, std::move(colour), geometry);
+        if (separate) flush_legacy_prepass();
+    } else {
+        depth.state.blend.write_mask = 0;
+        submit_pass(depth, geometry);
+        submit_pass(colour, geometry);
+    }
     return true;
 }
 #endif
@@ -4230,6 +4256,7 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
         material->queue() <= 2500 && draw_legacy_prepass(sd, *sub, props, *kws, env, mc.call, baked_keywords)) {
         return;
     }
+    flush_legacy_prepass();
 #endif
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;

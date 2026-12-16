@@ -62,12 +62,16 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 ### Legacy deferred lighting on PC
 
 Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
-subshader provides the legacy camera passes. `MeshRenderer` and `Graphics.DrawMesh` use `PrePassBase` for depth
-with colour writes masked, then run the authored `PrePassFinal` with its own textures and depth test. This
-preserves cutout coverage when a separate forward depth pass covers the full mesh. If the pair cannot be
-prepared, the camera falls back to forward passes. The light buffer represents zero direct light, encoded according to
-the selected fragment variant. Per-pixel light accumulation, a sampled camera normals buffer and project-wide
-deferred path selection remain unsupported.
+subshader provides the legacy camera passes. On Windows D3D11, `MeshRenderer` and `Graphics.DrawMesh` draw
+`PrePassBase` into a normals and shininess texture with the camera's depth buffer. Adjacent compatible meshes
+share a screen-space lighting pass. Directional lights use the view ray and point lights reconstruct world
+positions from a depth copy. The authored `PrePassFinal` samples diffuse RGB and specular alpha in linear HDR
+or logarithmic LDR according to its selected variant. Lightmaps stay bound alongside direct light.
+Final passes can sample `_CameraNormalsTexture` even when no realtime lights reach the mesh.
+
+Without matching lights, depth, scratch textures or the Windows shader compiler, the pair still draws with
+zero direct light. An incomplete pair falls back to forward passes. Shadows, cookies, spot lights, a public
+camera normals texture and project-wide deferred path selection remain unsupported on this path.
 
 ### Baked lighting on PC
 

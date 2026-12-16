@@ -1769,6 +1769,28 @@ bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vect
     return dx * dx + dy * dy + dz * dz <= limit * limit;
 }
 
+#ifndef __vita__
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights) {
+    const FrameLights& f = frame_lights();
+    const Renderer* r = g_target ? g_target->renderer : nullptr;
+    const int layer = r && r->game_object ? r->game_object->layer : g_target ? g_target->layer : 0;
+    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    const uint32_t rendering_mask = r ? r->rendering_layer_mask : 1;
+    lights.clear();
+    for (const FrameLight& l : f.lights) {
+        if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_mask)) continue;
+        if (l.type != Light::Directional && l.type != Light::Point) continue;
+        const bool point = l.type == Light::Point;
+        const Vector3& v = point ? l.pos : l.to_light;
+        lights.push_back({{v.x, v.y, v.z, point ? 1.0f / (l.range * l.range) : 0.0f},
+                          {l.color[0], l.color[1], l.color[2], 1}});
+    }
+    LightBlock ambient;
+    fill_ambient(ambient, f, f.ambient);
+    return intern_base(ambient, f.epoch);
+}
+#endif
+
 const ObjectLights& object_lights(OnePassLightMode onepass) {
     static ObjectLights out;
     static std::vector<LightCandidate> cands;
