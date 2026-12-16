@@ -1967,6 +1967,11 @@ int main() {
             for (Component* c : shape_go->components)
                 if (c && c->class_id == ClassID::SpriteShapeRenderer) ss = static_cast<render::SpriteShapeRenderer*>(c);
             ss->prepared = true;  // enters cached geometry_pool + upload_transient_constant_color path
+            // Pre-populate static geometry_pool VB/IB before sampling buffers_created so the delta proves
+            // strictly transient vertex ring replacement (not initial geometry_pool page creation).
+            gfx::Buffer *pre_vb = nullptr, *pre_ib = nullptr;
+            uint32_t pre_vb_off = 0, pre_ib_off = 0;
+            const bool shape_cached = ss->ensure_gpu_geometry(pre_vb, pre_vb_off, pre_ib, pre_ib_off);
 
             const uint64_t bufs_before = gfx::counters().buffers_created;
             render::render_camera_scene(cam);
@@ -1981,10 +1986,26 @@ int main() {
                 const bool want = (k == 0) ? is_red(s) : (k == 5 ? matches_color(s, kPalette[4]) : is_bg(s));
                 if (!want) ok = false;
             }
-            expect(ok && rolled_over,
+            expect(shape_cached && ok && rolled_over,
                    ">4 SpriteMask ranges: cached tinted SpriteShapeRenderer survives transient ring rollover during dynamic mask draw");
             retire_object(heavy_sp);
             flush_graveyard();
+        }
+
+        // 5m.11: Successful fullscreen clear via clear_sprite_mask_bits when default_sprite_material() has a working
+        // shader: evicting a 5-range union slot uses 1 fullscreen quad clear (15 draws total) instead of 5 mask redraws (19 draws).
+        {
+            render::Material* def_mat = render::default_sprite_material();
+            render::Shader* saved_shader = def_mat->shader;
+            def_mat->shader = mat_trans->shader;
+            const uint64_t draws_before = gfx::counters().draws;
+            run_union_eviction(
+                ">4 SpriteMask ranges: successful fullscreen clear evicts 5-range union with zero stale pixels");
+            const uint64_t draws_delta = gfx::counters().draws - draws_before;
+            // Expected draws: 5 union writes + 1 sprite + 3*(1 mask + 1 sprite) + 1 fullscreen clear + 1 mask + 1 sprite = 15.
+            expect(draws_delta == 15,
+                   ">4 SpriteMask ranges: working default_sprite_material uses 1 fullscreen quad clear (15 draws, not 19)");
+            def_mat->shader = saved_shader;
         }
 
         retire_object(strip_sp);

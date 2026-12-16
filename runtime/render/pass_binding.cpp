@@ -1011,7 +1011,7 @@ bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props,
                const DrawEnv& env, gfx::DrawCall geometry) {
     if (pass.type == 2) {
         grab(pass);
-        return true;
+        return false;  // GrabPass captures the target; it does not emit a geometry/stencil draw
     }
     gfx::Device* dev = device();
     if (!dev || pass.type != 0) return false;

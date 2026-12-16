@@ -93,12 +93,13 @@ int main() {
         bool bad_bit = false;
         std::vector<uint32_t> last_cleared_ranges;
 
-        auto clear_slot = [&](uint8_t bit, const std::vector<uint32_t>& old_ranges) {
+        auto clear_slot = [&](uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool {
             if ((bit & ~kSpriteMaskBits) != 0 || bit == 0 || (bit & (bit - 1)) != 0 || old_ranges.empty())
                 bad_bit = true;
             for (uint8_t& px : stencil_buf) px = uint8_t(px & ~bit);
             last_cleared_ranges = old_ranges;
             clear_calls++;
+            return true;
         };
         auto draw_range = [&](uint32_t r, uint8_t bit) {
             if ((bit & ~kSpriteMaskBits) != 0 || bit == 0 || (bit & (bit - 1)) != 0 || r >= kNumRegions)
@@ -177,6 +178,41 @@ int main() {
         expect(check_regions(b01, (1u << 0) | (1u << 1)),
                "bit cache: subset {0, 1} does not falsely reuse union {0..5} bit");
         expect(!bad_bit, "bit cache: never touches bits outside kSpriteMaskBits (uGUI low 4 bits preserved)");
+
+        // 8. Slot poisoning on clear failure & fail-closed when all 4 slots are poisoned.
+        cache.reset();
+        stencil_buf.fill(kUguiLowBits);
+        for (uint32_t r = 0; r < 4; ++r) cache.materialize({r}, clear_slot, draw_range);
+        uint8_t fail_mask = 0x80;  // slot 0 fails to clear; slots 1..3 clear normally
+        auto clear_maybe_fail = [&](uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool {
+            if (bit & fail_mask) return false;
+            return clear_slot(bit, old_ranges);
+        };
+        clear_calls = draw_calls = 0;
+        const uint8_t b4_poison = cache.materialize({4}, clear_maybe_fail, draw_range);
+        expect(cache.slots[0].poisoned && b4_poison == 0x40 && check_regions(b4_poison, 1u << 4),
+               "bit cache: failed clear poisons LRU slot 0 (0x80) and allocates clean slot 1 (0x40)");
+        // Subsequent ranges must never touch poisoned 0x80; 4 overlapping ranges fall back to a union in a clean slot.
+        const uint8_t b5_p = cache.materialize({5}, clear_maybe_fail, draw_range);
+        const uint8_t b6_p = cache.materialize({6}, clear_maybe_fail, draw_range);
+        const uint8_t b_union4 = cache.materialize({0, 1, 2, 3}, clear_maybe_fail, draw_range);
+        expect((b5_p & 0x80) == 0 && (b6_p & 0x80) == 0 && (b_union4 & 0x80) == 0 &&
+                   check_regions(b_union4, 0x0fu),
+               "bit cache: poisoned slot 0 is never reused; 4 overlapping ranges union into a clean slot");
+        // Now make ALL slots fail to clear: requesting a non-resident range poisons the remaining clean slots and
+        // fails closed returning 0 (never recycling a stale bit).
+        fail_mask = kSpriteMaskBits;
+        const uint8_t b_fail = cache.materialize({7}, clear_maybe_fail, draw_range);
+        expect(b_fail == 0 && cache.slots[0].poisoned && cache.slots[1].poisoned && cache.slots[2].poisoned &&
+                   cache.slots[3].poisoned,
+               "bit cache: when all 4 slots fail to clear, materialize fails closed returning 0");
+        clear_calls = draw_calls = 0;
+        expect(cache.materialize({0}, clear_maybe_fail, draw_range) == 0 && clear_calls == 0 && draw_calls == 0,
+               "bit cache: subsequent calls while all slots are poisoned fail closed with 0 work");
+        cache.reset();
+        expect(!cache.slots[0].poisoned && !cache.slots[1].poisoned && !cache.slots[2].poisoned &&
+                   !cache.slots[3].poisoned,
+               "bit cache: reset clears all poisoned flags");
     }
 
     std::vector<SpriteMaskRange> one;

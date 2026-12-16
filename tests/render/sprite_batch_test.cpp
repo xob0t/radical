@@ -190,6 +190,9 @@ struct CountingDevice final : gfx::Device {
         if (stage == gfx::Stage::Vertex && !next_vs_inputs.empty()) p->inputs = next_vs_inputs;
         return p;
     }
+    uint64_t mock_stencil_discard_epoch = 0;
+    int discard_stencil_after_draw = -1;
+    uint64_t stencil_discard_epoch() const override { return mock_stencil_discard_epoch; }
     void set_render_target(gfx::Texture*, gfx::Texture*) override {}
     void target_size(int& w, int& h) const override { w = 64; h = 64; }
     void set_viewport(const gfx::Viewport&) override {}
@@ -225,6 +228,9 @@ struct CountingDevice final : gfx::Device {
         last_stream0_offset = c.stream_count > 0 ? c.streams[0].offset : 0;
         last_index_count = c.index_count;
         drawn_ps_tex0.push_back(last_ps_tex[0]);
+        if (discard_stencil_after_draw > 0 && draw_calls == discard_stencil_after_draw) {
+            ++mock_stencil_discard_epoch;
+        }
     }
     void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
     void resize(int, int) override {}
@@ -4037,6 +4043,64 @@ int main() {
                 expect_eq(dev.draw_calls, 2, "16c: mismatched mask interaction splits batch (2 inside + 1 outside)");
                 expect_eq(dev.last_index_count, 6u, "16c: trailing VisibleOutsideMask sprite draws 6 indices");
                 expect_eq(int(dev.last_state.stencil.front.comp), 3, "16c: VisibleOutsideMask uses Equal (3)");
+
+                // 16c2. Mid-camera stencil_discard_epoch() increment (tile-based GXM non-storing scene split)
+                // invalidates both static (<= 4) and dynamic (> 4) SpriteMask caches and forces clean re-materialization.
+                {
+                    sm->set_shared_material(0, mat_m);  // give mask a drawable shader so mask writes emit GPU draws
+                    // Use 2 separate-interaction sprites (inside then outside) so they draw in 2 separate calls.
+                    srm0->mask_interaction = 1;
+                    srm0->sorting_order = 5;
+                    srm1->enabled = false;
+                    srm2->mask_interaction = 2;
+                    srm2->sorting_order = 6;
+                    sm->is_custom_range_active = true;
+                    sm->back_sorting_order = 0;
+                    sm->front_sorting_order = 10;
+
+                    // Static path (<= 4 ranges): 1 mask draw + 2 sprite draws = 3 without discard;
+                    // discarding after draw #2 (sprite 0) forces 1 static mask redraw before sprite 2 -> 4 draws.
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = -1;
+                    render_camera_scene_components(cam16, 223);
+                    expect_eq(dev.draw_calls, 3, "16c2: static mask path without discard emits 3 draws (1 mask + 2 sprites)");
+
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = 2;
+                    render_camera_scene_components(cam16, 224);
+                    dev.discard_stencil_after_draw = -1;
+                    expect_eq(dev.draw_calls, 4, "16c2: static mask path re-draws mask after stencil_discard_epoch bump (4 draws)");
+
+                    // Dynamic path (> 4 ranges): add 4 more custom-range masks (5 total ranges).
+                    std::vector<Object*> extra_objs;
+                    for (int k = 1; k <= 4; ++k) {
+                        auto* mgo = new GameObject();
+                        mgo->add_component(new Transform());
+                        auto* esm = new SpriteMask();
+                        mgo->add_component(esm);
+                        esm->sprite = sp_m;
+                        esm->set_shared_material(0, mat_m);
+                        esm->enabled = true;
+                        esm->is_custom_range_active = true;
+                        esm->back_sorting_order = k * 10;
+                        esm->front_sorting_order = k * 10 + 10;
+                        extra_objs.push_back(esm);
+                        extra_objs.push_back(mgo);
+                    }
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = -1;
+                    render_camera_scene_components(cam16, 225);
+                    expect_eq(dev.draw_calls, 3, "16c2: dynamic mask path without discard emits 3 draws (1 pre-warm + 2 sprites)");
+
+                    dev.draw_calls = 0;
+                    dev.discard_stencil_after_draw = 2;
+                    render_camera_scene_components(cam16, 226);
+                    dev.discard_stencil_after_draw = -1;
+                    expect_eq(dev.draw_calls, 4, "16c2: dynamic mask path resets bit cache and re-materializes after stencil_discard_epoch bump (4 draws)");
+
+                    for (Object* o : extra_objs) retire_object(o);
+                    srm1->enabled = true;
+                }
 
                 for (Object* o :
                      std::initializer_list<Object*>{srm0, gm0, srm1, gm1, srm2, gm2, sm, mask_go, sp_m, mat_m, sh_m})

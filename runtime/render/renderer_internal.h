@@ -263,7 +263,7 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
 // Sends a prepared pass and draws geometry with it.
 void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry);
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
-// Returns true iff a GPU draw (or GrabPass capture) was actually emitted.
+// Returns true iff a GPU geometry draw was actually emitted (GrabPass returns false).
 bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
                const DrawEnv& env, gfx::DrawCall geometry);
 // Whether a camera pass is drawn lit for this camera (pass_binding.cpp).

@@ -437,9 +437,10 @@ struct SpriteMaskBitCache {
         uint8_t bit = 0;
         std::vector<uint32_t> ranges;  // sorted range indices currently OR'd into `bit`; empty => known 0 everywhere
         uint64_t last_use = 0;
+        bool poisoned = false;  // set when clearing this bit failed; never reused until reset()
     };
 
-    Slot slots[4] = {{0x80, {}, 0}, {0x40, {}, 0}, {0x20, {}, 0}, {0x10, {}, 0}};
+    Slot slots[4] = {{0x80, {}, 0, false}, {0x40, {}, 0, false}, {0x20, {}, 0, false}, {0x10, {}, 0, false}};
     uint64_t clock = 0;
 
     void reset() {
@@ -448,14 +449,16 @@ struct SpriteMaskBitCache {
             slots[i].bit = kBits[i];
             slots[i].ranges.clear();
             slots[i].last_use = 0;
+            slots[i].poisoned = false;
         }
         clock = 0;
     }
 
     // Materializes all sorted, unique range indices in `active` into a subset of the four SpriteMask stencil bits and
-    // returns their bitwise OR (0 if `active` is empty).
-    // - `clear_slot_fn(uint8_t bit, const std::vector<uint32_t>& old_ranges)` zeroes ONLY `bit` before reusing a
-    //   non-empty slot.
+    // returns their bitwise OR (0 if `active` is empty or all slots are poisoned and clearing failed).
+    // - `clear_slot_fn(uint8_t bit, const std::vector<uint32_t>& old_ranges) -> bool` zeroes ONLY `bit` before reusing
+    //   a non-empty slot and returns true ONLY when `bit` is guaranteed cleared. Returning false poisons that slot so
+    //   stale stencil contents are never reused during this camera pass.
     // - `draw_range_fn(uint32_t range_idx, uint8_t bit)` ORs every visible mask of `range_idx` into `bit`.
     template <class ClearFn, class DrawFn>
     uint8_t materialize(const std::vector<uint32_t>& active, ClearFn&& clear_slot_fn, DrawFn&& draw_range_fn) {
@@ -463,7 +466,7 @@ struct SpriteMaskBitCache {
 
         // 1. Exact slot hit (single range or previously built union of the exact same active set).
         for (int s = 0; s < 4; ++s) {
-            if (slots[s].ranges == active) {
+            if (!slots[s].poisoned && slots[s].ranges == active) {
                 slots[s].last_use = ++clock;
                 return slots[s].bit;
             }
@@ -472,56 +475,79 @@ struct SpriteMaskBitCache {
         auto pick_victim = [&](const bool pinned[4]) -> int {
             int victim = -1;
             for (int s = 0; s < 4; ++s) {
-                if (pinned[s]) continue;
+                if (pinned[s] || slots[s].poisoned) continue;
                 if (slots[s].ranges.empty()) return s;
                 if (victim < 0 || slots[s].last_use < slots[victim].last_use) victim = s;
             }
             return victim;
         };
 
-        // 2. 1..4 active ranges: pin existing single-range slots, populate missing ones into empty/LRU unpinned slots.
-        if (active.size() <= 4) {
+        auto acquire_clean_slot = [&](const bool pinned[4]) -> int {
+            for (;;) {
+                const int v = pick_victim(pinned);
+                if (v < 0) return -1;
+                if (slots[v].ranges.empty()) return v;
+                if (clear_slot_fn(slots[v].bit, slots[v].ranges)) {
+                    slots[v].ranges.clear();
+                    return v;
+                }
+                // Clear failed: poison this bit permanently for the rest of this camera pass so stale pixels
+                // cannot contaminate any other range, and retry with another non-poisoned slot.
+                slots[v].poisoned = true;
+                slots[v].ranges.clear();
+            }
+        };
+
+        size_t clean_slots = 0;
+        for (int s = 0; s < 4; ++s)
+            if (!slots[s].poisoned) ++clean_slots;
+        if (clean_slots == 0) return 0;
+
+        // 2. 1..4 active ranges (when enough non-poisoned slots exist): pin existing single-range slots, populate
+        //    missing ones into empty/LRU unpinned clean slots. If clearing fails mid-way leaving too few clean slots,
+        //    fall through to step 3 to union `active` into a remaining clean slot (or fail closed if none remain).
+        if (active.size() <= clean_slots) {
             bool pinned[4] = {false, false, false, false};
             int slot_for[4] = {-1, -1, -1, -1};
             const size_t n = active.size();
             for (size_t k = 0; k < n; ++k) {
                 for (int s = 0; s < 4; ++s) {
-                    if (slots[s].ranges.size() == 1 && slots[s].ranges[0] == active[k]) {
+                    if (!slots[s].poisoned && slots[s].ranges.size() == 1 && slots[s].ranges[0] == active[k]) {
                         pinned[s] = true;
                         slot_for[k] = s;
                         break;
                     }
                 }
             }
+            bool all_allocated = true;
             for (size_t k = 0; k < n; ++k) {
                 if (slot_for[k] >= 0) continue;
-                const int v = pick_victim(pinned);
-                if (!slots[v].ranges.empty()) {
-                    clear_slot_fn(slots[v].bit, slots[v].ranges);
-                    slots[v].ranges.clear();
+                const int v = acquire_clean_slot(pinned);
+                if (v < 0) {
+                    all_allocated = false;
+                    break;
                 }
                 draw_range_fn(active[k], slots[v].bit);
                 slots[v].ranges.push_back(active[k]);
                 pinned[v] = true;
                 slot_for[k] = v;
             }
-            uint8_t bits = 0;
-            const uint64_t use = ++clock;
-            for (size_t k = 0; k < n; ++k) {
-                const int s = slot_for[k];
-                slots[s].last_use = use;
-                bits |= slots[s].bit;
+            if (all_allocated) {
+                uint8_t bits = 0;
+                const uint64_t use = ++clock;
+                for (size_t k = 0; k < n; ++k) {
+                    const int s = slot_for[k];
+                    slots[s].last_use = use;
+                    bits |= slots[s].bit;
+                }
+                return bits;
             }
-            return bits;
         }
 
-        // 3. 5+ simultaneously overlapping ranges on one renderer: union all of them into one empty/LRU slot.
+        // 3. 5+ simultaneously overlapping ranges (or > clean_slots after poisoning): union all into one clean slot.
         const bool none_pinned[4] = {false, false, false, false};
-        const int v = pick_victim(none_pinned);
-        if (!slots[v].ranges.empty()) {
-            clear_slot_fn(slots[v].bit, slots[v].ranges);
-            slots[v].ranges.clear();
-        }
+        const int v = acquire_clean_slot(none_pinned);
+        if (v < 0) return 0;  // fail closed: all 4 slots poisoned
         for (uint32_t idx : active) draw_range_fn(idx, slots[v].bit);
         slots[v].ranges = active;
         slots[v].last_use = ++clock;
