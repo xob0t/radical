@@ -287,6 +287,19 @@ void avoids(const Path& p, CarveBox box, float radius) {
     }
 }
 
+// Weighted interpolation on the left edge (6, 0) -> (6, 2) can round the
+// projected X upward by one ULP. Interpolating the delta always returns 6.
+void edge_projection() {
+    auto b = floor_bake();
+    b.tiles = {tile(3, 0, 0)};
+    activate(1, decode(b));
+    Hit hit;
+    CHECK(sample_position({5.9f, 0, 0.01f}, 1, -1, hit));
+    CHECK(hit.position.x == std::nextafter(6.f, 7.f));
+    CHECK(hit.position.z == 0.01f);
+    deactivate(1);
+}
+
 void wall_selection() {
     auto b = floor_bake();
     b.tiles.clear();
@@ -548,6 +561,7 @@ int main() {
     obstacle_unload();
     queries();
     triangulation();
+    edge_projection();
     wall_selection();
     carving();
     split_portal();

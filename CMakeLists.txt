@@ -932,7 +932,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
                navmesh-boundary-refresh navmesh-boundary-refresh-small navmesh-boundary-refresh-large
                navmesh-carving navmesh-triangulation --radical-exe $<TARGET_FILE:radical>)
       add_test(NAME navmesh_2020_conformance COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tools/conformance/conformance.py
-               test ramp-unassisted --unity-2020 --radical-exe $<TARGET_FILE:radical>)
+               test ramp-unassisted edge-projection --unity-2020 --radical-exe $<TARGET_FILE:radical>)
       set_tests_properties(navmesh_conformance navmesh_2020_conformance PROPERTIES SKIP_RETURN_CODE 77 LABELS conformance TIMEOUT 300)
     endif()
     # The suite's case files, probe docs, declared probes and goldens agree; needs nothing built.

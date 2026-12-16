@@ -1,0 +1,5 @@
+{
+  "probe": "edge-projection",
+  "fps": 120,
+  "build": "mono"
+}
