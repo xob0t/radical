@@ -57,7 +57,7 @@ public:
     }
     void attach(Rigidbody* rb, Transform* t, Attachment part);
     BodyId synced_dynamic(const Rigidbody& rb) const;
-    void sync(Scene& scene, bool simulate);
+    void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
     void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene);
     Pose pose(const Rigidbody& rb, bool synchronized = false) const;

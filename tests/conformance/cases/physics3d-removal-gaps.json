@@ -1,0 +1,6 @@
+{
+  "probe": "physics3d-removal",
+  "case": "gaps",
+  "fps": 50,
+  "opt_in": true
+}

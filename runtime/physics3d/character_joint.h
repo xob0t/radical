@@ -12,6 +12,10 @@ public:
     CharacterConstraint settings;  // anchors in Transform space until sync
     bool auto_anchor = true;
     uint32_t revision = 1;
+    // Scene hierarchy order or prefab path ID. Each copy gets its own group.
+    // Runtime joints use their creation serial instead.
+    int64_t source_order = 0;
+    uint32_t group_creation = 0;
 
     Rigidbody* connected_body() const;
     // Deserialization and cloning can resolve a reference before transforms are wired.
@@ -21,6 +25,7 @@ public:
     void reorient();
     // After scene attachment or clone remapping, before scripts can pose the links.
     void capture_frame();
+    void capture_scene_order();
     // An unresolved or retired reference must not turn into an attachment to the world.
     bool world_connection = true;
 
@@ -35,7 +40,7 @@ private:
 
 class CharacterJoints {
 public:
-    void sync(Scene& scene, const Rigidbodies& bodies);
+    void sync(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals);
 
 private:
     struct Entry {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -24,6 +25,82 @@ T* component(GameObject* go) {
     auto* c = new T();
     go->add_component(c);
     return c;
+}
+
+enum class Removal { Destroy, Deactivate, Parent, Collider, Mixed };
+
+void removal_order(Removal how, int count, int gaps, bool reverse = false) {
+    physics3d::shutdown();
+    settings().contact_offset = .01f;
+    auto box = [](Vector3 position, bool moving) {
+        auto* go = player::create_game_object("Box");
+        go->transform()->set_position(position);
+        if (moving) component<Rigidbody>(go);
+        component<BoxCollider>(go);
+        return go;
+    };
+    auto* floor = box({0, -.5f, 0}, false);
+    floor->transform()->local_scale = {60, 1, 60};
+    auto* root = player::create_game_object("Root");
+    std::vector<GameObject*> temporary;
+    for (int i = 0; i < count; ++i) {
+        if (i == 2) {
+            for (int j = 0; j < gaps; ++j) player::destroy_immediate(player::create_game_object("Empty"));
+        }
+        // Statics enter the scene first, then moving bodies.
+        const bool moving = how == Removal::Mixed ? i >= count / 2 : count != 6;
+        temporary.push_back(box({100.f + 2 * i, 1, 0}, moving));
+    }
+    if (reverse) std::reverse(temporary.begin(), temporary.end());
+    if (how == Removal::Parent) {
+        for (auto* go : temporary) player::set_parent(go->transform(), root->transform(), true);
+    }
+    sync_transforms();
+    fixed_update(dt);
+    if (how == Removal::Parent) {
+        player::set_active(root, false);
+    } else {
+        for (auto* go : temporary) {
+            if (how == Removal::Destroy) player::destroy_immediate(go);
+            else if (how == Removal::Collider)
+                player::set_behaviour_enabled(static_cast<BoxCollider*>(go->components.back()), false);
+            else player::set_active(go, false);
+        }
+    }
+    fixed_update(dt);
+
+    // Unity 2020.3.49f1 and Unity 6 reuse the released shape slots on the next step.
+    // A different release order changes the later stack even though it is far away.
+    GameObject* stack[8];
+    for (int i = 0; i < 8; ++i) stack[i] = box({.01f * i, .55f + 1.01f * i, 0}, true);
+    for (int i = 0; i < 40; ++i) fixed_update(dt);
+    auto top = stack[7]->transform()->position();
+    Vector3 expected = count == 6 ? Vector3{.10419f, 7.470605f, .01838f} : Vector3{.109238f, 7.471886f, -.076014f};
+    if (reverse) expected = {.164520f, 7.47209f, .118183f};
+    expect_near(top.x, expected.x, 1e-4, "stack after ordered removal, x");
+    expect_near(top.y, expected.y, 1e-4, "stack after ordered removal, y");
+    expect_near(top.z, expected.z, 1e-4, "stack after ordered removal, z");
+    for (auto* go : stack) player::destroy_immediate(go);
+    player::destroy_immediate(floor);
+    if (how != Removal::Destroy && how != Removal::Parent)
+        for (auto* go : temporary) player::destroy_immediate(go);
+    player::destroy_immediate(root);
+}
+
+void reactivated_before_sync() {
+    physics3d::shutdown();
+    auto* go = player::create_game_object("Box");
+    component<BoxCollider>(go);
+    component<Rigidbody>(go);
+    sync_transforms();
+    auto hit = [] { return query_scene()->raycast({0, 0, -2}, {0, 0, 1}, 4); };
+    const auto before = hit();
+    player::set_active(go, false);
+    player::set_active(go, true);
+    sync_transforms();
+    const auto after = hit();
+    expect(before && after && before->body == after->body, "a pending disable alone cannot retire a live actor");
+    player::destroy_immediate(go);
 }
 
 void forces() {
@@ -628,7 +705,7 @@ void collision_detection() {
 
 // Unity 2020.3.49f1. Recreating the hub changes the solve order of its four joints
 // relative to the outer links. Compare the very first step, before the errors settle.
-void joint_switch() {
+void joint_switch(bool prefab, bool change_filters = false) {
     auto change = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
     if (!change) return;
     constexpr int parent[] = {-1, 0, 1, 2, 2, 2, 3, 4, 5};
@@ -645,8 +722,17 @@ void joint_switch() {
         d.use_gravity = false;
         d.mass = mass[i];
         d.iterations = 7;
-        if (i == 0) continue;
-        auto* joint = component<CharacterJoint>(go);
+    }
+    // A prefab's hierarchy can visit the branches in a different order from the
+    // serialized joints. Both orders must reproduce the same first correction.
+    constexpr int hierarchy[] = {1, 2, 5, 8, 4, 7, 3, 6};
+    for (int k = 0; k < 8; ++k) {
+        const int i = prefab ? hierarchy[k] : k + 1;
+        auto* joint = component<CharacterJoint>(links[i]->game_object);
+        if (prefab) {
+            joint->source_order = 100 + i;
+            joint->group_creation = links[0]->game_object->creation;
+        }
         joint->settings.low.limit = joint->settings.high.limit = 0;
         joint->settings.swing1.limit = joint->settings.swing2.limit = 0;
         joint->connect(links[parent[i]]);
@@ -659,7 +745,18 @@ void joint_switch() {
                                              rest[i].y + (3 * i % 7 - 3) / 128.f, (i % 3 - 1) / 64.f});
     }
     sync_transforms();
+    if (change_filters) links[2]->game_object->layer = 2;
     change(reinterpret_cast<Il2CppObject*>(&links[2]), false);
+    if (change_filters) {
+        auto set_mode = test_icall<void (*)(intptr_t, int32_t)>(
+            "UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System.IntPtr,UnityEngine.CollisionDetectionMode)");
+        auto get_mode = test_icall<int32_t (*)(intptr_t)>(
+            "UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System.IntPtr)");
+        if (!set_mode || !get_mode) return;
+        const auto native = reinterpret_cast<intptr_t>(links[2]);
+        set_mode(native, 2);
+        expect(get_mode(native) == 2 && links[2]->dynamics.collision_mode == 2, "native CCD accessors");
+    }
     for (int i = 0; i < 9; ++i) {
         links[i]->velocity.linear = {float(i % 2 * 2 - 1), float(i % 3 - 1), (7 * i % 5 - 2) * .5f};
         links[i]->velocity.angular = {float(i % 2 * 4 - 2), float(i % 3 - 1), (7 * i % 5 - 2) * 1.5f};
@@ -671,6 +768,19 @@ void joint_switch() {
     expect_near(links[2]->velocity.linear.x, -.766019, 1e-4, "released hub velocity");
     expect_near(links[5]->velocity.angular.z, -4.288027, 1e-4, "released branch spin");
     expect_near(links[8]->transform()->position().z, .00821706, 1e-5, "released fork tip");
+    if (change_filters) {
+        auto cast = [](uint32_t mask) { return query_scene()->raycast({0, 1, -1}, {0, 0, 1}, 2, {mask, 0}); };
+        expect(!cast(1) && cast(4), "layer changes reach queries on release");
+        links[2]->dynamics.collision_mode = 0;
+        sync_transforms();
+        const auto discrete = hub();
+        expect(discrete && released && discrete->body == released->body, "changing CCD alone retains the actor");
+        links[2]->game_object->layer = 0;
+        sync_transforms();
+        const auto original = cast(1);
+        expect(original && released && original->body == released->body && !cast(4),
+               "layer changes alone keep the actor and restore its original mask");
+    }
     change(reinterpret_cast<Il2CppObject*>(&links[2]), true);
     sync_transforms();
     const auto repinned = hub();
@@ -993,11 +1103,14 @@ void creation() {
     if (!j) return;
     j->connect(rb);
     j->settings.swing1.limit = 45;
+    j->source_order = 123;
     auto* copy = fast_object_cast<Rigidbody>(player::instantiate(rb));
     auto* nested = copy ? fast_object_cast<CharacterJoint>(
         player::get_component_in_children(copy->game_object, base_joint, true)) : nullptr;
     expect(nested && nested != j && nested->connected_body() == copy && nested->settings.swing1.limit == 45,
            "Instantiate remaps the connected body inside the cloned hierarchy");
+    expect(nested && nested->source_order == 123 && nested->group_creation == copy->game_object->creation,
+           "Instantiate groups the original joint order under the new root");
 
     auto* driven = player::create_game_object("Requires a body");
     driven->transform()->set_parent(go->transform(), false);
@@ -1009,10 +1122,24 @@ void creation() {
 }  // namespace
 
 int main() {
+    removal_order(Removal::Destroy, 6, 0);
+    removal_order(Removal::Destroy, 64, 0);
+    removal_order(Removal::Deactivate, 64, 11);
+    removal_order(Removal::Deactivate, 64, 11, true);
+    removal_order(Removal::Destroy, 64, 0, true);
+    removal_order(Removal::Parent, 64, 11, true);
+    removal_order(Removal::Collider, 6, 0, true);
+    removal_order(Removal::Mixed, 64, 0, true);
+    reactivated_before_sync();
+    physics3d::shutdown();
     joint_chain();
     // Start each order-sensitive joint fixture with a fresh PhysX constraint pool.
     physics3d::shutdown();
-    joint_switch();
+    joint_switch(false);
+    physics3d::shutdown();
+    joint_switch(true);
+    physics3d::shutdown();
+    joint_switch(true, true);
     kinematic_motion();
     collision_detection();
     forces();

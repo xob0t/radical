@@ -7,6 +7,7 @@
 #include "assets/assets.h"
 #include "core/class_cache.h"
 #include "core/unity_math.h"
+#include "physics3d/remove_missing.h"
 #include "physics3d/world.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -261,7 +262,7 @@ void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
     it->second.detect_collisions = rb.detect_collisions;
 }
 
-void Rigidbodies::sync(Scene& scene, bool simulate) {
+void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     for (auto* rb : bodies.view()) {
         auto* go = rb->game_object;
         if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
@@ -286,6 +287,14 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             geometry_changed = !same_geometry(a, b);
             filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
         }
+        if (filter_changed && !geometry_changed && entry.id &&
+            scene.set_layers(entry.id, entry.pending, entry.detect_collisions)) {
+            for (size_t i = 0; i < entry.shapes.size(); ++i) {
+                entry.shapes[i].layer = entry.pending[i].layer;
+                entry.shapes[i].collision_mask = entry.pending[i].collision_mask;
+            }
+            filter_changed = false;
+        }
         const bool shapes_changed = geometry_changed || filter_changed;
         const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
         const bool rebuild = body_changed || shapes_changed;
@@ -295,8 +304,9 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             // Unjointed bodies keep the rebuild path to preserve contact ordering.
             auto switched = entry.dynamics;
             switched.kinematic = d.kinematic;
+            switched.collision_mode = d.collision_mode;
             if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
-                scene.has_joint(entry.id) && scene.switch_kinematic(entry.id, d)) {
+                scene.has_joint(entry.id) && scene.set_motion(entry.id, d)) {
                 if (edited) scene.set_pose(entry.id, current);
                 entry.velocity = scene.velocity(entry.id).value_or(Velocity{});
             } else {
@@ -315,7 +325,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
         entry.pending.clear();
         entry.transform = visible;
         entry.fixed = current;
-        // A filter-only rebuild publishes new query and simulation masks without
+        // A filter-only edit publishes new query and simulation masks without
         // changing either endpoint of the displayed interpolation interval.
         if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
         if (simulate && rb->interpolation == 1) entry.previous = current;
@@ -344,15 +354,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate) {
             }
         }
     }
-    for (auto it = actors_.begin(); it != actors_.end();) {
-        if (!it->second.seen) {
-            scene.remove(it->second.id);
-            it = actors_.erase(it);
-        } else {
-            it->second.seen = false;
-            ++it;
-        }
-    }
+    removals.collect(actors_);
 }
 
 namespace {

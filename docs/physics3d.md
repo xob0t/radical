@@ -49,6 +49,13 @@ reads gravity, the default contact material and the 32 layer masks from `Physics
 on methods named `_Injected`. The components support scene and prefab loading,
 `AddComponent` and `Instantiate`.
 
+When a sync finds missing components, the bridge releases them in the order they were
+first disabled or destroyed since the previous sync. Components without a lifecycle
+notification fall back to creation order. PhysX reuses released slots on subsequent steps.
+The [removal probe](../tests/conformance/probes/physics3d-removal.md) checks that creating
+empty GameObjects cannot change later contacts through hash table order. A component
+reactivated before sync keeps its existing actor if its geometry is unchanged.
+
 - Box, sphere, capsule and mesh colliders retain authored static and dynamic friction,
   bounciness and both combine modes from class 134 (`PhysicMaterial` in Unity 2020,
   `PhysicsMaterial` in Unity 6). Each shape on a compound body uses its collider's
@@ -146,7 +153,7 @@ default Radical build is missing.
 The [Rigidbody bridge](../runtime/physics3d/rigidbody.cpp) attaches each enabled box, sphere, capsule or convex mesh
 to the nearest Rigidbody on the same GameObject or an ancestor. Shapes without a body stay static.
 An actor can carry multiple shapes with their own offsets, rotations, layers and collision masks.
-A filter-only rebuild preserves the last two poses for interpolation. The
+Updating a layer or collision mask in place preserves the last two poses for interpolation. The
 [interpolation probe](../tests/conformance/probes/physics3d-interpolation.md) changes the
 layer between fixed steps and checks that the displayed motion continues smoothly.
 A Rigidbody with no solid colliders still moves. Switching off `detectCollisions` hides the body's
@@ -254,6 +261,11 @@ anchors, automatic anchor configuration, axes, twist and swing limits and their 
 collision and preprocessing. An explicit null body attaches to the world. A missing, inactive
 or retired body suspends the constraint.
 
+Scene joints enter PhysX in hierarchy order once the loader finishes attaching children.
+Instantiated prefabs submit each copy's joints in source path ID order.
+The order affects the first solver step on branched chains. Cloning still creates the
+components in hierarchy order, and runtime joints keep their creation order.
+
 Each joint uses a PhysX D6 constraint with locked translation. The owner's local twist axis and
 swing axis define X and Y. The joint captures the relative rotation and automatic anchor
 when connected, or once scene loading or cloning has wired the bodies. Posing a
@@ -265,14 +277,14 @@ Axis writes refresh the automatic `connectedAnchor` getter while the solver keep
 previous pivot until an anchor or connection edit. Positive owner spin reaches the low
 twist limit, as measured by the
 [Unity probe](../tests/conformance/probes/character-joint.md). Manual anchors scale with each
-Transform. On a jointed body, changing [`isKinematic` alone](../tests/conformance/probes/physics3d-joint-switch.md)
-keeps the actor and its constraints in place. Rebuilding only the joints on a changed body
-would reorder them relative to other branches and change the first solver step. Bodies without
+Transform. On a jointed body, [switching motion or collision detection mode](../tests/conformance/probes/physics3d-joint-switch.md)
+keeps the actor and its constraints in place, including when a layer changes in the same step. Rebuilding only the joints on a changed body
+would reorder them relative to other branches and change the first solver step. Motion changes on bodies without
 joints keep the existing rebuild path to preserve contact ordering.
 
 For both paths, entering kinematic mode clears dynamic motion. Release retains velocity from the last
 completed move and cancels pending targets. Explicit velocity assignments after release take
-precedence. Mass or collider changes still replace the actor and preserve the reference pose.
+precedence. Mass or shape changes still replace the actor and preserve the reference pose.
 Removing an actor releases its constraints first. Removing a joint releases it on the next sync.
 
 Serialized projection tolerances and inverse mass scales also reach PhysX. D6 shares restitution

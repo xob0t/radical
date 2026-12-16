@@ -59,6 +59,17 @@ PROPERTY(interpolation, int32_t, "UnityEngine.RigidbodyInterpolation", interpola
 PROPERTY(collisionDetectionMode, int32_t, "UnityEngine.CollisionDetectionMode", dynamics.collision_mode, v)
 #undef PROPERTY
 
+RADICAL_ICALL("UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System.IntPtr)", int32_t,
+              rb_get_collision_mode_native, (intptr_t self)) {
+    auto* rb = object_cast<Rigidbody>(self);
+    return rb ? rb->dynamics.collision_mode : 0;
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System.IntPtr,UnityEngine.CollisionDetectionMode)",
+              void, rb_set_collision_mode_native, (intptr_t self, int32_t value)) {
+    if (auto* rb = object_cast<Rigidbody>(self)) rb->dynamics.collision_mode = value;
+}
+
 RADICAL_ICALL("UnityEngine.Rigidbody::get_detectCollisions()", bool, rb_get_detection, (Il2CppObject* self)) {
     auto* rb = body(self);
     return rb && rb->detect_collisions;

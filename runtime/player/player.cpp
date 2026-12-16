@@ -2747,7 +2747,12 @@ void collect_active_changing_hierarchy(GameObject* node, bool in_active_branch, 
     }
     // Deactivation visits children before their parent, in sibling order. Keep the original preorder for
     // script and director delivery and for Play On Awake.
-    if (in_active_branch && !activating) sc.tree[index].disable_order = ++sc.disable_order;
+    if (in_active_branch && !activating) {
+        sc.tree[index].disable_order = ++sc.disable_order;
+#ifdef RADICAL_PHYSICS3D
+        physics3d::note_disabled(node);
+#endif
+    }
 }
 
 // True when any PlayableDirector sits under an inactive descendant branch of `root`. Scenes have only a
@@ -3041,6 +3046,7 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     note_anim_target_write(b, AnimWriteDomain::BehaviourEnabled, from_animator);
     physics2d::behaviour_enabled_changed(b);
 #ifdef RADICAL_PHYSICS3D
+    if (!enabled) physics3d::note_disabled(b);
     if (auto* force = fast_object_cast<physics3d::ConstantForce>(b)) force->fixed_activation.reset();
 #endif
 #ifdef RADICAL_NAVMESH
@@ -3288,6 +3294,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                         if (entry->clone) dst_c = entry->clone(src_c);
                         else if (entry->make) dst_c = entry->make();
                     }
+#ifdef RADICAL_PHYSICS3D
+                    if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(dst_c); joint && joint->source_order)
+                        joint->group_creation = clone_map.find_or_null(root_go)->creation;
+#endif
                     if (!dst_c) {
                         auto* dp = new Placeholder();
                         dp->component = true;
@@ -3508,6 +3518,10 @@ void destroy_immediate(Object* obj) {
                 if (c->class_id == ClassID::MonoBehaviour) scripts_in_tree.push_back(static_cast<MonoBehaviour*>(c));
             }
         }
+#ifdef RADICAL_PHYSICS3D
+        // Match the retirement walk below, before any OnDisable can resync the scene.
+        for (auto it = tree.rbegin(); it != tree.rend(); ++it) physics3d::note_disabled(*it);
+#endif
         for (MonoBehaviour* mb : scripts_in_tree) {
             if (mb->destroyed) continue;
             stop_all_coroutines(mb);
@@ -3540,6 +3554,9 @@ void destroy_immediate(Object* obj) {
     }
     if (auto* c = fast_object_cast<Component>(obj)) {
         c->destroying = true;
+#ifdef RADICAL_PHYSICS3D
+        physics3d::note_disabled(c);
+#endif
         if (c->game_object) {
             if (Transform* tr = c->game_object->transform()) tr->bump_subtree_structure();
         }

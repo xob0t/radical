@@ -85,7 +85,7 @@ RADICAL_ICALL(AGENT "SetDestination_Injected(System.IntPtr,UnityEngine.Vector3&)
     }
 VECTOR_GET(velocity, a->velocity)
 VECTOR_GET(desiredVelocity, a->desired)
-VECTOR_GET(nextPosition, a->on_mesh() ? a->position : Vector3{})
+VECTOR_GET(nextPosition, a->next_position())
 VECTOR_GET(destination, a->destination())
 VECTOR_GET(steeringTarget, a->steering_target())
 VECTOR_GET(pathEndPosition, a->path_end())
@@ -96,9 +96,14 @@ RADICAL_ICALL(AGENT "set_velocity_Injected(UnityEngine.Vector3&)", void, set_vel
     if (auto* a = agent(self); a && value) a->set_velocity(*value);
 }
 
-RADICAL_ICALL(AGENT "Warp_Injected(UnityEngine.Vector3&)", bool, warp, (Il2CppObject* self, const Vector3* value)) {
-    auto* a = agent(self);
+RADICAL_ICALL(AGENT "Warp_Injected(System.IntPtr,UnityEngine.Vector3&)", bool, warp_native,
+              (intptr_t self, const Vector3* value)) {
+    auto* a = object_cast<Agent>(self);
     return a && value && a->warp(*value);
+}
+
+RADICAL_ICALL(AGENT "Warp_Injected(UnityEngine.Vector3&)", bool, warp, (Il2CppObject* self, const Vector3* value)) {
+    return warp_native(managed::cached_ptr(self), value);
 }
 
 RADICAL_ICALL(AGENT "Move_Injected(UnityEngine.Vector3&)", void, move, (Il2CppObject* self, const Vector3* value)) {

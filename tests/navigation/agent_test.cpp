@@ -95,6 +95,43 @@ void direct_calls() {
     expect_near(actor.transform.position().y, 1.25, 1e-5, "manual movement follows ramp");
 }
 
+void paused_projection() {
+    Actor placed, moved, warped;
+    placed.transform.set_position({1, 1.5f, 4});
+    update_agents(0);
+    check(placed.a.on_mesh(), "paused scene agent bound");
+    expect_near(placed.a.position.y, 1, 1e-5, "paused nextPosition already on ramp");
+    expect_near(placed.transform.position().y, 1.5, 1e-5, "paused scene keeps authored height");
+
+    auto next = test_icall<void (*)(Il2CppObject*, Vector3*)>(
+        "UnityEngine.AI.NavMeshAgent::get_nextPosition_Injected(UnityEngine.Vector3&)");
+    if (!next) return;
+    moved.transform.set_position({3, 0.25f, 6});
+    Vector3 value{};
+    next(moved.self, &value);
+    expect_near(value.y, 1.5, 1e-5, "nextPosition reads a scripted transform edit immediately");
+    check(warped.a.warp({4, 1.75f, 2}), "Warp works while paused");
+    expect_near(warped.transform.position().x, 4, 1e-5, "Warp immediately places the transform");
+    expect_near(warped.a.position.y, 0.5, 1e-5, "Warp projects the simulation position");
+    for (int i = 0; i < 2; ++i) {
+        sync_agents();
+        update_agents(0);
+    }
+    expect_near(placed.transform.position().y, 1.5, 1e-5, "additional paused ticks keep the scene pose");
+    expect_near(moved.transform.position().y, 0.25, 1e-5, "paused sync keeps the script pose");
+    expect_near(warped.transform.position().y, 1.75, 1e-5, "paused sync keeps the Warp pose");
+    update_agents(0.02f);
+    expect_near(placed.transform.position().y, 1, 1e-5, "first advancing tick places scene agent");
+    expect_near(moved.transform.position().y, 1.5, 1e-5, "first advancing tick projects scripted move");
+    expect_near(warped.transform.position().y, 0.5, 1e-5, "first advancing tick projects Warp");
+
+    warped.a.set_update_position(false);
+    check(warped.a.warp({5, 1.75f, 4}), "Warp still places a decoupled transform");
+    update_agents(0.02f);
+    expect_near(warped.transform.position().y, 1.75, 1e-5, "decoupled transform keeps the Warp height");
+    expect_near(warped.a.position.y, 1, 1e-5, "decoupled simulation follows the ramp");
+}
+
 void path_bindings() {
     // A minimal managed NavMeshPath exposing only m_Ptr. Exercise the actual Unity 2020 call signatures.
     auto create = test_icall<intptr_t (*)()>("UnityEngine.AI.NavMeshPath::InitializeNavMeshPath()");
@@ -446,6 +483,7 @@ int main() {
     if (!surface) return summary("navmesh_agent");
     activate(1, surface);
     direct_calls();
+    paused_projection();
     path_bindings();
     path_following();
     steering();
