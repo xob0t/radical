@@ -7,6 +7,7 @@
 #include "assets/settings.h"
 #include "core/log.h"
 #include "render/formats.h"
+#include "render/half_color.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/texture_pack.h"
@@ -305,6 +306,18 @@ bool read_for_script(Texture2D* t, int x, int y, int w, int h, int mip, const ch
     return false;
 }
 
+// GetPixel(s) returns Color. Going through the Color32 path loses signed and
+// HDR channels, and rounds sub-texel offsets in data textures.
+const uint8_t* half_region(Texture2D* t, int x, int y, int w, int h, int mip) {
+    if (t->texture_format != fmt::tex::RGBAHalf || mip != 0) return nullptr;
+    if (!t->is_readable()) throw_not_readable(t);
+    t->load_source();
+    if (t->pixel_format != gfx::Format::RGBA16F || t->stored_width || t->pixels_level ||
+        x < 0 || y < 0 || w <= 0 || h <= 0 || w > t->width - x || h > t->height - y ||
+        t->pixels.size() < size_t(t->width) * t->height * 8) return nullptr;
+    return t->pixels.data() + (size_t(y) * t->width + x) * 8;
+}
+
 struct Color32 {
     uint8_t r, g, b, a;
 };
@@ -316,11 +329,19 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixels_Injected(System.IntPtr,System.In
               (intptr_t self, int32_t x, int32_t y, int32_t w, int32_t h, int32_t mip)) {
     auto* t = object_cast<Texture2D>(self);
     std::vector<uint8_t> rgba;
-    if (!t || !read_for_script(t, x, y, w, h, mip, "GetPixels", rgba)) return nullptr;
+    if (!t) return nullptr;
+    const auto* half = half_region(t, x, y, w, h, mip);
+    if (!half && !read_for_script(t, x, y, w, h, mip, "GetPixels", rgba)) return nullptr;
     static Il2CppClass* color = managed::find_class("UnityEngine", "Color");
     if (!color) return nullptr;
-    Il2CppArray* arr = il2cpp::il2cpp_array_new(color, rgba.size() / 4);
+    Il2CppArray* arr = il2cpp::il2cpp_array_new(color, size_t(w) * h);
     auto* out = static_cast<Color*>(managed::array_data(arr));
+    if (half) {
+        for (int row = 0; row < h; ++row)
+            for (int col = 0; col < w; ++col)
+                *out++ = read_half_color(half + (size_t(row) * t->width + col) * 8);
+        return arr;
+    }
     for (size_t i = 0; i < rgba.size() / 4; i++)
         out[i] = {rgba[4 * i] / 255.0f, rgba[4 * i + 1] / 255.0f, rgba[4 * i + 2] / 255.0f, rgba[4 * i + 3] / 255.0f};
     return arr;
@@ -346,9 +367,13 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixelImpl_Injected(System.IntPtr,System
     if (!t || t->width <= 0 || t->height <= 0) return;
     // Out-of-range coordinates clamp (the default wrap mode's answer).
     std::vector<uint8_t> rgba;
-    if (!read_for_script(t, std::clamp(x, 0, t->width - 1), std::clamp(y, 0, t->height - 1), 1, 1, mip, "GetPixel",
-                         rgba))
+    x = std::clamp(x, 0, t->width - 1);
+    y = std::clamp(y, 0, t->height - 1);
+    if (const auto* half = half_region(t, x, y, 1, 1, mip)) {
+        *c = read_half_color(half);
         return;
+    }
+    if (!read_for_script(t, x, y, 1, 1, mip, "GetPixel", rgba)) return;
     *c = {rgba[0] / 255.0f, rgba[1] / 255.0f, rgba[2] / 255.0f, rgba[3] / 255.0f};
 }
 
@@ -373,17 +398,51 @@ RADICAL_ICALL("UnityEngine.Texture2D::get_blackTexture_Injected()", intptr_t, te
     return managed::return_object(black_texture());
 }
 
+namespace {
+
+// Return the writable mip-zero stride, keeping untouched texels on partial updates.
+size_t prepare_pixels(Texture2D* t) {
+    if (t->texture_format == fmt::tex::RGBAHalf) {
+        t->load_source();
+        t->revoke_prewarm_eviction();
+        t->clear_stored();
+        const size_t n = size_t(t->width) * t->height * 8;
+        if (t->pixel_format != gfx::Format::RGBA16F || t->pixels_level) {
+            t->pixels.clear();
+            bump_texture_state_generation();
+        }
+        t->pixels.resize(n);
+        t->pixel_format = gfx::Format::RGBA16F;
+        t->pixels_level = 0;
+    } else {
+        t->cpu_rgba8();
+    }
+    t->pixels_have_mips = false;
+    t->dirty = true;
+    return t->pixel_format == gfx::Format::RGBA16F ? 8 : 4;
+}
+
+void write_color(uint8_t* dst, size_t stride, Color c) {
+    if (stride == 8) return write_half_color(dst, c);
+    auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    dst[0] = u8(c.r);
+    dst[1] = u8(c.g);
+    dst[2] = u8(c.b);
+    dst[3] = u8(c.a);
+}
+
+}  // namespace
+
 RADICAL_ICALL("UnityEngine.Texture2D::SetAllPixels32_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)",
               void, texture2d_set_all_pixels32, (intptr_t self, ManagedSpanWrapper* colors, int32_t miplevel)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || colors->length <= 0) return;
     if (t->width <= 0 || t->height <= 0) return;
     size_t want = size_t(t->width) * size_t(t->height) * 4;
-    t->cpu_rgba8();
-    t->pixels_have_mips = false;
+    const size_t stride = prepare_pixels(t);
     size_t copy_bytes = std::min(want, size_t(colors->length) * 4);
-    std::memcpy(t->pixels.data(), colors->begin, copy_bytes);
-    t->dirty = true;
+    if (stride == 8) expand_half_colors(t->pixels.data(), static_cast<const uint8_t*>(colors->begin), copy_bytes / 4);
+    else std::memcpy(t->pixels.data(), colors->begin, copy_bytes);
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::SetBlockOfPixels32_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32)",
@@ -391,8 +450,7 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetBlockOfPixels32_Injected(System.IntPtr,
               (intptr_t self, int32_t x, int32_t y, int32_t w, int32_t h, ManagedSpanWrapper* colors, int32_t miplevel)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || w <= 0 || h <= 0) return;
-    t->cpu_rgba8();
-    t->pixels_have_mips = false;
+    const size_t stride = prepare_pixels(t);
     const auto* src = static_cast<const uint8_t*>(colors->begin);
     for (int32_t row = 0; row < h; row++) {
         int32_t dy = y + row;
@@ -402,10 +460,11 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetBlockOfPixels32_Injected(System.IntPtr,
             if (dx < 0 || dx >= t->width) continue;
             size_t si = size_t(row) * size_t(w) + size_t(col);
             if (si >= size_t(colors->length)) break;
-            std::memcpy(&t->pixels[(size_t(dy) * size_t(t->width) + size_t(dx)) * 4], src + si * 4, 4);
+            auto* dst = t->pixels.data() + (size_t(dy) * t->width + dx) * stride;
+            if (stride == 8) expand_half_colors(dst, src + si * 4, 1);
+            else std::memcpy(dst, src + si * 4, 4);
         }
     }
-    t->dirty = true;
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Int32)",
@@ -414,10 +473,8 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,Syste
                int32_t unused)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || miplevel != 0 || !colors || !colors->begin || w <= 0 || h <= 0) return;
-    t->cpu_rgba8();
-    t->pixels_have_mips = false;
+    const size_t stride = prepare_pixels(t);
     const auto* src = static_cast<const Color*>(colors->begin);
-    auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
     for (int32_t row = 0; row < h; row++) {
         int32_t dy = y + row;
         if (dy < 0 || dy >= t->height) continue;
@@ -426,28 +483,17 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelsImpl_Injected(System.IntPtr,Syste
             if (dx < 0 || dx >= t->width) continue;
             size_t si = size_t(row) * size_t(w) + size_t(col);
             if (si >= size_t(colors->length)) break;
-            uint8_t* dst = &t->pixels[(size_t(dy) * size_t(t->width) + size_t(dx)) * 4];
-            dst[0] = u8(src[si].r);
-            dst[1] = u8(src[si].g);
-            dst[2] = u8(src[si].b);
-            dst[3] = u8(src[si].a);
+            write_color(t->pixels.data() + (size_t(dy) * t->width + dx) * stride, stride, src[si]);
         }
     }
-    t->dirty = true;
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System.Int32,System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
               void, texture2d_set_pixel, (intptr_t self, int32_t image, int32_t mip, int32_t x, int32_t y, const Color* c)) {
     auto* t = object_cast<Texture2D>(self);
     if (!t || !t->readable || mip != 0 || !c || x < 0 || y < 0 || x >= t->width || y >= t->height) return;
-    t->cpu_rgba8();
-    auto u8 = [](float f) -> uint8_t { return uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-    uint8_t* dst = &t->pixels[(size_t(y) * size_t(t->width) + size_t(x)) * 4];
-    dst[0] = u8(c->r);
-    dst[1] = u8(c->g);
-    dst[2] = u8(c->b);
-    dst[3] = u8(c->a);
-    t->dirty = true;
+    const size_t stride = prepare_pixels(t);
+    write_color(t->pixels.data() + (size_t(y) * t->width + x) * stride, stride, *c);
 }
 
 RADICAL_ICALL("UnityEngine.Texture2D::get_isReadable()", bool, texture2d_readable_direct, (Il2CppObject* self)) {
@@ -469,6 +515,26 @@ RADICAL_ICALL("UnityEngine.Texture2D::get_blackTexture()", Il2CppObject*, textur
 RADICAL_ICALL("UnityEngine.Texture2D::ApplyImpl(System.Boolean,System.Boolean)", void, texture2d_apply_direct,
               (Il2CppObject* self, bool update_mips, bool make_non_readable)) {
     texture2d_apply(managed::cached_ptr(self), update_mips, make_non_readable);
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
+              void, texture2d_set_pixel_direct, (Il2CppObject* self, int mip, int x, int y, const Color* c)) {
+    texture2d_set_pixel(managed::cached_ptr(self), 0, mip, x, y, c);
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
+              void, texture2d_get_pixel_direct, (Il2CppObject* self, int mip, int x, int y, Color* c)) {
+    texture2d_get_pixel(managed::cached_ptr(self), 0, mip, x, y, c);
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixels(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32)",
+              Il2CppArray*, texture2d_get_pixels_direct, (Il2CppObject* self, int x, int y, int w, int h, int mip)) {
+    return texture2d_get_pixels(managed::cached_ptr(self), x, y, w, h, mip);
+}
+
+RADICAL_ICALL("UnityEngine.Texture2D::GetPixels32(System.Int32)", Il2CppArray*, texture2d_get_pixels32_direct,
+              (Il2CppObject* self, int mip)) {
+    return texture2d_get_pixels32(managed::cached_ptr(self), mip);
 }
 
 static ManagedSpanWrapper pixel_span(Il2CppArray* colors) {
@@ -513,8 +579,7 @@ bool keep_cpu_rgba8(Texture2D* t) {
     return kept;
 }
 
-// The texture's data as its format lays it out is its CPU copy only for an RGBA32 texture (what run-time pixels
-// are kept as); GetPixelData and the like on other formats get no data.
+// The raw pixel APIs currently expose only the RGBA32 layout.
 bool rgba32_pixels(Texture2D* t) {
     if (!t->is_readable() || t->texture_format != fmt::tex::RGBA32) return false;
     keep_cpu_rgba8(t);
@@ -554,6 +619,14 @@ RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,Unit
     if (!read_back(from, x0, y0, x1 - x0, y1 - y0, rgba)) {
         RWARN("texture", "ReadPixels: '%s' couldn't read back %dx%d of %s", t->name.c_str(), x1 - x0, y1 - y0,
               from ? from->name.c_str() : "the screen");
+        return;
+    }
+    if (t->texture_format == fmt::tex::RGBAHalf) {
+        const size_t stride = prepare_pixels(t);
+        for (int r = 0; r < y1 - y0; ++r) {
+            const size_t at = size_t(dest_y + (y0 - y) + r) * t->width + size_t(dest_x + (x0 - x));
+            expand_half_colors(t->pixels.data() + at * stride, rgba.data() + size_t(r) * (x1 - x0) * 4, x1 - x0);
+        }
         return;
     }
     keep_cpu_rgba8(t);
