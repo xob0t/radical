@@ -1,0 +1,6 @@
+{
+  "probe": "physics3d-joint-scene-order",
+  "case": "reverse",
+  "fps": 50,
+  "opt_in": true
+}

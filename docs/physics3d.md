@@ -261,7 +261,10 @@ anchors, automatic anchor configuration, axes, twist and swing limits and their 
 collision and preprocessing. An explicit null body attaches to the world. A missing, inactive
 or retired body suspends the constraint.
 
-Scene joints enter PhysX in hierarchy order once the loader finishes attaching children.
+Within each scene root, joints active at load enter PhysX in serialized path ID order.
+Joints in an inactive hierarchy enter in sibling order when the hierarchy becomes active.
+The [scene probe](../tests/conformance/probes/physics3d-joint-scene-order.md) checks both
+orders by enabling a second chain after the first group releases its constraints.
 Instantiated prefabs submit each copy's joints in source path ID order.
 The order affects the first solver step on branched chains. Cloning still creates the
 components in hierarchy order, and runtime joints keep their creation order.
