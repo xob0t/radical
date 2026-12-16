@@ -2,6 +2,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "physics3d/material.h"
 
 #include <cstdint>
 #include <memory>
@@ -52,6 +53,7 @@ struct Body {
     uint32_t collision_mask = ~0u;  // both bodies must accept the other's layer
     uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
     bool trigger = false;
+    Surface surface{};
 };
 
 // Local shapes on one actor. An empty list is valid for a moving body without a collider.
@@ -62,6 +64,7 @@ struct Attachment {
     uint32_t collision_mask = ~0u;
     uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
     bool trigger = false;
+    Surface surface{};
 };
 
 struct Dynamics {
@@ -173,7 +176,7 @@ public:
     std::shared_ptr<const ConvexHull> cook_convex(const std::vector<Vector3>& points);
     // Cooks a static solid synchronously. The caller may discard the arrays on return.
     BodyId add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
-                           uint32_t collider);
+                           uint32_t collider, const Surface& surface = {});
 #endif
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);

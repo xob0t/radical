@@ -1,0 +1,1 @@
+A gravity pulse brings five spheres into contact with boxes. Serialized collider materials choose average, minimum, multiply, maximum or competing combine modes. The displacement after contact measures bounce and tangential friction. Requires RADICAL_PHYSICS3D.

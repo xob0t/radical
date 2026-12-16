@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <unordered_map>
 
 namespace radical::physics3d {
@@ -288,11 +289,21 @@ struct AllHits final : PxHitCallback<T> {
 
 }  // namespace
 
+static PxCombineMode::Enum combine(Combine mode) {
+    switch (mode) {
+        case Combine::Minimum: return PxCombineMode::eMIN;
+        case Combine::Multiply: return PxCombineMode::eMULTIPLY;
+        case Combine::Maximum: return PxCombineMode::eMAX;
+        default: return PxCombineMode::eAVERAGE;
+    }
+}
+
 struct Scene::Impl {
     std::shared_ptr<Sdk> sdk = acquire_sdk();
     Dispatcher dispatcher;
     ContactListener contacts;
     Owned<PxScene> scene;
+    std::map<Surface, Owned<PxMaterial>> materials;
     std::unordered_map<BodyId, Owned<PxRigidActor>> actors;
     BodyId next = 1;
     struct Joint {
@@ -306,9 +317,25 @@ struct Scene::Impl {
     std::unordered_map<ControllerId, Owned<PxController>> controllers;
     uint32_t next_controller = 1;
 
+    PxMaterial* material(const Surface& s) {
+        if (s == Surface{}) return sdk->material.get();
+        if (!std::isfinite(s.static_friction) || !std::isfinite(s.dynamic_friction) || !std::isfinite(s.bounciness) ||
+            s.static_friction < 0 || s.dynamic_friction < 0 || s.bounciness < 0 || s.bounciness > 1) return nullptr;
+        auto& m = materials[s];
+        if (!m) {
+            m.reset(sdk->physics->createMaterial(s.static_friction, s.dynamic_friction, s.bounciness));
+            if (!m) return nullptr;
+            m->setFrictionCombineMode(combine(s.friction_combine));
+            m->setRestitutionCombineMode(combine(s.bounce_combine));
+        }
+        return m.get();
+    }
+
     bool attach(PxRigidActor& actor, const PxGeometry& geometry, const PxTransform& local, unsigned layer,
-                uint32_t mask, uint32_t collider, bool trigger, unsigned ccd) {
-        Owned<PxShape> shape{sdk->physics->createShape(geometry, *sdk->material, true)};
+                uint32_t mask, uint32_t collider, bool trigger, unsigned ccd, const Surface& surface) {
+        auto* m = material(surface);
+        if (!m) return false;
+        Owned<PxShape> shape{sdk->physics->createShape(geometry, *m, true)};
         if (!shape) return false;
         shape->setLocalPose(local);
         shape->userData = reinterpret_cast<void*>(uintptr_t(collider));
@@ -360,7 +387,7 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity) {
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
 BodyId Scene::add(const Body& body) {
-    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger};
+    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger, body.surface};
     Dynamics d;
     d.kinematic = body.motion == Motion::Kinematic;
     if (body.motion == Motion::Dynamic) d.mass = body.mass;
@@ -396,7 +423,7 @@ std::shared_ptr<const ConvexHull> Scene::cook_convex(const std::vector<Vector3>&
 }
 
 BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
-                              uint32_t collider) {
+                              uint32_t collider, const Surface& surface) {
     auto& w = *impl_;
     const auto transform = px(pose);
     if (!w.next || !transform.isValid() || layer >= 32 || mesh.vertices.size() < 3 ||
@@ -432,7 +459,7 @@ BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned laye
     // The attached shape retains its own mesh reference until actor removal.
     Owned<PxRigidActor> actor{physics.createRigidStatic(transform)};
     if (!actor || !w.attach(*actor, PxTriangleMeshGeometry(cooked.get()), PxTransform(PxIdentity),
-                            layer, collision_mask, collider, false, 0)) return no_body;
+                            layer, collision_mask, collider, false, 0, surface)) return no_body;
     return w.insert(std::move(actor));
 }
 #endif
@@ -460,7 +487,7 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         Geometry geom;
         if (part.layer >= 32 || !px(part.local).isValid() || !geom.init(part.shape)) return no_body;
         if (!w.attach(*actor, geom.value.any(), px(part.local) * geom.local, part.layer,
-                      part.collision_mask, part.collider, part.trigger, ccd)) return no_body;
+                      part.collision_mask, part.collider, part.trigger, ccd, part.surface)) return no_body;
         if (!part.trigger) has_solid = true;
     }
     if (d) {

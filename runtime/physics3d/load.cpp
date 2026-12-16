@@ -1,6 +1,7 @@
 #include "physics3d/world.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "assets/assets.h"
 #include "core/log.h"
@@ -15,21 +16,42 @@ namespace {
 namespace ser = serialize;
 namespace u = ser::unity;
 
+struct MaterialData {
+    static constexpr int32_t kClassId = 134;
+    static const ser::FieldTable kFields;
+    Surface surface;
+};
+const ser::Field kMaterialFields[] = {
+    RADICAL_SER_FIELD_OPT(MaterialData, "dynamicFriction", F32, surface.dynamic_friction),
+    RADICAL_SER_FIELD_OPT(MaterialData, "staticFriction", F32, surface.static_friction),
+    RADICAL_SER_FIELD_OPT(MaterialData, "bounciness", F32, surface.bounciness),
+    RADICAL_SER_FIELD_OPT(MaterialData, "frictionCombine", I32, surface.friction_combine),
+    RADICAL_SER_FIELD_OPT(MaterialData, "bounceCombine", I32, surface.bounce_combine),
+    // Unity 6 renamed the asset and serialized fields, retaining class ID 134.
+    RADICAL_SER_FIELD_OPT(MaterialData, "m_DynamicFriction", F32, surface.dynamic_friction),
+    RADICAL_SER_FIELD_OPT(MaterialData, "m_StaticFriction", F32, surface.static_friction),
+    RADICAL_SER_FIELD_OPT(MaterialData, "m_Bounciness", F32, surface.bounciness),
+    RADICAL_SER_FIELD_OPT(MaterialData, "m_FrictionCombine", I32, surface.friction_combine),
+    RADICAL_SER_FIELD_OPT(MaterialData, "m_BounceCombine", I32, surface.bounce_combine),
+};
+const ser::FieldTable MaterialData::kFields{"PhysicMaterial", kMaterialFields, std::size(kMaterialFields)};
+
 template<class Shape>
 struct ColliderData {
-    u::PPtr game_object;
+    u::PPtr game_object, material;
     bool enabled = true;
     bool is_trigger = false;
     Shape shape;
 };
 struct MeshColliderData {
-    u::PPtr game_object, mesh;
+    u::PPtr game_object, mesh, material;
     bool enabled = true;
     bool is_trigger = false;
     bool convex = false;
 };
 const ser::Field kMeshFields[] = {
     RADICAL_SER_STRUCT_OPT(MeshColliderData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_STRUCT_OPT(MeshColliderData, "m_Material", material, &u::PPtr::kFields),
     RADICAL_SER_FIELD_OPT(MeshColliderData, "m_Enabled", Bool, enabled),
     RADICAL_SER_FIELD_OPT(MeshColliderData, "m_IsTrigger", Bool, is_trigger),
     RADICAL_SER_FIELD_OPT(MeshColliderData, "m_Convex", Bool, convex),
@@ -45,6 +67,7 @@ Object* load_mesh_collider(ser::ObjectHandle h) {
     c->enabled = d.enabled;
     c->is_trigger = d.is_trigger;
     c->convex = d.convex;
+    c->material = load_surface(h.file, d.material);
     assets::adopt(h, c);
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     if (auto* mesh = fast_object_cast<render::Mesh>(assets::load(h.file, d.mesh))) c->mesh_id = mesh->instance_id;
@@ -59,12 +82,14 @@ Component* clone_mesh_collider(const Component* src) {
     c->is_trigger = s->is_trigger;
     c->convex = s->convex;
     c->mesh_id = s->mesh_id;
+    c->material = s->material;
     return c;
 }
 
 using SphereData = ColliderData<SphereShape>;
 const ser::Field kSphereFields[] = {
     RADICAL_SER_STRUCT_OPT(SphereData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_STRUCT_OPT(SphereData, "m_Material", material, &u::PPtr::kFields),
     RADICAL_SER_FIELD_OPT(SphereData, "m_Enabled", Bool, enabled),
     RADICAL_SER_FIELD_OPT(SphereData, "m_IsTrigger", Bool, is_trigger),
     RADICAL_SER_STRUCT_OPT(SphereData, "m_Center", shape.center, &u::Vector3::kFields),
@@ -75,6 +100,7 @@ const ser::FieldTable kSphereTable{"SphereCollider", kSphereFields, std::size(kS
 using CapsuleData = ColliderData<CapsuleShape>;
 const ser::Field kCapsuleFields[] = {
     RADICAL_SER_STRUCT_OPT(CapsuleData, "m_GameObject", game_object, &u::PPtr::kFields),
+    RADICAL_SER_STRUCT_OPT(CapsuleData, "m_Material", material, &u::PPtr::kFields),
     RADICAL_SER_FIELD_OPT(CapsuleData, "m_Enabled", Bool, enabled),
     RADICAL_SER_FIELD_OPT(CapsuleData, "m_IsTrigger", Bool, is_trigger),
     RADICAL_SER_STRUCT_OPT(CapsuleData, "m_Center", shape.center, &u::Vector3::kFields),
@@ -93,6 +119,7 @@ Object* load_collider(ser::ObjectHandle h) {
     c->enabled = d.enabled;
     c->is_trigger = d.is_trigger;
     c->shape = d.shape;
+    c->material = load_surface(h.file, d.material);
     assets::adopt(h, c);
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
     return c;
@@ -106,6 +133,7 @@ Component* clone_collider(const Component* src) {
     c->enabled = s->enabled;
     c->is_trigger = s->is_trigger;
     c->shape = s->shape;
+    c->material = s->material;
     return c;
 }
 
@@ -170,6 +198,7 @@ struct ManagerData {
     u::Vector3 gravity{0, -9.81f, 0};
     Matrix matrix;
     bool queries_hit_triggers = true;
+    u::PPtr default_material;
 };
 const ser::Field kRow[] = {{"", ser::FieldKind::U32, 0}};
 const ser::FieldTable kRowTable{"unsigned int", kRow, 1};
@@ -178,10 +207,25 @@ const ser::Field kManagerFields[] = {
     RADICAL_SER_STRUCT_OPT(ManagerData, "m_Gravity", gravity, &u::Vector3::kFields),
     RADICAL_SER_FIELD_OPT(ManagerData, "m_QueriesHitTriggers", Bool, queries_hit_triggers),
     RADICAL_SER_ARRAY_OPT(ManagerData, "m_LayerCollisionMatrix", matrix, &kMatrix),
+    RADICAL_SER_STRUCT_OPT(ManagerData, "m_DefaultMaterial", default_material, &u::PPtr::kFields),
 };
 const ser::FieldTable kManagerTable{"PhysicsManager", kManagerFields, std::size(kManagerFields)};
 
 }  // namespace
+
+std::optional<Surface> load_surface(ser::SerializedFile* file, const u::PPtr& material) {
+    if (material.null()) return {};
+    auto* data = assets::db().get<MaterialData>(file, material);
+    if (!data) return {};
+    // Copy the five values so a prefab or clone may outlive the serialized file's object table.
+    auto s = data->surface;
+    if (!std::isfinite(s.static_friction) || !std::isfinite(s.dynamic_friction) || !std::isfinite(s.bounciness))
+        return {};
+    s.static_friction = std::max(0.f, s.static_friction);
+    s.dynamic_friction = std::max(0.f, s.dynamic_friction);
+    s.bounciness = std::clamp(s.bounciness, 0.f, 1.f);
+    return s;
+}
 
 Settings load_settings() {
     Settings result;
@@ -197,6 +241,7 @@ Settings load_settings() {
         result.queries_hit_triggers = d.queries_hit_triggers;
         result.gravity = {d.gravity.x, d.gravity.y, d.gravity.z};
         std::copy_n(d.matrix.begin(), std::min(d.matrix.size(), result.layers.size()), result.layers.begin());
+        if (auto m = load_surface(ggm, d.default_material)) result.default_material = *m;
         break;
     }
     return result;

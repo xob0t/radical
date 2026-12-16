@@ -31,6 +31,43 @@ TriangleMesh walkway() {
             {0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7}};
 }
 
+void material_contacts() {
+    auto s = Scene::create({});
+    // The mesh takes maximum restitution and minimum friction against a moving sphere.
+    Surface floor{0.9f, 0.4f, 0.8f, Combine::Minimum, Combine::Maximum};
+    CHECK(s->add_static_mesh(walkway(), {}, 0, ~0u, 1, floor));
+    Attachment sphere{Sphere{0.5f}};
+    sphere.surface = {0, 0, 0.2f};
+    auto id = s->add_moving({{2, 0.5f, 0}}, {}, {sphere});
+    CHECK(id && s->set_velocity(id, {2, -4, 0}));
+    CHECK(s->step(0.02f));
+    auto v = s->velocity(id);
+    CHECK(v && near(v->linear.y, 3.2f) && near(v->linear.x, 2));
+
+    // A different combine pair on otherwise identical materials must retain independent values.
+    floor.bounce_combine = Combine::Multiply;
+    floor.friction_combine = Combine::Maximum;
+    CHECK(s->add_static_mesh(walkway(), {{10, 0, 0}}, 0, ~0u, 2, floor));
+    auto other = s->add_moving({{12, 0.5f, 0}}, {}, {sphere});
+    CHECK(other && s->set_velocity(other, {2, -4, 0}));
+    CHECK(s->step(0.02f));
+    v = s->velocity(other);
+    CHECK(v && near(v->linear.y, 0.64f) && v->linear.x < 1.9f);
+
+    // Within the sticking limit static friction acts even with zero sliding friction.
+    floor.dynamic_friction = 0;
+    CHECK(s->add_static_mesh(walkway(), {{20, 0, 0}}, 0, ~0u, 3, floor));
+    auto slow = s->add_moving({{22, 0.5f, 0}}, {}, {sphere});
+    CHECK(slow && s->set_velocity(slow, {1, -4, 0}));
+    CHECK(s->step(0.02f));
+    v = s->velocity(slow);
+    CHECK(v && v->linear.x > 0 && v->linear.x < 0.9f);
+
+    Body invalid{unit};
+    invalid.surface.static_friction = inf;
+    CHECK(!s->add(invalid));
+}
+
 void mesh_queries() {
     auto s = Scene::create();
     constexpr float h = 0.70710678f;
@@ -580,6 +617,7 @@ void controller_lifetime() {
 int main() {
 #ifndef __vita__
     mesh_validation();
+    material_contacts();
     mesh_queries();
     mesh_collision();
     convex_mesh();
