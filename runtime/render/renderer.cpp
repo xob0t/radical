@@ -1045,6 +1045,81 @@ void end_of_camera(Camera* cam) {
                   g_queue.end());
 }
 
+#ifndef __vita__
+// The sky is a direction field. Draw the inside of a unit cube with the camera's rotation and lens, independent
+// of its position and clip distances. Keep the modified matrices local to this draw, including for Camera.Render.
+void draw_skybox(gfx::Device* dev, const Camera* cam) {
+    Material* mat = active_render_settings().skybox();
+    if (!mat || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
+    const ShaderData& sd = *mat->shader->data;
+    const SubShader* sub = sd.active();
+    // Six-sided materials need a different pass per face. Leave the background clear for unsupported layouts.
+    if (!sub || sub->passes.size() != 1 || light_mode_of(sub->passes.front()) != LightMode::Unlit) return;
+
+    DrawEnv env = make_env(Matrix4::identity());
+    CamEnv sky = *env.cam;
+    sky.view.at(0, 3) = sky.view.at(1, 3) = sky.view.at(2, 3) = 0;
+    sky.has_inv_v = false;
+    if (cam->orthographic) {
+        const float fov = cam->field_of_view > 0 ? cam->field_of_view : 60.0f;
+        sky.proj_gl = Matrix4::perspective(fov, camera_aspect(cam), cam->near_clip, cam->far_clip);
+        sky.has_inv_proj_gl = false;
+    }
+    sky.proj_gpu = gpu_projection(sky.proj_gl, sky.into_texture);
+    // D3D reversed Z: z = 0 is the far plane, including when the unit cube crosses the camera's near plane.
+    for (int i = 0; i < 4; ++i) sky.proj_gpu.at(2, i) = 0;
+    sky.vp = sky.proj_gpu * sky.view;
+    env.cam = &sky;
+
+    PreparedPass pass;
+    if (!prepare_pass(sd, sub->passes.front(), {nullptr, &mat->props, &sd}, mat->keywords, env, pass)) return;
+    // The PC texture backend only has 2D views. A cubemap sampler cannot use its default 2D texture.
+    for (const ProgramVariant* stage : {pass.vs, pass.ps})
+        for (const TexBinding& t : stage->textures)
+            if (t.dim != 2) return;
+    pass.state.zwrite = false;
+
+    static constexpr Vector3 cube[] = {
+        {-1,-1, 1}, {-1, 1, 1}, { 1, 1, 1}, {-1,-1, 1}, { 1, 1, 1}, { 1,-1, 1},
+        { 1,-1,-1}, { 1, 1,-1}, {-1, 1,-1}, { 1,-1,-1}, {-1, 1,-1}, {-1,-1,-1},
+        {-1,-1,-1}, {-1, 1,-1}, {-1, 1, 1}, {-1,-1,-1}, {-1, 1, 1}, {-1,-1, 1},
+        { 1,-1, 1}, { 1, 1, 1}, { 1, 1,-1}, { 1,-1, 1}, { 1, 1,-1}, { 1,-1,-1},
+        {-1, 1, 1}, {-1, 1,-1}, { 1, 1,-1}, {-1, 1, 1}, { 1, 1,-1}, { 1, 1, 1},
+        {-1,-1,-1}, {-1,-1, 1}, { 1,-1, 1}, {-1,-1,-1}, { 1,-1, 1}, { 1,-1,-1},
+    };
+    static gfx::Device* owner = nullptr;
+    static std::unique_ptr<gfx::Buffer> vb;
+    if (!vb || owner != dev) {
+        vb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof cube, cube, gfx::BufferUsage::Static);
+        if (!vb) return;
+        owner = dev;
+    }
+    // Single-pass skybox shaders can read the direction from POSITION or TEXCOORD0.
+    static const gfx::VertexAttrib attribs[] = {
+        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+    };
+    gfx::DrawCall call;
+    call.attribs = attribs;
+    call.attrib_count = std::size(attribs);
+    call.streams[0] = {vb.get(), sizeof(Vector3), 0};
+    call.stream_count = 1;
+    call.topology = gfx::Topology::Triangles;
+    call.index_count = std::size(cube);
+    submit_pass(pass, call);
+}
+#endif
+
+void clear_camera(gfx::Device* dev, const Camera* cam) {
+    const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
+    const int cf = cam->clear_flags;
+    if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
+    else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
+#ifndef __vita__
+    if (cf == 1) draw_skybox(dev, cam);
+#endif
+}
+
 }  // namespace
 
 void render_camera_scene(Camera* cam) {
@@ -1072,10 +1147,7 @@ void render_camera_scene(Camera* cam) {
     g_gl.proj = camera_projection(cam);
     g_gl.world = Matrix4::identity();
     touch_gl();
-    const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
-    int cf = cam->clear_flags;
-    if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
-    else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
+    clear_camera(dev, cam);
     draw_items(cam, items);
     render_camera_scene_components(cam, -1);
     items.clear();
@@ -1330,10 +1402,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                                                  ? cam->game_object->name.c_str()
                                                  : "Camera");
                 gpu_scene_stage.emplace(dev, gfx::Device::GpuStage::SceneDraw);
-                const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
-                int cf = cam->clear_flags;
-                if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
-                else if (cf == 3) dev->clear(false, bg, true, 0.0f, true, 0);
+                clear_camera(dev, cam);
                 if (!items.empty()) {
                     static profile::Counter* const c_draw_items = profile::counter("render: draw_items");
                     profile::Scope sc(c_draw_items);
