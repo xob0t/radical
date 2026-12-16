@@ -42,6 +42,39 @@ void dynamics() {
     CHECK(s->step(dt) && s->pose(ball)->position.y > 0.57f);
 }
 
+void compound() {
+    auto s = Scene::create();
+    Dynamics d;
+    d.use_gravity = false;
+    d.mass = 2;
+    const auto id = s->add_moving({}, d, {{unit, {{-2, 0, 0}}, 1, ~0u, 41}, {unit, {{2, 0, 0}}, 0, ~0u, 42}});
+    CHECK(id);
+    auto left = s->raycast({-2, 2, 0}, down, 5, 2);
+    auto right = s->sweep(Sphere{0.1f}, {{2, 2, 0}}, down, 5, 1);
+    CHECK(left && left->body == id && left->collider == 41);
+    CHECK(right && right->body == id && right->collider == 42);
+    CHECK(!s->raycast({-2, 2, 0}, down, 5, 1));
+    CHECK(s->set_angular_velocity(id, {0, 0, 2}) && s->step(dt));
+    CHECK(near(s->pose(id)->position.y, 0) && s->pose(id)->rotation.z > 0);
+    CHECK(s->velocity(id)->angular.z > 1.9f);
+    CHECK(s->set_pose(id, {{1, 1, 1}}));
+    CHECK(!s->set_gravity({inf, 0, 0}) && s->set_gravity({0, -5, 0}));
+    d.use_gravity = true;
+    auto free = s->add_moving({}, d, {});
+    CHECK(free && s->step(dt) && near(s->velocity(free)->linear.y, -5 * dt));
+    CHECK(s->remove(free) && !s->velocity(free));
+}
+
+void continuous_collision() {
+    auto s = Scene::create();
+    CHECK(s->add({Box{{0.05f, 5, 5}}, {{2, 0, 0}}}));
+    Dynamics d;
+    d.collision_mode = 1;
+    auto id = s->add_moving({}, d, {{unit}});
+    CHECK(id && s->set_velocity(id, {300, 0, 0}) && s->step(dt));
+    CHECK(s->pose(id)->position.x < 1.6f);  // a discrete step would end beyond the wall
+}
+
 void queries() {
     auto s = Scene::create();
     CHECK(s);
@@ -278,6 +311,8 @@ void controller_lifetime() {
 
 int main() {
     dynamics();
+    compound();
+    continuous_collision();
     queries();
     lifetime_and_validation();
     many_bodies();
