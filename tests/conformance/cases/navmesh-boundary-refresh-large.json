@@ -1,0 +1,6 @@
+{
+  "probe": "navmesh-boundary-refresh",
+  "case": "large",
+  "fps": 60,
+  "opt_in": true
+}

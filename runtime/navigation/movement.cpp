@@ -95,6 +95,7 @@ void Agent::bind() {
     // authored Transform remains visible until the first advancing AIUpdate.
     last_transform = game_object->transform()->position();
     projection_pending = true;
+    boundary = {};
 }
 
 void Agent::place_added() {
@@ -350,12 +351,16 @@ void Agent::step(float dt) {
         desired = scale(normalized(sub(target_corner, foot(position))), speed);
         // Unity's avoidance solver steers horizontally, including on a slope.
         if (settings.avoidance_type != 0) {
+            // On ramps the search uses the horizontal component of the 3D
+            // steering velocity. Keep the per-step query as that projection changes.
+            const bool level = desired.y == 0;
             desired.y = 0;
             // Static boundary avoidance releases on the last leg. A wall past
             // the destination must not slow a direct approach.
             if (corner + 1 < path.corners.size() && carried > 0 && !braking)
                 desired = avoid_walls(foot(position), next_velocity, desired, settings.avoidance_type,
-                                     int(settings.area_mask), settings.agent_type, &target_corner);
+                                     int(settings.area_mask), settings.agent_type, &target_corner,
+                                     level ? &boundary : nullptr, speed + settings.radius);
         }
 
         // AIUpdate translates with the previous tick's planned velocity. Accelerate the

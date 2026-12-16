@@ -68,6 +68,7 @@ private:
     uint32_t area_mask = 0;
     float offset = 0;
     Vector3 requested{}, manual_velocity{}, last_transform{}, next_velocity{};
+    Boundary boundary;
     Path path;
     size_t corner = 0;
 #else

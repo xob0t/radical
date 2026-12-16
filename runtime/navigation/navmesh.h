@@ -37,6 +37,20 @@ struct Triangulation {
 #ifdef RADICAL_NAVMESH
 Triangulation calculate_triangulation();
 
+struct Surface;
+// Edges relative to the query point, in the surface's horizontal plane.
+struct Boundary {
+    struct Edge { Vector3 origin, delta; float distance_sq; };
+    static constexpr int capacity = 8;
+    Edge edges[capacity]{};
+    int count = 0;
+    Vector3 center{};
+    float range = 0;
+    int area_mask = 0;
+    uint64_t revision = 0, polygon = 0;
+    const Surface* surface = nullptr;
+};
+
 // Replace the world-space set of stationary obstacles. An empty set restores the bake.
 struct CarveBox {
     Vector3 center;
@@ -50,7 +64,7 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
 bool calculate_path(Vector3 source, Vector3 target, int area_mask, Path& path, int agent_type = -1,
                     const float* costs = nullptr);
 Vector3 avoid_walls(Vector3 point, Vector3 current, Vector3 desired, int quality, int area_mask, int agent_type,
-                    const Vector3* target = nullptr);
+                    const Vector3* target = nullptr, Boundary* cache = nullptr, float range = 0);
 uint64_t revision();
 #endif
 
