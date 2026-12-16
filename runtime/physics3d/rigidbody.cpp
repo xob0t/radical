@@ -287,6 +287,14 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
             geometry_changed = !same_geometry(a, b);
             filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
         }
+        if (filter_changed && !geometry_changed && entry.id &&
+            scene.set_layers(entry.id, entry.pending, entry.detect_collisions)) {
+            for (size_t i = 0; i < entry.shapes.size(); ++i) {
+                entry.shapes[i].layer = entry.pending[i].layer;
+                entry.shapes[i].collision_mask = entry.pending[i].collision_mask;
+            }
+            filter_changed = false;
+        }
         const bool shapes_changed = geometry_changed || filter_changed;
         const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
         const bool rebuild = body_changed || shapes_changed;
@@ -296,8 +304,9 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
             // Unjointed bodies keep the rebuild path to preserve contact ordering.
             auto switched = entry.dynamics;
             switched.kinematic = d.kinematic;
+            switched.collision_mode = d.collision_mode;
             if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
-                scene.has_joint(entry.id) && scene.switch_kinematic(entry.id, d)) {
+                scene.has_joint(entry.id) && scene.set_motion(entry.id, d)) {
                 if (edited) scene.set_pose(entry.id, current);
                 entry.velocity = scene.velocity(entry.id).value_or(Velocity{});
             } else {
@@ -316,7 +325,7 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
         entry.pending.clear();
         entry.transform = visible;
         entry.fixed = current;
-        // A filter-only rebuild publishes new query and simulation masks without
+        // A filter-only edit publishes new query and simulation masks without
         // changing either endpoint of the displayed interpolation interval.
         if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
         if (simulate && rb->interpolation == 1) entry.previous = current;

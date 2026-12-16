@@ -605,6 +605,7 @@ bool load_scene(int index, LoadedScene& out) {
                     }
 #ifdef RADICAL_PHYSICS3D
                 } else if (auto* joint = fast_object_cast<physics3d::CharacterJoint>(obj)) {
+                    joint->capture_scene_order();
                     joint->capture_frame();
 #endif
                 } else if (obj->class_id == ClassID::Canvas) {

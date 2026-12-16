@@ -64,7 +64,7 @@ Object* load_joint(ser::ObjectHandle h) {
     auto* j = new CharacterJoint();
     j->managed_class = assets::engine_class(int32_t(ClassID::CharacterJoint));
     assets::adopt(h, j);
-    if (j->persistent_asset) j->prefab_path_id = h.path_id();
+    if (j->persistent_asset) j->source_order = h.path_id();
     j->settings = d.settings;
     j->auto_anchor = d.auto_anchor;
     if (!d.game_object.null()) assets::load(h.file, d.game_object);
@@ -79,7 +79,7 @@ Component* clone_joint(const Component* src) {
     auto* j = new CharacterJoint();
     j->restore_connection(from->connected_body(), from->world_connection);
     j->settings = from->settings;
-    j->prefab_path_id = from->prefab_path_id;
+    j->source_order = from->source_order;
     j->auto_anchor = from->auto_anchor;
     return j;
 }
@@ -126,6 +126,29 @@ void CharacterJoint::connect(Rigidbody* body) {
     capture_frame();
 }
 
+// Scene loading can start at any child and recurse through its parent before
+// finishing that child. Number a tree once, after all children are attached.
+void CharacterJoint::capture_scene_order() {
+    if (source_order || !game_object) return;
+    auto* root = game_object->transform();
+    if (!root) return;
+    while (root->parent) root = root->parent;
+    std::vector<Transform*> pending{root};
+    int64_t order = 0;
+    while (!pending.empty()) {
+        auto* node = pending.back();
+        pending.pop_back();
+        if (!node || !node->game_object) continue;
+        for (auto* component : node->game_object->components) {
+            if (auto* joint = fast_object_cast<CharacterJoint>(component)) {
+                joint->group_creation = root->creation;
+                joint->source_order = ++order;
+            }
+        }
+        pending.insert(pending.end(), node->children.rbegin(), node->children.rend());
+    }
+}
+
 void CharacterJoint::capture_frame() {
     auto* t = game_object ? game_object->transform() : nullptr;
     auto* owner = attached_rigidbody(t);
@@ -158,11 +181,11 @@ void CharacterJoint::reorient() {
 }
 
 void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals) {
-    // D6 insertion order affects the iterative solve. Keep each prefab copy together
-    // and recover its serialized joint order without changing component creation.
+    // D6 insertion order affects the iterative solve. Restore each group's order
+    // without changing component creation or script scheduling.
     auto order = [](const CharacterJoint* j) {
-        return std::tuple{j->clone_root_creation ? j->clone_root_creation : j->creation,
-                          j->prefab_path_id, j->creation};
+        return std::tuple{j->group_creation ? j->group_creation : j->creation,
+                          j->source_order, j->creation};
     };
     for (auto* j : joints.view([&](auto* a, auto* b) { return order(a) < order(b); })) {
         if (j->destroying || j->persistent_asset || !j->game_object) continue;

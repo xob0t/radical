@@ -633,19 +633,46 @@ bool Scene::has_joint(BodyId id) const {
     return it != impl_->actors.end() && it->second->getNbConstraints() != 0;
 }
 
-bool Scene::switch_kinematic(BodyId id, const Dynamics& d) {
-    auto* rb = impl_->moving(id, !d.kinematic);
+bool Scene::set_motion(BodyId id, const Dynamics& d) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return false;
+    auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return false;
     configure_motion(*rb, d);
-    if (d.collision_mode == 1 || d.collision_mode == 2) {
-        const auto count = rb->getNbShapes();
-        for (PxU32 i = 0; i < count; ++i) {
-            PxShape* shape = nullptr;
-            if (!rb->getShapes(&shape, 1, i)) continue;
-            auto filter = shape->getSimulationFilterData();
-            filter.word2 = collision_mode(d);
-            shape->setSimulationFilterData(filter);
-        }
+    const auto mode = collision_mode(d);
+    const auto count = rb->getNbShapes();
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!rb->getShapes(&shape, 1, i)) continue;
+        auto filter = shape->getSimulationFilterData();
+        if (filter.word2 == mode) continue;
+        filter.word2 = mode;
+        shape->setSimulationFilterData(filter);
+    }
+    return true;
+}
+
+bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return false;
+    auto* rb = it->second->is<PxRigidDynamic>();
+    if (!rb || shapes.size() != rb->getNbShapes()) return false;
+    // Validate the entire compound before publishing any new masks.
+    for (PxU32 i = 0; i < shapes.size(); ++i) {
+        PxShape* shape = nullptr;
+        if (shapes[i].layer >= 32 || !rb->getShapes(&shape, 1, i) || collider_id(*shape) != shapes[i].collider)
+            return false;
+    }
+    for (PxU32 i = 0; i < shapes.size(); ++i) {
+        const auto& part = shapes[i];
+        PxShape* shape = nullptr;
+        rb->getShapes(&shape, 1, i);
+        const uint32_t bit = 1u << part.layer;
+        auto filter = shape->getSimulationFilterData();
+        filter.word0 = enabled ? bit : 0;
+        filter.word1 = part.collision_mask;
+        shape->setSimulationFilterData(filter);
+        shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0));
     }
     return true;
 }

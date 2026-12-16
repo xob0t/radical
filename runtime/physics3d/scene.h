@@ -193,8 +193,10 @@ public:
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
     bool has_joint(BodyId id) const;
-    // Only the kinematic bit may differ from the current dynamics.
-    bool switch_kinematic(BodyId id, const Dynamics& dynamics);
+    // Change only kinematic and collision detection modes on an existing actor.
+    bool set_motion(BodyId id, const Dynamics& dynamics);
+    // Same shapes in attachment order, with new layers or collision masks.
+    bool set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled);
     // Keep the actor's mass properties and joints while hiding its shapes from simulation and queries.
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body

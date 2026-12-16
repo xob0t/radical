@@ -705,7 +705,7 @@ void collision_detection() {
 
 // Unity 2020.3.49f1. Recreating the hub changes the solve order of its four joints
 // relative to the outer links. Compare the very first step, before the errors settle.
-void joint_switch(bool prefab) {
+void joint_switch(bool prefab, bool change_filters = false) {
     auto change = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
     if (!change) return;
     constexpr int parent[] = {-1, 0, 1, 2, 2, 2, 3, 4, 5};
@@ -730,8 +730,8 @@ void joint_switch(bool prefab) {
         const int i = prefab ? hierarchy[k] : k + 1;
         auto* joint = component<CharacterJoint>(links[i]->game_object);
         if (prefab) {
-            joint->prefab_path_id = 100 + i;
-            joint->clone_root_creation = links[0]->game_object->creation;
+            joint->source_order = 100 + i;
+            joint->group_creation = links[0]->game_object->creation;
         }
         joint->settings.low.limit = joint->settings.high.limit = 0;
         joint->settings.swing1.limit = joint->settings.swing2.limit = 0;
@@ -745,7 +745,18 @@ void joint_switch(bool prefab) {
                                              rest[i].y + (3 * i % 7 - 3) / 128.f, (i % 3 - 1) / 64.f});
     }
     sync_transforms();
+    if (change_filters) links[2]->game_object->layer = 2;
     change(reinterpret_cast<Il2CppObject*>(&links[2]), false);
+    if (change_filters) {
+        auto set_mode = test_icall<void (*)(intptr_t, int32_t)>(
+            "UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System.IntPtr,UnityEngine.CollisionDetectionMode)");
+        auto get_mode = test_icall<int32_t (*)(intptr_t)>(
+            "UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System.IntPtr)");
+        if (!set_mode || !get_mode) return;
+        const auto native = reinterpret_cast<intptr_t>(links[2]);
+        set_mode(native, 2);
+        expect(get_mode(native) == 2 && links[2]->dynamics.collision_mode == 2, "native CCD accessors");
+    }
     for (int i = 0; i < 9; ++i) {
         links[i]->velocity.linear = {float(i % 2 * 2 - 1), float(i % 3 - 1), (7 * i % 5 - 2) * .5f};
         links[i]->velocity.angular = {float(i % 2 * 4 - 2), float(i % 3 - 1), (7 * i % 5 - 2) * 1.5f};
@@ -757,6 +768,19 @@ void joint_switch(bool prefab) {
     expect_near(links[2]->velocity.linear.x, -.766019, 1e-4, "released hub velocity");
     expect_near(links[5]->velocity.angular.z, -4.288027, 1e-4, "released branch spin");
     expect_near(links[8]->transform()->position().z, .00821706, 1e-5, "released fork tip");
+    if (change_filters) {
+        auto cast = [](uint32_t mask) { return query_scene()->raycast({0, 1, -1}, {0, 0, 1}, 2, {mask, 0}); };
+        expect(!cast(1) && cast(4), "layer changes reach queries on release");
+        links[2]->dynamics.collision_mode = 0;
+        sync_transforms();
+        const auto discrete = hub();
+        expect(discrete && released && discrete->body == released->body, "changing CCD alone retains the actor");
+        links[2]->game_object->layer = 0;
+        sync_transforms();
+        const auto original = cast(1);
+        expect(original && released && original->body == released->body && !cast(4),
+               "layer changes alone keep the actor and restore its original mask");
+    }
     change(reinterpret_cast<Il2CppObject*>(&links[2]), true);
     sync_transforms();
     const auto repinned = hub();
@@ -1079,13 +1103,13 @@ void creation() {
     if (!j) return;
     j->connect(rb);
     j->settings.swing1.limit = 45;
-    j->prefab_path_id = 123;
+    j->source_order = 123;
     auto* copy = fast_object_cast<Rigidbody>(player::instantiate(rb));
     auto* nested = copy ? fast_object_cast<CharacterJoint>(
         player::get_component_in_children(copy->game_object, base_joint, true)) : nullptr;
     expect(nested && nested != j && nested->connected_body() == copy && nested->settings.swing1.limit == 45,
            "Instantiate remaps the connected body inside the cloned hierarchy");
-    expect(nested && nested->prefab_path_id == 123 && nested->clone_root_creation == copy->game_object->creation,
+    expect(nested && nested->source_order == 123 && nested->group_creation == copy->game_object->creation,
            "Instantiate groups the original joint order under the new root");
 
     auto* driven = player::create_game_object("Requires a body");
@@ -1114,6 +1138,8 @@ int main() {
     joint_switch(false);
     physics3d::shutdown();
     joint_switch(true);
+    physics3d::shutdown();
+    joint_switch(true, true);
     kinematic_motion();
     collision_detection();
     forces();

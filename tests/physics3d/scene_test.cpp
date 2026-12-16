@@ -314,6 +314,21 @@ void trigger_pairs() {
     CHECK(actor && moving && s->step(dt));
     std::vector<TriggerPair> expected{{0, 3}, {2, 3}};
     CHECK(s->trigger_pairs() == expected);
+    // Refilter one member of a compound while queries are disabled. A bad
+    // second shape must leave the first layer unchanged.
+    std::vector<Attachment> edits{{unit, {}, 3, 0, 0}, {unit, {}, 4, ~0u, 99, true}};
+    CHECK(!s->set_layers(actor, edits, true));
+    CHECK(s->trigger_pairs() == expected && !s->raycast({0, 2, 0}, down, 5, {8, 0}));
+    edits[1].collider = 2;
+    s->set_detect_collisions(actor, false);
+    CHECK(s->set_layers(actor, edits, false));
+    CHECK(!s->raycast({0, 2, 0}, down, 5, {8, 16}) && s->trigger_pairs().empty());
+    s->set_detect_collisions(actor, true);
+    const auto solid = s->raycast({0, 2, 0}, down, 5, {8, 0});
+    const auto trigger = s->raycast({0, 2, 0}, down, 5, {0, 16});
+    CHECK(solid && solid->collider == 0 && trigger && trigger->collider == 2);
+    expected = {{2, 3}};
+    CHECK(s->trigger_pairs() == expected);
     CHECK(s->remove(actor));
     // More than one callback buffer of overlapping static solids. A trigger-only
     // dynamic body still moves freely through them.
@@ -435,10 +450,10 @@ void continuous_pairs() {
     // At 100 m/s the sphere clears the box in one 20 ms step. The sweep must
     // produce a contact now, even if the box is a discrete Rigidbody.
     auto check = [](int mode, int target_mode, Motion motion, float expected_x, float expected_vx,
-                    float target_x = 0, bool switch_modes = false) {
+                    float target_x = 0, bool switch_modes = false, int previous_mode = -1) {
         auto s = Scene::create({0, 0, 0});
         Dynamics sphere, box;
-        sphere.collision_mode = mode;
+        sphere.collision_mode = previous_mode < 0 ? mode : previous_mode;
         box.collision_mode = target_mode;
         box.kinematic = motion == Motion::Kinematic;
         Attachment ball{Sphere{0.1f}}, wall{Box{{0.05f, 1, 1}}};
@@ -453,7 +468,11 @@ void continuous_pairs() {
         if (switch_modes) {
             sphere.kinematic = false;
             box.kinematic = !box.kinematic;
-            CHECK(s->switch_kinematic(a, sphere) && s->switch_kinematic(b, box));
+            CHECK(s->set_motion(a, sphere) && s->set_motion(b, box));
+        }
+        if (previous_mode >= 0) {
+            sphere.collision_mode = mode;
+            CHECK(s->set_motion(a, sphere));
         }
         CHECK(a && b && s->set_velocity(a, {100, 0, 0}));
         if (target_x != 0) CHECK(s->move_kinematic(b, {{target_x, 0, 0}}));
@@ -478,6 +497,9 @@ void continuous_pairs() {
     check(continuous, discrete, Motion::Kinematic, 1, 100);
     check(continuous, continuous, Motion::Dynamic, 1, 100);
     check(discrete, speculative, Motion::Kinematic, 1, 100);
+    // The shape pair filter follows both directions of a CCD-only edit.
+    check(dynamic, discrete, Motion::Dynamic, -0.15f, 50, 0, false, discrete);
+    check(discrete, discrete, Motion::Dynamic, 1, 100, 0, false, dynamic);
     // Release restores sweep CCD on the sphere. The target filter must follow its own change.
     check(dynamic, discrete, Motion::Dynamic, -0.15f, 50, 0, true);
     check(continuous, continuous, Motion::Kinematic, -0.15f, 0, 0, true);
