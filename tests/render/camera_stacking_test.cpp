@@ -20,6 +20,7 @@
 #include "gfx/device.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/lighting.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"
@@ -841,6 +842,54 @@ int main() {
         expect(events == expected,
                "CameraHooks::pre_cull runs before pre_render/render_object/post_render and disabling in pre_cull skips render");
         expect(render::current_camera() == nullptr, "render::current_camera() is cleared after render_frame");
+    }
+
+    // 13. An empty camera with a skybox. Reuse the test's unlit MVP shader with a solid green texture.
+    if (has_blit_copy) {
+        auto* cam = make_camera(0, 1, false);
+        cam->culling_mask = 0;
+        cam->background = {0, 0, 1, 1};
+        cam->near_clip = 10;
+        cam->far_clip = 20;
+        cam->orthographic = false;
+        cam->field_of_view = 110;
+        auto* target = render::get_temporary(64, 32, render::fmt::R8G8B8A8_UNorm, render::fmt::D24_UNorm_S8_UInt,
+                                             1, 1, 0, 2, 1);
+        cam->target_texture = target;
+        render::RenderSettings settings;
+        render::Texture2D green;
+        green.reinitialize(1, 1, false, 0xff00ff00);
+        render::Material mat;
+        mat.shader = blit_copy;
+        mat.props.set_texture(render::property_id("_MainTex"), &green);
+        settings.skybox_id = mat.instance_id;
+        auto is_color = [&](int channel) {
+            uint8_t px[4];
+            for (int x : {0, 32, 63})
+                for (int y : {0, 16, 31})
+                    if (!read_rt_pixel(target, x, y, px) || px[channel] != 255 || px[(channel + 1) % 3] ||
+                        px[(channel + 2) % 3]) return false;
+            return true;
+        };
+        render::render_frame({cam}, {}, "camera_stacking_test");
+        expect(is_color(1), "empty frame camera draws sky across wide view despite distant near plane");
+        cam->clear_flags = 2;
+        render::render_camera_scene(cam);
+        expect(is_color(2), "SolidColor ignores the scene skybox");
+        for (int flag : {3, 4}) {
+            cam->clear_flags = flag;
+            render::render_camera_scene(cam);
+            expect(is_color(2), "Depth and Nothing retain the preceding colour with a skybox assigned");
+        }
+        cam->clear_flags = 1;
+        cam->orthographic = true;
+        render::render_camera_scene(cam);
+        expect(is_color(1), "orthographic Camera.Render draws sky with no visible layers");
+        mat.shader = nullptr;
+        render::render_camera_scene(cam);
+        expect(is_color(2), "unusable skybox material leaves the background colour");
+        cam->target_texture = nullptr;
+        render::release_temporary(target);
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

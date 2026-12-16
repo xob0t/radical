@@ -4,6 +4,7 @@
 
 #include "assets/assets.h"
 #include "bindings/box_collider.h"
+#include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "player/player.h"
 #include "scripting/managed.h"
@@ -27,7 +28,7 @@ struct Type {
     Bytes nodes, strings;
 
     Type(int id, const char* name) : id(id) { node(0, name, "Base", -1); }
-    void node(int level, const char* type, const char* name, int size) {
+    void node(int level, const char* type, const char* name, int size, uint32_t flags = 0) {
         put(nodes, 1u | (uint32_t(level) << 16));
         for (auto s : {type, name}) {
             put(nodes, uint32_t(strings.size()));
@@ -35,7 +36,7 @@ struct Type {
         }
         put(nodes, size);
         put(nodes, uint32_t(nodes.size() / 24));
-        put(nodes, 0);
+        put(nodes, flags);
     }
     void vec(const char* name) {
         node(1, "Vector3f", name, 12);
@@ -144,8 +145,37 @@ void make_scene(const std::filesystem::path& dir) {
     Bytes controller = ref(4) + char(1);
     for (float value : {2.4f, 0.35f, 60.f, 0.2f, 0.05f, 0.001f}) put(controller, value);
     put(controller, Vector3{0, 1.2f, 0});
-    write_file(dir / "level0", {go, transform, box, cc},
-               {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller}});
+    Type rb(54, "Rigidbody");
+    rb.reference(1, "m_GameObject");
+    for (auto field : {"m_Mass", "m_Drag", "m_AngularDrag"}) rb.node(1, "float", field, 4);
+    for (auto field : {"m_UseGravity", "m_IsKinematic"}) rb.node(1, "bool", field, 1);
+    rb.node(1, "UInt8", "m_Interpolate", 1);
+    rb.node(1, "int", "m_Constraints", 4);
+    rb.node(1, "int", "m_CollisionDetection", 4);
+    Bytes body = ref(7), body_t = ref(7);
+    put(body_t, Vector3{0, 8, 0});
+    for (float v : {5.f, 0.2f, 0.3f}) put(body, v);
+    body += Bytes{0, 1, 2};
+    put(body, 112);
+    put(body, 3);
+    Type capsule(136, "CapsuleCollider");
+    capsule.reference(1, "m_GameObject");
+    capsule.reference(1, "m_Material");
+    capsule.node(1, "bool", "m_IsTrigger", 1);
+    capsule.node(1, "bool", "m_Enabled", 1, 0x4000);  // align the following float to four bytes
+    capsule.node(1, "float", "m_Radius", 4);
+    capsule.node(1, "float", "m_Height", 4);
+    capsule.node(1, "int", "m_Direction", 4);
+    capsule.vec("m_Center");
+    Bytes cap = ref(10) + ref(0) + Bytes{1, 0, 0, 0}, cap_t = ref(10);
+    put(cap_t, Vector3{10, 0, 0});
+    put(cap, 0.25f);
+    put(cap, 3.f);
+    put(cap, 2);
+    put(cap, Vector3{1, 2, 3});
+    write_file(dir / "level0", {go, transform, box, cc, rb, capsule},
+               {{0, object(2, 7)}, {1, floor_t}, {2, floor}, {0, object(5, 31)}, {1, player_t}, {3, controller},
+                {0, object(8, 0)}, {1, body_t}, {4, body}, {0, object(11, 3)}, {1, cap_t}, {5, cap}});
 }
 
 void exercise(CharacterController* c, BoxCollider* box) {
@@ -258,8 +288,70 @@ void exercise(CharacterController* c, BoxCollider* box) {
     enabled(self, true);
     retire_object(box);
     expect(drop() == 0, "retired geometry removed on next move");
+    auto* obstacle = new CapsuleCollider();
+    player::create_game_object("Capsule")->add_component(obstacle);
+    obstacle->shape = {{0, -0.5f, 0}, 0.5f, 6, 2};
+    expect(drop() == 4 && grounded(self), "controller lands on a static Z capsule");
+    expect_near(t->position().y, 0.05, 0.003, "capsule surface preserves controller skin clearance");
+    retire_object(obstacle);
     retire_object(c);
     fixed_update(0.02f);
+}
+
+void capsule_properties(CapsuleCollider* c) {
+    using Get = float (*)(Il2CppObject*);
+    using Set = void (*)(Il2CppObject*, float);
+    using GetBool = bool (*)(Il2CppObject*);
+    using SetBool = void (*)(Il2CppObject*, bool);
+    using GetVec = void (*)(Il2CppObject*, Vector3*);
+    using SetVec = void (*)(Il2CppObject*, const Vector3*);
+    auto height = test_icall<Get>("UnityEngine.CapsuleCollider::get_height()");
+    auto radius = test_icall<Get>("UnityEngine.CapsuleCollider::get_radius()");
+    auto direction = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.CapsuleCollider::get_direction()");
+    auto center = test_icall<GetVec>("UnityEngine.CapsuleCollider::get_center_Injected(UnityEngine.Vector3&)");
+    auto set_height = test_icall<Set>("UnityEngine.CapsuleCollider::set_height(System.Single)");
+    auto set_radius = test_icall<Set>("UnityEngine.CapsuleCollider::set_radius(System.Single)");
+    auto set_direction = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.CapsuleCollider::set_direction(System.Int32)");
+    auto set_center = test_icall<SetVec>("UnityEngine.CapsuleCollider::set_center_Injected(UnityEngine.Vector3&)");
+    auto enabled = test_icall<GetBool>("UnityEngine.Collider::get_enabled()");
+    auto set_enabled = test_icall<SetBool>("UnityEngine.Collider::set_enabled(System.Boolean)");
+    auto trigger = test_icall<GetBool>("UnityEngine.Collider::get_isTrigger()");
+    auto set_trigger = test_icall<SetBool>("UnityEngine.Collider::set_isTrigger(System.Boolean)");
+    auto bounds = test_icall<GetVec>("UnityEngine.Collider::get_bounds_Injected(UnityEngine.Bounds&)");
+    auto closest = test_icall<void (*)(Il2CppObject*, const Vector3*, Vector3*)>(
+        "UnityEngine.Collider::ClosestPoint_Injected(UnityEngine.Vector3&,UnityEngine.Vector3&)");
+    if (g_failures) return;
+    auto* self = reinterpret_cast<Il2CppObject*>(&c);
+    Vector3 v{}, b[2]{};
+    center(self, &v);
+    expect(!enabled(self) && trigger(self) && height(self) == 3 && radius(self) == 0.25f && direction(self) == 2 &&
+           v.x == 1 && v.y == 2 && v.z == 3, "serialized capsule properties through managed receivers");
+    bounds(self, b);
+    expect(b[0].x == 0 && b[1].z == 0, "disabled capsule bounds are empty");
+    set_enabled(self, true);
+    set_trigger(self, false);
+    set_radius(self, 0.5f);
+    set_height(self, 4);
+    set_direction(self, 0);
+    v = {1, 0, 0};
+    set_center(self, &v);
+    center(self, &v);
+    expect(enabled(self) && !trigger(self) && height(self) == 4 && radius(self) == 0.5f && direction(self) == 0 &&
+           v.x == 1 && v.y == 0 && v.z == 0, "capsule setters update the authored properties");
+    auto* t = c->game_object->transform();
+    t->local_scale = {-2, 3, 1};
+    t->set_rotation({0, 0, 0.70710678f, 0.70710678f});
+    bounds(self, b);
+    expect_near(b[0].x, 10, 0.0001, "world centre x");
+    expect_near(b[0].y, -2, 0.0001, "signed scale rotates the centre offset");
+    expect_near(b[1].x, 1.5, 0.0001, "radius uses larger transverse scale");
+    expect_near(b[1].y, 4, 0.0001, "world height follows rotated X");
+    Vector3 p{10, 8, 0};
+    closest(self, &p, &v);
+    expect_near(v.y, 2, 0.0001, "closest point on the end cap");
+    p = {10, -1, 0};
+    closest(self, &p, &v);
+    expect(v.y == -1, "closest point inside a capsule is unchanged");
 }
 
 void creation() {
@@ -281,6 +373,21 @@ void creation() {
     auto* clone = fast_object_cast<CharacterController>(player::instantiate(c));
     expect(clone && clone != c && clone->shape.radius == 0.27f && clone->collision_flags == 0,
            "Instantiate copies dimensions and starts without contacts");
+
+    static int capsule_type;
+    type = reinterpret_cast<Il2CppClass*>(&capsule_type);
+    il2cpp::il2cpp_class_get_name = [](Il2CppClass*) { return "CapsuleCollider"; };
+    auto* cap = fast_object_cast<CapsuleCollider>(player::add_component(go, type));
+    expect(cap && cap->shape.direction == 1 && cap->shape.height == 2 && cap->shape.radius == 0.5f,
+           "AddComponent creates a Y capsule");
+    if (!cap) return;
+    cap->shape = {{1, 2, 3}, 0.3f, 4, 2};
+    cap->enabled = false;
+    cap->is_trigger = true;
+    auto* copy = fast_object_cast<CapsuleCollider>(player::instantiate(cap));
+    expect(copy && copy != cap && !copy->enabled && copy->is_trigger && copy->shape.direction == 2 &&
+           copy->shape.radius == 0.3f && copy->shape.height == 4 && copy->shape.center.z == 3,
+           "Instantiate copies authored capsule properties");
 }
 
 }  // namespace
@@ -296,6 +403,14 @@ int main() {
     expect(box && c && box->game_object && c->game_object && box->game_object->transform() && c->game_object->transform(),
            "serialized colliders and transforms attach to their GameObjects");
     if (!g_failures) exercise(c, box);
+    auto* rb = fast_object_cast<Rigidbody>(assets::load(assets::db().find(level, 9)));
+    expect(rb && rb->transform() && rb->transform()->position().y == 8 && rb->dynamics.mass == 5 &&
+           rb->dynamics.drag == 0.2f && rb->dynamics.angular_drag == 0.3f && !rb->dynamics.use_gravity &&
+           rb->dynamics.kinematic && rb->interpolation == 2 && rb->dynamics.constraints == 112 &&
+           rb->dynamics.collision_mode == 3, "serialized Rigidbody and attached Transform");
+    auto* cap = fast_object_cast<CapsuleCollider>(assets::load(assets::db().find(level, 12)));
+    expect(cap && cap->game_object && cap->game_object->transform(), "serialized capsule attaches to its GameObject");
+    if (!g_failures) capsule_properties(cap);
     creation();
     physics3d::shutdown();
     return summary("physics3d_player");

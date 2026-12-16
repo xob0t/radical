@@ -780,6 +780,12 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponentInChildren(System.Type,System
         player::get_component_in_children(game_object_of(managed::cached_ptr(self)), class_of(type), inactive));
 }
 
+RADICAL_ICALL("UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)", Il2CppObject*,
+              game_object_component_in_parent_direct, (Il2CppObject* self, Il2CppReflectionType* type, bool inactive)) {
+    return managed::wrapper_of(
+        player::get_component_in_parent(game_object_of(managed::cached_ptr(self)), class_of(type), inactive));
+}
+
 RADICAL_ICALL("UnityEngine.Component::GetComponentFastPath(System.Type,System.IntPtr)", void,
               component_get_fast_direct, (Il2CppObject* self, Il2CppReflectionType* type, intptr_t end)) {
     get_component_fast_path(managed::cached_ptr(self), type, end);
@@ -805,6 +811,41 @@ RADICAL_ICALL("UnityEngine.GameObject::GetComponentsInternal(System.Type,System.
               (Il2CppObject* self, Il2CppReflectionType* type, bool typed, bool recursive, bool inactive,
                bool reverse, Il2CppObject* result)) {
     return game_object_get_components_internal(managed::cached_ptr(self), type, typed, recursive, inactive, reverse, result);
+}
+
+// game_object_of accepts both receiver types. Only the receiver has to be unwrapped.
+RADICAL_ICALL("UnityEngine.GameObject::SendMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_send_message_direct, (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    player::send_message(game_object_of(managed::cached_ptr(self)), managed::to_utf8(name), value, options);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::SendMessageUpwards(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_send_message_upwards_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    message_walk(game_object_of(managed::cached_ptr(self)), managed::to_utf8(name), value, options, true);
+}
+
+RADICAL_ICALL("UnityEngine.GameObject::BroadcastMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, game_object_broadcast_message_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    message_walk(game_object_of(managed::cached_ptr(self)), managed::to_utf8(name), value, options, false);
+}
+
+RADICAL_ICALL("UnityEngine.Component::SendMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_send_message_direct, (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    game_object_send_message_direct(self, name, value, options);
+}
+
+RADICAL_ICALL("UnityEngine.Component::SendMessageUpwards(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_send_message_upwards_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    game_object_send_message_upwards_direct(self, name, value, options);
+}
+
+RADICAL_ICALL("UnityEngine.Component::BroadcastMessage(System.String,System.Object,UnityEngine.SendMessageOptions)",
+              void, component_broadcast_message_direct,
+              (Il2CppObject* self, Il2CppString* name, Il2CppObject* value, int32_t options)) {
+    game_object_broadcast_message_direct(self, name, value, options);
 }
 
 RADICAL_ICALL("UnityEngine.Behaviour::get_enabled()", bool, behaviour_enabled_direct, (Il2CppObject* self)) {
@@ -1327,8 +1368,7 @@ RADICAL_ICALL("UnityEngine.Transform::SetPositionAndRotation_Injected(System.Int
 
 // Rotate(axis, degrees, space) supplies a world axis and radians. RotateAround(point, axis, degrees)
 // has already moved the position in managed code before calling this same rotation step.
-RADICAL_ICALL("UnityEngine.Transform::RotateAroundInternal_Injected(System.IntPtr,UnityEngine.Vector3&,System.Single)",
-              void, transform_rotate_around_internal, (intptr_t self, const Vector3* axis, float radians)) {
+static void transform_rotate_around_internal(intptr_t self, const Vector3* axis, float radians) {
     Transform* t = object_cast<Transform>(self);
     if (!t || !axis) return;
     t->set_rotation(unity_math::qnormalize(unity_math::axis_angle(*axis, radians) * t->rotation()));

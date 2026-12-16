@@ -123,7 +123,9 @@ FakeClass g_box_collider2d{"UnityEngine", "BoxCollider2D", &g_collider2d};
 FakeClass g_circle_collider2d{"UnityEngine", "CircleCollider2D", &g_collider2d};
 FakeClass g_rigidbody2d{"UnityEngine", "Rigidbody2D", &g_comp};
 FakeClass g_canvas_group{"UnityEngine", "CanvasGroup", &g_behaviour};
-FakeClass g_unmodelled_renderer{"UnityEngine", "SkinnedMeshRenderer", &g_renderer};
+FakeClass g_unmodelled_renderer{"UnityEngine", "BillboardRenderer", &g_renderer};
+FakeClass g_skinned{"UnityEngine", "SkinnedMeshRenderer", &g_renderer};
+FakeClass g_mesh{"UnityEngine", "Mesh", &g_u_obj};
 
 // Interfaces & MonoBehaviour subclasses.
 FakeClass g_iface_layout{"UnityEngine.UI", "ILayoutElement", nullptr, true};
@@ -140,7 +142,7 @@ std::vector<FakeClass*> g_all_classes = {
     &g_sys_obj,          &g_u_obj,           &g_go,              &g_comp,         &g_transform,
     &g_rect_transform,   &g_behaviour,       &g_mono_behaviour,  &g_camera,       &g_renderer,
     &g_sprite_renderer,  &g_collider2d,      &g_box_collider2d,  &g_circle_collider2d,
-    &g_rigidbody2d,      &g_canvas_group,    &g_unmodelled_renderer,
+    &g_rigidbody2d,      &g_canvas_group,    &g_unmodelled_renderer, &g_skinned, &g_mesh,
     &g_iface_layout,     &g_iface_raycast,   &g_script_base,     &g_script_derived,
     &g_script_other,     &g_obj_array,       &g_list_class,      &g_material,
 };
@@ -306,6 +308,52 @@ F registered_call(const char* name) {
     auto* fn = icalls::registered_for_test(name);
     if (!fn) expect(false, name);
     return reinterpret_cast<F>(fn);
+}
+
+void test_direct_skinned_renderer() {
+    using Get = Il2CppObject* (*)(Il2CppObject*);
+    using Set = void (*)(Il2CppObject*, Il2CppObject*);
+    auto mesh = registered_call<Get>("UnityEngine.SkinnedMeshRenderer::get_sharedMesh()");
+    auto set_mesh = registered_call<Set>("UnityEngine.SkinnedMeshRenderer::set_sharedMesh(UnityEngine.Mesh)");
+    auto root = registered_call<Get>("UnityEngine.SkinnedMeshRenderer::get_rootBone()");
+    auto set_root = registered_call<Set>("UnityEngine.SkinnedMeshRenderer::set_rootBone(UnityEngine.Transform)");
+    auto bones = registered_call<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.SkinnedMeshRenderer::get_bones()");
+    auto set_bones = registered_call<void (*)(Il2CppObject*, Il2CppArray*)>(
+        "UnityEngine.SkinnedMeshRenderer::set_bones(UnityEngine.Transform[])");
+    auto materials = registered_call<Il2CppArray* (*)(Il2CppObject*)>("UnityEngine.Renderer::GetSharedMaterialArray()");
+    if (g_failures) return;
+
+    render::SkinnedMeshRenderer skin;
+    skin.managed_class = as_il2cpp(&g_skinned);
+    auto* self = managed::wrapper_of(&skin);
+    render::Material mat;
+    mat.managed_class = as_il2cpp(&g_material);
+    skin.push_shared_material(&mat);
+    auto array = [](Il2CppArray* a) { return reinterpret_cast<FakeArray*>(a); };
+    expect(array(materials(self))->items == std::vector<Il2CppObject*>{managed::wrapper_of(&mat)},
+           "Renderer.sharedMaterials includes the skinned renderer's first slot");
+    expect(array(bones(self))->items.empty(), "new skinned renderer has an empty bone array");
+    {
+        render::Mesh source;
+        source.managed_class = as_il2cpp(&g_mesh);
+        Transform joint;
+        joint.managed_class = as_il2cpp(&g_transform);
+        auto* t = managed::wrapper_of(&joint);
+        set_mesh(self, managed::wrapper_of(&source));
+        set_root(self, t);
+        expect(mesh(self) == managed::wrapper_of(&source) && root(self) == t, "direct mesh and root wrapper identity");
+        auto* input = il2cpp::il2cpp_array_new(managed::classes.transform, 3);
+        array(input)->items = {t, nullptr, t};
+        set_bones(self, input);
+        array(input)->items[0] = nullptr;
+        auto* snapshot = array(bones(self));
+        expect(snapshot->element == &g_transform && snapshot->items == std::vector<Il2CppObject*>{t, nullptr, t},
+               "bones copies ordered Transform references, including null and duplicate entries");
+        snapshot->items[2] = nullptr;
+        expect(array(bones(self))->items[2] == t, "each bones read produces an independent snapshot");
+    }
+    expect(!mesh(self) && !root(self) && array(bones(self))->items == std::vector<Il2CppObject*>(3),
+           "destroyed mesh and bone references become null without changing slot indices");
 }
 
 void test_direct_transform(Transform* t) {
@@ -505,7 +553,7 @@ int main() {
     expect(run_query(g_transform) == std::vector<Component*>{rt}, "GetComponentsForList: Transform matches RectTransform");
     // Base classes: Renderer (native + Placeholder), Collider2D (Box + Circle), Behaviour
     expect(run_query(g_renderer) == std::vector<Component*>({sr, ph}),
-           "GetComponentsForList: Renderer matches SpriteRenderer + Placeholder SkinnedMeshRenderer");
+           "GetComponentsForList: Renderer matches SpriteRenderer + Placeholder BillboardRenderer");
     expect(run_query(g_collider2d) == std::vector<Component*>({box, circle}),
            "GetComponentsForList: Collider2D matches BoxCollider2D + CircleCollider2D");
     expect(run_query(g_behaviour) == std::vector<Component*>({cam, box, circle, cg, mb_base, mb_derived, mb_other}),
@@ -658,7 +706,7 @@ int main() {
     const std::string long_seg2(70, 'y');  // total path 141 > SpanUtf8's 128-byte stack buffer
     Transform* long1 = make_node(long_seg1, root);
     Transform* long2 = make_node(long_seg2, long1);
-    // Non-ASCII UTF-8 node name: "café_日本語"
+    // Non-ASCII UTF-8 node name: "cafГ©_ж—Ґжњ¬иЄћ"
     const std::string utf8_name = "caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
     Transform* utf8_node = make_node(utf8_name, root);
 
@@ -706,6 +754,7 @@ int main() {
 
     test_direct_transform(make_node("Child", make_node("Parent", nullptr)));
     test_direct_renderer(sr);
+    test_direct_skinned_renderer();
     for (void* p : g_alloc_fixed) std::free(p);
     std::printf("core_hotpath: %s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

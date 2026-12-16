@@ -24,12 +24,18 @@ namespace RadicalConformance
         {
             Transform t = transform;
             Quaternion roll = Quaternion.AngleAxis(90, Vector3.forward);
-            t.SetPositionAndRotation(Vector3.forward, roll);
-            t.RotateAround(Vector3.zero, 2 * Vector3.up, 90);
-            Conf.Line("orbit " + Facing(t) + " " + Conf.B(t.position == Vector3.right));
-            t.rotation = roll;
-            t.Rotate(Vector3.up, 90, Space.Self);
-            Conf.Line("self " + Facing(t));
+            if (Conf.Case == "orbit")
+            {
+                t.SetPositionAndRotation(Vector3.forward, roll);
+                t.RotateAround(Vector3.zero, 2 * Vector3.up, 90);
+                Conf.Line("orbit " + Facing(t) + " " + Conf.B(t.position == Vector3.right));
+                t.rotation = roll;
+                t.Rotate(Vector3.up, 90, Space.Self);
+                Conf.Line("self " + Facing(t));
+                Finish();
+                return;
+            }
+            t.position = Vector3.right;
 
             // The old two-argument overloads take radians and rotate in place.
 #pragma warning disable 0618

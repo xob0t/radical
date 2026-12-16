@@ -1,0 +1,4 @@
+BEGIN animator-bindings default
+parameters layers=1 base=0 speed=f:40200000 mode=-3 ready=1
+behaviours value=17 count=1 same=1 base=1 other=17
+END

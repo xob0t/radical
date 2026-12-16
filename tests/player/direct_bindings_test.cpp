@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "animation/data.h"
+#include "animation/objects.h"
 #include "gfx/caps.h"
 #include "player/player.h"
 #include "render/camera.h"
@@ -29,6 +31,7 @@ int object_type, async_type, request_type, camera_type, ptr_field;
 Il2CppClass* klass(int& token) { return reinterpret_cast<Il2CppClass*>(&token); }
 
 void install_runtime() {
+    set_object_destroy_hook(managed::release_wrapper);
     il2cpp::il2cpp_string_new = [](const char* s) {
         static std::u16string result;
         result = managed::utf8_to_utf16(s);
@@ -210,6 +213,31 @@ void child_lookup() {
     expect(main_camera() == right, "skip disabled camera");
 }
 
+void parent_lookup() {
+    auto find = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*, bool)>(
+        "UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)");
+    if (g_failures) return;
+
+    auto* root = player::create_game_object("Root");
+    auto* middle = player::create_game_object("Middle");
+    auto* leaf = player::create_game_object("Leaf");
+    player::set_parent(middle->transform(), root->transform(), false);
+    player::set_parent(leaf->transform(), middle->transform(), false);
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
+    auto* self = wrap(leaf);
+    expect(!find(self, type, true), "missing parent component returns null");
+    auto* outer = new Camera();
+    auto* inner = new Camera();
+    root->add_component(outer);
+    middle->add_component(inner);
+    auto* far_camera = wrap(outer, camera_type);
+    auto* near_camera = wrap(inner, camera_type);
+    middle->set_active_self(false);
+    expect(far_camera && find(self, type, false) == far_camera, "skip an inactive parent and continue searching");
+    expect(near_camera && find(self, type, true) == near_camera, "include the nearest inactive parent");
+    expect(find(wrap(middle), type, false) == near_camera, "parent lookup always includes the receiver");
+}
+
 void camera() {
     using Assign = void (*)(Il2CppObject*, Il2CppObject*);
     auto assign = test_icall<Assign>("UnityEngine.Canvas::set_worldCamera(UnityEngine.Camera)");
@@ -293,6 +321,83 @@ void camera_projection() {
     expect_near(pixel.x, 250, 1e-4, "projection follows reset aspect");
 }
 
+void animator() {
+    auto hash = test_icall<int32_t (*)(Il2CppString*)>("UnityEngine.Animator::StringToHash(System.String)");
+    auto count = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Animator::get_layerCount()");
+    auto layer = test_icall<int32_t (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Animator::GetLayerIndex(System.String)");
+    auto set_weight = test_icall<void (*)(Il2CppObject*, int32_t, float)>(
+        "UnityEngine.Animator::SetLayerWeight(System.Int32,System.Single)");
+    auto weight = test_icall<float (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetLayerWeight(System.Int32)");
+    auto name = test_icall<Il2CppString* (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetLayerName(System.Int32)");
+    auto controller = test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Animator::get_runtimeAnimatorController()");
+    auto assign = test_icall<void (*)(Il2CppObject*, Il2CppObject*)>(
+        "UnityEngine.Animator::set_runtimeAnimatorController(UnityEngine.RuntimeAnimatorController)");
+    auto set_float = test_icall<void (*)(Il2CppObject*, Il2CppString*, float)>(
+        "UnityEngine.Animator::SetFloatString(System.String,System.Single)");
+    auto set_int = test_icall<void (*)(Il2CppObject*, Il2CppString*, int32_t)>(
+        "UnityEngine.Animator::SetIntegerString(System.String,System.Int32)");
+    auto set_bool = test_icall<void (*)(Il2CppObject*, Il2CppString*, bool)>(
+        "UnityEngine.Animator::SetBoolString(System.String,System.Boolean)");
+    auto trigger = test_icall<void (*)(Il2CppObject*, Il2CppString*)>("UnityEngine.Animator::SetTriggerString(System.String)");
+    auto reset = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::ResetTriggerID(System.Int32)");
+    auto number = test_icall<float (*)(intptr_t, int32_t)>("UnityEngine.Animator::GetFloatID_Injected(System.IntPtr,System.Int32)");
+    auto integer = test_icall<int32_t (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetIntegerID(System.Int32)");
+    auto flag = test_icall<bool (*)(Il2CppObject*, int32_t)>("UnityEngine.Animator::GetBoolID(System.Int32)");
+    auto behaviour = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.Animator::GetBehaviour(System.Type)");
+    auto handle = test_icall<intptr_t (*)(intptr_t, Il2CppReflectionType*)>(
+        "UnityEngine.Animator::GetBehaviour_Injected(System.IntPtr,System.Type)");
+    if (g_failures) return;
+
+    auto* a = new Animator();
+    player::create_game_object("Actor")->add_component(a);
+    auto* self = wrap(a);
+    auto* c = new RuntimeAnimatorController();
+    auto d = std::make_shared<anim::ControllerData>();
+    d->layers.resize(2);
+    d->layers[1].name_hash = anim::crc32("Overlay");
+    d->names[d->layers[1].name_hash] = "Overlay";
+    const auto speed = anim::crc32(u8"Vélocité"), mode = anim::crc32("Mode");
+    const auto ready = anim::crc32("Ready"), go = anim::crc32("Go");
+    d->parameters = {{speed, anim::kParamFloat}, {mode, anim::kParamInt},
+                     {ready, anim::kParamBool}, {go, anim::kParamTrigger}};
+    auto* source = new MonoBehaviour();
+    wrap(source);
+    d->behaviour_ids.push_back(source->instance_id);
+    d->finalize();
+    c->data = d;
+    auto* ov = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+    ov->base_controller = c;
+    auto* ctrl = wrap(ov);
+    expect(count(self) == 0 && !controller(self), "no controller");
+    assign(self, ctrl);
+    expect(controller(self) == ctrl && count(self) == 2 && layer(self, name(self, 1)) == 1, "override layers and wrapper");
+    set_weight(self, 1, 0.75f);
+    expect(weight(self, 1) == 0.75f && weight(self, 0) == 1.0f, "only the requested layer changes");
+    auto str = il2cpp::il2cpp_string_new;
+    expect(uint32_t(hash(str(u8"Vélocité"))) == speed && !hash(nullptr), "managed names use the UTF-16 hash path");
+    set_float(self, str(u8"Vélocité"), 2.5f);
+    set_int(self, str("Mode"), -3);
+    set_bool(self, str("Ready"), true);
+    trigger(self, str("Go"));
+    expect(number(managed::cached_ptr(self), int32_t(speed)) == 2.5f && integer(self, int32_t(mode)) == -3 &&
+               flag(self, int32_t(ready)) && flag(self, int32_t(go)), "direct names and injected IDs share parameters");
+    reset(self, int32_t(go));
+    expect(!flag(self, int32_t(go)), "reset trigger by ID");
+
+    // The Unity probe exercises creation. Here a pre-existing instance distinguishes a wrapper from a GC handle.
+    auto* instance = new MonoBehaviour();
+    auto* marker = wrap(instance);
+    a->behaviour_instances.emplace_back(source->instance_id, instance->instance_id);
+    auto* type = reinterpret_cast<Il2CppReflectionType*>(&object_type);
+    expect(behaviour(self, type) == marker && handle(managed::cached_ptr(self), type) == managed::return_object(instance),
+           "direct and injected behaviour lookup use their respective ABIs");
+    assign(self, wrap(c));
+    expect(behaviour(self, type) == marker, "switching to the base controller preserves the behaviour");
+    assign(self, nullptr);
+    expect(!behaviour(self, type) && !managed::cached_ptr(marker) && !source->destroyed, "only owned instances retire");
+}
+
 void resource_request() {
     auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String,System.Type)");
@@ -319,8 +424,10 @@ int main() {
     scene_name();
     hierarchy();
     child_lookup();
+    parent_lookup();
     camera();
     camera_projection();
+    animator();
     resource_request();
     return summary("direct bindings");
 }

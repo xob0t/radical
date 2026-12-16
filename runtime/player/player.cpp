@@ -53,6 +53,7 @@
 #include "render/draw_log.h"
 #include "player/test_calls.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "text/font.h"
 #include "player/timing.h"
 #include "render/line.h"
@@ -2255,7 +2256,8 @@ enum ComponentBucket : uint8_t {
     kBucketTrailRenderer = 32,
     kBucketPlayableDirector = 33,
     kBucketBoxCollider = 34,
-    kBucketFallback = 35,
+    kBucketSkinnedMeshRenderer = 35,
+    kBucketFallback = 36,
 };
 static_assert(kBucketFallback < 64, "ComponentBucket must fit in uint64_t");
 
@@ -2270,6 +2272,7 @@ constexpr NativeBucketEntry kNativeComponentBuckets[] = {
     {ClassID::Camera, kBucketCamera},
     {ClassID::SpriteRenderer, kBucketSpriteRenderer},
     {ClassID::MeshRenderer, kBucketMeshRenderer},
+    {ClassID::SkinnedMeshRenderer, kBucketSkinnedMeshRenderer},
     {ClassID::MeshFilter, kBucketMeshFilter},
     {ClassID::CanvasRenderer, kBucketCanvasRenderer},
     {ClassID::Canvas, kBucketCanvas},
@@ -3310,6 +3313,12 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
         auto* dst_go = static_cast<GameObject*>(clone_map.find_or_null(src_go));
         if (!dst_go || dst_go->destroyed) continue;
         for (Component* c : dst_go->components) {
+            if (c->class_id == ClassID::SkinnedMeshRenderer) {
+                auto* skin = static_cast<render::SkinnedMeshRenderer*>(c);
+                skin->root_bone_id = remap_instance_id(skin->root_bone_id, &clone_map);
+                for (int32_t& id : skin->bone_ids) id = remap_instance_id(id, &clone_map);
+                continue;
+            }
             if (c->class_id == ClassID::MeshRenderer) {
                 auto* mr = static_cast<render::MeshRenderer*>(c);
                 mr->batch_root_id = remap_instance_id(mr->batch_root_id, &clone_map);
@@ -3588,6 +3597,14 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::TrailRenderer:
             renderer_refs(static_cast<render::Renderer*>(o));
             break;
+        case ClassID::SkinnedMeshRenderer: {
+            auto* skin = static_cast<render::SkinnedMeshRenderer*>(o);
+            renderer_refs(skin);
+            by_id(skin->mesh_id);
+            by_id(skin->root_bone_id);
+            for (int32_t id : skin->bone_ids) by_id(id);
+            break;
+        }
         case ClassID::ParticleSystemRenderer: {
             auto* pr = static_cast<particles::ParticleSystemRenderer*>(o);
             renderer_refs(pr);
@@ -3630,6 +3647,7 @@ void for_each_native_ref(Object* o, F&& f) {
             auto* a = static_cast<Animator*>(o);
             f(a->controller);
             by_id(a->avatar_id);
+            for (const auto& instance : a->behaviour_instances) by_id(instance.second);
             using FnPtr = std::remove_reference_t<decltype(f)>*;
             anim::for_each_saved_asset_id(
                 a,
@@ -3643,6 +3661,8 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::AnimatorOverrideController: {
             auto* c = static_cast<RuntimeAnimatorController*>(o);
             f(c->base_controller);
+            if (c->data)
+                for (int32_t id : c->data->behaviour_ids) by_id(id);
             for (AnimationClip* clip : c->clips) f(clip);
             for (const auto& [from, to] : c->overrides) {
                 f(from);
@@ -3692,6 +3712,9 @@ void for_each_native_ref(Object* o, F&& f) {
         }
         case ClassID::AudioSource:
             f(static_cast<audio::AudioSourceComponent*>(o)->clip);
+            break;
+        case ClassID::RenderSettings:
+            by_id(static_cast<render::RenderSettings*>(o)->skybox_id);
             break;
         case ClassID::Material: {
             auto* m = static_cast<render::Material*>(o);
@@ -4187,6 +4210,8 @@ uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::LineRenderer:
         case ClassID::TrailRenderer:
             return mask | kRefMaterial | kRefTexture;
+        case ClassID::SkinnedMeshRenderer:
+            return mask | kRefMaterial | kRefTexture | kRefMesh | kRefTransform;
         case ClassID::ParticleSystemRenderer:
             return mask | kRefMaterial | kRefTexture | kRefMesh;
         case ClassID::MeshFilter:
@@ -4195,7 +4220,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
             return mask | kRefTransform | kRefSprite | kRefComponent | kRefTexture;
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
-            return kRefAnim;
+            return kRefAnim | kRefOther;  // StateMachineBehaviour templates
         case ClassID::AudioSource:
             return mask | kRefAudioClip;
         case ClassID::Material:

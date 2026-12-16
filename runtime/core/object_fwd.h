@@ -46,6 +46,7 @@ enum class ClassID : int32_t {
     Mesh = 43,
     Shader = 48,
     RenderTexture = 84,
+    SkinnedMeshRenderer = 137,
     SpriteRenderer = 212,
     Sprite = 213,
     CanvasRenderer = 222,
@@ -72,8 +73,10 @@ enum class ClassID : int32_t {
     // Lighting (runtime/render/lighting.h).
     Light = 108,
     RenderSettings = 104,
-    // 3D colliders.
+    // Physics3D.
+    Rigidbody = 54,
     BoxCollider = 65,
+    CapsuleCollider = 136,
     CharacterController = 143,
     // ParticleSystem (runtime/particles).
     ParticleSystem = 198,

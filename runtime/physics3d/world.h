@@ -8,6 +8,28 @@
 
 namespace radical::physics3d {
 
+struct CapsuleShape {
+    Vector3 center{};
+    float radius = 0.5f;
+    float height = 2;
+    int32_t direction = 1;  // X, Y, Z
+};
+
+class CapsuleCollider final : public Behaviour {
+public:
+    CapsuleCollider() : Behaviour(ClassID::CapsuleCollider, DeferRegister{}) { register_object(); }
+    ~CapsuleCollider() override { begin_destroy(); }
+
+    bool is_trigger = false;
+    CapsuleShape shape;
+};
+
+struct CapsuleGeometry {
+    float radius, half_segment;
+    Quaternion rotation;  // scene capsule Y to the selected local axis
+};
+CapsuleGeometry scaled_capsule(const CapsuleShape& shape, Vector3 scale);
+
 struct ControllerShape {
     Vector3 center{};
     float height = 2;
@@ -38,7 +60,7 @@ Settings& settings();
 void set_gravity(Vector3 gravity);
 void sync_transforms();
 const Scene* query_scene();
-int32_t collider_instance_id(BodyId body);
+int32_t collider_instance_id(const Hit& hit);
 void fixed_update(float seconds);
 int32_t move(CharacterController* controller, Vector3 displacement);
 void shutdown();
@@ -46,5 +68,6 @@ void shutdown();
 }  // namespace radical::physics3d
 
 namespace radical {
+RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CapsuleCollider, ClassID::CapsuleCollider);
 RADICAL_OBJECT_CAST_CLASS_ID(physics3d::CharacterController, ClassID::CharacterController);
 }

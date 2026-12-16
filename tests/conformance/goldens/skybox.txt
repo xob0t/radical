@@ -1,0 +1,8 @@
+BEGIN skybox default
+material 1
+automatic 255 0 0
+translated 255 0 0
+turned 0 255 0
+solid 0 0 255
+disabled 0 0 255
+END
