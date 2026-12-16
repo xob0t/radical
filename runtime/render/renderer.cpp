@@ -1042,6 +1042,7 @@ private:
 void end_of_camera(Camera* cam) {
 #ifndef __vita__
     g_legacy_shadow = {};
+    g_legacy_spot_shadow = {};
 #endif
     // Items for this camera are drawn once.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [&](const Queued& q) { return q.camera == cam; }),

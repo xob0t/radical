@@ -1378,6 +1378,9 @@ struct FrameLight {
     float luminance = 0.0f;
     Matrix4 world_to_local = Matrix4::identity();
     float spot_angle = 30.0f;
+#ifndef __vita__
+    float prepass_cotangent = 0;  // default spot cone, shared by every receiver this frame
+#endif
     SpotCone cone;
     Texture* cookie = nullptr;
     bool add_ready = false;
@@ -1507,6 +1510,10 @@ void gather(const Camera* cam) {
         fl.to_light = {-fl.fwd.x, -fl.fwd.y, -fl.fwd.z};
         fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
         fl.cookie = l->cookie();
+#ifndef __vita__
+        if (fl.type == Light::Spot && !fl.cookie && std::isfinite(fl.spot_angle))
+            fl.prepass_cotangent = 1.0f / spot_slope(fl.spot_angle);
+#endif
         f.lights.push_back(fl);
     }
     // Ambient, as RenderSettings has it: the shader's SH are linear, ShadeSH9 turns them back in gamma space.
@@ -1770,21 +1777,23 @@ bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vect
 }
 
 #ifndef __vita__
-const Light* prepass_shadow_light(uint32_t camera_mask, Matrix4& world_to_light) {
+const Light* prepass_shadow_light(uint32_t camera_mask, Light::Type type, Matrix4& world_to_light) {
     const FrameLight* best = nullptr;
-    for (const FrameLight& l : frame_lights().lights) {
-        if (l.type != Light::Directional || (l.light->shadows != 1 && l.light->shadows != 2) ||
+    const FrameLights& f = frame_lights();
+    for (const FrameLight& l : f.lights) {
+        if (l.type != type || (l.light->shadows != 1 && l.light->shadows != 2) ||
             !(l.light->shadow_strength > 0) || !(l.mask & camera_mask) || !l.light->rendering_layer_mask) continue;
+        if (type == Light::Spot && (!l.prepass_cotangent || f.spot_cookie_custom)) continue;
         if (!best || l.luminance > best->luminance) best = &l;
     }
     if (!best) return nullptr;
     // A directional light has orientation but no origin.
     world_to_light = best->world_to_local;
-    world_to_light.m[12] = world_to_light.m[13] = world_to_light.m[14] = 0;
+    if (type == Light::Directional) world_to_light.m[12] = world_to_light.m[13] = world_to_light.m[14] = 0;
     return best->light;
 }
 
-const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* shadow) {
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* sun, const Light* spot) {
     const FrameLights& f = frame_lights();
     const Renderer* r = g_target ? g_target->renderer : nullptr;
     const int layer = r && r->game_object ? r->game_object->layer : g_target ? g_target->layer : 0;
@@ -1794,12 +1803,17 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
     lights.clear();
     for (const FrameLight& l : f.lights) {
         if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_mask)) continue;
-        if (l.type != Light::Directional && l.type != Light::Point) continue;
-        const bool point = l.type == Light::Point;
-        const Vector3& v = point ? l.pos : l.to_light;
-        const float strength = receive && shadow == l.light ? std::clamp(shadow->shadow_strength, 0.0f, 1.0f) : 0;
-        lights.push_back({{v.x, v.y, v.z, point ? 1.0f / (l.range * l.range) : 0.0f},
-                          {l.color[0], l.color[1], l.color[2], strength}});
+        Vector4 cone{};
+        if (l.type == Light::Spot) {
+            if (!l.prepass_cotangent || f.spot_cookie_custom) continue;
+            cone = {l.fwd.x, l.fwd.y, l.fwd.z, l.prepass_cotangent};
+        }
+        const bool local = l.type != Light::Directional;
+        const Vector3& v = local ? l.pos : l.to_light;
+        const float strength = receive && (sun == l.light || spot == l.light)
+                                   ? std::clamp(l.light->shadow_strength, 0.0f, 1.0f) : 0;
+        lights.push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
+                          {l.color[0], l.color[1], l.color[2], strength}, cone});
     }
     LightBlock ambient;
     fill_ambient(ambient, f, f.ambient);
