@@ -10,12 +10,22 @@
 namespace radical::physics3d {
 
 // PhysX reuses released slots on later steps. Record lifecycle order by creation
-// serial (objects can be freed before the next sync), then only release entries
-// that are still missing. No allocation on the usual no-removal path.
+// serial (objects can be freed before the next sync), then release missing entries
+// and replaced joints in that order. No allocation on the usual no-removal path.
 class RemovalBatch {
 public:
     // A later destroy can report the same actor again before sync. Keep its first exit.
     void disabled(uint32_t serial) { order_.try_emplace(serial, order_.size()); }
+
+    // A joint disabled and re-enabled in the same step still gets a fresh constraint.
+    // Keep the old release in its original lifecycle position, even on an unchanged actor.
+    void replace_disabled_joint(uint32_t serial, JointId& id) {
+        if (id == no_joint || order_.empty()) return;
+        if (auto pos = order_.find(serial); pos != order_.end()) {
+            pending_.emplace_back(pos->second, id);
+            id = no_joint;
+        }
+    }
 
     template<class Map>
     void collect(Map& entries) {
