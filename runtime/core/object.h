@@ -646,6 +646,7 @@ public:
     static constexpr uint8_t kObserverCanvas = 1u << 2;
     static constexpr uint8_t kObserverUi = 1u << 3;
     static constexpr uint8_t kObserverSceneRenderer = 1u << 4;
+    static constexpr uint8_t kObserverCamera = 1u << 5;
 
     bool has_activity_observer() const { return activity_observer_mask_ != 0; }
     bool has_activity_observer(uint8_t mask) const { return (activity_observer_mask_ & mask) != 0; }
@@ -682,6 +683,8 @@ void notify_ui_structure_changed();
 void notify_ui_structure_changed_for(const GameObject* go);
 // Next Object::creation value to be assigned (monotonically increasing).
 uint32_t next_object_creation();
+// Monotonic sequence for Camera::enable_order (Unity's RenderManager::AddCamera order).
+uint64_t next_camera_enable_seq() noexcept;
 
 // Lifetime invariant (graveyard):
 // Destroy/DestroyImmediate and component upgrades (Transform -> RectTransform) never `delete` a native Object

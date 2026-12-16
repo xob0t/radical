@@ -762,6 +762,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(canvas_nested SOURCES tests/render/canvas_nested_test.cpp RUNTIME BUILD_DIR)
   # Screen Space - Overlay canvas draw order: sortingOrder, then CanvasManager enable order.
   radical_add_test(canvas_overlay_order SOURCES tests/render/canvas_overlay_order_test.cpp RUNTIME BUILD_DIR)
+  # Equal-depth Camera draw and query order: depth, then RenderManager enable order.
+  radical_add_test(camera_enable_order SOURCES tests/render/camera_enable_order_test.cpp RUNTIME BUILD_DIR)
   # Canvas dirty-skip, SkippedRenderer classification, camera-move cache hits, and invalidation.
   radical_add_test(canvas_dirty_skip SOURCES tests/render/canvas_dirty_skip_test.cpp RUNTIME BUILD_DIR)
   # UI/Canvas CPU fast paths: RectTransform no-op setters, prepare_canvases pass skipping, MVP invariance, sparse xforms.

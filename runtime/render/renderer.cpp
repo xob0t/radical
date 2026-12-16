@@ -1192,13 +1192,17 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
     }
     std::vector<Camera*> cams;
     cams.reserve(cameras.size());
-    for (Camera* c : cameras)
-        if (c && !c->is_destroyed()) cams.push_back(c);
-    std::stable_sort(cams.begin(), cams.end(), [](Camera* a, Camera* b) {
+    for (Camera* c : cameras) {
+        if (c && !c->is_destroyed()) {
+            if (c->enable_order == 0 && camera_is_active_and_enabled(c)) sync_camera_enable_order(c);
+            cams.push_back(c);
+        }
+    }
+    std::stable_sort(cams.begin(), cams.end(), [](const Camera* a, const Camera* b) {
         bool ta = a->target_texture != nullptr && !a->target_texture->is_destroyed();
         bool tb = b->target_texture != nullptr && !b->target_texture->is_destroyed();
         if (ta != tb) return ta;
-        return a->depth < b->depth;
+        return camera_depth_order_less(a, b);
     });
     if (g_render_probe_hooks.before_cameras) g_render_probe_hooks.before_cameras(cams);
     if (dev && dev->gpu_profiling()) dev->gpu_frame_begin(g_frame);

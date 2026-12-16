@@ -3049,6 +3049,7 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     anim::behaviour_enabled_changed(b);
     if (audio::is_source_filter(b->class_id)) audio::refresh_filters(b->game_object);
     if (b->class_id == ClassID::Canvas) render::sync_canvas_enable_order(static_cast<render::Canvas*>(b));
+    if (b->class_id == ClassID::Camera) sync_camera_enable_order(static_cast<Camera*>(b));
     if (b->class_id == ClassID::AudioSource && enabled && b->game_object && active_in_hierarchy(b->game_object))
         audio::note_awake(static_cast<audio::AudioSourceComponent*>(b));
     // Selectables read their parent groups' enabled state (CanvasGroup.OnEnable/OnDisable notify them).
@@ -4424,7 +4425,10 @@ std::vector<Camera*> cameras() {
                                  return c->persistent_asset || !c->game_object || c->game_object->persistent_asset;
                              }),
               out.end());
-    std::sort(out.begin(), out.end(), [](const Camera* a, const Camera* b) { return a->creation < b->creation; });
+    for (Camera* c : out) {
+        if (c->enable_order == 0 && camera_is_active_and_enabled(c)) sync_camera_enable_order(c);
+    }
+    std::sort(out.begin(), out.end(), camera_depth_order_less);
     return out;
 }
 
