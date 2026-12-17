@@ -1754,13 +1754,35 @@ int main() {
                 expect(ok_ref && dev.last_grid_w == ref.w && dev.last_grid_h == ref.h &&
                            dev.last_grid_bytes == ref.bytes,
                        "fused sprite-grid-base uploaded grid bytes match fresh SpriteLightGrid::compute");
-                const float exp_sx = 1.f / (ref.w * dev.spacing);
-                const float exp_sy = 1.f / (ref.h * dev.spacing);
-                const float exp_ox = (.5f - float(ref.x) / dev.spacing) / ref.w;
-                const float exp_oy = (.5f - float(ref.y) / dev.spacing) / ref.h;
-                expect(near(dev.decode.x, exp_sx, 1e-6f) && near(dev.decode.y, exp_sy, 1e-6f) &&
-                           near(dev.decode.z, exp_ox, 1e-6f) && near(dev.decode.w, exp_oy, 1e-6f),
-                       "fused sprite-grid-base uploads exact _GridST UV transform");
+                float exp_clip[4]{};
+                ref.clip_st({0, 0, 960, 544}, exp_clip);
+                expect(near(dev.decode.x, exp_clip[0], 1e-6f) && near(dev.decode.y, exp_clip[1], 1e-6f) &&
+                           near(dev.decode.z, exp_clip[2], 1e-6f) && near(dev.decode.w, exp_clip[3], 1e-6f),
+                       "fused sprite-grid-base uploads exact clip-space _GridST UV transform");
+                // Verify clip_st matches GXM WPOS transform across non-zero viewport origins and grid offsets.
+                SpriteLightGrid g;
+                g.x = 48;
+                g.y = 72;
+                g.w = 22;
+                g.h = 15;
+                g.step = 24;
+                const gfx::Viewport vp_sub{16, 20, 800, 480};
+                float cst[4]{};
+                g.clip_st(vp_sub, cst);
+                const float hw = float(vp_sub.width) * 0.5f, hh = float(vp_sub.height) * 0.5f;
+                const float sx = 1.f / (g.w * g.step), sy = 1.f / (g.h * g.step);
+                const float tx = (.5f - float(g.x) / g.step) / g.w, ty = (.5f - float(g.y) / g.step) / g.h;
+                bool clip_ok = true;
+                for (float cx : {-1.f, -0.35f, 0.f, 0.72f, 1.f}) {
+                    for (float cy : {-1.f, -0.5f, 0.f, 0.4f, 1.f}) {
+                        const float px = cx * hw + (float(vp_sub.x) + hw);
+                        const float py = -cy * hh + (float(vp_sub.y) + hh);
+                        const float ref_u = px * sx + tx, ref_v = py * sy + ty;
+                        const float got_u = cx * cst[0] + cst[2], got_v = cy * cst[1] + cst[3];
+                        if (!near(got_u, ref_u, 1e-6f) || !near(got_v, ref_v, 1e-6f)) clip_ok = false;
+                    }
+                }
+                expect(clip_ok, "SpriteLightGrid::clip_st matches WPOS grid UV across clip space and sub-viewports");
             }
 
             // Missing fused program falls back cleanly to 2-pass sprite-grid.

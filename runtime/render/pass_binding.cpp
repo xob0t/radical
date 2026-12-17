@@ -2510,7 +2510,7 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
 bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
                                 Material::PassDrawPlan& plan, const CamEnv& cam, Texture* sprite_main_tex,
                                 const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
-                                gfx::Program* replay_ps = nullptr) {
+                                gfx::Program* replay_ps = nullptr, gfx::Program* replay_vs = nullptr) {
     const auto& mall = material->props.all();
     auto bind_stage = [&](size_t cb_lo, size_t cb_hi, size_t txl_lo, size_t txl_hi, size_t tex_lo, size_t tex_hi,
                           size_t smp_lo, size_t smp_hi) {
@@ -2588,7 +2588,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
                plan.textures.size(), plan.vs_smp_count, plan.inline_samplers.size());
 
     static gfx::DrawCall geometry;
-    geometry.vs = pc.programs.vs;
+    geometry.vs = replay_vs ? replay_vs : pc.programs.vs;
     geometry.ps = replay_ps ? replay_ps : pc.programs.ps;
     geometry.state = state ? *state : plan.base_state;
     geometry.state.front_ccw = cam.into_texture;
@@ -3450,23 +3450,25 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
         if (k.slot == 7 || k.name == "_GridST") return false;
     for (const auto& s : base.plan_sprite->inline_samplers)
         if (s.stage == gfx::Stage::Fragment && s.slot == 15) return false;
+    gfx::Program* grid_vs = sprite_grid_vertex_program(*base.vs, *base.ps);
+    if (!grid_vs) return false;
     auto* ps = fused
-                   ? dev->sprite_grid_base_program(base.programs.vs, base.programs.ps, base.ps->layout, draw_state.blend)
-                   : dev->sprite_grid_program(base.programs.vs, base.programs.ps, base.ps->layout, draw_state.blend);
+                   ? dev->sprite_grid_base_program(grid_vs, base.programs.ps, base.ps->layout, draw_state.blend)
+                   : dev->sprite_grid_program(grid_vs, base.programs.ps, base.ps->layout, draw_state.blend);
     if (!ps) return false;
     const SpriteLightGrid* grid = compute_or_reuse_light_grid(plane, cam.vp, vp, ol, step);
     if (!grid) return false;
     auto tex = dev->sprite_grid_texture(grid->w, grid->h, grid->bytes.data());
     if (!tex || !dev->target_opaque(vp)) return false;
-    // WPOS is in device pixels. Map each screen-space node to the centre of its texel.
-    const float tr[] = {1.f / (grid->w * step), 1.f / (grid->h * step),
-                        (.5f - float(grid->x) / step) / grid->w, (.5f - float(grid->y) / step) / grid->h};
+    float clip_st[4];
+    grid->clip_st(vp, clip_st);
     dev->set_texture(gfx::Stage::Fragment, 15, tex.get());
     dev->set_sampler(gfx::Stage::Fragment, 15, {gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp});
-    dev->set_constants(gfx::Stage::Fragment, 7, tr, 16);
+    dev->set_constants(gfx::Stage::Fragment, 7, clip_st, 16);
     g_lit_block = ol.base;
     g_light_scissor_active = false;
-    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, sprite.main_tex, c, &draw_state, ps);
+    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, sprite.main_tex, c, &draw_state, ps,
+                               grid_vs);
     dev->set_texture(gfx::Stage::Fragment, 15, nullptr);
     return true;
 }

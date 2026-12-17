@@ -93,7 +93,7 @@ void test_cg_jobs_roundtrip() {
     const auto& grid = sprite_grid_job();
     expect(grid.stage == Stage::Fragment && grid.defines.empty() &&
                grid.key == cache_key(grid.stage, grid.source, grid.defines) &&
-               grid.key == 0x4d7f43c6c4e829cfull,
+               grid.key == 0x5876734d3961d9c0ull,
            "sprite light grid uses the offline fragment key");
     jobs.push_back(grid);
     const auto& grid_base = sprite_grid_base_job();

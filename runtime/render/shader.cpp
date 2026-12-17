@@ -1088,6 +1088,12 @@ void warm_extra_shader(const ShaderData& sd) {
                                              cg_defines(*pair_cg, ps->key, ps->layout)))
             return;
         pair_programs(*vs, *ps);
+        if (pair_cg->sprite_spot_scissor && !pair_cg->game && pair_cg->pass == 0) {
+            const std::vector<std::string> gextra{"RADICAL_SPRITE_GRID"};
+            if (gfx::gxm::has_precompiled_entry(gfx::Stage::Vertex, pair_cg->vertex,
+                                                cg_defines(*pair_cg, vs->key, vs->layout, gextra)))
+                sprite_grid_vertex_program(*vs, *ps);
+        }
     };
     for (const CgProgram* cg : progs) {
         if (!cg || cg->pass < 0 || size_t(cg->pass) >= sub->passes.size()) continue;
@@ -2651,6 +2657,16 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, b
     }
 #endif
     return out;
+}
+
+gfx::Program* sprite_grid_vertex_program(const ProgramVariant& vs, const ProgramVariant& ps) {
+    ensure_variant_ready(vs);
+    ensure_variant_ready(ps);
+    const CgProgram* program =
+        pick_cg_pair_program(vs.cg, ps.cg, vs.key.shader, vs.key.pass, vs.key.keywords, ps.key.keywords);
+    if (!program || program->game || !program->sprite_spot_scissor || program->pass != 0) return nullptr;
+    static const std::vector<std::string> kGridExtra{"RADICAL_SPRITE_GRID"};
+    return cg_alternate(vs, program, kGridExtra).program.get();
 }
 
 void expand_lazy_variants(const ShaderData& s, const StageProgram& cp) {

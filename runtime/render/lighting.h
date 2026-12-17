@@ -261,6 +261,21 @@ struct SpriteLightGrid {
     int x = 0, y = 0, w = 0, h = 0, step = 0;
     std::vector<uint8_t> bytes;
     bool compute(const SpriteSpotPlane&, const Matrix4&, const gfx::Viewport&, const ObjectLights&, int spacing);
+
+    // Maps orthographic clip-space XY (c.w == 1) directly to grid texture UV, matching GXM's
+    // viewport transform pixel.xy = (c.x * hw + vp.x + hw, -c.y * hh + vp.y + hh) without WPOS.
+    void clip_st(const gfx::Viewport& vp, float out[4]) const {
+        const float hw = float(vp.width) * 0.5f;
+        const float hh = float(vp.height) * 0.5f;
+        const float sx = 1.f / (w * step);
+        const float sy = 1.f / (h * step);
+        const float tx = (.5f - float(x) / step) / w;
+        const float ty = (.5f - float(y) / step) / h;
+        out[0] = hw * sx;
+        out[1] = -hh * sy;
+        out[2] = (float(vp.x) + hw) * sx + tx;
+        out[3] = (float(vp.y) + hh) * sy + ty;
+    }
 };
 
 // Conservative inclusive integer cell bounds [col0..col1] x [row0..row1] for one point or spot light
