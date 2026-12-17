@@ -37,6 +37,8 @@ extern const char* const kClearFragmentCg;
 // render/legacy_shadow.cpp) for PS Vita sceGxm. Exported in AOT job bundles when a game uses PrePass.
 extern const char* const kLegacyPrepassVertexCg;
 extern const char* const kLegacyPrepassFragmentCg;
+extern const char* const kLegacyPrepassCopyFragmentCg;
+extern const char* const kLegacyPrepassUnshadowedFragmentCg;
 extern const char* const kLegacyShadowCasterVertexCg;
 extern const char* const kLegacyShadowDepthFragmentCg;
 extern const char* const kLegacyShadowCutoutVertexCg;
@@ -78,6 +80,8 @@ const CgCompileJob& sprite_alpha_job();
 // Shared by the job exporter and GXM's Legacy Deferred / Shadow passes.
 const CgCompileJob& legacy_prepass_vertex_job();
 const CgCompileJob& legacy_prepass_fragment_job();
+const CgCompileJob& legacy_prepass_copy_fragment_job();
+const CgCompileJob& legacy_prepass_unshadowed_fragment_job();
 const CgCompileJob& legacy_shadow_caster_vertex_job();
 const CgCompileJob& legacy_shadow_depth_fragment_job();
 const CgCompileJob& legacy_shadow_cutout_vertex_job();

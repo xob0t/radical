@@ -23,6 +23,107 @@ void main(float2 p : POSITION, out float4 o_pos : POSITION, out float2 o_uv : TE
 }
 )";
 
+// Minimal viewport-aligned normals copy (1 sampler, 3 uniforms, zero lighting/shadow math).
+const char* const kLegacyPrepassCopyFragmentCg = R"(
+uniform sampler2D normals;
+uniform float4 invTargetAndPoint; // x: 1/targetW, y: 1/targetH
+uniform float4 viewport;
+uniform float4 passMeta;          // z: flip
+
+half4 main(float2 uv : TEXCOORD0) : COLOR {
+    float2 pixel = uv * viewport.zw;
+    if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
+    float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
+    return (half4)tex2D(normals, targetUv);
+}
+)";
+
+// Unshadowed single-light resolve: 2 samplers (normals + depths), zero shadow map samplers/branches.
+// Uses f1tex2D(depths, ...) because SGX543's TPU delivers X8U24_SD depth as 1-component F32;
+// untyped tex2D() emits a U8N4 unpack on real Vita hardware and reads mantissa garbage.
+const char* const kLegacyPrepassUnshadowedFragmentCg = R"(
+uniform sampler2D normals;
+uniform sampler2D depths;
+
+uniform float4 clipToWorld[4];
+uniform float4 invTargetAndPoint; // x: 1/targetW, y: 1/targetH
+uniform float4 eye;
+uniform float4 viewport;
+uniform float4 luminance;
+uniform float4 passMeta;          // y: hdr, z: flip, w: haveDepth
+uniform float4 lightSource;
+uniform float4 lightColor;
+uniform float4 lightCone;
+
+float4 mulMat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v) {
+    return c0 * v.x + c1 * v.y + c2 * v.z + c3 * v.w;
+}
+
+half4 main(float2 uv : TEXCOORD0) : COLOR {
+    float2 pixel = uv * viewport.zw;
+    if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
+    float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
+    half4 ns = (half4)tex2D(normals, targetUv);
+    half4 sum = half4(half(0.0), half(0.0), half(0.0), half(0.0));
+    if (dot(ns.rgb, ns.rgb) > half(0.0)) {
+        half3 nraw = ns.xyz * half(2.0) - half(1.0);
+        half3 n = nraw * rsqrt(max(dot(nraw, nraw), half(1e-6)));
+        float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        bool haveDepth = passMeta.w > 0.5;
+        float z = haveDepth ? f1tex2D(depths, targetUv) : 1.0;
+        float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
+        float3 world = h.xyz / h.w;
+        float3 viewVec = eye.xyz - world;
+        half3 view = (half3)(viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12)));
+
+        float3 l = lightSource.xyz;
+        float atten = 1.0;
+        bool active = true;
+        if (lightSource.w > 0.0) {
+            if (!haveDepth) {
+                active = false;
+            } else {
+                l -= world;
+                float d2 = dot(l, l) * lightSource.w;
+                if (d2 >= 1.0) {
+                    active = false;
+                } else {
+                    atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
+                    if (lightCone.w > 0.0) {
+                        float axial = dot(-l, lightCone.xyz);
+                        if (axial <= 0.0) {
+                            active = false;
+                        } else {
+                            float radius = length(l + axial * lightCone.xyz) * lightCone.w / axial;
+                            if (radius >= 1.0) {
+                                active = false;
+                            } else {
+                                float t = saturate((1.025 - radius) / 0.4);
+                                atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
+                            }
+                        }
+                    }
+                    l *= rsqrt(max(dot(l, l), 1e-12));
+                }
+            }
+        }
+        if (active) {
+            half3 lh = (half3)l;
+            half nl = saturate(dot(n, lh));
+            half3 hv = view + lh;
+            float nh = saturate(float(dot(n, hv * rsqrt(max(dot(hv, hv), half(1e-6))))));
+            float spec = nh > 0.0 ? pow(nh, max(1e-4, float(ns.a) * 128.0)) : 0.0;
+            half3 color = (half3)lightColor.rgb;
+            half att = (half)atten;
+            sum = half4(color * (nl * att), dot(color, (half3)luminance.xyz) * (half)(spec * atten));
+        }
+    }
+    return passMeta.y > 0.5 ? sum : exp2(-sum);
+}
+)";
+
+// Shadowed single-light resolve: samples camera depth (X8U24_SD) and shadow maps (F32_R) via
+// f1tex2D(...) so real SGX543 TPU fetches 1-component F32 directly without U8N4 unpacking.
 const char* const kLegacyPrepassFragmentCg = R"(
 uniform sampler2D normals;
 uniform sampler2D depths;
@@ -44,7 +145,7 @@ uniform float4 invTargetAndPoint; // x: 1/targetW, y: 1/targetH, z: 1/pointW, w:
 uniform float4 eye;
 uniform float4 viewport;
 uniform float4 luminance;
-uniform float4 passMeta;          // x: < 0 copy normals else light pass, y: hdr, z: flip, w: haveDepth
+uniform float4 passMeta;          // x: unused (reserved), y: hdr, z: flip, w: haveDepth
 uniform float4 lightSource;
 uniform float4 lightColor;
 uniform float4 lightCone;
@@ -54,7 +155,7 @@ float4 mulMat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v) {
 }
 
 float blocked(sampler2D map, float2 texel, float2 invSize, float z) {
-    return tex2D(map, (floor(texel) + 0.5) * invSize).r > z ? 1.0 : 0.0;
+    return f1tex2D(map, (floor(texel) + 0.5) * invSize) > z ? 1.0 : 0.0;
 }
 
 float shadowCoverage(sampler2D map, float4 clip, float4 bias, float2 invSize, float tiled, float2 tileOff) {
@@ -124,126 +225,134 @@ float pointShadowCoverage(sampler2D map, float3 world, float3 lightPos, float4 p
     return cov;
 }
 
-float4 main(float2 uv : TEXCOORD0) : COLOR {
+half4 main(float2 uv : TEXCOORD0) : COLOR {
     float2 pixel = uv * viewport.zw;
     if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
     float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
-    float4 ns = tex2D(normals, targetUv);
-    float4 result = ns;
-    if (passMeta.x >= 0.0) {
-        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
-        if (dot(ns.rgb, ns.rgb) > 0.0) {
-            float3 nraw = ns.xyz * 2.0 - 1.0;
-            float3 n = nraw * rsqrt(max(dot(nraw, nraw), 1e-12));
-            float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
-            bool haveDepth = passMeta.w > 0.5;
-            float z = haveDepth ? tex2D(depths, targetUv).r : 1.0;
-            float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
-            float3 world = h.xyz / h.w;
-            float3 viewVec = eye.xyz - world;
-            float3 view = viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12));
+    half4 ns = (half4)tex2D(normals, targetUv);
+    half4 sum = half4(half(0.0), half(0.0), half(0.0), half(0.0));
+    if (dot(ns.rgb, ns.rgb) > half(0.0)) {
+        half3 nraw = ns.xyz * half(2.0) - half(1.0);
+        half3 n = nraw * rsqrt(max(dot(nraw, nraw), half(1e-6)));
+        float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        bool haveDepth = passMeta.w > 0.5;
+        float z = haveDepth ? f1tex2D(depths, targetUv) : 1.0;
+        float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
+        float3 world = h.xyz / h.w;
+        float3 viewVec = eye.xyz - world;
+        half3 view = (half3)(viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12)));
 
-            float3 l = lightSource.xyz;
-            float atten = 1.0;
-            bool active = true;
-            if (lightSource.w > 0.0) {
-                if (!haveDepth) {
+        float3 l = lightSource.xyz;
+        float atten = 1.0;
+        bool active = true;
+        if (lightSource.w > 0.0) {
+            if (!haveDepth) {
+                active = false;
+            } else {
+                l -= world;
+                float d2 = dot(l, l) * lightSource.w;
+                if (d2 >= 1.0) {
                     active = false;
                 } else {
-                    l -= world;
-                    float d2 = dot(l, l) * lightSource.w;
-                    if (d2 >= 1.0) {
-                        active = false;
-                    } else {
-                        atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
-                        if (lightCone.w > 0.0) {
-                            float axial = dot(-l, lightCone.xyz);
-                            if (axial <= 0.0) {
+                    atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
+                    if (lightCone.w > 0.0) {
+                        float axial = dot(-l, lightCone.xyz);
+                        if (axial <= 0.0) {
+                            active = false;
+                        } else {
+                            float radius = length(l + axial * lightCone.xyz) * lightCone.w / axial;
+                            if (radius >= 1.0) {
                                 active = false;
                             } else {
-                                float radius = length(l + axial * lightCone.xyz) * lightCone.w / axial;
-                                if (radius >= 1.0) {
-                                    active = false;
-                                } else {
-                                    float t = saturate((1.025 - radius) / 0.4);
-                                    atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
-                                }
+                                float t = saturate((1.025 - radius) / 0.4);
+                                atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
                             }
                         }
-                        l *= rsqrt(max(dot(l, l), 1e-12));
                     }
+                    l *= rsqrt(max(dot(l, l), 1e-12));
                 }
             }
-            if (active) {
-                float nl = saturate(dot(n, l));
-                if (haveDepth && lightColor.w > 0.0) {
-                    float fade = saturate(10.0 - distance(eye.xyz, world) * eye.w);
-                    float cov = 0.0;
-                    float4 receiver = float4(world, 1.0);
-                    if (lightSource.w == 0.0) {
-                        float4 sclip = float4(0.0, 0.0, 0.0, 0.0);
-                        float4 sbias = cascadeBias[0];
-                        float tiled = 0.0;
-                        float2 tileOff = float2(0.0, 0.0);
-                        if (shadowMeta.x > 1.5) {
-                            tiled = 1.0;
-                            bool stable = shadowMeta.y > 0.5;
-                            float d = stable ? distance(cascadeFade.xyz, world) + cascadeFade.w
-                                             : dot(cascadeFade, float4(world, 1.0));
-                            fade = saturate(5.0 - d * (0.5 * eye.w));
-                            float3 d0 = world - cascadeSplit[0].xyz;
-                            float3 d1 = world - cascadeSplit[1].xyz;
-                            float3 d2 = world - cascadeSplit[2].xyz;
-                            float3 d3 = world - cascadeSplit[3].xyz;
-                            float v0 = stable ? dot(d0, d0) : dot(cascadeSplit[0].xyz, world);
-                            float v1 = stable ? dot(d1, d1) : dot(cascadeSplit[1].xyz, world);
-                            float v2 = stable ? dot(d2, d2) : dot(cascadeSplit[2].xyz, world);
-                            float v3 = stable ? dot(d3, d3) : dot(cascadeSplit[3].xyz, world);
-                            if (v0 < cascadeSplit[0].w) {
-                                sclip = mulMat4(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], receiver);
-                                sbias = cascadeBias[0];
-                                tileOff = float2(0.0, 0.0);
-                            } else if (v1 < cascadeSplit[1].w) {
+        }
+        if (active) {
+            half3 lh = (half3)l;
+            half nl = saturate(dot(n, lh));
+            if (haveDepth && lightColor.w > 0.0) {
+                float fade = saturate(10.0 - distance(eye.xyz, world) * eye.w);
+                float cov = 0.0;
+                float4 receiver = float4(world, 1.0);
+                if (lightSource.w == 0.0) {
+                    float4 sclip = float4(0.0, 0.0, 0.0, 0.0);
+                    float4 sbias = cascadeBias[0];
+                    float tiled = 0.0;
+                    float2 tileOff = float2(0.0, 0.0);
+                    if (shadowMeta.x > 1.5) {
+                        tiled = 1.0;
+                        bool stable = shadowMeta.y > 0.5;
+                        float d = stable ? distance(cascadeFade.xyz, world) + cascadeFade.w
+                                         : dot(cascadeFade, float4(world, 1.0));
+                        fade = saturate(5.0 - d * (0.5 * eye.w));
+                        float3 dc = world - cascadeSplit[0].xyz;
+                        float vc = stable ? dot(dc, dc) : dot(cascadeSplit[0].xyz, world);
+                        if (vc < cascadeSplit[0].w) {
+                            sclip = mulMat4(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], receiver);
+                            sbias = cascadeBias[0];
+                            tileOff = float2(0.0, 0.0);
+                        } else {
+                            dc = world - cascadeSplit[1].xyz;
+                            vc = stable ? dot(dc, dc) : dot(cascadeSplit[1].xyz, world);
+                            if (vc < cascadeSplit[1].w) {
                                 sclip = mulMat4(cascadeW2C[4], cascadeW2C[5], cascadeW2C[6], cascadeW2C[7], receiver);
                                 sbias = cascadeBias[1];
                                 tileOff = float2(1.0, 0.0);
-                            } else if (shadowMeta.x > 2.5 && v2 < cascadeSplit[2].w) {
-                                sclip = mulMat4(cascadeW2C[8], cascadeW2C[9], cascadeW2C[10], cascadeW2C[11], receiver);
-                                sbias = cascadeBias[2];
-                                tileOff = float2(0.0, 1.0);
-                            } else if (shadowMeta.x > 3.5 && v3 < cascadeSplit[3].w) {
-                                sclip = mulMat4(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], receiver);
-                                sbias = cascadeBias[3];
-                                tileOff = float2(1.0, 1.0);
+                            } else if (shadowMeta.x > 2.5) {
+                                dc = world - cascadeSplit[2].xyz;
+                                vc = stable ? dot(dc, dc) : dot(cascadeSplit[2].xyz, world);
+                                if (vc < cascadeSplit[2].w) {
+                                    sclip = mulMat4(cascadeW2C[8], cascadeW2C[9], cascadeW2C[10], cascadeW2C[11], receiver);
+                                    sbias = cascadeBias[2];
+                                    tileOff = float2(0.0, 1.0);
+                                } else if (shadowMeta.x > 3.5) {
+                                    dc = world - cascadeSplit[3].xyz;
+                                    vc = stable ? dot(dc, dc) : dot(cascadeSplit[3].xyz, world);
+                                    if (vc < cascadeSplit[3].w) {
+                                        sclip = mulMat4(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], receiver);
+                                        sbias = cascadeBias[3];
+                                        tileOff = float2(1.0, 1.0);
+                                    } else {
+                                        fade = 0.0;
+                                    }
+                                } else {
+                                    fade = 0.0;
+                                }
                             } else {
                                 fade = 0.0;
                             }
-                        } else {
-                            sclip = mulMat4(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], receiver);
                         }
-                        if (fade > 0.0) {
-                            cov = shadowCoverage(shadowMap, sclip, sbias, invMapSizes.xy, tiled, tileOff);
-                        }
-                    } else if (lightCone.w > 0.0) {
-                        float4 sclip = mulMat4(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], receiver);
-                        cov = shadowCoverage(spotMap, sclip, spotBias, invMapSizes.zw, 0.0, float2(0.0, 0.0));
                     } else {
-                        float slot = clamp(floor(lightCone.x + 0.5), 0.0, 7.0);
-                        cov = pointShadowCoverage(pointMap, world, lightSource.xyz,
-                                                  pointShadow, invTargetAndPoint.zw, slot);
+                        sclip = mulMat4(cascadeW2C[0], cascadeW2C[1], cascadeW2C[2], cascadeW2C[3], receiver);
                     }
-                    atten *= 1.0 - lightColor.w * fade * cov;
+                    if (fade > 0.0) {
+                        cov = shadowCoverage(shadowMap, sclip, sbias, invMapSizes.xy, tiled, tileOff);
+                    }
+                } else if (lightCone.w > 0.0) {
+                    float4 sclip = mulMat4(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], receiver);
+                    cov = shadowCoverage(spotMap, sclip, spotBias, invMapSizes.zw, 0.0, float2(0.0, 0.0));
+                } else {
+                    float slot = clamp(floor(lightCone.x + 0.5), 0.0, 7.0);
+                    cov = pointShadowCoverage(pointMap, world, lightSource.xyz,
+                                              pointShadow, invTargetAndPoint.zw, slot);
                 }
-                float3 hv = view + l;
-                float nh = saturate(dot(n, hv * rsqrt(max(dot(hv, hv), 1e-12))));
-                float spec = nh > 0.0 ? pow(nh, max(1e-4, ns.a * 128.0)) : 0.0;
-                float3 color = lightColor.rgb;
-                sum = float4(color * (nl * atten), dot(color, luminance.xyz) * (spec * atten));
+                atten *= 1.0 - lightColor.w * fade * cov;
             }
+            half3 hv = view + lh;
+            float nh = saturate(float(dot(n, hv * rsqrt(max(dot(hv, hv), half(1e-6))))));
+            float spec = nh > 0.0 ? pow(nh, max(1e-4, float(ns.a) * 128.0)) : 0.0;
+            half3 color = (half3)lightColor.rgb;
+            half att = (half)atten;
+            sum = half4(color * (nl * att), dot(color, (half3)luminance.xyz) * (half)(spec * atten));
         }
-        result = passMeta.y > 0.5 ? sum : exp2(-sum);
     }
-    return result;
+    return passMeta.y > 0.5 ? sum : exp2(-sum);
 }
 )";
 
@@ -394,6 +503,30 @@ const CgCompileJob& legacy_prepass_fragment_job() {
         j.stage = Stage::Fragment;
         j.label = "<legacy-prepass> fragment";
         j.source = kLegacyPrepassFragmentCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_prepass_copy_fragment_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<legacy-prepass-copy> fragment";
+        j.source = kLegacyPrepassCopyFragmentCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_prepass_unshadowed_fragment_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<legacy-prepass-unshadowed> fragment";
+        j.source = kLegacyPrepassUnshadowedFragmentCg;
         j.key = cache_key(j.stage, j.source, j.defines);
         return j;
     }();

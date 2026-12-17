@@ -189,6 +189,9 @@ public:
     bool topped_up = false;
     std::atomic<bool> released{false};   // the mixer is done with it: the streamer neither opens nor fills it
     std::atomic<bool> cancelled{false};  // no voice will start on it (main thread): the streamer doesn't open it
+    // Voice is currently virtual (past real_voices): workers skip decoding while true so virtual voices
+    // do not burn Vorbis CPU or trigger false underruns; flips back to false if the voice becomes real.
+    std::atomic<bool> virtual_paused{false};
 
     // Main thread (Mixer::collect): logs what the stream met since the last call (a decode error, data
     // shorter than the header says, a clip with too many channels). The threads that fill it don't log.

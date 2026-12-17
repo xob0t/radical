@@ -293,6 +293,9 @@ struct Prepass {
     gfx::Device* dev = nullptr;
     bool tried_programs = false;
     std::unique_ptr<gfx::Program> vs, ps;
+#ifdef __vita__
+    std::unique_ptr<gfx::Program> ps_copy, ps_unshadowed;
+#endif
     std::unique_ptr<gfx::Buffer> triangle;
     std::unique_ptr<gfx::Texture> normals, buffer, projected;
     bool copy_normals = false;
@@ -330,12 +333,20 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
                                      gfx::gxm::kLegacyPrepassVertexCg, nullptr);
             ps = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-prepass> fragment",
                                      gfx::gxm::kLegacyPrepassFragmentCg, &fs_layout);
+            ps_copy = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-prepass-copy> fragment",
+                                          gfx::gxm::kLegacyPrepassCopyFragmentCg, &fs_layout);
+            ps_unshadowed = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-prepass-unshadowed> fragment",
+                                                gfx::gxm::kLegacyPrepassUnshadowedFragmentCg, &fs_layout);
 #else
             vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kVertex);
             ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, kFragment);
 #endif
         }
+#ifdef __vita__
+        if (!vs || !ps || !ps_copy || !ps_unshadowed) return false;
+#else
         if (!vs || !ps) return false;
+#endif
         if (!triangle) {
             constexpr float vertices[] = {-1, -1, -1, 3, 3, -1};
             triangle = dev->create_buffer(gfx::BufferKind::Vertex, sizeof vertices, vertices, gfx::BufferUsage::Static);
@@ -504,18 +515,26 @@ void Prepass::draw_screen() {
     cb.pass_meta = {0.0f, hdr ? 1.0f : 0.0f, !cam->into_texture ? 1.0f : 0.0f, snapshot ? 1.0f : 0.0f};
 
     if (copy_normals) {
+        call.ps = ps_copy.get();
         cb.pass_meta.x = -1.0f;
         dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
         dev->draw(call);
         if (!lights.empty()) dev->set_render_target(buffer.get(), nullptr);
     }
     for (size_t i = 0; i < lights.size(); ++i) {
+        bool light_shadowed = false;
+        if (snapshot && lights[i].color.w > 0.0f) {
+            if (lights[i].source.w == 0.0f) light_shadowed = g_legacy_shadow.map != nullptr;
+            else if (lights[i].cone.w > 0.0f) light_shadowed = g_legacy_spot_shadow.map != nullptr;
+            else light_shadowed = g_legacy_point_shadows.map != nullptr;
+        }
+        call.ps = light_shadowed ? ps.get() : ps_unshadowed.get();
         cb.pass_meta.x = 1.0f;
         cb.light_source = lights[i].source;
         cb.light_color = lights[i].color;
         cb.light_cone = lights[i].cone;
         cb.point_shadow = {};
-        if (shadows && snapshot && lights[i].source.w > 0.0f && lights[i].cone.w <= 0.0f) {
+        if (light_shadowed && lights[i].source.w > 0.0f && lights[i].cone.w <= 0.0f) {
             const int slot = std::clamp(int(std::floor(lights[i].cone.x + 0.5f)), 0, kMaxPointShadows - 1);
             if (slot < g_legacy_point_shadows.count) cb.point_shadow = g_legacy_point_shadows.params[slot];
         }

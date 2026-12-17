@@ -15,6 +15,7 @@
 //                                         frame's work (frames.tsv work_ms), since a real-time run does it on
 //                                         its own threads. The au_ columns still count the reads and opens.
 //   RADICAL_AUDIO_RATE=<hz>      output rate where the output doesn't impose one (null, wav)
+//   RADICAL_AUDIO_REAL_VOICES=<n>  override AudioManager real voice limit (1..512; Vita defaults to min(m_RealVoiceCount, 16))
 //   RADICAL_AUDIO_PRIME=0        don't prime streaming clips with preloadAudioData (mixer.h, "Priming")
 //   RADICAL_AUDIO_PRELOAD=0      disable eager AudioClip m_PreloadAudioData at scene load (clips load lazily on Play)
 //   RADICAL_AUDIO_KEEP_COMPRESSED=1  keep DecompressOnLoad AudioClips compressed in memory (CompressedInMemory)

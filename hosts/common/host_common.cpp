@@ -349,6 +349,7 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
         // Include internal Legacy Deferred lighting resolve & shadow caster programs so Vita never needs SceShaccCg.
         for (const gfx::gxm::CgCompileJob* j :
              {&gfx::gxm::legacy_prepass_vertex_job(), &gfx::gxm::legacy_prepass_fragment_job(),
+              &gfx::gxm::legacy_prepass_copy_fragment_job(), &gfx::gxm::legacy_prepass_unshadowed_fragment_job(),
               &gfx::gxm::legacy_shadow_caster_vertex_job(), &gfx::gxm::legacy_shadow_depth_fragment_job(),
               &gfx::gxm::legacy_shadow_cutout_vertex_job(), &gfx::gxm::legacy_shadow_cutout_fragment_job()}) {
             jobs.try_emplace(j->key, *j);

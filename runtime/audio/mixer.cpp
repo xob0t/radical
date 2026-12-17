@@ -683,7 +683,7 @@ Mixer::Mixer(const MixerConfig& config) : config_(config) {
     if (!config_.frame_driven &&
         (g_fail_streamer_start_for_tests.load(std::memory_order_acquire) ||
          !streamer_.start("radical_audio_stream", [this] { streamer_main(); },
-                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High))) {
+                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low))) {
         // No thread for the streamer: render() fills the streams itself, as in a frame-driven run.
         RWARN("audio", "no streamer thread: streams are decoded by the mixer as it renders");
         config_.frame_driven = true;
@@ -719,7 +719,7 @@ bool Mixer::ensure_mem_worker() {
         }
     }
     if (mem_worker_.start("radical_audio_mem", [this] { mem_worker_main(); },
-                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::High)) {
+                          platform::NativeThread::kDefaultStack, platform::NativeThread::Priority::Low)) {
         mem_running_.store(true, std::memory_order_release);
         return true;
     }
@@ -1957,6 +1957,9 @@ void Mixer::mix_block(float* out) {
         stats_.virtual_blocks++;
     }
     if (order_count_ > stats_.peak_voices) stats_.peak_voices = order_count_;
+    for (size_t i = 0; i < order_count_; i++) {
+        order_[i]->stream->virtual_paused.store(int(i) >= config_.real_voices, std::memory_order_relaxed);
+    }
     // Link same-source voices for a single distortion pass. Keep their real/virtual
     // slots in the sorted order, including when one-shots have different gains.
     for (size_t i = order_count_; i > 0; --i) {
@@ -2668,6 +2671,35 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         return;
     }
 
+    // Virtual real-time worker-filled voice that has already ramped silent: advance its cursor on the
+    // DSP clock in O(1) without draining the ring buffer, waking Vorbis workers, or counting underruns.
+    // Frame-driven runs keep the exact sample-pull path for bit-identical deterministic output.
+    if (!audible && !ramp && !config_.frame_driven && !v.mixer_fills) {
+        const bool loop_now = st.loop.load(std::memory_order_relaxed);
+        if (!v.primed) {
+            v.primed = true;
+            v.cur[0] = v.cur[1] = 0;
+            v.next[0] = v.next[1] = 0;
+            v.cur_index = v.first_frame;
+            v.next_wrapped = false;
+            const double whole = std::floor(start_pos);
+            v.frac = uint32_t(std::min(4294967295.0, (start_pos - whole) * 4294967296.0));
+            const int64_t advance_frames = int64_t(whole) > 0 ? int64_t(whole) - 1 : 0;
+            v.cur_index += advance_frames;
+        }
+        const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
+        v.frac = uint32_t(total_acc);
+        v.cur_index += int64_t(total_acc >> 32);
+        if (v.length <= 0) {
+            finish_voice(v);
+        } else if (v.cur_index >= v.length) {
+            if (!loop_now) finish_voice(v);
+            else v.cur_index %= v.length;
+        }
+        if (!v.done && ends_here) finish_voice(v);
+        return;
+    }
+
     if (!v.primed) {
         v.primed = true;
         v.cur[0] = v.cur[1] = 0;
@@ -2785,7 +2817,8 @@ void Mixer::mem_worker_main() {
                 if (s->owner() != Stream::Owner::MemWorker) continue;
                 if (!s->settled()) {
                     if (!s->cancelled.load()) opening.push_back(s);
-                } else if (s->streamer_filled() && s->wants_fill()) {
+                } else if (s->streamer_filled() && !s->virtual_paused.load(std::memory_order_relaxed) &&
+                           s->wants_fill()) {
                     fills.emplace_back(s->available(), s);
                 }
             }
@@ -2818,7 +2851,7 @@ void Mixer::mem_worker_main() {
         }
         std::sort(fills.begin(), fills.end(), by_held);
         for (const auto& w : fills) {
-            if (w.second->released.load()) continue;
+            if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
             w.second->note_worker(Stream::Owner::MemWorker);
             done += w.second->fill(8192);
         }
@@ -2886,7 +2919,8 @@ void Mixer::streamer_main() {
                 if (s->owner() != Stream::Owner::Streamer) continue;
                 if (!s->settled()) {
                     if (!s->cancelled.load()) opening.push_back(s);  // a voice still waits for it
-                } else if (s->streamer_filled() && s->wants_fill()) {
+                } else if (s->streamer_filled() && !s->virtual_paused.load(std::memory_order_relaxed) &&
+                           s->wants_fill()) {
                     (!s->topped_up ? fresh : s->low() ? urgent : rest).emplace_back(s->available(), s);
                 }
             }
@@ -2903,7 +2937,7 @@ void Mixer::streamer_main() {
             std::sort(list->begin(), list->end(), by_held);
             for (const auto& w : *list) {
                 if (cached_pending_.exchange(false)) done += open_cached();
-                if (w.second->released.load()) continue;
+                if (w.second->released.load() || w.second->virtual_paused.load(std::memory_order_relaxed)) continue;
                 w.second->note_worker(Stream::Owner::Streamer);
                 done += w.second->fill(8192);
                 w.second->topped_up = true;
