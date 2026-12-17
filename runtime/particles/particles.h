@@ -158,7 +158,7 @@ struct MinMaxCurve {
     // Whether the value changes with time (a curve), so a per-step value has to be evaluated per particle.
     bool varies() const { return mode == kCurve || mode == kTwoCurves; }
     // Whether evaluation uses the per-particle random `r`.
-    bool needs_random() const { return mode == kTwoCurves || mode == kTwoConstants; }
+    bool needs_random() const { return mode == kTwoCurves || (mode == kTwoConstants && min_scalar != scalar); }
     float max_value() const;
 };
 
@@ -540,6 +540,7 @@ public:
     mutable uint16_t geom_cache_slot = 0xffffu;
 
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
+    void compute_world_bounds(Vector3& center, Vector3& extents) const override;
 };
 
 // --- Playback API -----------------------------------------------------------------------------------------------

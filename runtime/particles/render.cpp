@@ -1064,6 +1064,53 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
 
     Vector3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
     bool any = false;
+    if (uniform_size && !size_mod.enabled && !size_speed.enabled) {
+        if (f.space_is_identity) {
+            for (const Particle& p : ps->particles) {
+                const float rad = std::fabs(p.start_size.x) * diag_factor;
+                const Vector3& wp = p.position;
+                if (wp.x - rad < lo.x) lo.x = wp.x - rad;
+                if (wp.y - rad < lo.y) lo.y = wp.y - rad;
+                if (wp.z - rad < lo.z) lo.z = wp.z - rad;
+                if (wp.x + rad > hi.x) hi.x = wp.x + rad;
+                if (wp.y + rad > hi.y) hi.y = wp.y + rad;
+                if (wp.z + rad > hi.z) hi.z = wp.z + rad;
+            }
+            center = (lo + hi) * 0.5f;
+            extents = (hi - lo) * 0.5f;
+            return store(true);
+        }
+        float max_sx = 0.0f;
+        for (const Particle& p : ps->particles) {
+            const Vector3& pos = p.position;
+            if (pos.x < lo.x) lo.x = pos.x;
+            if (pos.y < lo.y) lo.y = pos.y;
+            if (pos.z < lo.z) lo.z = pos.z;
+            if (pos.x > hi.x) hi.x = pos.x;
+            if (pos.y > hi.y) hi.y = pos.y;
+            if (pos.z > hi.z) hi.z = pos.z;
+            const float ax = std::fabs(p.start_size.x);
+            if (ax > max_sx) max_sx = ax;
+        }
+        const Vector3 sc = (lo + hi) * 0.5f;
+        const Vector3 se = (hi - lo) * 0.5f;
+        const float rad = max_sx * diag_factor;
+        center = f.to_world(sc);
+        if (f.space_rot_is_identity) {
+            const float sx_abs = f.space_scale_is_one ? 1.0f : std::fabs(f.space_scale.x);
+            const float sy_abs = f.space_scale_is_one ? 1.0f : std::fabs(f.space_scale.y);
+            const float sz_abs = f.space_scale_is_one ? 1.0f : std::fabs(f.space_scale.z);
+            extents = {se.x * sx_abs + rad, se.y * sy_abs + rad, se.z * sz_abs + rad};
+        } else {
+            const Vector3 c0 = f.space_scale_is_one ? f.space_rot.c0 : (f.space_rot.c0 * f.space_scale.x);
+            const Vector3 c1 = f.space_scale_is_one ? f.space_rot.c1 : (f.space_rot.c1 * f.space_scale.y);
+            const Vector3 c2 = f.space_scale_is_one ? f.space_rot.c2 : (f.space_rot.c2 * f.space_scale.z);
+            extents = {std::fabs(c0.x) * se.x + std::fabs(c1.x) * se.y + std::fabs(c2.x) * se.z + rad,
+                       std::fabs(c0.y) * se.x + std::fabs(c1.y) * se.y + std::fabs(c2.y) * se.z + rad,
+                       std::fabs(c0.z) * se.x + std::fabs(c1.z) * se.y + std::fabs(c2.z) * se.z + rad};
+        }
+        return store(true);
+    }
     for (const Particle& p : ps->particles) {
         const float t = (need_t && p.start_lifetime > 0.0f)
                             ? std::clamp(1.0f - p.lifetime / p.start_lifetime, 0.0f, 1.0f)
@@ -1124,17 +1171,80 @@ void ParticleSystemRenderer::compute_local_bounds(Vector3& center, Vector3& exte
     const ParticleSystem* ps = system_of(this);
     if (!ps || ps->particles.empty()) return;
     Frame f;
-    if (!make_frame(ps, f)) return;
+    if (!make_render_frame(ps, 0, f)) return;
     const Transform* t = game_object->transform();
+    const render::Matrix4 w2l = render::transform_local_to_world(t).inverse();
     Vector3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
     for (const Particle& p : ps->particles) {
-        const Vector3 lp = t->inverse_transform_point(f.to_world(p.position));
+        const Vector3 lp = w2l.point(f.to_world(p.position));
         const float s = std::max(p.start_size.x, p.start_size.y) * 0.5f;
-        lo = {std::min(lo.x, lp.x - s), std::min(lo.y, lp.y - s), std::min(lo.z, lp.z - s)};
-        hi = {std::max(hi.x, lp.x + s), std::max(hi.y, lp.y + s), std::max(hi.z, lp.z + s)};
+        if (lp.x - s < lo.x) lo.x = lp.x - s;
+        if (lp.y - s < lo.y) lo.y = lp.y - s;
+        if (lp.z - s < lo.z) lo.z = lp.z - s;
+        if (lp.x + s > hi.x) hi.x = lp.x + s;
+        if (lp.y + s > hi.y) hi.y = lp.y + s;
+        if (lp.z + s > hi.z) hi.z = lp.z + s;
     }
     center = (lo + hi) * 0.5f;
     extents = (hi - lo) * 0.5f;
+}
+
+void ParticleSystemRenderer::compute_world_bounds(Vector3& center, Vector3& extents) const {
+    center = {0, 0, 0};
+    extents = {0, 0, 0};
+    const ParticleSystem* ps = system_of(this);
+    if (!ps || ps->particles.empty()) return;
+    Frame f;
+    if (!make_render_frame(ps, 0, f)) return;
+    Vector3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+    if (f.space_is_identity) {
+        for (const Particle& p : ps->particles) {
+            const float s = std::max(p.start_size.x, p.start_size.y) * 0.5f;
+            const Vector3& wp = p.position;
+            if (wp.x - s < lo.x) lo.x = wp.x - s;
+            if (wp.y - s < lo.y) lo.y = wp.y - s;
+            if (wp.z - s < lo.z) lo.z = wp.z - s;
+            if (wp.x + s > hi.x) hi.x = wp.x + s;
+            if (wp.y + s > hi.y) hi.y = wp.y + s;
+            if (wp.z + s > hi.z) hi.z = wp.z + s;
+        }
+        center = (lo + hi) * 0.5f;
+        extents = (hi - lo) * 0.5f;
+        return;
+    }
+    float max_s = 0.0f;
+    for (const Particle& p : ps->particles) {
+        const Vector3& pos = p.position;
+        if (pos.x < lo.x) lo.x = pos.x;
+        if (pos.y < lo.y) lo.y = pos.y;
+        if (pos.z < lo.z) lo.z = pos.z;
+        if (pos.x > hi.x) hi.x = pos.x;
+        if (pos.y > hi.y) hi.y = pos.y;
+        if (pos.z > hi.z) hi.z = pos.z;
+        const float s = std::max(p.start_size.x, p.start_size.y) * 0.5f;
+        if (s > max_s) max_s = s;
+    }
+    const Vector3 sc = (lo + hi) * 0.5f;
+    const Vector3 se = (hi - lo) * 0.5f;
+    center = f.to_world(sc);
+    if (f.space_rot_is_identity) {
+        const float sx_abs = f.space_scale_is_one ? 1.0f : std::fabs(f.space_scale.x);
+        const float sy_abs = f.space_scale_is_one ? 1.0f : std::fabs(f.space_scale.y);
+        const float sz_abs = f.space_scale_is_one ? 1.0f : std::fabs(f.space_scale.z);
+        const float ws = max_s * std::max({sx_abs, sy_abs, sz_abs});
+        extents = {se.x * sx_abs + ws, se.y * sy_abs + ws, se.z * sz_abs + ws};
+    } else {
+        const Vector3 c0 = f.space_scale_is_one ? f.space_rot.c0 : (f.space_rot.c0 * f.space_scale.x);
+        const Vector3 c1 = f.space_scale_is_one ? f.space_rot.c1 : (f.space_rot.c1 * f.space_scale.y);
+        const Vector3 c2 = f.space_scale_is_one ? f.space_rot.c2 : (f.space_rot.c2 * f.space_scale.z);
+        const float ws =
+            max_s * (f.space_scale_is_one
+                         ? 1.0f
+                         : std::max({std::fabs(f.space_scale.x), std::fabs(f.space_scale.y), std::fabs(f.space_scale.z)}));
+        extents = {std::fabs(c0.x) * se.x + std::fabs(c1.x) * se.y + std::fabs(c2.x) * se.z + ws,
+                   std::fabs(c0.y) * se.x + std::fabs(c1.y) * se.y + std::fabs(c2.y) * se.z + ws,
+                   std::fabs(c0.z) * se.x + std::fabs(c1.z) * se.y + std::fabs(c2.z) * se.z + ws};
+    }
 }
 
 namespace {
@@ -1182,6 +1292,43 @@ inline void velocity_alignment_basis(const Vector3& wvel, bool is_mesh, Vector3&
     }
 }
 
+// Fast single-precision sin/cos for Vita billboard vertex rotation (< 2e-7 rad / < 0.0001 px error on |a| < 8192).
+// Avoids two software libm calls per particle on ARMv7.
+inline void fast_sincos_impl(float a, float& s, float& c) {
+    if (!(std::fabs(a) < 8192.0f)) {
+        s = std::sin(a);
+        c = std::cos(a);
+        return;
+    }
+    constexpr float kTwoOverPi = 0.63661977236758134308f;
+    constexpr float kHalfPiHi = 1.5707962512969970703125f;
+    constexpr float kHalfPiLo = 7.549789948768648e-8f;
+    const float t = a * kTwoOverPi;
+    const int k = int(t >= 0.0f ? (t + 0.5f) : (t - 0.5f));
+    const float kf = float(k);
+    const float x = (a - kf * kHalfPiHi) - kf * kHalfPiLo;
+    const float x2 = x * x;
+    const float sp =
+        x + x * x2 * (-0.1666666716337204f + x2 * (0.00833333101850819f - 0.0001980741872793965f * x2));
+    const float cp = 1.0f + x2 * (-0.5f + x2 * (0.04166664183139801f - 0.001388839743173248f * x2));
+    switch (k & 3) {
+        case 0: s = sp; c = cp; break;
+        case 1: s = cp; c = -sp; break;
+        case 2: s = -sp; c = -cp; break;
+        default: s = -cp; c = sp; break;
+    }
+}
+
+// Billboard quad rotation sin/cos: uses inlined fast_sincos_impl on PS Vita ARMv7 and exact std::sin/std::cos on PC.
+inline void billboard_sincos(float a, float& s, float& c) {
+#ifdef __vita__
+    fast_sincos_impl(a, s, c);
+#else
+    s = std::sin(a);
+    c = std::cos(a);
+#endif
+}
+
 // Applies Unity's ZXY Euler particle rotation (Ry * Rx * Rz) inside the alignment basis [right, up, fwd].
 // Billboards negate Euler angles (positive Z turns clockwise as seen by the camera); Mesh mode uses positive angles.
 inline void apply_particle_rotation(const Vector3& right, const Vector3& up, const Vector3& fwd, const Vector3& rot,
@@ -1194,7 +1341,8 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
             return;
         }
         const float a = is_mesh ? rot.z : -rot.z;
-        const float ca = std::cos(a), sa = std::sin(a);
+        float sa, ca;
+        billboard_sincos(a, sa, ca);
         rr = right * ca + up * sa;
         uu = up * ca - right * sa;
         return;
@@ -1541,6 +1689,112 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
     VertT* dst = out_verts.data() + base_verts;
 
     const bool cull_in_loop = cull && !sorted;
+    if constexpr (kPackedColor) {
+        if (cull_in_loop && !mt && xy_billboard && !c.main.size3d && !size_mod.enabled && !size_speed.enabled &&
+            !col_mod.enabled && !col_speed.enabled && !sheet && !any_flip &&
+            r->pivot.x == 0.0f && r->pivot.y == 0.0f &&
+            frustum->ortho_axis_aligned && f.space_is_identity && cam.ortho) {
+            const float f_min_x = frustum->min_x, f_max_x = frustum->max_x;
+            const float f_min_y = frustum->min_y, f_max_y = frustum->max_y;
+            const float f_min_z = frustum->min_z, f_max_z = frustum->max_z;
+            const float rad_scale = (abs_scx + abs_scy) * 0.5005f;
+            const float max_sc = std::max(abs_scx, abs_scy);
+            const bool same_sc = (abs_scx == abs_scy);
+            const bool early_cull = !ortho_has_lo;
+            for (size_t k = 0; k < loop_count; ++k) {
+                const Particle& p = particles[k];
+                const float raw_s = p.start_size.x;
+                if (!(raw_s > 0.0f)) continue;
+                const Vector3& wp = p.position;
+                if (early_cull) {
+                    const float rad_hi = raw_s * rad_scale;
+                    ++cull_tested;
+                    if (wp.x + rad_hi < f_min_x || wp.x - rad_hi > f_max_x ||
+                        wp.y + rad_hi < f_min_y || wp.y - rad_hi > f_max_y ||
+                        wp.z + rad_hi < f_min_z || wp.z - rad_hi > f_max_z) {
+                        ++cull_culled;
+                        culled_any = true;
+                        continue;
+                    }
+                }
+                float sx = raw_s * abs_scx;
+                float sy = same_sc ? sx : (raw_s * abs_scy);
+                if (has_minmax) {
+                    const float raw_m = same_sc ? sx : (raw_s * max_sc);
+                    if (raw_m < min_raw_size) min_raw_size = raw_m;
+                    if (raw_m > max_raw_size) max_raw_size = raw_m;
+                    if (ortho_has_hi && raw_m > ortho_hi) {
+                        clamped_any = true;
+                        const float inv = ortho_hi / raw_m;
+                        sx *= inv;
+                        sy *= inv;
+                    } else if (ortho_has_lo && raw_m < ortho_lo) {
+                        clamped_any = true;
+                        const float inv = ortho_lo / raw_m;
+                        sx *= inv;
+                        sy *= inv;
+                    }
+                }
+                if (!early_cull) {
+                    const float rad = (sx + sy) * 0.5005f;
+                    ++cull_tested;
+                    if (wp.x + rad < f_min_x || wp.x - rad > f_max_x ||
+                        wp.y + rad < f_min_y || wp.y - rad > f_max_y ||
+                        wp.z + rad < f_min_z || wp.z - rad > f_max_z) {
+                        ++cull_culled;
+                        culled_any = true;
+                        continue;
+                    }
+                }
+                const uint32_t out_col = p.start_color;
+                const float hx = sx * 0.5f, hy = sy * 0.5f;
+                const float z = wp.z;
+                if (p.rotation.x == 0.0f && p.rotation.y == 0.0f) {
+                    if (p.rotation.z == 0.0f) {
+                        const float x0 = wp.x - hx, x1 = wp.x + hx;
+                        const float y0 = wp.y - hy, y1 = wp.y + hy;
+                        dst[0] = {{x0, y0, z}, out_col, {0.0f, 0.0f}};
+                        dst[1] = {{x0, y1, z}, out_col, {0.0f, 1.0f}};
+                        dst[2] = {{x1, y1, z}, out_col, {1.0f, 1.0f}};
+                        dst[3] = {{x1, y0, z}, out_col, {1.0f, 0.0f}};
+                    } else {
+                        float sa, ca;
+                        billboard_sincos(-p.rotation.z, sa, ca);
+                        const float ax_x = ca * hx, ax_y = sa * hx;
+                        const float ay_x = -sa * hy, ay_y = ca * hy;
+                        const float l_x = wp.x - ax_x, l_y = wp.y - ax_y;
+                        const float r_x = wp.x + ax_x, r_y = wp.y + ax_y;
+                        dst[0] = {{l_x - ay_x, l_y - ay_y, z}, out_col, {0.0f, 0.0f}};
+                        dst[1] = {{l_x + ay_x, l_y + ay_y, z}, out_col, {0.0f, 1.0f}};
+                        dst[2] = {{r_x + ay_x, r_y + ay_y, z}, out_col, {1.0f, 1.0f}};
+                        dst[3] = {{r_x - ay_x, r_y - ay_y, z}, out_col, {1.0f, 0.0f}};
+                    }
+                } else {
+                    Vector3 rr, uu, ff_rot;
+                    apply_particle_rotation(base_right, base_up, base_fwd, p.rotation, false, rr, uu, ff_rot);
+                    const Vector3 ax = rr * hx, ay = uu * hy;
+                    const Vector3 c_m_ax = wp - ax, c_p_ax = wp + ax;
+                    dst[0] = {c_m_ax - ay, out_col, {0.0f, 0.0f}};
+                    dst[1] = {c_m_ax + ay, out_col, {0.0f, 1.0f}};
+                    dst[2] = {c_p_ax + ay, out_col, {1.0f, 1.0f}};
+                    dst[3] = {c_p_ax - ay, out_col, {1.0f, 0.0f}};
+                }
+                dst += 4;
+            }
+            if (cull_tested) {
+                g_cull_stats.tested += cull_tested;
+                g_cull_stats.culled += cull_culled;
+            }
+            if (out_culled_any) *out_culled_any = culled_any;
+            if (out_ortho_bounds) {
+                out_ortho_bounds->clamped_any = clamped_any;
+                out_ortho_bounds->min_raw_size = min_raw_size;
+                out_ortho_bounds->max_raw_size = max_raw_size;
+            }
+            out_verts.set_size_uninit(size_t(dst - out_verts.data()));
+            return first_sprite;
+        }
+    }
     for (size_t k = 0; k < loop_count; k++) {
         const Particle& p = sorted_prepped ? particles[g_sorted_prep[g_keys[k].second].idx]
                                            : particles[sorted ? g_keys[k].second : uint32_t(k)];
@@ -1778,7 +2032,8 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 dst[3] = {{x1, y0, z}, out_col, {u1, v0}};
             } else {
                 const float a = -p.rotation.z;
-                const float ca = std::cos(a), sa = std::sin(a);
+                float sa, ca;
+                billboard_sincos(a, sa, ca);
                 float cx = wp.x, cy = wp.y;
                 if (off_x != 0.0f) {
                     cx += ca * off_x;
@@ -2590,6 +2845,8 @@ void draw_renderer_batch_impl(const ParticleSystemRenderer* const* list, size_t 
 }
 
 }  // namespace
+
+void fast_sincos(float a, float& s, float& c) { fast_sincos_impl(a, s, c); }
 
 bool system_uses_unorm8_color(const SystemConfig& c) {
     // Compact 24-byte ParticleVert24 (UNorm8 RGBA) is lossless-range whenever every active color source

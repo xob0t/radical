@@ -4159,6 +4159,199 @@ int main() {
         expect(!system_uses_unorm8_color(c), "HDR startColor uses Float32");
     }
 
+    // --- Fast kTwoConstants ballistic simulation + compute_world_bounds + ortho XY billboard culling ---
+    {
+        // 1. MinMaxCurve::needs_random() skips degenerate equal-bounds kTwoConstants.
+        MinMaxCurve eq;
+        eq.mode = kTwoConstants;
+        eq.min_scalar = 0.0f;
+        eq.scalar = 0.0f;
+        expect(!eq.needs_random(), "kTwoConstants with min == max does not need random");
+        eq.min_scalar = -1.0f;
+        eq.scalar = 1.0f;
+        expect(eq.needs_random(), "kTwoConstants with min != max needs random");
+        eq.min_scalar = NAN;
+        eq.scalar = NAN;
+        expect(eq.needs_random(), "kTwoConstants with NaN conservatively needs random");
+
+        // 2. ForceModule + RotationModule kTwoConstants fast_ballistic parity against general path
+        //    (forced onto the general path via a no-op LimitVelocityModule with huge limit & zero drag).
+        auto make_two_const_system = [&](bool force_slow, bool three_axis_force, bool sep_rot) {
+            GameObject* go = make_go(force_slow ? "two_const_slow" : "two_const_fast");
+            Transform* tf = go->transform();
+            tf->local_position = {1.5f, 2.5f, -0.5f};
+            // 90 deg about X (like downward snow emitter)
+            tf->local_rotation = {0.70710678f, 0.0f, 0.0f, 0.70710678f};
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            SystemConfig& cfg = ps->edit();
+            cfg.main.duration = 5.0f;
+            cfg.main.looping = true;
+            cfg.main.simulation_space = 1;  // World
+            cfg.main.auto_random_seed = false;
+            cfg.main.random_seed = 0x13579bdfu;
+            cfg.main.max_particles = 128;
+            cfg.main.start_lifetime.mode = kTwoConstants;
+            cfg.main.start_lifetime.min_scalar = 4.0f;
+            cfg.main.start_lifetime.scalar = 8.0f;
+            cfg.main.start_speed.mode = kTwoConstants;
+            cfg.main.start_speed.min_scalar = 1.0f;
+            cfg.main.start_speed.scalar = 2.5f;
+            cfg.main.start_size.mode = kConstant;
+            cfg.main.start_size.scalar = 0.25f;
+            cfg.emission.rate_over_time = MinMaxCurve(60.0f);
+            cfg.shape.type = kBox;
+            cfg.shape.scale = {20.0f, 1.0f, 1.0f};
+            ForceModule& fm = cfg.force.ensure();
+            fm.enabled = true;
+            fm.world_space = false;
+            fm.x.mode = kTwoConstants;
+            fm.x.min_scalar = 1.0f;
+            fm.x.scalar = -1.0f;
+            fm.y.mode = kTwoConstants;
+            fm.y.min_scalar = three_axis_force ? -0.5f : 0.0f;
+            fm.y.scalar = three_axis_force ? 0.5f : 0.0f;
+            fm.z.mode = kTwoConstants;
+            fm.z.min_scalar = three_axis_force ? 0.2f : 0.0f;
+            fm.z.scalar = three_axis_force ? -0.3f : 0.0f;
+            RotationModule& rm = cfg.rotation.ensure();
+            rm.enabled = true;
+            rm.separate_axes = sep_rot;
+            rm.z.mode = kTwoConstants;
+            rm.z.min_scalar = 0.0f;
+            rm.z.scalar = 1.5707963f;
+            if (sep_rot) {
+                rm.x.mode = kTwoConstants;
+                rm.x.min_scalar = -0.5f;
+                rm.x.scalar = 0.5f;
+                rm.y.mode = kConstant;
+                rm.y.scalar = 0.25f;
+            }
+            if (force_slow) {
+                LimitVelocityModule& lm = cfg.limit_velocity.ensure();
+                lm.enabled = true;
+                lm.magnitude = MinMaxCurve(1e6f);
+                lm.drag = MinMaxCurve(0.0f);
+                lm.dampen = 0.0f;
+            }
+            play(ps);
+            for (int f = 0; f < 40; ++f) step(ps, 1.0f / 60.0f);
+            return ps;
+        };
+
+        ParticleSystem* fast_1ax = make_two_const_system(false, false, false);
+        ParticleSystem* slow_1ax = make_two_const_system(true, false, false);
+        expect(!fast_1ax->particles.empty() && fast_1ax->particles.size() == slow_1ax->particles.size() &&
+                   std::memcmp(fast_1ax->particles.data(), slow_1ax->particles.data(),
+                               fast_1ax->particles.size() * sizeof(Particle)) == 0,
+               "fast_ballistic 1-axis kTwoConstants Force+Rotation is bit-identical to general path");
+
+        ParticleSystem* fast_3ax = make_two_const_system(false, true, true);
+        ParticleSystem* slow_3ax = make_two_const_system(true, true, true);
+        expect(!fast_3ax->particles.empty() && fast_3ax->particles.size() == slow_3ax->particles.size() &&
+                   std::memcmp(fast_3ax->particles.data(), slow_3ax->particles.data(),
+                               fast_3ax->particles.size() * sizeof(Particle)) == 0,
+               "fast_ballistic 3-axis kTwoConstants Force+Rotation3D is bit-identical to general path");
+
+        // 3. ParticleSystemRenderer::compute_world_bounds() and compute_local_bounds() in World and Local space.
+        {
+            GameObject* parent = make_go("bounds_parent");
+            parent->transform()->local_position = {10.0f, -5.0f, 2.0f};
+            GameObject* child = make_go("bounds_child");
+            child->transform()->set_parent(parent->transform(), false);
+            child->transform()->local_position = {3.0f, 4.0f, 0.0f};
+            child->transform()->local_rotation = {0.70710678f, 0.0f, 0.0f, 0.70710678f};
+            auto* ps = new ParticleSystem();
+            child->add_component(ps);
+            auto* pr = new ParticleSystemRenderer();
+            child->add_component(pr);
+            ps->edit().main.simulation_space = 1;  // World
+            Particle p0{}, p1{};
+            p0.position = {-2.0f, 1.0f, 0.0f};
+            p0.start_size = {2.0f, 2.0f, 2.0f};
+            p0.lifetime = p0.start_lifetime = 1.0f;
+            p1.position = {6.0f, 5.0f, 4.0f};
+            p1.start_size = {4.0f, 4.0f, 4.0f};
+            p1.lifetime = p1.start_lifetime = 1.0f;
+            ps->particles = {p0, p1};
+            Vector3 wc{}, we{};
+            pr->compute_world_bounds(wc, we);
+            // X: [-3, 8] -> c=2.5, e=5.5; Y: [0, 7] -> c=3.5, e=3.5; Z: [-1, 6] -> c=2.5, e=3.5
+            expect(near(wc.x, 2.5f) && near(wc.y, 3.5f) && near(wc.z, 2.5f) &&
+                       near(we.x, 5.5f) && near(we.y, 3.5f) && near(we.z, 3.5f),
+                   "ParticleSystemRenderer::compute_world_bounds matches exact world AABB");
+
+            // Local bounds: verify hoisted inverse matrix matches Transform::inverse_transform_point.
+            Vector3 lc{}, le{};
+            pr->compute_local_bounds(lc, le);
+            const Vector3 l0 = child->transform()->inverse_transform_point(p0.position);
+            const Vector3 l1 = child->transform()->inverse_transform_point(p1.position);
+            const Vector3 exp_lo{std::min(l0.x - 1.0f, l1.x - 2.0f), std::min(l0.y - 1.0f, l1.y - 2.0f),
+                                 std::min(l0.z - 1.0f, l1.z - 2.0f)};
+            const Vector3 exp_hi{std::max(l0.x + 1.0f, l1.x + 2.0f), std::max(l0.y + 1.0f, l1.y + 2.0f),
+                                 std::max(l0.z + 1.0f, l1.z + 2.0f)};
+            expect(near(lc.x, (exp_lo.x + exp_hi.x) * 0.5f) && near(lc.y, (exp_lo.y + exp_hi.y) * 0.5f) &&
+                       near(lc.z, (exp_lo.z + exp_hi.z) * 0.5f) && near(le.x, (exp_hi.x - exp_lo.x) * 0.5f) &&
+                       near(le.y, (exp_hi.y - exp_lo.y) * 0.5f) && near(le.z, (exp_hi.z - exp_lo.z) * 0.5f),
+                   "ParticleSystemRenderer::compute_local_bounds matches inverse_transform_point");
+
+            // Local simulation space world bounds cover every particle's world position + half-size.
+            ps->edit().main.simulation_space = 0;  // Local
+            pr->compute_world_bounds(wc, we);
+            const Vector3 w0 = child->transform()->transform_point(p0.position);
+            const Vector3 w1 = child->transform()->transform_point(p1.position);
+            const bool covers = (w0.x - 1.0f >= wc.x - we.x - 1e-3f) && (w0.x + 1.0f <= wc.x + we.x + 1e-3f) &&
+                                (w1.y - 2.0f >= wc.y - we.y - 1e-3f) && (w1.y + 2.0f <= wc.y + we.y + 1e-3f) &&
+                                (w1.z - 2.0f >= wc.z - we.z - 1e-3f) && (w1.z + 2.0f <= wc.z + we.z + 1e-3f);
+            expect(covers, "ParticleSystemRenderer::compute_world_bounds covers rotated local-space particles");
+        }
+
+        // 4. fast_sincos accuracy directly across quadrants + BakeMesh rotated corners.
+        {
+            const float angles[] = {-9000.0f, -100.0f, -3.5f, -0.75f, 0.0f, 0.42f, 1.5707963f, 3.1415926f, 25.0f, 9000.0f};
+            float max_sc_err = 0.0f;
+            for (float a : angles) {
+                float fs = 0.0f, fc = 0.0f;
+                fast_sincos(a, fs, fc);
+                max_sc_err = std::max(max_sc_err, std::fabs(fs - std::sin(a)));
+                max_sc_err = std::max(max_sc_err, std::fabs(fc - std::cos(a)));
+            }
+            expect(max_sc_err < 1e-5f, "fast_sincos matches std::sin/std::cos within 1e-5 across all quadrants");
+
+            GameObject* go = make_go("fast_sincos_rot");
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            auto* pr = new ParticleSystemRenderer();
+            go->add_component(pr);
+            ps->edit().main.simulation_space = 1;
+            for (float a : angles) {
+                Particle p{};
+                p.position = {0.0f, 0.0f, 0.0f};
+                p.start_size = {2.0f, 2.0f, 2.0f};
+                p.rotation = {0.0f, 0.0f, a};
+                p.lifetime = p.start_lifetime = 1.0f;
+                p.start_color = 0xffffffffu;
+                ps->particles.push_back(p);
+            }
+            auto* mesh = new render::Mesh();
+            expect(bake_mesh(pr, nullptr, 3, mesh) && mesh->vertex_count() == int(std::size(angles) * 4),
+                   "BakeMesh rotated particles across quadrants");
+            std::vector<uint8_t> bytes;
+            expect(mesh->read_channel(0, gfx::AttribFormat::Float32, 3, bytes), "read rotated BakeMesh positions");
+            const auto* pos = reinterpret_cast<const Vector3*>(bytes.data());
+            float max_err = 0.0f;
+            for (size_t i = 0; i < std::size(angles); ++i) {
+                const float a = -angles[i];
+                const float ca = std::cos(a), sa = std::sin(a);
+                // dst[0] is (-ax - ay) with hx=hy=1: ax=(ca,sa), ay=(-sa,ca) => (-ca+sa, -sa-ca)
+                const float ex = -ca + sa, ey = -sa - ca;
+                max_err = std::max(max_err, std::fabs(pos[i * 4].x - ex));
+                max_err = std::max(max_err, std::fabs(pos[i * 4].y - ey));
+            }
+            expect(max_err < 1e-5f, "billboard corners match std::sin/std::cos within 1e-5");
+        }
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }
