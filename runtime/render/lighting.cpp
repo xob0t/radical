@@ -1387,10 +1387,12 @@ namespace {
 
 struct FrameLight {
     const Light* light = nullptr;
+    uint64_t light_creation = 0;
     int32_t type = Light::Point;
     int32_t render_mode = Light::Auto;
     uint32_t mask = 0;
     Vector3 pos{0, 0, 0};
+    Quaternion rot{0, 0, 0, 1};
     Vector3 to_light{0, 0, -1};  // directional: unit vector towards the light (minus its forward)
     Vector3 right{1, 0, 0};
     Vector3 up{0, 1, 0};
@@ -1400,6 +1402,8 @@ struct FrameLight {
     float inv_range_sq = 0.01f;
     Vector3 aabb_min{0, 0, 0};
     Vector3 aabb_max{0, 0, 0};
+    Color raw_color{1, 1, 1, 1};
+    float raw_intensity = 1.0f;
     float color[3] = {};        // the shader's: color x intensity, in the active colour space
     float color_linear[3] = {};  // for the spherical harmonics, which are linear
     float luminance = 0.0f;
@@ -1408,6 +1412,7 @@ struct FrameLight {
     float prepass_cotangent = 0;  // default spot cone, shared by every receiver this frame
     SpotCone cone;
     Texture* cookie = nullptr;
+    uint64_t cookie_creation = 0;
     bool add_ready = false;
     LightBlock add;
     // Cached screen-space scissor for ForwardAdd (recomputed only when camera/viewport changes).
@@ -1417,11 +1422,23 @@ struct FrameLight {
     LightScissorResult scissor_cached;
 };
 
+struct RenderSettingsSnap {
+    int32_t ambient_mode = -1;
+    Color ambient_sky{}, ambient_equator{}, ambient_ground{};
+    float ambient_intensity = 0.0f;
+    float ambient_probe[27] = {};
+    int32_t spot_cookie_id = 0;
+    int32_t default_spot_cookie_id = 0;
+    Texture* spot_cookie = nullptr;
+    uint64_t spot_cookie_creation = 0;
+};
+
 struct FrameLights {
     uint64_t serial = 0;  // the camera render it was gathered for (begin_camera_lighting)
     int frame = -1;
     const Camera* camera = nullptr;
     uint64_t generation = 0;
+    bool linear = false;
     bool sh_zero = true;      // the ambient SH (unity_SH*) is zero
     bool colors_zero = true;  // the ambient colours (unity_Ambient*, glstate_lightmodel_ambient) are zero
     uint64_t epoch = 0;
@@ -1432,6 +1449,11 @@ struct FrameLights {
     float ambient_sky[4] = {}, ambient_equator[4] = {}, ambient_ground[4] = {}, lightmodel[4] = {};
     Texture* spot_cookie = nullptr;
     bool spot_cookie_custom = false;
+    RenderSettingsSnap rs_snap;
+    LightBlock base_template;  // pre-filled with ambient_* and default identity world_to_light
+    const LightBlock* plain_base = nullptr;  // cached base block when main == plain_base_main, pass0_n == 0, no SH lights
+    uint64_t plain_base_ver = 0;
+    int32_t plain_base_main = -2;
 };
 FrameLights g_frame;
 uint64_t g_epoch = 1;
@@ -1493,7 +1515,69 @@ bool light_live(const Light* l) {
 
 float luminance(const float c[3]) { return 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2]; }
 
+inline bool float_eq_bits(float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; }
+
+bool try_reuse_frame_lights(const Camera* cam) {
+    FrameLights& f = g_frame;
+    if (f.epoch == 0 || f.frame < 0) return false;
+    const bool lin = linear_space();
+    if (f.linear != lin) return false;
+    const RenderSettings& rs = active_render_settings();
+    const RenderSettingsSnap& s = f.rs_snap;
+    if (s.ambient_mode != rs.ambient_mode || !float_eq_bits(s.ambient_intensity, rs.ambient_intensity) ||
+        std::memcmp(&s.ambient_sky, &rs.ambient_sky, sizeof(Color)) != 0 ||
+        std::memcmp(&s.ambient_equator, &rs.ambient_equator, sizeof(Color)) != 0 ||
+        std::memcmp(&s.ambient_ground, &rs.ambient_ground, sizeof(Color)) != 0 ||
+        std::memcmp(s.ambient_probe, rs.ambient_probe, sizeof(s.ambient_probe)) != 0 ||
+        s.spot_cookie_id != rs.spot_cookie_id || s.default_spot_cookie_id != rs.default_spot_cookie_id) {
+        return false;
+    }
+    Texture* cur_spot_cookie = nullptr;
+    if (rs.spot_cookie_id) {
+        if (auto* tex = fast_object_cast<Texture>(find_object(rs.spot_cookie_id)); tex && !tex->is_destroyed())
+            cur_spot_cookie = tex;
+    }
+    if (cur_spot_cookie != s.spot_cookie ||
+        (cur_spot_cookie && cur_spot_cookie->creation != s.spot_cookie_creation)) {
+        return false;
+    }
+    size_t idx = 0;
+    for (const Light* l : g_lights) {
+        if (!light_live(l)) continue;
+        if (l->baking.is_baked && l->baking.bake_type == LightBakingOutput::Baked) continue;
+        if (l->type != Light::Directional && l->type != Light::Point && l->type != Light::Spot) continue;
+        if (!(l->intensity > 0.0f) || (l->color.r <= 0.0f && l->color.g <= 0.0f && l->color.b <= 0.0f)) continue;
+        if (l->type != Light::Directional && !(l->range > 0.0f)) continue;
+        if (idx >= f.lights.size()) return false;
+        const FrameLight& fl = f.lights[idx];
+        if (fl.light != l || fl.light_creation != l->creation || fl.type != l->type ||
+            fl.render_mode != l->render_mode || fl.mask != l->culling_mask ||
+            !float_eq_bits(fl.range, l->range) || !float_eq_bits(fl.spot_angle, l->spot_angle) ||
+            !float_eq_bits(fl.raw_intensity, l->intensity) ||
+            std::memcmp(&fl.raw_color, &l->color, sizeof(Color)) != 0) {
+            return false;
+        }
+        Texture* ck = l->cookie();
+        if (fl.cookie != ck || (ck && fl.cookie_creation != ck->creation)) return false;
+        Transform* t = l->game_object->transform();
+        const Vector3 pos = t ? t->position() : Vector3{0, 0, 0};
+        const Quaternion rot = t ? t->rotation() : Quaternion{0, 0, 0, 1};
+        if (std::memcmp(&fl.pos, &pos, sizeof(Vector3)) != 0 ||
+            std::memcmp(&fl.rot, &rot, sizeof(Quaternion)) != 0) {
+            return false;
+        }
+        ++idx;
+    }
+    if (idx != f.lights.size()) return false;
+    f.serial = g_camera_serial;
+    f.frame = frame_number();
+    f.camera = cam;
+    f.generation = g_lights_generation;
+    return true;
+}
+
 void gather(const Camera* cam) {
+    if (try_reuse_frame_lights(cam)) return;
     FrameLights& f = g_frame;
     f.serial = g_camera_serial;
     f.frame = frame_number();
@@ -1501,8 +1585,12 @@ void gather(const Camera* cam) {
     f.generation = g_lights_generation;
     f.epoch = ++g_epoch;
     f.local_layer_mask = 0;
+    f.plain_base = nullptr;
+    f.plain_base_ver = 0;
+    f.plain_base_main = -2;
     f.lights.clear();
     const bool lin = linear_space();
+    f.linear = lin;
     for (const Light* l : g_lights) {
         if (!light_live(l)) continue;
         // Fully baked lights remain enabled components. Only mixed and realtime
@@ -1513,6 +1601,7 @@ void gather(const Camera* cam) {
         if (l->type != Light::Directional && !(l->range > 0.0f)) continue;
         FrameLight fl;
         fl.light = l;
+        fl.light_creation = l->creation;
         fl.type = l->type;
         fl.render_mode = l->render_mode;
         fl.mask = l->culling_mask;
@@ -1520,6 +1609,8 @@ void gather(const Camera* cam) {
         fl.range_sq = fl.range * fl.range;
         fl.inv_range_sq = fl.range_sq > 0.0f ? (1.0f / fl.range_sq) : 0.0f;
         fl.spot_angle = l->spot_angle;
+        fl.raw_color = l->color;
+        fl.raw_intensity = l->intensity;
         const float rgb[3] = {l->color.r, l->color.g, l->color.b};
         for (int i = 0; i < 3; i++) {
             const float lc = srgb_to_linear(std::max(0.0f, rgb[i]));
@@ -1533,12 +1624,14 @@ void gather(const Camera* cam) {
             fl.pos = t->position();
             q = t->rotation();
         }
+        fl.rot = q;
         fl.right = rotate(q, Vector3{1, 0, 0});
         fl.up = rotate(q, Vector3{0, 1, 0});
         fl.fwd = rotate(q, Vector3{0, 0, 1});
         fl.to_light = {-fl.fwd.x, -fl.fwd.y, -fl.fwd.z};
         fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
         fl.cookie = l->cookie();
+        fl.cookie_creation = fl.cookie ? fl.cookie->creation : 0;
         if (fl.type != Light::Directional) {
             f.local_layer_mask |= fl.mask;
             if (fl.type == Light::Spot && std::isfinite(fl.spot_angle) && fl.spot_angle > 0.0f && fl.spot_angle < 179.0f) {
@@ -1617,6 +1710,22 @@ void gather(const Camera* cam) {
             f.spot_cookie = tex;
             f.spot_cookie_custom = (rs.spot_cookie_id != rs.default_spot_cookie_id);
         }
+    f.rs_snap.ambient_mode = rs.ambient_mode;
+    f.rs_snap.ambient_sky = rs.ambient_sky;
+    f.rs_snap.ambient_equator = rs.ambient_equator;
+    f.rs_snap.ambient_ground = rs.ambient_ground;
+    f.rs_snap.ambient_intensity = rs.ambient_intensity;
+    std::memcpy(f.rs_snap.ambient_probe, rs.ambient_probe, sizeof(f.rs_snap.ambient_probe));
+    f.rs_snap.spot_cookie_id = rs.spot_cookie_id;
+    f.rs_snap.default_spot_cookie_id = rs.default_spot_cookie_id;
+    f.rs_snap.spot_cookie = f.spot_cookie;
+    f.rs_snap.spot_cookie_creation = f.spot_cookie ? f.spot_cookie->creation : 0;
+    f.base_template = LightBlock{};
+    f.ambient.to_shader(f.base_template.sh);
+    std::memcpy(f.base_template.ambient_sky, f.ambient_sky, sizeof f.base_template.ambient_sky);
+    std::memcpy(f.base_template.ambient_equator, f.ambient_equator, sizeof f.base_template.ambient_equator);
+    std::memcpy(f.base_template.ambient_ground, f.ambient_ground, sizeof f.base_template.ambient_ground);
+    std::memcpy(f.base_template.lightmodel_ambient, f.lightmodel, sizeof f.base_template.lightmodel_ambient);
 }
 
 FrameLights& frame_lights() {
@@ -1689,40 +1798,76 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
 // The base blocks of the last few renderers: one with the same contents keeps its version, so a draw plan rewrites
 // its light constants only when they change, and consecutive single-pass lit sprites with matching base blocks batch.
 constexpr int kBaseCache = 32;
+constexpr int kBaseHashMask = 63;
 LightBlock g_base[kBaseCache];
 uint64_t g_base_epoch[kBaseCache] = {};
 uint64_t g_base_hash[kBaseCache] = {};
+int16_t g_base_ht[kBaseHashMask + 1];
+uint64_t g_base_ht_epoch = 0;
 int g_base_next = 0;
 
-inline uint64_t hash_base_block(const LightBlock& b) {
-    constexpr size_t kOff = offsetof(LightBlock, light_pos);
-    constexpr size_t kPayload = sizeof(LightBlock) - kOff;
-    const auto* p = reinterpret_cast<const uint8_t*>(&b) + kOff;
-    uint64_t h = 0xcbf29ce484222325ull;
+inline uint64_t hash_bytes64(uint64_t h, const void* ptr, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(ptr);
     size_t i = 0;
-    for (; i + 8 <= kPayload; i += 8) {
+    for (; i + 8 <= n; i += 8) {
         uint64_t v;
         std::memcpy(&v, p + i, 8);
         h = (h ^ v) * 0x100000001b3ull;
     }
-    for (; i < kPayload; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
     return h;
 }
 
+inline uint64_t hash_base_block(const LightBlock& b) {
+    // Only hash fields that vary across ForwardBase renderers within one FrameLights epoch
+    // (skip constant world_to_light, unused vertex_colors[4..7], constant ambient_*, and textures).
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = hash_bytes64(h, b.light_pos, sizeof(b.light_pos) + sizeof(b.light_color));
+    h = hash_bytes64(h, b.pos_x,
+                     sizeof(b.pos_x) + sizeof(b.pos_y) + sizeof(b.pos_z) + sizeof(b.atten4) +
+                         sizeof(b.vertex_colors[0]) * 4);
+    h = hash_bytes64(h, b.sh, sizeof(b.sh));
+    return h;
+}
+
+inline bool base_blocks_equal(const LightBlock& a, const LightBlock& b) {
+    return std::memcmp(a.light_pos, b.light_pos, sizeof(a.light_pos) + sizeof(a.light_color)) == 0 &&
+           std::memcmp(a.pos_x, b.pos_x,
+                       sizeof(a.pos_x) + sizeof(a.pos_y) + sizeof(a.pos_z) + sizeof(a.atten4) +
+                           sizeof(a.vertex_colors[0]) * 4) == 0 &&
+           std::memcmp(a.sh, b.sh, sizeof(a.sh)) == 0;
+}
+
 const LightBlock* intern_base(const LightBlock& b, uint64_t epoch) {
-    constexpr size_t kPayload = sizeof(LightBlock) - offsetof(LightBlock, light_pos);
-    const auto* src = reinterpret_cast<const uint8_t*>(&b) + offsetof(LightBlock, light_pos);
+    if (g_base_ht_epoch != epoch) {
+        std::memset(g_base_ht, -1, sizeof(g_base_ht));
+        g_base_ht_epoch = epoch;
+    }
     const uint64_t h = hash_base_block(b);
-    for (int i = 0; i < kBaseCache; i++)
-        if (g_base_epoch[i] == epoch && g_base_hash[i] == h &&
-            std::memcmp(reinterpret_cast<const uint8_t*>(&g_base[i]) + offsetof(LightBlock, light_pos), src, kPayload) == 0)
-            return &g_base[i];
+    uint32_t bucket = uint32_t(h ^ (h >> 32)) & kBaseHashMask;
+    for (int probe = 0; probe < 16; ++probe) {
+        const int16_t idx = g_base_ht[bucket];
+        if (idx < 0) break;
+        if (g_base_epoch[idx] == epoch && g_base_hash[idx] == h && base_blocks_equal(g_base[idx], b))
+            return &g_base[idx];
+        bucket = (bucket + 1u) & kBaseHashMask;
+    }
     const int slot = g_base_next;
-    g_base_next = (g_base_next + 1) % kBaseCache;
+    g_base_next = (g_base_next + 1) & (kBaseCache - 1);
     g_base[slot] = b;
     g_base[slot].version = next_block_version();
     g_base_epoch[slot] = epoch;
     g_base_hash[slot] = h;
+    bucket = uint32_t(h ^ (h >> 32)) & kBaseHashMask;
+    for (int probe = 0; probe < 16; ++probe) {
+        const int16_t cur = g_base_ht[bucket];
+        if (cur < 0 || g_base_epoch[cur] != epoch || cur == slot) {
+            g_base_ht[bucket] = int16_t(slot);
+            return &g_base[slot];
+        }
+        bucket = (bucket + 1u) & kBaseHashMask;
+    }
+    g_base_ht[uint32_t(h ^ (h >> 32)) & kBaseHashMask] = int16_t(slot);
     return &g_base[slot];
 }
 
@@ -1775,6 +1920,7 @@ void forget_lighting_textures() {
     g_tex = DeviceTextures{};
     for (FrameLight& fl : g_frame.lights) fl.add_ready = false;
     g_frame.frame = -1;
+    g_frame.epoch = 0;
 }
 
 LightScissorResult forward_add_light_scissor(uint32_t light_index, const Matrix4& view, const Matrix4& proj_gpu,
@@ -1948,6 +2094,8 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         OnePassLightMode onepass = OnePassLightMode::Off;
         uint8_t flip_dm = 0;
         Vector2 size{0, 0};
+        int32_t plc = 0;
+        uint64_t base_ver = 0;
     };
     static LastObjectLights last_ol;
     const SpriteRenderer* sr = live_r ? fast_object_cast<SpriteRenderer>(r) : nullptr;
@@ -1959,20 +2107,79 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     const uint8_t cur_flip_dm =
         sr ? uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u) | (uint32_t(sr->draw_mode & 3) << 2)) : 0;
     const Vector2 cur_size = sr ? sr->size : Vector2{0, 0};
+    const int32_t plc = pixel_light_count();
     if (cacheable && last_ol.epoch == f.epoch && last_ol.r == r && last_ol.r_creation == r->creation &&
         last_ol.onepass == onepass && last_ol.tgen == cur_tgen && last_ol.ui_tgen == cur_ui_tgen &&
         last_ol.lgen == g_lights_generation && last_ol.layer == layer && last_ol.sp == cur_sp &&
         last_ol.sbv == cur_sbv && last_ol.flip_dm == cur_flip_dm && last_ol.size.x == cur_size.x &&
-        last_ol.size.y == cur_size.y) {
+        last_ol.size.y == cur_size.y && last_ol.plc == plc &&
+        (!out.base || out.base->version == last_ol.base_ver)) {
         return out;
+    }
+
+    // 128-entry direct-mapped cache keyed by (epoch, plc, onepass, layer, world bounds):
+    // static sprites hit across frames whenever lights are unchanged, avoiding all light culling,
+    // sorting, LightBlock construction, and hashing.
+    constexpr size_t kOlCacheSize = 128;
+    constexpr uint32_t kOlMaxAdd = 16;
+    struct OlCacheEntry {
+        uint64_t epoch = 0;
+        int32_t plc = 0;
+        OnePassLightMode onepass = OnePassLightMode::Off;
+        int32_t layer = 0;
+        Vector3 bc{0, 0, 0}, be{0, 0, 0};
+        const LightBlock* base_ptr = nullptr;
+        uint64_t base_ver = 0;
+        bool vertex_lights = false;
+        bool has_demoted_local = false;
+        uint32_t add_count = 0;
+        const LightBlock* add[kOlMaxAdd] = {};
+        AddKind add_kind[kOlMaxAdd] = {};
+        uint32_t add_idx[kOlMaxAdd] = {};
+    };
+    static OlCacheEntry ol_cache[kOlCacheSize];
+
+    bool bounds_known = false;
+    Vector3 bmin{0, 0, 0}, bmax{0, 0, 0};
+    size_t ol_slot = kOlCacheSize;
+    if (cacheable && sr && try_cached_sprite_world_bounds(sr, bc, be)) {
+        bounds_known = true;
+        have_bounds = true;
+        ol_slot = size_t(uint32_t(r->instance_id) & (kOlCacheSize - 1u));
+        const OlCacheEntry& ce = ol_cache[ol_slot];
+        if (ce.epoch == f.epoch && ce.plc == plc && ce.onepass == onepass && ce.layer == layer &&
+            ce.bc.x == bc.x && ce.bc.y == bc.y && ce.bc.z == bc.z &&
+            ce.be.x == be.x && ce.be.y == be.y && ce.be.z == be.z &&
+            ce.base_ptr && ce.base_ptr->version == ce.base_ver) {
+            out.base = ce.base_ptr;
+            out.vertex_lights = ce.vertex_lights;
+            out.has_demoted_local = ce.has_demoted_local;
+            out.add_count = ce.add_count;
+            if (ce.add_count > 0) {
+                add_blocks.assign(ce.add, ce.add + ce.add_count);
+                add_kinds.assign(ce.add_kind, ce.add_kind + ce.add_count);
+                add_indices.assign(ce.add_idx, ce.add_idx + ce.add_count);
+                out.add = add_blocks.data();
+                out.add_kind = add_kinds.data();
+                out.add_light_index = add_indices.data();
+            } else {
+                out.add = nullptr;
+                out.add_kind = nullptr;
+                out.add_light_index = nullptr;
+            }
+            last_ol = {f.epoch, cur_tgen, cur_ui_tgen, g_lights_generation, r, r->creation, cur_sp, cur_sbv, layer,
+                       onepass, cur_flip_dm, cur_size, plc, ce.base_ver};
+            return out;
+        }
+        const float ex = std::fabs(be.x), ey = std::fabs(be.y), ez = std::fabs(be.z);
+        bmin = {bc.x - ex, bc.y - ey, bc.z - ez};
+        bmax = {bc.x + ex, bc.y + ey, bc.z + ez};
     }
 
     out = ObjectLights{};
     cands.clear();
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     const bool any_local_on_layer = (f.local_layer_mask & layer_bit) != 0;
-    bool bounds_known = false;
-    Vector3 bmin{0, 0, 0}, bmax{0, 0, 0};
     for (uint32_t i = 0; i < f.lights.size(); i++) {
         FrameLight& fl = f.lights[i];
         if (!(fl.mask & layer_bit)) continue;
@@ -2018,25 +2225,9 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         c.index = i;
         cands.push_back(c);
     }
-    assign_lights(cands.data(), cands.size(), pixel_light_count(), assign);
+    assign_lights(cands.data(), cands.size(), plc, assign);
 
     // The base pass: the main directional light, the vertex/single-pass lights, and the rest in the spherical harmonics.
-    base = LightBlock{};
-    SHPoly sh = f.ambient;
-    if (assign.main >= 0) {
-        const FrameLight& m = f.lights[size_t(assign.main)];
-        base.light_pos[0] = m.to_light.x;
-        base.light_pos[1] = m.to_light.y;
-        base.light_pos[2] = m.to_light.z;
-        base.light_pos[3] = 0.0f;
-        std::memcpy(base.light_color, m.color, sizeof m.color);
-        base.light_color[3] = 1.0f;
-    } else {
-        base.light_pos[0] = 0.0f;
-        base.light_pos[1] = 0.0f;
-        base.light_pos[2] = 1.0f;
-    }
-
     struct Pass0Light {
         uint32_t index;
         float scale;
@@ -2090,54 +2281,89 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
         remain_pixel = assign.pixel;
     }
 
-    for (size_t k = 0; k < pass0_n; k++) {
-        const FrameLight& v = f.lights[pass0[k].index];
-        const float sc = pass0[k].scale;
-        base.pos_x[k] = v.pos.x;
-        base.pos_y[k] = v.pos.y;
-        base.pos_z[k] = v.pos.z;
-        base.atten4[k] = 25.0f / (v.range * v.range);
-        base.vertex_colors[k][0] = v.color[0] * sc;
-        base.vertex_colors[k][1] = v.color[1] * sc;
-        base.vertex_colors[k][2] = v.color[2] * sc;
-        base.vertex_colors[k][3] = 0.0f;
-    }
-
-    auto fold_sh = [&](uint32_t li, float scale) {
-        const FrameLight& s = f.lights[li];
-        if (s.type == Light::Directional) {
-            const float rgb[3] = {s.color_linear[0] * scale, s.color_linear[1] * scale, s.color_linear[2] * scale};
-            sh.add_directional(s.to_light, rgb);
-        } else {
-            Vector3 d{s.pos.x - bc.x, s.pos.y - bc.y, s.pos.z - bc.z};
-            const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
-            const float atten = light_attenuation(len2 / (s.range * s.range)) * scale;
-            if (atten <= 0.0f) return;
-            const float inv = len2 > 0.0f ? 1.0f / std::sqrt(len2) : 0.0f;
-            d = {d.x * inv, d.y * inv, d.z * inv};
-            if (len2 <= 0.0f) d = {0, 0, -1};
-            const float rgb[3] = {s.color_linear[0] * atten, s.color_linear[1] * atten, s.color_linear[2] * atten};
-            sh.add_directional(d, rgb);
-        }
-    };
     bool demoted_local = (pass0_n > 0);
-    for (uint32_t li : assign.sh) {
-        if (f.lights[li].type != Light::Directional) demoted_local = true;
-        if (onepass != OnePassLightMode::Off && is_small && f.lights[li].type == Light::Spot &&
-            !f.lights[li].cookie && !f.spot_cookie_custom) {
-            const float sc = spot_cookie_for_small_aabb(f.lights[li], bc, ext);
-            if (sc > 1e-4f) fold_sh(li, sc);
+    if (pass0_n == 0 && assign.sh.empty() && extra_sh.empty()) {
+        if (f.plain_base && f.plain_base_main == assign.main && f.plain_base->version == f.plain_base_ver) {
+            // Fast path: ambient + main directional only (no vertex/SH lights); reuse cached LightBlock directly.
+            out.base = f.plain_base;
         } else {
-            fold_sh(li, 1.0f);
+            base = f.base_template;
+            if (assign.main >= 0) {
+                const FrameLight& m = f.lights[size_t(assign.main)];
+                base.light_pos[0] = m.to_light.x;
+                base.light_pos[1] = m.to_light.y;
+                base.light_pos[2] = m.to_light.z;
+                base.light_pos[3] = 0.0f;
+                std::memcpy(base.light_color, m.color, sizeof m.color);
+                base.light_color[3] = 1.0f;
+            }
+            out.base = intern_base(base, f.epoch);
+            f.plain_base = out.base;
+            f.plain_base_ver = out.base->version;
+            f.plain_base_main = assign.main;
         }
+    } else {
+        base = f.base_template;
+        if (assign.main >= 0) {
+            const FrameLight& m = f.lights[size_t(assign.main)];
+            base.light_pos[0] = m.to_light.x;
+            base.light_pos[1] = m.to_light.y;
+            base.light_pos[2] = m.to_light.z;
+            base.light_pos[3] = 0.0f;
+            std::memcpy(base.light_color, m.color, sizeof m.color);
+            base.light_color[3] = 1.0f;
+        }
+        for (size_t k = 0; k < pass0_n; k++) {
+            const FrameLight& v = f.lights[pass0[k].index];
+            const float sc = pass0[k].scale;
+            base.pos_x[k] = v.pos.x;
+            base.pos_y[k] = v.pos.y;
+            base.pos_z[k] = v.pos.z;
+            base.atten4[k] = 25.0f / (v.range * v.range);
+            base.vertex_colors[k][0] = v.color[0] * sc;
+            base.vertex_colors[k][1] = v.color[1] * sc;
+            base.vertex_colors[k][2] = v.color[2] * sc;
+            base.vertex_colors[k][3] = 0.0f;
+        }
+        if (!assign.sh.empty() || !extra_sh.empty()) {
+            SHPoly sh = f.ambient;
+            auto fold_sh = [&](uint32_t li, float scale) {
+                const FrameLight& s = f.lights[li];
+                if (s.type == Light::Directional) {
+                    const float rgb[3] = {s.color_linear[0] * scale, s.color_linear[1] * scale,
+                                          s.color_linear[2] * scale};
+                    sh.add_directional(s.to_light, rgb);
+                } else {
+                    Vector3 d{s.pos.x - bc.x, s.pos.y - bc.y, s.pos.z - bc.z};
+                    const float len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+                    const float atten = light_attenuation(len2 / (s.range * s.range)) * scale;
+                    if (atten <= 0.0f) return;
+                    const float inv = len2 > 0.0f ? 1.0f / std::sqrt(len2) : 0.0f;
+                    d = {d.x * inv, d.y * inv, d.z * inv};
+                    if (len2 <= 0.0f) d = {0, 0, -1};
+                    const float rgb[3] = {s.color_linear[0] * atten, s.color_linear[1] * atten,
+                                          s.color_linear[2] * atten};
+                    sh.add_directional(d, rgb);
+                }
+            };
+            for (uint32_t li : assign.sh) {
+                if (f.lights[li].type != Light::Directional) demoted_local = true;
+                if (onepass != OnePassLightMode::Off && is_small && f.lights[li].type == Light::Spot &&
+                    !f.lights[li].cookie && !f.spot_cookie_custom) {
+                    const float sc = spot_cookie_for_small_aabb(f.lights[li], bc, ext);
+                    if (sc > 1e-4f) fold_sh(li, sc);
+                } else {
+                    fold_sh(li, 1.0f);
+                }
+            }
+            for (const Pass0Light& ex : extra_sh) {
+                if (f.lights[ex.index].type != Light::Directional) demoted_local = true;
+                fold_sh(ex.index, ex.scale);
+            }
+            sh.to_shader(base.sh);
+        }
+        out.base = intern_base(base, f.epoch);
     }
-    for (const Pass0Light& ex : extra_sh) {
-        if (f.lights[ex.index].type != Light::Directional) demoted_local = true;
-        fold_sh(ex.index, ex.scale);
-    }
-
-    fill_ambient(base, f, sh);
-    out.base = intern_base(base, f.epoch);
     out.vertex_lights = pass0_n > 0;
     out.has_demoted_local = demoted_local;
 
@@ -2157,9 +2383,28 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     out.add = add_blocks.data();
     out.add_kind = add_kinds.data();
     out.add_light_index = add_indices.data();
-    if (cacheable) {
+    if (ol_slot < kOlCacheSize && out.add_count <= kOlMaxAdd && out.base) {
+        OlCacheEntry& ce = ol_cache[ol_slot];
+        ce.epoch = f.epoch;
+        ce.plc = plc;
+        ce.onepass = onepass;
+        ce.layer = layer;
+        ce.bc = bc;
+        ce.be = be;
+        ce.base_ptr = out.base;
+        ce.base_ver = out.base->version;
+        ce.vertex_lights = out.vertex_lights;
+        ce.has_demoted_local = out.has_demoted_local;
+        ce.add_count = out.add_count;
+        for (uint32_t k = 0; k < out.add_count; ++k) {
+            ce.add[k] = out.add[k];
+            ce.add_kind[k] = out.add_kind[k];
+            ce.add_idx[k] = out.add_light_index[k];
+        }
+    }
+    if (cacheable && out.base) {
         last_ol = {f.epoch, cur_tgen, cur_ui_tgen, g_lights_generation, r, r->creation, cur_sp, cur_sbv, layer,
-                   onepass, cur_flip_dm, cur_size};
+                   onepass, cur_flip_dm, cur_size, plc, out.base->version};
     } else {
         last_ol.epoch = 0;
         last_ol.r = nullptr;

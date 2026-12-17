@@ -2065,6 +2065,43 @@ int main() {
                                               SpritePlaneLimit::Grid),
                            "sprite_spot_plane planar_bounds_ rejects non-planar tight mesh");
                 }
+
+                // 9) Cross-frame FrameLights reuse preserves base block version when lights are unchanged,
+                // and immediately invalidates when a light's intensity or transform changes.
+                {
+                    begin_camera_lighting();
+                    const ObjectLights ol_a = object_lights(OnePassLightMode::Off);
+                    const uint64_t ver_a = ol_a.base ? ol_a.base->version : 0;
+                    begin_camera_lighting();
+                    const ObjectLights ol_b = object_lights(OnePassLightMode::Off);
+                    expect(ver_a != 0 && ol_b.base && ol_b.base->version == ver_a,
+                           "FrameLights reuse keeps LightBlock version stable across unchanged camera renders");
+                    const float saved_i = wide_spot->intensity;
+                    wide_spot->intensity = saved_i * 0.5f;
+                    begin_camera_lighting();
+                    const ObjectLights ol_c = object_lights(OnePassLightMode::Off);
+                    expect(ol_c.base && ol_c.base->version != ver_a,
+                           "FrameLights reuse invalidates immediately when light intensity mutates");
+                    wide_spot->intensity = saved_i;
+                    begin_camera_lighting();
+                }
+
+                // 10) Matrix4::inverse() general axis-aligned and 2D planar fast paths satisfy M * inv(M) == I.
+                {
+                    auto check_inv = [&](const Matrix4& m) {
+                        const Matrix4 inv = m.inverse();
+                        const Matrix4 id = m * inv;
+                        for (int r = 0; r < 4; ++r)
+                            for (int c = 0; c < 4; ++c)
+                                if (!near(id.at(r, c), r == c ? 1.0f : 0.0f, 1e-5f)) return false;
+                        return true;
+                    };
+                    const Matrix4 aa = Matrix4::trs({3.5f, -2.25f, 1.25f}, {0, 0, 0, 1}, {2.5f, -0.5f, 4.0f});
+                    const Quaternion qz{0, 0, 0.3826834f, 0.9238795f};  // 45 deg Z
+                    const Matrix4 rot2d = Matrix4::trs({-4.0f, 7.5f, -1.5f}, qz, {1.75f, 0.8f, 2.0f});
+                    expect(check_inv(aa) && check_inv(rot2d),
+                           "Matrix4::inverse fast paths invert general axis-aligned and 2D rotated matrices accurately");
+                }
             }
 
             // Missing _LightColor0 falls back cleanly to 2-pass sprite-grid.

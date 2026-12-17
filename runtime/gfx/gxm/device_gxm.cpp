@@ -1018,7 +1018,11 @@ private:
         uint64_t cache_key = kGenKeyBit | 1u;
         void assign(const void* src, size_t n, uint64_t version = 0) {
             if (version != 0 && content_ver == version && sz == n) return;
-            if (sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
+            // For small CBs (e.g. fragment material params) and unversioned uploads, check byte equality
+            // to preserve ProgramUbCache skips across material switches. Large versioned CBs (per-draw
+            // vertex CBs whose version was bumped for a new world matrix) almost always differ, so skip
+            // the guaranteed-failing memcmp before copying.
+            if ((version == 0 || n <= 96) && sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
                 content_ver = version;
                 return;
             }

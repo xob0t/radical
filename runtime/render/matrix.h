@@ -125,21 +125,54 @@ struct Matrix4 {
     }
     Matrix4 inverse() const {
         const float* a = m;
-        // Bit-exact unit-scale axis-aligned fast path (translation + optional ±1 axis flips; covers ~95% of 2D
-        // sprite/tile/UI transforms with det = ±1, zero division, and zero rounding divergence from 4x4 cofactor).
-        if (a[3] == 0.0f && a[7] == 0.0f && a[11] == 0.0f && a[15] == 1.0f && a[1] == 0.0f && a[2] == 0.0f &&
-            a[4] == 0.0f && a[6] == 0.0f && a[8] == 0.0f && a[9] == 0.0f &&
-            (a[0] == 1.0f || a[0] == -1.0f) && (a[5] == 1.0f || a[5] == -1.0f) &&
-            (a[10] == 1.0f || a[10] == -1.0f)) {
-            Matrix4 o{};
-            o.m[0] = a[0];
-            o.m[5] = a[5];
-            o.m[10] = a[10];
-            o.m[12] = -a[12] * a[0];
-            o.m[13] = -a[13] * a[5];
-            o.m[14] = -a[14] * a[10];
-            o.m[15] = 1.0f;
-            return o;
+        // Fast paths for 2D/axis-aligned affine transforms (covers nearly all 2D sprite/tile/UI transforms).
+        if (a[3] == 0.0f && a[7] == 0.0f && a[11] == 0.0f && a[15] == 1.0f &&
+            a[2] == 0.0f && a[6] == 0.0f && a[8] == 0.0f && a[9] == 0.0f) {
+            if (a[1] == 0.0f && a[4] == 0.0f) {
+                if ((a[0] == 1.0f || a[0] == -1.0f) && (a[5] == 1.0f || a[5] == -1.0f) &&
+                    (a[10] == 1.0f || a[10] == -1.0f)) {
+                    Matrix4 o{};
+                    o.m[0] = a[0];
+                    o.m[5] = a[5];
+                    o.m[10] = a[10];
+                    o.m[12] = -a[12] * a[0];
+                    o.m[13] = -a[13] * a[5];
+                    o.m[14] = -a[14] * a[10];
+                    o.m[15] = 1.0f;
+                    return o;
+                }
+                if (a[0] != 0.0f && a[5] != 0.0f && a[10] != 0.0f) {
+                    const float ix = 1.0f / a[0], iy = 1.0f / a[5], iz = 1.0f / a[10];
+                    Matrix4 o{};
+                    o.m[0] = ix;
+                    o.m[5] = iy;
+                    o.m[10] = iz;
+                    o.m[12] = -a[12] * ix;
+                    o.m[13] = -a[13] * iy;
+                    o.m[14] = -a[14] * iz;
+                    o.m[15] = 1.0f;
+                    return o;
+                }
+            } else if (a[10] != 0.0f) {
+                const float det2 = a[0] * a[5] - a[1] * a[4];
+                if (det2 != 0.0f) {
+                    const float idet2 = 1.0f / det2;
+                    const float i00 = a[5] * idet2, i10 = -a[1] * idet2;
+                    const float i01 = -a[4] * idet2, i11 = a[0] * idet2;
+                    const float iz = 1.0f / a[10];
+                    Matrix4 o{};
+                    o.m[0] = i00;
+                    o.m[1] = i10;
+                    o.m[4] = i01;
+                    o.m[5] = i11;
+                    o.m[10] = iz;
+                    o.m[12] = -(i00 * a[12] + i01 * a[13]);
+                    o.m[13] = -(i10 * a[12] + i11 * a[13]);
+                    o.m[14] = -a[14] * iz;
+                    o.m[15] = 1.0f;
+                    return o;
+                }
+            }
         }
         float inv[16];
         inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
