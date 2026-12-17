@@ -74,17 +74,30 @@ class LocalConfig(unittest.TestCase):
         with self.assertRaises(lc.Missing):
             lc.expand("%NOT_SET_ANYWHERE%/a.lock", self.env)
 
+    def test_psp2cgc_optional_and_override(self):
+        self.assertIsNone(lc.psp2cgc(self.env))
+        self.write({"psp2cgc": "%KIT%/bin/psp2cgc"})
+        self.assertEqual(lc.psp2cgc(self.env), Path("K:/kit/bin/psp2cgc"))
+        env = dict(self.env, RADICAL_PSP2CGC="%KIT%/other/psp2cgc")
+        self.assertEqual(lc.psp2cgc(env), Path("K:/kit/other/psp2cgc"))
+
     def test_cli(self):
         def run(*args):
-            env = {k: v for k, v in os.environ.items() if k not in ("RADICAL_VITA_HOST", "RADICAL_VITA_ROOT")}
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("RADICAL_VITA_HOST", "RADICAL_VITA_ROOT", "RADICAL_PSP2CGC")}
             env.update(self.env)
             return subprocess.run([sys.executable, "-I", str(TOOL), *args], env=env, capture_output=True, text=True)
         r = run("get", "vita_host.ssh")
         self.assertEqual(r.returncode, 3)
         self.assertIn("vita_host.ssh", r.stderr)
-        self.write({"vita_host": {"ssh": "vita-host.example"}})
+        r = run("get", "psp2cgc")
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("psp2cgc", r.stderr)
+        self.write({"vita_host": {"ssh": "vita-host.example"}, "psp2cgc": "%KIT%/bin/psp2cgc"})
         r = run("get", "vita_host.ssh")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "vita-host.example"))
+        r = run("get", "psp2cgc")
+        self.assertEqual((r.returncode, Path(r.stdout.strip())), (0, Path("K:/kit/bin/psp2cgc")))
         self.assertEqual(run("path").stdout.strip(), str(self.file))
 
 
