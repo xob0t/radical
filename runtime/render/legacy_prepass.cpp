@@ -5,6 +5,7 @@
 #include "assets/settings.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #ifdef __vita__
@@ -195,8 +196,6 @@ struct Constants {
 };
 static_assert(kMaxPointShadows == 8, "pointShadow array size must match HLSL cbuffer");
 #else
-constexpr size_t kVitaMaxLights = 8;
-
 struct CgConstants {
     Matrix4 clip_to_world;
     Matrix4 cascade_w2c[4];
@@ -204,7 +203,7 @@ struct CgConstants {
     Vector4 cascade_split[4];
     Matrix4 spot_w2c;
     Vector4 spot_bias;
-    Vector4 point_shadow[kMaxPointShadows];
+    Vector4 point_shadow;
     Vector4 cascade_fade;
     Vector4 shadow_meta;           // tiles, stable, point_size, 0
     Vector4 inv_map_sizes;         // 1/dir_w, 1/dir_h, 1/spot_w, 1/spot_h
@@ -212,13 +211,12 @@ struct CgConstants {
     Vector4 eye;
     Vector4 viewport;
     Vector4 luminance;
-    Vector4 pass_meta;             // count, hdr, flip, have_depth
-    Vector4 light_source[kVitaMaxLights];
-    Vector4 light_color[kVitaMaxLights];
-    Vector4 light_cone[kVitaMaxLights];
+    Vector4 pass_meta;             // < 0 copy normals else light pass, hdr, flip, have_depth
+    Vector4 light_source;
+    Vector4 light_color;
+    Vector4 light_cone;
 };
-static_assert(kMaxPointShadows == 8, "pointShadow array size must match Cg uniforms");
-static_assert(sizeof(CgConstants) == 73 * sizeof(Vector4), "CgConstants must stay tightly packed float4s");
+static_assert(sizeof(CgConstants) == 45 * sizeof(Vector4), "CgConstants must stay tightly packed float4s");
 
 gfx::ProgramLayout cg_fragment_layout() {
     gfx::ProgramLayout layout;
@@ -438,7 +436,6 @@ void Prepass::draw_screen() {
         }
         cb.spot_w2c = g_legacy_spot_shadow.tiles[0].world_to_clip;
         cb.spot_bias = g_legacy_spot_shadow.tiles[0].bias;
-        std::copy_n(g_legacy_point_shadows.params, g_legacy_point_shadows.count, cb.point_shadow);
         inv_dim(g_legacy_shadow.map, cb.inv_map_sizes.x, cb.inv_map_sizes.y);
         inv_dim(g_legacy_spot_shadow.map, cb.inv_map_sizes.z, cb.inv_map_sizes.w);
         inv_dim(g_legacy_point_shadows.map, cb.inv_target_and_point.z, cb.inv_target_and_point.w);
@@ -454,13 +451,15 @@ void Prepass::draw_screen() {
         dev->draw(call);
         if (!lights.empty()) dev->set_render_target(buffer.get(), nullptr);
     }
-    for (size_t i = 0; i < lights.size(); i += kVitaMaxLights) {
-        const size_t n = std::min(kVitaMaxLights, lights.size() - i);
-        cb.pass_meta.x = float(n);
-        for (size_t k = 0; k < n; ++k) {
-            cb.light_source[k] = lights[i + k].source;
-            cb.light_color[k] = lights[i + k].color;
-            cb.light_cone[k] = lights[i + k].cone;
+    for (size_t i = 0; i < lights.size(); ++i) {
+        cb.pass_meta.x = 1.0f;
+        cb.light_source = lights[i].source;
+        cb.light_color = lights[i].color;
+        cb.light_cone = lights[i].cone;
+        cb.point_shadow = {};
+        if (shadows && snapshot && lights[i].source.w > 0.0f && lights[i].cone.w <= 0.0f) {
+            const int slot = std::clamp(int(std::floor(lights[i].cone.x + 0.5f)), 0, kMaxPointShadows - 1);
+            if (slot < g_legacy_point_shadows.count) cb.point_shadow = g_legacy_point_shadows.params[slot];
         }
         dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
         dev->draw(call);

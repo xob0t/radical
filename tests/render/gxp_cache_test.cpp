@@ -223,6 +223,12 @@ int main() {
             }
             test_optional_sprite_pack(j.key);
         }
+        // Keep the Vita legacy deferred lighting fragment shader free of dynamic loops/breaks/continues:
+        // SceShaccCg turns them into unstructured USSE `br` instructions that Vita3K rejects and crashes on.
+        const std::string& frag = legacy_prepass_fragment_job().source;
+        expect(frag.find("for (") == std::string::npos && frag.find("break;") == std::string::npos &&
+                   frag.find("continue;") == std::string::npos,
+               "legacy prepass fragment Cg stays loop/break/continue-free for Vita3K & SGX543");
     }
     std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

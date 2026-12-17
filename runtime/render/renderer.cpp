@@ -1147,6 +1147,8 @@ void render_camera_scene(Camera* cam) {
     depth_scope.bind(cam, items);
     g_active = target;
     bind_device_target(target);
+    if (cam->rendering_path == Camera::DeferredLighting)
+        dev->retain_depth(target ? target->depth.get() : dev->backbuffer_depth());
     set_pixel_viewport(camera_pixel_rect(cam));
     render_legacy_shadow(cam, items);
     g_gl.view = camera_world_to_camera(cam);
@@ -1407,6 +1409,8 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             depth_scope.bind(cam, items);
             g_active = scene;
             bind_device_target(scene);
+            if (cam->rendering_path == Camera::DeferredLighting && dev)
+                dev->retain_depth(scene ? scene->depth.get() : dev->backbuffer_depth());
             // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
             // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
             set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);

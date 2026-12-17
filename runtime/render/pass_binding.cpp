@@ -808,11 +808,12 @@ void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, 
         for (const CBParam& cp : cb.params) write_param(cp, e, p, out.data.data() + off, size_t(cb.size));
         out.constants.push_back({stage, cb.slot, off, size_t(cb.size), next_cb_version()});
     }
+    const gfx::Program* stage_prog = stage == gfx::Stage::Vertex ? out.programs.vs : out.programs.ps;
     for (const TexBinding& tb : v.textures) {
+        if (stage_prog && !stage_prog->reads_texture_slot(tb.slot)) continue;
         gfx::Texture* lt = nullptr;
         gfx::Sampler ls;
-        if (g_lit_block && light_texture(tb.prop, *g_lit_block,
-                                         stage == gfx::Stage::Vertex ? out.programs.vs : out.programs.ps, tb.slot, lt, ls)) {
+        if (g_lit_block && light_texture(tb.prop, *g_lit_block, stage_prog, tb.slot, lt, ls)) {
             out.textures.push_back({stage, tb.slot, lt ? lt : default_for(p.shader, tb.prop), tb.sampler_slot, ls});
             continue;
         }
@@ -961,6 +962,7 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
         dev->set_constants(stage, cb.slot, dst, sz);
     }
     for (const TexBinding& tb : v.textures) {
+        if (program && !program->reads_texture_slot(tb.slot)) continue;
         gfx::Texture* lt = nullptr;
         gfx::Sampler ls;
         if (g_lit_block && light_texture(tb.prop, *g_lit_block, program, tb.slot, lt, ls)) {
@@ -2084,7 +2086,7 @@ enum class DrawPlanKind : uint8_t { Direct, PlainSprite, PlainParticle, PlainPar
 
 void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material, const ShaderData& sd,
                           const ShaderPass& pass, const ProgramVariant& vs, const ProgramVariant& ps,
-                          DrawPlanKind kind, bool lit) {
+                          const PairPrograms& programs, DrawPlanKind kind, bool lit) {
     ensure_param_meta(vs);
     ensure_param_meta(ps);
     plan = Material::PassDrawPlan{};
@@ -2235,7 +2237,9 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
             plan.cbs.push_back(std::move(out));
         }
 
+        const gfx::Program* stage_prog = stage == gfx::Stage::Vertex ? programs.vs : programs.ps;
         for (const TexBinding& tb : v.textures) {
+            if (stage_prog && !stage_prog->reads_texture_slot(tb.slot)) continue;
             if (lit && tb.prop >= 0 && (tb.prop == light_ids().tex0 || tb.prop == light_ids().tex_b0)) {
                 const auto k = tb.prop == light_ids().tex0 ? Material::PassDrawPlan::TexPlan::LightTex0
                                                            : Material::PassDrawPlan::TexPlan::LightTexB0;
@@ -2360,7 +2364,7 @@ Material::PassDrawPlan& ensure_and_update_pass_draw_plan(Material* material, con
     }
     if (need_build) {
         if (!plan_ptr) plan_ptr.reset(new Material::PassDrawPlan());
-        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, kind, pc.lit);
+        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, pc.programs, kind, pc.lit);
     }
 
     Material::PassDrawPlan& plan = *plan_ptr;
@@ -4258,7 +4262,9 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             dev->set_constants_versioned(stage, out.slot, out.bytes.data(), out.bytes.size(), out.version);
             b.cbs.push_back(std::move(out));
         }
+        const gfx::Program* stage_prog = stage == gfx::Stage::Vertex ? pc->programs.vs : pc->programs.ps;
         for (const TexBinding& tb : v.textures) {
+            if (stage_prog && !stage_prog->reads_texture_slot(tb.slot)) continue;
             record_global_dep(b, tb.prop, props);
             Texture* t = texture_of(tb.prop, props);
             gfx::Texture* g = t ? t->gpu() : nullptr;

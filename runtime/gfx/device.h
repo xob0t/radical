@@ -397,6 +397,9 @@ public:
     }
     // The largest texture side create_texture accepts (D3D11: 16384; sceGxm: 4096).
     virtual int max_texture_side() const { return 16384; }
+    // The largest cubemap face side create_cubemap accepts without stepping down the asset's mip
+    // chain (sceGxm caps large uncompressed cubemaps so a single 6-face chain doesn't exhaust CDRAM).
+    virtual int max_cubemap_side(Format) const { return max_texture_side(); }
     // Whether create_texture can make a texture of this description (format and size) and sample it. The renderer
     // decodes block formats a device can't take to RGBA8 first (render/bc_decode.h). (sceGxm: no BC7 or RGBA32F, and
     // block formats need power-of-two sides.)
