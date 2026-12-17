@@ -305,6 +305,20 @@ public:
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
     void compute_world_bounds(Vector3& center, Vector3& extents) const override;
 
+    struct SkinStreamCache {
+        const gfx::Device* dev = nullptr;
+        const Mesh* mesh = nullptr;
+        uint64_t mesh_rev = 0;
+        int frame = -1;
+        uint64_t transform_gen = 0;
+        uint64_t ring_epoch = 0;
+        size_t bone_count = 0;
+        uint64_t bone_hash = 0;
+        Matrix4 world = Matrix4::identity();
+        gfx::VertexStream stream{};
+    };
+    mutable SkinStreamCache skin_cache_;
+
 private:
     mutable int dynamic_world_frame_ = -1;
     mutable uint64_t dynamic_root_version_ = 0;

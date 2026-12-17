@@ -229,6 +229,15 @@ int main() {
         expect(frag.find("for (") == std::string::npos && frag.find("break;") == std::string::npos &&
                    frag.find("continue;") == std::string::npos,
                "legacy prepass fragment Cg stays loop/break/continue-free for Vita3K & SGX543");
+        // SceShaccCg (SDK 3.0.0) miscompiles `int tile` + `(tile == 1 || tile == 3) ? 1.0 : 0.0`,
+        // inverting cascade 0 and cascade 1 tile X offsets on Vita. Keep explicit float2 tileOff branches.
+        expect(frag.find("tile == 1 || tile == 3") == std::string::npos &&
+                   frag.find("int tile") == std::string::npos &&
+                   frag.find("tileOff = float2(0.0, 0.0)") != std::string::npos &&
+                   frag.find("tileOff = float2(1.0, 0.0)") != std::string::npos &&
+                   frag.find("tileOff = float2(0.0, 1.0)") != std::string::npos &&
+                   frag.find("tileOff = float2(1.0, 1.0)") != std::string::npos,
+               "legacy prepass fragment Cg uses explicit float2 cascade tile offsets (avoids SceShaccCg ternary bug)");
     }
     std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

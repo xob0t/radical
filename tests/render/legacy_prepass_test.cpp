@@ -1620,6 +1620,121 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { retur
             expect(gfx::counters().draws == before + 6, "ZTest Always PrePassFinal stays separate");
             lequal_final.state.ztest.value = 4;
         }
+        // 8. Spot shadow cone-frustum culling drops casters outside the narrow cone even inside the far AABB.
+        {
+            const auto saved_type = light.type;
+            const auto saved_shadows = light.shadows;
+            const auto saved_angle = light.spot_angle;
+            const auto saved_range = light.range;
+            const auto saved_pos = transform.local_position;
+            const auto saved_rot = transform.local_rotation;
+            light.type = Light::Spot;
+            light.shadows = 1;
+            light.spot_angle = 30.0f;
+            light.range = 10.0f;
+            transform.local_position = {0, 0, -3};
+            transform.local_rotation = {0, 0, 0, 1};
+
+            Mesh small_quad;
+            {
+                const Vector3 spos[4] = {{-0.15f, -0.15f, 0}, {-0.15f, 0.15f, 0}, {0.15f, 0.15f, 0}, {0.15f, -0.15f, 0}};
+                small_quad.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(spos), 4);
+                small_quad.set_indices(-1, 0, indices, 6, true, 0);
+            }
+            // Receiver mesh sits at z=2 (5 units from spot apex at z=-3 -> far cone half-width ~ 1.34).
+            GameObject r_go, c_out_go, c_in_go;
+            Transform r_tr, c_out_tr, c_in_tr;
+            MeshFilter r_mf, c_out_mf, c_in_mf;
+            MeshRenderer r_mr, c_out_mr, c_in_mr;
+            r_tr.local_position = {0, 0, 0};
+            r_mf.shared_mesh = &mesh;
+            r_mr.set_shared_material(0, &lequal_mat);
+            r_go.add_component(&r_tr);
+            r_go.add_component(&r_mf);
+            r_go.add_component(&r_mr);
+
+            const auto before_base = gfx::counters().draws;
+            render_camera_scene(&camera);
+            const uint64_t draws_base = gfx::counters().draws - before_base;
+
+            // Shadow-only caster at z=-1 (2 units from apex: cone radius ~ 0.54),
+            // x=1.0 (inside far AABB [-1.34, +1.34], outside cone at z=2).
+            c_out_tr.local_position = {1.0f, 0, -1.0f};
+            c_out_mf.shared_mesh = &small_quad;
+            c_out_mr.set_shared_material(0, &lequal_mat);
+            c_out_mr.shadow_casting_mode = 3;
+            c_out_go.add_component(&c_out_tr);
+            c_out_go.add_component(&c_out_mf);
+            c_out_go.add_component(&c_out_mr);
+            const auto before_out = gfx::counters().draws;
+            render_camera_scene(&camera);
+            const uint64_t draws_out = gfx::counters().draws - before_out;
+            expect(draws_out == draws_base, "spot shadow cone culling skips caster outside narrow cone");
+
+            // Shadow-only caster on the cone axis at z=-1 (inside cone): must cast (+1 shadow draw).
+            c_in_tr.local_position = {0.0f, 0, -1.0f};
+            c_in_mf.shared_mesh = &small_quad;
+            c_in_mr.set_shared_material(0, &lequal_mat);
+            c_in_mr.shadow_casting_mode = 3;
+            c_in_go.add_component(&c_in_tr);
+            c_in_go.add_component(&c_in_mf);
+            c_in_go.add_component(&c_in_mr);
+            const auto before_in = gfx::counters().draws;
+            render_camera_scene(&camera);
+            const uint64_t draws_in = gfx::counters().draws - before_in;
+            expect(draws_in == draws_base + 1, "spot shadow cone culling keeps caster inside narrow cone");
+
+            light.type = saved_type;
+            light.shadows = saved_shadows;
+            light.spot_angle = saved_angle;
+            light.range = saved_range;
+            transform.local_position = saved_pos;
+            transform.local_rotation = saved_rot;
+        }
+        // 9. Cached deferred PassDrawPlan updates when material props and baked lightmap atlases change.
+        {
+            Texture2D atlas_a, atlas_b;
+            atlas_a.width = atlas_a.height = 1;
+            atlas_a.texture_format = fmt::tex::RGBA32;
+            atlas_a.pixels.assign(4, 100);
+            atlas_b.width = atlas_b.height = 1;
+            atlas_b.texture_format = fmt::tex::RGBA32;
+            atlas_b.pixels.assign(4, 220);
+            set_lightmaps({{atlas_a.instance_id}, {atlas_b.instance_id}});
+
+            GameObject g1, g2;
+            Transform t1, t2;
+            MeshFilter f1, f2;
+            MeshRenderer m1, m2;
+            t1.local_position = {-2.0f, 0, 0};
+            t1.local_scale = {0.5f, 1, 1};
+            t2.local_position = {2.0f, 0, 0};
+            t2.local_scale = {0.5f, 1, 1};
+            f1.shared_mesh = f2.shared_mesh = &mesh;
+            m1.set_shared_material(0, &lequal_mat);
+            m2.set_shared_material(0, &lequal_mat);
+            m1.set_lightmap({0, {1, 1, 0, 0}});
+            m2.set_lightmap({1, {1, 1, 0, 0}});
+            g1.add_component(&t1);
+            g1.add_component(&f1);
+            g1.add_component(&m1);
+            g2.add_component(&t2);
+            g2.add_component(&f2);
+            g2.add_component(&m2);
+
+            render_camera_scene(&camera);
+            pixel(16, 32, 128, 64, 100, "cached deferred PassDrawPlan binds first mesh lightmap atlas");
+            pixel(48, 32, 128, 64, 220, "cached deferred PassDrawPlan switches second mesh lightmap atlas");
+
+            // Mutate _TestNormal on the shared material (changing ns.a = 0.75 -> 191) and verify plan updates.
+            const float nval[4] = {0, 0, -1, 0.75f};
+            lequal_mat.props.set_vector(property_id("_TestNormal"), nval);
+            render_camera_scene(&camera);
+            pixel(16, 32, 128, 191, 100, "cached deferred PassDrawPlan reflects material property mutation");
+            const float zero4[4] = {0, 0, 0, 0};
+            lequal_mat.props.set_vector(property_id("_TestNormal"), zero4);
+            reset_lightmaps();
+        }
     }
     camera.rendering_path = 1;
     queue();

@@ -817,14 +817,21 @@ void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>
 namespace detail {
 
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out) {
+    out.clear();
     const Frustum frustum = Frustum::from_vp(camera_projection(cam) * camera_world_to_camera(cam));
-    std::vector<Renderer*> meshes;
+    static std::vector<Renderer*> meshes;
+    meshes.clear();
     g_active_meshes.collect_in_mask(cam->culling_mask & mask, meshes);
+    if (meshes.empty()) return;
+    static TransformWorldCache shadow_tcache(false);
+    shadow_tcache.begin_pass(cull_cache_enabled(), int64_t(detail::g_visibility.frame));
     for (const Renderer* r : meshes) {
         if (!r->enabled || r->force_rendering_off || r->is_destroyed() || !(r->rendering_layer_mask & rendering_mask))
             continue;
+        if (!r->receive_shadows && !r->shadow_casting_mode) continue;
         bool opaque = false;
-        for (size_t i = 0; i < r->shared_material_count(); ++i) {
+        const size_t nmat = r->shared_material_count();
+        for (size_t i = 0; i < nmat; ++i) {
             Material* m = r->active_material(i);
             if (m && m->queue() <= 2500) {
                 opaque = true;
@@ -832,10 +839,28 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
             }
         }
         if (!opaque) continue;
-        Vector3 c, e;
-        r->compute_world_bounds(c, e);
+        const auto* rigid = fast_object_cast<MeshRenderer>(r);
+        Transform* t = r->render_transform();
+        Matrix4 world = Matrix4::identity();
+        bool has_world = false;
+        if (t) {
+            const uint32_t slot = shadow_tcache.resolve_idx(t);
+            world = shadow_tcache.mesh_world_at(slot);
+            has_world = true;
+        } else if (rigid && rigid->batch_count) {
+            has_world = true;
+        }
+        Vector3 c{0, 0, 0}, e{0, 0, 0};
+        Vector3 lc{0, 0, 0}, le{0, 0, 0};
+        bool has_local = false;
+        if (rigid && !r->has_custom_bounds && has_world && rigid->mesh_bounds(lc, le)) {
+            transform_aabb(world, lc, le, c, e);
+            has_local = true;
+        } else {
+            r->compute_world_bounds(c, e);
+        }
         // An off-camera caster can still project across a visible receiver.
-        out.push_back({r, c, e, frustum.intersects_aabb(c, e)});
+        out.push_back({r, c, e, world, lc, le, frustum.intersects_aabb(c, e), has_world, has_local});
     }
 }
 

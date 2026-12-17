@@ -252,6 +252,11 @@ struct SubShader {
     std::vector<ShaderPass> passes;
     std::map<std::string, std::string> tags;
     int lod = 0;
+    // Cached tag/pass classifications (main-thread lazy init).
+    mutable int8_t cutout_render_type = -1;  // -1 unchecked, 0 false, 1 RenderType == TransparentCutout
+    mutable int16_t prepass_base_idx = -2;   // -2 unchecked, -1 none, >= 0 pass index
+    mutable int16_t prepass_final_idx = -2;  // -2 unchecked, -1 none, >= 0 pass index
+    mutable uint32_t prepass_pass_count = 0;
 };
 
 struct ShaderProperty {

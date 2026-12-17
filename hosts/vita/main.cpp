@@ -1001,6 +1001,453 @@ void probe_stencil(gfx::Device* dev) {
 //   8-byte strided row layout, and hardware Point filter forcing even when Bilinear is requested;
 // - NPOT odd-width P8_ABGR (17x9) linear strided;
 // - POT swizzled P8_ABGR (16x16) covering all 256 palette entries, both 1:1 and 2x2 Wrap::Repeat.
+void probe_depth_shadow(gfx::Device* dev) {
+    const char* vs_src =
+        "void main(float3 position : POSITION, out float4 o : POSITION) { o = float4(position, 1.0); }\n";
+    const char* fs_depth_src = "float4 main() : COLOR { return float4(0.0, 0.0, 0.0, 0.0); }\n";
+    const char* vs_uv_src =
+        "void main(float2 p : POSITION, out float4 o : POSITION, out float2 uv : TEXCOORD0) {\n"
+        "    o = float4(p, 0.0, 1.0);\n"
+        "    uv = p * float2(0.5, -0.5) + 0.5;\n"
+        "}\n";
+    const char* fs_sample_src =
+        "uniform sampler2D depthTex;\n"
+        "float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(depthTex, uv); }\n";
+    gfx::gxm::CompileResult cv, cf, sv, sf;
+    if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, cv) ||
+        !gfx::gxm::compile(gfx::Stage::Fragment, fs_depth_src, {}, cf) ||
+        !gfx::gxm::compile(gfx::Stage::Vertex, vs_uv_src, {}, sv) ||
+        !gfx::gxm::compile(gfx::Stage::Fragment, fs_sample_src, {}, sf)) {
+        check(false, "depth_shadow probe: shaders failed to compile");
+        return;
+    }
+    gfx::ProgramLayout slay;
+    slay.textures = {{"depthTex", 0, 0}};
+    auto vp = dev->create_program(gfx::Stage::Vertex, cv.gxp.data(), cv.gxp.size());
+    auto fp = dev->create_program(gfx::Stage::Fragment, cf.gxp.data(), cf.gxp.size());
+    auto svp = dev->create_program(gfx::Stage::Vertex, sv.gxp.data(), sv.gxp.size());
+    auto sfp = dev->create_program(gfx::Stage::Fragment, sf.gxp.data(), sf.gxp.size(), &slay);
+    if (!vp || !fp || !svp || !sfp) {
+        check(false, "depth_shadow probe: create_program failed");
+        return;
+    }
+    gfx::TextureDesc cd{64, 64, 1, gfx::Format::RGBA8, true};
+    auto col_rt = dev->create_texture(cd);
+    constexpr float tri[6] = {-1, -1, -1, 3, 3, -1};
+    auto tri_vb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof tri, tri, gfx::BufferUsage::Static);
+
+    auto test_fmt = [&](const char* name, gfx::Format fmt, bool with_color) {
+        gfx::TextureDesc dd{64, 64, 1, fmt, true};
+        dd.sample_depth = true;
+        auto ds = dev->create_texture(dd);
+        if (!ds) {
+            RLOG("probe", "depth_shadow %s: create_texture FAILED", name);
+            return;
+        }
+        dev->retain_depth(ds.get());
+        dev->set_render_target(with_color ? col_rt.get() : nullptr, ds.get());
+        const float zero[4] = {0, 0, 0, 0};
+        dev->clear(with_color, zero, true, 0.0f, false, 0);
+        // Left half z=0.25, right half z=0.75 (reversed-Z GreaterEqual)
+        const float verts[12 * 3] = {
+            -1, -1, 0.25f,  0, -1, 0.25f,  -1, 1, 0.25f,
+             0, -1, 0.25f,  0,  1, 0.25f,  -1, 1, 0.25f,
+             0, -1, 0.75f,  1, -1, 0.75f,   0, 1, 0.75f,
+             1, -1, 0.75f,  1,  1, 0.75f,   0, 1, 0.75f,
+        };
+        auto vb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof verts, verts, gfx::BufferUsage::Static);
+        gfx::DrawCall dc;
+        dc.vs = vp.get();
+        dc.ps = fp.get();
+        dc.state.ztest = 7;
+        dc.state.zwrite = true;
+        dc.state.cull = 0;
+        dc.state.blend.write_mask = with_color ? 15 : 0;
+        gfx::VertexAttrib a{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+        dc.attribs = &a;
+        dc.attrib_count = dc.stream_count = 1;
+        dc.streams[0] = {vb.get(), 12, 0};
+        dc.index_count = 12;
+        dev->draw(dc);
+
+        gfx::Texture* snap = dev->snapshot_depth(ds.get());
+        if (!snap) {
+            RLOG("probe", "depth_shadow %s: snapshot_depth returned NULL", name);
+            return;
+        }
+        dev->set_render_target(nullptr, nullptr);
+        dev->set_viewport({0, 0, 64, 64});
+        dev->clear(true, zero, false, 0, false, 0);
+        dev->set_texture(gfx::Stage::Fragment, 0, snap);
+        dev->set_sampler(gfx::Stage::Fragment, 0, {gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp});
+        gfx::DrawCall sc;
+        sc.vs = svp.get();
+        sc.ps = sfp.get();
+        sc.state.ztest = 8;
+        sc.state.zwrite = false;
+        sc.state.cull = 0;
+        gfx::VertexAttrib sa{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 2, 0, 0};
+        sc.attribs = &sa;
+        sc.attrib_count = sc.stream_count = 1;
+        sc.streams[0] = {tri_vb.get(), 8, 0};
+        sc.index_count = 3;
+        dev->draw(sc);
+        std::vector<uint8_t> px;
+        if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
+            auto at = [&](int x, int y) {
+                size_t i = (size_t(y) * 64 + size_t(x)) * 4;
+                return std::tuple<int, int, int, int>(px[i], px[i + 1], px[i + 2], px[i + 3]);
+            };
+            auto [lr, lg, lb, la] = at(16, 32);
+            auto [rr, rg, rb, ra] = at(48, 32);
+            RLOG("probe", "depth_shadow %s: left(0.25)=(%d,%d,%d,%d) right(0.75)=(%d,%d,%d,%d)",
+                 name, lr, lg, lb, la, rr, rg, rb, ra);
+        } else {
+            RLOG("probe", "depth_shadow %s: read_pixels failed size=%zu", name, px.size());
+        }
+    };
+    test_fmt("D24S8+color", gfx::Format::D24S8, true);
+    test_fmt("D32F-depthonly", gfx::Format::D32F, false);
+    test_fmt("D16-depthonly", gfx::Format::D16, false);
+
+    // Also test kLegacyPrepassFragmentCg directly with known normals, depths, and shadowMap!
+    {
+        struct CgConst {
+            Matrix4 clip_to_world;
+            Matrix4 cascade_w2c[4];
+            Vector4 cascade_bias[4];
+            Vector4 cascade_split[4];
+            Matrix4 spot_w2c;
+            Vector4 spot_bias;
+            Vector4 point_shadow;
+            Vector4 cascade_fade;
+            Vector4 shadow_meta;
+            Vector4 inv_map_sizes;
+            Vector4 inv_target_and_point;
+            Vector4 eye;
+            Vector4 viewport;
+            Vector4 luminance;
+            Vector4 pass_meta;
+            Vector4 light_source;
+            Vector4 light_color;
+            Vector4 light_cone;
+        };
+        gfx::ProgramLayout flay;
+        auto add = [&](const char* nm, size_t off, size_t bytes) {
+            flay.constants.push_back({nm, 0, int(off), int(bytes)});
+        };
+        add("clipToWorld", offsetof(CgConst, clip_to_world), sizeof(CgConst::clip_to_world));
+        add("cascadeW2C", offsetof(CgConst, cascade_w2c), sizeof(CgConst::cascade_w2c));
+        add("cascadeBias", offsetof(CgConst, cascade_bias), sizeof(CgConst::cascade_bias));
+        add("cascadeSplit", offsetof(CgConst, cascade_split), sizeof(CgConst::cascade_split));
+        add("spotW2C", offsetof(CgConst, spot_w2c), sizeof(CgConst::spot_w2c));
+        add("spotBias", offsetof(CgConst, spot_bias), sizeof(CgConst::spot_bias));
+        add("pointShadow", offsetof(CgConst, point_shadow), sizeof(CgConst::point_shadow));
+        add("cascadeFade", offsetof(CgConst, cascade_fade), sizeof(CgConst::cascade_fade));
+        add("shadowMeta", offsetof(CgConst, shadow_meta), sizeof(CgConst::shadow_meta));
+        add("invMapSizes", offsetof(CgConst, inv_map_sizes), sizeof(CgConst::inv_map_sizes));
+        add("invTargetAndPoint", offsetof(CgConst, inv_target_and_point), sizeof(CgConst::inv_target_and_point));
+        add("eye", offsetof(CgConst, eye), sizeof(CgConst::eye));
+        add("viewport", offsetof(CgConst, viewport), sizeof(CgConst::viewport));
+        add("luminance", offsetof(CgConst, luminance), sizeof(CgConst::luminance));
+        add("passMeta", offsetof(CgConst, pass_meta), sizeof(CgConst::pass_meta));
+        add("lightSource", offsetof(CgConst, light_source), sizeof(CgConst::light_source));
+        add("lightColor", offsetof(CgConst, light_color), sizeof(CgConst::light_color));
+        add("lightCone", offsetof(CgConst, light_cone), sizeof(CgConst::light_cone));
+        flay.textures = {{"normals", 0, 0}, {"depths", 1, 1}, {"shadowMap", 2, 2}, {"spotMap", 3, 3}, {"pointMap", 4, 4}};
+        gfx::gxm::CompileResult pv, pf;
+        if (gfx::gxm::compile(gfx::Stage::Vertex, gfx::gxm::kLegacyPrepassVertexCg, {}, pv) &&
+            gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyPrepassFragmentCg, {}, pf)) {
+            auto pvp = dev->create_program(gfx::Stage::Vertex, pv.gxp.data(), pv.gxp.size());
+            auto pfp = dev->create_program(gfx::Stage::Fragment, pf.gxp.data(), pf.gxp.size(), &flay);
+            gfx::TextureDesc dd{64, 64, 1, gfx::Format::D24S8, true};
+            dd.sample_depth = true;
+            auto gbuf_d = dev->create_texture(dd);
+            gfx::TextureDesc sd{64, 64, 1, gfx::Format::D32F, true};
+            sd.sample_depth = true;
+            auto smap = dev->create_texture(sd);
+            dev->retain_depth(gbuf_d.get());
+            dev->retain_depth(smap.get());
+            const float nrm[4] = {0.5f, 1.0f, 0.5f, 0.0f};
+            dev->set_render_target(col_rt.get(), gbuf_d.get());
+            dev->clear(true, nrm, true, 0.5f, false, 0);
+            const float q5[6 * 3] = {-1, -1, 0.5f, 1, -1, 0.5f, -1, 1, 0.5f, 1, -1, 0.5f, 1, 1, 0.5f, -1, 1, 0.5f};
+            auto vb5 = dev->create_buffer(gfx::BufferKind::Vertex, sizeof q5, q5, gfx::BufferUsage::Static);
+            gfx::DrawCall dc;
+            dc.vs = vp.get();
+            dc.ps = fp.get();
+            dc.state.ztest = 7;
+            dc.state.zwrite = true;
+            dc.state.cull = 0;
+            dc.state.blend.write_mask = 0;
+            gfx::VertexAttrib a{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+            dc.attribs = &a;
+            dc.attrib_count = dc.stream_count = 1;
+            dc.streams[0] = {vb5.get(), 12, 0};
+            dc.index_count = 6;
+            dev->draw(dc);
+            // Fill shadow map: left half z=0.75 (occludes 0.5), right half z=0.25 (behind 0.5)
+            dev->set_render_target(nullptr, smap.get());
+            const float z0[4] = {0, 0, 0, 0};
+            dev->clear(false, z0, true, 0.0f, false, 0);
+            const float svs[12 * 3] = {
+                -1, -1, 0.75f, 0, -1, 0.75f, -1, 1, 0.75f, 0, -1, 0.75f, 0, 1, 0.75f, -1, 1, 0.75f,
+                 0, -1, 0.25f, 1, -1, 0.25f,  0, 1, 0.25f, 1, -1, 0.25f, 1, 1, 0.25f,  0, 1, 0.25f,
+            };
+            auto svb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof svs, svs, gfx::BufferUsage::Static);
+            dc.streams[0] = {svb.get(), 12, 0};
+            dc.index_count = 12;
+            dev->draw(dc);
+
+            gfx::Texture* dsnap = dev->snapshot_depth(gbuf_d.get());
+            gfx::Texture* ssnap = dev->snapshot_depth(smap.get());
+            dev->set_render_target(nullptr, nullptr);
+            dev->set_viewport({0, 0, 64, 64});
+            dev->clear(true, z0, false, 0, false, 0);
+            const gfx::Sampler pc{gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
+            dev->set_texture(gfx::Stage::Fragment, 0, col_rt.get());
+            dev->set_sampler(gfx::Stage::Fragment, 0, pc);
+            dev->set_texture(gfx::Stage::Fragment, 1, dsnap);
+            dev->set_sampler(gfx::Stage::Fragment, 1, pc);
+            dev->set_texture(gfx::Stage::Fragment, 2, ssnap);
+            dev->set_sampler(gfx::Stage::Fragment, 2, pc);
+            dev->set_texture(gfx::Stage::Fragment, 3, ssnap);
+            dev->set_sampler(gfx::Stage::Fragment, 3, pc);
+            dev->set_texture(gfx::Stage::Fragment, 4, ssnap);
+            dev->set_sampler(gfx::Stage::Fragment, 4, pc);
+            CgConst cb{};
+            cb.clip_to_world = Matrix4::identity();
+            cb.cascade_w2c[0] = Matrix4::identity();
+            cb.cascade_bias[0] = {0.0f, 0.0f, 64.0f, 0.0f};
+            cb.shadow_meta = {1.0f, 0.0f, 0.0f, 0.0f};
+            cb.inv_map_sizes = {1.0f / 64.0f, 1.0f / 64.0f, 1.0f / 64.0f, 1.0f / 64.0f};
+            cb.inv_target_and_point = {1.0f / 64.0f, 1.0f / 64.0f, 1.0f / 64.0f, 1.0f / 64.0f};
+            cb.eye = {0.0f, 10.0f, 0.0f, 10.0f / 100.0f};
+            cb.viewport = {0.0f, 0.0f, 64.0f, 64.0f};
+            cb.luminance = {0.22f, 0.707f, 0.071f, 0.0f};
+            cb.pass_meta = {1.0f, 1.0f, 0.0f, 1.0f};
+            cb.light_source = {0.0f, 1.0f, 0.0f, 0.0f};
+            cb.light_color = {1.0f, 1.0f, 1.0f, 0.5f};  // 0.5 strength: shadowed=128, lit=255, dead-draw=0!
+            auto run_prepass = [&](const char* tag) {
+                dev->set_render_target(nullptr, nullptr);
+                dev->set_viewport({0, 0, 64, 64});
+                dev->clear(true, z0, false, 0, false, 0);
+                dev->set_texture(gfx::Stage::Fragment, 0, col_rt.get());
+                dev->set_sampler(gfx::Stage::Fragment, 0, pc);
+                dev->set_texture(gfx::Stage::Fragment, 1, dsnap);
+                dev->set_sampler(gfx::Stage::Fragment, 1, pc);
+                dev->set_texture(gfx::Stage::Fragment, 2, ssnap);
+                dev->set_sampler(gfx::Stage::Fragment, 2, pc);
+                dev->set_texture(gfx::Stage::Fragment, 3, ssnap);
+                dev->set_sampler(gfx::Stage::Fragment, 3, pc);
+                dev->set_texture(gfx::Stage::Fragment, 4, ssnap);
+                dev->set_sampler(gfx::Stage::Fragment, 4, pc);
+                dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+                gfx::DrawCall sc;
+                sc.vs = pvp.get();
+                sc.ps = pfp.get();
+                sc.state.ztest = 8;
+                sc.state.zwrite = false;
+                sc.state.cull = 0;
+                gfx::VertexAttrib sa{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 2, 0, 0};
+                sc.attribs = &sa;
+                sc.attrib_count = sc.stream_count = 1;
+                sc.streams[0] = {tri_vb.get(), 8, 0};
+                sc.index_count = 3;
+                dev->draw(sc);
+                std::vector<uint8_t> px;
+                bool ok = false;
+                if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
+                    size_t li = (32 * 64 + 16) * 4, ri = (32 * 64 + 48) * 4;
+                    ok = std::abs(int(px[li]) - 128) <= 3 && std::abs(int(px[ri]) - 255) <= 3;
+                    RLOG("probe", "depth_shadow %s: left=(%d,%d,%d,%d) right=(%d,%d,%d,%d)",
+                         tag, px[li], px[li + 1], px[li + 2], px[li + 3], px[ri], px[ri + 1], px[ri + 2], px[ri + 3]);
+                }
+                check(ok, std::string("legacy prepass directional shadow (") + tag + ")");
+            };
+            run_prepass("prepass-1tile");
+            // 4 cascades (tiles=4, stable=1): left -> tile 0 (shadowMap x 0..31 = 0.75 -> 128), right -> tile 1 (x 32..63 = 0.25 -> 255)
+            cb.shadow_meta = {4.0f, 1.0f, 0.0f, 0.0f};
+            cb.cascade_fade = {0.0f, 10.0f, 0.0f, 0.0f};
+            cb.cascade_w2c[0] = Matrix4::identity();
+            cb.cascade_w2c[1] = Matrix4::identity();
+            cb.cascade_w2c[2] = Matrix4::identity();
+            cb.cascade_w2c[3] = Matrix4::identity();
+            cb.cascade_bias[0] = {0.0f, 0.0f, 32.0f, 0.0f};
+            cb.cascade_bias[1] = {0.0f, 0.0f, 32.0f, 0.0f};
+            cb.cascade_bias[2] = {0.0f, 0.0f, 32.0f, 0.0f};
+            cb.cascade_bias[3] = {0.0f, 0.0f, 32.0f, 0.0f};
+            cb.cascade_split[0] = {-0.5f, 0.0f, 0.5f, 0.25f};
+            cb.cascade_split[1] = { 0.5f, 0.0f, 0.5f, 0.25f};
+            run_prepass("prepass-4tile-s1");
+            // 4 cascades (tiles=4, stable=0 CloseFit): dot((1,0,0), world) < 0 -> tile 0, < 1 -> tile 1
+            cb.shadow_meta = {4.0f, 0.0f, 0.0f, 0.0f};
+            cb.cascade_fade = {0.0f, 0.0f, 0.0f, 1.0f};
+            cb.cascade_split[0] = {1.0f, 0.0f, 0.0f, 0.0f};
+            cb.cascade_split[1] = {1.0f, 0.0f, 0.0f, 2.0f};
+            run_prepass("prepass-4tile-s0");
+            // Verify all 4 cascade quadrants (tile 0=TL shadowed, tile 1=TR lit, tile 2=BL shadowed, tile 3=BR lit)!
+            {
+                // Fill smap 4 quadrants: t0(TL)=0.75 (shadowed), t1(TR)=0.25 (lit), t2(BL)=0.75 (shadowed), t3(BR)=0.25 (lit)
+                dev->set_render_target(nullptr, smap.get());
+                dev->clear(false, z0, true, 0.0f, false, 0);
+                const float qz[4] = {0.75f, 0.25f, 0.75f, 0.25f};
+                for (int t = 0; t < 4; ++t) {
+                    dev->set_viewport({(t & 1) * 32, (t >> 1) * 32, 32, 32});
+                    const float qv[6 * 3] = {
+                        -1, -1, qz[t], 1, -1, qz[t], -1, 1, qz[t],
+                         1, -1, qz[t], 1,  1, qz[t], -1, 1, qz[t],
+                    };
+                    auto qvb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof qv, qv, gfx::BufferUsage::Static);
+                    dc.streams[0] = {qvb.get(), 12, 0};
+                    dc.index_count = 6;
+                    dev->draw(dc);
+                }
+                gfx::Texture* qsnap = dev->snapshot_depth(smap.get());
+                // Map the 4 screen quadrants to tiles 0, 1, 2, 3 via cascade_split spheres:
+                // TL: (-0.5, +0.5, 0.5) -> tile 0 (shadowed=128)
+                // TR: (+0.5, +0.5, 0.5) -> tile 1 (lit=255)
+                // BL: (-0.5, -0.5, 0.5) -> tile 2 (shadowed=128)
+                // BR: (+0.5, -0.5, 0.5) -> tile 3 (lit=255)
+                cb.shadow_meta = {4.0f, 1.0f, 0.0f, 0.0f};
+                cb.cascade_fade = {0.0f, 10.0f, 0.0f, 0.0f};
+                cb.cascade_bias[0] = cb.cascade_bias[1] = cb.cascade_bias[2] = cb.cascade_bias[3] = {0, 0, 32, 0};
+                cb.cascade_split[0] = {-0.5f,  0.5f, 0.5f, 0.2f};
+                cb.cascade_split[1] = { 0.5f,  0.5f, 0.5f, 0.2f};
+                cb.cascade_split[2] = {-0.5f, -0.5f, 0.5f, 0.2f};
+                cb.cascade_split[3] = { 0.5f, -0.5f, 0.5f, 0.2f};
+                dev->set_render_target(nullptr, nullptr);
+                dev->set_viewport({0, 0, 64, 64});
+                dev->clear(true, z0, false, 0, false, 0);
+                dev->set_texture(gfx::Stage::Fragment, 0, col_rt.get());
+                dev->set_sampler(gfx::Stage::Fragment, 0, pc);
+                dev->set_texture(gfx::Stage::Fragment, 1, dsnap);
+                dev->set_sampler(gfx::Stage::Fragment, 1, pc);
+                dev->set_texture(gfx::Stage::Fragment, 2, qsnap);
+                dev->set_sampler(gfx::Stage::Fragment, 2, pc);
+                dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+                gfx::DrawCall sc;
+                sc.vs = pvp.get();
+                sc.ps = pfp.get();
+                sc.state.ztest = 8;
+                sc.state.zwrite = false;
+                sc.state.cull = 0;
+                gfx::VertexAttrib sa{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 2, 0, 0};
+                sc.attribs = &sa;
+                sc.attrib_count = sc.stream_count = 1;
+                sc.streams[0] = {tri_vb.get(), 8, 0};
+                sc.index_count = 3;
+                dev->draw(sc);
+                std::vector<uint8_t> px;
+                if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
+                    auto r_at = [&](int x, int y) { return int(px[(size_t(y) * 64 + size_t(x)) * 4]); };
+                    const int tl = r_at(16, 16), tr = r_at(48, 16), bl = r_at(16, 48), br = r_at(48, 48);
+                    RLOG("probe", "depth_shadow prepass-4quads: TL(128)=%d TR(255)=%d BL(128)=%d BR(255)=%d",
+                         tl, tr, bl, br);
+                    const bool ok = std::abs(tl - 128) <= 3 && std::abs(tr - 255) <= 3 &&
+                                    std::abs(bl - 128) <= 3 && std::abs(br - 255) <= 3;
+                    check(ok, "legacy prepass 4-cascade directional shadows (TL/TR/BL/BR)");
+                }
+            }
+            // Also test kLegacyShadowCasterVertexCg writing a quad into smap (D32F) with ortho gpu_projection!
+            {
+                struct CasterConst {
+                    Matrix4 object_to_world;
+                    Matrix4 world_to_object;
+                    Matrix4 world_to_clip;
+                    Vector4 light_pos;
+                    Vector4 light_fwd;
+                    Vector4 shadow_bias;
+                };
+                gfx::ProgramLayout vlay;
+                auto vadd = [&](const char* nm, size_t off, size_t bytes) {
+                    vlay.constants.push_back({nm, 0, int(off), int(bytes)});
+                };
+                vadd("objectToWorld", offsetof(CasterConst, object_to_world), sizeof(CasterConst::object_to_world));
+                vadd("worldToObject", offsetof(CasterConst, world_to_object), sizeof(CasterConst::world_to_object));
+                vadd("worldToClip", offsetof(CasterConst, world_to_clip), sizeof(CasterConst::world_to_clip));
+                vadd("lightPos", offsetof(CasterConst, light_pos), sizeof(CasterConst::light_pos));
+                vadd("lightFwd", offsetof(CasterConst, light_fwd), sizeof(CasterConst::light_fwd));
+                vadd("shadowBias", offsetof(CasterConst, shadow_bias), sizeof(CasterConst::shadow_bias));
+                gfx::gxm::CompileResult ccv, ccf;
+                if (gfx::gxm::compile(gfx::Stage::Vertex, gfx::gxm::kLegacyShadowCasterVertexCg, {}, ccv) &&
+                    gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyShadowDepthFragmentCg, {}, ccf)) {
+                    auto cvp = dev->create_program(gfx::Stage::Vertex, ccv.gxp.data(), ccv.gxp.size(), &vlay);
+                    auto cfp = dev->create_program(gfx::Stage::Fragment, ccf.gxp.data(), ccf.gxp.size());
+                    dev->set_render_target(nullptr, smap.get());
+                    dev->clear(false, z0, true, 0.0f, false, 0);
+                    // Test 4 viewports (32x32 tiles) with kLegacyShadowCasterVertexCg!
+                    // Tile 0 (0,0,32,32): z=0.75; Tile 1 (32,0,32,32): z=0.25; Tile 2 (0,32,32,32): z=0.6; Tile 3 (32,32,32,32): z=0.4
+                    const float zs[4] = {0.75f, 0.25f, 0.60f, 0.40f};
+                    for (int t = 0; t < 4; ++t) {
+                        dev->set_viewport({(t & 1) * 32, (t >> 1) * 32, 32, 32});
+                        CasterConst ccb{};
+                        ccb.object_to_world = Matrix4::identity();
+                        ccb.world_to_object = Matrix4::identity();
+                        ccb.world_to_clip = Matrix4::identity();
+                        ccb.light_pos = {0, 1, 0, 0};
+                        ccb.light_fwd = {0, -1, 0, 0};
+                        ccb.shadow_bias = {0.0f, 1.0f, 0.0f, 0.0f};
+                        dev->set_constants(gfx::Stage::Vertex, 0, &ccb, sizeof ccb);
+                        const float qv[6 * 6] = {
+                            -1, -1, zs[t], 0, 1, 0,  1, -1, zs[t], 0, 1, 0,  -1, 1, zs[t], 0, 1, 0,
+                             1, -1, zs[t], 0, 1, 0,  1,  1, zs[t], 0, 1, 0,  -1, 1, zs[t], 0, 1, 0,
+                        };
+                        auto qvb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof qv, qv, gfx::BufferUsage::Static);
+                        gfx::DrawCall cdc;
+                        cdc.vs = cvp.get();
+                        cdc.ps = cfp.get();
+                        cdc.state.ztest = 7;
+                        cdc.state.zwrite = true;
+                        cdc.state.cull = 0;
+                        cdc.state.blend.write_mask = 0;
+                        cdc.state.offset_factor = -1.0f;
+                        gfx::VertexAttrib ca[2] = {
+                            {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+                            {gfx::Semantic::Normal, 0, gfx::AttribFormat::Float32, 3, 12, 0},
+                        };
+                        cdc.attribs = ca;
+                        cdc.attrib_count = 2;
+                        cdc.stream_count = 1;
+                        cdc.streams[0] = {qvb.get(), 24, 0};
+                        cdc.index_count = 6;
+                        dev->draw(cdc);
+                    }
+                    gfx::Texture* csnap = dev->snapshot_depth(smap.get());
+                    dev->set_render_target(nullptr, nullptr);
+                    dev->set_viewport({0, 0, 64, 64});
+                    dev->clear(true, z0, false, 0, false, 0);
+                    dev->set_texture(gfx::Stage::Fragment, 0, csnap);
+                    dev->set_sampler(gfx::Stage::Fragment, 0, pc);
+                    gfx::DrawCall sc;
+                    sc.vs = svp.get();
+                    sc.ps = sfp.get();
+                    sc.state.ztest = 8;
+                    sc.state.zwrite = false;
+                    sc.state.cull = 0;
+                    gfx::VertexAttrib sa{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 2, 0, 0};
+                    sc.attribs = &sa;
+                    sc.attrib_count = sc.stream_count = 1;
+                    sc.streams[0] = {tri_vb.get(), 8, 0};
+                    sc.index_count = 3;
+                    dev->draw(sc);
+                    std::vector<uint8_t> px;
+                    if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
+                        auto r_at = [&](int x, int y) { return int(px[(size_t(y) * 64 + size_t(x)) * 4]); };
+                        const int t0 = r_at(16, 16), t1 = r_at(48, 16), t2 = r_at(16, 48), t3 = r_at(48, 48);
+                        RLOG("probe", "depth_shadow caster-4vp: t0(191)=%d t1(64)=%d t2(153)=%d t3(102)=%d",
+                             t0, t1, t2, t3);
+                        check(std::abs(t0 - 191) <= 3 && std::abs(t1 - 64) <= 3 && std::abs(t2 - 153) <= 3 &&
+                                  std::abs(t3 - 102) <= 3,
+                              "legacy shadow caster 4-viewport atlas writes");
+                    }
+                }
+            }
+        }
+    }
+    dev->set_render_target(nullptr, nullptr);
+}
+
 void probe_paletted(gfx::Device* dev) {
     const char* vs_src =
         "void main(float2 position : POSITION, float2 uv : TEXCOORD0, out float4 o : POSITION, out float2 o_uv : TEXCOORD0) {\n"
@@ -1619,6 +2066,7 @@ int main() {
     probe_shader_cache(dev);
     probe_line_strip32(dev);
     probe_stencil(dev);
+    probe_depth_shadow(dev);
     probe_paletted(dev);
     probe_builtin_cg(dev);
     load_game_cg();

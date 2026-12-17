@@ -2026,6 +2026,43 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     const uint32_t rendering_mask = r ? r->rendering_layer_mask : 1;
     const bool receive = r ? r->receive_shadows : g_target && g_target->receive_shadows;
+
+    struct PrepassCache {
+        uint64_t epoch = 0;
+        uint64_t serial = 0;
+        int64_t frame = -1;
+        uint64_t generation = 0;
+        int layer = 0;
+        uint32_t rendering_mask = 0;
+        bool receive = false;
+        const Light* sun = nullptr;
+        const Light* spot = nullptr;
+        int point_count = 0;
+        const Light* points[8]{};
+        std::vector<PrepassLight> lights;
+        uint64_t ambient_epoch = 0;
+        const LightBlock* ambient = nullptr;
+        uint64_t ambient_ver = 0;
+    };
+    static PrepassCache cache;
+    const bool pts_fit = point_count >= 0 && point_count <= 8;
+    if (pts_fit && f.epoch != 0 && cache.epoch == f.epoch && cache.serial == f.serial && cache.frame == f.frame &&
+        cache.generation == f.generation && cache.layer == layer && cache.rendering_mask == rendering_mask &&
+        cache.receive == receive && cache.sun == sun && cache.spot == spot && cache.point_count == point_count &&
+        cache.ambient && cache.ambient->version == cache.ambient_ver) {
+        bool same_pts = true;
+        for (int i = 0; i < point_count; ++i) {
+            if (cache.points[i] != points[i]) {
+                same_pts = false;
+                break;
+            }
+        }
+        if (same_pts) {
+            lights = cache.lights;
+            return cache.ambient;
+        }
+    }
+
     lights.clear();
     for (const FrameLight& l : f.lights) {
         if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_mask)) continue;
@@ -2053,9 +2090,32 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
         lights.push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
                           {l.color[0], l.color[1], l.color[2], strength}, cone});
     }
-    LightBlock ambient;
-    fill_ambient(ambient, f, f.ambient);
-    return intern_base(ambient, f.epoch);
+    const LightBlock* ambient = nullptr;
+    if (f.epoch != 0 && cache.ambient_epoch == f.epoch && cache.ambient && cache.ambient->version == cache.ambient_ver) {
+        ambient = cache.ambient;
+    } else {
+        LightBlock block;
+        fill_ambient(block, f, f.ambient);
+        ambient = intern_base(block, f.epoch);
+        cache.ambient_epoch = f.epoch;
+        cache.ambient = ambient;
+        cache.ambient_ver = ambient ? ambient->version : 0;
+    }
+    if (pts_fit && f.epoch != 0) {
+        cache.epoch = f.epoch;
+        cache.serial = f.serial;
+        cache.frame = f.frame;
+        cache.generation = f.generation;
+        cache.layer = layer;
+        cache.rendering_mask = rendering_mask;
+        cache.receive = receive;
+        cache.sun = sun;
+        cache.spot = spot;
+        cache.point_count = point_count;
+        for (int i = 0; i < point_count; ++i) cache.points[i] = points[i];
+        cache.lights = lights;
+    }
+    return ambient;
 }
 
 uint64_t prepass_light_signature(int layer, uint32_t rendering_layer_mask, bool receive_shadows,

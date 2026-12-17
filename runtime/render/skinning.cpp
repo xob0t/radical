@@ -145,47 +145,145 @@ bool skin_vertices(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matr
     // Bind poses map mesh space into each joint's space. Cancel the object matrix that the
     // material will apply, so a moving root (even one outside the renderer) is applied once.
     const Matrix4 local = world.inverse();
-    std::vector<Bone> bones(count);
+    static std::vector<Bone> bones;
+    bones.assign(count, Bone{});
     for (size_t i = 0; i < count; ++i) {
         auto* t = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
         if (!t || t->is_destroyed()) continue;
         Bone& b = bones[i];
         b.pose = local * transform_local_to_world(t) * binds[i];
         if (normals) {
-            const Matrix4 inv = b.pose.inverse();
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c) b.normal.at(r, c) = inv.at(c, r);
+            const float* m = b.pose.m;
+            if (m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f) {
+                const float c00 = m[5] * m[10] - m[9] * m[6];
+                const float c01 = -(m[1] * m[10] - m[9] * m[2]);
+                const float c02 = m[1] * m[6] - m[5] * m[2];
+                const float det = m[0] * c00 + m[4] * c01 + m[8] * c02;
+                if (det != 0.0f) {
+                    const float inv = 1.0f / det;
+                    // Transpose of upper 3x3 inverse stored into b.normal (column-major):
+                    b.normal.m[0] = c00 * inv;
+                    b.normal.m[4] = c01 * inv;
+                    b.normal.m[8] = c02 * inv;
+                    b.normal.m[1] = -(m[4] * m[10] - m[8] * m[6]) * inv;
+                    b.normal.m[5] = (m[0] * m[10] - m[8] * m[2]) * inv;
+                    b.normal.m[9] = -(m[0] * m[6] - m[4] * m[2]) * inv;
+                    b.normal.m[2] = (m[4] * m[9] - m[8] * m[5]) * inv;
+                    b.normal.m[6] = -(m[0] * m[9] - m[8] * m[1]) * inv;
+                    b.normal.m[10] = (m[0] * m[5] - m[4] * m[1]) * inv;
+                } else {
+                    b.normal = Matrix4::identity();
+                }
+            } else {
+                const Matrix4 inv = b.pose.inverse();
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c) b.normal.at(r, c) = inv.at(c, r);
+            }
         }
         b.valid = true;
     }
 
-    vertices.resize(mesh.vertex_count());
-    for (size_t v = 0; v < vertices.size(); ++v) {
-        float p[4], n[4]{}, t[4]{}, ids[4], w[4]{1};  // one influence can omit BlendWeight
-        positions->read_floats(v, p);
-        if (normals) normals->read_floats(v, n);
-        if (tangents) tangents->read_floats(v, t);
-        indices->read_floats(v, ids);
-        if (weights) weights->read_floats(v, w);
+    const size_t nv = size_t(mesh.vertex_count());
+    vertices.resize(nv);
+    const bool fast_pos = (positions->format == gfx::AttribFormat::Float32 && positions->dim == 3);
+    const bool fast_nrm = (normals && normals->format == gfx::AttribFormat::Float32 && normals->dim == 3);
+    const bool fast_tan = (tangents && tangents->format == gfx::AttribFormat::Float32 && tangents->dim == 4);
+    const bool fast_wt = (weights && weights->format == gfx::AttribFormat::Float32 && weights->dim == 4);
+    const bool fast_idx_u32 = (indices->format == gfx::AttribFormat::UInt32 || indices->format == gfx::AttribFormat::SInt32) && indices->dim == 4;
+    const bool fast_idx_u16 = (indices->format == gfx::AttribFormat::UInt16 && indices->dim == 4);
+    const bool fast_idx_u8 = (indices->format == gfx::AttribFormat::UInt8 && indices->dim == 4);
+    const float* pos_f = fast_pos ? reinterpret_cast<const float*>(positions->data()) : nullptr;
+    const float* nrm_f = fast_nrm ? reinterpret_cast<const float*>(normals->data()) : nullptr;
+    const float* tan_f = fast_tan ? reinterpret_cast<const float*>(tangents->data()) : nullptr;
+    const float* wt_f = fast_wt ? reinterpret_cast<const float*>(weights->data()) : nullptr;
+    const uint32_t* idx_u32 = fast_idx_u32 ? reinterpret_cast<const uint32_t*>(indices->data()) : nullptr;
+    const uint16_t* idx_u16 = fast_idx_u16 ? reinterpret_cast<const uint16_t*>(indices->data()) : nullptr;
+    const uint8_t* idx_u8 = fast_idx_u8 ? reinterpret_cast<const uint8_t*>(indices->data()) : nullptr;
+    const int n_inf = std::min<int>(4, indices->dim);
+    const Bone* bones_p = bones.data();
+
+    for (size_t v = 0; v < nv; ++v) {
+        float p[4], n[4]{}, t[4]{}, w[4]{1, 0, 0, 0};
+        if (fast_pos) {
+            const float* src = pos_f + v * 3;
+            p[0] = src[0]; p[1] = src[1]; p[2] = src[2];
+        } else {
+            positions->read_floats(v, p);
+        }
+        if (fast_nrm) {
+            const float* src = nrm_f + v * 3;
+            n[0] = src[0]; n[1] = src[1]; n[2] = src[2];
+        } else if (normals) {
+            normals->read_floats(v, n);
+        }
+        if (fast_tan) {
+            const float* src = tan_f + v * 4;
+            t[0] = src[0]; t[1] = src[1]; t[2] = src[2]; t[3] = src[3];
+        } else if (tangents) {
+            tangents->read_floats(v, t);
+        }
+        if (fast_wt) {
+            const float* src = wt_f + v * 4;
+            w[0] = src[0]; w[1] = src[1]; w[2] = src[2]; w[3] = src[3];
+        } else if (weights) {
+            weights->read_floats(v, w);
+        }
+
+        uint32_t bi[4]{};
+        bool bi_ok[4]{};
+        if (fast_idx_u32) {
+            const uint32_t* src = idx_u32 + v * 4;
+            for (int j = 0; j < 4; ++j) {
+                bi[j] = src[j];
+                bi_ok[j] = (src[j] < count);
+            }
+        } else if (fast_idx_u16) {
+            const uint16_t* src = idx_u16 + v * 4;
+            for (int j = 0; j < 4; ++j) {
+                bi[j] = src[j];
+                bi_ok[j] = (src[j] < count);
+            }
+        } else if (fast_idx_u8) {
+            const uint8_t* src = idx_u8 + v * 4;
+            for (int j = 0; j < 4; ++j) {
+                bi[j] = src[j];
+                bi_ok[j] = (src[j] < count);
+            }
+        } else {
+            float ids[4]{};
+            indices->read_floats(v, ids);
+            for (int j = 0; j < n_inf; ++j) {
+                if (ids[j] >= 0.0f && ids[j] < float(count)) {
+                    bi[j] = uint32_t(ids[j]);
+                    bi_ok[j] = true;
+                }
+            }
+        }
+
+        const Vector3 vp{p[0], p[1], p[2]};
+        const Vector3 vn{n[0], n[1], n[2]};
+        const Vector3 vt{t[0], t[1], t[2]};
         Vector3 pos{}, normal{}, tangent{};
         float sum = 0;
-        for (int j = 0; j < 4 && j < indices->dim; ++j) {
-            if (!(w[j] > 0 && std::isfinite(w[j]) && ids[j] >= 0 && ids[j] < float(count))) continue;
-            const Bone& b = bones[size_t(ids[j])];
+        for (int j = 0; j < n_inf; ++j) {
+            const float wj = w[j];
+            if (!(wj > 0.0f) || !bi_ok[j] || !std::isfinite(wj)) continue;
+            const Bone& b = bones_p[bi[j]];
             if (!b.valid) continue;
-            accumulate(pos, b.pose.point({p[0], p[1], p[2]}), w[j]);
-            if (normals) accumulate(normal, b.normal.vector({n[0], n[1], n[2]}), w[j]);
-            if (tangents) accumulate(tangent, b.pose.vector({t[0], t[1], t[2]}), w[j]);
-            sum += w[j];
+            accumulate(pos, b.pose.point(vp), wj);
+            if (normals) accumulate(normal, b.normal.vector(vn), wj);
+            if (tangents) accumulate(tangent, b.pose.vector(vt), wj);
+            sum += wj;
         }
         // Missing/destroyed joints leave their slots intact. Renormalize surviving influences
         // and keep the original vertex when none remain.
-        if (sum == 0) {
-            vertices[v] = {{p[0], p[1], p[2]}, {n[0], n[1], n[2]}, {t[0], t[1], t[2], t[3]}};
+        if (sum == 0.0f) {
+            vertices[v] = {vp, vn, {t[0], t[1], t[2], t[3]}};
             continue;
         }
+        const float inv_sum = 1.0f / sum;
         if (tangents) tangent = unit(tangent);
-        vertices[v] = {{pos.x / sum, pos.y / sum, pos.z / sum}, normals ? unit(normal) : normal,
+        vertices[v] = {{pos.x * inv_sum, pos.y * inv_sum, pos.z * inv_sum}, normals ? unit(normal) : normal,
                        {tangent.x, tangent.y, tangent.z, t[3]}};
     }
     return true;

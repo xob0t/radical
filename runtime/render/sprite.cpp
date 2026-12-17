@@ -2901,6 +2901,83 @@ StaticSpriteBatchCache g_static_sprite_batches;
 
 void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
+bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world,
+                                     gfx::VertexStream& out_stream, std::unique_ptr<gfx::Buffer>& out_large_buffer) {
+    if (!skin || skin->is_destroyed()) return false;
+    Mesh* mesh = skin->active_mesh();
+    if (!mesh || mesh->submesh_count() <= 0 || mesh->bind_poses().empty()) return false;
+    gfx::Device* dev = device();
+    if (!dev) return false;
+
+    const int cur_frame = frame_number();
+    const uint64_t cur_tgen = transform_change_generation();
+    const uint64_t cur_ring_ep = g_ring[0].epoch;
+    const uint64_t mesh_rev = mesh->revision();
+    uint64_t bhash = 14695981039346656037ull;
+    for (int32_t bid : skin->bone_ids) {
+        bhash ^= uint64_t(uint32_t(bid));
+        bhash *= 1099511628211ull;
+    }
+
+    auto& c = skin->skin_cache_;
+    if (c.dev == dev && c.mesh == mesh && c.mesh_rev == mesh_rev && c.frame == cur_frame &&
+        c.transform_gen == cur_tgen && c.ring_epoch == cur_ring_ep && c.bone_count == skin->bone_ids.size() &&
+        c.bone_hash == bhash && c.stream.buffer != nullptr &&
+        std::memcmp(c.world.m, world.m, sizeof(world.m)) == 0) {
+        out_stream = c.stream;
+        return true;
+    }
+
+    static std::vector<SkinnedVertex> vertices;
+    if (!skin_vertices(*mesh, *skin, world, vertices)) return false;
+    out_stream.stride = sizeof(SkinnedVertex);
+    const size_t bytes = vertices.size() * sizeof(SkinnedVertex);
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertices.data(), bytes, out_stream.buffer, out_stream.offset)) {
+        out_large_buffer = dev->create_buffer(gfx::BufferKind::Vertex, bytes, vertices.data(), gfx::BufferUsage::Static);
+        if (!out_large_buffer) return false;
+        out_stream.buffer = out_large_buffer.get();
+        out_stream.offset = 0;
+    } else {
+        c.dev = dev;
+        c.mesh = mesh;
+        c.mesh_rev = mesh_rev;
+        c.frame = cur_frame;
+        c.transform_gen = cur_tgen;
+        c.ring_epoch = g_ring[0].epoch;
+        c.bone_count = skin->bone_ids.size();
+        c.bone_hash = bhash;
+        c.world = world;
+        c.stream = out_stream;
+    }
+    return true;
+}
+
+void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world, const Matrix4* world_inv,
+                                       const float* precomputed_det3, int casting_mode,
+                                       const gfx::VertexStream* preskinned) {
+    if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
+    const auto* rigid = fast_object_cast<MeshRenderer>(mr);
+    const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
+    Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
+    if (!mesh || mesh->submesh_count() <= 0) return;
+    const gfx::VertexStream* stream = preskinned;
+    gfx::VertexStream deformed;
+    std::unique_ptr<gfx::Buffer> large_buffer;
+    if (!stream && skin && !mesh->bind_poses().empty()) {
+        if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer)) return;
+        stream = &deformed;
+    }
+    const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
+    const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
+    const PropertySheet* mpb = mr->property_block_if_any();
+    for (int s = 0; s < count; s++) {
+        Material* mat = mr->active_material(size_t(s));
+        if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
+        if (!mat) continue;
+        submit_mesh_shadow_draw(mesh, first + s, world, world_inv, precomputed_det3, mat, mpb, casting_mode, stream);
+    }
+}
+
 void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
@@ -2911,18 +2988,7 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
     gfx::VertexStream deformed;
     std::unique_ptr<gfx::Buffer> large_buffer;
     if (skin && !mesh->bind_poses().empty()) {
-        static std::vector<SkinnedVertex> vertices;
-        if (!skin_vertices(*mesh, *skin, world, vertices)) return;
-        deformed.stride = sizeof(SkinnedVertex);
-        const size_t bytes = vertices.size() * sizeof(SkinnedVertex);
-        if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertices.data(), bytes, deformed.buffer, deformed.offset)) {
-            // A large mesh can exceed the capacity of the transient ring.
-            if (!device()) return;
-            large_buffer = device()->create_buffer(gfx::BufferKind::Vertex, bytes, vertices.data(), gfx::BufferUsage::Static);
-            if (!large_buffer) return;
-            deformed.buffer = large_buffer.get();
-            deformed.offset = 0;
-        }
+        if (!skin_mesh_renderer_once(skin, world, deformed, large_buffer)) return;
         stream = &deformed;
     }
     const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
@@ -4288,6 +4354,11 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             bool has_deferred = false;
             bool needs_reorder = false;
             uint32_t max_seen = 0;
+            bool has_last_sig = false;
+            int last_layer = 0;
+            uint32_t last_rmask = 0;
+            bool last_recv = false;
+            uint32_t last_group = 0;
             for (size_t i = 0; i < opaque_end; ++i) {
                 const Drawable& d = list[i];
                 uint32_t g = UINT32_MAX;
@@ -4296,18 +4367,29 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                     if (r && material_uses_legacy_prepass(r->active_material_0())) {
                         has_deferred = true;
                         const int layer = r->game_object ? r->game_object->layer : 0;
-                        const uint64_t sig = prepass_light_signature(
-                            layer, r->rendering_layer_mask, r->receive_shadows,
-                            g_legacy_shadow.light, g_legacy_spot_shadow.light,
-                            g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
-                        g = uint32_t(group_sigs.size());
-                        for (size_t s = 0; s < group_sigs.size(); ++s) {
-                            if (group_sigs[s] == sig) {
-                                g = uint32_t(s);
-                                break;
+                        const uint32_t rmask = r->rendering_layer_mask;
+                        const bool recv = r->receive_shadows;
+                        if (has_last_sig && layer == last_layer && rmask == last_rmask && recv == last_recv) {
+                            g = last_group;
+                        } else {
+                            const uint64_t sig = prepass_light_signature(
+                                layer, rmask, recv,
+                                g_legacy_shadow.light, g_legacy_spot_shadow.light,
+                                g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
+                            g = uint32_t(group_sigs.size());
+                            for (size_t s = 0; s < group_sigs.size(); ++s) {
+                                if (group_sigs[s] == sig) {
+                                    g = uint32_t(s);
+                                    break;
+                                }
                             }
+                            if (g == group_sigs.size()) group_sigs.push_back(sig);
+                            has_last_sig = true;
+                            last_layer = layer;
+                            last_rmask = rmask;
+                            last_recv = recv;
+                            last_group = g;
                         }
-                        if (g == group_sigs.size()) group_sigs.push_back(sig);
                     }
                 }
                 item_group[i] = g;

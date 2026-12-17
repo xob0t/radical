@@ -501,10 +501,21 @@ struct Drawable {
 
 // Shared submission for the camera and its directional shadow map.
 void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world);
+// Fast shadow-caster submission (reuses precomputed world/inverse/det3 and optional skinned stream).
+void draw_mesh_renderer_shadow(const Renderer* renderer, const Matrix4& world, const Matrix4* world_inv,
+                               const float* precomputed_det3, int casting_mode,
+                               const gfx::VertexStream* preskinned = nullptr);
+// Skins `skin` once into a transient vertex stream for reuse across shadow cascades/faces.
+bool skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matrix4& world, gfx::VertexStream& out_stream,
+                             std::unique_ptr<gfx::Buffer>& out_large_buffer);
 struct ShadowMesh {
     const Renderer* renderer;
     Vector3 center, extents;
+    Matrix4 world;
+    Vector3 local_center, local_extents;
     bool visible;
+    bool has_world;
+    bool has_local_bounds;
 };
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out);
 
