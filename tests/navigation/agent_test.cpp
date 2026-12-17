@@ -378,11 +378,12 @@ void wall_avoidance() {
         a.settings.avoidance_type = quality;
         check(a.warp(start) && a.set_path(turn), "wall approach");
         update_agents(1 / 60.f);
-        expect_near(a.desired.x, 5, 1e-5, "agent starts from rest before avoidance");
-        update_agents(1 / 60.f);
+        expect_near(a.velocity.x, 0, 1e-5, "agent starts from rest");
         expect_near(a.desired.x, expected[quality].x, 1e-4, "wall approach speed by quality");
         expect_near(a.desired.z, expected[quality].z, 1e-4, "wall deflection by quality");
-        expect_near(a.velocity.x, 100 / 60.f, 1e-4, "avoidance changes the next plan only");
+        update_agents(1 / 60.f);
+        expect_near(std::hypot(a.velocity.x, a.velocity.z), 100 / 60.f, 1e-4,
+                    "avoidance steers the first accelerated step");
     }
     check(a.warp(start) && a.set_destination({7, 0, 0}), "direct approach");
     for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);

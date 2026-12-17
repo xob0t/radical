@@ -55,6 +55,7 @@ struct CarveBox {
     Vector3 center;
     Vector3 half_extents;
     Quaternion rotation;
+    int shape = 1;  // UnityEngine.AI.NavMeshObstacleShape: 0 = Capsule, 1 = Box
 };
 void set_carve_boxes(const std::vector<CarveBox>& boxes);
 

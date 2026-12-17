@@ -292,7 +292,8 @@ uint64_t revision() { return generation; }
 
 void set_carve_boxes(const std::vector<CarveBox>& boxes) {
     auto same = [](const CarveBox& a, const CarveBox& b) {
-        return a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z &&
+        return a.shape == b.shape &&
+               a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z &&
                a.half_extents.x == b.half_extents.x && a.half_extents.y == b.half_extents.y &&
                a.half_extents.z == b.half_extents.z && a.rotation.x == b.rotation.x &&
                a.rotation.y == b.rotation.y && a.rotation.z == b.rotation.z && a.rotation.w == b.rotation.w;

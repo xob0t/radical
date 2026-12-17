@@ -610,16 +610,156 @@ void carving_layers() {
     set_carve_boxes({});
 }
 
+void tile_bound_epsilon() {
+    auto b = floor_bake();
+    b.tiles.resize(1);
+    // Tile 0 has bmax.x = 2.0 at byte offset 56, vertex 2 (right, top) at offset 72 + 24 = 96.
+    // Recast float32 quantization can overshoot h.bmax by ~1e-6; decode() must accept that
+    // while still rejecting genuinely out-of-bounds vertices.
+    auto slight = b;
+    float vx = 2.0f + 1e-6f;
+    std::memcpy(slight.tiles[0].data() + 96, &vx, 4);
+    CHECK(decode(slight));
+
+    auto far_out = b;
+    vx = 2.1f;
+    std::memcpy(far_out.tiles[0].data() + 96, &vx, 4);
+    CHECK(!decode(far_out));
+}
+
+void capsule_carving() {
+    auto b = floor_bake();
+    b.tiles = {tile(1, 0, 0)};  // [2, 4] x [0, 2], area = 4.0, agent radius = 0.3, height = 2.0
+    activate(1, decode(b));
+    const Vector3 center{3.0f, 0, 1.0f};
+    const float r_obs = 0.25f;
+    const float R = r_obs + b.radius;  // 0.55
+    const float oct_area = 8.0f * R * R * std::tan(3.14159265358979323846f / 8.0f);
+
+    // Direct CarveBox with shape == 0 (Capsule): circumscribed regular 8-gon.
+    CarveBox cap{center, {r_obs, 0.5f, r_obs}, identity, 0};
+    set_carve_boxes({cap});
+    const auto tri = calculate_triangulation();
+    float area = 0;
+    for (size_t i = 0; i < tri.indices.size(); i += 3) {
+        const Vector3 v0 = tri.vertices[tri.indices[i]];
+        const Vector3 v1 = tri.vertices[tri.indices[i + 1]];
+        const Vector3 v2 = tri.vertices[tri.indices[i + 2]];
+        area += 0.5f * std::abs((v1.x - v0.x) * (v2.z - v0.z) - (v1.z - v0.z) * (v2.x - v0.x));
+    }
+    CHECK(std::abs(area - (4.0f - oct_area)) < 1e-3f);
+
+    Hit hit;
+    CHECK(!sample_position(center, R - 0.01f, -1, hit));
+    CHECK(sample_position(center, R + 0.01f, -1, hit));
+    CHECK(std::abs(hit.distance - R) < 1e-3f);
+
+    // Path routes around the capsule footprint without entering the inscribed radius.
+    Path path;
+    CHECK(calculate_path({2.1f, 0, 1.0f}, {3.9f, 0, 1.0f}, -1, path));
+    CHECK(path.status == Status::Complete && path.corners.size() >= 4);
+    for (size_t i = 1; i < path.corners.size(); ++i) {
+        const Vector3 a = path.corners[i - 1], c = path.corners[i];
+        const float dx = c.x - a.x, dz = c.z - a.z;
+        const float t = std::clamp(((center.x - a.x) * dx + (center.z - a.z) * dz) / (dx * dx + dz * dz), 0.f, 1.f);
+        const float dist = std::hypot(a.x + dx * t - center.x, a.z + dz * t - center.z);
+        CHECK(dist >= R - 1e-3f);
+    }
+
+    // Via Obstacle component: non-uniform scale uses max(|sx|, |sz|), and vertical bounds check agentHeight.
+    set_carve_boxes({});
+    {
+        Transform transform;
+        Obstacle obstacle;
+        GameObject go;
+        go.add_component(&transform);
+        go.add_component(&obstacle);
+        transform.local_scale = {1.5f, 1.0f, 0.8f};
+        transform.set_position({3.0f, 2.5f, 1.0f});  // bottom at 2.5 - 0.7 = 1.8 <= height 2.0
+        obstacle.settings.shape = 0;
+        obstacle.settings.extents = {0.2f, 0.7f, 0.2f};  // scaled radius = 0.3, total R = 0.6
+        obstacle.settings.carve = true;
+        update_obstacles(0);
+        const float scaled_R = 0.2f * 1.5f + b.radius;
+        CHECK(!sample_position(center, scaled_R - 0.01f, -1, hit));
+        CHECK(sample_position(center, scaled_R + 0.01f, -1, hit));
+        CHECK(std::abs(hit.distance - scaled_R) < 1e-3f);
+        // Check Z direction also uses max(|sx|, |sz|) = 1.5, not 0.8.
+        CHECK(!sample_position({3.0f, 0, 1.0f + 0.55f}, 0.01f, -1, hit));
+
+        // Lift above agentHeight (bottom at 3.0 - 0.7 = 2.3 > 2.0): must NOT carve.
+        transform.set_position({3.0f, 3.0f, 1.0f});
+        obstacle.settings.only_stationary = false;
+        update_obstacles(0);
+        CHECK(sample_position(center, 0.01f, -1, hit));
+    }
+    update_obstacles(0);
+    deactivate(1);
+}
+
+void conforming_carving() {
+    auto b = floor_bake();
+    b.tiles.resize(2);  // tile 0: [1, 2]x[0, 2], tile 1: [2, 4]x[0, 2]
+    activate(1, decode(b));
+
+    auto count_tjunctions = [](const Triangulation& tri) {
+        auto on_seg = [](Vector3 p, Vector3 a, Vector3 c) {
+            const float abx = c.x - a.x, abz = c.z - a.z;
+            const float len2 = abx * abx + abz * abz;
+            if (len2 < 1e-8f) return false;
+            const float t = ((p.x - a.x) * abx + (p.z - a.z) * abz) / len2;
+            if (t <= 0.005f || t >= 0.995f) return false;
+            const float dx = a.x + t * abx - p.x, dz = a.z + t * abz - p.z;
+            return dx * dx + dz * dz < 1e-6f;
+        };
+        int tj = 0;
+        for (const Vector3 p : tri.vertices) {
+            for (size_t i = 0; i < tri.indices.size(); i += 3) {
+                const Vector3 v0 = tri.vertices[tri.indices[i]];
+                const Vector3 v1 = tri.vertices[tri.indices[i + 1]];
+                const Vector3 v2 = tri.vertices[tri.indices[i + 2]];
+                if (on_seg(p, v0, v1) || on_seg(p, v1, v2) || on_seg(p, v2, v0)) {
+                    ++tj;
+                    break;
+                }
+            }
+        }
+        return tj;
+    };
+
+    // Case 1: box straddling the tile seam x = 2 leaves zero T-junctions and navigable passages on both sides.
+    const CarveBox seam_box{{2.0f, 0, 1.0f}, {0.2f, 0.5f, 0.2f}, identity, 1};
+    set_carve_boxes({seam_box});
+    CHECK(count_tjunctions(calculate_triangulation()) == 0);
+    Path path;
+    CHECK(calculate_path({1.2f, 0, 1.0f}, {3.5f, 0, 1.0f}, -1, path) && path.status == Status::Complete);
+
+    // Case 2: U-shaped carve into tile 1's north edge (2 reflex corners, requiring monotone split diagonal
+    // in DCEL face extraction) produces zero T-junctions and exact area conservation.
+    const CarveBox u_box{{3.0f, 0, 1.7f}, {0.2f, 0.5f, 0.2f}, {0, 0.005f, 0, 0.9999875f}, 1};
+    set_carve_boxes({u_box});
+    const auto tri = calculate_triangulation();
+    CHECK(count_tjunctions(tri) == 0);
+    CHECK(calculate_path({2.1f, 0, 1.8f}, {3.9f, 0, 1.8f}, -1, path) && path.status == Status::Complete);
+    avoids(path, u_box, b.radius);
+
+    set_carve_boxes({});
+    deactivate(1);
+}
+
 }  // namespace
 
 int main() {
     malformed();
+    tile_bound_epsilon();
     obstacle_unload();
     queries();
     triangulation();
     edge_projection();
     wall_selection();
     carving();
+    capsule_carving();
+    conforming_carving();
     split_portal();
     carving_layers();
     obstacle_lifecycle();

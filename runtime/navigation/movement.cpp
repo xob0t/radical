@@ -355,7 +355,7 @@ void Agent::step(float dt) {
             desired.y = 0;
             // Static boundary avoidance releases on the last leg. A wall past
             // the destination must not slow a direct approach.
-            if (corner + 1 < path.corners.size() && carried > 0 && !braking)
+            if (corner + 1 < path.corners.size() && !braking)
                 desired = avoid_walls(foot(position), next_velocity, desired, settings.avoidance_type,
                                      int(settings.area_mask), settings.agent_type,
                                      &boundary, speed + settings.radius, speed);

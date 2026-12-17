@@ -69,7 +69,8 @@ bool same(Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z;
 bool same_shape(const CarveBox& a, const CarveBox& b) {
     const auto& q = a.rotation;
     const auto& r = b.rotation;
-    return same(a.half_extents, b.half_extents) && q.x == r.x && q.y == r.y && q.z == r.z && q.w == r.w;
+    return a.shape == b.shape && same(a.half_extents, b.half_extents) &&
+           q.x == r.x && q.y == r.y && q.z == r.z && q.w == r.w;
 }
 #endif
 
@@ -78,16 +79,22 @@ bool same_shape(const CarveBox& a, const CarveBox& b) {
 #ifdef RADICAL_NAVMESH
 bool Obstacle::step(float dt, CarveBox& box) {
     if (!enabled || destroying || persistent_asset || !player::active_in_hierarchy_for_scripts(game_object) ||
-        game_object->destroying || !game_object->transform() || !settings.carve || settings.shape != 1) {
+        game_object->destroying || !game_object->transform() || !settings.carve ||
+        (settings.shape != 0 && settings.shape != 1)) {
         tracking = false;
         return false;
     }
     const auto* t = game_object->transform();
     const Vector3 scale = t->lossy_scale();
     const auto& e = settings.extents;
-    const CarveBox current{t->transform_point(settings.center),
-                           {std::abs(e.x * scale.x), std::abs(e.y * scale.y), std::abs(e.z * scale.z)},
-                           t->rotation()};
+    Vector3 half_extents{std::abs(e.x * scale.x), std::abs(e.y * scale.y), std::abs(e.z * scale.z)};
+    if (settings.shape == 0) {
+        // Unity capsules stay circular in XZ using the larger horizontal scale axis.
+        const float r = std::abs(e.x) * std::max(std::abs(scale.x), std::abs(scale.z));
+        half_extents.x = r;
+        half_extents.z = r;
+    }
+    const CarveBox current{t->transform_point(settings.center), half_extents, t->rotation(), settings.shape};
     if (!tracking) {
         // Obstacles loaded with the scene start stationary.
         tracking = true;
