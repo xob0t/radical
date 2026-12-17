@@ -420,6 +420,12 @@ public:
         return nullptr;
     }
     virtual std::unique_ptr<Texture> sprite_grid_texture(int, int, const uint8_t*) { return {}; }
+    // Content-versioned variant: when version != 0, backends may reuse an already-uploaded transient texture
+    // in the current scene without reallocating or copying pixels.
+    virtual std::unique_ptr<Texture> sprite_grid_texture_versioned(int w, int h, const uint8_t* pixels,
+                                                                   uint64_t /*version*/) {
+        return sprite_grid_texture(w, h, pixels);
+    }
     // Optional tinted-sample fragment for a compatible built-in sprite's alpha-only replay.
     // Call after drawing the base pass. The base program owns the result. Return null unless
     // the fragment is ready to draw with this vertex program and blend state.

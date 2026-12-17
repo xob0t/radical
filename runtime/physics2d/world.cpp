@@ -1139,6 +1139,7 @@ void destroy_body(Rigidbody2D* rb) {
     g_world->DestroyBody(b);
     rb->body = nullptr;
     rb->has_live_joint = false;
+    rb->has_synced_joint_basis = false;
     rb->synced_go_id = 0;
     g_live_dirty = true;
     g_joints_dirty = true;
@@ -1342,6 +1343,23 @@ Vector2 body_anchor(const Transform* t, Vector2 p) {
     return {c * x + s * y, -s * x + c * y};
 }
 
+void record_joint_basis(Rigidbody2D* rb) {
+    if (!rb) return;
+    const Transform* t = transform_of(rb);
+    if (!t) {
+        rb->has_synced_joint_basis = false;
+        return;
+    }
+    const Affine w = world_affine(t);
+    const Pose p = transform_pose(t);
+    rb->synced_joint_basis[0] = w.a;
+    rb->synced_joint_basis[1] = w.b;
+    rb->synced_joint_basis[2] = w.c;
+    rb->synced_joint_basis[3] = w.d;
+    rb->synced_joint_basis[4] = p.angle;
+    rb->has_synced_joint_basis = true;
+}
+
 // The joint's Box2D anchors from its anchors: in its body's frame, and the connected body's (or the world's).
 void joint_anchors(const Joint2D* j, const Rigidbody2D* other, b2Vec2& la, b2Vec2& lb) {
     const Transform* ta = transform_of(j);
@@ -1419,7 +1437,10 @@ void sync_joints(bool check_anchors) {
     g_joint_sync_calls_for_test++;
     g_joints_dirty = false;
     g_joint_anchors_dirty = false;
-    for (Rigidbody2D* rb_clear : g_bodies) rb_clear->has_live_joint = false;
+    for (Rigidbody2D* rb_clear : g_bodies) {
+        rb_clear->has_live_joint = false;
+        rb_clear->has_synced_joint_basis = false;
+    }
     g_live_joints.clear();
     const uint64_t epoch = cache_on ? ++g_world_version_epoch : 0;
     for (Joint2D* j : g_joints) {
@@ -1447,7 +1468,11 @@ void sync_joints(bool check_anchors) {
         if (j->joint) {
             g_live_joints.push_back(j);
             rb->has_live_joint = true;
-            if (other) other->has_live_joint = true;
+            if (!rb->has_synced_joint_basis) record_joint_basis(rb);
+            if (other) {
+                other->has_live_joint = true;
+                if (!other->has_synced_joint_basis) record_joint_basis(other);
+            }
             // In place: what a script set (params_changed), or anchors a Transform's scale changed.
             const bool need_anchor_check =
                 transforms_moved && (!cache_on || wva != j->synced_ver_a || wvb != j->synced_ver_b);
@@ -1502,7 +1527,11 @@ void sync_joints(bool check_anchors) {
         }
         g_live_joints.push_back(j);
         rb->has_live_joint = true;
-        if (other) other->has_live_joint = true;
+        record_joint_basis(rb);
+        if (other) {
+            other->has_live_joint = true;
+            record_joint_basis(other);
+        }
         apply_joint_params(j, static_cast<b2DistanceJoint*>(j->joint));
         if (!j->enable_collision) {
             // Box2D drops the two bodies' contacts itself; the ground's are colliders without a body (joint_separates).
@@ -1637,8 +1666,21 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         rb->synced_transform_version = wv;
         return;
     }
-    if (cache_on && rb->has_live_joint) g_joint_anchors_dirty = true;
     const Pose p = transform_pose(t);
+    if (cache_on && rb->has_live_joint) {
+        const Affine w = world_affine(t);
+        if (!rb->has_synced_joint_basis || w.a != rb->synced_joint_basis[0] ||
+            w.b != rb->synced_joint_basis[1] || w.c != rb->synced_joint_basis[2] ||
+            w.d != rb->synced_joint_basis[3] || p.angle != rb->synced_joint_basis[4]) {
+            g_joint_anchors_dirty = true;
+            rb->synced_joint_basis[0] = w.a;
+            rb->synced_joint_basis[1] = w.b;
+            rb->synced_joint_basis[2] = w.c;
+            rb->synced_joint_basis[3] = w.d;
+            rb->synced_joint_basis[4] = p.angle;
+            rb->has_synced_joint_basis = true;
+        }
+    }
     if (!rb->has_synced || pose_differs(p, rb->synced)) {
         rb->body->SetTransform({p.x, p.y}, p.angle);
         if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
@@ -1839,6 +1881,7 @@ void sync(bool poses, bool for_step) {
                 rb->synced_transform_version = 0;
                 rb->written_version = 0;
                 rb->has_synced = false;
+                rb->has_synced_joint_basis = false;
                 g_dirty_all = true;  // colliders on old/new GameObject may change host
                 g_pose_full_dirty = true;
             }
@@ -1857,7 +1900,7 @@ void sync(bool poses, bool for_step) {
     const bool need_joints =
         !g_joints.empty() &&
         (g_joints_dirty || g_joint_anchors_dirty || !cache_on ||
-         ((for_step || !poses) && !g_live_joints.empty() &&
+         (!poses && !g_live_joints.empty() &&
           physics_transform_change_generation() != g_joint_transform_gen));
     const bool need_poses =
         poses && (!cache_on || g_pose_full_dirty ||
@@ -4260,6 +4303,7 @@ void reset_for_test() {
     for (Rigidbody2D* rb : g_bodies) {
         rb->body = nullptr;
         rb->has_live_joint = false;
+    rb->has_synced_joint_basis = false;
         rb->synced_go_id = 0;
         rb->has_synced = false;
         rb->synced_transform_version = 0;

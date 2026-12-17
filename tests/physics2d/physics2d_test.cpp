@@ -2730,12 +2730,17 @@ int main() {
                    ov.empty(),
                "query after moving former parent skips both pose_sync and sync_joints");
 
-        // Moving joint_go itself marks joint anchors dirty so queries/SyncTransforms immediately update it (preserving
-        // Unity anchor/wake-up semantics), while unrelated object moves above skipped sync_joints entirely.
+        // Pure translation of joint_go leaves body_anchor() invariant so queries/simulate skip redundant sync_joints(),
+        // while changing its linear basis (scale or rotation) immediately marks joint anchors dirty and updates them.
         joint_go->transform()->set_position({1, 5, 0});
         raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
+        expect(joint_sync_calls_for_test() == jcalls_after_destroy,
+               "pure translation of a joint-bearing body skips redundant sync_joints");
+        joint_go->transform()->local_scale = {2, 1, 1};
+        joint_go->transform()->mark_transform_changed();
+        raycast({-5, 0}, {1, 0}, 20, all_filter, hits);
         expect(joint_sync_calls_for_test() == jcalls_after_destroy + 1,
-               "moving a joint-bearing body runs joint anchor check on the next sync");
+               "scaling a joint-bearing body runs joint anchor check on the next sync");
         const uint64_t jcalls_after_joint_move = joint_sync_calls_for_test();
         sync_transforms();
         expect(joint_sync_calls_for_test() == jcalls_after_joint_move,

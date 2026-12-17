@@ -755,6 +755,7 @@ public:
     Program* sprite_grid_program(Program*, Program*, const ProgramLayout&, const BlendState&) override;
     Program* sprite_grid_base_program(Program*, Program*, const ProgramLayout&, const BlendState&) override;
     std::unique_ptr<Texture> sprite_grid_texture(int, int, const uint8_t*) override;
+    std::unique_ptr<Texture> sprite_grid_texture_versioned(int, int, const uint8_t*, uint64_t) override;
     Program* sprite_alpha_program(Program* vs, Program* base, const ProgramLayout& layout,
                                   const BlendState& blend) override;
 
@@ -1161,12 +1162,24 @@ private:
     float* default_attribs_ = nullptr;    // kDefaultVertexAttribs: missing vertex channels
     std::unique_ptr<GxmTexture> fallback_texture_;
     TransientObjectPool<GridTexture> grid_tex_pool_;
+    struct CachedGridTex {
+        uint64_t version = 0;
+        uint64_t scene = 0;
+        uint64_t wrap_epoch = 0;
+        int w = 0, h = 0;
+        size_t stride = 0, size = 0;
+        uint8_t* ptr = nullptr;
+        SceGxmTexture tex{};
+    };
+    CachedGridTex grid_tex_cache_[8]{};
+    uint8_t grid_tex_cache_next_ = 0;
 
     // Transient memory for update_buffer and generated indices, fenced per frame.
     Allocation transient_mem_;
     size_t transient_head_ = 0;
     std::deque<std::pair<std::pair<size_t, size_t>, uint64_t>> transient_frames_;  // ([start, end), fence)
     size_t transient_frame_start_ = 0;
+    uint64_t transient_wrap_epoch_ = 1;
     size_t renamed_frame_bytes_ = 0;  // texture memory update_texture renamed this frame (reset at present)
 
     // Memory waiting for its fence, ordered by scene so an active scene never blocks older entries.
@@ -1567,6 +1580,8 @@ void GxmDevice::shutdown() {
     targets_.clear();
     fallback_texture_.reset();  // its memory goes with the heaps
     grid_tex_pool_.reset();
+    for (CachedGridTex& ce : grid_tex_cache_) ce = CachedGridTex{};
+    transient_wrap_epoch_++;
     for (SceGxmSyncObject*& s : display_sync_)
         if (s) {
             sceGxmSyncObjectDestroy(s);
@@ -1852,6 +1867,7 @@ uint8_t* GxmDevice::transient(size_t size) {
         if (transient_head_ > transient_frame_start_)
             transient_frames_.push_back({{transient_frame_start_, transient_head_}, current_fence()});
         transient_head_ = transient_frame_start_ = 0;
+        transient_wrap_epoch_++;
     }
     // Memory a draw in flight may still read is waited for (rare: 1 MiB holds several frames).
     const size_t lo = transient_head_, hi = transient_head_ + size;
@@ -2971,7 +2987,27 @@ Program* GxmDevice::sprite_grid_base_program(Program* vs, Program* base, const P
 }
 
 std::unique_ptr<Texture> GxmDevice::sprite_grid_texture(int w, int h, const uint8_t* pixels) {
+    return sprite_grid_texture_versioned(w, h, pixels, 0);
+}
+
+std::unique_ptr<Texture> GxmDevice::sprite_grid_texture_versioned(int w, int h, const uint8_t* pixels,
+                                                                  uint64_t version) {
     if (!in_scene_ || lost_ || !pixels || w < 2 || h < 2 || w > 64 || h > 36 || !transient_mem_) return {};
+    if (version != 0) {
+        for (const CachedGridTex& ce : grid_tex_cache_) {
+            if (ce.version == version && ce.scene == scene_number_ && ce.wrap_epoch == transient_wrap_epoch_ &&
+                ce.w == w && ce.h == h && ce.ptr) {
+                auto t = grid_tex_pool_.create();
+                t->tex = ce.tex;
+                t->desc.width = w;
+                t->desc.height = h;
+                t->stride = ce.stride;
+                t->mem.ptr = ce.ptr;
+                t->mem.size = ce.size;
+                return t;
+            }
+        }
+    }
     // The scene fence on the transient ring owns this span. Never wait for a previous frame.
     const size_t stride = align_up(size_t(w), 8) * 4, size = stride * h;
     const size_t lo = transient_head_ + size > transient_mem_.size ? 0 : transient_head_;
@@ -2992,6 +3028,18 @@ std::unique_ptr<Texture> GxmDevice::sprite_grid_texture(int w, int h, const uint
     t->stride = stride;
     t->mem.ptr = data;
     t->mem.size = size;
+    if (version != 0) {
+        CachedGridTex& ce = grid_tex_cache_[grid_tex_cache_next_++ & 7u];
+        ce.version = version;
+        ce.scene = scene_number_;
+        ce.wrap_epoch = transient_wrap_epoch_;
+        ce.w = w;
+        ce.h = h;
+        ce.stride = stride;
+        ce.size = size;
+        ce.ptr = data;
+        ce.tex = t->tex;
+    }
     return t;
 }
 
@@ -4433,6 +4481,7 @@ void GxmDevice::present(int vsync) {
         transient_frames_.push_back({{transient_frame_start_, transient_head_}, ended_scenes_});
         transient_frame_start_ = transient_head_;
     }
+    transient_wrap_epoch_++;
     renamed_frame_bytes_ = 0;
     collect_retired();
     bind(c, d);

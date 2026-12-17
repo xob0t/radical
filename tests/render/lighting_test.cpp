@@ -1994,6 +1994,77 @@ int main() {
                 t0->mark_transform_changed();
                 expect(z_evict_ok && kept_lru_refreshed && evicted_recomputed,
                        "light grid cache: Z changes and observable 8-slot LRU eviction match fresh computation");
+
+                // 6) Disjoint sprites on the same Z plane expand the cached grid to the full viewport on the
+                // second disjoint draw so a third disjoint sprite on that Z plane reuses the same full grid.
+                t0->local_position.z = 2.25f;
+                t0->mark_transform_changed();
+                const Matrix4 w_left = Matrix4::trs({-5.0f, 0.0f, 2.25f}, {0, 0, 0, 1}, {2, 2, 1});
+                const Matrix4 w_mid = Matrix4::trs({0.0f, 0.0f, 2.25f}, {0, 0, 0, 1}, {2, 2, 1});
+                const Matrix4 w_right = Matrix4::trs({4.5f, 0.0f, 2.25f}, {0, 0, 0, 1}, {2, 2, 1});
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, w_left, draw);
+                const int w1 = dev.last_grid_w, h1 = dev.last_grid_h;
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, w_mid, draw);
+                const int w2 = dev.last_grid_w, h2 = dev.last_grid_h;
+                const auto bytes2 = dev.last_grid_bytes;
+                dev.draw_calls = 0;
+                submit_plain_sprite_draw(mat_diff, tex, w_right, draw);
+                expect(w2 > w1 && h2 > h1 && dev.last_grid_w == w2 && dev.last_grid_h == h2 &&
+                           dev.last_grid_bytes == bytes2,
+                       "light grid cache: disjoint sprites on same Z expand to full viewport and reuse it");
+                t0->local_position.z = 0.0f;
+                t0->mark_transform_changed();
+
+                // 7) layer_shared_grid_lights shares all local lights for the layer when none were demoted,
+                // and preserves the per-object list when a local light was demoted to vertex/SH.
+                {
+                    ObjectLights ol = object_lights();
+                    ObjectLights shared;
+                    const bool ok_shared = layer_shared_grid_lights(ol, shared);
+                    expect(ok_shared && shared.add_count >= 1,
+                           "layer_shared_grid_lights collects all local lights for layer when none demoted");
+                    ol.has_demoted_local = true;
+                    expect(!layer_shared_grid_lights(ol, shared),
+                           "layer_shared_grid_lights declines sharing when a local light was demoted");
+                }
+
+                // 8) sprite_spot_plane O(1) planar_bounds_ fast path matches full vertex scan on tight meshes.
+                {
+                    Sprite tight;
+                    tight.positions = {
+                        {-1.2f, -0.7f, 0.0f}, {0.1f, -0.3f, 0.0f}, {1.5f, -0.8f, 0.0f},
+                        {1.3f, 0.9f, 0.0f},   {-0.4f, 1.1f, 0.0f}, {-1.0f, 0.2f, 0.0f},
+                    };
+                    tight.indices = {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5};
+                    tight.recompute_bounds();
+                    SpriteRenderer sr_fast;
+                    sr_fast.sprite = &tight;
+                    SpriteSpotPlane plane_fast, plane_slow;
+                    const Matrix4 w_aa = Matrix4::trs({0.5f, -0.25f, 0.0f}, {0, 0, 0, 1}, {2.0f, 1.5f, 1.0f});
+                    const Matrix4 vp0 = gpu_projection(proj0, true) * camera_world_to_camera(cam);
+                    const bool ok_fast = sprite_spot_plane(sr_fast, w_aa, vp0, {0, 0, 960, 544}, 960, 544, plane_fast,
+                                                           SpritePlaneLimit::Grid);
+                    tight.planar_bounds_.valid = false;
+                    const bool ok_slow = sprite_spot_plane(sr_fast, w_aa, vp0, {0, 0, 960, 544}, 960, 544, plane_slow,
+                                                           SpritePlaneLimit::Grid);
+                    expect(ok_fast && ok_slow && plane_fast.visible.x == plane_slow.visible.x &&
+                               plane_fast.visible.y == plane_slow.visible.y &&
+                               plane_fast.visible.width == plane_slow.visible.width &&
+                               plane_fast.visible.height == plane_slow.visible.height &&
+                               plane_fast.lo.x == plane_slow.lo.x && plane_fast.lo.y == plane_slow.lo.y &&
+                               plane_fast.lo.z == plane_slow.lo.z && plane_fast.hi.x == plane_slow.hi.x &&
+                               plane_fast.hi.y == plane_slow.hi.y && plane_fast.hi.z == plane_slow.hi.z &&
+                               plane_fast.magnitude[0] == plane_slow.magnitude[0] &&
+                               plane_fast.magnitude[1] == plane_slow.magnitude[1],
+                           "sprite_spot_plane planar_bounds_ fast path matches full vertex scan");
+                    tight.positions[3].z = 0.25f;
+                    tight.recompute_bounds();
+                    expect(!sprite_spot_plane(sr_fast, w_aa, vp0, {0, 0, 960, 544}, 960, 544, plane_fast,
+                                              SpritePlaneLimit::Grid),
+                           "sprite_spot_plane planar_bounds_ rejects non-planar tight mesh");
+                }
             }
 
             // Missing _LightColor0 falls back cleanly to 2-pass sprite-grid.

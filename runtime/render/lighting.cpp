@@ -795,9 +795,7 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
     for (int i = 0; i < 2; i++)
         out.magnitude[i] = (1 + std::fabs(vp.at(i, 3))) / std::fabs(vp.at(i, i));
     float left = 1, right = -1, bottom = 1, top = -1;
-    for (uint32_t vi = 0; vi < dm.vertex_count; ++vi) {
-        Vector3 p = dm.positions[vi];
-        if (p.z != 0) return false;
+    auto eval_pt = [&](Vector3 p) -> bool {
         if (sr.flip_x) p.x = -p.x;
         if (sr.flip_y) p.y = -p.y;
         // Reject large cancelling terms where the shader's separate VP / MVP paths could consume the
@@ -815,6 +813,27 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
         right = std::max(right, x);
         bottom = std::min(bottom, y);
         top = std::max(top, y);
+        return true;
+    };
+    const Sprite::PlanarBounds& pb = sp->planar_bounds_;
+    if (dm.vertex_count > 4 && world.m[1] == 0.0f && world.m[4] == 0.0f &&
+        !sp->simplified_quad && pb.valid && pb.bounds_ver == sp->bounds_ver &&
+        pb.vertex_count == dm.vertex_count) {
+        if (!pb.planar_z0) return false;
+        const Vector3 corners[4] = {
+            {pb.min_x, pb.min_y, 0.0f},
+            {pb.max_x, pb.min_y, 0.0f},
+            {pb.max_x, pb.max_y, 0.0f},
+            {pb.min_x, pb.max_y, 0.0f},
+        };
+        for (const Vector3& c : corners)
+            if (!eval_pt(c)) return false;
+    } else {
+        for (uint32_t vi = 0; vi < dm.vertex_count; ++vi) {
+            const Vector3& p = dm.positions[vi];
+            if (p.z != 0) return false;
+            if (!eval_pt(p)) return false;
+        }
     }
     // Reject disjoint bounds before the rounding pad can turn a viewport edge into a visible strip.
     if (left >= right || bottom >= top || left >= 1 || right <= -1 || bottom >= 1 || top <= -1) return false;
@@ -1214,6 +1233,8 @@ bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, c
         }
         grid_neon::run(a, bytes.data());
         RLOG_ONCE("render", "NEON sprite light grid");
+        static uint64_t next_grid_ver = 1;
+        content_version = next_grid_ver++;
         return true;
     }
 #endif
@@ -1286,6 +1307,8 @@ bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, c
                 dst[4 * k + q] = uint8_t(std::min(255.f, std::max(0.f, row[k][q] * 63.75f + .5f)));
         }
     }
+    static uint64_t next_grid_ver = 1;
+    content_version = next_grid_ver++;
     return true;
 }
 
@@ -1373,6 +1396,10 @@ struct FrameLight {
     Vector3 up{0, 1, 0};
     Vector3 fwd{0, 0, 1};
     float range = 10.0f;
+    float range_sq = 100.0f;
+    float inv_range_sq = 0.01f;
+    Vector3 aabb_min{0, 0, 0};
+    Vector3 aabb_max{0, 0, 0};
     float color[3] = {};        // the shader's: color x intensity, in the active colour space
     float color_linear[3] = {};  // for the spherical harmonics, which are linear
     float luminance = 0.0f;
@@ -1398,6 +1425,7 @@ struct FrameLights {
     bool sh_zero = true;      // the ambient SH (unity_SH*) is zero
     bool colors_zero = true;  // the ambient colours (unity_Ambient*, glstate_lightmodel_ambient) are zero
     uint64_t epoch = 0;
+    uint32_t local_layer_mask = 0;  // union of culling masks of all non-directional lights
     std::vector<FrameLight> lights;
     float ambient_sh[7][4] = {};
     SHPoly ambient;
@@ -1472,6 +1500,7 @@ void gather(const Camera* cam) {
     f.camera = cam;
     f.generation = g_lights_generation;
     f.epoch = ++g_epoch;
+    f.local_layer_mask = 0;
     f.lights.clear();
     const bool lin = linear_space();
     for (const Light* l : g_lights) {
@@ -1488,6 +1517,8 @@ void gather(const Camera* cam) {
         fl.render_mode = l->render_mode;
         fl.mask = l->culling_mask;
         fl.range = l->range;
+        fl.range_sq = fl.range * fl.range;
+        fl.inv_range_sq = fl.range_sq > 0.0f ? (1.0f / fl.range_sq) : 0.0f;
         fl.spot_angle = l->spot_angle;
         const float rgb[3] = {l->color.r, l->color.g, l->color.b};
         for (int i = 0; i < 3; i++) {
@@ -1508,6 +1539,28 @@ void gather(const Camera* cam) {
         fl.to_light = {-fl.fwd.x, -fl.fwd.y, -fl.fwd.z};
         fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
         fl.cookie = l->cookie();
+        if (fl.type != Light::Directional) {
+            f.local_layer_mask |= fl.mask;
+            if (fl.type == Light::Spot && std::isfinite(fl.spot_angle) && fl.spot_angle > 0.0f && fl.spot_angle < 179.0f) {
+                Vector3 hull[9];
+                build_spot_hull(fl.pos, fl.right, fl.up, fl.fwd, fl.range, spot_slope(fl.spot_angle), hull);
+                Vector3 mn = hull[0], mx = hull[0];
+                for (int k = 1; k < 9; ++k) {
+                    if (hull[k].x < mn.x) mn.x = hull[k].x;
+                    if (hull[k].y < mn.y) mn.y = hull[k].y;
+                    if (hull[k].z < mn.z) mn.z = hull[k].z;
+                    if (hull[k].x > mx.x) mx.x = hull[k].x;
+                    if (hull[k].y > mx.y) mx.y = hull[k].y;
+                    if (hull[k].z > mx.z) mx.z = hull[k].z;
+                }
+                const float pad = fl.range * 1e-3f;
+                fl.aabb_min = {mn.x - pad, mn.y - pad, mn.z - pad};
+                fl.aabb_max = {mx.x + pad, mx.y + pad, mx.z + pad};
+            } else {
+                fl.aabb_min = {fl.pos.x - fl.range, fl.pos.y - fl.range, fl.pos.z - fl.range};
+                fl.aabb_max = {fl.pos.x + fl.range, fl.pos.y + fl.range, fl.pos.z + fl.range};
+            }
+        }
         if (fl.type == Light::Spot && !fl.cookie && std::isfinite(fl.spot_angle))
             fl.prepass_cotangent = 1.0f / spot_slope(fl.spot_angle);
         f.lights.push_back(fl);
@@ -1638,13 +1691,30 @@ const LightBlock& add_block(FrameLights& f, FrameLight& fl) {
 constexpr int kBaseCache = 32;
 LightBlock g_base[kBaseCache];
 uint64_t g_base_epoch[kBaseCache] = {};
+uint64_t g_base_hash[kBaseCache] = {};
 int g_base_next = 0;
+
+inline uint64_t hash_base_block(const LightBlock& b) {
+    constexpr size_t kOff = offsetof(LightBlock, light_pos);
+    constexpr size_t kPayload = sizeof(LightBlock) - kOff;
+    const auto* p = reinterpret_cast<const uint8_t*>(&b) + kOff;
+    uint64_t h = 0xcbf29ce484222325ull;
+    size_t i = 0;
+    for (; i + 8 <= kPayload; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * 0x100000001b3ull;
+    }
+    for (; i < kPayload; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
 
 const LightBlock* intern_base(const LightBlock& b, uint64_t epoch) {
     constexpr size_t kPayload = sizeof(LightBlock) - offsetof(LightBlock, light_pos);
     const auto* src = reinterpret_cast<const uint8_t*>(&b) + offsetof(LightBlock, light_pos);
+    const uint64_t h = hash_base_block(b);
     for (int i = 0; i < kBaseCache; i++)
-        if (g_base_epoch[i] == epoch &&
+        if (g_base_epoch[i] == epoch && g_base_hash[i] == h &&
             std::memcmp(reinterpret_cast<const uint8_t*>(&g_base[i]) + offsetof(LightBlock, light_pos), src, kPayload) == 0)
             return &g_base[i];
     const int slot = g_base_next;
@@ -1652,6 +1722,7 @@ const LightBlock* intern_base(const LightBlock& b, uint64_t epoch) {
     g_base[slot] = b;
     g_base[slot].version = next_block_version();
     g_base_epoch[slot] = epoch;
+    g_base_hash[slot] = h;
     return &g_base[slot];
 }
 
@@ -1849,30 +1920,68 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     static std::vector<uint32_t> add_indices;
     static LightBlock base;
     FrameLights& f = frame_lights();
-    out = ObjectLights{};
-    cands.clear();
 
     const LightTarget* t = g_target;
     int32_t layer = 0;
     bool have_bounds = false;
     Vector3 bc{0, 0, 0}, be{0, 0, 0};
     const Renderer* r = t ? t->renderer : nullptr;
-    if (r && !r->is_destroyed()) {
+    const bool live_r = r && !r->is_destroyed();
+    if (live_r) {
         layer = r->game_object ? r->game_object->layer : 0;
     } else if (t) {
         layer = t->layer;
     }
+
+    // 1-entry cache: eliminates duplicate object_lights() evaluation when sprite batch lookahead
+    // inspects sr0 and then immediately falls through to draw_sprite_renderer(sr0) -> draw_lit().
+    struct LastObjectLights {
+        uint64_t epoch = 0;
+        uint64_t tgen = 0;
+        uint64_t ui_tgen = 0;
+        uint64_t lgen = 0;
+        const Renderer* r = nullptr;
+        uint64_t r_creation = 0;
+        const Sprite* sp = nullptr;
+        uint32_t sbv = 0;
+        int32_t layer = 0;
+        OnePassLightMode onepass = OnePassLightMode::Off;
+        uint8_t flip_dm = 0;
+        Vector2 size{0, 0};
+    };
+    static LastObjectLights last_ol;
+    const SpriteRenderer* sr = live_r ? fast_object_cast<SpriteRenderer>(r) : nullptr;
+    const bool cacheable = live_r && !r->has_custom_bounds;
+    const uint64_t cur_tgen = cacheable ? transform_change_generation() : 0;
+    const uint64_t cur_ui_tgen = cacheable ? ui_transform_change_generation() : 0;
+    const Sprite* cur_sp = sr ? sr->sprite : nullptr;
+    const uint32_t cur_sbv = (cur_sp && !cur_sp->is_destroyed()) ? cur_sp->bounds_ver : 0;
+    const uint8_t cur_flip_dm =
+        sr ? uint8_t((sr->flip_x ? 1u : 0u) | (sr->flip_y ? 2u : 0u) | (uint32_t(sr->draw_mode & 3) << 2)) : 0;
+    const Vector2 cur_size = sr ? sr->size : Vector2{0, 0};
+    if (cacheable && last_ol.epoch == f.epoch && last_ol.r == r && last_ol.r_creation == r->creation &&
+        last_ol.onepass == onepass && last_ol.tgen == cur_tgen && last_ol.ui_tgen == cur_ui_tgen &&
+        last_ol.lgen == g_lights_generation && last_ol.layer == layer && last_ol.sp == cur_sp &&
+        last_ol.sbv == cur_sbv && last_ol.flip_dm == cur_flip_dm && last_ol.size.x == cur_size.x &&
+        last_ol.size.y == cur_size.y) {
+        return out;
+    }
+
+    out = ObjectLights{};
+    cands.clear();
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    const bool any_local_on_layer = (f.local_layer_mask & layer_bit) != 0;
     bool bounds_known = false;
+    Vector3 bmin{0, 0, 0}, bmax{0, 0, 0};
     for (uint32_t i = 0; i < f.lights.size(); i++) {
         FrameLight& fl = f.lights[i];
         if (!(fl.mask & layer_bit)) continue;
         float importance = fl.luminance;
         if (fl.type != Light::Directional) {
+            if (!any_local_on_layer) continue;
             if (!bounds_known) {
                 bounds_known = true;
-                if (r && !r->is_destroyed()) {
-                    const auto* sr = fast_object_cast<SpriteRenderer>(r);
+                if (live_r) {
                     if (!sr || !try_cached_sprite_world_bounds(sr, bc, be)) {
                         r->compute_world_bounds(bc, be);
                     }
@@ -1881,11 +1990,18 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
                     t->bounds(t->ctx, bc, be);
                     have_bounds = true;
                 }
+                if (have_bounds) {
+                    const float ex = std::fabs(be.x), ey = std::fabs(be.y), ez = std::fabs(be.z);
+                    bmin = {bc.x - ex, bc.y - ey, bc.z - ez};
+                    bmax = {bc.x + ex, bc.y + ey, bc.z + ez};
+                }
             }
             if (!have_bounds) continue;  // no renderer and no bounds: only directional lights reach it
+            if (bmax.x < fl.aabb_min.x || bmin.x > fl.aabb_max.x || bmax.y < fl.aabb_min.y ||
+                bmin.y > fl.aabb_max.y || bmax.z < fl.aabb_min.z || bmin.z > fl.aabb_max.z)
+                continue;
             const float d2 = dist2_point_aabb(fl.pos, bc, be);
-            const float r2 = fl.range * fl.range;
-            if (d2 > r2) continue;
+            if (d2 > fl.range_sq) continue;
             if (fl.type == Light::Spot) {
                 if (!intersects_spot(fl.cone, fl.pos, fl.right, fl.up, fl.fwd, fl.range, fl.spot_angle,
                                      fl.cookie != nullptr || f.spot_cookie_custom, bc, be))
@@ -1893,7 +2009,7 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             }
             // Unity ranks a light by its strength at the renderer's centre; the bounds only decide whether it reaches.
             const float cx = bc.x - fl.pos.x, cy = bc.y - fl.pos.y, cz = bc.z - fl.pos.z;
-            importance *= light_attenuation((cx * cx + cy * cy + cz * cz) / r2);
+            importance *= light_attenuation((cx * cx + cy * cy + cz * cz) * fl.inv_range_sq);
         }
         LightCandidate c;
         c.type = fl.type;
@@ -2004,7 +2120,9 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             sh.add_directional(d, rgb);
         }
     };
+    bool demoted_local = (pass0_n > 0);
     for (uint32_t li : assign.sh) {
+        if (f.lights[li].type != Light::Directional) demoted_local = true;
         if (onepass != OnePassLightMode::Off && is_small && f.lights[li].type == Light::Spot &&
             !f.lights[li].cookie && !f.spot_cookie_custom) {
             const float sc = spot_cookie_for_small_aabb(f.lights[li], bc, ext);
@@ -2013,11 +2131,15 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
             fold_sh(li, 1.0f);
         }
     }
-    for (const Pass0Light& ex : extra_sh) fold_sh(ex.index, ex.scale);
+    for (const Pass0Light& ex : extra_sh) {
+        if (f.lights[ex.index].type != Light::Directional) demoted_local = true;
+        fold_sh(ex.index, ex.scale);
+    }
 
     fill_ambient(base, f, sh);
     out.base = intern_base(base, f.epoch);
     out.vertex_lights = pass0_n > 0;
+    out.has_demoted_local = demoted_local;
 
     add_blocks.clear();
     add_kinds.clear();
@@ -2035,7 +2157,63 @@ const ObjectLights& object_lights(OnePassLightMode onepass) {
     out.add = add_blocks.data();
     out.add_kind = add_kinds.data();
     out.add_light_index = add_indices.data();
+    if (cacheable) {
+        last_ol = {f.epoch, cur_tgen, cur_ui_tgen, g_lights_generation, r, r->creation, cur_sp, cur_sbv, layer,
+                   onepass, cur_flip_dm, cur_size};
+    } else {
+        last_ol.epoch = 0;
+        last_ol.r = nullptr;
+    }
     return out;
+}
+
+bool layer_shared_grid_lights(const ObjectLights& ol, ObjectLights& out) {
+    if (ol.vertex_lights || ol.has_demoted_local || ol.add_count < 2 || ol.add_count > 32) return false;
+    const LightTarget* t = g_target;
+    const Renderer* r = t ? t->renderer : nullptr;
+    const int32_t layer = (r && !r->is_destroyed()) ? (r->game_object ? r->game_object->layer : 0) : (t ? t->layer : 0);
+    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    FrameLights& f = frame_lights();
+    if (f.spot_cookie_custom) {
+        // Check if any spot light is present; keep cookie-less point lights eligible, exclude spot lights with custom cookie.
+    }
+    static std::vector<const LightBlock*> blocks;
+    static std::vector<AddKind> kinds;
+    static std::vector<uint32_t> indices;
+    blocks.clear();
+    kinds.clear();
+    indices.clear();
+    for (uint32_t i = 0; i < f.lights.size(); ++i) {
+        FrameLight& fl = f.lights[i];
+        if (!(fl.mask & layer_bit)) continue;
+        if (fl.type != Light::Point && fl.type != Light::Spot) continue;
+        if (fl.render_mode == Light::ForceVertex) continue;
+        if (fl.cookie || (fl.type == Light::Spot && f.spot_cookie_custom)) continue;
+        if (blocks.size() >= 32) return false;
+        blocks.push_back(&add_block(f, fl));
+        kinds.push_back(fl.type == Light::Spot ? AddKind::Spot : AddKind::Point);
+        indices.push_back(i);
+    }
+    if (blocks.size() < ol.add_count || blocks.size() < 2) return false;
+    // Verify every light in ol.add is present in the layer's shared pixel point/spot set.
+    for (uint32_t k = 0; k < ol.add_count; ++k) {
+        if (ol.add_kind[k] != AddKind::Point && ol.add_kind[k] != AddKind::Spot) return false;
+        const LightBlock* want = ol.add[k];
+        bool found = false;
+        for (const LightBlock* b : blocks) {
+            if (b == want) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    out = ol;
+    out.add_count = uint32_t(blocks.size());
+    out.add = blocks.data();
+    out.add_kind = kinds.data();
+    out.add_light_index = indices.data();
+    return true;
 }
 
 // --- loading -------------------------------------------------------------------------------------------------------

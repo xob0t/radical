@@ -142,6 +142,7 @@ const char* add_kind_keyword(AddKind k);
 struct ObjectLights {
     const LightBlock* base = nullptr;  // the ForwardBase pass's
     bool vertex_lights = false;        // the base pass needs VERTEXLIGHT_ON
+    bool has_demoted_local = false;    // true if any Point/Spot light was folded into vertex/SH instead of ForwardAdd
     uint32_t add_count = 0;            // ForwardAdd passes, one per further per-pixel light
     const LightBlock* const* add = nullptr;
     const AddKind* add_kind = nullptr;
@@ -182,6 +183,11 @@ enum class OnePassLightMode : uint8_t {
 
 // The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
 const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::Off);
+// Populates `out` with the canonical sorted list of active non-ForceVertex, cookie-less Point/Spot lights on
+// `layer`'s bitmask when it is safe to share a single constant-Z light grid across sprites on that layer
+// (`!ol.vertex_lights && !ol.has_demoted_local`, count <= 32, and every light in `ol.add` is included).
+// Returns false when the sprite must use its exact `ol.add` list.
+bool layer_shared_grid_lights(const ObjectLights& ol, ObjectLights& out);
 // Legacy deferred lights are per pixel regardless of the forward pixel-light budget. The final
 // shader gets ambient only, so light already in the buffer cannot also be folded into its SH.
 struct PrepassLight {
@@ -255,6 +261,7 @@ bool sprite_spot_plane(const SpriteRenderer& sr, const Matrix4& world, const Mat
 // The base sprite texture, tint and geometry still use the original pixel resolution.
 struct SpriteLightGrid {
     int x = 0, y = 0, w = 0, h = 0, step = 0;
+    uint64_t content_version = 0;
     std::vector<uint8_t> bytes;
     bool compute(const SpriteSpotPlane&, const Matrix4&, const gfx::Viewport&, const ObjectLights&, int spacing);
 
