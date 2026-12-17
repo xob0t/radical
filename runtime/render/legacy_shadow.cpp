@@ -1,15 +1,20 @@
 // Independent directional, spot, and point shadow maps for perspective legacy deferred cameras.
-#ifndef __vita__
 #include "assets/settings.h"
 #include "render/renderer_internal.h"
 #include "render/lighting.h"
 #include "render/camera.h"
 #include "render/scene_internal.h"
+#ifdef __vita__
+#include "core/log.h"
+#include "gfx/gxm/gxm.h"
+#else
 #include "gfx/d3d11/hlsl.h"
+#endif
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 
 namespace radical::render::detail {
 
@@ -20,6 +25,7 @@ namespace {
 
 constexpr int kSize = 2048;
 
+#ifndef __vita__
 #define RADICAL_SHADOW_CASTER_COMMON R"(
 cbuffer Shadow : register(b0) {
     float4x4 objectToWorld;
@@ -79,6 +85,7 @@ void main(float4 position : SV_Position, float2 uv : TEXCOORD0) {
     clip(mainTex.Sample(mainSampler, uv * st.xy + st.zw).a * alpha - cutoff);
 }
 )";
+#endif
 
 struct CasterConstants {
     Matrix4 object_to_world;
@@ -89,9 +96,56 @@ struct CasterConstants {
     Vector4 shadow_bias;
 };
 
+#ifdef __vita__
+gfx::ProgramLayout cg_caster_layout() {
+    gfx::ProgramLayout layout;
+    auto add = [&](const char* name, size_t off, size_t bytes) {
+        layout.constants.push_back({name, 0, int(off), int(bytes)});
+    };
+    add("objectToWorld", offsetof(CasterConstants, object_to_world), sizeof(CasterConstants::object_to_world));
+    add("worldToObject", offsetof(CasterConstants, world_to_object), sizeof(CasterConstants::world_to_object));
+    add("worldToClip",   offsetof(CasterConstants, world_to_clip),   sizeof(CasterConstants::world_to_clip));
+    add("lightPos",      offsetof(CasterConstants, light_pos),       sizeof(CasterConstants::light_pos));
+    add("lightFwd",      offsetof(CasterConstants, light_fwd),       sizeof(CasterConstants::light_fwd));
+    add("shadowBias",    offsetof(CasterConstants, shadow_bias),     sizeof(CasterConstants::shadow_bias));
+    return layout;
+}
+
+gfx::ProgramLayout cg_cutout_fragment_layout() {
+    gfx::ProgramLayout layout;
+    layout.constants = {
+        {"st",           0, 0,  16},
+        {"cutoutParams", 0, 16, 16},
+    };
+    layout.textures = {
+        {"mainTex", 0, 0},
+    };
+    return layout;
+}
+
+std::unique_ptr<gfx::Program> compile_gxm_program(gfx::Device* dev, gfx::Stage stage, const char* label,
+                                                  const char* source, const gfx::ProgramLayout* layout) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        gfx::gxm::CompileResult r;
+        if (!gfx::gxm::compile(stage, source, {}, r, attempt > 0)) {
+            RERROR("render", "%s: Cg to GXP failed: %s", label, r.log.c_str());
+            return nullptr;
+        }
+        if (auto p = dev->create_program(stage, r.gxp.data(), r.gxp.size(), layout)) {
+            p->debug_name = label;
+            return p;
+        }
+        if (!r.from_cache) return nullptr;
+        RWARN("render", "%s: cached GXP rejected by device; compiling again", label);
+    }
+    return nullptr;
+}
+#endif
+
 struct Resources {
     gfx::Device* dev = nullptr;
     std::unique_ptr<gfx::Program> vs;
+    std::unique_ptr<gfx::Program> depth_ps;
     std::unique_ptr<gfx::Program> cutout_vs, cutout_ps;
     bool tried_cutout = false;
     std::unique_ptr<gfx::Texture> directional_map, spot_map, point_map;
@@ -106,9 +160,20 @@ struct Resources {
         if (dev != device) {
             *this = {};
             dev = device;
+#ifdef __vita__
+            const gfx::ProgramLayout vlayout = cg_caster_layout();
+            vs = compile_gxm_program(dev, gfx::Stage::Vertex, "<legacy-shadow-caster> vertex",
+                                     gfx::gxm::kLegacyShadowCasterVertexCg, &vlayout);
+            depth_ps = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-shadow-depth> fragment",
+                                           gfx::gxm::kLegacyShadowDepthFragmentCg, nullptr);
+#else
             vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kCaster);
+#endif
         }
         if (!vs) return nullptr;
+#ifdef __vita__
+        if (!depth_ps) return nullptr;
+#endif
         auto& map = kind == MapKind::Point ? point_map : (kind == MapKind::Spot ? spot_map : directional_map);
         if (!map || map->desc.width != width || map->desc.height != height) {
             gfx::TextureDesc desc{width, height, 1, gfx::Format::D32F, true};
@@ -692,11 +757,22 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     };
     resources.dev->set_constants(gfx::Stage::Vertex, 0, &cb, sizeof cb);
     geometry.vs = resources.vs.get();
-    geometry.ps = nullptr;
+    geometry.ps = resources.depth_ps.get();
+    geometry.state.blend.write_mask = 0;
+    bool bound_cutout = false;
     if (cutout.texture && !resources.tried_cutout) {
         resources.tried_cutout = true;
+#ifdef __vita__
+        const gfx::ProgramLayout vlayout = cg_caster_layout();
+        const gfx::ProgramLayout flayout = cg_cutout_fragment_layout();
+        resources.cutout_vs = compile_gxm_program(resources.dev, gfx::Stage::Vertex, "<legacy-shadow-cutout> vertex",
+                                                  gfx::gxm::kLegacyShadowCutoutVertexCg, &vlayout);
+        resources.cutout_ps = compile_gxm_program(resources.dev, gfx::Stage::Fragment, "<legacy-shadow-cutout> fragment",
+                                                  gfx::gxm::kLegacyShadowCutoutFragmentCg, &flayout);
+#else
         resources.cutout_vs = gfx::compile_hlsl(resources.dev, gfx::Stage::Vertex, kCutoutVertex);
         resources.cutout_ps = gfx::compile_hlsl(resources.dev, gfx::Stage::Fragment, kCutoutFragment);
+#endif
     }
     if (cutout.texture && resources.cutout_vs && resources.cutout_ps) {
         geometry.vs = resources.cutout_vs.get();
@@ -705,6 +781,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
         resources.dev->set_constants(gfx::Stage::Fragment, 0, params, sizeof params);
         resources.dev->set_texture(gfx::Stage::Fragment, 0, cutout.texture);
         resources.dev->set_sampler(gfx::Stage::Fragment, 0, cutout.sampler);
+        bound_cutout = true;
     }
     const float det3 =
         world.m[0] * (world.m[5] * world.m[10] - world.m[9] * world.m[6]) -
@@ -716,8 +793,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
     geometry.state.cull = mode == 2 ? 0 : 2;  // TwoSided
     geometry.state.offset_factor = resources.bias.w > 0 ? -1.5f : -1.0f;
     resources.dev->draw(geometry);
-    if (geometry.ps) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
+    if (bound_cutout) resources.dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
 }
 
 }  // namespace radical::render::detail
-#endif

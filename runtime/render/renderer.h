@@ -279,12 +279,8 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
 // `material`, and optional Sprites-mode texture-sheet `_MainTex` override (`override_tex`).
 bool submit_plain_particle_draw(Material* material, Texture* override_tex, const gfx::DrawCall& call);
 // Deferred particles carry world-space normals. Keep camera-dependent eligibility out of the forward pass cache.
-#ifndef __vita__
 bool particle_uses_legacy_prepass(Material* material);
 bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call);
-#else
-inline bool particle_uses_legacy_prepass(Material*) { return false; }
-#endif
 // True when `material` has at least one pass that produces GPU work on the active device (a compiled VS+PS
 // pair, or a GrabPass when the device supports grabs). Lets callers skip CPU geometry work for skipped shaders.
 bool material_has_drawable_pass(Material* material, bool camera_pass_only);

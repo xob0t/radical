@@ -210,6 +210,7 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
     add_job(gfx::Stage::Fragment, "<gxm-clear> fragment", gfx::gxm::kClearFragmentCg, {});
 
     size_t shaders_seen = 0, shaders_with_cg = 0;
+    bool any_legacy_prepass = false;
     for (serialize::SerializedFile* f : db.files()) {
         for (const serialize::ObjectInfo& info : f->objects()) {
             if (f->object_class_id(info) != 48) continue;
@@ -230,6 +231,15 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                     };
                     if (!has_pass_cg(render::game_cg_programs()) && !has_pass_cg(render::builtin_cg_programs()))
                         continue;
+                    if (!any_legacy_prepass && pass.type == 0) {
+                        for (const auto& [tk, tv] : pass.tags) {
+                            if (strcasecmp(tk.c_str(), "LIGHTMODE") == 0 &&
+                                (strcasecmp(tv.c_str(), "PrePassBase") == 0 || strcasecmp(tv.c_str(), "PrePassFinal") == 0)) {
+                                any_legacy_prepass = true;
+                                break;
+                            }
+                        }
+                    }
                     auto variant_kws = [](const render::ProgramVariant& v) -> const std::vector<std::string>& {
                         static const std::vector<std::string> empty;
                         if (v.materialized) return v.key.keywords;
@@ -332,6 +342,16 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                 }
             }
             if (had_cg) shaders_with_cg++;
+        }
+    }
+
+    if (any_legacy_prepass) {
+        // Include internal Legacy Deferred lighting resolve & shadow caster programs so Vita never needs SceShaccCg.
+        for (const gfx::gxm::CgCompileJob* j :
+             {&gfx::gxm::legacy_prepass_vertex_job(), &gfx::gxm::legacy_prepass_fragment_job(),
+              &gfx::gxm::legacy_shadow_caster_vertex_job(), &gfx::gxm::legacy_shadow_depth_fragment_job(),
+              &gfx::gxm::legacy_shadow_cutout_vertex_job(), &gfx::gxm::legacy_shadow_cutout_fragment_job()}) {
+            jobs.try_emplace(j->key, *j);
         }
     }
 

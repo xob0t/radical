@@ -1046,11 +1046,9 @@ private:
 };
 
 void end_of_camera(Camera* cam) {
-#ifndef __vita__
     g_legacy_shadow = {};
     g_legacy_spot_shadow = {};
     g_legacy_point_shadows = {};
-#endif
     // Items for this camera are drawn once.
     g_queue.erase(std::remove_if(g_queue.begin(), g_queue.end(), [&](const Queued& q) { return q.camera == cam; }),
                   g_queue.end());
@@ -1154,9 +1152,7 @@ void render_camera_scene(Camera* cam) {
     g_active = target;
     bind_device_target(target);
     set_pixel_viewport(camera_pixel_rect(cam));
-#ifndef __vita__
     render_legacy_shadow(cam, items);
-#endif
     g_gl.view = camera_world_to_camera(cam);
     g_gl.proj = camera_projection(cam);
     g_gl.world = Matrix4::identity();
@@ -1418,9 +1414,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
             // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
             set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
-#ifndef __vita__
             render_legacy_shadow(cam, items);
-#endif
             g_gl.view = camera_world_to_camera(cam);
             g_gl.proj = camera_projection(cam);
             g_gl.world = Matrix4::identity();
@@ -2363,9 +2357,7 @@ void forget_textures_in_renderer(const std::vector<const Texture*>& sorted) {
 
 bool texture_pending_draw(const gfx::Texture* t) {
     if (!t) return false;
-#ifndef __vita__
     if (legacy_texture_pending(t)) return true;
-#endif
     for (const PreparedPass* pp : g_pending_passes) {
         if (!pp) continue;
         for (const PreparedPass::Tex& tx : pp->textures) {

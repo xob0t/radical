@@ -4282,9 +4282,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             }
             i++;
         }
-#ifndef __vita__
         if (kind == Drawable::MeshR) flush_legacy_prepass();
-#endif
     }
 }
 

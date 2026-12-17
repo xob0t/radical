@@ -157,10 +157,8 @@ struct LightTarget {
     // only directional lights light it).
     void (*bounds)(const void* ctx, Vector3& center, Vector3& extents) = nullptr;
     const void* ctx = nullptr;
-#ifndef __vita__
     bool receive_shadows = true;  // Graphics.DrawMesh
     int casting = 0;              // nonzero only while submitting geometry to the shadow map
-#endif
 };
 void set_light_target(const LightTarget* t);
 const LightTarget* light_target();
@@ -184,7 +182,6 @@ enum class OnePassLightMode : uint8_t {
 
 // The current target's lights, for the camera being drawn (render::current_camera()). Valid until the next call.
 const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::Off);
-#ifndef __vita__
 // Legacy deferred lights are per pixel regardless of the forward pixel-light budget. The final
 // shader gets ambient only, so light already in the buffer cannot also be folded into its SH.
 struct PrepassLight {
@@ -202,7 +199,6 @@ const Light* prepass_shadow_light(uint32_t camera_mask, Light::Type type, Matrix
 void prepass_point_shadow_lights(uint32_t camera_mask, std::vector<PointShadowCandidate>& out);
 const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* sun, const Light* spot,
                                  const Light* const* points = nullptr, int point_count = 0);
-#endif
 // Number of times object_lights() reused validated SpriteRenderer::CullCache bounds (for unit tests).
 uint64_t sprite_bounds_cache_hits_for_test();
 
