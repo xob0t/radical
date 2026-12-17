@@ -335,6 +335,24 @@ struct Scene::Impl {
     Owned<PxControllerManager> manager;
     std::unordered_map<ControllerId, Owned<PxController>> controllers;
     uint32_t next_controller = 1;
+    // PhysX's eDYNAMIC_AABB_TREE places actors added after the first query commit into a flat
+    // bucket pruner until 100 simulation steps finish an incremental rebuild. On scene transitions
+    // or bulk spawns (especially at low timeScale), force an immediate balanced tree rebuild.
+    mutable uint32_t unindexed_static_adds = 0;
+    mutable uint32_t unindexed_dynamic_adds = 0;
+    mutable bool query_committed = false;
+
+    void ensure_pruners_built() const {
+        constexpr uint32_t kBucketRebuildThreshold = 8;
+        const bool rebuild_static = unindexed_static_adds >= kBucketRebuildThreshold;
+        const bool rebuild_dynamic = unindexed_dynamic_adds >= kBucketRebuildThreshold;
+        if (rebuild_static || rebuild_dynamic) {
+            scene->forceDynamicTreeRebuild(rebuild_static, rebuild_dynamic);
+            if (rebuild_static) unindexed_static_adds = 0;
+            if (rebuild_dynamic) unindexed_dynamic_adds = 0;
+        }
+        query_committed = true;
+    }
 
     PxMaterial* material(const Surface& s) {
         if (s == Surface{}) return sdk->material.get();
@@ -373,6 +391,10 @@ struct Scene::Impl {
         actor->userData = reinterpret_cast<void*>(uintptr_t(id));
         scene->addActor(*actor);
         if (!actor->getScene()) return no_body;
+        if (query_committed && actor->getNbShapes() > 0) {
+            if (actor->is<PxRigidStatic>()) ++unindexed_static_adds;
+            else ++unindexed_dynamic_adds;
+        }
         actors.emplace(id, std::move(actor));
         return id;
     }
@@ -697,6 +719,24 @@ bool Scene::set_pose(BodyId id, Pose pose) {
     return true;
 }
 
+DynamicHandle Scene::dynamic_handle(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return {};
+    return {it->second->is<PxRigidDynamic>()};
+}
+
+bool Scene::set_pose_fast(DynamicHandle handle, Pose pose, bool autowake) {
+    auto* rb = static_cast<PxRigidDynamic*>(handle.ptr);
+    if (!rb || !px(pose).isValid()) return false;
+    rb->setGlobalPose(px(pose), autowake);
+    return true;
+}
+
+bool Scene::sleeping_fast(DynamicHandle handle) const {
+    auto* rb = static_cast<const PxRigidDynamic*>(handle.ptr);
+    return rb && rb->isSleeping();
+}
+
 std::optional<Velocity> Scene::velocity(BodyId id) const {
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end()) return {};
@@ -820,6 +860,7 @@ std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->cont
 bool Scene::has_body(BodyId id) const { return impl_->actors.count(id) != 0; }
 
 std::vector<TriggerPair> Scene::trigger_pairs() const {
+    impl_->ensure_pruners_built();
     std::vector<TriggerPair> pairs;
     auto sample = [&](const PxShape& source, const PxGeometry& geometry, PxTransform pose) {
         const auto mask = source.getSimulationFilterData().word1;
@@ -903,6 +944,7 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
         !(seconds > 0) || !std::isfinite(seconds) || min_distance < 0 || !std::isfinite(min_distance))
         return {};
 
+    impl_->ensure_pruners_built();
     auto& c = *it->second;
     ControllerFilter filter(c);
     const auto hits = c.move(px(displacement), min_distance, seconds, PxControllerFilters(nullptr, &filter, &filter));
@@ -917,11 +959,24 @@ std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float dista
                                   InitialOverlap initial) const {
     auto dir = px(direction);
     if (!px(origin).isFinite() || !valid_cast(dir, distance, mask)) return {};
+    impl_->ensure_pruners_built();
     PxRaycastBuffer hits;
     CastFilter filter;
-    if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, query_filter(mask, initial),
-                               &filter)) return {};
+    if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::ePOSITION | PxHitFlag::eNORMAL,
+                               query_filter(mask, initial), &filter)) return {};
     return convert_hit(hits.block);
+}
+
+bool Scene::raycast_any(Vector3 origin, Vector3 direction, float distance, QueryMask mask,
+                        InitialOverlap initial) const {
+    auto dir = px(direction);
+    if (!px(origin).isFinite() || !valid_cast(dir, distance, mask)) return false;
+    impl_->ensure_pruners_built();
+    PxRaycastBuffer hits;
+    CastFilter filter;
+    auto data = query_filter(mask, initial);
+    data.flags |= PxQueryFlag::eANY_HIT;
+    return impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlags(0), data, &filter);
 }
 
 std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
@@ -929,6 +984,7 @@ std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 directio
     Geometry geom;
     auto dir = px(direction);
     if (!px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return {};
+    impl_->ensure_pruners_built();
     PxSweepBuffer hits;
     CastFilter filter;
     if (!impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits,
@@ -940,12 +996,13 @@ void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, Query
                         InitialOverlap initial, Visitor visit, void* context) const {
     auto dir = px(direction);
     if (!visit || !px(origin).isFinite() || !valid_cast(dir, distance, mask)) return;
+    impl_->ensure_pruners_built();
     AllHits<PxRaycastHit> hits(visit, context);
     // PhysX 4.1 eNO_BLOCK also turns post-filter rejections into touches.
     // Return touches directly to keep initially overlapping shapes excluded.
     CastFilter filter(PxQueryHitType::eTOUCH);
     auto data = query_filter(mask, initial);
-    impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
+    impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::ePOSITION | PxHitFlag::eNORMAL, data, &filter);
 }
 
 void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
@@ -953,6 +1010,7 @@ void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float d
     Geometry geom;
     auto dir = px(direction);
     if (!visit || !px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return;
+    impl_->ensure_pruners_built();
     AllHits<PxSweepHit> hits(visit, context);
     CastFilter filter(PxQueryHitType::eTOUCH);
     auto data = query_filter(mask, initial);
@@ -962,6 +1020,7 @@ void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float d
 void Scene::overlap_all(const Shape& shape, Pose pose, QueryMask mask, Visitor visit, void* context) const {
     Geometry geom;
     if (!visit || !(mask.solids | mask.triggers) || !px(pose).isValid() || !geom.init(shape)) return;
+    impl_->ensure_pruners_built();
     AllHits<PxOverlapHit> hits(visit, context);
     auto data = query_filter(mask);
     data.flags |= PxQueryFlag::eNO_BLOCK;

@@ -644,6 +644,142 @@ void dirty_transform_sync() {
     physics3d::shutdown();
 }
 
+void pruner_rebuild_and_shear_fast_path() {
+    auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto raytest = test_icall<bool (*)(const int32_t*, const Ray*, float, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_RaycastTest_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto set_auto = test_icall<void (*)(bool)>("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)");
+    if (g_failures) return;
+
+    int32_t scene = 0;
+    get(&scene);
+    set_auto(true);
+    const int32_t mask = 1 << 9;
+
+    // 1. Commit PhysX pruners with an initial query, then bulk-add static and dynamic actors
+    //    past the bucket-pruner rebuild threshold and verify exact raycast / raycast_any results.
+    auto* seed = box(0.f, 9);
+    Hit hit{};
+    const Ray seed_ray{{-5.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raycast(&scene, &seed_ray, 20.f, &hit, mask, 1) && hit.collider == seed->instance_id,
+           "initial raycast commits pruners");
+
+    std::vector<BoxCollider*> bulk_statics;
+    for (int i = 1; i <= 16; ++i) {
+        auto* b = box(float(i) * 3.f, 9);
+        b->game_object->transform()->set_position({float(i) * 3.f, 20.f, 0.f});
+        bulk_statics.push_back(b);
+    }
+    auto* trig = box(5.f, 9);
+    trig->game_object->transform()->set_position({0.f, 40.f, 0.f});
+    trig->is_trigger = true;
+
+    std::vector<physics3d::Rigidbody*> bulk_bodies;
+    std::vector<BoxCollider*> bulk_body_boxes;
+    for (int i = 0; i < 12; ++i) {
+        auto* go = player::create_game_object("BulkKin");
+        go->layer = 9;
+        go->transform()->set_position({float(i) * 3.f, 30.f, 0.f});
+        auto* rb = new physics3d::Rigidbody();
+        rb->dynamics.kinematic = true;
+        go->add_component(rb);
+        auto* bc = new BoxCollider();
+        go->add_component(bc);
+        bulk_bodies.push_back(rb);
+        bulk_body_boxes.push_back(bc);
+    }
+
+    const Ray far_static{{-2.f, 20.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raycast(&scene, &far_static, 100.f, &hit, mask, 1) && hit.collider == bulk_statics[0]->instance_id &&
+               std::abs(hit.distance - 4.5f) < 0.001f,
+           "post-rebuild raycast finds nearest bulk-added static box");
+    expect(raytest(&scene, &far_static, 100.f, mask, 1), "raycast_any hits bulk-added static box");
+    expect(!raytest(&scene, &far_static, 4.f, mask, 1), "raycast_any respects max distance");
+    expect(!raytest(&scene, &far_static, 100.f, 1 << 10, 1), "raycast_any respects layer mask");
+
+    // Initial overlap must still be excluded by raycast_any.
+    const Ray inside_box{{3.f, 20.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raytest(&scene, &inside_box, 10.f, mask, 1), "raycast_any skips overlapping box and hits next");
+    expect(!raytest(&scene, &inside_box, 2.f, mask, 1), "raycast_any excludes initial overlap when nothing else in range");
+
+    // Trigger interaction on raycast_any.
+    const Ray trig_ray{{-5.f, 40.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(!raytest(&scene, &trig_ray, 10.f, mask, 1), "raycast_any ignores trigger when QueryTriggerInteraction.Ignore");
+    expect(raytest(&scene, &trig_ray, 10.f, mask, 2), "raycast_any hits trigger when QueryTriggerInteraction.Collide");
+
+    // Bulk dynamic/kinematic pruner rebuild accuracy.
+    const Ray kin_ray{{-2.f, 30.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raycast(&scene, &kin_ray, 10.f, &hit, mask, 1) && hit.collider == bulk_body_boxes[0]->instance_id &&
+               std::abs(hit.distance - 1.5f) < 0.001f,
+           "post-rebuild raycast finds bulk-added kinematic body");
+
+    // 2. Shear-sensitive kinematic body under a non-uniformly scaled ancestor:
+    //    pure translation and X-axis rotation keep the exact world basis (fast pose-only path),
+    //    while a 90-degree Y rotation changes the basis and rebuilds the scaled child shape accurately.
+    auto* scaled_parent = player::create_game_object("ScaledParent");
+    scaled_parent->transform()->local_scale = {2.f, 1.f, 1.f};
+    auto* shear_rb_go = player::create_game_object("ShearBody");
+    shear_rb_go->layer = 9;
+    shear_rb_go->transform()->set_parent(scaled_parent->transform(), false);
+    shear_rb_go->transform()->set_local_position({0.f, -20.f, 0.f});
+    auto* shear_rb = new physics3d::Rigidbody();
+    shear_rb->dynamics.kinematic = true;
+    shear_rb_go->add_component(shear_rb);
+    auto* shear_child = player::create_game_object("ShearChild");
+    shear_child->layer = 9;
+    shear_child->transform()->set_parent(shear_rb_go->transform(), false);
+    auto* shear_box = new BoxCollider();
+    shear_child->add_component(shear_box);
+
+    // Baseline sync + verify half-extent along X is 1.0 (size 1 * scale 2 -> [-1, 1]).
+    const Ray shear_x{{-5.f, -20.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raycast(&scene, &shear_x, 20.f, &hit, mask, 1) && hit.collider == shear_box->instance_id &&
+               std::abs(hit.distance - 4.f) < 0.001f,
+           "shear-sensitive child box starts with non-uniform X half-extent 1.0");
+    physics3d::reset_sync_stats_for_test();
+
+    // Pure translation under non-uniform parent stays incremental (0 full syncs).
+    shear_rb_go->transform()->set_local_position({1.f, -20.f, 0.f});  // world X = 2.0, left face at 1.0
+    expect(raycast(&scene, &shear_x, 20.f, &hit, mask, 1) && hit.collider == shear_box->instance_id &&
+               std::abs(hit.distance - 6.f) < 0.001f,
+           "translating shear-sensitive body under non-uniform parent hits exact face");
+    expect(physics3d::sync_stats_for_test().full_syncs == 0,
+           "translating shear-sensitive body triggers zero full syncs");
+
+    // 90-degree Y rotation swaps local X and Z under parent's {2, 1, 1} scale -> X half-extent stays 1.0
+    // along world X (now local Z scaled by 2) and Z half-extent is 0.5; check from -Z!
+    const float s45 = 0.70710678f;
+    shear_rb_go->transform()->set_local_rotation({0.f, s45, 0.f, s45});
+    const Ray shear_z{{2.f, -20.f, -5.f}, {0.f, 0.f, 1.f}};
+    expect(raycast(&scene, &shear_z, 20.f, &hit, mask, 1) && hit.collider == shear_box->instance_id &&
+               std::abs(hit.distance - 4.5f) < 0.001f,
+           "rotating shear-sensitive body under non-uniform parent rebuilds scaled shape accurately");
+    expect(physics3d::sync_stats_for_test().full_syncs == 0,
+           "rotating shear-sensitive body rebuilds incrementally with zero full syncs");
+
+    // 3. Cached Rigidbodies::Entry* epoch invalidation when another Rigidbody is retired.
+    retire_object(bulk_bodies.back());
+    retire_object(bulk_body_boxes.back());
+    bulk_bodies.pop_back();
+    bulk_body_boxes.pop_back();
+    bulk_bodies[0]->game_object->transform()->set_position({1.f, 30.f, 0.f});
+    expect(raycast(&scene, &kin_ray, 10.f, &hit, mask, 1) && hit.collider == bulk_body_boxes[0]->instance_id &&
+               std::abs(hit.distance - 2.5f) < 0.001f,
+           "surviving Rigidbody pose sync stays exact after sibling retirement invalidates entry cache");
+
+    set_auto(false);
+    retire_object(shear_box);
+    retire_object(shear_rb);
+    retire_object(trig);
+    retire_object(seed);
+    for (auto* b : bulk_statics) retire_object(b);
+    for (auto* b : bulk_body_boxes) retire_object(b);
+    for (auto* r : bulk_bodies) retire_object(r);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -651,6 +787,7 @@ int main() {
     convex_mesh();
     exercise();
     dirty_transform_sync();
+    pruner_rebuild_and_shear_fast_path();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }
