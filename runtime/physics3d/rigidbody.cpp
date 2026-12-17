@@ -175,6 +175,7 @@ Vector3 scale(Vector3 a, Vector3 b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; 
 
 Rigidbody* attached_rigidbody(Transform* t) {
     for (; t && t->game_object; t = t->parent) {
+        if (!t->game_object->has_activity_observer(GameObject::kObserverRigidbody)) continue;
         for (auto* c : t->game_object->components)
             if (auto* rb = fast_object_cast<Rigidbody>(c); rb && !rb->destroying) return rb;
     }
@@ -192,6 +193,24 @@ void Rigidbody::set_sleeping(bool sleep) {
 }
 
 bool Rigidbodies::empty() const { return bodies.view().empty(); }
+
+bool Rigidbodies::generation_changed() const {
+    return bodies.generation() != class_generation(ClassID::Rigidbody);
+}
+
+const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
+    const uint64_t cgen = class_generation(ClassID::Rigidbody);
+    const uint64_t aep = activity_epoch();
+    if (cgen == active_class_gen_ && aep == active_epoch_) return active_cache_;
+    active_cache_.clear();
+    for (auto* rb : bodies.view()) {
+        if (rb && !rb->persistent_asset && player::active_in_hierarchy_for_scripts(rb->game_object))
+            active_cache_.push_back(rb);
+    }
+    active_class_gen_ = cgen;
+    active_epoch_ = aep;
+    return active_cache_;
+}
 
 BodyId Rigidbodies::synced_dynamic(const Rigidbody& rb) const {
     auto it = actors_.find(rb.creation);
@@ -240,6 +259,7 @@ void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part) {
     auto& entry = actors_[rb->creation];
     entry.pending.push_back(part);
     entry.pending_relative.push_back(rel);
+    if (t != root || std::holds_alternative<Convex>(part.shape)) entry.pending_shear_sensitive = true;
 }
 
 Pose Rigidbodies::Entry::simulation_pose(Pose current) const {
@@ -286,100 +306,187 @@ void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
     it->second.detect_collisions = rb.detect_collisions;
 }
 
-void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
-    for (auto* rb : bodies.view()) {
-        auto* go = rb->game_object;
-        if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
+bool is_uniform_scale(Vector3 s) {
+    const float tol = 1e-5f * std::max({1.f, std::abs(s.x), std::abs(s.y), std::abs(s.z)});
+    return std::abs(s.x - s.y) <= tol && std::abs(s.y - s.z) <= tol;
+}
+
+// Identical bottom-up floating-point operations as Transform::position() + Transform::rotation(), in one walk.
+Pose world_pose(const Transform* t) {
+    Vector3 pos = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+    Quaternion rot = t->local_rotation;
+    for (const Transform* p = t->parent; p; p = p->parent) {
+        const Vector3& s = p->local_scale;
+        pos = rotate(p->local_rotation, {pos.x * s.x, pos.y * s.y, pos.z * s.z});
+        const Vector3 lp = (p->class_id == ClassID::Transform) ? p->local_position : p->effective_local_position();
+        pos.x += lp.x;
+        pos.y += lp.y;
+        pos.z += lp.z;
+        const Quaternion& pq = p->local_rotation;
+        rot = {pq.w * rot.x + pq.x * rot.w + pq.y * rot.z - pq.z * rot.y,
+               pq.w * rot.y - pq.x * rot.z + pq.y * rot.w + pq.z * rot.x,
+               pq.w * rot.z + pq.x * rot.y - pq.y * rot.x + pq.z * rot.w,
+               pq.w * rot.w - pq.x * rot.x - pq.y * rot.y - pq.z * rot.z};
+    }
+    return {pos, rot};
+}
+
+Vector3 ancestor_scale_product(const Transform* t) {
+    Vector3 prod{1, 1, 1};
+    for (const Transform* p = t->parent; p; p = p->parent) {
+        prod.x *= p->local_scale.x;
+        prod.y *= p->local_scale.y;
+        prod.z *= p->local_scale.z;
+    }
+    return prod;
+}
+
+bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb) {
+    auto it = actors_.find(rb->creation);
+    if (it == actors_.end() || !it->second.id) return false;
+    auto* t = rb->transform();
+    if (!t) return false;
+    auto& entry = it->second;
+    // Fast scale & shear check (called while physics3d_dirty flags are still set):
+    // Moving/rotating only uniformly-scaled ancestors above any non-uniform ancestor is a pure
+    // rigid transform, so neither lossy_scale nor shear can change unless a local_scale changed.
+    Vector3 prod{1, 1, 1};
+    bool seen_dirty_below = t->physics3d_dirty();
+    bool shear_risk = false;
+    for (const Transform* p = t->parent; p; p = p->parent) {
+        const Vector3 s = p->local_scale;
+        prod.x *= s.x;
+        prod.y *= s.y;
+        prod.z *= s.z;
+        if (seen_dirty_below && !is_uniform_scale(s)) {
+            shear_risk = true;
+            break;
+        }
+        seen_dirty_below |= p->physics3d_dirty();
+    }
+    if (shear_risk) {
+        if (!near(t->lossy_scale(), entry.lossy_scale) || entry.shear_sensitive) return false;
+    } else if (!near(t->local_scale, entry.own_local_scale) || !near(prod, entry.anc_scale_prod)) {
+        return false;
+    }
+    const Pose visible = world_pose(t);
+    const bool edited = entry.pose_dirty || !same(visible, entry.transform);
+    entry.pose_dirty = false;
+    const auto current = entry.simulation_pose(visible);
+    if (edited) {
+        scene.set_pose(entry.id, current);
+        if (!rb->dynamics.kinematic) rb->sleeping = scene.sleeping(entry.id);
+    }
+    entry.transform = visible;
+    entry.fixed = current;
+    if (edited || rb->interpolation != 1) entry.previous.reset();
+    return true;
+}
+
+bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen) {
+    auto* go = rb->game_object;
+    if (rb->destroying || rb->persistent_asset || !player::active_in_hierarchy_for_scripts(go) || go->destroying) {
+        rb->forces = {};
+        return false;
+    }
+    auto* t = rb->transform();
+    if (!t) return false;
+    t->watch_physics3d();
+    auto& entry = actors_[rb->creation];
+    if (mark_seen) entry.seen = true;
+    const BodyId prev_id = entry.id;
+    const Vector3 prev_scale = entry.lossy_scale;
+    const auto& d = rb->dynamics;
+    const Pose visible{t->position(), t->rotation()};
+    const bool edited = entry.pose_dirty || !same(visible, entry.transform);
+    entry.pose_dirty = false;
+    const auto current = entry.simulation_pose(visible);
+    bool geometry_changed = entry.shapes.size() != entry.pending.size();
+    bool filter_changed = false;
+    for (size_t i = 0; !geometry_changed && i < entry.shapes.size(); ++i) {
+        const auto& a = entry.shapes[i];
+        const auto& b = entry.pending[i];
+        geometry_changed = !same_geometry(a, entry.relative_poses[i], b, entry.pending_relative[i]);
+        filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
+    }
+    if (filter_changed && !geometry_changed && entry.id &&
+        scene.set_layers(entry.id, entry.pending, entry.detect_collisions)) {
+        for (size_t i = 0; i < entry.shapes.size(); ++i) {
+            entry.shapes[i].layer = entry.pending[i].layer;
+            entry.shapes[i].collision_mask = entry.pending[i].collision_mask;
+        }
+        filter_changed = false;
+    }
+    const bool shapes_changed = geometry_changed || filter_changed;
+    const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
+    const bool rebuild = body_changed || shapes_changed;
+    if (rebuild) {
+        // Recreating just one actor reorders its constraints relative to the
+        // rest of a joint chain, changing the result of a finite solver pass.
+        // Unjointed bodies keep the rebuild path to preserve contact ordering.
+        auto switched = entry.dynamics;
+        switched.kinematic = d.kinematic;
+        switched.collision_mode = d.collision_mode;
+        if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
+            scene.has_joint(entry.id) && scene.set_motion(entry.id, d)) {
+            if (edited) scene.set_pose(entry.id, current);
+            entry.velocity = scene.velocity(entry.id).value_or(Velocity{});
+        } else {
+            if (entry.id) scene.remove(entry.id);
+            entry.shapes.swap(entry.pending);
+            entry.relative_poses.swap(entry.pending_relative);
+            entry.id = scene.add_moving(current, d, entry.shapes);
+            // Inertia comes from every solid shape even when contact detection is disabled.
+            entry.detect_collisions = true;
+            entry.velocity = {};
+        }
+        entry.dynamics = d;
+    } else if (edited) {
+        scene.set_pose(entry.id, current);
+    }
+    if (entry.detect_collisions != rb->detect_collisions) sync_detection(scene, *rb);
+    entry.shear_sensitive = entry.pending_shear_sensitive;
+    entry.pending_shear_sensitive = false;
+    entry.pending.clear();
+    entry.pending_relative.clear();
+    entry.transform = visible;
+    entry.fixed = current;
+    entry.lossy_scale = t->lossy_scale();
+    entry.own_local_scale = t->local_scale;
+    entry.anc_scale_prod = ancestor_scale_product(t);
+    // A filter-only edit publishes new query and simulation masks without
+    // changing either endpoint of the displayed interpolation interval.
+    if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
+    if (simulate && rb->interpolation == 1) entry.previous = current;
+    if (!entry.id) return entry.id != prev_id || !near(entry.lossy_scale, prev_scale);
+    if (!d.kinematic) {
+        if (!same(entry.velocity.linear, rb->velocity.linear)) scene.set_velocity(entry.id, rb->velocity.linear);
+        if (!same(entry.velocity.angular, rb->velocity.angular))
+            scene.set_angular_velocity(entry.id, rb->velocity.angular);
+        entry.velocity = rb->velocity;
+    }
+    if (rb->move_position || rb->move_rotation) {
+        Pose target{rb->move_position.value_or(current.position), rb->move_rotation.value_or(current.rotation)};
+        // Keep a pending target cancelable until the simulation consumes it.
+        if (!d.kinematic) scene.set_pose(entry.id, target);
+        else if (simulate) scene.move_kinematic(entry.id, target);
+    }
+    if (!d.kinematic) {
+        // A removed shape can leave a resting body unsupported.
+        if (rb->sleep_changed || (rebuild && !shapes_changed && rb->sleeping))
+            scene.set_sleeping(entry.id, rb->sleeping);
+        rb->sleep_changed = false;
+        if (!simulate) rb->sleeping = scene.sleeping(entry.id);
+        if (simulate && rb->forces.pending) {
+            scene.apply(entry.id, rb->forces);
             rb->forces = {};
-            continue;
-        }
-        auto* t = rb->transform();
-        if (!t) continue;
-        t->watch_physics3d();
-        auto& entry = actors_[rb->creation];
-        entry.seen = true;
-        const auto& d = rb->dynamics;
-        const Pose visible{t->position(), t->rotation()};
-        const bool edited = entry.pose_dirty || !same(visible, entry.transform);
-        entry.pose_dirty = false;
-        const auto current = entry.simulation_pose(visible);
-        bool geometry_changed = entry.shapes.size() != entry.pending.size();
-        bool filter_changed = false;
-        for (size_t i = 0; !geometry_changed && i < entry.shapes.size(); ++i) {
-            const auto& a = entry.shapes[i];
-            const auto& b = entry.pending[i];
-            geometry_changed = !same_geometry(a, entry.relative_poses[i], b, entry.pending_relative[i]);
-            filter_changed |= a.layer != b.layer || a.collision_mask != b.collision_mask;
-        }
-        if (filter_changed && !geometry_changed && entry.id &&
-            scene.set_layers(entry.id, entry.pending, entry.detect_collisions)) {
-            for (size_t i = 0; i < entry.shapes.size(); ++i) {
-                entry.shapes[i].layer = entry.pending[i].layer;
-                entry.shapes[i].collision_mask = entry.pending[i].collision_mask;
-            }
-            filter_changed = false;
-        }
-        const bool shapes_changed = geometry_changed || filter_changed;
-        const bool body_changed = !entry.id || properties(d) != properties(entry.dynamics);
-        const bool rebuild = body_changed || shapes_changed;
-        if (rebuild) {
-            // Recreating just one actor reorders its constraints relative to the
-            // rest of a joint chain, changing the result of a finite solver pass.
-            // Unjointed bodies keep the rebuild path to preserve contact ordering.
-            auto switched = entry.dynamics;
-            switched.kinematic = d.kinematic;
-            switched.collision_mode = d.collision_mode;
-            if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
-                scene.has_joint(entry.id) && scene.set_motion(entry.id, d)) {
-                if (edited) scene.set_pose(entry.id, current);
-                entry.velocity = scene.velocity(entry.id).value_or(Velocity{});
-            } else {
-                if (entry.id) scene.remove(entry.id);
-                entry.shapes.swap(entry.pending);
-                entry.relative_poses.swap(entry.pending_relative);
-                entry.id = scene.add_moving(current, d, entry.shapes);
-                // Inertia comes from every solid shape even when contact detection is disabled.
-                entry.detect_collisions = true;
-                entry.velocity = {};
-            }
-            entry.dynamics = d;
-        } else if (edited) {
-            scene.set_pose(entry.id, current);
-        }
-        if (entry.detect_collisions != rb->detect_collisions) sync_detection(scene, *rb);
-        entry.pending.clear();
-        entry.pending_relative.clear();
-        entry.transform = visible;
-        entry.fixed = current;
-        // A filter-only edit publishes new query and simulation masks without
-        // changing either endpoint of the displayed interpolation interval.
-        if (edited || body_changed || geometry_changed || rb->interpolation != 1) entry.previous.reset();
-        if (simulate && rb->interpolation == 1) entry.previous = current;
-        if (!entry.id) continue;
-        if (!d.kinematic) {
-            if (!same(entry.velocity.linear, rb->velocity.linear)) scene.set_velocity(entry.id, rb->velocity.linear);
-            if (!same(entry.velocity.angular, rb->velocity.angular))
-                scene.set_angular_velocity(entry.id, rb->velocity.angular);
-            entry.velocity = rb->velocity;
-        }
-        if (rb->move_position || rb->move_rotation) {
-            Pose target{rb->move_position.value_or(current.position), rb->move_rotation.value_or(current.rotation)};
-            // Keep a pending target cancelable until the simulation consumes it.
-            if (!d.kinematic) scene.set_pose(entry.id, target);
-            else if (simulate) scene.move_kinematic(entry.id, target);
-        }
-        if (!d.kinematic) {
-            // A removed shape can leave a resting body unsupported.
-            if (rb->sleep_changed || (rebuild && !shapes_changed && rb->sleeping))
-                scene.set_sleeping(entry.id, rb->sleeping);
-            rb->sleep_changed = false;
-            if (!simulate) rb->sleeping = scene.sleeping(entry.id);
-            if (simulate && rb->forces.pending) {
-                scene.apply(entry.id, rb->forces);
-                rb->forces = {};
-            }
         }
     }
+    return entry.id != prev_id || !near(entry.lossy_scale, prev_scale);
+}
+
+void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
+    for (auto* rb : active_bodies()) sync_one(scene, rb, simulate, true);
     removals.collect(actors_);
 }
 
@@ -397,7 +504,7 @@ void Rigidbodies::write_back(const Scene& scene) {
     // child's result back to local space, regardless of serialized component order.
     std::vector<std::pair<unsigned, Rigidbody*>> order;
     order.reserve(actors_.size());
-    for (auto* rb : bodies.view()) {
+    for (auto* rb : active_bodies()) {
         if (!actors_.count(rb->creation)) continue;
         order.emplace_back(hierarchy_depth(rb->transform()), rb);
     }
