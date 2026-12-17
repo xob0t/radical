@@ -181,6 +181,8 @@ struct PairPrograms {
     const uint8_t* ps_cg = nullptr;
 };
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, bool spot_cookie = false);
+// Built-in sprite-grid vertex variant (RADICAL_SPRITE_GRID): computes non-dependent grid UV and base lighting in VS.
+gfx::Program* sprite_grid_vertex_program(const ProgramVariant& vs, const ProgramVariant& ps);
 
 // What select_variant chose for a set of material keywords, while the global keywords stay as they were (indices into
 // the variants, so a copied StageProgram's cache stays right).

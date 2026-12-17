@@ -494,6 +494,11 @@ uniform float4 unity_4LightPosZ0;
 uniform float4 unity_4LightAtten0;
 uniform float4 unity_LightColor[4];
 #endif
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(RADICAL_SPRITE_GRID)
+uniform float4 _GridST;
+uniform float4 _WorldSpaceLightPos0;
+uniform float4 _LightColor0;
+#endif
 #endif
 
 void main(float3 position : POSITION,
@@ -508,7 +513,9 @@ void main(float3 position : POSITION,
 #ifdef RADICAL_DIFFUSE_SPRITE
           out float4 o_color : COLOR0,
 #endif
-#if !defined(RADICAL_DIFFUSE_ADD) || !defined(RADICAL_DIFFUSE_SPRITE) || (!defined(POINT) && !defined(SPOT))
+#if defined(RADICAL_DIFFUSE_SPRITE) && !defined(RADICAL_DIFFUSE_ADD) && defined(RADICAL_SPRITE_GRID)
+          out float2 o_grid_uv : TEXCOORD1
+#elif !defined(RADICAL_DIFFUSE_ADD) || !defined(RADICAL_DIFFUSE_SPRITE) || (!defined(POINT) && !defined(SPOT))
           out float3 o_world_normal : TEXCOORD1
 #else
           out float4 o_aux : TEXCOORD1
@@ -604,7 +611,11 @@ void main(float3 position : POSITION,
 #endif
 #endif
 #else
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(RADICAL_SPRITE_GRID)
+    o_grid_uv = c.xy * _GridST.xy + _GridST.zw;
+#else
     o_world_normal = wn;
+#endif
     float3 indirect = float3(0.0, 0.0, 0.0);
 #if defined(HAS_unity_SHAr) || defined(HAS_unity_SHBr) || defined(HAS_unity_SHC)
     float3 sh_sum = float3(0.0, 0.0, 0.0);
@@ -636,7 +647,11 @@ void main(float3 position : POSITION,
     indirect += unity_LightColor[0].rgb * diff.x + unity_LightColor[1].rgb * diff.y +
                 unity_LightColor[2].rgb * diff.z + unity_LightColor[3].rgb * diff.w;
 #endif
+#if defined(RADICAL_DIFFUSE_SPRITE) && defined(RADICAL_SPRITE_GRID)
+    o_indirect = _LightColor0.rgb * max(0.0, dot(wn, _WorldSpaceLightPos0.xyz)) + indirect;
+#else
     o_indirect = indirect;
+#endif
 #endif
 }
 )";

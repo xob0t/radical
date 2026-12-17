@@ -264,6 +264,14 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
                             jobs.try_emplace(grid_base.key, grid_base);
                             const auto& replay = gfx::gxm::sprite_alpha_job();
                             jobs.try_emplace(replay.key, replay);
+                            if (v.key.stage == gfx::Stage::Vertex && extra.empty()) {
+                                const std::vector<std::string> gdefs =
+                                    render::cg_defines(*cg, v.key, v.layout, {"RADICAL_SPRITE_GRID"});
+                                std::string glabel = sd->name + " pass " + std::to_string(pi) + " vs [";
+                                for (const std::string& kw : v.key.keywords) glabel += kw + " ";
+                                glabel += "RADICAL_SPRITE_GRID]";
+                                add_job(gfx::Stage::Vertex, glabel, cg->vertex, gdefs);
+                            }
                         }
                         const bool vert = v.key.stage == gfx::Stage::Vertex;
                         const std::vector<std::string> defs = render::cg_defines(*cg, v.key, v.layout, extra);
