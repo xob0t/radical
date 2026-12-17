@@ -2961,7 +2961,10 @@ struct Material::LitPasses {
     bool onepass_checked = false;
     OnePassLightMode onepass_mode = OnePassLightMode::Off;
     bool allows_lit_sprite_batch = false;
-    std::optional<bool> sprite_spot_pair[2];  // base without/with vertex lights paired with SPOT
+    std::optional<bool> sprite_spot_pair[2];     // base without/with vertex lights paired with SPOT
+    std::optional<bool> sprite_grid_pair[2][2];  // [base_vl][point]: compatible_sprite_spot_pair(..., wide_grid=true)
+    bool sprite_grid_vs_checked[2] = {};
+    gfx::Program* sprite_grid_vs[2] = {};
 };
 
 void Material::LitPassesDeleter::operator()(Material::LitPasses* p) const { delete p; }
@@ -2994,6 +2997,12 @@ Material::LitPasses& lit_passes(const Material* mat, const ShaderData& sd, const
         }
         l.onepass_checked = false;
         for (auto& pair : l.sprite_spot_pair) pair.reset();
+        for (auto& row : l.sprite_grid_pair)
+            for (auto& pair : row) pair.reset();
+        for (int i = 0; i < 2; ++i) {
+            l.sprite_grid_vs_checked[i] = false;
+            l.sprite_grid_vs[i] = nullptr;
+        }
         l.onepass_mode = OnePassLightMode::Off;
         l.allows_lit_sprite_batch = false;
     }
@@ -3183,8 +3192,53 @@ struct SpriteSpotDraw {
     }
 };
 
+// Ensures `plan_sprite` exists and its `base_state` matches the material's current properties without
+// patching per-camera/per-draw/per-light CBs (for passes inspected only for state compatibility, e.g. draw_light_grid).
+const gfx::PipelineState& ensure_pass_draw_plan_state(Material* material, const ShaderData& sd, const ShaderPass& pass,
+                                                      Material::PassCache& pc, DrawPlanKind kind) {
+    auto& plan_ptr = (kind == DrawPlanKind::PlainSprite)        ? pc.plan_sprite
+                     : (kind == DrawPlanKind::PlainParticle)    ? pc.plan_particle
+                     : (kind == DrawPlanKind::PlainParticleTex) ? pc.plan_particle_tex
+                                                                : pc.plan_direct;
+    const uint64_t mat_lver = material->props.layout_version();
+    const uint64_t gp_ver = global_properties().version();
+    bool need_build = !plan_ptr || plan_ptr->mat_layout_ver != mat_lver;
+    if (!need_build && plan_ptr->global_props_ver != gp_ver) {
+        if (plan_global_deps_match(*plan_ptr)) {
+            plan_ptr->global_props_ver = gp_ver;
+        } else {
+            need_build = true;
+        }
+    }
+    if (need_build) {
+        if (!plan_ptr) plan_ptr.reset(new Material::PassDrawPlan());
+        build_pass_draw_plan(*plan_ptr, material, sd, pass, *pc.vs, *pc.ps, pc.programs, kind, pc.lit);
+        return plan_ptr->base_state;
+    }
+    Material::PassDrawPlan& plan = *plan_ptr;
+    const uint64_t mat_pver = material->props.version();
+    if (plan.mat_props_ver != mat_pver && !plan.mat_state_deps.empty()) {
+        const auto& mall = material->props.all();
+        bool state_changed = false;
+        for (auto& sd_dep : plan.mat_state_deps) {
+            const float cur = mall[sd_dep.prop_idx].second.as_float();
+            if (std::memcmp(&cur, &sd_dep.value, sizeof(float)) != 0) {
+                sd_dep.value = cur;
+                state_changed = true;
+            }
+        }
+        if (state_changed) {
+            const bool plain_sprite = (kind == DrawPlanKind::PlainSprite);
+            const Props state_props{plain_sprite ? &plain_sprite_ids().state_sheet : nullptr, &material->props, &sd,
+                                    nullptr};
+            plan.base_state = resolve_state(pass.state, state_props, false);
+        }
+    }
+    return plan.base_state;
+}
+
 // Reuse lattice-aligned CPU light grids across sprites sharing camera, viewport, sprite Z and
-// exact additive light blocks. Stores plain CPU bytes only (never device textures).
+// canonical additive light blocks. Stores plain CPU bytes only (never device textures).
 struct LightGridCacheEntry {
     bool valid = false;
     uint64_t stamp = 0;
@@ -3201,14 +3255,16 @@ struct LightGridCacheEntry {
     } lights[32]{};
     SpriteLightGrid grid;
 
-    bool key_matches(const Matrix4& cvp, const gfx::Viewport& v, float pz, int st, const ObjectLights& ol) const {
+    bool key_matches(const Matrix4& cvp, const gfx::Viewport& v, float pz, int st, const ObjectLights& ol,
+                     const uint8_t* order) const {
         if (!valid || step != st || add_count != ol.add_count || std::memcmp(&z, &pz, sizeof(float)) != 0 ||
             vp.x != v.x || vp.y != v.y || vp.width != v.width || vp.height != v.height ||
             std::memcmp(cam_vp.m, cvp.m, sizeof(cam_vp.m)) != 0)
             return false;
         for (unsigned i = 0; i < add_count; ++i) {
-            if (kinds[i] != ol.add_kind[i]) return false;
-            const auto& l = *ol.add[i];
+            const unsigned oi = order[i];
+            if (kinds[i] != ol.add_kind[oi]) return false;
+            const auto& l = *ol.add[oi];
             if (std::memcmp(lights[i].pos, l.light_pos, sizeof(l.light_pos)) != 0 ||
                 std::memcmp(lights[i].color, l.light_color, sizeof(l.light_color)) != 0 ||
                 std::memcmp(lights[i].m, l.world_to_light, sizeof(l.world_to_light)) != 0)
@@ -3233,12 +3289,37 @@ const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane,
     constexpr size_t kSlots = 8;
     static LightGridCacheEntry cache[kSlots];
     static uint64_t clock = 0;
+    // Remembers Z planes that saw multiple disjoint sprites on a recent frame so a moving camera or
+    // blinking light computes the shared full-viewport grid once instead of thrashing on the first two sprites.
+    struct MultiZEntry {
+        bool valid = false;
+        float z = 0.0f;
+        int step = 0;
+        int last_frame = -1;
+    };
+    static MultiZEntry multi_z[4];
+    static uint8_t multi_z_next = 0;
+
+    // Canonicalize light order by LightBlock pointer (stable within a frame; additive lighting is commutative).
+    uint8_t order[32];
+    for (unsigned i = 0; i < ol.add_count; ++i) order[i] = uint8_t(i);
+    for (unsigned i = 1; i < ol.add_count; ++i) {
+        const uint8_t v = order[i];
+        const auto* kv = ol.add[v];
+        unsigned j = i;
+        while (j > 0 && ol.add[order[j - 1]] > kv) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = v;
+    }
+
     const float pz = plane.lo.z;
     size_t same_key_slot = kSlots;
     size_t victim = 0;
     uint64_t oldest = UINT64_MAX;
     for (size_t i = 0; i < kSlots; ++i) {
-        if (cache[i].key_matches(cam_vp, vp, pz, step, ol)) {
+        if (cache[i].key_matches(cam_vp, vp, pz, step, ol, order)) {
             if (cache[i].covers(plane.visible)) {
                 cache[i].stamp = ++clock;
                 return &cache[i].grid;
@@ -3253,9 +3334,33 @@ const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane,
             victim = i;
         }
     }
+    const int cur_frame = player::state.frame_count;
+    bool known_multi = false;
+    for (auto& mz : multi_z) {
+        if (mz.valid && mz.step == step && std::memcmp(&mz.z, &pz, sizeof(float)) == 0 &&
+            cur_frame >= mz.last_frame && cur_frame - mz.last_frame <= 2) {
+            known_multi = true;
+            mz.last_frame = cur_frame;
+            break;
+        }
+    }
+    const bool expand_full = (same_key_slot < kSlots) || known_multi;
+    if (same_key_slot < kSlots && !known_multi) {
+        MultiZEntry& mz = multi_z[multi_z_next++ & 3u];
+        mz = {true, pz, step, cur_frame};
+    }
+
+    SpriteSpotPlane compute_plane = plane;
+    if (expand_full && vp.x >= 0 && vp.y >= 0 && vp.width > 0 && vp.height > 0 &&
+        vp.width <= 960 - vp.x && vp.height <= 544 - vp.y) {
+        compute_plane.visible = vp;
+    }
+
     const size_t slot = same_key_slot < kSlots ? same_key_slot : victim;
     auto& e = cache[slot];
-    if (!e.grid.compute(plane, cam_vp, vp, ol, step)) return nullptr;
+    if (!e.grid.compute(compute_plane, cam_vp, vp, ol, step)) {
+        if (!expand_full || !e.grid.compute(plane, cam_vp, vp, ol, step)) return nullptr;
+    }
     e.valid = true;
     e.stamp = ++clock;
     e.cam_vp = cam_vp;
@@ -3264,8 +3369,9 @@ const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane,
     e.step = step;
     e.add_count = ol.add_count;
     for (unsigned i = 0; i < ol.add_count; ++i) {
-        e.kinds[i] = ol.add_kind[i];
-        const auto& l = *ol.add[i];
+        const unsigned oi = order[i];
+        e.kinds[i] = ol.add_kind[oi];
+        const auto& l = *ol.add[oi];
         std::memcpy(e.lights[i].pos, l.light_pos, sizeof(l.light_pos));
         std::memcpy(e.lights[i].color, l.light_color, sizeof(l.light_color));
         std::memcpy(e.lights[i].m, l.world_to_light, sizeof(l.world_to_light));
@@ -3396,7 +3502,9 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     // For just two lights, building a grid on smaller sprites can cost more than the saved draw.
     if (ol.add_count == 2 && !plane.covers_three_quarters(vp)) return false;
     gfx::PipelineState add_state{};
+    const int vl_idx = ol.vertex_lights ? 1 : 0;
     bool seen[2]{};
+    bool has_add_state = false;
     for (unsigned i = 0; i < ol.add_count; ++i) {
         const auto kind = ol.add_kind[i];
         if (kind != AddKind::Point && kind != AddKind::Spot) return false;
@@ -3404,18 +3512,22 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
         if (seen[point]) continue;
         seen[point] = true;
         auto* a = lit_entry(lp, material, sd, sub, 2 + int(kind));
-        if (!a || !compatible_sprite_spot_pair(base, *a, point, true)) return false;
-        const CamEnv* current;
-        auto& plan = ensure_and_update_pass_draw_plan(material, sd, sub->passes[size_t(lp.add_index)], *a,
-                                                     DrawPlanKind::PlainSprite, sprite.world, false, current);
-        const auto& st = plan.base_state;
+        if (!a) return false;
+        std::optional<bool>& compat = lp.sprite_grid_pair[vl_idx][point ? 1 : 0];
+        if (!compat) compat = compatible_sprite_spot_pair(base, *a, point, true);
+        if (!*compat) return false;
+        const auto& st = ensure_pass_draw_plan_state(material, sd, sub->passes[size_t(lp.add_index)], *a,
+                                                     DrawPlanKind::PlainSprite);
         const auto& blend = st.blend;
         if (st.zwrite || st.stencil.enabled || st.scissor || blend.src != 1 || blend.dst != 1 || blend.op ||
             blend.src_alpha != 1 || blend.dst_alpha != 1 || blend.op_alpha || blend.write_mask != 15) return false;
-        if (i && (st.ztest != add_state.ztest || st.cull != add_state.cull || st.front_ccw != add_state.front_ccw ||
-                  st.depth_clip != add_state.depth_clip || st.offset_factor != add_state.offset_factor ||
-                  st.offset_units != add_state.offset_units)) return false;
+        if (has_add_state &&
+            (st.ztest != add_state.ztest || st.cull != add_state.cull || st.front_ccw != add_state.front_ccw ||
+             st.depth_clip != add_state.depth_clip || st.offset_factor != add_state.offset_factor ||
+             st.offset_units != add_state.offset_units))
+            return false;
         add_state = st;
+        has_add_state = true;
     }
     if (fused) {
         g_lit_block = ol.base;
@@ -3454,15 +3566,21 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
         if (k.slot == 7 || k.name == "_GridST") return false;
     for (const auto& s : base.plan_sprite->inline_samplers)
         if (s.stage == gfx::Stage::Fragment && s.slot == 15) return false;
-    gfx::Program* grid_vs = sprite_grid_vertex_program(*base.vs, *base.ps);
+    if (!lp.sprite_grid_vs_checked[vl_idx]) {
+        lp.sprite_grid_vs_checked[vl_idx] = true;
+        lp.sprite_grid_vs[vl_idx] = sprite_grid_vertex_program(*base.vs, *base.ps);
+    }
+    gfx::Program* grid_vs = lp.sprite_grid_vs[vl_idx];
     if (!grid_vs) return false;
     auto* ps = fused
                    ? dev->sprite_grid_base_program(grid_vs, base.programs.ps, base.ps->layout, draw_state.blend)
                    : dev->sprite_grid_program(grid_vs, base.programs.ps, base.ps->layout, draw_state.blend);
     if (!ps) return false;
-    const SpriteLightGrid* grid = compute_or_reuse_light_grid(plane, cam.vp, vp, ol, step);
+    ObjectLights shared_ol;
+    const ObjectLights& grid_ol = layer_shared_grid_lights(ol, shared_ol) ? shared_ol : ol;
+    const SpriteLightGrid* grid = compute_or_reuse_light_grid(plane, cam.vp, vp, grid_ol, step);
     if (!grid) return false;
-    auto tex = dev->sprite_grid_texture(grid->w, grid->h, grid->bytes.data());
+    auto tex = dev->sprite_grid_texture_versioned(grid->w, grid->h, grid->bytes.data(), grid->content_version);
     if (!tex || !dev->target_opaque(vp)) return false;
     float clip_st[4];
     grid->clip_st(vp, clip_st);

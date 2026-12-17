@@ -111,6 +111,16 @@ public:
         bool attempted = false;
     };
     mutable GpuGeometry gpu_geo_;
+    // Local XY AABB and Z==0 planarity of positions, populated by recompute_bounds() and keyed by
+    // (bounds_ver, vertex_count) so sprite_spot_plane() projects 4 corners on axis-aligned tight meshes.
+    struct PlanarBounds {
+        uint32_t bounds_ver = 0;
+        uint32_t vertex_count = 0;
+        bool valid = false;
+        bool planar_z0 = false;
+        float min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+    };
+    PlanarBounds planar_bounds_;
     bool ensure_gpu_geometry(gfx::Buffer*& vb_out, uint32_t& vb_off, gfx::Buffer*& ib_out, uint32_t& ib_off) const;
     void release_gpu_geometry() const;
 };

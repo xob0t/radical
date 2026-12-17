@@ -523,6 +523,7 @@ bool Sprite::simplify_tight_mesh(uint32_t max_verts) {
 }
 
 void Sprite::recompute_bounds() {
+    planar_bounds_ = {};
     if (positions.empty()) {
         float ppu = pixels_per_unit > 0.0f ? pixels_per_unit : 100.0f;
         float w = rect.width / ppu, h = rect.height / ppu;
@@ -533,13 +534,23 @@ void Sprite::recompute_bounds() {
         return;
     }
     Vector3 lo{FLT_MAX, FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    bool planar_z0 = true;
     for (const Vector3& p : positions) {
+        if (p.z != 0.0f) planar_z0 = false;
         lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
         hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
     }
     bounds_center = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
     bounds_extents = {(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, std::max((hi.z - lo.z) * 0.5f, 0.1f)};
     if (++bounds_ver == 0) bounds_ver = 1;
+    planar_bounds_.bounds_ver = bounds_ver;
+    planar_bounds_.vertex_count = uint32_t(positions.size());
+    planar_bounds_.valid = true;
+    planar_bounds_.planar_z0 = planar_z0;
+    planar_bounds_.min_x = lo.x;
+    planar_bounds_.max_x = hi.x;
+    planar_bounds_.min_y = lo.y;
+    planar_bounds_.max_y = hi.y;
     g_sprite_bounds_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -3878,19 +3889,21 @@ void SceneDraw::draw_sprite_item(size_t& i) {
     if (!plan_mask_test(sr0, plan0)) return;
     Material* mat0 = sr0->active_material_0();
     if (!mat0) mat0 = default_sprite_material();
-    if (mat0 && i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
+    if (mat0 && sr0->sprite && i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
         auto* sr1 = static_cast<SpriteRenderer*>(list[i + 1].obj);
+        // Fast reject on texture mismatch before running mask-plan checks or full material equivalence
+        // (most consecutive sprites in unbatched crowds use different character/effect atlases).
+        const bool tex_compat = sr1->sprite &&
+                                (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
+                                 !sr1->sprite->texture);
         MaskPlan plan1;
-        const bool sr1_vis = plan_mask_test(sr1, plan1);
+        const bool sr1_vis = tex_compat && plan_mask_test(sr1, plan1);
         Material* mat1 = sr1_vis ? sr1->active_material_0() : nullptr;
         if (sr1_vis && !mat1) mat1 = default_sprite_material();
         const bool mat01_same_ptr = (mat1 == mat0);
         const bool mat01_equiv = sr1_vis && (mat01_same_ptr || materials_draw_equivalent(mat1, mat0));
         uint8_t xform_order[3] = {1, 0, 2};
         if (mat01_equiv && mask_plans_batch_compatible(plan0, plan1) &&
-            sr0->sprite && sr1->sprite &&
-            (sr0->sprite->texture == sr1->sprite->texture || !sr0->sprite->texture ||
-             !sr1->sprite->texture) &&
             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
                                                    xform_order)) {
             const bool allow_static_pair = allow_static_batch && mat01_same_ptr;

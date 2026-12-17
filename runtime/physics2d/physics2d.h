@@ -129,6 +129,10 @@ public:
     bool center_of_mass_set = false;
     Vector2 center_of_mass{0, 0};
     bool has_live_joint = false;  // attached to >= 1 joint in g_live_joints
+    // Last 2D linear basis (world_affine a,b,c,d) and angle synced for live joint anchors;
+    // body_anchor() is invariant to pure translation, so unchanged basis skips redundant sync_joints().
+    bool has_synced_joint_basis = false;
+    float synced_joint_basis[5] = {};
     int32_t synced_go_id = 0;     // game_object->instance_id at last body sync (detects add_component moves)
     size_t registry_index = SIZE_MAX;
 };
