@@ -231,11 +231,13 @@ public:
     bool swizzled = false;
     bool tiled = false;
     bool linear_strided = false;  // initialized via sceGxmTextureInitLinearStrided (clamp only; MagFilter sets both)
+    bool is_cube = false;         // initialized via sceGxmTextureInitCube (6 faces; clamp only)
     // Render targets.
     SceGxmColorSurface color{};
     SceGxmDepthStencilSurface depth{};
     bool is_color_target = false, is_depth_target = false;
     bool has_stencil = false;  // depth targets: the surface has 8 stencil bits (S8D24)
+    bool sampleable_depth = false;  // depth targets with an initialized tiled SceGxmTexture view
     bool is_pot = false;       // precomputed power-of-two dimensions (for linear wrap clamping)
     int levels = 1;            // mip levels allocated (swizzled textures only; gxm_mips.h), of desc.mips asked for
     uint32_t written = 0;      // the levels update_texture has written, bit per level
@@ -683,6 +685,7 @@ public:
     ~GxmDevice() override { shutdown(); }
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
+    std::unique_ptr<Texture> create_cubemap(const TextureDesc& desc, const CubeReader& read) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     DeviceImageFn device_image_fn() const override { return &device_image; }
@@ -742,11 +745,14 @@ public:
                                   const BlendState& blend) override;
 
     void set_render_target(Texture* color, Texture* depth) override;
+    Texture* backbuffer_depth() override { return display_depth_tex_.is_depth_target ? &display_depth_tex_ : nullptr; }
+    Texture* snapshot_depth(Texture* depth) override;
     void target_size(int& width, int& height) const override;
     void set_viewport(const Viewport& v) override;
     void set_scissor(const Viewport& v) override;
     void clear(bool color, const float rgba[4], bool depth, float z, bool stencil, uint8_t s) override;
     void discard_depth_stencil(Texture* depth) override;
+    void retain_depth(Texture* depth) override;
     uint64_t stencil_discard_epoch() const override { return stencil_discard_epoch_; }
     void set_constants(Stage stage, int slot, const void* data, size_t size) override;
     void set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
@@ -907,7 +913,7 @@ private:
     SceGxmColorSurface display_surface_[kDisplayBuffers];
     SceGxmSyncObject* display_sync_[kDisplayBuffers] = {};
     void* display_depth_data_ = nullptr;
-    SceGxmDepthStencilSurface display_depth_{};
+    GxmTexture display_depth_tex_;  // wraps the back buffer's S8D24 surface so passes can share or sample it
     int back_ = 0, front_ = 0;
     bool back_drawn_ = false;  // a scene drew into the back buffer since the last present
     size_t fixed_bytes_ = 0;
@@ -922,9 +928,6 @@ private:
     SurfaceKeep* scene_keep_ = nullptr;
     bool scene_stencil_ = false;  // the scene's depth surface has stencil bits
     bool scene_stores_ = false;   // the scene stores its depth and stencil at its end
-    SurfaceKeep display_keep_;    // the back buffer's S8D24 surface
-    bool display_ds_force_store_ = false;
-    bool display_ds_force_load_ = false;
     // The record of the bound targets' depth surface (null: none), that surface, whether it has stencil bits,
     // and pointers to the mirrored GXM force-store/force-load mode flags.
     SurfaceKeep* bound_keep(SceGxmDepthStencilSurface** surface = nullptr, bool* stencil = nullptr,
@@ -1345,9 +1348,18 @@ bool GxmDevice::init() {
         void* d = fixed_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size_t(4) * w * h);
         if (!d) return false;
         display_depth_data_ = d;
-        sceGxmDepthStencilSurfaceInit(&display_depth_, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
-                                      w, d, nullptr);
-        sceGxmDepthStencilSurfaceSetBackgroundDepth(&display_depth_, 0.0f);  // reversed Z: far is 0
+        display_depth_tex_.desc = {kDisplayWidth, kDisplayHeight, 1, Format::D24S8, true};
+        display_depth_tex_.is_depth_target = true;
+        display_depth_tex_.has_stencil = true;
+        sceGxmDepthStencilSurfaceInit(&display_depth_tex_.depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+                                      SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, w, d, nullptr);
+        sceGxmDepthStencilSurfaceSetBackgroundDepth(&display_depth_tex_.depth, 0.0f);  // reversed Z: far is 0
+        if (sceGxmTextureInitTiled(&display_depth_tex_.tex, d, SCE_GXM_TEXTURE_FORMAT_X8U24_SD, unsigned(kDisplayWidth),
+                                   unsigned(kDisplayHeight), 0) >= 0) {
+            display_depth_tex_.tiled = true;
+            display_depth_tex_.tile_stride_px = w;
+            display_depth_tex_.sampleable_depth = true;
+        }
     }
 
     // The shader patcher.
@@ -1573,6 +1585,8 @@ void GxmDevice::shutdown() {
     fixed_blocks_.clear();
     fixed_bytes_ = 0;
     display_depth_data_ = nullptr;
+    display_depth_tex_.is_depth_target = false;
+    display_depth_tex_.sampleable_depth = false;
     if (gxm_up_) {
         sceGxmTerminate();
         gxm_up_ = false;
@@ -1893,8 +1907,10 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
     if (is_depth(desc.format)) {
         if (!desc.render_target) return nullptr;
         unsigned aw = align_up(unsigned(w), SCE_GXM_TILE_SIZEX), ah = align_up(unsigned(h), SCE_GXM_TILE_SIZEY);
-        size_t bytes = size_t(4) * aw * ah;
-        t->mem = alloc(depth_heap_, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, depth_heap_ == 0, AllocKind::Depth);
+        const size_t bpp = desc.format == Format::D16 ? 2 : 4;
+        size_t bytes = bpp * aw * ah;
+        t->mem = alloc(depth_heap_, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, depth_heap_ == 0, AllocKind::Depth,
+                       !desc.no_reclaim);
         if (!t->mem) return nullptr;
         SceGxmDepthStencilFormat f = desc.format == Format::D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16
                                    : desc.format == Format::D32F ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32
@@ -1903,6 +1919,21 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t->depth, 0.0f);
         t->is_depth_target = true;
         t->has_stencil = f == SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24;
+        const SceGxmTextureFormat dtf = desc.format == Format::D16 ? SCE_GXM_TEXTURE_FORMAT_U16_111R
+                                      : desc.format == Format::D32F ? SCE_GXM_TEXTURE_FORMAT_F32_111R
+                                      : SCE_GXM_TEXTURE_FORMAT_X8U24_SD;
+        if (sceGxmTextureInitTiled(&t->tex, t->mem.ptr, dtf, unsigned(w), unsigned(h), 0) >= 0) {
+            t->tiled = true;
+            t->tile_stride_px = aw;
+            t->sampleable_depth = true;
+        } else if (desc.sample_depth) {
+            RERROR("gxm", "sceGxmTextureInitTiled(depth %dx%d, fmt %d) failed", w, h, int(desc.format));
+            return nullptr;
+        }
+        if (desc.sample_depth) {
+            t->keep.keep = true;
+            t->keep.keep_confirmed = true;
+        }
         return t;
     }
     SceGxmTextureFormat tf;
@@ -2065,11 +2096,76 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
     return t;
 }
 
+std::unique_ptr<Texture> GxmDevice::create_cubemap(const TextureDesc& desc, const CubeReader& read) {
+    static profile::Counter* const c_scope = profile::counter("gxm: create cubemap");
+    profile::Scope scope_(c_scope);
+    const int side = desc.width;
+    if (side <= 0 || side != desc.height || side > kMaxSide || desc.mips < 1 || desc.render_target ||
+        is_depth(desc.format) || is_paletted(desc.format) || !texture_supported(desc) || !read)
+        return nullptr;
+    if (!is_pow2(side)) {
+        RERROR("gxm", "cubemap %dx%d isn't a power of two: not supported", side, side);
+        return nullptr;
+    }
+    SceGxmTextureFormat tf;
+    if (!texture_format(desc.format, tf)) return nullptr;
+    const bool blk = is_block(desc.format);
+    const size_t bb = format_bytes(desc.format);
+    const int levels = gxm::chain_levels(side, side, desc.mips);
+    const size_t face_align = gxm::cube_face_align(side, levels, blk, bb);
+    const size_t face_stride = gxm::cube_face_stride(side, levels, blk, bb);
+    const size_t total_bytes = gxm::cube_bytes(side, levels, blk, bb);
+    const size_t mem_align = std::max<size_t>(SCE_GXM_TEXTURE_ALIGNMENT, face_align);
+    while (take_injected_texture_failure())
+        if (desc.no_reclaim || !reclaim_memory(total_bytes)) return nullptr;
+
+    auto t = std::make_unique<GxmTexture>();
+    t->desc = desc;
+    t->desc.mips = levels;
+    t->is_pot = true;
+    t->is_cube = true;
+    t->swizzled = true;
+    t->levels = levels;
+    t->sampled_levels = levels;
+    t->mem = alloc_texture_memory(total_bytes, mem_align, desc.fast_memory_only, desc.no_reclaim);
+    if (!t->mem) return nullptr;
+
+    // A non-mipmapped cubemap passes mipCount = 0 (stored as 0xF in GXM) so faces pack without
+    // full-pyramid or 2048-byte padding. A mipmapped cubemap passes levels (stored as levels - 1),
+    // which lays out every face for the full mip pyramid aligned to face_align.
+    const unsigned mip_arg = levels > 1 ? unsigned(levels) : 0u;
+    const int tr = sceGxmTextureInitCube(&t->tex, t->mem.ptr, tf, unsigned(side), unsigned(side), mip_arg);
+    if (tr < 0) {
+        RERROR("gxm", "sceGxmTextureInitCube(%dx%d, fmt %d, mips %d) failed: 0x%08x", side, side, int(desc.format),
+               levels, unsigned(tr));
+        return nullptr;
+    }
+
+    const size_t populated_face_bytes = gxm::chain_bytes(side, side, levels, blk, bb);
+    std::vector<uint8_t> pixels;
+    for (int face = 0; face < 6; ++face) {
+        const size_t face_base = size_t(face) * face_stride;
+        for (int mip = 0; mip < levels; ++mip) {
+            const int mip_side = std::max(1, side >> mip);
+            if (!read(face, mip, pixels) || pixels.size() != image_size(desc.format, mip_side, mip_side))
+                return nullptr;
+            uint32_t ew = 0, eh = 0;
+            gxm::level_elements(side, side, mip, blk, ew, eh);
+            const size_t dst_off = gxm::cube_level_offset(side, levels, face, mip, blk, bb);
+            gxm::swizzle_blocks(t->mem.ptr + dst_off, pixels.data(), ew, eh, size_t(ew) * bb, bb);
+        }
+        if (populated_face_bytes < face_stride)
+            std::memset(t->mem.ptr + face_base + populated_face_bytes, 0, face_stride - populated_face_bytes);
+    }
+    t->written = levels >= 32 ? ~uint32_t(0) : ((uint32_t(1) << levels) - 1u);
+    return t;
+}
+
 void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t pitch) {
     static profile::Counter* const c_scope = profile::counter("gxm: update texture");
     profile::Scope scope_(c_scope);
     auto* t = static_cast<GxmTexture*>(tex);
-    if (!t || !data || mip < 0 || mip >= t->levels || !t->mem) return;
+    if (!t || !data || t->is_cube || mip < 0 || mip >= t->levels || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
     // Draws in flight may still read the old texels. An upload writes the whole of mip 0, so, as update_buffer
     // does, it can go to fresh memory, the old memory retired behind the last scene that read it: the texture's
@@ -2485,8 +2581,10 @@ size_t GxmDevice::texture_memory_for(const TextureDesc& d) {
         }
     } else if (is_block(d.format)) {
         bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), true, format_bytes(d.format));
-    } else if (is_depth(d.format)) return image_size(d.format, int(w), int(h));
-    else if (is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8)
+    } else if (is_depth(d.format)) {
+        const size_t bpp = d.format == Format::D16 ? 2 : 4;
+        return align_up(w, SCE_GXM_TILE_SIZEX) * align_up(h, SCE_GXM_TILE_SIZEY) * bpp;
+    } else if (is_pow2(int(w)) && is_pow2(int(h)) && w >= 8 && h >= 8)
         bytes = gxm::chain_bytes(int(w), int(h), gxm::chain_levels(int(w), int(h), d.mips), false, format_bytes(d.format));
     else bytes = align_up(w, 8) * format_bytes(d.format) * h;
     bytes = align_up(std::max<size_t>(bytes, 16), 16);
@@ -3053,7 +3151,7 @@ void GxmDevice::begin_scene(bool readback_sync) {
     } else {
         rt = render_target(kDisplayWidth, kDisplayHeight);
         cs = &display_surface_[back_];
-        ds = &display_depth_;
+        ds = &display_depth_tex_.depth;
         // A read-back's empty scene on the presented buffer leaves it as it is and must not wait
         // on the display queue, which holds that buffer until a later flip.
         sync = readback_sync ? nullptr : display_sync_[back_];
@@ -3318,12 +3416,12 @@ void GxmDevice::set_scissor(const Viewport& v) {
 
 SurfaceKeep* GxmDevice::bound_keep(SceGxmDepthStencilSurface** surface, bool* stencil, bool** hw_store, bool** hw_load) {
     // The back buffer's depth is S8D24; a colour target without a depth target has no depth surface.
-    SceGxmDepthStencilSurface* ds = depth_ ? &depth_->depth : !color_ ? &display_depth_ : nullptr;
-    if (surface) *surface = ds;
-    if (stencil) *stencil = depth_ ? depth_->has_stencil : !color_;
-    if (hw_store) *hw_store = !ds ? nullptr : depth_ ? &depth_->ds_force_store : &display_ds_force_store_;
-    if (hw_load) *hw_load = !ds ? nullptr : depth_ ? &depth_->ds_force_load : &display_ds_force_load_;
-    return !ds ? nullptr : depth_ ? &depth_->keep : &display_keep_;
+    GxmTexture* dtex = depth_ ? depth_ : (!color_ ? &display_depth_tex_ : nullptr);
+    if (surface) *surface = dtex ? &dtex->depth : nullptr;
+    if (stencil) *stencil = dtex ? dtex->has_stencil : false;
+    if (hw_store) *hw_store = dtex ? &dtex->ds_force_store : nullptr;
+    if (hw_load) *hw_load = dtex ? &dtex->ds_force_load : nullptr;
+    return dtex ? &dtex->keep : nullptr;
 }
 
 // GXM reads a surface's store mode at sceGxmBeginScene, so a scene already running at the surface's first stencil
@@ -3333,14 +3431,36 @@ SurfaceKeep* GxmDevice::bound_keep(SceGxmDepthStencilSurface** surface, bool* st
 // then, once per surface; check_lost counts and logs the draws that test them.
 void GxmDevice::discard_depth_stencil(Texture* depth) {
     auto* g = static_cast<GxmTexture*>(depth);
-    SurfaceKeep* k = (g && g->is_depth_target) ? &g->keep : (!g ? &display_keep_ : nullptr);
-    if (!k) return;
+    GxmTexture* target = (g && g->is_depth_target) ? g : (!g ? &display_depth_tex_ : nullptr);
+    if (!target) return;
     // End any open scene targeting this depth surface before clearing live tracking, so a subsequent
     // reuse + clear(depth=0) opens a fresh scene with hardware background 0 rather than skipping the
     // clear while stale depth values are still physically live on chip.
-    const bool active_on_surface = in_scene_ && (g ? (scene_depth_ == g) : (!scene_color_ && !scene_depth_));
+    const bool active_on_surface =
+        in_scene_ && (scene_depth_ == target || (target == &display_depth_tex_ && !scene_color_ && !scene_depth_));
     if (gxm::discard_needs_end_scene(active_on_surface)) end_scene();
-    gxm::reset_discarded_keep(k);
+    gxm::reset_discarded_keep(&target->keep);
+}
+
+void GxmDevice::retain_depth(Texture* depth) {
+    auto* g = static_cast<GxmTexture*>(depth);
+    GxmTexture* target = (g && g->is_depth_target) ? g : (!g ? &display_depth_tex_ : nullptr);
+    if (!target) return;
+    const bool active_on_surface =
+        in_scene_ && (scene_depth_ == target || (target == &display_depth_tex_ && !scene_color_ && !scene_depth_));
+    if (active_on_surface && !scene_stores_ && !target->keep.depth_live && !target->keep.stencil_live) end_scene();
+    target->keep.keep = true;
+    target->keep.keep_confirmed = true;
+    target->keep.stored_unloaded = false;
+}
+
+Texture* GxmDevice::snapshot_depth(Texture* depth) {
+    auto* g = static_cast<GxmTexture*>(depth);
+    if (!g || !g->is_depth_target || !g->sampleable_depth || lost_) return nullptr;
+    const bool active_on_surface =
+        in_scene_ && (scene_depth_ == g || (g == &display_depth_tex_ && !scene_color_ && !scene_depth_));
+    if (active_on_surface) end_scene();
+    return g;
 }
 
 void GxmDevice::keep_stencil() {
@@ -4107,7 +4227,7 @@ void GxmDevice::draw(const DrawCall& c) {
         if (p->samplers.empty()) continue;
         for (const GxmProgram::Sampler& sm : p->samplers) {
             GxmTexture* t = sm.slot >= 0 && sm.slot < kSlots ? textures_[s][sm.slot] : nullptr;
-            if (!t || !t->mem) t = fallback_texture_.get();
+            if (!t || (!t->mem && !t->sampleable_depth)) t = fallback_texture_.get();
             if (t->last_use != scene_number_) t->last_use = scene_number_;
             if (!t->ever_used) t->ever_used = true;
             const bool valid_ss = sm.sampler_slot >= 0 && sm.sampler_slot < kSlots;
@@ -4129,8 +4249,8 @@ void GxmDevice::draw(const DrawCall& c) {
                 if (t->levels > 1)
                     sceGxmTextureSetMipFilter(&t->tex, smp.filter == Filter::Trilinear ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
                                                                                         : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
-                // Linear-strided textures and NPOT linear textures only clamp; POT swizzled (including POT P8) support wrap.
-                const bool allow_wrap = t->swizzled || (t->is_pot && !t->linear_strided);
+                // Cube textures, linear-strided textures, and NPOT linear textures only clamp; POT swizzled 2D support wrap.
+                const bool allow_wrap = !t->is_cube && (t->swizzled || (t->is_pot && !t->linear_strided));
                 if (sceGxmTextureSetUAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
                     sceGxmTextureSetUAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
                 if (sceGxmTextureSetVAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_v) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)

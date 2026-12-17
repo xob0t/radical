@@ -279,8 +279,39 @@ int main() {
                              "Legacy Shaders/Particles/Additive (Soft)",
                              "Particles/Alpha Blended", "Particles/Additive", "Particles/Additive (Soft)"})
         expect(names.count(std::string(want) + "\t0") == 1, std::string("built in: ") + want);
-    for (const char* want_add : {"Sprites/Diffuse", "Legacy Shaders/Diffuse"})
+    for (const char* want_add : {"Sprites/Diffuse", "Legacy Shaders/Diffuse", "Legacy Shaders/Transparent/Cutout/Diffuse"})
         expect(names.count(std::string(want_add) + "\t1") == 1, std::string("built in pass 1: ") + want_add);
+    for (const char* want_prepass : {"Legacy Shaders/Diffuse", "Legacy Shaders/Transparent/Cutout/Diffuse"}) {
+        expect(names.count(std::string(want_prepass) + "\t2") == 1, std::string("built in pass 2: ") + want_prepass);
+        expect(names.count(std::string(want_prepass) + "\t3") == 1, std::string("built in pass 3: ") + want_prepass);
+    }
+    expect(names.count("Unlit/Transparent ZWrite\t0") == 1, "built in: Unlit/Transparent ZWrite");
+
+    // Legacy Deferred PrePassBase (pass 2), PrePassFinal (pass 3), and Cutout/Diffuse built-ins.
+    {
+        const CgProgram* ld2 = find_cg_program("Legacy Shaders/Diffuse", 2, {});
+        const CgProgram* ld3 = find_cg_program("Legacy Shaders/Diffuse", 3, {"LIGHTMAP_ON", "UNITY_HDR_ON"});
+        const CgProgram* cd0 = find_cg_program("Legacy Shaders/Transparent/Cutout/Diffuse", 0, {"DIRECTIONAL"});
+        const CgProgram* cd1 = find_cg_program("Legacy Shaders/Transparent/Cutout/Diffuse", 1, {"SPOT"});
+        const CgProgram* cd2 = find_cg_program("Legacy Shaders/Transparent/Cutout/Diffuse", 2, {});
+        const CgProgram* cd3 = find_cg_program("Legacy Shaders/Transparent/Cutout/Diffuse", 3, {"LIGHTPROBE_SH"});
+        expect(ld2 && ld2->fragment.find("normalize(") == std::string::npos &&
+                   ld2->fragment.find("wn * 0.5 + 0.5") != std::string::npos,
+               "Legacy Shaders/Diffuse pass 2 encodes world normal safely");
+        expect(ld3 && ld3->fragment.find("_LightBuffer") != std::string::npos &&
+                   ld3->fragment.find("UNITY_HDR_ON") != std::string::npos &&
+                   ld3->fragment.find("unity_Lightmap") != std::string::npos,
+               "Legacy Shaders/Diffuse pass 3 decodes _LightBuffer (HDR/LDR) and lightmaps");
+        expect(cd0 && cd0->fragment.find("_Cutoff") != std::string::npos &&
+                   cd0->fragment.find("normalize(") == std::string::npos,
+               "Cutout/Diffuse pass 0 clips _Cutoff without bare normalize()");
+        expect(cd1 && cd1->has_spot_cookie_variant && cd1->cross_stage_light_defines &&
+                   cd1->fragment.find("_Cutoff") != std::string::npos,
+               "Cutout/Diffuse pass 1 enables spot cookie, cross-stage defines, and _Cutoff clip");
+        expect(cd2 && cd2->fragment.find("RADICAL_PREPASS_CUTOUT") != std::string::npos &&
+                   cd3 && cd3->fragment.find("RADICAL_PREPASS_CUTOUT") != std::string::npos,
+               "Cutout/Diffuse pass 2 and 3 enable RADICAL_PREPASS_CUTOUT");
+    }
 
     // Diffuse built-ins clamp pow() base away from 0, guard normal/light normalize(), and gate SH bands separately.
     {

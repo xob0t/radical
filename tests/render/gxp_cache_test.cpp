@@ -205,6 +205,25 @@ int main() {
     test_optional_sprite_pack(sprite_alpha_job().key);
     test_optional_sprite_pack(sprite_grid_job().key);
     test_optional_sprite_pack(sprite_grid_base_job().key);
+    {
+        const CgCompileJob* legacy[] = {
+            &legacy_prepass_vertex_job(),         &legacy_prepass_fragment_job(),
+            &legacy_shadow_caster_vertex_job(),    &legacy_shadow_depth_fragment_job(),
+            &legacy_shadow_cutout_vertex_job(),    &legacy_shadow_cutout_fragment_job(),
+        };
+        const Stage expected_stages[] = {Stage::Vertex, Stage::Fragment, Stage::Vertex,
+                                         Stage::Fragment, Stage::Vertex, Stage::Fragment};
+        for (size_t i = 0; i < 6; ++i) {
+            const CgCompileJob& j = *legacy[i];
+            expect(j.stage == expected_stages[i] && j.defines.empty() && !j.source.empty() &&
+                       j.key == cache_key(j.stage, j.source, j.defines),
+                   "legacy deferred/shadow Cg job matches its stage, source, and cache_key");
+            for (size_t k = 0; k < i; ++k) {
+                expect(j.key != legacy[k]->key, "legacy deferred/shadow Cg jobs have distinct cache keys");
+            }
+            test_optional_sprite_pack(j.key);
+        }
+    }
     std::printf("gxp cache: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

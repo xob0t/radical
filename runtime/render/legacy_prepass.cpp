@@ -1,17 +1,23 @@
 // The built-in legacy deferred path accumulates irradiance in RGB and monochrome specular in A.
 // Adjacent meshes with the same receivers and encoding can share a single screen-space resolve.
-#ifndef __vita__
 #include "render/renderer_internal.h"
 #include "render/lighting.h"
 #include "assets/settings.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#ifdef __vita__
+#include "core/log.h"
+#include "gfx/gxm/gxm.h"
+#else
 #include "gfx/d3d11/hlsl.h"
+#endif
 
 namespace radical::render::detail {
 namespace {
 
+#ifndef __vita__
 constexpr char kVertex[] = R"(
 float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0, 1); }
 )";
@@ -188,6 +194,83 @@ struct Constants {
     PrepassLight lights[32];
 };
 static_assert(kMaxPointShadows == 8, "pointShadow array size must match HLSL cbuffer");
+#else
+constexpr size_t kVitaMaxLights = 8;
+
+struct CgConstants {
+    Matrix4 clip_to_world;
+    Matrix4 cascade_w2c[4];
+    Vector4 cascade_bias[4];
+    Vector4 cascade_split[4];
+    Matrix4 spot_w2c;
+    Vector4 spot_bias;
+    Vector4 point_shadow[kMaxPointShadows];
+    Vector4 cascade_fade;
+    Vector4 shadow_meta;           // tiles, stable, point_size, 0
+    Vector4 inv_map_sizes;         // 1/dir_w, 1/dir_h, 1/spot_w, 1/spot_h
+    Vector4 inv_target_and_point;  // 1/target_w, 1/target_h, 1/point_w, 1/point_h
+    Vector4 eye;
+    Vector4 viewport;
+    Vector4 luminance;
+    Vector4 pass_meta;             // count, hdr, flip, have_depth
+    Vector4 light_source[kVitaMaxLights];
+    Vector4 light_color[kVitaMaxLights];
+    Vector4 light_cone[kVitaMaxLights];
+};
+static_assert(kMaxPointShadows == 8, "pointShadow array size must match Cg uniforms");
+static_assert(sizeof(CgConstants) == 73 * sizeof(Vector4), "CgConstants must stay tightly packed float4s");
+
+gfx::ProgramLayout cg_fragment_layout() {
+    gfx::ProgramLayout layout;
+    auto add = [&](const char* name, size_t off, size_t bytes) {
+        layout.constants.push_back({name, 0, int(off), int(bytes)});
+    };
+    add("clipToWorld",       offsetof(CgConstants, clip_to_world),        sizeof(CgConstants::clip_to_world));
+    add("cascadeW2C",        offsetof(CgConstants, cascade_w2c),          sizeof(CgConstants::cascade_w2c));
+    add("cascadeBias",       offsetof(CgConstants, cascade_bias),         sizeof(CgConstants::cascade_bias));
+    add("cascadeSplit",      offsetof(CgConstants, cascade_split),        sizeof(CgConstants::cascade_split));
+    add("spotW2C",           offsetof(CgConstants, spot_w2c),             sizeof(CgConstants::spot_w2c));
+    add("spotBias",          offsetof(CgConstants, spot_bias),            sizeof(CgConstants::spot_bias));
+    add("pointShadow",       offsetof(CgConstants, point_shadow),         sizeof(CgConstants::point_shadow));
+    add("cascadeFade",       offsetof(CgConstants, cascade_fade),         sizeof(CgConstants::cascade_fade));
+    add("shadowMeta",        offsetof(CgConstants, shadow_meta),          sizeof(CgConstants::shadow_meta));
+    add("invMapSizes",       offsetof(CgConstants, inv_map_sizes),        sizeof(CgConstants::inv_map_sizes));
+    add("invTargetAndPoint", offsetof(CgConstants, inv_target_and_point), sizeof(CgConstants::inv_target_and_point));
+    add("eye",               offsetof(CgConstants, eye),                  sizeof(CgConstants::eye));
+    add("viewport",          offsetof(CgConstants, viewport),             sizeof(CgConstants::viewport));
+    add("luminance",         offsetof(CgConstants, luminance),            sizeof(CgConstants::luminance));
+    add("passMeta",          offsetof(CgConstants, pass_meta),            sizeof(CgConstants::pass_meta));
+    add("lightSource",       offsetof(CgConstants, light_source),         sizeof(CgConstants::light_source));
+    add("lightColor",        offsetof(CgConstants, light_color),          sizeof(CgConstants::light_color));
+    add("lightCone",         offsetof(CgConstants, light_cone),           sizeof(CgConstants::light_cone));
+    layout.textures = {
+        {"normals",   0, 0},
+        {"depths",    1, 1},
+        {"shadowMap", 2, 2},
+        {"spotMap",   3, 3},
+        {"pointMap",  4, 4},
+    };
+    return layout;
+}
+
+std::unique_ptr<gfx::Program> compile_gxm_program(gfx::Device* dev, gfx::Stage stage, const char* label,
+                                                  const char* source, const gfx::ProgramLayout* layout) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        gfx::gxm::CompileResult r;
+        if (!gfx::gxm::compile(stage, source, {}, r, attempt > 0)) {
+            RERROR("render", "%s: Cg to GXP failed: %s", label, r.log.c_str());
+            return nullptr;
+        }
+        if (auto p = dev->create_program(stage, r.gxp.data(), r.gxp.size(), layout)) {
+            p->debug_name = label;
+            return p;
+        }
+        if (!r.from_cache) return nullptr;
+        RWARN("render", "%s: cached GXP rejected by device; compiling again", label);
+    }
+    return nullptr;
+}
+#endif
 
 struct FinalDraw {
     PreparedPass pass;
@@ -238,8 +321,16 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
     const bool screen = remap || !sources.empty();
     if (screen && !tried_programs) {
         tried_programs = true;
+#ifdef __vita__
+        const gfx::ProgramLayout fs_layout = cg_fragment_layout();
+        vs = compile_gxm_program(dev, gfx::Stage::Vertex, "<legacy-prepass> vertex",
+                                 gfx::gxm::kLegacyPrepassVertexCg, nullptr);
+        ps = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-prepass> fragment",
+                                 gfx::gxm::kLegacyPrepassFragmentCg, &fs_layout);
+#else
         vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kVertex);
         ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, kFragment);
+#endif
     }
     if (screen && (!vs || !ps)) return false;
     if (screen && !triangle) {
@@ -256,9 +347,11 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
         }
         return bool(t);
     };
+    const gfx::Format light_format = (linear || dev->hdr_targets()) ? gfx::Format::RGBA16F : gfx::Format::RGBA8;
     if (!ensure(normals, env.target_w, env.target_h, gfx::Format::RGBA8) ||
         (remap && !ensure(projected, int(r.width), int(r.height), gfx::Format::RGBA8)) ||
-        (!sources.empty() && !ensure(buffer, int(r.width), int(r.height), gfx::Format::RGBA16F))) return false;
+        (!sources.empty() && !ensure(buffer, int(r.width), int(r.height), light_format))) return false;
+    dev->retain_depth(attachment);
     copy_normals = remap;
     cam = &env;
     viewport = {int(r.x), env.into_texture ? int(r.y) : env.target_h - int(r.y + r.height), int(r.width), int(r.height)};
@@ -289,33 +382,29 @@ void Prepass::draw_screen() {
         return l.color.w > 0;
     });
     gfx::Texture* snapshot = local || shadows ? dev->snapshot_depth(depth) : nullptr;
+    const gfx::Sampler point_clamp{gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp};
     dev->set_texture(gfx::Stage::Fragment, 0, normals.get());
+    dev->set_sampler(gfx::Stage::Fragment, 0, point_clamp);
     dev->set_texture(gfx::Stage::Fragment, 1, snapshot);
+    dev->set_sampler(gfx::Stage::Fragment, 1, point_clamp);
 
-    Constants cb{};
-    cb.clip_to_world = cam->vp.inverse();
-    if (shadows && snapshot) {
-        dev->set_texture(gfx::Stage::Fragment, 2, g_legacy_shadow.map);
-        cb.tiles = g_legacy_shadow.count;
-        cb.stable = g_legacy_shadow.stable;
-        cb.cascade_fade = g_legacy_shadow.fade;
-        std::copy_n(g_legacy_shadow.tiles, cb.tiles, cb.cascade);
-        dev->set_texture(gfx::Stage::Fragment, 3, g_legacy_spot_shadow.map);
-        cb.spot = g_legacy_spot_shadow.tiles[0];
-        dev->set_texture(gfx::Stage::Fragment, 4, g_legacy_point_shadows.map);
-        cb.point_size = g_legacy_point_shadows.face_size;
-        std::copy_n(g_legacy_point_shadows.params, g_legacy_point_shadows.count, cb.point_shadow);
-    }
+    const Matrix4 clip_to_world = cam->vp.inverse();
     const Matrix4& inv = cam->view_inverse();
     const float distance =
         std::max({g_legacy_shadow.distance, g_legacy_spot_shadow.distance, g_legacy_point_shadows.distance});
-    cb.eye = {inv.m[12], inv.m[13], inv.m[14], shadows && distance > 0 ? 10.0f / distance : 0.0f};
-    cb.viewport = {float(viewport.x), float(viewport.y), float(viewport.width), float(viewport.height)};
-    cb.luminance = assets::settings().active_color_space == 1 ? Vector4{0.2126f, 0.7152f, 0.0722f, 0}
-                                                             : Vector4{0.22f, 0.707f, 0.071f, 0};
-    cb.hdr = hdr;
-    cb.flip = !cam->into_texture;
-    cb.have_depth = snapshot != nullptr;
+    const Vector4 eye{inv.m[12], inv.m[13], inv.m[14], shadows && distance > 0 ? 10.0f / distance : 0.0f};
+    const Vector4 vp{float(viewport.x), float(viewport.y), float(viewport.width), float(viewport.height)};
+    const Vector4 luminance = assets::settings().active_color_space == 1 ? Vector4{0.2126f, 0.7152f, 0.0722f, 0}
+                                                                         : Vector4{0.22f, 0.707f, 0.071f, 0};
+
+    if (shadows && snapshot) {
+        dev->set_texture(gfx::Stage::Fragment, 2, g_legacy_shadow.map);
+        dev->set_sampler(gfx::Stage::Fragment, 2, point_clamp);
+        dev->set_texture(gfx::Stage::Fragment, 3, g_legacy_spot_shadow.map);
+        dev->set_sampler(gfx::Stage::Fragment, 3, point_clamp);
+        dev->set_texture(gfx::Stage::Fragment, 4, g_legacy_point_shadows.map);
+        dev->set_sampler(gfx::Stage::Fragment, 4, point_clamp);
+    }
 
     gfx::DrawCall call;
     call.vs = vs.get();
@@ -328,6 +417,77 @@ void Prepass::draw_screen() {
     call.attrib_count = call.stream_count = 1;
     call.streams[0] = {triangle.get(), 2 * sizeof(float), 0};
     call.index_count = 3;
+
+#ifdef __vita__
+    auto inv_dim = [](const gfx::Texture* t, float& iw, float& ih) {
+        iw = t && t->desc.width > 0 ? 1.0f / float(t->desc.width) : 0.0f;
+        ih = t && t->desc.height > 0 ? 1.0f / float(t->desc.height) : 0.0f;
+    };
+    CgConstants cb{};
+    cb.clip_to_world = clip_to_world;
+    inv_dim(normals.get(), cb.inv_target_and_point.x, cb.inv_target_and_point.y);
+    if (shadows && snapshot) {
+        const int tiles = std::clamp(g_legacy_shadow.count, 0, 4);
+        cb.shadow_meta = {float(tiles), g_legacy_shadow.stable ? 1.0f : 0.0f,
+                          float(g_legacy_point_shadows.face_size), 0.0f};
+        cb.cascade_fade = g_legacy_shadow.fade;
+        for (int t = 0; t < tiles; ++t) {
+            cb.cascade_w2c[t] = g_legacy_shadow.tiles[t].world_to_clip;
+            cb.cascade_bias[t] = g_legacy_shadow.tiles[t].bias;
+            cb.cascade_split[t] = g_legacy_shadow.tiles[t].split;
+        }
+        cb.spot_w2c = g_legacy_spot_shadow.tiles[0].world_to_clip;
+        cb.spot_bias = g_legacy_spot_shadow.tiles[0].bias;
+        std::copy_n(g_legacy_point_shadows.params, g_legacy_point_shadows.count, cb.point_shadow);
+        inv_dim(g_legacy_shadow.map, cb.inv_map_sizes.x, cb.inv_map_sizes.y);
+        inv_dim(g_legacy_spot_shadow.map, cb.inv_map_sizes.z, cb.inv_map_sizes.w);
+        inv_dim(g_legacy_point_shadows.map, cb.inv_target_and_point.z, cb.inv_target_and_point.w);
+    }
+    cb.eye = eye;
+    cb.viewport = vp;
+    cb.luminance = luminance;
+    cb.pass_meta = {0.0f, hdr ? 1.0f : 0.0f, !cam->into_texture ? 1.0f : 0.0f, snapshot ? 1.0f : 0.0f};
+
+    if (copy_normals) {
+        cb.pass_meta.x = -1.0f;
+        dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+        dev->draw(call);
+        if (!lights.empty()) dev->set_render_target(buffer.get(), nullptr);
+    }
+    for (size_t i = 0; i < lights.size(); i += kVitaMaxLights) {
+        const size_t n = std::min(kVitaMaxLights, lights.size() - i);
+        cb.pass_meta.x = float(n);
+        for (size_t k = 0; k < n; ++k) {
+            cb.light_source[k] = lights[i + k].source;
+            cb.light_color[k] = lights[i + k].color;
+            cb.light_cone[k] = lights[i + k].cone;
+        }
+        dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+        dev->draw(call);
+        auto& blend = call.state.blend;
+        blend.src = blend.src_alpha = hdr ? 1 : 0;
+        blend.dst = hdr ? 1 : 3;
+        blend.dst_alpha = hdr ? 1 : 5;
+    }
+#else
+    Constants cb{};
+    cb.clip_to_world = clip_to_world;
+    if (shadows && snapshot) {
+        cb.tiles = g_legacy_shadow.count;
+        cb.stable = g_legacy_shadow.stable;
+        cb.cascade_fade = g_legacy_shadow.fade;
+        std::copy_n(g_legacy_shadow.tiles, cb.tiles, cb.cascade);
+        cb.spot = g_legacy_spot_shadow.tiles[0];
+        cb.point_size = g_legacy_point_shadows.face_size;
+        std::copy_n(g_legacy_point_shadows.params, g_legacy_point_shadows.count, cb.point_shadow);
+    }
+    cb.eye = eye;
+    cb.viewport = vp;
+    cb.luminance = luminance;
+    cb.hdr = hdr;
+    cb.flip = !cam->into_texture;
+    cb.have_depth = snapshot != nullptr;
+
     if (copy_normals) {
         cb.count = -1;
         dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
@@ -345,6 +505,7 @@ void Prepass::draw_screen() {
         blend.dst = hdr ? 1 : 3;
         blend.dst_alpha = hdr ? 1 : 5;
     }
+#endif
     dev->set_texture(gfx::Stage::Fragment, 0, nullptr);
     dev->set_texture(gfx::Stage::Fragment, 1, nullptr);
     if (shadows) {
@@ -386,4 +547,3 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
 }
 
 }  // namespace radical::render::detail
-#endif

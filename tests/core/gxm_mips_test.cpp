@@ -39,5 +39,39 @@ int main() {
     const size_t l0 = gxm::level_bytes(2048, 1024, 0, false, 4);
     const size_t all = gxm::chain_bytes(2048, 1024, gxm::chain_levels(2048, 1024, 12), false, 4);
     expect(all > l0 && all - l0 <= l0 / 3 + 64, "a chain adds at most a third");
+
+    // --- Cubemap layout (SCE_GXM_TEXTURE_CUBE) ---
+    // Non-mipmapped cubemaps (levels == 1 -> mipCount = 0 -> mip_count = 0xF) pack on 4-byte face boundaries.
+    expect(gxm::cube_face_align(256, 1, false, 4) == 4, "non-mipmapped RGBA8 cube aligns faces to 4B");
+    expect(gxm::cube_face_align(256, 1, true, 8) == 4, "non-mipmapped BC1 cube aligns faces to 4B");
+    expect(gxm::cube_face_stride(64, 1, false, 4) == size_t(64) * 64 * 4, "non-mipmapped 64x64 RGBA8 face stride");
+    expect(gxm::cube_bytes(64, 1, false, 4) == size_t(6) * 64 * 64 * 4, "non-mipmapped 64x64 RGBA8 total bytes");
+    expect(gxm::cube_face_stride(1, 1, false, 1) == 4, "1x1 R8 face stride rounds up to 4B");
+
+    // Mipmapped cubemaps (levels > 1) use 2048-byte face alignment above the SGX543 format thresholds.
+    expect(gxm::cube_face_align(32, 6, true, 8) == 2048, "mipmapped 32x32 BC1 uses 2048B face align");
+    expect(gxm::cube_face_align(16, 5, true, 8) == 4, "mipmapped 16x16 BC1 stays 4B face align");
+    expect(gxm::cube_face_align(32, 6, false, 1) == 2048, "mipmapped 32x32 R8 uses 2048B face align");
+    expect(gxm::cube_face_align(16, 5, false, 1) == 4, "mipmapped 16x16 R8 stays 4B face align");
+    expect(gxm::cube_face_align(16, 5, false, 4) == 2048, "mipmapped 16x16 RGBA8 uses 2048B face align");
+    expect(gxm::cube_face_align(8, 4, false, 4) == 4, "mipmapped 8x8 RGBA8 stays 4B face align");
+    expect(gxm::cube_face_align(16, 5, false, 2) == 2048, "mipmapped 16x16 RG8/R16F uses 2048B face align");
+    expect(gxm::cube_face_align(8, 4, false, 8) == 2048, "mipmapped 8x8 RGBA16F uses 2048B face align");
+    expect(gxm::cube_face_align(4, 3, false, 8) == 4, "mipmapped 4x4 RGBA16F stays 4B face align");
+
+    // Mipmapped cubemap faces reserve the full mip pyramid down to 1x1 even when fewer levels are uploaded.
+    const size_t full_64_rgba = gxm::chain_bytes(64, 64, 7, false, 4);  // 64..1 = 21844 bytes -> 22528 aligned to 2048
+    expect(full_64_rgba == 21844, "64x64 RGBA8 full pyramid raw size is 21844 bytes");
+    expect(gxm::cube_face_stride(64, 7, false, 4) == 22528, "64x64 RGBA8 mipmapped face stride aligns to 2048B");
+    expect(gxm::cube_face_stride(64, 3, false, 4) == 22528, "partial mip chain still reserves full pyramid stride");
+    expect(gxm::cube_bytes(64, 7, false, 4) == size_t(6) * 22528, "64x64 RGBA8 mipmapped total is 6 * face_stride");
+    expect(gxm::cube_level_offset(64, 7, 3, 2, false, 4) ==
+               size_t(3) * 22528 + gxm::level_offset(64, 64, 2, false, 4),
+           "cube_level_offset places (face, mip) at face * stride + level_offset");
+
+    // BC1 64x64 mipmapped: mips 0..6 are 16x16, 8x8, 4x4, 2x2, 1x1, 1x1, 1x1 blocks * 8B = 2752B -> 4096B aligned.
+    const size_t full_64_bc1 = gxm::chain_bytes(64, 64, 7, true, 8);
+    expect(full_64_bc1 == (256 + 64 + 16 + 4 + 1 + 1 + 1) * size_t(8), "64x64 BC1 full pyramid raw size");
+    expect(gxm::cube_face_stride(64, 7, true, 8) == 4096, "64x64 BC1 mipmapped face stride aligns to 4096B");
     return radical::test::summary("gxm_mips");
 }

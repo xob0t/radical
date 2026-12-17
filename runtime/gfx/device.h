@@ -91,7 +91,7 @@ struct TextureDesc {
     // Never invoke memory-reclaim handlers if the fast heap cannot fit this allocation immediately
     // (used by optional prewarm so it never evicts existing GPU resources or triggers GPU waits).
     bool no_reclaim = false;
-    // D3D11 D32F targets read directly as textures after the depth pass.
+    // Depth targets read directly as textures after the depth pass (D3D11 D32F; sceGxm tiled depth).
     bool sample_depth = false;
 };
 
@@ -440,6 +440,9 @@ public:
     // dead after the current pass (e.g. at present() or release_temporary()) so the next scene on it
     // does not force-load stale depth/stencil tiles. Backends that always keep depth/stencil ignore it.
     virtual void discard_depth_stencil(Texture* /*depth*/) {}
+    // Hint for tile-based GPUs (sceGxm): depth contents of `depth` (null: back buffer's) must be stored
+    // to memory at the end of its scene because a later pass will sample or reload it across a target switch.
+    virtual void retain_depth(Texture* /*depth*/) {}
     // Monotonic counter incremented by tile-based backends (sceGxm) whenever an ended non-storing scene
     // discards live stencil contents on a surface, so stencil-caching renderers (e.g. SpriteMask) can
     // invalidate cached bits and re-materialize cleanly.

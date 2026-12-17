@@ -347,7 +347,6 @@ MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     return t.ok ? &t : nullptr;
 }
 
-#ifndef __vita__
 // Populate only on the first deferred draw of a mesh revision. Procedural meshes may omit normals.
 void ensure_mesh_normals(MeshTemplate& mt) {
     if (!mt.normals.empty()) return;
@@ -366,7 +365,6 @@ void ensure_mesh_normals(MeshTemplate& mt) {
         for (int k = 0; k < 3; ++k) mt.normals[ix[k]] = mt.normals[ix[k]] + n;
     }
 }
-#endif
 
 // Shared static quad index buffer (0,1,2, 0,2,3, ...), allocated once in render::geometry pool.
 struct QuadIndexCache {
@@ -1950,7 +1948,6 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
     const float one[4] = {1, 1, 1, 1};
     if (!overrides.find(prop_renderer_color()) && need_rc) overrides.set_vector(prop_renderer_color(), one);
     if (!overrides.find(prop_flip()) && need_fl) overrides.set_vector(prop_flip(), one);
-#ifndef __vita__
     if (lit) {
         static const gfx::VertexAttrib attribs[] = {
             kParticleAttribsF32[0], kParticleAttribsF32[1], kParticleAttribsF32[2],
@@ -1960,7 +1957,6 @@ void submit_particle_gpu_draw(render::Material* mat, render::Texture* override_t
         call.attrib_count = 4;
         if (render::submit_legacy_particle_draw(mat, overrides, call)) return;
     }
-#endif
     render::submit_draw_call(mat, &overrides, nullptr, render::Matrix4::identity(), true, call);
 }
 
@@ -2679,7 +2675,6 @@ void draw_renderer(const ParticleSystemRenderer* r) {
     CameraBasis cam;
     ParticleFrustum frustum;
     resolve_camera_view(cur_cam, cam, frustum);
-#ifndef __vita__
     if (lit) {
         static ScratchBuf<LitParticleVert> verts;
         if (r->render_mode == 4) {
@@ -2700,7 +2695,6 @@ void draw_renderer(const ParticleSystemRenderer* r) {
         }
         return;
     }
-#endif
     const bool use_u8 = system_uses_unorm8_color(ps->cfg());
     if (r->render_mode == 4) {
         draw_mesh_particles(r, ps, mat, f, cam, frustum, use_u8);

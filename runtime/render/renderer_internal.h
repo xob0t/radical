@@ -282,7 +282,6 @@ struct MeshCall {
     gfx::VertexAttrib attribs[Mesh::kChannels];
 };
 
-#ifndef __vita__
 // A legacy pass group owns the camera depth until its final draws have been submitted.
 struct LegacyTargets {
     gfx::Texture* buffer = nullptr;
@@ -292,7 +291,6 @@ LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>&
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
 void flush_legacy_prepass();
 bool legacy_texture_pending(const gfx::Texture* texture);
-#endif
 
 inline bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
     return mesh && mesh->geometry(submesh, mc.call, mc.attribs);
@@ -309,7 +307,6 @@ struct Item {
     Texture2D* stand_in = nullptr;
 };
 
-#ifndef __vita__
 struct ShadowTile {
     Matrix4 world_to_clip{};
     Vector4 bias{};  // caster depth bias (<= 0), caster normal bias, tile size, soft flag
@@ -344,7 +341,6 @@ struct ShadowCutout {
     float alpha = 1, cutoff = 0.5f;
 };
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout);
-#endif
 
 // --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------
 

@@ -16,6 +16,275 @@ const char* const kClearFragmentCg = R"(
 float4 main(uniform float4 color) : COLOR { return color; }
 )";
 
+const char* const kLegacyPrepassVertexCg = R"(
+void main(float2 p : POSITION, out float4 o_pos : POSITION, out float2 o_uv : TEXCOORD0) {
+    o_pos = float4(p, 0.0, 1.0);
+    o_uv = p * float2(0.5, -0.5) + 0.5;
+}
+)";
+
+const char* const kLegacyPrepassFragmentCg = R"(
+uniform sampler2D normals;
+uniform sampler2D depths;
+uniform sampler2D shadowMap;
+uniform sampler2D spotMap;
+uniform sampler2D pointMap;
+
+uniform float4 clipToWorld[4];
+uniform float4 cascadeW2C[16];
+uniform float4 cascadeBias[4];
+uniform float4 cascadeSplit[4];
+uniform float4 spotW2C[4];
+uniform float4 spotBias;
+uniform float4 pointShadow[8];
+uniform float4 cascadeFade;
+uniform float4 shadowMeta;        // x: tiles, y: stable, z: pointSize, w: 0
+uniform float4 invMapSizes;       // x: 1/dirW, y: 1/dirH, z: 1/spotW, w: 1/spotH
+uniform float4 invTargetAndPoint; // x: 1/targetW, y: 1/targetH, z: 1/pointW, w: 1/pointH
+uniform float4 eye;
+uniform float4 viewport;
+uniform float4 luminance;
+uniform float4 passMeta;          // x: count, y: hdr, z: flip, w: haveDepth
+uniform float4 lightSource[8];
+uniform float4 lightColor[8];
+uniform float4 lightCone[8];
+
+float4 mulMat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v) {
+    return c0 * v.x + c1 * v.y + c2 * v.z + c3 * v.w;
+}
+
+float4 mulCascade(int tile, float4 v) {
+    if (tile == 0) return mulMat4(cascadeW2C[0],  cascadeW2C[1],  cascadeW2C[2],  cascadeW2C[3],  v);
+    if (tile == 1) return mulMat4(cascadeW2C[4],  cascadeW2C[5],  cascadeW2C[6],  cascadeW2C[7],  v);
+    if (tile == 2) return mulMat4(cascadeW2C[8],  cascadeW2C[9],  cascadeW2C[10], cascadeW2C[11], v);
+    return mulMat4(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], v);
+}
+
+float4 getCascadeBias(int tile) {
+    if (tile == 0) return cascadeBias[0];
+    if (tile == 1) return cascadeBias[1];
+    if (tile == 2) return cascadeBias[2];
+    return cascadeBias[3];
+}
+
+float blocked(sampler2D map, float2 texel, float2 invSize, float z) {
+    return tex2D(map, (floor(texel) + 0.5) * invSize).r > z ? 1.0 : 0.0;
+}
+
+float shadowCoverage(sampler2D map, float4 clip, float4 bias, float2 invSize, int tile) {
+    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) return 0.0;
+    float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;
+    float z = clip.z / clip.w;
+    float2 texel = uv * bias.z;
+    if (tile >= 0) {
+        float2 tileOff = float2((tile == 1 || tile == 3) ? 1.0 : 0.0, tile >= 2 ? 1.0 : 0.0);
+        texel = clamp(texel, float2(0.5, 0.5), float2(bias.z - 0.5, bias.z - 0.5)) + tileOff * bias.z;
+    }
+    if (bias.w == 0.0) return blocked(map, texel, invSize, z);
+    texel -= 0.5;
+    float2 p = floor(texel);
+    float2 f = frac(texel);
+    return lerp(lerp(blocked(map, p, invSize, z), blocked(map, p + float2(1.0, 0.0), invSize, z), f.x),
+                lerp(blocked(map, p + float2(0.0, 1.0), invSize, z), blocked(map, p + float2(1.0, 1.0), invSize, z), f.x),
+                f.y);
+}
+
+float pointShadowCoverage(sampler2D map, float3 world, float3 lightPos, float4 params, float2 invSize, int slot) {
+    float3 d = world - lightPos;
+    float3 ad = abs(d);
+    int face;
+    float3 local;
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        if (d.x >= 0.0) { face = 0; local = float3(-d.z, d.y,  d.x); }
+        else            { face = 1; local = float3( d.z, d.y, -d.x); }
+    } else if (ad.y >= ad.z) {
+        if (d.y >= 0.0) { face = 2; local = float3( d.x, -d.z,  d.y); }
+        else            { face = 3; local = float3( d.x,  d.z, -d.y); }
+    } else {
+        if (d.z >= 0.0) { face = 4; local = float3( d.x, d.y,  d.z); }
+        else            { face = 5; local = float3(-d.x, d.y, -d.z); }
+    }
+    if (local.z <= 0.0) return 0.0;
+    float biased = max(1e-5, local.z - params.z) * 0.97;
+    float z = params.x / biased + params.y;
+    if (z < 0.0 || z > 1.0) return 0.0;
+    float2 uv = local.xy / local.z * 0.5 + 0.5;
+    float fsize = shadowMeta.z;
+    float2 origin = float2(float(face), float(slot)) * fsize;
+    float2 maxT = float2(fsize - 1.0, fsize - 1.0);
+    if (params.w == 0.0) {
+        float2 t = clamp(floor(uv * fsize), float2(0.0, 0.0), maxT);
+        return blocked(map, origin + t, invSize, z);
+    }
+    float2 texel = clamp(uv * fsize, float2(0.5, 0.5), float2(fsize - 0.5, fsize - 0.5)) - 0.5;
+    float2 p = floor(texel);
+    float2 f = frac(texel);
+    float2 p0 = origin + p;
+    float2 p1 = origin + min(p + 1.0, maxT);
+    return lerp(lerp(blocked(map, p0, invSize, z), blocked(map, float2(p1.x, p0.y), invSize, z), f.x),
+                lerp(blocked(map, float2(p0.x, p1.y), invSize, z), blocked(map, p1, invSize, z), f.x),
+                f.y);
+}
+
+float4 main(float2 uv : TEXCOORD0) : COLOR {
+    float2 pixel = uv * viewport.zw;
+    if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
+    float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
+    float4 ns = tex2D(normals, targetUv);
+    if (passMeta.x < 0.0) return ns;
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    if (ns.r != 0.0 || ns.g != 0.0 || ns.b != 0.0) {
+        float3 nraw = ns.xyz * 2.0 - 1.0;
+        float3 n = nraw * rsqrt(max(dot(nraw, nraw), 1e-12));
+        float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+        float z = passMeta.w > 0.5 ? tex2D(depths, targetUv).r : 1.0;
+        float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
+        float3 world = h.xyz / h.w;
+        float3 viewVec = eye.xyz - world;
+        float3 view = viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12));
+        float shadowFade = saturate(10.0 - distance(eye.xyz, world) * eye.w);
+        float sunFade = shadowFade;
+        int tile = 0;
+        int tiles = int(shadowMeta.x + 0.5);
+        bool stable = shadowMeta.y > 0.5;
+        if (tiles > 1) {
+            float d = stable ? distance(cascadeFade.xyz, world) + cascadeFade.w
+                             : dot(cascadeFade, float4(world, 1.0));
+            sunFade = saturate(5.0 - d * (0.5 * eye.w));
+            bool found = false;
+            for (int t = 0; t < 4; ++t) {
+                if (t >= tiles) break;
+                float4 s = cascadeSplit[t];
+                float3 delta = world - s.xyz;
+                if (stable ? dot(delta, delta) < s.w : dot(s.xyz, world) < s.w) {
+                    tile = t;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) { sunFade = 0.0; tile = 0; }
+        }
+        bool haveDepth = passMeta.w > 0.5;
+        for (int i = 0; i < 8; ++i) {
+            if (float(i) >= passMeta.x) break;
+            float4 source = lightSource[i];
+            float4 cone = lightCone[i];
+            float3 l = source.xyz;
+            float atten = 1.0;
+            if (source.w > 0.0) {
+                if (!haveDepth) continue;
+                l -= world;
+                float d2 = dot(l, l) * source.w;
+                if (d2 >= 1.0) continue;
+                atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
+                if (cone.w > 0.0) {
+                    float axial = dot(-l, cone.xyz);
+                    if (axial <= 0.0) continue;
+                    float radius = length(l + axial * cone.xyz) * cone.w / axial;
+                    if (radius >= 1.0) continue;
+                    float t = saturate((1.025 - radius) / 0.4);
+                    atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
+                }
+                l *= rsqrt(max(dot(l, l), 1e-12));
+            }
+            float nl = saturate(dot(n, l));
+            float strength = lightColor[i].w * (source.w > 0.0 ? shadowFade : sunFade);
+            if (haveDepth && strength > 0.0) {
+                float4 receiver = float4(world, 1.0);
+                if (source.w == 0.0) {
+                    atten *= 1.0 - strength * shadowCoverage(shadowMap, mulCascade(tile, receiver),
+                                                             getCascadeBias(tile), invMapSizes.xy,
+                                                             tiles > 1 ? tile : -1);
+                } else if (cone.w > 0.0) {
+                    float4 sclip = mulMat4(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], receiver);
+                    atten *= 1.0 - strength * shadowCoverage(spotMap, sclip, spotBias, invMapSizes.zw, -1);
+                } else {
+                    int slot = int(clamp(floor(cone.x + 0.5), 0.0, 7.0));
+                    atten *= 1.0 - strength * pointShadowCoverage(pointMap, world, source.xyz,
+                                                                  pointShadow[slot], invTargetAndPoint.zw, slot);
+                }
+            }
+            float3 hv = view + l;
+            float nh = saturate(dot(n, hv * rsqrt(max(dot(hv, hv), 1e-12))));
+            float spec = nh > 0.0 ? pow(nh, max(1e-4, ns.a * 128.0)) : 0.0;
+            float3 color = lightColor[i].rgb;
+            sum += float4(color * (nl * atten), dot(color, luminance.xyz) * (spec * atten));
+        }
+    }
+    return passMeta.y > 0.5 ? sum : exp2(-sum);
+}
+)";
+
+#define RADICAL_GXM_SHADOW_CASTER_COMMON R"(
+uniform float4 objectToWorld[4];
+uniform float4 worldToObject[4];
+uniform float4 worldToClip[4];
+uniform float4 lightPos;
+uniform float4 lightFwd;
+uniform float4 shadowBias;
+
+float4 casterPos(float3 position, float3 normal) {
+    float3 wPos = (objectToWorld[0] * position.x + objectToWorld[1] * position.y +
+                   objectToWorld[2] * position.z + objectToWorld[3]).xyz;
+    if (shadowBias.z != 0.0) {
+        float3 wNormal = float3(dot(normal, worldToObject[0].xyz),
+                                dot(normal, worldToObject[1].xyz),
+                                dot(normal, worldToObject[2].xyz));
+        float n2 = dot(wNormal, wNormal);
+        if (n2 > 1e-12) {
+            wNormal *= rsqrt(n2);
+            float3 toLight = lightPos.xyz - wPos * lightPos.w;
+            float l2 = dot(toLight, toLight);
+            if (l2 > 1e-12) {
+                float shadowCos = dot(wNormal, toLight * rsqrt(l2));
+                float shadowSine = sqrt(saturate(1.0 - shadowCos * shadowCos));
+                float scale = lightPos.w > 0.0 ? max(dot(wPos - lightPos.xyz, lightFwd.xyz), 0.0) : 1.0;
+                wPos -= wNormal * (shadowBias.z * scale * shadowSine);
+            }
+        }
+    }
+    float4 clipPos = worldToClip[0] * wPos.x + worldToClip[1] * wPos.y +
+                     worldToClip[2] * wPos.z + worldToClip[3];
+    if (shadowBias.x < 0.0 && clipPos.w > 0.0)
+        clipPos.z += max(-1.0, shadowBias.x / clipPos.w);
+    float clamped = min(clipPos.z, clipPos.w);
+    clipPos.z = lerp(clipPos.z, clamped, shadowBias.y);
+    return clipPos;
+}
+)"
+
+const char* const kLegacyShadowCasterVertexCg = RADICAL_GXM_SHADOW_CASTER_COMMON R"(
+void main(float3 position : POSITION, float3 normal : NORMAL, out float4 o_pos : POSITION) {
+    o_pos = casterPos(position, normal);
+}
+)";
+
+const char* const kLegacyShadowDepthFragmentCg = R"(
+float4 main() : COLOR {
+    return float4(0.0, 0.0, 0.0, 0.0);
+}
+)";
+
+const char* const kLegacyShadowCutoutVertexCg = RADICAL_GXM_SHADOW_CASTER_COMMON R"(
+void main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord : TEXCOORD0,
+          out float4 o_pos : POSITION, out float2 o_uv : TEXCOORD0) {
+    o_uv = texcoord;
+    o_pos = casterPos(position, normal);
+}
+)";
+#undef RADICAL_GXM_SHADOW_CASTER_COMMON
+
+const char* const kLegacyShadowCutoutFragmentCg = R"(
+uniform sampler2D mainTex;
+uniform float4 st;
+uniform float4 cutoutParams;
+float4 main(float2 uv : TEXCOORD0) : COLOR {
+    clip(tex2D(mainTex, uv * st.xy + st.zw).a * cutoutParams.x - cutoutParams.y);
+    return float4(0.0, 0.0, 0.0, 0.0);
+}
+)";
+
 const CgCompileJob& sprite_grid_job() {
     static const CgCompileJob job = [] {
         CgCompileJob j;
@@ -70,6 +339,78 @@ half4 main(float2 uv : TEXCOORD0, half4 color : COLOR0) : COLOR {
     return (half4)tex2D(_MainTex, uv) * color;
 }
 )";
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_prepass_vertex_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Vertex;
+        j.label = "<legacy-prepass> vertex";
+        j.source = kLegacyPrepassVertexCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_prepass_fragment_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<legacy-prepass> fragment";
+        j.source = kLegacyPrepassFragmentCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_shadow_caster_vertex_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Vertex;
+        j.label = "<legacy-shadow-caster> vertex";
+        j.source = kLegacyShadowCasterVertexCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_shadow_depth_fragment_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<legacy-shadow-depth> fragment";
+        j.source = kLegacyShadowDepthFragmentCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_shadow_cutout_vertex_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Vertex;
+        j.label = "<legacy-shadow-cutout> vertex";
+        j.source = kLegacyShadowCutoutVertexCg;
+        j.key = cache_key(j.stage, j.source, j.defines);
+        return j;
+    }();
+    return job;
+}
+
+const CgCompileJob& legacy_shadow_cutout_fragment_job() {
+    static const CgCompileJob job = [] {
+        CgCompileJob j;
+        j.stage = Stage::Fragment;
+        j.label = "<legacy-shadow-cutout> fragment";
+        j.source = kLegacyShadowCutoutFragmentCg;
         j.key = cache_key(j.stage, j.source, j.defines);
         return j;
     }();

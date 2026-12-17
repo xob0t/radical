@@ -4334,7 +4334,6 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     return dev->draw_checked(geometry);
 }
 
-#ifndef __vita__
 // Unity's PC lightmap decoder takes an RGBM multiplier and exponent. Full HDR maps already
 // contain radiance. The shader does the decoding, including the alpha channel on RGBM maps.
 static void bind_lightmap(const BakedLightmap& map, const Renderer* renderer, PropertySheet& values,
@@ -4486,7 +4485,6 @@ bool submit_legacy_particle_draw(Material* material, const PropertySheet& overri
     flush_legacy_prepass();
     return drawn;
 }
-#endif
 
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
                       const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
@@ -4510,7 +4508,6 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
     Props props{override_props, &material->props, &sd, nullptr};
     DrawEnv env = make_env(world);
     const std::vector<std::string>* baked_keywords = nullptr;
-#ifndef __vita__
     const LightTarget* target = light_target();
     if (target && target->casting) {
         if (material->queue() <= 2500)
@@ -4533,7 +4530,6 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
         return;
     }
     flush_legacy_prepass();
-#endif
     for (const ShaderPass& pass : sub->passes) {
         if (!pass_drawn_by_camera(pass)) continue;
         if (light_mode_of(pass) == LightMode::ForwardBase) {

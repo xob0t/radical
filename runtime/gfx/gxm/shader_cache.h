@@ -33,6 +33,15 @@ constexpr const char* kCompileEntry = "main";
 extern const char* const kClearVertexCg;
 extern const char* const kClearFragmentCg;
 
+// Internal Legacy Deferred lighting resolve & shadow caster programs (render/legacy_prepass.cpp,
+// render/legacy_shadow.cpp) for PS Vita sceGxm. Exported in AOT job bundles when a game uses PrePass.
+extern const char* const kLegacyPrepassVertexCg;
+extern const char* const kLegacyPrepassFragmentCg;
+extern const char* const kLegacyShadowCasterVertexCg;
+extern const char* const kLegacyShadowDepthFragmentCg;
+extern const char* const kLegacyShadowCutoutVertexCg;
+extern const char* const kLegacyShadowCutoutFragmentCg;
+
 std::string compile_options_text();
 uint64_t cache_key(Stage stage, const std::string& source, const std::vector<std::string>& defines);
 std::string cache_filename(uint64_t key);
@@ -65,6 +74,14 @@ struct CgCompileJob {
 const CgCompileJob& sprite_grid_job();
 const CgCompileJob& sprite_grid_base_job();
 const CgCompileJob& sprite_alpha_job();
+
+// Shared by the job exporter and GXM's Legacy Deferred / Shadow passes.
+const CgCompileJob& legacy_prepass_vertex_job();
+const CgCompileJob& legacy_prepass_fragment_job();
+const CgCompileJob& legacy_shadow_caster_vertex_job();
+const CgCompileJob& legacy_shadow_depth_fragment_job();
+const CgCompileJob& legacy_shadow_cutout_vertex_job();
+const CgCompileJob& legacy_shadow_cutout_fragment_job();
 
 // Binary job bundle (magic "RCGJ", version 1).
 std::vector<uint8_t> encode_cg_jobs(const std::vector<CgCompileJob>& jobs);

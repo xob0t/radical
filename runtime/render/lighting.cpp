@@ -1378,9 +1378,7 @@ struct FrameLight {
     float luminance = 0.0f;
     Matrix4 world_to_local = Matrix4::identity();
     float spot_angle = 30.0f;
-#ifndef __vita__
     float prepass_cotangent = 0;  // default spot cone, shared by every receiver this frame
-#endif
     SpotCone cone;
     Texture* cookie = nullptr;
     bool add_ready = false;
@@ -1510,10 +1508,8 @@ void gather(const Camera* cam) {
         fl.to_light = {-fl.fwd.x, -fl.fwd.y, -fl.fwd.z};
         fl.world_to_local = Matrix4::trs(fl.pos, q, Vector3{1, 1, 1}).inverse();
         fl.cookie = l->cookie();
-#ifndef __vita__
         if (fl.type == Light::Spot && !fl.cookie && std::isfinite(fl.spot_angle))
             fl.prepass_cotangent = 1.0f / spot_slope(fl.spot_angle);
-#endif
         f.lights.push_back(fl);
     }
     // Ambient, as RenderSettings has it: the shader's SH are linear, ShadeSH9 turns them back in gamma space.
@@ -1776,7 +1772,6 @@ bool can_fold_wide_point_light(const Vector3& light_pos, float range, const Vect
     return dx * dx + dy * dy + dz * dz <= limit * limit;
 }
 
-#ifndef __vita__
 const Light* prepass_shadow_light(uint32_t camera_mask, Light::Type type, Matrix4& world_to_light) {
     const FrameLight* best = nullptr;
     const FrameLights& f = frame_lights();
@@ -1844,7 +1839,6 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
     fill_ambient(ambient, f, f.ambient);
     return intern_base(ambient, f.epoch);
 }
-#endif
 
 const ObjectLights& object_lights(OnePassLightMode onepass) {
     static ObjectLights out;
@@ -2194,10 +2188,8 @@ Object* load_render_settings(ser::ObjectHandle h) {
     rs->ambient_mode = d.ambient_mode;
     std::memcpy(rs->ambient_probe, d.probe, sizeof d.probe);
     assets::adopt(h, rs);
-#ifndef __vita__
     if (!d.skybox.null())
         if (auto* m = fast_object_cast<Material>(assets::load(h.file, d.skybox))) rs->skybox_id = m->instance_id;
-#endif
     if (!d.spot_cookie.null()) {
         const ser::ObjectHandle sh = assets::db().resolve(h.file, d.spot_cookie);
         if (Object* c = assets::load(h.file, d.spot_cookie)) {

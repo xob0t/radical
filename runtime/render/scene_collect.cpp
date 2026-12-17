@@ -573,10 +573,8 @@ void SceneCull::cull_meshes() {
     auto visit_mesh = [&](Component* comp) {
         auto* mr = static_cast<Renderer*>(comp);
         if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
-#ifndef __vita__
         if (mr->shadow_casting_mode == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic)
             return;
-#endif
         GameObject* go = mr->game_object;
         if (!go || !go->active_in_hierarchy() || go->is_destroyed()) return;
         auto* rigid = fast_object_cast<MeshRenderer>(mr);
@@ -818,7 +816,6 @@ void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>
 
 namespace detail {
 
-#ifndef __vita__
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out) {
     const Frustum frustum = Frustum::from_vp(camera_projection(cam) * camera_world_to_camera(cam));
     std::vector<Renderer*> meshes;
@@ -841,7 +838,6 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
         out.push_back({r, c, e, frustum.intersects_aabb(c, e)});
     }
 }
-#endif
 
 // RADICAL_CULL_PREFETCH=0 turns off the staged prefetching of the sprite cull and batching scans (for A/B runs).
 bool scan_prefetch_enabled() {
@@ -883,9 +879,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             return;
     } else {
         g_cache_meshes.refresh(ClassID::MeshRenderer);
-#ifndef __vita__
         g_cache_skinned_meshes.refresh(ClassID::SkinnedMeshRenderer);
-#endif
         const auto canvases_snap = g_cache_canvases.get();
         have_canvases = !canvases_snap->empty();
         const auto tilemaps_snap = g_cache_tilemaps.get();
