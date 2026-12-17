@@ -4774,10 +4774,10 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
                     return k < sd.keyword_names.size() && sd.keyword_names[k] == "UNITY_HDR_ON";
                 });
                 fe.reads_light_buffer = std::any_of(ps->textures.begin(), ps->textures.end(), [&](const TexBinding& t) {
-                    return t.prop == ids.light_buffer;
+                    return t.prop == ids.light_buffer && pp.ps->reads_texture_slot(t.slot);
                 });
                 fe.reads_normals = std::any_of(ps->textures.begin(), ps->textures.end(), [&](const TexBinding& t) {
-                    return t.prop == ids.camera_normals;
+                    return t.prop == ids.camera_normals && pp.ps->reads_texture_slot(t.slot);
                 });
                 fe.valid = true;
             }
@@ -4788,25 +4788,36 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     const bool world_is_identity = is_identity_matrix(world);
     DrawMatrixScratch mat_scratch;
     const CamEnv* cam_ptr = nullptr;
-    Material::PassDrawPlan& base_plan = ensure_and_update_pass_draw_plan(
-        material, sd, *base, cache.base_pc, DrawPlanKind::Direct, world, world_is_identity, cam_ptr, &mat_scratch);
+    Material::PassDrawPlan* base_plan_ptr = nullptr;
     const auto cur_base_snap = Material::LegacyPrepassCache::PassStateSnap::of(base->state);
-    if (cache.base_indexed_gen != base_plan.build_gen) {
-        cache.base_indexed_gen = base_plan.build_gen;
-        cache.base_state_snap = cur_base_snap;
-        cache.base_reads_lightmap =
-            base_plan.reads_prop(ids.lm_color) || base_plan.reads_prop(ids.lm_dir) ||
-            base_plan.reads_prop(ids.lm_mask) || base_plan.reads_prop(ids.lm_st) || base_plan.reads_prop(ids.lm_hdr);
-    } else if (cache.base_state_snap != cur_base_snap) {
-        cache.base_state_snap = cur_base_snap;
-        const Props state_props{nullptr, &material->props, &sd, nullptr};
-        base_plan.base_state = resolve_state(base->state, state_props, false);
-    }
-    if (has_lm && cache.base_reads_lightmap) return LegacyCachedResult::FallbackSlow;
+    auto ensure_base_plan = [&]() -> bool {
+        if (base_plan_ptr) return true;
+        Material::PassDrawPlan& bp = ensure_and_update_pass_draw_plan(
+            material, sd, *base, cache.base_pc, DrawPlanKind::Direct, world, world_is_identity, cam_ptr, &mat_scratch);
+        if (cache.base_indexed_gen != bp.build_gen) {
+            cache.base_indexed_gen = bp.build_gen;
+            cache.base_state_snap = cur_base_snap;
+            cache.base_reads_lightmap =
+                bp.reads_prop(ids.lm_color) || bp.reads_prop(ids.lm_dir) ||
+                bp.reads_prop(ids.lm_mask) || bp.reads_prop(ids.lm_st) || bp.reads_prop(ids.lm_hdr);
+        } else if (cache.base_state_snap != cur_base_snap) {
+            cache.base_state_snap = cur_base_snap;
+            const Props state_props{nullptr, &material->props, &sd, nullptr};
+            bp.base_state = resolve_state(base->state, state_props, false);
+        }
+        if (has_lm && cache.base_reads_lightmap) return false;
+        base_plan_ptr = &bp;
+        return true;
+    };
 
-    const CamEnv& cam = *cam_ptr;
-    gfx::PipelineState base_state = base_plan.base_state;
-    base_state.front_ccw = cam.into_texture;
+    gfx::PipelineState base_state{};
+    if (fe.reads_light_buffer || fe.reads_normals) {
+        if (!ensure_base_plan()) return LegacyCachedResult::FallbackSlow;
+        base_state = base_plan_ptr->base_state;
+    } else {
+        const Props state_props{nullptr, &material->props, &sd, nullptr};
+        base_state = resolve_state(base->state, state_props, false);
+    }
     if (g_light_scissor_active) base_state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
         apply_engine_stencil(base_state, g_stencil_override, g_reserved_stencil_bits);
@@ -4815,14 +4826,16 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
 
     static std::vector<PrepassLight> lights;
     const LightBlock* ambient = prepass_lights(lights, g_legacy_shadow.light, g_legacy_spot_shadow.light,
-                                               g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
+                                               g_legacy_point_shadows.lights, g_legacy_point_shadows.count,
+                                               !fe.reads_light_buffer);
     if (!fe.reads_light_buffer) lights.clear();
     const bool sample_normals = fe.reads_normals;
     const bool needs_targets = (sample_normals || !lights.empty()) && (base_state.blend.write_mask & 14) == 14;
     gfx::Texture* buffer_gpu = nullptr;
     gfx::Texture* normals_gpu = nullptr;
     if (needs_targets) {
-        const LegacyTargets targets = legacy_targets(cam, lights, fe.hdr, sample_normals);
+        const CamEnv& pre_cam = *cam_ptr;
+        const LegacyTargets targets = legacy_targets(pre_cam, lights, fe.hdr, sample_normals);
         buffer_gpu = targets.buffer;
         normals_gpu = targets.normals;
     }
@@ -4835,6 +4848,8 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     Material::PassDrawPlan& final_plan = ensure_and_update_pass_draw_plan(
         material, sd, *final, fe.pc, DrawPlanKind::Direct, world, world_is_identity, final_cam_ptr, &mat_scratch);
     g_lit_block = nullptr;
+    const CamEnv& cam = cam_ptr ? *cam_ptr : *final_cam_ptr;
+    base_state.front_ccw = cam.into_texture;
 
     const auto cur_final_snap = Material::LegacyPrepassCache::PassStateSnap::of(final->state);
     if (fe.indexed_plan_gen != final_plan.build_gen) {
@@ -5096,10 +5111,17 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         }
     };
 
+    const bool single_pass = !fe.reads_light_buffer && !fe.reads_normals &&
+                             !base_state.stencil.enabled && !final_state.stencil.enabled &&
+                             base_state.zwrite && (final_state.ztest == 7 || final_state.ztest == 3) &&
+                             !offset_diff && base_state.cull == final_state.cull &&
+                             base_state.depth_clip == final_state.depth_clip && !final_state.blend.enabled();
+
     if (normals_gpu) {
+        if (!ensure_base_plan()) return LegacyCachedResult::FallbackSlow;
         if (separate) flush_legacy_prepass();
         legacy_prepass_begin_depth();
-        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, base_plan, cam, nullptr, geometry, &base_state);
+        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, nullptr, geometry, &base_state);
         resolve_final_bindings();
         const LegacyFinalSubmission sub_final{fe.pc.programs.vs, fe.pc.programs.ps, final_state,
                                               cb_out,            uint32_t(n_cb),    tex_out,
@@ -5107,9 +5129,10 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         legacy_prepass_enqueue_final(sub_final, geometry);
         if (separate) flush_legacy_prepass();
     } else if (!needs_targets && !separate && legacy_prepass_active(cam)) {
+        if (!ensure_base_plan()) return LegacyCachedResult::FallbackSlow;
         base_state.blend.write_mask = 0;
         legacy_prepass_begin_depth();
-        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, base_plan, cam, nullptr, geometry, &base_state);
+        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, nullptr, geometry, &base_state);
         resolve_final_bindings();
         const LegacyFinalSubmission sub_final{fe.pc.programs.vs, fe.pc.programs.ps, final_state,
                                               cb_out,            uint32_t(n_cb),    tex_out,
@@ -5117,8 +5140,16 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         legacy_prepass_enqueue_final(sub_final, geometry);
     } else {
         flush_legacy_prepass();
-        base_state.blend.write_mask = 0;
-        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, base_plan, cam, nullptr, geometry, &base_state);
+        if (single_pass) {
+            // Single-pass PrePassFinal bypass: the compiled fragment program samples neither _LightBuffer
+            // nor _CameraNormalsTexture, so fold PrePassBase's depth test/write directly into PrePassFinal.
+            final_state.zwrite = true;
+            final_state.ztest = base_state.ztest;
+        } else {
+            if (!ensure_base_plan()) return LegacyCachedResult::FallbackSlow;
+            base_state.blend.write_mask = 0;
+            submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, nullptr, geometry, &base_state);
+        }
         resolve_final_bindings();
         for (size_t i = 0; i < n_cb; ++i) {
             if (cb_out[i].version) {
@@ -5144,6 +5175,60 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
 
 }  // namespace
 
+bool detail::material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
+                                                   bool has_lights) {
+    if (!material || material->is_destroyed() || material->queue() > 2500) return false;
+    if (!material->shader || material->shader->is_destroyed() || !material->shader->data) return false;
+    const ShaderData& sd = *material->shader->data;
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const ShaderPass *base = nullptr, *final = nullptr;
+    if (!legacy_passes(*sub, base, final)) return false;
+    if (base->state.zwrite.prop < 0 && base->state.zwrite.value == 0.0f) return false;
+
+    const BakedLightmap map = baked_lightmap(renderer);
+    const bool has_lm = (map.color != nullptr);
+    const bool dir_lm = has_lm && map.mode == 1 && map.direction != nullptr;
+    const bool shadow_mask = has_lm && map.shadow_mask != nullptr;
+    const uint8_t mask = (want_hdr ? 1u : 0u) | (has_lm ? 2u : 0u) | (dir_lm ? 4u : 0u) | (shadow_mask ? 8u : 0u);
+
+    if (material->pass_cache_ && material->pass_cache_->legacy_prepass) {
+        const auto& cache = *material->pass_cache_->legacy_prepass;
+        if (cache.dev == device() && cache.shader_id == material->shader->instance_id && cache.sd == &sd &&
+            cache.sub == sub && cache.global_kw_gen == global_keywords_generation() &&
+            cache.mat_kw_ver == material->keywords_version && cache.mat_kw_count == material->keywords.size() &&
+            cache.base_idx == sub->prepass_base_idx && cache.final_idx == sub->prepass_final_idx &&
+            cache.pass_count == uint32_t(sub->passes.size())) {
+            const auto& fe = cache.finals[mask];
+            if (fe.resolved) {
+                return fe.valid && (fe.reads_normals || (fe.reads_light_buffer && has_lights));
+            }
+        }
+    }
+
+    std::vector<std::string> kw = material->keywords;
+    if (has_lm) {
+        kw.emplace_back("LIGHTMAP_ON");
+        if (dir_lm) kw.emplace_back("DIRLIGHTMAP_COMBINED");
+        if (shadow_mask) kw.emplace_back("SHADOWS_SHADOWMASK");
+    } else {
+        kw.emplace_back("LIGHTPROBE_SH");
+    }
+    if (want_hdr) kw.emplace_back("UNITY_HDR_ON");
+    const ProgramVariant* vs = select_variant(sd, final->vs, kw);
+    const ProgramVariant* ps = select_variant(sd, final->ps, kw);
+    if (!vs || !ps) return false;
+    const PairPrograms pp = pair_programs(*vs, *ps);
+    if (!pp.vs || !pp.ps) return false;
+    const LegacyPrepassIds& ids = legacy_prepass_ids();
+    for (const TexBinding& t : ps->textures) {
+        if (!pp.ps->reads_texture_slot(t.slot)) continue;
+        if (t.prop == ids.camera_normals) return true;
+        if (has_lights && t.prop == ids.light_buffer) return true;
+    }
+    return false;
+}
+
 // Resolve both authored programs before committing depth. A missing final must not create an occluder.
 static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, const Props& props,
                                 const std::vector<std::string>& keywords, const DrawEnv& env,
@@ -5154,8 +5239,11 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     std::vector<std::string> kw = baked_keywords ? *baked_keywords : keywords;
     if (!baked_keywords) kw.emplace_back("LIGHTPROBE_SH");
     if (camera_effect_format(g_current) != fmt::R8G8B8A8_UNorm) kw.emplace_back("UNITY_HDR_ON");
+    const ProgramVariant* vs = select_variant(sd, final->vs, kw);
     const ProgramVariant* ps = select_variant(sd, final->ps, kw);
-    if (!ps) return false;
+    if (!vs || !ps) return false;
+    const PairPrograms final_pp = pair_programs(*vs, *ps);
+    if (!final_pp.vs || !final_pp.ps) return false;
     // Match the fragment variant actually available after shader stripping.
     const bool hdr = std::any_of(ps->keywords.begin(), ps->keywords.end(), [&](uint16_t k) {
         return k < sd.keyword_names.size() && sd.keyword_names[k] == "UNITY_HDR_ON";
@@ -5164,9 +5252,6 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     ScopedPendingPass pin(&depth);
     if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return false;
 
-    static std::vector<PrepassLight> lights;
-    const LightBlock* ambient = prepass_lights(lights, g_legacy_shadow.light, g_legacy_spot_shadow.light,
-                                               g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
     Substitute buffer;
     buffer.prop = property_id("_LightBuffer");
     buffer.sampler.filter = gfx::Filter::Point;
@@ -5175,11 +5260,18 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     normals.prop = property_id("_CameraNormalsTexture");
     normals.sampler = buffer.sampler;
     auto reads = [&](int32_t id) {
-        return std::any_of(ps->textures.begin(), ps->textures.end(), [&](const TexBinding& t) { return t.prop == id; });
+        return std::any_of(ps->textures.begin(), ps->textures.end(), [&](const TexBinding& t) {
+            return t.prop == id && final_pp.ps->reads_texture_slot(t.slot);
+        });
     };
-    // A directional lightmap can need the authored normal even with no realtime lights.
-    if (!reads(buffer.prop)) lights.clear();
+    const bool reads_light_buffer = reads(buffer.prop);
     const bool sample_normals = reads(normals.prop);
+    static std::vector<PrepassLight> lights;
+    const LightBlock* ambient = prepass_lights(lights, g_legacy_shadow.light, g_legacy_spot_shadow.light,
+                                               g_legacy_point_shadows.lights, g_legacy_point_shadows.count,
+                                               !reads_light_buffer);
+    // A directional lightmap can need the authored normal even with no realtime lights.
+    if (!reads_light_buffer) lights.clear();
     const bool needs_targets = (sample_normals || !lights.empty()) && (depth.state.blend.write_mask & 14) == 14;
     if (needs_targets) {
         const LegacyTargets targets = legacy_targets(*env.cam, lights, hdr, sample_normals);
@@ -5206,6 +5298,11 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
                           (depth.state.ztest != 3 && depth.state.ztest != 5 && depth.state.ztest != 7) ||
                           (colour.state.ztest != 3 && colour.state.ztest != 7) ||
                           (colour.state.zwrite && offset_diff);
+    const bool single_pass = !reads_light_buffer && !sample_normals &&
+                             !depth.state.stencil.enabled && !colour.state.stencil.enabled &&
+                             depth.state.zwrite && (colour.state.ztest == 7 || colour.state.ztest == 3) &&
+                             !offset_diff && depth.state.cull == colour.state.cull &&
+                             depth.state.depth_clip == colour.state.depth_clip && !colour.state.blend.enabled();
     if (normals.gpu) {
         if (separate) flush_legacy_prepass();
         submit_legacy_prepass(depth, std::move(colour), geometry);
@@ -5217,8 +5314,13 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
         submit_legacy_prepass(depth, std::move(colour), geometry);
     } else {
         flush_legacy_prepass();
-        depth.state.blend.write_mask = 0;
-        submit_pass(depth, geometry);
+        if (single_pass) {
+            colour.state.zwrite = true;
+            colour.state.ztest = depth.state.ztest;
+        } else {
+            depth.state.blend.write_mask = 0;
+            submit_pass(depth, geometry);
+        }
         submit_pass(colour, geometry);
     }
     return true;
