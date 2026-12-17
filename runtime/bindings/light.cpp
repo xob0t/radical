@@ -171,6 +171,24 @@ RADICAL_ICALL("UnityEngine.Light::set_shadows_Injected(System.IntPtr,UnityEngine
               light_set_shadows, (intptr_t self, int32_t v)) {
     if (Light* l = light(self)) l->shadows = v;
 }
+RADICAL_ICALL("UnityEngine.Light::get_shadowResolution_Injected(System.IntPtr)", int32_t, light_get_shadow_resolution,
+              (intptr_t self)) {
+    Light* l = light(self);
+    return l ? l->shadow_resolution : -1;
+}
+RADICAL_ICALL("UnityEngine.Light::set_shadowResolution_Injected(System.IntPtr,UnityEngine.Rendering.LightShadowResolution)",
+              void, light_set_shadow_resolution, (intptr_t self, int32_t v)) {
+    if (Light* l = light(self)) l->shadow_resolution = v;
+}
+RADICAL_ICALL("UnityEngine.Light::get_shadowCustomResolution_Injected(System.IntPtr)", int32_t,
+              light_get_shadow_custom_resolution, (intptr_t self)) {
+    Light* l = light(self);
+    return l ? l->shadow_custom_resolution : -1;
+}
+RADICAL_ICALL("UnityEngine.Light::set_shadowCustomResolution_Injected(System.IntPtr,System.Int32)", void,
+              light_set_shadow_custom_resolution, (intptr_t self, int32_t v)) {
+    if (Light* l = light(self)) l->shadow_custom_resolution = v;
+}
 RADICAL_ICALL("UnityEngine.Light::get_shadowStrength_Injected(System.IntPtr)", float, light_get_shadow_strength,
               (intptr_t self)) {
     Light* l = light(self);
@@ -246,6 +264,8 @@ DIRECT_LIGHT_PROPERTY(intensity, float, "System.Single", intensity)
 DIRECT_LIGHT_PROPERTY(range, float, "System.Single", range)
 DIRECT_LIGHT_PROPERTY(spotAngle, float, "System.Single", spot_angle)
 DIRECT_LIGHT_PROPERTY(shadows, int32_t, "UnityEngine.LightShadows", shadows)
+DIRECT_LIGHT_PROPERTY(shadowResolution, int32_t, "UnityEngine.Rendering.LightShadowResolution", shadow_resolution)
+DIRECT_LIGHT_PROPERTY(shadowCustomResolution, int32_t, "System.Int32", shadow_custom_resolution)
 DIRECT_LIGHT_PROPERTY(shadowStrength, float, "System.Single", shadow_strength)
 DIRECT_LIGHT_PROPERTY(shadowBias, float, "System.Single", shadow_bias)
 DIRECT_LIGHT_PROPERTY(shadowNormalBias, float, "System.Single", shadow_normal_bias)

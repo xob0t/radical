@@ -4,10 +4,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
+#include "assets/assets.h"
 #include "core/env_switch.h"
 #include "core/object.h"
 #include "gfx/device.h"
@@ -21,6 +25,9 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/sprite.h"
+#include "scripting/icalls.h"
+#include "scripting/managed.h"
+#include "serialize/asset_db.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -2198,6 +2205,227 @@ int main() {
         set_pixel_light_count(saved_plc);
         set_sprite_onepass_lights_for_test(-1);
         set_device_for_test(nullptr);
+    }
+
+    // Light shadow resolution defaults, TypeTree deserialization, clone_light, and bindings.
+    {
+        auto push_be32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(uint8_t(x >> 24));
+            v.push_back(uint8_t(x >> 16));
+            v.push_back(uint8_t(x >> 8));
+            v.push_back(uint8_t(x));
+        };
+        auto push_be64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+            push_be32(v, uint32_t(x >> 32));
+            push_be32(v, uint32_t(x));
+        };
+        auto push_le16 = [](std::vector<uint8_t>& v, uint16_t x) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+        };
+        auto push_le32 = [](std::vector<uint8_t>& v, uint32_t x) {
+            v.push_back(uint8_t(x));
+            v.push_back(uint8_t(x >> 8));
+            v.push_back(uint8_t(x >> 16));
+            v.push_back(uint8_t(x >> 24));
+        };
+        auto push_le64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+            push_le32(v, uint32_t(x));
+            push_le32(v, uint32_t(x >> 32));
+        };
+        auto align4 = [](std::vector<uint8_t>& v) {
+            while (v.size() & 3u) v.push_back(0);
+        };
+        struct NodeSpec {
+            uint8_t level;
+            const char* type;
+            const char* name;
+            int32_t byte_size;
+        };
+        auto serialize_tt = [&](const std::vector<NodeSpec>& nodes) {
+            std::vector<uint8_t> strtab, node_bytes, blob;
+            std::unordered_map<std::string, uint32_t> str_off;
+            auto intern = [&](const std::string& s) -> uint32_t {
+                auto it = str_off.find(s);
+                if (it != str_off.end()) return it->second;
+                uint32_t off = uint32_t(strtab.size());
+                strtab.insert(strtab.end(), s.begin(), s.end());
+                strtab.push_back(0);
+                str_off[s] = off;
+                return off;
+            };
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                push_le16(node_bytes, 1);
+                node_bytes.push_back(nodes[i].level);
+                node_bytes.push_back(0);
+                push_le32(node_bytes, intern(nodes[i].type));
+                push_le32(node_bytes, intern(nodes[i].name));
+                push_le32(node_bytes, uint32_t(nodes[i].byte_size));
+                push_le32(node_bytes, uint32_t(i));
+                push_le32(node_bytes, 0);
+                push_le64(node_bytes, 0);
+            }
+            push_le32(blob, uint32_t(nodes.size()));
+            push_le32(blob, uint32_t(strtab.size()));
+            blob.insert(blob.end(), node_bytes.begin(), node_bytes.end());
+            blob.insert(blob.end(), strtab.begin(), strtab.end());
+            return blob;
+        };
+
+        // Type 0: Light with m_Shadows.m_Resolution and m_Shadows.m_CustomResolution.
+        // Type 1: Light without resolution fields (verifies default -1 retention).
+        const std::vector<uint8_t> tt_full = serialize_tt({
+            {0, "Light", "Base", -1},
+            {1, "int", "m_Type", 4},
+            {1, "ShadowSettings", "m_Shadows", -1},
+            {2, "int", "m_Type", 4},
+            {2, "int", "m_Resolution", 4},
+            {2, "int", "m_CustomResolution", 4},
+        });
+        const std::vector<uint8_t> tt_min = serialize_tt({
+            {0, "Light", "Base", -1},
+            {1, "int", "m_Type", 4},
+            {1, "ShadowSettings", "m_Shadows", -1},
+            {2, "int", "m_Type", 4},
+        });
+
+        std::vector<uint8_t> payload_full, payload_min;
+        push_le32(payload_full, uint32_t(Light::Directional));
+        push_le32(payload_full, 2);    // m_Shadows.m_Type = Soft
+        push_le32(payload_full, 3);    // m_Shadows.m_Resolution = VeryHigh
+        push_le32(payload_full, 512);  // m_Shadows.m_CustomResolution = 512
+        push_le32(payload_min, uint32_t(Light::Spot));
+        push_le32(payload_min, 1);  // m_Shadows.m_Type = Hard
+
+        std::vector<uint8_t> meta;
+        const char* ver = "6000.0.60f1";
+        meta.insert(meta.end(), ver, ver + std::strlen(ver) + 1);
+        push_le32(meta, 19);
+        meta.push_back(1);  // enable_type_tree
+        push_le32(meta, 2);
+        auto append_type = [&](const std::vector<uint8_t>& tt) {
+            push_le32(meta, uint32_t(ClassID::Light));
+            meta.push_back(0);
+            push_le16(meta, 0xFFFF);
+            for (int i = 0; i < 16; ++i) meta.push_back(0);
+            meta.insert(meta.end(), tt.begin(), tt.end());
+            push_le32(meta, 0);
+        };
+        append_type(tt_full);
+        append_type(tt_min);
+
+        push_le32(meta, 2);  // object_count
+        align4(meta);
+        push_le64(meta, 101);
+        push_le64(meta, 0);
+        push_le32(meta, uint32_t(payload_full.size()));
+        push_le32(meta, 0);
+        push_le64(meta, 102);
+        push_le64(meta, uint64_t(payload_full.size()));
+        push_le32(meta, uint32_t(payload_min.size()));
+        push_le32(meta, 1);
+        push_le32(meta, 0);  // scripts
+        push_le32(meta, 0);  // externals
+        push_le32(meta, 0);  // ref_types
+        meta.push_back(0);   // user_info
+
+        const uint64_t data_offset = ((48 + meta.size()) + 15ull) & ~15ull;
+        const uint64_t file_size = data_offset + payload_full.size() + payload_min.size();
+        std::vector<uint8_t> ggm;
+        push_be32(ggm, 0);
+        push_be32(ggm, 0);
+        push_be32(ggm, 22);
+        push_be32(ggm, 0);
+        for (int i = 0; i < 4; ++i) ggm.push_back(0);
+        push_be32(ggm, uint32_t(meta.size()));
+        push_be64(ggm, file_size);
+        push_be64(ggm, data_offset);
+        push_be64(ggm, 0);
+        ggm.insert(ggm.end(), meta.begin(), meta.end());
+        while (ggm.size() < data_offset) ggm.push_back(0);
+        ggm.insert(ggm.end(), payload_full.begin(), payload_full.end());
+        ggm.insert(ggm.end(), payload_min.begin(), payload_min.end());
+
+        const std::filesystem::path tmp_dir =
+            std::filesystem::temp_directory_path() / "radical_light_shadow_res_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream f(tmp_dir / "globalgamemanagers", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(ggm.data()), std::streamsize(ggm.size()));
+        }
+
+        Light def_light;
+        expect(def_light.shadow_resolution == -1 && def_light.shadow_custom_resolution == -1,
+               "Light defaults shadow_resolution and shadow_custom_resolution to -1");
+
+        const bool opened = assets::open(tmp_dir.string(), "");
+        expect(opened, "synthetic Light globalgamemanagers opens");
+        if (opened) {
+            auto* sf = assets::db().file("globalgamemanagers");
+            auto* full = dynamic_cast<Light*>(assets::load(assets::db().find(sf, 101)));
+            auto* minimal = dynamic_cast<Light*>(assets::load(assets::db().find(sf, 102)));
+            expect(full && full->shadows == 2 && full->shadow_resolution == 3 &&
+                       full->shadow_custom_resolution == 512,
+                   "load_light deserializes m_Shadows.m_Resolution and m_Shadows.m_CustomResolution");
+            expect(minimal && minimal->shadows == 1 && minimal->shadow_resolution == -1 &&
+                       minimal->shadow_custom_resolution == -1,
+                   "load_light keeps -1 defaults when shadow resolution fields are absent");
+            if (full) {
+                auto* cloned = static_cast<Light*>(clone_light(full));
+                expect(cloned && cloned->shadow_resolution == 3 && cloned->shadow_custom_resolution == 512,
+                       "clone_light preserves shadow_resolution and shadow_custom_resolution");
+                retire_object(cloned);
+                flush_graveyard();
+            }
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        // Bindings: Unity 6 _Injected and Unity 2020 direct icalls.
+        auto get_res_inj = reinterpret_cast<int32_t (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Light::get_shadowResolution_Injected(System.IntPtr)"));
+        auto set_res_inj = reinterpret_cast<void (*)(intptr_t, int32_t)>(icalls::registered_for_test(
+            "UnityEngine.Light::set_shadowResolution_Injected(System.IntPtr,UnityEngine.Rendering.LightShadowResolution)"));
+        auto get_cust_inj = reinterpret_cast<int32_t (*)(intptr_t)>(
+            icalls::registered_for_test("UnityEngine.Light::get_shadowCustomResolution_Injected(System.IntPtr)"));
+        auto set_cust_inj = reinterpret_cast<void (*)(intptr_t, int32_t)>(icalls::registered_for_test(
+            "UnityEngine.Light::set_shadowCustomResolution_Injected(System.IntPtr,System.Int32)"));
+        expect(get_res_inj && set_res_inj && get_cust_inj && set_cust_inj,
+               "Unity 6 Light shadowResolution/shadowCustomResolution icalls registered");
+        if (get_res_inj && set_res_inj && get_cust_inj && set_cust_inj) {
+            Light l;
+            const auto ptr = reinterpret_cast<intptr_t>(&l);
+            expect(get_res_inj(0) == -1 && get_cust_inj(0) == -1, "null Light handle returns -1 shadow resolution");
+            set_res_inj(ptr, 3);
+            set_cust_inj(ptr, 1024);
+            expect(get_res_inj(ptr) == 3 && l.shadow_resolution == 3 &&
+                       get_cust_inj(ptr) == 1024 && l.shadow_custom_resolution == 1024,
+                   "Unity 6 Light shadowResolution/shadowCustomResolution icalls round-trip");
+        }
+#ifndef __vita__
+        auto get_res_dir = reinterpret_cast<int32_t (*)(Il2CppObject*)>(
+            icalls::registered_for_test("UnityEngine.Light::get_shadowResolution()"));
+        auto set_res_dir = reinterpret_cast<void (*)(Il2CppObject*, int32_t)>(icalls::registered_for_test(
+            "UnityEngine.Light::set_shadowResolution(UnityEngine.Rendering.LightShadowResolution)"));
+        auto get_cust_dir = reinterpret_cast<int32_t (*)(Il2CppObject*)>(
+            icalls::registered_for_test("UnityEngine.Light::get_shadowCustomResolution()"));
+        auto set_cust_dir = reinterpret_cast<void (*)(Il2CppObject*, int32_t)>(
+            icalls::registered_for_test("UnityEngine.Light::set_shadowCustomResolution(System.Int32)"));
+        expect(get_res_dir && set_res_dir && get_cust_dir && set_cust_dir,
+               "Unity 2020 direct Light shadowResolution/shadowCustomResolution icalls registered");
+        if (get_res_dir && set_res_dir && get_cust_dir && set_cust_dir) {
+            Light l;
+            intptr_t slot = 0;
+            auto* self = reinterpret_cast<Il2CppObject*>(&slot);
+            managed::set_cached_ptr(self, &l);
+            set_res_dir(self, 2);
+            set_cust_dir(self, 256);
+            expect(get_res_dir(self) == 2 && l.shadow_resolution == 2 &&
+                       get_cust_dir(self) == 256 && l.shadow_custom_resolution == 256,
+                   "Unity 2020 direct Light shadowResolution/shadowCustomResolution icalls round-trip");
+        }
+#endif
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "ALL PASSED");

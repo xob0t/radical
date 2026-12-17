@@ -407,6 +407,95 @@ int main() {
                        tiles[3].split.w == 100, "four CloseFit planes on Medium");
             quality.split4.y = 0;
             expect(inspect(1, 2048, 2048), "unordered splits fall back to a single map");
+            {
+                // Per-light shadowResolution and shadowCustomResolution overrides across
+                // cascaded directional, single-map directional, spot, and point lights.
+                const int max_side = dev->max_texture_side();
+                const int dir_cap = std::min(4096, max_side);
+                quality = {4, 1, 2, 0.25f, {0.1f, 0.3f, 0.6f}};
+                light.shadow_resolution = -1;
+                light.shadow_custom_resolution = -1;
+                expect(inspect(4, 1024, 1024), "cascaded directional follows QualitySettings when FromQualitySettings");
+                light.shadow_resolution = 3;  // VeryHigh overrides High QualitySettings
+                expect(inspect(4, 2048, 2048), "cascaded directional VeryHigh override doubles atlas size");
+                light.shadow_resolution = 0;  // Low overrides High QualitySettings
+                expect(inspect(4, 256, 256), "cascaded directional Low override shrinks atlas size");
+                light.shadow_custom_resolution = 300;
+                expect(inspect(4, 512, 512), "cascaded directional custom resolution rounds up to next power of two");
+                light.shadow_custom_resolution = 64;
+                expect(inspect(4, 128, 128), "cascaded directional custom resolution clamps to 128 minimum");
+                light.shadow_custom_resolution = 10000;
+                expect(inspect(4, dir_cap, dir_cap), "cascaded directional custom resolution respects upper cap");
+                light.shadow_custom_resolution = 0;
+                expect(inspect(4, 256, 256), "non-positive custom resolution falls back to light shadowResolution");
+
+                quality.count = 1;
+                light.shadow_custom_resolution = -1;
+                light.shadow_resolution = 0;
+                expect(inspect(1, 512, 512), "single-map directional honors Low shadowResolution");
+                light.shadow_resolution = 3;
+                expect(inspect(1, dir_cap, dir_cap), "single-map directional honors VeryHigh shadowResolution");
+                light.shadow_custom_resolution = 300;
+                expect(inspect(1, 512, 512), "single-map directional honors custom resolution");
+                light.shadow_resolution = -1;
+                light.shadow_custom_resolution = -1;
+                expect(inspect(1, 2048, 2048), "single-map directional default stays 2048");
+
+                const auto& spot_map = render::detail::g_legacy_spot_shadow;
+                auto inspect_spot = [&](int side) {
+                    render::detail::render_legacy_shadow(&camera, items);
+                    return spot_map.map && spot_map.map->desc.width == side && spot_map.map->desc.height == side;
+                };
+                const float saved_spot_angle = light.spot_angle;
+                light.type = Light::Spot;
+                light.range = 10;
+                light.spot_angle = 90;
+                note_light_changed();
+                quality.resolution = 2;
+                light.shadow_resolution = -1;
+                light.shadow_custom_resolution = -1;
+                expect(inspect_spot(2048), "spot shadow follows High QualitySettings");
+                light.shadow_resolution = 0;
+                expect(inspect_spot(512), "spot shadow Low override shrinks map to 512");
+                light.shadow_resolution = 3;
+                expect(inspect_spot(dir_cap), "spot shadow VeryHigh override grows map to 4096");
+                light.shadow_custom_resolution = 300;
+                expect(inspect_spot(512), "spot shadow custom resolution rounds to next power of two");
+                light.shadow_custom_resolution = 10000;
+                expect(inspect_spot(dir_cap), "spot shadow custom resolution respects cap");
+
+                const auto& point_maps = render::detail::g_legacy_point_shadows;
+                auto capped_point_face = [&](int target) {
+                    int f = target;
+                    while (f > 64 && 6 * f > max_side) f /= 2;
+                    return f;
+                };
+                auto inspect_point = [&](int target_face) {
+                    const int f = capped_point_face(target_face);
+                    render::detail::render_legacy_shadow(&camera, items);
+                    return point_maps.count == 1 && point_maps.face_size == f && point_maps.map &&
+                           point_maps.map->desc.width == 6 * f && point_maps.map->desc.height == f;
+                };
+                light.type = Light::Point;
+                note_light_changed();
+                light.shadow_resolution = -1;
+                light.shadow_custom_resolution = -1;
+                expect(inspect_point(512), "point shadow follows High QualitySettings (512 face)");
+                light.shadow_resolution = 0;
+                expect(inspect_point(128), "point shadow Low override shrinks face to 128");
+                light.shadow_resolution = 3;
+                expect(inspect_point(1024), "point shadow VeryHigh override grows face to 1024");
+                light.shadow_custom_resolution = 250;
+                expect(inspect_point(256), "point shadow custom resolution rounds to next power of two");
+                light.shadow_custom_resolution = 10000;
+                expect(inspect_point(2048), "point shadow custom resolution respects 2048 and max_side caps");
+
+                light.type = Light::Directional;
+                light.spot_angle = saved_spot_angle;
+                light.shadow_resolution = -1;
+                light.shadow_custom_resolution = -1;
+                note_light_changed();
+            }
             camera.target_texture = &target;
             quality = {4, 0, 3, 0.25f, {0.1f, 0.3f, 0.6f}};
             auto at_depth = [&](float z) {

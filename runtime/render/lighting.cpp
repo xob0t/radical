@@ -2062,7 +2062,7 @@ struct LightData {
     float intensity = 1.0f, range = 10.0f, spot_angle = 30.0f, inner_spot_angle = 21.80208f;
     float cookie_size = 10.0f;
     u::Vector2 cookie_size_2d{10.0f, 10.0f};
-    int32_t shadow_type = 0;
+    int32_t shadow_type = 0, shadow_resolution = -1, shadow_custom_resolution = -1;
     float shadow_strength = 1.0f, shadow_bias = 0.05f, shadow_normal_bias = 0.4f, shadow_near_plane = 0.2f;
     u::PPtr cookie;
     int32_t render_mode = Light::Auto;
@@ -2083,6 +2083,8 @@ const ser::Field kLightFields[] = {
     FLD(LightData, "m_CookieSize", F32, cookie_size),
     RADICAL_SER_STRUCT_OPT(LightData, "m_CookieSize2D", cookie_size_2d, &u::Vector2::kFields),
     FLD(LightData, "m_Shadows.m_Type", I32, shadow_type),
+    FLD(LightData, "m_Shadows.m_Resolution", I32, shadow_resolution),
+    FLD(LightData, "m_Shadows.m_CustomResolution", I32, shadow_custom_resolution),
     FLD(LightData, "m_Shadows.m_Strength", F32, shadow_strength),
     FLD(LightData, "m_Shadows.m_Bias", F32, shadow_bias),
     FLD(LightData, "m_Shadows.m_NormalBias", F32, shadow_normal_bias),
@@ -2117,6 +2119,8 @@ Object* load_light(ser::ObjectHandle h) {
     l->inner_spot_angle = d.inner_spot_angle;
     l->cookie_size = d.cookie_size_2d.x > 0.0f ? d.cookie_size_2d.x : d.cookie_size;
     l->shadows = d.shadow_type;
+    l->shadow_resolution = d.shadow_resolution;
+    l->shadow_custom_resolution = d.shadow_custom_resolution;
     l->shadow_strength = d.shadow_strength;
     l->shadow_bias = d.shadow_bias;
     l->shadow_normal_bias = d.shadow_normal_bias;
@@ -2217,6 +2221,15 @@ Component* make_light() {
     return l;
 }
 
+const bool g_registered = [] {
+    assets::register_factory(ClassID::Light, load_light);
+    assets::register_factory(ClassID::RenderSettings, load_render_settings);
+    player::register_component_maker("UnityEngine.Light", make_light, clone_light);
+    return true;
+}();
+
+}  // namespace
+
 Component* clone_light(const Component* src_c) {
     auto* src = static_cast<const Light*>(src_c);
     auto* l = new Light();
@@ -2237,6 +2250,8 @@ Component* clone_light(const Component* src_c) {
     l->culling_mask = src->culling_mask;
     l->rendering_layer_mask = src->rendering_layer_mask;
     l->shadows = src->shadows;
+    l->shadow_resolution = src->shadow_resolution;
+    l->shadow_custom_resolution = src->shadow_custom_resolution;
     l->shadow_strength = src->shadow_strength;
     l->shadow_bias = src->shadow_bias;
     l->shadow_normal_bias = src->shadow_normal_bias;
@@ -2244,15 +2259,6 @@ Component* clone_light(const Component* src_c) {
     l->cookie_id = src->cookie_id;
     return l;
 }
-
-const bool g_registered = [] {
-    assets::register_factory(ClassID::Light, load_light);
-    assets::register_factory(ClassID::RenderSettings, load_render_settings);
-    player::register_component_maker("UnityEngine.Light", make_light, clone_light);
-    return true;
-}();
-
-}  // namespace
 
 void note_light_changed() { g_lights_generation++; }
 

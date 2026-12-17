@@ -61,6 +61,8 @@ public:
     uint32_t culling_mask = 0xffffffffu;
     uint32_t rendering_layer_mask = 1;
     int32_t shadows = 0;  // LightShadows: 0 None, 1 Hard, 2 Soft
+    int32_t shadow_resolution = -1;  // LightShadowResolution: -1 FromQualitySettings, 0 Low .. 3 VeryHigh
+    int32_t shadow_custom_resolution = -1;  // <= 0 uses shadow_resolution
     float shadow_strength = 1.0f;
     float shadow_bias = 0.05f;
     float shadow_normal_bias = 0.4f;
@@ -364,6 +366,8 @@ struct LightAssignment {
 constexpr uint32_t kMaxAddPasses = 32;
 void assign_lights(const LightCandidate* c, size_t n, int32_t pixel_light_count, LightAssignment& out,
                    uint32_t max_add = kMaxAddPasses);
+
+Component* clone_light(const Component* src);
 
 }  // namespace radical::render
 
