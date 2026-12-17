@@ -959,16 +959,40 @@ Mesh* MeshFilter::active_mesh() const {
     return nullptr;
 }
 
-Mesh* MeshRenderer::active_mesh() const {
+const MeshFilter* MeshRenderer::cached_mesh_filter() const {
     if (!game_object) return nullptr;
+    const uint64_t gy = graveyard_flush_epoch();
+    const uint32_t ncomp = uint32_t(game_object->components.size());
+    if (cull_cache.mf_gy_epoch == gy) {
+        if (const MeshFilter* mf = cull_cache.mesh_filter) {
+            if (!mf->is_destroyed() && mf->game_object == game_object && mf->creation == cull_cache.mf_creation)
+                return mf;
+        } else if (cull_cache.mf_comp_count == ncomp &&
+                   cull_cache.mf_class_gen == class_generation(ClassID::MeshFilter)) {
+            return nullptr;
+        }
+    }
+    const MeshFilter* found = nullptr;
     for (Component* c : game_object->components) {
         if (!c || c->is_destroyed() || c->class_id != ClassID::MeshFilter) continue;
-        Mesh* m = static_cast<MeshFilter*>(c)->active_mesh();
-        // Never draw another member's geometry if the mesh changed or the range is malformed.
-        if (m && batch_count && first_submesh + batch_count > m->submesh_count()) return nullptr;
-        return m;
+        found = static_cast<const MeshFilter*>(c);
+        break;
     }
-    return nullptr;
+    cull_cache.mesh_filter = found;
+    cull_cache.mf_creation = found ? found->creation : 0;
+    cull_cache.mf_comp_count = ncomp;
+    cull_cache.mf_gy_epoch = gy;
+    cull_cache.mf_class_gen = class_generation(ClassID::MeshFilter);
+    return found;
+}
+
+Mesh* MeshRenderer::active_mesh() const {
+    const MeshFilter* mf = cached_mesh_filter();
+    if (!mf) return nullptr;
+    Mesh* m = mf->active_mesh();
+    // Never draw another member's geometry if the mesh changed or the range is malformed.
+    if (m && batch_count && first_submesh + batch_count > m->submesh_count()) return nullptr;
+    return m;
 }
 
 Mesh* SkinnedMeshRenderer::active_mesh() const {
@@ -4321,19 +4345,24 @@ struct StaticMeshBatchKeyHash {
 };
 
 bool extract_static_mesh_key(const Drawable& d, const TransformWorldCache& tcache, StaticMeshBatchKey& out_key,
-                             int& out_submesh) {
+                             int& out_submesh, Material*& last_mat, bool& last_coalesceable) {
     if (d.transparent || d.kind != Drawable::MeshR) return false;
     const auto* rigid = fast_object_cast<MeshRenderer>(static_cast<const Renderer*>(d.obj));
-    if (!rigid || rigid->is_destroyed() || !rigid->enabled || rigid->force_rendering_off || !rigid->game_object)
+    if (!rigid || rigid->batch_count != 1 || rigid->is_destroyed() || !rigid->enabled || rigid->force_rendering_off ||
+        !rigid->game_object)
         return false;
-    if (rigid->batch_count != 1) return false;
     if (const PropertySheet* mpb = rigid->property_block_if_any(); mpb && !mpb->all().empty()) return false;
     if (d.world_idx != TransformWorldCache::kInvalid && !is_identity_matrix4(tcache.mesh_world_at(d.world_idx)))
         return false;
     Mesh* mesh = rigid->active_mesh();
     if (!mesh || mesh->is_destroyed() || rigid->first_submesh >= mesh->submesh_count()) return false;
     Material* mat = rigid->active_material_0();
-    if (!mat || !material_is_opaque_coalesceable(mat)) return false;
+    if (!mat) return false;
+    if (mat != last_mat) {
+        last_mat = mat;
+        last_coalesceable = material_is_opaque_coalesceable(mat);
+    }
+    if (!last_coalesceable) return false;
     const int raw_lm = rigid->lightmap().index;
     out_key.mesh = mesh;
     out_key.mat = mat;
@@ -4345,67 +4374,167 @@ bool extract_static_mesh_key(const Drawable& d, const TransformWorldCache& tcach
     return true;
 }
 
-void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t hi, const TransformWorldCache& tcache,
-                                bool use_shared) {
-    if (hi - lo < 2) return;
+struct StaticMeshRun {
+    uint32_t end = 0;
+    Mesh* mesh = nullptr;
+    Material* mat = nullptr;
+};
+
+struct StaticMeshRunTable {
+    struct Slot {
+        uint32_t gen = 0;
+        uint32_t run_id = 0;
+    };
+    std::vector<Slot> index;
+    std::vector<StaticMeshRun> runs;
+    uint32_t gen = 0;
+
+    void reset() {
+        runs.clear();
+        if (++gen == 0) {
+            std::fill(index.begin(), index.end(), Slot{});
+            gen = 1;
+        }
+    }
+    void ensure_size(size_t n) {
+        if (index.size() < n) index.resize(n);
+    }
+    void set(size_t pos, const StaticMeshRun& r) {
+        const uint32_t id = uint32_t(runs.size());
+        runs.push_back(r);
+        index[pos] = {gen, id};
+    }
+    const StaticMeshRun* find(size_t pos) const {
+        if (pos < index.size() && index[pos].gen == gen) return &runs[index[pos].run_id];
+        return nullptr;
+    }
+};
+
+// Flat reusable workspace for grouping opaque static-batched meshes with zero per-frame allocations
+// (no std::unordered_map node churn, no inner std::vector per bucket).
+struct StaticMeshGroupScratch {
+    struct HashSlot {
+        uint32_t gen = 0;
+        uint32_t bid = 0;
+    };
+    struct BucketMeta {
+        StaticMeshBatchKey key;
+        size_t first_pos = 0;
+        int32_t head = -1;
+        int32_t tail = -1;
+        uint32_t count = 0;
+    };
     struct Member {
         int submesh;
         Drawable d;
     };
-    struct Bucket {
-        size_t first_pos = 0;
-        std::vector<Member> members;
-    };
-    static std::unordered_map<StaticMeshBatchKey, uint32_t, StaticMeshBatchKeyHash> shared_map;
-    static std::vector<Bucket> shared_buckets;
-    static std::vector<int32_t> shared_item_bucket;
-    static std::vector<Drawable> shared_out;
-    std::unordered_map<StaticMeshBatchKey, uint32_t, StaticMeshBatchKeyHash> own_map;
-    std::vector<Bucket> own_buckets;
-    std::vector<int32_t> own_item_bucket;
-    std::vector<Drawable> own_out;
-    auto& bmap = use_shared ? shared_map : own_map;
-    auto& buckets = use_shared ? shared_buckets : own_buckets;
-    auto& item_bucket = use_shared ? shared_item_bucket : own_item_bucket;
-    auto& out = use_shared ? shared_out : own_out;
-    bmap.clear();
-    buckets.clear();
-    item_bucket.assign(hi - lo, -1);
+    std::vector<HashSlot> table;
+    uint32_t table_gen = 0;
+    std::vector<BucketMeta> buckets;
+    std::vector<int32_t> next_node;
+    std::vector<int32_t> item_bucket;
+    std::vector<int32_t> item_submesh;
+    std::vector<Member> sort_buf;
+    std::vector<Drawable> out;
 
+    void reset_table(size_t max_entries) {
+        size_t cap = 64;
+        while (cap < max_entries * 2) cap <<= 1;
+        if (table.size() < cap) {
+            table.assign(cap, HashSlot{});
+            table_gen = 1;
+        } else if (++table_gen == 0) {
+            std::fill(table.begin(), table.end(), HashSlot{});
+            table_gen = 1;
+        }
+    }
+
+    uint32_t find_or_insert(const StaticMeshBatchKey& key, size_t first_pos, bool& inserted) {
+        const size_t mask = table.size() - 1;
+        size_t slot = StaticMeshBatchKeyHash{}(key) & mask;
+        for (;;) {
+            HashSlot& hs = table[slot];
+            if (hs.gen != table_gen) {
+                const uint32_t bid = uint32_t(buckets.size());
+                buckets.push_back({key, first_pos, -1, -1, 0});
+                hs.gen = table_gen;
+                hs.bid = bid;
+                inserted = true;
+                return bid;
+            }
+            if (buckets[hs.bid].key == key) {
+                inserted = false;
+                return hs.bid;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+};
+
+void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t hi, size_t opaque_end,
+                                const TransformWorldCache& tcache, bool use_shared,
+                                StaticMeshRunTable& static_runs) {
+    const size_t n = hi - lo;
+    if (n < 2) return;
+    static StaticMeshGroupScratch shared_ws;
+    StaticMeshGroupScratch own_ws;
+    StaticMeshGroupScratch& ws = use_shared ? shared_ws : own_ws;
+    ws.reset_table(n);
+    ws.buckets.clear();
+    ws.next_node.assign(n, -1);
+    ws.item_bucket.assign(n, -1);
+    ws.item_submesh.resize(n);
+
+    Material* last_mat = nullptr;
+    bool last_coalesceable = false;
     bool any_multi = false;
-    for (size_t idx = lo; idx < hi; ++idx) {
+    for (size_t i = 0; i < n; ++i) {
         StaticMeshBatchKey key;
         int submesh = 0;
-        if (!extract_static_mesh_key(list[idx], tcache, key, submesh)) continue;
-        auto [it, inserted] = bmap.emplace(key, uint32_t(buckets.size()));
-        if (inserted) {
-            buckets.emplace_back();
-            buckets.back().first_pos = idx;
+        if (!extract_static_mesh_key(list[lo + i], tcache, key, submesh, last_mat, last_coalesceable)) continue;
+        bool inserted = false;
+        const uint32_t bid = ws.find_or_insert(key, lo + i, inserted);
+        auto& b = ws.buckets[bid];
+        if (b.head < 0) {
+            b.head = b.tail = int32_t(i);
+        } else {
+            ws.next_node[size_t(b.tail)] = int32_t(i);
+            b.tail = int32_t(i);
         }
-        const uint32_t bid = it->second;
-        buckets[bid].members.push_back({submesh, list[idx]});
-        if (buckets[bid].members.size() >= 2) any_multi = true;
-        item_bucket[idx - lo] = int32_t(bid);
+        if (++b.count >= 2) any_multi = true;
+        ws.item_bucket[i] = int32_t(bid);
+        ws.item_submesh[i] = submesh;
     }
     if (!any_multi) return;
 
-    for (Bucket& b : buckets) {
-        if (b.members.size() > 1) {
-            std::sort(b.members.begin(), b.members.end(),
-                      [](const Member& a, const Member& b) { return a.submesh < b.submesh; });
-        }
-    }
-    out.clear();
-    out.reserve(hi - lo);
-    for (size_t idx = lo; idx < hi; ++idx) {
-        const int32_t bid = item_bucket[idx - lo];
+    static_runs.ensure_size(opaque_end);
+    ws.out.clear();
+    ws.out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t bid = ws.item_bucket[i];
         if (bid < 0) {
-            out.push_back(list[idx]);
-        } else if (buckets[size_t(bid)].first_pos == idx) {
-            for (const Member& m : buckets[size_t(bid)].members) out.push_back(m.d);
+            ws.out.push_back(list[lo + i]);
+            continue;
         }
+        const auto& b = ws.buckets[size_t(bid)];
+        if (b.first_pos != lo + i) continue;
+        if (b.count == 1) {
+            ws.out.push_back(list[lo + i]);
+            continue;
+        }
+        const size_t run_start = lo + ws.out.size();
+        ws.sort_buf.clear();
+        for (int32_t cur = b.head; cur >= 0; cur = ws.next_node[size_t(cur)]) {
+            ws.sort_buf.push_back({ws.item_submesh[size_t(cur)], list[lo + size_t(cur)]});
+        }
+        std::sort(ws.sort_buf.begin(), ws.sort_buf.end(),
+                  [](const StaticMeshGroupScratch::Member& a, const StaticMeshGroupScratch::Member& b2) {
+                      return a.submesh < b2.submesh;
+                  });
+        for (const auto& m : ws.sort_buf) ws.out.push_back(m.d);
+        static_runs.set(run_start, {uint32_t(lo + ws.out.size()), b.key.mesh, b.key.mat});
     }
-    std::copy(out.begin(), out.end(), list.begin() + ptrdiff_t(lo));
+    std::copy(ws.out.begin(), ws.out.end(), list.begin() + ptrdiff_t(lo));
 }
 
 }  // namespace
@@ -4477,6 +4606,10 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     std::vector<uint32_t> own_opaque_groups;
     auto& opaque_groups = use_shared ? shared_opaque_groups : own_opaque_groups;
     opaque_groups.clear();
+    static StaticMeshRunTable shared_static_runs;
+    StaticMeshRunTable own_static_runs;
+    auto& static_runs = use_shared ? shared_static_runs : own_static_runs;
+    static_runs.reset();
     if (cam->rendering_path == Camera::DeferredLighting && !cam->orthographic) {
         // In Legacy Deferred, opaque deferred drawables precede forward-only opaque drawables,
         // grouped by receiver light signature (preserving original order within each group).
@@ -4503,12 +4636,23 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             uint32_t last_rmask = 0;
             bool last_recv = false;
             uint32_t last_group = 0;
+            const Material* last_legacy_mat = nullptr;
+            bool last_legacy_ok = false;
             for (size_t i = 0; i < opaque_end; ++i) {
                 const Drawable& d = list[i];
                 uint32_t g = UINT32_MAX;
                 if (d.kind == Drawable::MeshR || d.kind == Drawable::ParticleR) {
                     const auto* r = static_cast<const Renderer*>(d.obj);
-                    if (r && material_uses_legacy_prepass(r->active_material_0())) {
+                    const Material* m0 = r ? r->active_material_0() : nullptr;
+                    bool is_legacy = false;
+                    if (m0) {
+                        if (m0 != last_legacy_mat) {
+                            last_legacy_mat = m0;
+                            last_legacy_ok = material_uses_legacy_prepass(m0);
+                        }
+                        is_legacy = last_legacy_ok;
+                    }
+                    if (is_legacy) {
                         has_deferred = true;
                         const int layer = r->game_object ? r->game_object->layer : 0;
                         const uint32_t rmask = r->rendering_layer_mask;
@@ -4573,10 +4717,17 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     // within each contiguous (deferred_group, queue) MeshR segment, sorted by first_submesh ascending.
     const bool allow_static_mesh_coalesce = g_masks.ranges.empty() && mesh_static_coalesce_enabled();
     if (allow_static_mesh_coalesce && opaque_end > 1) {
-        auto mesh_queue_of = [](const Drawable& d) -> int {
+        const Material* last_q_mat = nullptr;
+        int last_q_val = 2000;
+        auto mesh_queue_of = [&](const Drawable& d) -> int {
             const auto* r = static_cast<const Renderer*>(d.obj);
-            Material* m = r ? r->active_material_0() : nullptr;
-            return m ? m->queue() : 2000;
+            const Material* m = r ? r->active_material_0() : nullptr;
+            if (!m) return 2000;
+            if (m != last_q_mat) {
+                last_q_mat = m;
+                last_q_val = m->queue();
+            }
+            return last_q_val;
         };
         for (size_t seg = 0; seg < opaque_end; ) {
             if (list[seg].kind != Drawable::MeshR) {
@@ -4591,7 +4742,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                    mesh_queue_of(list[end]) == seg_q) {
                 ++end;
             }
-            if (end - seg >= 2) group_opaque_static_meshes(list, seg, end, tcache, use_shared);
+            if (end - seg >= 2) group_opaque_static_meshes(list, seg, end, opaque_end, tcache, use_shared, static_runs);
             seg = end;
         }
     }
@@ -4616,64 +4767,54 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             switch (d.kind) {
                 case Drawable::SpriteR: draw.draw_sprite_item(i); break;
                 case Drawable::MeshR: {
-                    if (allow_static_mesh_coalesce && !d.transparent && i + 1 < list.size() &&
-                        list[i + 1].kind == Drawable::MeshR && !list[i + 1].transparent) {
-                        StaticMeshBatchKey key0, key1;
-                        int sub0 = 0, sub1 = 0;
-                        if (extract_static_mesh_key(d, tcache, key0, sub0) &&
-                            extract_static_mesh_key(list[i + 1], tcache, key1, sub1) && key0 == key1) {
-                            size_t j = i + 2;
-                            while (j < list.size() && list[j].kind == Drawable::MeshR && !list[j].transparent) {
-                                StaticMeshBatchKey kj;
-                                int subj = 0;
-                                if (!extract_static_mesh_key(list[j], tcache, kj, subj) || !(kj == key0)) break;
-                                ++j;
-                            }
-                            if (draw_log::g_on) {
-                                for (size_t k = i + 1; k < j; ++k) draw_log::note("mesh", list[k].obj, false, cur_frame);
-                            }
-                            MeshCall base_mc;
-                            bool have_base = false;
-                            mesh_runs.clear();
-                            for (size_t k = i; k < j; ++k) {
-                                const auto* rk = static_cast<const MeshRenderer*>(list[k].obj);
-                                const int subk = rk->first_submesh;
-                                gfx::Buffer* ib = nullptr;
-                                bool idx32 = false;
-                                gfx::Topology topo = gfx::Topology::Triangles;
-                                int32_t bv = 0;
-                                uint32_t fi = 0, ic = 0;
-                                if (!key0.mesh->submesh_index_info(subk, ib, idx32, topo, bv, fi, ic)) continue;
-                                if (!have_base) {
-                                    if (!key0.mesh->geometry(subk, base_mc.call, base_mc.attribs, nullptr)) continue;
-                                    have_base = true;
-                                    mesh_runs.push_back({fi, ic});
-                                } else if (ib == base_mc.call.index_buffer && idx32 == base_mc.call.index32 &&
-                                           topo == base_mc.call.topology && bv == base_mc.call.base_vertex) {
-                                    if (!mesh_runs.empty() &&
-                                        mesh_runs.back().first_index + mesh_runs.back().index_count == fi) {
-                                        mesh_runs.back().index_count += ic;
-                                    } else {
-                                        mesh_runs.push_back({fi, ic});
-                                    }
+                    if (const StaticMeshRun* run = static_runs.find(i); run && run->end > i + 1) {
+                        const size_t j = run->end;
+                        Mesh* run_mesh = run->mesh;
+                        Material* run_mat = run->mat;
+                        if (draw_log::g_on) {
+                            for (size_t k = i + 1; k < j; ++k) draw_log::note("mesh", list[k].obj, false, cur_frame);
+                        }
+                        MeshCall base_mc;
+                        bool have_base = false;
+                        mesh_runs.clear();
+                        for (size_t k = i; k < j; ++k) {
+                            const auto* rk = static_cast<const MeshRenderer*>(list[k].obj);
+                            const int subk = rk->first_submesh;
+                            gfx::Buffer* ib = nullptr;
+                            bool idx32 = false;
+                            gfx::Topology topo = gfx::Topology::Triangles;
+                            int32_t bv = 0;
+                            uint32_t fi = 0, ic = 0;
+                            if (!run_mesh->submesh_index_info(subk, ib, idx32, topo, bv, fi, ic)) continue;
+                            if (!have_base) {
+                                if (!run_mesh->geometry(subk, base_mc.call, base_mc.attribs, nullptr)) continue;
+                                have_base = true;
+                                mesh_runs.push_back({fi, ic});
+                            } else if (ib == base_mc.call.index_buffer && idx32 == base_mc.call.index32 &&
+                                       topo == base_mc.call.topology && bv == base_mc.call.base_vertex) {
+                                if (!mesh_runs.empty() &&
+                                    mesh_runs.back().first_index + mesh_runs.back().index_count == fi) {
+                                    mesh_runs.back().index_count += ic;
                                 } else {
-                                    submit_mesh_draw_runs(key0.mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
-                                                          Matrix4::identity(), key0.mat);
-                                    mesh_runs.clear();
-                                    base_mc.call.index_buffer = ib;
-                                    base_mc.call.index32 = idx32;
-                                    base_mc.call.topology = topo;
-                                    base_mc.call.base_vertex = bv;
                                     mesh_runs.push_back({fi, ic});
                                 }
+                            } else {
+                                submit_mesh_draw_runs(run_mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
+                                                      Matrix4::identity(), run_mat);
+                                mesh_runs.clear();
+                                base_mc.call.index_buffer = ib;
+                                base_mc.call.index32 = idx32;
+                                base_mc.call.topology = topo;
+                                base_mc.call.base_vertex = bv;
+                                mesh_runs.push_back({fi, ic});
                             }
-                            if (have_base && !mesh_runs.empty()) {
-                                submit_mesh_draw_runs(key0.mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
-                                                      Matrix4::identity(), key0.mat);
-                            }
-                            i = j - 1;
-                            break;
                         }
+                        if (have_base && !mesh_runs.empty()) {
+                            submit_mesh_draw_runs(run_mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
+                                                  Matrix4::identity(), run_mat);
+                        }
+                        i = j - 1;
+                        break;
                     }
                     draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache);
                     break;

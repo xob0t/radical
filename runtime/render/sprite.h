@@ -285,6 +285,41 @@ public:
     uint16_t batch_count = 0;
     int32_t batch_root_id = 0;
 
+    // Per-renderer MeshFilter and static/dynamic world AABB cache (sprite.cpp / scene_collect.cpp):
+    // avoids repeated component scans, find_object(batch_root_id), static_batch_bounds(), and
+    // transform_aabb() across frames and cameras when transforms and meshes haven't changed.
+    struct CullCache {
+        const MeshFilter* mesh_filter = nullptr;
+        uint64_t mf_gy_epoch = 0;
+        uint64_t mf_class_gen = 0;
+        uint32_t mf_creation = 0;
+        uint32_t mf_comp_count = 0;
+        const Transform* render_tf = nullptr;
+        const Mesh* mesh = nullptr;
+        uint64_t graveyard_epoch = 0;
+        uint64_t mesh_rev = 0;
+        uint32_t tf_creation = 0;
+        uint32_t mesh_creation = 0;
+        uint32_t world_ver = 0;
+        int32_t cached_batch_root_id = 0;
+        uint16_t cached_first_submesh = 0;
+        uint16_t cached_batch_count = 0;
+        bool valid = false;
+        bool has_bounds = false;
+        bool has_extents = false;
+        bool tf_is_null = false;
+        bool has_local = false;
+        Vector3 wc{0, 0, 0};
+        Vector3 we{0, 0, 0};
+        Vector3 lc{0, 0, 0};
+        Vector3 le{0, 0, 0};
+        int32_t sl_id = 0;
+        uint32_t sl_gen = 0;
+        int32_t sl_order = 0;
+    };
+    mutable CullCache cull_cache;
+
+    const MeshFilter* cached_mesh_filter() const;
     Mesh* active_mesh() const;
     bool mesh_bounds(Vector3& center, Vector3& extents) const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;

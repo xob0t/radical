@@ -2018,15 +2018,19 @@ void prepass_point_shadow_lights(uint32_t camera_mask, std::vector<PointShadowCa
     }
 }
 
-const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light* sun, const Light* spot,
-                                 const Light* const* points, int point_count, bool include_main_directional) {
+const LightBlock* prepass_lights_view(const std::vector<PrepassLight>*& out_lights, bool want_lights,
+                                      const Light* sun, const Light* spot,
+                                      const Light* const* points, int point_count, bool include_main_directional,
+                                      uint64_t* out_lights_ver) {
+    static const std::vector<PrepassLight> kEmptyLights;
+    out_lights = &kEmptyLights;
+    if (out_lights_ver) *out_lights_ver = 0;
     const FrameLights& f = frame_lights();
     const Renderer* r = g_target ? g_target->renderer : nullptr;
     const int layer = r && r->game_object ? r->game_object->layer : g_target ? g_target->layer : 0;
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     const uint32_t rendering_mask = r ? r->rendering_layer_mask : 1;
     const bool receive = r ? r->receive_shadows : g_target && g_target->receive_shadows;
-    const bool want_lights = (lights != nullptr);
 
     struct PrepassCache {
         uint64_t epoch = 0;
@@ -2043,6 +2047,7 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light*
         int point_count = 0;
         const Light* points[8]{};
         std::vector<PrepassLight> lights;
+        uint64_t lights_ver = 0;
         const LightBlock* block = nullptr;
         uint64_t block_ver = 0;
         uint64_t ambient_epoch = 0;
@@ -2050,6 +2055,7 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light*
         uint64_t ambient_ver = 0;
     };
     static PrepassCache cache;
+    static std::vector<PrepassLight> uncached_lights;
     const bool pts_fit = point_count >= 0 && point_count <= 8;
     if (pts_fit && f.epoch != 0 && cache.epoch == f.epoch && cache.serial == f.serial && cache.frame == f.frame &&
         cache.generation == f.generation && cache.layer == layer && cache.rendering_mask == rendering_mask &&
@@ -2067,12 +2073,19 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light*
             }
         }
         if (same_pts) {
-            if (want_lights) *lights = cache.lights;
+            if (want_lights) {
+                out_lights = &cache.lights;
+                if (out_lights_ver) *out_lights_ver = cache.lights_ver;
+            }
             return cache.block;
         }
     }
 
-    if (want_lights) lights->clear();
+    std::vector<PrepassLight>* dst_lights = nullptr;
+    if (want_lights) {
+        dst_lights = (pts_fit && f.epoch != 0) ? &cache.lights : &uncached_lights;
+        dst_lights->clear();
+    }
     const FrameLight* best_dir = nullptr;
     for (const FrameLight& l : f.lights) {
         if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_mask)) continue;
@@ -2102,8 +2115,8 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light*
                 }
             }
         }
-        lights->push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
-                           {l.color[0], l.color[1], l.color[2], strength}, cone});
+        dst_lights->push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
+                               {l.color[0], l.color[1], l.color[2], strength}, cone});
     }
     const LightBlock* result = nullptr;
     if (include_main_directional && best_dir) {
@@ -2143,11 +2156,27 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light*
         cache.spot = spot;
         cache.point_count = point_count;
         for (int i = 0; i < point_count; ++i) cache.points[i] = points[i];
-        if (want_lights) cache.lights = *lights;
         cache.block = result;
         cache.block_ver = result ? result->version : 0;
+        if (want_lights) {
+            static uint64_t next_lights_ver = 1;
+            cache.lights_ver = next_lights_ver++;
+        }
+    }
+    if (want_lights) {
+        out_lights = dst_lights;
+        if (out_lights_ver) *out_lights_ver = (dst_lights == &cache.lights) ? cache.lights_ver : 0;
     }
     return result;
+}
+
+const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light* sun, const Light* spot,
+                                 const Light* const* points, int point_count, bool include_main_directional) {
+    const std::vector<PrepassLight>* view = nullptr;
+    const LightBlock* block =
+        prepass_lights_view(view, lights != nullptr, sun, spot, points, point_count, include_main_directional);
+    if (lights) *lights = *view;
+    return block;
 }
 
 uint64_t prepass_light_signature(int layer, uint32_t rendering_layer_mask, bool receive_shadows,

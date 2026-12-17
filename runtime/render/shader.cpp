@@ -1344,9 +1344,26 @@ const ShaderProperty* ShaderData::property(int32_t prop) const {
 }
 
 const SubShader* ShaderData::active() const {
-    for (const SubShader& s : subshaders)
-        for (const ShaderPass& p : s.passes)
+    const uint32_t n = uint32_t(subshaders.size());
+    if (active_sub_idx_ >= 0 && uint32_t(active_sub_idx_) < n && active_sub_count_ == n) {
+        const SubShader& s = subshaders[size_t(active_sub_idx_)];
+        if (active_pass_idx_ >= 0 && uint32_t(active_pass_idx_) < s.passes.size()) {
+            const ShaderPass& p = s.passes[size_t(active_pass_idx_)];
             if (!p.vs.empty() && !p.ps.empty()) return &s;
+        }
+    }
+    for (uint32_t si = 0; si < n; ++si) {
+        const SubShader& s = subshaders[si];
+        for (uint32_t pi = 0; pi < uint32_t(s.passes.size()); ++pi) {
+            const ShaderPass& p = s.passes[pi];
+            if (!p.vs.empty() && !p.ps.empty()) {
+                active_sub_idx_ = int32_t(si);
+                active_pass_idx_ = int32_t(pi);
+                active_sub_count_ = n;
+                return &s;
+            }
+        }
+    }
     return nullptr;
 }
 

@@ -519,6 +519,12 @@ struct ShadowMesh {
 };
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out);
 
+// Culled visible drawable list for the camera currently inside render_camera_scene_components()'s
+// after_cull callback (null outside it). Lets camera_needs_legacy_prepass_targets() inspect only
+// renderers visible to `g_cull_visible_cam` instead of scanning every renderer in the scene.
+extern const Camera* g_cull_visible_cam;
+extern const std::vector<Drawable>* g_cull_visible_list;
+
 // Draws `cam`'s sorted scene `list` (sprite.cpp), batching what it can, under the SpriteMasks the camera sees.
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,

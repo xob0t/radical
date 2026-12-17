@@ -338,7 +338,7 @@ public:
     // Lazy per-program patch caches (allocated only for drawn programs) so multi-shader frames
     // don't thrash a small global cache when switching shaders, layouts, or blend states.
     struct VpCache {
-        static constexpr int kCap = 4;
+        static constexpr int kCap = 8;
         struct Entry {
             bool valid = false;
             bool index32 = false;
@@ -355,7 +355,7 @@ public:
         uint8_t next = 0;
     };
     struct FpCache {
-        static constexpr int kCap = 4;
+        static constexpr int kCap = 8;
         struct Entry {
             bool valid = false;
             uint64_t vs_serial = 0;
@@ -2801,7 +2801,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     }
     // (A cross uniform's place is in the zero gaps, so its program always takes the path that clears them.)
     p->ub_direct_uncached_ok = p->ub_use_zero_gaps && p->zero_gaps.empty() && p->direct_f16_uniforms.empty() &&
-                               p->direct_uniforms.size() <= 4 && p->cross_uniforms.empty();
+                               p->direct_uniforms.size() <= 8 && p->cross_uniforms.empty();
     if (p->ub_direct_uncached_ok) {
         for (const gxm::DirectUniform& du : p->direct_uniforms) {
             if (du.bytes < 16 || (du.dst_off & 3) != 0) {
@@ -4430,7 +4430,9 @@ void GxmDevice::draw(const DrawCall& c) {
 
 void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
     if (!ranges || !range_count || lost_) return;
-    if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || scene_prof_active_) {
+    const bool dumping = scene_prof_active_ && gpu_dump_frame_ >= 0 &&
+                         (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1);
+    if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || dumping) {
         Device::draw_indexed_ranges(c, ranges, range_count);
         return;
     }
@@ -4466,6 +4468,11 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
             opaque_.reset();
             if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
             return;
+        }
+        if (scene_prof_active_) {
+            scene_prof_draws_++;
+            if (prim == SCE_GXM_PRIMITIVE_TRIANGLES) scene_prof_tris_ += count / 3;
+            if (c.state.stencil.enabled) scene_prof_stencil_draws_++;
         }
         scene_draws_++;
         draws_++;

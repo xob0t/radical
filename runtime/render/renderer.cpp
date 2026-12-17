@@ -31,8 +31,10 @@
 #include "render/geometry_pool.h"
 #include "render/image.h"
 #include "render/lighting.h"
+#include "render/lightmap.h"
 #include "render/material.h"
 #include "render/ring_space.h"
+#include "render/scene_internal.h"
 #include "render/sprite.h"
 #include "render/texture_pack.h"
 #include "render/ui.h"
@@ -937,29 +939,46 @@ void warn_opaque_shadow_casters(Camera* cam, const std::vector<Item>& items) {
               cam->game_object ? cam->game_object->name.c_str() : "?", m->name.c_str());
         g_shadow_caster_warned = true;
     };
+    static std::vector<const Material*> seen_mats;
+    seen_mats.clear();
+    auto check_m = [&](const Material* m) -> bool {
+        if (!m || m->is_destroyed() || m->queue() > 2500) return false;
+        for (const Material* s : seen_mats)
+            if (s == m) return false;
+        seen_mats.push_back(m);
+        return has_opaque_shadow_caster(m);
+    };
     for (const Item& it : items) {
         const Material* m = it.q && !it.q->quad_data ? it.q->material : nullptr;
-        if (has_opaque_shadow_caster(m)) {
+        if (check_m(m)) {
             warn_once(m);
             return;
         }
     }
     const uint32_t mask = cam->culling_mask;
     if (mask == 0) return;
-    for (Object* o : objects_of_class_raw(ClassID::MeshRenderer)) {
-        auto* mr = static_cast<MeshRenderer*>(o);
-        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) continue;
-        GameObject* go = mr->game_object;
-        if (!go || go->is_destroyed() || !go->active_in_hierarchy()) continue;
-        if (!((mask >> (go->layer & 31)) & 1u)) continue;
+    auto check_renderer = [&](const Renderer* mr) -> bool {
+        if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off) return false;
         const size_t n = mr->material_count();
         for (size_t i = 0; i < n; i++) {
             const Material* m = mr->active_material(i);
-            if (has_opaque_shadow_caster(m)) {
+            if (check_m(m)) {
                 warn_once(m);
-                return;
+                return true;
             }
         }
+        return false;
+    };
+    if (detail::g_cull_visible_list && detail::g_cull_visible_cam == cam) {
+        for (const Drawable& d : *detail::g_cull_visible_list) {
+            if (d.kind == Drawable::MeshR && check_renderer(static_cast<const Renderer*>(d.obj))) return;
+        }
+        return;
+    }
+    static std::vector<Renderer*> active_buf;
+    detail::g_active_meshes.collect_in_mask(mask, active_buf);
+    for (Renderer* r : active_buf) {
+        if (r->class_id == ClassID::MeshRenderer && check_renderer(r)) return;
     }
 }
 
@@ -1091,24 +1110,74 @@ void end_of_camera(Camera* cam) {
 // single-pass mode (sampling neither _LightBuffer nor _CameraNormalsTexture), or no realtime lights
 // and no normals-sampling shaders are present, skipping retain_depth keeps the depth buffer on-chip
 // on tile-based GPUs (Vita GXM) with zero ForceStore/ForceLoad memory traffic.
-bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<Item>& items) {
+bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<Item>& items,
+                                         bool allow_visible_list = true) {
     if (!cam || cam->rendering_path != Camera::DeferredLighting || cam->orthographic) return false;
     const bool want_hdr = camera_effect_format(cam) != fmt::R8G8B8A8_UNorm;
     const bool has_lights = lighting_matters(1);
+    const bool has_any_lm = !lightmaps().empty();
 
-    struct SeenKey {
-        const Material* mat;
-        int lm_index;
+    // Generation-cleared flat open-addressed hash set of (Material*, lm_index) checked in this call.
+    struct SeenSlot {
+        uint32_t gen = 0;
+        const Material* mat = nullptr;
+        int lm_index = -1;
     };
-    static std::vector<SeenKey> seen;
-    seen.clear();
+    struct SeenSet {
+        std::vector<SeenSlot> slots;
+        uint32_t gen = 0;
+        uint32_t count = 0;
+
+        void reset() {
+            if (slots.empty()) slots.resize(128);
+            if (++gen == 0) {
+                std::fill(slots.begin(), slots.end(), SeenSlot{});
+                gen = 1;
+            }
+            count = 0;
+        }
+
+        static size_t hash_key(const Material* m, int lm) {
+            uint64_t h = uintptr_t(m) * 11400714819323198485ull ^ (uint64_t(uint32_t(lm)) * 2654435761ull);
+            return size_t(h ^ (h >> 33));
+        }
+
+        // Returns true if newly inserted; false if already present.
+        bool insert(const Material* m, int lm) {
+            if ((count + 1) * 2 >= slots.size()) {
+                std::vector<SeenSlot> old = std::move(slots);
+                slots.assign(old.size() * 2, SeenSlot{});
+                const uint32_t old_gen = gen;
+                gen = 1;
+                const size_t nmask = slots.size() - 1;
+                for (const SeenSlot& s : old) {
+                    if (s.gen != old_gen) continue;
+                    size_t idx = hash_key(s.mat, s.lm_index) & nmask;
+                    while (slots[idx].gen == gen) idx = (idx + 1) & nmask;
+                    slots[idx] = {gen, s.mat, s.lm_index};
+                }
+            }
+            const size_t mask = slots.size() - 1;
+            size_t idx = hash_key(m, lm) & mask;
+            for (;;) {
+                SeenSlot& s = slots[idx];
+                if (s.gen != gen) {
+                    s = {gen, m, lm};
+                    ++count;
+                    return true;
+                }
+                if (s.mat == m && s.lm_index == lm) return false;
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
+    static SeenSet seen;
+    seen.reset();
+
     auto check_mat = [&](const Material* m, const Renderer* r) -> bool {
         if (!m || m->is_destroyed() || m->queue() > 2500) return false;
-        const int lm_idx = r ? r->lightmap().index : -1;
-        for (const SeenKey& k : seen) {
-            if (k.mat == m && k.lm_index == lm_idx) return false;
-        }
-        seen.push_back({m, lm_idx});
+        const int lm_idx = (has_any_lm && r) ? r->lightmap().index : -1;
+        if (!seen.insert(m, lm_idx)) return false;
         return material_needs_legacy_prepass_targets(m, r, want_hdr, has_lights);
     };
 
@@ -1118,22 +1187,37 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
     }
     const uint32_t mask = cam->culling_mask;
     if (mask == 0) return false;
-    auto check_renderer_list = [&](ClassID cid) -> bool {
-        for (Object* o : objects_of_class_raw(cid)) {
-            auto* r = static_cast<Renderer*>(o);
-            if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->persistent_asset) continue;
-            GameObject* go = r->game_object;
-            if (!go || go->is_destroyed() || go->persistent_asset || !go->active_in_hierarchy()) continue;
-            if (!((mask >> (go->layer & 31)) & 1u)) continue;
-            const size_t n = r->material_count();
-            for (size_t i = 0; i < n; ++i) {
-                if (check_mat(r->active_material(i), r)) return true;
+
+    // Fast path (render_frame_cameras): inspect only renderers that survived frustum culling for `cam`.
+    if (allow_visible_list && detail::g_cull_visible_list && detail::g_cull_visible_cam == cam) {
+        for (const Drawable& d : *detail::g_cull_visible_list) {
+            if (d.kind == Drawable::MeshR) {
+                const auto* r = static_cast<const Renderer*>(d.obj);
+                if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->shadow_casting_mode == 3)
+                    continue;
+                const size_t n = r->material_count();
+                for (size_t i = 0; i < n; ++i) {
+                    if (check_mat(r->active_material(i), r)) return true;
+                }
+            } else if (d.kind == Drawable::ParticleR) {
+                const auto* pr = static_cast<const Renderer*>(d.obj);
+                if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off) continue;
+                if (check_mat(pr->active_material_0(), pr)) return true;
             }
         }
         return false;
-    };
-    if (check_renderer_list(ClassID::MeshRenderer)) return true;
-    if (check_renderer_list(ClassID::SkinnedMeshRenderer)) return true;
+    }
+
+    // Fallback (Camera.Render / pre-cull): scan active-only layer-bucketed mesh renderers + nonempty particles.
+    static std::vector<Renderer*> active_buf;
+    detail::g_active_meshes.collect_in_mask(mask, active_buf);
+    for (Renderer* r : active_buf) {
+        if (!r->enabled || r->force_rendering_off || r->shadow_casting_mode == 3 || r->is_destroyed()) continue;
+        const size_t n = r->material_count();
+        for (size_t i = 0; i < n; ++i) {
+            if (check_mat(r->active_material(i), r)) return true;
+        }
+    }
     for (particles::ParticleSystem* ps : particles::nonempty_systems()) {
         if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
         GameObject* go = ps->game_object;
@@ -1252,7 +1336,7 @@ void render_camera_scene(Camera* cam) {
     depth_scope.bind(cam, items);
     g_active = target;
     bind_device_target(target);
-    const bool need_prepass = camera_needs_legacy_prepass_targets(cam, items);
+    const bool need_prepass = camera_needs_legacy_prepass_targets(cam, items, /*allow_visible_list=*/false);
     if (need_prepass) dev->retain_depth(target ? target->depth.get() : dev->backbuffer_depth());
     set_pixel_viewport(camera_pixel_rect(cam));
     if (need_prepass) {

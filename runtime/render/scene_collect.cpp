@@ -570,7 +570,7 @@ void SceneCull::cull_sprites() {
 CachedLayerList g_cache_skinned_meshes;
 
 void SceneCull::cull_meshes() {
-    auto visit_mesh = [&](Component* comp) {
+    auto visit_mesh_slow = [&](Component* comp) {
         auto* mr = static_cast<Renderer*>(comp);
         if (!mr->enabled || mr->force_rendering_off || mr->is_destroyed()) return;
         if (mr->shadow_casting_mode == 3 && cam->rendering_path == Camera::DeferredLighting && !cam->orthographic)
@@ -602,12 +602,192 @@ void SceneCull::cull_meshes() {
         push_drawable(Drawable::MeshR, mr, tslot, 0, q > 2500, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)),
                       mr->sorting_order, q, distance_of(wc), mr->creation);
     };
-    if (use_fast) {
-        g_active_meshes.collect_in_mask(mask, active_buf);
-        for (Renderer* r : active_buf) visit_mesh(r);
-    } else {
-        g_cache_meshes.for_each_in_mask(mask, visit_mesh);
-        g_cache_skinned_meshes.for_each_in_mask(mask, visit_mesh);
+    if (!use_fast) {
+        g_cache_meshes.for_each_in_mask(mask, visit_mesh_slow);
+        g_cache_skinned_meshes.for_each_in_mask(mask, visit_mesh_slow);
+        return;
+    }
+
+    g_active_meshes.collect_in_mask(mask, active_buf);
+    const size_t n_mr = active_buf.size();
+    Renderer* const* mr_data = active_buf.data();
+    const bool deferred_persp = cam->rendering_path == Camera::DeferredLighting && !cam->orthographic;
+    const bool prefetch = scan_prefetch_enabled();
+    constexpr size_t kAheadObj = 6, kAheadRef = 3;
+    auto prefetch_mesh_r = [](const Renderer* r) {
+        __builtin_prefetch(r, 0, 0);
+        if (r->class_id == ClassID::MeshRenderer) {
+            const auto* rigid = static_cast<const MeshRenderer*>(r);
+            __builtin_prefetch(&rigid->cull_cache, 0, 0);
+            __builtin_prefetch(reinterpret_cast<const char*>(&rigid->cull_cache) + 64, 0, 0);
+        }
+    };
+    if (prefetch) {
+        for (size_t k = 0; k < std::min(n_mr, kAheadObj); ++k) prefetch_mesh_r(mr_data[k]);
+    }
+    for (size_t mi = 0; mi < n_mr; ++mi) {
+        if (prefetch) {
+            if (mi + kAheadObj < n_mr) prefetch_mesh_r(mr_data[mi + kAheadObj]);
+            if (mi + kAheadRef < n_mr && mr_data[mi + kAheadRef]->class_id == ClassID::MeshRenderer) {
+                const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + kAheadRef]);
+                if (const MeshFilter* mf = rigid->cull_cache.mesh_filter) __builtin_prefetch(mf, 0, 0);
+                if (const Transform* pt = rigid->cull_cache.render_tf) __builtin_prefetch(pt, 0, 0);
+                if (const Material* pm = rigid->primary_shared_material_) __builtin_prefetch(pm, 0, 0);
+            }
+            if (mi + 1 < n_mr && mr_data[mi + 1]->class_id == ClassID::MeshRenderer) {
+                const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + 1]);
+                if (const Transform* pt = rigid->cull_cache.render_tf;
+                    pt && rigid->cull_cache.graveyard_epoch == gy_epoch) {
+                    tcache.prefetch_entry(pt);
+                }
+            }
+        }
+        Renderer* mr = mr_data[mi];
+        if (!mr->enabled || mr->force_rendering_off) continue;
+        if (mr->shadow_casting_mode == 3 && deferred_persp) continue;
+        GameObject* go = mr->game_object;
+        if (!go) continue;
+        if (mr->class_id != ClassID::MeshRenderer) {
+            visit_mesh_slow(mr);
+            continue;
+        }
+        auto* rigid = static_cast<MeshRenderer*>(mr);
+        MeshRenderer::CullCache& cc = rigid->cull_cache;
+        const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
+        if (!fast_epoch) {
+            if (rigid->is_destroyed() || rigid->persistent_asset || go->is_destroyed() || go->persistent_asset ||
+                !go->active_in_hierarchy())
+                continue;
+        }
+        Transform* t = nullptr;
+        const uint16_t bcount = rigid->batch_count;
+        const int32_t broot = rigid->batch_root_id;
+        if (bcount == 0) {
+            if (fast_epoch && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count == 0 &&
+                cc.render_tf->game_object == go) {
+                t = const_cast<Transform*>(cc.render_tf);
+            } else {
+                t = go->transform();
+            }
+            if (!t) continue;
+        } else if (broot != 0) {
+            if (fast_epoch && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count != 0 &&
+                cc.cached_batch_root_id == broot && !cc.render_tf->is_destroyed() &&
+                cc.render_tf->instance_id == broot) {
+                t = const_cast<Transform*>(cc.render_tf);
+            } else {
+                t = fast_object_cast<Transform>(find_object(broot));
+            }
+        }
+
+        const MeshFilter* mf = rigid->cached_mesh_filter();
+        Mesh* mesh = mf ? mf->active_mesh() : nullptr;
+        if (mesh && bcount && rigid->first_submesh + bcount > mesh->submesh_count()) mesh = nullptr;
+        if (bcount && !mesh) continue;
+
+        const uint32_t tslot = t ? tcache.resolve_idx(t) : TransformWorldCache::kInvalid;
+        const uint32_t wver = t ? tcache.world_ver_at(tslot) : 0u;
+        const bool tf_same = (cc.render_tf == t) && (cc.tf_is_null == (t == nullptr)) &&
+                             (fast_epoch || !t || cc.tf_creation == t->creation) && (cc.world_ver == wver);
+        const bool mesh_same = (cc.mesh == mesh) && (!mesh || ((fast_epoch || cc.mesh_creation == mesh->creation) &&
+                                                               cc.mesh_rev == mesh->revision())) &&
+                               cc.cached_first_submesh == rigid->first_submesh && cc.cached_batch_count == bcount;
+
+        Vector3 wc, we;
+        bool has_extents = false;
+        if (!rigid->has_custom_bounds && cc.valid && tf_same && mesh_same) {
+            cc.graveyard_epoch = gy_epoch;
+            if (!cc.has_bounds) continue;
+            wc = cc.wc;
+            we = cc.we;
+            has_extents = cc.has_extents;
+        } else {
+            Vector3 lc, le;
+            bool ok_bounds = true;
+            if (rigid->has_custom_bounds) {
+                rigid->get_custom_bounds(lc, le);
+            } else if (cc.has_local && mesh_same) {
+                ok_bounds = cc.has_bounds;
+                lc = cc.lc;
+                le = cc.le;
+            } else {
+                if (bcount) {
+                    ok_bounds = mesh->static_batch_bounds(rigid->first_submesh, bcount, lc, le);
+                } else {
+                    lc = mesh ? mesh->center : Vector3{};
+                    le = mesh ? mesh->extents : Vector3{};
+                }
+                cc.has_local = true;
+                cc.lc = lc;
+                cc.le = le;
+            }
+            if (!ok_bounds) {
+                cc.valid = true;
+                cc.has_bounds = false;
+                cc.has_extents = false;
+                cc.graveyard_epoch = gy_epoch;
+                cc.mesh = mesh;
+                cc.mesh_creation = mesh ? mesh->creation : 0;
+                cc.mesh_rev = mesh ? mesh->revision() : 0;
+                cc.render_tf = t;
+                cc.tf_creation = t ? t->creation : 0;
+                cc.tf_is_null = (t == nullptr);
+                cc.world_ver = wver;
+                cc.cached_batch_root_id = broot;
+                cc.cached_first_submesh = rigid->first_submesh;
+                cc.cached_batch_count = bcount;
+                continue;
+            }
+            if (rigid->has_custom_bounds && cc.valid && tf_same && cc.has_bounds && cc.lc.x == lc.x &&
+                cc.lc.y == lc.y && cc.lc.z == lc.z && cc.le.x == le.x && cc.le.y == le.y && cc.le.z == le.z) {
+                wc = cc.wc;
+                we = cc.we;
+                has_extents = cc.has_extents;
+            } else {
+                if (t) {
+                    transform_aabb(tcache.world_at(tslot), lc, le, wc, we);
+                } else {
+                    wc = lc;
+                    we = le;
+                }
+                has_extents = (le.x > 0.0f || le.y > 0.0f || le.z > 0.0f);
+                cc.wc = wc;
+                cc.we = we;
+                cc.has_extents = has_extents;
+                if (rigid->has_custom_bounds) {
+                    cc.has_local = false;
+                    cc.lc = lc;
+                    cc.le = le;
+                }
+            }
+            cc.valid = true;
+            cc.has_bounds = true;
+            cc.graveyard_epoch = gy_epoch;
+            cc.mesh = mesh;
+            cc.mesh_creation = mesh ? mesh->creation : 0;
+            cc.mesh_rev = mesh ? mesh->revision() : 0;
+            cc.render_tf = t;
+            cc.tf_creation = t ? t->creation : 0;
+            cc.tf_is_null = (t == nullptr);
+            cc.world_ver = wver;
+            cc.cached_batch_root_id = broot;
+            cc.cached_first_submesh = rigid->first_submesh;
+            cc.cached_batch_count = bcount;
+        }
+        if (has_extents && !frustum.intersects_aabb(wc, we)) continue;
+        Material* mat = rigid->active_material_0();
+        const int q = mat ? mat->queue() : 2000;
+        int32_t sl_order;
+        if (cc.sl_gen == sl_gen && cc.sl_id == rigid->sorting_layer_id) {
+            sl_order = cc.sl_order;
+        } else {
+            sl_order = sorting_layer_order_cached(uint32_t(rigid->sorting_layer_id));
+            cc.sl_id = rigid->sorting_layer_id;
+            cc.sl_gen = sl_gen;
+            cc.sl_order = sl_order;
+        }
+        push_drawable(Drawable::MeshR, rigid, tslot, 0, q > 2500, sl_order, rigid->sorting_order, q, distance_of(wc),
+                      rigid->creation);
     }
 }
 
@@ -816,6 +996,9 @@ void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>
 
 namespace detail {
 
+const Camera* g_cull_visible_cam = nullptr;
+const std::vector<Drawable>* g_cull_visible_list = nullptr;
+
 void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_mask, std::vector<ShadowMesh>& out) {
     out.clear();
     const Frustum frustum = Frustum::from_vp(camera_projection(cam) * camera_world_to_camera(cam));
@@ -824,7 +1007,9 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
     g_active_meshes.collect_in_mask(cam->culling_mask & mask, meshes);
     if (meshes.empty()) return;
     static TransformWorldCache shadow_tcache(false);
-    shadow_tcache.begin_pass(cull_cache_enabled(), int64_t(detail::g_visibility.frame));
+    const bool use_fast = cull_cache_enabled();
+    shadow_tcache.begin_pass(use_fast, int64_t(detail::g_visibility.frame));
+    const uint64_t gy_epoch = graveyard_flush_epoch();
     for (const Renderer* r : meshes) {
         if (!r->enabled || r->force_rendering_off || r->is_destroyed() || !(r->rendering_layer_mask & rendering_mask))
             continue;
@@ -840,7 +1025,29 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
         }
         if (!opaque) continue;
         const auto* rigid = fast_object_cast<MeshRenderer>(r);
-        Transform* t = r->render_transform();
+        Transform* t = nullptr;
+        if (rigid && use_fast) {
+            const auto& cc = rigid->cull_cache;
+            const bool fast_ep = (cc.graveyard_epoch == gy_epoch);
+            if (rigid->batch_count == 0) {
+                if (fast_ep && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count == 0 &&
+                    cc.render_tf->game_object == rigid->game_object) {
+                    t = const_cast<Transform*>(cc.render_tf);
+                } else {
+                    t = rigid->game_object ? rigid->game_object->transform() : nullptr;
+                }
+            } else if (rigid->batch_root_id != 0) {
+                if (fast_ep && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count != 0 &&
+                    cc.cached_batch_root_id == rigid->batch_root_id && !cc.render_tf->is_destroyed() &&
+                    cc.render_tf->instance_id == rigid->batch_root_id) {
+                    t = const_cast<Transform*>(cc.render_tf);
+                } else {
+                    t = fast_object_cast<Transform>(find_object(rigid->batch_root_id));
+                }
+            }
+        } else {
+            t = r->render_transform();
+        }
         Matrix4 world = Matrix4::identity();
         bool has_world = false;
         if (t) {
@@ -853,9 +1060,35 @@ void collect_shadow_meshes(const Camera* cam, uint32_t mask, uint32_t rendering_
         Vector3 c{0, 0, 0}, e{0, 0, 0};
         Vector3 lc{0, 0, 0}, le{0, 0, 0};
         bool has_local = false;
-        if (rigid && !r->has_custom_bounds && has_world && rigid->mesh_bounds(lc, le)) {
-            transform_aabb(world, lc, le, c, e);
-            has_local = true;
+        if (rigid && !r->has_custom_bounds && has_world) {
+            bool got_local = false;
+            if (use_fast) {
+                const auto& cc = rigid->cull_cache;
+                const MeshFilter* mf = rigid->cached_mesh_filter();
+                Mesh* mesh = mf ? mf->active_mesh() : nullptr;
+                if (mesh && rigid->batch_count && rigid->first_submesh + rigid->batch_count > mesh->submesh_count())
+                    mesh = nullptr;
+                if (cc.has_local && cc.has_bounds && cc.mesh == mesh &&
+                    (!mesh || ((cc.graveyard_epoch == gy_epoch || cc.mesh_creation == mesh->creation) &&
+                               cc.mesh_rev == mesh->revision())) &&
+                    cc.cached_first_submesh == rigid->first_submesh && cc.cached_batch_count == rigid->batch_count) {
+                    lc = cc.lc;
+                    le = cc.le;
+                    got_local = true;
+                }
+            }
+            if (!got_local) got_local = rigid->mesh_bounds(lc, le);
+            if (got_local) {
+                if (t) {
+                    transform_aabb(world, lc, le, c, e);
+                } else {
+                    c = lc;
+                    e = le;
+                }
+                has_local = true;
+            } else {
+                r->compute_world_bounds(c, e);
+            }
         } else {
             r->compute_world_bounds(c, e);
         }
@@ -880,13 +1113,31 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
                                     const std::function<bool()>* after_cull) {
     // The caller's pre-draw work runs exactly once: after the cull below, or on the way out when there is nothing to
     // cull (it then draws nothing more here).
+    struct ScopedVisibleList {
+        const Camera* prev_cam;
+        const std::vector<Drawable>* prev_list;
+        ScopedVisibleList(const Camera* c, const std::vector<Drawable>* l)
+            : prev_cam(detail::g_cull_visible_cam), prev_list(detail::g_cull_visible_list) {
+            detail::g_cull_visible_cam = c;
+            detail::g_cull_visible_list = l;
+        }
+        ~ScopedVisibleList() {
+            detail::g_cull_visible_cam = prev_cam;
+            detail::g_cull_visible_list = prev_list;
+        }
+    };
     struct AfterCull {
+        const Camera* cam;
         const std::function<bool()>* fn;
         bool done = false;
         ~AfterCull() {
-            if (!done && fn) (*fn)();
+            if (!done && fn) {
+                static const std::vector<Drawable> kEmptyVisible;
+                ScopedVisibleList vis(cam, &kEmptyVisible);
+                (*fn)();
+            }
         }
-    } after{after_cull};
+    } after{cam, after_cull};
     visibility_note_render();
     if (!cam || cam->is_destroyed() || cam->culling_mask == 0) return;
     const uint32_t mask = cam->culling_mask;
@@ -1001,7 +1252,10 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         const uint64_t off_before = visibility_off_events();
         visibility_after_cull();
         after.done = true;
-        if (after_cull && !(*after_cull)()) return;
+        if (after_cull) {
+            ScopedVisibleList vis(cam, &list);
+            if (!(*after_cull)()) return;
+        }
         if (cam->is_destroyed()) return;
         if (visibility_off_events() != off_before) {
             list.erase(std::remove_if(list.begin(), list.end(),

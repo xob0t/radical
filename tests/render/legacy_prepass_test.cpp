@@ -2271,5 +2271,500 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         expect(w == 4 && h == 4, "render scale does not overshoot targets smaller than alignment");
     }
 
+    // 13. Generic draw/cull/prepass CPU caches and invalidation (PassDrawPlan globals, MeshRenderer::CullCache,
+    //     Forward/Unlit PassDrawPlan + static-batch coalescing, legacy particle cached path, lightmap cache, Matrix4::inverse).
+    {
+        // 13a. Matrix4::inverse() 3D affine fast path + singular + projective fallback.
+        {
+            const float qlen = std::sqrt(0.3f * 0.3f + 0.5f * 0.5f + 0.2f * 0.2f + 0.8f * 0.8f);
+            const Quaternion q{0.3f / qlen, -0.5f / qlen, 0.2f / qlen, 0.8f / qlen};
+            const Matrix4 m = Matrix4::trs({3.5f, -7.25f, 11.0f}, q, {2.0f, 0.5f, -3.0f});
+            const Matrix4 inv = m.inverse();
+            const Matrix4 prod = m * inv;
+            float max_err = 0.0f;
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    const float want = (r == c) ? 1.0f : 0.0f;
+                    max_err = std::max(max_err, std::fabs(prod.at(r, c) - want));
+                }
+            }
+            expect(max_err < 1e-4f, "Matrix4::inverse 3D affine TRS * inverse == identity");
+
+            Matrix4 singular = Matrix4::identity();
+            singular.m[0] = 0.0f;
+            const Matrix4 sinv = singular.inverse();
+            expect(sinv.m[0] == 1.0f && sinv.m[5] == 1.0f && sinv.m[10] == 1.0f && sinv.m[15] == 1.0f,
+                   "Matrix4::inverse returns identity for singular affine matrix");
+
+            const Matrix4 persp = Matrix4::perspective(60.0f, 16.0f / 9.0f, 0.3f, 100.0f);
+            const Matrix4 pprod = persp * persp.inverse();
+            float p_err = 0.0f;
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    const float want = (r == c) ? 1.0f : 0.0f;
+                    p_err = std::max(p_err, std::fabs(pprod.at(r, c) - want));
+                }
+            }
+            expect(p_err < 1e-4f, "Matrix4::inverse preserves exact 4x4 projective inverse");
+        }
+
+        // 13b. LightmapData cached Texture2D* invalidation on replace and destroy.
+        {
+            auto lm_a = std::make_unique<Texture2D>();
+            auto lm_b = std::make_unique<Texture2D>();
+            GameObject go;
+            Transform tr;
+            MeshRenderer mr;
+            go.add_component(&tr);
+            go.add_component(&mr);
+            mr.set_lightmap({0, {0.5f, 0.5f, 0.25f, 0.25f}});
+
+            set_lightmaps({LightmapData{lm_a->instance_id, 0, 0}});
+            expect(baked_lightmap(&mr).color == lm_a.get(), "baked_lightmap resolves and caches initial Texture2D");
+            expect(baked_lightmap(&mr).color == lm_a.get(), "baked_lightmap cache hit returns same Texture2D");
+
+            set_lightmaps({LightmapData{lm_b->instance_id, 0, 0}});
+            expect(baked_lightmap(&mr).color == lm_b.get(), "baked_lightmap invalidates cache on set_lightmaps");
+
+            lm_b.reset();
+            expect(baked_lightmap(&mr).color == nullptr, "baked_lightmap invalidates cache when Texture2D is destroyed");
+            set_lightmaps({});
+        }
+
+        // 13c-13g. Spy-device tests for PassDrawPlan in-place globals, Forward/Unlit static-batch coalescing,
+        //          MeshRenderer::CullCache invalidation, camera_needs_legacy_prepass_targets, and legacy particle cache.
+        struct OptSpyTex : gfx::Texture {};
+        struct OptSpyBuf : gfx::Buffer {};
+        struct OptSpyProg : gfx::Program {
+            bool reads_slots = false;
+            bool reads_texture_slot(int) const override { return reads_slots; }
+        };
+        struct OptSpyDev : gfx::Device {
+            OptSpyTex bb_depth;
+            std::vector<gfx::DrawCall> draws;
+            std::vector<size_t> range_calls;
+            std::vector<uint64_t> vs_cb0_vers;
+            std::vector<uint64_t> ps_cb0_vers;
+            std::vector<gfx::Texture*> ps_tex0_binds;
+            float last_ps_cb0[8]{};
+            int retain_depth_calls = 0;
+            gfx::Texture* main_rt = nullptr;
+
+            OptSpyDev() { bb_depth.desc = {64, 64, 1, gfx::Format::D24S8, true}; }
+            gfx::Texture* backbuffer_depth() override { return &bb_depth; }
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind k, size_t size, const void*,
+                                                       gfx::BufferUsage) override {
+                auto b = std::make_unique<OptSpyBuf>();
+                b->kind = k;
+                b->size = size;
+                return b;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return true; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return true; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<OptSpyTex>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage st, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<OptSpyProg>();
+                p->stage = st;
+                return p;
+            }
+            void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+            void retain_depth(gfx::Texture*) override { ++retain_depth_calls; }
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+                if (stage == gfx::Stage::Fragment && slot == 0 && data && size >= 4) {
+                    std::memcpy(last_ps_cb0, data, std::min<size_t>(size, sizeof(last_ps_cb0)));
+                }
+            }
+            void set_constants_versioned(gfx::Stage stage, int slot, const void* data, size_t size,
+                                         uint64_t ver) override {
+                if (stage == gfx::Stage::Vertex && slot == 0) vs_cb0_vers.push_back(ver);
+                if (stage == gfx::Stage::Fragment && slot == 0) ps_cb0_vers.push_back(ver);
+                set_constants(stage, slot, data, size);
+            }
+            void set_texture(gfx::Stage stage, int slot, gfx::Texture* t) override {
+                if (stage == gfx::Stage::Fragment && slot == 0) ps_tex0_binds.push_back(t);
+            }
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall& c) override { draws.push_back(c); }
+            void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges,
+                                     size_t range_count) override {
+                range_calls.push_back(range_count);
+                gfx::Device::draw_indexed_ranges(c, ranges, range_count);
+            }
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        OptSpyDev spy;
+        set_device_for_test(&spy);
+        {
+            RenderTexture rt;
+            rt.width = rt.height = 64;
+            rt.color_format = fmt::R8G8B8A8_UNorm;
+            rt.depth_format = fmt::D24_UNorm_S8_UInt;
+            rt.create();
+            spy.main_rt = rt.color.get();
+
+            Camera cam;
+            GameObject cam_go;
+            Transform cam_tr;
+            cam_go.add_component(&cam_tr);
+            cam_go.add_component(&cam);
+            cam.target_texture = &rt;
+            cam.orthographic = false;
+            cam.allow_hdr = false;
+            cam.rendering_path = Camera::DeferredLighting;
+
+            // Simple mesh at z = 2 (inside camera frustum looking along +Z).
+            Mesh tri_mesh;
+            const Vector3 tpos[3] = {{-0.5f, -0.5f, 2.0f}, {0.0f, 0.5f, 2.0f}, {0.5f, -0.5f, 2.0f}};
+            const uint32_t tidx[3] = {0, 1, 2};
+            tri_mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(tpos), 3);
+            tri_mesh.set_indices(0, 0, tidx, 3, true, 0);
+
+            // 13c. PassDrawPlan in-place global patching (float, texture, state, erase -> 0 plan rebuilds).
+            {
+                const int32_t p_gval = property_id("_TestGlobalVal");
+                const int32_t p_gtex = property_id("_TestGlobalTex");
+                const int32_t p_gcull = property_id("_TestGlobalCull");
+                const int32_t p_unrelated = property_id("_TestUnrelatedGlobal");
+
+                Shader gsh;
+                gsh.data = std::make_shared<ShaderData>();
+                gsh.data->ok = true;
+                gsh.data->subshaders.resize(1);
+                auto& pass = gsh.data->subshaders[0].passes.emplace_back();
+                pass.state.cull.prop = p_gcull;
+                pass.state.cull.value = 2.0f;
+                auto vs_prog = std::make_shared<OptSpyProg>();
+                vs_prog->stage = gfx::Stage::Vertex;
+                auto ps_prog = std::make_shared<OptSpyProg>();
+                ps_prog->stage = gfx::Stage::Fragment;
+                ps_prog->reads_slots = true;
+                pass.vs.variants.resize(1);
+                pass.vs.variants[0].program = vs_prog;
+                pass.vs.variants[0].cbs.push_back(
+                    {-1, "", 0, 64, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true}}});
+                pass.ps.variants.resize(1);
+                pass.ps.variants[0].program = ps_prog;
+                pass.ps.variants[0].cbs.push_back({-1, "", 0, 16, {{p_gval, "_TestGlobalVal", 0, 0, 1}}});
+                pass.ps.variants[0].textures.push_back({p_gtex, "_TestGlobalTex", 0, 0});
+
+                Material gmat;
+                gmat.shader = &gsh;
+
+                GameObject go;
+                Transform tr;
+                MeshFilter mf;
+                MeshRenderer mr;
+                mf.shared_mesh = &tri_mesh;
+                mr.set_shared_material(0, &gmat);
+                go.add_component(&tr);
+                go.add_component(&mf);
+                go.add_component(&mr);
+
+                global_properties().set_float(p_gval, 1.5f);
+                global_properties().set_float(p_gcull, 2.0f);
+                Texture2D gtex1, gtex2;
+                gtex1.reinitialize(2, 2, false, 0xffffffffu);
+                gtex2.reinitialize(2, 2, false, 0xff00ff00u);
+                global_properties().set_texture(p_gtex, &gtex1);
+
+                const uint64_t builds0 = detail::pass_draw_plan_builds_for_test();
+                spy.draws.clear();
+                spy.ps_cb0_vers.clear();
+                spy.ps_tex0_binds.clear();
+                render_camera_scene(&cam);
+                const uint64_t builds1 = detail::pass_draw_plan_builds_for_test();
+                expect(builds1 == builds0 + 1 && spy.draws.size() == 1 && std::fabs(spy.last_ps_cb0[0] - 1.5f) < 1e-4f,
+                       "Unlit mesh builds PassDrawPlan once and delivers initial global float");
+                const uint64_t cb_ver1 = spy.ps_cb0_vers.empty() ? 0 : spy.ps_cb0_vers.back();
+
+                // Update unrelated global -> 0 rebuilds, CB version unchanged.
+                global_properties().set_float(p_unrelated, 42.0f);
+                spy.ps_cb0_vers.clear();
+                render_camera_scene(&cam);
+                expect(detail::pass_draw_plan_builds_for_test() == builds1 && !spy.ps_cb0_vers.empty() &&
+                           spy.ps_cb0_vers.back() == cb_ver1,
+                       "unrelated global float change triggers 0 plan rebuilds and preserves CB version");
+
+                // Update read global float + texture + state cull -> 0 rebuilds, all three update in-place.
+                global_properties().set_float(p_gval, 7.25f);
+                global_properties().set_texture(p_gtex, &gtex2);
+                global_properties().set_float(p_gcull, 0.0f);
+                spy.draws.clear();
+                spy.ps_tex0_binds.clear();
+                render_camera_scene(&cam);
+                expect(detail::pass_draw_plan_builds_for_test() == builds1 &&
+                           std::fabs(spy.last_ps_cb0[0] - 7.25f) < 1e-4f && !spy.draws.empty() &&
+                           spy.draws.back().state.cull == 0 && !spy.ps_tex0_binds.empty() &&
+                           spy.ps_tex0_binds.back() == gtex2.gpu(),
+                       "global float, texture, and state updates patch PassDrawPlan in-place with 0 rebuilds");
+
+                // Erase global float & texture -> 0 rebuilds, CB resets to 0 and texture falls back.
+                global_properties().erase(p_gval);
+                global_properties().erase(p_gtex);
+                spy.ps_tex0_binds.clear();
+                render_camera_scene(&cam);
+                expect(detail::pass_draw_plan_builds_for_test() == builds1 &&
+                           std::fabs(spy.last_ps_cb0[0]) < 1e-5f && !spy.ps_tex0_binds.empty() &&
+                           spy.ps_tex0_binds.back() != gtex2.gpu(),
+                       "erasing global float and texture updates PassDrawPlan in-place with 0 rebuilds");
+
+                global_properties().erase(p_gcull);
+                global_properties().erase(p_unrelated);
+            }
+
+            // 13d. MeshRenderer::CullCache invalidation (transform move, shared_mesh swap, Mesh::set_bounds, AddComponent<MeshFilter>).
+            {
+                Shader sh;
+                sh.data = std::make_shared<ShaderData>();
+                sh.data->ok = true;
+                sh.data->subshaders.resize(1);
+                auto& pass = sh.data->subshaders[0].passes.emplace_back();
+                pass.vs.variants.resize(1);
+                auto svs = std::make_shared<OptSpyProg>();
+                svs->stage = gfx::Stage::Vertex;
+                pass.vs.variants[0].program = svs;
+                pass.ps.variants.resize(1);
+                auto sps = std::make_shared<OptSpyProg>();
+                sps->stage = gfx::Stage::Fragment;
+                pass.ps.variants[0].program = sps;
+                Material mat;
+                mat.shader = &sh;
+
+                Mesh far_mesh;
+                const Vector3 fpos[3] = {{0.0f, 0.0f, -50.0f}, {0.5f, 0.0f, -50.0f}, {0.0f, 0.5f, -50.0f}};
+                far_mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(fpos), 3);
+                far_mesh.set_indices(0, 0, tidx, 3, true, 0);
+
+                GameObject go;
+                Transform tr;
+                MeshRenderer mr;
+                mr.set_shared_material(0, &mat);
+                go.add_component(&tr);
+                go.add_component(&mr);
+
+                // Initially no MeshFilter -> 0 draws (caches null MeshFilter).
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.draws.empty(), "MeshRenderer without MeshFilter draws nothing");
+
+                // Dynamically add MeshFilter -> null cache invalidates via class_generation / components.size().
+                MeshFilter mf;
+                mf.shared_mesh = &tri_mesh;
+                go.add_component(&mf);
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.draws.size() == 1, "MeshRenderer::CullCache invalidates when MeshFilter is added dynamically");
+
+                // Move transform behind camera -> cached world AABB invalidates and frustum-culls it.
+                tr.set_local_position({0.0f, 0.0f, -20.0f});
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.draws.empty(), "MeshRenderer::CullCache invalidates when transform moves outside frustum");
+
+                // Move back in front -> visible again.
+                tr.set_local_position({0.0f, 0.0f, 0.0f});
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.draws.size() == 1, "MeshRenderer::CullCache invalidates when transform moves back into frustum");
+
+                // Swap shared_mesh to behind-camera mesh -> culled.
+                mf.shared_mesh = &far_mesh;
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.draws.empty(), "MeshRenderer::CullCache invalidates when MeshFilter::shared_mesh changes");
+
+                // Update Mesh::set_bounds to overlap frustum -> mesh revision bump invalidates cache.
+                far_mesh.center = {0.0f, 0.0f, 2.0f};
+                far_mesh.extents = {1.0f, 1.0f, 1.0f};
+                far_mesh.changed();
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.draws.size() == 1, "MeshRenderer::CullCache invalidates when Mesh::set_bounds bumps revision");
+
+                // 13e. Unlit opaque static-batch coalescing through submit_mesh_draw_runs PassDrawPlan fast path.
+                mr.enabled = false;
+                Mesh batched;
+                const Vector3 bverts[12] = {
+                    {-1, -1, 2}, {-1, 1, 2}, {0, 1, 2}, {0, -1, 2},
+                    {0, -1, 2},  {0, 1, 2},  {1, 1, 2}, {1, -1, 2},
+                    {-1, -1, 3}, {-1, 1, 3}, {1, 1, 3}, {1, -1, 3},
+                };
+                batched.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(bverts), 12);
+                batched.set_submesh_count(3);
+                for (int sm = 0; sm < 3; ++sm) {
+                    const uint32_t base = uint32_t(sm * 4);
+                    const uint32_t idx[6] = {base, base + 1, base + 2, base, base + 2, base + 3};
+                    batched.set_indices(sm, 0, idx, 6, true, 0);
+                }
+                GameObject bg0, bg2;
+                Transform bt0, bt2;
+                MeshFilter bmf0, bmf2;
+                MeshRenderer bmr0, bmr2;
+                bmf0.shared_mesh = &batched;
+                bmf2.shared_mesh = &batched;
+                bmr0.set_shared_material(0, &mat);
+                bmr2.set_shared_material(0, &mat);
+                bmr0.first_submesh = 0;
+                bmr0.batch_count = 1;
+                bmr2.first_submesh = 2;
+                bmr2.batch_count = 1;
+                bg0.add_component(&bt0);
+                bg0.add_component(&bmf0);
+                bg0.add_component(&bmr0);
+                bg2.add_component(&bt2);
+                bg2.add_component(&bmf2);
+                bg2.add_component(&bmr2);
+
+                spy.range_calls.clear();
+                spy.draws.clear();
+                render_camera_scene(&cam);
+                expect(spy.range_calls.size() == 1 && spy.range_calls[0] == 2 && spy.draws.size() == 2,
+                       "Unlit opaque static-batched meshes coalesce via PassDrawPlan draw_indexed_ranges");
+            }
+
+            // 13f. submit_legacy_particle_draw cached single-pass bypass + read-override fallback,
+            //      and camera_needs_legacy_prepass_targets visible-list cull check in render_frame_cameras.
+            {
+                const int32_t p_tint = property_id("_TestParticleTint");
+                auto make_lp_shader = [&](Shader& out, bool reads_buf) {
+                    out.data = std::make_shared<ShaderData>();
+                    out.data->ok = true;
+                    out.data->subshaders.resize(1);
+                    auto& bp = out.data->subshaders[0].passes.emplace_back();
+                    bp.tags["LightMode"] = "PrePassBase";
+                    bp.state.zwrite.value = 1.0f;
+                    bp.state.ztest.value = 7.0f;
+                    auto bvs = std::make_shared<OptSpyProg>();
+                    bvs->stage = gfx::Stage::Vertex;
+                    auto bps = std::make_shared<OptSpyProg>();
+                    bps->stage = gfx::Stage::Fragment;
+                    bp.vs.variants.resize(1);
+                    bp.vs.variants[0].program = bvs;
+                    bp.ps.variants.resize(1);
+                    bp.ps.variants[0].program = bps;
+
+                    auto& fp = out.data->subshaders[0].passes.emplace_back();
+                    fp.tags["LightMode"] = "PrePassFinal";
+                    fp.state.zwrite.value = 0.0f;
+                    fp.state.ztest.value = 3.0f;
+                    fp.vs.variants.resize(1);
+                    fp.vs.variants[0].program = bvs;
+                    fp.ps.variants.resize(1);
+                    auto fps = std::make_shared<OptSpyProg>();
+                    fps->stage = gfx::Stage::Fragment;
+                    fps->reads_slots = reads_buf;
+                    fp.ps.variants[0].program = fps;
+                    fp.ps.variants[0].textures.push_back({property_id("_LightBuffer"), "_LightBuffer", 0, 0});
+                    fp.ps.variants[0].cbs.push_back({-1, "", 0, 16, {{p_tint, "_TestParticleTint", 0, 0, 1}}});
+                };
+
+                Shader lp_sp_sh, lp_full_sh;
+                make_lp_shader(lp_sp_sh, false);
+                make_lp_shader(lp_full_sh, true);
+                Material lp_sp_mat, lp_full_mat;
+                lp_sp_mat.shader = &lp_sp_sh;
+                lp_sp_mat.props.set_float(p_tint, 1.0f);
+                lp_full_mat.shader = &lp_full_sh;
+
+                // Test camera_needs_legacy_prepass_targets visible-list path via render_frame_cameras:
+                // offscreen deferred mesh does NOT trigger retain_depth; onscreen one DOES.
+                GameObject lgo;
+                Transform ltr;
+                Light dl;
+                dl.type = Light::Directional;
+                dl.intensity = 1.0f;
+                dl.color = {1, 1, 1, 1};
+                lgo.add_component(&ltr);
+                lgo.add_component(&dl);
+                note_light_changed();
+
+                GameObject dgo;
+                Transform dtr;
+                MeshFilter dmf;
+                MeshRenderer dmr;
+                dmf.shared_mesh = &tri_mesh;
+                dmr.set_shared_material(0, &lp_full_mat);
+                dgo.add_component(&dtr);
+                dgo.add_component(&dmf);
+                dgo.add_component(&dmr);
+
+                // Place mesh behind camera: frustum-culled -> visible list empty -> retain_depth skipped!
+                dtr.set_local_position({0.0f, 0.0f, -30.0f});
+                spy.retain_depth_calls = 0;
+                render_frame_cameras({&cam}, {}, "test-offscreen");
+                expect(spy.retain_depth_calls == 0,
+                       "camera_needs_legacy_prepass_targets skips retain_depth when deferred mesh is frustum-culled");
+
+                // Move mesh in front of camera -> visible list includes it -> retain_depth called!
+                dtr.set_local_position({0.0f, 0.0f, 0.0f});
+                spy.retain_depth_calls = 0;
+                render_frame_cameras({&cam}, {}, "test-onscreen");
+                expect(spy.retain_depth_calls > 0,
+                       "camera_needs_legacy_prepass_targets calls retain_depth when deferred mesh is visible");
+
+                // Test submit_legacy_particle_draw cached single-pass vs read-override fallback.
+                dmr.enabled = false;
+                gfx::DrawCall pcall;
+                const gfx::VertexAttrib pattr{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0};
+                auto pvb = spy.create_buffer(gfx::BufferKind::Vertex, sizeof(tpos), tpos, gfx::BufferUsage::Static);
+                pcall.attribs = &pattr;
+                pcall.attrib_count = 1;
+                pcall.streams[0] = {pvb.get(), sizeof(Vector3), 0};
+                pcall.stream_count = 1;
+                pcall.index_count = 3;
+
+                MaterialPropertyBlock unread_block;
+                auto& unread_ovr = unread_block.props;
+                const float one[4] = {1, 1, 1, 1};
+                unread_ovr.set_vector(property_id("_RendererColor"), one);
+                unread_ovr.set_vector(property_id("_Flip"), one);
+
+                int unread_draws = 0;
+                float read_ovr_val = 0.0f;
+                CameraHooks hooks;
+                hooks.render_object = [&](Camera*) {
+                    spy.draws.clear();
+                    spy.last_ps_cb0[0] = 0.0f;
+                    const bool ok1 = submit_legacy_particle_draw(&lp_sp_mat, unread_ovr, pcall);
+                    unread_draws = ok1 ? int(spy.draws.size()) : -1;
+
+                    MaterialPropertyBlock read_block;
+                    read_block.props = unread_ovr;
+                    read_block.props.set_float(p_tint, 9.5f);
+                    spy.last_ps_cb0[0] = 0.0f;
+                    if (submit_legacy_particle_draw(&lp_sp_mat, read_block.props, pcall)) {
+                        detail::flush_legacy_prepass();
+                        read_ovr_val = spy.last_ps_cb0[0];
+                    }
+                };
+                render_frame_cameras({&cam}, hooks, "test-legacy-particle");
+                expect(unread_draws == 1,
+                       "submit_legacy_particle_draw with unread overrides uses cached single-pass bypass (1 draw)");
+                expect(std::fabs(read_ovr_val - 9.5f) < 1e-4f,
+                       "submit_legacy_particle_draw with shader-read override falls back and delivers overridden value");
+            }
+        }
+        set_device_for_test(nullptr);
+    }
+
     return failures ? 1 : 0;
 }

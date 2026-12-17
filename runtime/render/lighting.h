@@ -208,6 +208,13 @@ void prepass_point_shadow_lights(uint32_t camera_mask, std::vector<PointShadowCa
 const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light* sun, const Light* spot,
                                  const Light* const* points = nullptr, int point_count = 0,
                                  bool include_main_directional = false);
+// Zero-copy variant: when `want_lights` is true, sets `*out_lights` to a borrowed vector valid until the next call.
+// If `out_lights_ver` is non-null, writes a monotonic version (non-zero when borrowed from cache) that only bumps when
+// the borrowed lights list is rebuilt.
+const LightBlock* prepass_lights_view(const std::vector<PrepassLight>*& out_lights, bool want_lights,
+                                      const Light* sun, const Light* spot,
+                                      const Light* const* points = nullptr, int point_count = 0,
+                                      bool include_main_directional = false, uint64_t* out_lights_ver = nullptr);
 uint64_t prepass_light_signature(int layer, uint32_t rendering_layer_mask, bool receive_shadows,
                                  const Light* sun, const Light* spot,
                                  const Light* const* points = nullptr, int point_count = 0);

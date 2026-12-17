@@ -311,7 +311,9 @@ struct LegacyFinalSubmission {
     const PreparedPass::Samp* samplers = nullptr;
     uint32_t smp_count = 0;
 };
-LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals);
+LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals,
+                             uint64_t lights_ver = 0);
+uint64_t pass_draw_plan_builds_for_test();
 bool legacy_prepass_active(const CamEnv& env);
 bool material_uses_legacy_prepass(const Material* material);
 bool material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
