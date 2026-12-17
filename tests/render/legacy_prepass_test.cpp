@@ -859,6 +859,143 @@ int main() {
         diffuse_pixel(32, 32, 0, "negative-scale box with normal bias keeps interior");
         diffuse_pixel(19, 32, 90, "negative-scale box shrinks left edge via inverse-transpose normal");
         diffuse_pixel(44, 32, 90, "negative-scale box shrinks right edge via inverse-transpose normal");
+        {
+            // Point light shadow cubemap (6-face 2D atlas): all 6 faces, hard & soft,
+            // shadow_strength, shadows=None, allocation failure, near plane, and two simultaneous lights.
+            light.type = Light::Point;
+            light.intensity = 1;
+            light.range = 10;
+            light.shadow_bias = 0.02f;
+            light.shadow_normal_bias = 0.4f;
+            light.shadow_near_plane = 0.2f;
+            light.shadow_strength = 1;
+            transform.set_local_rotation({0, 0, 0, 1});
+            struct FaceCase {
+                Vector3 dir;
+                int lit_x, lit_y;
+                const char* shadow_label;
+                const char* lit_label;
+            };
+            const FaceCase faces[6] = {
+                {{1, 0, 0}, 32, 8, "point shadow +X face blocks centre", "point shadow +X face leaves exterior lit"},
+                {{-1, 0, 0}, 32, 8, "point shadow -X face blocks centre", "point shadow -X face leaves exterior lit"},
+                {{0, 1, 0}, 56, 32, "point shadow +Y face blocks centre", "point shadow +Y face leaves exterior lit"},
+                {{0, -1, 0}, 56, 32, "point shadow -Y face blocks centre", "point shadow -Y face leaves exterior lit"},
+                {{0, 0, 1}, 32, 8, "point shadow +Z face blocks centre", "point shadow +Z face leaves exterior lit"},
+                {{0, 0, -1}, 32, 8, "point shadow -Z face blocks centre", "point shadow -Z face leaves exterior lit"},
+            };
+            auto draw_point_face = [&](const Vector3& dir, int shadows_mode, bool receive = true) {
+                light.shadows = shadows_mode;
+                transform.set_local_position({-2 * dir.x, -2 * dir.y, 2 - 2 * dir.z});
+                Matrix4 occluder = Matrix4::scale(0.5f, 0.5f, 0.5f);
+                occluder.m[12] = -dir.x;
+                occluder.m[13] = -dir.y;
+                occluder.m[14] = 2 - dir.z;
+                MaterialPropertyBlock face_normal;
+                const float nval[] = {-dir.x, -dir.y, -dir.z, 0.25f};
+                face_normal.props.set_vector(property_id("_TestNormal"), nval);
+                queue_mesh(&box, 0, occluder, &mat, 0, &camera, nullptr, 3, true);
+                queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &face_normal, 0, receive);
+                render_camera_scene(&camera);
+            };
+            // Allocation failure before the atlas exists preserves direct light.
+            gfx::inject_texture_failures(1);
+            draw_point_face({0, 0, 1}, 1);
+            diffuse_pixel(32, 32, 128, "point shadow allocation failure preserves direct light");
+            for (const FaceCase& fc : faces) {
+                draw_point_face(fc.dir, 1);
+                diffuse_pixel(32, 32, 0, fc.shadow_label);
+                diffuse_pixel(fc.lit_x, fc.lit_y, 108, fc.lit_label);
+            }
+            // shadows = None must not cast shadows.
+            draw_point_face({0, 0, 1}, 0);
+            diffuse_pixel(32, 32, 128, "point light with shadows=None leaves centre lit");
+            // receive_shadows = false opts out.
+            draw_point_face({0, 0, 1}, 1, false);
+            diffuse_pixel(32, 32, 128, "point shadow receiver opts out");
+            // shadow_near_plane excludes blocker inside near plane.
+            light.shadow_near_plane = 1.5f;
+            draw_point_face({0, 0, 1}, 1);
+            diffuse_pixel(32, 32, 128, "point shadow near plane excludes closer blocker");
+            light.shadow_near_plane = 0.2f;
+            // Partial shadow_strength = 0.5 in both HDR and LDR.
+            light.shadow_strength = 0.5f;
+            draw_point_face({0, 0, 1}, 1);
+            diffuse_pixel(32, 32, 64, "point shadow partial strength in HDR");
+            camera.allow_hdr = false;
+            draw_point_face({0, 0, 1}, 1);
+            diffuse_pixel(32, 32, 64, "point shadow partial strength in LDR");
+            camera.allow_hdr = true;
+            light.shadow_strength = 1;
+            // Soft point shadows: interior dark, exterior lit.
+            draw_point_face({0, 0, 1}, 2);
+            diffuse_pixel(32, 32, 0, "soft point shadow interior stays dark");
+            diffuse_pixel(32, 8, 108, "soft point shadow exterior stays lit");
+            // Point shadow depth bias threshold (Unity SHADOWS_CUBE_IN_DEPTH_TEX sampling bias).
+            {
+                light.shadows = 1;
+                light.shadow_bias = 0.2f;
+                light.shadow_normal_bias = 0;
+                transform.set_local_position({0, 0, 0});
+                auto check_point_bias = [&](float blocker_dz, int expected_r, const char* label) {
+                    Matrix4 thin = Matrix4::scale(0.08f, 0.08f, 1);
+                    thin.m[14] = blocker_dz;  // quad sits at z = 2 + blocker_dz
+                    queue_mesh(&mesh, 0, thin, &mat, 0, &camera, nullptr, 3, true);
+                    queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &front_normal, 0, true);
+                    render_camera_scene(&camera);
+                    diffuse_pixel(32, 32, expected_r, label);
+                };
+                check_point_bias(-0.15f, 128, "point 0.2 m bias clears 15 cm blocker");
+                check_point_bias(-0.50f, 0, "point 0.2 m bias keeps 50 cm blocker");
+                light.shadow_bias = 0.02f;
+                light.shadow_normal_bias = 0.4f;
+            }
+            // Two simultaneous shadow-casting point lights with independent occluders.
+            {
+                GameObject second_go;
+                Transform second_tr;
+                Light second;
+                second_go.add_component(&second_tr);
+                second_go.add_component(&second);
+                second.type = Light::Point;
+                second.intensity = 1;
+                second.range = 10;
+                second.shadows = 1;
+                second.shadow_bias = 0.02f;
+                second.shadow_normal_bias = 0.4f;
+                second.culling_mask = 1;
+                light.shadows = 1;
+                transform.set_local_position({-1, 0, 0});
+                second_tr.set_local_position({1, 0, 0});
+                auto draw_pair = [&](bool block_a, bool block_b) {
+                    if (block_a) {
+                        Matrix4 ba = Matrix4::scale(0.5f, 0.5f, 0.5f);
+                        ba.m[12] = -0.5f;
+                        ba.m[14] = 1;
+                        queue_mesh(&box, 0, ba, &mat, 0, &camera, nullptr, 3, true);
+                    }
+                    if (block_b) {
+                        Matrix4 bb = Matrix4::scale(0.5f, 0.5f, 0.5f);
+                        bb.m[12] = 0.5f;
+                        bb.m[14] = 1;
+                        queue_mesh(&box, 0, bb, &mat, 0, &camera, nullptr, 3, true);
+                    }
+                    queue_mesh(&mesh, 0, Matrix4::identity(), &mat, 0, &camera, &front_normal, 0, true);
+                    render_camera_scene(&camera);
+                };
+                draw_pair(false, false);
+                diffuse_pixel(32, 32, 203, "two simultaneous point lights sum when unoccluded");
+                draw_pair(true, false);
+                diffuse_pixel(32, 32, 101, "first point light shadowed while second stays lit");
+                draw_pair(false, true);
+                diffuse_pixel(32, 32, 101, "second point light shadowed while first stays lit");
+                draw_pair(true, true);
+                diffuse_pixel(32, 32, 0, "both simultaneous point lights shadowed independently");
+            }
+            transform.set_local_position({});
+            light.type = Light::Directional;
+            light.intensity = 0.5f;
+        }
         transform.set_local_rotation({0, 0, 0, 1});
         light.shadow_bias = 0.05f;
         light.shadow_normal_bias = 0.4f;

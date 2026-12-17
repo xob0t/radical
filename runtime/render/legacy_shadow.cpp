@@ -1,4 +1,4 @@
-// Independent directional and spot maps for perspective legacy deferred cameras.
+// Independent directional, spot, and point shadow maps for perspective legacy deferred cameras.
 #ifndef __vita__
 #include "assets/settings.h"
 #include "render/renderer_internal.h"
@@ -14,6 +14,7 @@
 namespace radical::render::detail {
 
 LegacyShadow g_legacy_shadow, g_legacy_spot_shadow;
+LegacyPointShadows g_legacy_point_shadows;
 
 namespace {
 
@@ -93,21 +94,22 @@ struct Resources {
     std::unique_ptr<gfx::Program> vs;
     std::unique_ptr<gfx::Program> cutout_vs, cutout_ps;
     bool tried_cutout = false;
-    std::unique_ptr<gfx::Texture> directional_map, spot_map;
+    std::unique_ptr<gfx::Texture> directional_map, spot_map, point_map;
     Matrix4 world_to_clip;
     Vector4 light_pos;
     Vector4 light_fwd;
     Vector4 bias;
-    bool spot = false;
+    bool perspective = false;
 
-    gfx::Texture* prepare(gfx::Device* device, bool spot, int width, int height) {
+    enum class MapKind { Directional, Spot, Point };
+    gfx::Texture* prepare(gfx::Device* device, MapKind kind, int width, int height) {
         if (dev != device) {
             *this = {};
             dev = device;
             vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kCaster);
         }
         if (!vs) return nullptr;
-        auto& map = spot ? spot_map : directional_map;
+        auto& map = kind == MapKind::Point ? point_map : (kind == MapKind::Spot ? spot_map : directional_map);
         if (!map || map->desc.width != width || map->desc.height != height) {
             gfx::TextureDesc desc{width, height, 1, gfx::Format::D32F, true};
             desc.no_reclaim = desc.sample_depth = true;
@@ -322,7 +324,8 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
                             shadow.tiles[i]);
     }
     if (!any) return;
-    shadow.map = resources.prepare(dev, spot, size * (shadow.count > 1 ? 2 : 1), size * (shadow.count == 4 ? 2 : 1));
+    shadow.map = resources.prepare(dev, spot ? Resources::MapKind::Spot : Resources::MapKind::Directional,
+                                   size * (shadow.count > 1 ? 2 : 1), size * (shadow.count == 4 ? 2 : 1));
     if (!shadow.map) return;
     shadow.distance = distance;
     shadow.light = light;
@@ -341,7 +344,7 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
         resources.light_pos = {-fwd.x, -fwd.y, -fwd.z, 0.0f};
     }
     resources.light_fwd = {fwd.x, fwd.y, fwd.z, 0.0f};
-    resources.spot = spot;
+    resources.perspective = spot;
     for (int i = 0; i < shadow.count; ++i) {
         if (!shadow.tiles[i].bias.z) continue;
         resources.world_to_clip = shadow.tiles[i].world_to_clip;
@@ -363,11 +366,265 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     }
 }
 
+struct CubeFace {
+    Vector3 right, up, forward;
+};
+
+// Six proper-rotation (det = +1) world-aligned cube face bases matching pointShadowCoverage.
+constexpr CubeFace kCubeFaces[6] = {
+    {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}},   // 0: +X
+    {{0, 0, 1}, {0, 1, 0}, {-1, 0, 0}},   // 1: -X
+    {{1, 0, 0}, {0, 0, -1}, {0, 1, 0}},   // 2: +Y
+    {{1, 0, 0}, {0, 0, 1}, {0, -1, 0}},   // 3: -Y
+    {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}},    // 4: +Z
+    {{-1, 0, 0}, {0, 1, 0}, {0, 0, -1}},  // 5: -Z
+};
+
+Matrix4 point_face_view(const CubeFace& cf, const Vector3& pos) {
+    Matrix4 m{};
+    m.at(0, 0) = cf.right.x;
+    m.at(0, 1) = cf.right.y;
+    m.at(0, 2) = cf.right.z;
+    m.at(0, 3) = -(cf.right.x * pos.x + cf.right.y * pos.y + cf.right.z * pos.z);
+    m.at(1, 0) = cf.up.x;
+    m.at(1, 1) = cf.up.y;
+    m.at(1, 2) = cf.up.z;
+    m.at(1, 3) = -(cf.up.x * pos.x + cf.up.y * pos.y + cf.up.z * pos.z);
+    m.at(2, 0) = cf.forward.x;
+    m.at(2, 1) = cf.forward.y;
+    m.at(2, 2) = cf.forward.z;
+    m.at(2, 3) = -(cf.forward.x * pos.x + cf.forward.y * pos.y + cf.forward.z * pos.z);
+    m.at(3, 3) = 1.0f;
+    return m;
+}
+
+void to_cube_face_aabb(int face, const Vector3& d, const Vector3& e, Vector3& fc, Vector3& fe) {
+    switch (face) {
+        case 0: fc = {-d.z, d.y, d.x}; fe = {e.z, e.y, e.x}; break;   // +X
+        case 1: fc = {d.z, d.y, -d.x}; fe = {e.z, e.y, e.x}; break;   // -X
+        case 2: fc = {d.x, -d.z, d.y}; fe = {e.x, e.z, e.y}; break;   // +Y
+        case 3: fc = {d.x, d.z, -d.y}; fe = {e.x, e.z, e.y}; break;   // -Y
+        case 4: fc = {d.x, d.y, d.z}; fe = {e.x, e.y, e.z}; break;    // +Z
+        default: fc = {-d.x, d.y, -d.z}; fe = {e.x, e.y, e.z}; break; // -Z
+    }
+}
+
+void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, float distance,
+                       LegacyPointShadows& shadows) {
+    std::vector<PointShadowCandidate> candidates;
+    prepass_point_shadow_lights(cam->culling_mask, candidates);
+    if (candidates.empty()) return;
+
+    const Transform* camera = cam->game_object ? cam->game_object->transform() : nullptr;
+    const Vector3 eye = camera ? camera->position() : Vector3{};
+
+    candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](const PointShadowCandidate& c) {
+        const float near_z = std::max(0.001f, c.light->shadow_near_plane);
+        if (!(c.range > near_z)) return true;
+        const float dx = c.pos.x - eye.x, dy = c.pos.y - eye.y, dz = c.pos.z - eye.z;
+        const float reach = distance + c.range;
+        return dx * dx + dy * dy + dz * dz > reach * reach;
+    }), candidates.end());
+    if (candidates.empty()) return;
+
+    auto priority = [&](const PointShadowCandidate& c) {
+        const float dx = c.pos.x - eye.x, dy = c.pos.y - eye.y, dz = c.pos.z - eye.z;
+        const float d2 = dx * dx + dy * dy + dz * dz;
+        return c.luminance / (1.0f + d2 / (c.range * c.range));
+    };
+    std::stable_sort(candidates.begin(), candidates.end(), [&](const PointShadowCandidate& a,
+                                                               const PointShadowCandidate& b) {
+        return priority(a) > priority(b);
+    });
+
+    uint32_t union_mask = 0, union_rendering = 0;
+    for (const PointShadowCandidate& c : candidates) {
+        union_mask |= c.light->culling_mask;
+        union_rendering |= c.light->rendering_layer_mask;
+    }
+    std::vector<ShadowMesh> meshes;
+    collect_shadow_meshes(cam, union_mask, union_rendering, meshes);
+
+    struct QueuedWorld {
+        const Queued* q;
+        Vector3 center, extents;
+        uint32_t layer_bit;
+    };
+    std::vector<QueuedWorld> queued_items;
+    for (const Item& item : items) {
+        const Queued& q = *item.q;
+        if (q.quad_data || q.material->queue() > 2500) continue;
+        const uint32_t layer_bit = 1u << (uint32_t(q.layer) & 31u);
+        if (!(cam->culling_mask & union_mask & layer_bit)) continue;
+        Vector3 c, e;
+        transform_aabb(q.matrix, q.mesh->center, q.mesh->extents, c, e);
+        queued_items.push_back({&q, c, e, layer_bit});
+    }
+
+    struct FacePlan {
+        bool active = false;
+        float max_z = 0;
+    };
+    struct LightPlan {
+        const Light* light = nullptr;
+        Vector3 pos{};
+        float near_z = 0, far_z = 0;
+        FacePlan faces[6]{};
+        std::vector<Caster> casters;
+    };
+    std::vector<LightPlan> plans;
+    plans.reserve(std::min<size_t>(candidates.size(), kMaxPointShadows));
+
+    for (const PointShadowCandidate& cand : candidates) {
+        if (int(plans.size()) >= kMaxPointShadows) break;
+        LightPlan plan;
+        plan.light = cand.light;
+        plan.pos = cand.pos;
+        plan.near_z = std::max(0.001f, cand.light->shadow_near_plane);
+        plan.far_z = cand.range;
+        const Light* light = cand.light;
+        const Vector3 pos = cand.pos;
+        const float near_z = plan.near_z, far_z = plan.far_z;
+
+        auto overlaps_sphere = [&](const Vector3& c, const Vector3& e) {
+            const float dx = std::max(0.0f, std::abs(pos.x - c.x) - e.x);
+            const float dy = std::max(0.0f, std::abs(pos.y - c.y) - e.y);
+            const float dz = std::max(0.0f, std::abs(pos.z - c.z) - e.z);
+            return dx * dx + dy * dy + dz * dz <= far_z * far_z;
+        };
+        auto include_receiver = [&](const Vector3& c, const Vector3& e) {
+            const Vector3 lo{
+                std::max({c.x - e.x, eye.x - distance, pos.x - far_z}),
+                std::max({c.y - e.y, eye.y - distance, pos.y - far_z}),
+                std::max({c.z - e.z, eye.z - distance, pos.z - far_z}),
+            };
+            const Vector3 hi{
+                std::min({c.x + e.x, eye.x + distance, pos.x + far_z}),
+                std::min({c.y + e.y, eye.y + distance, pos.y + far_z}),
+                std::min({c.z + e.z, eye.z + distance, pos.z + far_z}),
+            };
+            if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) return;
+            const Vector3 rc{(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
+            const Vector3 re{(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
+            if (!overlaps_sphere(rc, re)) return;
+            const Vector3 d{rc.x - pos.x, rc.y - pos.y, rc.z - pos.z};
+            for (int f = 0; f < 6; ++f) {
+                Vector3 fc, fe;
+                to_cube_face_aabb(f, d, re, fc, fe);
+                if (fc.z + fe.z < near_z || fc.z - fe.z > far_z) continue;
+                const float z_hi = std::min(far_z, fc.z + fe.z);
+                if (fc.x - fe.x > z_hi || fc.x + fe.x < -z_hi ||
+                    fc.y - fe.y > z_hi || fc.y + fe.y < -z_hi) continue;
+                plan.faces[f].active = true;
+                plan.faces[f].max_z = std::max(plan.faces[f].max_z, z_hi);
+            }
+        };
+
+        for (const ShadowMesh& m : meshes) {
+            const Renderer* r = m.renderer;
+            if (!(r->rendering_layer_mask & light->rendering_layer_mask)) continue;
+            const int layer = r->game_object ? r->game_object->layer : 0;
+            if (!(light->culling_mask & (1u << (uint32_t(layer) & 31u)))) continue;
+            if (m.visible && r->receive_shadows && r->shadow_casting_mode != 3)
+                include_receiver(m.center, m.extents);
+            if (r->shadow_casting_mode && overlaps_sphere(m.center, m.extents))
+                plan.casters.push_back({r, nullptr, m.center, m.extents});
+        }
+        if (light->rendering_layer_mask & 1) {
+            for (const QueuedWorld& qw : queued_items) {
+                if (!(light->culling_mask & qw.layer_bit)) continue;
+                const Queued& q = *qw.q;
+                if (q.receive_shadows && q.cast_shadows != 3)
+                    include_receiver(qw.center, qw.extents);
+                if (q.cast_shadows && overlaps_sphere(qw.center, qw.extents))
+                    plan.casters.push_back({nullptr, &q, qw.center, qw.extents});
+            }
+        }
+        bool any_face = false;
+        for (const FacePlan& fp : plan.faces) any_face |= fp.active;
+        if (any_face && !plan.casters.empty()) plans.push_back(std::move(plan));
+    }
+    if (plans.empty()) return;
+
+    const int count = int(plans.size());
+    int face_size = 128 << std::clamp(assets::settings().cascades.resolution, 0, 3);
+    const int max_side = dev->max_texture_side();
+    while (face_size > 64 && (6 * face_size > max_side || count * face_size > max_side)) face_size /= 2;
+    gfx::Texture* map = resources.prepare(dev, Resources::MapKind::Point, 6 * face_size, count * face_size);
+    if (!map) return;
+
+    shadows.map = map;
+    shadows.count = count;
+    shadows.face_size = face_size;
+    shadows.distance = distance;
+
+    RestoreTarget restore{dev};
+    dev->set_render_target(nullptr, map);
+    const float empty[4] = {};
+    dev->clear(false, empty, true, 0, false, 0);
+    LightTarget target;
+    ScopedLightTarget scope(&target);
+    resources.perspective = true;
+    const float texel = 2.0f / float(face_size);
+
+    for (int slot = 0; slot < count; ++slot) {
+        const LightPlan& plan = plans[slot];
+        const Light& light = *plan.light;
+        const float inv_span = 1.0f / (plan.far_z - plan.near_z);
+        const float proj_a = plan.near_z * plan.far_z * inv_span;  // n*f / (f - n)
+        const float proj_b = -plan.near_z * inv_span;              // -n / (f - n)
+        const float soft = light.shadows == 2 ? 1.0f : 0.0f;
+        const float bias = std::max(light.shadow_bias, 0.0f);
+        shadows.lights[slot] = plan.light;
+        shadows.params[slot] = {proj_a, proj_b, bias, soft};
+        resources.light_pos = {plan.pos.x, plan.pos.y, plan.pos.z, 1.0f};
+        // Unity's SHADOWS_CUBE_IN_DEPTH_TEX skips caster depth bias and applies it when sampling.
+        resources.bias = {0.0f, std::max(light.shadow_normal_bias, 0.0f) * texel, float(face_size), soft};
+        // Exact 90-degree reversed-Z projection into a texture target (cot = 1, Y flipped).
+        Matrix4 proj{};
+        proj.at(0, 0) = 1.0f;
+        proj.at(1, 1) = -1.0f;
+        proj.at(2, 2) = proj_b;
+        proj.at(2, 3) = proj_a;
+        proj.at(3, 2) = 1.0f;
+        const float bias_pad = std::max(light.shadow_bias, 0.0f) + 0.1f;
+
+        for (int face = 0; face < 6; ++face) {
+            if (!plan.faces[face].active) continue;
+            const float face_limit = std::min(plan.far_z, plan.faces[face].max_z + bias_pad);
+            const CubeFace& cf = kCubeFaces[face];
+            resources.light_fwd = {cf.forward.x, cf.forward.y, cf.forward.z, 0.0f};
+            resources.world_to_clip = proj * point_face_view(cf, plan.pos);
+            dev->set_viewport({face * face_size, slot * face_size, face_size, face_size});
+            for (const Caster& caster : plan.casters) {
+                const Vector3 rel{caster.center.x - plan.pos.x, caster.center.y - plan.pos.y,
+                                  caster.center.z - plan.pos.z};
+                Vector3 fc, fe;
+                to_cube_face_aabb(face, rel, caster.extents, fc, fe);
+                if (fc.z + fe.z < plan.near_z || fc.z - fe.z > face_limit) continue;
+                const float z_hi = std::min(face_limit, fc.z + fe.z);
+                if (fc.x - fe.x > z_hi || fc.x + fe.x < -z_hi ||
+                    fc.y - fe.y > z_hi || fc.y + fe.y < -z_hi) continue;
+                if (const Renderer* r = caster.renderer) {
+                    target.casting = r->shadow_casting_mode;
+                    const Transform* t = r->render_transform();
+                    draw_mesh_renderer(r, t ? transform_local_to_world(t) : Matrix4::identity());
+                } else {
+                    const Queued& q = *caster.queued;
+                    target.casting = q.cast_shadows;
+                    submit_mesh_draw(q.mesh, q.submesh, q.matrix, q.material, q.has_props ? &q.props : nullptr);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     g_legacy_shadow = {};
     g_legacy_spot_shadow = {};
+    g_legacy_point_shadows = {};
     if (cam->rendering_path != Camera::DeferredLighting || cam->orthographic) return;
     const float distance = std::min(assets::settings().shadow_distance, cam->far_clip);
     if (!(distance > 0)) return;
@@ -375,6 +632,7 @@ void render_legacy_shadow(Camera* cam, const std::vector<Item>& items) {
     if (!dev || !(g_target_rt ? g_target_rt->depth.get() : dev->backbuffer_depth())) return;
     render_map(cam, items, dev, distance, Light::Directional, g_legacy_shadow);
     render_map(cam, items, dev, distance, Light::Spot, g_legacy_spot_shadow);
+    render_point_maps(cam, items, dev, distance, g_legacy_point_shadows);
 }
 
 void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout) {
@@ -392,7 +650,7 @@ void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode
         resources.world_to_clip,
         resources.light_pos,
         resources.light_fwd,
-        {resources.bias.x, resources.spot ? 0.0f : 1.0f, normal_bias, 0.0f},
+        {resources.bias.x, resources.perspective ? 0.0f : 1.0f, normal_bias, 0.0f},
     };
     resources.dev->set_constants(gfx::Stage::Vertex, 0, &cb, sizeof cb);
     geometry.vs = resources.vs.get();

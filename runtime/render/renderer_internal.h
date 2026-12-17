@@ -326,6 +326,16 @@ struct LegacyShadow {
 };
 extern LegacyShadow g_legacy_shadow;
 extern LegacyShadow g_legacy_spot_shadow;
+inline constexpr int kMaxPointShadows = 8;
+struct LegacyPointShadows {
+    const Light* lights[kMaxPointShadows]{};
+    Vector4 params[kMaxPointShadows]{};  // n*f/(f-n), -n/(f-n), shadow bias, soft flag
+    gfx::Texture* map = nullptr;
+    int count = 0;
+    int face_size = 0;
+    float distance = 0;
+};
+extern LegacyPointShadows g_legacy_point_shadows;
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
 struct ShadowCutout {
     gfx::Texture* texture = nullptr;  // null for a solid caster
