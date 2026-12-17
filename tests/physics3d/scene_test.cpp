@@ -23,7 +23,6 @@ constexpr Box unit{{0.5f, 0.5f, 0.5f}};
 
 bool near(float a, float b, float tolerance = 0.001f) { return std::abs(a - b) < tolerance; }
 
-#ifndef __vita__
 // Upward-facing ring with a two-metre opening in the middle.
 TriangleMesh walkway() {
     return {{{-4, 0, -3}, {-4, 0, 3}, {4, 0, 3}, {4, 0, -3},
@@ -179,7 +178,6 @@ void convex_mesh() {
     const auto walker = s->add_controller({{2, 2, 0}});
     CHECK(walker != no_controller && s->move_controller(walker, down, dt)->grounded());
 }
-#endif
 
 void project_defaults() {
     CHECK(!Scene::create({}, 0) && !Scene::create({}, inf));
@@ -791,13 +789,11 @@ void controller_lifetime() {
 }  // namespace
 
 int main() {
-#ifndef __vita__
     mesh_validation();
     material_contacts();
     mesh_queries();
     mesh_collision();
     convex_mesh();
-#endif
     project_defaults();
     dynamics();
     locked_contacts();

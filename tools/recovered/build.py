@@ -2526,8 +2526,11 @@ def stage_vpk(p, a):
     # VPK and its record intact.
     fail_out = p.arch_dir / "vpk-failed"
     vita_lto = not bool(getattr(a, "vita_no_lto", False))
+    vita_physics3d = bool(getattr(a, "vita_physics3d", False) or getattr(p.pack.vita, "physics3d", False))
+    vita_navmesh = bool(getattr(a, "vita_navmesh", False) or getattr(p.pack.vita, "navmesh", False))
     try:
-        vita.settings(a.vita_heap_mb, a.vita_opt, gc, bool(getattr(a, "vita_test_controls", False)), lto=vita_lto)
+        vita.settings(a.vita_heap_mb, a.vita_opt, gc, bool(getattr(a, "vita_test_controls", False)),
+                      lto=vita_lto, physics3d=vita_physics3d, navmesh=vita_navmesh)
         pre_tid = vita.title_id(p.package)
         vita.package_files(p.package, backend=p.backend, **verified_sc_kw)
         if trophy_spec is not None:
@@ -2554,6 +2557,8 @@ def stage_vpk(p, a):
                           gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
                           test_controls=bool(getattr(a, "vita_test_controls", False)),
                           lto=vita_lto,
+                          physics3d=vita_physics3d,
+                          navmesh=vita_navmesh,
                           **verified_sc_kw)
     except vita.Failed as e:
         sys.exit(f"vpk: {e}")
@@ -2595,6 +2600,8 @@ def stage_vpk(p, a):
     vita_build = {"host": vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
                   "gc_time_slice_ms": used["gc_time_slice_ms"], "test_controls": bool(used.get("test_controls")),
                   "lto": bool(used.get("lto", vita_lto)),
+                  "physics3d": bool(used.get("physics3d", vita_physics3d)),
+                  "navmesh": bool(used.get("navmesh", vita_navmesh)),
                   "package": used["package"], "title_id": used["title_id"],
                   "dn2cpp_source": used["dn2cpp_source"]}
     if vita_livearea:
@@ -2680,6 +2687,10 @@ def parser():
                          "ballast and cap; docs/vita-game.md). Never for a VPK a player gets")
     ap.add_argument("--vita-no-lto", action="store_true",
                     help="vpk: disable engine-only LTO (-DRADICAL_VITA_LTO=OFF)")
+    ap.add_argument("--vita-physics3d", action="store_true",
+                    help="vpk: enable 3D physics / PhysX (-DRADICAL_PHYSICS3D=ON; also enabled by vita.physics3d in the pack)")
+    ap.add_argument("--vita-navmesh", action="store_true",
+                    help="vpk: enable NavMesh / Detour (-DRADICAL_NAVMESH=ON; also enabled by vita.navmesh in the pack)")
     ap.add_argument("--vita-livearea",
                     help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",

@@ -92,7 +92,7 @@ class Assembly:
 class Vita:
     def __init__(self, title_id, title, data, platform, texture_pack=None, gc_time_slice_ms=None, short_title=None,
                  cg_programs=None, cg_files=(), env=None, data_stage_sha256=None, texture_subst_sha256=None,
-                 texture_pack_sha256=None):
+                 texture_pack_sha256=None, physics3d=False, navmesh=False):
         self.title_id = title_id        # the VPK's title ID, four capital letters and five digits
         self.title = title              # the VPK's name (param.sfo TITLE, and default STITLE)
         self.short_title = short_title  # optional param.sfo STITLE (home-screen bubble label), or None
@@ -111,6 +111,9 @@ class Vita:
         self.cg_files = list(cg_files)
         # Default Vita environment variables (emitted as `env NAME=VALUE` lines in radical-game.txt, sorted by name).
         self.env = dict(sorted(env.items())) if env else {}
+        # Opt-in engine subsystems for 3D games (default False so 2D VPKs stay minimal).
+        self.physics3d = bool(physics3d)
+        self.navmesh = bool(navmesh)
 
 
 class Pack:
@@ -673,7 +676,8 @@ def load(path, env=None):
     if "vita" in data:
         v = _take(data["vita"], "vita", ["title_id", "title", "data", "platform"],
                   ["short_title", "texture_pack", "texture_pack_sha256", "texture_subst_sha256",
-                   "data_stage_sha256", "gc_time_slice_ms", "cg_programs", "env"])
+                   "data_stage_sha256", "gc_time_slice_ms", "cg_programs", "env",
+                   "physics3d", "navmesh"])
         tid, title, where = _str(v, "title_id", "vita"), _str(v, "title", "vita"), _str(v, "data", "vita")
         plat = _str(v, "platform", "vita")
         if plat not in VITA_PLATFORMS:
@@ -716,12 +720,20 @@ def load(path, env=None):
             if not HEX64.fullmatch(val):
                 raise PackError(f"vita.{field}: {val!r} is not 64 hex digits")
             return val
+        physics3d = v.get("physics3d", False)
+        if type(physics3d) is not bool:
+            raise PackError("vita.physics3d: expected a boolean")
+        navmesh = v.get("navmesh", False)
+        if type(navmesh) is not bool:
+            raise PackError("vita.navmesh: expected a boolean")
         pack.vita = Vita(
             tid, title, where, plat, tp, gc, short_title=short_title, cg_programs=cg, cg_files=cg_files,
             env=vita_env,
             data_stage_sha256=_opt_sha256("data_stage_sha256"),
             texture_subst_sha256=_opt_sha256("texture_subst_sha256"),
             texture_pack_sha256=_opt_sha256("texture_pack_sha256"),
+            physics3d=physics3d,
+            navmesh=navmesh,
         )
     if any(a.passes for a in pack.assemblies) and not pack.pass_sources:
         raise PackError("an assembly names passes, but pass_sources lists no file")
@@ -754,7 +766,9 @@ def main():
               + (f", texture pack {p.vita.texture_pack}" if p.vita.texture_pack else "")
               + (f", {len(p.vita.cg_files)} Cg files from {p.vita.cg_programs}" if p.vita.cg_programs else "")
               + (f", GC time slice {p.vita.gc_time_slice_ms} ms" if p.vita.gc_time_slice_ms is not None else "")
-              + (f", env {', '.join(f'{k}={val}' for k, val in p.vita.env.items())}" if p.vita.env else ""))
+              + (f", env {', '.join(f'{k}={val}' for k, val in p.vita.env.items())}" if p.vita.env else "")
+              + (", physics3d" if p.vita.physics3d else "")
+              + (", navmesh" if p.vita.navmesh else ""))
     for a in p.assemblies:
         extra = f"replaced by {len(a.replacement.sources)} files" if a.replacement else ""
         print(f"  {a.name}: rules {a.rules or 'none'}; passes {', '.join(a.passes) or 'none'}; "

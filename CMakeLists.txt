@@ -334,27 +334,25 @@ include(runtime/input/input.cmake OPTIONAL)     # input, frame pacing, screen an
 include(runtime/audio/audio.cmake OPTIONAL)     # FSB5 decoding, the mixer, outputs, audio icalls
 include(runtime/animation/animation.cmake OPTIONAL)  # the Animator: clips, state machines, events
 include(runtime/physics2d/physics2d.cmake OPTIONAL)  # Physics2D over Box2D, its icalls
-if(NOT VITA)
-  option(RADICAL_NAVMESH "Read and query baked Unity NavMesh tiles with Detour" OFF)
+option(RADICAL_NAVMESH "Read and query baked Unity NavMesh tiles with Detour" OFF)
+if(NOT VITA OR RADICAL_NAVMESH)
   include(runtime/navigation/navigation.cmake)
 endif()
-option(RADICAL_PHYSICS3D "Build the PhysX backend and enable PC CharacterController support" OFF)
+option(RADICAL_PHYSICS3D "Build the PhysX backend and enable 3D physics support" OFF)
 if(RADICAL_PHYSICS3D)
   add_subdirectory(runtime/physics3d EXCLUDE_FROM_ALL)
-  if(WIN32 OR RADICAL_LINUX_X64)
-    # Consumers that construct BoxCollider must see the same optional material field.
-    target_compile_definitions(radical_runtime PUBLIC RADICAL_PHYSICS3D)
-    target_sources(radical_runtime PRIVATE
-      runtime/physics3d/character_joint.cpp
-      runtime/bindings/character_joint.cpp
-      runtime/physics3d/load.cpp
-      runtime/physics3d/rigidbody.cpp
-      runtime/physics3d/world.cpp
-      runtime/bindings/rigidbody.cpp
-      runtime/bindings/physics3d.cpp
-      runtime/bindings/physics3d_queries.cpp)
-    target_link_libraries(radical_runtime PUBLIC radical_physics3d)
-  endif()
+  # Consumers that construct BoxCollider must see the same optional material field.
+  target_compile_definitions(radical_runtime PUBLIC RADICAL_PHYSICS3D)
+  target_sources(radical_runtime PRIVATE
+    runtime/physics3d/character_joint.cpp
+    runtime/bindings/character_joint.cpp
+    runtime/physics3d/load.cpp
+    runtime/physics3d/rigidbody.cpp
+    runtime/physics3d/world.cpp
+    runtime/bindings/rigidbody.cpp
+    runtime/bindings/physics3d.cpp
+    runtime/bindings/physics3d_queries.cpp)
+  target_link_libraries(radical_runtime PUBLIC radical_physics3d)
 endif()
 include(runtime/particles/particles.cmake OPTIONAL)  # ParticleSystem: simulation, drawing, icalls
 include(runtime/text/text.cmake OPTIONAL)       # legacy text: Font, TextGenerator
@@ -369,8 +367,8 @@ add_library(radical_probes STATIC EXCLUDE_FROM_ALL
   runtime/render/texture_pack_check.cpp
 )
 target_include_directories(radical_probes PRIVATE runtime)
-if(RADICAL_PHYSICS3D AND (WIN32 OR RADICAL_LINUX_X64))
-  # The PC probes and runtime share Transform's inline change tracking.
+if(RADICAL_PHYSICS3D)
+  # The probes and runtime share Transform's inline change tracking.
   target_compile_definitions(radical_probes PRIVATE RADICAL_PHYSICS3D)
 endif()
 target_link_libraries(radical_probes PRIVATE radical_serialize radical_lz4 radical_xxhash)

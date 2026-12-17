@@ -8,6 +8,7 @@
 #include <unordered_map>
 
 #include "bindings/marshal.h"
+#include "core/mutex.h"
 #include "scripting/icalls.h"
 
 namespace radical::navigation {
@@ -48,12 +49,12 @@ RADICAL_ICALL("UnityEngine.AI.NavMesh::CalculateTriangulation_Injected(UnityEngi
 
 // DestroyNavMeshPath runs on the finalizer thread. Hold a reference through each call, including
 // managed array allocation, even if the managed wrapper becomes unreachable in the meantime.
-std::mutex path_mutex;
+platform::Mutex path_mutex;
 std::unordered_map<intptr_t, std::shared_ptr<Path>> paths;
 intptr_t next_id = 0;
 
 std::shared_ptr<Path> lookup(intptr_t id) {
-    std::lock_guard<std::mutex> guard(path_mutex);
+    std::lock_guard<platform::Mutex> guard(path_mutex);
     auto it = paths.find(id);
     return it != paths.end() ? it->second : nullptr;
 }
@@ -65,13 +66,13 @@ intptr_t handle(Il2CppObject* self) {
 }
 
 RADICAL_ICALL("UnityEngine.AI.NavMeshPath::InitializeNavMeshPath()", intptr_t, create_path, ()) {
-    std::lock_guard<std::mutex> guard(path_mutex);
+    std::lock_guard<platform::Mutex> guard(path_mutex);
     paths.emplace(++next_id, std::make_shared<Path>());
     return next_id;
 }
 
 RADICAL_ICALL("UnityEngine.AI.NavMeshPath::DestroyNavMeshPath(System.IntPtr)", void, destroy_path, (intptr_t id)) {
-    std::lock_guard<std::mutex> guard(path_mutex);
+    std::lock_guard<platform::Mutex> guard(path_mutex);
     paths.erase(id);
 }
 

@@ -112,6 +112,8 @@ TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 DEFAULT_HEAP_MB = 192
 DEFAULT_OPT = "-O2"
 DEFAULT_LTO = True
+DEFAULT_PHYSICS3D = False
+DEFAULT_NAVMESH = False
 # The GC: Boehm's incremental mode over dn2cpp's write barriers, with this time slice in ms, or 0 for collections that
 # stop the world for the whole mark (RADICAL_GC_INCREMENTAL, RADICAL_GC_TIME_SLICE_MS). 3 is Unity's default; a game
 # pack's vita.gc_time_slice_ms says what the game shipped with (docs/game-pack.md).
@@ -421,9 +423,11 @@ def sha256(path):
     return h.hexdigest()
 
 
-def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False, lto=None):
+def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False, lto=None,
+             physics3d=None, navmesh=None):
     """The build's effective settings, with the defaults filled in. test_controls: the host honours run.txt's TEST-ONLY
-    controls (hosts/vita/game_main.cpp); off for every VPK a player gets. lto: engine-only LTO (RADICAL_VITA_LTO)."""
+    controls (hosts/vita/game_main.cpp); off for every VPK a player gets. lto: engine-only LTO (RADICAL_VITA_LTO).
+    physics3d/navmesh: opt-in 3D physics (PhysX) and NavMesh (Detour) subsystems (both off by default)."""
     heap = DEFAULT_HEAP_MB if heap_mb is None else int(heap_mb)
     if not 16 <= heap <= 400:
         raise Failed(f"--heap-mb {heap}: between 16 and 400")
@@ -438,7 +442,14 @@ def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False,
     lto = DEFAULT_LTO if lto is None else lto
     if not isinstance(lto, bool):
         raise Failed(f"lto {lto!r}: True or False")
-    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc, "test_controls": test_controls, "lto": lto}
+    physics3d = DEFAULT_PHYSICS3D if physics3d is None else physics3d
+    if not isinstance(physics3d, bool):
+        raise Failed(f"physics3d {physics3d!r}: True or False")
+    navmesh = DEFAULT_NAVMESH if navmesh is None else navmesh
+    if not isinstance(navmesh, bool):
+        raise Failed(f"navmesh {navmesh!r}: True or False")
+    return {"heap_mb": heap, "opt": opt, "gc_time_slice_ms": gc, "test_controls": test_controls, "lto": lto,
+            "physics3d": physics3d, "navmesh": navmesh}
 
 
 def gc_defs(eff):
@@ -1095,11 +1106,12 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 
 
 def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
-          fail_out=None, backend="dn2cpp", test_controls=False, verified_shader_cache_sha256=None, lto=None):
+          fail_out=None, backend="dn2cpp", test_controls=False, verified_shader_cache_sha256=None, lto=None,
+          physics3d=None, navmesh=None):
     """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
     from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
-    (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt, lto and gc_time_slice_ms.
-    host is the build host's ssh destination (build_host: the local config's when None). Raises Failed."""
+    (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt, lto, physics3d, navmesh and
+    gc_time_slice_ms. host is the build host's ssh destination (build_host: the local config's when None). Raises Failed."""
     if backend not in AOT_BACKENDS:
         raise Failed(f"unsupported AOT backend {backend!r}: the PS Vita builds with dn2cpp only")
     host = build_host(host)
@@ -1112,7 +1124,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
         raw_fail_dir = package.parent / f"{out.name}-failed"
     else:
         raw_fail_dir = out.parent / f"{out.name}-failed"
-    eff = settings(heap_mb, opt, gc_time_slice_ms, test_controls, lto=lto)
+    eff = settings(heap_mb, opt, gc_time_slice_ms, test_controls, lto=lto, physics3d=physics3d, navmesh=navmesh)
     for d in extra:
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
@@ -1122,6 +1134,10 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
             raise Failed(f"CMake option {d!r}: test controls are the build's test_controls setting (--test-controls)")
         if re.match(r"-DRADICAL_VITA_LTO[:=]", d):
             raise Failed(f"CMake option {d!r}: LTO is the build's lto setting (--no-lto)")
+        if re.match(r"-DRADICAL_PHYSICS3D[:=]", d):
+            raise Failed(f"CMake option {d!r}: 3D physics is the build's physics3d setting (--physics3d / vita.physics3d)")
+        if re.match(r"-DRADICAL_NAVMESH[:=]", d):
+            raise Failed(f"CMake option {d!r}: NavMesh is the build's navmesh setting (--navmesh / vita.navmesh)")
     # Fast-fail local validation before waiting for the remote lock; re-read inside the lock so edits or a replaced
     # package during the wait are caught and built under the right title and provenance. Failure-log cleanup runs
     # only after taking remote_lock so a waiting attempt cannot erase an in-flight attempt's logs.
@@ -1190,7 +1206,9 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
                     f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}",
                     # Always given, so a build folder's cache can't carry one build's setting into the next.
                     f"-DRADICAL_VITA_LTO={'ON' if eff['lto'] else 'OFF'}",
-                    f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}"] + gc_defs(eff) + list(extra)
+                    f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}",
+                    f"-DRADICAL_PHYSICS3D={'ON' if eff['physics3d'] else 'OFF'}",
+                    f"-DRADICAL_NAVMESH={'ON' if eff['navmesh'] else 'OFF'}"] + gc_defs(eff) + list(extra)
             cmake = " ".join(shlex.quote(d) for d in defs)
             stage_q = shlex.quote(f"/w/game/{slot}/{stage_rel}")
             bid_q = shlex.quote(build_id)
@@ -1259,8 +1277,9 @@ ls -la "$out_dir/radical_vita_game.vpk" build/eboot.bin
 """
             if lock is not None:
                 lock.check_alive()
+            subsys = "".join([", physics3d" if eff["physics3d"] else "", ", navmesh" if eff["navmesh"] else ""])
             log(f"building {tid} on {host} ({IMAGE}; soft heap budget {eff['heap_mb']} MiB, {eff['opt']}, "
-                f"{'LTO' if eff['lto'] else 'no LTO'}, {gc_text(eff)})")
+                f"{'LTO' if eff['lto'] else 'no LTO'}, {gc_text(eff)}{subsys})")
             t = time.time()
             r = None
             tmp_out = None
@@ -1439,11 +1458,16 @@ def main():
                     help="a test build: the host honours run.txt's TEST-ONLY controls (never for a player's VPK)")
     ap.add_argument("--no-lto", action="store_false", dest="lto", default=True,
                     help="disable engine-only LTO (-DRADICAL_VITA_LTO=OFF)")
+    ap.add_argument("--physics3d", action="store_true", default=False,
+                    help="enable 3D physics / PhysX (-DRADICAL_PHYSICS3D=ON)")
+    ap.add_argument("--navmesh", action="store_true", default=False,
+                    help="enable NavMesh / Detour (-DRADICAL_NAVMESH=ON)")
     ap.add_argument("cmake", nargs="*", help="more -DNAME=value options for CMake")
     a = ap.parse_args()
     try:
         build(a.package, a.dn2cpp, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
-              backend=a.backend, test_controls=a.test_controls, lto=a.lto)
+              backend=a.backend, test_controls=a.test_controls, lto=a.lto,
+              physics3d=a.physics3d, navmesh=a.navmesh)
     except Failed as e:
         sys.exit(str(e))
 

@@ -247,9 +247,21 @@ class PackLoad(unittest.TestCase):
         v = packs.load(self.write(data, "vita-pack"), self.env).vita
         self.assertEqual(v.texture_pack, "ux0:radical-data/demo/texture-pack/manifest.bin")
         self.assertIsNone(v.gc_time_slice_ms)
+        self.assertFalse(v.physics3d)
+        self.assertFalse(v.navmesh)
         for ms in (0, 3):
             data["vita"]["gc_time_slice_ms"] = ms
             self.assertEqual(packs.load(self.write(data, f"vita-gc-{ms}"), self.env).vita.gc_time_slice_ms, ms)
+        data["vita"]["physics3d"] = True
+        data["vita"]["navmesh"] = True
+        v = packs.load(self.write(data, "vita-3d"), self.env).vita
+        self.assertTrue(v.physics3d)
+        self.assertTrue(v.navmesh)
+        data["vita"]["physics3d"] = False
+        data["vita"]["navmesh"] = False
+        v = packs.load(self.write(data, "vita-3d-off"), self.env).vita
+        self.assertFalse(v.physics3d)
+        self.assertFalse(v.navmesh)
 
     def test_vita_env(self):
         base = {"title_id": "DEMO00001", "title": "Demo", "data": "ux0:radical-data/demo/Data",
@@ -431,7 +443,13 @@ class PackLoad(unittest.TestCase):
                                ("gc_time_slice_ms", 101, "vita.gc_time_slice_ms"),
                                ("gc_time_slice_ms", 2.5, "vita.gc_time_slice_ms"),
                                ("gc_time_slice_ms", "3", "vita.gc_time_slice_ms"),
-                               ("gc_time_slice_ms", True, "vita.gc_time_slice_ms")):
+                               ("gc_time_slice_ms", True, "vita.gc_time_slice_ms"),
+                               ("physics3d", 1, "vita.physics3d"),
+                               ("physics3d", "true", "vita.physics3d"),
+                               ("physics3d", None, "vita.physics3d"),
+                               ("navmesh", 1, "vita.navmesh"),
+                               ("navmesh", "true", "vita.navmesh"),
+                               ("navmesh", None, "vita.navmesh")):
             with self.subTest(key=key, bad=bad):
                 self.refused(lambda d: d.update(vita=dict(good, **{key: bad})), text)
         self.refused(lambda d: d.update(vita={"title_id": "DEMO00001", "title": "Demo", "platform": "WindowsPlayer"}),
