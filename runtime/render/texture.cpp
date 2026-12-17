@@ -1045,15 +1045,13 @@ void Cubemap::on_retire() {
 gfx::Texture* Cubemap::gpu() {
     if (tex || !source || upload_failed_frame == player::state.frame_count) return tex.get();
     auto* dev = device();
-    if (!dev || width > dev->max_texture_side()) return nullptr;
+    if (!dev) return nullptr;
 
     auto& db = assets::db();
     ScopedObjectTable table(db, source.file);
     serialize::unity::Cubemap t;
     if (!db.load(db.find(source.file, source.path_id), t)) return nullptr;
     gfx::TextureDesc d;
-    d.width = d.height = width;
-    d.mips = mip_count;
     bool expand;
     // Each face has its own complete mip chain, largest to smallest. Use serialized
     // sizes for offsets even when decoding expands the pixels (e.g. RGB24).
@@ -1065,16 +1063,24 @@ gfx::Texture* Cubemap::gpu() {
         source = {};
         return nullptr;
     }
+    const int max_side = std::max(1, dev->max_cubemap_side(d.format));
+    int start_mip = 0;
+    while (start_mip + 1 < mip_count && (width >> start_mip) > max_side) ++start_mip;
+    d.width = d.height = std::max(1, width >> start_mip);
+    d.mips = std::max(1, mip_count - start_mip);
+    if (d.width > dev->max_texture_side()) return nullptr;
     const fmt::DataReader read = [&](uint64_t off, void* dst, size_t len) {
         return streamed ? db.read_stream_range(t.stream_data, off, dst, len)
                         : db.read_blob_range(source.file, t.image_data, off, dst, len);
     };
     tex = dev->create_cubemap(d, [&](int face, int mip, std::vector<uint8_t>& pixels) {
-        const int side = width >> mip;
-        const uint64_t offset = face * face_bytes + fmt::mip_offset(t.texture_format, width, height, mip);
+        const int src_mip = mip + start_mip;
+        const int side = std::max(1, width >> src_mip);
+        const uint64_t offset = face * face_bytes + fmt::mip_offset(t.texture_format, width, height, src_mip);
         return fmt::decode_mip_stream(t.texture_format, side, side, offset, read, pixels);
     });
     if (!tex) upload_failed_frame = player::state.frame_count;
+    else log_if_spilled("Cubemap", name, dev, tex.get(), false, false);
     return tex.get();
 }
 

@@ -705,6 +705,20 @@ public:
     size_t texture_memory_for(const TextureDesc& d) override;
     static constexpr int kMaxSide = 4096;  // SCE_GXM_MAX_TEXTURE_DIMENSION
     int max_texture_side() const override { return kMaxSide; }
+    int max_cubemap_side(Format f) const override {
+        // A 1024x1024 RGBA8 mipmapped cubemap is 32 MiB (6 * 5.33 MiB), exceeding a third of Vita's
+        // usable CDRAM and forcing an LPDDR spill. Cap uncompressed cubemaps at 256 (~2.0 MiB) and
+        // block-compressed cubemaps at 512 (~1.0-2.0 MiB) unless overridden.
+        static const int env_cap = [] {
+            if (const char* v = std::getenv("RADICAL_VITA_CUBEMAP_MAX_SIZE"); v && *v) {
+                const int n = std::atoi(v);
+                if (n >= 32 && n <= kMaxSide) return n;
+            }
+            return 0;
+        }();
+        if (env_cap > 0) return env_cap;
+        return is_block(f) ? 512 : 256;
+    }
     bool texture_supported(const TextureDesc& d) const override {
         SceGxmTextureFormat tf;
         if (is_depth(d.format)) return d.render_target;

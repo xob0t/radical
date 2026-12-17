@@ -36,7 +36,7 @@ uniform float4 cascadeBias[4];
 uniform float4 cascadeSplit[4];
 uniform float4 spotW2C[4];
 uniform float4 spotBias;
-uniform float4 pointShadow[8];
+uniform float4 pointShadow;
 uniform float4 cascadeFade;
 uniform float4 shadowMeta;        // x: tiles, y: stable, z: pointSize, w: 0
 uniform float4 invMapSizes;       // x: 1/dirW, y: 1/dirH, z: 1/spotW, w: 1/spotH
@@ -44,27 +44,31 @@ uniform float4 invTargetAndPoint; // x: 1/targetW, y: 1/targetH, z: 1/pointW, w:
 uniform float4 eye;
 uniform float4 viewport;
 uniform float4 luminance;
-uniform float4 passMeta;          // x: count, y: hdr, z: flip, w: haveDepth
-uniform float4 lightSource[8];
-uniform float4 lightColor[8];
-uniform float4 lightCone[8];
+uniform float4 passMeta;          // x: < 0 copy normals else light pass, y: hdr, z: flip, w: haveDepth
+uniform float4 lightSource;
+uniform float4 lightColor;
+uniform float4 lightCone;
 
 float4 mulMat4(float4 c0, float4 c1, float4 c2, float4 c3, float4 v) {
     return c0 * v.x + c1 * v.y + c2 * v.z + c3 * v.w;
 }
 
 float4 mulCascade(int tile, float4 v) {
-    if (tile == 0) return mulMat4(cascadeW2C[0],  cascadeW2C[1],  cascadeW2C[2],  cascadeW2C[3],  v);
-    if (tile == 1) return mulMat4(cascadeW2C[4],  cascadeW2C[5],  cascadeW2C[6],  cascadeW2C[7],  v);
-    if (tile == 2) return mulMat4(cascadeW2C[8],  cascadeW2C[9],  cascadeW2C[10], cascadeW2C[11], v);
-    return mulMat4(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], v);
+    float4 r;
+    if (tile == 0)      r = mulMat4(cascadeW2C[0],  cascadeW2C[1],  cascadeW2C[2],  cascadeW2C[3],  v);
+    else if (tile == 1) r = mulMat4(cascadeW2C[4],  cascadeW2C[5],  cascadeW2C[6],  cascadeW2C[7],  v);
+    else if (tile == 2) r = mulMat4(cascadeW2C[8],  cascadeW2C[9],  cascadeW2C[10], cascadeW2C[11], v);
+    else                r = mulMat4(cascadeW2C[12], cascadeW2C[13], cascadeW2C[14], cascadeW2C[15], v);
+    return r;
 }
 
 float4 getCascadeBias(int tile) {
-    if (tile == 0) return cascadeBias[0];
-    if (tile == 1) return cascadeBias[1];
-    if (tile == 2) return cascadeBias[2];
-    return cascadeBias[3];
+    float4 b;
+    if (tile == 0)      b = cascadeBias[0];
+    else if (tile == 1) b = cascadeBias[1];
+    else if (tile == 2) b = cascadeBias[2];
+    else                b = cascadeBias[3];
+    return b;
 }
 
 float blocked(sampler2D map, float2 texel, float2 invSize, float z) {
@@ -72,22 +76,29 @@ float blocked(sampler2D map, float2 texel, float2 invSize, float z) {
 }
 
 float shadowCoverage(sampler2D map, float4 clip, float4 bias, float2 invSize, int tile) {
-    if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) return 0.0;
-    float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;
-    float z = clip.z / clip.w;
-    float2 texel = uv * bias.z;
-    if (tile >= 0) {
-        float2 tileOff = float2((tile == 1 || tile == 3) ? 1.0 : 0.0, tile >= 2 ? 1.0 : 0.0);
-        texel = clamp(texel, float2(0.5, 0.5), float2(bias.z - 0.5, bias.z - 0.5)) + tileOff * bias.z;
+    float cov = 0.0;
+    if (clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w) {
+        float2 uv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+        if (uv.x >= 0.0 && uv.y >= 0.0 && uv.x < 1.0 && uv.y < 1.0) {
+            float z = clip.z / clip.w;
+            float2 texel = uv * bias.z;
+            if (tile >= 0) {
+                float2 tileOff = float2((tile == 1 || tile == 3) ? 1.0 : 0.0, tile >= 2 ? 1.0 : 0.0);
+                texel = clamp(texel, float2(0.5, 0.5), float2(bias.z - 0.5, bias.z - 0.5)) + tileOff * bias.z;
+            }
+            if (bias.w == 0.0) {
+                cov = blocked(map, texel, invSize, z);
+            } else {
+                texel -= 0.5;
+                float2 p = floor(texel);
+                float2 f = frac(texel);
+                cov = lerp(lerp(blocked(map, p, invSize, z), blocked(map, p + float2(1.0, 0.0), invSize, z), f.x),
+                           lerp(blocked(map, p + float2(0.0, 1.0), invSize, z), blocked(map, p + float2(1.0, 1.0), invSize, z), f.x),
+                           f.y);
+            }
+        }
     }
-    if (bias.w == 0.0) return blocked(map, texel, invSize, z);
-    texel -= 0.5;
-    float2 p = floor(texel);
-    float2 f = frac(texel);
-    return lerp(lerp(blocked(map, p, invSize, z), blocked(map, p + float2(1.0, 0.0), invSize, z), f.x),
-                lerp(blocked(map, p + float2(0.0, 1.0), invSize, z), blocked(map, p + float2(1.0, 1.0), invSize, z), f.x),
-                f.y);
+    return cov;
 }
 
 float pointShadowCoverage(sampler2D map, float3 world, float3 lightPos, float4 params, float2 invSize, int slot) {
@@ -105,26 +116,31 @@ float pointShadowCoverage(sampler2D map, float3 world, float3 lightPos, float4 p
         if (d.z >= 0.0) { face = 4; local = float3( d.x, d.y,  d.z); }
         else            { face = 5; local = float3(-d.x, d.y, -d.z); }
     }
-    if (local.z <= 0.0) return 0.0;
-    float biased = max(1e-5, local.z - params.z) * 0.97;
-    float z = params.x / biased + params.y;
-    if (z < 0.0 || z > 1.0) return 0.0;
-    float2 uv = local.xy / local.z * 0.5 + 0.5;
-    float fsize = shadowMeta.z;
-    float2 origin = float2(float(face), float(slot)) * fsize;
-    float2 maxT = float2(fsize - 1.0, fsize - 1.0);
-    if (params.w == 0.0) {
-        float2 t = clamp(floor(uv * fsize), float2(0.0, 0.0), maxT);
-        return blocked(map, origin + t, invSize, z);
+    float cov = 0.0;
+    if (local.z > 0.0) {
+        float biased = max(1e-5, local.z - params.z) * 0.97;
+        float z = params.x / biased + params.y;
+        if (z >= 0.0 && z <= 1.0) {
+            float2 uv = local.xy / local.z * 0.5 + 0.5;
+            float fsize = shadowMeta.z;
+            float2 origin = float2(float(face), float(slot)) * fsize;
+            float2 maxT = float2(fsize - 1.0, fsize - 1.0);
+            if (params.w == 0.0) {
+                float2 t = clamp(floor(uv * fsize), float2(0.0, 0.0), maxT);
+                cov = blocked(map, origin + t, invSize, z);
+            } else {
+                float2 texel = clamp(uv * fsize, float2(0.5, 0.5), float2(fsize - 0.5, fsize - 0.5)) - 0.5;
+                float2 p = floor(texel);
+                float2 f = frac(texel);
+                float2 p0 = origin + p;
+                float2 p1 = origin + min(p + 1.0, maxT);
+                cov = lerp(lerp(blocked(map, p0, invSize, z), blocked(map, float2(p1.x, p0.y), invSize, z), f.x),
+                           lerp(blocked(map, float2(p0.x, p1.y), invSize, z), blocked(map, p1, invSize, z), f.x),
+                           f.y);
+            }
+        }
     }
-    float2 texel = clamp(uv * fsize, float2(0.5, 0.5), float2(fsize - 0.5, fsize - 0.5)) - 0.5;
-    float2 p = floor(texel);
-    float2 f = frac(texel);
-    float2 p0 = origin + p;
-    float2 p1 = origin + min(p + 1.0, maxT);
-    return lerp(lerp(blocked(map, p0, invSize, z), blocked(map, float2(p1.x, p0.y), invSize, z), f.x),
-                lerp(blocked(map, float2(p0.x, p1.y), invSize, z), blocked(map, p1, invSize, z), f.x),
-                f.y);
+    return cov;
 }
 
 float4 main(float2 uv : TEXCOORD0) : COLOR {
@@ -132,87 +148,106 @@ float4 main(float2 uv : TEXCOORD0) : COLOR {
     if (passMeta.z > 0.5) pixel.y = viewport.w - pixel.y;
     float2 targetUv = (floor(pixel + viewport.xy) + 0.5) * invTargetAndPoint.xy;
     float4 ns = tex2D(normals, targetUv);
-    if (passMeta.x < 0.0) return ns;
-    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
-    if (ns.r != 0.0 || ns.g != 0.0 || ns.b != 0.0) {
-        float3 nraw = ns.xyz * 2.0 - 1.0;
-        float3 n = nraw * rsqrt(max(dot(nraw, nraw), 1e-12));
-        float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
-        float z = passMeta.w > 0.5 ? tex2D(depths, targetUv).r : 1.0;
-        float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
-        float3 world = h.xyz / h.w;
-        float3 viewVec = eye.xyz - world;
-        float3 view = viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12));
-        float shadowFade = saturate(10.0 - distance(eye.xyz, world) * eye.w);
-        float sunFade = shadowFade;
-        int tile = 0;
-        int tiles = int(shadowMeta.x + 0.5);
-        bool stable = shadowMeta.y > 0.5;
-        if (tiles > 1) {
-            float d = stable ? distance(cascadeFade.xyz, world) + cascadeFade.w
-                             : dot(cascadeFade, float4(world, 1.0));
-            sunFade = saturate(5.0 - d * (0.5 * eye.w));
-            bool found = false;
-            for (int t = 0; t < 4; ++t) {
-                if (t >= tiles) break;
-                float4 s = cascadeSplit[t];
-                float3 delta = world - s.xyz;
-                if (stable ? dot(delta, delta) < s.w : dot(s.xyz, world) < s.w) {
-                    tile = t;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) { sunFade = 0.0; tile = 0; }
-        }
-        bool haveDepth = passMeta.w > 0.5;
-        for (int i = 0; i < 8; ++i) {
-            if (float(i) >= passMeta.x) break;
-            float4 source = lightSource[i];
-            float4 cone = lightCone[i];
-            float3 l = source.xyz;
+    float4 result = ns;
+    if (passMeta.x >= 0.0) {
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        if (ns.r != 0.0 || ns.g != 0.0 || ns.b != 0.0) {
+            float3 nraw = ns.xyz * 2.0 - 1.0;
+            float3 n = nraw * rsqrt(max(dot(nraw, nraw), 1e-12));
+            float2 ndc = pixel / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+            bool haveDepth = passMeta.w > 0.5;
+            float z = haveDepth ? tex2D(depths, targetUv).r : 1.0;
+            float4 h = mulMat4(clipToWorld[0], clipToWorld[1], clipToWorld[2], clipToWorld[3], float4(ndc, z, 1.0));
+            float3 world = h.xyz / h.w;
+            float3 viewVec = eye.xyz - world;
+            float3 view = viewVec * rsqrt(max(dot(viewVec, viewVec), 1e-12));
+
+            float3 l = lightSource.xyz;
             float atten = 1.0;
-            if (source.w > 0.0) {
-                if (!haveDepth) continue;
-                l -= world;
-                float d2 = dot(l, l) * source.w;
-                if (d2 >= 1.0) continue;
-                atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
-                if (cone.w > 0.0) {
-                    float axial = dot(-l, cone.xyz);
-                    if (axial <= 0.0) continue;
-                    float radius = length(l + axial * cone.xyz) * cone.w / axial;
-                    if (radius >= 1.0) continue;
-                    float t = saturate((1.025 - radius) / 0.4);
-                    atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
-                }
-                l *= rsqrt(max(dot(l, l), 1e-12));
-            }
-            float nl = saturate(dot(n, l));
-            float strength = lightColor[i].w * (source.w > 0.0 ? shadowFade : sunFade);
-            if (haveDepth && strength > 0.0) {
-                float4 receiver = float4(world, 1.0);
-                if (source.w == 0.0) {
-                    atten *= 1.0 - strength * shadowCoverage(shadowMap, mulCascade(tile, receiver),
-                                                             getCascadeBias(tile), invMapSizes.xy,
-                                                             tiles > 1 ? tile : -1);
-                } else if (cone.w > 0.0) {
-                    float4 sclip = mulMat4(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], receiver);
-                    atten *= 1.0 - strength * shadowCoverage(spotMap, sclip, spotBias, invMapSizes.zw, -1);
+            bool active = true;
+            if (lightSource.w > 0.0) {
+                if (!haveDepth) {
+                    active = false;
                 } else {
-                    int slot = int(clamp(floor(cone.x + 0.5), 0.0, 7.0));
-                    atten *= 1.0 - strength * pointShadowCoverage(pointMap, world, source.xyz,
-                                                                  pointShadow[slot], invTargetAndPoint.zw, slot);
+                    l -= world;
+                    float d2 = dot(l, l) * lightSource.w;
+                    if (d2 >= 1.0) {
+                        active = false;
+                    } else {
+                        atten = saturate((1.0 - d2) / 0.36) / (1.0 + 25.0 * d2);
+                        if (lightCone.w > 0.0) {
+                            float axial = dot(-l, lightCone.xyz);
+                            if (axial <= 0.0) {
+                                active = false;
+                            } else {
+                                float radius = length(l + axial * lightCone.xyz) * lightCone.w / axial;
+                                if (radius >= 1.0) {
+                                    active = false;
+                                } else {
+                                    float t = saturate((1.025 - radius) / 0.4);
+                                    atten *= t * t * t * (10.0 + t * (6.0 * t - 15.0));
+                                }
+                            }
+                        }
+                        l *= rsqrt(max(dot(l, l), 1e-12));
+                    }
                 }
             }
-            float3 hv = view + l;
-            float nh = saturate(dot(n, hv * rsqrt(max(dot(hv, hv), 1e-12))));
-            float spec = nh > 0.0 ? pow(nh, max(1e-4, ns.a * 128.0)) : 0.0;
-            float3 color = lightColor[i].rgb;
-            sum += float4(color * (nl * atten), dot(color, luminance.xyz) * (spec * atten));
+            if (active) {
+                float nl = saturate(dot(n, l));
+                if (haveDepth && lightColor.w > 0.0) {
+                    float fade = saturate(10.0 - distance(eye.xyz, world) * eye.w);
+                    float cov = 0.0;
+                    float4 receiver = float4(world, 1.0);
+                    if (lightSource.w == 0.0) {
+                        int tiles = int(shadowMeta.x + 0.5);
+                        int tile = 0;
+                        if (tiles > 1) {
+                            bool stable = shadowMeta.y > 0.5;
+                            float d = stable ? distance(cascadeFade.xyz, world) + cascadeFade.w
+                                             : dot(cascadeFade, float4(world, 1.0));
+                            fade = saturate(5.0 - d * (0.5 * eye.w));
+                            float3 d0 = world - cascadeSplit[0].xyz;
+                            float3 d1 = world - cascadeSplit[1].xyz;
+                            float3 d2 = world - cascadeSplit[2].xyz;
+                            float3 d3 = world - cascadeSplit[3].xyz;
+                            if (stable ? dot(d0, d0) < cascadeSplit[0].w : dot(cascadeSplit[0].xyz, world) < cascadeSplit[0].w) {
+                                tile = 0;
+                            } else if (stable ? dot(d1, d1) < cascadeSplit[1].w : dot(cascadeSplit[1].xyz, world) < cascadeSplit[1].w) {
+                                tile = 1;
+                            } else if (tiles > 2 && (stable ? dot(d2, d2) < cascadeSplit[2].w : dot(cascadeSplit[2].xyz, world) < cascadeSplit[2].w)) {
+                                tile = 2;
+                            } else if (tiles > 3 && (stable ? dot(d3, d3) < cascadeSplit[3].w : dot(cascadeSplit[3].xyz, world) < cascadeSplit[3].w)) {
+                                tile = 3;
+                            } else {
+                                fade = 0.0;
+                            }
+                        }
+                        if (fade > 0.0) {
+                            cov = shadowCoverage(shadowMap, mulCascade(tile, receiver),
+                                                 getCascadeBias(tile), invMapSizes.xy,
+                                                 tiles > 1 ? tile : -1);
+                        }
+                    } else if (lightCone.w > 0.0) {
+                        float4 sclip = mulMat4(spotW2C[0], spotW2C[1], spotW2C[2], spotW2C[3], receiver);
+                        cov = shadowCoverage(spotMap, sclip, spotBias, invMapSizes.zw, -1);
+                    } else {
+                        int slot = int(clamp(floor(lightCone.x + 0.5), 0.0, 7.0));
+                        cov = pointShadowCoverage(pointMap, world, lightSource.xyz,
+                                                  pointShadow, invTargetAndPoint.zw, slot);
+                    }
+                    atten *= 1.0 - lightColor.w * fade * cov;
+                }
+                float3 hv = view + l;
+                float nh = saturate(dot(n, hv * rsqrt(max(dot(hv, hv), 1e-12))));
+                float spec = nh > 0.0 ? pow(nh, max(1e-4, ns.a * 128.0)) : 0.0;
+                float3 color = lightColor.rgb;
+                sum = float4(color * (nl * atten), dot(color, luminance.xyz) * (spec * atten));
+            }
         }
+        result = passMeta.y > 0.5 ? sum : exp2(-sum);
     }
-    return passMeta.y > 0.5 ? sum : exp2(-sum);
+    return result;
 }
 )";
 

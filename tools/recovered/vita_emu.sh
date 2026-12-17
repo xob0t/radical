@@ -647,7 +647,7 @@ if [ "$PROBES" = 1 ] && [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
     fi
   fi
 fi
-INNER_CMD="${CHOLDS}Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; for i in \$(seq $SHOTS); do sleep \$(( $SECS / $SHOTS )); kill -0 \$P 2>/dev/null || break; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; wait \$P; echo exit=\$? >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
+INNER_CMD="${CHOLDS}Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; STEP=\$(( $SECS / $SHOTS )); [ \$STEP -lt 1 ] && STEP=1; for i in \$(seq $SHOTS); do for _ in \$(seq \$STEP); do sleep 1; kill -0 \$P 2>/dev/null || break 2; [ \"\$(stat -c%s /out/$RUN_NAME/vita3k.log 2>/dev/null || echo 0)\" -gt 33554432 ] && break 2; done; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; for _ in \$(seq 50); do kill -0 \$P 2>/dev/null || break; sleep .1; done; if kill -0 \$P 2>/dev/null; then kill -9 \$P 2>/dev/null || true; fi; RC=0; wait \$P || RC=\$?; echo exit=\$RC >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
 timeout $((SECS + 120)) docker run --rm --name "$NAME" --label "$RUN_LABEL" \
   -v "$VROOT/data:/root/.local/share/Vita3K" \
   ${EXTRA_MOUNTS[@]+"${EXTRA_MOUNTS[@]}"} \
@@ -677,7 +677,7 @@ else
 fi
 ls "$RUN_DIR" || true
 [[ -s "$RUN_DIR/cpu-rss.txt" ]] && awk '\''{printf "cpu %s%%  rss %.0f MB\n", $1, $2/1024}'\'' "$RUN_DIR/cpu-rss.txt" || true
-{ grep -E '\''\|[EC]\||Unhandled|Game started|exit='\'' "$RUN_DIR/vita3k.log" 2>/dev/null | sed -E '\''s/^\[[^]]*\] //'\'' | sort | uniq -c | sort -rn | head -15; } || true
+{ if [ "$(stat -c%s "$RUN_DIR/vita3k.log" 2>/dev/null || echo 0)" -gt 16777216 ]; then { head -c 16777216 "$RUN_DIR/vita3k.log"; tail -n 10 "$RUN_DIR/vita3k.log"; }; else cat "$RUN_DIR/vita3k.log"; fi 2>/dev/null | grep -E '\''\|[EC]\||Unhandled|Game started|exit='\'' | sed -E '\''s/^\[[^]]*\] //'\'' | sort | uniq -c | sort -rn | head -15; } || true
 exit "$DOCKER_RC"
 '
 QREMOTE="'${REMOTE_SCRIPT//\'/\'\\\'\'}'"
