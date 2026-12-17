@@ -526,6 +526,47 @@ class VitaPackage(Chain):
         self.assertIn("package changed during the build", str(e.exception))
         self.assertFalse(self.p.vpk.exists())
 
+    def test_stage_vpk_forwards_physics3d_and_navmesh(self):
+        """stage_vpk forwards pack.vita.physics3d/navmesh (and CLI flags) to vita.build and records them."""
+        self.chain()
+        build.stage_package(self.p, self.a)
+        seen = []
+
+        def fake_build(pkg, dn, out, **kw):
+            seen.append((kw.get("physics3d"), kw.get("navmesh")))
+            _, dig, rec, tid = vita.package_snapshot(pkg)
+            Path(out).mkdir(parents=True, exist_ok=True)
+            (Path(out) / "radical_vita_game.vpk").write_bytes(b"vpk")
+            return {"radical_sources": "y", "dn2cpp": "dn", "dn2cpp_source": dict(DN_SOURCE), "package": dig,
+                    "package_record": rec, "title_id": tid, "heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3,
+                    "physics3d": kw.get("physics3d"), "navmesh": kw.get("navmesh")}
+
+        base_a = {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
+                  "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
+                  "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1}
+        with mock.patch.object(vita, "build", side_effect=fake_build):
+            build.stage_vpk(self.p, type("A", (), base_a)())
+            rec = json.loads(build.record_file(self.p, "vpk")[0].read_text(encoding="utf-8"))
+            self.assertEqual(seen[-1], (False, False))
+            self.assertFalse(rec["vita_build"]["physics3d"])
+            self.assertFalse(rec["vita_build"]["navmesh"])
+
+            self.p.pack.vita.physics3d = True
+            self.p.pack.vita.navmesh = True
+            build.stage_vpk(self.p, type("A", (), base_a)())
+            rec = json.loads(build.record_file(self.p, "vpk")[0].read_text(encoding="utf-8"))
+            self.assertEqual(seen[-1], (True, True))
+            self.assertTrue(rec["vita_build"]["physics3d"])
+            self.assertTrue(rec["vita_build"]["navmesh"])
+
+            self.p.pack.vita.physics3d = False
+            self.p.pack.vita.navmesh = False
+            build.stage_vpk(self.p, type("A", (), dict(base_a, vita_physics3d=True, vita_navmesh=True))())
+            rec = json.loads(build.record_file(self.p, "vpk")[0].read_text(encoding="utf-8"))
+            self.assertEqual(seen[-1], (True, True))
+            self.assertTrue(rec["vita_build"]["physics3d"])
+            self.assertTrue(rec["vita_build"]["navmesh"])
+
     def test_bad_title_id_refused(self):
         self.chain()
         build.stage_package(self.p, self.a)
@@ -1523,18 +1564,27 @@ class VitaBuild(unittest.TestCase):
 
     def test_settings_explicit(self):
         self.assertEqual(vita.settings(),
-                         {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False, "lto": True})
+                         {"heap_mb": 192, "opt": "-O2", "gc_time_slice_ms": 3, "test_controls": False, "lto": True,
+                          "physics3d": False, "navmesh": False})
         self.assertEqual(vita.settings(160, "-Os", 0),
-                         {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False, "lto": True})
+                         {"heap_mb": 160, "opt": "-Os", "gc_time_slice_ms": 0, "test_controls": False, "lto": True,
+                          "physics3d": False, "navmesh": False})
         self.assertEqual(vita.settings(None, None, 7)["gc_time_slice_ms"], 7)
         self.assertTrue(vita.settings(test_controls=True)["test_controls"])
         self.assertFalse(vita.settings(lto=False)["lto"])
+        self.assertTrue(vita.settings(physics3d=True)["physics3d"])
+        self.assertTrue(vita.settings(navmesh=True)["navmesh"])
         for bad in (1, "yes", None):
             with self.subTest(test_controls=bad), self.assertRaises(vita.Failed):
                 vita.settings(test_controls=bad)
         for bad in (1, "off", "ON"):
             with self.subTest(lto=bad), self.assertRaises(vita.Failed):
                 vita.settings(lto=bad)
+        for bad in (1, "on", "ON"):
+            with self.subTest(physics3d=bad), self.assertRaises(vita.Failed):
+                vita.settings(physics3d=bad)
+            with self.subTest(navmesh=bad), self.assertRaises(vita.Failed):
+                vita.settings(navmesh=bad)
         for heap, opt, gc in ((8, None, None), (None, "-O2; rm -rf /", None), (None, "O2", None),
                               (None, "-O2 $(x)", None), (None, None, -1), (None, None, 101),
                               (None, None, "3"), (None, None, True)):
@@ -1572,6 +1622,22 @@ class VitaBuild(unittest.TestCase):
             self.assertIn("-DRADICAL_VITA_TEST_CONTROLS=OFF", docker)
             # Engine-only LTO: ON by default, always passed explicitly, and controllable via lto=False.
             self.assertIn("-DRADICAL_VITA_LTO=ON", docker)
+            # 3D physics and NavMesh: OFF by default so 2D VPKs stay unchanged, always passed explicitly.
+            self.assertIn("-DRADICAL_PHYSICS3D=OFF", docker)
+            self.assertIn("-DRADICAL_NAVMESH=OFF", docker)
+            commands.clear()
+            with self.assertRaises(vita.Failed):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", physics3d=True, navmesh=True)
+            docker_3d = next(c for c in commands if "docker run" in c)
+            self.assertIn("-DRADICAL_PHYSICS3D=ON", docker_3d)
+            self.assertIn("-DRADICAL_NAVMESH=ON", docker_3d)
+            self.assertNotIn("-DRADICAL_PHYSICS3D=OFF", docker_3d)
+            self.assertNotIn("-DRADICAL_NAVMESH=OFF", docker_3d)
+            commands.clear()
+            with self.assertRaisesRegex(vita.Failed, "--physics3d"):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DRADICAL_PHYSICS3D=ON"])
+            with self.assertRaisesRegex(vita.Failed, "--navmesh"):
+                vita.build(pkg, "dn2cpp", pkg.parent / "out", extra=["-DRADICAL_NAVMESH=ON"])
             commands.clear()
             with self.assertRaises(vita.Failed):
                 vita.build(pkg, "dn2cpp", pkg.parent / "out", lto=False)
@@ -1618,8 +1684,12 @@ class VitaBuild(unittest.TestCase):
 
         args_default = build.parser().parse_args(["--arch", "armv7", "vpk"])
         self.assertFalse(args_default.vita_no_lto)
-        args_nolto = build.parser().parse_args(["--arch", "armv7", "--vita-no-lto", "vpk"])
+        self.assertFalse(args_default.vita_physics3d)
+        self.assertFalse(args_default.vita_navmesh)
+        args_nolto = build.parser().parse_args(["--arch", "armv7", "--vita-no-lto", "--vita-physics3d", "--vita-navmesh", "vpk"])
         self.assertTrue(args_nolto.vita_no_lto)
+        self.assertTrue(args_nolto.vita_physics3d)
+        self.assertTrue(args_nolto.vita_navmesh)
 
     def test_stale_fail_logs_cleared_and_no_misleading_hint(self):
         """vpk-failed/ is cleared at the start of each attempt, out/ stays intact on failure, and the error never

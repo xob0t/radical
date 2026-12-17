@@ -22,7 +22,6 @@ struct Box { Vector3 half_extents; };
 struct Sphere { float radius; };
 struct Capsule { float radius, half_segment; };  // local Y, excluding the round ends
 
-#ifndef __vita__
 struct ConvexHull;
 struct Convex {
     std::shared_ptr<const ConvexHull> hull;
@@ -36,9 +35,6 @@ struct TriangleMesh {
     std::vector<Vector3> vertices;
     std::vector<uint32_t> indices;
 };
-#else
-using Shape = std::variant<Box, Sphere, Capsule>;
-#endif
 
 enum class Motion { Static, Dynamic, Kinematic };
 using BodyId = uint32_t;  // scene-local, never reused within a scene
@@ -191,13 +187,11 @@ public:
 
     bool empty() const;
     BodyId add(const Body& body);  // no_body on invalid input or failure
-#ifndef __vita__
     // Computes the convex envelope of the point cloud. Hulls can be shared by multiple actors.
     std::shared_ptr<const ConvexHull> cook_convex(const std::vector<Vector3>& points);
     // Cooks a static solid synchronously. The caller may discard the arrays on return.
     BodyId add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
                            uint32_t collider, const Surface& surface = {});
-#endif
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
     bool has_joint(BodyId id) const;

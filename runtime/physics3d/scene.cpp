@@ -19,12 +19,10 @@ struct Release {
 template<class T> using Owned = std::unique_ptr<T, Release>;
 }  // namespace
 
-#ifndef __vita__
 struct ConvexHull {
     std::shared_ptr<Sdk> sdk;  // the mesh can outlive the scene that cooked it
     Owned<PxConvexMesh> mesh;
 };
-#endif
 
 namespace {
 
@@ -82,11 +80,9 @@ struct Geometry {
             value.storeAny(capsule);
             // PhysX capsules run along X. Rotate the shape, keeping the body frame intact.
             local.q = PxQuat(PxHalfPi, PxVec3(0, 0, 1));
-#ifndef __vita__
         } else if (auto* mesh = std::get_if<Convex>(&shape)) {
             if (!mesh->valid()) return false;
             value.storeAny(PxConvexMeshGeometry(mesh->hull->mesh.get(), PxMeshScale(px(mesh->scale))));
-#endif
         } else {
             return false;
         }
@@ -167,7 +163,6 @@ struct Sdk {
     Owned<PxPhysics> physics{foundation ? PxCreateBasePhysics(PX_PHYSICS_VERSION, *foundation, PxTolerancesScale())
                                         : nullptr};
     Owned<PxMaterial> material{physics ? physics->createMaterial(0.6f, 0.6f, 0) : nullptr};
-#ifndef __vita__
     Owned<PxCooking> cooking;  // created on the first mesh, released before physics and foundation
     PxCooking* cooker() {
         if (!cooking)
@@ -175,7 +170,6 @@ struct Sdk {
                                           PxCookingParams(physics->getTolerancesScale())));
         return cooking.get();
     }
-#endif
 };
 
 std::shared_ptr<Sdk> acquire_sdk() {
@@ -427,7 +421,6 @@ BodyId Scene::add_moving(Pose pose, const Dynamics& d, const std::vector<Attachm
     return add_actor(pose, &d, shapes.data(), shapes.size());
 }
 
-#ifndef __vita__
 bool Convex::valid() const {
     return hull && PxConvexMeshGeometry(hull->mesh.get(), PxMeshScale(px(scale))).isValid();
 }
@@ -491,7 +484,6 @@ BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned laye
                             layer, collision_mask, collider, false, 0, surface)) return no_body;
     return w.insert(std::move(actor));
 }
-#endif
 
 BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, size_t count) {
     auto& w = *impl_;
