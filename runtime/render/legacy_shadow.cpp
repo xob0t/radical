@@ -15,6 +15,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#ifdef __vita__
+#include <cstdlib>
+#endif
 
 namespace radical::render::detail {
 
@@ -234,6 +237,27 @@ int effective_resolution(const Light& light) {
     return std::clamp(r, 0, 3);
 }
 
+int shadow_max_side(const gfx::Device* dev, const Light* light = nullptr) {
+    int limit = dev->max_texture_side();
+#ifdef __vita__
+    // Cap default Vita shadow atlas dimensions (1024 = 4 MiB DF32 / 2 MiB D16) so 2048/4096
+    // quality presets do not exhaust Vita LPDDR. Explicit per-light shadow_custom_resolution or
+    // RADICAL_VITA_SHADOW_MAX_SIZE can override this cap up to the device limit.
+    static const int vita_cap = [] {
+        int cap = 1024;
+        if (const char* v = std::getenv("RADICAL_VITA_SHADOW_MAX_SIZE"); v && *v) {
+            const int n = std::atoi(v);
+            if (n >= 128 && n <= 4096) cap = n;
+        }
+        return cap;
+    }();
+    if (!light || light->shadow_custom_resolution <= 0) limit = std::min(limit, vita_cap);
+#else
+    (void)light;
+#endif
+    return limit;
+}
+
 int next_power_of_two(int value, int lo, int hi) {
     int size = lo;
     while (size < hi && size < value) size *= 2;
@@ -414,7 +438,7 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     if (receivers.lo.x > receivers.hi.x) return;
     const bool spot = type == Light::Spot;
     Bounds slices[4], ranges[4];
-    const int max_side = dev->max_texture_side();
+    const int max_side = shadow_max_side(dev, light);
     const int size = spot ? spot_map_size(*light, max_side)
                           : split_directional(cam, *light, view, distance, max_side, shadow, slices);
     bool any = false;
@@ -648,10 +672,13 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
     if (plans.empty()) return;
 
     const int count = int(plans.size());
-    const int max_side = dev->max_texture_side();
+    bool any_custom = false;
+    for (const LightPlan& plan : plans)
+        if (plan.light->shadow_custom_resolution > 0) any_custom = true;
+    const int max_side = any_custom ? dev->max_texture_side() : shadow_max_side(dev);
     int face_size = 128;
     for (const LightPlan& plan : plans)
-        face_size = std::max(face_size, point_face_size_for(*plan.light, max_side));
+        face_size = std::max(face_size, point_face_size_for(*plan.light, shadow_max_side(dev, plan.light)));
     while (face_size > 64 && (6 * face_size > max_side || count * face_size > max_side)) face_size /= 2;
     gfx::Texture* map = resources.prepare(dev, Resources::MapKind::Point, 6 * face_size, count * face_size);
     if (!map) return;

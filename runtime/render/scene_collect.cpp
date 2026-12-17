@@ -879,9 +879,7 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
             return;
     } else {
         g_cache_meshes.refresh(ClassID::MeshRenderer);
-#ifndef __vita__
         g_cache_skinned_meshes.refresh(ClassID::SkinnedMeshRenderer);
-#endif
         const auto canvases_snap = g_cache_canvases.get();
         have_canvases = !canvases_snap->empty();
         const auto tilemaps_snap = g_cache_tilemaps.get();

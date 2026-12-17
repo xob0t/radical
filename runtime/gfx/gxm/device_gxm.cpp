@@ -231,6 +231,7 @@ public:
     bool swizzled = false;
     bool tiled = false;
     bool linear_strided = false;  // initialized via sceGxmTextureInitLinearStrided (clamp only; MagFilter sets both)
+    bool is_cube = false;         // initialized via sceGxmTextureInitCube (6 faces; clamp only)
     // Render targets.
     SceGxmColorSurface color{};
     SceGxmDepthStencilSurface depth{};
@@ -684,6 +685,7 @@ public:
     ~GxmDevice() override { shutdown(); }
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
+    std::unique_ptr<Texture> create_cubemap(const TextureDesc& desc, const CubeReader& read) override;
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     DeviceImageFn device_image_fn() const override { return &device_image; }
@@ -2094,11 +2096,76 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
     return t;
 }
 
+std::unique_ptr<Texture> GxmDevice::create_cubemap(const TextureDesc& desc, const CubeReader& read) {
+    static profile::Counter* const c_scope = profile::counter("gxm: create cubemap");
+    profile::Scope scope_(c_scope);
+    const int side = desc.width;
+    if (side <= 0 || side != desc.height || side > kMaxSide || desc.mips < 1 || desc.render_target ||
+        is_depth(desc.format) || is_paletted(desc.format) || !texture_supported(desc) || !read)
+        return nullptr;
+    if (!is_pow2(side)) {
+        RERROR("gxm", "cubemap %dx%d isn't a power of two: not supported", side, side);
+        return nullptr;
+    }
+    SceGxmTextureFormat tf;
+    if (!texture_format(desc.format, tf)) return nullptr;
+    const bool blk = is_block(desc.format);
+    const size_t bb = format_bytes(desc.format);
+    const int levels = gxm::chain_levels(side, side, desc.mips);
+    const size_t face_align = gxm::cube_face_align(side, levels, blk, bb);
+    const size_t face_stride = gxm::cube_face_stride(side, levels, blk, bb);
+    const size_t total_bytes = gxm::cube_bytes(side, levels, blk, bb);
+    const size_t mem_align = std::max<size_t>(SCE_GXM_TEXTURE_ALIGNMENT, face_align);
+    while (take_injected_texture_failure())
+        if (desc.no_reclaim || !reclaim_memory(total_bytes)) return nullptr;
+
+    auto t = std::make_unique<GxmTexture>();
+    t->desc = desc;
+    t->desc.mips = levels;
+    t->is_pot = true;
+    t->is_cube = true;
+    t->swizzled = true;
+    t->levels = levels;
+    t->sampled_levels = levels;
+    t->mem = alloc_texture_memory(total_bytes, mem_align, desc.fast_memory_only, desc.no_reclaim);
+    if (!t->mem) return nullptr;
+
+    // A non-mipmapped cubemap passes mipCount = 0 (stored as 0xF in GXM) so faces pack without
+    // full-pyramid or 2048-byte padding. A mipmapped cubemap passes levels (stored as levels - 1),
+    // which lays out every face for the full mip pyramid aligned to face_align.
+    const unsigned mip_arg = levels > 1 ? unsigned(levels) : 0u;
+    const int tr = sceGxmTextureInitCube(&t->tex, t->mem.ptr, tf, unsigned(side), unsigned(side), mip_arg);
+    if (tr < 0) {
+        RERROR("gxm", "sceGxmTextureInitCube(%dx%d, fmt %d, mips %d) failed: 0x%08x", side, side, int(desc.format),
+               levels, unsigned(tr));
+        return nullptr;
+    }
+
+    const size_t populated_face_bytes = gxm::chain_bytes(side, side, levels, blk, bb);
+    std::vector<uint8_t> pixels;
+    for (int face = 0; face < 6; ++face) {
+        const size_t face_base = size_t(face) * face_stride;
+        for (int mip = 0; mip < levels; ++mip) {
+            const int mip_side = std::max(1, side >> mip);
+            if (!read(face, mip, pixels) || pixels.size() != image_size(desc.format, mip_side, mip_side))
+                return nullptr;
+            uint32_t ew = 0, eh = 0;
+            gxm::level_elements(side, side, mip, blk, ew, eh);
+            const size_t dst_off = gxm::cube_level_offset(side, levels, face, mip, blk, bb);
+            gxm::swizzle_blocks(t->mem.ptr + dst_off, pixels.data(), ew, eh, size_t(ew) * bb, bb);
+        }
+        if (populated_face_bytes < face_stride)
+            std::memset(t->mem.ptr + face_base + populated_face_bytes, 0, face_stride - populated_face_bytes);
+    }
+    t->written = levels >= 32 ? ~uint32_t(0) : ((uint32_t(1) << levels) - 1u);
+    return t;
+}
+
 void GxmDevice::update_texture(Texture* tex, int mip, const void* data, size_t pitch) {
     static profile::Counter* const c_scope = profile::counter("gxm: update texture");
     profile::Scope scope_(c_scope);
     auto* t = static_cast<GxmTexture*>(tex);
-    if (!t || !data || mip < 0 || mip >= t->levels || !t->mem) return;
+    if (!t || !data || t->is_cube || mip < 0 || mip >= t->levels || !t->mem) return;
     const int w = std::max(1, t->desc.width), h = std::max(1, t->desc.height);
     // Draws in flight may still read the old texels. An upload writes the whole of mip 0, so, as update_buffer
     // does, it can go to fresh memory, the old memory retired behind the last scene that read it: the texture's
@@ -4182,8 +4249,8 @@ void GxmDevice::draw(const DrawCall& c) {
                 if (t->levels > 1)
                     sceGxmTextureSetMipFilter(&t->tex, smp.filter == Filter::Trilinear ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED
                                                                                         : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
-                // Linear-strided textures and NPOT linear textures only clamp; POT swizzled (including POT P8) support wrap.
-                const bool allow_wrap = t->swizzled || (t->is_pot && !t->linear_strided);
+                // Cube textures, linear-strided textures, and NPOT linear textures only clamp; POT swizzled 2D support wrap.
+                const bool allow_wrap = !t->is_cube && (t->swizzled || (t->is_pot && !t->linear_strided));
                 if (sceGxmTextureSetUAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_u) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)
                     sceGxmTextureSetUAddrMode(&t->tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
                 if (sceGxmTextureSetVAddrMode(&t->tex, allow_wrap ? addr_mode(smp.wrap_v) : SCE_GXM_TEXTURE_ADDR_CLAMP) < 0)

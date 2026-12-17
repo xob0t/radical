@@ -1262,7 +1262,6 @@ const ser::FieldTable kMeshSubMeshTable = {"SubMesh", kMeshSubMeshFields, 4};
 const ser::ArrayOps kMeshSubMeshVec = {&kMeshSubMeshTable, ser::vec_resize<std::vector<SerializedMesh::SubMesh>>,
                                        ser::vec_at<std::vector<SerializedMesh::SubMesh>>};
 
-#ifndef __vita__
 // Unity serializes e<row><column>. Matrix4 stores the columns contiguously.
 #define BIND_FIELD(r, c) RADICAL_SER_FIELD(Matrix4, "e" #r #c, F32, m[4 * c + r])
 const ser::Field kBindPoseFields[] = {
@@ -1282,13 +1281,10 @@ const ser::Field kBoneBoundsFields[] = {
 const ser::FieldTable kBoneBoundsTable = {"MinMaxAABB", kBoneBoundsFields, 2};
 const ser::ArrayOps kBoneBoundsVec = {&kBoneBoundsTable, ser::vec_resize<std::vector<BoneBounds>>,
                                       ser::vec_at<std::vector<BoneBounds>>};
-#endif
 
 const ser::Field kMeshFields[] = {
-#ifndef __vita__
     RADICAL_SER_ARRAY_OPT(MeshRead, "m_BindPose", bind_poses, &kBindPoseVec),
     RADICAL_SER_ARRAY_OPT(MeshRead, "m_BonesAABB", bone_bounds, &kBoneBoundsVec),
-#endif
     {"m_Name", ser::FieldKind::String, MESH_OFF(MeshRead, name), nullptr, nullptr, true},
     {"m_MeshCompression", ser::FieldKind::I32, MESH_OFF(MeshRead, compression), nullptr, nullptr, true},
     {"m_VertexData.m_VertexCount", ser::FieldKind::I32, MESH_OFF(MeshRead, vertex_count)},

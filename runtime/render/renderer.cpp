@@ -1054,7 +1054,6 @@ void end_of_camera(Camera* cam) {
                   g_queue.end());
 }
 
-#ifndef __vita__
 // The sky is a direction field. Draw the inside of a unit cube with the camera's rotation and lens, independent
 // of its position and clip distances. Keep the modified matrices local to this draw, including for Camera.Render.
 void draw_skybox(gfx::Device* dev, const Camera* cam) {
@@ -1117,16 +1116,13 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
     call.index_count = std::size(cube);
     submit_pass(pass, call);
 }
-#endif
 
 void clear_camera(gfx::Device* dev, const Camera* cam, bool fresh_depth = false) {
     const float bg[4] = {cam->background.r, cam->background.g, cam->background.b, cam->background.a};
     const int cf = cam->clear_flags;
     if (cf == 1 || cf == 2) dev->clear(true, bg, true, 0.0f, true, 0);
     else if (cf == 3 || fresh_depth) dev->clear(false, bg, true, 0.0f, true, 0);
-#ifndef __vita__
     if (cf == 1) draw_skybox(dev, cam);
-#endif
 }
 
 }  // namespace

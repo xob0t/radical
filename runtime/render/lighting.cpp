@@ -2188,10 +2188,8 @@ Object* load_render_settings(ser::ObjectHandle h) {
     rs->ambient_mode = d.ambient_mode;
     std::memcpy(rs->ambient_probe, d.probe, sizeof d.probe);
     assets::adopt(h, rs);
-#ifndef __vita__
     if (!d.skybox.null())
         if (auto* m = fast_object_cast<Material>(assets::load(h.file, d.skybox))) rs->skybox_id = m->instance_id;
-#endif
     if (!d.spot_cookie.null()) {
         const ser::ObjectHandle sh = assets::db().resolve(h.file, d.spot_cookie);
         if (Object* c = assets::load(h.file, d.spot_cookie)) {

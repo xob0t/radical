@@ -808,6 +808,342 @@ half4 main(float2 uv : TEXCOORD0,
 }
 )";
 
+// --- Legacy Shaders/Transparent/Cutout/Diffuse (ForwardBase/Add) and Legacy Deferred PrePassBase/Final -------------
+
+const char* kDiffuseCutoutFragment = R"(
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__Cutoff
+uniform float _Cutoff;
+#else
+#define _Cutoff 0.5
+#endif
+#if !defined(RADICAL_DIFFUSE_ADD) || (!defined(SPOT) && !defined(POINT) && !defined(POINT_COOKIE))
+#ifdef HAS__WorldSpaceLightPos0
+uniform float4 _WorldSpaceLightPos0;
+#else
+#define _WorldSpaceLightPos0 float4(0.0, 0.0, 1.0, 0.0)
+#endif
+#endif
+#ifdef HAS__LightColor0
+uniform float4 _LightColor0;
+#else
+#define _LightColor0 float4(0.0, 0.0, 0.0, 1.0)
+#endif
+#ifdef RADICAL_DIFFUSE_ADD
+#if defined(RADICAL_SPOT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+uniform sampler2D _LightTexture0;
+#endif
+#if defined(POINT_COOKIE)
+uniform sampler2D _LightTextureB0;
+#endif
+#if defined(SPOT) || defined(POINT)
+half analytic_atten(half d2) {
+    half hd2 = min(d2, half(1.0));
+    return saturate((half(1.0) - hd2) * half(2.7777778)) / (half(1.0) + half(25.0) * hd2);
+}
+#endif
+#endif
+
+half4 main(float2 uv : TEXCOORD0,
+           float3 world_normal : TEXCOORD1
+#ifdef RADICAL_DIFFUSE_ADD
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+           , float3 to_light : TEXCOORD2
+#endif
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE) || defined(DIRECTIONAL_COOKIE)
+           , float3 light_coord : TEXCOORD3
+#endif
+#else
+           , half3 indirect : TEXCOORD2
+#endif
+           ) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, uv) * (half4)_Color;
+    clip(c.a - (half)_Cutoff);
+    half3 wn = (half3)(world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12)));
+#ifndef RADICAL_DIFFUSE_ADD
+    half ndotl = max(half(0.0), dot(wn, (half3)_WorldSpaceLightPos0.xyz));
+    half3 lit = c.rgb * ((half3)_LightColor0.rgb * ndotl + indirect);
+    return half4(lit, c.a);
+#else
+#if defined(SPOT) || defined(POINT) || defined(POINT_COOKIE)
+    half3 ldir = (half3)(to_light * rsqrt(max(dot(to_light, to_light), 1e-12)));
+#else
+    half3 ldir = (half3)(_WorldSpaceLightPos0.xyz *
+                         rsqrt(max(dot(_WorldSpaceLightPos0.xyz, _WorldSpaceLightPos0.xyz), 1e-12)));
+#endif
+#if defined(SPOT) && !defined(RADICAL_SPOT_COOKIE)
+    float d2f = dot(light_coord, light_coord);
+    half atten = analytic_atten((half)min(d2f, 1.0));
+    float inv_z = 2.0 / max(light_coord.z, 1e-4);
+    half2 cxy = (half2)saturate(abs(light_coord.xy * inv_z));
+    half u = saturate((half(1.0) - dot(cxy, cxy)) * half(1.3333333));
+    half cookie = u * u * (half(3.0) - half(2.0) * u) * (light_coord.z > 0.0 ? half(1.0) : half(0.0));
+    atten *= cookie;
+#elif defined(RADICAL_SPOT_COOKIE)
+    float d2f = dot(light_coord, light_coord);
+    half cookie = (light_coord.z > 0.0) ? (half)tex2D(_LightTexture0, light_coord.xy / light_coord.z + 0.5).a : half(0.0);
+    half atten = cookie * analytic_atten((half)min(d2f, 1.0));
+#elif defined(POINT)
+    float d2f = dot(light_coord, light_coord);
+    half atten = analytic_atten((half)min(d2f, 1.0));
+#elif defined(POINT_COOKIE)
+    float d2 = dot(light_coord, light_coord);
+    half atten = (half)tex2D(_LightTextureB0, float2(d2, d2)).a;
+#elif defined(DIRECTIONAL_COOKIE)
+    half atten = (half)tex2D(_LightTexture0, light_coord.xy).a;
+#else
+    half atten = half(1.0);
+#endif
+    half ndotl = max(half(0.0), dot(wn, ldir));
+    half3 lit = c.rgb * (half3)_LightColor0.rgb * (ndotl * atten);
+    return half4(lit, c.a);
+#endif
+}
+)";
+
+// Legacy Deferred PrePassBase (pass 2): writes world-space normal encoded to [0, 1] in RGB and specular power 0 in A.
+// RADICAL_PREPASS_CUTOUT samples _MainTex and clips alpha against _Cutoff.
+const char* kPrePassBaseVertexBody = R"(
+#ifdef HAS_unity_WorldToObject
+uniform float4 unity_WorldToObject[4];
+#endif
+#if defined(RADICAL_PREPASS_CUTOUT) && defined(HAS__MainTex_ST)
+uniform float4 _MainTex_ST;
+#endif
+void main(float3 position : POSITION, float3 normal : NORMAL
+#ifdef RADICAL_PREPASS_CUTOUT
+          , float2 texcoord : TEXCOORD0
+#endif
+          , out float4 o_position : POSITION
+#ifdef RADICAL_PREPASS_CUTOUT
+          , out float2 o_uv : TEXCOORD0
+#endif
+          , out float3 o_world_normal : TEXCOORD1) {
+    o_position = object_to_clip(position);
+#ifdef RADICAL_PREPASS_CUTOUT
+#ifdef HAS__MainTex_ST
+    o_uv = texcoord * _MainTex_ST.xy + _MainTex_ST.zw;
+#else
+    o_uv = texcoord;
+#endif
+#endif
+#ifdef HAS_unity_WorldToObject
+    float3 wn = float3(dot(normal, unity_WorldToObject[0].xyz),
+                       dot(normal, unity_WorldToObject[1].xyz),
+                       dot(normal, unity_WorldToObject[2].xyz));
+    o_world_normal = wn * rsqrt(max(dot(wn, wn), 1e-12));
+#else
+    o_world_normal = normal;
+#endif
+}
+)";
+
+const char* kPrePassBaseFragment = R"(
+#ifdef RADICAL_PREPASS_CUTOUT
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef HAS__Cutoff
+uniform float _Cutoff;
+#else
+#define _Cutoff 0.5
+#endif
+#endif
+half4 main(
+#ifdef RADICAL_PREPASS_CUTOUT
+           float2 uv : TEXCOORD0,
+#endif
+           float3 world_normal : TEXCOORD1) : COLOR {
+#ifdef RADICAL_PREPASS_CUTOUT
+    half alpha = (half)tex2D(_MainTex, uv).a * (half)_Color.a;
+    clip(alpha - (half)_Cutoff);
+#endif
+    float3 wn = world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12));
+    return half4((half3)(wn * 0.5 + 0.5), half(0.0));
+}
+)";
+
+// Legacy Deferred PrePassFinal (pass 3): samples _LightBuffer (decoding LDR exp2 when !UNITY_HDR_ON), adds
+// LIGHTMAP_ON (including optional DIRLIGHTMAP_COMBINED) or SH/ambient indirect light, and modulates by albedo.
+const char* kPrePassFinalVertexBody = R"(
+#ifdef HAS__MainTex_ST
+uniform float4 _MainTex_ST;
+#endif
+#ifdef HAS__ProjectionParams
+uniform float4 _ProjectionParams;
+#else
+#define _ProjectionParams float4(1.0, 0.0, 0.0, 0.0)
+#endif
+#ifdef HAS_unity_WorldToObject
+uniform float4 unity_WorldToObject[4];
+#endif
+#ifdef LIGHTMAP_ON
+#ifdef HAS_unity_LightmapST
+uniform float4 unity_LightmapST;
+#endif
+#else
+#ifdef HAS_unity_SHAr
+uniform float4 unity_SHAr;
+uniform float4 unity_SHAg;
+uniform float4 unity_SHAb;
+#endif
+#ifdef HAS_unity_SHBr
+uniform float4 unity_SHBr;
+uniform float4 unity_SHBg;
+uniform float4 unity_SHBb;
+#endif
+#ifdef HAS_unity_SHC
+uniform float4 unity_SHC;
+#endif
+#ifdef HAS_unity_Ambient
+uniform float4 unity_Ambient;
+#endif
+#ifdef HAS_glstate_lightmodel_ambient
+uniform float4 glstate_lightmodel_ambient;
+#endif
+#endif
+void main(float3 position : POSITION, float3 normal : NORMAL, float2 texcoord0 : TEXCOORD0
+#ifdef LIGHTMAP_ON
+          , float2 texcoord1 : TEXCOORD1
+#endif
+          , out float4 o_position : POSITION, out float2 o_uv : TEXCOORD0, out float4 o_screen : TEXCOORD1
+#ifdef LIGHTMAP_ON
+          , out float2 o_lm_uv : TEXCOORD2
+#ifdef DIRLIGHTMAP_COMBINED
+          , out float3 o_world_normal : TEXCOORD3
+#endif
+#else
+          , out float3 o_ambient : TEXCOORD2
+#endif
+          ) {
+    float4 c = object_to_clip(position);
+    o_position = c;
+#ifdef HAS__MainTex_ST
+    o_uv = texcoord0 * _MainTex_ST.xy + _MainTex_ST.zw;
+#else
+    o_uv = texcoord0;
+#endif
+    o_screen = float4(c.x * 0.5 + c.w * 0.5, c.y * _ProjectionParams.x * 0.5 + c.w * 0.5, c.z, c.w);
+#if !defined(LIGHTMAP_ON) || defined(DIRLIGHTMAP_COMBINED)
+#ifdef HAS_unity_WorldToObject
+    float3 wn = float3(dot(normal, unity_WorldToObject[0].xyz),
+                       dot(normal, unity_WorldToObject[1].xyz),
+                       dot(normal, unity_WorldToObject[2].xyz));
+    wn *= rsqrt(max(dot(wn, wn), 1e-12));
+#else
+    float3 wn = normal;
+#endif
+#endif
+#ifdef LIGHTMAP_ON
+#ifdef HAS_unity_LightmapST
+    o_lm_uv = texcoord1 * unity_LightmapST.xy + unity_LightmapST.zw;
+#else
+    o_lm_uv = texcoord1;
+#endif
+#ifdef DIRLIGHTMAP_COMBINED
+    o_world_normal = wn;
+#endif
+#else
+    float3 ambient = float3(0.0, 0.0, 0.0);
+#if defined(HAS_unity_SHAr) || defined(HAS_unity_SHBr) || defined(HAS_unity_SHC)
+    float3 sh_sum = float3(0.0, 0.0, 0.0);
+#if defined(HAS_unity_SHAr) || defined(HAS_unity_SHBr)
+    float4 n4 = float4(wn, 1.0);
+#endif
+#ifdef HAS_unity_SHAr
+    sh_sum += float3(dot(unity_SHAr, n4), dot(unity_SHAg, n4), dot(unity_SHAb, n4));
+#endif
+#ifdef HAS_unity_SHBr
+    float4 vB = n4.xyzz * n4.yzzx;
+    sh_sum += float3(dot(unity_SHBr, vB), dot(unity_SHBg, vB), dot(unity_SHBb, vB));
+#endif
+#ifdef HAS_unity_SHC
+    sh_sum += unity_SHC.rgb * (wn.x * wn.x - wn.y * wn.y);
+#endif
+    float3 sh_lin = max(sh_sum, float3(1e-6, 1e-6, 1e-6));
+    ambient += max(1.055 * pow(sh_lin, float3(0.416666667, 0.416666667, 0.416666667)) - 0.055, float3(0.0, 0.0, 0.0));
+#elif defined(HAS_unity_Ambient)
+    ambient = unity_Ambient.rgb;
+#elif defined(HAS_glstate_lightmodel_ambient)
+    ambient = glstate_lightmodel_ambient.rgb * 2.0;
+#endif
+    o_ambient = ambient;
+#endif
+}
+)";
+
+const char* kPrePassFinalFragment = R"(
+uniform sampler2D _MainTex;
+uniform sampler2D _LightBuffer;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+#ifdef RADICAL_PREPASS_CUTOUT
+#ifdef HAS__Cutoff
+uniform float _Cutoff;
+#else
+#define _Cutoff 0.5
+#endif
+#endif
+#ifdef LIGHTMAP_ON
+uniform sampler2D unity_Lightmap;
+#ifdef HAS_unity_Lightmap_HDR
+uniform float4 unity_Lightmap_HDR;
+#endif
+#ifdef DIRLIGHTMAP_COMBINED
+uniform sampler2D unity_LightmapInd;
+#endif
+#endif
+half4 main(float2 uv : TEXCOORD0, float4 screen : TEXCOORD1
+#ifdef LIGHTMAP_ON
+           , float2 lm_uv : TEXCOORD2
+#ifdef DIRLIGHTMAP_COMBINED
+           , float3 world_normal : TEXCOORD3
+#endif
+#else
+           , float3 ambient : TEXCOORD2
+#endif
+           ) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, uv) * (half4)_Color;
+#ifdef RADICAL_PREPASS_CUTOUT
+    clip(c.a - (half)_Cutoff);
+#endif
+    float2 screen_uv = screen.xy / max(screen.w, 1e-6);
+    float4 light = tex2D(_LightBuffer, screen_uv);
+#ifndef UNITY_HDR_ON
+    light = -log2(max(light, float4(0.001, 0.001, 0.001, 0.001)));
+#endif
+#ifdef LIGHTMAP_ON
+    half4 lm = (half4)tex2D(unity_Lightmap, lm_uv);
+#ifdef HAS_unity_Lightmap_HDR
+    float3 lm_rgb = unity_Lightmap_HDR.x * pow(max((float)lm.a, 1e-6), unity_Lightmap_HDR.y) * (float3)lm.rgb;
+#else
+    float3 lm_rgb = (float3)lm.rgb * 2.0;
+#endif
+#ifdef DIRLIGHTMAP_COMBINED
+    half4 lmdir = (half4)tex2D(unity_LightmapInd, lm_uv);
+    float3 wn = world_normal * rsqrt(max(dot(world_normal, world_normal), 1e-12));
+    float hl = dot(wn, (float3)lmdir.xyz - 0.5) + 0.5;
+    lm_rgb *= hl / max((float)lmdir.w, 1e-4);
+#endif
+    light.rgb += lm_rgb;
+#else
+    light.rgb += ambient;
+#endif
+    return half4(c.rgb * (half3)light.rgb, c.a);
+}
+)";
+
 // --- UI/Default ----------------------------------------------------------------------------------------------------
 
 // The vertex colour times _Color, the UV through _MainTex_ST, and for the clip rect the position's offset from the
@@ -1413,6 +1749,7 @@ CgProgram builtin(const char* shader, std::string vertex, std::string fragment, 
 
 const std::string kDiffuseSprite = "\n#define RADICAL_DIFFUSE_SPRITE 1\n";
 const std::string kDiffuseAdd = "\n#define RADICAL_DIFFUSE_ADD 1\n";
+const std::string kPrePassCutout = "\n#define RADICAL_PREPASS_CUTOUT 1\n";
 
 }  // namespace
 
@@ -1439,6 +1776,8 @@ const std::vector<CgProgram>& builtin_cg_programs() {
             sd1.sprite_spot_scissor = true;
             v.push_back(std::move(sd1));
         }
+        const std::string prepass_base_vs = cat({kObjectToClip, kPrePassBaseVertexBody});
+        const std::string prepass_final_vs = cat({kObjectToClip, kPrePassFinalVertexBody});
         v.push_back(builtin("Legacy Shaders/Diffuse", kDiffuseVertex, kDiffuseFragment, 0));
         {
             CgProgram ld1 = builtin("Legacy Shaders/Diffuse", kDiffuseAdd + kDiffuseVertex,
@@ -1447,6 +1786,21 @@ const std::vector<CgProgram>& builtin_cg_programs() {
             ld1.cross_stage_light_defines = true;
             v.push_back(std::move(ld1));
         }
+        v.push_back(builtin("Legacy Shaders/Diffuse", prepass_base_vs, kPrePassBaseFragment, 2));
+        v.push_back(builtin("Legacy Shaders/Diffuse", prepass_final_vs, kPrePassFinalFragment, 3));
+
+        v.push_back(builtin("Legacy Shaders/Transparent/Cutout/Diffuse", kDiffuseVertex, kDiffuseCutoutFragment, 0));
+        {
+            CgProgram cd1 = builtin("Legacy Shaders/Transparent/Cutout/Diffuse", kDiffuseAdd + kDiffuseVertex,
+                                    kDiffuseAdd + kDiffuseCutoutFragment, 1);
+            cd1.has_spot_cookie_variant = true;
+            cd1.cross_stage_light_defines = true;
+            v.push_back(std::move(cd1));
+        }
+        v.push_back(builtin("Legacy Shaders/Transparent/Cutout/Diffuse", kPrePassCutout + prepass_base_vs,
+                            kPrePassCutout + kPrePassBaseFragment, 2));
+        v.push_back(builtin("Legacy Shaders/Transparent/Cutout/Diffuse", kPrePassCutout + prepass_final_vs,
+                            kPrePassCutout + kPrePassFinalFragment, 3));
 
         const std::string ui_vs = cat({kObjectToClip, kPixelSize, kUiVertexBody});
         {
@@ -1485,6 +1839,7 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         v.push_back(builtin("GUI/Text Shader", cat({kObjectToClip, kColorTint, kTintedVertexBody}), kGuiTextFragment));
         v.push_back(builtin("Unlit/Texture", kTexturedVertex, kUnlitTextureFragment));
         v.push_back(builtin("Unlit/Transparent", kTexturedVertex, kUnlitTextureFragment));
+        v.push_back(builtin("Unlit/Transparent ZWrite", kTexturedVertex, kUnlitTextureFragment));
         v.push_back(builtin("Unlit/Transparent Cutout", kTexturedVertex, kUnlitCutoutFragment));
         v.push_back(builtin("Unlit/Color", kPositionVertex, kUnlitColorFragment));
         {

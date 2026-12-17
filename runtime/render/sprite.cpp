@@ -822,9 +822,7 @@ namespace {
 ActiveRendererTable* active_table_for(ClassID id) {
     switch (id) {
         case ClassID::SpriteRenderer:      return &g_active_sprites;
-#ifndef __vita__
         case ClassID::SkinnedMeshRenderer:
-#endif
         case ClassID::MeshRenderer:        return &g_active_meshes;
         case ClassID::SpriteShapeRenderer: return &g_active_shapes;
         case ClassID::LineRenderer:        return &g_active_lines;
@@ -2899,7 +2897,6 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
     Mesh* mesh = rigid ? rigid->active_mesh() : skin->active_mesh();
     if (!mesh || mesh->submesh_count() <= 0) return;
     const gfx::VertexStream* stream = nullptr;
-#ifndef __vita__
     gfx::VertexStream deformed;
     std::unique_ptr<gfx::Buffer> large_buffer;
     if (skin && !mesh->bind_poses().empty()) {
@@ -2917,7 +2914,6 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
         }
         stream = &deformed;
     }
-#endif
     const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
     const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
