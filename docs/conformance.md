@@ -60,7 +60,8 @@ destruction order through the resulting contacts between boxes.
 
 The [wall approach probe](../tests/conformance/2020/probes/wall-onset.md)
 compares the first small correction and the first substantial change in desired
-velocity. The two runs cover 36 approaches across three grades and two frame rates.
+velocity. Two runs cover 36 approaches across three grades and two frame rates.
+A third repeats the 60 Hz run with a stationary obstacle carved behind one walker.
 
 The comparisons are strict. A nonzero exit keeps differences visible.
 `check --unity-2020` only checks the manifest.

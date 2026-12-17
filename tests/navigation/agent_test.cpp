@@ -304,6 +304,64 @@ void steering() {
     check(a.velocity.x == 0 && a.velocity.z == 0, "reset clears planned velocity");
 }
 
+void wall_samples() {
+    // A narrow approach opens out to the left. Two quads share the portal
+    // at z=0, so a heading toward its left end just grazes the side wall.
+    Bake bake;
+    bake.radius = 0.5f;
+    bake.height = 2;
+    bake.climb = 0.3f;
+    bake.tile_size = 16;
+    bake.cell_size = 1;
+    auto& bytes = bake.tiles.emplace_back();
+    auto append = [&](auto value) {
+        auto* p = reinterpret_cast<const uint8_t*>(&value);
+        bytes.insert(bytes.end(), p, p + sizeof(value));
+    };
+    for (int i : {DT_NAVMESH_MAGIC, 16, -1, -1, 0, 2, 6, 2, 0, 4, 0}) append(i);
+    for (int i : {-3, 0, -10, 1, 2, 3, 1}) append(float(i));
+    for (float x : {-0.5f, 0.f, -9.333333f, -0.5f, 0.f, 0.f, 0.5f, 0.f, 0.f,
+                    0.5f, 0.f, -9.333333f, -3.f, 0.f, 2.5f, 0.5f, 0.f, 2.5f}) append(x);
+    for (int i : {0, 1, 2, 3, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 4, 0,
+                  1, 4, 5, 2, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 4, 0}) append(uint16_t(i));
+    for (int i : {0, 0, 2 << 16, 0, 2, 2 << 16}) append(i);
+    for (int q = 0; q < 2; ++q)
+        for (int i : {0, 1, 2, 5, 0, 2, 3, 20}) append(uint16_t(i));
+    auto surface = decode(bake);
+    check(bool(surface), "synthetic bend decoded");
+    if (!surface) return;
+    activate(1, std::move(surface));
+
+    // Replay individual Unity 2020 ramp decisions with the preceding plan.
+    // Use the measured XZ velocities so projection and acceleration errors
+    // cannot mask a different ray intersection or velocity sample.
+    auto sample = [&](Vector3 p, Vector3 current, Vector3 heading, Vector3 expected) {
+        const auto v = avoid_walls(p, current, heading, 4, -1, 0, nullptr, 0, 5);
+        expect_near(v.x, expected.x, 1e-5, "grazing approach lateral velocity");
+        expect_near(v.z, expected.z, 1e-5, "grazing approach forward velocity");
+    };
+    const Vector3 flat{-0.266287863f, 0, 4.992904f};
+    sample({-0.238691643f, 0, -4.899538f}, flat, {-0.2662879f, 0, 4.992904f}, {-0.15263231f, 0, 4.898581f});
+    const Vector3 descent{-0.255767435f, 0, 4.7956295f};
+    sample({-0.246482462f, 0, -4.753444f}, descent, {-0.25576743f, 0, 4.7956295f}, {-0.17007704f, 0, 4.759166f});
+    sample({-0.403117776f, 0, -1.31204093f}, {-0.02735937f, 0, 3.84205985f},
+           {-0.3682018f, 0, 4.986424f}, {-0.17752723f, 0, 3.809013f});
+    // Near the bend, clamping the separation still admits more directions
+    // than the exact wall position, including a sharper turn on the slope.
+    sample({-0.489267319f, 0, -0.03059044f}, {-0.7474834f, 0, 2.548519f},
+           {-1.6553277f, 0, 4.7180386f}, {-1.2652946f, 0, 2.4392996f});
+    sample({-0.48271504f, 0, -0.05651776f}, {-0.4910869f, 0, 2.580912f},
+           {-1.4090873f, 0, 4.6073847f}, {-0.8320656f, 0, 2.5462406f});
+    // A cut behind the approach leaves the grazing contact and the near-wall
+    // clearance at the other end of this polygon unchanged.
+    set_carve_boxes({{{0, 0, -8}, {0.25f, 1, 0.25f}, {0, 0, 0, 1}}});
+    sample({-0.238691643f, 0, -4.899538f}, flat, {-0.2662879f, 0, 4.992904f}, {-0.15263231f, 0, 4.898581f});
+    sample({-0.489267319f, 0, -0.03059044f}, {-0.7474834f, 0, 2.548519f},
+           {-1.6553277f, 0, 4.7180386f}, {-1.2652946f, 0, 2.4392996f});
+    set_carve_boxes({});
+    deactivate(1);
+}
+
 void wall_avoidance() {
     Actor actor;
     Agent& a = actor.a;
@@ -320,11 +378,12 @@ void wall_avoidance() {
         a.settings.avoidance_type = quality;
         check(a.warp(start) && a.set_path(turn), "wall approach");
         update_agents(1 / 60.f);
-        expect_near(a.desired.x, 5, 1e-5, "agent starts from rest before avoidance");
-        update_agents(1 / 60.f);
+        expect_near(a.velocity.x, 0, 1e-5, "agent starts from rest");
         expect_near(a.desired.x, expected[quality].x, 1e-4, "wall approach speed by quality");
         expect_near(a.desired.z, expected[quality].z, 1e-4, "wall deflection by quality");
-        expect_near(a.velocity.x, 100 / 60.f, 1e-4, "avoidance changes the next plan only");
+        update_agents(1 / 60.f);
+        expect_near(std::hypot(a.velocity.x, a.velocity.z), 100 / 60.f, 1e-4,
+                    "avoidance steers the first accelerated step");
     }
     check(a.warp(start) && a.set_destination({7, 0, 0}), "direct approach");
     for (int i = 0; i < 6; ++i) update_agents(1 / 60.f);
@@ -344,15 +403,9 @@ void wall_avoidance() {
             const Vector3 from{1.46f, 1, 4 + offset * side};
             Vector3 heading{2.64f, 0, -side * offset};
             heading = unity_math::scale(unity_math::normalized(heading), 5);
-            const auto v = avoid_walls(from, heading, heading, 4, -1, 0);
+            Boundary cache;
+            const auto v = avoid_walls(from, heading, heading, 4, -1, 0, &cache, 5.5f);
             check(unity_math::dot(v, heading) > 24.75f, "glancing turn keeps speed across carved seams");
-            // The collinear path also touches the near end of the box.
-            // On diagonal paths the far corner is the only contact.
-            if (offset == 0) continue;
-            const Vector3 corner{4.1f, 1, 4};
-            const auto tangent = avoid_walls(from, heading, heading, 4, -1, 0, &corner);
-            expect_near(tangent.x, heading.x, 1e-5, "contact at the steering endpoint leaves heading clear");
-            expect_near(tangent.z, heading.z, 1e-5, "no lateral step at a grazing endpoint");
         }
     }
     set_carve_boxes({});
@@ -478,6 +531,7 @@ void corners() {
 }  // namespace
 
 int main() {
+    wall_samples();
     auto surface = ramp();
     check(bool(surface), "synthetic ramp decoded");
     if (!surface) return summary("navmesh_agent");

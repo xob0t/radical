@@ -1,0 +1,6 @@
+{
+  "probe": "carved-capsule",
+  "case": "ramp",
+  "fps": 120,
+  "build": "mono"
+}

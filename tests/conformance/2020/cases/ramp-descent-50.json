@@ -1,0 +1,6 @@
+{
+  "probe": "ramp",
+  "case": "descent",
+  "fps": 50,
+  "build": "mono"
+}

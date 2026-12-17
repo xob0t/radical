@@ -7,6 +7,7 @@
 
 #include "core/class_cache.h"
 #include "core/unity_math.h"
+#include "navigation/surface.h"
 #include "player/active.h"
 
 namespace radical::navigation {
@@ -351,16 +352,13 @@ void Agent::step(float dt) {
         desired = scale(normalized(sub(target_corner, foot(position))), speed);
         // Unity's avoidance solver steers horizontally, including on a slope.
         if (settings.avoidance_type != 0) {
-            // On ramps the search uses the horizontal component of the 3D
-            // steering velocity. Keep the per-step query as that projection changes.
-            const bool level = desired.y == 0;
             desired.y = 0;
             // Static boundary avoidance releases on the last leg. A wall past
             // the destination must not slow a direct approach.
-            if (corner + 1 < path.corners.size() && carried > 0 && !braking)
+            if (corner + 1 < path.corners.size() && !braking)
                 desired = avoid_walls(foot(position), next_velocity, desired, settings.avoidance_type,
-                                     int(settings.area_mask), settings.agent_type, &target_corner,
-                                     level ? &boundary : nullptr, speed + settings.radius);
+                                     int(settings.area_mask), settings.agent_type,
+                                     &boundary, speed + settings.radius, speed);
         }
 
         // AIUpdate translates with the previous tick's planned velocity. Accelerate the
@@ -374,7 +372,10 @@ void Agent::step(float dt) {
                         corner + 1 == path.corners.size() && distance_to_move >= goal_distance;
         const Vector3 target = arriving ? add(path.corners.back(), {0, settings.base_offset, 0})
                                        : add(position, scale(next_velocity, dt));
-        if (!project(target, position)) {
+        if (!arriving && distance_to_move <= settings.radius &&
+            move_on_surface(foot(start), foot(target), int(settings.area_mask), settings.agent_type, position)) {
+            position.y += settings.base_offset;
+        } else if (!project(target, position)) {
             reset_path();
             return;
         }

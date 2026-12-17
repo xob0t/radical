@@ -292,7 +292,8 @@ uint64_t revision() { return generation; }
 
 void set_carve_boxes(const std::vector<CarveBox>& boxes) {
     auto same = [](const CarveBox& a, const CarveBox& b) {
-        return a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z &&
+        return a.shape == b.shape &&
+               a.center.x == b.center.x && a.center.y == b.center.y && a.center.z == b.center.z &&
                a.half_extents.x == b.half_extents.x && a.half_extents.y == b.half_extents.y &&
                a.half_extents.z == b.half_extents.z && a.rotation.x == b.rotation.x &&
                a.rotation.y == b.rotation.y && a.rotation.z == b.rotation.z && a.rotation.w == b.rotation.w;
@@ -323,53 +324,97 @@ bool sample_position(Vector3 source, float max_distance, int area_mask, Hit& hit
     return true;
 }
 
+// A step just outside a corner can be closer to the next wall than to the
+// one the agent is sliding along. Let Detour restrict the search to reachable
+// portals, then project in the selected polygon with Unity's edge arithmetic.
+bool move_on_surface(Vector3 source, Vector3 target, int area_mask, int agent_type, Vector3& result) {
+    Nearest start(source);
+    Filter filter(area_mask);
+    start.search_agent(agent_type, filter);
+    if (!start.ref) return false;
+    auto& active = start.found->active_mesh();
+    const auto local = start.found->local(target);
+    const float end[]{local.x, local.y, local.z};
+    float point[3];
+    constexpr int max_visited = 16;
+    dtPolyRef visited[max_visited];
+    int count = 0;
+    const auto status = active.query.moveAlongSurface(start.ref, start.position, end, &filter, point,
+                                                       visited, &count, max_visited);
+    if (dtStatusFailed(status) || (status & DT_BUFFER_TOO_SMALL) || !count) return false;
+    const dtMeshTile* tile;
+    const dtPoly* poly;
+    active.mesh.getTileAndPolyByRefUnsafe(visited[count - 1], &tile, &poly);
+    bool over = false;
+    if (!project_detail(*tile, *poly, end, point, over)) return false;
+    result = start.found->world(point);
+    return true;
+}
+
 const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, int area_mask, int agent_type,
                               Boundary* cache, float range) {
     Nearest start(point);
     Filter filter(area_mask);
     start.search_agent(agent_type, filter);
     if (!start.ref) return nullptr;
-    // Carving splits and reconnects polygons. Their new seams can crowd real walls
-    // out of the nearest eight, so retain per-step midpoint selection on those meshes.
-    if (start.found->carved || !(range > 0) || !std::isfinite(range)) cache = nullptr;
+    // A cut invalidates the old scan via generation. The rebuilt mesh uses
+    // the same wall selection and refresh distance as the original bake.
+    if (!(range > 0) || !std::isfinite(range)) cache = nullptr;
     if (!cache) range = speed;
     const Vector3 center{start.position[0], start.position[1], start.position[2]};
+    // Keep the original mesh coordinates in the cache. Rebasing an already
+    // rounded relative vector can flip whether a tangent hits an endpoint.
+    auto relative_to_agent = [&] {
+        for (int i = 0; i < boundary.count; ++i) {
+            boundary.edges[i].origin.x -= center.x;
+            boundary.edges[i].origin.z -= center.z;
+        }
+    };
     if (cache && cache->revision == generation && cache->surface == start.found &&
-        cache->polygon == start.ref && cache->area_mask == area_mask && cache->range == range) {
-        // Measure displacement in 3D even on ramps. Contacts are tested in the horizontal plane.
+        cache->polygon == start.ref && cache->area_mask == area_mask) {
+        // Speed changes update the 3D displacement threshold immediately.
+        // They do not by themselves replace the walls selected at the last scan.
         auto offset = unity_math::sub(cache->center, center);
         if (unity_math::dot(offset, offset) <= range * range / 16) {
             boundary = *cache;
-            offset.y = 0;
-            for (int i = 0; i < boundary.count; ++i)
-                boundary.edges[i].origin = unity_math::add(boundary.edges[i].origin, offset);
+            relative_to_agent();
             return start.found;
         }
     }
-    // Bound the breadth-first search so walls reached by a long chain of
-    // portals around a bend don't steer the agent on its current approach.
+    // Unity 2020 junction probes reach 16 polygons before selecting the
+    // nearest eight walls. Keep the smaller scan on the midpoint fallback.
     auto& query = start.found->active_mesh().query;
-    constexpr int max_polys = 12, max_segments = DT_VERTS_PER_POLYGON * 3;
+    constexpr int max_polys = 16, max_segments = DT_VERTS_PER_POLYGON * 3;
     dtPolyRef refs[max_polys];
     int count = 0;
-    query.findLocalNeighbourhood(start.ref, start.position, range, &filter, refs, nullptr, &count, max_polys);
+    query.findLocalNeighbourhood(start.ref, start.position, range, &filter, refs, nullptr, &count,
+                                 cache ? max_polys : 12);
     for (int i = 0; i < count; ++i) {
         float segments[max_segments * 6];
         int n = 0;
         query.getPolyWallSegments(refs[i], &filter, segments, nullptr, &n, max_segments);
+        if (start.found->carved) start.found->carved->restore_wall_ends(refs[i], segments, n);
         for (int j = 0; j < n; ++j) {
             const auto* s = segments + j * 6;
+            // Two abutting carved portals can leave a false gap in byte coordinates.
+            if (s[0] == s[3] && s[2] == s[5]) continue;
             float t;
             float d = dtDistancePtSegSqr2D(start.position, s, s + 3, t);
             if (d > range * range) continue;
-            const Vector3 a{s[0] - start.position[0], 0, s[2] - start.position[2]};
+            const Vector3 a{s[0], 0, s[2]};
             const Vector3 delta{s[3] - s[0], 0, s[5] - s[2]};
             if (!cache) {
-                const float x = a.x + delta.x * 0.5f, z = a.z + delta.z * 0.5f;
+                const float x = a.x - center.x + delta.x * 0.5f;
+                const float z = a.z - center.z + delta.z * 0.5f;
                 d = x * x + z * z;
             }
             int k = boundary.count;
             while (k > 0 && d < boundary.edges[k - 1].distance_sq) --k;
+            // Detour appends ties at the tail, but inserts before equal
+            // distances when displacing a farther wall. At a shared corner
+            // this can decide which of the two edges survives the next insert.
+            if (cache && k < boundary.count)
+                while (k > 0 && d == boundary.edges[k - 1].distance_sq) --k;
             if (k == Boundary::capacity) continue;
             if (boundary.count < Boundary::capacity) ++boundary.count;
             for (int l = boundary.count - 1; l > k; --l) boundary.edges[l] = boundary.edges[l - 1];
@@ -379,12 +424,12 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
     if (cache) {
         *cache = boundary;
         cache->center = center;
-        cache->range = range;
         cache->area_mask = area_mask;
         cache->revision = generation;
         cache->surface = start.found;
         cache->polygon = start.ref;
     }
+    relative_to_agent();
     return start.found;
 }
 

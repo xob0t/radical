@@ -105,10 +105,12 @@ bool add_tile(dtNavMesh& mesh, const Bake& bake, const std::vector<uint8_t>& blo
     *dtGetThenAdvanceBufferPointer<dtMeshHeader>(out, bytes<dtMeshHeader>(1)) = h;
     auto* verts = dtGetThenAdvanceBufferPointer<float>(out, bytes<float>(3 * h.vertCount));
     ByteReader positions(blob.data() + 72, 12 * h.vertCount);
+    // Recast reconstructs vertices from bmin + grid * cell_size, which can overshoot bmax by ~1 ULP.
+    const float bound_eps = std::max(1e-4f, bake.cell_size * 0.01f);
     for (int i = 0; i < h.vertCount; ++i) {
         if (!read_point(positions, verts + 3 * i)) return false;
         for (int j = 0; j < 3; ++j)
-            if (verts[3 * i + j] < h.bmin[j] || verts[3 * i + j] > h.bmax[j]) return false;
+            if (verts[3 * i + j] < h.bmin[j] - bound_eps || verts[3 * i + j] > h.bmax[j] + bound_eps) return false;
     }
     for (const auto& p : polys) {
         for (int i = 0; i < p.vertCount; ++i) {

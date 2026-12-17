@@ -1,0 +1,1 @@
+An agent heads along a stationary box cut out of a flat floor, then turns around the far corner. The eastbound and westbound approaches start 3 cm outside the expanded footprint. The probe checks for a drop of more than 5% in desired speed while passing the near corner. Inward rounding of the adjacent portal can extend the perpendicular wall across this nearly tangent path.
