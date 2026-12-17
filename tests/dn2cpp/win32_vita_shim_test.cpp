@@ -22,6 +22,15 @@ intptr_t CreateMutexExW(intptr_t mutex_attrs, void* name, uint32_t flags, uint32
 int32_t ReleaseMutex(intptr_t handle);
 uint32_t ExpandEnvironmentStringsW(void* src, void* dst, uint32_t dst_size);
 uint32_t GetDynamicTimeZoneInformation(void* tz_info);
+void* _aligned_malloc(uintptr_t size, uintptr_t alignment);
+void _aligned_free(void* ptr);
+int32_t CopyFileExW(void* existing_file, void* new_file, intptr_t progress_routine, intptr_t data, void* cancel,
+                    int32_t copy_flags);
+int32_t GetComputerNameW(void* buffer, void* size);
+intptr_t LoadLibraryExW(void* file_name, intptr_t file, int32_t flags);
+uint8_t GetUserNameExW(int32_t name_format, void* name_buffer, void* size);
+uint32_t ConvertInterfaceLuidToIndex(void* interface_luid, void* interface_index);
+uint32_t ConvertInterfaceNameToLuidW(void* interface_name, void* interface_luid);
 }  // namespace radical_vita_shim_host_test
 
 namespace shim = radical_vita_shim_host_test;
@@ -275,6 +284,70 @@ void test_dynamic_time_zone_info() {
            "GetDynTZ key_name UTC");
 }
 
+void test_aligned_and_system_shims() {
+    constexpr int32_t kErrSuccess = 0;
+    constexpr int32_t kErrPathNotFound = 3;
+    constexpr int32_t kErrNotSupported = 50;
+    constexpr int32_t kErrInvalidParam = 87;
+    constexpr int32_t kErrBufferOverflow = 111;
+    constexpr int32_t kErrModNotFound = 126;
+    constexpr int32_t kErrMoreData = 234;
+
+    // _aligned_malloc / _aligned_free
+    expect(shim::_aligned_malloc(64, 0) == nullptr, "_aligned_malloc align 0");
+    expect_eq(shim::GetLastError(), kErrInvalidParam, "_aligned_malloc align 0 err");
+    expect(shim::_aligned_malloc(64, 24) == nullptr, "_aligned_malloc non-pow2");
+    expect_eq(shim::GetLastError(), kErrInvalidParam, "_aligned_malloc non-pow2 err");
+    void* p = shim::_aligned_malloc(128, 64);
+    expect(p != nullptr, "_aligned_malloc 64-byte aligned");
+    expect_eq(reinterpret_cast<uintptr_t>(p) % 64u, 0u, "_aligned_malloc alignment");
+    expect_eq(shim::GetLastError(), kErrSuccess, "_aligned_malloc err");
+    shim::_aligned_free(p);
+    shim::_aligned_free(nullptr);
+
+    // CopyFileExW path validation on host
+    expect_eq(shim::CopyFileExW(nullptr, nullptr, 0, 0, nullptr, 0), 0, "CopyFileExW null");
+    expect_eq(shim::GetLastError(), kErrPathNotFound, "CopyFileExW null err");
+
+    // GetComputerNameW
+    expect_eq(shim::GetComputerNameW(nullptr, nullptr), 0, "GetComputerNameW null size");
+    expect_eq(shim::GetLastError(), kErrInvalidParam, "GetComputerNameW null size err");
+    uint16_t comp[16]{};
+    uint32_t comp_sz = 4;
+    expect_eq(shim::GetComputerNameW(comp, &comp_sz), 0, "GetComputerNameW small");
+    expect_eq(comp_sz, 7u, "GetComputerNameW needed");
+    expect_eq(shim::GetLastError(), kErrBufferOverflow, "GetComputerNameW small err");
+    expect_eq(shim::GetComputerNameW(comp, &comp_sz), 1, "GetComputerNameW ok");
+    expect_eq(comp_sz, 6u, "GetComputerNameW len");
+    expect(comp[0] == 'P' && comp[5] == 'A' && comp[6] == 0, "GetComputerNameW PSVITA");
+
+    // LoadLibraryExW
+    expect_eq(shim::LoadLibraryExW(nullptr, 0, 0), 0, "LoadLibraryExW fail");
+    expect_eq(shim::GetLastError(), kErrModNotFound, "LoadLibraryExW err");
+
+    // GetUserNameExW
+    expect_eq(shim::GetUserNameExW(2, nullptr, nullptr), 0u, "GetUserNameExW null size");
+    expect_eq(shim::GetLastError(), kErrInvalidParam, "GetUserNameExW null size err");
+    uint16_t user[16]{};
+    uint32_t user_sz = 2;
+    expect_eq(shim::GetUserNameExW(2, user, &user_sz), 0u, "GetUserNameExW small");
+    expect_eq(user_sz, 5u, "GetUserNameExW needed");
+    expect_eq(shim::GetLastError(), kErrMoreData, "GetUserNameExW small err");
+    expect_eq(shim::GetUserNameExW(2, user, &user_sz), 1u, "GetUserNameExW ok");
+    expect_eq(user_sz, 4u, "GetUserNameExW len");
+    expect(user[0] == 'v' && user[3] == 'a' && user[4] == 0, "GetUserNameExW vita");
+
+    // IpHlpApi interface helpers
+    uint32_t idx = 99;
+    expect_eq(shim::ConvertInterfaceLuidToIndex(nullptr, &idx), static_cast<uint32_t>(kErrNotSupported),
+              "ConvertInterfaceLuidToIndex");
+    expect_eq(idx, 0u, "ConvertInterfaceLuidToIndex zeroed");
+    uint64_t luid = 99;
+    expect_eq(shim::ConvertInterfaceNameToLuidW(nullptr, &luid), static_cast<uint32_t>(kErrNotSupported),
+              "ConvertInterfaceNameToLuidW");
+    expect_eq(luid, 0u, "ConvertInterfaceNameToLuidW zeroed");
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +355,7 @@ int main() {
     test_mutex_handles_and_file_rejection();
     test_expand_environment_strings();
     test_dynamic_time_zone_info();
+    test_aligned_and_system_shims();
     if (failed) {
         std::fprintf(stderr, "%d win32_vita_shim test(s) failed\n", failed);
         return 1;
