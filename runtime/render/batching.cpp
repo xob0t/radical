@@ -219,6 +219,8 @@ size_t ring_write(gfx::BufferKind kind, const void* data, size_t bytes) {
     const size_t want = (bytes + 15) & ~size_t(15);
     size_t off = r.buf ? r.space.place(want, fences) : RingSpace::kNoRoom;
     if (off == RingSpace::kNoRoom) {
+        // Pending legacy deferred finals may reference the current transient ring buffer.
+        flush_legacy_prepass();
         // A new buffer (the first, or the old one is full of what draws in flight read: the device frees it once they
         // are done).
         r.buf = dev->create_buffer(kind, cap, nullptr, gfx::BufferUsage::Static);
@@ -594,6 +596,59 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         if (a.queue > 2500 && a.dist != b.dist) return a.dist > b.dist;
         return false;
     });
+    if (cam->rendering_path == Camera::DeferredLighting && !cam->orthographic) {
+        // In Legacy Deferred, opaque deferred draws precede forward-only opaque draws, grouped
+        // by receiver light signature so shared light sets resolve in one pass.
+        size_t opaque_end = 0;
+        while (opaque_end < keys.size() && keys[opaque_end].queue <= 2500) ++opaque_end;
+        if (opaque_end > 1) {
+            std::vector<uint64_t> group_sigs;
+            std::vector<uint32_t> item_group(opaque_end);
+            bool has_deferred = false;
+            bool needs_reorder = false;
+            uint32_t max_seen = 0;
+            for (size_t i = 0; i < opaque_end; ++i) {
+                const Queued& q = *keys[i].it->q;
+                uint32_t g = UINT32_MAX;
+                if (!q.quad_data && q.cast_shadows != 3 && material_uses_legacy_prepass(q.material)) {
+                    has_deferred = true;
+                    const uint64_t sig = prepass_light_signature(
+                        q.layer, 1u, q.receive_shadows,
+                        g_legacy_shadow.light, g_legacy_spot_shadow.light,
+                        g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
+                    g = uint32_t(group_sigs.size());
+                    for (size_t s = 0; s < group_sigs.size(); ++s) {
+                        if (group_sigs[s] == sig) {
+                            g = uint32_t(s);
+                            break;
+                        }
+                    }
+                    if (g == group_sigs.size()) group_sigs.push_back(sig);
+                }
+                item_group[i] = g;
+                if (g < max_seen) needs_reorder = true;
+                else max_seen = g;
+            }
+            if (has_deferred && needs_reorder) {
+                const uint32_t forward_bucket = uint32_t(group_sigs.size());
+                std::vector<uint32_t> offsets(forward_bucket + 1, 0);
+                for (size_t i = 0; i < opaque_end; ++i) {
+                    const uint32_t b = item_group[i] == UINT32_MAX ? forward_bucket : item_group[i];
+                    item_group[i] = b;
+                    offsets[b]++;
+                }
+                uint32_t pos = 0;
+                for (uint32_t& c : offsets) {
+                    const uint32_t n = c;
+                    c = pos;
+                    pos += n;
+                }
+                std::vector<Key> reordered(opaque_end);
+                for (size_t i = 0; i < opaque_end; ++i) reordered[offsets[item_group[i]]++] = keys[i];
+                std::copy(reordered.begin(), reordered.end(), keys.begin());
+            }
+        }
+    }
     // In sorted order, merging what can be merged (see "batching" above).
     static Batch batch;
     static PreparedPass cand;

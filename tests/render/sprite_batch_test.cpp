@@ -3533,7 +3533,7 @@ int main() {
             {
                 using namespace radical::render::detail;
                 TransformWorldCache cache;
-                std::vector<Drawable> pair{{Drawable::SpriteR, sr_d1}, {Drawable::SpriteR, sr_d2}};
+                std::vector<Drawable> pair{{Drawable::SpriteR, true, sr_d1}, {Drawable::SpriteR, true, sr_d2}};
                 auto* parent = g_h1->transform();
                 auto* child = g_d1->transform();
                 child->set_parent(parent, false);

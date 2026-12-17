@@ -383,7 +383,7 @@ void SceneCull::push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_i
     if (kind != Drawable::CanvasC) note_culled_in(static_cast<Renderer*>(obj));
     if (std::isnan(dist)) dist = std::numeric_limits<float>::infinity();
     const uint32_t idx = uint32_t(raw_items.size());
-    raw_items.push_back({kind, obj, world_idx, sub});
+    raw_items.push_back({kind, transparent, obj, world_idx, sub});
     if (all_keys_packed) {
         uint64_t k0 = 0;
         if (pack_primary_sort_key(transparent, sl_order, sort_order, queue, k0)) {

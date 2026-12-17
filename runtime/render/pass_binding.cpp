@@ -3552,6 +3552,7 @@ bool material_allows_onepass_lit_sprite_batching(const Material* mat, OnePassLig
 bool submit_draw_call(Material* material, const PropertySheet* override_props,
                       const std::vector<std::string>* extra_keywords, const Matrix4& world, bool camera_pass_only,
                       const gfx::DrawCall& call) {
+    flush_legacy_prepass();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -3693,6 +3694,7 @@ bool submit_sprite_draw_with_overrides(Material* material, Texture* main_tex, Te
 }
 
 bool submit_plain_particle_draw(Material* material, Texture* override_tex, const gfx::DrawCall& call) {
+    flush_legacy_prepass();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4026,6 +4028,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                              const std::vector<std::string>* extra_keywords, const Matrix4& world,
                              bool camera_pass_only, const gfx::DrawCall& call, bool prevalidated,
                              bool env_unchanged) {
+    flush_legacy_prepass();
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || call.index_count == 0)
@@ -4382,7 +4385,7 @@ static bool legacy_passes(const SubShader& sub, const ShaderPass*& base, const S
     return base && final;
 }
 
-bool particle_uses_legacy_prepass(Material* material) {
+bool detail::material_uses_legacy_prepass(const Material* material) {
     if (!g_current || g_current->rendering_path != Camera::DeferredLighting || g_current->orthographic ||
         !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data || material->queue() > 2500)
@@ -4390,6 +4393,10 @@ bool particle_uses_legacy_prepass(Material* material) {
     const SubShader* sub = material->shader->data->active();
     const ShaderPass *base = nullptr, *final = nullptr;
     return sub && legacy_passes(*sub, base, final);
+}
+
+bool particle_uses_legacy_prepass(Material* material) {
+    return detail::material_uses_legacy_prepass(material);
 }
 
 // Resolve both authored programs before committing depth. A missing final must not create an occluder.
@@ -4428,12 +4435,13 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     // A directional lightmap can need the authored normal even with no realtime lights.
     if (!reads(buffer.prop)) lights.clear();
     const bool sample_normals = reads(normals.prop);
-    if ((sample_normals || !lights.empty()) && (depth.state.blend.write_mask & 14) == 14) {
+    const bool needs_targets = (sample_normals || !lights.empty()) && (depth.state.blend.write_mask & 14) == 14;
+    if (needs_targets) {
         const LegacyTargets targets = legacy_targets(*env.cam, lights, hdr, sample_normals);
         buffer.gpu = targets.buffer;
         normals.gpu = targets.normals;
     }
-    if (!normals.gpu) flush_legacy_prepass();
+    if (needs_targets && !normals.gpu) flush_legacy_prepass();
     if (!buffer.gpu) buffer.gpu = default_texture(hdr ? "black" : "white");
     if (!buffer.gpu) return false;
     Props lit = props;
@@ -4444,14 +4452,26 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     const bool ready = prepare_pass(sd, *final, lit, kw, env, colour);
     g_lit_block = nullptr;
     if (!ready) return false;
+    const bool offset_diff = (colour.state.offset_factor != depth.state.offset_factor ||
+                              colour.state.offset_units != depth.state.offset_units);
+    // Stencil, exotic depth tests, and finals with a different depth bias than their base pass
+    // can depend on a preceding final's side effects. In reversed Z, CompareFunction::Equal is 3,
+    // CompareFunction::Less is 5 (Greater), and CompareFunction::LessEqual is 7 (GreaterEqual).
+    const bool separate = depth.state.stencil.enabled || colour.state.stencil.enabled ||
+                          (depth.state.ztest != 3 && depth.state.ztest != 5 && depth.state.ztest != 7) ||
+                          (colour.state.ztest != 3 && colour.state.ztest != 7) ||
+                          (colour.state.zwrite && offset_diff);
     if (normals.gpu) {
-        // Stencil and non-equality finals can depend on a preceding final's side effects.
-        const bool separate = depth.state.stencil.enabled || colour.state.stencil.enabled ||
-                              colour.state.ztest != 3 || colour.state.zwrite;
         if (separate) flush_legacy_prepass();
         submit_legacy_prepass(depth, std::move(colour), geometry);
         if (separate) flush_legacy_prepass();
+    } else if (!needs_targets && !separate && legacy_prepass_active(*env.cam)) {
+        // Zero-light or emissive deferred draw whose final reads neither _LightBuffer nor
+        // _CameraNormalsTexture: join the open batch's depth pass without splitting it.
+        depth.state.blend.write_mask = 0;
+        submit_legacy_prepass(depth, std::move(colour), geometry);
     } else {
+        flush_legacy_prepass();
         depth.state.blend.write_mask = 0;
         submit_pass(depth, geometry);
         submit_pass(colour, geometry);
@@ -4485,11 +4505,7 @@ bool submit_legacy_particle_draw(Material* material, const PropertySheet& overri
     const ShaderData& sd = *material->shader->data;
     const Props props{&overrides, &material->props, &sd, nullptr};
     const auto* keywords = merge_keywords(material->keywords, nullptr);
-    const bool drawn = draw_legacy_prepass(sd, *sd.active(), props, *keywords, make_env(Matrix4::identity()), call, nullptr);
-    // Particle vertices and indices are transient. Restore camera depth before another particle can recycle
-    // the ring or issue a forward draw, and while the renderer's light and stencil masks are still in scope.
-    flush_legacy_prepass();
-    return drawn;
+    return draw_legacy_prepass(sd, *sd.active(), props, *keywords, make_env(Matrix4::identity()), call, nullptr);
 }
 
 void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* material,

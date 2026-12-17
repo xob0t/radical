@@ -299,15 +299,54 @@ Prepass batch;
 bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<PrepassLight>& sources, bool linear,
                       bool sample_normals) {
     const Rect r = pixel_viewport();
+    gfx::Texture* attachment = g_target_rt ? g_target_rt->depth.get() : device->backbuffer_depth();
+    const gfx::Viewport vp{int(r.x), env.into_texture ? int(r.y) : env.target_h - int(r.y + r.height),
+                           int(r.width), int(r.height)};
     const bool remap = sample_normals && (!env.into_texture || r.width != env.target_w || r.height != env.target_h);
+    auto ensure_screen = [&]() {
+        if (!tried_programs) {
+            tried_programs = true;
+#ifdef __vita__
+            const gfx::ProgramLayout fs_layout = cg_fragment_layout();
+            vs = compile_gxm_program(dev, gfx::Stage::Vertex, "<legacy-prepass> vertex",
+                                     gfx::gxm::kLegacyPrepassVertexCg, nullptr);
+            ps = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-prepass> fragment",
+                                     gfx::gxm::kLegacyPrepassFragmentCg, &fs_layout);
+#else
+            vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kVertex);
+            ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, kFragment);
+#endif
+        }
+        if (!vs || !ps) return false;
+        if (!triangle) {
+            constexpr float vertices[] = {-1, -1, -1, 3, 3, -1};
+            triangle = dev->create_buffer(gfx::BufferKind::Vertex, sizeof vertices, vertices, gfx::BufferUsage::Static);
+            if (!triangle) return false;
+        }
+        return true;
+    };
+    auto ensure = [&](std::unique_ptr<gfx::Texture>& t, int w, int h, gfx::Format format) {
+        if (!t || t->desc.width != w || t->desc.height != h || t->desc.format != format) {
+            gfx::TextureDesc desc{w, h, 1, format, true};
+            desc.no_reclaim = true;
+            t = dev->create_texture(desc);
+        }
+        return bool(t);
+    };
     if (!finals.empty()) {
-        if (hdr == linear && (!remap || copy_normals) && lights.size() == sources.size() &&
-            (lights.empty() || !std::memcmp(lights.data(), sources.data(), lights.size() * sizeof(PrepassLight))))
-            return true;
+        if (dev == device && attachment == depth &&
+            vp.x == viewport.x && vp.y == viewport.y && vp.width == viewport.width && vp.height == viewport.height &&
+            hdr == linear && lights.size() == sources.size() &&
+            (lights.empty() || !std::memcmp(lights.data(), sources.data(), lights.size() * sizeof(PrepassLight)))) {
+            if (!remap || copy_normals) return true;
+            if (ensure_screen() && ensure(projected, int(r.width), int(r.height), gfx::Format::RGBA8)) {
+                copy_normals = true;
+                return true;
+            }
+        }
         resolve();
     }
 
-    gfx::Texture* attachment = g_target_rt ? g_target_rt->depth.get() : device->backbuffer_depth();
     if (!attachment || r.width <= 0 || r.height <= 0 || r.x < 0 || r.y < 0 ||
         r.x + r.width > env.target_w || r.y + r.height > env.target_h) return false;
     if (dev != device) {
@@ -317,34 +356,8 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
     // A full-sized texture target already uses the final pass's UV convention. Normals alone
     // need neither a screen draw nor a compiler in that case.
     const bool screen = remap || !sources.empty();
-    if (screen && !tried_programs) {
-        tried_programs = true;
-#ifdef __vita__
-        const gfx::ProgramLayout fs_layout = cg_fragment_layout();
-        vs = compile_gxm_program(dev, gfx::Stage::Vertex, "<legacy-prepass> vertex",
-                                 gfx::gxm::kLegacyPrepassVertexCg, nullptr);
-        ps = compile_gxm_program(dev, gfx::Stage::Fragment, "<legacy-prepass> fragment",
-                                 gfx::gxm::kLegacyPrepassFragmentCg, &fs_layout);
-#else
-        vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, kVertex);
-        ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, kFragment);
-#endif
-    }
-    if (screen && (!vs || !ps)) return false;
-    if (screen && !triangle) {
-        constexpr float vertices[] = {-1, -1, -1, 3, 3, -1};
-        triangle = dev->create_buffer(gfx::BufferKind::Vertex, sizeof vertices, vertices, gfx::BufferUsage::Static);
-        if (!triangle) return false;
-    }
+    if (screen && !ensure_screen()) return false;
 
-    auto ensure = [&](std::unique_ptr<gfx::Texture>& t, int w, int h, gfx::Format format) {
-        if (!t || t->desc.width != w || t->desc.height != h || t->desc.format != format) {
-            gfx::TextureDesc desc{w, h, 1, format, true};
-            desc.no_reclaim = true;
-            t = dev->create_texture(desc);
-        }
-        return bool(t);
-    };
     const gfx::Format light_format = (linear || dev->hdr_targets()) ? gfx::Format::RGBA16F : gfx::Format::RGBA8;
     if (!ensure(normals, env.target_w, env.target_h, gfx::Format::RGBA8) ||
         (remap && !ensure(projected, int(r.width), int(r.height), gfx::Format::RGBA8)) ||
@@ -352,7 +365,7 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
     dev->retain_depth(attachment);
     copy_normals = remap;
     cam = &env;
-    viewport = {int(r.x), env.into_texture ? int(r.y) : env.target_h - int(r.y + r.height), int(r.width), int(r.height)};
+    viewport = vp;
     depth = attachment;
     hdr = linear;
     lights = sources;
@@ -532,11 +545,23 @@ LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>&
     return {lights.empty() ? nullptr : batch.buffer.get(), batch.copy_normals ? batch.projected.get() : batch.normals.get()};
 }
 
+bool legacy_prepass_active(const CamEnv& env) {
+    if (batch.finals.empty() || batch.dev != device()) return false;
+    const Rect r = pixel_viewport();
+    gfx::Texture* attachment = g_target_rt ? g_target_rt->depth.get() : batch.dev->backbuffer_depth();
+    const gfx::Viewport vp{int(r.x), env.into_texture ? int(r.y) : env.target_h - int(r.y + r.height),
+                           int(r.width), int(r.height)};
+    return attachment && attachment == batch.depth &&
+           vp.x == batch.viewport.x && vp.y == batch.viewport.y &&
+           vp.width == batch.viewport.width && vp.height == batch.viewport.height;
+}
+
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry) {
     if (batch.finals.empty()) {
         batch.dev->set_render_target(batch.normals.get(), batch.depth);
         const float empty[4] = {};
         batch.dev->clear(true, empty, false, 0, false, 0);
+        batch.dev->set_viewport(batch.viewport);
     }
     submit_pass(base, geometry);
     auto& draw = batch.finals.emplace_back();

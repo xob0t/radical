@@ -2923,6 +2923,8 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world) {
         if (!mat) continue;
         submit_mesh_draw(mesh, first + s, world, mat, mpb, nullptr, stream);
     }
+    // `large_buffer` is local to this draw; flush any pending legacy deferred finals that reference it.
+    if (large_buffer) flush_legacy_prepass();
 }
 
 namespace {
@@ -4250,8 +4252,79 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     const bool draw_prefetch = use_fast && use_shared && scan_prefetch_enabled();
     SceneDraw draw{cam,          list,        tcache,     fwd,       allow_static_batch, cur_frame, run_tiles,
                    run_particles, batch_verts, batch_pos_uv, batch_idx, draw_prefetch};
+    if (cam->rendering_path == Camera::DeferredLighting && !cam->orthographic) {
+        // In Legacy Deferred, opaque deferred drawables precede forward-only opaque drawables,
+        // grouped by receiver light signature (preserving original order within each group).
+        size_t opaque_end = 0;
+        while (opaque_end < list.size() && !list[opaque_end].transparent) ++opaque_end;
+        if (opaque_end > 1) {
+            static std::vector<uint64_t> shared_sigs;
+            static std::vector<uint32_t> shared_groups;
+            static std::vector<uint32_t> shared_offsets;
+            static std::vector<Drawable> shared_reordered;
+            std::vector<uint64_t> own_sigs;
+            std::vector<uint32_t> own_groups;
+            std::vector<uint32_t> own_offsets;
+            std::vector<Drawable> own_reordered;
+            auto& group_sigs = use_shared ? shared_sigs : own_sigs;
+            auto& item_group = use_shared ? shared_groups : own_groups;
+            auto& offsets = use_shared ? shared_offsets : own_offsets;
+            auto& reordered = use_shared ? shared_reordered : own_reordered;
+            group_sigs.clear();
+            item_group.resize(opaque_end);
+            bool has_deferred = false;
+            bool needs_reorder = false;
+            uint32_t max_seen = 0;
+            for (size_t i = 0; i < opaque_end; ++i) {
+                const Drawable& d = list[i];
+                uint32_t g = UINT32_MAX;
+                if (d.kind == Drawable::MeshR || d.kind == Drawable::ParticleR) {
+                    const auto* r = static_cast<const Renderer*>(d.obj);
+                    if (r && material_uses_legacy_prepass(r->active_material_0())) {
+                        has_deferred = true;
+                        const int layer = r->game_object ? r->game_object->layer : 0;
+                        const uint64_t sig = prepass_light_signature(
+                            layer, r->rendering_layer_mask, r->receive_shadows,
+                            g_legacy_shadow.light, g_legacy_spot_shadow.light,
+                            g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
+                        g = uint32_t(group_sigs.size());
+                        for (size_t s = 0; s < group_sigs.size(); ++s) {
+                            if (group_sigs[s] == sig) {
+                                g = uint32_t(s);
+                                break;
+                            }
+                        }
+                        if (g == group_sigs.size()) group_sigs.push_back(sig);
+                    }
+                }
+                item_group[i] = g;
+                if (g < max_seen) needs_reorder = true;
+                else max_seen = g;
+            }
+            if (has_deferred && needs_reorder) {
+                const uint32_t forward_bucket = uint32_t(group_sigs.size());
+                offsets.assign(forward_bucket + 1, 0);
+                for (size_t i = 0; i < opaque_end; ++i) {
+                    const uint32_t b = item_group[i] == UINT32_MAX ? forward_bucket : item_group[i];
+                    item_group[i] = b;
+                    offsets[b]++;
+                }
+                uint32_t pos = 0;
+                for (uint32_t& c : offsets) {
+                    const uint32_t n = c;
+                    c = pos;
+                    pos += n;
+                }
+                reordered.resize(opaque_end);
+                for (size_t i = 0; i < opaque_end; ++i) reordered[offsets[item_group[i]]++] = list[i];
+                std::copy(reordered.begin(), reordered.end(), list.begin());
+            }
+        }
+    }
+
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
+        if (kind != Drawable::MeshR && kind != Drawable::ParticleR) flush_legacy_prepass();
         profile::Scope sc_kind(c_kind[int(kind)]);
         while (i < list.size() && list[i].kind == kind) {
             draw.pf_upto(i);
@@ -4278,8 +4351,8 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             }
             i++;
         }
-        if (kind == Drawable::MeshR) flush_legacy_prepass();
     }
+    flush_legacy_prepass();
 }
 
 // --- SpriteMask rules -----------------------------------------------------------------------
