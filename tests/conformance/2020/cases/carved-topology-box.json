@@ -1,0 +1,6 @@
+{
+  "probe": "carved-topology",
+  "case": "box",
+  "fps": 120,
+  "build": "mono"
+}

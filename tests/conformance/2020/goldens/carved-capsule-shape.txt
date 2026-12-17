@@ -1,0 +1,69 @@
+BEGIN carved-capsule shape
+tri verts=82 tris=38 area=p:3537872
+hole name=A count=8
+hv name=A i=0 x=p:-6888 z=p:-6888 r=p:9742
+hv name=A i=1 x=p:0 z=p:-9742 r=p:9742
+hv name=A i=2 x=p:6888 z=p:-6888 r=p:9742
+hv name=A i=3 x=p:9742 z=p:0 r=p:9742
+hv name=A i=4 x=p:6888 z=p:6888 r=p:9742
+hv name=A i=5 x=p:0 z=p:9742 r=p:9742
+hv name=A i=6 x=p:-6888 z=p:6888 r=p:9742
+hv name=A i=7 x=p:-9742 z=p:0 r=p:9742
+hole name=B count=10
+hv name=B i=0 x=p:48719 z=p:-5261 r=p:12448
+hv name=B i=1 x=p:55743 z=p:-11697 r=p:12448
+hv name=B i=2 x=p:65261 z=p:-11281 r=p:12448
+hv name=B i=3 x=p:71697 z=p:-4257 r=p:12448
+hv name=B i=4 x=p:71511 z=p:0 r=p:11511
+hv name=B i=5 x=p:71281 z=p:5261 r=p:12448
+hv name=B i=6 x=p:64257 z=p:11697 r=p:12448
+hv name=B i=7 x=p:54739 z=p:11281 r=p:12448
+hv name=B i=8 x=p:48303 z=p:4257 r=p:12448
+hv name=B i=9 x=p:48489 z=p:0 r=p:11511
+hole name=CLow count=8
+hv name=CLow i=0 x=p:-66888 z=p:-6888 r=p:9742
+hv name=CLow i=1 x=p:-60000 z=p:-9742 r=p:9742
+hv name=CLow i=2 x=p:-53112 z=p:-6888 r=p:9742
+hv name=CLow i=3 x=p:-50258 z=p:0 r=p:9742
+hv name=CLow i=4 x=p:-53112 z=p:6888 r=p:9742
+hv name=CLow i=5 x=p:-60000 z=p:9742 r=p:9742
+hv name=CLow i=6 x=p:-66888 z=p:6888 r=p:9742
+hv name=CLow i=7 x=p:-69742 z=p:0 r=p:9742
+hole name=CHigh count=0
+sample tag=A_center hit=1 dist=p:9006
+sample tag=A_0 hit=1 dist=p:4195 pos=p:8826,p:333,p:2210
+sample tag=A_1 hit=1 dist=p:4051 pos=p:8082,p:333,p:4007
+sample tag=A_2 hit=1 dist=p:4195 pos=p:4679,p:333,p:7804
+sample tag=A_3 hit=1 dist=p:4051 pos=p:2881,p:333,p:8548
+sample tag=A_4 hit=1 dist=p:4195 pos=p:-2210,p:333,p:8826
+sample tag=A_5 hit=1 dist=p:4051 pos=p:-4007,p:333,p:8082
+sample tag=A_6 hit=1 dist=p:4195 pos=p:-7804,p:333,p:4679
+sample tag=A_7 hit=1 dist=p:4051 pos=p:-8548,p:333,p:2881
+sample tag=A_8 hit=1 dist=p:4195 pos=p:-8826,p:333,p:-2210
+sample tag=A_9 hit=1 dist=p:4051 pos=p:-8082,p:333,p:-4007
+sample tag=A_10 hit=1 dist=p:4195 pos=p:-4679,p:333,p:-7804
+sample tag=A_11 hit=1 dist=p:4051 pos=p:-2881,p:333,p:-8548
+sample tag=A_12 hit=1 dist=p:4195 pos=p:2210,p:333,p:-8826
+sample tag=A_13 hit=1 dist=p:4051 pos=p:4007,p:333,p:-8082
+sample tag=A_14 hit=1 dist=p:4195 pos=p:7804,p:333,p:-4679
+sample tag=A_15 hit=1 dist=p:4051 pos=p:8548,p:333,p:-2881
+sample tag=B_center hit=1 dist=p:11505
+sample tag=B_0 hit=1 dist=p:6513 pos=p:71499,p:333,p:284
+sample tag=B_1 hit=1 dist=p:6810 pos=p:71414,p:333,p:2210
+sample tag=B_2 hit=1 dist=p:6513 pos=p:67930,p:333,p:8331
+sample tag=B_3 hit=1 dist=p:6810 pos=p:66508,p:333,p:9634
+sample tag=B_4 hit=1 dist=p:6513 pos=p:59716,p:333,p:11499
+sample tag=B_5 hit=1 dist=p:6810 pos=p:57790,p:333,p:11414
+sample tag=B_6 hit=1 dist=p:6513 pos=p:51669,p:333,p:7930
+sample tag=B_7 hit=1 dist=p:6810 pos=p:50366,p:333,p:6508
+sample tag=B_8 hit=1 dist=p:6513 pos=p:48501,p:333,p:-284
+sample tag=B_9 hit=1 dist=p:6810 pos=p:48586,p:333,p:-2210
+sample tag=B_10 hit=1 dist=p:6513 pos=p:52070,p:333,p:-8331
+sample tag=B_11 hit=1 dist=p:6810 pos=p:53492,p:333,p:-9634
+sample tag=B_12 hit=1 dist=p:6513 pos=p:60284,p:333,p:-11499
+sample tag=B_13 hit=1 dist=p:6810 pos=p:62210,p:333,p:-11414
+sample tag=B_14 hit=1 dist=p:6513 pos=p:68331,p:333,p:-7930
+sample tag=B_15 hit=1 dist=p:6810 pos=p:69634,p:333,p:-6508
+sample tag=CLow_center hit=1 dist=p:9006
+sample tag=CHigh_center hit=1 dist=p:333 pos=p:-60000,p:333,p:60000
+END

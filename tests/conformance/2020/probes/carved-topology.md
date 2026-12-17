@@ -1,0 +1,3 @@
+Carved box triangulation topology and agent cornering around a stationary carving Box `NavMeshObstacle`.
+
+`box` bakes a flat stepped-perimeter floor (`agentRadius=0.4`, `agentHeight=1.8`) with a solid boundary wall ~0.38m south of the SW corner of a stationary carving Box obstacle (`size=(1,1,3)`) and a ~0.22m walkable strip along its south face. After carving settles it records the triangulation triangle count, area, and T-junction count around the carved region, then walks a 120 Hz `NavMeshAgent` (`speed=5`, `radius=0.5`, `acceleration=50`, high-quality obstacle avoidance) south along the west face and east around the SW corner for 220 ticks.
