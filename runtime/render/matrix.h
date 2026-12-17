@@ -143,34 +143,46 @@ struct Matrix4 {
                 }
                 if (a[0] != 0.0f && a[5] != 0.0f && a[10] != 0.0f) {
                     const float ix = 1.0f / a[0], iy = 1.0f / a[5], iz = 1.0f / a[10];
-                    Matrix4 o{};
-                    o.m[0] = ix;
-                    o.m[5] = iy;
-                    o.m[10] = iz;
-                    o.m[12] = -a[12] * ix;
-                    o.m[13] = -a[13] * iy;
-                    o.m[14] = -a[14] * iz;
-                    o.m[15] = 1.0f;
-                    return o;
+                    const float tx = -a[12] * ix, ty = -a[13] * iy, tz = -a[14] * iz;
+                    if (std::isfinite(ix) && std::isfinite(iy) && std::isfinite(iz) &&
+                        std::isfinite(tx) && std::isfinite(ty) && std::isfinite(tz)) {
+                        Matrix4 o{};
+                        o.m[0] = ix;
+                        o.m[5] = iy;
+                        o.m[10] = iz;
+                        o.m[12] = tx;
+                        o.m[13] = ty;
+                        o.m[14] = tz;
+                        o.m[15] = 1.0f;
+                        return o;
+                    }
                 }
             } else if (a[10] != 0.0f) {
                 const float det2 = a[0] * a[5] - a[1] * a[4];
-                if (det2 != 0.0f) {
+                if (det2 != 0.0f && std::isfinite(det2)) {
                     const float idet2 = 1.0f / det2;
-                    const float i00 = a[5] * idet2, i10 = -a[1] * idet2;
-                    const float i01 = -a[4] * idet2, i11 = a[0] * idet2;
                     const float iz = 1.0f / a[10];
-                    Matrix4 o{};
-                    o.m[0] = i00;
-                    o.m[1] = i10;
-                    o.m[4] = i01;
-                    o.m[5] = i11;
-                    o.m[10] = iz;
-                    o.m[12] = -(i00 * a[12] + i01 * a[13]);
-                    o.m[13] = -(i10 * a[12] + i11 * a[13]);
-                    o.m[14] = -a[14] * iz;
-                    o.m[15] = 1.0f;
-                    return o;
+                    if (std::isfinite(idet2) && std::isfinite(iz)) {
+                        const float i00 = a[5] * idet2, i10 = -a[1] * idet2;
+                        const float i01 = -a[4] * idet2, i11 = a[0] * idet2;
+                        const float tx = -(i00 * a[12] + i01 * a[13]);
+                        const float ty = -(i10 * a[12] + i11 * a[13]);
+                        const float tz = -a[14] * iz;
+                        if (std::isfinite(i00) && std::isfinite(i10) && std::isfinite(i01) && std::isfinite(i11) &&
+                            std::isfinite(tx) && std::isfinite(ty) && std::isfinite(tz)) {
+                            Matrix4 o{};
+                            o.m[0] = i00;
+                            o.m[1] = i10;
+                            o.m[4] = i01;
+                            o.m[5] = i11;
+                            o.m[10] = iz;
+                            o.m[12] = tx;
+                            o.m[13] = ty;
+                            o.m[14] = tz;
+                            o.m[15] = 1.0f;
+                            return o;
+                        }
+                    }
                 }
             }
         }
