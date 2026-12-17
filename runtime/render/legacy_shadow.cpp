@@ -163,30 +163,64 @@ struct RestoreTarget {
     }
 };
 
+// LightShadowResolution: -1 FromQualitySettings, 0 Low, 1 Medium, 2 High, 3 VeryHigh.
+int effective_resolution(const Light& light) {
+    const int r = light.shadow_resolution >= 0 ? light.shadow_resolution : assets::settings().cascades.resolution;
+    return std::clamp(r, 0, 3);
+}
+
+int next_power_of_two(int value, int lo, int hi) {
+    int size = lo;
+    while (size < hi && size < value) size *= 2;
+    return std::min(size, hi);
+}
+
+int single_directional_size(const Light& light, int max_side) {
+    const int limit = std::min(4096, max_side);
+    if (light.shadow_custom_resolution > 0) return next_power_of_two(light.shadow_custom_resolution, 128, limit);
+    if (light.shadow_resolution >= 0) return std::min(limit, 512 << std::clamp(light.shadow_resolution, 0, 3));
+    return std::min(limit, kSize);
+}
+
+int spot_map_size(const Light& light, int max_side) {
+    const int limit = std::min(4096, max_side);
+    if (light.shadow_custom_resolution > 0) return next_power_of_two(light.shadow_custom_resolution, 128, limit);
+    return std::min(limit, 512 << effective_resolution(light));
+}
+
+int point_face_size_for(const Light& light, int max_side) {
+    if (light.shadow_custom_resolution > 0)
+        return next_power_of_two(light.shadow_custom_resolution, 128, std::min(2048, max_side));
+    return 128 << effective_resolution(light);
+}
+
 // Unity's directional atlas is a power of two. In the D3D11 editor a High atlas
 // steps from 1024 to 2048 between 539 and 540 pixels along the longer axis.
 // Two cascades use just the first row. Four use both, ordered left to right.
-int cascade_tile_size(const Camera* cam, int resolution) {
+int cascade_tile_size(const Camera* cam, const Light& light, int max_side) {
+    const int limit = std::min(4096, max_side);
+    if (light.shadow_custom_resolution > 0) return next_power_of_two(light.shadow_custom_resolution, 128, limit) / 2;
     const Rect rect = camera_pixel_rect(cam);
     const float pixels = std::max(rect.width, rect.height);
-    const float desired = pixels * 0.95f * float(1 << std::clamp(resolution, 0, 3));
+    const float desired = pixels * 0.95f * float(1 << effective_resolution(light));
     int width = 32;
-    while (width < 4096 && width * 2 <= desired) width *= 2;
+    while (width < limit && width * 2 <= desired) width *= 2;
     return width / 2;
 }
 
 // Compute receiver volumes in light space and selection tests in world space.
 // CloseFit splits the axial range. StableFit splits the usable frustum diagonal
 // and encloses each slice in a sphere, independent of the light orientation.
-int split_directional(const Camera* cam, const Matrix4& view, float distance, LegacyShadow& shadow, Bounds* slices) {
+int split_directional(const Camera* cam, const Light& light, const Matrix4& view, float distance, int max_side,
+                      LegacyShadow& shadow, Bounds* slices) {
     const auto& quality = assets::settings().cascades;
     const float near_z = cam->near_clip;
     const int count = quality.count;
-    if ((count != 2 && count != 4) || !(distance > near_z)) return kSize;
+    if ((count != 2 && count != 4) || !(distance > near_z)) return single_directional_size(light, max_side);
     const auto& s = quality.split4;
     const float ratios[] = {0, count == 2 ? quality.split2 : s.x, count == 2 ? 1.0f : s.y, s.z, 1};
     for (int i = 0; i < count; ++i)
-        if (!(ratios[i + 1] > ratios[i])) return kSize;  // malformed profile: keep the single-map path
+        if (!(ratios[i + 1] > ratios[i])) return single_directional_size(light, max_side);  // malformed profile: keep single-map path
 
     shadow.count = count;
     shadow.stable = quality.projection != 0;
@@ -233,7 +267,7 @@ int split_directional(const Camera* cam, const Matrix4& view, float distance, Le
             }
         }
     }
-    return cascade_tile_size(cam, quality.resolution);
+    return cascade_tile_size(cam, light, max_side);
 }
 
 bool prepare_tile(const Light& light, const Matrix4& view, const std::vector<Caster>& casters,
@@ -315,7 +349,9 @@ void render_map(Camera* cam, const std::vector<Item>& items, gfx::Device* dev, f
     if (receivers.lo.x > receivers.hi.x) return;
     const bool spot = type == Light::Spot;
     Bounds slices[4], ranges[4];
-    const int size = spot ? kSize : split_directional(cam, view, distance, shadow, slices);
+    const int max_side = dev->max_texture_side();
+    const int size = spot ? spot_map_size(*light, max_side)
+                          : split_directional(cam, *light, view, distance, max_side, shadow, slices);
     bool any = false;
     for (int i = 0; i < shadow.count; ++i) {
         ranges[i] = receivers;
@@ -547,8 +583,10 @@ void render_point_maps(Camera* cam, const std::vector<Item>& items, gfx::Device*
     if (plans.empty()) return;
 
     const int count = int(plans.size());
-    int face_size = 128 << std::clamp(assets::settings().cascades.resolution, 0, 3);
     const int max_side = dev->max_texture_side();
+    int face_size = 128;
+    for (const LightPlan& plan : plans)
+        face_size = std::max(face_size, point_face_size_for(*plan.light, max_side));
     while (face_size > 64 && (6 * face_size > max_side || count * face_size > max_side)) face_size /= 2;
     gfx::Texture* map = resources.prepare(dev, Resources::MapKind::Point, 6 * face_size, count * face_size);
     if (!map) return;
