@@ -1372,6 +1372,255 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         check_axis(ts_t, 255, 128, 128, "missing TANGENT defaults to (1, 0, 0, 1)");
         check_axis(ts_b, 128, 255, 128, "missing NORMAL+TANGENT yields bitangent (0, 1, 0)");
     }
+    {
+        // Legacy Deferred batching regressions: Unity surface shaders use ZTest LEqual (4 -> reversed-Z 7),
+        // opaque scenes interleave receiver light layers, emissive deferred meshes, forward-only opaque
+        // meshes, and opaque deferred particles.
+        Shader lequal_shader;
+        if (!make_shader(dev, lequal_shader)) return 1;
+        auto& lequal_final = lequal_shader.data->subshaders.front().passes.back();
+        lequal_final.state.ztest.value = 4;   // Unity CompareFunction::LessEqual (reversed-Z 7)
+        lequal_final.state.zwrite.value = 0;  // Unity surface PrePassFinal default
+        Material lequal_mat;
+        lequal_mat.shader = &lequal_shader;
+
+        // Emissive deferred shader: PrePassBase + PrePassFinal that reads neither _LightBuffer nor _CameraNormalsTexture.
+        Shader emissive_shader;
+        emissive_shader.data = std::make_shared<ShaderData>();
+        {
+            auto& esd = *emissive_shader.data;
+            esd.ok = true;
+            esd.keyword_names = {"UNITY_HDR_ON"};
+            auto& epasses = esd.subshaders.emplace_back().passes;
+            std::shared_ptr<gfx::Program> evs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, vertex);
+            std::shared_ptr<gfx::Program> eb = gfx::compile_hlsl(dev, gfx::Stage::Fragment, base);
+            constexpr char emissive_ps[] = R"(
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(0.125, 0.75, 0.5, 1); }
+)";
+            std::shared_ptr<gfx::Program> ef = gfx::compile_hlsl(dev, gfx::Stage::Fragment, emissive_ps);
+            if (!evs || !eb || !ef) return 1;
+            for (const char* mode : {"PrePassBase", "PrePassFinal"}) {
+                auto& p = epasses.emplace_back();
+                p.tags["LIGHTMODE"] = mode;
+                p.state.cull.value = 0;
+                p.state.ztest.value = 4;
+                auto& vv = p.vs.variants.emplace_back();
+                vv.program = evs;
+                vv.cbs.push_back({-1, "", 0, 80, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                                  {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
+            }
+            epasses.front().ps.variants.emplace_back().program = eb;
+            epasses.back().state.zwrite.value = 0;
+            epasses.back().ps.variants.emplace_back().program = ef;
+        }
+        Material emissive_mat;
+        emissive_mat.shader = &emissive_shader;
+
+        // Forward-only opaque shader (no PrePassBase/PrePassFinal).
+        Shader forward_shader;
+        forward_shader.data = std::make_shared<ShaderData>();
+        {
+            auto& fsd = *forward_shader.data;
+            fsd.ok = true;
+            auto& p = fsd.subshaders.emplace_back().passes.emplace_back();
+            p.state.cull.value = 0;
+            std::shared_ptr<gfx::Program> fvs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, vertex);
+            constexpr char fwd_ps[] = R"(
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(0.25, 0.5, 0.75, 1); }
+)";
+            std::shared_ptr<gfx::Program> fps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, fwd_ps);
+            if (!fvs || !fps) return 1;
+            auto& vv = p.vs.variants.emplace_back();
+            vv.program = fvs;
+            vv.cbs.push_back({-1, "", 0, 80, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                              {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
+            p.ps.variants.emplace_back().program = fps;
+        }
+        Material forward_mat;
+        forward_mat.shader = &forward_shader;
+
+        camera.allow_hdr = true;
+        camera.target_texture = &target;
+        camera.rect = {0, 0, 1, 1};
+        light.type = Light::Directional;
+        light.intensity = 0.5f;
+        light.culling_mask = 1;
+        light.shadows = 0;
+
+        // 1. ZTest LEqual + ZWrite Off (Unity surface default) shares one resolve.
+        {
+            Matrix4 far_m = Matrix4::identity();
+            far_m.m[14] = 1;
+            queue_mesh(&mesh, 0, Matrix4::identity(), &lequal_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, far_m, &lequal_mat, 0, &camera, nullptr);
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            expect(gfx::counters().draws == before + 5, "ZTest LEqual ZWrite Off finals share one resolve");
+            pixel(32, 32, 128, 127, 64, "ZTest LEqual batched final matches expected lighting");
+        }
+        // 2. ZTest LEqual + ZWrite On (matching depth bias) also shares one resolve.
+        {
+            lequal_final.state.zwrite.value = 1;
+            Matrix4 far_m = Matrix4::identity();
+            far_m.m[14] = 1;
+            queue_mesh(&mesh, 0, Matrix4::identity(), &lequal_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, far_m, &lequal_mat, 0, &camera, nullptr);
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            expect(gfx::counters().draws == before + 5, "ZTest LEqual ZWrite On finals share one resolve");
+            lequal_final.state.zwrite.value = 0;
+        }
+        // 3. Emissive deferred mesh interleaved between two lit meshes joins the open batch without flushing.
+        {
+            Matrix4 far_m = Matrix4::identity();
+            far_m.m[14] = 2;
+            Matrix4 mid_m = Matrix4::identity();
+            mid_m.m[14] = 1;
+            queue_mesh(&mesh, 0, far_m, &lequal_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, mid_m, &emissive_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &lequal_mat, 0, &camera, nullptr);
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            expect(gfx::counters().draws == before + 7, "emissive deferred mesh joins open batch with zero extra resolves");
+            pixel(32, 32, 128, 127, 64, "nearer lit mesh occludes batched emissive mesh");
+            // When emissive is nearest, its unlit color wins while still sharing one resolve.
+            queue_mesh(&mesh, 0, far_m, &lequal_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &emissive_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, mid_m, &lequal_mat, 0, &camera, nullptr);
+            const auto before2 = gfx::counters().draws;
+            render_camera_scene(&camera);
+            expect(gfx::counters().draws == before2 + 7, "nearest emissive mesh still shares single resolve");
+            pixel(32, 32, 32, 191, 128, "nearest emissive mesh occludes deeper lit meshes");
+        }
+        // 4. Interleaved light masks and forward-only opaque scene meshes are grouped by light signature,
+        //    so each distinct light set resolves once and depth occlusion stays exact.
+        {
+            GameObject light2_go;
+            Transform light2_tr;
+            Light light2;
+            light2_go.add_component(&light2_tr);
+            light2_go.add_component(&light2);
+            light2.type = Light::Directional;
+            light2.intensity = 0.25f;
+            light2.culling_mask = 1 << 1;
+
+            struct SceneMesh {
+                GameObject go;
+                Transform tr;
+                MeshFilter mf;
+                MeshRenderer mr;
+                void init(Mesh* m, Material* mt, int layer, float z) {
+                    go.layer = layer;
+                    tr.local_position = {0, 0, z};
+                    mf.shared_mesh = m;
+                    mr.set_shared_material(0, mt);
+                    go.add_component(&tr);
+                    go.add_component(&mf);
+                    go.add_component(&mr);
+                }
+            };
+            SceneMesh a0, b1, a2, fwd, b3, a4;
+            a0.init(&mesh, &lequal_mat, 0, 5);
+            b1.init(&mesh, &lequal_mat, 1, 4);
+            a2.init(&mesh, &lequal_mat, 0, 3);
+            fwd.init(&mesh, &forward_mat, 0, 2);
+            b3.init(&mesh, &lequal_mat, 1, 1);
+            a4.init(&mesh, &lequal_mat, 0, 0);
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            // 5 deferred meshes (10 base+final draws) + 2 resolves (1 for layer 0, 1 for layer 1) + 1 forward draw = 13.
+            expect(gfx::counters().draws == before + 13,
+                   "interleaved scene light groups and forward opaque resolve once per light group");
+            pixel(32, 32, 128, 127, 64, "nearest layer-0 mesh wins after deferred light-group batching");
+            // Move the forward-only opaque mesh to the front: forward draws after deferred and wins via depth test.
+            fwd.tr.set_local_position({0, 0, -0.5f});
+            render_camera_scene(&camera);
+            pixel(32, 32, 64, 128, 191, "nearest forward opaque mesh occludes batched deferred meshes");
+        }
+        // 5. Opaque deferred ParticleSystemRenderer batches with deferred MeshRenderer in the same light group.
+        {
+            Shader particle_shader;
+            if (!make_shader(dev, particle_shader, true)) return 1;
+            particle_shader.data->subshaders.front().passes.back().state.ztest.value = 4;
+            Material particle_mat;
+            particle_mat.shader = &particle_shader;
+            GameObject pgo, mgo;
+            Transform ptr, mtr;
+            particles::ParticleSystem ps;
+            particles::ParticleSystemRenderer pr;
+            MeshFilter mf;
+            MeshRenderer mr;
+            pgo.add_component(&ptr);
+            pgo.add_component(&ps);
+            pgo.add_component(&pr);
+            pr.set_shared_material(0, &particle_mat);
+            ps.edit().main.simulation_space = 1;
+            particles::Particle p{};
+            p.position = {0, 0, 2};
+            p.start_color = 0xffffffffu;
+            p.lifetime = p.start_lifetime = 1;
+            p.start_size = {1, 1, 1};
+            ps.particles.push_back(p);
+            particles::sync_nonempty(&ps);
+
+            mtr.local_position = {0, 0, 1};
+            mf.shared_mesh = &mesh;
+            mr.set_shared_material(0, &lequal_mat);
+            mgo.add_component(&mtr);
+            mgo.add_component(&mf);
+            mgo.add_component(&mr);
+
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            // 1 mesh + 1 particle = 4 base+final draws + 1 shared resolve = 5 draws.
+            expect(gfx::counters().draws == before + 5, "opaque deferred particle shares resolve with deferred mesh");
+            pixel(32, 32, 128, 128, 0, "batched deferred particle occludes deeper deferred mesh");
+        }
+        // 6. Mid-batch copy_normals upgrade on a back-buffer subviewport does not split the batch.
+        {
+            Texture2D atlas;
+            atlas.width = atlas.height = 1;
+            atlas.texture_format = fmt::tex::RGBA32;
+            atlas.pixels.assign(4, 190);
+            set_lightmaps({{atlas.instance_id}});
+            GameObject go1, go2;
+            Transform tr1, tr2;
+            MeshFilter mf1, mf2;
+            MeshRenderer mr1, mr2;
+            tr1.local_position = {0, 0, 1};
+            tr2.local_position = {0, 0, 0};
+            mf1.shared_mesh = mf2.shared_mesh = &mesh;
+            mr1.set_shared_material(0, &lequal_mat);
+            mr2.set_shared_material(0, &lequal_mat);
+            mr2.set_lightmap({0, {1, 1, 0, 0}});
+            go1.add_component(&tr1);
+            go1.add_component(&mf1);
+            go1.add_component(&mr1);
+            go2.add_component(&tr2);
+            go2.add_component(&mf2);
+            go2.add_component(&mr2);
+            camera.target_texture = nullptr;
+            camera.rect = {0.25f, 0.25f, 0.5f, 0.5f};
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            // 2 meshes (4 base+final) + 1 copy_normals screen draw + 1 light resolve screen draw = 6 draws.
+            expect(gfx::counters().draws == before + 6, "mid-batch copy_normals upgrade keeps a single resolve");
+            pixel(w / 2, h / 2, 128, 64, 190, "mid-batch copy_normals upgrade produces expected lightmapped output");
+            reset_lightmaps();
+            camera.target_texture = &target;
+            camera.rect = {0, 0, 1, 1};
+        }
+        // 7. Exotic final depth test (ZTest Always) still flushes separately.
+        {
+            lequal_final.state.ztest.value = 8;  // Always
+            queue_mesh(&mesh, 0, Matrix4::identity(), &lequal_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, Matrix4::identity(), &lequal_mat, 0, &camera, nullptr);
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            expect(gfx::counters().draws == before + 6, "ZTest Always PrePassFinal stays separate");
+            lequal_final.state.ztest.value = 4;
+        }
+    }
     camera.rendering_path = 1;
     queue();
     render_camera_scene(&camera);

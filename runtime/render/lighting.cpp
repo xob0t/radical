@@ -1840,6 +1840,40 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
     return intern_base(ambient, f.epoch);
 }
 
+uint64_t prepass_light_signature(int layer, uint32_t rendering_layer_mask, bool receive_shadows,
+                                 const Light* sun, const Light* spot,
+                                 const Light* const* points, int point_count) {
+    const FrameLights& f = frame_lights();
+    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    uint64_t hash = 0;
+    bool any = false;
+    for (size_t i = 0; i < f.lights.size(); ++i) {
+        const FrameLight& l = f.lights[i];
+        if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_layer_mask)) continue;
+        if (l.type == Light::Spot && (!l.prepass_cotangent || f.spot_cookie_custom)) continue;
+        if (!any) {
+            hash = 14695981039346656037ull;
+            any = true;
+        }
+        uint64_t entry = uint64_t(i) << 1;
+        if (receive_shadows) {
+            bool shadowed = (sun == l.light || spot == l.light);
+            if (!shadowed && l.type == Light::Point && points) {
+                for (int slot = 0; slot < point_count; ++slot) {
+                    if (points[slot] == l.light) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+            }
+            if (shadowed) entry |= 1ull;
+        }
+        hash ^= entry;
+        hash *= 1099511628211ull;
+    }
+    return any ? (hash ? hash : 1ull) : 0ull;
+}
+
 const ObjectLights& object_lights(OnePassLightMode onepass) {
     static ObjectLights out;
     static std::vector<LightCandidate> cands;

@@ -288,6 +288,8 @@ struct LegacyTargets {
     gfx::Texture* normals = nullptr;
 };
 LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals);
+bool legacy_prepass_active(const CamEnv& env);
+bool material_uses_legacy_prepass(const Material* material);
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
 void flush_legacy_prepass();
 bool legacy_texture_pending(const gfx::Texture* texture);

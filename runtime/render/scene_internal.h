@@ -493,6 +493,7 @@ struct TransformWorldCache {
 // One entry of a camera's sorted scene list.
 struct Drawable {
     enum Kind : uint8_t { SpriteR, MeshR, CanvasC, ParticleR, TilemapR, ShapeR, LineR, TrailR } kind = SpriteR;
+    bool transparent = false;
     Object* obj = nullptr;
     uint32_t world_idx = 0;  // index into `tcache.worlds` / `tcache.hot` for SpriteR / MeshR / ShapeR
     uint32_t sub = 0;        // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
