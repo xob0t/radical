@@ -987,9 +987,14 @@ struct PreparedUpdate {
     float const_step_scale = 0.0f;
 
     bool force_const = false;
+    bool force_two_const = false;
     bool force_to_sim_id = false;
     Mat3 force_to_sim;
     Vector3 force_const_step{0, 0, 0};
+    Vector3 force_lo{0, 0, 0};
+    Vector3 force_span{0, 0, 0};
+    bool force_rx = false, force_ry = false, force_rz = false;
+    bool force_has_x = false, force_has_y = false, force_has_z = false;
 
     float limit_dampen = 0.0f;
     bool lim_mag_const = false;
@@ -1013,7 +1018,11 @@ struct PreparedUpdate {
 
     bool rot_sep = false;
     bool rot_const = false;
+    bool rot_two_const = false;
     Vector3 rot_const_vec{0.0f, 0.0f, 0.0f};
+    Vector3 rot_lo{0.0f, 0.0f, 0.0f};
+    Vector3 rot_span{0.0f, 0.0f, 0.0f};
+    bool rot_rx = false, rot_ry = false, rot_rz = false;
     float rbs_span = 0.0f;
 
     float flip_rotation = 0.0f;
@@ -1111,14 +1120,33 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
     }
     pu.const_step_scale = pu.vel_const_spd * dt;
 
+    auto is_effectively_const = [](const MinMaxCurve& cv) {
+        return cv.mode == kConstant || (cv.mode == kTwoConstants && cv.min_scalar == cv.scalar);
+    };
+    auto const_value_of = [](const MinMaxCurve& cv) {
+        return cv.mode == kConstant ? cv.scalar : cv.min_scalar;
+    };
+
     if (pu.force) {
         const ForceModule& force = *pu.force;
         pu.force_to_sim = force.world_space ? f.world_to_sim : f.local_to_sim;
-        pu.force_const = force.x.mode == kConstant && force.y.mode == kConstant && force.z.mode == kConstant;
+        pu.force_to_sim_id = is_identity_mat3(pu.force_to_sim);
+        pu.force_const = is_effectively_const(force.x) && is_effectively_const(force.y) && is_effectively_const(force.z);
+        pu.force_two_const = !force.x.varies() && !force.y.varies() && !force.z.varies();
         if (pu.force_const) {
-            pu.force_const_step = (pu.force_to_sim * Vector3{force.x.scalar, force.y.scalar, force.z.scalar}) * dt;
-        } else {
-            pu.force_to_sim_id = is_identity_mat3(pu.force_to_sim);
+            const Vector3 fv{const_value_of(force.x), const_value_of(force.y), const_value_of(force.z)};
+            pu.force_const_step = (pu.force_to_sim_id ? fv : pu.force_to_sim * fv) * dt;
+        } else if (pu.force_two_const) {
+            pu.force_lo = {const_value_of(force.x), const_value_of(force.y), const_value_of(force.z)};
+            pu.force_span = {force.x.mode == kTwoConstants ? (force.x.scalar - force.x.min_scalar) : 0.0f,
+                             force.y.mode == kTwoConstants ? (force.y.scalar - force.y.min_scalar) : 0.0f,
+                             force.z.mode == kTwoConstants ? (force.z.scalar - force.z.min_scalar) : 0.0f};
+            pu.force_rx = force.x.needs_random();
+            pu.force_ry = force.y.needs_random();
+            pu.force_rz = force.z.needs_random();
+            pu.force_has_x = pu.force_rx || pu.force_lo.x != 0.0f;
+            pu.force_has_y = pu.force_ry || pu.force_lo.y != 0.0f;
+            pu.force_has_z = pu.force_rz || pu.force_lo.z != 0.0f;
         }
     }
 
@@ -1154,11 +1182,26 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
     if (pu.rot) {
         pu.rot_sep = pu.rot->separate_axes;
         pu.rot_const = pu.rot_sep
-                           ? (pu.rot->x.mode == kConstant && pu.rot->y.mode == kConstant && pu.rot->z.mode == kConstant)
-                           : (pu.rot->z.mode == kConstant);
+                           ? (is_effectively_const(pu.rot->x) && is_effectively_const(pu.rot->y) &&
+                              is_effectively_const(pu.rot->z))
+                           : is_effectively_const(pu.rot->z);
+        pu.rot_two_const = pu.rot_sep
+                               ? (!pu.rot->x.varies() && !pu.rot->y.varies() && !pu.rot->z.varies())
+                               : !pu.rot->z.varies();
         if (pu.rot_const) {
-            pu.rot_const_vec = pu.rot_sep ? Vector3{pu.rot->x.scalar, pu.rot->y.scalar, pu.rot->z.scalar}
-                                          : Vector3{0.0f, 0.0f, pu.rot->z.scalar};
+            pu.rot_const_vec = pu.rot_sep ? Vector3{const_value_of(pu.rot->x), const_value_of(pu.rot->y),
+                                                    const_value_of(pu.rot->z)}
+                                          : Vector3{0.0f, 0.0f, const_value_of(pu.rot->z)};
+        } else if (pu.rot_two_const) {
+            pu.rot_lo = pu.rot_sep ? Vector3{const_value_of(pu.rot->x), const_value_of(pu.rot->y),
+                                             const_value_of(pu.rot->z)}
+                                   : Vector3{0.0f, 0.0f, const_value_of(pu.rot->z)};
+            pu.rot_span = {pu.rot_sep && pu.rot->x.mode == kTwoConstants ? (pu.rot->x.scalar - pu.rot->x.min_scalar) : 0.0f,
+                           pu.rot_sep && pu.rot->y.mode == kTwoConstants ? (pu.rot->y.scalar - pu.rot->y.min_scalar) : 0.0f,
+                           pu.rot->z.mode == kTwoConstants ? (pu.rot->z.scalar - pu.rot->z.min_scalar) : 0.0f};
+            pu.rot_rx = pu.rot_sep && pu.rot->x.needs_random();
+            pu.rot_ry = pu.rot_sep && pu.rot->y.needs_random();
+            pu.rot_rz = pu.rot->z.needs_random();
         }
     }
     if (pu.rbs) {
@@ -1167,22 +1210,26 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
 
     pu.flip_rotation = c.main.flip_rotation;
     pu.has_av = pu.vel_has_lin || pu.vel_has_rad || (pu.noise != nullptr);
-    pu.need_t = (pu.force && !pu.force_const) ||
-                (pu.lim && (!pu.lim_mag_const || !pu.lim_drag_const)) ||
-                (pu.rot && !pu.rot_const) ||
-                (pu.vel_has_lin && !pu.vel_lin_const) ||
-                (pu.vel_has_off && !pu.vel_off_const) ||
-                (pu.vel_has_orb && !pu.vel_orb_const) ||
-                (pu.vel_has_rad && !pu.vel_rad_const) ||
-                (pu.vel_has_spd && !pu.vel_spd_const) ||
-                (pu.noise_active && (!pu.noise_str_const || !pu.noise_stry_const || !pu.noise_amt_const));
+    pu.need_t = (pu.force && !pu.force_two_const) ||
+                (pu.lim && (pu.lim->magnitude.varies() || pu.lim->drag.varies())) ||
+                (pu.rot && !pu.rot_two_const) ||
+                (pu.vel_has_lin && (pu.vel->x.varies() || pu.vel->y.varies() || pu.vel->z.varies())) ||
+                (pu.vel_has_off &&
+                 (pu.vel->offset_x.varies() || pu.vel->offset_y.varies() || pu.vel->offset_z.varies())) ||
+                (pu.vel_has_orb &&
+                 (pu.vel->orbital_x.varies() || pu.vel->orbital_y.varies() || pu.vel->orbital_z.varies())) ||
+                (pu.vel_has_rad && pu.vel->radial.varies()) ||
+                (pu.vel_has_spd && pu.vel->speed_modifier.varies()) ||
+                (pu.noise_active && (pu.noise->strength.varies() ||
+                                     (pu.noise->separate_axes && pu.noise->strength_y.varies()) ||
+                                     pu.noise->position_amount.varies()));
     pu.fast_ballistic = !pu.gravity_random && !pu.gravity_varies &&
-                        (!pu.force || pu.force_const) &&
+                        (!pu.force || pu.force_const || pu.force_two_const) &&
                         (!pu.vel || (!pu.vel_has_orb && !pu.vel_has_rad &&
                                      (!pu.vel_has_lin || pu.vel_lin_const) &&
                                      (!pu.vel_has_spd || pu.vel_spd_const))) &&
                         !pu.lim && !pu.noise_active &&
-                        (!pu.rot || pu.rot_const) && !pu.rbs &&
+                        (!pu.rot || pu.rot_const || pu.rot_two_const) && !pu.rbs &&
                         pu.n_birth == 0 && pu.n_death == 0;
 }
 
@@ -1195,14 +1242,26 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
     if (pu.fast_ballistic) {
         const bool grav_on = pu.gravity_on_const;
         const Vector3 grav_step = pu.gravity_fixed_step_const;
-        const bool force_on = pu.force != nullptr;
+        const bool force_const_on = pu.force != nullptr && pu.force_const;
+        const bool force_rand_on = pu.force != nullptr && !pu.force_const && pu.force_two_const;
         const Vector3 force_step = pu.force_const_step;
+        const bool force_id = pu.force_to_sim_id;
+        const Mat3 force_m = pu.force_to_sim;
+        const Vector3 f_lo = pu.force_lo, f_span = pu.force_span;
+        const bool f_rx = pu.force_rx, f_ry = pu.force_ry, f_rz = pu.force_rz;
+        const bool f_hx = pu.force_has_x, f_hy = pu.force_has_y, f_hz = pu.force_has_z;
+        const bool f_only_x = force_rand_on && f_hx && !f_hy && !f_hz;
         const bool has_av = pu.has_av;
         const Vector3 const_av = pu.vel_const_av;
         const float step_scale = pu.const_step_scale;
-        const bool rot_on = pu.rot != nullptr;
+        const bool rot_const_on = pu.rot != nullptr && pu.rot_const;
+        const bool rot_rand_on = pu.rot != nullptr && !pu.rot_const && pu.rot_two_const;
+        const bool rot_sep = pu.rot_sep;
         const Vector3 rot_val = pu.rot_const_vec;
+        const Vector3 r_lo = pu.rot_lo, r_span = pu.rot_span;
+        const bool r_rx = pu.rot_rx, r_ry = pu.rot_ry, r_rz = pu.rot_rz;
         const float flip_rot = pu.flip_rotation;
+        const bool flip_on = flip_rot > 0.0f;
         for (size_t i = 0; i < v.size();) {
             Particle& p = v[i];
             p.fresh = false;
@@ -1213,7 +1272,25 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 continue;
             }
             if (grav_on) p.velocity = p.velocity + grav_step;
-            if (force_on) p.velocity = p.velocity + force_step;
+            if (force_const_on) {
+                p.velocity = p.velocity + force_step;
+            } else if (force_rand_on) {
+                const uint32_t s = p.seed;
+                if (f_only_x) {
+                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                    if (force_id) {
+                        p.velocity.x += fx * dt;
+                    } else {
+                        p.velocity = p.velocity + (force_m.c0 * fx) * dt;
+                    }
+                } else {
+                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                    const float fy = f_ry ? (f_lo.y + f_span.y * rand01(s, kSaltForceY)) : f_lo.y;
+                    const float fz = f_rz ? (f_lo.z + f_span.z * rand01(s, kSaltForceZ)) : f_lo.z;
+                    const Vector3 fv{fx, fy, fz};
+                    p.velocity = p.velocity + (force_id ? fv : force_m * fv) * dt;
+                }
+            }
             p.animated_velocity = const_av;
             if (has_av) {
                 p.position = p.position + (p.velocity + const_av) * step_scale;
@@ -1221,9 +1298,18 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
                 p.position = p.position + p.velocity * step_scale;
             }
             Vector3 angular = p.angular_velocity;
-            if (rot_on) angular = angular + rot_val;
+            if (rot_const_on) {
+                angular = angular + rot_val;
+            } else if (rot_rand_on) {
+                const uint32_t s = p.seed;
+                if (rot_sep) {
+                    angular.x += r_rx ? (r_lo.x + r_span.x * rand01(s, kSaltRotX)) : r_lo.x;
+                    angular.y += r_ry ? (r_lo.y + r_span.y * rand01(s, kSaltRotY)) : r_lo.y;
+                }
+                angular.z += r_rz ? (r_lo.z + r_span.z * rand01(s, kSaltRot)) : r_lo.z;
+            }
             if (angular.x != 0.0f || angular.y != 0.0f || angular.z != 0.0f) {
-                const float dir = flipped(p, flip_rot) ? -dt : dt;
+                const float dir = (flip_on && flipped(p, flip_rot)) ? -dt : dt;
                 p.rotation = p.rotation + angular * dir;
             }
             i++;
