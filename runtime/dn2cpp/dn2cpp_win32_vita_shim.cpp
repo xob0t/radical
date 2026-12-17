@@ -15,6 +15,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#if defined(__vita__) || defined(_WIN32)
+#include <malloc.h>
+#endif
 
 #include "win32_shim_logic.h"
 #include "../core/mutex.h"  // the bridge builds with runtime/dn2cpp on the include path only
@@ -722,6 +725,177 @@ intptr_t LocalAlloc(uint32_t flags, uintptr_t bytes) {
 intptr_t LocalFree(intptr_t mem) {
     std::free(reinterpret_cast<void*>(mem));
     return 0;
+}
+
+void* _aligned_malloc(uintptr_t size, uintptr_t alignment) {
+    size_t align = static_cast<size_t>(alignment);
+    if (align == 0 || (align & (align - 1)) != 0) {
+        errno = EINVAL;
+        set_win_err(kErrInvalidParam);
+        return nullptr;
+    }
+    size_t sz = size ? static_cast<size_t>(size) : 1u;
+#ifdef __vita__
+    if (align < sizeof(void*)) align = sizeof(void*);
+    void* p = memalign(align, sz);
+#elif defined(_WIN32)
+    void* p = ::_aligned_malloc(sz, align);
+#else
+    if (align < sizeof(void*)) align = sizeof(void*);
+    void* p = nullptr;
+    if (posix_memalign(&p, align, sz) != 0) p = nullptr;
+#endif
+    if (!p) {
+        errno = ENOMEM;
+        set_win_err(kErrNotEnoughMemory);
+        return nullptr;
+    }
+    set_win_err(kErrSuccess);
+    return p;
+}
+
+void _aligned_free(void* ptr) {
+    if (!ptr) return;
+#ifdef __vita__
+    std::free(ptr);
+#elif defined(_WIN32)
+    ::_aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+int32_t CopyFileExW(void* existing_file, void* new_file, intptr_t progress_routine, intptr_t data, void* cancel,
+                    int32_t copy_flags) {
+    WIN32_PROFILE_SCOPE(prof_cp, "win32io: CopyFileExW");
+    (void)progress_routine;
+    (void)data;
+    std::string src = utf16_path_to_vita_utf8(existing_file);
+    std::string dst = utf16_path_to_vita_utf8(new_file);
+    if (src.empty() || dst.empty()) {
+        set_win_err(kErrPathNotFound);
+        return 0;
+    }
+#ifdef __vita__
+    constexpr int32_t kCopyFileFailIfExists = 0x1;
+    std::lock_guard<radical::platform::Mutex> lk(g_replace_mu);
+    int in_fd = radical_io_open ? radical_io_open(src.c_str(), SCE_O_RDONLY, 0, 1)
+                                : sceIoOpen(src.c_str(), SCE_O_RDONLY, 0);
+    if (in_fd < 0) {
+        set_win_err(sce_err_to_win32(in_fd));
+        return 0;
+    }
+    int out_flags = SCE_O_WRONLY | SCE_O_CREAT | ((copy_flags & kCopyFileFailIfExists) ? SCE_O_EXCL : SCE_O_TRUNC);
+    stat_cache_invalidate(dst);
+    int out_fd = radical_io_open ? radical_io_open(dst.c_str(), out_flags, 0777, 1)
+                                 : sceIoOpen(dst.c_str(), out_flags, 0777);
+    if (out_fd < 0) {
+        if (radical_io_close) radical_io_close(in_fd, 1);
+        else sceIoClose(in_fd);
+        uint32_t err = sce_err_to_win32(out_fd);
+        if ((copy_flags & kCopyFileFailIfExists) && err == kErrAlreadyExists) err = kErrFileExists;
+        set_win_err(err);
+        return 0;
+    }
+    char buf[16384];
+    uint32_t err = kErrSuccess;
+    for (;;) {
+        if (cancel && *static_cast<int32_t*>(cancel) != 0) {
+            err = 1235u;  // ERROR_REQUEST_ABORTED
+            break;
+        }
+        int r = sceIoRead(in_fd, buf, sizeof(buf));
+        if (r < 0) {
+            err = sce_err_to_win32(r);
+            break;
+        }
+        if (r == 0) break;
+        int off = 0;
+        while (off < r) {
+            int w = sceIoWrite(out_fd, buf + off, r - off);
+            if (w <= 0) {
+                err = w < 0 ? sce_err_to_win32(w) : kErrNotSupported;
+                break;
+            }
+            off += w;
+        }
+        if (err != kErrSuccess) break;
+    }
+    if (radical_io_close) radical_io_close(out_fd, 1);
+    else sceIoClose(out_fd);
+    if (radical_io_close) radical_io_close(in_fd, 1);
+    else sceIoClose(in_fd);
+    if (err != kErrSuccess) {
+        sceIoRemove(dst.c_str());
+    }
+    stat_cache_invalidate(dst);
+    set_win_err(err);
+    return err == kErrSuccess ? 1 : 0;
+#else
+    (void)cancel;
+    (void)copy_flags;
+    set_win_err(kErrNotSupported);
+    return 0;
+#endif
+}
+
+int32_t GetComputerNameW(void* buffer, void* size) {
+    if (!size) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    static constexpr uint16_t kName[] = {'P', 'S', 'V', 'I', 'T', 'A', 0};
+    constexpr uint32_t kLen = 6;
+    auto* sz = static_cast<uint32_t*>(size);
+    if (!buffer || *sz < kLen + 1) {
+        *sz = kLen + 1;
+        set_win_err(111u);  // ERROR_BUFFER_OVERFLOW
+        return 0;
+    }
+    std::memcpy(buffer, kName, sizeof(kName));
+    *sz = kLen;
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+intptr_t LoadLibraryExW(void* file_name, intptr_t file, int32_t flags) {
+    (void)file_name;
+    (void)file;
+    (void)flags;
+    set_win_err(126u);  // ERROR_MOD_NOT_FOUND
+    return 0;
+}
+
+uint8_t GetUserNameExW(int32_t name_format, void* name_buffer, void* size) {
+    (void)name_format;
+    if (!size) {
+        set_win_err(kErrInvalidParam);
+        return 0;
+    }
+    static constexpr uint16_t kUser[] = {'v', 'i', 't', 'a', 0};
+    constexpr uint32_t kLen = 4;
+    auto* sz = static_cast<uint32_t*>(size);
+    if (!name_buffer || *sz < kLen + 1) {
+        *sz = kLen + 1;
+        set_win_err(234u);  // ERROR_MORE_DATA
+        return 0;
+    }
+    std::memcpy(name_buffer, kUser, sizeof(kUser));
+    *sz = kLen;
+    set_win_err(kErrSuccess);
+    return 1;
+}
+
+uint32_t ConvertInterfaceLuidToIndex(void* interface_luid, void* interface_index) {
+    (void)interface_luid;
+    if (interface_index) *static_cast<uint32_t*>(interface_index) = 0;
+    return kErrNotSupported;
+}
+
+uint32_t ConvertInterfaceNameToLuidW(void* interface_name, void* interface_luid) {
+    (void)interface_name;
+    if (interface_luid) *static_cast<uint64_t*>(interface_luid) = 0;
+    return kErrNotSupported;
 }
 
 uint32_t RtlNtStatusToDosError(int32_t status) { return nt_status_to_dos_error(static_cast<uint32_t>(status)); }
