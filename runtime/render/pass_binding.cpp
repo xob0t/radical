@@ -3478,17 +3478,20 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     if (fused && !allow_fused) return false;
     static const auto grid_limit =
         env_switch("RADICAL_GRID_COMPLEX", false) ? SpritePlaneLimit::ComplexGrid : SpritePlaneLimit::Grid;
-    static const unsigned min_lights = env_switch("RADICAL_GRID_TWO", false) ? 2u : 3u;
-    if (ol.add_count < min_lights || ol.add_count > 32 || g_stencil_override ||
-        g_reserved_stencil_bits || !(sprite.world.m[10] > 0) || cam.target_w > 960 || cam.target_h > 544)
+    static const bool grid_two = env_switch("RADICAL_GRID_TWO", false);
+    static const bool grid_spot = env_switch("RADICAL_GRID_SPOT", false);
+    const bool single_spot =
+        ol.add_count == 1 && grid_spot && ol.add && ol.add_kind && ol.add[0] && ol.add_kind[0] == AddKind::Spot;
+    if (ol.add_count > 32 || (ol.add_count < 3 && !(ol.add_count == 2 && grid_two) && !single_spot) ||
+        g_stencil_override || g_reserved_stencil_bits || !(sprite.world.m[10] > 0) || cam.target_w > 960 ||
+        cam.target_h > 544)
         return false;
     const auto vp = active_device_viewport(cam);
     if (!dev->target_opaque(vp)) return false;
     const auto* sr = light_target() ? fast_object_cast<SpriteRenderer>(light_target()->renderer) : nullptr;
     // Snapping shifts the lighting sample by at most half a pixel per axis. The existing two-pixel
     // bounds pad covers it. Draw the original geometry with its original snapped base vertex program.
-    // Two lights can save just one draw. Reject detailed meshes before inspecting their vertices.
-    const auto limit = (fused || ol.add_count == 2) ? SpritePlaneLimit::QuadGrid : grid_limit;
+    const auto limit = fused ? SpritePlaneLimit::QuadGrid : grid_limit;
     SpriteSpotPlane plane{};
     if (!sr || sr->is_destroyed() ||
         !sprite_spot_plane(*sr, sprite.world, cam.vp, vp, cam.target_w, cam.target_h, plane, limit))
@@ -3499,8 +3502,17 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     if (fused && (!sr->sprite || !sprite_mesh_is_non_overlapping_quad(*sr->sprite, *sr, sprite.world, cam.vp,
                                                                       cam.target_w, cam.target_h, pixel_snap)))
         return false;
-    // For just two lights, building a grid on smaller sprites can cost more than the saved draw.
-    if (ol.add_count == 2 && !plane.covers_three_quarters(vp)) return false;
+    // For one or two lights, building a grid on smaller sprites can cost more than the saved GPU work.
+    if (ol.add_count <= 2 && !plane.covers_eighth(vp)) return false;
+    if (single_spot) {
+        // Keep a single spotlight on the normal scissored path when it misses or illuminates less than
+        // an eighth of the viewport, so empty draws are skipped and small cones stay exact and cheap.
+        const auto sc = sprite_spot_scissor(plane, *ol.add[0], nullptr, true);
+        if (sc.kind == LightScissorKind::Empty) return false;
+        if (sc.kind == LightScissorKind::Clipped &&
+            int64_t(8) * sc.rect.width * sc.rect.height < int64_t(vp.width) * vp.height)
+            return false;
+    }
     gfx::PipelineState add_state{};
     const int vl_idx = ol.vertex_lights ? 1 : 0;
     bool seen[2]{};

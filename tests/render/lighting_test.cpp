@@ -683,15 +683,27 @@ int main() {
                    compute(24) && grid.w == 41 && grid.h == 24, "sprite grid covers the full letterboxed viewport");
         const gfx::Viewport view = plane.visible;
         lights.add_count = 2;
-        plane.visible = {120, 2, 720, 540};
-        expect(plane.covers_three_quarters(view) && grid.compute(plane, vp, view, lights, 24),
-               "two-light grid accepts exactly three quarters of an offset viewport");
+        plane.visible = {120, 2, 120, 540};
+        expect(plane.covers_eighth(view) && grid.compute(plane, vp, view, lights, 24),
+               "two-light grid accepts exactly one eighth of an offset viewport");
         --plane.visible.width;
-        expect(!plane.covers_three_quarters(view), "two-light grid rejects one column below the cutoff");
-        plane.visible = {0, 2, 960, 404};
-        expect(!plane.covers_three_quarters(view), "two-light grid checks height as well as width");
+        expect(!plane.covers_eighth(view), "two-light grid rejects one column below the cutoff");
+        plane.visible = {0, 2, 960, 67};
+        expect(!plane.covers_eighth(view), "two-light grid checks height as well as width");
+        plane.visible = {0, 2, 960, 68};
+        expect(plane.covers_eighth(view), "two-light grid accepts smallest height above one eighth");
         lights.add_count = 1;
-        expect(!grid.compute(plane, vp, view, lights, 24), "a single light never needs a grid");
+        expect(!grid.compute(plane, vp, view, lights, 24), "a single point light never uses a grid");
+        const LightBlock* spot_only[] = {&spot};
+        AddKind spot_kind[] = {AddKind::Spot};
+        ObjectLights one_spot{};
+        one_spot.add_count = 1;
+        one_spot.add = spot_only;
+        one_spot.add_kind = spot_kind;
+        spot.world_to_light[14] = 0.125f;
+        plane.visible = {16, 32, 32, 32};
+        expect(grid.compute(plane, vp, plane.visible, one_spot, 16) && grid.bytes[17] == 255 && !grid.bytes[16],
+               "a single ordinary spotlight can use the grid");
         lights.add_count = 3;
         plane.visible = {7, 5, 954, 539};
         expect(!compute(16), "sprite grid rejects out-of-bounds footprints");

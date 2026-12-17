@@ -251,8 +251,8 @@ struct SpriteSpotPlane {
     gfx::Viewport visible;
 
     // Both rectangles have already been clipped and validated by sprite_spot_plane.
-    bool covers_three_quarters(const gfx::Viewport& view) const {
-        return 4 * visible.width * visible.height >= 3 * view.width * view.height;
+    bool covers_eighth(const gfx::Viewport& view) const {
+        return int64_t(8) * visible.width * visible.height >= int64_t(view.width) * view.height;
     }
 };
 enum class SpritePlaneLimit : unsigned { QuadGrid = 4, Scissor = 32, Grid = 128, ComplexGrid = 1024 };
