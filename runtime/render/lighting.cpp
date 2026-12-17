@@ -1181,7 +1181,8 @@ __attribute__((noinline, noclone, optimize("O3"))) static void run(const Inputs&
 bool SpriteLightGrid::compute(const SpriteSpotPlane& plane, const Matrix4& vp, const gfx::Viewport& view,
                               const ObjectLights& ol, int spacing) {
     if ((spacing != 16 && spacing != 24) || view.width <= 0 || view.height <= 0 ||
-        !vp.m[0] || !vp.m[5] || !ol.add || !ol.add_kind || ol.add_count < 2 || ol.add_count > 32)
+        !vp.m[0] || !vp.m[5] || !ol.add || !ol.add_kind || ol.add_count < 1 || ol.add_count > 32 ||
+        (ol.add_count == 1 && ol.add_kind[0] != AddKind::Spot))
         return false;
     for (unsigned i = 0; i < ol.add_count; ++i)
         if (!ol.add[i] || (ol.add_kind[i] != AddKind::Point && ol.add_kind[i] != AddKind::Spot)) return false;
