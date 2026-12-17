@@ -4406,7 +4406,8 @@ static bool draw_legacy_prepass(const ShaderData& sd, const SubShader& sub, cons
     if (!prepare_pass(sd, *base, props, keywords, env, depth) || !depth.state.zwrite) return false;
 
     static std::vector<PrepassLight> lights;
-    const LightBlock* ambient = prepass_lights(lights, g_legacy_shadow.light, g_legacy_spot_shadow.light);
+    const LightBlock* ambient = prepass_lights(lights, g_legacy_shadow.light, g_legacy_spot_shadow.light,
+                                               g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
     Substitute buffer;
     buffer.prop = property_id("_LightBuffer");
     buffer.sampler.filter = gfx::Filter::Point;

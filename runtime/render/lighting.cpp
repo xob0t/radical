@@ -1793,7 +1793,20 @@ const Light* prepass_shadow_light(uint32_t camera_mask, Light::Type type, Matrix
     return best->light;
 }
 
-const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* sun, const Light* spot) {
+void prepass_point_shadow_lights(uint32_t camera_mask, std::vector<PointShadowCandidate>& out) {
+    out.clear();
+    const FrameLights& f = frame_lights();
+    for (const FrameLight& l : f.lights) {
+        if (l.type != Light::Point || (l.light->shadows != 1 && l.light->shadows != 2) ||
+            !(l.light->shadow_strength > 0) || !(l.range > 0) || !(l.mask & camera_mask) ||
+            !l.light->rendering_layer_mask)
+            continue;
+        out.push_back({l.light, l.pos, l.range, l.luminance});
+    }
+}
+
+const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* sun, const Light* spot,
+                                 const Light* const* points, int point_count) {
     const FrameLights& f = frame_lights();
     const Renderer* r = g_target ? g_target->renderer : nullptr;
     const int layer = r && r->game_object ? r->game_object->layer : g_target ? g_target->layer : 0;
@@ -1810,8 +1823,20 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
         }
         const bool local = l.type != Light::Directional;
         const Vector3& v = local ? l.pos : l.to_light;
-        const float strength = receive && (sun == l.light || spot == l.light)
-                                   ? std::clamp(l.light->shadow_strength, 0.0f, 1.0f) : 0;
+        float strength = 0;
+        if (receive) {
+            if (sun == l.light || spot == l.light) {
+                strength = std::clamp(l.light->shadow_strength, 0.0f, 1.0f);
+            } else if (l.type == Light::Point && points) {
+                for (int slot = 0; slot < point_count; ++slot) {
+                    if (points[slot] == l.light) {
+                        strength = std::clamp(l.light->shadow_strength, 0.0f, 1.0f);
+                        cone.x = float(slot);
+                        break;
+                    }
+                }
+            }
+        }
         lights.push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
                           {l.color[0], l.color[1], l.color[2], strength}, cone});
     }

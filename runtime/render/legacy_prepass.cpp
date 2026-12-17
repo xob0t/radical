@@ -21,15 +21,16 @@ Texture2D<float4> normals : register(t0);
 Texture2D<float> depths : register(t1);
 Texture2D<float> shadowMap : register(t2);
 Texture2D<float> spotMap : register(t3);
+Texture2D<float> pointMap : register(t4);
 struct Light { float4 source, color, cone; };
 struct Tile { float4x4 worldToClip; float4 bias, split; };
 cbuffer Lighting : register(b0) {
     float4x4 clipToWorld;
     Tile cascade[4];
     Tile spot;
+    float4 pointShadow[8];
     float4 cascadeFade;
-    int tiles, stable;
-    float2 padding;
+    int tiles, stable, pointSize, padding;
     float4 eye;
     float4 viewport;
     float4 luminance;
@@ -57,6 +58,42 @@ float shadowCoverage(Texture2D<float> map, float4 clip, float4 bias, int tile) {
     float2 f = frac(texel);
     return lerp(lerp(blocked(map, p, z), blocked(map, p + int2(1, 0), z), f.x),
                 lerp(blocked(map, p + int2(0, 1), z), blocked(map, p + int2(1, 1), z), f.x), f.y);
+}
+float pointShadowCoverage(Texture2D<float> map, float3 world, float3 lightPos, float4 params, int slot) {
+    float3 d = world - lightPos;
+    float3 ad = abs(d);
+    int face;
+    float3 local;
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        if (d.x >= 0) { face = 0; local = float3(-d.z, d.y,  d.x); }
+        else          { face = 1; local = float3( d.z, d.y, -d.x); }
+    } else if (ad.y >= ad.z) {
+        if (d.y >= 0) { face = 2; local = float3( d.x, -d.z,  d.y); }
+        else          { face = 3; local = float3( d.x,  d.z, -d.y); }
+    } else {
+        if (d.z >= 0) { face = 4; local = float3( d.x, d.y,  d.z); }
+        else          { face = 5; local = float3(-d.x, d.y, -d.z); }
+    }
+    if (local.z <= 0) return 0;
+    // Match Unity's SHADOWS_CUBE_IN_DEPTH_TEX sampling bias (UnityShadowLibrary.cginc).
+    float biased = max(1e-5, local.z - params.z) * 0.97;
+    float z = params.x / biased + params.y;
+    if (z < 0 || z > 1) return 0;
+    float2 uv = local.xy / local.z * 0.5 + 0.5;
+    int size = pointSize;
+    float fsize = float(size);
+    int2 origin = int2(face, slot) * size;
+    [branch] if (params.w == 0) {
+        int2 t = clamp(int2(uv * fsize), 0, size - 1);
+        return blocked(map, origin + t, z);
+    }
+    float2 texel = clamp(uv * fsize, 0.5, fsize - 0.5) - 0.5;
+    int2 p = int2(floor(texel));
+    float2 f = frac(texel);
+    int2 p0 = origin + p;
+    int2 p1 = origin + min(p + 1, size - 1);
+    return lerp(lerp(blocked(map, p0, z), blocked(map, int2(p1.x, p0.y), z), f.x),
+                lerp(blocked(map, int2(p0.x, p1.y), z), blocked(map, p1, z), f.x), f.y);
 }
 float4 main(float4 p : SV_Position) : SV_Target {
     // ComputeScreenPos in the final pass addresses the viewport bottom-up. Texture targets
@@ -115,14 +152,18 @@ float4 main(float4 p : SV_Position) : SV_Target {
                 l = normalize(l);
             }
             float nl = saturate(dot(n, l));
-            float strength = lights[i].color.w * (cone.w > 0 ? shadowFade : sunFade);
+            float strength = lights[i].color.w * (source.w > 0 ? shadowFade : sunFade);
             if (haveDepth && strength > 0) {
                 float4 receiver = float4(world, 1);
-                if (cone.w > 0)
-                    atten *= 1 - strength * shadowCoverage(spotMap, mul(spot.worldToClip, receiver), spot.bias, -1);
-                else
+                if (source.w == 0)
                     atten *= 1 - strength * shadowCoverage(shadowMap, mul(cascade[tile].worldToClip, receiver),
                                                             cascade[tile].bias, tiles > 1 ? tile : -1);
+                else if (cone.w > 0)
+                    atten *= 1 - strength * shadowCoverage(spotMap, mul(spot.worldToClip, receiver), spot.bias, -1);
+                else {
+                    int slot = int(cone.x);
+                    atten *= 1 - strength * pointShadowCoverage(pointMap, world, source.xyz, pointShadow[slot], slot);
+                }
             }
             // The legacy light buffer stores the Blinn highlight independently of
             // Lambert diffuse. Even at zero N dot L the highlight can receive a shadow.
@@ -139,12 +180,14 @@ float4 main(float4 p : SV_Position) : SV_Target {
 struct Constants {
     Matrix4 clip_to_world;
     ShadowTile cascade[4], spot;
+    Vector4 point_shadow[kMaxPointShadows];
     Vector4 cascade_fade;
-    int tiles, stable, padding[2];
+    int tiles, stable, point_size, padding;
     Vector4 eye, viewport, luminance;
     int count, hdr, flip, have_depth;
     PrepassLight lights[32];
 };
+static_assert(kMaxPointShadows == 8, "pointShadow array size must match HLSL cbuffer");
 
 struct FinalDraw {
     PreparedPass pass;
@@ -259,10 +302,14 @@ void Prepass::draw_screen() {
         std::copy_n(g_legacy_shadow.tiles, cb.tiles, cb.cascade);
         dev->set_texture(gfx::Stage::Fragment, 3, g_legacy_spot_shadow.map);
         cb.spot = g_legacy_spot_shadow.tiles[0];
+        dev->set_texture(gfx::Stage::Fragment, 4, g_legacy_point_shadows.map);
+        cb.point_size = g_legacy_point_shadows.face_size;
+        std::copy_n(g_legacy_point_shadows.params, g_legacy_point_shadows.count, cb.point_shadow);
     }
     const Matrix4& inv = cam->view_inverse();
-    const float distance = std::max(g_legacy_shadow.distance, g_legacy_spot_shadow.distance);
-    cb.eye = {inv.m[12], inv.m[13], inv.m[14], shadows ? 10.0f / distance : 0.0f};
+    const float distance =
+        std::max({g_legacy_shadow.distance, g_legacy_spot_shadow.distance, g_legacy_point_shadows.distance});
+    cb.eye = {inv.m[12], inv.m[13], inv.m[14], shadows && distance > 0 ? 10.0f / distance : 0.0f};
     cb.viewport = {float(viewport.x), float(viewport.y), float(viewport.width), float(viewport.height)};
     cb.luminance = assets::settings().active_color_space == 1 ? Vector4{0.2126f, 0.7152f, 0.0722f, 0}
                                                              : Vector4{0.22f, 0.707f, 0.071f, 0};
@@ -303,6 +350,7 @@ void Prepass::draw_screen() {
     if (shadows) {
         dev->set_texture(gfx::Stage::Fragment, 2, nullptr);
         dev->set_texture(gfx::Stage::Fragment, 3, nullptr);
+        dev->set_texture(gfx::Stage::Fragment, 4, nullptr);
     }
 }
 
