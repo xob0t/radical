@@ -310,6 +310,9 @@ public:
     const MeshBlob* channel(int ch) const;
     const std::vector<Matrix4>& bind_poses() const;
     void set_bind_poses(const std::vector<Matrix4>& poses);
+    // True when the mesh has a single bind pose and every vertex binds solely to bone 0
+    // with a positive finite weight (no CPU vertex deformation needed; cached per revision).
+    bool is_rigid_single_bone() const;
     void set_bone_bounds(const std::vector<BoneBounds>& bounds);
     const std::vector<BoneBounds>& bone_bounds() const;
     // SetArrayForChannel: count elements of format x dim. count 0 removes the channel (all
@@ -362,6 +365,9 @@ public:
     // nothing to draw there. attribs is where the call's attribute list is stored.
     bool geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
                   const gfx::VertexStream* skinned = nullptr);
+    // Returns the GPU index buffer slice for `submesh` (uploading if needed). False if empty or failed.
+    bool submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
+                            int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count);
 
     // Heap bytes this mesh holds alone: the object and what it owns (not the shared blobs).
     HeapBytes native_bytes() const;
@@ -386,6 +392,29 @@ private:
         std::vector<Matrix4> bind_poses;
         std::vector<BoneBounds> bone_bounds;
         uint64_t bone_bounds_revision = 0;
+        mutable uint64_t rigid_single_bone_rev = 0;
+        mutable bool rigid_single_bone = false;
+        // Contiguous GPU index span holding all submeshes of an immutable multi-submesh mesh in submesh order
+        // (zero inter-submesh padding so adjacent static-batch submeshes coalesce into one DrawIndexed range).
+        struct PackedIB {
+            uint32_t offset = 0;
+            uint16_t page = 0xffff;
+            size_t bytes = 0;
+            const gfx::Device* dev = nullptr;
+            uint64_t rev = 0;
+            bool index32 = false;
+            bool attempted = false;
+            std::vector<uint32_t> first_index;
+            std::vector<uint32_t> index_count;
+        } packed_ib;
+        struct GeoCache {
+            const gfx::Device* dev = nullptr;
+            uint64_t rev = 0;
+            int attrib_count = 0;
+            int stream_count = 0;
+            gfx::VertexAttrib attribs[kChannels]{};
+            gfx::VertexStream streams[kChannels]{};
+        } geo_cache;
         serialize::ObjectRef source;
     };
 
@@ -395,6 +424,8 @@ private:
     SubMesh* sub(int i);
     const SubMesh* sub(int i) const;
     Extra& extra();
+    void release_packed_ib();
+    bool try_build_packed_ib();
     void freeze_submesh_bounds();  // stores them before the data they follow from changes
     bool range_bounds(int first, int count, Vector3& center, Vector3& extents) const;
     bool drop_cpu_data();  // false (and nothing changed) if a device copy couldn't be made
@@ -511,6 +542,14 @@ public:
         std::unique_ptr<LegacyPrepassCache, LegacyPrepassCacheDeleter> legacy_prepass;
         LitClass lit_class[2];
         uint8_t lit_class_next = 0;
+        // Cached eligibility for opaque static-batch grouping & index-run coalescing (pass_binding.cpp).
+        int32_t opaque_coalesce_shader_id = 0;
+        const ShaderData* opaque_coalesce_sd = nullptr;
+        const SubShader* opaque_coalesce_sub = nullptr;
+        uint64_t opaque_coalesce_props_ver = ~uint64_t(0);
+        int opaque_coalesce_queue = -1;
+        bool opaque_coalesce_deferred = false;
+        bool opaque_coalesce_ok = false;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;
 

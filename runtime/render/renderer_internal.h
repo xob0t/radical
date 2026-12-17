@@ -175,6 +175,9 @@ struct CamEnv {
     bool into_texture = false;
     int target_w = 0, target_h = 0;
     const Camera* camera = nullptr;
+    Vector3 camera_pos = {0, 0, 0};
+    uint64_t camera_pos_ver = 0;
+    uint64_t camera_pos_tgen = ~uint64_t(0);
 
     const Matrix4& view_inverse() const {
         if (!has_inv_v) {
@@ -263,6 +266,8 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
                   const DrawEnv& env, PreparedPass& out);
 // Sends a prepared pass and draws geometry with it.
 void submit_pass(const PreparedPass& pp, gfx::DrawCall geometry);
+void submit_pass_ranges(const PreparedPass& pp, gfx::DrawCall geometry, const gfx::DrawIndexRange* ranges,
+                        size_t range_count);
 // Draws geometry with one pass. `geometry` has the vertex/index part of the call filled.
 // Returns true iff a GPU geometry draw was actually emitted (GrabPass returns false).
 bool draw_pass(const ShaderData& sd, const ShaderPass& pass, const Props& props, const std::vector<std::string>& keywords,
@@ -311,10 +316,19 @@ bool legacy_prepass_active(const CamEnv& env);
 bool material_uses_legacy_prepass(const Material* material);
 bool material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
                                            bool has_lights);
+// True when `material` is a non-stencil, non-blended, ZWrite-on opaque material (queue <= 2500)
+// whose static-batched draws with identical mesh/material/lightmap/receiver state can be grouped
+// and submitted as coalesced index ranges.
+bool material_is_opaque_coalesceable(Material* material);
+// Submits a run of coalesced indexed draw ranges sharing `mesh`, `base_call`, `world`, and `material`.
+void submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, const gfx::DrawIndexRange* ranges,
+                           size_t range_count, const Matrix4& world, Material* material);
 float parse_render_scale(const char* env_value);
 void compute_scaled_rt_size(int base_w, int base_h, float scale, int align, int& out_w, int& out_h);
 void legacy_prepass_begin_depth();
 void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry);
+void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry,
+                                       const gfx::DrawIndexRange* ranges, size_t range_count);
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
 void flush_legacy_prepass();
 bool legacy_texture_pending(const gfx::Texture* texture);

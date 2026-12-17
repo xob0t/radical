@@ -464,9 +464,102 @@ uint64_t g_mesh_revisions = 0;
 
 uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
 
+void Mesh::release_packed_ib() {
+    if (!extra_) return;
+    auto& pib = extra_->packed_ib;
+    if (pib.page != 0xffff) {
+        geometry::Span s;
+        s.page = pib.page;
+        s.offset = pib.offset;
+        geometry::release(gfx::BufferKind::Index, s, pib.bytes);
+        pib.page = 0xffff;
+        pib.offset = 0;
+        pib.bytes = 0;
+    }
+    pib.dev = nullptr;
+    pib.rev = 0;
+    pib.attempted = false;
+    pib.first_index.clear();
+    pib.index_count.clear();
+}
+
+bool Mesh::try_build_packed_ib() {
+    gfx::Device* dev = device();
+    if (!dev || submesh_count_ <= 1 || ever_mutated_ || !extra_) return false;
+    auto& pib = extra_->packed_ib;
+    if (pib.attempted && pib.dev == dev && pib.rev == revision_) return pib.page != 0xffff;
+    release_packed_ib();
+    pib.attempted = true;
+    pib.dev = dev;
+    pib.rev = revision_;
+
+    bool fmt_set = false;
+    gfx::AttribFormat fmt = gfx::AttribFormat::UInt16;
+    size_t total_indices = 0;
+    for (int i = 0; i < submesh_count_; ++i) {
+        const MeshBlob* b = sub(i)->indices;
+        if (!b || !b->size) continue;
+        if (b->flags & MeshBlob::kNoCpuData) return false;
+        if (!fmt_set) {
+            fmt = b->format;
+            fmt_set = true;
+        } else if (b->format != fmt) {
+            return false;
+        }
+        total_indices += gpu_index_count(b);
+    }
+    if (!fmt_set || total_indices == 0) return false;
+    const size_t elem_bytes = gfx::attrib_format_bytes(fmt);
+    if (elem_bytes != 2 && elem_bytes != 4) return false;
+    const size_t total_bytes = total_indices * elem_bytes;
+    constexpr size_t kMaxPackedIndexBytes = 8u * 1024u * 1024u;
+    if (total_bytes > kMaxPackedIndexBytes) return false;
+
+    std::vector<uint8_t> staged(total_bytes);
+    pib.first_index.assign(size_t(submesh_count_), 0);
+    pib.index_count.assign(size_t(submesh_count_), 0);
+    size_t cursor_idx = 0;
+    for (int i = 0; i < submesh_count_; ++i) {
+        const MeshBlob* b = sub(i)->indices;
+        if (!b || !b->size) continue;
+        const size_t ic = gpu_index_count(b);
+        pib.first_index[size_t(i)] = uint32_t(cursor_idx);
+        pib.index_count[size_t(i)] = uint32_t(ic);
+        uint8_t* dst = staged.data() + cursor_idx * elem_bytes;
+        if (b->topology() == 2) {
+            size_t o = 0;
+            const uint8_t* src = b->data();
+            for (size_t q = 0; q + 3 < b->count(); q += 4)
+                for (size_t k : {0, 1, 2, 0, 2, 3}) {
+                    std::memcpy(dst + o, src + (q + k) * elem_bytes, elem_bytes);
+                    o += elem_bytes;
+                }
+        } else {
+            std::memcpy(dst, b->data(), ic * elem_bytes);
+        }
+        cursor_idx += ic;
+    }
+    geometry::Span s;
+    if (!geometry::alloc(gfx::BufferKind::Index, staged.data(), total_bytes, s)) {
+        pib.first_index.clear();
+        pib.index_count.clear();
+        return false;
+    }
+    const uint32_t base_idx = s.offset / uint32_t(elem_bytes);
+    for (int i = 0; i < submesh_count_; ++i) {
+        if (pib.index_count[size_t(i)]) pib.first_index[size_t(i)] += base_idx;
+    }
+    pib.page = s.page;
+    pib.offset = s.offset;
+    pib.bytes = total_bytes;
+    pib.index32 = (fmt == gfx::AttribFormat::UInt32);
+    return true;
+}
+
 void Mesh::on_retire() {
     texture_pack::forget_mesh(this);
     forget_mesh(this);
+    release_packed_ib();
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob* b : all) unref(b);
@@ -486,6 +579,7 @@ Mesh::~Mesh() {
         texture_pack::forget_mesh(this);
         forget_mesh(this);
     }
+    release_packed_ib();
     MeshBlob* all[kChannels];
     gather(all);
     for (MeshBlob* b : all) unref(b);
@@ -793,6 +887,7 @@ bool Mesh::read_channel(int ch, gfx::AttribFormat format, int dim, std::vector<u
 void Mesh::set_submesh_count(int n) {
     n = std::clamp(n, 0, 0xffff);
     if (n == submesh_count_) return;
+    release_packed_ib();
     changed();
     for (int i = n; i < submesh_count_; i++) unref(sub(i)->indices);
     if (n == 0) sub0_ = SubMesh();
@@ -848,6 +943,7 @@ void Mesh::set_indices(int submesh, int topology, const uint32_t* idx, int count
         return;
     }
     if (cur) ever_mutated_ = true;
+    release_packed_ib();
     if (can_reuse_uninterned_blob(cur) && bytes <= cur->capacity) {
         cur->kind = kind;
         cur->format = fmt;
@@ -1048,6 +1144,7 @@ void Mesh::recalculate_normals() {
 
 void Mesh::clear(bool keep_layout) {
     ever_mutated_ = true;
+    release_packed_ib();
     changed();
     if (keep_layout) {
         // Keep each channel's format, dimension, and uninterned blob allocation (zeroing size in place)
@@ -1097,6 +1194,7 @@ void Mesh::clear(bool keep_layout) {
 }
 
 bool Mesh::drop_cpu_data() {
+    release_packed_ib();
     // Every device copy first; the CPU data goes only once all of them exist.
     MeshBlob* all[kChannels];
     gather(all);
@@ -1138,20 +1236,75 @@ void Mesh::upload_mesh_data(bool no_longer_readable) {
     for (int ch = 0; ch < kChannels; ch++)
         if (MeshBlob* const* s = channel_slot(ch))
             if ((*s)->size) upload(*s);
-    for (int i = 0; i < submesh_count_; i++)
-        if (sub(i)->indices && sub(i)->indices->size) upload(sub(i)->indices);
+    if (!try_build_packed_ib()) {
+        for (int i = 0; i < submesh_count_; i++)
+            if (sub(i)->indices && sub(i)->indices->size) upload(sub(i)->indices);
+    }
     // CPU skinning needs the bind-pose channels even after scripts give up read access.
     if (no_longer_readable) readable = false;
 }
 
+namespace {
+inline gfx::Topology mesh_topology_of(uint8_t topo) {
+    switch (topo) {
+        case 3: return gfx::Topology::Lines;
+        case 4: return gfx::Topology::LineStrip;
+        case 5: return gfx::Topology::Points;
+        default: return gfx::Topology::Triangles;
+    }
+}
+}  // namespace
+
+bool Mesh::submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
+                              int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count) {
+    gfx::Device* dev = device();
+    if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
+    SubMesh* s = sub(submesh);
+    if (!s || !s->indices || !gpu_index_count(s->indices)) return false;
+    if (submesh_count_ > 1 && !ever_mutated_ && try_build_packed_ib()) {
+        const auto& pib = extra_->packed_ib;
+        const uint32_t ic = pib.index_count[size_t(submesh)];
+        if (!ic) return false;
+        index_buffer = geometry::buffer(gfx::BufferKind::Index, pib.page);
+        index32 = pib.index32;
+        first_index = pib.first_index[size_t(submesh)];
+        index_count = ic;
+    } else {
+        if (!upload(s->indices)) return false;
+        const MeshBlob* ib = s->indices;
+        index_buffer = geometry::buffer(gfx::BufferKind::Index, ib->gpu_page);
+        index32 = ib->format == gfx::AttribFormat::UInt32;
+        index_count = uint32_t(gpu_index_count(ib));
+        first_index = ib->gpu_offset / uint32_t(gfx::attrib_format_bytes(ib->format));
+    }
+    base_vertex = s->base_vertex;
+    topology = mesh_topology_of(s->topology);
+    return true;
+}
+
 bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
                     const gfx::VertexStream* skinned) {
-    if (vertex_count_ <= 0 || !has_channel(0) || !device()) return false;
-    SubMesh* s = sub(submesh);
-    if (!s || !s->indices || !gpu_index_count(s->indices) || !upload(s->indices)) return false;
+    gfx::Device* dev = device();
+    if (vertex_count_ <= 0 || !has_channel(0) || !dev) return false;
+    if (!submesh_index_info(submesh, c.index_buffer, c.index32, c.topology, c.base_vertex, c.first_index, c.index_count))
+        return false;
+
+    if (!skinned && extra_) {
+        auto& gc = extra_->geo_cache;
+        if (gc.dev == dev && gc.rev == revision_ && gc.attrib_count > 0) {
+            std::memcpy(attribs, gc.attribs, size_t(gc.attrib_count) * sizeof(gfx::VertexAttrib));
+            std::memcpy(c.streams, gc.streams, size_t(gc.stream_count) * sizeof(gfx::VertexStream));
+            c.attribs = attribs;
+            c.attrib_count = gc.attrib_count;
+            c.stream_count = gc.stream_count;
+            return true;
+        }
+    }
+
     int n = 0, streams = 0;
     if (skinned) c.streams[streams++] = *skinned;
-    for (int ch = 0; ch < kChannels; ch++) {
+    for (uint16_t mask = channel_mask_; mask != 0; mask &= uint16_t(mask - 1u)) {
+        const int ch = __builtin_ctz(mask);
         MeshBlob* const* slot = channel_slot(ch);
         if (!slot) continue;
         MeshBlob* b = *slot;
@@ -1179,17 +1332,14 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     c.attribs = attribs;
     c.attrib_count = n;
     c.stream_count = streams;
-    const MeshBlob* ib = s->indices;
-    c.index_buffer = geometry::buffer(gfx::BufferKind::Index, ib->gpu_page);
-    c.index32 = ib->format == gfx::AttribFormat::UInt32;
-    c.index_count = uint32_t(gpu_index_count(ib));
-    c.first_index = ib->gpu_offset / uint32_t(gfx::attrib_format_bytes(ib->format));
-    c.base_vertex = s->base_vertex;
-    switch (s->topology) {
-        case 3: c.topology = gfx::Topology::Lines; break;
-        case 4: c.topology = gfx::Topology::LineStrip; break;
-        case 5: c.topology = gfx::Topology::Points; break;
-        default: c.topology = gfx::Topology::Triangles;
+    if (!skinned && extra_) {
+        auto& gc = extra_->geo_cache;
+        gc.dev = dev;
+        gc.rev = revision_;
+        gc.attrib_count = n;
+        gc.stream_count = streams;
+        if (n > 0) std::memcpy(gc.attribs, attribs, size_t(n) * sizeof(gfx::VertexAttrib));
+        if (streams > 0) std::memcpy(gc.streams, c.streams, size_t(streams) * sizeof(gfx::VertexStream));
     }
     return true;
 }

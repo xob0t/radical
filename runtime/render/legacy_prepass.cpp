@@ -287,6 +287,7 @@ struct FinalDraw {
     uint32_t cb_first = 0, cb_count = 0;
     uint32_t tex_first = 0, tex_count = 0;
     uint32_t smp_first = 0, smp_count = 0;
+    uint32_t range_first = 0, range_count = 0;
 };
 
 struct Prepass {
@@ -303,6 +304,7 @@ struct Prepass {
     std::vector<QueuedCB> cbs;
     std::vector<PreparedPass::Tex> textures;
     std::vector<PreparedPass::Samp> samplers;
+    std::vector<gfx::DrawIndexRange> ranges;
     std::vector<FinalDraw> finals;
     std::vector<PrepassLight> lights;
     bool hdr = false;
@@ -433,13 +435,18 @@ void Prepass::resolve() {
         draw.mesh.call.ps = draw.ps;
         draw.mesh.call.state = draw.state;
         draw.mesh.call.attribs = draw.mesh.attribs;
-        dev->draw(draw.mesh.call);
+        if (draw.range_count > 0) {
+            dev->draw_indexed_ranges(draw.mesh.call, ranges.data() + draw.range_first, draw.range_count);
+        } else {
+            dev->draw(draw.mesh.call);
+        }
     }
     finals.clear();
     cb_data.clear();
     cbs.clear();
     textures.clear();
     samplers.clear();
+    ranges.clear();
 }
 
 void Prepass::draw_screen() {
@@ -629,6 +636,11 @@ void legacy_prepass_begin_depth() {
 }
 
 void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry) {
+    legacy_prepass_enqueue_final_runs(sub, geometry, nullptr, 0);
+}
+
+void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry,
+                                       const gfx::DrawIndexRange* ranges, size_t range_count) {
     FinalDraw& draw = batch.finals.emplace_back();
     draw.vs = sub.vs;
     draw.ps = sub.ps;
@@ -650,6 +662,9 @@ void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::D
     draw.smp_first = uint32_t(batch.samplers.size());
     draw.smp_count = sub.smp_count;
     if (sub.smp_count > 0) batch.samplers.insert(batch.samplers.end(), sub.samplers, sub.samplers + sub.smp_count);
+    draw.range_first = uint32_t(batch.ranges.size());
+    draw.range_count = uint32_t(range_count);
+    if (range_count > 0 && ranges) batch.ranges.insert(batch.ranges.end(), ranges, ranges + range_count);
     draw.mesh.call = geometry;
     std::copy_n(geometry.attribs, geometry.attrib_count, draw.mesh.attribs);
 }

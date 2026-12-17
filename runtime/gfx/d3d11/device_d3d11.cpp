@@ -439,6 +439,7 @@ public:
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
     void draw(const DrawCall& call) override;
+    void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
     bool draw_checked(const DrawCall& call) override {
         const uint64_t before = counters().draws;
         draw(call);
@@ -1775,6 +1776,27 @@ void D3D11Device::draw(const DrawCall& c) {
         cost_op(gpu_cost::OpKind::Draw, &c, 0, cost_q);
     }
     counters().draws++;
+}
+
+void D3D11Device::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
+    if (!ranges || !range_count) return;
+    if (range_count == 1 || !c.index_buffer || cost_enabled_) {
+        Device::draw_indexed_ranges(c, ranges, range_count);
+        return;
+    }
+    size_t first = 0;
+    while (first < range_count && !ranges[first].index_count) ++first;
+    if (first >= range_count) return;
+    DrawCall head = c;
+    head.first_index = ranges[first].first_index;
+    head.index_count = ranges[first].index_count;
+    if (!draw_checked(head)) return;
+    gfx::Counters& ctr = counters();
+    for (size_t i = first + 1; i < range_count; ++i) {
+        if (!ranges[i].index_count) continue;
+        ctx_->DrawIndexed(ranges[i].index_count, ranges[i].first_index, c.base_vertex);
+        ctr.draws++;
+    }
 }
 
 void D3D11Device::cost_op(gpu_cost::OpKind kind, const DrawCall* c, uint64_t pixels, ID3D11Query* q) {
