@@ -1,5 +1,6 @@
 // The built-in legacy deferred path accumulates irradiance in RGB and monochrome specular in A.
 // Adjacent meshes with the same receivers and encoding can share a single screen-space resolve.
+#include "core/profile.h"
 #include "render/renderer_internal.h"
 #include "render/lighting.h"
 #include "assets/settings.h"
@@ -270,9 +271,22 @@ std::unique_ptr<gfx::Program> compile_gxm_program(gfx::Device* dev, gfx::Stage s
 }
 #endif
 
+struct QueuedCB {
+    gfx::Stage stage = gfx::Stage::Vertex;
+    int slot = 0;
+    uint32_t offset = 0;
+    uint32_t size = 0;
+    uint64_t version = 0;
+};
+
 struct FinalDraw {
-    PreparedPass pass;
+    gfx::Program* vs = nullptr;
+    gfx::Program* ps = nullptr;
+    gfx::PipelineState state{};
     MeshCall mesh;
+    uint32_t cb_first = 0, cb_count = 0;
+    uint32_t tex_first = 0, tex_count = 0;
+    uint32_t smp_first = 0, smp_count = 0;
 };
 
 struct Prepass {
@@ -282,6 +296,10 @@ struct Prepass {
     std::unique_ptr<gfx::Buffer> triangle;
     std::unique_ptr<gfx::Texture> normals, buffer, projected;
     bool copy_normals = false;
+    std::vector<uint8_t> cb_data;
+    std::vector<QueuedCB> cbs;
+    std::vector<PreparedPass::Tex> textures;
+    std::vector<PreparedPass::Samp> samplers;
     std::vector<FinalDraw> finals;
     std::vector<PrepassLight> lights;
     bool hdr = false;
@@ -373,17 +391,44 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
 }
 
 void Prepass::resolve() {
+    static profile::Counter* const c_resolve = profile::counter("render: legacy_prepass_resolve");
+    profile::Scope sc_resolve(c_resolve);
     if (copy_normals || !lights.empty()) {
         dev->set_render_target(copy_normals ? projected.get() : buffer.get(), nullptr);
         draw_screen();
     }
     dev->set_render_target(g_target_rt ? g_target_rt->color.get() : nullptr, g_target_rt ? depth : nullptr);
     dev->set_viewport(viewport);
+    const uint8_t* raw_cb = cb_data.data();
     for (FinalDraw& draw : finals) {
+        for (uint32_t i = 0; i < draw.cb_count; ++i) {
+            const QueuedCB& c = cbs[draw.cb_first + i];
+            if (c.version) {
+                dev->set_constants_versioned(c.stage, c.slot, raw_cb + c.offset, c.size, c.version);
+            } else {
+                dev->set_constants(c.stage, c.slot, raw_cb + c.offset, c.size);
+            }
+        }
+        for (uint32_t i = 0; i < draw.tex_count; ++i) {
+            const PreparedPass::Tex& t = textures[draw.tex_first + i];
+            dev->set_texture(t.stage, t.slot, t.texture);
+            if (t.sampler_slot >= 0) dev->set_sampler(t.stage, t.sampler_slot, t.sampler);
+        }
+        for (uint32_t i = 0; i < draw.smp_count; ++i) {
+            const PreparedPass::Samp& s = samplers[draw.smp_first + i];
+            dev->set_sampler(s.stage, s.slot, s.sampler);
+        }
+        draw.mesh.call.vs = draw.vs;
+        draw.mesh.call.ps = draw.ps;
+        draw.mesh.call.state = draw.state;
         draw.mesh.call.attribs = draw.mesh.attribs;
-        submit_pass(draw.pass, draw.mesh.call);
+        dev->draw(draw.mesh.call);
     }
     finals.clear();
+    cb_data.clear();
+    cbs.clear();
+    textures.clear();
+    samplers.clear();
 }
 
 void Prepass::draw_screen() {
@@ -530,9 +575,8 @@ void Prepass::draw_screen() {
 }  // namespace
 
 bool legacy_texture_pending(const gfx::Texture* texture) {
-    for (const FinalDraw& draw : batch.finals)
-        for (const auto& t : draw.pass.textures)
-            if (t.texture == texture) return true;
+    for (const PreparedPass::Tex& t : batch.textures)
+        if (t.texture == texture) return true;
     return false;
 }
 
@@ -556,16 +600,63 @@ bool legacy_prepass_active(const CamEnv& env) {
            vp.width == batch.viewport.width && vp.height == batch.viewport.height;
 }
 
-void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry) {
+void legacy_prepass_begin_depth() {
     if (batch.finals.empty()) {
         batch.dev->set_render_target(batch.normals.get(), batch.depth);
         const float empty[4] = {};
         batch.dev->clear(true, empty, false, 0, false, 0);
         batch.dev->set_viewport(batch.viewport);
     }
+}
+
+void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry) {
+    FinalDraw& draw = batch.finals.emplace_back();
+    draw.vs = sub.vs;
+    draw.ps = sub.ps;
+    draw.state = sub.state;
+    draw.cb_first = uint32_t(batch.cbs.size());
+    draw.cb_count = sub.cb_count;
+    for (uint32_t i = 0; i < sub.cb_count; ++i) {
+        const LegacyFinalCB& src = sub.cbs[i];
+        const uint32_t off = uint32_t(batch.cb_data.size());
+        if (src.size > 0 && src.data) {
+            batch.cb_data.resize(off + src.size);
+            std::memcpy(batch.cb_data.data() + off, src.data, src.size);
+        }
+        batch.cbs.push_back({src.stage, src.slot, off, src.size, src.version});
+    }
+    draw.tex_first = uint32_t(batch.textures.size());
+    draw.tex_count = sub.tex_count;
+    if (sub.tex_count > 0) batch.textures.insert(batch.textures.end(), sub.textures, sub.textures + sub.tex_count);
+    draw.smp_first = uint32_t(batch.samplers.size());
+    draw.smp_count = sub.smp_count;
+    if (sub.smp_count > 0) batch.samplers.insert(batch.samplers.end(), sub.samplers, sub.samplers + sub.smp_count);
+    draw.mesh.call = geometry;
+    std::copy_n(geometry.attribs, geometry.attrib_count, draw.mesh.attribs);
+}
+
+void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry) {
+    legacy_prepass_begin_depth();
     submit_pass(base, geometry);
-    auto& draw = batch.finals.emplace_back();
-    draw.pass = std::move(final);
+    FinalDraw& draw = batch.finals.emplace_back();
+    draw.vs = final.programs.vs;
+    draw.ps = final.programs.ps;
+    draw.state = final.state;
+    const uint32_t data_base = uint32_t(batch.cb_data.size());
+    if (!final.data.empty()) {
+        batch.cb_data.insert(batch.cb_data.end(), final.data.begin(), final.data.end());
+    }
+    draw.cb_first = uint32_t(batch.cbs.size());
+    draw.cb_count = uint32_t(final.constants.size());
+    for (const auto& c : final.constants) {
+        batch.cbs.push_back({c.stage, c.slot, data_base + uint32_t(c.offset), uint32_t(c.size), 0});
+    }
+    draw.tex_first = uint32_t(batch.textures.size());
+    draw.tex_count = uint32_t(final.textures.size());
+    if (!final.textures.empty()) batch.textures.insert(batch.textures.end(), final.textures.begin(), final.textures.end());
+    draw.smp_first = uint32_t(batch.samplers.size());
+    draw.smp_count = uint32_t(final.samplers.size());
+    if (!final.samplers.empty()) batch.samplers.insert(batch.samplers.end(), final.samplers.begin(), final.samplers.end());
     draw.mesh.call = geometry;
     std::copy_n(geometry.attribs, geometry.attrib_count, draw.mesh.attribs);
 }

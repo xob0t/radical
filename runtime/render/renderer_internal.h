@@ -287,9 +287,29 @@ struct LegacyTargets {
     gfx::Texture* buffer = nullptr;
     gfx::Texture* normals = nullptr;
 };
+struct LegacyFinalCB {
+    gfx::Stage stage = gfx::Stage::Vertex;
+    int slot = 0;
+    const void* data = nullptr;
+    uint32_t size = 0;
+    uint64_t version = 0;
+};
+struct LegacyFinalSubmission {
+    gfx::Program* vs = nullptr;
+    gfx::Program* ps = nullptr;
+    gfx::PipelineState state{};
+    const LegacyFinalCB* cbs = nullptr;
+    uint32_t cb_count = 0;
+    const PreparedPass::Tex* textures = nullptr;
+    uint32_t tex_count = 0;
+    const PreparedPass::Samp* samplers = nullptr;
+    uint32_t smp_count = 0;
+};
 LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals);
 bool legacy_prepass_active(const CamEnv& env);
 bool material_uses_legacy_prepass(const Material* material);
+void legacy_prepass_begin_depth();
+void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry);
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
 void flush_legacy_prepass();
 bool legacy_texture_pending(const gfx::Texture* texture);
@@ -342,7 +362,13 @@ struct ShadowCutout {
     float st[4] = {1, 1, 0, 0};
     float alpha = 1, cutoff = 0.5f;
 };
-void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout);
+void submit_shadow_caster(const Matrix4& world, gfx::DrawCall geometry, int mode, const ShadowCutout& cutout,
+                          const Matrix4* world_inv = nullptr, const float* precomputed_det3 = nullptr);
+// Fast shadow-caster submission for a single submesh (skips DrawEnv/lightmap/keyword merges).
+void submit_mesh_shadow_draw(Mesh* mesh, int submesh, const Matrix4& world, const Matrix4* world_inv,
+                             const float* precomputed_det3, Material* material,
+                             const PropertySheet* override_props, int casting_mode,
+                             const gfx::VertexStream* skinned = nullptr);
 
 // --- texture packs: which draws may leave the stand-in (pass_binding.cpp) -----------------------
 

@@ -492,6 +492,11 @@ public:
     struct LitPassesDeleter {
         void operator()(LitPasses*) const;
     };
+    // Cached PrePassBase + PrePassFinal variants and draw plans for Legacy Deferred rendering (pass_binding.cpp).
+    struct LegacyPrepassCache;
+    struct LegacyPrepassCacheDeleter {
+        void operator()(LegacyPrepassCache*) const;
+    };
     // Whether a ForwardBase pass drawn through the per-pass loops (DrawMesh items, meshes) reads light inputs, as
     // renderer.cpp's classify_lit_pass found it for these keywords.
     struct LitClass {
@@ -506,6 +511,7 @@ public:
         PassCache slots[2];
         std::string slot1_extra_kw;
         std::unique_ptr<LitPasses, LitPassesDeleter> lit;
+        std::unique_ptr<LegacyPrepassCache, LegacyPrepassCacheDeleter> legacy_prepass;
         LitClass lit_class[2];
         uint8_t lit_class_next = 0;
     };
