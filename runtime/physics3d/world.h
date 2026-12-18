@@ -107,6 +107,7 @@ uint64_t activity_epoch();
 void sync_transforms();
 void sync_transforms_if_needed();
 const Scene* query_scene();
+const Scene* query_scene(uint32_t layer_mask);
 struct SyncStats {
     uint64_t full_syncs = 0;
     uint64_t dirty_syncs = 0;

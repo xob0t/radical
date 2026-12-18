@@ -70,8 +70,14 @@ public:
     bool synced_mass_properties(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
     // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
+    // When known_unit_anc_pose is provided, every strict ancestor has exact unit scale (1,1,1) and
+    // known_tver is the max transform_version along the ancestor chain including rb->transform().
     // Returns false if the caller must collect this body's subtree colliders and call sync_one().
-    bool sync_pose(Scene& scene, Rigidbody* rb);
+    bool sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk = false,
+                   const Pose* known_unit_anc_pose = nullptr, uint64_t known_tver = 0);
+    // Bitmask of Unity layers (0..31) currently queryable on this Rigidbody's synced actor.
+    uint32_t query_layer_mask(const Rigidbody& rb) const;
+    bool is_pose_dirty(const Rigidbody& rb) const;
     // Incremental full sync for one Rigidbody after the caller has populated its pending attachments.
     // Returns true if the actor's BodyId or lossy_scale changed (callers may need to re-sync joints).
     bool sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen = true);
@@ -104,7 +110,16 @@ private:
         Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
         std::vector<Pose> relative_poses, pending_relative;
+        uint32_t query_layer_mask = 0;
         bool seen = false;
+        void update_query_layer_mask() {
+            uint32_t m = 0;
+            if (id && detect_collisions) {
+                for (const auto& s : shapes)
+                    if (s.layer < 32) m |= (1u << s.layer);
+            }
+            query_layer_mask = m;
+        }
     };
     bool has_history_ = false;
     bool presenting_ = false;

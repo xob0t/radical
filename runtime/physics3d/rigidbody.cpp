@@ -357,6 +357,17 @@ void Rigidbodies::sync_detection(Scene& scene, const Rigidbody& rb) {
     if (!ep || !ep->id || ep->detect_collisions == rb.detect_collisions) return;
     scene.set_detect_collisions(ep->id, rb.detect_collisions);
     ep->detect_collisions = rb.detect_collisions;
+    ep->update_query_layer_mask();
+}
+
+uint32_t Rigidbodies::query_layer_mask(const Rigidbody& rb) const {
+    const auto* ep = find_entry(rb);
+    return ep ? ep->query_layer_mask : 0;
+}
+
+bool Rigidbodies::is_pose_dirty(const Rigidbody& rb) const {
+    const auto* ep = find_entry(rb);
+    return ep && ep->id && ep->pose_dirty;
 }
 
 bool is_uniform_scale(Vector3 s) {
@@ -371,7 +382,8 @@ void world_basis(const Transform* t, Quaternion world_rot, Vector3& bx, Vector3&
     bz = rotate(inv, t->transform_vector({0, 0, 1}));
 }
 
-bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb) {
+bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
+                            const Pose* known_unit_anc_pose, uint64_t known_tver) {
     auto* ep = find_entry(*rb);
     if (!ep || !ep->id) return false;
     auto* t = rb->transform();
@@ -384,52 +396,62 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb) {
         entry.transform_ver = ~uint64_t(0);
         return true;
     }
-    // Fused single bottom-up walk: identical floating-point ops as Transform::position()/rotation(),
-    // while simultaneously accumulating ancestor scale product and shear risk (dirty flags still set).
-    Vector3 pos = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
-    Quaternion rot = t->local_rotation;
-    Vector3 prod{1, 1, 1};
-    uint64_t tver = t->transform_version;
-    bool seen_dirty_below = t->physics3d_dirty();
-    bool shear_risk = false;
-    for (const Transform* p = t->parent; p; p = p->parent) {
-        if (p->transform_version > tver) tver = p->transform_version;
-        const Vector3& s = p->local_scale;
-        const Quaternion& pq = p->local_rotation;
-        const bool unit_scale = (s.x == 1.f && s.y == 1.f && s.z == 1.f);
-        const bool ident_rot = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
-        if (!ident_rot) {
-            pos = unit_scale ? rotate(pq, pos) : rotate(pq, {pos.x * s.x, pos.y * s.y, pos.z * s.z});
-            rot = {pq.w * rot.x + pq.x * rot.w + pq.y * rot.z - pq.z * rot.y,
-                   pq.w * rot.y - pq.x * rot.z + pq.y * rot.w + pq.z * rot.x,
-                   pq.w * rot.z + pq.x * rot.y - pq.y * rot.x + pq.z * rot.w,
-                   pq.w * rot.w - pq.x * rot.x - pq.y * rot.y - pq.z * rot.z};
-        } else if (!unit_scale) {
-            pos = {pos.x * s.x, pos.y * s.y, pos.z * s.z};
+    Pose visible;
+    uint64_t tver = 0;
+    bool shear_risk = force_shear_risk;
+    if (known_unit_anc_pose && !force_shear_risk && !entry.displayed) {
+        if (!entry.pose_dirty && entry.transform_ver == known_tver) return true;
+        if (!near(t->local_scale, entry.own_local_scale) || !near({1.f, 1.f, 1.f}, entry.anc_scale_prod))
+            return false;
+        visible = *known_unit_anc_pose;
+        tver = known_tver;
+    } else {
+        // Fused single bottom-up walk: identical floating-point ops as Transform::position()/rotation(),
+        // while simultaneously accumulating ancestor scale product and shear risk.
+        Vector3 pos = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+        Quaternion rot = t->local_rotation;
+        Vector3 prod{1, 1, 1};
+        tver = t->transform_version;
+        bool seen_dirty_below = t->physics3d_dirty();
+        for (const Transform* p = t->parent; p; p = p->parent) {
+            if (p->transform_version > tver) tver = p->transform_version;
+            const Vector3& s = p->local_scale;
+            const Quaternion& pq = p->local_rotation;
+            const bool unit_scale = (s.x == 1.f && s.y == 1.f && s.z == 1.f);
+            const bool ident_rot = (pq.x == 0.f && pq.y == 0.f && pq.z == 0.f && pq.w == 1.f);
+            if (!ident_rot) {
+                pos = unit_scale ? rotate(pq, pos) : rotate(pq, {pos.x * s.x, pos.y * s.y, pos.z * s.z});
+                rot = {pq.w * rot.x + pq.x * rot.w + pq.y * rot.z - pq.z * rot.y,
+                       pq.w * rot.y - pq.x * rot.z + pq.y * rot.w + pq.z * rot.x,
+                       pq.w * rot.z + pq.x * rot.y - pq.y * rot.x + pq.z * rot.w,
+                       pq.w * rot.w - pq.x * rot.x - pq.y * rot.y - pq.z * rot.z};
+            } else if (!unit_scale) {
+                pos = {pos.x * s.x, pos.y * s.y, pos.z * s.z};
+            }
+            const Vector3 lp = (p->class_id == ClassID::Transform) ? p->local_position : p->effective_local_position();
+            pos.x += lp.x;
+            pos.y += lp.y;
+            pos.z += lp.z;
+            if (!unit_scale) {
+                prod.x *= s.x;
+                prod.y *= s.y;
+                prod.z *= s.z;
+                if (seen_dirty_below && (s.x != s.y || s.y != s.z) && !is_uniform_scale(s)) shear_risk = true;
+            }
+            seen_dirty_below |= p->physics3d_dirty();
         }
-        const Vector3 lp = (p->class_id == ClassID::Transform) ? p->local_position : p->effective_local_position();
-        pos.x += lp.x;
-        pos.y += lp.y;
-        pos.z += lp.z;
-        if (!unit_scale) {
-            prod.x *= s.x;
-            prod.y *= s.y;
-            prod.z *= s.z;
-            if (seen_dirty_below && (s.x != s.y || s.y != s.z) && !is_uniform_scale(s)) shear_risk = true;
-        }
-        seen_dirty_below |= p->physics3d_dirty();
-    }
-    const Pose visible{pos, rot};
-    if (shear_risk) {
-        if (entry.shear_sensitive) {
-            Vector3 bx, by, bz;
-            world_basis(t, visible.rotation, bx, by, bz);
-            if (!near(bx, entry.basis_x) || !near(by, entry.basis_y) || !near(bz, entry.basis_z)) return false;
-        } else if (!near(t->lossy_scale(), entry.lossy_scale)) {
+        visible = {pos, rot};
+        if (shear_risk) {
+            if (entry.shear_sensitive) {
+                Vector3 bx, by, bz;
+                world_basis(t, visible.rotation, bx, by, bz);
+                if (!near(bx, entry.basis_x) || !near(by, entry.basis_y) || !near(bz, entry.basis_z)) return false;
+            } else if (!near(t->lossy_scale(), entry.lossy_scale)) {
+                return false;
+            }
+        } else if (!near(t->local_scale, entry.own_local_scale) || !near(prod, entry.anc_scale_prod)) {
             return false;
         }
-    } else if (!near(t->local_scale, entry.own_local_scale) || !near(prod, entry.anc_scale_prod)) {
-        return false;
     }
     const bool edited = entry.pose_dirty || !same(visible, entry.transform);
     entry.pose_dirty = false;
@@ -511,6 +533,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             entry.shapes[i].layer = entry.pending[i].layer;
             entry.shapes[i].collision_mask = entry.pending[i].collision_mask;
         }
+        entry.update_query_layer_mask();
         filter_changed = false;
     }
     const bool shapes_changed = geometry_changed || filter_changed;
@@ -536,6 +559,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             // Inertia comes from every solid shape even when contact detection is disabled.
             entry.detect_collisions = true;
             entry.velocity = {};
+            entry.update_query_layer_mask();
         }
         entry.dynamics = d;
     } else if (edited) {

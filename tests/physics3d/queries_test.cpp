@@ -780,6 +780,177 @@ void pruner_rebuild_and_shear_fast_path() {
     physics3d::shutdown();
 }
 
+void layer_filtered_dirty_sync() {
+    auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto set_auto = test_icall<void (*)(bool)>("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)");
+    auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    auto raytest = test_icall<bool (*)(const int32_t*, const Ray*, float, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_RaycastTest_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    if (g_failures) return;
+    physics3d::shutdown();
+    int32_t scene = -1;
+    get(&scene);
+
+    constexpr int layer_world = 8;
+    constexpr int layer_enemy = 9;
+    constexpr int layer_child = 10;
+    constexpr int layer_ctrl = 11;
+    constexpr int32_t mask_world = 1 << layer_world;
+    constexpr int32_t mask_enemy = 1 << layer_enemy;
+    constexpr int32_t mask_child = 1 << layer_child;
+
+    // Static world box on layer 8.
+    auto* wall = box(5.f, layer_world);
+
+    // Kinematic skeleton chain on layer 9 (parent -> mid -> leaf rigidbody + collider).
+    auto* enemy_root = player::create_game_object("EnemyRoot");
+    enemy_root->layer = layer_enemy;
+    enemy_root->transform()->set_position({0.f, 10.f, 0.f});
+    auto* enemy_mid = player::create_game_object("EnemyMid");
+    enemy_mid->layer = layer_enemy;
+    enemy_mid->transform()->set_parent(enemy_root->transform(), false);
+    enemy_mid->transform()->set_local_position({2.f, 0.f, 0.f});
+    auto* enemy_rb = new physics3d::Rigidbody();
+    enemy_rb->dynamics.kinematic = true;
+    enemy_mid->add_component(enemy_rb);
+    auto* enemy_box = new BoxCollider();
+    enemy_mid->add_component(enemy_box);
+
+    // Compound multi-layer kinematic Rigidbody: root box on layer 9, child box on layer 10.
+    auto* comp_go = player::create_game_object("CompoundBody");
+    comp_go->layer = layer_enemy;
+    comp_go->transform()->set_position({0.f, 20.f, 0.f});
+    auto* comp_rb = new physics3d::Rigidbody();
+    comp_rb->dynamics.kinematic = true;
+    comp_go->add_component(comp_rb);
+    auto* comp_root_box = new BoxCollider();
+    comp_go->add_component(comp_root_box);
+    auto* comp_child_go = player::create_game_object("CompoundChild");
+    comp_child_go->layer = layer_child;
+    comp_child_go->transform()->set_parent(comp_go->transform(), false);
+    comp_child_go->transform()->set_local_position({3.f, 0.f, 0.f});
+    auto* comp_child_box = new BoxCollider();
+    comp_child_go->add_component(comp_child_box);
+
+    // Mixed-layer parent holding both a layer-8 box and a layer-9 kinematic body.
+    auto* mixed_parent = player::create_game_object("MixedParent");
+    mixed_parent->transform()->set_position({0.f, -10.f, 0.f});
+    auto* mixed_world = box(0.f, layer_world);
+    mixed_world->game_object->transform()->set_parent(mixed_parent->transform(), false);
+    mixed_world->game_object->transform()->set_local_position({4.f, 0.f, 0.f});
+    auto* mixed_enemy_go = player::create_game_object("MixedEnemy");
+    mixed_enemy_go->layer = layer_enemy;
+    mixed_enemy_go->transform()->set_parent(mixed_parent->transform(), false);
+    mixed_enemy_go->transform()->set_local_position({4.f, 5.f, 0.f});
+    auto* mixed_enemy_rb = new physics3d::Rigidbody();
+    mixed_enemy_rb->dynamics.kinematic = true;
+    mixed_enemy_go->add_component(mixed_enemy_rb);
+    auto* mixed_enemy_box = new BoxCollider();
+    mixed_enemy_go->add_component(mixed_enemy_box);
+
+    // CharacterController on layer 11 that collides with layer 8 (world) but NOT layer 9 (enemy).
+    auto* ctrl_go = player::create_game_object("PlayerCtrl");
+    ctrl_go->layer = layer_ctrl;
+    ctrl_go->transform()->set_position({0.f, -30.f, 0.f});
+    auto* ctrl = new physics3d::CharacterController();
+    ctrl_go->add_component(ctrl);
+    physics3d::settings().layers[layer_ctrl] &= ~uint32_t(mask_enemy);
+    physics3d::settings().layers[layer_enemy] &= ~uint32_t(1u << layer_ctrl);
+
+    physics3d::sync_transforms();
+    set_auto(true);
+    physics3d::reset_sync_stats_for_test();
+
+    Hit hit{};
+    const Ray wall_ray{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};
+    const Ray enemy_ray{{-5.f, 10.f, 0.f}, {1.f, 0.f, 0.f}};
+    const Ray comp_ray{{-5.f, 20.f, 0.f}, {1.f, 0.f, 0.f}};
+
+    // 1. Move layer-9 enemy skeleton; query layer 8 (wall) -> 0 dirty syncs and 0 visits!
+    enemy_root->transform()->set_position({4.f, 10.f, 0.f});  // enemy_mid world X = 6.0
+    for (int i = 0; i < 10; ++i) {
+        expect(raycast(&scene, &wall_ray, 20.f, &hit, mask_world, 1) && hit.collider == wall->instance_id,
+               "world-layer raycast succeeds while enemy layer is dirty");
+    }
+    auto stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 0 && stats.dirty_visits == 0,
+           "non-matching layer raycasts completely skip dirty enemy sync");
+
+    // 2. CharacterController::Move on layer 11 (does not collide with layer 9) also skips dirty layer-9 enemy.
+    expect(physics3d::move(ctrl, {1.f, 0.f, 0.f}) == 0, "controller move runs cleanly");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 0,
+           "controller move skips deferred non-colliding enemy layer");
+
+    // 3. Subsequent query on layer 9 flushes the deferred enemy skeleton accurately (top-down unit-scale pose).
+    expect(raycast(&scene, &enemy_ray, 20.f, &hit, mask_enemy, 1) && hit.collider == enemy_box->instance_id &&
+               std::abs(hit.distance - 10.5f) < 0.001f,
+           "matching layer-9 raycast flushes deferred skeleton to exact moved pose");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 1,
+           "deferred enemy flushed once incrementally when layer 9 is queried");
+
+    // 4. Compound multi-layer Rigidbody: move root; layer-8 query skips it; layer-10 query flushes it!
+    comp_go->transform()->set_position({5.f, 20.f, 0.f});  // child box world X = 8.0
+    expect(raycast(&scene, &wall_ray, 20.f, &hit, mask_world, 1) && hit.collider == wall->instance_id,
+           "layer-8 query skips dirty compound body on layers 9+10");
+    expect(physics3d::sync_stats_for_test().dirty_syncs == 1,
+           "no dirty sync triggered by layer-8 query for compound on layers 9+10");
+    expect(raycast(&scene, &comp_ray, 20.f, &hit, mask_child, 1) && hit.collider == comp_child_box->instance_id &&
+               std::abs(hit.distance - 12.5f) < 0.001f,
+           "query on compound child layer-10 flushes moved compound body accurately");
+    expect(physics3d::sync_stats_for_test().dirty_syncs == 2,
+           "compound body synced incrementally on child layer match");
+
+    // 5. Mixed-layer parent: move parent; query layer 8 syncs layer 8 only, keeping layer 9 deferred until queried!
+    mixed_parent->transform()->set_position({2.f, -10.f, 0.f});  // world box at X=6, enemy body at (6, -5, 0)
+    const Ray mixed_w_ray{{0.f, -10.f, 0.f}, {1.f, 0.f, 0.f}};
+    const Ray mixed_e_ray{{0.f, -5.f, 0.f}, {1.f, 0.f, 0.f}};
+    expect(raycast(&scene, &mixed_w_ray, 20.f, &hit, mask_world, 1) && hit.collider == mixed_world->instance_id &&
+               std::abs(hit.distance - 5.5f) < 0.001f,
+           "mixed-layer parent syncs matching layer-8 static collider");
+    expect(raycast(&scene, &mixed_e_ray, 20.f, &hit, mask_enemy, 1) && hit.collider == mixed_enemy_box->instance_id &&
+               std::abs(hit.distance - 5.5f) < 0.001f,
+           "deferred layer-9 sibling under mixed-layer parent flushes when layer 9 is queried");
+    expect(physics3d::sync_stats_for_test().full_syncs == 0,
+           "mixed-layer split stays 100% incremental");
+
+    // 6. Runtime go->layer change while a dirty transform is deferred immediately publishes on the new layer.
+    enemy_root->transform()->set_position({10.f, 10.f, 0.f});  // enemy_mid world X = 12.0
+    expect(raycast(&scene, &wall_ray, 20.f, &hit, mask_world, 1), "defer enemy move while querying layer 8");
+    enemy_mid->layer = layer_world;
+    bump_layer_generation();
+    expect(raycast(&scene, &enemy_ray, 25.f, &hit, mask_world, 1) && hit.collider == enemy_box->instance_id &&
+               std::abs(hit.distance - 16.5f) < 0.001f,
+           "runtime layer change publishes previously deferred transform onto new layer");
+    expect(!raytest(&scene, &enemy_ray, 25.f, mask_enemy, 1),
+           "enemy no longer matches old layer after layer change");
+
+    // 7. Pruner layer-mask skip: querying an empty layer returns false cleanly, and toggling detect_collisions updates masks.
+    expect(!raytest(&scene, &wall_ray, 20.f, 1 << 25, 1), "empty layer mask skips PhysX and returns false");
+    comp_rb->set_detect_collisions(false);
+    expect(!raytest(&scene, &comp_ray, 20.f, mask_child, 1), "detectCollisions=false removes dynamic layer from query mask");
+    comp_go->transform()->set_position({7.f, 20.f, 0.f});  // child world X = 10.0
+    comp_rb->set_detect_collisions(true);
+    expect(raycast(&scene, &comp_ray, 25.f, &hit, mask_child, 1) && hit.collider == comp_child_box->instance_id &&
+               std::abs(hit.distance - 14.5f) < 0.001f,
+           "re-enabling detectCollisions restores dynamic layer mask and flushes deferred pose");
+
+    set_auto(false);
+    retire_object(ctrl);
+    retire_object(mixed_enemy_box);
+    retire_object(mixed_enemy_rb);
+    retire_object(mixed_world);
+    retire_object(comp_child_box);
+    retire_object(comp_root_box);
+    retire_object(comp_rb);
+    retire_object(enemy_box);
+    retire_object(enemy_rb);
+    retire_object(wall);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -788,6 +959,7 @@ int main() {
     exercise();
     dirty_transform_sync();
     pruner_rebuild_and_shear_fast_path();
+    layer_filtered_dirty_sync();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }
