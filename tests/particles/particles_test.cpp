@@ -4350,6 +4350,68 @@ int main() {
             }
             expect(max_err < 1e-5f, "billboard corners match std::sin/std::cos within 1e-5");
         }
+
+        // 5. kTwoConstants zero-span Y/Z force (e.g. Snow ForceModule x=[-1,1], y=[0,0], z=[0,0]) hits the
+        // specialized single-axis ballistic loop and matches the generic path identically.
+        {
+            GameObject* go_fast = make_go("snow_fast");
+            auto* ps_fast = new ParticleSystem();
+            go_fast->add_component(ps_fast);
+            auto& fc = ps_fast->edit().force.ensure();
+            fc.enabled = true;
+            fc.x.mode = kTwoConstants;
+            fc.x.min_scalar = -1.0f;
+            fc.x.scalar = 1.0f;
+            fc.y.mode = kTwoConstants;
+            fc.y.min_scalar = 0.0f;
+            fc.y.scalar = 0.0f;
+            fc.z.mode = kTwoConstants;
+            fc.z.min_scalar = 0.0f;
+            fc.z.scalar = 0.0f;
+            auto& rc = ps_fast->edit().rotation.ensure();
+            rc.enabled = true;
+            rc.separate_axes = false;
+            rc.z.mode = kTwoConstants;
+            rc.z.min_scalar = -1.5f;
+            rc.z.scalar = 1.5f;
+
+            // Reference system: identical config + a no-op velocity curve forcing the generic loop.
+            GameObject* go_ref = make_go("snow_ref");
+            auto* ps_ref = new ParticleSystem();
+            go_ref->add_component(ps_ref);
+            ps_ref->edit().force.ensure() = fc;
+            ps_ref->edit().rotation.ensure() = rc;
+            auto& vel_ref = ps_ref->edit().velocity.ensure();
+            vel_ref.enabled = true;
+            vel_ref.x.mode = kCurve;
+            vel_ref.x.scalar = 1.0f;
+            vel_ref.x.edit_max_curve().set_keys({{0.0f, 0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f, 0.0f}});
+
+            for (int i = 0; i < 8; ++i) {
+                Particle p{};
+                p.position = {float(i), float(i) * 0.5f, 0.0f};
+                p.velocity = {0.1f * float(i), -1.2f, 0.0f};
+                p.start_size = {0.1f, 0.1f, 0.1f};
+                p.lifetime = p.start_lifetime = 5.0f;
+                p.seed = uint32_t(1000 + i * 37);
+                ps_fast->particles.push_back(p);
+                ps_ref->particles.push_back(p);
+            }
+            for (int s = 0; s < 5; ++s) {
+                step(ps_fast, 0.02f);
+                step(ps_ref, 0.02f);
+            }
+            bool match = (ps_fast->particles.size() == ps_ref->particles.size());
+            for (size_t i = 0; match && i < ps_fast->particles.size(); ++i) {
+                const Particle& a = ps_fast->particles[i];
+                const Particle& b = ps_ref->particles[i];
+                if (!near(a.position.x, b.position.x, 1e-5f) || !near(a.position.y, b.position.y, 1e-5f) ||
+                    !near(a.position.z, b.position.z, 1e-5f) || !near(a.velocity.x, b.velocity.x, 1e-5f) ||
+                    !near(a.rotation.z, b.rotation.z, 1e-5f))
+                    match = false;
+            }
+            expect(match, "kTwoConstants zero-span Y/Z force fast path matches generic loop");
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

@@ -667,9 +667,18 @@ Affine world_affine(const Transform* t) {
 }
 
 Pose transform_pose(const Transform* t) {
+    if (!t->parent && t->class_id == ClassID::Transform) {
+        const Quaternion& r = t->local_rotation;
+        if (r.x == 0.0f && r.y == 0.0f && r.z == 0.0f && !std::isnan(r.w) && r.w != 0.0f) {
+            return {t->local_position.x, t->local_position.y, 0.0f};
+        }
+        const Vector3 x = rotate(r, {1, 0, 0});
+        const float ang = (x.y == 0.0f && x.x >= 0.0f) ? 0.0f : detmath::atan2(x.y, x.x);
+        return {t->local_position.x, t->local_position.y, ang};
+    }
     const Vector3 p = t->position();
     const Vector3 x = rotate(t->rotation(), {1, 0, 0});
-    return {p.x, p.y, (x.x == 0 && x.y == 0) ? 0.0f : detmath::atan2(x.y, x.x)};
+    return {p.x, p.y, (x.y == 0.0f && x.x >= 0.0f) ? 0.0f : detmath::atan2(x.y, x.x)};
 }
 
 namespace {
@@ -1115,6 +1124,7 @@ void create_body(Rigidbody2D* rb) {
     rb->synced_pose_seq++;
     rb->written_version = 0;
     rb->accounted_version = 0;
+    rb->has_synced_body_basis = false;
     rb->collider_pose_seq++;
     g_pose_full_dirty = true;
     rb->interp_valid = false;
@@ -1140,6 +1150,7 @@ void destroy_body(Rigidbody2D* rb) {
     rb->body = nullptr;
     rb->has_live_joint = false;
     rb->has_synced_joint_basis = false;
+    rb->has_synced_body_basis = false;
     rb->synced_go_id = 0;
     g_live_dirty = true;
     g_joints_dirty = true;
@@ -1666,9 +1677,26 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         rb->synced_transform_version = wv;
         return;
     }
-    const Pose p = transform_pose(t);
+    Pose p;
+    Affine w;
+    bool have_w = false;
+    if (!t->parent && t->class_id == ClassID::Transform) {
+        const Quaternion& r = t->local_rotation;
+        if (r.x == 0.0f && r.y == 0.0f && r.z == 0.0f && !std::isnan(r.w) && r.w != 0.0f) {
+            p = {t->local_position.x, t->local_position.y, 0.0f};
+            w = {t->local_scale.x, 0.0f, 0.0f, t->local_scale.y, t->local_position.x, t->local_position.y};
+            have_w = true;
+        } else {
+            p = transform_pose(t);
+        }
+    } else {
+        p = transform_pose(t);
+    }
+    if (cache_on && !have_w) {
+        w = world_affine(t);
+        have_w = true;
+    }
     if (cache_on && rb->has_live_joint) {
-        const Affine w = world_affine(t);
         if (!rb->has_synced_joint_basis || w.a != rb->synced_joint_basis[0] ||
             w.b != rb->synced_joint_basis[1] || w.c != rb->synced_joint_basis[2] ||
             w.d != rb->synced_joint_basis[3] || p.angle != rb->synced_joint_basis[4]) {
@@ -1681,18 +1709,54 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
             rb->has_synced_joint_basis = true;
         }
     }
-    if (!rb->has_synced || pose_differs(p, rb->synced)) {
+    const bool was_synced = rb->has_synced;
+    const bool moved_body = !was_synced || pose_differs(p, rb->synced);
+    if (moved_body) {
         rb->body->SetTransform({p.x, p.y}, p.angle);
         if (rb->body->GetType() != b2_staticBody) rb->body->SetAwake(true);
         rb->synced = p;
         rb->has_synced = true;
         rb->synced_pose_seq++;
     }
-    rb->collider_pose_seq++;
     if (cache_on) {
+        // Only skip collider pose rechecks when the body pose exactly matches Transform's world pose
+        // (either SetTransform just updated rb->synced to p, or p was already identical to rb->synced).
+        // A sub-tolerance move that leaves rb->synced behind p can shift relative_to(rb->synced, w)
+        // past affine_differs's 1e-5 threshold when |p| is large; clear has_synced_body_basis so both
+        // this sync and the next SetTransform recheck colliders identically to the uncached path.
+        const bool pose_exact =
+            moved_body || (p.x == rb->synced.x && p.y == rb->synced.y && p.angle == rb->synced.angle);
+        if (!pose_exact) {
+            rb->has_synced_body_basis = false;
+            rb->collider_pose_seq++;
+            rb->collider_version = wv;
+        } else {
+            float ba = w.a, bb = w.b, bc = w.c, bd = w.d;
+            if (p.angle != 0.0f) {
+                const float ca = detmath::cos(-p.angle);
+                const float sa = detmath::sin(-p.angle);
+                ba = ca * w.a - sa * w.b;
+                bb = sa * w.a + ca * w.b;
+                bc = ca * w.c - sa * w.d;
+                bd = sa * w.c + ca * w.d;
+            }
+            const bool basis_changed = !was_synced || !rb->has_synced_body_basis ||
+                                       ba != rb->synced_body_basis[0] || bb != rb->synced_body_basis[1] ||
+                                       bc != rb->synced_body_basis[2] || bd != rb->synced_body_basis[3];
+            if (basis_changed) {
+                rb->synced_body_basis[0] = ba;
+                rb->synced_body_basis[1] = bb;
+                rb->synced_body_basis[2] = bc;
+                rb->synced_body_basis[3] = bd;
+                rb->has_synced_body_basis = true;
+                rb->collider_pose_seq++;
+                rb->collider_version = wv;
+            }
+        }
         rb->synced_transform_version = wv;
         rb->accounted_version = wv;
-        rb->collider_version = wv;
+    } else {
+        rb->collider_pose_seq++;
     }
     rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
 }
@@ -1882,6 +1946,7 @@ void sync(bool poses, bool for_step) {
                 rb->written_version = 0;
                 rb->has_synced = false;
                 rb->has_synced_joint_basis = false;
+                rb->has_synced_body_basis = false;
                 g_dirty_all = true;  // colliders on old/new GameObject may change host
                 g_pose_full_dirty = true;
             }
@@ -4303,7 +4368,8 @@ void reset_for_test() {
     for (Rigidbody2D* rb : g_bodies) {
         rb->body = nullptr;
         rb->has_live_joint = false;
-    rb->has_synced_joint_basis = false;
+        rb->has_synced_joint_basis = false;
+        rb->has_synced_body_basis = false;
         rb->synced_go_id = 0;
         rb->has_synced = false;
         rb->synced_transform_version = 0;

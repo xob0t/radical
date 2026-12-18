@@ -1066,7 +1066,11 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
     bool any = false;
     if (uniform_size && !size_mod.enabled && !size_speed.enabled) {
         if (f.space_is_identity) {
-            for (const Particle& p : ps->particles) {
+            const Particle* const data = ps->particles.data();
+            const size_t n = ps->particles.size();
+            for (size_t i = 0; i < n; ++i) {
+                if (i + 4 < n) __builtin_prefetch(&data[i + 4], 0, 0);
+                const Particle& p = data[i];
                 const float rad = std::fabs(p.start_size.x) * diag_factor;
                 const Vector3& wp = p.position;
                 if (wp.x - rad < lo.x) lo.x = wp.x - rad;
@@ -1081,7 +1085,11 @@ bool renderer_world_bounds(const ParticleSystemRenderer* r, Vector3& center, Vec
             return store(true);
         }
         float max_sx = 0.0f;
-        for (const Particle& p : ps->particles) {
+        const Particle* const data = ps->particles.data();
+        const size_t n = ps->particles.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (i + 4 < n) __builtin_prefetch(&data[i + 4], 0, 0);
+            const Particle& p = data[i];
             const Vector3& pos = p.position;
             if (pos.x < lo.x) lo.x = pos.x;
             if (pos.y < lo.y) lo.y = pos.y;
@@ -1690,28 +1698,33 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
 
     const bool cull_in_loop = cull && !sorted;
     if constexpr (kPackedColor) {
+        const bool fast_space = f.space_is_identity || (f.space_rot_is_identity && f.space_scale_is_one);
         if (cull_in_loop && !mt && xy_billboard && !c.main.size3d && !size_mod.enabled && !size_speed.enabled &&
             !col_mod.enabled && !col_speed.enabled && !sheet && !any_flip &&
             r->pivot.x == 0.0f && r->pivot.y == 0.0f &&
-            frustum->ortho_axis_aligned && f.space_is_identity && cam.ortho) {
-            const float f_min_x = frustum->min_x, f_max_x = frustum->max_x;
-            const float f_min_y = frustum->min_y, f_max_y = frustum->max_y;
-            const float f_min_z = frustum->min_z, f_max_z = frustum->max_z;
+            frustum->ortho_axis_aligned && fast_space && cam.ortho) {
+            const float spx = f.space_is_identity ? 0.0f : f.space_pos.x;
+            const float spy = f.space_is_identity ? 0.0f : f.space_pos.y;
+            const float spz = f.space_is_identity ? 0.0f : f.space_pos.z;
+            const float f_min_x = frustum->min_x - spx, f_max_x = frustum->max_x - spx;
+            const float f_min_y = frustum->min_y - spy, f_max_y = frustum->max_y - spy;
+            const float f_min_z = frustum->min_z - spz, f_max_z = frustum->max_z - spz;
             const float rad_scale = (abs_scx + abs_scy) * 0.5005f;
             const float max_sc = std::max(abs_scx, abs_scy);
             const bool same_sc = (abs_scx == abs_scy);
             const bool early_cull = !ortho_has_lo;
             for (size_t k = 0; k < loop_count; ++k) {
+                if (k + 4 < loop_count) __builtin_prefetch(&particles[k + 4], 0, 0);
                 const Particle& p = particles[k];
                 const float raw_s = p.start_size.x;
                 if (!(raw_s > 0.0f)) continue;
-                const Vector3& wp = p.position;
+                const Vector3& lp = p.position;
                 if (early_cull) {
                     const float rad_hi = raw_s * rad_scale;
                     ++cull_tested;
-                    if (wp.x + rad_hi < f_min_x || wp.x - rad_hi > f_max_x ||
-                        wp.y + rad_hi < f_min_y || wp.y - rad_hi > f_max_y ||
-                        wp.z + rad_hi < f_min_z || wp.z - rad_hi > f_max_z) {
+                    if (lp.x + rad_hi < f_min_x || lp.x - rad_hi > f_max_x ||
+                        lp.y + rad_hi < f_min_y || lp.y - rad_hi > f_max_y ||
+                        lp.z + rad_hi < f_min_z || lp.z - rad_hi > f_max_z) {
                         ++cull_culled;
                         culled_any = true;
                         continue;
@@ -1738,14 +1751,15 @@ const render::Sprite* append_quads_impl(const ParticleSystemRenderer* r, const P
                 if (!early_cull) {
                     const float rad = (sx + sy) * 0.5005f;
                     ++cull_tested;
-                    if (wp.x + rad < f_min_x || wp.x - rad > f_max_x ||
-                        wp.y + rad < f_min_y || wp.y - rad > f_max_y ||
-                        wp.z + rad < f_min_z || wp.z - rad > f_max_z) {
+                    if (lp.x + rad < f_min_x || lp.x - rad > f_max_x ||
+                        lp.y + rad < f_min_y || lp.y - rad > f_max_y ||
+                        lp.z + rad < f_min_z || lp.z - rad > f_max_z) {
                         ++cull_culled;
                         culled_any = true;
                         continue;
                     }
                 }
+                const Vector3 wp = f.space_is_identity ? lp : Vector3{lp.x + spx, lp.y + spy, lp.z + spz};
                 const uint32_t out_col = p.start_color;
                 const float hx = sx * 0.5f, hy = sy * 0.5f;
                 const float z = wp.z;

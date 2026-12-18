@@ -3086,6 +3086,85 @@ int main() {
                "fresh world after reset/unload syncs and queries cleanly");
         destroy(fresh);
         flush_graveyard();
+
+        // 9. Rigid-body linear basis cache: translating/rotating a Rigidbody2D without scale/shear changes
+        // preserves collider_pose_seq so rigidly-attached colliders skip world_affine/relative_to, while
+        // scale flips, parent scale changes, and child local edits still invalidate and rebuild fixtures.
+        {
+            begin();
+            settings().auto_sync_transforms = true;
+            GameObject* parent = make_go("basis_parent", {0, 0, 0});
+            GameObject* body = make_go("basis_body", {1, 2, 0});
+            body->transform()->set_parent(parent->transform(), false);
+            auto* rb = new Rigidbody2D();
+            rb->body_type = 1;  // Kinematic
+            body->add_component(rb);
+            Collider2D* body_col = add_box(body, {2, 2});
+            GameObject* child = make_go("basis_child", {3, 0, 0});
+            child->transform()->set_parent(body->transform(), false);
+            Collider2D* child_col = add_box(child, {1, 1});
+            sync_transforms();
+            expect(rb->has_synced_body_basis, "initial pose_sync records synced_body_basis");
+            const uint32_t seq0 = rb->collider_pose_seq;
+            const uint32_t build0_body = body_col->build_seq;
+            const uint32_t build0_child = child_col->build_seq;
+
+            // Pure translation of body: collider_pose_seq stays unchanged, fixtures are not rebuilt, query tracks new pos.
+            body->transform()->set_position({10, 5, 0});
+            sync_transforms();
+            expect(rb->collider_pose_seq == seq0 && body_col->build_seq == build0_body &&
+                       child_col->build_seq == build0_child,
+                   "pure translation preserves collider_pose_seq and avoids fixture rebuilds");
+            auto ov_tr = overlap_point({13, 5}, all_filter);
+            expect(ov_tr.size() == 1 && ov_tr[0] == child_col,
+                   "child collider tracks rigidly translated body");
+
+            // Scale flip on body (-1 on X): basis changes -> collider_pose_seq bumps and child collider moves to x=7.
+            set_scale(body, {-1, 1, 1});
+            sync_transforms();
+            expect(rb->collider_pose_seq == seq0 + 1 && child_col->build_seq > build0_child,
+                   "body scale flip bumps collider_pose_seq and rebuilds child fixtures");
+            auto ov_flip = overlap_point({7, 5}, all_filter);
+            expect(ov_flip.size() == 1 && ov_flip[0] == child_col,
+                   "child collider reflects body X scale flip");
+
+            // Child local offset edit: rebuilds child collider even when body basis did not change.
+            const uint32_t seq1 = rb->collider_pose_seq;
+            const uint32_t build1_child = child_col->build_seq;
+            child->transform()->set_local_position({5, 0, 0});
+            sync_transforms();
+            expect(rb->collider_pose_seq == seq1 && child_col->build_seq > build1_child,
+                   "child local offset edit rebuilds child collider without bumping body basis");
+            auto ov_child = overlap_point({5, 5}, all_filter);
+            expect(ov_child.size() == 1 && ov_child[0] == child_col,
+                   "child collider reflects local offset edit");
+
+            // Parent non-uniform scale change: bumps collider_pose_seq and rebuilds fixtures.
+            set_scale(parent, {2, 1, 1});
+            sync_transforms();
+            expect(rb->collider_pose_seq == seq1 + 1, "parent scale change invalidates synced_body_basis");
+
+            // Sub-tolerance move at large world coordinates: pose_differs is false so SetTransform is skipped,
+            // leaving rb->synced behind Transform. has_synced_body_basis must clear so colliders still recheck
+            // relative_to(rb->synced, w) identically to the uncached path.
+            set_scale(parent, {1, 1, 1});
+            set_scale(body, {1, 1, 1});
+            body->transform()->set_position({-50.0f, 0.0f, 0.0f});
+            sync_transforms();
+            expect(rb->has_synced_body_basis, "large-coord move records synced_body_basis");
+            const uint32_t seq2 = rb->collider_pose_seq;
+            const uint32_t build2_body = body_col->build_seq;
+            body->transform()->set_position({-50.0002f, 0.0f, 0.0f});  // 2e-4 < 1e-5 * 51, > 1e-5 relative
+            sync_transforms();
+            expect(!rb->has_synced_body_basis && rb->collider_pose_seq == seq2 + 1 &&
+                       body_col->build_seq > build2_body,
+                   "sub-tolerance large-coord move clears basis cache and rechecks fixtures");
+
+            destroy(child);
+            destroy(body);
+            destroy(parent);
+            flush_graveyard();
+        }
     }
 
     if (g_failures) {
