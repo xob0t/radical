@@ -2454,9 +2454,6 @@ bool layer_shared_grid_lights(const ObjectLights& ol, ObjectLights& out) {
     const int32_t layer = (r && !r->is_destroyed()) ? (r->game_object ? r->game_object->layer : 0) : (t ? t->layer : 0);
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     FrameLights& f = frame_lights();
-    if (f.spot_cookie_custom) {
-        // Check if any spot light is present; keep cookie-less point lights eligible, exclude spot lights with custom cookie.
-    }
     static std::vector<const LightBlock*> blocks;
     static std::vector<AddKind> kinds;
     static std::vector<uint32_t> indices;
@@ -2493,6 +2490,160 @@ bool layer_shared_grid_lights(const ObjectLights& ol, ObjectLights& out) {
     out.add = blocks.data();
     out.add_kind = kinds.data();
     out.add_light_index = indices.data();
+    return true;
+}
+
+bool layer_shared_grid_lights(const ObjectLights& ol, const Matrix4& cam_vp, const gfx::Viewport& vp,
+                              float plane_z, int step, ObjectLights& out, uint64_t* out_sig_hash) {
+    if (out_sig_hash) *out_sig_hash = 0;
+    if (ol.vertex_lights || ol.has_demoted_local || ol.add_count < 2 || ol.add_count > 32) return false;
+    if ((step != 16 && step != 24) || vp.width <= 0 || vp.height <= 0 || !cam_vp.m[0] || !cam_vp.m[5] ||
+        !std::isfinite(plane_z))
+        return false;
+    const LightTarget* t = g_target;
+    const Renderer* r = t ? t->renderer : nullptr;
+    const int32_t layer = (r && !r->is_destroyed()) ? (r->game_object ? r->game_object->layer : 0) : (t ? t->layer : 0);
+    const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
+    FrameLights& f = frame_lights();
+
+    struct SharedGridCacheEntry {
+        uint64_t epoch = 0;
+        uint64_t stamp = 0;
+        uint32_t layer_bit = 0;
+        int step = 0;
+        float plane_z = 0.0f;
+        Matrix4 cam_vp{};
+        gfx::Viewport vp{};
+        bool overflow = false;
+        uint32_t count = 0;
+        uint64_t index_mask = 0;
+        uint64_t sig_hash = 0;
+        const LightBlock* blocks[32]{};
+        AddKind kinds[32]{};
+        uint32_t indices[32]{};
+    };
+    constexpr size_t kSharedCache = 8;
+    static SharedGridCacheEntry cache[kSharedCache];
+    static uint64_t cache_clock = 0;
+
+    SharedGridCacheEntry* hit = nullptr;
+    size_t victim = 0;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < kSharedCache; ++i) {
+        auto& e = cache[i];
+        if (e.epoch == f.epoch && e.layer_bit == layer_bit && e.step == step &&
+            std::memcmp(&e.plane_z, &plane_z, sizeof(float)) == 0 && e.vp.x == vp.x && e.vp.y == vp.y &&
+            e.vp.width == vp.width && e.vp.height == vp.height &&
+            std::memcmp(e.cam_vp.m, cam_vp.m, sizeof(cam_vp.m)) == 0) {
+            e.stamp = ++cache_clock;
+            hit = &e;
+            break;
+        }
+        if (e.epoch != f.epoch) {
+            victim = i;
+            oldest = 0;
+        } else if (e.stamp < oldest) {
+            oldest = e.stamp;
+            victim = i;
+        }
+    }
+
+    if (!hit) {
+        // Compute world-space XY bounds of the full lattice-aligned viewport grid (matching SpriteLightGrid::compute).
+        const int gx0 = vp.x / step * step;
+        const int gy0 = vp.y / step * step;
+        const int gw = (vp.width + vp.x - gx0 + step - 1) / step + 1;
+        const int gh = (vp.height + vp.y - gy0 + step - 1) / step + 1;
+        const int gx1 = gx0 + (gw - 1) * step;
+        const int gy1 = gy0 + (gh - 1) * step;
+        const float wx_a = ((gx0 - vp.x) * 2.0f / vp.width - 1.0f - cam_vp.m[12]) / cam_vp.m[0];
+        const float wx_b = ((gx1 - vp.x) * 2.0f / vp.width - 1.0f - cam_vp.m[12]) / cam_vp.m[0];
+        const float wy_a = (1.0f - (gy0 - vp.y) * 2.0f / vp.height - cam_vp.m[13]) / cam_vp.m[5];
+        const float wy_b = (1.0f - (gy1 - vp.y) * 2.0f / vp.height - cam_vp.m[13]) / cam_vp.m[5];
+        if (!std::isfinite(wx_a) || !std::isfinite(wx_b) || !std::isfinite(wy_a) || !std::isfinite(wy_b)) return false;
+        const float x_lo = std::min(wx_a, wx_b);
+        const float x_hi = std::max(wx_a, wx_b);
+        const float y_lo = std::min(wy_a, wy_b);
+        const float y_hi = std::max(wy_a, wy_b);
+        const float pad_x = (x_hi - x_lo) * 1e-3f + 1e-3f;
+        const float pad_y = (y_hi - y_lo) * 1e-3f + 1e-3f;
+        const float vx0 = x_lo - pad_x, vx1 = x_hi + pad_x;
+        const float vy0 = y_lo - pad_y, vy1 = y_hi + pad_y;
+
+        auto& e = cache[victim];
+        e.epoch = f.epoch;
+        e.stamp = ++cache_clock;
+        e.layer_bit = layer_bit;
+        e.step = step;
+        e.plane_z = plane_z;
+        e.cam_vp = cam_vp;
+        e.vp = vp;
+        e.overflow = false;
+        e.count = 0;
+        e.index_mask = 0;
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (uint32_t i = 0; i < f.lights.size(); ++i) {
+            FrameLight& fl = f.lights[i];
+            if (!(fl.mask & layer_bit)) continue;
+            if (fl.type != Light::Point && fl.type != Light::Spot) continue;
+            if (fl.render_mode == Light::ForceVertex) continue;
+            if (fl.cookie || (fl.type == Light::Spot && f.spot_cookie_custom)) continue;
+            // SpriteLightGrid::compute skips lights with !(z - light_pos.z > 0), and any light whose
+            // world AABB misses [vx0, vx1] x [vy0, vy1] at plane_z contributes identically zero.
+            if (!(plane_z > fl.pos.z)) continue;
+            if (plane_z < fl.aabb_min.z || plane_z > fl.aabb_max.z) continue;
+            if (fl.aabb_max.x < vx0 || fl.aabb_min.x > vx1 || fl.aabb_max.y < vy0 || fl.aabb_min.y > vy1) continue;
+            if (e.count >= 32) {
+                e.overflow = true;
+                break;
+            }
+            const LightBlock& lb = add_block(f, fl);
+            const AddKind kind = fl.type == Light::Spot ? AddKind::Spot : AddKind::Point;
+            e.blocks[e.count] = &lb;
+            e.kinds[e.count] = kind;
+            e.indices[e.count] = i;
+            if (i < 64) e.index_mask |= (1ull << i);
+            const uint8_t kbyte = uint8_t(kind);
+            h = hash_bytes64(h, &kbyte, sizeof(kbyte));
+            h = hash_bytes64(h, lb.light_pos, sizeof(lb.light_pos));
+            h = hash_bytes64(h, lb.light_color, sizeof(lb.light_color));
+            h = hash_bytes64(h, lb.world_to_light, sizeof(lb.world_to_light));
+            ++e.count;
+        }
+        e.sig_hash = h ? h : 1ull;
+        hit = &e;
+    }
+
+    if (hit->overflow || hit->count < 2) return false;
+    // Verify every light in ol.add that can contribute on plane_z is present in the viewport-culled shared set.
+    for (uint32_t k = 0; k < ol.add_count; ++k) {
+        if (ol.add_kind[k] != AddKind::Point && ol.add_kind[k] != AddKind::Spot) return false;
+        const LightBlock* want = ol.add[k];
+        if (!want) return false;
+        if (!(plane_z > want->light_pos[2])) continue;
+        bool found = false;
+        if (ol.add_light_index) {
+            const uint32_t li = ol.add_light_index[k];
+            if (li < 64 && (hit->index_mask & (1ull << li)) && li < f.lights.size() && &f.lights[li].add == want) {
+                found = true;
+            }
+        }
+        if (!found) {
+            for (uint32_t j = 0; j < hit->count; ++j) {
+                if (hit->blocks[j] == want) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) return false;
+    }
+    if (out_sig_hash) *out_sig_hash = hit->sig_hash;
+    out = ol;
+    out.add_count = hit->count;
+    out.add = hit->blocks;
+    out.add_kind = hit->kinds;
+    out.add_light_index = hit->indices;
     return true;
 }
 
