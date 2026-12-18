@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-activation",
+  "case": "pulse-50fps",
+  "fps": 50
+}

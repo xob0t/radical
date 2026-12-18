@@ -1,0 +1,16 @@
+BEGIN timeline-activation manual-eval
+frame i=0 t=d:0000000000000000 p=0 on=1
+frame i=1 t=d:0000000000000000 p=0 on=1
+cb f=2 who=EyeOn what=Awake
+cb f=2 who=EyeOn what=OnEnable
+cb f=2 who=EyeOn what=OnDisable
+cb f=2 who=EyeOff what=Awake
+cb f=2 who=EyeOff what=OnEnable
+frame i=2 t=d:3FD0000000000000 p=1 on=0
+frame i=3 t=d:3FD0000000000000 p=1 on=0
+cb f=4 who=EyeOn what=OnEnable
+cb f=4 who=EyeOff what=OnDisable
+frame i=4 t=d:3FE199999999999A p=1 on=1
+frame i=5 t=d:3FE199999999999A p=1 on=1
+frame i=6 t=d:3FE199999999999A p=1 on=1
+END

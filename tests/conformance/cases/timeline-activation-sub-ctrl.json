@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-activation",
+  "case": "sub-ctrl",
+  "fps": 50
+}

@@ -187,6 +187,9 @@ public:
     int32_t active_slot = -1;
     // Whether this Animator is currently counted toward the active-animator index's AnimatePhysics count.
     bool active_is_fixed = false;
+    // Animation pass counter stamped if Timeline's apply_timelines() activates this Animator mid-pass, so
+    // controller evaluation defers to the next frame (matching Unity's PreLateUpdate animation pass).
+    uint64_t deferred_controller_pass = 0;
 };
 
 RADICAL_OBJECT_CAST_CLASS_ID(AnimationClip, ClassID::AnimationClip);

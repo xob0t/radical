@@ -1828,20 +1828,27 @@ struct ActiveAnimatorTable {
 };
 
 ActiveAnimatorTable g_active_animators;
+uint64_t g_anim_update_pass = 0;
+bool g_in_apply_timelines = false;
 
 void on_animator_game_object_activity_changed(GameObject* go) {
     if (!go) return;
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     for (Component* c : go->components) {
-        if (c && c->class_id == ClassID::Animator)
-            g_active_animators.sync_locked(static_cast<Animator*>(c));
+        if (c && c->class_id == ClassID::Animator) {
+            auto* a = static_cast<Animator*>(c);
+            if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+            g_active_animators.sync_locked(a);
+        }
     }
 }
 
 void on_animator_component_changed(Component* c) {
     if (!c || c->class_id != ClassID::Animator) return;
+    auto* a = static_cast<Animator*>(c);
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
-    g_active_animators.sync_locked(static_cast<Animator*>(c));
+    if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+    g_active_animators.sync_locked(a);
 }
 
 void ensure_animator_hooks() {
@@ -1889,6 +1896,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         if (a->destroyed || a->destroying) continue;
         const bool fixed = a->update_mode == 1;
         if ((which == 1) != fixed) continue;
+        if (which == 0 && a->deferred_controller_pass == g_anim_update_pass) continue;
         if (!animator_runs(a)) {
             note_inactive(a);
             s_culling.valid = false;
@@ -1956,7 +1964,9 @@ void Animator_ensure_initialized(Animator* a) { runtime(a); }
 void behaviour_enabled_changed(Behaviour* b) {
     if (!b || b->class_id != ClassID::Animator) return;
     ensure_animator_hooks();
-    g_active_animators.sync(static_cast<Animator*>(b));
+    auto* a = static_cast<Animator*>(b);
+    if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+    g_active_animators.sync(a);
 }
 
 void update_mode_changed(Animator* a) {
@@ -1976,8 +1986,17 @@ size_t active_fixed_animator_count() {
 }
 
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
+    ensure_animator_hooks();
+    ++g_anim_update_pass;
+    {
+        struct TimelinePassGuard {
+            bool prev;
+            TimelinePassGuard() : prev(g_in_apply_timelines) { g_in_apply_timelines = true; }
+            ~TimelinePassGuard() { g_in_apply_timelines = prev; }
+        } guard;
+        apply_timelines();
+    }
     update_mode(0, delta_time, unscaled_delta_time, time_scale);
-    apply_timelines();
 }
 
 void update_fixed(float fixed_delta_time, float time_scale) { update_mode(1, fixed_delta_time, fixed_delta_time, time_scale); }

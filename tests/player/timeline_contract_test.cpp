@@ -27,6 +27,7 @@
 #include "animation/objects.h"
 #include "animation/timeline.h"
 #include "core/object.h"
+#include "player/active.h"
 #include "player/player.h"
 
 namespace {
@@ -495,6 +496,117 @@ int main() {
         player::director_stop(pd);
         animate();
         expect(initial && posed && near(x_of(a), 0.0), "controller: a bound curve takes back the track target");
+    }
+
+    // 7. Timeline AnimationTracks apply before AnimatorControllers in anim::update(), and controllers
+    //    newly activated during apply_timelines() defer evaluation until the next frame (matching Unity).
+    {
+        auto step_active_clip = [](const char* name, const char* path,
+                                   const std::vector<std::pair<float, float>>& keys, float len) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = anim::crc32(std::string(path));
+            b.attribute = anim::crc32(std::string("m_IsActive"));
+            b.type_id = 1;  // GameObject
+            b.curves = 1;
+            b.first_curve = 0;
+            d->bindings.push_back(b);
+            d->seg_begin.push_back(0);
+            d->segs.push_back({-FLT_MAX, 0, 0, 0, keys.front().second});
+            for (const auto& kv : keys) d->segs.push_back({kv.first, 0, 0, 0, kv.second});
+            d->seg_begin.push_back(uint32_t(d->segs.size()));
+            d->streamed_count = 1;
+            d->start = 0.0f;
+            d->stop = len;
+            auto* c = new AnimationClip();
+            c->name = name;
+            c->length = len;
+            c->data = std::move(d);
+            return c;
+        };
+        auto ctrl_with_clip = [](AnimationClip* clip) {
+            RuntimeAnimatorController* c = idle_controller();
+            c->clips[0] = clip;
+            return c;
+        };
+
+        AnimationClip* emitter_on = step_active_clip("EmitterOn", "Emitter", {{0.0f, 1.0f}}, 1.0f);
+        RuntimeAnimatorController* sub_ctrl = ctrl_with_clip(emitter_on);
+        AnimationClip* hide_then_show =
+            step_active_clip("HideThenShow", "Child", {{0.0f, 0.0f}, {0.5f, 1.0f}}, 1.0f);
+
+        // 7a. Early-created and late-created child controllers under a Timeline-hidden child.
+        GameObject* owner = make_go("cutscene-sub-ctrl");
+        GameObject* early_sub = make_go("SubEarly", true);
+        auto* early_anim = new Animator();
+        early_anim->controller = sub_ctrl;
+        early_sub->add_component(early_anim);
+        early_anim->ensure_initialized();
+        GameObject* early_emitter = make_go("Emitter", false);
+        early_emitter->transform()->set_parent(early_sub->transform(), false);
+
+        GameObject* parent = make_go("Parent", true);
+        auto* parent_anim = new Animator();
+        parent->add_component(parent_anim);
+        parent_anim->ensure_initialized();
+        GameObject* child = make_go("Child", true);
+        child->transform()->set_parent(parent->transform(), false);
+        early_sub->transform()->set_parent(child->transform(), false);
+
+        GameObject* late_sub = make_go("SubLate", true);
+        late_sub->transform()->set_parent(child->transform(), false);
+        auto* late_anim = new Animator();
+        late_anim->controller = sub_ctrl;
+        late_sub->add_component(late_anim);
+        late_anim->ensure_initialized();
+        GameObject* late_emitter = make_go("Emitter", false);
+        late_emitter->transform()->set_parent(late_sub->transform(), false);
+
+        player::set_active(parent, false);
+
+        PlayableDirector* pd = director(1.0, owner, parent, 2 /* Revert */, 0.25, 1.0, parent_anim, hide_then_show);
+        player::director_play(pd);
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(!parent->active_self() && child->active_self() && !early_emitter->active_self() &&
+                   !late_emitter->active_self(),
+               "sub-ctrl: before activation clip, parent stays inactive and AnimationTrack leaves child untouched");
+
+        player::director_advance(pd, 0.30);
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(parent->active_self() && !child->active_self() && !early_emitter->active_self() &&
+                   !late_emitter->active_self(),
+               "sub-ctrl: on activation frame, Timeline hides Child before early/late child controllers run");
+
+        player::director_advance(pd, 0.30);  // t = 0.60: AnimationTrack turns Child ON
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(child->active_self() && !early_emitter->active_self() && !late_emitter->active_self(),
+               "sub-ctrl: controllers activated during apply_timelines() defer evaluation to the next frame");
+
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(early_emitter->active_self() && late_emitter->active_self(),
+               "sub-ctrl: deferred child controllers evaluate on the next anim::update()");
+        player::director_stop(pd);
+
+        // 7b. Control: ActivationTrack alone (no AnimationTrack hiding the child) runs the controller same frame.
+        GameObject* ctrl_owner = make_go("cutscene-act-only");
+        GameObject* ctrl_parent = make_go("ActOnlyParent", true);
+        GameObject* ctrl_sub = make_go("Sub", true);
+        ctrl_sub->transform()->set_parent(ctrl_parent->transform(), false);
+        auto* ctrl_sub_anim = new Animator();
+        ctrl_sub_anim->controller = sub_ctrl;
+        ctrl_sub->add_component(ctrl_sub_anim);
+        ctrl_sub_anim->ensure_initialized();
+        GameObject* ctrl_emitter = make_go("Emitter", false);
+        ctrl_emitter->transform()->set_parent(ctrl_sub->transform(), false);
+        player::set_active(ctrl_parent, false);
+
+        PlayableDirector* pd2 = director(1.0, ctrl_owner, ctrl_parent, 2, 0.25, 1.0, nullptr, nullptr);
+        player::director_play(pd2);
+        player::director_advance(pd2, 0.30);
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(ctrl_parent->active_self() && ctrl_emitter->active_self(),
+               "act-only-ctrl: ActivationTrack without hiding AnimationTrack evaluates child controller same frame");
+        player::director_stop(pd2);
     }
 
     flush_graveyard();

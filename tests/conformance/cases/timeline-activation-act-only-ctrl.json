@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-activation",
+  "case": "act-only-ctrl",
+  "fps": 50
+}
