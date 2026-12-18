@@ -283,6 +283,7 @@ std::atomic<uint64_t> g_sprite_retire_epoch{1};
 std::atomic<uint64_t> g_instance_id_change_epoch{1};
 std::atomic<uint64_t> g_compact_name_rename_epoch{1};
 std::atomic<uint64_t> g_compact_name_any_write_epoch{1};
+std::atomic<uint64_t> g_mesh_cull_epoch{1};
 std::atomic<uint64_t> g_live_classes_generation{1};
 std::atomic<uint64_t> g_managed_class_epoch{1};
 
@@ -1334,6 +1335,8 @@ void Component::unlink_component() {
         auto& comps = old_go->components;
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
+        if (class_id == ClassID::MonoBehaviour) old_go->invalidate_visibility_msg_cache(false);
+        else if (class_id == ClassID::MeshFilter) bump_mesh_cull_epoch();
         if (old_go->has_activity_observer(GameObject::kObserverUi)) {
             if (class_id == ClassID::Canvas) notify_ui_structure_changed();
             else notify_ui_structure_changed_for(old_go);
@@ -1667,6 +1670,12 @@ void GameObject::add_component(Component* c, bool refresh_active) {
     }
     c->game_object = this;
     components.push_back(c);
+    if (c->class_id == ClassID::MonoBehaviour) {
+        invalidate_visibility_msg_cache(true);
+        if (old_go) old_go->invalidate_visibility_msg_cache(false);
+    } else if (c->class_id == ClassID::MeshFilter) {
+        bump_mesh_cull_epoch();
+    }
     if (is_physics2d_component(c->class_id)) {
         if (Transform* tr = transform()) {
             tr->adjust_physics_subtree_count(1);
@@ -2385,6 +2394,8 @@ uint64_t object_retire_epoch() noexcept { return g_object_retire_epoch.load(std:
 uint64_t instance_id_change_epoch() noexcept { return g_instance_id_change_epoch.load(std::memory_order_acquire); }
 uint64_t compact_name_rename_epoch() noexcept { return g_compact_name_rename_epoch.load(std::memory_order_acquire); }
 uint64_t compact_name_any_write_epoch() noexcept { return g_compact_name_any_write_epoch.load(std::memory_order_acquire); }
+uint64_t mesh_cull_epoch() noexcept { return g_mesh_cull_epoch.load(std::memory_order_acquire); }
+void bump_mesh_cull_epoch() noexcept { g_mesh_cull_epoch.fetch_add(1, std::memory_order_release); }
 void note_compact_name_write(bool was_nonempty) noexcept {
     g_compact_name_any_write_epoch.fetch_add(1, std::memory_order_release);
     if (was_nonempty) g_compact_name_rename_epoch.fetch_add(1, std::memory_order_release);

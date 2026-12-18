@@ -27,9 +27,16 @@ BakedLightmap baked_lightmap(const Renderer* renderer);
 struct LightmapData {
     int32_t color_id = 0, direction_id = 0, shadow_mask_id = 0;
     int32_t scene = 0;  // positive scene handle, 0 script-owned, -1 vacant
+    mutable uint64_t cached_tex_gen = ~uint64_t(0);
+    mutable uint64_t cached_gy_epoch = ~uint64_t(0);
+    mutable uint64_t cached_id_epoch = ~uint64_t(0);
+    mutable Texture2D* cached_color = nullptr;
+    mutable Texture2D* cached_direction = nullptr;
+    mutable Texture2D* cached_shadow_mask = nullptr;
     Texture2D* color() const;
     Texture2D* direction() const;
     Texture2D* shadow_mask() const;
+    void resolve_cached() const;
 };
 
 class LightmapSettings final : public Object {

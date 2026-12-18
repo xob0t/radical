@@ -186,6 +186,7 @@ struct Matrix4 {
                 }
             }
         }
+        // General 4x4 cofactor inversion (bit-exact across gameplay physics/transform callers).
         float inv[16];
         inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
         inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
@@ -209,6 +210,47 @@ struct Matrix4 {
         det = 1.0f / det;
         for (int i = 0; i < 16; i++) o.m[i] = inv[i] * det;
         return o;
+    }
+
+    // Fast path for 3D render/draw affine matrices (bottom row [0, 0, 0, 1]): inverts the upper-left 3x3 +
+    // translation in 39 muls + 1 div instead of the general 4x4 cofactor expansion (~112 muls), falling back to
+    // inverse() for projective/degenerate matrices. Kept separate from inverse() so gameplay physics/transform
+    // callers preserve bit-exact 4x4 cofactor rounding.
+    Matrix4 inverse_affine() const {
+        const float* a = m;
+        if (a[3] == 0.0f && a[7] == 0.0f && a[11] == 0.0f && a[15] == 1.0f) {
+            const float c00 = a[5] * a[10] - a[6] * a[9];
+            const float c01 = a[6] * a[8] - a[4] * a[10];
+            const float c02 = a[4] * a[9] - a[5] * a[8];
+            const float det3 = a[0] * c00 + a[1] * c01 + a[2] * c02;
+            if (det3 != 0.0f && std::isfinite(det3)) {
+                const float idet = 1.0f / det3;
+                if (std::isfinite(idet)) {
+                    const float i00 = c00 * idet;
+                    const float i01 = c01 * idet;
+                    const float i02 = c02 * idet;
+                    const float i10 = (a[2] * a[9] - a[1] * a[10]) * idet;
+                    const float i11 = (a[0] * a[10] - a[2] * a[8]) * idet;
+                    const float i12 = (a[1] * a[8] - a[0] * a[9]) * idet;
+                    const float i20 = (a[1] * a[6] - a[2] * a[5]) * idet;
+                    const float i21 = (a[2] * a[4] - a[0] * a[6]) * idet;
+                    const float i22 = (a[0] * a[5] - a[1] * a[4]) * idet;
+                    const float tx = -(i00 * a[12] + i01 * a[13] + i02 * a[14]);
+                    const float ty = -(i10 * a[12] + i11 * a[13] + i12 * a[14]);
+                    const float tz = -(i20 * a[12] + i21 * a[13] + i22 * a[14]);
+                    if (std::isfinite(tx) && std::isfinite(ty) && std::isfinite(tz)) {
+                        Matrix4 o{};
+                        o.m[0] = i00;  o.m[1] = i10;  o.m[2] = i20;
+                        o.m[4] = i01;  o.m[5] = i11;  o.m[6] = i21;
+                        o.m[8] = i02;  o.m[9] = i12;  o.m[10] = i22;
+                        o.m[12] = tx;  o.m[13] = ty;  o.m[14] = tz;
+                        o.m[15] = 1.0f;
+                        return o;
+                    }
+                }
+            }
+        }
+        return inverse();
     }
 };
 static_assert(sizeof(Matrix4) == 64, "UnityEngine.Matrix4x4 is 64 bytes");

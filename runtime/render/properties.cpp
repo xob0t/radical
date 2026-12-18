@@ -331,10 +331,24 @@ void PropertySheet::set_vector(int32_t id, const float f[4]) {
 }
 
 void PropertySheet::set_matrix(int32_t id, const float m[16]) {
-    PropValue& v = find_or_add(id);
-    if (v.type() != PropValue::Type::Matrix) ++layout_version_;
-    v.set_matrix(m);
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() == PropValue::Type::Matrix) {
+            float cur[16];
+            v.copy_matrix(cur);
+            if (std::memcmp(cur, m, sizeof cur) == 0) return;
+        } else {
+            ++layout_version_;
+        }
+        v.set_matrix(m);
+        ++version_;
+        return;
+    }
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    it->second.set_matrix(m);
     ++version_;
+    ++layout_version_;
 }
 
 void PropertySheet::set_texture(int32_t id, Texture* t) {
@@ -382,16 +396,44 @@ void PropertySheet::set_texture_st(int32_t id, const float st[4]) {
 }
 
 void PropertySheet::set_array(int32_t id, const float* values, size_t floats) {
-    PropValue& v = find_or_add(id);
-    if (v.type() != PropValue::Type::Array) ++layout_version_;
-    v.set_array(values, floats);
+    const size_t idx = lower_bound_index(id);
+    if (idx < props_.size() && props_[idx].first == id) {
+        PropValue& v = props_[idx].second;
+        if (v.type() == PropValue::Type::Array && v.array_size() == floats) {
+            if (floats == 0) return;
+            const float* cur = v.array_data();
+            if (values) {
+                if (cur && std::memcmp(cur, values, floats * sizeof(float)) == 0) return;
+            } else if (cur) {
+                bool all_zero = true;
+                for (size_t i = 0; i < floats; ++i) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, cur + i, sizeof bits);
+                    if (bits != 0) {
+                        all_zero = false;
+                        break;
+                    }
+                }
+                if (all_zero) return;
+            }
+        } else if (v.type() != PropValue::Type::Array) {
+            ++layout_version_;
+        }
+        v.set_array(values, floats);
+        ++version_;
+        return;
+    }
+    auto it = props_.emplace(props_.begin() + ptrdiff_t(idx), id, PropValue());
+    it->second.set_array(values, floats);
     ++version_;
+    ++layout_version_;
 }
 
 void PropertySheet::set_value(int32_t id, const PropValue& value) {
     const size_t idx = lower_bound_index(id);
     if (idx < props_.size() && props_[idx].first == id) {
         PropValue& v = props_[idx].second;
+        if (v.bit_equals(value)) return;
         if (v.type() != value.type()) ++layout_version_;
         v = value;
         ++version_;

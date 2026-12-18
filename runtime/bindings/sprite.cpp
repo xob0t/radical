@@ -464,14 +464,22 @@ RADICAL_ICALL("UnityEngine.Renderer::SetMaterialArray_Injected(System.IntPtr,Uni
               renderer_set_material_array, (intptr_t self, Il2CppArray* mats, int32_t length)) {
     auto* r = object_cast<Renderer>(self);
     if (!r) return;
-    std::vector<Material*> out;
-    if (mats && length > 0) {
-        uint32_t n = std::min<uint32_t>(uint32_t(length), il2cpp::il2cpp_array_length(mats));
-        auto** slots = static_cast<Il2CppObject**>(managed::array_data(mats));
-        out.reserve(n);
-        for (uint32_t i = 0; i < n; i++) out.push_back(object_cast<Material>(managed::cached_ptr(slots[i])));
+    if (!mats || length <= 0) {
+        r->set_shared_materials(nullptr, 0);
+        return;
     }
-    r->set_shared_materials(out);
+    const uint32_t n = std::min<uint32_t>(uint32_t(length), il2cpp::il2cpp_array_length(mats));
+    auto** slots = static_cast<Il2CppObject**>(managed::array_data(mats));
+    if (n <= 16) {
+        Material* stack_buf[16];
+        for (uint32_t i = 0; i < n; i++) stack_buf[i] = object_cast<Material>(managed::cached_ptr(slots[i]));
+        r->set_shared_materials(stack_buf, n);
+        return;
+    }
+    std::vector<Material*> out;
+    out.reserve(n);
+    for (uint32_t i = 0; i < n; i++) out.push_back(object_cast<Material>(managed::cached_ptr(slots[i])));
+    r->set_shared_materials(out.data(), out.size());
 }
 
 // Unity 2020 passes object wrappers directly. Single materials come back as wrappers instead of

@@ -465,6 +465,7 @@ uint64_t g_mesh_physics3d_revisions = 0;
 
 uint64_t Mesh::next_revision(bool physics3d) {
     if (physics3d) ++g_mesh_physics3d_revisions;
+    bump_mesh_cull_epoch();
     return ++g_mesh_revisions;
 }
 uint64_t Mesh::physics3d_revision() { return g_mesh_physics3d_revisions; }
@@ -562,6 +563,7 @@ bool Mesh::try_build_packed_ib() {
 }
 
 void Mesh::on_retire() {
+    bump_mesh_cull_epoch();
     texture_pack::forget_mesh(this);
     forget_mesh(this);
     forget_mesh_skin_cache(this);
@@ -581,6 +583,7 @@ void Mesh::on_retire() {
 
 Mesh::~Mesh() {
     begin_destroy();
+    bump_mesh_cull_epoch();
     if (!retired_) {
         texture_pack::forget_mesh(this);
         forget_mesh(this);

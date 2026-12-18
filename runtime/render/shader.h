@@ -290,6 +290,11 @@ struct ShaderData {
     const ShaderProperty* property(int32_t prop) const;
     // The subshader used to draw (the first one with a usable pass).
     const SubShader* active() const;
+
+private:
+    mutable int32_t active_sub_idx_ = -1;
+    mutable int32_t active_pass_idx_ = -1;
+    mutable uint32_t active_sub_count_ = 0;
 };
 
 // The variant with exactly `keywords` (its own keyword set, as a first-use trace records it), made ready: no global

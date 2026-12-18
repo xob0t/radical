@@ -62,15 +62,38 @@ const bool g_registered = [] {
 }();
 
 Texture2D* texture(int32_t id) {
+    if (id == 0) return nullptr;
     auto* t = fast_object_cast<Texture2D>(find_object(id));
     return t && !t->is_destroyed() ? t : nullptr;
 }
 
 }  // namespace
 
-Texture2D* LightmapData::color() const { return texture(color_id); }
-Texture2D* LightmapData::direction() const { return texture(direction_id); }
-Texture2D* LightmapData::shadow_mask() const { return texture(shadow_mask_id); }
+void LightmapData::resolve_cached() const {
+    const uint64_t tgen = class_generation(ClassID::Texture2D);
+    const uint64_t gy = graveyard_flush_epoch();
+    const uint64_t idep = instance_id_change_epoch();
+    if (cached_tex_gen == tgen && cached_gy_epoch == gy && cached_id_epoch == idep) return;
+    cached_color = texture(color_id);
+    cached_direction = texture(direction_id);
+    cached_shadow_mask = texture(shadow_mask_id);
+    cached_tex_gen = tgen;
+    cached_gy_epoch = gy;
+    cached_id_epoch = idep;
+}
+
+Texture2D* LightmapData::color() const {
+    resolve_cached();
+    return (cached_color && !cached_color->is_destroyed()) ? cached_color : nullptr;
+}
+Texture2D* LightmapData::direction() const {
+    resolve_cached();
+    return (cached_direction && !cached_direction->is_destroyed()) ? cached_direction : nullptr;
+}
+Texture2D* LightmapData::shadow_mask() const {
+    resolve_cached();
+    return (cached_shadow_mask && !cached_shadow_mask->is_destroyed()) ? cached_shadow_mask : nullptr;
+}
 
 const std::vector<LightmapData>& lightmaps() { return g_maps; }
 void set_lightmaps(std::vector<LightmapData> maps) {
@@ -125,13 +148,16 @@ void merge_scene_lightmaps(int32_t source, int32_t destination) {
 }
 
 BakedLightmap baked_lightmap(const Renderer* renderer) {
-    if (!renderer || renderer->is_destroyed()) return {};
+    if (g_maps.empty() || !renderer || renderer->is_destroyed()) return {};
     const auto map = renderer->lightmap();
     if (map.index < 0 || map.index >= kReserved || size_t(map.index) >= g_maps.size()) return {};
     const auto& data = g_maps[map.index];
-    Texture2D* color = data.color();
+    data.resolve_cached();
+    Texture2D* color = (data.cached_color && !data.cached_color->is_destroyed()) ? data.cached_color : nullptr;
     if (!color) return {};
-    return {color, data.direction(), data.shadow_mask(), map.scale_offset, g_mode};
+    Texture2D* dir = (data.cached_direction && !data.cached_direction->is_destroyed()) ? data.cached_direction : nullptr;
+    Texture2D* mask = (data.cached_shadow_mask && !data.cached_shadow_mask->is_destroyed()) ? data.cached_shadow_mask : nullptr;
+    return {color, dir, mask, map.scale_offset, g_mode};
 }
 
 }  // namespace radical::render

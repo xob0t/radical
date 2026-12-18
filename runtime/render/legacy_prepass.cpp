@@ -283,7 +283,14 @@ struct FinalDraw {
     gfx::Program* vs = nullptr;
     gfx::Program* ps = nullptr;
     gfx::PipelineState state{};
-    MeshCall mesh;
+    gfx::Buffer* index_buffer = nullptr;
+    bool index32 = false;
+    gfx::Topology topology = gfx::Topology::Triangles;
+    uint32_t index_count = 0;
+    uint32_t first_index = 0;
+    int32_t base_vertex = 0;
+    uint32_t stream_first = 0, stream_count = 0;
+    uint32_t attrib_first = 0, attrib_count = 0;
     uint32_t cb_first = 0, cb_count = 0;
     uint32_t tex_first = 0, tex_count = 0;
     uint32_t smp_first = 0, smp_count = 0;
@@ -291,6 +298,7 @@ struct FinalDraw {
 };
 
 struct Prepass {
+    static constexpr int kTrackedSlots = 16;
     gfx::Device* dev = nullptr;
     bool tried_programs = false;
     std::unique_ptr<gfx::Program> vs, ps;
@@ -304,23 +312,44 @@ struct Prepass {
     std::vector<QueuedCB> cbs;
     std::vector<PreparedPass::Tex> textures;
     std::vector<PreparedPass::Samp> samplers;
+    std::vector<gfx::VertexStream> streams;
+    std::vector<gfx::VertexAttrib> attribs;
     std::vector<gfx::DrawIndexRange> ranges;
     std::vector<FinalDraw> finals;
     std::vector<PrepassLight> lights;
+    uint64_t lights_ver = 0;
     bool hdr = false;
     gfx::Texture* depth = nullptr;
     gfx::Viewport viewport{};
     const CamEnv* cam = nullptr;
+    // Consecutive binding deduplication across queued finals (reset after resolve()).
+    uint64_t last_cb_ver[2][kTrackedSlots]{};
+    uint32_t last_cb_size[2][kTrackedSlots]{};
+    gfx::Texture* last_tex[2][kTrackedSlots]{};
+    bool last_tex_set[2][kTrackedSlots]{};
+    gfx::Sampler last_smp[2][kTrackedSlots]{};
+    bool last_smp_set[2][kTrackedSlots]{};
+
+    void reset_dedup() {
+        std::memset(last_cb_ver, 0, sizeof(last_cb_ver));
+        std::memset(last_cb_size, 0, sizeof(last_cb_size));
+        std::memset(last_tex_set, 0, sizeof(last_tex_set));
+        std::memset(last_smp_set, 0, sizeof(last_smp_set));
+    }
 
     bool prepare(gfx::Device* device, const CamEnv& env, const std::vector<PrepassLight>& sources, bool linear,
-                 bool sample_normals);
+                 bool sample_normals, uint64_t sources_ver);
     void resolve();
     void draw_screen();
 };
 Prepass batch;
 
+inline bool same_sampler(const gfx::Sampler& a, const gfx::Sampler& b) {
+    return a.filter == b.filter && a.wrap_u == b.wrap_u && a.wrap_v == b.wrap_v;
+}
+
 bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<PrepassLight>& sources, bool linear,
-                      bool sample_normals) {
+                      bool sample_normals, uint64_t sources_ver) {
     const Rect r = pixel_viewport();
     gfx::Texture* attachment = g_target_rt ? g_target_rt->depth.get() : device->backbuffer_depth();
     const gfx::Viewport vp{int(r.x), env.into_texture ? int(r.y) : env.target_h - int(r.y + r.height),
@@ -365,10 +394,13 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
         return bool(t);
     };
     if (!finals.empty()) {
+        const bool same_lights =
+            (sources_ver != 0 && sources_ver == lights_ver) ||
+            (lights.size() == sources.size() &&
+             (lights.empty() || !std::memcmp(lights.data(), sources.data(), lights.size() * sizeof(PrepassLight))));
         if (dev == device && attachment == depth &&
             vp.x == viewport.x && vp.y == viewport.y && vp.width == viewport.width && vp.height == viewport.height &&
-            hdr == linear && lights.size() == sources.size() &&
-            (lights.empty() || !std::memcmp(lights.data(), sources.data(), lights.size() * sizeof(PrepassLight)))) {
+            hdr == linear && same_lights) {
             if (!remap || copy_normals) return true;
             if (ensure_screen() && ensure(projected, int(r.width), int(r.height), gfx::Format::RGBA8)) {
                 copy_normals = true;
@@ -400,6 +432,8 @@ bool Prepass::prepare(gfx::Device* device, const CamEnv& env, const std::vector<
     depth = attachment;
     hdr = linear;
     lights = sources;
+    lights_ver = sources_ver;
+    reset_dedup();
     return true;
 }
 
@@ -413,7 +447,10 @@ void Prepass::resolve() {
     dev->set_render_target(g_target_rt ? g_target_rt->color.get() : nullptr, g_target_rt ? depth : nullptr);
     dev->set_viewport(viewport);
     const uint8_t* raw_cb = cb_data.data();
-    for (FinalDraw& draw : finals) {
+    const gfx::VertexStream* raw_streams = streams.data();
+    const gfx::VertexAttrib* raw_attribs = attribs.data();
+    static gfx::DrawCall call;
+    for (const FinalDraw& draw : finals) {
         for (uint32_t i = 0; i < draw.cb_count; ++i) {
             const QueuedCB& c = cbs[draw.cb_first + i];
             if (c.version) {
@@ -431,14 +468,23 @@ void Prepass::resolve() {
             const PreparedPass::Samp& s = samplers[draw.smp_first + i];
             dev->set_sampler(s.stage, s.slot, s.sampler);
         }
-        draw.mesh.call.vs = draw.vs;
-        draw.mesh.call.ps = draw.ps;
-        draw.mesh.call.state = draw.state;
-        draw.mesh.call.attribs = draw.mesh.attribs;
+        call.vs = draw.vs;
+        call.ps = draw.ps;
+        call.state = draw.state;
+        call.attribs = raw_attribs + draw.attrib_first;
+        call.attrib_count = int(draw.attrib_count);
+        call.stream_count = int(draw.stream_count);
+        for (uint32_t s = 0; s < draw.stream_count; ++s) call.streams[s] = raw_streams[draw.stream_first + s];
+        call.index_buffer = draw.index_buffer;
+        call.index32 = draw.index32;
+        call.topology = draw.topology;
+        call.index_count = draw.index_count;
+        call.first_index = draw.first_index;
+        call.base_vertex = draw.base_vertex;
         if (draw.range_count > 0) {
-            dev->draw_indexed_ranges(draw.mesh.call, ranges.data() + draw.range_first, draw.range_count);
+            dev->draw_indexed_ranges(call, ranges.data() + draw.range_first, draw.range_count);
         } else {
-            dev->draw(draw.mesh.call);
+            dev->draw(call);
         }
     }
     finals.clear();
@@ -446,7 +492,11 @@ void Prepass::resolve() {
     cbs.clear();
     textures.clear();
     samplers.clear();
+    streams.clear();
+    attribs.clear();
     ranges.clear();
+    lights_ver = 0;
+    reset_dedup();
 }
 
 void Prepass::draw_screen() {
@@ -610,8 +660,9 @@ void flush_legacy_prepass() {
     if (!batch.finals.empty()) batch.resolve();
 }
 
-LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals) {
-    if (!batch.prepare(device(), env, lights, hdr, sample_normals)) return {};
+LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals,
+                             uint64_t lights_ver) {
+    if (!batch.prepare(device(), env, lights, hdr, sample_normals, lights_ver)) return {};
     return {lights.empty() ? nullptr : batch.buffer.get(), batch.copy_normals ? batch.projected.get() : batch.normals.get()};
 }
 
@@ -646,32 +697,84 @@ void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const g
     draw.ps = sub.ps;
     draw.state = sub.state;
     draw.cb_first = uint32_t(batch.cbs.size());
-    draw.cb_count = sub.cb_count;
     for (uint32_t i = 0; i < sub.cb_count; ++i) {
         const LegacyFinalCB& src = sub.cbs[i];
+        const int si = src.stage == gfx::Stage::Vertex ? 0 : 1;
+        if (src.version != 0 && src.slot >= 0 && src.slot < Prepass::kTrackedSlots &&
+            batch.last_cb_ver[si][src.slot] == src.version && batch.last_cb_size[si][src.slot] == src.size) {
+            continue;
+        }
+        if (src.slot >= 0 && src.slot < Prepass::kTrackedSlots) {
+            batch.last_cb_ver[si][src.slot] = src.version;
+            batch.last_cb_size[si][src.slot] = src.size;
+        }
         const uint32_t off = uint32_t(batch.cb_data.size());
         if (src.size > 0 && src.data) {
-            batch.cb_data.resize(off + src.size);
-            std::memcpy(batch.cb_data.data() + off, src.data, src.size);
+            const auto* bytes = static_cast<const uint8_t*>(src.data);
+            batch.cb_data.insert(batch.cb_data.end(), bytes, bytes + src.size);
         }
         batch.cbs.push_back({src.stage, src.slot, off, src.size, src.version});
     }
+    draw.cb_count = uint32_t(batch.cbs.size()) - draw.cb_first;
     draw.tex_first = uint32_t(batch.textures.size());
-    draw.tex_count = sub.tex_count;
-    if (sub.tex_count > 0) batch.textures.insert(batch.textures.end(), sub.textures, sub.textures + sub.tex_count);
+    for (uint32_t i = 0; i < sub.tex_count; ++i) {
+        const PreparedPass::Tex& t = sub.textures[i];
+        const int si = t.stage == gfx::Stage::Vertex ? 0 : 1;
+        const bool tex_same = (t.slot >= 0 && t.slot < Prepass::kTrackedSlots && batch.last_tex_set[si][t.slot] &&
+                               batch.last_tex[si][t.slot] == t.texture);
+        const bool smp_same = (t.sampler_slot < 0) ||
+                              (t.sampler_slot < Prepass::kTrackedSlots && batch.last_smp_set[si][t.sampler_slot] &&
+                               same_sampler(batch.last_smp[si][t.sampler_slot], t.sampler));
+        if (tex_same && smp_same) continue;
+        if (t.slot >= 0 && t.slot < Prepass::kTrackedSlots) {
+            batch.last_tex[si][t.slot] = t.texture;
+            batch.last_tex_set[si][t.slot] = true;
+        }
+        if (t.sampler_slot >= 0 && t.sampler_slot < Prepass::kTrackedSlots) {
+            batch.last_smp[si][t.sampler_slot] = t.sampler;
+            batch.last_smp_set[si][t.sampler_slot] = true;
+        }
+        batch.textures.push_back(t);
+    }
+    draw.tex_count = uint32_t(batch.textures.size()) - draw.tex_first;
     draw.smp_first = uint32_t(batch.samplers.size());
-    draw.smp_count = sub.smp_count;
-    if (sub.smp_count > 0) batch.samplers.insert(batch.samplers.end(), sub.samplers, sub.samplers + sub.smp_count);
+    for (uint32_t i = 0; i < sub.smp_count; ++i) {
+        const PreparedPass::Samp& s = sub.samplers[i];
+        const int si = s.stage == gfx::Stage::Vertex ? 0 : 1;
+        if (s.slot >= 0 && s.slot < Prepass::kTrackedSlots && batch.last_smp_set[si][s.slot] &&
+            same_sampler(batch.last_smp[si][s.slot], s.sampler)) {
+            continue;
+        }
+        if (s.slot >= 0 && s.slot < Prepass::kTrackedSlots) {
+            batch.last_smp[si][s.slot] = s.sampler;
+            batch.last_smp_set[si][s.slot] = true;
+        }
+        batch.samplers.push_back(s);
+    }
+    draw.smp_count = uint32_t(batch.samplers.size()) - draw.smp_first;
     draw.range_first = uint32_t(batch.ranges.size());
     draw.range_count = uint32_t(range_count);
     if (range_count > 0 && ranges) batch.ranges.insert(batch.ranges.end(), ranges, ranges + range_count);
-    draw.mesh.call = geometry;
-    std::copy_n(geometry.attribs, geometry.attrib_count, draw.mesh.attribs);
+    const uint32_t sc = uint32_t(std::clamp(geometry.stream_count, 0, 16));
+    const uint32_t ac = uint32_t(std::clamp(geometry.attrib_count, 0, 16));
+    draw.stream_first = uint32_t(batch.streams.size());
+    draw.stream_count = sc;
+    if (sc > 0) batch.streams.insert(batch.streams.end(), geometry.streams, geometry.streams + sc);
+    draw.attrib_first = uint32_t(batch.attribs.size());
+    draw.attrib_count = ac;
+    if (ac > 0 && geometry.attribs) batch.attribs.insert(batch.attribs.end(), geometry.attribs, geometry.attribs + ac);
+    draw.index_buffer = geometry.index_buffer;
+    draw.index32 = geometry.index32;
+    draw.topology = geometry.topology;
+    draw.index_count = geometry.index_count;
+    draw.first_index = geometry.first_index;
+    draw.base_vertex = geometry.base_vertex;
 }
 
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry) {
     legacy_prepass_begin_depth();
     submit_pass(base, geometry);
+    batch.reset_dedup();
     FinalDraw& draw = batch.finals.emplace_back();
     draw.vs = final.programs.vs;
     draw.ps = final.programs.ps;
@@ -691,8 +794,20 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
     draw.smp_first = uint32_t(batch.samplers.size());
     draw.smp_count = uint32_t(final.samplers.size());
     if (!final.samplers.empty()) batch.samplers.insert(batch.samplers.end(), final.samplers.begin(), final.samplers.end());
-    draw.mesh.call = geometry;
-    std::copy_n(geometry.attribs, geometry.attrib_count, draw.mesh.attribs);
+    const uint32_t sc = uint32_t(std::clamp(geometry.stream_count, 0, 16));
+    const uint32_t ac = uint32_t(std::clamp(geometry.attrib_count, 0, 16));
+    draw.stream_first = uint32_t(batch.streams.size());
+    draw.stream_count = sc;
+    if (sc > 0) batch.streams.insert(batch.streams.end(), geometry.streams, geometry.streams + sc);
+    draw.attrib_first = uint32_t(batch.attribs.size());
+    draw.attrib_count = ac;
+    if (ac > 0 && geometry.attribs) batch.attribs.insert(batch.attribs.end(), geometry.attribs, geometry.attribs + ac);
+    draw.index_buffer = geometry.index_buffer;
+    draw.index32 = geometry.index32;
+    draw.topology = geometry.topology;
+    draw.index_count = geometry.index_count;
+    draw.first_index = geometry.first_index;
+    draw.base_vertex = geometry.base_vertex;
 }
 
 }  // namespace radical::render::detail

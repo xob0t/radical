@@ -338,7 +338,7 @@ public:
     // Lazy per-program patch caches (allocated only for drawn programs) so multi-shader frames
     // don't thrash a small global cache when switching shaders, layouts, or blend states.
     struct VpCache {
-        static constexpr int kCap = 4;
+        static constexpr int kCap = 8;
         struct Entry {
             bool valid = false;
             bool index32 = false;
@@ -355,7 +355,7 @@ public:
         uint8_t next = 0;
     };
     struct FpCache {
-        static constexpr int kCap = 4;
+        static constexpr int kCap = 8;
         struct Entry {
             bool valid = false;
             uint64_t vs_serial = 0;
@@ -1017,13 +1017,14 @@ private:
         // stays identical across A -> B -> A material switches, whereas unversioned uploads use
         // gen | kGenKeyBit (bit 63 = 1). Kept unchanged on byte-identical overwrites.
         uint64_t cache_key = kGenKeyBit | 1u;
-        void assign(const void* src, size_t n, uint64_t version = 0) {
+        void assign(const void* src, size_t n, uint64_t version = 0, bool is_fragment = false) {
             if (version != 0 && content_ver == version && sz == n) return;
-            // For small CBs (e.g. fragment material params) and unversioned uploads, check byte equality
-            // to preserve ProgramUbCache skips across material switches. Large versioned CBs (per-draw
-            // vertex CBs whose version was bumped for a new world matrix) almost always differ, so skip
-            // the guaranteed-failing memcmp before copying.
-            if ((version == 0 || n <= 96) && sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
+            // For fragment CBs (which rarely contain per-draw world transforms), small CBs, and
+            // unversioned uploads, check byte equality to preserve ProgramUbCache skips across
+            // material switches. Large versioned vertex CBs (per-draw world matrices) almost always
+            // differ, so skip the guaranteed-failing memcmp before copying.
+            const size_t cmp_limit = is_fragment ? 512u : 96u;
+            if ((version == 0 || n <= cmp_limit) && sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
                 content_ver = version;
                 return;
             }
@@ -2801,7 +2802,7 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     }
     // (A cross uniform's place is in the zero gaps, so its program always takes the path that clears them.)
     p->ub_direct_uncached_ok = p->ub_use_zero_gaps && p->zero_gaps.empty() && p->direct_f16_uniforms.empty() &&
-                               p->direct_uniforms.size() <= 4 && p->cross_uniforms.empty();
+                               p->direct_uniforms.size() <= 8 && p->cross_uniforms.empty();
     if (p->ub_direct_uncached_ok) {
         for (const gxm::DirectUniform& du : p->direct_uniforms) {
             if (du.bytes < 16 || (du.dst_off & 3) != 0) {
@@ -3879,13 +3880,13 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
 
 void GxmDevice::set_constants(Stage stage, int slot, const void* data, size_t size) {
     if (slot < 0 || slot >= kSlots) return;
-    constants_[int(stage)][slot].assign(data, size, 0);
+    constants_[int(stage)][slot].assign(data, size, 0, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                         uint64_t content_version) {
     if (slot < 0 || slot >= kSlots) return;
-    constants_[int(stage)][slot].assign(data, size, content_version);
+    constants_[int(stage)][slot].assign(data, size, content_version, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_texture(Stage stage, int slot, Texture* t) {
@@ -4430,7 +4431,9 @@ void GxmDevice::draw(const DrawCall& c) {
 
 void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
     if (!ranges || !range_count || lost_) return;
-    if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || scene_prof_active_) {
+    const bool dumping = scene_prof_active_ && gpu_dump_frame_ >= 0 &&
+                         (gpu_frame_num_ == gpu_dump_frame_ || gpu_frame_num_ == gpu_dump_frame_ + 1);
+    if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || dumping) {
         Device::draw_indexed_ranges(c, ranges, range_count);
         return;
     }
@@ -4466,6 +4469,11 @@ void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ran
             opaque_.reset();
             if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
             return;
+        }
+        if (scene_prof_active_) {
+            scene_prof_draws_++;
+            if (prim == SCE_GXM_PRIMITIVE_TRIANGLES) scene_prof_tris_ += count / 3;
+            if (c.state.stencil.enabled) scene_prof_stencil_draws_++;
         }
         scene_draws_++;
         draws_++;
