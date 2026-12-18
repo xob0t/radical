@@ -24,8 +24,18 @@ struct SkinnedVertex {
     Vector4 tangent;
 };
 
+namespace detail {
+struct TransformWorldCache;
+}
+
+// If `mesh` is a single-bone rigid skinned mesh (`is_rigid_single_bone()`) and `skin` has at
+// least one bone slot, computes the effective rigid world matrix (`bone0_world * bind_poses[0]`,
+// or `world` if bone 0 is null/destroyed) into `out_world` and returns true (no CPU skinning).
+bool try_rigid_single_bone_world(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
+                                 Matrix4& out_world, detail::TransformWorldCache* tcache = nullptr);
+
 // Deform into the draw's local space, once for all submeshes. False without usable skin data.
 bool skin_vertices(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
-                   std::vector<SkinnedVertex>& vertices);
+                   std::vector<SkinnedVertex>& vertices, detail::TransformWorldCache* tcache = nullptr);
 
 }  // namespace radical::render

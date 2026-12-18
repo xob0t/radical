@@ -15,6 +15,7 @@
 #include "render/renderer.h"
 #include "render/renderer_internal.h"
 #include "render/shader.h"
+#include "render/skinning.h"
 #include "render/sprite.h"
 #include "render/visibility.h"
 #include "test_env.h"
@@ -1876,10 +1877,30 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     std::memcpy(last_light_pos, data, 16);
                     std::memcpy(last_light_col, static_cast<const uint8_t*>(data) + 16, 16);
                 }
+                if (stage == gfx::Stage::Vertex && slot == 0 && data && size >= 16) {
+                    std::memcpy(last_vs_cb0, data, std::min<size_t>(size, sizeof(last_vs_cb0)));
+                }
+            }
+            void set_constants_versioned(gfx::Stage stage, int slot, const void* data, size_t size,
+                                         uint64_t content_version) override {
+                if (stage == gfx::Stage::Vertex && slot == 0) vs_cb0_versions.push_back(content_version);
+                if (stage == gfx::Stage::Fragment && slot == 0) ps_cb0_versions.push_back(content_version);
+                set_constants(stage, slot, data, size);
             }
             void set_texture(gfx::Stage, int, gfx::Texture*) override {}
             void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
             void draw(const gfx::DrawCall& c) override { draws.push_back(c); }
+            void draw_indexed_ranges(const gfx::DrawCall& c, const gfx::DrawIndexRange* ranges,
+                                     size_t range_count) override {
+                range_calls.push_back(range_count);
+                for (size_t i = 0; i < range_count; ++i) range_spans.push_back(ranges[i]);
+                gfx::Device::draw_indexed_ranges(c, ranges, range_count);
+            }
+            std::vector<size_t> range_calls;
+            std::vector<gfx::DrawIndexRange> range_spans;
+            std::vector<uint64_t> vs_cb0_versions;
+            std::vector<uint64_t> ps_cb0_versions;
+            float last_vs_cb0[32]{};
             void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
             void resize(int, int) override {}
             void present(int) override {}
@@ -1999,6 +2020,217 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                    "reads_texture_slot=true runs full PrePassBase -> PrePassLight -> PrePassFinal");
             expect(spy.retain_depth_calls > 0 && spy.target_switches_to_scratch > 0,
                    "reads_texture_slot=true retains depth and resolves deferred scratch targets");
+
+            // Case C: Static-batch contiguous index packing, coalescing, draw_indexed_ranges, and CameraPos CB caching.
+            {
+                // Disable mr_a so only our static-batch renderers draw.
+                mr_a.enabled = false;
+                Mesh combined;
+                const Vector3 verts[] = {
+                    {-3, -3, 2}, {-3, 3, 2}, {0, 3, 2}, {0, -3, 2},
+                    {0, -3, 2},  {0, 3, 2},  {3, 3, 2}, {3, -3, 2},
+                    {-2, -2, 3}, {-2, 2, 3}, {2, 2, 3}, {2, -2, 3},
+                    {-1, -1, 4}, {-1, 1, 4}, {1, 1, 4}, {1, -1, 4},
+                };
+                combined.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(verts), 16);
+                combined.set_submesh_count(4);
+                for (int sm = 0; sm < 4; ++sm) {
+                    const uint32_t base = uint32_t(sm * 4);
+                    const uint32_t idx[6] = {base + 0, base + 1, base + 2, base + 0, base + 2, base + 3};
+                    combined.set_indices(sm, 0, idx, 6, true, 0);
+                }
+                // Verify packed IB puts submeshes 0..3 contiguously in one GPU index buffer.
+                gfx::Buffer *ib0 = nullptr, *ib1 = nullptr, *ib3 = nullptr;
+                bool i32_0 = false, i32_1 = false, i32_3 = false;
+                gfx::Topology t0{}, t1{}, t3{};
+                int32_t bv0 = 0, bv1 = 0, bv3 = 0;
+                uint32_t fi0 = 0, ic0 = 0, fi1 = 0, ic1 = 0, fi3 = 0, ic3 = 0;
+                const bool ok0 = combined.submesh_index_info(0, ib0, i32_0, t0, bv0, fi0, ic0);
+                const bool ok1 = combined.submesh_index_info(1, ib1, i32_1, t1, bv1, fi1, ic1);
+                const bool ok3 = combined.submesh_index_info(3, ib3, i32_3, t3, bv3, fi3, ic3);
+                expect(ok0 && ok1 && ok3 && ib0 == ib1 && ib0 == ib3 && fi0 + ic0 == fi1 && fi1 + ic1 + 6 == fi3,
+                       "multi-submesh static mesh packs submeshes contiguously without padding gaps");
+
+                // Add _WorldSpaceCameraPos + unity_MatrixMVP to the single-pass shader to verify CB version stability.
+                Shader cam_sp_shader;
+                std::shared_ptr<SlotProg> cam_base_ps, cam_final_ps;
+                make_slot_shader(cam_sp_shader, false, cam_base_ps, cam_final_ps);
+                auto& fin_vs = cam_sp_shader.data->subshaders[0].passes.back().vs.variants[0];
+                fin_vs.cbs.push_back({-1, "", 0, 80,
+                                      {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                       {property_id("_WorldSpaceCameraPos"), "_WorldSpaceCameraPos", 64, 0, 4}}});
+                Material mat_cam_sp;
+                mat_cam_sp.shader = &cam_sp_shader;
+
+                // 3 static-batched MeshRenderers referencing submeshes 3, 0, 1 (unsorted, with submesh 2 culled/absent).
+                GameObject go_s0, go_s1, go_s3;
+                Transform tr_s0, tr_s1, tr_s3;
+                MeshFilter mf_s0, mf_s1, mf_s3;
+                MeshRenderer mr_s0, mr_s1, mr_s3;
+                auto setup_static = [&](GameObject& g, Transform& t, MeshFilter& mf, MeshRenderer& mr, int sub_idx) {
+                    mf.shared_mesh = &combined;
+                    mr.set_shared_material(0, &mat_cam_sp);
+                    mr.first_submesh = uint16_t(sub_idx);
+                    mr.batch_count = 1;
+                    g.add_component(&t);
+                    g.add_component(&mf);
+                    g.add_component(&mr);
+                };
+                setup_static(go_s3, tr_s3, mf_s3, mr_s3, 3);
+                setup_static(go_s0, tr_s0, mf_s0, mr_s0, 0);
+                setup_static(go_s1, tr_s1, mf_s1, mr_s1, 1);
+
+                spy.draws.clear();
+                spy.range_calls.clear();
+                spy.range_spans.clear();
+                spy.vs_cb0_versions.clear();
+                spy_cam_tr.set_local_position({1.5f, 2.5f, -3.5f});
+                render_camera_scene(&spy_cam);
+                expect(spy.range_calls.size() == 1 && spy.range_calls[0] == 2,
+                       "static-batched submeshes {3,0,1} sort and coalesce into 1 draw_indexed_ranges call with 2 spans");
+                expect(spy.range_spans.size() == 2 && spy.range_spans[0].first_index == fi0 &&
+                           spy.range_spans[0].index_count == 12 && spy.range_spans[1].first_index == fi3 &&
+                           spy.range_spans[1].index_count == 6,
+                       "contiguous submeshes 0+1 merge into 12-index span and submesh 3 stays 6-index span");
+                expect(std::fabs(spy.last_vs_cb0[16] - 1.5f) < 1e-4f &&
+                           std::fabs(spy.last_vs_cb0[17] - 2.5f) < 1e-4f &&
+                           std::fabs(spy.last_vs_cb0[18] - (-3.5f)) < 1e-4f,
+                       "_WorldSpaceCameraPos reflects camera transform position");
+
+                // Within the same camera pass (g_gl_ver unchanged), consecutive identity draws reading
+                // _WorldSpaceCameraPos must reuse the exact same cached VS CB version (no CameraPos bust).
+                detail::g_current = &spy_cam;
+                spy.vs_cb0_versions.clear();
+                submit_mesh_draw(&combined, 0, Matrix4::identity(), &mat_cam_sp, nullptr, nullptr, nullptr);
+                submit_mesh_draw(&combined, 1, Matrix4::identity(), &mat_cam_sp, nullptr, nullptr, nullptr);
+                expect(spy.vs_cb0_versions.size() == 2 && spy.vs_cb0_versions[0] != 0 &&
+                           spy.vs_cb0_versions[0] == spy.vs_cb0_versions[1],
+                       "identity draws reading _WorldSpaceCameraPos reuse cached CB version within a camera pass");
+                const uint64_t ver_before_move = spy.vs_cb0_versions.back();
+
+                // Moving the camera transform mid-pass (without touching g_gl_ver) must invalidate _WorldSpaceCameraPos.
+                spy.vs_cb0_versions.clear();
+                spy_cam_tr.set_local_position({7.0f, -4.0f, 9.0f});
+                submit_mesh_draw(&combined, 0, Matrix4::identity(), &mat_cam_sp, nullptr, nullptr, nullptr);
+                const uint64_t ver_after_move = spy.vs_cb0_versions.empty() ? 0 : spy.vs_cb0_versions.back();
+                expect(ver_after_move != ver_before_move && std::fabs(spy.last_vs_cb0[16] - 7.0f) < 1e-4f &&
+                           std::fabs(spy.last_vs_cb0[17] - (-4.0f)) < 1e-4f &&
+                           std::fabs(spy.last_vs_cb0[18] - 9.0f) < 1e-4f,
+                       "moving camera transform mid-pass invalidates _WorldSpaceCameraPos and updates CB");
+                detail::g_current = nullptr;
+                spy_cam_tr.set_local_position({0, 0, 0});
+
+                // Different lightmap indices must NOT coalesce together.
+                Texture2D lm_a, lm_b;
+                lm_a.width = lm_a.height = 1;
+                lm_a.texture_format = fmt::tex::RGBA32;
+                lm_a.pixels.assign(4, 200);
+                lm_b.width = lm_b.height = 1;
+                lm_b.texture_format = fmt::tex::RGBA32;
+                lm_b.pixels.assign(4, 100);
+                set_lightmaps({{lm_a.instance_id}, {lm_b.instance_id}});
+                mr_s0.set_lightmap({0, {1, 1, 0, 0}});
+                mr_s1.set_lightmap({1, {1, 1, 0, 0}});
+                mr_s3.set_lightmap({0, {1, 1, 0, 0}});
+                spy.range_calls.clear();
+                spy.range_spans.clear();
+                spy.draws.clear();
+                render_camera_scene(&spy_cam);
+                // {s0, s3} share lm 0 -> 1 range call with 2 spans (submeshes 0 and 3); s1 has lm 1 -> 1 separate draw.
+                expect(spy.range_calls.size() == 1 && spy.range_calls[0] == 2 && spy.draws.size() == 3,
+                       "static-batched renderers with different lightmap indices stay in separate buckets");
+                set_lightmaps({});
+                spy_cam_tr.set_local_position({0, 0, 0});
+            }
+
+            // Case D: 1-bone rigid SkinnedMeshRenderer fast path and dim=2 / dim=4 skin_vertices().
+            {
+                Mesh rigid_skin_mesh;
+                const Vector3 rpos[3] = {{0, 0, 2}, {1, 0, 2}, {0, 1, 2}};
+                const Vector3 rnrm[3] = {{0, 0, -1}, {0, 0, -1}, {0, 0, -1}};
+                const int32_t rbi[3] = {0, 0, 0};
+                const uint32_t ridx[3] = {0, 1, 2};
+                rigid_skin_mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(rpos), 3);
+                rigid_skin_mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(rnrm), 3);
+                rigid_skin_mesh.set_channel(13, gfx::AttribFormat::SInt32, 1, reinterpret_cast<const uint8_t*>(rbi), 3);
+                rigid_skin_mesh.set_indices(0, 0, ridx, 3, true, 0);
+                Matrix4 bind0 = Matrix4::identity();
+                bind0.m[12] = -1.0f;
+                rigid_skin_mesh.set_bind_poses({bind0});
+                expect(rigid_skin_mesh.is_rigid_single_bone(),
+                       "1-bone skinned mesh with SInt32 dim=1 indices and implicit weights is rigid single-bone");
+
+                GameObject bone_go, skin_go;
+                Transform bone_tr, skin_tr;
+                bone_tr.set_local_position({4.0f, 5.0f, 6.0f});
+                bone_go.add_component(&bone_tr);
+                SkinnedMeshRenderer smr;
+                smr.mesh_id = rigid_skin_mesh.instance_id;
+                smr.bone_ids = {bone_tr.instance_id};
+                skin_go.add_component(&skin_tr);
+                skin_go.add_component(&smr);
+
+                Matrix4 out_w = Matrix4::identity();
+                const bool rigid_ok =
+                    try_rigid_single_bone_world(rigid_skin_mesh, smr, Matrix4::identity(), out_w);
+                expect(rigid_ok && std::fabs(out_w.m[12] - 3.0f) < 1e-4f && std::fabs(out_w.m[13] - 5.0f) < 1e-4f &&
+                           std::fabs(out_w.m[14] - 6.0f) < 1e-4f,
+                       "try_rigid_single_bone_world computes bone0_world * bind_poses[0]");
+
+                // Verify dim=2 and dim=4 fast paths in skin_vertices() produce exact blended positions & unit normals.
+                Mesh skin2;
+                const Vector3 s2_pos[2] = {{1, 0, 0}, {0, 2, 0}};
+                const Vector3 s2_nrm[2] = {{0, 1, 0}, {1, 0, 0}};
+                const float s2_wt[4] = {1.0f, 0.0f, 0.25f, 0.75f};
+                const int32_t s2_bi[4] = {0, 1, 0, 1};
+                skin2.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(s2_pos), 2);
+                skin2.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(s2_nrm), 2);
+                skin2.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(s2_wt), 2);
+                skin2.set_channel(13, gfx::AttribFormat::SInt32, 2, reinterpret_cast<const uint8_t*>(s2_bi), 2);
+                skin2.set_bind_poses({Matrix4::identity(), Matrix4::identity()});
+                expect(!skin2.is_rigid_single_bone(), "2-bone mesh is not classified as rigid single-bone");
+
+                GameObject b0_go, b1_go;
+                Transform b0_tr, b1_tr;
+                b0_tr.set_local_position({2.0f, 0.0f, 0.0f});
+                b1_tr.set_local_position({6.0f, 0.0f, 0.0f});
+                b0_go.add_component(&b0_tr);
+                b1_go.add_component(&b1_tr);
+                smr.mesh_id = skin2.instance_id;
+                smr.bone_ids = {b0_tr.instance_id, b1_tr.instance_id};
+                std::vector<SkinnedVertex> sv;
+                const bool s2_ok = skin_vertices(skin2, smr, Matrix4::identity(), sv);
+                // v0: 100% b0 -> (1+2, 0, 0) = (3, 0, 0). v1: 25% b0 (2,2,0) + 75% b1 (6,2,0) = (5, 2, 0).
+                expect(s2_ok && sv.size() == 2 && std::fabs(sv[0].position.x - 3.0f) < 1e-4f &&
+                           std::fabs(sv[1].position.x - 5.0f) < 1e-4f && std::fabs(sv[1].position.y - 2.0f) < 1e-4f &&
+                           std::fabs(sv[0].normal.y - 1.0f) < 1e-4f && std::fabs(sv[1].normal.x - 1.0f) < 1e-4f,
+                       "skin_vertices dim=2 fast path handles 1-bone shortcut and 2-bone blend accurately");
+
+                // dim=4 test with 1-bone, 2-bone, and 3-bone vertices.
+                Mesh skin4;
+                const Vector3 s4_pos[3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+                const Vector3 s4_nrm[3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+                const float s4_wt[12] = {1.0f, 0.0f, 0.0f, 0.0f,
+                                         0.5f, 0.5f, 0.0f, 0.0f,
+                                         0.25f, 0.25f, 0.5f, 0.0f};
+                const int32_t s4_bi[12] = {0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0};
+                skin4.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(s4_pos), 3);
+                skin4.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(s4_nrm), 3);
+                skin4.set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(s4_wt), 3);
+                skin4.set_channel(13, gfx::AttribFormat::SInt32, 4, reinterpret_cast<const uint8_t*>(s4_bi), 3);
+                skin4.set_bind_poses({Matrix4::identity(), Matrix4::identity(), Matrix4::identity()});
+                GameObject b2_go;
+                Transform b2_tr;
+                b2_tr.set_local_position({10.0f, 0.0f, 0.0f});
+                b2_go.add_component(&b2_tr);
+                smr.mesh_id = skin4.instance_id;
+                smr.bone_ids = {b0_tr.instance_id, b1_tr.instance_id, b2_tr.instance_id};
+                const bool s4_ok = skin_vertices(skin4, smr, Matrix4::identity(), sv);
+                // v0: 2.0, v1: 0.5*2 + 0.5*6 = 4.0, v2: 0.25*2 + 0.25*6 + 0.5*10 = 7.0.
+                expect(s4_ok && sv.size() == 3 && std::fabs(sv[0].position.x - 2.0f) < 1e-4f &&
+                           std::fabs(sv[1].position.x - 4.0f) < 1e-4f && std::fabs(sv[2].position.x - 7.0f) < 1e-4f,
+                       "skin_vertices dim=4 fast path handles 1-bone, 2-bone, and multi-bone vertices accurately");
+            }
         }
         set_device_for_test(nullptr);
     }

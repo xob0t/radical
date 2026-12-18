@@ -289,6 +289,11 @@ struct Viewport {
     int x = 0, y = 0, width = 0, height = 0;  // in target pixels, y down from the top
 };
 
+struct DrawIndexRange {
+    uint32_t first_index = 0;
+    uint32_t index_count = 0;
+};
+
 struct DrawCall {
     Program* vs = nullptr;
     Program* ps = nullptr;
@@ -469,6 +474,19 @@ public:
     virtual void set_texture(Stage stage, int slot, Texture* t) = 0;
     virtual void set_sampler(Stage stage, int slot, const Sampler& s) = 0;
     virtual void draw(const DrawCall& call) = 0;
+    // Submits `range_count` indexed draw ranges sharing `call`'s programs, pipeline state, constants,
+    // textures, samplers, vertex streams, index buffer, index format, topology, and base_vertex.
+    // Backends bind all state once for the first non-empty range and emit each subsequent range directly.
+    virtual void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) {
+        if (!ranges || !range_count) return;
+        DrawCall c = call;
+        for (size_t i = 0; i < range_count; ++i) {
+            if (!ranges[i].index_count) continue;
+            c.first_index = ranges[i].first_index;
+            c.index_count = ranges[i].index_count;
+            draw(c);
+        }
+    }
     // Submits a draw and returns true iff the backend actually issued it (false when the backend rejects
     // the draw early, e.g. GXM shader patching failure or D3D11 input-layout failure).
     virtual bool draw_checked(const DrawCall& call) {

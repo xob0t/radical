@@ -470,7 +470,9 @@ void draw_caster_fast(Caster& caster, std::vector<std::unique_ptr<gfx::Buffer>>&
         const gfx::VertexStream* preskinned = nullptr;
         if (r->class_id == ClassID::SkinnedMeshRenderer) {
             const auto* skin = static_cast<const SkinnedMeshRenderer*>(r);
-            if (!caster.skin_failed) {
+            const Mesh* smesh = skin->active_mesh();
+            const bool rigid_single = smesh && !skin->bone_ids.empty() && smesh->is_rigid_single_bone();
+            if (!rigid_single && !caster.skin_failed) {
                 const uint64_t ring_ep = g_ring[0].epoch;
                 if (!caster.has_skinned_stream || (caster.skinned_ring_epoch != 0 && caster.skinned_ring_epoch != ring_ep)) {
                     std::unique_ptr<gfx::Buffer> lb;

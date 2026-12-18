@@ -2018,7 +2018,7 @@ void prepass_point_shadow_lights(uint32_t camera_mask, std::vector<PointShadowCa
     }
 }
 
-const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light* sun, const Light* spot,
+const LightBlock* prepass_lights(std::vector<PrepassLight>* lights, const Light* sun, const Light* spot,
                                  const Light* const* points, int point_count, bool include_main_directional) {
     const FrameLights& f = frame_lights();
     const Renderer* r = g_target ? g_target->renderer : nullptr;
@@ -2026,6 +2026,7 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
     const uint32_t layer_bit = 1u << (uint32_t(layer) & 31u);
     const uint32_t rendering_mask = r ? r->rendering_layer_mask : 1;
     const bool receive = r ? r->receive_shadows : g_target && g_target->receive_shadows;
+    const bool want_lights = (lights != nullptr);
 
     struct PrepassCache {
         uint64_t epoch = 0;
@@ -2036,6 +2037,7 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
         uint32_t rendering_mask = 0;
         bool receive = false;
         bool include_main_directional = false;
+        bool has_lights = false;
         const Light* sun = nullptr;
         const Light* spot = nullptr;
         int point_count = 0;
@@ -2052,22 +2054,25 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
     if (pts_fit && f.epoch != 0 && cache.epoch == f.epoch && cache.serial == f.serial && cache.frame == f.frame &&
         cache.generation == f.generation && cache.layer == layer && cache.rendering_mask == rendering_mask &&
         cache.receive == receive && cache.include_main_directional == include_main_directional &&
-        cache.sun == sun && cache.spot == spot && cache.point_count == point_count &&
+        (!want_lights || cache.has_lights) &&
+        (!want_lights || (cache.sun == sun && cache.spot == spot && cache.point_count == point_count)) &&
         cache.block && cache.block->version == cache.block_ver) {
         bool same_pts = true;
-        for (int i = 0; i < point_count; ++i) {
-            if (cache.points[i] != points[i]) {
-                same_pts = false;
-                break;
+        if (want_lights) {
+            for (int i = 0; i < point_count; ++i) {
+                if (cache.points[i] != points[i]) {
+                    same_pts = false;
+                    break;
+                }
             }
         }
         if (same_pts) {
-            lights = cache.lights;
+            if (want_lights) *lights = cache.lights;
             return cache.block;
         }
     }
 
-    lights.clear();
+    if (want_lights) lights->clear();
     const FrameLight* best_dir = nullptr;
     for (const FrameLight& l : f.lights) {
         if (!(l.mask & layer_bit) || !(l.light->rendering_layer_mask & rendering_mask)) continue;
@@ -2075,6 +2080,7 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
             (!best_dir || l.luminance > best_dir->luminance)) {
             best_dir = &l;
         }
+        if (!want_lights) continue;
         Vector4 cone{};
         if (l.type == Light::Spot) {
             if (!l.prepass_cotangent || f.spot_cookie_custom) continue;
@@ -2096,8 +2102,8 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
                 }
             }
         }
-        lights.push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
-                          {l.color[0], l.color[1], l.color[2], strength}, cone});
+        lights->push_back({{v.x, v.y, v.z, local ? 1.0f / (l.range * l.range) : 0.0f},
+                           {l.color[0], l.color[1], l.color[2], strength}, cone});
     }
     const LightBlock* result = nullptr;
     if (include_main_directional && best_dir) {
@@ -2132,11 +2138,12 @@ const LightBlock* prepass_lights(std::vector<PrepassLight>& lights, const Light*
         cache.rendering_mask = rendering_mask;
         cache.receive = receive;
         cache.include_main_directional = include_main_directional;
+        cache.has_lights = want_lights;
         cache.sun = sun;
         cache.spot = spot;
         cache.point_count = point_count;
         for (int i = 0; i < point_count; ++i) cache.points[i] = points[i];
-        cache.lights = lights;
+        if (want_lights) cache.lights = *lights;
         cache.block = result;
         cache.block_ver = result ? result->version : 0;
     }

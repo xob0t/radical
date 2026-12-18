@@ -775,6 +775,7 @@ public:
     void set_texture(Stage stage, int slot, Texture* t) override;
     void set_sampler(Stage stage, int slot, const Sampler& s) override;
     void draw(const DrawCall& call) override;
+    void draw_indexed_ranges(const DrawCall& call, const DrawIndexRange* ranges, size_t range_count) override;
     bool draw_checked(const DrawCall& call) override {
         const uint64_t before = counters().draws;
         draw(call);
@@ -4425,6 +4426,51 @@ void GxmDevice::draw(const DrawCall& c) {
     }
     draws_++;
     ctr.draws++;
+}
+
+void GxmDevice::draw_indexed_ranges(const DrawCall& c, const DrawIndexRange* ranges, size_t range_count) {
+    if (!ranges || !range_count || lost_) return;
+    if (range_count == 1 || !c.index_buffer || c.topology == Topology::LineStrip || scene_prof_active_) {
+        Device::draw_indexed_ranges(c, ranges, range_count);
+        return;
+    }
+    size_t first = 0;
+    while (first < range_count && !ranges[first].index_count) ++first;
+    if (first >= range_count) return;
+    DrawCall head = c;
+    head.first_index = ranges[first].first_index;
+    head.index_count = ranges[first].index_count;
+    if (!draw_checked(head) || !in_scene_) return;
+    auto* ib = static_cast<GxmBuffer*>(c.index_buffer);
+    if (!ib || !ib->base) return;
+    const size_t stride = c.index32 ? 4u : 2u;
+    const SceGxmIndexFormat ifmt = c.index32 ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
+    const SceGxmPrimitiveType prim = state_cache_.prim;
+    const bool prof = gxm_profile_window();
+    gfx::Counters& ctr = counters();
+    for (size_t i = first + 1; i < range_count; ++i) {
+        const uint32_t count = ranges[i].index_count;
+        if (!count) continue;
+        const double t0 = prof ? platform::now() : 0.0;
+        const void* indices = ib->base + size_t(ranges[i].first_index) * stride;
+        const int r = sceGxmDraw(ctx_, prim, ifmt, indices, count);
+        if (prof) {
+            const double t1 = platform::now();
+            gxm_t_draw_ += t1 - t0;
+            const double us = (t1 - t0) * 1e6;
+            gxm_draw_hist_[us < 5 ? 0 : us < 10 ? 1 : us < 20 ? 2 : us < 50 ? 3 : us < 100 ? 4 : 5]++;
+            gxm_profile_draws_++;
+        }
+        if (r < 0) {
+            static int errors = 0;
+            opaque_.reset();
+            if (errors++ < 8) RERROR("gxm", "sceGxmDraw failed: 0x%08x", unsigned(r));
+            return;
+        }
+        scene_draws_++;
+        draws_++;
+        ctr.draws++;
+    }
 }
 
 // --- frame -----------------------------------------------------------------------------------
