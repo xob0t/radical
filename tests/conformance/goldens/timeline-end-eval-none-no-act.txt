@@ -1,0 +1,14 @@
+BEGIN timeline-end-eval none-no-act-eval
+event f=-1 what=played who=noneNoAct t=d:0000000000000000 st=play
+frame f=0 who=noneNoAct t=d:0000000000000000 st=play x=f:00000000
+frame f=1 who=noneNoAct t=d:3F947AE0C0000000 st=play x=f:00000000
+before_set f=2 who=noneNoAct t=d:3F947AE0C0000000 st=play x=f:00000000
+after_set f=2 who=noneNoAct t=d:3FF0000000000000 st=play x=f:00000000
+after_eval f=2 who=noneNoAct t=d:3FF0000000000000 st=play x=f:40000000
+event f=2 what=stopped who=noneNoAct t=d:0000000000000000 st=pause
+frame f=2 who=noneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=3 who=noneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=4 who=noneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=5 who=noneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=6 who=noneNoAct t=d:0000000000000000 st=pause x=f:40000000
+END

@@ -2942,6 +2942,9 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
                     pd->play_state = 0;
                     pd->graph_active = false;
                     pd->started_initial = false;
+                    pd->time_dirty = false;
+                    pd->eval_done = false;
+                    pd->end_evaluated = false;
                 }
             }
         }
@@ -2980,6 +2983,9 @@ void reset_inactive_directors_in_subtree(GameObject* root) {
             pd->play_state = 0;
             pd->graph_active = false;
             pd->started_initial = false;
+            pd->time_dirty = false;
+            pd->eval_done = false;
+            pd->end_evaluated = false;
         }
     }
 }
@@ -4828,6 +4834,7 @@ int run(const Options& options) {
             }
             player_loop::run_to(player_loop::Native::ScriptRunBehaviourLateUpdate);
             send_all(&Messages::late_update, "LateUpdate", where);
+            flush_director_post_playback();
             // Unity's last delayed-call pass of the frame, PostLateUpdate.ScriptRunDelayedDynamicFrameRate: what was
             // turned on after the Update pass (a director's activation track, an AnimationEvent, a LateUpdate) starts
             // here, before the end-of-frame coroutines (tests/conformance start-order-anim-event,

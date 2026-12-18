@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-end-eval",
+  "case": "negative-eval",
+  "fps": 50,
+  "ulps": 8
+}

@@ -41,6 +41,15 @@ public:
     // Play() made or restarted the graph and it hasn't been evaluated yet: Unity evaluates a played graph (its activation
     // and animation tracks) in its first directors' pass (hold_pass), not inside Play().
     bool eval_pending = false;
+    // PlayableDirector.time = v: the next evaluation (Evaluate() or update_directors) consumes this and evaluates at
+    // pd->time with dt = 0 (unclamped/unwrapped).
+    bool time_dirty = false;
+    // Evaluate() on a playing DirectorWrapMode.None timeline with an ActivationTrack at time >= duration: Unity's
+    // PlayableDirector.state reports Paused while update_directors still runs its end-clamp, evaluation, and stop.
+    bool eval_done = false;
+    // DirectorWrapMode.None without an ActivationTrack already evaluated at >= duration (via previous advance or
+    // Evaluate()), so its next update_directors pass stops it.
+    bool end_evaluated = false;
 
     Object* playable_asset() const;
     void set_playable_asset(Object* o);

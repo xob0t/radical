@@ -1,0 +1,13 @@
+BEGIN timeline-end-eval loop-eval
+event f=-1 what=played who=loop t=d:0000000000000000 st=play
+frame f=0 t=d:0000000000000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame f=1 t=d:3F947AE0C0000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+before_set f=2 t=d:3F947AE0C0000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+after_set f=2 t=d:3FF0000000000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+after_eval f=2 t=d:3FF0000000000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:40000000
+frame f=2 t=d:3F947AE0C00465E0 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame f=3 t=d:3FA47AE0C00232F0 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame f=4 t=d:3FAEB851200232F0 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame f=5 t=d:3FB47AE0C0011978 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame f=6 t=d:3FB99998F0011978 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+END

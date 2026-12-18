@@ -164,7 +164,11 @@ double timeline_asset_duration(int32_t duration_mode, double fixed_duration, dou
 void director_stop(PlayableDirector* pd);
 void director_pause(PlayableDirector* pd);
 void director_resume(PlayableDirector* pd);
+void director_set_time(PlayableDirector* pd, double value);
 void director_evaluate(PlayableDirector* pd);
+// Flushes ActivationTrack post-playback actions queued by director_stop() (Unity runs ActivationMixerPlayable's
+// OnPlayableDestroy at Update.DirectorUpdate or PostLateUpdate rather than synchronously inside Stop()).
+void flush_director_post_playback();
 double director_duration(PlayableDirector* pd);
 // Moves the director's time by dt (its root playable's speed scales it, a paused root holds it) and evaluates it, with
 // its wrap mode at either end (a negative speed stops at 0 in Hold and None, and wraps in Loop): the per-frame update,

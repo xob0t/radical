@@ -178,7 +178,11 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::GetTime()", double, playabl
 // Like PlayableDirector.time: the timeline is evaluated there on its next update or Evaluate.
 RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::SetTime(System.Double)", void, playable_handle_set_time,
               (ManagedHandle* self, double value)) {
-    if (PlayableDirector* pd = director_of(self, "PlayableHandle.SetTime")) pd->time = value;
+    if (PlayableDirector* pd = director_of(self, "PlayableHandle.SetTime")) {
+        pd->time = value;
+        pd->eval_done = false;
+        pd->end_evaluated = false;
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::GetDuration()", double, playable_handle_get_duration,

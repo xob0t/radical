@@ -194,6 +194,26 @@ std::vector<PlayableDirector::AnimationClipState> parse_animation_layer(Il2CppOb
             out.push_back(c);
         }
     }
+    // Unity's TrackAsset.CalculateExtrapolationTimes(): recompute pre/post extrapolation times from clip gaps
+    // when building the track playable (script-created TimelineAssets serialize 0 for both).
+    if (!out.empty() && !out[0].infinite) {
+        std::stable_sort(out.begin(), out.end(), [](const PlayableDirector::AnimationClipState& a,
+                                                    const PlayableDirector::AnimationClipState& b) {
+            return a.start < b.start;
+        });
+        for (auto& c : out) {
+            c.pre_time = 0.0;
+            c.post_time = 0.0;
+        }
+        if (out.front().pre_mode != 0 && out.front().start > 0.0) out.front().pre_time = out.front().start;
+        for (size_t i = 0; i + 1 < out.size(); i++) {
+            const double gap = out[i + 1].start - out[i].end;
+            if (gap <= 0.0) continue;
+            if (out[i].post_mode != 0) out[i].post_time = gap;
+            else if (out[i + 1].pre_mode != 0) out[i + 1].pre_time = gap;
+        }
+        if (out.back().post_mode != 0) out.back().post_time = std::numeric_limits<double>::infinity();
+    }
     std::stable_sort(out.begin(), out.end(), [](const PlayableDirector::AnimationClipState& a,
                                                 const PlayableDirector::AnimationClipState& b) {
         return a.reach() < b.reach();
@@ -235,6 +255,7 @@ void parse_animation_track(PlayableDirector* pd, Il2CppObject* track_obj, double
 // order, each over the ones before it where it animates something (a track in a gap gives nothing). `sync`
 // (PlayableDirector.Evaluate): applied now, so the script that called it sees the result.
 void evaluate_animation_tracks(PlayableDirector* pd, double t, bool sync) {
+    if (t < 0.0) return;  // Unity leaves AnimationTrack poses untouched at negative timeline times
     const int32_t pd_id = pd->instance_id;
     const bool at_end = pd->duration > 0.0 && t >= pd->duration;
     std::vector<std::pair<int32_t, std::vector<std::vector<anim::TimelineSample>>>> poses;
@@ -412,12 +433,52 @@ void evaluate_director_interval(PlayableDirector* pd, double prev_time, double c
 
 namespace {
 int64_t g_director_pass = 0;  // update_directors passes so far (the current one, while it runs)
+
+struct PendingPostPlayback {
+    int32_t director_id = 0;
+    std::vector<PlayableDirector::ActivationTrackState> tracks;
+};
+std::vector<PendingPostPlayback> g_pending_post_playback;
+
+void apply_activation_post_playback(const std::vector<PlayableDirector::ActivationTrackState>& tracks) {
+    for (const auto& tr : tracks) {
+        GameObject* target = live_game_object(tr.target_id);
+        if (!target || target->destroying || g_unloading_scenes.count(target->scene_handle)) continue;
+        if (tr.post_playback_state == 0) set_active(target, true);
+        else if (tr.post_playback_state == 1) set_active(target, false);
+        else if (tr.post_playback_state == 2 && tr.captured_initial) set_active(target, tr.initial_active);
+    }
+}
+
+void flush_director_post_playback_for(int32_t director_id) {
+    std::vector<PendingPostPlayback> mine;
+    for (auto it = g_pending_post_playback.begin(); it != g_pending_post_playback.end();) {
+        if (it->director_id == director_id) {
+            mine.push_back(std::move(*it));
+            it = g_pending_post_playback.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto& item : mine) apply_activation_post_playback(item.tracks);
+}
+
 }  // namespace
 
 }  // namespace
+
+void flush_director_post_playback() {
+    if (g_pending_post_playback.empty()) return;
+    std::vector<PendingPostPlayback> batch;
+    batch.swap(g_pending_post_playback);
+    for (const auto& item : batch) apply_activation_post_playback(item.tracks);
+}
+
+void director_advance_impl(PlayableDirector* pd, double dt, std::vector<int32_t>* defer_stop);
 
 void update_directors(const std::string& where) {
     ++g_director_pass;
+    flush_director_post_playback();
     std::vector<PlayableDirector*> dirs = objects_of_class<PlayableDirector>(ClassID::PlayableDirector);
     dirs.erase(std::remove_if(dirs.begin(), dirs.end(),
                               [](const PlayableDirector* pd) {
@@ -430,6 +491,7 @@ void update_directors(const std::string& where) {
     std::vector<int32_t> dir_ids;
     dir_ids.reserve(dirs.size());
     for (PlayableDirector* pd : dirs) dir_ids.push_back(pd->instance_id);
+    std::vector<int32_t> auto_stop_ids;
     for (int32_t id : dir_ids) {
         PlayableDirector* pd = live_director(id);
         if (!pd || pd->destroying) continue;
@@ -461,7 +523,16 @@ void update_directors(const std::string& where) {
         if (pd->update_mode == 0 || pd->update_mode == 1) dt = double(state.delta_time);
         else if (pd->update_mode == 2) dt = double(state.unscaled_delta_time);
         icalls::set_phase(where + " PlayableDirector");
-        director_advance(pd, dt);
+        director_advance_impl(pd, dt, &auto_stop_ids);
+    }
+    // Unity finishes evaluating all directors in Update.DirectorUpdate before sending stopped events for None
+    // directors that completed in this pass (tests/conformance timeline-end-eval-far-past).
+    for (int32_t id : auto_stop_ids) {
+        PlayableDirector* pd = live_director(id);
+        if (pd && !pd->destroying && pd->play_state == 1) {
+            icalls::set_phase(where + " PlayableDirector");
+            director_stop(pd);
+        }
     }
 }
 
@@ -495,7 +566,7 @@ void new_graph(PlayableDirector* pd) {
 // post-playback state (Active, Inactive, Revert; LeaveAsIs does nothing), then its AnimationTracks let go of their
 // Animators (anim::release_timeline). Targets being destroyed or in a scene being unloaded are left alone. False when
 // the director went away during the callbacks.
-bool release_graph(PlayableDirector* pd) {
+bool release_graph(PlayableDirector* pd, bool defer_activation = false) {
     const int32_t pd_id = pd->instance_id;
     {
         std::vector<int32_t> animators;
@@ -509,15 +580,25 @@ bool release_graph(PlayableDirector* pd) {
         }
     }
     // A snapshot: SetActive callbacks may rebuild or clear the tracks (playableAsset = null, Evaluate).
-    const std::vector<PlayableDirector::ActivationTrackState> tracks = pd->activation_tracks;
+    std::vector<PlayableDirector::ActivationTrackState> tracks = pd->activation_tracks;
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
-    for (const auto& tr : tracks) {
-        GameObject* target = live_game_object(tr.target_id);
-        if (!target || target->destroying || g_unloading_scenes.count(target->scene_handle)) continue;
-        if (tr.post_playback_state == 0) set_active(target, true);
-        else if (tr.post_playback_state == 1) set_active(target, false);
-        else if (tr.post_playback_state == 2 && tr.captured_initial) set_active(target, tr.initial_active);
-        if (live_director(pd_id) != pd) return false;
+    if (defer_activation) {
+        bool any = false;
+        for (const auto& tr : tracks)
+            if (tr.post_playback_state != 3) {
+                any = true;
+                break;
+            }
+        if (any) g_pending_post_playback.push_back({pd_id, std::move(tracks)});
+    } else {
+        for (const auto& tr : tracks) {
+            GameObject* target = live_game_object(tr.target_id);
+            if (!target || target->destroying || g_unloading_scenes.count(target->scene_handle)) continue;
+            if (tr.post_playback_state == 0) set_active(target, true);
+            else if (tr.post_playback_state == 1) set_active(target, false);
+            else if (tr.post_playback_state == 2 && tr.captured_initial) set_active(target, tr.initial_active);
+            if (live_director(pd_id) != pd) return false;
+        }
     }
     release_animation_tracks(pd);
     return live_director(pd_id) == pd;
@@ -528,6 +609,9 @@ bool release_graph(PlayableDirector* pd) {
 void director_play(PlayableDirector* pd) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
+    flush_director_post_playback_for(pd_id);
+    pd = live_director(pd_id);
+    if (!pd || pd->destroying) return;
     ensure_director_parsed(pd);
     // Play() makes the graph when there is none; one that exists (paused, or from RebuildGraph) is kept, with its
     // root speed.
@@ -539,6 +623,9 @@ void director_play(PlayableDirector* pd) {
     // director's stopped event: tests/conformance timeline-chain) or after it.
     pd->hold_pass = g_director_pass + 1;
     pd->time = pd->initial_time;
+    pd->time_dirty = false;
+    pd->eval_done = false;
+    pd->end_evaluated = false;
     for (auto& tr : pd->activation_tracks) tr.captured_initial = false;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
     pd = live_director(pd_id);
@@ -557,7 +644,10 @@ void director_stop(PlayableDirector* pd) {
     pd->play_state = 0;
     pd->graph_active = false;
     pd->time = 0.0;
-    if (!was_active || !release_graph(pd)) return;
+    pd->time_dirty = false;
+    pd->eval_done = false;
+    pd->end_evaluated = false;
+    if (!was_active || !release_graph(pd, /*defer_activation=*/true)) return;
     pd = live_director(pd_id);
     if (pd && !pd->destroying) send_director_event(pd, "SendOnPlayableDirectorStop", "stopped");
 }
@@ -565,6 +655,7 @@ void director_stop(PlayableDirector* pd) {
 void director_pause(PlayableDirector* pd) {
     if (!pd || pd->destroying || pd->play_state == 0) return;
     pd->play_state = 0;
+    pd->eval_done = false;
     send_director_event(pd, "SendOnPlayableDirectorPause", "paused");
 }
 
@@ -574,51 +665,103 @@ void director_resume(PlayableDirector* pd) {
     if (!pd || pd->destroying || pd->play_state == 1 || !pd->graph_active) return;
     ensure_director_parsed(pd);
     pd->play_state = 1;
+    pd->eval_done = false;
     send_director_event(pd, "SendOnPlayableDirectorPlay", "played");
 }
 
-void director_evaluate(PlayableDirector* pd) {
-    if (!pd) return;
-    evaluate_director_interval(pd, -1.0, pd->time, true);
+void director_set_time(PlayableDirector* pd, double value) {
+    if (!pd || pd->destroying) return;
+    pd->time = value;
+    pd->time_dirty = true;
+    pd->eval_done = false;
+    pd->end_evaluated = false;
 }
 
-void director_advance(PlayableDirector* pd, double dt) {
+void director_evaluate(PlayableDirector* pd) {
+    if (!pd || pd->destroying) return;
+    const int32_t pd_id = pd->instance_id;
+    pd->time_dirty = false;
+    pd->eval_pending = false;
+    evaluate_director_interval(pd, -1.0, pd->time, true);
+    pd = live_director(pd_id);
+    if (!pd || pd->destroying) return;
+    if (pd->play_state == 1 && pd->wrap_mode == 2 && pd->duration > 0.0 && pd->time >= pd->duration) {
+        if (pd->has_activation_track || !pd->activation_tracks.empty()) {
+            pd->eval_done = true;
+            pd->end_evaluated = false;
+        } else {
+            pd->eval_done = false;
+            pd->end_evaluated = true;
+        }
+    } else {
+        pd->eval_done = false;
+        pd->end_evaluated = false;
+    }
+}
+
+void director_advance_impl(PlayableDirector* pd, double dt, std::vector<int32_t>* defer_stop) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
     ensure_director_parsed(pd);
-    // DirectorWrapMode.None: a timeline that reached its end shows its last time on that frame and stops on the next
-    // update, as Unity's (tests/conformance timeline-chain); with an ActivationTrack it stops on the update it gets
-    // there (below).
-    if (pd->wrap_mode == 2 && pd->duration > 0.0 && pd->time >= pd->duration) {
-        if (pd->play_state == 1) director_stop(pd);
+    const bool has_act = pd->has_activation_track || !pd->activation_tracks.empty();
+    auto stop_or_defer = [&](PlayableDirector* p) {
+        if (defer_stop) defer_stop->push_back(p->instance_id);
+        else director_stop(p);
+    };
+
+    // PlayableDirector.time = v without an intervening Evaluate(): the next update evaluates at pd->time with dt = 0
+    // (unclamped/unwrapped), consuming time_dirty (tests/conformance timeline-end-eval-mid-seek, -no-eval).
+    if (pd->time_dirty) {
+        pd->time_dirty = false;
+        evaluate_director_interval(pd, -1.0, pd->time);
+        pd = live_director(pd_id);
+        if (!pd || pd->destroying || pd->play_state != 1) return;
+        if (pd->wrap_mode == 2 && pd->duration > 0.0 && pd->time >= pd->duration) {
+            if (has_act) stop_or_defer(pd);
+            else pd->end_evaluated = true;
+        }
         return;
     }
+
+    // DirectorWrapMode.None without an ActivationTrack: a timeline that already evaluated at >= duration on its
+    // previous update (or via Evaluate()) stops on this update (tests/conformance timeline-chain,
+    // timeline-end-eval-none-no-act).
+    if (pd->wrap_mode == 2 && pd->duration > 0.0 && pd->end_evaluated && pd->time >= pd->duration) {
+        if (pd->play_state == 1) stop_or_defer(pd);
+        return;
+    }
+
     const double prev = pd->time;
-    pd->time += dt * (pd->root_paused ? 0.0 : pd->root_speed);
+    const double delta = dt * (pd->root_paused ? 0.0 : pd->root_speed);
+    pd->time += delta;
     const double dur = pd->duration;
     if (dur > 0.0 && pd->wrap_mode == 1) {  // Loop, both ways
-        if (pd->time >= dur || pd->time < 0.0) {
+        if (pd->time >= dur || (delta < 0.0 && pd->time < 0.0)) {
             pd->time = std::fmod(pd->time, dur);
             if (pd->time < 0.0) pd->time += dur;
         }
         evaluate_director_interval(pd, prev, pd->time);
         return;
     }
-    if (pd->time < 0.0) pd->time = 0.0;  // Hold and None: a negative speed stops at the start
+    if (delta < 0.0 && pd->time < 0.0) pd->time = 0.0;  // Hold and None: a negative speed stops at the start
     if (dur > 0.0 && pd->time >= dur) {
-        pd->time = dur;  // Hold stays there; None stops on its next update (above)
+        pd->time = dur;  // Hold stays there; None evaluates at dur (below) and stops now (with ActivationTrack) or next update
         evaluate_director_interval(pd, prev, pd->time);
-        // Unity stops a None timeline with an ActivationTrack (any: bound or not, muted ones aside) on the update it
-        // reaches its end, sending stopped before LateUpdate (tests/conformance timeline-chain-activation; Rubinite's
-        // cutscenes in the real game).
-        if (pd->wrap_mode == 2 && (pd->has_activation_track || !pd->activation_tracks.empty())) {
+        if (pd->wrap_mode == 2) {
             pd = live_director(pd_id);
-            if (pd && !pd->destroying && pd->play_state == 1) director_stop(pd);
+            if (!pd || pd->destroying || pd->play_state != 1) return;
+            // Unity stops a None timeline with an ActivationTrack (any: bound or not, muted ones aside) on the update
+            // it reaches its end, sending stopped before LateUpdate (tests/conformance timeline-chain-activation,
+            // timeline-end-eval-none).
+            if (has_act) stop_or_defer(pd);
+            else pd->end_evaluated = true;
         }
         return;
     }
     evaluate_director_interval(pd, prev, pd->time);
 }
+
+void director_advance(PlayableDirector* pd, double dt) { director_advance_impl(pd, dt, nullptr); }
 
 double director_duration(PlayableDirector* pd) {
     if (!pd) return 0.0;
@@ -631,6 +774,9 @@ double director_duration(PlayableDirector* pd) {
 void director_rebuild_graph(PlayableDirector* pd) {
     if (!pd || pd->destroying) return;
     const int32_t pd_id = pd->instance_id;
+    flush_director_post_playback_for(pd_id);
+    pd = live_director(pd_id);
+    if (!pd || pd->destroying) return;
     if (pd->graph_active && !release_graph(pd)) return;
     pd = live_director(pd_id);
     if (!pd || pd->destroying) return;
@@ -639,9 +785,15 @@ void director_rebuild_graph(PlayableDirector* pd) {
 }
 
 void director_destroyed(PlayableDirector* pd) {
-    if (!pd || pd->destroyed || !pd->graph_active) return;
+    if (!pd || pd->destroyed) return;
+    const int32_t pd_id = pd->instance_id;
+    flush_director_post_playback_for(pd_id);
+    if (!pd->graph_active) return;
     pd->graph_active = false;
     pd->play_state = 0;
+    pd->time_dirty = false;
+    pd->eval_done = false;
+    pd->end_evaluated = false;
     release_graph(pd);
 }
 

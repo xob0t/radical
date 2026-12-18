@@ -1682,7 +1682,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Evaluate_Injected(System.
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetPlayState_Injected(System.IntPtr)", int32_t,
               director_get_play_state, (intptr_t self)) {
     auto* pd = object_cast<PlayableDirector>(self);
-    return pd ? pd->play_state : 0;
+    return (pd && pd->play_state == 1 && !pd->eval_done) ? 1 : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_time_Injected(System.IntPtr)", double, director_get_time,
@@ -1693,7 +1693,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_time_Injected(System.
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::set_time_Injected(System.IntPtr,System.Double)", void,
               director_set_time, (intptr_t self, double value)) {
-    if (auto* pd = object_cast<PlayableDirector>(self)) pd->time = value;
+    player::director_set_time(object_cast<PlayableDirector>(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_duration_Injected(System.IntPtr)", double,

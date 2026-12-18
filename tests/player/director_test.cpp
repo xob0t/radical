@@ -128,7 +128,12 @@ int main() {
         player::director_play(pd);
         player::director_evaluate(pd);  // Play() applies nothing itself (its first directors' pass would)
         const bool all_on = to_active->active_self() && to_inactive->active_self() && to_revert->active_self() && leave->active_self();
-        if (how == 0) player::director_stop(pd);
+        if (how == 0) {
+            player::director_stop(pd);
+            expect(to_active->active_self() && to_inactive->active_self() && to_revert->active_self() && leave->active_self(),
+                   "Stop() defers ActivationTrack post-playback until the next director/post-late flush");
+            player::flush_director_post_playback();
+        }
         else if (how == 1) player::director_rebuild_graph(pd);
         else player::destroy_immediate(pd);
         char msg[160];
