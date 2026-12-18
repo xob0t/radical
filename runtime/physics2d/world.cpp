@@ -336,6 +336,26 @@ bool affine_differs(const Affine& p, const Affine& q) {
     return d(p.a, q.a) || d(p.b, q.b) || d(p.c, q.c) || d(p.d, q.d) || d(p.tx, q.tx) || d(p.ty, q.ty);
 }
 
+// R(-angle) * [linear(w), col_z]: the unrotated 2D linear basis of a body's Transform (columns X, Y, Z projected to XY).
+inline void unrotated_linear_basis(const Affine& w, Vector2 col_z, float angle, float out[6]) {
+    if (angle != 0.0f) {
+        const detmath::SinCos sc = detmath::sincos(-angle);
+        out[0] = sc.c * w.a - sc.s * w.b;
+        out[1] = sc.s * w.a + sc.c * w.b;
+        out[2] = sc.c * w.c - sc.s * w.d;
+        out[3] = sc.s * w.c + sc.c * w.d;
+        out[4] = sc.c * col_z.x - sc.s * col_z.y;
+        out[5] = sc.s * col_z.x + sc.c * col_z.y;
+    } else {
+        out[0] = w.a;
+        out[1] = w.b;
+        out[2] = w.c;
+        out[3] = w.d;
+        out[4] = col_z.x;
+        out[5] = col_z.y;
+    }
+}
+
 // inverse(pose) * m: m expressed in the pose's frame. The last angle's cosine and sine are kept (by its bits): the
 // colliders of one body, and bodies that don't turn, ask for the same angle again.
 Affine relative_to(const Pose& pose, const Affine& m) {
@@ -658,6 +678,26 @@ inline Affine affine_walk_finish(AffineWalk w, const Transform* from) {
     return {w.ex.x, w.ex.y, w.ey.x, w.ey.y, w.p.x, w.p.y};
 }
 
+// world_affine(t) together with the XY projection of t's local Z axis, using the exact same scale/rotate
+// chain as affine_walk_start/up so 3D-tilted bodies track child local-Z projections consistently.
+void world_affine_and_z(const Transform* t, Affine& out_w, Vector2& out_z) {
+    if (!t) {
+        out_w = {};
+        out_z = {0.0f, 0.0f};
+        return;
+    }
+    AffineWalk w = affine_walk_start(t);
+    Vector3 ez =
+        rotate(t->local_rotation, {0.0f * t->local_scale.x, 0.0f * t->local_scale.y, 1.0f * t->local_scale.z});
+    for (const Transform* cur = t->parent; cur; cur = cur->parent) {
+        affine_walk_up(w, cur);
+        const Vector3& s = cur->local_scale;
+        ez = rotate(cur->local_rotation, {ez.x * s.x, ez.y * s.y, ez.z * s.z});
+    }
+    out_w = {w.ex.x, w.ex.y, w.ey.x, w.ey.y, w.p.x, w.p.y};
+    out_z = {ez.x, ez.y};
+}
+
 }  // namespace
 
 Affine world_affine(const Transform* t) {
@@ -732,28 +772,45 @@ void write_pose(Rigidbody2D* rb, const b2Vec2& p, float angle) {
     if (!t) return;
     // Whether this write may count as the body's own (pose_sync): nothing else changed its Transform chain since
     // pose_sync accounted for it (or since the body's last own write), and a turn of the body keeps where its colliders
-    // sit on it (no non-uniform scale or tilt above it, no tilt of its own).
+    // sit on it (no non-uniform or mirrored scale or tilt above it, no tilt of its own).
     uint64_t before = 0;
     bool rigid = t->local_rotation.x == 0.0f && t->local_rotation.y == 0.0f;
     for (const Transform* cur = t; cur; cur = cur->parent) {
         if (cur->transform_version > before) before = cur->transform_version;
-        if (cur != t && (std::fabs(cur->local_scale.x) != std::fabs(cur->local_scale.y) ||
+        if (cur != t && (cur->local_scale.x != cur->local_scale.y ||
                          cur->local_rotation.x != 0.0f || cur->local_rotation.y != 0.0f))
             rigid = false;
     }
     const bool own = rigid && rb->accounted_version != 0 && before == rb->accounted_version;
     const Pose now = transform_pose(t);
-    if (std::fabs(p.x - now.x) > 1e-6f * (1 + std::fabs(p.x)) || std::fabs(p.y - now.y) > 1e-6f * (1 + std::fabs(p.y))) {
+    const bool write_pos =
+        std::fabs(p.x - now.x) > 1e-6f * (1 + std::fabs(p.x)) || std::fabs(p.y - now.y) > 1e-6f * (1 + std::fabs(p.y));
+    if (write_pos) {
         const float z = t->position().z;
         t->set_position({p.x, p.y, z});
     }
     const float delta = wrap_angle(angle - now.angle);
-    if (std::fabs(delta) > 1e-6f) {
+    const bool write_rot = std::fabs(delta) > 1e-6f;
+    if (write_rot) {
         const detmath::SinCos h = detmath::sincos(delta * 0.5f);
         const Quaternion q{0, 0, h.s, h.c};
         t->set_rotation(q * t->rotation());
     }
     const Pose next_synced{p.x, p.y, wrap_angle(angle)};
+    // Clear the rigid-body basis cache whenever Transform's pose or unrotated linear basis may no longer
+    // exactly match next_synced / synced_body_basis (e.g. a sub-tolerance skip leaving rb->synced !=
+    // transform_pose(t), a rotation write, a non-rigid/external-edit write, or parent/RectTransform position
+    // rounding). Unparented plain Transforms translating without rotating pay zero extra work.
+    if (rb->has_synced_body_basis) {
+        if (!own || write_rot || next_synced.angle != now.angle) {
+            rb->has_synced_body_basis = false;
+        } else if (!write_pos) {
+            if (next_synced.x != now.x || next_synced.y != now.y) rb->has_synced_body_basis = false;
+        } else if (t->parent || t->class_id != ClassID::Transform) {
+            const Vector3 after_pos = t->position();
+            if (after_pos.x != next_synced.x || after_pos.y != next_synced.y) rb->has_synced_body_basis = false;
+        }
+    }
     const bool synced_changed = !rb->has_synced || next_synced.x != rb->synced.x || next_synced.y != rb->synced.y ||
                                 next_synced.angle != rb->synced.angle;
     rb->synced = next_synced;
@@ -1022,6 +1079,31 @@ void build_fixtures(Collider2D* c, Rigidbody2D* rb, const KnownPose* known = nul
         c->host = rb->body;
         c->own_body = false;
         host_pose = rb->synced;
+        // Fixtures bake relative_to(rb->synced, w). If rb->synced does not exactly match body_t's current
+        // pose or body_t's unrotated linear basis differs from synced_body_basis, invalidate the basis cache
+        // so the next sync_body_pose() bumps collider_pose_seq and rebuilds this collider once synced catches up.
+        if (rb->has_synced_body_basis) {
+            const Transform* body_t = transform_of(rb);
+            if (!rb->has_synced || !body_t) {
+                rb->has_synced_body_basis = false;
+            } else {
+                const Pose bp = transform_pose(body_t);
+                if (bp.x != rb->synced.x || bp.y != rb->synced.y || bp.angle != rb->synced.angle) {
+                    rb->has_synced_body_basis = false;
+                } else {
+                    Affine bw;
+                    Vector2 col_z;
+                    world_affine_and_z(body_t, bw, col_z);
+                    float basis[6];
+                    unrotated_linear_basis(bw, col_z, bp.angle, basis);
+                    if (basis[0] != rb->synced_body_basis[0] || basis[1] != rb->synced_body_basis[1] ||
+                        basis[2] != rb->synced_body_basis[2] || basis[3] != rb->synced_body_basis[3] ||
+                        basis[4] != rb->synced_body_basis[4] || basis[5] != rb->synced_body_basis[5]) {
+                        rb->has_synced_body_basis = false;
+                    }
+                }
+            }
+        }
     } else {
         host_pose = known && known->has_own_pose ? known->own_pose : transform_pose(t);
         b2BodyDef bd;
@@ -1679,6 +1761,7 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
     }
     Pose p;
     Affine w;
+    Vector2 col_z{0.0f, 0.0f};
     bool have_w = false;
     if (!t->parent && t->class_id == ClassID::Transform) {
         const Quaternion& r = t->local_rotation;
@@ -1693,7 +1776,7 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         p = transform_pose(t);
     }
     if (cache_on && !have_w) {
-        w = world_affine(t);
+        world_affine_and_z(t, w, col_z);
         have_w = true;
     }
     if (cache_on && rb->has_live_joint) {
@@ -1731,23 +1814,19 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
             rb->collider_pose_seq++;
             rb->collider_version = wv;
         } else {
-            float ba = w.a, bb = w.b, bc = w.c, bd = w.d;
-            if (p.angle != 0.0f) {
-                const float ca = detmath::cos(-p.angle);
-                const float sa = detmath::sin(-p.angle);
-                ba = ca * w.a - sa * w.b;
-                bb = sa * w.a + ca * w.b;
-                bc = ca * w.c - sa * w.d;
-                bd = sa * w.c + ca * w.d;
-            }
+            float basis[6];
+            unrotated_linear_basis(w, col_z, p.angle, basis);
             const bool basis_changed = !was_synced || !rb->has_synced_body_basis ||
-                                       ba != rb->synced_body_basis[0] || bb != rb->synced_body_basis[1] ||
-                                       bc != rb->synced_body_basis[2] || bd != rb->synced_body_basis[3];
+                                       basis[0] != rb->synced_body_basis[0] || basis[1] != rb->synced_body_basis[1] ||
+                                       basis[2] != rb->synced_body_basis[2] || basis[3] != rb->synced_body_basis[3] ||
+                                       basis[4] != rb->synced_body_basis[4] || basis[5] != rb->synced_body_basis[5];
             if (basis_changed) {
-                rb->synced_body_basis[0] = ba;
-                rb->synced_body_basis[1] = bb;
-                rb->synced_body_basis[2] = bc;
-                rb->synced_body_basis[3] = bd;
+                rb->synced_body_basis[0] = basis[0];
+                rb->synced_body_basis[1] = basis[1];
+                rb->synced_body_basis[2] = basis[2];
+                rb->synced_body_basis[3] = basis[3];
+                rb->synced_body_basis[4] = basis[4];
+                rb->synced_body_basis[5] = basis[5];
                 rb->has_synced_body_basis = true;
                 rb->collider_pose_seq++;
                 rb->collider_version = wv;
@@ -1756,6 +1835,7 @@ void sync_body_pose(Rigidbody2D* rb, uint64_t epoch, bool cache_on) {
         rb->synced_transform_version = wv;
         rb->accounted_version = wv;
     } else {
+        rb->has_synced_body_basis = false;
         rb->collider_pose_seq++;
     }
     rb->synced_go_id = rb->game_object ? rb->game_object->instance_id : 0;
@@ -4285,6 +4365,7 @@ void set_substep_cache_enabled_for_test(bool enabled) {
     g_last_pose_reparent_gen = 0;
     g_trigger_cache_dirty = true;
     for (Collider2D* c : g_colliders) c->trigger_cache.valid = false;
+    for (Rigidbody2D* rb : g_bodies) rb->has_synced_body_basis = false;
 }
 
 uint64_t pose_sync_walks_for_test() { return g_pose_sync_walks_for_test; }
