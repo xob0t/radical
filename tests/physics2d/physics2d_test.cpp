@@ -3316,6 +3316,55 @@ int main() {
                 flush_graveyard();
             }
 
+            // 10c (physics-driven reversal under mirrored parent): rotating via Box2D (+900 deg/s then -900 deg/s
+            // back to angle 0) under parent scale (-1, 1, 1) must not treat the reflection as rigid in write_pose()
+            // (written_version must not short-circuit sync_body_pose()), so cached built_relative matches uncached.
+            {
+                auto run_mirrored_reversal = [&](bool cache_enabled) -> Affine {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_enabled);
+                    settings().gravity = {0, 0};
+                    settings().auto_sync_transforms = true;
+                    GameObject* p_go = make_go("mrev_parent", {0.0f, 0.0f, 0.0f});
+                    set_scale(p_go, {-1.0f, 1.0f, 1.0f});
+                    GameObject* b_go = make_go("mrev_body", {0.0f, 0.0f, 0.0f});
+                    b_go->transform()->set_parent(p_go->transform(), false);
+                    auto* b_rb = add_body(b_go, 0);
+                    b_rb->angular_damping = 0.0f;
+                    GameObject* c_go = make_go("mrev_child", {1.0f, 0.0f, 0.0f});
+                    c_go->transform()->set_parent(b_go->transform(), false);
+                    Collider2D* c_col = add_box(c_go, {1.0f, 1.0f});
+                    player::set_active(c_go, false);
+                    sync_transforms();
+
+                    // Step +18 deg via Box2D, then activate child collider while rotated and sync.
+                    set_body_angular_velocity(b_rb, 900.0f);
+                    simulate(0.02f);
+                    player::set_active(c_go, true);
+                    sync_transforms();
+
+                    // Reverse angular velocity and step back to angle 0 purely via Box2D (no external Transform edit),
+                    // then sync again so the post-step write_pose() is reconciled.
+                    set_body_angular_velocity(b_rb, -900.0f);
+                    simulate(0.02f);
+                    sync_transforms();
+                    const Affine rel = c_col->built_relative;
+
+                    destroy(c_go);
+                    destroy(b_go);
+                    destroy(p_go);
+                    flush_graveyard();
+                    return rel;
+                };
+                const Affine uncached = run_mirrored_reversal(false);
+                const Affine cached = run_mirrored_reversal(true);
+                expect(std::fabs(cached.tx - (-1.0f)) < 1e-4f && std::fabs(cached.ty) < 1e-4f &&
+                           std::fabs(cached.tx - uncached.tx) < 1e-6f &&
+                           std::fabs(cached.ty - uncached.ty) < 1e-6f &&
+                           std::fabs(cached.a - uncached.a) < 1e-6f && std::fabs(cached.b - uncached.b) < 1e-6f,
+                       "rot mirrored reversal: physics-driven rotation back to 0 rebuilds child collider to (-1, 0) matching uncached");
+            }
+
             // 10d. build_fixtures() invalidation when collider is built while rb->synced != transform_pose(body_t)
             // or while body_t's unrotated linear basis differs from synced_body_basis (without write_pose()).
             {
@@ -3420,6 +3469,44 @@ int main() {
                 destroy(id_body);
                 destroy(id_parent);
                 flush_graveyard();
+            }
+
+            // 10f. 3D-tilted body: flipping X rotation (+60 deg -> -60 deg) preserves the 2D XY columns (ex, ey)
+            // while negating local-Z's XY projection (ez.xy). synced_body_basis[6] tracks col_z so a child with
+            // nonzero local Z bumps collider_pose_seq and rebuilds built_relative.ty identically to uncached sync.
+            {
+                auto run_tilted = [&](bool cache_enabled, uint32_t* out_seq_before, uint32_t* out_seq_after) -> Affine {
+                    begin();
+                    set_substep_cache_enabled_for_test(cache_enabled);
+                    settings().auto_sync_transforms = true;
+                    GameObject* t_go = make_go("tilt_body", {0.0f, 0.0f, 0.0f});
+                    auto* t_rb = add_body(t_go, 1);  // Kinematic
+                    const float half60 = 30.0f * 3.14159265358979323846f / 180.0f;
+                    t_go->transform()->set_local_rotation({std::sin(half60), 0.0f, 0.0f, std::cos(half60)});
+                    GameObject* tc_go = make_go("tilt_child", {3.0f, 0.0f, 1.0f});
+                    tc_go->transform()->set_parent(t_go->transform(), false);
+                    Collider2D* tc_col = add_box(tc_go, {1.0f, 1.0f});
+                    sync_transforms();
+                    if (out_seq_before) *out_seq_before = t_rb->collider_pose_seq;
+
+                    // Flip X tilt from +60 deg to -60 deg: ex=(1,0,0), ey.xy=(0,0.5) unchanged, ez.xy flips -0.866 -> +0.866.
+                    t_go->transform()->set_local_rotation({-std::sin(half60), 0.0f, 0.0f, std::cos(half60)});
+                    sync_transforms();
+                    if (out_seq_after) *out_seq_after = t_rb->collider_pose_seq;
+                    const Affine rel = tc_col->built_relative;
+
+                    destroy(tc_go);
+                    destroy(t_go);
+                    flush_graveyard();
+                    return rel;
+                };
+                uint32_t seq_before = 0, seq_after = 0;
+                const Affine uncached = run_tilted(false, nullptr, nullptr);
+                const Affine cached = run_tilted(true, &seq_before, &seq_after);
+                expect(seq_after == seq_before + 1 && std::fabs(cached.ty - 0.8660254f) < 1e-4f &&
+                           std::fabs(cached.ty - uncached.ty) < 1e-6f &&
+                           std::fabs(cached.tx - uncached.tx) < 1e-6f,
+                       "tilted body: X tilt flip +60 -> -60 bumps collider_pose_seq and updates child built_relative.ty to +0.866025 matching uncached");
             }
         }
     }
