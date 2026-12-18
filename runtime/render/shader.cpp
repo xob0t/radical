@@ -357,6 +357,7 @@ struct StageProgram::LazyTable {
     std::string shader;
     int pass = 0;
     bool pass_straight_alpha = false;
+    bool pass_is_prepass_final = false;
 
     mutable platform::Mutex lock;
     mutable std::deque<ProgramVariant> materialized;
@@ -633,6 +634,65 @@ bool pass_uses_straight_alpha(const PassState& st) {
     return st.src.prop < 0 && st.src.value == 5.0f;
 }
 
+bool pass_is_prepass_final(const std::map<std::string, std::string>& tags) {
+    for (const auto& [k, v] : tags) {
+        if (strcasecmp(k.c_str(), "LIGHTMODE") == 0 && strcasecmp(v.c_str(), "PrePassFinal") == 0) return true;
+    }
+    return false;
+}
+
+// Single-pass Cg replacements for Legacy Deferred PrePassFinal can evaluate the main directional light directly
+// via _WorldSpaceLightPos0 and _LightColor0 even though Unity's original PrePassFinal DXBC reads _LightBuffer
+// and stripped those uniforms from its reflection table. Synthesize a free constant buffer slot for any missing
+// one that the matched Cg stage source references so GXM binds it and cg_defines emits HAS_* consistently on
+// both Vita and PC --export-cg-jobs.
+void inject_cg_prepass_final_light_params(ProgramVariant& pv, const CgProgram& cg, gfx::Stage stage) {
+    const std::string& src = (stage == gfx::Stage::Vertex) ? cg.vertex : cg.fragment;
+    const bool src_pos = src.find("_WorldSpaceLightPos0") != std::string::npos;
+    const bool src_col = src.find("_LightColor0") != std::string::npos;
+    if (!src_pos && !src_col) return;
+    bool has_pos = false, has_col = false;
+    uint32_t used_slots = 0;
+    for (const CBLayout& cb : pv.cbs) {
+        if (cb.slot >= 0 && cb.slot < 32) used_slots |= (1u << cb.slot);
+        for (const CBParam& cp : cb.params) {
+            if (cp.name == "_WorldSpaceLightPos0") has_pos = true;
+            else if (cp.name == "_LightColor0") has_col = true;
+        }
+    }
+    const bool add_pos = src_pos && !has_pos;
+    const bool add_col = src_col && !has_col;
+    if (!add_pos && !add_col) return;
+    int free_slot = -1;
+    for (int s = 0; s < 14; ++s) {
+        if ((used_slots & (1u << s)) == 0) {
+            free_slot = s;
+            break;
+        }
+    }
+    if (free_slot < 0) return;
+    CBLayout syn;
+    syn.name = "$RadicalLight";
+    syn.prop = property_id(syn.name);
+    syn.slot = free_slot;
+    int off = 0;
+    auto push_vec4 = [&](const char* name) {
+        CBParam cp;
+        cp.prop = property_id(name);
+        cp.name = name;
+        cp.offset = off;
+        cp.type = 0;
+        cp.rows = 4;
+        cp.columns = 1;
+        syn.params.push_back(std::move(cp));
+        off += 16;
+    };
+    if (add_pos) push_vec4("_WorldSpaceLightPos0");
+    if (add_col) push_vec4("_LightColor0");
+    syn.size = off;
+    pv.cbs.push_back(std::move(syn));
+}
+
 // In 2020 the keyword indices refer to this pass's name table, not a shader-wide list.
 void read_pass_keywords(V indices, bool local, const std::map<int, std::string>& names, ShaderData& data,
                         std::vector<uint16_t>& keywords) {
@@ -652,7 +712,7 @@ void read_pass_keywords(V indices, bool local, const std::map<int, std::string>&
 
 void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                 const std::map<int, std::string>& names, const std::string& shader, int pass, const char* what,
-                ShaderData& data, bool pass_straight_alpha, StageProgram& out) {
+                ShaderData& data, bool pass_straight_alpha, bool is_prepass_final, StageProgram& out) {
     V tiers = prog["m_PlayerSubPrograms"];
     V flat = prog["m_SubPrograms"];
     const bool inline_params = !tiers && flat.size() && flat.at(0)["m_GlobalKeywordIndices"];
@@ -694,6 +754,7 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             def->shader = shader;
             def->pass = pass;
             def->pass_straight_alpha = pass_straight_alpha;
+            def->pass_is_prepass_final = is_prepass_final;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < data.keyword_names.size()) def->keyword_names.push_back(data.keyword_names[k]);
@@ -848,8 +909,9 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
         }
         if (def->common) merge_common_params(*def->common, pv);
         ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names, def->pass_straight_alpha};
-        gfx::ProgramLayout layout = layout_of(pv);
         const CgProgram* cg = find_cg_program(key);
+        if (def->pass_is_prepass_final && cg) inject_cg_prepass_final_light_params(pv, *cg, def->stage);
+        gfx::ProgramLayout layout = layout_of(pv);
         if (only_if_precompiled) {
             const bool precompiled =
                 cg && gfx::gxm::has_precompiled_entry(
@@ -998,8 +1060,9 @@ void ensure_variant_ready_impl(const ProgramVariant& cv, bool force_dxbc, bool o
                 apply_matrix_packing(dxbc, dxbc_size, pv);
                 sha256(dxbc, dxbc_size, pv.sha256);
                 ProgramKey key{def->shader, def->pass, def->stage, def->keyword_names, def->pass_straight_alpha};
-                const gfx::ProgramLayout layout = layout_of(pv);
                 pv.cg = find_cg_program(key);
+                if (def->pass_is_prepass_final && pv.cg) inject_cg_prepass_final_light_params(pv, *pv.cg, def->stage);
+                const gfx::ProgramLayout layout = layout_of(pv);
                 pv.has_cg = pv.cg != nullptr;
                 if (pv.cg) cg_program_digest(*pv.cg, key, layout, pv.cg_sha256);
                 if (gfx::Device* dev = render::device()) pv.program = make_program(dev, key, dxbc, dxbc_size, layout);
@@ -1956,7 +2019,7 @@ std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& commo
 void init_stage_lazy(const StageLazyRaw& prog, const SubProgBinaryLayout& lay, bool big_endian, gfx::Stage stage,
                      const BlobRangeSource& src, const std::shared_ptr<const ShaderBlob>& blob,
                      const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
-                     bool pass_straight_alpha, StageProgram& out) {
+                     bool pass_straight_alpha, bool is_prepass_final, StageProgram& out) {
     if (!lay.valid || prog.player_subprograms.size == 0 || !src.read) return;
     auto tbl = std::make_shared<StageProgram::LazyTable>();
     tbl->raw_subprogs.resize(prog.player_subprograms.size);
@@ -1979,6 +2042,7 @@ void init_stage_lazy(const StageLazyRaw& prog, const SubProgBinaryLayout& lay, b
     tbl->shader = shader;
     tbl->pass = pass;
     tbl->pass_straight_alpha = pass_straight_alpha;
+    tbl->pass_is_prepass_final = is_prepass_final;
     out.lazy = std::move(tbl);
 }
 
@@ -2068,10 +2132,11 @@ std::shared_ptr<ShaderData> build_shader_from_raw_lazy(const BlobRangeSource& sr
                 names.reserve(p.name_indices.size());
                 for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
                 const bool straight = pass_uses_straight_alpha(pass.state);
+                const bool prepass_final = pass_is_prepass_final(pass.tags);
                 init_stage_lazy(p.prog_vertex, vs_lay, big_endian, gfx::Stage::Vertex, src, blob, names, data->name,
-                                int(pi), straight, pass.vs);
+                                int(pi), straight, prepass_final, pass.vs);
                 init_stage_lazy(p.prog_fragment, ps_lay, big_endian, gfx::Stage::Fragment, src, blob, names, data->name,
-                                int(pi), straight, pass.ps);
+                                int(pi), straight, prepass_final, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
@@ -2159,7 +2224,7 @@ std::shared_ptr<StageCommonParams> parse_common_raw(const CommonParamsRaw& commo
 void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                     const std::unordered_map<int32_t, std::string>& names, const std::string& shader, int pass,
                     const char* what, const std::vector<std::string>& keyword_names, bool pass_straight_alpha,
-                    StageProgram& out) {
+                    bool is_prepass_final, StageProgram& out) {
     std::shared_ptr<StageCommonParams> common = parse_common_raw(prog.common, names);
     std::set<std::vector<uint16_t>> seen_keywords;
     for (size_t t = 0; t < prog.player_subprograms.size(); t++) {
@@ -2188,6 +2253,7 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
             def->shader = shader;
             def->pass = pass;
             def->pass_straight_alpha = pass_straight_alpha;
+            def->pass_is_prepass_final = is_prepass_final;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
@@ -2284,10 +2350,11 @@ std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_sr
                 for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
                 std::string what = data->name + " pass " + std::to_string(pi);
                 const bool straight = pass_uses_straight_alpha(pass.state);
+                const bool prepass_final = pass_is_prepass_final(pass.tags);
                 read_stage_raw(p.prog_vertex, gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
-                               data->keyword_names, straight, pass.vs);
+                               data->keyword_names, straight, prepass_final, pass.vs);
                 read_stage_raw(p.prog_fragment, gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
-                               data->keyword_names, straight, pass.ps);
+                               data->keyword_names, straight, prepass_final, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
@@ -2534,10 +2601,11 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
             if (platform_index >= 0 && pass.type == 0) {
                 std::string what = data->name + " pass " + std::to_string(pi);
                 const bool straight = pass_uses_straight_alpha(pass.state);
+                const bool prepass_final = pass_is_prepass_final(pass.tags);
                 read_stage(p["progVertex"], gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
-                           *data, straight, pass.vs);
+                           *data, straight, prepass_final, pass.vs);
                 read_stage(p["progFragment"], gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
-                           *data, straight, pass.ps);
+                           *data, straight, prepass_final, pass.ps);
             }
             sub.passes.push_back(std::move(pass));
         }
@@ -2716,6 +2784,7 @@ void expand_lazy_variants(const ShaderData& s, const StageProgram& cp) {
             def->shader = tbl.shader;
             def->pass = tbl.pass;
             def->pass_straight_alpha = tbl.pass_straight_alpha;
+            def->pass_is_prepass_final = tbl.pass_is_prepass_final;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < s.keyword_names.size()) def->keyword_names.push_back(s.keyword_names[k]);
@@ -2895,6 +2964,7 @@ const ProgramVariant* select_lazy_variant(const ShaderData& s, const StageProgra
             def->shader = tbl.shader;
             def->pass = tbl.pass;
             def->pass_straight_alpha = tbl.pass_straight_alpha;
+            def->pass_is_prepass_final = tbl.pass_is_prepass_final;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
                 if (k < s.keyword_names.size()) def->keyword_names.push_back(s.keyword_names[k]);

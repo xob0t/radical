@@ -59,6 +59,38 @@ bool g_target_is_texture = false;
 RenderTexture* g_target_rt = nullptr;  // the device's colour target now; null: the back buffer
 int g_target_w = 0, g_target_h = 0;
 
+float parse_render_scale(const char* env_value) {
+    if (!env_value || !*env_value) return 1.0f;
+    char* end = nullptr;
+    const float v = std::strtof(env_value, &end);
+    if (end == env_value || !std::isfinite(v) || v <= 0.0f) return 1.0f;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return 1.0f;
+    const float clamped = std::clamp(v, 0.25f, 1.0f);
+    return clamped >= 0.999f ? 1.0f : clamped;
+}
+
+void compute_scaled_rt_size(int base_w, int base_h, float scale, int align, int& out_w, int& out_h) {
+    const int bw = std::max(1, base_w);
+    const int bh = std::max(1, base_h);
+    if (!(scale > 0.0f) || scale >= 0.999f) {
+        out_w = bw;
+        out_h = bh;
+        return;
+    }
+    const float s = std::clamp(scale, 0.25f, 1.0f);
+    auto scale_dim = [&](int dim) -> int {
+        int r = int(std::lround(double(dim) * double(s)));
+        if (align > 1 && dim >= align) {
+            r = ((r + align / 2) / align) * align;
+            if (r < align) r = align;
+        }
+        return std::clamp(r, 1, dim);
+    };
+    out_w = scale_dim(bw);
+    out_h = scale_dim(bh);
+}
+
 }  // namespace detail
 
 namespace {
@@ -1054,6 +1086,79 @@ void end_of_camera(Camera* cam) {
                   g_queue.end());
 }
 
+// Whether any drawable visible to `cam` will actually allocate Legacy Deferred prepass scratch
+// targets (normals and/or light buffer). When every PrePassFinal shader on the camera runs in
+// single-pass mode (sampling neither _LightBuffer nor _CameraNormalsTexture), or no realtime lights
+// and no normals-sampling shaders are present, skipping retain_depth keeps the depth buffer on-chip
+// on tile-based GPUs (Vita GXM) with zero ForceStore/ForceLoad memory traffic.
+bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<Item>& items) {
+    if (!cam || cam->rendering_path != Camera::DeferredLighting || cam->orthographic) return false;
+    const bool want_hdr = camera_effect_format(cam) != fmt::R8G8B8A8_UNorm;
+    const bool has_lights = lighting_matters(1);
+
+    struct SeenKey {
+        const Material* mat;
+        int lm_index;
+    };
+    static std::vector<SeenKey> seen;
+    seen.clear();
+    auto check_mat = [&](const Material* m, const Renderer* r) -> bool {
+        if (!m || m->is_destroyed() || m->queue() > 2500) return false;
+        const int lm_idx = r ? r->lightmap().index : -1;
+        for (const SeenKey& k : seen) {
+            if (k.mat == m && k.lm_index == lm_idx) return false;
+        }
+        seen.push_back({m, lm_idx});
+        return material_needs_legacy_prepass_targets(m, r, want_hdr, has_lights);
+    };
+
+    for (const Item& it : items) {
+        if (!it.q || it.q->quad_data || it.q->cast_shadows == 3) continue;
+        if (check_mat(it.q->material, nullptr)) return true;
+    }
+    const uint32_t mask = cam->culling_mask;
+    if (mask == 0) return false;
+    auto check_renderer_list = [&](ClassID cid) -> bool {
+        for (Object* o : objects_of_class_raw(cid)) {
+            auto* r = static_cast<Renderer*>(o);
+            if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->persistent_asset) continue;
+            GameObject* go = r->game_object;
+            if (!go || go->is_destroyed() || go->persistent_asset || !go->active_in_hierarchy()) continue;
+            if (!((mask >> (go->layer & 31)) & 1u)) continue;
+            const size_t n = r->material_count();
+            for (size_t i = 0; i < n; ++i) {
+                if (check_mat(r->active_material(i), r)) return true;
+            }
+        }
+        return false;
+    };
+    if (check_renderer_list(ClassID::MeshRenderer)) return true;
+    if (check_renderer_list(ClassID::SkinnedMeshRenderer)) return true;
+    for (particles::ParticleSystem* ps : particles::nonempty_systems()) {
+        if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
+        GameObject* go = ps->game_object;
+        if (!go || go->is_destroyed() || go->persistent_asset || !go->active_in_hierarchy()) continue;
+        if (!((mask >> (go->layer & 31)) & 1u)) continue;
+        auto* pr = particles::renderer_of(ps);
+        if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off || pr->render_mode == 5 ||
+            pr->persistent_asset)
+            continue;
+        if (check_mat(pr->active_material_0(), pr)) return true;
+    }
+    return false;
+}
+
+float render_scale() {
+    static bool parsed = false;
+    static float scale = 1.0f;
+    if (!parsed) {
+        parsed = true;
+        scale = parse_render_scale(std::getenv("RADICAL_RENDER_SCALE"));
+        if (scale < 1.0f) RLOG("render", "RADICAL_RENDER_SCALE=%.3f", scale);
+    }
+    return scale;
+}
+
 // The sky is a direction field. Draw the inside of a unit cube with the camera's rotation and lens, independent
 // of its position and clip distances. Keep the modified matrices local to this draw, including for Camera.Render.
 void draw_skybox(gfx::Device* dev, const Camera* cam) {
@@ -1147,10 +1252,16 @@ void render_camera_scene(Camera* cam) {
     depth_scope.bind(cam, items);
     g_active = target;
     bind_device_target(target);
-    if (cam->rendering_path == Camera::DeferredLighting)
-        dev->retain_depth(target ? target->depth.get() : dev->backbuffer_depth());
+    const bool need_prepass = camera_needs_legacy_prepass_targets(cam, items);
+    if (need_prepass) dev->retain_depth(target ? target->depth.get() : dev->backbuffer_depth());
     set_pixel_viewport(camera_pixel_rect(cam));
-    render_legacy_shadow(cam, items);
+    if (need_prepass) {
+        render_legacy_shadow(cam, items);
+    } else {
+        g_legacy_shadow = {};
+        g_legacy_spot_shadow = {};
+        g_legacy_point_shadows = {};
+    }
     g_gl.view = camera_world_to_camera(cam);
     g_gl.proj = camera_projection(cam);
     g_gl.world = Matrix4::identity();
@@ -1314,6 +1425,11 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             full_screen = !target && covers_whole_screen(cam_pr);
             const int cam_w = std::max(1, int(cam_pr.width));
             const int cam_h = std::max(1, int(cam_pr.height));
+            const float rscale = render_scale();
+            const bool scale_camera = (rscale < 1.0f) && !target && !cam->orthographic && blit_material() != nullptr;
+            int scaled_w = cam_w, scaled_h = cam_h;
+            if (scale_camera) compute_scaled_rt_size(cam_w, cam_h, rscale, 16, scaled_w, scaled_h);
+            const bool use_scaled = scale_camera && (scaled_w < cam_w || scaled_h < cam_h);
             if (!target) {
                 if (screen_accum && screen_accum->is_destroyed()) screen_accum = nullptr;
                 if (clears_color && screen_accum) {
@@ -1330,7 +1446,9 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                         screen_accum = nullptr;
                         own_src = true;
                     } else {
-                        src = get_temporary(cam_w, cam_h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                        const int src_w = use_scaled ? scaled_w : cam_w;
+                        const int src_h = use_scaled ? scaled_h : cam_h;
+                        src = get_temporary(src_w, src_h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
                         own_src = true;
                         if (src && !clears_color) {
                             if (screen_accum) {
@@ -1354,6 +1472,12 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
                         scene = screen_accum;
                     } else {
                         flush_screen_accum();
+                    }
+                } else if (use_scaled && clears_color) {
+                    src = get_temporary(scaled_w, scaled_h, camera_effect_format(cam), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                    if (src) {
+                        own_src = true;
+                        scene = src;
                     }
                 } else if (Camera* consumer = screen_accum_consumer(ci + 1)) {
                     int w, h;
@@ -1409,12 +1533,19 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             depth_scope.bind(cam, items);
             g_active = scene;
             bind_device_target(scene);
-            if (cam->rendering_path == Camera::DeferredLighting && dev)
-                dev->retain_depth(scene ? scene->depth.get() : dev->backbuffer_depth());
-            // A camera's own effects/HDR buffer (`src`) is sized to its pixel rect, so drawing covers all of `src`;
-            // the back buffer and shared `screen_accum` are screen-sized and use the camera's pixel rect directly.
+            const bool need_prepass = dev && camera_needs_legacy_prepass_targets(cam, items);
+            if (need_prepass) dev->retain_depth(scene ? scene->depth.get() : dev->backbuffer_depth());
+            // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
+            // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
+            // are screen-sized and use the camera's pixel rect directly.
             set_pixel_viewport(src ? Rect{0, 0, float(src->width), float(src->height)} : cam_pr);
-            render_legacy_shadow(cam, items);
+            if (need_prepass) {
+                render_legacy_shadow(cam, items);
+            } else {
+                g_legacy_shadow = {};
+                g_legacy_spot_shadow = {};
+                g_legacy_point_shadows = {};
+            }
             g_gl.view = camera_world_to_camera(cam);
             g_gl.proj = camera_projection(cam);
             g_gl.world = Matrix4::identity();
@@ -1538,15 +1669,34 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             }
             if (own_src && src && !src->is_destroyed()) release_temporary(src);
         } else if (own_src && src && !src->is_destroyed()) {
-            // An HDR camera without image effects: its scene goes into the target, or back onto the screen, as it is
-            // (clamped to the target's range by the store).
+            // An HDR or render-scaled camera without image effects: its scene goes into the target, into the
+            // shared screen accumulation buffer (if a later non-clearing camera has effects), or onto the screen.
             if (RenderTexture* t = live_target(cam)) {
                 gfx::ScopedGpuStage gpu_hdr(dev, gfx::Device::GpuStage::HdrCopy);
                 blit(src, t, nullptr, -1);
             } else if (!cam->target_texture) {
-                gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
-                blit(src, nullptr, nullptr, -1);
-                drew_to_backbuffer = true;
+                if (Camera* consumer = screen_accum_consumer(ci + 1)) {
+                    int bw = src->width, bh = src->height;
+                    camera_target_size(cam, bw, bh);
+                    if (!screen_accum || screen_accum->is_destroyed()) {
+                        screen_accum =
+                            get_temporary(bw, bh, camera_effect_format(consumer), fmt::D24_UNorm_S8_UInt, 1, 1, 0, 2, 1);
+                        if (screen_accum && !full_screen) init_temp_from_screen(screen_accum);
+                    }
+                    if (screen_accum) {
+                        gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
+                        blit_quad_rect(src, screen_accum, nullptr, -1, false, 0.0f, 0.0f, 1.0f, 1.0f,
+                                       full_screen ? nullptr : &cam_pr);
+                    } else {
+                        gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
+                        blit(src, nullptr, nullptr, -1);
+                        drew_to_backbuffer = true;
+                    }
+                } else {
+                    gfx::ScopedGpuStage gpu_resolve(dev, gfx::Device::GpuStage::FinalResolve);
+                    blit(src, nullptr, nullptr, -1);
+                    drew_to_backbuffer = true;
+                }
             }
             release_temporary(src);
         }

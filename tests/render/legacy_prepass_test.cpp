@@ -1740,5 +1740,304 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { retur
     queue();
     render_camera_scene(&camera);
     pixel(32, 32, 255, 0, 0, "forward camera ignores the pair");
+
+    // 10. Single-pass PrePassFinal bypass on real GPU: when PrePassFinal reads neither _LightBuffer
+    // nor _CameraNormalsTexture, PrePassBase and PrePassLight are skipped, PrePassFinal writes depth
+    // directly with base's ZTest, and _WorldSpaceLightPos0 / _LightColor0 bind the main directional light.
+    {
+        constexpr char sp_final_hlsl[] = R"(
+cbuffer DirectLit : register(b0) { float4 lightPos0; float4 lightColor0; float4 tint; };
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float ndotl = saturate(dot(float3(0, 0, -1), lightPos0.xyz));
+    return float4(tint.rgb * lightColor0.rgb * ndotl, 1);
+}
+)";
+        Shader sp_shader;
+        sp_shader.data = std::make_shared<ShaderData>();
+        auto& sd = *sp_shader.data;
+        sd.ok = true;
+        sd.keyword_names = {"UNITY_HDR_ON", "LIGHTMAP_ON"};
+        auto& passes = sd.subshaders.emplace_back().passes;
+        std::shared_ptr<gfx::Program> sp_vs = gfx::compile_hlsl(dev, gfx::Stage::Vertex, vertex);
+        std::shared_ptr<gfx::Program> sp_base_ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, base);
+        std::shared_ptr<gfx::Program> sp_final_ps = gfx::compile_hlsl(dev, gfx::Stage::Fragment, sp_final_hlsl);
+        expect(sp_vs && sp_base_ps && sp_final_ps, "single-pass PrePassFinal test shaders compile");
+        if (sp_vs && sp_base_ps && sp_final_ps) {
+            for (const char* mode : {"PrePassBase", "PrePassFinal"}) {
+                auto& pass = passes.emplace_back();
+                pass.tags["LIGHTMODE"] = mode;
+                pass.state.cull.value = 0;
+                auto& v = pass.vs.variants.emplace_back();
+                v.program = sp_vs;
+                v.cbs.push_back({-1, "", 0, 80, {{property_id("unity_MatrixMVP"), "unity_MatrixMVP", 0, 0, 4, 4, true},
+                                                {property_id("_ProjectionParams"), "_ProjectionParams", 64, 0, 4}}});
+            }
+            passes.front().ps.variants.emplace_back().program = sp_base_ps;
+            auto& fpass = passes.back();
+            fpass.state.ztest.value = 3;  // Equal in deferred, promoted to base_state.ztest in single-pass
+            fpass.state.zwrite.value = 0;
+            auto& fv = fpass.ps.variants.emplace_back();
+            fv.program = sp_final_ps;
+            fv.cbs.push_back({-1, "", 0, 48,
+                              {{property_id("_WorldSpaceLightPos0"), "_WorldSpaceLightPos0", 0, 0, 4},
+                               {property_id("_LightColor0"), "_LightColor0", 16, 0, 4},
+                               {property_id("_Tint"), "_Tint", 32, 0, 4}}});
+
+            Material near_mat, far_mat;
+            near_mat.shader = far_mat.shader = &sp_shader;
+            const float near_tint[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+            const float far_tint[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            near_mat.props.set_vector(property_id("_Tint"), near_tint);
+            far_mat.props.set_vector(property_id("_Tint"), far_tint);
+
+            camera.rendering_path = Camera::DeferredLighting;
+            camera.allow_hdr = false;
+            camera.target_texture = &target;
+            light.type = Light::Directional;
+            light.shadows = 0;
+            light.intensity = 0.5f;
+            light.culling_mask = 1;
+            transform.set_local_rotation({0, 0, 0, 1});  // forward +Z => to_light (0, 0, -1)
+
+            // Draw near green quad FIRST, then far blue quad SECOND: single-pass zwrite must occlude far blue.
+            Matrix4 w_near = Matrix4::identity();
+            Matrix4 w_far = Matrix4::identity();
+            w_far.m[14] = 1.0f;
+            queue_mesh(&mesh, 0, w_near, &near_mat, 0, &camera, nullptr);
+            queue_mesh(&mesh, 0, w_far, &far_mat, 0, &camera, nullptr);
+            const auto before = gfx::counters().draws;
+            render_camera_scene(&camera);
+            const uint64_t sp_draws = gfx::counters().draws - before;
+            expect(sp_draws == 2, "single-pass PrePassFinal draws 1 call per mesh (skips PrePassBase + PrePassLight)");
+            pixel(32, 32, 0, 128, 0, "single-pass PrePassFinal binds directional light and writes depth to occlude far quad");
+        }
+    }
+
+    // 11. Backend reads_texture_slot() gating + conditional retain_depth(): mirrors Vita GXM where DXBC
+    // declares _LightBuffer and _CameraNormalsTexture while GxmProgram::reads_texture_slot() returns false.
+    {
+        struct SlotProg : gfx::Program {
+            bool read_prepass_slots = true;
+            bool reads_texture_slot(int slot) const override {
+                if (!read_prepass_slots && (slot == 0 || slot == 2)) return false;
+                return true;
+            }
+        };
+        struct SpyTex : gfx::Texture {};
+        struct SpyBuf : gfx::Buffer {};
+        struct SpyDev : gfx::Device {
+            SpyTex bb_depth;
+            int retain_depth_calls = 0;
+            int target_switches_to_scratch = 0;
+            std::vector<gfx::DrawCall> draws;
+            float last_light_pos[4] = {};
+            float last_light_col[4] = {};
+            SpyDev() {
+                bb_depth.desc = {64, 64, 1, gfx::Format::D24S8, true};
+            }
+            gfx::Texture* backbuffer_depth() override { return &bb_depth; }
+            void retain_depth(gfx::Texture*) override { ++retain_depth_calls; }
+            std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+                auto t = std::make_unique<SpyTex>();
+                t->desc = d;
+                return t;
+            }
+            void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+            void generate_mips(gfx::Texture*) override {}
+            std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind k, size_t sz, const void*,
+                                                       gfx::BufferUsage) override {
+                auto b = std::make_unique<SpyBuf>();
+                b->kind = k;
+                b->size = sz;
+                return b;
+            }
+            bool update_buffer(gfx::Buffer*, const void*, size_t) override { return true; }
+            bool write_buffer(gfx::Buffer*, size_t, const void*, size_t) override { return true; }
+            uint64_t insert_fence() override { return 1; }
+            bool fence_done(uint64_t) override { return true; }
+            std::unique_ptr<gfx::Program> create_program(gfx::Stage st, const void*, size_t,
+                                                         const gfx::ProgramLayout*) override {
+                auto p = std::make_unique<SlotProg>();
+                p->stage = st;
+                return p;
+            }
+            gfx::Texture* cur_rt = nullptr;
+            gfx::Texture* main_rt = nullptr;
+            void set_render_target(gfx::Texture* c, gfx::Texture*) override {
+                cur_rt = c;
+                if (c && c != main_rt) ++target_switches_to_scratch;
+            }
+            void target_size(int& w, int& h) const override { w = 64; h = 64; }
+            void set_viewport(const gfx::Viewport&) override {}
+            void set_scissor(const gfx::Viewport&) override {}
+            void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+            void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
+                if (stage == gfx::Stage::Fragment && slot == 0 && data && size >= 32) {
+                    std::memcpy(last_light_pos, data, 16);
+                    std::memcpy(last_light_col, static_cast<const uint8_t*>(data) + 16, 16);
+                }
+            }
+            void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+            void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+            void draw(const gfx::DrawCall& c) override { draws.push_back(c); }
+            void backbuffer_size(int& w, int& h) const override { w = 64; h = 64; }
+            void resize(int, int) override {}
+            void present(int) override {}
+            bool pump_events() override { return true; }
+            bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+            void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+        };
+
+        SpyDev spy;
+        set_device_for_test(&spy);
+        {
+            RenderTexture spy_target;
+            spy_target.width = spy_target.height = 64;
+            spy_target.color_format = fmt::R8G8B8A8_UNorm;
+            spy_target.depth_format = fmt::D24_UNorm_S8_UInt;
+            spy_target.create();
+            spy.main_rt = spy_target.color.get();
+
+            auto make_slot_shader = [&](Shader& out_s, bool read_slots,
+                                        std::shared_ptr<SlotProg>& out_base_ps,
+                                        std::shared_ptr<SlotProg>& out_final_ps) {
+                out_s.data = std::make_shared<ShaderData>();
+                auto& s = *out_s.data;
+                s.ok = true;
+                s.keyword_names = {"UNITY_HDR_ON", "LIGHTMAP_ON"};
+                auto vs = std::make_shared<SlotProg>();
+                vs->stage = gfx::Stage::Vertex;
+                out_base_ps = std::make_shared<SlotProg>();
+                out_base_ps->stage = gfx::Stage::Fragment;
+                out_final_ps = std::make_shared<SlotProg>();
+                out_final_ps->stage = gfx::Stage::Fragment;
+                out_final_ps->read_prepass_slots = read_slots;
+                auto& ps = s.subshaders.emplace_back().passes;
+                for (const char* mode : {"PrePassBase", "PrePassFinal"}) {
+                    auto& pass = ps.emplace_back();
+                    pass.tags["LIGHTMODE"] = mode;
+                    pass.state.cull.value = 0;
+                    auto& v = pass.vs.variants.emplace_back();
+                    v.program = vs;
+                }
+                ps.front().ps.variants.emplace_back().program = out_base_ps;
+                auto& fin = ps.back();
+                fin.state.ztest.value = 3;  // Equal
+                fin.state.zwrite.value = 0;
+                auto& fv = fin.ps.variants.emplace_back();
+                fv.program = out_final_ps;
+                // Declare both _LightBuffer (slot 0) and _CameraNormalsTexture (slot 2) in DXBC metadata.
+                fv.textures.push_back({property_id("_LightBuffer"), "_LightBuffer", 0, 0});
+                fv.textures.push_back({property_id("_CameraNormalsTexture"), "_CameraNormalsTexture", 2, -1});
+                fv.cbs.push_back({-1, "", 0, 32,
+                                  {{property_id("_WorldSpaceLightPos0"), "_WorldSpaceLightPos0", 0, 0, 4},
+                                   {property_id("_LightColor0"), "_LightColor0", 16, 0, 4}}});
+            };
+
+            Camera spy_cam;
+            GameObject spy_cam_go;
+            Transform spy_cam_tr;
+            spy_cam_go.add_component(&spy_cam_tr);
+            spy_cam_go.add_component(&spy_cam);
+            spy_cam.target_texture = &spy_target;
+            spy_cam.orthographic = false;
+            spy_cam.allow_hdr = false;
+            spy_cam.rendering_path = Camera::DeferredLighting;
+
+            // Case A: reads_texture_slot() == false for _LightBuffer & _CameraNormalsTexture (single-pass bypass).
+            Shader sp_slot_shader;
+            std::shared_ptr<SlotProg> base_ps_a, final_ps_a;
+            make_slot_shader(sp_slot_shader, false, base_ps_a, final_ps_a);
+            Material mat_a;
+            mat_a.shader = &sp_slot_shader;
+
+            GameObject go_a;
+            Transform tr_a;
+            MeshFilter mf_a;
+            MeshRenderer mr_a;
+            mf_a.shared_mesh = &mesh;
+            mr_a.set_shared_material(0, &mat_a);
+            go_a.add_component(&tr_a);
+            go_a.add_component(&mf_a);
+            go_a.add_component(&mr_a);
+
+            spy.draws.clear();
+            spy.retain_depth_calls = 0;
+            spy.target_switches_to_scratch = 0;
+            render_camera_scene(&spy_cam);
+            expect(spy.draws.size() == 1, "reads_texture_slot=false skips PrePassBase (draw count drops 2 -> 1)");
+            expect(!spy.draws.empty() && spy.draws[0].ps == final_ps_a.get(),
+                   "reads_texture_slot=false submits PrePassFinal program directly");
+            expect(!spy.draws.empty() && spy.draws[0].state.zwrite && spy.draws[0].state.ztest == 7,
+                   "reads_texture_slot=false promotes PrePassFinal to zwrite=true and base ztest");
+            expect(spy.retain_depth_calls == 0,
+                   "reads_texture_slot=false never calls retain_depth (depth stays on-chip)");
+            expect(spy.target_switches_to_scratch == 0,
+                   "reads_texture_slot=false never invokes Prepass::resolve or switches to scratch RTs");
+            expect(std::fabs(spy.last_light_pos[2] - (-1.0f)) < 1e-4f && spy.last_light_pos[3] == 0.0f &&
+                       std::fabs(spy.last_light_col[0] - 0.5f) < 1e-4f,
+                   "single-pass PrePassFinal binds main directional _WorldSpaceLightPos0 and _LightColor0");
+
+            // Case B: reads_texture_slot() == true (full deferred PrePassBase -> PrePassLight -> PrePassFinal).
+            Shader full_slot_shader;
+            std::shared_ptr<SlotProg> base_ps_b, final_ps_b;
+            make_slot_shader(full_slot_shader, true, base_ps_b, final_ps_b);
+            Material mat_b;
+            mat_b.shader = &full_slot_shader;
+            mr_a.set_shared_material(0, &mat_b);
+
+            spy.draws.clear();
+            spy.retain_depth_calls = 0;
+            spy.target_switches_to_scratch = 0;
+            render_camera_scene(&spy_cam);
+            bool saw_base = false, saw_final_no_zwrite = false;
+            for (const auto& d : spy.draws) {
+                if (d.ps == base_ps_b.get()) saw_base = true;
+                if (d.ps == final_ps_b.get() && !d.state.zwrite && d.state.ztest == 3) saw_final_no_zwrite = true;
+            }
+            expect(saw_base && saw_final_no_zwrite && spy.draws.size() >= 3,
+                   "reads_texture_slot=true runs full PrePassBase -> PrePassLight -> PrePassFinal");
+            expect(spy.retain_depth_calls > 0 && spy.target_switches_to_scratch > 0,
+                   "reads_texture_slot=true retains depth and resolves deferred scratch targets");
+        }
+        set_device_for_test(nullptr);
+    }
+
+    // 12. RADICAL_RENDER_SCALE parsing, clamping, and alignment helpers.
+    {
+        using render::detail::parse_render_scale;
+        using render::detail::compute_scaled_rt_size;
+        expect(parse_render_scale(nullptr) == 1.0f && parse_render_scale("") == 1.0f,
+               "render scale defaults to 1.0 when unset or empty");
+        expect(parse_render_scale("abc") == 1.0f && parse_render_scale("-0.5") == 1.0f &&
+                   parse_render_scale("0") == 1.0f && parse_render_scale("0.75x") == 1.0f,
+               "render scale rejects invalid or non-positive values");
+        expect(parse_render_scale("0.1") == 0.25f && parse_render_scale("0.25") == 0.25f,
+               "render scale clamps low values to 0.25");
+        expect(parse_render_scale("1.5") == 1.0f && parse_render_scale("1.0") == 1.0f,
+               "render scale clamps high values to 1.0");
+        expect(std::fabs(parse_render_scale("0.75") - 0.75f) < 1e-5f &&
+                   std::fabs(parse_render_scale("0.667 ") - 0.667f) < 1e-5f,
+               "render scale parses valid fractions cleanly");
+
+        int w = 0, h = 0;
+        compute_scaled_rt_size(960, 544, 1.0f, 16, w, h);
+        expect(w == 960 && h == 544, "render scale 1.0 keeps native 960x544");
+        compute_scaled_rt_size(960, 544, 0.75f, 16, w, h);
+        expect(w == 720 && h == 416 && (w % 16 == 0) && (h % 16 == 0),
+               "render scale 0.75 aligns 960x544 to 720x416");
+        compute_scaled_rt_size(960, 544, 0.667f, 16, w, h);
+        expect(w == 640 && h == 368 && (w % 16 == 0) && (h % 16 == 0),
+               "render scale 0.667 aligns 960x544 to 640x368");
+        compute_scaled_rt_size(960, 544, 0.5f, 16, w, h);
+        expect(w == 480 && h == 272 && (w % 16 == 0) && (h % 16 == 0),
+               "render scale 0.5 aligns 960x544 to 480x272");
+        compute_scaled_rt_size(960, 544, 0.25f, 16, w, h);
+        expect(w == 240 && h == 144 && (w % 16 == 0) && (h % 16 == 0),
+               "render scale 0.25 aligns 960x544 to 240x144");
+        compute_scaled_rt_size(8, 8, 0.5f, 16, w, h);
+        expect(w == 4 && h == 4, "render scale does not overshoot targets smaller than alignment");
+    }
+
     return failures ? 1 : 0;
 }

@@ -19,6 +19,7 @@
 namespace radical::render {
 
 class Light;
+class Renderer;
 struct PrepassLight;
 
 namespace texture_pack {
@@ -308,6 +309,10 @@ struct LegacyFinalSubmission {
 LegacyTargets legacy_targets(const CamEnv& env, const std::vector<PrepassLight>& lights, bool hdr, bool sample_normals);
 bool legacy_prepass_active(const CamEnv& env);
 bool material_uses_legacy_prepass(const Material* material);
+bool material_needs_legacy_prepass_targets(const Material* material, const Renderer* renderer, bool want_hdr,
+                                           bool has_lights);
+float parse_render_scale(const char* env_value);
+void compute_scaled_rt_size(int base_w, int base_h, float scale, int align, int& out_w, int& out_h);
 void legacy_prepass_begin_depth();
 void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry);
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
