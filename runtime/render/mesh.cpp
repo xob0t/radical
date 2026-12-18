@@ -462,7 +462,10 @@ namespace {
 uint64_t g_mesh_revisions = 0;
 }
 
-uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
+uint64_t Mesh::next_revision() {
+    bump_mesh_cull_epoch();
+    return ++g_mesh_revisions;
+}
 
 void Mesh::release_packed_ib() {
     if (!extra_) return;
@@ -557,6 +560,7 @@ bool Mesh::try_build_packed_ib() {
 }
 
 void Mesh::on_retire() {
+    bump_mesh_cull_epoch();
     texture_pack::forget_mesh(this);
     forget_mesh(this);
     release_packed_ib();
@@ -575,6 +579,7 @@ void Mesh::on_retire() {
 
 Mesh::~Mesh() {
     begin_destroy();
+    bump_mesh_cull_epoch();
     if (!retired_) {
         texture_pack::forget_mesh(this);
         forget_mesh(this);

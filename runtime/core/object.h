@@ -44,6 +44,11 @@ uint64_t instance_id_change_epoch() noexcept;
 uint64_t compact_name_rename_epoch() noexcept;
 uint64_t compact_name_any_write_epoch() noexcept;
 void note_compact_name_write(bool was_nonempty) noexcept;
+// Monotonic epoch bumped whenever any Mesh is created/modified/destroyed or any MeshFilter
+// attaches, detaches, or changes its mesh pointer. Lets MeshRenderer::CullCache validate static
+// mesh AABBs without chasing MeshFilter or Mesh pointers on every camera cull.
+uint64_t mesh_cull_epoch() noexcept;
+void bump_mesh_cull_epoch() noexcept;
 
 // Compact interned nullable string for Object::name: 1 pointer (8 B x64 / 4 B ARMv7), zero
 // heap allocations when empty (attached Components share their GameObject's name), and ref-counted
@@ -654,6 +659,30 @@ public:
     void apply_active_in_hierarchy(bool v);
     uint32_t tag_index_slot_for_test() const noexcept { return tag_index_slot_; }
 
+    // Per-GameObject visibility message listener cache (OnWillRenderObject / OnBecameVisible / OnBecameInvisible).
+    // Lives in existing struct padding so sizeof(GameObject) is unchanged.
+    static constexpr uint8_t kVisHasMono = 1u << 0;
+    static constexpr uint8_t kVisChecked = 1u << 1;
+    static constexpr uint8_t kVisWillRender = 1u << 2;
+    static constexpr uint8_t kVisBecame = 1u << 3;
+
+    bool may_have_will_render() const noexcept {
+        return (visibility_msg_flags_ & kVisHasMono) != 0 &&
+               (!(visibility_msg_flags_ & kVisChecked) || (visibility_msg_flags_ & kVisWillRender) != 0);
+    }
+    bool may_have_became_vis() const noexcept {
+        return (visibility_msg_flags_ & kVisHasMono) != 0 &&
+               (!(visibility_msg_flags_ & kVisChecked) || (visibility_msg_flags_ & kVisBecame) != 0);
+    }
+    bool visibility_msg_checked() const noexcept { return (visibility_msg_flags_ & kVisChecked) != 0; }
+    void set_visibility_msg_cache(bool will_render, bool became) noexcept {
+        visibility_msg_flags_ = uint8_t((visibility_msg_flags_ & kVisHasMono) | kVisChecked |
+                                        (will_render ? kVisWillRender : 0u) | (became ? kVisBecame : 0u));
+    }
+    void invalidate_visibility_msg_cache(bool added_mono = false) noexcept {
+        visibility_msg_flags_ = uint8_t((visibility_msg_flags_ & kVisHasMono) | (added_mono ? kVisHasMono : 0u));
+    }
+
 private:
     friend class Object;
     friend void remove_from_tag_bucket_locked(GameObject* go) noexcept;
@@ -663,6 +692,7 @@ private:
     bool active_ = true;
     bool active_in_hierarchy_ = true;
     uint8_t activity_observer_mask_ = 0;
+    uint8_t visibility_msg_flags_ = 0;
 };
 
 // Hooks notified when a GameObject with an observed component (SpriteRenderer, Animator) flips

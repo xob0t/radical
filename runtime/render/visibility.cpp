@@ -88,7 +88,10 @@ void enable_stamps() {
 
 }  // namespace
 
-void set_visibility_message_hook(VisibilityMessageHook hook) { g_hook = hook; }
+void set_visibility_message_hook(VisibilityMessageHook hook, bool filter_by_game_object) {
+    g_hook = hook;
+    g_visibility.filter_by_go = (hook != nullptr) && filter_by_game_object;
+}
 
 void visibility_track_became_messages() {
     if (g_visibility.track) return;

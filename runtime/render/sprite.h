@@ -190,7 +190,8 @@ public:
     void push_shared_material(Material* m);
     void set_shared_material(size_t index, Material* m);
     void set_material(size_t index, Material* m);
-    void set_shared_materials(const std::vector<Material*>& mats);
+    void set_shared_materials(Material* const* mats, size_t count);
+    void set_shared_materials(const std::vector<Material*>& mats) { set_shared_materials(mats.data(), mats.size()); }
     void clear_materials();
     void forget_material(const Material* m);
     void forget_materials(const std::vector<const Material*>& sorted);
@@ -265,12 +266,31 @@ public:
 
 class MeshFilter final : public Component {
 public:
+    // Zero-overhead Mesh* slot that bumps mesh_cull_epoch() on pointer changes (including direct
+    // member writes in C++ callers/tests) so static MeshRenderer::CullCache hits need zero chases.
+    struct MeshSlot {
+        Mesh* ptr = nullptr;
+        MeshSlot() = default;
+        MeshSlot(Mesh* p) : ptr(p) {}
+        MeshSlot& operator=(Mesh* p) {
+            if (ptr != p) {
+                ptr = p;
+                bump_mesh_cull_epoch();
+            }
+            return *this;
+        }
+        MeshSlot& operator=(const MeshSlot& o) { return (*this = o.ptr); }
+        operator Mesh*() const noexcept { return ptr; }
+        Mesh* operator->() const noexcept { return ptr; }
+        explicit operator bool() const noexcept { return ptr != nullptr; }
+    };
+
     MeshFilter() : Component(ClassID::MeshFilter, DeferRegister{}) { register_object(); }
     ~MeshFilter() override;
     void on_retire() override;
 
-    Mesh* shared_mesh = nullptr;
-    Mesh* instanced_mesh = nullptr;
+    MeshSlot shared_mesh;
+    MeshSlot instanced_mesh;
 
     Mesh* active_mesh() const;
 };
@@ -286,36 +306,38 @@ public:
     int32_t batch_root_id = 0;
 
     // Per-renderer MeshFilter and static/dynamic world AABB cache (sprite.cpp / scene_collect.cpp):
-    // avoids repeated component scans, find_object(batch_root_id), static_batch_bounds(), and
-    // transform_aabb() across frames and cameras when transforms and meshes haven't changed.
+    // hot hit-check + world AABB fields sit first in one 64B cache line so off-screen static-batched
+    // meshes cull with zero pointer chases to GameObject, MeshFilter, Mesh, Transform, or tcache.
     struct CullCache {
-        const MeshFilter* mesh_filter = nullptr;
-        uint64_t mf_gy_epoch = 0;
-        uint64_t mf_class_gen = 0;
-        uint32_t mf_creation = 0;
-        uint32_t mf_comp_count = 0;
-        const Transform* render_tf = nullptr;
-        const Mesh* mesh = nullptr;
         uint64_t graveyard_epoch = 0;
-        uint64_t mesh_rev = 0;
-        uint32_t tf_creation = 0;
-        uint32_t mesh_creation = 0;
-        uint32_t world_ver = 0;
-        int32_t cached_batch_root_id = 0;
+        uint64_t mesh_cull_epoch = 0;
+        Vector3 wc{0, 0, 0};
+        Vector3 we{0, 0, 0};
         uint16_t cached_first_submesh = 0;
         uint16_t cached_batch_count = 0;
         bool valid = false;
         bool has_bounds = false;
         bool has_extents = false;
         bool tf_is_null = false;
-        bool has_local = false;
-        Vector3 wc{0, 0, 0};
-        Vector3 we{0, 0, 0};
-        Vector3 lc{0, 0, 0};
-        Vector3 le{0, 0, 0};
+        // Cold fields: only touched on dynamic transforms, cache misses, or visible renderers.
+        const Transform* render_tf = nullptr;
+        const Mesh* mesh = nullptr;
+        const MeshFilter* mesh_filter = nullptr;
+        uint64_t mf_gy_epoch = 0;
+        uint64_t mf_class_gen = 0;
+        uint64_t mesh_rev = 0;
+        uint32_t mf_creation = 0;
+        uint32_t mf_comp_count = 0;
+        uint32_t tf_creation = 0;
+        uint32_t mesh_creation = 0;
+        uint32_t world_ver = 0;
+        int32_t cached_batch_root_id = 0;
         int32_t sl_id = 0;
         uint32_t sl_gen = 0;
         int32_t sl_order = 0;
+        bool has_local = false;
+        Vector3 lc{0, 0, 0};
+        Vector3 le{0, 0, 0};
     };
     mutable CullCache cull_cache;
 

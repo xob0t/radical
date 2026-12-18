@@ -1017,13 +1017,14 @@ private:
         // stays identical across A -> B -> A material switches, whereas unversioned uploads use
         // gen | kGenKeyBit (bit 63 = 1). Kept unchanged on byte-identical overwrites.
         uint64_t cache_key = kGenKeyBit | 1u;
-        void assign(const void* src, size_t n, uint64_t version = 0) {
+        void assign(const void* src, size_t n, uint64_t version = 0, bool is_fragment = false) {
             if (version != 0 && content_ver == version && sz == n) return;
-            // For small CBs (e.g. fragment material params) and unversioned uploads, check byte equality
-            // to preserve ProgramUbCache skips across material switches. Large versioned CBs (per-draw
-            // vertex CBs whose version was bumped for a new world matrix) almost always differ, so skip
-            // the guaranteed-failing memcmp before copying.
-            if ((version == 0 || n <= 96) && sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
+            // For fragment CBs (which rarely contain per-draw world transforms), small CBs, and
+            // unversioned uploads, check byte equality to preserve ProgramUbCache skips across
+            // material switches. Large versioned vertex CBs (per-draw world matrices) almost always
+            // differ, so skip the guaranteed-failing memcmp before copying.
+            const size_t cmp_limit = is_fragment ? 512u : 96u;
+            if ((version == 0 || n <= cmp_limit) && sz == n && (n == 0 || std::memcmp(data(), src, n) == 0)) {
                 content_ver = version;
                 return;
             }
@@ -3879,13 +3880,13 @@ void GxmDevice::clear(bool color, const float rgba[4], bool depth, float z, bool
 
 void GxmDevice::set_constants(Stage stage, int slot, const void* data, size_t size) {
     if (slot < 0 || slot >= kSlots) return;
-    constants_[int(stage)][slot].assign(data, size, 0);
+    constants_[int(stage)][slot].assign(data, size, 0, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_constants_versioned(Stage stage, int slot, const void* data, size_t size,
                                         uint64_t content_version) {
     if (slot < 0 || slot >= kSlots) return;
-    constants_[int(stage)][slot].assign(data, size, content_version);
+    constants_[int(stage)][slot].assign(data, size, content_version, stage == Stage::Fragment);
 }
 
 void GxmDevice::set_texture(Stage stage, int slot, Texture* t) {

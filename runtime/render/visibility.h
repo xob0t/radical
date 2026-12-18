@@ -38,8 +38,10 @@ class Renderer;
 enum class VisibilityMessage : uint8_t { BecameVisible, BecameInvisible, WillRenderObject };
 
 // The player's side: sends `message` to the scripts on `go` (render can't run scripts itself).
+// When `filter_by_game_object` is true, culling skips queueing GameObjects whose visibility-message
+// listener cache proves they have no matching MonoBehaviour handler.
 using VisibilityMessageHook = void (*)(GameObject* go, VisibilityMessage message);
-void set_visibility_message_hook(VisibilityMessageHook hook);
+void set_visibility_message_hook(VisibilityMessageHook hook, bool filter_by_game_object = false);
 
 // A script class with OnBecameVisible or OnBecameInvisible exists: stamps, the visible set and its messages from now on.
 void visibility_track_became_messages();
@@ -74,6 +76,7 @@ struct VisibilityState {
     bool stamp = false;           // the cull stamps what it draws
     bool track = false;           // visible set and OnBecameVisible/Invisible kept
     bool will_render = false;     // collect OnWillRenderObject for this camera
+    bool filter_by_go = false;    // skip GameObjects proven to have no matching MonoBehaviour listener
 };
 extern VisibilityState g_visibility;
 void visibility_entered(Renderer* r);

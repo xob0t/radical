@@ -2059,7 +2059,7 @@ const LightBlock* prepass_lights_view(const std::vector<PrepassLight>*& out_ligh
     const bool pts_fit = point_count >= 0 && point_count <= 8;
     if (pts_fit && f.epoch != 0 && cache.epoch == f.epoch && cache.serial == f.serial && cache.frame == f.frame &&
         cache.generation == f.generation && cache.layer == layer && cache.rendering_mask == rendering_mask &&
-        cache.receive == receive && cache.include_main_directional == include_main_directional &&
+        (!want_lights || cache.receive == receive) && cache.include_main_directional == include_main_directional &&
         (!want_lights || cache.has_lights) &&
         (!want_lights || (cache.sun == sun && cache.spot == spot && cache.point_count == point_count)) &&
         cache.block && cache.block->version == cache.block_ver) {

@@ -496,7 +496,7 @@ struct Drawable {
     bool transparent = false;
     Object* obj = nullptr;
     uint32_t world_idx = 0;  // index into `tcache.worlds` / `tcache.hot` for SpriteR / MeshR / ShapeR
-    uint32_t sub = 0;        // TilemapR: the tile (Individual mode), or Tilemap::kNone for the whole renderer
+    uint32_t sub = 0;        // TilemapR: tile index or Tilemap::kNone; MeshR: int32_t primary render queue
 };
 
 // Shared submission for the camera and its directional shadow map.

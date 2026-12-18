@@ -195,7 +195,7 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
     // A script's Camera.Render can be the first cull. Enable only the lists its messages need.
     if (m.on_became_visible || m.on_became_invisible || m.on_will_render_object) {
-        render::set_visibility_message_hook(send_visibility_message);
+        render::set_visibility_message_hook(send_visibility_message, /*filter_by_game_object=*/true);
         if (m.on_became_visible || m.on_became_invisible) render::visibility_track_became_messages();
         if (m.on_will_render_object) render::visibility_track_will_render();
     }
@@ -1097,17 +1097,32 @@ void send_visibility_message(GameObject* go, render::VisibilityMessage which) {
                                          : visible ? &Messages::on_became_visible : &Messages::on_became_invisible;
     const char* name = will_render ? "OnWillRenderObject" : visible ? "OnBecameVisible" : "OnBecameInvisible";
     if (!go || go->is_destroyed()) return;
+    const bool need_cache = !go->visibility_msg_checked();
+    if (!need_cache && (will_render ? !go->may_have_will_render() : !go->may_have_became_vis())) return;
     int32_t ids[16];
     std::vector<int32_t> more;
     size_t n = 0;
+    bool all_bound = true;
+    bool any_will_render = false;
+    bool any_became = false;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroyed) continue;
         auto* mb = static_cast<MonoBehaviour*>(c);
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
-        if (!klass || !(messages_of(klass).*member)) continue;
+        if (!klass) {
+            all_bound = false;
+            continue;
+        }
+        const Messages& msgs = messages_of(klass);
+        if (need_cache) {
+            if (msgs.on_will_render_object) any_will_render = true;
+            if (msgs.on_became_visible || msgs.on_became_invisible) any_became = true;
+        }
+        if (!(msgs.*member)) continue;
         if (n < 16) ids[n++] = mb->instance_id;
         else more.push_back(mb->instance_id);
     }
+    if (need_cache && all_bound) go->set_visibility_msg_cache(any_will_render, any_became);
     if (n == 0) return;
     const std::string saved = icalls::current_phase();
     auto deliver = [&](int32_t id) {
