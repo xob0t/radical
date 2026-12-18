@@ -1141,9 +1141,9 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
             pu.force_span = {force.x.mode == kTwoConstants ? (force.x.scalar - force.x.min_scalar) : 0.0f,
                              force.y.mode == kTwoConstants ? (force.y.scalar - force.y.min_scalar) : 0.0f,
                              force.z.mode == kTwoConstants ? (force.z.scalar - force.z.min_scalar) : 0.0f};
-            pu.force_rx = force.x.needs_random();
-            pu.force_ry = force.y.needs_random();
-            pu.force_rz = force.z.needs_random();
+            pu.force_rx = force.x.mode == kTwoConstants && force.x.scalar != force.x.min_scalar;
+            pu.force_ry = force.y.mode == kTwoConstants && force.y.scalar != force.y.min_scalar;
+            pu.force_rz = force.z.mode == kTwoConstants && force.z.scalar != force.z.min_scalar;
             pu.force_has_x = pu.force_rx || pu.force_lo.x != 0.0f;
             pu.force_has_y = pu.force_ry || pu.force_lo.y != 0.0f;
             pu.force_has_z = pu.force_rz || pu.force_lo.z != 0.0f;
@@ -1199,9 +1199,9 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
             pu.rot_span = {pu.rot_sep && pu.rot->x.mode == kTwoConstants ? (pu.rot->x.scalar - pu.rot->x.min_scalar) : 0.0f,
                            pu.rot_sep && pu.rot->y.mode == kTwoConstants ? (pu.rot->y.scalar - pu.rot->y.min_scalar) : 0.0f,
                            pu.rot->z.mode == kTwoConstants ? (pu.rot->z.scalar - pu.rot->z.min_scalar) : 0.0f};
-            pu.rot_rx = pu.rot_sep && pu.rot->x.needs_random();
-            pu.rot_ry = pu.rot_sep && pu.rot->y.needs_random();
-            pu.rot_rz = pu.rot->z.needs_random();
+            pu.rot_rx = pu.rot_sep && pu.rot->x.mode == kTwoConstants && pu.rot->x.scalar != pu.rot->x.min_scalar;
+            pu.rot_ry = pu.rot_sep && pu.rot->y.mode == kTwoConstants && pu.rot->y.scalar != pu.rot->y.min_scalar;
+            pu.rot_rz = pu.rot->z.mode == kTwoConstants && pu.rot->z.scalar != pu.rot->z.min_scalar;
         }
     }
     if (pu.rbs) {
@@ -1262,7 +1262,50 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
         const bool r_rx = pu.rot_rx, r_ry = pu.rot_ry, r_rz = pu.rot_rz;
         const float flip_rot = pu.flip_rotation;
         const bool flip_on = flip_rot > 0.0f;
+        const Vector3 f_lo_dt = f_lo * dt;
+        const Vector3 f_span_dt = f_span * dt;
+        const Vector3 force_m_c0_dt = force_m.c0 * dt;
+        // Common 2D ballistic snow/weather/sparks path: single-axis kTwoConstants force (X only),
+        // optional 2D Z rotation over lifetime, no animated velocity, no flip_rotation.
+        if (f_only_x && !has_av && !flip_on && !rot_sep && !rot_const_on) {
+            const float r_lo_z = r_lo.z;
+            const float r_span_z = r_span.z;
+            const bool r_z_on = rot_rand_on;
+            const bool r_z_rand = r_rz;
+            for (size_t i = 0; i < v.size();) {
+                if (i + 4 < v.size()) __builtin_prefetch(&v[i + 4], 1, 0);
+                Particle& p = v[i];
+                p.fresh = false;
+                p.lifetime -= dt;
+                if (!(p.lifetime > 0)) {
+                    p = v.back();
+                    v.pop_back();
+                    continue;
+                }
+                if (grav_on) p.velocity = p.velocity + grav_step;
+                const uint32_t s = p.seed;
+                if (force_id) {
+                    p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
+                } else {
+                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                    p.velocity = p.velocity + force_m_c0_dt * fx;
+                }
+                p.animated_velocity = const_av;
+                p.position = p.position + p.velocity * step_scale;
+                float ang_z = p.angular_velocity.z;
+                if (r_z_on) ang_z += r_z_rand ? (r_lo_z + r_span_z * rand01(s, kSaltRot)) : r_lo_z;
+                if (p.angular_velocity.x != 0.0f || p.angular_velocity.y != 0.0f || ang_z != 0.0f) {
+                    p.rotation.x += p.angular_velocity.x * dt;
+                    p.rotation.y += p.angular_velocity.y * dt;
+                    p.rotation.z += ang_z * dt;
+                }
+                i++;
+            }
+            if (v.empty()) set_listed_nonempty(ps, false);
+            return;
+        }
         for (size_t i = 0; i < v.size();) {
+            if (i + 4 < v.size()) __builtin_prefetch(&v[i + 4], 1, 0);
             Particle& p = v[i];
             p.fresh = false;
             p.lifetime -= dt;
@@ -1277,11 +1320,11 @@ void update_particles_prepared(ParticleSystem* ps, const Frame& f, PreparedUpdat
             } else if (force_rand_on) {
                 const uint32_t s = p.seed;
                 if (f_only_x) {
-                    const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
                     if (force_id) {
-                        p.velocity.x += fx * dt;
+                        p.velocity.x += f_rx ? (f_lo_dt.x + f_span_dt.x * rand01(s, kSaltForceX)) : f_lo_dt.x;
                     } else {
-                        p.velocity = p.velocity + (force_m.c0 * fx) * dt;
+                        const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;
+                        p.velocity = p.velocity + force_m_c0_dt * fx;
                     }
                 } else {
                     const float fx = f_rx ? (f_lo.x + f_span.x * rand01(s, kSaltForceX)) : f_lo.x;

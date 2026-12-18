@@ -133,6 +133,11 @@ public:
     // body_anchor() is invariant to pure translation, so unchanged basis skips redundant sync_joints().
     bool has_synced_joint_basis = false;
     float synced_joint_basis[5] = {};
+    // Last unrotated 2D linear basis (R(-angle) * world_affine linear part) synced for attached colliders;
+    // relative_to(host_pose, collider_world_affine) is invariant to rigid body translation/rotation, so an
+    // unchanged body basis lets rigidly-attached child colliders skip world_affine/relative_to in pose_sync().
+    bool has_synced_body_basis = false;
+    float synced_body_basis[4] = {};
     int32_t synced_go_id = 0;     // game_object->instance_id at last body sync (detects add_component moves)
     size_t registry_index = SIZE_MAX;
 };
