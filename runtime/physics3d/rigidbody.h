@@ -33,6 +33,9 @@ public:
     bool sleep_changed = false;
     std::optional<Vector3> move_position;
     std::optional<Quaternion> move_rotation;
+    // Cached pointer into Rigidbodies::actors_ (validated by sync_epoch_).
+    mutable void* sync_entry_ = nullptr;
+    mutable uint64_t sync_epoch_ = 0;
 
     Transform* transform() const { return game_object ? game_object->transform() : nullptr; }
     Pose pose() const;
@@ -51,20 +54,30 @@ Rigidbody* attached_rigidbody(Transform* t);
 
 class Rigidbodies {
 public:
+    Rigidbodies();
+    ~Rigidbodies();
+    Rigidbodies(const Rigidbodies&) = delete;
+    Rigidbodies& operator=(const Rigidbodies&) = delete;
+    Rigidbodies(Rigidbodies&&) = default;
+    Rigidbodies& operator=(Rigidbodies&&) = default;
+
     bool empty() const;
     bool generation_changed() const;
-    BodyId id(const Rigidbody* rb) const {
-        if (!rb) return no_body;
-        auto it = actors_.find(rb->creation);
-        return it == actors_.end() ? no_body : it->second.id;
-    }
-    void attach(Rigidbody* rb, Transform* t, Attachment part);
+    BodyId id(const Rigidbody* rb) const;
+    void attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale = nullptr);
+    bool cached_lossy_scale(const Rigidbody& rb, uint64_t transform_ver, Vector3& out) const;
     BodyId synced_dynamic(const Rigidbody& rb) const;
     bool synced_mass_properties(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
     // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
+    // When known_unit_anc_pose is provided, every strict ancestor has exact unit scale (1,1,1) and
+    // known_tver is the max transform_version along the ancestor chain including rb->transform().
     // Returns false if the caller must collect this body's subtree colliders and call sync_one().
-    bool sync_pose(Scene& scene, Rigidbody* rb);
+    bool sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk = false,
+                   const Pose* known_unit_anc_pose = nullptr, uint64_t known_tver = 0);
+    // Bitmask of Unity layers (0..31) currently queryable on this Rigidbody's synced actor.
+    uint32_t query_layer_mask(const Rigidbody& rb) const;
+    bool is_pose_dirty(const Rigidbody& rb) const;
     // Incremental full sync for one Rigidbody after the caller has populated its pending attachments.
     // Returns true if the actor's BodyId or lossy_scale changed (callers may need to re-sync joints).
     bool sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen = true);
@@ -78,6 +91,7 @@ public:
 private:
     struct Entry {
         BodyId id = no_body;
+        DynamicHandle handle{};
         Dynamics dynamics;
         Velocity velocity;
         Pose transform;  // last Transform readback, including parent-space rounding
@@ -85,6 +99,8 @@ private:
         Vector3 lossy_scale{1, 1, 1};
         Vector3 own_local_scale{1, 1, 1};
         Vector3 anc_scale_prod{1, 1, 1};
+        Vector3 basis_x{1, 0, 0}, basis_y{0, 1, 0}, basis_z{0, 0, 1};
+        uint64_t transform_ver = ~uint64_t(0);
         std::optional<Pose> previous;
         bool detect_collisions = true;
         bool displayed = false;
@@ -94,7 +110,16 @@ private:
         Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
         std::vector<Pose> relative_poses, pending_relative;
+        uint32_t query_layer_mask = 0;
         bool seen = false;
+        void update_query_layer_mask() {
+            uint32_t m = 0;
+            if (id && detect_collisions) {
+                for (const auto& s : shapes)
+                    if (s.layer < 32) m |= (1u << s.layer);
+            }
+            query_layer_mask = m;
+        }
     };
     bool has_history_ = false;
     bool presenting_ = false;
@@ -103,6 +128,11 @@ private:
     std::vector<Rigidbody*> active_cache_;
     const std::vector<Rigidbody*>& active_bodies();
     void apply_poses(bool restore, float fraction);
+    Entry* find_entry(const Rigidbody& rb);
+    const Entry* find_entry(const Rigidbody& rb) const;
+    Entry& get_or_create_entry(const Rigidbody& rb);
+    void bump_entry_epoch();
+    uint64_t entry_epoch_ = 0;
     std::unordered_map<uint32_t, Entry> actors_;  // component creation serials, never raw pointers
 };
 

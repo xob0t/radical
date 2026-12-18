@@ -74,7 +74,7 @@ bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float dis
           int32_t interaction, RaycastHit* hit) {
     if (hit) *hit = {};
     if (!physics_scene_valid(handle) || !ray || !mask || !(distance > 0)) return false;
-    const auto* scene = query_scene();
+    const auto* scene = query_scene(uint32_t(mask));
     if (!scene) return false;
     // Unity defaults to positive infinity. PhysX requires a finite length.
     distance = cast_distance(distance);
@@ -91,7 +91,11 @@ bool cast(const int32_t* handle, const Ray* ray, const Sphere* sphere, float dis
 RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_RaycastTest_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,System.Int32,UnityEngine.QueryTriggerInteraction)",
               bool, physics_raycast_test, (const int32_t* scene, const Ray* ray, float distance,
                                            int32_t mask, int32_t interaction)) {
-    return cast(scene, ray, nullptr, distance, mask, interaction, nullptr);
+    if (!physics_scene_valid(scene) || !ray || !mask || !(distance > 0)) return false;
+    const auto* current = query_scene(uint32_t(mask));
+    if (!current) return false;
+    return current->raycast_any(ray->origin, ray->direction, cast_distance(distance),
+                                query_mask(mask, interaction), InitialOverlap::Exclude);
 }
 
 RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)",
@@ -118,7 +122,7 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Query_SphereCast_Injected(UnityEngine.P
 std::vector<RaycastHit> raycast_all(const int32_t* handle, const Ray* ray, float distance,
                                     int32_t mask, int32_t interaction) {
     std::vector<RaycastHit> values;
-    const auto* scene = physics_scene_valid(handle) && ray && mask ? query_scene() : nullptr;
+    const auto* scene = physics_scene_valid(handle) && ray && mask ? query_scene(uint32_t(mask)) : nullptr;
     if (scene) {
         scene->raycast_all(ray->origin, ray->direction, cast_distance(distance), query_mask(mask, interaction),
             InitialOverlap::Exclude,
@@ -152,7 +156,7 @@ RADICAL_ICALL("UnityEngine.Physics::OverlapSphere_Internal_Injected(UnityEngine.
               Il2CppArray*, physics_overlap_sphere, (const int32_t* handle, const Vector3* center, float radius,
                                                      int32_t mask, int32_t interaction)) {
     std::vector<int32_t> ids;
-    const auto* scene = physics_scene_valid(handle) && center && mask ? query_scene() : nullptr;
+    const auto* scene = physics_scene_valid(handle) && center && mask ? query_scene(uint32_t(mask)) : nullptr;
     if (scene) {
         scene->overlap_all(Sphere{radius}, Pose{*center}, query_mask(mask, interaction), [](void* ctx, const Hit& hit) {
             if (auto id = collider_instance_id(hit)) static_cast<std::vector<int32_t>*>(ctx)->push_back(id);
@@ -174,7 +178,7 @@ RADICAL_ICALL("UnityEngine.PhysicsScene::Internal_SphereCastNonAlloc_Injected(Un
                                                        int32_t mask, int32_t interaction)) {
     if (!physics_scene_valid(handle) || !origin || !direction || !results || !mask) return 0;
     const auto capacity = il2cpp::il2cpp_array_length(results);
-    const auto* scene = capacity ? query_scene() : nullptr;
+    const auto* scene = capacity ? query_scene(uint32_t(mask)) : nullptr;
     if (!scene) return 0;
     struct Buffer { RaycastHit* values; uint32_t capacity, count; };
     Buffer out{static_cast<RaycastHit*>(managed::array_data(results)), capacity, 0};

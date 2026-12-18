@@ -747,6 +747,57 @@ void conforming_carving() {
     deactivate(1);
 }
 
+void spatial_sample_position() {
+    // 1. Multi-tile grid (6x6) with a missing center tile (2,2): exercises Phase 2 nearest-tile-first
+    //    BV-tree pruning across many tiles, finite large radius, and infinite radius.
+    Bake grid;
+    grid.height = 2;
+    grid.radius = 0.3f;
+    grid.climb = 0.4f;
+    grid.cell_size = 0.25f;
+    grid.tile_size = 8;
+    for (int tx = 0; tx < 6; ++tx) {
+        for (int tz = 0; tz < 6; ++tz) {
+            if (tx == 2 && tz == 2) continue;
+            grid.tiles.push_back(tile(tx, tz, 0, 0, 0.f));
+        }
+    }
+    activate(1, decode(grid));
+    Hit hit{};
+    // Center of hole (2,2) is x in [4,6], z in [4,6]. Point (4.3, 0, 5.0) is closest to tile (1,2) right edge x=4.0.
+    CHECK(sample_position({4.3f, 0.f, 5.0f}, 100.f, -1, hit));
+    CHECK(std::abs(hit.position.x - 4.0f) < 1e-3f && std::abs(hit.position.z - 5.0f) < 1e-3f &&
+          std::abs(hit.distance - 0.3f) < 1e-3f);
+    // Infinite radius must still find the exact same nearest edge without overflow.
+    CHECK(sample_position({4.3f, 0.f, 5.0f}, INFINITY, -1, hit));
+    CHECK(std::abs(hit.position.x - 4.0f) < 1e-3f && std::abs(hit.distance - 0.3f) < 1e-3f);
+    // Point directly on a tile seam (x=4.0, z=1.0 between tiles (1,0) and (2,0)): Phase 1 vertical hit.
+    CHECK(sample_position({4.0f, 1.5f, 1.0f}, 2.0f, -1, hit));
+    CHECK(std::abs(hit.position.x - 4.0f) < 1e-3f && std::abs(hit.position.y) < 1e-3f &&
+          std::abs(hit.distance - 1.5f) < 1e-3f);
+    deactivate(1);
+
+    // 2. Phase 1 vertical-projection priority when a non-vertical edge in the same column tile is
+    //    closer in 3D than the vertical projection: tile (0,0) has left=1, right=2; place a second
+    //    surface's tile (0,0) shifted in X so (1.05, 1.5, 1.0) is over the lower floor (y=0, d=1.5)
+    //    while a nearby raised edge on tile (1,0) at y=1.5 is only d=0.95 away horizontally.
+    Bake stacked;
+    stacked.height = 2;
+    stacked.radius = 0.3f;
+    stacked.climb = 0.4f;
+    stacked.cell_size = 0.25f;
+    stacked.tile_size = 8;
+    stacked.tiles = {tile(0, 0, 0, 0, 0.f), tile(1, 0, 0, 0, 1.5f)};
+    activate(2, decode(stacked));
+    // Point (1.9, 1.5, 1.0): directly over tile (0,0) at y=0 (dist=1.5), and only 0.1 away from tile (1,0) edge at x=2, y=1.5!
+    // Vertical projection MUST beat the closer 3D edge when within max_distance, and lose when max_distance < 1.5.
+    CHECK(sample_position({1.9f, 1.5f, 1.0f}, 2.0f, -1, hit));
+    CHECK(std::abs(hit.position.y) < 1e-3f && std::abs(hit.position.x - 1.9f) < 1e-3f);
+    CHECK(sample_position({1.9f, 1.5f, 1.0f}, 1.0f, -1, hit));
+    CHECK(std::abs(hit.position.y - 1.5f) < 1e-3f && std::abs(hit.position.x - 2.0f) < 1e-3f);
+    deactivate(2);
+}
+
 }  // namespace
 
 int main() {
@@ -754,6 +805,7 @@ int main() {
     tile_bound_epsilon();
     obstacle_unload();
     queries();
+    spatial_sample_position();
     triangulation();
     edge_projection();
     wall_selection();

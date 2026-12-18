@@ -127,7 +127,8 @@ struct ClipData {
 
     uint32_t curve_count() const { return streamed_count + dense_count + uint32_t(constants.size()); }
     // Values of every curve at clip-local time t (seconds from `start`), into out[curve_count()].
-    void sample(float t, float* out) const;
+    // Passing a per-instance cursor avoids shared cursor thrashing when multiple Animators sample one clip.
+    void sample(float t, float* out, std::vector<uint16_t>* cursor = nullptr) const;
     // Pose sampling uses clip-local time after wrapping. Root motion still reads the raw curves.
     void prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints);
     float loop_phase(float t) const { return loop_deltas.empty() ? 0.0f : t / (stop - start); }

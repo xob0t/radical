@@ -155,6 +155,7 @@ struct Contribution {
     float cycle_offset;
     uint8_t state;     // 0 the current state, 1 the next, 2 a state left this step
     bool events_only;  // weight 0 (a transition's first step, a state left this step): events, no pose
+    uint32_t clip_index = 0xffffffffu;
 };
 
 struct Leaf {
@@ -369,25 +370,35 @@ struct AnimatorRuntime {
     uint64_t param_version = 1;
     std::vector<int32_t> fired_triggers;  // consumed once every layer has been stepped
 
-    // Per-layer cached state_length() for current (slot[0]) and next (slot[1]) states.
+    // Per-layer cached state_length() and BlendTree leaves for current (slot[0]) and next (slot[1]) states.
     struct StateLengthCacheEntry {
+        struct CachedParam {
+            int32_t index = -1;
+            float value = 0.0f;
+        };
         int32_t state = -1;
         const RuntimeAnimatorController* controller = nullptr;
         const RuntimeAnimatorController* base_controller = nullptr;
         const AnimationClip* single_base_raw_clip = nullptr;
         uint32_t single_clip_index = 0xffffffffu;
         std::vector<std::pair<uint32_t, const AnimationClip*>> bt_raw_clips;
+        std::vector<CachedParam> bt_params;
+        std::vector<Leaf> bt_leaves;
         uint64_t override_version = 0;
         uint64_t asset_epoch = 0;
         uint64_t param_version = 0;
         float length = 1.0f;
         bool clip_loop = false;
         bool is_blend_tree = false;
+        bool bt_leaves_valid = false;
     };
     struct LayerLengthCache {
         StateLengthCacheEntry slot[2];
     };
     std::vector<LayerLengthCache> layer_len_cache;
+    // Per-Animator streamed-curve segment cursors indexed by controller clip_index, avoiding
+    // shared ClipData::seg_cursor thrashing when multiple Animators play the same clip at different phases.
+    std::vector<std::vector<uint16_t>> clip_cursors;
 
     bool bound = false;
     bool paths_full = false;
@@ -538,6 +549,8 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
 float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
                           const State& st, uint32_t motion_set, bool* loop = nullptr, uint64_t asset_epoch = 0,
                           std::vector<Leaf>* leaves_scratch = nullptr);
+const std::vector<Leaf>* cached_blend_leaves(AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
+                                             const RuntimeAnimatorController* ctrl);
 int32_t entry_state(AnimatorRuntime& rt, uint32_t machine, bool consume);
 void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uint64_t asset_epoch = 0,
                   std::vector<Leaf>* leaves_scratch = nullptr);

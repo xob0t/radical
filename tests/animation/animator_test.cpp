@@ -5522,6 +5522,139 @@ int main() {
                "legacy direct managed bindings registered");
     }
 
+    // BlendTree per-parameter length/leaf cache, per-Animator streamed segment cursors, and
+    // multi-layer TRS composition (position + quaternion rotation + scale).
+    {
+        auto make_trs_clip = [](const char* name, float length, float px0, float px1, float sx, float angle_rad) {
+            auto d = std::make_shared<anim::ClipData>();
+            // Position (3 streamed curves with multiple keys to exercise segment cursors)
+            anim::Binding bp;
+            bp.path = h("Bone");
+            bp.attribute = anim::kTransformPosition;
+            bp.type_id = 4;
+            bp.first_curve = 0;
+            bp.curves = 3;
+            d->bindings.push_back(bp);
+            add_streamed_curve(*d, {{0.0f, px0}, {length * 0.25f, px0 + (px1 - px0) * 0.25f},
+                                    {length * 0.5f, (px0 + px1) * 0.5f},
+                                    {length * 0.75f, px0 + (px1 - px0) * 0.75f}, {length, px1}}, true);
+            add_streamed_curve(*d, {{0.0f, 0.0f}, {length, 0.0f}}, true);
+            add_streamed_curve(*d, {{0.0f, 0.0f}, {length, 0.0f}}, true);
+            // Rotation (4 streamed curves, Y-axis quaternion)
+            const float sy = std::sin(angle_rad * 0.5f);
+            const float cy = std::cos(angle_rad * 0.5f);
+            anim::Binding br;
+            br.path = h("Bone");
+            br.attribute = anim::kTransformRotation;
+            br.type_id = 4;
+            br.first_curve = 3;
+            br.curves = 4;
+            d->bindings.push_back(br);
+            add_streamed_curve(*d, {{0.0f, 0.0f}, {length, 0.0f}}, true);
+            add_streamed_curve(*d, {{0.0f, sy}, {length, sy}}, true);
+            add_streamed_curve(*d, {{0.0f, 0.0f}, {length, 0.0f}}, true);
+            add_streamed_curve(*d, {{0.0f, cy}, {length, cy}}, true);
+            // Scale (3 streamed curves)
+            anim::Binding bs;
+            bs.path = h("Bone");
+            bs.attribute = anim::kTransformScale;
+            bs.type_id = 4;
+            bs.first_curve = 7;
+            bs.curves = 3;
+            d->bindings.push_back(bs);
+            add_streamed_curve(*d, {{0.0f, sx}, {length, sx}}, true);
+            add_streamed_curve(*d, {{0.0f, 1.0f}, {length, 1.0f}}, true);
+            add_streamed_curve(*d, {{0.0f, 1.0f}, {length, 1.0f}}, true);
+            return make_clip(name, length, true, d);
+        };
+
+        auto* c_a = make_trs_clip("bt_a", 1.0f, 0.0f, 10.0f, 1.0f, 0.0f);
+        auto* c_b = make_trs_clip("bt_b", 2.0f, 10.0f, 20.0f, 3.0f, 1.5707963f);
+
+        auto cdata = std::make_shared<anim::ControllerData>();
+        cdata->parameters.push_back({h("Blend"), anim::kParamFloat, 0.25f, 0, false});
+        cdata->parameters.push_back({h("Noise"), anim::kParamFloat, 0.0f, 0, false});
+        anim::StateMachine sm;
+        anim::State bt_state;
+        bt_state.name_hash = h("BlendState");
+        bt_state.full_path_hash = h("Base Layer.BlendState");
+        bt_state.blend_tree_index = {0};
+        bt_state.write_defaults = true;
+        anim::BlendTree tree;
+        anim::BlendNode root_n;
+        root_n.type = anim::kBlend1D;
+        root_n.param_x = h("Blend");
+        root_n.children = {1, 2};
+        root_n.thresholds = {0.0f, 1.0f};
+        anim::BlendNode leaf0;
+        leaf0.clip_index = 0;
+        leaf0.duration = 1.0f;
+        anim::BlendNode leaf1;
+        leaf1.clip_index = 1;
+        leaf1.duration = 1.0f;
+        tree.nodes = {root_n, leaf0, leaf1};
+        bt_state.blend_trees.push_back(tree);
+        sm.states.push_back(bt_state);
+        cdata->state_machines.push_back(sm);
+        cdata->layers.push_back({0, 0, h("Base Layer"), anim::kLayerOverride, 1.0f, false, std::nullopt});
+        cdata->finalize();
+
+        auto* bt_ctrl = new RuntimeAnimatorController(ClassID::AnimatorController);
+        bt_ctrl->data = cdata;
+        bt_ctrl->clips = {c_a, c_b};
+
+        auto make_agent = [&](const char* name) {
+            auto* g = make_go(name, nullptr);
+            make_go("Bone", g->transform());
+            auto* an = new Animator();
+            an->controller = bt_ctrl;
+            g->add_component(an);
+            return std::pair{g, an};
+        };
+
+        auto [g1, a1] = make_agent("BTAgent1");
+        auto [g2, a2] = make_agent("BTAgent2");
+        Transform* b1 = g1->transform()->children[0];
+        Transform* b2 = g2->transform()->children[0];
+
+        // Start a1 at Blend=0.25 (len = 0.75*1 + 0.25*2 = 1.25s) and a2 at Blend=0.0 at a different phase.
+        anim::set_float(a1, int32_t(h("Blend")), 0.25f);
+        anim::set_float(a2, int32_t(h("Blend")), 0.0f);
+        anim::update_one(a1, 0.0f);
+        anim::update_one(a2, 0.0f);
+        anim::update_one(a2, 0.6f);  // a2 at t=0.6 on clip c_a
+
+        // Mutate unrelated "Noise" every step: BlendTree cache must still hit and keep exact length & TRS!
+        for (int i = 1; i <= 5; ++i) {
+            anim::set_float(a1, int32_t(h("Noise")), float(i) * 3.5f);
+            anim::update_one(a1, 0.125f);  // +0.1 normalized time per step (5 steps -> nt = 0.5)
+            anim::update_one(a2, 0.05f);   // a2 advances 0.65 -> 0.85 on shared clip c_a
+        }
+        // At nt=0.5, Blend=0.25: c_a pos.x=5, c_b pos.x=15 -> 0.75*5 + 0.25*15 = 7.5; scale.x = 0.75*1 + 0.25*3 = 1.5
+        expect(near(b1->local_position.x, 7.5f, 1e-3f) && near(b1->local_scale.x, 1.5f, 1e-3f),
+               "BlendTree per-param cache keeps exact TRS across unrelated parameter mutations");
+        // Verify a2's independent streamed cursor stayed exact at t=0.85 on shared clip c_a -> pos.x = 8.5.
+        expect(near(b2->local_position.x, 8.5f, 1e-3f),
+               "per-Animator streamed segment cursors stay exact across two Animators sharing a clip at different phases");
+
+        // Now change Blend from 0.25 to 0.75 -> cache must invalidate immediately (len = 0.25*1 + 0.75*2 = 1.75s).
+        anim::set_float(a1, int32_t(h("Blend")), 0.75f);
+        anim::update_one(a1, 0.0f);
+        // Same nt=0.5, Blend=0.75: pos.x = 0.25*5 + 0.75*15 = 12.5; scale.x = 0.25*1 + 0.75*3 = 2.5
+        // Quaternion rotation should be normalized with positive y component between 0 and sin(pi/4).
+        const Quaternion q1 = b1->local_rotation;
+        const float qlen = std::sqrt(q1.x * q1.x + q1.y * q1.y + q1.z * q1.z + q1.w * q1.w);
+        expect(near(b1->local_position.x, 12.5f, 1e-3f) && near(b1->local_scale.x, 2.5f, 1e-3f) &&
+                   near(qlen, 1.0f, 1e-4f) && q1.y > 0.3f && q1.y < 0.7f,
+               "BlendTree cache invalidates immediately when BlendTree parameter changes");
+
+        player::destroy_immediate(g1);
+        player::destroy_immediate(g2);
+        retire_object(bt_ctrl);
+        retire_object(c_a);
+        retire_object(c_b);
+    }
+
     delete move;
     delete a;
     delete ctrl;
