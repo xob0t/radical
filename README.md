@@ -21,7 +21,7 @@ Radical plays Unity games on the PS Vita and PC without Unity. It takes the file
 - **[Mother Russia Bleeds](https://github.com/xob0t/mrb-radical)** ([Web VPK builder](https://xob0t.github.io/mrb-radical/)) — Full game playable end to end (all 34 story levels, Level 8-6, 10 Survival arenas, saves, native controls, LiveArea and 34 trophies).
 - **[Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical)** ([Web VPK builder](https://xob0t.github.io/t2d-radical/)) — Fully playable end to end (all 19 levels, saves, native controls, LiveArea and 33 trophies) at 60 fps on PS Vita.
 - **[Rubinite](https://github.com/xob0t/rubinite-radical)** — Fully playable on PS Vita (story, tutorial, church hub, all 14 boss fights, native controls, LiveArea and 33 trophies) at ~60 fps in most scenes (~2.2× Unity 2018.2's Vita player), with a few fights dipping fps briefly in certain moments.
-- **[SUPERHOT](https://github.com/xob0t/superhot-radical)** — Experimental 3D port in progress (opening chat and early levels running on Windows with 3D physics and navigation; later levels, rendering parity and PS Vita support in progress).
+- **[SUPERHOT](https://github.com/xob0t/superhot-radical)** — First 3D port in progress: running on Windows and PS Vita (3D physics, navigation, precompiled single-pass FP16 shaders, `1.34 GiB` compacted data, QEM static mesh decimation; 60 fps menus and ~30 fps gameplay with occasional dips verified on real PS Vita hardware across early levels and heavy scenes; full story playthrough and Vita polish in progress).
 
 ## Getting started
 
