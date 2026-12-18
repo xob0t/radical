@@ -971,6 +971,16 @@ Mesh* MeshRenderer::active_mesh() const {
     return nullptr;
 }
 
+SkinnedMeshRenderer::~SkinnedMeshRenderer() {
+    release_skin_cache();
+    begin_destroy();
+}
+
+void SkinnedMeshRenderer::on_retire() {
+    release_skin_cache();
+    Renderer::on_retire();
+}
+
 Mesh* SkinnedMeshRenderer::active_mesh() const {
     return fast_object_cast<Mesh>(find_object(mesh_id));
 }
@@ -2897,7 +2907,129 @@ struct StaticSpriteBatchCache {
 
 StaticSpriteBatchCache g_static_sprite_batches;
 
+// Bounded per-renderer persistent GPU VB cache for SkinnedMeshRenderers whose bone poses stay
+// unchanged across frames (slow-mo, idle/ragdoll, paused, far characters, or 30 Hz animation).
+// Uses BufferUsage::Dynamic + write_buffer(buf, 0, ...) so GxmDevice always keeps persistent
+// memory (`b->mem`, retiring in-flight memory by fence) and never aliases transient_mem_, while
+// D3D11Device maps with WRITE_DISCARD. Continuously moving renderers stay on the transient ring.
+struct SkinnedVBCache {
+    static constexpr size_t kMaxTotalBytes = 4 * 1024 * 1024;   // 4 MiB total persistent budget
+    static constexpr size_t kMaxSingleBytes = 512 * 1024;       // 512 KiB max per renderer
+    static constexpr int kIdleFrames = 16;                      // release persistent VB after 16 unseen frames
+    static constexpr uint8_t kDemoteChanges = 4;                // demote back to ring after 4 consecutive changing frames
+
+    std::vector<const SkinnedMeshRenderer*> entries;
+    size_t total_bytes = 0;
+    const gfx::Device* dev = nullptr;
+    int last_prune_frame = -1;
+
+    void detach(const SkinnedMeshRenderer* skin) {
+        if (!skin) return;
+        auto& c = skin->skin_cache_;
+        if (c.persistent_bytes > 0) {
+            total_bytes = (c.persistent_bytes <= total_bytes) ? (total_bytes - c.persistent_bytes) : 0;
+            c.persistent_bytes = 0;
+        }
+        c.persistent_buf.reset();
+        c.persistent_stride = 0;
+        c.persistent_last_frame = -1;
+        c.consecutive_changes = 0;
+        const int32_t slot = c.cache_slot;
+        c.cache_slot = -1;
+        if (slot >= 0 && size_t(slot) < entries.size() && entries[size_t(slot)] == skin) {
+            const SkinnedMeshRenderer* moved = entries.back();
+            entries[size_t(slot)] = moved;
+            entries.pop_back();
+            if (moved != skin) moved->skin_cache_.cache_slot = slot;
+        }
+    }
+
+    void clear() {
+        while (!entries.empty()) {
+            const SkinnedMeshRenderer* skin = entries.back();
+            entries.pop_back();
+            auto& c = skin->skin_cache_;
+            c.persistent_buf.reset();
+            c.persistent_bytes = 0;
+            c.persistent_stride = 0;
+            c.persistent_last_frame = -1;
+            c.consecutive_changes = 0;
+            c.cache_slot = -1;
+            c.has_poses = false;
+            c.stream = {};
+        }
+        total_bytes = 0;
+        dev = nullptr;
+        last_prune_frame = -1;
+    }
+
+    void sync_context(const gfx::Device* cur_dev, int cur_frame) {
+        if (dev != cur_dev) {
+            clear();
+            dev = cur_dev;
+        }
+        if (cur_frame != last_prune_frame && (cur_frame < last_prune_frame || cur_frame - last_prune_frame >= 8)) {
+            last_prune_frame = cur_frame;
+            for (size_t i = entries.size(); i-- > 0;) {
+                const SkinnedMeshRenderer* e = entries[i];
+                const int last = e->skin_cache_.persistent_last_frame;
+                if (cur_frame < last || cur_frame - last > kIdleFrames) detach(e);
+            }
+        }
+    }
+
+    bool make_room(size_t need_bytes, int cur_frame, const SkinnedMeshRenderer* keep) {
+        if (need_bytes == 0 || need_bytes > kMaxSingleBytes || need_bytes > kMaxTotalBytes) return false;
+        while (total_bytes + need_bytes > kMaxTotalBytes) {
+            const SkinnedMeshRenderer* victim = nullptr;
+            for (const SkinnedMeshRenderer* e : entries) {
+                if (e == keep || e->skin_cache_.persistent_last_frame == cur_frame) continue;
+                if (!victim || e->skin_cache_.persistent_last_frame < victim->skin_cache_.persistent_last_frame) {
+                    victim = e;
+                }
+            }
+            if (!victim) return false;
+            detach(victim);
+        }
+        return true;
+    }
+
+    void attach(const SkinnedMeshRenderer* skin, std::unique_ptr<gfx::Buffer> buf, size_t bytes, uint32_t stride,
+                int cur_frame) {
+        detach(skin);
+        auto& c = skin->skin_cache_;
+        c.persistent_buf = std::move(buf);
+        c.persistent_bytes = bytes;
+        c.persistent_stride = stride;
+        c.persistent_last_frame = cur_frame;
+        c.consecutive_changes = 0;
+        c.cache_slot = int32_t(entries.size());
+        entries.push_back(skin);
+        total_bytes += bytes;
+    }
+};
+
+SkinnedVBCache g_skinned_vb_cache;
+
 }  // namespace
+
+void SkinnedMeshRenderer::release_skin_cache() const {
+    g_skinned_vb_cache.detach(this);
+    forget_skinned_renderer_cache(this);
+    auto& c = skin_cache_;
+    c.dev = nullptr;
+    c.mesh = nullptr;
+    c.mesh_rev = 0;
+    c.frame = -1;
+    c.transform_gen = 0;
+    c.ring_epoch = 0;
+    c.bone_count = 0;
+    c.bone_hash = 0;
+    c.stream = {};
+    c.has_poses = false;
+    c.poses.poses.clear();
+    c.poses.valid.clear();
+}
 
 void clear_static_sprite_batches() { g_static_sprite_batches.clear(); }
 
@@ -2914,6 +3046,8 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     const uint64_t cur_tgen = transform_change_generation();
     const uint64_t cur_ring_ep = g_ring[0].epoch;
     const uint64_t mesh_rev = mesh->revision();
+    g_skinned_vb_cache.sync_context(dev, cur_frame);
+
     uint64_t bhash = 14695981039346656037ull;
     for (int32_t bid : skin->bone_ids) {
         bhash ^= uint64_t(uint32_t(bid));
@@ -2921,34 +3055,129 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     }
 
     auto& c = skin->skin_cache_;
+    if (c.dev != dev) {
+        g_skinned_vb_cache.detach(skin);
+        c.has_poses = false;
+        c.stream = {};
+    }
+
+    // Fast path 1: same frame, same global transform generation, same mesh/bones/world -> O(1) hit.
     if (c.dev == dev && c.mesh == mesh && c.mesh_rev == mesh_rev && c.frame == cur_frame &&
-        c.transform_gen == cur_tgen && c.ring_epoch == cur_ring_ep && c.bone_count == skin->bone_ids.size() &&
-        c.bone_hash == bhash && c.stream.buffer != nullptr &&
+        c.transform_gen == cur_tgen && c.bone_count == skin->bone_ids.size() && c.bone_hash == bhash &&
         std::memcmp(c.world.m, world.m, sizeof(world.m)) == 0) {
+        if (c.persistent_buf) {
+            c.persistent_last_frame = cur_frame;
+            out_stream = {c.persistent_buf.get(), c.persistent_stride, 0};
+            return true;
+        }
+        if (c.ring_epoch == cur_ring_ep && c.stream.buffer != nullptr) {
+            out_stream = c.stream;
+            return true;
+        }
+    }
+
+    // Step 1: evaluate local-space bone poses (cheap: O(bones), no normal inverse-transpose yet).
+    static SkinBonePoses cur_poses;
+    if (!compute_skin_bone_poses(*mesh, *skin, world, cur_poses, tcache)) return false;
+
+    const float pose_eps = skin_pose_epsilon();
+    const bool same_mesh = (c.dev == dev && c.mesh == mesh && c.mesh_rev == mesh_rev);
+    const bool pose_unchanged = same_mesh && c.has_poses && c.poses.matches(cur_poses, pose_eps);
+
+    // Fast path 2: cross-frame pose hit on persistent GPU VB (0 CPU skinning, 0 GPU upload).
+    if (pose_unchanged && c.persistent_buf) {
+        static profile::Counter* const c_pose_hit = profile::counter("skin: pose_cache_hit");
+        if (profile::enabled()) {
+            profile::Scope sc(c_pose_hit);
+        }
+        c.frame = cur_frame;
+        c.transform_gen = cur_tgen;
+        c.bone_count = skin->bone_ids.size();
+        c.bone_hash = bhash;
+        c.world = world;
+        c.persistent_last_frame = cur_frame;
+        c.consecutive_changes = 0;
+        out_stream = {c.persistent_buf.get(), c.persistent_stride, 0};
+        return true;
+    }
+
+    // Fast path 2b: same transient ring epoch (same frame, e.g. unrelated transform_gen bump or
+    // rigid root+bones motion) -> reuse the already-skinned ring slice.
+    if (pose_unchanged && !c.persistent_buf && c.ring_epoch == cur_ring_ep && c.stream.buffer != nullptr) {
+        c.frame = cur_frame;
+        c.transform_gen = cur_tgen;
+        c.bone_count = skin->bone_ids.size();
+        c.bone_hash = bhash;
+        c.world = world;
         out_stream = c.stream;
         return true;
     }
 
-    static std::vector<SkinnedVertex> vertices;
-    if (!skin_vertices(*mesh, *skin, world, vertices, tcache)) return false;
-    out_stream.stride = sizeof(SkinnedVertex);
-    const size_t bytes = vertices.size() * sizeof(SkinnedVertex);
-    if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertices.data(), bytes, out_stream.buffer, out_stream.offset)) {
-        out_large_buffer = dev->create_buffer(gfx::BufferKind::Vertex, bytes, vertices.data(), gfx::BufferUsage::Static);
-        if (!out_large_buffer) return false;
-        out_stream.buffer = out_large_buffer.get();
-        out_stream.offset = 0;
-    } else {
+    // Step 2: CPU skin into packed vertex bytes (24 B SkinnedPosNormal without tangents, 40 B with).
+    static std::vector<uint8_t> vertex_bytes;
+    uint32_t stride = 0;
+    if (!skin_vertices_packed(*mesh, cur_poses, vertex_bytes, stride)) return false;
+    const size_t bytes = vertex_bytes.size();
+
+    auto update_meta = [&]() {
         c.dev = dev;
         c.mesh = mesh;
         c.mesh_rev = mesh_rev;
         c.frame = cur_frame;
         c.transform_gen = cur_tgen;
-        c.ring_epoch = g_ring[0].epoch;
         c.bone_count = skin->bone_ids.size();
         c.bone_hash = bhash;
         c.world = world;
+        if (!pose_unchanged || pose_eps > 0.0f) {
+            c.poses = cur_poses;
+            c.has_poses = true;
+        }
+    };
+
+    // Case A: pose just repeated across frames -> promote into a persistent Dynamic GPU VB.
+    if (pose_unchanged && !c.persistent_buf && g_skinned_vb_cache.make_room(bytes, cur_frame, skin)) {
+        auto buf = dev->create_buffer(gfx::BufferKind::Vertex, bytes, vertex_bytes.data(), gfx::BufferUsage::Dynamic);
+        if (buf) {
+            g_skinned_vb_cache.attach(skin, std::move(buf), bytes, stride, cur_frame);
+            c.stream = {};
+            c.ring_epoch = 0;
+            update_meta();
+            out_stream = {c.persistent_buf.get(), stride, 0};
+            return true;
+        }
+    }
+
+    // Case B: already owns a persistent VB and pose changed -> update via write_buffer(0) while
+    // intermittent, or demote back to transient ring after sustained per-frame motion.
+    if (c.persistent_buf) {
+        if (cur_frame != c.persistent_last_frame && c.consecutive_changes < 255) ++c.consecutive_changes;
+        if (same_mesh && c.persistent_bytes == bytes && c.persistent_stride == stride &&
+            c.consecutive_changes < SkinnedVBCache::kDemoteChanges &&
+            dev->write_buffer(c.persistent_buf.get(), 0, vertex_bytes.data(), bytes)) {
+            c.persistent_last_frame = cur_frame;
+            c.stream = {};
+            c.ring_epoch = 0;
+            update_meta();
+            out_stream = {c.persistent_buf.get(), stride, 0};
+            return true;
+        }
+        g_skinned_vb_cache.detach(skin);
+    }
+
+    // Case C: upload to the shared transient vertex ring (zero GXM heap churn while animating).
+    out_stream.stride = stride;
+    if (!upload_transient_bytes(gfx::BufferKind::Vertex, vertex_bytes.data(), bytes, out_stream.buffer, out_stream.offset)) {
+        out_large_buffer = dev->create_buffer(gfx::BufferKind::Vertex, bytes, vertex_bytes.data(), gfx::BufferUsage::Static);
+        if (!out_large_buffer) return false;
+        out_stream.buffer = out_large_buffer.get();
+        out_stream.offset = 0;
+        c.stream = {};
+        c.ring_epoch = 0;
+        update_meta();
+    } else {
+        c.ring_epoch = g_ring[0].epoch;
         c.stream = out_stream;
+        update_meta();
     }
     return true;
 }
@@ -4825,6 +5054,10 @@ void forget_mesh_in_sprites(const Mesh* m) {
         if (mf->shared_mesh == m) mf->shared_mesh = nullptr;
         if (mf->instanced_mesh == m) mf->instanced_mesh = nullptr;
     }
+    for (Object* o : objects_of_class_raw(ClassID::SkinnedMeshRenderer)) {
+        auto* skin = static_cast<SkinnedMeshRenderer*>(o);
+        if (skin->skin_cache_.mesh == m) skin->release_skin_cache();
+    }
 }
 
 namespace {
@@ -4936,6 +5169,10 @@ void forget_assets_in_sprites(const std::vector<const Texture*>& textures, const
             auto* mf = static_cast<MeshFilter*>(o);
             if (mesh_gone(mf->shared_mesh)) mf->shared_mesh = nullptr;
             if (mesh_gone(mf->instanced_mesh)) mf->instanced_mesh = nullptr;
+        }
+        for (Object* o : objects_of_class_raw(ClassID::SkinnedMeshRenderer)) {
+            auto* skin = static_cast<SkinnedMeshRenderer*>(o);
+            if (mesh_gone(skin->skin_cache_.mesh)) skin->release_skin_cache();
         }
     }
 

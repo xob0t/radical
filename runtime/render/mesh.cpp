@@ -564,6 +564,7 @@ bool Mesh::try_build_packed_ib() {
 void Mesh::on_retire() {
     texture_pack::forget_mesh(this);
     forget_mesh(this);
+    forget_mesh_skin_cache(this);
     release_packed_ib();
     MeshBlob* all[kChannels];
     gather(all);
@@ -584,6 +585,7 @@ Mesh::~Mesh() {
         texture_pack::forget_mesh(this);
         forget_mesh(this);
     }
+    forget_mesh_skin_cache(this);
     release_packed_ib();
     MeshBlob* all[kChannels];
     gather(all);

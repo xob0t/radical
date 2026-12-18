@@ -2,6 +2,10 @@
 #pragma once
 
 #include <cfloat>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "render/matrix.h"
@@ -24,15 +28,80 @@ struct SkinnedVertex {
     Vector4 tangent;
 };
 
+// Compact 24-byte layout used when the source mesh has no tangent channel (channel 2):
+// saves 40% CPU write bandwidth and GPU vertex buffer traffic while keeping position/normal
+// offsets identical to SkinnedVertex (consumed directly by Mesh::geometry()).
+struct SkinnedPosNormal {
+    Vector3 position, normal;
+};
+static_assert(sizeof(SkinnedPosNormal) == 24, "SkinnedPosNormal is 24 bytes");
+static_assert(offsetof(SkinnedPosNormal, position) == offsetof(SkinnedVertex, position),
+              "SkinnedPosNormal::position offset must match SkinnedVertex");
+static_assert(offsetof(SkinnedPosNormal, normal) == offsetof(SkinnedVertex, normal),
+              "SkinnedPosNormal::normal offset must match SkinnedVertex");
+
+// Pre-evaluated local-space bone pose matrices (`world.inverse() * bone_world[i] * bind_poses[i]`)
+// for one SkinnedMeshRenderer draw. Comparing `poses` and `valid` lets callers skip CPU vertex
+// skinning and reuse a cached GPU vertex buffer whenever every bone's local-space pose is unchanged.
+struct SkinBonePoses {
+    std::vector<Matrix4> poses;
+    std::vector<uint8_t> valid;  // 1 if bone[i] resolved and alive, 0 otherwise (poses[i] zeroed)
+
+    bool matches(const SkinBonePoses& other, float eps = 0.0f) const {
+        if (poses.size() != other.poses.size() || valid.size() != other.valid.size()) return false;
+        if (!valid.empty() && std::memcmp(valid.data(), other.valid.data(), valid.size()) != 0) return false;
+        if (poses.empty()) return true;
+        if (eps <= 0.0f) {
+            return std::memcmp(poses.data(), other.poses.data(), poses.size() * sizeof(Matrix4)) == 0;
+        }
+        const size_t n = poses.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (!valid[i]) continue;
+            const float* a = poses[i].m;
+            const float* b = other.poses[i].m;
+            if (!(std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps && std::fabs(a[2] - b[2]) <= eps &&
+                  std::fabs(a[4] - b[4]) <= eps && std::fabs(a[5] - b[5]) <= eps && std::fabs(a[6] - b[6]) <= eps &&
+                  std::fabs(a[8] - b[8]) <= eps && std::fabs(a[9] - b[9]) <= eps && std::fabs(a[10] - b[10]) <= eps &&
+                  std::fabs(a[12] - b[12]) <= eps && std::fabs(a[13] - b[13]) <= eps &&
+                  std::fabs(a[14] - b[14]) <= eps)) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+// Opt-in pose-change tolerance from RADICAL_SKIN_POSE_EPS (default 0.0f = exact memcmp).
+float skin_pose_epsilon();
+// Test hook: non-negative sets an explicit override; negative restores RADICAL_SKIN_POSE_EPS.
+void set_skin_pose_epsilon_for_test(float eps);
+
+// Releases cached per-Mesh pre-packed skinning stream when a Mesh retires or is destroyed.
+void forget_mesh_skin_cache(const Mesh* mesh);
+// Releases cached resolved bone Transform* pointers when a SkinnedMeshRenderer retires or is destroyed.
+void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin);
+
 namespace detail {
 struct TransformWorldCache;
 }
 
-// If `mesh` is a single-bone rigid skinned mesh (`is_rigid_single_bone()`) and `skin` has at
-// least one bone slot, computes the effective rigid world matrix (`bone0_world * bind_poses[0]`,
-// or `world` if bone 0 is null/destroyed) into `out_world` and returns true (no CPU skinning).
+// If `mesh` is a single-bone rigid skinned mesh (`rigid_single_bone_index() >= 0`) and `skin` has
+// at least one bone slot, computes the effective rigid world matrix (`bone_k_world * bind_poses[k]`,
+// or `world` if bone `k` is out of range / null / destroyed) into `out_world` and returns true
+// (no CPU skinning).
 bool try_rigid_single_bone_world(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
                                  Matrix4& out_world, detail::TransformWorldCache* tcache = nullptr);
+
+// Evaluates local-space bone pose matrices for `mesh` and `skin` relative to `world`.
+// Returns false when `mesh` or `skin` lacks usable skin data.
+bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
+                             SkinBonePoses& out, detail::TransformWorldCache* tcache = nullptr);
+
+// Deforms `mesh` using precomputed `poses` into packed bytes (`out_bytes`), selecting stride 40
+// (`SkinnedVertex`) when `mesh` has a non-empty tangent channel (channel 2) or stride 24
+// (`SkinnedPosNormal`) otherwise. False without usable skin data.
+bool skin_vertices_packed(const Mesh& mesh, const SkinBonePoses& poses,
+                          std::vector<uint8_t>& out_bytes, uint32_t& out_stride);
 
 // Deform into the draw's local space, once for all submeshes. False without usable skin data.
 bool skin_vertices(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,

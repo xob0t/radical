@@ -1,0 +1,1081 @@
+// Unit tests for SkinnedMeshRenderer CPU skinning optimizations:
+// - Generalized Mesh::rigid_single_bone_index() for any bone k >= 0 (UInt32/UInt16/UInt8/Float,
+//   with/without weights, duplicate same-bone influences, out-of-bounds/zero-weight slots,
+//   multi-bone rejection, zero-valid-influence rejection, revision invalidation);
+// - try_rigid_single_bone_world() parity with CPU skinning for k != 0, null/destroyed/OOB fallback;
+// - Cross-frame bone-pose cache & bounded persistent Dynamic GPU VB (promotion on repeat pose,
+//   zero-upload replay across frames including unrelated transform_gen bumps and rigid root+bone
+//   motion, in-place write_buffer(0) update on intermittent motion, demotion to transient ring on
+//   sustained motion, mesh revision invalidation, retire/forget_mesh release, idle-frame eviction,
+//   and 4 MiB total-budget LRU eviction);
+// - Compact 24-byte SkinnedPosNormal layout (no tangents) vs 40-byte SkinnedVertex (with tangents);
+// - Numerical parity (< 1e-5) across dim=2 and dim=4, UInt32/UInt16/UInt8 indices, orthonormal,
+//   uniform-scale, reflection, non-uniform scale/shear, unnormalized weights, degenerate zero normal,
+//   and missing/destroyed bone slots.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#include "core/object.h"
+#include "gfx/device.h"
+#include "render/objects.h"
+#include "render/renderer.h"
+#include "render/scene_internal.h"
+#include "render/skinning.h"
+#include "render/sprite.h"
+#include "test_assert.h"
+
+namespace {
+
+using namespace radical;
+using namespace radical::render;
+using radical::test::expect;
+using radical::test::expect_eq;
+
+bool near_f(float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; }
+
+bool near_v3(Vector3 a, Vector3 b, float eps = 1e-4f) {
+    return near_f(a.x, b.x, eps) && near_f(a.y, b.y, eps) && near_f(a.z, b.z, eps);
+}
+
+bool near_v4(Vector4 a, Vector4 b, float eps = 1e-4f) {
+    return near_f(a.x, b.x, eps) && near_f(a.y, b.y, eps) && near_f(a.z, b.z, eps) && near_f(a.w, b.w, eps);
+}
+
+bool near_m4(const Matrix4& a, const Matrix4& b, float eps = 1e-4f) {
+    for (int i = 0; i < 16; ++i)
+        if (!near_f(a.m[i], b.m[i], eps)) return false;
+    return true;
+}
+
+Quaternion quat_axis_angle(Vector3 axis, float rad) {
+    const float len = std::sqrt(axis.x * axis.x + axis.y * axis.y + axis.z * axis.z);
+    const float s = std::sin(rad * 0.5f) / len;
+    return {axis.x * s, axis.y * s, axis.z * s, std::cos(rad * 0.5f)};
+}
+
+Vector3 ref_unit(Vector3 v) {
+    const float len2 = v.x * v.x + v.y * v.y + v.z * v.z;
+    if (len2 == 0.0f) return {0.0f, 0.0f, 0.0f};
+    const float inv = 1.0f / std::sqrt(len2);
+    return {v.x * inv, v.y * inv, v.z * inv};
+}
+
+// Independent reference CPU skinning (no fast paths, full 4x4 inverse-transpose for normals).
+std::vector<SkinnedVertex> reference_skin(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world) {
+    const auto& binds = mesh.bind_poses();
+    const size_t count = std::min(binds.size(), skin.bone_ids.size());
+    const Matrix4 local = world.inverse();
+    std::vector<Matrix4> pose(count), nmat(count);
+    std::vector<bool> valid(count, false);
+    for (size_t i = 0; i < count; ++i) {
+        auto* t = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
+        if (!t || t->is_destroyed()) continue;
+        pose[i] = local * transform_local_to_world(t) * binds[i];
+        const Matrix4 inv = pose[i].inverse();
+        nmat[i] = Matrix4{};
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) nmat[i].at(r, c) = inv.at(c, r);
+        valid[i] = true;
+    }
+
+    const MeshBlob *positions = mesh.channel(0), *normals = mesh.channel(1), *tangents = mesh.channel(2);
+    const MeshBlob *weights = mesh.channel(12), *indices = mesh.channel(13);
+    const size_t nv = size_t(mesh.vertex_count());
+    const int n_inf = std::min<int>(4, indices->dim);
+    std::vector<SkinnedVertex> out(nv);
+    for (size_t v = 0; v < nv; ++v) {
+        float p[4]{}, n[4]{}, t[4]{}, w[4]{1, 0, 0, 0}, ids[4]{};
+        positions->read_floats(v, p);
+        if (normals) normals->read_floats(v, n);
+        if (tangents) tangents->read_floats(v, t);
+        if (weights) weights->read_floats(v, w);
+        indices->read_floats(v, ids);
+        const Vector3 vp{p[0], p[1], p[2]}, vn{n[0], n[1], n[2]}, vt{t[0], t[1], t[2]};
+        Vector3 ap{}, an{}, at{};
+        float sum = 0.0f;
+        for (int j = 0; j < n_inf; ++j) {
+            if (!(w[j] > 0.0f) || !std::isfinite(w[j])) continue;
+            if (!(ids[j] >= 0.0f && ids[j] < float(count))) continue;
+            const size_t bi = size_t(ids[j]);
+            if (!valid[bi]) continue;
+            const Vector3 tp = pose[bi].point(vp);
+            ap = {ap.x + tp.x * w[j], ap.y + tp.y * w[j], ap.z + tp.z * w[j]};
+            if (normals) {
+                const Vector3 tn = nmat[bi].vector(vn);
+                an = {an.x + tn.x * w[j], an.y + tn.y * w[j], an.z + tn.z * w[j]};
+            }
+            if (tangents) {
+                const Vector3 tt = pose[bi].vector(vt);
+                at = {at.x + tt.x * w[j], at.y + tt.y * w[j], at.z + tt.z * w[j]};
+            }
+            sum += w[j];
+        }
+        if (sum == 0.0f) {
+            out[v] = {vp, vn, {t[0], t[1], t[2], t[3]}};
+        } else {
+            const float inv = 1.0f / sum;
+            const Vector3 ut = tangents ? ref_unit(at) : Vector3{0, 0, 0};
+            out[v] = {{ap.x * inv, ap.y * inv, ap.z * inv}, normals ? ref_unit(an) : Vector3{0, 0, 0},
+                      {ut.x, ut.y, ut.z, t[3]}};
+        }
+    }
+    return out;
+}
+
+struct TrackingBuffer final : gfx::Buffer {
+    int* live_counter = nullptr;
+    std::vector<uint8_t> data;
+    ~TrackingBuffer() override {
+        if (live_counter) --(*live_counter);
+    }
+};
+
+struct SpyDevice final : gfx::Device {
+    int create_buffer_calls = 0;
+    int create_dynamic_calls = 0;
+    int write_buffer_calls = 0;
+    int update_buffer_calls = 0;
+    int live_buffers = 0;
+    gfx::Buffer* last_written_buf = nullptr;
+    size_t last_written_offset = 0;
+    size_t last_written_size = 0;
+    bool fail_write_buffer = false;
+
+    std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+        auto t = std::make_unique<gfx::Texture>();
+        t->desc = d;
+        return t;
+    }
+    void update_texture(gfx::Texture*, int, const void*, size_t) override {}
+    void generate_mips(gfx::Texture*) override {}
+    std::unique_ptr<gfx::Buffer> create_buffer(gfx::BufferKind kind, size_t size, const void* data,
+                                               gfx::BufferUsage usage) override {
+        ++create_buffer_calls;
+        if (usage == gfx::BufferUsage::Dynamic) ++create_dynamic_calls;
+        auto b = std::make_unique<TrackingBuffer>();
+        b->kind = kind;
+        b->usage = usage;
+        b->size = (std::max<size_t>(size, 16) + 15) & ~size_t(15);
+        b->data.assign(b->size, 0);
+        if (data && size) std::memcpy(b->data.data(), data, size);
+        b->live_counter = &live_buffers;
+        ++live_buffers;
+        return b;
+    }
+    bool update_buffer(gfx::Buffer* buf, const void* data, size_t size) override {
+        ++update_buffer_calls;
+        if (!buf || !data || !size || size > buf->size) return false;
+        std::memcpy(static_cast<TrackingBuffer*>(buf)->data.data(), data, size);
+        return true;
+    }
+    bool write_buffer(gfx::Buffer* buf, size_t offset, const void* data, size_t size) override {
+        if (fail_write_buffer) return false;
+        if (!buf || !data || !size || offset >= buf->size || size > buf->size - offset) return false;
+        ++write_buffer_calls;
+        last_written_buf = buf;
+        last_written_offset = offset;
+        last_written_size = size;
+        std::memcpy(static_cast<TrackingBuffer*>(buf)->data.data() + offset, data, size);
+        return true;
+    }
+    uint64_t insert_fence() override { return 1; }
+    bool fence_done(uint64_t) override { return true; }
+    std::unique_ptr<gfx::Program> create_program(gfx::Stage stage, const void*, size_t,
+                                                 const gfx::ProgramLayout*) override {
+        auto p = std::make_unique<gfx::Program>();
+        p->stage = stage;
+        return p;
+    }
+    void set_render_target(gfx::Texture*, gfx::Texture*) override {}
+    void target_size(int& w, int& h) const override {
+        w = 64;
+        h = 64;
+    }
+    void set_viewport(const gfx::Viewport&) override {}
+    void set_scissor(const gfx::Viewport&) override {}
+    void clear(bool, const float[4], bool, float, bool, uint8_t) override {}
+    void set_constants(gfx::Stage, int, const void*, size_t) override {}
+    void set_texture(gfx::Stage, int, gfx::Texture*) override {}
+    void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
+    void draw(const gfx::DrawCall&) override {}
+    void backbuffer_size(int& w, int& h) const override {
+        w = 64;
+        h = 64;
+    }
+    void resize(int, int) override {}
+    void present(int) override {}
+    bool pump_events() override { return true; }
+    bool read_pixels(gfx::Texture*, int, int, int, int, std::vector<uint8_t>&) override { return false; }
+    void copy_texture(gfx::Texture*, gfx::Texture*) override {}
+};
+
+// Helper: builds a minimal skinned mesh with `nv` vertices, optional normals/tangents, and given bind poses.
+void init_basic_mesh(Mesh& mesh, size_t nv, bool with_normals, bool with_tangents,
+                     const std::vector<Matrix4>& binds) {
+    std::vector<Vector3> pos(nv), nrm(nv);
+    std::vector<Vector4> tan(nv);
+    for (size_t v = 0; v < nv; ++v) {
+        const float f = float(v) * 0.37f + 0.5f;
+        pos[v] = {std::sin(f), std::cos(f * 1.3f), float(v) * 0.1f - 1.0f};
+        nrm[v] = ref_unit({std::cos(f), std::sin(f * 0.7f), 0.5f});
+        tan[v] = {nrm[v].z, 0.0f, -nrm[v].x, (v & 1) ? -1.0f : 1.0f};
+    }
+    if (nv >= 1 && with_normals) nrm[nv - 1] = {0.0f, 0.0f, 0.0f};  // degenerate zero normal
+    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos.data()), int(nv));
+    if (with_normals) {
+        mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm.data()), int(nv));
+    }
+    if (with_tangents) {
+        mesh.set_channel(2, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(tan.data()), int(nv));
+    }
+    const uint32_t tri[3] = {0, nv > 1 ? 1u : 0u, nv > 2 ? 2u : 0u};
+    mesh.set_indices(0, 0, tri, 3, false, 0);
+    mesh.set_bind_poses(binds);
+}
+
+void test_rigid_single_bone_any_k() {
+    std::vector<Matrix4> binds = {
+        Matrix4::trs({1, 0, 0}, {0, 0, 0, 1}, {1, 1, 1}),
+        Matrix4::trs({0, 2, 0}, quat_axis_angle({0, 1, 0}, 0.5f), {1, 1, 1}),
+        Matrix4::trs({-3, 1, 4}, quat_axis_angle({1, 0, 0}, 0.8f), {1, 1, 1}),
+        Matrix4::trs({0, 0, -2}, quat_axis_angle({0, 0, 1}, -0.4f), {1, 1, 1}),
+    };
+
+    // 1. UInt32 indices, all vertices bound exclusively to bone k = 2 (including duplicate bone-2
+    //    influences, zero-weight slot on bone 1, and out-of-bounds bone 99 with positive weight).
+    {
+        Mesh mesh;
+        init_basic_mesh(mesh, 4, true, false, binds);
+        const uint32_t idx[4 * 4] = {
+            2, 1, 99, 0,
+            2, 2, 0, 0,
+            0, 2, 1, 3,
+            99, 2, 0, 0,
+        };
+        const float wt[4 * 4] = {
+            1.0f, 0.0f, 0.5f, 0.0f,
+            0.4f, 0.6f, 0.0f, 0.0f,
+            0.0f, 0.8f, 0.0f, 0.0f,
+            0.3f, 1.0f, 0.0f, 0.0f,
+        };
+        mesh.set_channel(12, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(wt), 4);
+        mesh.set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(idx), 4);
+        expect_eq(mesh.rigid_single_bone_index(), 2, "rigid single bone detects k=2 in 4-bone rig");
+        expect(mesh.is_rigid_single_bone(), "is_rigid_single_bone true for k=2");
+
+        // Verify try_rigid_single_bone_world matches CPU skinning transformed by world.
+        Transform b0, b1, b2, b3;
+        b0.local_position = {10, 0, 0};
+        b1.local_position = {0, 20, 0};
+        b2.local_position = {3, -5, 7};
+        b2.local_rotation = quat_axis_angle({0, 1, 0}, 1.1f);
+        b3.local_position = {0, 0, 30};
+        SkinnedMeshRenderer skin;
+        skin.mesh_id = mesh.instance_id;
+        skin.bone_ids = {b0.instance_id, b1.instance_id, b2.instance_id, b3.instance_id};
+        const Matrix4 world = Matrix4::trs({-2, 4, 1}, quat_axis_angle({0, 0, 1}, 0.3f), {1, 1, 1});
+
+        Matrix4 out_world{};
+        expect(try_rigid_single_bone_world(mesh, skin, world, out_world), "try_rigid_single_bone_world succeeds for k=2");
+        const Matrix4 expected_world = transform_local_to_world(&b2).mul_affine(binds[2]);
+        expect(near_m4(out_world, expected_world, 1e-5f), "rigid world matrix equals bone2_world * bind_poses[2]");
+
+        std::vector<SkinnedVertex> cpu;
+        expect(skin_vertices(mesh, skin, world, cpu), "CPU skinning succeeds on rigid k=2 mesh");
+        const MeshBlob* pos_blob = mesh.channel(0);
+        const auto* src_pos = reinterpret_cast<const Vector3*>(pos_blob->data());
+        for (size_t v = 0; v < cpu.size(); ++v) {
+            const Vector3 from_cpu = world.point(cpu[v].position);
+            const Vector3 from_rigid = out_world.point(src_pos[v]);
+            expect(near_v3(from_cpu, from_rigid, 1e-4f), "rigid world point matches CPU skinned world point");
+        }
+
+        // Fallback when bone k is out of range of skin.bone_ids -> world matrix.
+        SkinnedMeshRenderer short_skin;
+        short_skin.bone_ids = {b0.instance_id, b1.instance_id};
+        Matrix4 oob_world{};
+        expect(try_rigid_single_bone_world(mesh, short_skin, world, oob_world),
+               "OOB bone k falls back to rigid world");
+        expect(near_m4(oob_world, world, 1e-6f), "OOB bone k outputs renderer world");
+
+        // Fallback when bone k is null (0) -> world matrix.
+        SkinnedMeshRenderer null_bone_skin;
+        null_bone_skin.bone_ids = {b0.instance_id, b1.instance_id, 0, b3.instance_id};
+        Matrix4 null_world{};
+        expect(try_rigid_single_bone_world(mesh, null_bone_skin, world, null_world),
+               "null bone k falls back to rigid world");
+        expect(near_m4(null_world, world, 1e-6f), "null bone k outputs renderer world");
+
+        // Empty bone_ids -> false.
+        SkinnedMeshRenderer empty_skin;
+        expect(!try_rigid_single_bone_world(mesh, empty_skin, world, null_world),
+               "empty bone_ids rejects rigid single bone");
+
+        // Revision invalidation: switching vertex 3 to bone 3 turns rigid -> multi-bone.
+        uint32_t idx_multi[4 * 4];
+        std::memcpy(idx_multi, idx, sizeof(idx));
+        idx_multi[3 * 4 + 1] = 3;
+        mesh.set_channel(13, gfx::AttribFormat::UInt32, 4, reinterpret_cast<const uint8_t*>(idx_multi), 4);
+        expect_eq(mesh.rigid_single_bone_index(), -1, "mesh edit invalidates rigid single bone cache");
+        expect(!mesh.is_rigid_single_bone(), "multi-bone mesh reports is_rigid_single_bone false");
+    }
+
+    // 2. UInt16 indices (dim=2) bound to k = 3, and UInt8 without weights channel bound to k = 1.
+    {
+        Mesh m16;
+        init_basic_mesh(m16, 3, true, false, binds);
+        const uint16_t idx16[3 * 2] = {3, 0, 3, 1, 3, 2};
+        const float wt2[3 * 2] = {1, 0, 1, 0, 1, 0};
+        m16.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt2), 3);
+        m16.set_channel(13, gfx::AttribFormat::UInt16, 2, reinterpret_cast<const uint8_t*>(idx16), 3);
+        expect_eq(m16.rigid_single_bone_index(), 3, "UInt16 dim=2 rigid single bone k=3");
+
+        Mesh m8;
+        init_basic_mesh(m8, 3, true, false, binds);
+        const uint8_t idx8[3 * 2] = {1, 2, 1, 3, 1, 0};
+        m8.set_channel(13, gfx::AttribFormat::UInt8, 2, idx8, 3);
+        expect_eq(m8.rigid_single_bone_index(), 1, "UInt8 without weights binds only slot 0 (k=1)");
+    }
+
+    // 3. Reject when any vertex has zero valid weights (would remain in world space).
+    {
+        Mesh mz;
+        init_basic_mesh(mz, 3, true, false, binds);
+        const uint32_t idx[3 * 2] = {2, 0, 2, 0, 2, 0};
+        const float wt[3 * 2] = {1, 0, 0, 0, 1, 0};
+        mz.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt), 3);
+        mz.set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx), 3);
+        expect_eq(mz.rigid_single_bone_index(), -1, "vertex with zero valid weight rejects rigid single bone");
+    }
+}
+
+void test_skinning_math_parity() {
+    auto run_case = [](const char* label, bool uniform_ortho, bool with_tangents, int dim, gfx::AttribFormat idx_fmt) {
+        std::vector<Matrix4> binds(4);
+        std::vector<Transform> bones(4);
+        if (uniform_ortho) {
+            // Shared uniform scale 1.75 with one reflected bone (-1.75 on X) to verify uniform-ortho fast path!
+            binds[0] = Matrix4::trs({0.5f, -0.2f, 0.1f}, quat_axis_angle({1, 0, 0}, 0.2f), {1, 1, 1});
+            binds[1] = Matrix4::trs({-0.3f, 0.7f, -0.4f}, quat_axis_angle({0, 1, 0}, -0.6f), {1, 1, 1});
+            binds[2] = Matrix4::trs({0.1f, 0.2f, 0.9f}, quat_axis_angle({0, 0, 1}, 0.9f), {1, 1, 1});
+            binds[3] = Matrix4::trs({-0.8f, -0.5f, 0.3f}, quat_axis_angle({1, 1, 0}, 0.4f), {1, 1, 1});
+            bones[0].local_position = {1, 2, 3};
+            bones[0].local_rotation = quat_axis_angle({0, 1, 0}, 0.5f);
+            bones[0].local_scale = {1.75f, 1.75f, 1.75f};
+            bones[1].local_position = {-2, 1, 0.5f};
+            bones[1].local_rotation = quat_axis_angle({1, 0, 1}, -0.8f);
+            bones[1].local_scale = {-1.75f, 1.75f, 1.75f};  // reflected uniform scale!
+            bones[2].local_position = {0.2f, -3, 1.5f};
+            bones[2].local_rotation = quat_axis_angle({0, 0, 1}, 1.3f);
+            bones[2].local_scale = {1.75f, 1.75f, 1.75f};
+            bones[3].local_position = {3, 0, -1};
+            bones[3].local_rotation = quat_axis_angle({1, 1, 1}, -0.3f);
+            bones[3].local_scale = {1.75f, 1.75f, 1.75f};
+        } else {
+            // Non-uniform scales + rotations -> forces full inverse-transpose normal matrices.
+            binds[0] = Matrix4::trs({0.2f, 0.1f, -0.3f}, quat_axis_angle({1, 0, 0}, 0.3f), {1, 2, 0.5f});
+            binds[1] = Matrix4::trs({-0.5f, 0.4f, 0.2f}, quat_axis_angle({0, 1, 0}, 0.7f), {0.7f, 1.3f, 2.1f});
+            binds[2] = Matrix4::trs({0.3f, -0.6f, 0.5f}, quat_axis_angle({0, 0, 1}, -0.5f), {2.0f, 0.5f, 1.5f});
+            binds[3] = Matrix4::trs({-0.1f, 0.8f, -0.7f}, quat_axis_angle({1, 0, 1}, 1.0f), {1.1f, 0.8f, 0.9f});
+            bones[0].local_position = {2, -1, 4};
+            bones[0].local_rotation = quat_axis_angle({0, 1, 1}, 0.9f);
+            bones[0].local_scale = {1.5f, 0.6f, 2.2f};
+            bones[1].local_position = {-1, 3, -2};
+            bones[1].local_rotation = quat_axis_angle({1, 0, 0}, -1.1f);
+            bones[1].local_scale = {0.8f, 1.9f, 0.7f};
+            bones[2].local_position = {0.5f, 0.5f, 2.5f};
+            bones[2].local_rotation = quat_axis_angle({0, 0, 1}, 0.4f);
+            bones[2].local_scale = {1.2f, 1.2f, 1.2f};
+            bones[3].local_position = {-3, -2, 1};
+            bones[3].local_rotation = quat_axis_angle({0, 1, 0}, -0.2f);
+            bones[3].local_scale = {0.5f, 2.5f, 1.0f};
+        }
+
+        constexpr size_t kVerts = 12;
+        Mesh mesh;
+        init_basic_mesh(mesh, kVerts, true, with_tangents, binds);
+
+        std::vector<float> wt(kVerts * size_t(dim), 0.0f);
+        std::vector<uint32_t> idx32(kVerts * size_t(dim), 0u);
+        auto set_v = [&](size_t v, std::initializer_list<uint32_t> bi, std::initializer_list<float> bw) {
+            size_t j = 0;
+            for (uint32_t id : bi)
+                if (j < size_t(dim)) idx32[v * size_t(dim) + j++] = id;
+            j = 0;
+            for (float w : bw)
+                if (j < size_t(dim)) wt[v * size_t(dim) + j++] = w;
+        };
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        if (dim == 2) {
+            set_v(0, {0, 1}, {1.0f, 0.0f});        // 1-bone slot 0
+            set_v(1, {0, 2}, {0.0f, 1.0f});        // 1-bone slot 1
+            set_v(2, {0, 1}, {0.6f, 0.4f});        // 2-bone normalized
+            set_v(3, {1, 2}, {0.25f, 0.35f});      // 2-bone unnormalized (sum=0.6)
+            set_v(4, {2, 3}, {0.5f, 0.5f});        // includes bone 3 (will be null in skin)
+            set_v(5, {3, 99}, {0.5f, 0.5f});       // sum==0 fallback (null + OOB)
+            set_v(6, {0, 1}, {-0.2f, 0.8f});       // negative weight ignored
+            set_v(7, {1, 2}, {qnan, 0.7f});        // NaN weight ignored
+            set_v(8, {0, 2}, {0.3f, 0.7f});        // 2-bone normalized
+            set_v(9, {1, 0}, {0.9f, 0.1f});        // 2-bone normalized
+            set_v(10, {2, 2}, {0.5f, 0.5f});       // duplicate bone
+            set_v(11, {0, 1}, {0.4f, 0.6f});       // degenerate zero normal vertex
+        } else {
+            set_v(0, {0, 1, 2, 3}, {1.0f, 0.0f, 0.0f, 0.0f});        // 1-bone shortcut
+            set_v(1, {0, 1, 2, 3}, {0.6f, 0.4f, 0.0f, 0.0f});        // 2-bone shortcut normalized
+            set_v(2, {1, 2, 0, 0}, {0.2f, 0.3f, 0.0f, 0.0f});        // 2-bone shortcut unnormalized
+            set_v(3, {0, 1, 2, 0}, {0.5f, 0.3f, 0.2f, 0.0f});        // 3-bone normalized
+            set_v(4, {0, 1, 2, 3}, {0.25f, 0.25f, 0.25f, 0.25f});    // 4-bone with null bone 3
+            set_v(5, {0, 1, 2, 0}, {0.1f, 0.2f, 0.3f, 0.4f});        // 4-bone all valid
+            set_v(6, {3, 99, 3, 99}, {0.5f, 0.2f, 0.2f, 0.1f});      // sum==0 fallback
+            set_v(7, {0, 1, 2, 0}, {-0.5f, 0.0f, 0.6f, qnan});       // negative + NaN filtered
+            set_v(8, {2, 0, 1, 2}, {0.15f, 0.35f, 0.25f, 0.25f});    // 4-bone mixed
+            set_v(9, {1, 2, 0, 1}, {0.8f, 0.4f, 0.2f, 0.1f});        // unnormalized sum=1.5
+            set_v(10, {2, 0, 0, 0}, {0.0f, 0.0f, 0.0f, 0.0f});       // 1-bone shortcut sum==0
+            set_v(11, {0, 1, 2, 0}, {0.3f, 0.4f, 0.2f, 0.1f});       // degenerate zero normal vertex
+        }
+
+        mesh.set_channel(12, gfx::AttribFormat::Float32, dim, reinterpret_cast<const uint8_t*>(wt.data()), int(kVerts));
+        if (idx_fmt == gfx::AttribFormat::UInt32) {
+            mesh.set_channel(13, idx_fmt, dim, reinterpret_cast<const uint8_t*>(idx32.data()), int(kVerts));
+        } else if (idx_fmt == gfx::AttribFormat::UInt16) {
+            std::vector<uint16_t> idx16(idx32.begin(), idx32.end());
+            mesh.set_channel(13, idx_fmt, dim, reinterpret_cast<const uint8_t*>(idx16.data()), int(kVerts));
+        } else {
+            std::vector<uint8_t> idx8(idx32.begin(), idx32.end());
+            mesh.set_channel(13, idx_fmt, dim, idx8.data(), int(kVerts));
+        }
+
+        SkinnedMeshRenderer skin;
+        skin.mesh_id = mesh.instance_id;
+        // Leave bone slot 3 null (0) to exercise missing-bone handling across all fast paths.
+        skin.bone_ids = {bones[0].instance_id, bones[1].instance_id, bones[2].instance_id, 0};
+        const Matrix4 world = Matrix4::trs({1.5f, -2.0f, 0.5f}, quat_axis_angle({0, 1, 0}, -0.35f), {1, 1, 1});
+
+        const std::vector<SkinnedVertex> ref = reference_skin(mesh, skin, world);
+        std::vector<SkinnedVertex> got;
+        expect(skin_vertices(mesh, skin, world, got), label);
+        expect_eq(got.size(), ref.size(), "vertex count matches reference");
+
+        SkinBonePoses poses;
+        expect(compute_skin_bone_poses(mesh, skin, world, poses), "compute_skin_bone_poses succeeds");
+        std::vector<uint8_t> packed;
+        uint32_t stride = 0;
+        expect(skin_vertices_packed(mesh, poses, packed, stride), "skin_vertices_packed succeeds");
+        expect_eq(stride, uint32_t(with_tangents ? sizeof(SkinnedVertex) : sizeof(SkinnedPosNormal)),
+                  "packed stride is 24 without tangents and 40 with tangents");
+        expect_eq(packed.size(), kVerts * size_t(stride), "packed byte size matches stride * nv");
+
+        for (size_t v = 0; v < kVerts; ++v) {
+            expect(near_v3(got[v].position, ref[v].position, 1e-4f), label);
+            expect(near_v3(got[v].normal, ref[v].normal, 1e-4f), label);
+            if (with_tangents) {
+                expect(near_v4(got[v].tangent, ref[v].tangent, 1e-4f), label);
+                const auto* pv = reinterpret_cast<const SkinnedVertex*>(packed.data()) + v;
+                expect(std::memcmp(pv, &got[v], sizeof(SkinnedVertex)) == 0,
+                       "packed SkinnedVertex matches skin_vertices bit-for-bit");
+            } else {
+                const auto* pn = reinterpret_cast<const SkinnedPosNormal*>(packed.data()) + v;
+                expect(std::memcmp(&pn->position, &got[v].position, sizeof(Vector3)) == 0 &&
+                           std::memcmp(&pn->normal, &got[v].normal, sizeof(Vector3)) == 0,
+                       "packed SkinnedPosNormal matches skin_vertices position & normal bit-for-bit");
+            }
+            expect(std::isfinite(got[v].normal.x) && std::isfinite(got[v].normal.y) && std::isfinite(got[v].normal.z),
+                   "skinned normal is finite (no NaN on degenerate zero normal)");
+        }
+    };
+
+    run_case("dim2 uniform-ortho u32 no-tan", true, false, 2, gfx::AttribFormat::UInt32);
+    run_case("dim2 non-ortho u32 no-tan", false, false, 2, gfx::AttribFormat::UInt32);
+    run_case("dim2 uniform-ortho u16 with-tan", true, true, 2, gfx::AttribFormat::UInt16);
+    run_case("dim2 non-ortho u8 with-tan", false, true, 2, gfx::AttribFormat::UInt8);
+    run_case("dim4 uniform-ortho u32 no-tan", true, false, 4, gfx::AttribFormat::UInt32);
+    run_case("dim4 non-ortho u32 no-tan", false, false, 4, gfx::AttribFormat::UInt32);
+    run_case("dim4 uniform-ortho u16 with-tan", true, true, 4, gfx::AttribFormat::UInt16);
+    run_case("dim4 non-ortho u8 with-tan", false, true, 4, gfx::AttribFormat::UInt8);
+}
+
+void test_pose_cache_and_persistent_vb() {
+    SpyDevice dev;
+    set_device_for_test(&dev);
+
+    auto make_rigged_mesh = [](size_t nv, bool with_tangents) {
+        auto m = std::make_unique<Mesh>();
+        std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::trs({1, 0, 0}, {0, 0, 0, 1}, {1, 1, 1})};
+        init_basic_mesh(*m, nv, true, with_tangents, binds);
+        std::vector<uint32_t> idx(nv * 2);
+        std::vector<float> wt(nv * 2);
+        for (size_t v = 0; v < nv; ++v) {
+            idx[v * 2 + 0] = 0;
+            idx[v * 2 + 1] = 1;
+            wt[v * 2 + 0] = 0.6f;
+            wt[v * 2 + 1] = 0.4f;
+        }
+        m->set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt.data()), int(nv));
+        m->set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx.data()), int(nv));
+        return m;
+    };
+
+    {
+        auto mesh = make_rigged_mesh(32, false);
+        Transform b0, b1, unrelated;
+        b0.local_position = {0, 1, 0};
+        b1.local_position = {2, 0, 0};
+
+        SkinnedMeshRenderer skin;
+        skin.mesh_id = mesh->instance_id;
+        skin.bone_ids = {b0.instance_id, b1.instance_id};
+        Matrix4 world = Matrix4::identity();
+
+        gfx::VertexStream stream{};
+        std::unique_ptr<gfx::Buffer> large;
+
+        // Frame 0: initial draw -> uploads to transient ring (no persistent VB yet).
+        const int dyn_before = dev.create_dynamic_calls;
+        const int writes_before = dev.write_buffer_calls;
+        expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "frame 0 skin succeeds");
+        expect(!large, "frame 0 uses ring, not large buffer");
+        expect_eq(stream.stride, uint32_t(sizeof(SkinnedPosNormal)), "no-tangent mesh uses 24B stride");
+        expect(skin.skin_cache_.persistent_buf == nullptr, "frame 0 does not yet allocate persistent VB");
+        const int ring_writes_f0 = dev.write_buffer_calls - writes_before;
+        expect(ring_writes_f0 == 1, "frame 0 writes once to transient ring");
+
+        // Same frame repeat: O(1) hit, zero additional writes.
+        gfx::VertexStream stream_same{};
+        expect(detail::skin_mesh_renderer_once(&skin, world, stream_same, large), "same-frame skin hit");
+        expect(stream_same.buffer == stream.buffer && stream_same.offset == stream.offset,
+               "same-frame hit returns exact ring slice");
+        expect_eq(dev.write_buffer_calls, writes_before + 1, "same-frame hit performs zero buffer writes");
+
+        // Advance to Frame 1 with UNCHANGED pose -> promotes to persistent Dynamic VB.
+        present_frame();
+        const int dyn_f1_before = dev.create_dynamic_calls;
+        const int writes_f1_before = dev.write_buffer_calls;
+        expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "frame 1 promotes to persistent VB");
+        expect(skin.skin_cache_.persistent_buf != nullptr, "persistent VB allocated on repeated pose");
+        expect_eq(dev.create_dynamic_calls, dyn_f1_before + 1, "exactly one Dynamic VB created on promotion");
+        expect_eq(dev.write_buffer_calls, writes_f1_before, "promotion creates buffer with initial data, no ring write");
+        expect(stream.buffer == skin.skin_cache_.persistent_buf.get() && stream.offset == 0,
+               "stream points to persistent VB at offset 0");
+        expect_eq(dev.update_buffer_calls, 0, "never calls update_buffer (unsafe for GXM persistent buffers)");
+
+        // Frame 2: pose still unchanged, EVEN AFTER unrelated transform bumps global transform_gen -> 0 writes!
+        present_frame();
+        unrelated.local_position = {5, 6, 7};
+        unrelated.mark_transform_changed();
+        const int dyn_f2_before = dev.create_dynamic_calls;
+        const int writes_f2_before = dev.write_buffer_calls;
+        gfx::VertexStream stream_f2{};
+        expect(detail::skin_mesh_renderer_once(&skin, world, stream_f2, large), "frame 2 pose cache hit");
+        expect(stream_f2.buffer == skin.skin_cache_.persistent_buf.get(), "frame 2 reuses persistent VB");
+        expect_eq(dev.create_dynamic_calls, dyn_f2_before, "frame 2 creates no buffer");
+        expect_eq(dev.write_buffer_calls, writes_f2_before, "frame 2 performs zero buffer writes");
+
+        // Frame 3: world AND bones move rigidly together -> local-space poses still identical -> 0 writes!
+        present_frame();
+        const Matrix4 shift = Matrix4::trs({10, 0, 0}, {0, 0, 0, 1}, {1, 1, 1});
+        b0.local_position = {10, 1, 0};
+        b0.mark_transform_changed();
+        b1.local_position = {12, 0, 0};
+        b1.mark_transform_changed();
+        const int writes_f3_before = dev.write_buffer_calls;
+        gfx::VertexStream stream_f3{};
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream_f3, large),
+               "frame 3 rigid root+bones translation hits pose cache");
+        expect(stream_f3.buffer == skin.skin_cache_.persistent_buf.get(), "frame 3 reuses persistent VB");
+        expect_eq(dev.write_buffer_calls, writes_f3_before, "frame 3 performs zero buffer writes");
+
+        // Frame 4: bone 1 moves -> intermittent change updates persistent VB in-place via write_buffer(0)!
+        present_frame();
+        b1.local_position = {14, 2, -1};
+        b1.mark_transform_changed();
+        const int dyn_f4_before = dev.create_dynamic_calls;
+        const int writes_f4_before = dev.write_buffer_calls;
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "frame 4 bone move updates persistent VB");
+        expect(stream.buffer == skin.skin_cache_.persistent_buf.get(), "intermittent move keeps persistent VB");
+        expect_eq(dev.create_dynamic_calls, dyn_f4_before, "intermittent move does not reallocate VB");
+        expect_eq(dev.write_buffer_calls, writes_f4_before + 1, "intermittent move writes once via write_buffer");
+        expect(dev.last_written_buf == skin.skin_cache_.persistent_buf.get() && dev.last_written_offset == 0,
+               "write_buffer wrote persistent VB at offset 0");
+        // Verify uploaded vertex bytes match fresh CPU skinning.
+        std::vector<SkinnedVertex> expected_v;
+        expect(skin_vertices(*mesh, skin, shift, expected_v), "reference CPU skin after bone move");
+        const auto* gpu_v = reinterpret_cast<const SkinnedPosNormal*>(
+            static_cast<const TrackingBuffer*>(skin.skin_cache_.persistent_buf.get())->data.data());
+        for (size_t v = 0; v < expected_v.size(); ++v) {
+            expect(near_v3(gpu_v[v].position, expected_v[v].position, 1e-5f) &&
+                       near_v3(gpu_v[v].normal, expected_v[v].normal, 1e-5f),
+                   "updated persistent VB bytes match new bone pose");
+        }
+
+        // Frame 5: bone stops again -> immediate persistent VB hit with zero writes!
+        present_frame();
+        const int writes_f5_before = dev.write_buffer_calls;
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "frame 5 pose hit after intermittent move");
+        expect_eq(dev.write_buffer_calls, writes_f5_before, "frame 5 zero writes");
+
+        // Mesh revision change invalidates cached pose & updates vertex data.
+        present_frame();
+        mesh->changed();
+        const int writes_rev_before = dev.write_buffer_calls;
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "mesh revision change re-skins");
+        expect(dev.write_buffer_calls > writes_rev_before, "mesh revision change forces upload");
+
+        // Re-promote if detached, then test sustained per-frame motion (4 consecutive changes) -> demotes to ring!
+        present_frame();
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "re-promote on repeated pose");
+        expect(skin.skin_cache_.persistent_buf != nullptr, "persistent VB active before sustained motion test");
+        for (int step = 0; step < 5; ++step) {
+            present_frame();
+            b1.local_position.x += 1.0f;
+            b1.mark_transform_changed();
+            expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "moving frame skins");
+        }
+        expect(skin.skin_cache_.persistent_buf == nullptr,
+               "sustained per-frame motion demotes persistent VB back to transient ring");
+
+        // Re-promote, then test forget_mesh_in_sprites releases persistent VB immediately.
+        present_frame();
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "re-promote for forget_mesh test");
+        expect(skin.skin_cache_.persistent_buf != nullptr, "persistent VB active before forget_mesh");
+        const int live_before_forget = dev.live_buffers;
+        forget_mesh_in_sprites(mesh.get());
+        expect(skin.skin_cache_.persistent_buf == nullptr, "forget_mesh_in_sprites releases persistent VB");
+        expect_eq(dev.live_buffers, live_before_forget - 1, "live GPU buffer count drops on forget_mesh");
+
+        // Re-promote, then advance > 16 frames without drawing `skin` -> idle eviction releases persistent VB!
+        present_frame();
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "frame A warm");
+        present_frame();
+        expect(detail::skin_mesh_renderer_once(&skin, shift, stream, large), "frame B promote");
+        expect(skin.skin_cache_.persistent_buf != nullptr, "persistent VB active before idle test");
+        SkinnedMeshRenderer other_skin;
+        other_skin.mesh_id = mesh->instance_id;
+        other_skin.bone_ids = skin.bone_ids;
+        for (int f = 0; f < 20; ++f) present_frame();
+        // Trigger sync_context via another renderer.
+        expect(detail::skin_mesh_renderer_once(&other_skin, shift, stream, large), "other skin triggers idle sweep");
+        expect(skin.skin_cache_.persistent_buf == nullptr, "idle renderer evicted after >16 unseen frames");
+        (void)dyn_before;
+    }
+
+    // Budget cap test: create enough large persistent renderers to exceed 4 MiB and verify LRU eviction bounds live VBs.
+    {
+        auto big_mesh = make_rigged_mesh(20000, false);  // 20000 * 24 = 480,000 B (< 512 KiB single cap)
+        Transform b0, b1;
+        b1.local_position = {1, 0, 0};
+        constexpr int kCount = 12;  // 12 * 480 KiB = 5.76 MiB > 4 MiB cap
+        std::vector<std::unique_ptr<SkinnedMeshRenderer>> skins;
+        gfx::VertexStream stream{};
+        std::unique_ptr<gfx::Buffer> large;
+        for (int i = 0; i < kCount; ++i) {
+            auto s = std::make_unique<SkinnedMeshRenderer>();
+            s->mesh_id = big_mesh->instance_id;
+            s->bone_ids = {b0.instance_id, b1.instance_id};
+            // Warm on one frame, promote on the next frame so each gets a distinct last_used_frame.
+            present_frame();
+            expect(detail::skin_mesh_renderer_once(s.get(), Matrix4::identity(), stream, large), "budget warm");
+            present_frame();
+            expect(detail::skin_mesh_renderer_once(s.get(), Matrix4::identity(), stream, large), "budget promote");
+            skins.push_back(std::move(s));
+        }
+        size_t total_held = 0;
+        int persistent_count = 0;
+        for (const auto& s : skins) {
+            if (s->skin_cache_.persistent_buf) {
+                ++persistent_count;
+                total_held += s->skin_cache_.persistent_bytes;
+            }
+        }
+        expect(total_held <= 4 * 1024 * 1024, "persistent skinned VB cache respects 4 MiB total budget");
+        expect(persistent_count > 0 && persistent_count < kCount, "LRU evicted oldest entries to fit budget");
+        expect(skins[0]->skin_cache_.persistent_buf == nullptr, "oldest renderer was evicted first");
+        expect(skins.back()->skin_cache_.persistent_buf != nullptr, "newest renderer stayed resident");
+    }
+
+    // Clean up test device (rings + any remaining cache buffers).
+    set_device_for_test(nullptr);
+    expect_eq(dev.live_buffers, 0, "all GPU buffers released cleanly on teardown");
+}
+
+void test_packed_skin_stream_parity() {
+    enum class RigMode { Orthonormal, UniformOrtho, General };
+    auto run_packed_case = [](const char* label, RigMode mode, int dim, gfx::AttribFormat idx_fmt,
+                              bool with_weights) {
+        std::vector<Matrix4> binds(5);
+        std::vector<Transform> bones(5);
+        if (mode == RigMode::Orthonormal) {
+            binds[0] = Matrix4::trs({0.5f, -0.2f, 0.1f}, quat_axis_angle({1, 0, 0}, 0.25f), {1, 1, 1});
+            binds[1] = Matrix4::trs({-0.3f, 0.7f, -0.4f}, quat_axis_angle({0, 1, 0}, -0.6f), {1, 1, 1});
+            binds[2] = Matrix4::trs({0.1f, 0.2f, 0.9f}, quat_axis_angle({0, 0, 1}, 0.85f), {1, 1, 1});
+            binds[3] = Matrix4::trs({-0.8f, -0.5f, 0.3f}, quat_axis_angle({1, 1, 0}, 0.4f), {1, 1, 1});
+            binds[4] = Matrix4::trs({0.4f, 0.6f, -0.7f}, quat_axis_angle({0, 1, 1}, -0.5f), {1, 1, 1});
+            bones[0].local_position = {1.2f, 2.3f, -0.5f};
+            bones[0].local_rotation = quat_axis_angle({0, 1, 0}, 0.55f);
+            bones[1].local_position = {-2.1f, 0.8f, 1.4f};
+            bones[1].local_rotation = quat_axis_angle({1, 0, 1}, -0.75f);
+            bones[1].local_scale = {-1.0f, 1.0f, 1.0f};  // reflection with unit scale
+            bones[2].local_position = {0.2f, -3.0f, 1.5f};
+            bones[2].local_rotation = quat_axis_angle({0, 0, 1}, 1.25f);
+            bones[3].local_position = {3.1f, -0.4f, -1.2f};
+            bones[3].local_rotation = quat_axis_angle({1, 1, 1}, -0.35f);
+            bones[4].local_position = {-1.5f, 2.0f, 2.5f};
+            bones[4].local_rotation = quat_axis_angle({1, 0, 0}, 0.9f);
+        } else if (mode == RigMode::UniformOrtho) {
+            binds[0] = Matrix4::trs({0.5f, -0.2f, 0.1f}, quat_axis_angle({1, 0, 0}, 0.2f), {1, 1, 1});
+            binds[1] = Matrix4::trs({-0.3f, 0.7f, -0.4f}, quat_axis_angle({0, 1, 0}, -0.6f), {1, 1, 1});
+            binds[2] = Matrix4::trs({0.1f, 0.2f, 0.9f}, quat_axis_angle({0, 0, 1}, 0.9f), {1, 1, 1});
+            binds[3] = Matrix4::trs({-0.8f, -0.5f, 0.3f}, quat_axis_angle({1, 1, 0}, 0.4f), {1, 1, 1});
+            binds[4] = Matrix4::trs({0.4f, 0.6f, -0.7f}, quat_axis_angle({0, 1, 1}, -0.5f), {1, 1, 1});
+            for (int i = 0; i < 5; ++i) bones[i].local_scale = {2.4f, 2.4f, 2.4f};
+            bones[2].local_scale = {-2.4f, 2.4f, 2.4f};  // reflected uniform scale
+            bones[0].local_position = {1, 2, 3};
+            bones[0].local_rotation = quat_axis_angle({0, 1, 0}, 0.5f);
+            bones[1].local_position = {-2, 1, 0.5f};
+            bones[1].local_rotation = quat_axis_angle({1, 0, 1}, -0.8f);
+            bones[2].local_position = {0.2f, -3, 1.5f};
+            bones[2].local_rotation = quat_axis_angle({0, 0, 1}, 1.3f);
+            bones[3].local_position = {3, 0, -1};
+            bones[3].local_rotation = quat_axis_angle({1, 1, 1}, -0.3f);
+            bones[4].local_position = {-1, -2, 2};
+            bones[4].local_rotation = quat_axis_angle({0, 1, 1}, 0.7f);
+        } else {
+            binds[0] = Matrix4::trs({0.2f, 0.1f, -0.3f}, quat_axis_angle({1, 0, 0}, 0.3f), {1.0f, 2.0f, 0.5f});
+            binds[1] = Matrix4::trs({-0.5f, 0.4f, 0.2f}, quat_axis_angle({0, 1, 0}, 0.7f), {0.7f, 1.3f, 2.1f});
+            binds[2] = Matrix4::trs({0.3f, -0.6f, 0.5f}, quat_axis_angle({0, 0, 1}, -0.5f), {2.0f, 0.5f, 1.5f});
+            binds[3] = Matrix4::trs({-0.1f, 0.8f, -0.7f}, quat_axis_angle({1, 0, 1}, 1.0f), {1.1f, 0.8f, 0.9f});
+            binds[4] = Matrix4::trs({0.6f, -0.2f, 0.4f}, quat_axis_angle({0, 1, 1}, -0.8f), {0.9f, 1.7f, 0.6f});
+            bones[0].local_position = {2, -1, 4};
+            bones[0].local_rotation = quat_axis_angle({0, 1, 1}, 0.9f);
+            bones[0].local_scale = {1.5f, 0.6f, 2.2f};
+            bones[1].local_position = {-1, 3, -2};
+            bones[1].local_rotation = quat_axis_angle({1, 0, 0}, -1.1f);
+            bones[1].local_scale = {0.8f, 1.9f, 0.7f};
+            bones[2].local_position = {0.5f, 0.5f, 2.5f};
+            bones[2].local_rotation = quat_axis_angle({0, 0, 1}, 0.4f);
+            bones[2].local_scale = {1.2f, 1.2f, 1.2f};
+            bones[3].local_position = {-3, -2, 1};
+            bones[3].local_rotation = quat_axis_angle({0, 1, 0}, -0.2f);
+            bones[3].local_scale = {0.5f, 2.5f, 1.0f};
+            bones[4].local_position = {1.5f, 1.5f, -3};
+            bones[4].local_rotation = quat_axis_angle({1, 1, 0}, 0.6f);
+            bones[4].local_scale = {1.8f, 0.9f, 1.1f};
+        }
+
+        constexpr size_t kVerts = 28;
+        Mesh mesh;
+        init_basic_mesh(mesh, kVerts, true, false, binds);
+        // Inject non-unit source normals AND degenerate zero normals across buckets to verify pack-time normalization.
+        std::vector<Vector3> nrm(kVerts);
+        for (size_t v = 0; v < kVerts; ++v) {
+            const float f = float(v) * 0.41f + 0.3f;
+            nrm[v] = ref_unit({std::cos(f), std::sin(f * 0.7f), 0.5f});
+        }
+        nrm[1] = {3.0f, 4.0f, 0.0f};         // non-unit normal on 1-bone vertex
+        nrm[2] = {0.0f, 0.0f, 0.0f};         // zero normal on 1-bone vertex
+        nrm[7] = {0.02f, -0.01f, 0.05f};     // tiny non-unit normal on 2-bone vertex
+        nrm[8] = {0.0f, 0.0f, 0.0f};         // zero normal on 2-bone vertex
+        nrm[14] = {0.0f, 0.0f, 0.0f};        // zero normal on 3-bone / 2-bone vertex
+        nrm[21] = {5.0f, -2.0f, 1.0f};       // non-unit normal on 4-bone / 2-bone vertex
+        nrm[26] = {2.0f, 0.0f, 0.0f};        // non-unit normal on 0-bone fallback (must stay raw!)
+        mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(nrm.data()), int(kVerts));
+
+        std::vector<float> wt(kVerts * size_t(dim), 0.0f);
+        std::vector<uint32_t> idx32(kVerts * size_t(dim), 0u);
+        auto set_v = [&](size_t v, std::initializer_list<uint32_t> bi, std::initializer_list<float> bw) {
+            size_t j = 0;
+            for (uint32_t id : bi)
+                if (j < size_t(dim)) idx32[v * size_t(dim) + j++] = id;
+            j = 0;
+            for (float w : bw)
+                if (j < size_t(dim)) wt[v * size_t(dim) + j++] = w;
+        };
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        if (dim == 2) {
+            for (size_t v = 0; v < 6; ++v) set_v(v, {uint32_t(v % 3), 4}, {1.0f, 0.0f});
+            for (size_t v = 6; v < 12; ++v) set_v(v, {1, 2}, {0.15f * float(v - 5), 1.0f - 0.15f * float(v - 5)});
+            for (size_t v = 12; v < 18; ++v) set_v(v, {2, 1}, {0.3f, 0.5f});  // reversed pair + unnormalized
+            set_v(18, {3, 3}, {0.4f, 0.6f});                                 // duplicate bone -> merges to 1-bone!
+            set_v(19, {0, 4}, {-0.5f, 0.8f});                                // negative weight filtered
+            set_v(20, {1, 3}, {qnan, 0.9f});                                 // NaN weight filtered
+            set_v(21, {2, 0}, {inf, 0.5f});                                  // +Inf weight filtered
+            set_v(22, {99, 1}, {0.5f, 0.5f});                                // OOB bone filtered
+            set_v(23, {4, 0}, {0.25f, 0.75f});
+            set_v(24, {4, 0}, {0.6f, 0.4f});
+            set_v(25, {3, 2}, {0.0f, 0.7f});
+            set_v(26, {99, 0}, {0.5f, 0.0f});                                // 0-bone fallback
+            set_v(27, {0, 1}, {0.0f, 0.0f});                                 // 0-bone fallback
+        } else {
+            // 1-bone vertices (including duplicate bone merge)
+            for (size_t v = 0; v < 5; ++v) set_v(v, {uint32_t(v % 4), 1, 2, 3}, {1.0f, 0.0f, 0.0f, 0.0f});
+            set_v(5, {2, 2, 0, 1}, {0.3f, 0.7f, 0.0f, 0.0f});                // duplicate -> 1-bone
+            // 2-bone vertices (5+ in same pair run for 4-wide batch + remainder)
+            for (size_t v = 6; v < 12; ++v) {
+                const float w1 = 0.12f * float(v - 5);
+                set_v(v, {3, 1, 0, 0}, {1.0f - w1, w1, 0.0f, 0.0f});         // reversed (3,1) -> sorted (1,3)
+            }
+            // 3-bone vertices (6 verts -> exercises 4-wide batch + 2 remainder)
+            for (size_t v = 12; v < 18; ++v) {
+                set_v(v, {0, 2, 4, 1}, {0.5f, 0.3f, 0.2f + 0.05f * float(v - 12), 0.0f});
+            }
+            // 4-bone vertices (6 verts -> exercises 4-wide batch + 2 remainder)
+            for (size_t v = 18; v < 24; ++v) {
+                set_v(v, {4, 1, 3, 0}, {0.1f, 0.25f, 0.35f, 0.3f + 0.1f * float(v - 18)});
+            }
+            set_v(24, {0, 1, 2, 3}, {-0.2f, qnan, 0.6f, inf});               // filtered to 1-bone (bone 2)
+            set_v(25, {99, 1, 2, 99}, {0.4f, 0.3f, 0.3f, 0.2f});             // OOB filtered -> 2-bone (1,2)
+            set_v(26, {99, 0, 1, 2}, {0.5f, 0.0f, -1.0f, qnan});             // 0-bone fallback (keeps raw nrm!)
+            set_v(27, {1, 2, 3, 4}, {0.0f, 0.0f, 0.0f, 0.0f});               // 0-bone fallback
+        }
+
+        if (with_weights) {
+            mesh.set_channel(12, gfx::AttribFormat::Float32, dim, reinterpret_cast<const uint8_t*>(wt.data()),
+                             int(kVerts));
+        }
+        if (idx_fmt == gfx::AttribFormat::UInt32) {
+            mesh.set_channel(13, idx_fmt, dim, reinterpret_cast<const uint8_t*>(idx32.data()), int(kVerts));
+        } else if (idx_fmt == gfx::AttribFormat::UInt16) {
+            std::vector<uint16_t> idx16(idx32.begin(), idx32.end());
+            mesh.set_channel(13, idx_fmt, dim, reinterpret_cast<const uint8_t*>(idx16.data()), int(kVerts));
+        } else if (idx_fmt == gfx::AttribFormat::UInt8) {
+            std::vector<uint8_t> idx8(idx32.begin(), idx32.end());
+            mesh.set_channel(13, idx_fmt, dim, idx8.data(), int(kVerts));
+        } else {
+            std::vector<float> idxf(idx32.size());
+            for (size_t i = 0; i < idx32.size(); ++i) idxf[i] = float(idx32[i]);
+            mesh.set_channel(13, gfx::AttribFormat::Float32, dim, reinterpret_cast<const uint8_t*>(idxf.data()),
+                             int(kVerts));
+        }
+
+        SkinnedMeshRenderer skin;
+        skin.mesh_id = mesh.instance_id;
+        // All 5 bones valid so PackedSkin fast path runs directly.
+        skin.bone_ids = {bones[0].instance_id, bones[1].instance_id, bones[2].instance_id, bones[3].instance_id,
+                         bones[4].instance_id};
+        const Matrix4 world = Matrix4::trs({1.5f, -2.0f, 0.5f}, quat_axis_angle({0, 1, 0}, -0.35f), {1, 1, 1});
+
+        const std::vector<SkinnedVertex> ref = reference_skin(mesh, skin, world);
+        std::vector<SkinnedVertex> got;
+        expect(skin_vertices(mesh, skin, world, got), label);
+        expect_eq(got.size(), ref.size(), "packed skin vertex count matches reference");
+
+        SkinBonePoses poses;
+        expect(compute_skin_bone_poses(mesh, skin, world, poses), "packed skin compute_skin_bone_poses");
+        std::vector<uint8_t> packed;
+        uint32_t stride = 0;
+        expect(skin_vertices_packed(mesh, poses, packed, stride), "packed skin_vertices_packed");
+        expect_eq(stride, uint32_t(sizeof(SkinnedPosNormal)), "packed stride is 24B");
+
+        for (size_t v = 0; v < kVerts; ++v) {
+            expect(near_v3(got[v].position, ref[v].position, 1e-4f), label);
+            expect(near_v3(got[v].normal, ref[v].normal, 1e-4f), label);
+            const auto* pn = reinterpret_cast<const SkinnedPosNormal*>(packed.data()) + v;
+            expect(std::memcmp(&pn->position, &got[v].position, sizeof(Vector3)) == 0 &&
+                       std::memcmp(&pn->normal, &got[v].normal, sizeof(Vector3)) == 0,
+                   "packed SkinnedPosNormal matches skin_vertices bit-for-bit");
+        }
+    };
+
+    run_packed_case("packed orthonormal dim2 u32", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt32, true);
+    run_packed_case("packed uniform-ortho dim2 u16", RigMode::UniformOrtho, 2, gfx::AttribFormat::UInt16, true);
+    run_packed_case("packed general dim2 u32", RigMode::General, 2, gfx::AttribFormat::UInt32, true);
+    run_packed_case("packed orthonormal dim4 u32", RigMode::Orthonormal, 4, gfx::AttribFormat::UInt32, true);
+    run_packed_case("packed uniform-ortho dim4 u16", RigMode::UniformOrtho, 4, gfx::AttribFormat::UInt16, true);
+    run_packed_case("packed general dim4 u8", RigMode::General, 4, gfx::AttribFormat::UInt8, true);
+    run_packed_case("packed orthonormal dim4 float-idx", RigMode::Orthonormal, 4, gfx::AttribFormat::Float32, true);
+    run_packed_case("packed orthonormal no-weights", RigMode::Orthonormal, 2, gfx::AttribFormat::UInt16, false);
+
+    // Verify Mesh::revision() invalidates PackedSkinCache on channel/bind_poses edits, and
+    // BoneResolveCache re-resolves cleanly when skin.bone_ids changes.
+    {
+        std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::trs({1, 0, 0}, {0, 0, 0, 1}, {1, 1, 1})};
+        Mesh mesh;
+        init_basic_mesh(mesh, 4, true, false, binds);
+        const uint32_t idx[8] = {0, 1, 0, 1, 1, 0, 0, 1};
+        const float wt[8] = {1, 0, 0.5f, 0.5f, 1, 0, 0.25f, 0.75f};
+        mesh.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt), 4);
+        mesh.set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx), 4);
+
+        Transform b0, b1, b2;
+        b0.local_position = {1, 0, 0};
+        b1.local_position = {0, 2, 0};
+        b2.local_position = {0, 0, -5};
+        SkinnedMeshRenderer skin;
+        skin.mesh_id = mesh.instance_id;
+        skin.bone_ids = {b0.instance_id, b1.instance_id};
+        const Matrix4 world = Matrix4::identity();
+
+        // Warm PackedSkinCache + BoneResolveCache.
+        std::vector<SkinnedVertex> got;
+        expect(skin_vertices(mesh, skin, world, got), "initial packed skin");
+        const Vector3 v0_before = got[0].position;
+
+        // Mutate vertex 0 position -> revision bumps -> PackedSkinCache must rebuild!
+        const Vector3 new_pos[4] = {{10, 20, 30}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(new_pos), 4);
+        const std::vector<SkinnedVertex> ref_after_pos = reference_skin(mesh, skin, world);
+        expect(skin_vertices(mesh, skin, world, got), "skin after pos edit");
+        expect(!near_v3(got[0].position, v0_before, 1e-2f), "pos edit invalidated PackedSkinCache");
+        for (size_t v = 0; v < 4; ++v) {
+            expect(near_v3(got[v].position, ref_after_pos[v].position, 1e-4f), "pos edit matches reference");
+        }
+
+        // Mutate skin.bone_ids[1] -> b2 (and then 0 = null) -> BoneResolveCache must re-resolve!
+        skin.bone_ids[1] = b2.instance_id;
+        const std::vector<SkinnedVertex> ref_b2 = reference_skin(mesh, skin, world);
+        expect(skin_vertices(mesh, skin, world, got), "skin after bone_ids swap");
+        for (size_t v = 0; v < 4; ++v) {
+            expect(near_v3(got[v].position, ref_b2[v].position, 1e-4f), "bone_ids swap matches reference");
+        }
+
+        skin.bone_ids[1] = 0;
+        const std::vector<SkinnedVertex> ref_null = reference_skin(mesh, skin, world);
+        expect(skin_vertices(mesh, skin, world, got), "skin after bone_ids nulled");
+        for (size_t v = 0; v < 4; ++v) {
+            expect(near_v3(got[v].position, ref_null[v].position, 1e-4f), "bone_ids null matches reference");
+        }
+    }
+}
+
+void test_pose_epsilon_tolerance() {
+    // 1. Direct SkinBonePoses::matches(other, eps) checks.
+    {
+        SkinBonePoses a, b;
+        a.poses = {Matrix4::identity(), Matrix4::trs({1, 2, 3}, {0, 0, 0, 1}, {1, 1, 1})};
+        a.valid = {1, 1};
+        b = a;
+        expect(a.matches(b, 0.0f), "exact match with eps=0");
+        b.poses[1].m[12] += 1e-5f;
+        expect(!a.matches(b, 0.0f), "1e-5 drift fails exact memcmp (eps=0)");
+        expect(a.matches(b, 0.002f), "1e-5 drift hits with eps=0.002");
+        b.poses[1].m[12] = a.poses[1].m[12] + 0.0019f;
+        expect(a.matches(b, 0.002f), "0.0019 drift hits with eps=0.002");
+        b.poses[1].m[12] = a.poses[1].m[12] + 0.0021f;
+        expect(!a.matches(b, 0.002f), "0.0021 drift misses with eps=0.002");
+        b.poses[1].m[12] = std::numeric_limits<float>::quiet_NaN();
+        expect(!a.matches(b, 0.002f), "NaN rejects match with eps>0");
+        b = a;
+        b.valid[1] = 0;
+        expect(!a.matches(b, 0.002f), "valid mask mismatch rejects with eps>0");
+        a.valid[1] = 0;
+        b.poses[1].m[12] = 999.0f;
+        expect(a.matches(b, 0.002f), "invalid bone pose ignored with eps>0");
+    }
+
+    // 2. End-to-end SkinnedVBCache behavior with eps=0 vs eps=0.002 (promotion, hits, cumulative drift).
+    SpyDevice dev;
+    set_device_for_test(&dev);
+
+    auto mesh = std::make_unique<Mesh>();
+    std::vector<Matrix4> binds = {Matrix4::identity(), Matrix4::trs({1, 0, 0}, {0, 0, 0, 1}, {1, 1, 1})};
+    init_basic_mesh(*mesh, 16, true, false, binds);
+    std::vector<uint32_t> idx(16 * 2);
+    std::vector<float> wt(16 * 2);
+    for (size_t v = 0; v < 16; ++v) {
+        idx[v * 2 + 0] = 0;
+        idx[v * 2 + 1] = 1;
+        wt[v * 2 + 0] = 0.5f;
+        wt[v * 2 + 1] = 0.5f;
+    }
+    mesh->set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(wt.data()), 16);
+    mesh->set_channel(13, gfx::AttribFormat::UInt32, 2, reinterpret_cast<const uint8_t*>(idx.data()), 16);
+
+    Transform b0, b1;
+    b1.local_position = {2.0f, 0.0f, 0.0f};
+    SkinnedMeshRenderer skin;
+    skin.mesh_id = mesh->instance_id;
+    skin.bone_ids = {b0.instance_id, b1.instance_id};
+    const Matrix4 world = Matrix4::identity();
+    gfx::VertexStream stream{};
+    std::unique_ptr<gfx::Buffer> large;
+
+    // Default eps=0.0f: 0.0005f slow-mo nudge misses every frame and does NOT promote.
+    set_skin_pose_epsilon_for_test(0.0f);
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0 frame 0");
+    present_frame();
+    b1.local_position.x += 0.0005f;
+    b1.mark_transform_changed();
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0 frame 1");
+    expect(skin.skin_cache_.persistent_buf == nullptr, "eps=0 does not promote on 0.0005f drift");
+
+    // Opt-in eps=0.002f: slow-mo nudges promote cleanly, hit while cumulative drift <= eps,
+    // and update in-place via write_buffer(0) once cumulative drift > eps (never freezing!).
+    skin.release_skin_cache();
+    set_skin_pose_epsilon_for_test(0.002f);
+
+    present_frame();
+    b1.local_position = {2.0f, 0.0f, 0.0f};
+    b1.mark_transform_changed();
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 frame 0 warm");
+    expect(skin.skin_cache_.persistent_buf == nullptr, "frame 0 stays on ring before repeat");
+
+    // Frame 1: +0.0005f <= 0.002f -> promotes into persistent VB!
+    present_frame();
+    b1.local_position.x += 0.0005f;  // 2.0005
+    b1.mark_transform_changed();
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 frame 1 promote");
+    expect(skin.skin_cache_.persistent_buf != nullptr, "slow-mo drift <= eps promotes to persistent VB");
+
+    // Frames 2, 3, 4: cumulative drift from Frame 1 (2.0005) is 0.0005, 0.0010, 0.0015 (all <= 0.002) -> 0 writes!
+    const int writes_after_promote = dev.write_buffer_calls;
+    for (int f = 0; f < 3; ++f) {
+        present_frame();
+        b1.local_position.x += 0.0005f;  // 2.0010, 2.0015, 2.0020
+        b1.mark_transform_changed();
+        expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 slow-mo hit");
+        expect(stream.buffer == skin.skin_cache_.persistent_buf.get(), "slow-mo hit reuses persistent VB");
+    }
+    expect_eq(dev.write_buffer_calls, writes_after_promote, "cumulative drift <= eps performs zero writes");
+
+    // Frame 5: +0.0006f -> cumulative drift = 0.0021f > 0.002f -> MISS & in-place write_buffer(0)!
+    present_frame();
+    b1.local_position.x += 0.0006f;  // 2.0026
+    b1.mark_transform_changed();
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 cumulative drift miss");
+    expect(skin.skin_cache_.persistent_buf != nullptr, "slow-mo update keeps persistent VB resident");
+    expect_eq(dev.write_buffer_calls, writes_after_promote + 1, "cumulative drift > eps triggers in-place write_buffer");
+    expect(dev.last_written_buf == skin.skin_cache_.persistent_buf.get() && dev.last_written_offset == 0,
+           "cumulative drift updated persistent VB at offset 0");
+
+    // Verify GPU bytes match the fresh pose at 2.0026 (slow-mo character actually moved!).
+    std::vector<SkinnedVertex> expected_v;
+    expect(skin_vertices(*mesh, skin, world, expected_v), "reference skin after cumulative drift");
+    const auto* gpu_v = reinterpret_cast<const SkinnedPosNormal*>(
+        static_cast<const TrackingBuffer*>(skin.skin_cache_.persistent_buf.get())->data.data());
+    for (size_t v = 0; v < expected_v.size(); ++v) {
+        expect(near_v3(gpu_v[v].position, expected_v[v].position, 1e-5f) &&
+                   near_v3(gpu_v[v].normal, expected_v[v].normal, 1e-5f),
+               "updated persistent VB bytes match new cumulative pose");
+    }
+
+    // Frame 6: +0.0005f from Frame 5 (2.0031, drift from updated ref 2.0026 is 0.0005 <= 0.002) -> HIT again!
+    present_frame();
+    b1.local_position.x += 0.0005f;
+    b1.mark_transform_changed();
+    const int writes_before_f6 = dev.write_buffer_calls;
+    expect(detail::skin_mesh_renderer_once(&skin, world, stream, large), "eps=0.002 hit after ref update");
+    expect_eq(dev.write_buffer_calls, writes_before_f6, "next slow-mo step hits updated reference pose");
+    expect_eq(int(skin.skin_cache_.consecutive_changes), 0, "hit resets consecutive_changes (no demotion)");
+
+    set_skin_pose_epsilon_for_test(-1.0f);
+    skin.release_skin_cache();
+    set_device_for_test(nullptr);
+    expect_eq(dev.live_buffers, 0, "all GPU buffers released cleanly after epsilon test");
+}
+
+}  // namespace
+
+int main() {
+    test_rigid_single_bone_any_k();
+    test_skinning_math_parity();
+    test_packed_skin_stream_parity();
+    test_pose_cache_and_persistent_vb();
+    test_pose_epsilon_tolerance();
+    return radical::test::summary("skinning");
+}

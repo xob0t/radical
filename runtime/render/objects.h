@@ -310,8 +310,10 @@ public:
     const MeshBlob* channel(int ch) const;
     const std::vector<Matrix4>& bind_poses() const;
     void set_bind_poses(const std::vector<Matrix4>& poses);
-    // True when the mesh has a single bind pose and every vertex binds solely to bone 0
-    // with a positive finite weight (no CPU vertex deformation needed; cached per revision).
+    // Returns the single bone index `k >= 0` when every vertex binds solely to bone `k` with
+    // positive finite weight (no CPU vertex deformation needed; cached per revision), or -1.
+    int32_t rigid_single_bone_index() const;
+    // True when `rigid_single_bone_index() >= 0`.
     bool is_rigid_single_bone() const;
     void set_bone_bounds(const std::vector<BoneBounds>& bounds);
     const std::vector<BoneBounds>& bone_bounds() const;
@@ -395,7 +397,7 @@ private:
         std::vector<BoneBounds> bone_bounds;
         uint64_t bone_bounds_revision = 0;
         mutable uint64_t rigid_single_bone_rev = 0;
-        mutable bool rigid_single_bone = false;
+        mutable int32_t rigid_single_bone_idx = -1;
         // Contiguous GPU index span holding all submeshes of an immutable multi-submesh mesh in submesh order
         // (zero inter-submesh padding so adjacent static-batch submeshes coalesce into one DrawIndexed range).
         struct PackedIB {
