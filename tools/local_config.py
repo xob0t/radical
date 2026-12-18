@@ -12,8 +12,8 @@ configuration: whatever needs a value from it refuses, naming the key. Paths in 
     python -I tools/local_config.py get <key.key...>      # a value (exit 3, with a message, when it isn't set)
 
 vita_host.ssh and vita_host.root give way to RADICAL_VITA_HOST and RADICAL_VITA_ROOT, here and in vita_ssh() and
-vita_root(). As a library (a port's tools load it by path): load(), get(key), require(key), vita_ssh(), vita_root(),
-expand(path). Standard library only.
+vita_root(). psp2cgc gives way to RADICAL_PSP2CGC in psp2cgc(). As a library (a port's tools load it by path):
+load(), get(key), require(key), vita_ssh(), vita_root(), psp2cgc(), expand(path). Standard library only.
 """
 
 import json
@@ -95,6 +95,18 @@ def vita_root(env=None, config=None):
     return root
 
 
+def psp2cgc(env=None, config=None):
+    """Optional path to a local psp2cgc shader compiler executable: RADICAL_PSP2CGC, else the local config's
+    `psp2cgc` (with %VAR%, $VAR and ~ expanded), else None."""
+    env = os.environ if env is None else env
+    val = env.get("RADICAL_PSP2CGC")
+    if val is None or val == "":
+        val = get("psp2cgc", env=env, config=config)
+    if val in (None, ""):
+        return None
+    return expand(val, env)
+
+
 def expand(value, env=None):
     """A path from the config with %VAR%, $VAR and ~ expanded (against env when given)."""
     env = os.environ if env is None else env
@@ -120,7 +132,13 @@ def main(argv=None):
         return 0
     if len(argv) == 2 and argv[0] == "get":
         try:
-            special = {"vita_host.ssh": vita_ssh, "vita_host.root": vita_root}  # with their env overrides
+            def _get_psp2cgc():
+                v = psp2cgc()
+                if v is None:
+                    require("psp2cgc", why="local psp2cgc shader compiler")
+                return str(v)
+
+            special = {"vita_host.ssh": vita_ssh, "vita_host.root": vita_root, "psp2cgc": _get_psp2cgc}
             value = special[argv[1]]() if argv[1] in special else require(argv[1])
         except Missing as e:
             print(f"local_config.py: {e}", file=sys.stderr)

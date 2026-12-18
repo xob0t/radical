@@ -28,6 +28,7 @@ Notes for agents that belong to one PC (which console to use when, who else uses
   "vita3k_locks": "<folder of the vita3k-<n>.lock files>",
   "obj_cache": "<folder of the shared dn2cpp object cache, or off>",
   "obj_cache_gb": 20,
+  "psp2cgc": "<path to optional local psp2cgc shader compiler>",
   "build": {
     "ccache": "<ccache's folder, or off>",
     "ccache_gb": 10,
@@ -51,6 +52,7 @@ Notes for agents that belong to one PC (which console to use when, who else uses
   while the named console's lock is held by another run. The vita-port-kit ports' shared console lock is
   `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_PORT_KIT_HOME` moves the kit folder).
 - **`obj_cache`**, **`obj_cache_gb`** (optional): where `tools/recovered/build.py` keeps the dn2cpp object cache that every checkout on the PC shares, and its size cap in GiB ([aot-runtime.md](aot-runtime.md)). Environment variables (`%LOCALAPPDATA%`, `$HOME`) and `~` in the folder are expanded. The cache writes only inside its own `radical-dn2cpp-obj` folder there, marked as its own, so the folder may be a shared one. `RADICAL_OBJ_CACHE` and `RADICAL_OBJ_CACHE_GB` override them; `off` turns the cache off.
+- **`psp2cgc`** (optional): path to a local `psp2cgc` Cg-to-GXP shader compiler executable for fast native PC shader pre-compilation in `tools/recovered/precompile_shaders.py` (and `build.py --precompile-shaders`). Environment variables and `~` are expanded. `RADICAL_PSP2CGC` and `--psp2cgc` override it; if unset, `precompile_shaders.py` also checks `PATH` before falling back to Vita3K.
 - **`build`** (optional): the engine build's caches and build-time log, which CMake reads at each configure
   ([build.md](build.md)). `ccache` and `fetch_cache` are folders shared by every checkout (defaults
   `%LOCALAPPDATA%\radical\ccache` and `...\fetch`), `ccache_gb` ccache's cap in GiB, `ccache_base_dir` the folder

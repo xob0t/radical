@@ -2174,8 +2174,9 @@ def stage_package_vita(p, a, after):
             (dst / local).write_bytes(data)
             copied[local] = hashlib.sha256(data).hexdigest()
             cg_entries.append((name, data))
-    # Optional AOT pre-compiled GXP shader cache (docs/vita-engine.md): either pre-compiled on Vita3K via
-    # --precompile-shaders or supplied directly via --vita-shader-cache <dir>, packed into app0:shader-cache.bin.
+    # Optional AOT pre-compiled GXP shader cache (docs/vita-engine.md): either pre-compiled via
+    # --precompile-shaders (using local psp2cgc when available, else Vita3K) or supplied directly via
+    # --vita-shader-cache <dir>, packed into app0:shader-cache.bin.
     shader_cache_src = None
     ran_precompile = False
     if getattr(a, "vita_shader_cache", None):
@@ -2196,6 +2197,9 @@ def stage_package_vita(p, a, after):
                 cache_work,
                 cg_programs=p.pack.vita.cg_programs,
                 radical_exe=getattr(a, "radical_exe", None),
+                backend=getattr(a, "precompile_backend", "auto"),
+                psp2cgc=getattr(a, "psp2cgc", None),
+                jobs=getattr(a, "precompile_jobs", None),
             )
         except precomp.PrecompileError as e:
             shutil.rmtree(dst)
@@ -2696,7 +2700,13 @@ def parser():
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
                     help="vpk: inject a verified TROPHY.TRP locally at sce_sys/trophy/<COMM_ID>/TROPHY.TRP")
     ap.add_argument("--precompile-shaders", action="store_true",
-                    help="package (armv7): pre-compile all Vita Cg shaders ahead of time on Vita3K and pack into app0:shader-cache.bin")
+                    help="package (armv7): pre-compile all Vita Cg shaders ahead of time (local psp2cgc if available, else Vita3K) and pack into app0:shader-cache.bin")
+    ap.add_argument("--precompile-backend", choices=("auto", "psp2cgc", "vita3k"), default="auto",
+                    help="package (armv7 --precompile-shaders): compiler backend (default: auto)")
+    ap.add_argument("--psp2cgc", metavar="EXE",
+                    help="package (armv7 --precompile-shaders): path to local psp2cgc executable")
+    ap.add_argument("--precompile-jobs", type=int, default=None, metavar="N",
+                    help="package (armv7 --precompile-shaders): parallel psp2cgc jobs (default: CPU count)")
     ap.add_argument("--vita-shader-cache", metavar="DIR",
                     help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
     ap.add_argument("--vita-data-stage-sha256", metavar="HEX",
