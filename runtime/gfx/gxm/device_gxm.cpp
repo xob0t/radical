@@ -1385,11 +1385,15 @@ bool GxmDevice::init() {
         sceGxmDepthStencilSurfaceInit(&display_depth_tex_.depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
                                       SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, w, d, nullptr);
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&display_depth_tex_.depth, 0.0f);  // reversed Z: far is 0
-        if (sceGxmTextureInitTiled(&display_depth_tex_.tex, d, SCE_GXM_TEXTURE_FORMAT_X8U24_SD, unsigned(kDisplayWidth),
-                                   unsigned(kDisplayHeight), 0) >= 0) {
+        const int dtr = sceGxmTextureInitTiled(&display_depth_tex_.tex, d, SCE_GXM_TEXTURE_FORMAT_X8U24_SD,
+                                               unsigned(kDisplayWidth), unsigned(kDisplayHeight), 0);
+        if (dtr >= 0) {
             display_depth_tex_.tiled = true;
             display_depth_tex_.tile_stride_px = w;
             display_depth_tex_.sampleable_depth = true;
+        } else {
+            RERROR("gxm", "sceGxmTextureInitTiled(display depth %dx%d) failed: 0x%08x", kDisplayWidth, kDisplayHeight,
+                   unsigned(dtr));
         }
     }
 
@@ -1943,8 +1947,8 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         unsigned aw = align_up(unsigned(w), SCE_GXM_TILE_SIZEX), ah = align_up(unsigned(h), SCE_GXM_TILE_SIZEY);
         const size_t bpp = desc.format == Format::D16 ? 2 : 4;
         size_t bytes = bpp * aw * ah;
-        t->mem = alloc(depth_heap_, bytes, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, depth_heap_ == 0, AllocKind::Depth,
-                       !desc.no_reclaim);
+        const size_t align = std::max<size_t>(256, SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT);
+        t->mem = alloc(depth_heap_, bytes, align, depth_heap_ == 0, AllocKind::Depth, !desc.no_reclaim);
         if (!t->mem) return nullptr;
         SceGxmDepthStencilFormat f = desc.format == Format::D16 ? SCE_GXM_DEPTH_STENCIL_FORMAT_D16
                                    : desc.format == Format::D32F ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32
@@ -1953,15 +1957,19 @@ std::unique_ptr<Texture> GxmDevice::create_texture(const TextureDesc& desc, cons
         sceGxmDepthStencilSurfaceSetBackgroundDepth(&t->depth, 0.0f);
         t->is_depth_target = true;
         t->has_stencil = f == SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24;
+        // Real SGX543 TPU outputs 1-component F32 for both X8U24_SD and F32_R (matching tex2D<float>);
+        // F32_111R outputs 4-component F32, which mismatches 1-component tex2D<float> register layout.
         const SceGxmTextureFormat dtf = desc.format == Format::D16 ? SCE_GXM_TEXTURE_FORMAT_U16_111R
-                                      : desc.format == Format::D32F ? SCE_GXM_TEXTURE_FORMAT_F32_111R
+                                      : desc.format == Format::D32F ? SCE_GXM_TEXTURE_FORMAT_F32_R
                                       : SCE_GXM_TEXTURE_FORMAT_X8U24_SD;
-        if (sceGxmTextureInitTiled(&t->tex, t->mem.ptr, dtf, unsigned(w), unsigned(h), 0) >= 0) {
+        const int dtr = sceGxmTextureInitTiled(&t->tex, t->mem.ptr, dtf, unsigned(w), unsigned(h), 0);
+        if (dtr >= 0) {
             t->tiled = true;
             t->tile_stride_px = aw;
             t->sampleable_depth = true;
         } else if (desc.sample_depth) {
-            RERROR("gxm", "sceGxmTextureInitTiled(depth %dx%d, fmt %d) failed", w, h, int(desc.format));
+            RERROR("gxm", "sceGxmTextureInitTiled(depth %dx%d, fmt %d) failed: 0x%08x", w, h, int(desc.format),
+                   unsigned(dtr));
             return nullptr;
         }
         if (desc.sample_depth) {
@@ -4303,11 +4311,12 @@ void GxmDevice::draw(const DrawCall& c) {
             }
             if (!t->sampler_applied || t->applied_sampler_key != smp_key) {
                 const Sampler& smp = valid_ss ? samplers_[s][sm.sampler_slot] : kDefaultSampler;
-                // Hardware bilinear filtering on palette indices corrupts colors; force Point on P4/P8.
-                const bool paletted = is_paletted(t->desc.format);
+                // Hardware bilinear filtering on palette indices corrupts colors, and SGX543 does not
+                // support bilinear filtering on X8U24/F32 depth textures; force Point for both.
+                const bool force_point = is_paletted(t->desc.format) || is_depth(t->desc.format);
                 SceGxmTextureFilter f =
-                    (paletted || smp.filter == Filter::Point) ? SCE_GXM_TEXTURE_FILTER_POINT
-                                                              : SCE_GXM_TEXTURE_FILTER_LINEAR;
+                    (force_point || smp.filter == Filter::Point) ? SCE_GXM_TEXTURE_FILTER_POINT
+                                                                 : SCE_GXM_TEXTURE_FILTER_LINEAR;
                 // LINEAR_STRIDED textures share min_filter bits with stride_low; MagFilter sets both min & mag.
                 if (!t->linear_strided) sceGxmTextureSetMinFilter(&t->tex, f);
                 sceGxmTextureSetMagFilter(&t->tex, f);

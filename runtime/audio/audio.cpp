@@ -329,6 +329,17 @@ void start() {
     if (int r = std::atoi(env("RADICAL_AUDIO_RATE").c_str()); r >= 8000 && r <= 192000) cfg.rate = r;
     cfg.block = am.dsp_buffer_size > 0 ? am.dsp_buffer_size : 1024;
     cfg.real_voices = am.real_voices > 0 ? am.real_voices : 32;
+#if defined(__vita__)
+    // Desktop Unity scenes commonly ship m_RealVoiceCount=32..64, which saturates Vita's 444 MHz
+    // single-thread Vorbis decoder and mixer during SFX bursts. Cap to 16 real voices by default;
+    // excess voices run virtual with O(1) cursor advance and zero decode CPU.
+    constexpr int kVitaMaxRealVoices = 16;
+    if (cfg.real_voices > kVitaMaxRealVoices) cfg.real_voices = kVitaMaxRealVoices;
+#endif
+    if (const std::string rv = env("RADICAL_AUDIO_REAL_VOICES"); !rv.empty()) {
+        const int n = std::atoi(rv.c_str());
+        if (n >= 1 && n <= 512) cfg.real_voices = n;
+    }
     cfg.virtual_voices = std::max(cfg.real_voices, am.virtual_voices > 0 ? am.virtual_voices : 512);
     cfg.frame_driven = g.frame_driven;
     // Bus reverbs (reverb.h) on, or off (their dry level only). Off on the PS Vita by default: in Rubinite's church
@@ -404,8 +415,9 @@ void start() {
         g.mixer = std::make_unique<Mixer>(cfg);
     } else {
         // The output opens on its own thread (COM stays off the main thread); the mixer's
-        // rate is the one the output ends up with. That thread is above the streamer and the in-memory decoder
-        // (Realtime against their High): a decode must never hold the device's feed off its core.
+        // rate is the one the output ends up with. That thread runs at Realtime priority so hardware
+        // audio grains never glitch, while the decode workers run at Low priority (below the main
+        // thread) so background Vorbis decode bursts never preempt gameplay/render frames.
         std::promise<std::pair<int, std::string>> rate_promise;
         std::promise<Mixer*> mixer_promise;
         std::future<std::pair<int, std::string>> rate_future = rate_promise.get_future();

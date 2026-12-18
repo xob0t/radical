@@ -1013,11 +1013,20 @@ void probe_depth_shadow(gfx::Device* dev) {
     const char* fs_sample_src =
         "uniform sampler2D depthTex;\n"
         "float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(depthTex, uv); }\n";
-    gfx::gxm::CompileResult cv, cf, sv, sf;
+    const char* fs_sample_f32_src =
+        "uniform sampler2D depthTex;\n"
+        "float4 main(float2 uv : TEXCOORD0) : COLOR {\n"
+        "    float d = f1tex2D(depthTex, uv);\n"
+        "    return float4(d, d, d, 1.0);\n"
+        "}\n";
+    gfx::gxm::CompileResult cv, cf, sv, sf, sff;
     if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, cv) ||
         !gfx::gxm::compile(gfx::Stage::Fragment, fs_depth_src, {}, cf) ||
         !gfx::gxm::compile(gfx::Stage::Vertex, vs_uv_src, {}, sv) ||
-        !gfx::gxm::compile(gfx::Stage::Fragment, fs_sample_src, {}, sf)) {
+        !gfx::gxm::compile(gfx::Stage::Fragment, fs_sample_src, {}, sf) ||
+        !gfx::gxm::compile(gfx::Stage::Fragment, fs_sample_f32_src, {}, sff)) {
+        RERROR("probe", "depth_shadow compile logs: cv=%s cf=%s sv=%s sf=%s sff=%s",
+               cv.log.c_str(), cf.log.c_str(), sv.log.c_str(), sf.log.c_str(), sff.log.c_str());
         check(false, "depth_shadow probe: shaders failed to compile");
         return;
     }
@@ -1027,7 +1036,8 @@ void probe_depth_shadow(gfx::Device* dev) {
     auto fp = dev->create_program(gfx::Stage::Fragment, cf.gxp.data(), cf.gxp.size());
     auto svp = dev->create_program(gfx::Stage::Vertex, sv.gxp.data(), sv.gxp.size());
     auto sfp = dev->create_program(gfx::Stage::Fragment, sf.gxp.data(), sf.gxp.size(), &slay);
-    if (!vp || !fp || !svp || !sfp) {
+    auto sfp_f32 = dev->create_program(gfx::Stage::Fragment, sff.gxp.data(), sff.gxp.size(), &slay);
+    if (!vp || !fp || !svp || !sfp || !sfp_f32) {
         check(false, "depth_shadow probe: create_program failed");
         return;
     }
@@ -1082,7 +1092,7 @@ void probe_depth_shadow(gfx::Device* dev) {
         dev->set_sampler(gfx::Stage::Fragment, 0, {gfx::Filter::Point, gfx::Wrap::Clamp, gfx::Wrap::Clamp});
         gfx::DrawCall sc;
         sc.vs = svp.get();
-        sc.ps = sfp.get();
+        sc.ps = fmt == gfx::Format::D16 ? sfp.get() : sfp_f32.get();
         sc.state.ztest = 8;
         sc.state.zwrite = false;
         sc.state.cull = 0;
@@ -1155,11 +1165,22 @@ void probe_depth_shadow(gfx::Device* dev) {
         add("lightColor", offsetof(CgConst, light_color), sizeof(CgConst::light_color));
         add("lightCone", offsetof(CgConst, light_cone), sizeof(CgConst::light_cone));
         flay.textures = {{"normals", 0, 0}, {"depths", 1, 1}, {"shadowMap", 2, 2}, {"spotMap", 3, 3}, {"pointMap", 4, 4}};
-        gfx::gxm::CompileResult pv, pf;
-        if (gfx::gxm::compile(gfx::Stage::Vertex, gfx::gxm::kLegacyPrepassVertexCg, {}, pv) &&
-            gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyPrepassFragmentCg, {}, pf)) {
+        gfx::gxm::CompileResult pv, pf, pfc, pfu;
+        const bool prepass_ok =
+            gfx::gxm::compile(gfx::Stage::Vertex, gfx::gxm::kLegacyPrepassVertexCg, {}, pv) &&
+            gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyPrepassFragmentCg, {}, pf) &&
+            gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyPrepassCopyFragmentCg, {}, pfc) &&
+            gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyPrepassUnshadowedFragmentCg, {}, pfu);
+        if (!prepass_ok) {
+            RERROR("probe", "legacy prepass compile logs: pv=%s pf=%s pfc=%s pfu=%s",
+                   pv.log.c_str(), pf.log.c_str(), pfc.log.c_str(), pfu.log.c_str());
+            check(false, "legacy prepass shaders compiled");
+        }
+        if (prepass_ok) {
             auto pvp = dev->create_program(gfx::Stage::Vertex, pv.gxp.data(), pv.gxp.size());
             auto pfp = dev->create_program(gfx::Stage::Fragment, pf.gxp.data(), pf.gxp.size(), &flay);
+            auto pfp_copy = dev->create_program(gfx::Stage::Fragment, pfc.gxp.data(), pfc.gxp.size(), &flay);
+            auto pfp_unsh = dev->create_program(gfx::Stage::Fragment, pfu.gxp.data(), pfu.gxp.size(), &flay);
             gfx::TextureDesc dd{64, 64, 1, gfx::Format::D24S8, true};
             dd.sample_depth = true;
             auto gbuf_d = dev->create_texture(dd);
@@ -1349,6 +1370,56 @@ void probe_depth_shadow(gfx::Device* dev) {
                     check(ok, "legacy prepass 4-cascade directional shadows (TL/TR/BL/BR)");
                 }
             }
+            // Verify split copy-normals and unshadowed fragment shaders compile, run, and match expected output.
+            {
+                // Copy normals: should reproduce col_rt = (128, 255, 128, 0).
+                dev->set_render_target(nullptr, nullptr);
+                dev->set_viewport({0, 0, 64, 64});
+                dev->clear(true, z0, false, 0, false, 0);
+                dev->set_texture(gfx::Stage::Fragment, 0, col_rt.get());
+                dev->set_sampler(gfx::Stage::Fragment, 0, pc);
+                dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+                gfx::DrawCall sc;
+                sc.vs = pvp.get();
+                sc.ps = pfp_copy.get();
+                sc.state.ztest = 8;
+                sc.state.zwrite = false;
+                sc.state.cull = 0;
+                gfx::VertexAttrib sa{gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 2, 0, 0};
+                sc.attribs = &sa;
+                sc.attrib_count = sc.stream_count = 1;
+                sc.streams[0] = {tri_vb.get(), 8, 0};
+                sc.index_count = 3;
+                dev->draw(sc);
+                std::vector<uint8_t> px;
+                bool copy_ok = false;
+                if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
+                    size_t ci = (32 * 64 + 32) * 4;
+                    copy_ok = std::abs(int(px[ci]) - 128) <= 3 && std::abs(int(px[ci + 1]) - 255) <= 3 &&
+                              std::abs(int(px[ci + 2]) - 128) <= 3;
+                }
+                check(copy_ok, "legacy prepass copy-normals fragment shader");
+
+                // Unshadowed directional light (n=(0,1,0), l=(0,1,0), hdr=1): full lit (255,255,255).
+                dev->set_render_target(nullptr, nullptr);
+                dev->set_viewport({0, 0, 64, 64});
+                dev->clear(true, z0, false, 0, false, 0);
+                dev->set_texture(gfx::Stage::Fragment, 0, col_rt.get());
+                dev->set_sampler(gfx::Stage::Fragment, 0, pc);
+                dev->set_texture(gfx::Stage::Fragment, 1, dsnap);
+                dev->set_sampler(gfx::Stage::Fragment, 1, pc);
+                cb.light_color = {1.0f, 1.0f, 1.0f, 0.0f};
+                dev->set_constants(gfx::Stage::Fragment, 0, &cb, sizeof cb);
+                sc.ps = pfp_unsh.get();
+                dev->draw(sc);
+                bool unsh_ok = false;
+                if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
+                    size_t ci = (32 * 64 + 32) * 4;
+                    unsh_ok = std::abs(int(px[ci]) - 255) <= 3 && std::abs(int(px[ci + 1]) - 255) <= 3 &&
+                              std::abs(int(px[ci + 2]) - 255) <= 3;
+                }
+                check(unsh_ok, "legacy prepass unshadowed fragment shader");
+            }
             // Also test kLegacyShadowCasterVertexCg writing a quad into smap (D32F) with ortho gpu_projection!
             {
                 struct CasterConst {
@@ -1421,7 +1492,7 @@ void probe_depth_shadow(gfx::Device* dev) {
                     dev->set_sampler(gfx::Stage::Fragment, 0, pc);
                     gfx::DrawCall sc;
                     sc.vs = svp.get();
-                    sc.ps = sfp.get();
+                    sc.ps = sfp_f32.get();
                     sc.state.ztest = 8;
                     sc.state.zwrite = false;
                     sc.state.cull = 0;

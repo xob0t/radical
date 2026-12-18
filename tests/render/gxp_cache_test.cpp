@@ -207,13 +207,18 @@ int main() {
     test_optional_sprite_pack(sprite_grid_base_job().key);
     {
         const CgCompileJob* legacy[] = {
-            &legacy_prepass_vertex_job(),         &legacy_prepass_fragment_job(),
-            &legacy_shadow_caster_vertex_job(),    &legacy_shadow_depth_fragment_job(),
-            &legacy_shadow_cutout_vertex_job(),    &legacy_shadow_cutout_fragment_job(),
+            &legacy_prepass_vertex_job(),
+            &legacy_prepass_fragment_job(),
+            &legacy_prepass_copy_fragment_job(),
+            &legacy_prepass_unshadowed_fragment_job(),
+            &legacy_shadow_caster_vertex_job(),
+            &legacy_shadow_depth_fragment_job(),
+            &legacy_shadow_cutout_vertex_job(),
+            &legacy_shadow_cutout_fragment_job(),
         };
-        const Stage expected_stages[] = {Stage::Vertex, Stage::Fragment, Stage::Vertex,
-                                         Stage::Fragment, Stage::Vertex, Stage::Fragment};
-        for (size_t i = 0; i < 6; ++i) {
+        const Stage expected_stages[] = {Stage::Vertex, Stage::Fragment, Stage::Fragment, Stage::Fragment,
+                                         Stage::Vertex, Stage::Fragment, Stage::Vertex,   Stage::Fragment};
+        for (size_t i = 0; i < 8; ++i) {
             const CgCompileJob& j = *legacy[i];
             expect(j.stage == expected_stages[i] && j.defines.empty() && !j.source.empty() &&
                        j.key == cache_key(j.stage, j.source, j.defines),
@@ -223,12 +228,35 @@ int main() {
             }
             test_optional_sprite_pack(j.key);
         }
-        // Keep the Vita legacy deferred lighting fragment shader free of dynamic loops/breaks/continues:
+        // Keep Vita legacy deferred fragment shaders free of dynamic loops/breaks/continues:
         // SceShaccCg turns them into unstructured USSE `br` instructions that Vita3K rejects and crashes on.
         const std::string& frag = legacy_prepass_fragment_job().source;
-        expect(frag.find("for (") == std::string::npos && frag.find("break;") == std::string::npos &&
-                   frag.find("continue;") == std::string::npos,
-               "legacy prepass fragment Cg stays loop/break/continue-free for Vita3K & SGX543");
+        const std::string& copy_frag = legacy_prepass_copy_fragment_job().source;
+        const std::string& unsh_frag = legacy_prepass_unshadowed_fragment_job().source;
+        for (const std::string* src : {&frag, &copy_frag, &unsh_frag}) {
+            expect(src->find("for (") == std::string::npos && src->find("break;") == std::string::npos &&
+                       src->find("continue;") == std::string::npos,
+                   "legacy prepass fragment Cg stays loop/break/continue-free for Vita3K & SGX543");
+        }
+        // Copy-normals fragment must stay 1-sampler (no depth/shadow samplers); unshadowed must stay 2-sampler.
+        expect(copy_frag.find("uniform sampler2D normals;") != std::string::npos &&
+                   copy_frag.find("depths") == std::string::npos &&
+                   copy_frag.find("shadowMap") == std::string::npos &&
+                   copy_frag.find("spotMap") == std::string::npos &&
+                   copy_frag.find("pointMap") == std::string::npos,
+               "legacy prepass copy-normals Cg uses only the normals sampler");
+        expect(unsh_frag.find("uniform sampler2D normals;") != std::string::npos &&
+                   unsh_frag.find("uniform sampler2D depths;") != std::string::npos &&
+                   unsh_frag.find("shadowMap") == std::string::npos &&
+                   unsh_frag.find("spotMap") == std::string::npos &&
+                   unsh_frag.find("pointMap") == std::string::npos &&
+                   unsh_frag.find("f1tex2D(depths") != std::string::npos,
+               "legacy prepass unshadowed Cg omits shadow maps and samples depths with f1tex2D");
+        // Real SGX543 TPU outputs 1-component F32 for X8U24_SD depth and F32_R shadow maps; untyped
+        // tex2D() unpacks U8N4 mantissa bytes on real Vita hardware. Enforce f1tex2D.
+        expect(frag.find("f1tex2D(depths") != std::string::npos &&
+                   frag.find("f1tex2D(map") != std::string::npos,
+               "legacy prepass shadowed Cg uses f1tex2D for depth and shadow map fetches");
         // SceShaccCg (SDK 3.0.0) miscompiles `int tile` + `(tile == 1 || tile == 3) ? 1.0 : 0.0`,
         // inverting cascade 0 and cascade 1 tile X offsets on Vita. Keep explicit float2 tileOff branches.
         expect(frag.find("tile == 1 || tile == 3") == std::string::npos &&

@@ -2015,6 +2015,110 @@ void test_decode_once_hot_vs_cold_stream() {
     ClipAudio::set_decode_cache(0, 3.0);
 }
 
+void test_virtual_compressed_voice_storm() {
+    // Virtual CompressedInMemory Vorbis voices must not drain their ring buffers, wake workers for
+    // silent decoding, or trigger underruns; they advance their cursor in O(1), finish naturally when
+    // non-looping, and resume cleanly if promoted back to real.
+    const int64_t samples = 22050;  // 0.5 s at 44.1 kHz
+    const std::vector<uint8_t> vbank = make_vorbis_quiet_then_loud(samples, 2000);
+    std::string err;
+    auto clip = ClipAudio::load("vorbis-storm", std::make_shared<MemoryBytes>(vbank), LoadType::CompressedInMemory, &err);
+    check(bool(clip), "virtual storm: loaded Vorbis clip");
+    if (!clip) return;
+
+    MixerConfig cfg;
+    cfg.rate = 44100;
+    cfg.block = 1024;
+    cfg.real_voices = 4;
+    cfg.virtual_voices = 64;
+    cfg.frame_driven = false;
+    Mixer m(cfg);
+
+    std::vector<Source> real_src(4);
+    for (auto& s : real_src) {
+        s.clip = clip;
+        s.priority = 0;
+        s.loop = true;
+        m.play(s);
+    }
+    std::vector<Source> virt_oneshot(12);
+    for (auto& s : virt_oneshot) {
+        s.clip = clip;
+        s.priority = 128;
+        s.loop = false;
+        m.play(s);
+    }
+    Source virt_loop;
+    virt_loop.clip = clip;
+    virt_loop.priority = 128;
+    virt_loop.loop = true;
+    m.play(virt_loop);
+
+    const bool all_opened = wait_for([&] {
+        for (const auto& s : real_src)
+            if (!s.stream || !s.stream->opened()) return false;
+        for (const auto& s : virt_oneshot)
+            if (!s.stream || !s.stream->opened()) return false;
+        return virt_loop.stream && virt_loop.stream->opened();
+    });
+    check(all_opened, "virtual storm: all 17 Vorbis streams opened");
+
+    std::vector<float> out(size_t(cfg.block) * 2);
+    // Render 2 blocks so virtual_paused latches and rings settle.
+    for (int b = 0; b < 2; ++b) {
+        wait_for([&] {
+            for (const auto& s : real_src)
+                if (s.stream->available() < size_t(cfg.block)) return false;
+            return true;
+        });
+        m.render(out.data(), cfg.block);
+        m.collect();
+    }
+    bool all_virtual_paused = virt_loop.stream->virtual_paused.load();
+    for (const auto& s : virt_oneshot) all_virtual_paused &= s.stream->virtual_paused.load();
+    bool no_real_paused = true;
+    for (const auto& s : real_src) no_real_paused &= !s.stream->virtual_paused.load();
+    check(all_virtual_paused && no_real_paused,
+          "virtual storm: excess voices set virtual_paused while real voices stay active");
+
+    // Snapshot ring availability of virtual looping voice; advancing 24 blocks (~0.55 s) must not drain it.
+    const size_t virt_avail_before = virt_loop.stream->available();
+    for (int b = 0; b < 24; ++b) {
+        wait_for([&] {
+            for (const auto& s : real_src)
+                if (s.stream->available() < size_t(cfg.block)) return false;
+            return true;
+        });
+        m.render(out.data(), cfg.block);
+        m.collect();
+    }
+    const size_t virt_avail_after = virt_loop.stream->available();
+    bool oneshots_finished = true;
+    for (const auto& s : virt_oneshot) oneshots_finished &= !m.is_playing(s);
+    check(oneshots_finished && m.is_playing(virt_loop),
+          "virtual storm: non-looping virtual voices finish on schedule while looping virtual voice stays alive");
+    check(virt_avail_after >= virt_avail_before,
+          "virtual storm: virtual voice did not drain its ring buffer (before=%zu after=%zu)",
+          virt_avail_before, virt_avail_after);
+
+    // Stop the 4 real voices; the looping virtual voice promotes to real and produces audible output.
+    for (auto& s : real_src) m.stop(s);
+    float peak = 0.0f;
+    for (int b = 0; b < 8; ++b) {
+        wait_for([&] { return virt_loop.stream->available() >= size_t(cfg.block); });
+        m.render(out.data(), cfg.block);
+        m.collect();
+        for (float v : out) peak = std::max(peak, std::fabs(v));
+    }
+    check(!virt_loop.stream->virtual_paused.load() && peak > 0.05f && m.stats().underruns.load() == 0,
+          "virtual storm: promoted voice un-pauses and sounds with 0 underruns (peak=%.3f underruns=%llu)",
+          double(peak), (unsigned long long)m.stats().underruns.load());
+    m.stop(virt_loop);
+    m.render(out.data(), cfg.block);
+    m.collect();
+    m.stop_workers();
+}
+
 int main() {
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();
@@ -2027,6 +2131,7 @@ int main() {
     test_unreferenced_streams_freed_by_worker();
     test_mixer_thread_no_alloc_voice_finish();
     test_compressed_in_memory_vorbis_no_alloc();
+    test_virtual_compressed_voice_storm();
     test_loader_to_streamer_handoff();
     test_worker_thread_log_cleanup();
     test_mixer_thread_no_alloc_voice_burst();
