@@ -778,6 +778,58 @@ int main() {
         }
     }
 
+    // 9. Overlapping AnimationTrack clips: Unity's TrackAsset.CalculateExtrapolationTimes() suppresses
+    //    post-extrapolation for clips contained in another clip and extends the outer clip to the next non-overlapping clip.
+    {
+        auto make_clip = [&](double start, double end, int32_t pre_mode, int32_t post_mode) {
+            PlayableDirector::AnimationClipState c;
+            c.start = start;
+            c.end = end;
+            c.pre_mode = pre_mode;
+            c.post_mode = post_mode;
+            c.clip_id = walk->instance_id;
+            return c;
+        };
+
+        // Pass unsorted to verify sorting by start time: [12, 13], [2, 3], [0, 10] (all Hold).
+        std::vector<PlayableDirector::AnimationClipState> clips = {
+            make_clip(12.0, 13.0, 1, 1),
+            make_clip(2.0, 3.0, 1, 1),
+            make_clip(0.0, 10.0, 1, 1),
+        };
+        anim::calculate_extrapolation_times(clips);
+        expect(near(clips[0].start, 0.0) && near(clips[0].end, 10.0) && near(clips[0].pre_time, 0.0) &&
+                   near(clips[0].post_time, 2.0),
+               "overlapping Hold [0,10], [2,3], [12,13]: [0,10] extends post_time to 12 (gap = 2)");
+        expect(near(clips[1].start, 2.0) && near(clips[1].end, 3.0) && near(clips[1].pre_time, 0.0) &&
+                   near(clips[1].post_time, 0.0),
+               "overlapping Hold [0,10], [2,3], [12,13]: contained [2,3] has pre_time = 0 and post_time = 0");
+        expect(near(clips[2].start, 12.0) && near(clips[2].end, 13.0) && near(clips[2].pre_time, 0.0) &&
+                   std::isinf(clips[2].post_time),
+               "overlapping Hold [0,10], [2,3], [12,13]: [12,13] has pre_time = 0 (preceded by Hold) and post_time = +inf");
+
+        double local = 0.0;
+        float weight = 0.0f;
+        expect(!anim::timeline_clip_at(clips[1], 5.0, false, local, weight),
+               "contained [2,3] does not post-extrapolate into t = 5");
+        expect(!anim::timeline_clip_at(clips[1], 11.0, false, local, weight),
+               "contained [2,3] does not post-extrapolate into t = 11");
+        expect(anim::timeline_clip_at(clips[0], 11.0, false, local, weight) && near(local, 10.0),
+               "outer [0,10] post-extrapolates at t = 11 (clamped to clip duration 10)");
+
+        // When [0, 10] has post_mode = None (0), [12, 13] with pre_mode = Hold (1) fills the gap back to 10 (pre_time = 2),
+        // while [2, 3] still gets pre_time = 0 because [0, 10] overlaps its start.
+        std::vector<PlayableDirector::AnimationClipState> pre_clips = {
+            make_clip(0.0, 10.0, 0, 0),
+            make_clip(2.0, 3.0, 1, 0),
+            make_clip(12.0, 13.0, 1, 0),
+        };
+        anim::calculate_extrapolation_times(pre_clips);
+        expect(near(pre_clips[0].post_time, 0.0) && near(pre_clips[1].pre_time, 0.0) &&
+                   near(pre_clips[2].pre_time, 2.0),
+               "overlapping pre-extrapolation: [2,3] suppressed by overlap, [12,13] fills gap to nearest preceding end 10");
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;

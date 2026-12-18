@@ -50,6 +50,14 @@ public:
     // DirectorWrapMode.None without an ActivationTrack already evaluated at >= duration (via previous advance or
     // Evaluate()), so its next update_directors pass stops it.
     bool end_evaluated = false;
+    // Monotonic playback-state generation: bumped on Play, Stop, Pause, Resume, time seeks, Evaluate, RebuildGraph,
+    // wrap-mode changes, destruction, and active deactivation resets. Guards Pass 2 auto-stops in update_directors
+    // so a callback that restarts or seeks another director cancels its pending stop.
+    uint64_t play_epoch = 0;
+    // Monotonic post-playback generation: bumped on Play, active Stop, Evaluate, RebuildGraph, destruction, and
+    // active deactivation resets (not on bare SetTime while stopped). Guards queued ActivationTrack post-playback
+    // entries so callbacks that start fresh playback or explicitly Evaluate() are never overwritten by stale actions.
+    uint64_t post_playback_epoch = 0;
 
     Object* playable_asset() const;
     void set_playable_asset(Object* o);

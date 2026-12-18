@@ -10,11 +10,19 @@
 //   Manual director moves), counts, and reads on a stopped graph.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <vector>
 
 #include "core/object.h"
 #include "player/director.h"
 #include "player/player.h"
+#include "player/player_internal.h"
 #include "scripting/icalls.h"
+#include "scripting/il2cpp_api.h"
+#include "scripting/managed.h"
 
 namespace {
 
@@ -288,6 +296,404 @@ int main() {
         player::set_parent(child_t, other_t, false);  // inactive parent -> inactive parent
         expect(pd->play_state == 0 && !pd->graph_active && !pd->started_initial,
                "set_parent early-out between inactive parents resets PlayableDirector state");
+    }
+
+    // 8. Mixed PlayableDirector.time and PlayableHandle.SetTime seeks behave deterministically.
+    {
+        using GraphHandleFn = void (*)(intptr_t, Handle*);
+        using GraphRoot = void (*)(Handle*, int32_t, Handle*);
+        using GraphEval = void (*)(Handle*, float);
+        using HandleSetDouble = void (*)(Handle*, double);
+        auto get_graph = icall<GraphHandleFn>(
+            "UnityEngine.Playables.PlayableDirector::GetGraphHandle_Injected(System.IntPtr,UnityEngine.Playables.PlayableGraph&)");
+        auto graph_root = icall<GraphRoot>(
+            "UnityEngine.Playables.PlayableGraph::GetRootPlayableInternal_Injected(UnityEngine.Playables.PlayableGraph&,System.Int32,UnityEngine.Playables.PlayableHandle&)");
+        auto graph_eval = icall<GraphEval>("UnityEngine.Playables.PlayableGraph::Evaluate(System.Single)");
+        auto root_set_time = icall<HandleSetDouble>("UnityEngine.Playables.PlayableHandle::SetTime(System.Double)");
+
+        auto* pd = new_director(2.0);
+        pd->update_mode = 3;
+        pd->wrap_mode = 0;
+        player::director_play(pd);
+        Handle graph, root;
+        get_graph(reinterpret_cast<intptr_t>(pd), &graph);
+        graph_root(&graph, 0, &root);
+
+        player::director_set_time(pd, 1.0);
+        const uint64_t epoch_after_dir_seek = pd->play_epoch;
+        root_set_time(&root, 0.5);
+        expect(near(pd->time, 0.5) && !pd->time_dirty && pd->play_epoch > epoch_after_dir_seek,
+               "PlayableHandle.SetTime clears stale time_dirty from director.time and bumps play_epoch");
+        graph_eval(&graph, 0.25f);
+        expect(near(pd->time, 0.75), "Evaluate(dt) after PlayableHandle.SetTime advances directly without holding");
+
+        player::director_set_time(pd, 1.0);
+        expect(pd->time_dirty, "director_set_time marks time_dirty");
+        graph_eval(&graph, 0.25f);
+        expect(near(pd->time, 1.0) && !pd->time_dirty, "first advance after director_set_time holds at sought time");
+        graph_eval(&graph, 0.25f);
+        expect(near(pd->time, 1.25), "second advance after director_set_time moves forward by dt");
+        player::director_stop(pd);
+    }
+
+    // 9. Non-Manual update_directors: first pass consumes time_dirty once (Play(); time = 0.75;).
+    {
+        auto* owner = new_game_object();
+        auto* target = new_game_object(false);
+        auto* pd = new_director(2.0, owner);
+        pd->update_mode = 1;  // GameTime
+        pd->wrap_mode = 0;    // Hold
+        pd->activation_tracks = {track(target, 1, 0.5, 1.5)};
+
+        player::state.delta_time = 0.125f;
+        player::director_play(pd);
+        player::director_set_time(pd, 0.75);
+        player::update_directors("test");
+        expect(near(pd->time, 0.75) && !pd->time_dirty && target->active_self(),
+               "Play() + time=0.75 before first update_directors evaluates and holds 0.75 on pass 1");
+        player::update_directors("test");
+        expect(near(pd->time, 0.875) && target->active_self(),
+               "pass 2 after Play() + time=0.75 advances by dt instead of holding twice");
+        player::director_stop(pd);
+        player::flush_director_post_playback();
+
+        // Also check Play() + time >= duration on None with ActivationTrack before first pass.
+        auto* owner2 = new_game_object();
+        auto* target2 = new_game_object(false);
+        auto* pd2 = new_director(2.0, owner2);
+        pd2->update_mode = 1;
+        pd2->wrap_mode = 2;  // None
+        pd2->activation_tracks = {track(target2, 3, 1.5, 2.0)};
+        player::director_play(pd2);
+        player::director_set_time(pd2, 2.0);
+        player::update_directors("test");
+        expect(pd2->play_state == 0 && !target2->active_self(),
+               "Play() + time=clipEnd on None with ActivationTrack evaluates unclamped on pass 1 and stops");
+
+        // Also check Play() + Evaluate() + time = 0.75 before first pass.
+        auto* owner3 = new_game_object();
+        auto* target3 = new_game_object(false);
+        auto* pd3 = new_director(2.0, owner3);
+        pd3->update_mode = 1;
+        pd3->wrap_mode = 0;
+        pd3->activation_tracks = {track(target3, 1, 0.5, 1.5)};
+        player::director_play(pd3);
+        player::director_evaluate(pd3);
+        player::director_set_time(pd3, 0.75);
+        player::update_directors("test");
+        expect(near(pd3->time, 0.75) && !pd3->time_dirty && target3->active_self(),
+               "Play() + Evaluate() + time=0.75 before first pass evaluates and holds 0.75 once");
+        player::update_directors("test");
+        expect(near(pd3->time, 0.875), "pass 2 after Play() + Evaluate() + time=0.75 advances by dt");
+        player::director_stop(pd3);
+        player::flush_director_post_playback();
+    }
+
+    // 10. eval_done clears on reverse playback (speed = -1) and wrap-mode switch to Loop/Hold.
+    {
+        using GetStateFn = int32_t (*)(intptr_t);
+        using SetWrapFn = void (*)(intptr_t, int32_t);
+        auto get_play_state = icall<GetStateFn>("UnityEngine.Playables.PlayableDirector::GetPlayState_Injected(System.IntPtr)");
+        auto set_wrap_mode = icall<SetWrapFn>(
+            "UnityEngine.Playables.PlayableDirector::SetWrapMode_Injected(System.IntPtr,UnityEngine.Playables.DirectorWrapMode)");
+
+        auto* owner = new_game_object();
+        auto* target = new_game_object(false);
+        auto* pd = new_director(2.0, owner);
+        pd->update_mode = 1;  // GameTime
+        pd->wrap_mode = 2;    // None
+        pd->activation_tracks = {track(target, 3, 1.0, 2.0)};
+
+        player::state.delta_time = 0.05f;
+        player::director_play(pd);
+        player::update_directors("test");  // hold pass
+
+        // 10a. Reverse playback clears eval_done.
+        player::director_set_time(pd, 2.0);
+        player::director_evaluate(pd);
+        const bool paused_after_eval = pd->eval_done && get_play_state(reinterpret_cast<intptr_t>(pd)) == 0;
+        pd->root_speed = -1.0;
+        player::update_directors("test");
+        expect(paused_after_eval && pd->play_state == 1 && !pd->eval_done &&
+                   get_play_state(reinterpret_cast<intptr_t>(pd)) == 1 && near(pd->time, 1.95) && target->active_self(),
+               "reverse playback after Evaluate() at duration clears eval_done and reports Playing");
+
+        // 10b. Wrap-mode switch to Loop clears eval_done immediately and across update_directors.
+        pd->root_speed = 1.0;
+        player::director_set_time(pd, 2.0);
+        player::director_evaluate(pd);
+        const bool paused_before_wrap = pd->eval_done && get_play_state(reinterpret_cast<intptr_t>(pd)) == 0;
+        set_wrap_mode(reinterpret_cast<intptr_t>(pd), 1);  // Loop
+        const bool playing_after_wrap = !pd->eval_done && get_play_state(reinterpret_cast<intptr_t>(pd)) == 1;
+        player::update_directors("test");
+        expect(paused_before_wrap && playing_after_wrap && pd->play_state == 1 && !pd->eval_done &&
+                   get_play_state(reinterpret_cast<intptr_t>(pd)) == 1 && near(pd->time, 0.05),
+               "switching wrap_mode from None to Loop clears eval_done and wraps on update_directors");
+
+        // 10c. Wrap-mode switch to Hold clears eval_done too.
+        set_wrap_mode(reinterpret_cast<intptr_t>(pd), 2);  // None
+        player::director_set_time(pd, 2.0);
+        player::director_evaluate(pd);
+        const bool paused_before_hold = pd->eval_done && get_play_state(reinterpret_cast<intptr_t>(pd)) == 0;
+        set_wrap_mode(reinterpret_cast<intptr_t>(pd), 0);  // Hold
+        player::update_directors("test");
+        expect(paused_before_hold && pd->play_state == 1 && !pd->eval_done &&
+                   get_play_state(reinterpret_cast<intptr_t>(pd)) == 1 && near(pd->time, 2.0),
+               "switching wrap_mode from None to Hold clears eval_done and stays Playing");
+        player::director_stop(pd);
+        player::flush_director_post_playback();
+
+        // 10d. None without ActivationTrack: reverse playback after Evaluate() at duration moves back instead of stopping.
+        auto* owner_no_act = new_game_object();
+        auto* pd_no_act = new_director(2.0, owner_no_act);
+        pd_no_act->update_mode = 1;
+        pd_no_act->wrap_mode = 2;
+        player::director_play(pd_no_act);
+        player::update_directors("test");  // hold pass
+        player::director_set_time(pd_no_act, 2.0);
+        player::director_evaluate(pd_no_act);
+        const bool end_eval_set = pd_no_act->end_evaluated;
+        pd_no_act->root_speed = -1.0;
+        player::update_directors("test");
+        expect(end_eval_set && pd_no_act->play_state == 1 && !pd_no_act->end_evaluated && near(pd_no_act->time, 1.95),
+               "None without ActivationTrack: reverse playback after Evaluate() at duration moves backward instead of stopping");
+        player::director_stop(pd_no_act);
+    }
+
+    // 11. Re-entrancy regressions with a minimal fake IL2CPP table:
+    //     - Pass 2 auto-stop must not stop a sibling director restarted or sought by an earlier stopped callback;
+    //     - Deferred post-playback must not overwrite fresh playback started by an OnDisable callback (cross-director
+    //       and single-director multi-track), and must handle destruction cleanly.
+    {
+        struct FakeMethod {
+            const char* name;
+            Il2CppClass* klass;
+        };
+        struct FakeClass {
+            const char* name;
+            std::vector<FakeMethod> methods;
+        };
+        struct FakeObject {
+            Object* cached_ptr = nullptr;  // offset 0: matches managed::g_cached_ptr_offset when managed::init isn't run
+            FakeClass* klass = nullptr;
+            std::function<void()> on_stop;
+            std::function<void()> on_disable;
+        };
+
+        static FakeClass director_cls{"PlayableDirector", {{"SendOnPlayableDirectorStop", nullptr}}};
+        director_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&director_cls);
+        static FakeClass script_cls{"DisableHook", {{"OnDisable", nullptr}}};
+        script_cls.methods[0].klass = reinterpret_cast<Il2CppClass*>(&script_cls);
+
+        il2cpp::il2cpp_array_data_ptr = nullptr;
+        il2cpp::il2cpp_class_get_name = [](Il2CppClass* k) -> const char* {
+            return k ? reinterpret_cast<FakeClass*>(k)->name : "";
+        };
+        il2cpp::il2cpp_class_get_namespace = [](Il2CppClass*) -> const char* { return ""; };
+        il2cpp::il2cpp_class_get_parent = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_class_get_declaring_type = [](Il2CppClass*) -> Il2CppClass* { return nullptr; };
+        il2cpp::il2cpp_class_get_methods = [](Il2CppClass* k, void** iter) -> const MethodInfo* {
+            if (!k || !iter) return nullptr;
+            auto* fc = reinterpret_cast<FakeClass*>(k);
+            size_t idx = reinterpret_cast<uintptr_t>(*iter);
+            if (idx >= fc->methods.size()) return nullptr;
+            *iter = reinterpret_cast<void*>(uintptr_t(idx + 1));
+            return reinterpret_cast<const MethodInfo*>(&fc->methods[idx]);
+        };
+        il2cpp::il2cpp_class_get_method_from_name = [](Il2CppClass* k, const char* name, int argc) -> const MethodInfo* {
+            if (!k || !name || argc != 0) return nullptr;
+            auto* fc = reinterpret_cast<FakeClass*>(k);
+            for (auto& m : fc->methods)
+                if (std::strcmp(m.name, name) == 0) return reinterpret_cast<const MethodInfo*>(&m);
+            return nullptr;
+        };
+        il2cpp::il2cpp_method_get_name = [](const MethodInfo* m) -> const char* {
+            return m ? reinterpret_cast<const FakeMethod*>(m)->name : "";
+        };
+        il2cpp::il2cpp_method_get_param_count = [](const MethodInfo*) -> uint32_t { return 0; };
+        il2cpp::il2cpp_method_is_instance = [](const MethodInfo*) -> bool { return true; };
+        il2cpp::il2cpp_method_get_class = [](const MethodInfo* m) -> Il2CppClass* {
+            return m ? reinterpret_cast<const FakeMethod*>(m)->klass : nullptr;
+        };
+        il2cpp::il2cpp_gc_alloc_fixed = [](size_t size) -> void* { return std::calloc(1, size); };
+        il2cpp::il2cpp_gc_wbarrier_set_field = [](Il2CppObject*, void** target, void* value) { *target = value; };
+        il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool) -> Il2CppGCHandle {
+            return reinterpret_cast<Il2CppGCHandle>(obj);
+        };
+        il2cpp::il2cpp_gchandle_get_target = [](Il2CppGCHandle h) -> Il2CppObject* {
+            return reinterpret_cast<Il2CppObject*>(h);
+        };
+        il2cpp::il2cpp_gchandle_free = [](Il2CppGCHandle) {};
+        il2cpp::il2cpp_object_get_class = [](Il2CppObject* obj) -> Il2CppClass* {
+            return obj ? reinterpret_cast<Il2CppClass*>(reinterpret_cast<FakeObject*>(obj)->klass) : nullptr;
+        };
+        il2cpp::il2cpp_runtime_invoke = [](const MethodInfo* m, void* obj, void**, Il2CppException** exc) -> Il2CppObject* {
+            if (exc) *exc = nullptr;
+            auto* fm = reinterpret_cast<const FakeMethod*>(m);
+            auto* fo = static_cast<FakeObject*>(obj);
+            if (!fm || !fo) return nullptr;
+            if (std::strcmp(fm->name, "SendOnPlayableDirectorStop") == 0 && fo->on_stop) fo->on_stop();
+            else if (std::strcmp(fm->name, "OnDisable") == 0 && fo->on_disable) fo->on_disable();
+            return nullptr;
+        };
+
+        std::vector<std::unique_ptr<FakeObject>> keep_fakes;
+        auto bind_director_stop = [&](PlayableDirector* pd, std::function<void()> cb) {
+            auto fo = std::make_unique<FakeObject>();
+            fo->cached_ptr = pd;
+            fo->klass = &director_cls;
+            fo->on_stop = std::move(cb);
+            managed::bind_wrapper(pd, reinterpret_cast<Il2CppObject*>(fo.get()));
+            keep_fakes.push_back(std::move(fo));
+        };
+        auto attach_on_disable = [&](GameObject* go, std::function<void()> cb) {
+            auto* mb = new MonoBehaviour();
+            mb->managed_class = reinterpret_cast<Il2CppClass*>(&script_cls);
+            mb->did_awake = true;
+            mb->enabled_active = go->active_self();
+            go->add_component(mb);
+            auto fo = std::make_unique<FakeObject>();
+            fo->cached_ptr = mb;
+            fo->klass = &script_cls;
+            fo->on_disable = std::move(cb);
+            managed::bind_wrapper(mb, reinterpret_cast<Il2CppObject*>(fo.get()));
+            keep_fakes.push_back(std::move(fo));
+            return mb;
+        };
+
+        // 11a. Two directors A and B finish together; A's stopped callback calls B.Play(), B.time = ..., or
+        //      PlayableHandle.SetTime() -> Pass 2 must NOT stop B.
+        for (int mode = 0; mode < 3; mode++) {
+            auto* oa = new_game_object();
+            auto* ob = new_game_object();
+            auto* ta = new_game_object(false);
+            auto* tb = new_game_object(false);
+            auto* pa = new_director(1.0, oa);
+            auto* pb = new_director(1.0, ob);
+            pa->update_mode = pb->update_mode = 1;
+            pa->wrap_mode = pb->wrap_mode = 2;  // None
+            pa->activation_tracks = {track(ta, 3, 0.0, 1.0)};
+            pb->activation_tracks = {track(tb, 3, 0.0, 1.0)};
+
+            int a_stops = 0, b_stops = 0;
+            bind_director_stop(pa, [&]() {
+                a_stops++;
+                if (mode == 0) player::director_play(pb);
+                else if (mode == 1) player::director_set_time(pb, 0.25);
+                else player::director_set_root_time(pb, 0.25);
+            });
+            bind_director_stop(pb, [&]() { b_stops++; });
+
+            player::state.delta_time = 1.0f;
+            player::director_play(pa);
+            player::director_play(pb);
+            player::update_directors("test");  // hold pass at t = 0
+            player::update_directors("test");  // both hit duration = 1.0 in Pass 1
+
+            const char* labels[] = {
+                "Pass 2 auto-stop skips B when A.stopped calls B.Play()",
+                "Pass 2 auto-stop skips B when A.stopped seeks B via director_set_time",
+                "Pass 2 auto-stop skips B when A.stopped seeks B via PlayableHandle.SetTime",
+            };
+            const double expected_t = (mode == 0) ? 0.0 : 0.25;
+            expect(a_stops == 1 && b_stops == 0 && pa->play_state == 0 && pb->play_state == 1 &&
+                       near(pb->time, expected_t),
+                   labels[mode]);
+            player::director_stop(pb);
+            player::flush_director_post_playback();
+        }
+
+        // 11b. Deferred post-playback callback on A plays & evaluates B: B's old queued Inactive must NOT overwrite
+        //      B's freshly activated target.
+        {
+            auto* oa = new_game_object();
+            auto* ob = new_game_object();
+            auto* ta = new_game_object(false);
+            auto* tb = new_game_object(false);
+            auto* pa = new_director(1.0, oa);
+            auto* pb = new_director(1.0, ob);
+            pa->update_mode = pb->update_mode = 1;
+            pa->activation_tracks = {track(ta, 1 /* Inactive */, 0.0, 1.0)};
+            pb->activation_tracks = {track(tb, 1 /* Inactive */, 0.0, 1.0)};
+
+            int hook_a_calls = 0;
+            attach_on_disable(ta, [&]() {
+                hook_a_calls++;
+                player::director_play(pb);
+                player::director_evaluate(pb);
+            });
+
+            player::director_play(pa);
+            player::director_evaluate(pa);
+            player::director_play(pb);
+            player::director_evaluate(pb);
+            const bool both_on = ta->active_self() && tb->active_self();
+            player::director_stop(pa);
+            player::director_stop(pb);
+
+            player::flush_director_post_playback();
+            expect(both_on && hook_a_calls == 1 && !ta->active_self() && pb->play_state == 1 && tb->active_self(),
+                   "cross-director deferred post-playback: A's OnDisable playing B is not overwritten by B's old queued Inactive");
+            player::director_stop(pb);
+            player::flush_director_post_playback();
+        }
+
+        // 11c. Single-director multi-track batch: track 0's OnDisable replays & evaluates the same director ->
+        //      track 1's old queued Inactive must NOT overwrite track 1's freshly activated target.
+        {
+            auto* oa = new_game_object();
+            auto* t0 = new_game_object(false);
+            auto* t1 = new_game_object(false);
+            auto* pa = new_director(1.0, oa);
+            pa->update_mode = 1;
+            pa->activation_tracks = {track(t0, 1 /* Inactive */, 0.0, 1.0), track(t1, 1 /* Inactive */, 0.0, 1.0)};
+
+            int hook_calls = 0;
+            attach_on_disable(t0, [&]() {
+                if (hook_calls++ == 0) {
+                    player::director_play(pa);
+                    player::director_evaluate(pa);
+                }
+            });
+
+            player::director_play(pa);
+            player::director_evaluate(pa);
+            const bool both_on = t0->active_self() && t1->active_self();
+            player::director_stop(pa);
+
+            player::flush_director_post_playback();
+            expect(both_on && hook_calls == 1 && pa->play_state == 1 && t0->active_self() && t1->active_self(),
+                   "single-director multi-track deferred post-playback: track 0 OnDisable replaying director preserves track 1");
+            player::director_stop(pa);
+            player::flush_director_post_playback();
+        }
+
+        // 11d. A's deferred post-playback OnDisable destroys B while B still has a queued post-playback entry.
+        {
+            auto* oa = new_game_object();
+            auto* ob = new_game_object();
+            auto* ta = new_game_object(false);
+            auto* tb = new_game_object(false);
+            auto* pa = new_director(1.0, oa);
+            auto* pb = new_director(1.0, ob);
+            pa->activation_tracks = {track(ta, 1 /* Inactive */, 0.0, 1.0)};
+            pb->activation_tracks = {track(tb, 1 /* Inactive */, 0.0, 1.0)};
+            const int32_t pb_id = pb->instance_id;
+
+            attach_on_disable(ta, [&]() { player::destroy_immediate(pb); });
+
+            player::director_play(pa);
+            player::director_evaluate(pa);
+            player::director_play(pb);
+            player::director_evaluate(pb);
+            player::director_stop(pa);
+            player::director_stop(pb);
+
+            player::flush_director_post_playback();
+            expect(!ta->active_self() && !tb->active_self() && !find_object(pb_id),
+                   "deferred post-playback handles sibling director destroyed mid-flush cleanly");
+        }
+        flush_graveyard();
     }
 
     flush_graveyard();

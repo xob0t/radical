@@ -2939,12 +2939,18 @@ void dispatch_hierarchy_transition(GameObject* root, int32_t root_id, bool activ
                         director_play(pd);
                     }
                 } else if (!now_active && !active_in_hierarchy(pd->game_object)) {
+                    const bool was_active = pd->play_state != 0 || pd->graph_active;
                     pd->play_state = 0;
                     pd->graph_active = false;
                     pd->started_initial = false;
                     pd->time_dirty = false;
+                    pd->eval_pending = false;
                     pd->eval_done = false;
                     pd->end_evaluated = false;
+                    if (was_active) {
+                        pd->play_epoch++;
+                        pd->post_playback_epoch++;
+                    }
                 }
             }
         }
@@ -2980,12 +2986,18 @@ void reset_inactive_directors_in_subtree(GameObject* root) {
         Transform* dt = pd->game_object->transform();
         if (!dt) continue;
         if ((dt == root_t || dt->is_child_of(root_t)) && !active_in_hierarchy(pd->game_object)) {
+            const bool was_active = pd->play_state != 0 || pd->graph_active;
             pd->play_state = 0;
             pd->graph_active = false;
             pd->started_initial = false;
             pd->time_dirty = false;
+            pd->eval_pending = false;
             pd->eval_done = false;
             pd->end_evaluated = false;
+            if (was_active) {
+                pd->play_epoch++;
+                pd->post_playback_epoch++;
+            }
         }
     }
 }

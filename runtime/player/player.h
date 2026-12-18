@@ -165,6 +165,10 @@ void director_stop(PlayableDirector* pd);
 void director_pause(PlayableDirector* pd);
 void director_resume(PlayableDirector* pd);
 void director_set_time(PlayableDirector* pd, double value);
+// PlayableHandle.SetTime on the root playable: updates time directly without marking time_dirty, clearing any
+// pending director.time seek and bumping play_epoch.
+void director_set_root_time(PlayableDirector* pd, double value);
+void director_set_wrap_mode(PlayableDirector* pd, int32_t mode);
 void director_evaluate(PlayableDirector* pd);
 // Flushes ActivationTrack post-playback actions queued by director_stop() (Unity runs ActivationMixerPlayable's
 // OnPlayableDestroy at Update.DirectorUpdate or PostLateUpdate rather than synchronously inside Stop()).
