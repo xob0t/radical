@@ -412,12 +412,12 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
                 write_fast_mat(cp, world.m, buf, size);
             } else if (scratch) {
                 if (!scratch->has_inv) {
-                    scratch->world_inv = world.inverse();
+                    scratch->world_inv = world.inverse_affine();
                     scratch->has_inv = true;
                 }
                 write_fast_mat(cp, scratch->world_inv.m, buf, size);
             } else {
-                const Matrix4 inv = world.inverse();
+                const Matrix4 inv = world.inverse_affine();
                 write_fast_mat(cp, inv.m, buf, size);
             }
             return true;
@@ -577,7 +577,7 @@ bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
     };
     switch (kind) {
         case Builtins::ObjectToWorld: return mat(e.world);
-        case Builtins::WorldToObject: return mat(e.world.inverse());
+        case Builtins::WorldToObject: return mat(e.world.inverse_affine());
         case Builtins::MatrixVP: return mat(cam.vp);
         case Builtins::MatrixV: return mat(cam.view);
         case Builtins::MatrixInvV: return mat(cam.view_inverse());

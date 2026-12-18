@@ -2279,7 +2279,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             const float qlen = std::sqrt(0.3f * 0.3f + 0.5f * 0.5f + 0.2f * 0.2f + 0.8f * 0.8f);
             const Quaternion q{0.3f / qlen, -0.5f / qlen, 0.2f / qlen, 0.8f / qlen};
             const Matrix4 m = Matrix4::trs({3.5f, -7.25f, 11.0f}, q, {2.0f, 0.5f, -3.0f});
-            const Matrix4 inv = m.inverse();
+            const Matrix4 inv = m.inverse_affine();
             const Matrix4 prod = m * inv;
             float max_err = 0.0f;
             for (int r = 0; r < 4; ++r) {
@@ -2292,12 +2292,12 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
             Matrix4 singular = Matrix4::identity();
             singular.m[0] = 0.0f;
-            const Matrix4 sinv = singular.inverse();
+            const Matrix4 sinv = singular.inverse_affine();
             expect(sinv.m[0] == 1.0f && sinv.m[5] == 1.0f && sinv.m[10] == 1.0f && sinv.m[15] == 1.0f,
                    "Matrix4::inverse returns identity for singular affine matrix");
 
             const Matrix4 persp = Matrix4::perspective(60.0f, 16.0f / 9.0f, 0.3f, 100.0f);
-            const Matrix4 pprod = persp * persp.inverse();
+            const Matrix4 pprod = persp * persp.inverse_affine();
             float p_err = 0.0f;
             for (int r = 0; r < 4; ++r) {
                 for (int c = 0; c < 4; ++c) {
