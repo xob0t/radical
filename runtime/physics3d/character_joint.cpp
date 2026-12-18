@@ -6,6 +6,8 @@
 #include "assets/assets.h"
 #include "core/class_cache.h"
 #include "physics3d/remove_missing.h"
+#include "physics3d/world.h"
+#include "player/active.h"
 #include "player/player.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -105,6 +107,12 @@ bool near(Vector3 a, Vector3 b) {
     return std::abs(a.x - b.x) < 1e-5f && std::abs(a.y - b.y) < 1e-5f && std::abs(a.z - b.z) < 1e-5f;
 }
 
+uint64_t joint_transform_version(const Transform* t) {
+    uint64_t version = 0;
+    for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
+    return version;
+}
+
 }  // namespace
 
 Rigidbody* CharacterJoint::connected_body() const {
@@ -180,15 +188,36 @@ void CharacterJoint::reorient() {
     if (owner && owner == owner_creation_) solver_anchor_ = previous;
 }
 
-void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals) {
-    // D6 insertion order affects the iterative solve. Restore each group's order
-    // without changing component creation or script scheduling.
+bool CharacterJoints::empty() const { return entries_.empty() && joints.view().empty(); }
+
+bool CharacterJoints::generation_changed() const {
+    return joints.generation() != class_generation(ClassID::CharacterJoint);
+}
+
+const std::vector<CharacterJoint*>& CharacterJoints::active_joints() {
+    const uint64_t cgen = class_generation(ClassID::CharacterJoint);
+    const uint64_t aep = activity_epoch();
+    if (cgen == active_class_gen_ && aep == active_epoch_) return active_cache_;
     auto order = [](const CharacterJoint* j) {
         return std::tuple{j->group_creation ? j->group_creation : j->creation,
                           j->source_order, j->creation};
     };
+    active_cache_.clear();
     for (auto* j : joints.view([&](auto* a, auto* b) { return order(a) < order(b); })) {
-        if (j->destroying || j->persistent_asset || !j->game_object) continue;
+        if (j && !j->persistent_asset && player::active_in_hierarchy_for_scripts(j->game_object))
+            active_cache_.push_back(j);
+    }
+    active_class_gen_ = cgen;
+    active_epoch_ = aep;
+    return active_cache_;
+}
+
+void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch& removals) {
+    // D6 insertion order affects the iterative solve. Restore each group's order
+    // without changing component creation or script scheduling.
+    for (auto* j : active_joints()) {
+        if (j->destroying || j->persistent_asset || !j->game_object ||
+            !player::active_in_hierarchy_for_scripts(j->game_object)) continue;
         auto* t = j->game_object->transform();
         auto* rb = attached_rigidbody(t);
         if (!rb || rb->game_object != j->game_object) continue;
@@ -202,9 +231,15 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch
         auto* target = other ? other->transform() : nullptr;
         // Only a late or replacement Rigidbody needs a new frame. Actor rebuilds keep it.
         if (j->owner_creation_ != rb->creation) j->capture_frame();
+        const uint64_t tv = joint_transform_version(t);
+        const uint64_t tgt_v = target ? joint_transform_version(target) : 0;
+        if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
+            e.t_version == tv && e.target_version == tgt_v) continue;
         auto c = j->settings;
         c.anchor = scaled(c.anchor, t);
         c.connected_anchor = scaled(j->solver_anchor_, target);
+        e.t_version = tv;
+        e.target_version = tgt_v;
         if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
             near(e.anchor, c.anchor) && near(e.connected_anchor, c.connected_anchor)) continue;
         if (e.id != no_joint) scene.remove_joint(e.id);
@@ -216,6 +251,12 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch
         e.revision = j->revision;
     }
     removals.collect(entries_);
+}
+
+uint64_t joint_transform_version(const Transform* t) {
+    uint64_t version = 0;
+    for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
+    return version;
 }
 
 }  // namespace radical::physics3d

@@ -1,5 +1,6 @@
 // Unity 2020 direct icalls, including managed receivers on injected struct accessors.
 #include "physics3d/character_joint.h"
+#include "physics3d/world.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -15,7 +16,10 @@ RADICAL_ICALL("UnityEngine.Joint::get_connectedBody()", Il2CppObject*, get_conne
 
 RADICAL_ICALL("UnityEngine.Joint::set_connectedBody(UnityEngine.Rigidbody)", void, set_connected_body,
               (Il2CppObject* self, Il2CppObject* value)) {
-    if (auto* j = joint(self)) j->connect(object_cast<Rigidbody>(managed::cached_ptr(value)));
+    if (auto* j = joint(self)) {
+        j->connect(object_cast<Rigidbody>(managed::cached_ptr(value)));
+        mark_dirty();
+    }
 }
 
 #define FLAG(name, field)                                                                                           \
@@ -27,6 +31,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_connectedBody(UnityEngine.Rigidbody)", voi
         if (auto* j = joint(self); j && j->field != v) {                                                             \
             j->field = v;                                                                                           \
             ++j->revision;                                                                                           \
+            mark_dirty();                                                                                            \
         }                                                                                                            \
     }
 
@@ -45,6 +50,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolea
         j->auto_anchor = value;
         j->capture_frame();
         ++j->revision;
+        mark_dirty();
     }
 }
 
@@ -60,6 +66,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolea
             j->settings.field = *v;                                                                                \
             update;                                                                                                \
             ++j->revision;                                                                                          \
+            mark_dirty();                                                                                           \
         }                                                                                                           \
     }
 

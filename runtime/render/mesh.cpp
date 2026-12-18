@@ -460,9 +460,14 @@ MeshBlobStats mesh_blob_stats() {
 
 namespace {
 uint64_t g_mesh_revisions = 0;
+uint64_t g_mesh_physics3d_revisions = 0;
 }
 
-uint64_t Mesh::next_revision() { return ++g_mesh_revisions; }
+uint64_t Mesh::next_revision(bool physics3d) {
+    if (physics3d) ++g_mesh_physics3d_revisions;
+    return ++g_mesh_revisions;
+}
+uint64_t Mesh::physics3d_revision() { return g_mesh_physics3d_revisions; }
 
 void Mesh::on_retire() {
     texture_pack::forget_mesh(this);

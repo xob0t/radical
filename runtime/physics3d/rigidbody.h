@@ -52,6 +52,7 @@ Rigidbody* attached_rigidbody(Transform* t);
 class Rigidbodies {
 public:
     bool empty() const;
+    bool generation_changed() const;
     BodyId id(const Rigidbody* rb) const {
         if (!rb) return no_body;
         auto it = actors_.find(rb->creation);
@@ -61,6 +62,12 @@ public:
     BodyId synced_dynamic(const Rigidbody& rb) const;
     bool synced_mass_properties(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
+    // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
+    // Returns false if the caller must collect this body's subtree colliders and call sync_one().
+    bool sync_pose(Scene& scene, Rigidbody* rb);
+    // Incremental full sync for one Rigidbody after the caller has populated its pending attachments.
+    // Returns true if the actor's BodyId or lossy_scale changed (callers may need to re-sync joints).
+    bool sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen = true);
     void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene);
     Pose pose(const Rigidbody& rb, bool synchronized = false) const;
@@ -75,10 +82,15 @@ private:
         Velocity velocity;
         Pose transform;  // last Transform readback, including parent-space rounding
         Pose fixed;      // simulation pose before presentation
+        Vector3 lossy_scale{1, 1, 1};
+        Vector3 own_local_scale{1, 1, 1};
+        Vector3 anc_scale_prod{1, 1, 1};
         std::optional<Pose> previous;
         bool detect_collisions = true;
         bool displayed = false;
         bool pose_dirty = false;
+        bool shear_sensitive = false;
+        bool pending_shear_sensitive = false;
         Pose simulation_pose(Pose current) const;
         std::vector<Attachment> shapes, pending;
         std::vector<Pose> relative_poses, pending_relative;
@@ -86,6 +98,10 @@ private:
     };
     bool has_history_ = false;
     bool presenting_ = false;
+    uint64_t active_class_gen_ = ~uint64_t(0);
+    uint64_t active_epoch_ = ~uint64_t(0);
+    std::vector<Rigidbody*> active_cache_;
+    const std::vector<Rigidbody*>& active_bodies();
     void apply_poses(bool restore, float fraction);
     std::unordered_map<uint32_t, Entry> actors_;  // component creation serials, never raw pointers
 };

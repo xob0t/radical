@@ -359,6 +359,13 @@ bool take_physics_dirty_transforms(std::vector<Transform*>& out) noexcept;
 void clear_physics_dirty_flags(std::vector<Transform*>& list) noexcept;
 // Clears all pending dirty flags and empties the dirty list (used by full-scan pose sync and world reset).
 void clear_physics_dirty_transforms() noexcept;
+#ifdef RADICAL_PHYSICS3D
+// Main-thread dirty list of physics3d-watched Transforms modified since the last Physics3D sync.
+bool has_physics3d_dirty_transforms() noexcept;
+bool take_physics3d_dirty_transforms(std::vector<Transform*>& out) noexcept;
+void clear_physics3d_dirty_flags(std::vector<Transform*>& list) noexcept;
+void clear_physics3d_dirty_transforms() noexcept;
+#endif
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
 uint64_t bump_transform_reparent_generation() noexcept;
@@ -413,14 +420,17 @@ public:
     mutable uint64_t cached_world_epoch = 0;
 
 #ifdef RADICAL_PHYSICS3D
-    // Physics3D samples this generation on demand. Keep it independent of
+    // Physics3D samples this generation and dirty list on demand. Keep them independent of
     // Physics2D's dirty list, which the 2D simulation drains separately.
     static inline std::atomic<uint64_t> physics3d_change_generation{1};
     void watch_physics3d() noexcept {
-        // Visit the full chain even on a previously watched, reparented subtree.
-        // Former ancestors can cause conservative invalidations after reparenting.
-        for (auto* t = this; t; t = t->parent) t->physics3d_watched = true;
+        // Invariant: if a Transform is watched, every ancestor up to the root is watched too
+        // (maintained on set_parent / attach_parent_direct), so we can stop at the first watched node.
+        for (auto* t = this; t && !t->physics3d_watched; t = t->parent) t->physics3d_watched = true;
     }
+    void mark_physics3d_dirty() noexcept;
+    void clear_physics3d_dirty() noexcept;
+    bool physics3d_dirty() const noexcept { return physics3d_dirty_slot != ~uint32_t(0); }
 #endif
 
     void mark_transform_changed() noexcept { mark_transform_changed_impl(anim_bound); }
@@ -428,7 +438,7 @@ public:
     void mark_transform_changed_impl(bool notify_animator) noexcept {
         transform_version = bump_transform_change_generation();
 #ifdef RADICAL_PHYSICS3D
-        if (physics3d_watched) physics3d_change_generation.fetch_add(1, std::memory_order_relaxed);
+        if (physics3d_watched) mark_physics3d_dirty();
 #endif
         if (notify_animator) bump_anim_write_epoch(AnimWriteDomain::Transform);
         if (physics_subtree_count != 0) mark_physics_dirty();
@@ -467,6 +477,10 @@ public:
     uint32_t subtree_structure_version = 1;
     // Direct slot index in the main-thread Physics2D dirty-transform list (~0u when clean).
     uint32_t physics_dirty_slot = ~uint32_t(0);
+#ifdef RADICAL_PHYSICS3D
+    // Direct slot index in the main-thread Physics3D dirty-transform list (~0u when clean).
+    uint32_t physics3d_dirty_slot = ~uint32_t(0);
+#endif
     // True while this Transform is a driven root Canvas RectTransform, one of its ancestors, or a
     // ScreenSpace-Camera Canvas's worldCamera Transform (or one of its ancestors). Fits in tail padding.
     bool canvas_drive_watched = false;
@@ -647,6 +661,8 @@ public:
     static constexpr uint8_t kObserverUi = 1u << 3;
     static constexpr uint8_t kObserverSceneRenderer = 1u << 4;
     static constexpr uint8_t kObserverCamera = 1u << 5;
+    static constexpr uint8_t kObserverPhysics3D = 1u << 6;
+    static constexpr uint8_t kObserverRigidbody = 1u << 7;
 
     bool has_activity_observer() const { return activity_observer_mask_ != 0; }
     bool has_activity_observer(uint8_t mask) const { return (activity_observer_mask_ & mask) != 0; }

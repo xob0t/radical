@@ -528,12 +528,129 @@ void exercise() {
     expect(!test(&scene, &moved, 5, 4, 1), "retired controller leaves no query geometry");
 }
 
+void dirty_transform_sync() {
+    auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
+    auto set_auto = test_icall<void (*)(bool)>("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)");
+    auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
+        "UnityEngine.PhysicsScene::Internal_Raycast_Injected(UnityEngine.PhysicsScene&,UnityEngine.Ray&,System.Single,UnityEngine.RaycastHit&,System.Int32,UnityEngine.QueryTriggerInteraction)");
+    if (g_failures) return;
+    physics3d::shutdown();
+    int32_t scene = -1;
+    get(&scene);
+
+    // Populate a background of static boxes on layer 5 (isolated from earlier tests' objects).
+    constexpr int layer = 5;
+    constexpr int32_t mask = 1 << layer;
+    std::vector<BoxCollider*> statics;
+    statics.reserve(64);
+    for (int i = 0; i < 64; ++i) statics.push_back(box(100.f + float(i) * 3.f, layer));
+
+    auto* mover = box(4.f, layer);
+    auto* mover_t = mover->game_object->transform();
+
+    auto* rb_go = player::create_game_object("MovingBody");
+    rb_go->layer = layer;
+    rb_go->transform()->set_position({0, 10, 0});
+    auto* rb = new physics3d::Rigidbody();
+    rb->dynamics.kinematic = true;
+    rb_go->add_component(rb);
+    auto* child_box = box(0.f, layer);
+    child_box->game_object->transform()->set_parent(rb_go->transform(), false);
+    child_box->game_object->transform()->set_local_position({0, 0, 0});
+
+    auto* cc_go = player::create_game_object("Walker");
+    cc_go->layer = layer;
+    cc_go->transform()->set_position({0, -10, 0});
+    auto* cc = new physics3d::CharacterController();
+    cc_go->add_component(cc);
+
+    auto* unrelated_mesh = new render::Mesh();
+    physics3d::sync_transforms();
+    set_auto(true);
+    physics3d::reset_sync_stats_for_test();
+
+    // 1. Repeated raycasts with no Transform edits do zero syncs.
+    const Ray ray_mover{{0, 0, 0}, {1, 0, 0}};
+    Hit hit{};
+    for (int i = 0; i < 20; ++i) {
+        expect(raycast(&scene, &ray_mover, 20, &hit, mask, 1) && hit.collider == mover->instance_id,
+               "repeated raycast hits stationary box");
+    }
+    auto stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 0 && stats.dirty_visits == 0,
+           "repeated raycasts without movement trigger zero syncs");
+
+    // 2. Unrelated render::Mesh revisions + single static move use incremental dirty sync (1 visit, 0 full syncs).
+    unrelated_mesh->changed();
+    mover_t->set_position({8.f, 0, 0});
+    expect(raycast(&scene, &ray_mover, 20, &hit, mask, 1) && hit.collider == mover->instance_id &&
+           std::abs(hit.distance - 7.5f) < 0.001f, "incremental sync sees moved static collider");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 1 && stats.dirty_visits == 1,
+           "single static move visits only that transform without a full scan");
+
+    // 3. Moving a kinematic Rigidbody with a child collider uses pose-only sync without scanning statics.
+    rb_go->transform()->set_position({0, 14, 0});
+    const Ray ray_body{{-5, 14, 0}, {1, 0, 0}};
+    expect(raycast(&scene, &ray_body, 10, &hit, mask, 1) && hit.collider == child_box->instance_id &&
+           std::abs(hit.distance - 4.5f) < 0.001f, "incremental sync sees moved kinematic body");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 2 && stats.dirty_visits == 3,
+           "moving kinematic body skips full scan");
+
+    // 4. Moving the child collider relative to its Rigidbody rebuilds only that body incrementally.
+    child_box->game_object->transform()->set_local_position({2.f, 0, 0});
+    expect(raycast(&scene, &ray_body, 10, &hit, mask, 1) && hit.collider == child_box->instance_id &&
+           std::abs(hit.distance - 6.5f) < 0.001f, "incremental sync sees moved child collider on body");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 3, "child collider move avoids full scan");
+
+    // 5. Non-uniformly scaling the parent Rigidbody updates child bounds incrementally.
+    rb_go->transform()->local_scale = {2, 1, 1};
+    rb_go->transform()->mark_transform_changed();
+    expect(raycast(&scene, &ray_body, 15, &hit, mask, 1) && hit.collider == child_box->instance_id &&
+           std::abs(hit.distance - 8.f) < 0.001f, "incremental sync sees scaled body");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 4, "scaled body avoids full scan");
+
+    // 6. Disabling autoSyncTransforms defers edits; re-enabling flushes via incremental dirty sync.
+    set_auto(false);
+    mover_t->set_position({12.f, 0, 0});
+    expect(raycast(&scene, &ray_mover, 20, &hit, mask, 1) && std::abs(hit.distance - 7.5f) < 0.001f,
+           "autoSyncTransforms=false defers dirty transform sync");
+    expect(physics3d::sync_stats_for_test().dirty_syncs == 4, "no dirty sync while autoSyncTransforms is off");
+    set_auto(true);
+    expect(raycast(&scene, &ray_mover, 20, &hit, mask, 1) && std::abs(hit.distance - 11.5f) < 0.001f,
+           "re-enabling autoSyncTransforms publishes deferred move incrementally");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0 && stats.dirty_syncs == 5, "deferred move flushes without full scan");
+
+    // 7. CharacterController::move and subsequent raycasts trigger zero full scans.
+    expect(physics3d::move(cc, {1, 0, 0}) == 0 && physics3d::move(cc, {1, 0, 0}) == 0,
+           "controller moves cleanly");
+    const Ray ray_cc{{-5, -10, 0}, {1, 0, 0}};
+    expect(raycast(&scene, &ray_cc, 10, &hit, mask, 1) && hit.collider == cc->instance_id,
+           "raycast after controller move still hits pending query shape");
+    stats = physics3d::sync_stats_for_test();
+    expect(stats.full_syncs == 0, "controller moves and subsequent raycasts perform zero full scans");
+
+    set_auto(false);
+    retire_object(unrelated_mesh);
+    retire_object(cc);
+    retire_object(child_box);
+    retire_object(rb);
+    retire_object(mover);
+    for (auto* s : statics) retire_object(s);
+    physics3d::shutdown();
+}
+
 }  // namespace
 
 int main() {
     mesh_floor();
     convex_mesh();
     exercise();
+    dirty_transform_sync();
     physics3d::shutdown();
     return summary("physics3d_queries");
 }

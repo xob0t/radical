@@ -72,7 +72,10 @@ RADICAL_ICALL("UnityEngine.Collider::get_isTrigger()", bool, collider_get_trigge
 }
 RADICAL_ICALL("UnityEngine.Collider::set_isTrigger(System.Boolean)", void, collider_set_trigger,
               (Il2CppObject* self, bool value)) {
-    if (auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self)))) *flag = value;
+    if (auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self))); flag && *flag != value) {
+        *flag = value;
+        mark_dirty();
+    }
 }
 
 render::Mesh* shared_mesh(intptr_t self) {
@@ -89,7 +92,11 @@ RADICAL_ICALL("UnityEngine.MeshCollider::set_sharedMesh_Injected(System.IntPtr,S
               mesh_set_shared_native, (intptr_t self, intptr_t value)) {
     if (auto* c = object_cast<MeshCollider>(self)) {
         auto* mesh = object_cast<render::Mesh>(value);
-        c->mesh_id = mesh ? mesh->instance_id : 0;
+        const int32_t next = mesh ? mesh->instance_id : 0;
+        if (c->mesh_id != next) {
+            c->mesh_id = next;
+            mark_dirty();
+        }
     }
 }
 
@@ -110,7 +117,10 @@ RADICAL_ICALL("UnityEngine.MeshCollider::get_convex_Injected(System.IntPtr)", bo
 
 RADICAL_ICALL("UnityEngine.MeshCollider::set_convex_Injected(System.IntPtr,System.Boolean)", void,
               mesh_set_convex_native, (intptr_t self, bool value)) {
-    if (auto* c = object_cast<MeshCollider>(self)) c->convex = value;
+    if (auto* c = object_cast<MeshCollider>(self); c && c->convex != value) {
+        c->convex = value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.MeshCollider::get_convex()", bool, mesh_get_convex, (Il2CppObject* self)) {
@@ -193,7 +203,10 @@ RADICAL_ICALL("UnityEngine.SphereCollider::get_center_Injected(UnityEngine.Vecto
 }
 RADICAL_ICALL("UnityEngine.SphereCollider::set_center_Injected(UnityEngine.Vector3&)", void, sphere_set_center,
               (Il2CppObject* self, const Vector3* value)) {
-    if (auto* c = sphere(self); c && value) c->shape.center = *value;
+    if (auto* c = sphere(self); c && value) {
+        c->shape.center = *value;
+        mark_dirty();
+    }
 }
 RADICAL_ICALL("UnityEngine.SphereCollider::get_radius()", float, sphere_get_radius, (Il2CppObject* self)) {
     auto* c = sphere(self);
@@ -201,7 +214,10 @@ RADICAL_ICALL("UnityEngine.SphereCollider::get_radius()", float, sphere_get_radi
 }
 RADICAL_ICALL("UnityEngine.SphereCollider::set_radius(System.Single)", void, sphere_set_radius,
               (Il2CppObject* self, float value)) {
-    if (auto* c = sphere(self)) c->shape.radius = value;
+    if (auto* c = sphere(self)) {
+        c->shape.radius = value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CapsuleCollider::get_center_Injected(UnityEngine.Vector3&)", void, capsule_get_center,
@@ -211,7 +227,10 @@ RADICAL_ICALL("UnityEngine.CapsuleCollider::get_center_Injected(UnityEngine.Vect
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::set_center_Injected(UnityEngine.Vector3&)", void, capsule_set_center,
               (Il2CppObject* self, const Vector3* value)) {
-    if (auto* c = capsule(self); c && value) c->shape.center = *value;
+    if (auto* c = capsule(self); c && value) {
+        c->shape.center = *value;
+        mark_dirty();
+    }
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::get_radius()", float, capsule_get_radius, (Il2CppObject* self)) {
     auto* c = capsule(self);
@@ -219,7 +238,10 @@ RADICAL_ICALL("UnityEngine.CapsuleCollider::get_radius()", float, capsule_get_ra
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::set_radius(System.Single)", void, capsule_set_radius,
               (Il2CppObject* self, float value)) {
-    if (auto* c = capsule(self)) c->shape.radius = value;
+    if (auto* c = capsule(self)) {
+        c->shape.radius = value;
+        mark_dirty();
+    }
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::get_height()", float, capsule_get_height, (Il2CppObject* self)) {
     auto* c = capsule(self);
@@ -227,7 +249,10 @@ RADICAL_ICALL("UnityEngine.CapsuleCollider::get_height()", float, capsule_get_he
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::set_height(System.Single)", void, capsule_set_height,
               (Il2CppObject* self, float value)) {
-    if (auto* c = capsule(self)) c->shape.height = value;
+    if (auto* c = capsule(self)) {
+        c->shape.height = value;
+        mark_dirty();
+    }
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::get_direction()", int32_t, capsule_get_direction, (Il2CppObject* self)) {
     auto* c = capsule(self);
@@ -235,7 +260,10 @@ RADICAL_ICALL("UnityEngine.CapsuleCollider::get_direction()", int32_t, capsule_g
 }
 RADICAL_ICALL("UnityEngine.CapsuleCollider::set_direction(System.Int32)", void, capsule_set_direction,
               (Il2CppObject* self, int32_t value)) {
-    if (auto* c = capsule(self); c && unsigned(value) < 3) c->shape.direction = value;
+    if (auto* c = capsule(self); c && unsigned(value) < 3) {
+        c->shape.direction = value;
+        mark_dirty();
+    }
 }
 
 #define CONTROLLER_FLOAT(name, field)                                                                              \
@@ -245,7 +273,10 @@ RADICAL_ICALL("UnityEngine.CapsuleCollider::set_direction(System.Int32)", void, 
     }                                                                                                              \
     RADICAL_ICALL("UnityEngine.CharacterController::set_" #name "(System.Single)", void, cc_set_##name,             \
                   (Il2CppObject* self, float value)) {                                                             \
-        if (auto* c = controller(self)) c->shape.field = value;                                                    \
+        if (auto* c = controller(self)) {                                                                          \
+            c->shape.field = value;                                                                                \
+            mark_dirty();                                                                                          \
+        }                                                                                                          \
     }
 
 CONTROLLER_FLOAT(radius, radius)
@@ -264,7 +295,10 @@ RADICAL_ICALL("UnityEngine.CharacterController::get_center_Injected(UnityEngine.
 
 RADICAL_ICALL("UnityEngine.CharacterController::set_center_Injected(UnityEngine.Vector3&)", void, cc_set_center,
               (Il2CppObject* self, const Vector3* value)) {
-    if (auto* c = controller(self); c && value) c->shape.center = *value;
+    if (auto* c = controller(self); c && value) {
+        c->shape.center = *value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)", int32_t, cc_move,
@@ -290,12 +324,18 @@ RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(UnityEngin
 
 RADICAL_ICALL("UnityEngine.CharacterController::set_radius_Injected(System.IntPtr,System.Single)", void,
               cc_set_radius_native, (intptr_t self, float value)) {
-    if (auto* c = object_cast<CharacterController>(self)) c->shape.radius = value;
+    if (auto* c = object_cast<CharacterController>(self)) {
+        c->shape.radius = value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CharacterController::set_height_Injected(System.IntPtr,System.Single)", void,
               cc_set_height_native, (intptr_t self, float value)) {
-    if (auto* c = object_cast<CharacterController>(self)) c->shape.height = value;
+    if (auto* c = object_cast<CharacterController>(self)) {
+        c->shape.height = value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.CharacterController::get_collisionFlags()", int32_t, cc_flags, (Il2CppObject* self)) {
@@ -370,6 +410,7 @@ RADICAL_ICALL("UnityEngine.Physics::IgnoreLayerCollision(System.Int32,System.Int
         rows[a] |= 1u << b;
         rows[b] |= 1u << a;
     }
+    mark_dirty();
 }
 
 RADICAL_ICALL("UnityEngine.Physics::GetIgnoreLayerCollision(System.Int32,System.Int32)", bool,

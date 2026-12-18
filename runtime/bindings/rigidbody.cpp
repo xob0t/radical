@@ -1,5 +1,6 @@
 // Unity 2020 direct icalls use managed receivers, including the injected struct accessors.
 #include "physics3d/rigidbody.h"
+#include "physics3d/world.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 
@@ -42,7 +43,10 @@ RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, co
     }                                                                                                              \
     RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "(" managed_type ")", void, rb_set_##name,                    \
                   (Il2CppObject* self, type v)) {                                                                  \
-        if (auto* rb = body(self)) rb->field = (value);                                                            \
+        if (auto* rb = body(self)) {                                                                               \
+            rb->field = (value);                                                                                   \
+            mark_dirty();                                                                                          \
+        }                                                                                                          \
     }
 
 PROPERTY(mass, float, "System.Single", dynamics.mass, v > 0 && std::isfinite(v) ? v : rb->dynamics.mass)
@@ -67,7 +71,10 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System
 
 RADICAL_ICALL("UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System.IntPtr,UnityEngine.CollisionDetectionMode)",
               void, rb_set_collision_mode_native, (intptr_t self, int32_t value)) {
-    if (auto* rb = object_cast<Rigidbody>(self)) rb->dynamics.collision_mode = value;
+    if (auto* rb = object_cast<Rigidbody>(self)) {
+        rb->dynamics.collision_mode = value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_detectCollisions()", bool, rb_get_detection, (Il2CppObject* self)) {
@@ -106,6 +113,7 @@ void set_kinematic(Rigidbody* rb, bool value) {
         rb->sleep_changed = !value;
         rb->move_position.reset();
         rb->move_rotation.reset();
+        mark_dirty();
     }
 }
 
@@ -126,11 +134,17 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic_Injected(System.IntPtr,Sys
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::Sleep()", void, rb_sleep, (Il2CppObject* self)) {
-    if (auto* rb = body(self)) rb->set_sleeping(true);
+    if (auto* rb = body(self)) {
+        rb->set_sleeping(true);
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::WakeUp()", void, rb_wake, (Il2CppObject* self)) {
-    if (auto* rb = body(self)) rb->set_sleeping(false);
+    if (auto* rb = body(self)) {
+        rb->set_sleeping(false);
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::IsSleeping()", bool, rb_sleeping, (Il2CppObject* self)) {
@@ -200,6 +214,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void,
         if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) {                                          \
             rb->velocity.field = (value);                                                                          \
             rb->set_sleeping(false);                                                                               \
+            mark_dirty();                                                                                          \
         }                                                                                                          \
     }
 VELOCITY(velocity, linear, *v)
@@ -265,12 +280,18 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaterni
 
 RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)", void, rb_move_position,
               (Il2CppObject* self, const Vector3* value)) {
-    if (auto* rb = body(self); rb && value) rb->move_position = *value;
+    if (auto* rb = body(self); rb && value) {
+        rb->move_position = *value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaternion&)", void, rb_move_rotation,
               (Il2CppObject* self, const Quaternion* value)) {
-    if (auto* rb = body(self); rb && value) rb->move_rotation = *value;
+    if (auto* rb = body(self); rb && value) {
+        rb->move_rotation = *value;
+        mark_dirty();
+    }
 }
 
 // Unity 6 passes the native body pointer for these same pose and mass-property operations.
@@ -312,12 +333,18 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(System.IntPtr,UnityE
 
 RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               rb_move_position_native, (intptr_t self, const Vector3* value)) {
-    if (auto* rb = object_cast<Rigidbody>(self); rb && value) rb->move_position = *value;
+    if (auto* rb = object_cast<Rigidbody>(self); rb && value) {
+        rb->move_position = *value;
+        mark_dirty();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               rb_move_rotation_native, (intptr_t self, const Quaternion* value)) {
-    if (auto* rb = object_cast<Rigidbody>(self); rb && value) rb->move_rotation = *value;
+    if (auto* rb = object_cast<Rigidbody>(self); rb && value) {
+        rb->move_rotation = *value;
+        mark_dirty();
+    }
 }
 
 }  // namespace

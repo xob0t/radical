@@ -348,7 +348,9 @@ public:
     // to a value no mesh has had before: (mesh, revision) names one state of one mesh's data even
     // after its address is reused. Code that writes center or extents directly calls changed().
     uint64_t revision() const { return revision_; }
-    void changed() { revision_ = next_revision(); }
+    static uint64_t physics3d_revision();
+    void watch_physics3d() { physics3d_watched_ = true; }
+    void changed() { revision_ = next_revision(physics3d_watched_); }
     bool dynamic = false;  // MarkDynamic: a hint only (every span is written once anyway)
     bool readable = true;
 
@@ -403,13 +405,14 @@ private:
     Extra* extra_ = nullptr;
     SubMesh sub0_;
     int32_t vertex_count_ = 0;
-    static uint64_t next_revision();
-    uint64_t revision_ = next_revision();
+    static uint64_t next_revision(bool physics3d = false);
+    uint64_t revision_ = next_revision(false);
     mutable uint64_t collapsed_revision_ = 0;  // revision positions_collapsed() last looked at (0: never)
     mutable bool collapsed_ = false;
     uint16_t channel_mask_ = 0;
     uint16_t submesh_count_ = 1;  // Unity: a new or cleared mesh has one (empty) submesh
     bool ever_mutated_ = false;   // true once cleared or overwritten: skip BlobTable interning for dynamic updates
+    bool physics3d_watched_ = false;
 };
 
 class Shader final : public Object {
