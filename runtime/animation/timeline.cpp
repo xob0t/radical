@@ -55,7 +55,7 @@ bool timeline_clip_at(const PlayableDirector::AnimationClipState& c, double t, b
         if (t < c.start - c.pre_time || !extrapolate(c.pre_mode)) return false;
         if (c.mix_in > 0.0) weight = mix_weight(c.mix_in_curve, 0.0, false);
     } else if (!inside) {
-        if (t > c.end + c.post_time || !extrapolate(c.post_mode)) return false;
+        if (c.post_time <= 0.0 || t >= c.end + c.post_time || !extrapolate(c.post_mode)) return false;
         if (c.mix_out > 0.0) weight = mix_weight(c.mix_out_curve, 1.0, true);
     } else {
         if (c.mix_in > 0.0 && rel < c.mix_in) weight *= mix_weight(c.mix_in_curve, rel / c.mix_in, false);

@@ -816,7 +816,11 @@ void director_advance_impl(PlayableDirector* pd, double dt, std::vector<AutoStop
     evaluate_director_interval(pd, prev, pd->time);
 }
 
-void director_advance(PlayableDirector* pd, double dt) { director_advance_impl(pd, dt, nullptr); }
+void director_advance(PlayableDirector* pd, double dt) {
+    if (!pd || pd->destroying) return;
+    pd->play_epoch++;
+    director_advance_impl(pd, dt, nullptr);
+}
 
 double director_duration(PlayableDirector* pd) {
     if (!pd) return 0.0;

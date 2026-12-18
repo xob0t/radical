@@ -810,12 +810,17 @@ int main() {
 
         double local = 0.0;
         float weight = 0.0f;
+        expect(!anim::timeline_clip_at(clips[1], 3.0, false, local, weight),
+               "contained [2,3] with zero-length post-extrapolation does not contribute at exact end t = 3");
         expect(!anim::timeline_clip_at(clips[1], 5.0, false, local, weight),
                "contained [2,3] does not post-extrapolate into t = 5");
         expect(!anim::timeline_clip_at(clips[1], 11.0, false, local, weight),
                "contained [2,3] does not post-extrapolate into t = 11");
         expect(anim::timeline_clip_at(clips[0], 11.0, false, local, weight) && near(local, 10.0),
                "outer [0,10] post-extrapolates at t = 11 (clamped to clip duration 10)");
+        expect(!anim::timeline_clip_at(clips[0], 12.0, false, local, weight) &&
+                   anim::timeline_clip_at(clips[2], 12.0, false, local, weight) && near(local, 0.0),
+               "outer [0,10] post-extrapolation is exclusive at gap endpoint t = 12 (only [12,13] contributes)");
 
         // When [0, 10] has post_mode = None (0), [12, 13] with pre_mode = Hold (1) fills the gap back to 10 (pre_time = 2),
         // while [2, 3] still gets pre_time = 0 because [0, 10] overlaps its start.

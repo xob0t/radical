@@ -561,9 +561,9 @@ int main() {
             return mb;
         };
 
-        // 11a. Two directors A and B finish together; A's stopped callback calls B.Play(), B.time = ..., or
-        //      PlayableHandle.SetTime() -> Pass 2 must NOT stop B.
-        for (int mode = 0; mode < 3; mode++) {
+        // 11a. Two directors A and B finish together; A's stopped callback calls B.Play(), B.time = ...,
+        //      PlayableHandle.SetTime(), or sets B.root_speed = -1 + PlayableGraph.Evaluate(0.75) -> Pass 2 must NOT stop B.
+        for (int mode = 0; mode < 4; mode++) {
             auto* oa = new_game_object();
             auto* ob = new_game_object();
             auto* ta = new_game_object(false);
@@ -580,7 +580,11 @@ int main() {
                 a_stops++;
                 if (mode == 0) player::director_play(pb);
                 else if (mode == 1) player::director_set_time(pb, 0.25);
-                else player::director_set_root_time(pb, 0.25);
+                else if (mode == 2) player::director_set_root_time(pb, 0.25);
+                else {
+                    pb->root_speed = -1.0;
+                    player::director_advance(pb, 0.75);
+                }
             });
             bind_director_stop(pb, [&]() { b_stops++; });
 
@@ -594,6 +598,7 @@ int main() {
                 "Pass 2 auto-stop skips B when A.stopped calls B.Play()",
                 "Pass 2 auto-stop skips B when A.stopped seeks B via director_set_time",
                 "Pass 2 auto-stop skips B when A.stopped seeks B via PlayableHandle.SetTime",
+                "Pass 2 auto-stop skips B when A.stopped reverses B via PlayableGraph.Evaluate()",
             };
             const double expected_t = (mode == 0) ? 0.0 : 0.25;
             expect(a_stops == 1 && b_stops == 0 && pa->play_state == 0 && pb->play_state == 1 &&
