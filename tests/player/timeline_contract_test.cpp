@@ -607,6 +607,55 @@ int main() {
         expect(ctrl_parent->active_self() && ctrl_emitter->active_self(),
                "act-only-ctrl: ActivationTrack without hiding AnimationTrack evaluates child controller same frame");
         player::director_stop(pd2);
+
+        // 7c. Regression: a previously running Animator reactivated and then deactivated again during the same
+        //     apply_timelines() pass must still run note_inactive() in update_mode(0) (and write_defaults_on_disable)
+        //     rather than skipping cleanup because deferred_controller_pass was stamped on activation.
+        GameObject* bounce_root1 = make_go("BounceRoot1", true);
+        auto* bounce_anim1 = new Animator();
+        bounce_root1->add_component(bounce_anim1);
+        bounce_anim1->ensure_initialized();
+        GameObject* bounce_sub = make_go("Sub", true);
+        bounce_sub->transform()->set_parent(bounce_root1->transform(), false);
+        auto* bounce_sub_anim = new Animator();
+        bounce_sub_anim->controller = sub_ctrl;
+        bounce_sub_anim->write_defaults_on_disable = true;
+        bounce_sub->add_component(bounce_sub_anim);
+        bounce_sub_anim->ensure_initialized();
+        GameObject* bounce_emitter = make_go("Emitter", false);
+        bounce_emitter->transform()->set_parent(bounce_sub->transform(), false);
+
+        // Run once so bounce_sub_anim creates its runtime and turns Emitter ON (default value was OFF).
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(bounce_emitter->active_self() && bounce_sub_anim->runtime != nullptr,
+               "bounce-disable: initial update creates runtime and drives Emitter ON");
+
+        // Disable bounce_sub before anim::update (so runtime is still alive), then have an earlier-creation
+        // Timeline re-enable bounce_sub (stamping deferred_controller_pass) and a later-creation Timeline
+        // disable bounce_root1 in the same apply_timelines() pass.
+        player::set_active(bounce_sub, false);
+        AnimationClip* enable_sub = step_active_clip("EnableSub", "Sub", {{0.0f, 1.0f}}, 1.0f);
+        GameObject* bounce_wrap = make_go("BounceWrap", true);
+        bounce_root1->transform()->set_parent(bounce_wrap->transform(), false);
+        auto* wrap_anim = new Animator();
+        bounce_wrap->add_component(wrap_anim);
+        wrap_anim->ensure_initialized();
+        AnimationClip* disable_child_root1 =
+            step_active_clip("DisableChildRoot1", "BounceRoot1", {{0.0f, 0.0f}}, 1.0f);
+
+        PlayableDirector* pd_on = director(1.0, make_go("pd-on"), nullptr, 0, 0, 0, bounce_anim1, enable_sub);
+        PlayableDirector* pd_off =
+            director(1.0, make_go("pd-off"), nullptr, 0, 0, 0, wrap_anim, disable_child_root1);
+        player::director_play(pd_on);
+        player::director_play(pd_off);
+        player::director_advance(pd_on, 0.1);
+        player::director_advance(pd_off, 0.1);
+        anim::update(0.02f, 0.02f, 1.0f);
+        expect(!bounce_sub->active_in_hierarchy() && bounce_sub_anim->runtime == nullptr &&
+                   !bounce_emitter->active_self(),
+               "bounce-disable: note_inactive() still clears runtime and writes defaults when disabled after mid-pass activation");
+        player::director_stop(pd_on);
+        player::director_stop(pd_off);
     }
 
     flush_graveyard();

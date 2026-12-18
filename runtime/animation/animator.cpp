@@ -1896,14 +1896,13 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         if (a->destroyed || a->destroying) continue;
         const bool fixed = a->update_mode == 1;
         if ((which == 1) != fixed) continue;
-        if (which == 0 && a->deferred_controller_pass == g_anim_update_pass) continue;
         if (!animator_runs(a)) {
             note_inactive(a);
             s_culling.valid = false;
             flush_epoch = graveyard_flush_epoch();
             asset_epoch = anim_asset_retire_epoch();
             g_active_animators.sync(a);
-        } else {
+        } else if (which != 0 || a->deferred_controller_pass != g_anim_update_pass) {
             AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
             if (rt) {
                 rt->was_active = true;
