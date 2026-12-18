@@ -175,10 +175,10 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::GetTime()", double, playabl
     return pd ? pd->time : 0.0;
 }
 
-// Like PlayableDirector.time: the timeline is evaluated there on its next update or Evaluate.
+// Updates the root playable's time directly (no time_dirty hold; clears any pending director.time seek).
 RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::SetTime(System.Double)", void, playable_handle_set_time,
               (ManagedHandle* self, double value)) {
-    if (PlayableDirector* pd = director_of(self, "PlayableHandle.SetTime")) pd->time = value;
+    if (PlayableDirector* pd = director_of(self, "PlayableHandle.SetTime")) player::director_set_root_time(pd, value);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableHandle::GetDuration()", double, playable_handle_get_duration,

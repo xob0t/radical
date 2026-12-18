@@ -1,0 +1,42 @@
+BEGIN timeline-end-eval no-eval-next-update
+event f=-1 what=played who=neNone t=d:0000000000000000 st=play
+event f=-1 what=played who=neHold t=d:0000000000000000 st=play
+event f=-1 what=played who=neLoop t=d:0000000000000000 st=play
+event f=-1 what=played who=neNoneNoAct t=d:0000000000000000 st=play
+frame f=0 who=neNone t=d:0000000000000000 st=play on=0 x=f:00000000
+frame f=0 who=neHold t=d:0000000000000000 st=play on=0 x=f:00000000
+frame f=0 who=neLoop t=d:0000000000000000 st=play on=0 x=f:00000000
+frame f=0 who=neNoneNoAct t=d:0000000000000000 st=play x=f:00000000
+frame f=1 who=neNone t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+frame f=1 who=neHold t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+frame f=1 who=neLoop t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+frame f=1 who=neNoneNoAct t=d:3F947AE0C0000000 st=play x=f:00000000
+after_set f=2 who=neNone t=d:3FF0000000000000 st=play on=0 x=f:00000000
+after_set f=2 who=neHold t=d:3FF0000000000000 st=play on=0 x=f:00000000
+after_set f=2 who=neLoop t=d:3FF0000000000000 st=play on=0 x=f:00000000
+after_set f=2 who=neNoneNoAct t=d:3FF0000000000000 st=play x=f:00000000
+event f=2 what=stopped who=neNone t=d:0000000000000000 st=pause
+frame f=2 who=neNone t=d:0000000000000000 st=pause on=0 x=f:40000000
+frame f=2 who=neHold t=d:3FF0000000000000 st=play on=0 x=f:40000000
+frame f=2 who=neLoop t=d:3FF0000000000000 st=play on=0 x=f:40000000
+frame f=2 who=neNoneNoAct t=d:3FF0000000000000 st=play x=f:40000000
+cb f=3 who=NEHold.Target what=Awake
+cb f=3 who=NEHold.Target what=OnEnable
+event f=3 what=stopped who=neNoneNoAct t=d:0000000000000000 st=pause
+frame f=3 who=neNone t=d:0000000000000000 st=pause on=0 x=f:40000000
+frame f=3 who=neHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=3 who=neLoop t=d:3F947AE0C00465E0 st=play on=0 x=f:00000000
+frame f=3 who=neNoneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=4 who=neNone t=d:0000000000000000 st=pause on=0 x=f:40000000
+frame f=4 who=neHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=4 who=neLoop t=d:3FA47AE0C00232F0 st=play on=0 x=f:00000000
+frame f=4 who=neNoneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=5 who=neNone t=d:0000000000000000 st=pause on=0 x=f:40000000
+frame f=5 who=neHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=5 who=neLoop t=d:3FAEB851200232F0 st=play on=0 x=f:00000000
+frame f=5 who=neNoneNoAct t=d:0000000000000000 st=pause x=f:40000000
+frame f=6 who=neNone t=d:0000000000000000 st=pause on=0 x=f:40000000
+frame f=6 who=neHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=6 who=neLoop t=d:3FB47AE0C0011978 st=play on=0 x=f:00000000
+frame f=6 who=neNoneNoAct t=d:0000000000000000 st=pause x=f:40000000
+END

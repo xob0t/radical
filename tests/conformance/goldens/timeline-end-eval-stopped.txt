@@ -1,0 +1,26 @@
+BEGIN timeline-end-eval stopped-eval
+frame f=0 who=sNone t=d:0000000000000000 st=pause on=0 x=f:BF800000
+frame f=0 who=sHold t=d:0000000000000000 st=pause on=0 x=f:BF800000
+frame f=0 who=sLoop t=d:0000000000000000 st=pause on=0 x=f:BF800000
+before_set f=1 who=sNone t=d:0000000000000000 st=pause on=0 x=f:BF800000
+after_set f=1 who=sNone t=d:3FF0000000000000 st=pause on=0 x=f:BF800000
+after_eval f=1 who=sNone t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+before_set f=1 who=sHold t=d:0000000000000000 st=pause on=0 x=f:BF800000
+after_set f=1 who=sHold t=d:3FF0000000000000 st=pause on=0 x=f:BF800000
+after_eval f=1 who=sHold t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+before_set f=1 who=sLoop t=d:0000000000000000 st=pause on=0 x=f:BF800000
+after_set f=1 who=sLoop t=d:3FF0000000000000 st=pause on=0 x=f:BF800000
+after_eval f=1 who=sLoop t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=1 who=sNone t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=1 who=sHold t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=1 who=sLoop t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=2 who=sNone t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=2 who=sHold t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=2 who=sLoop t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=3 who=sNone t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=3 who=sHold t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=3 who=sLoop t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=4 who=sNone t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=4 who=sHold t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+frame f=4 who=sLoop t=d:3FF0000000000000 st=pause on=0 x=f:40000000
+END

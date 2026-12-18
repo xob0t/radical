@@ -1682,7 +1682,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::Evaluate_Injected(System.
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetPlayState_Injected(System.IntPtr)", int32_t,
               director_get_play_state, (intptr_t self)) {
     auto* pd = object_cast<PlayableDirector>(self);
-    return pd ? pd->play_state : 0;
+    return (pd && pd->play_state == 1 && !(pd->eval_done && pd->wrap_mode == 2)) ? 1 : 0;
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_time_Injected(System.IntPtr)", double, director_get_time,
@@ -1693,7 +1693,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_time_Injected(System.
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::set_time_Injected(System.IntPtr,System.Double)", void,
               director_set_time, (intptr_t self, double value)) {
-    if (auto* pd = object_cast<PlayableDirector>(self)) pd->time = value;
+    player::director_set_time(object_cast<PlayableDirector>(self), value);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_duration_Injected(System.IntPtr)", double,
@@ -1720,7 +1720,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::GetWrapMode_Injected(Syst
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::SetWrapMode_Injected(System.IntPtr,UnityEngine.Playables.DirectorWrapMode)",
               void, director_set_wrap_mode, (intptr_t self, int32_t mode)) {
-    if (auto* pd = object_cast<PlayableDirector>(self)) pd->wrap_mode = mode;
+    player::director_set_wrap_mode(object_cast<PlayableDirector>(self), mode);
 }
 
 RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::get_timeUpdateMode_Injected(System.IntPtr)", int32_t,

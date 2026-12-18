@@ -1,0 +1,38 @@
+BEGIN timeline-end-eval natural-end
+event f=-1 what=played who=nat t=d:0000000000000000 st=play
+event f=-1 what=played who=expStop t=d:0000000000000000 st=play
+frame_nat f=0 t=d:0000000000000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame_stop f=0 t=d:0000000000000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame_nat f=1 t=d:3F947AE0C0000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame_stop f=1 t=d:3F947AE0C0000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame_nat f=2 t=d:3FA47AE0C0000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame_stop f=2 t=d:3FA47AE0C0000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+before_stop f=3 t=d:3FA47AE0C0000000 dur=d:3FB9999999988020 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+event f=3 what=stopped who=expStop t=d:0000000000000000 st=pause
+after_stop f=3 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=0 inact=0 x=f:00000000
+cb f=3 who=ExpStop.Active what=Awake
+cb f=3 who=ExpStop.Active what=OnEnable
+cb f=3 who=Nat.Leave what=Awake
+cb f=3 who=Nat.Leave what=OnEnable
+cb f=3 who=Nat.Revert what=Awake
+cb f=3 who=Nat.Revert what=OnEnable
+cb f=3 who=Nat.Active what=Awake
+cb f=3 who=Nat.Active what=OnEnable
+cb f=3 who=Nat.Inactive what=Awake
+cb f=3 who=Nat.Inactive what=OnEnable
+frame_nat f=3 t=d:3FAEB85120000000 dur=d:3FB9999999988020 st=play leave=1 rev=1 act=1 inact=1 x=f:3F2AAA9F
+frame_stop f=3 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=1 inact=0 x=f:00000000
+frame_nat f=4 t=d:3FB47AE0C0000000 dur=d:3FB9999999988020 st=play leave=1 rev=1 act=1 inact=1 x=f:3FAAAAA4
+frame_stop f=4 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=1 inact=0 x=f:00000000
+frame_nat f=5 t=d:3FB99998F0000000 dur=d:3FB9999999988020 st=play leave=1 rev=1 act=1 inact=1 x=f:3FFFFFF6
+frame_stop f=5 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=1 inact=0 x=f:00000000
+event f=6 what=stopped who=nat t=d:0000000000000000 st=pause
+frame_nat f=6 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=1 rev=1 act=1 inact=1 x=f:40000000
+frame_stop f=6 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=1 inact=0 x=f:00000000
+cb f=6 who=Nat.Revert what=OnDisable
+cb f=6 who=Nat.Inactive what=OnDisable
+frame_nat f=7 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=1 rev=0 act=1 inact=0 x=f:40000000
+frame_stop f=7 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=1 inact=0 x=f:00000000
+frame_nat f=8 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=1 rev=0 act=1 inact=0 x=f:40000000
+frame_stop f=8 t=d:0000000000000000 dur=d:3FB9999999988020 st=pause leave=0 rev=0 act=1 inact=0 x=f:00000000
+END

@@ -193,6 +193,8 @@ int main() {
         player::director_stop(pd);
         animate();
         expect(pd->play_state == 0 && near(pd->time, 0.0), "Stop: stopped at time 0");
+        expect(prop->active_self(), "Stop while the clip is on: post-playback is deferred until flush_director_post_playback");
+        player::flush_director_post_playback();
         expect(!prop->active_self(), "Stop while the clip is on: Revert puts the target back as it was before Play (inactive)");
         expect(released(a), "Stop: the graph releases its Animator binding");
         expect(near(x_of(a), 0.75), "Stop: an Animator without a controller keeps the last pose (no revert)");
@@ -279,8 +281,10 @@ int main() {
         } else if (wrap == 2) {
             player::director_advance(pd, 1.0);
             animate();
-            expect(mid && pd->play_state == 0 && !last->active_self() && released(a),
-                   "None: past the end it stops: post-playback (Inactive), the Animator binding released");
+            expect(mid && pd->play_state == 0 && last->active_self() && released(a),
+                   "None: past the end it stops: target stays active until PostLateUpdate post-playback flush, Animator released");
+            player::flush_director_post_playback();
+            expect(!last->active_self(), "None: post-playback flush applies Inactive");
             expect(near(x_of(a), 2.0), "None: the end's pose is shown before the stop and stays (whatever the step)");
         } else {
             player::director_advance(pd, 0.5);  // 2.25 -> 0.25
@@ -656,6 +660,179 @@ int main() {
                "bounce-disable: note_inactive() still clears runtime and writes defaults when disabled after mid-pass activation");
         player::director_stop(pd_on);
         player::director_stop(pd_off);
+        player::flush_director_post_playback();
+    }
+
+    // 8. PlayableDirector.time at/past clipEnd (1 DiscreteTime tick past duration) and negative times, with and
+    //    without Evaluate() (tests/conformance timeline-end-eval-*).
+    {
+        // 8a. None with ActivationTrack (LeaveAsIs + Revert) ending flush at clipEnd = 2.0:
+        //     set_time(2.0) + Evaluate() leaves time unclamped (2.0), sets eval_done (state reports Paused) without
+        //     activating the clip yet; the following director_advance() clamps to duration (1.999999999999),
+        //     activates both targets, stops the director, and defers Revert until flush_director_post_playback().
+        GameObject* owner = make_go("cutscene-skip");
+        GameObject* leave = make_go("leave", false);
+        GameObject* revert = make_go("revert", false);
+        Animator* a = actor("skip-actor");
+        PlayableDirector* pd = director(2.0, owner, leave, 3 /* LeaveAsIs */, 1.5, 2.0, a, walk);
+        pd->wrap_mode = 2;  // None
+        PlayableDirector::ActivationTrackState rev_tr;
+        rev_tr.target_id = revert->instance_id;
+        rev_tr.post_playback_state = 2;  // Revert
+        rev_tr.clips.push_back({1.5, 2.0});
+        pd->activation_tracks.push_back(rev_tr);
+        player::director_play(pd);
+        player::director_advance(pd, 0.02);
+        animate();
+        expect(!leave->active_self() && !revert->active_self(), "end-eval None: targets inactive before clip start");
+
+        player::director_set_time(pd, 2.0);
+        expect(pd->time == 2.0 && !pd->eval_done && !leave->active_self(),
+               "end-eval None: set_time(clipEnd) stores unclamped clipEnd without evaluating");
+        player::director_evaluate(pd);
+        expect(pd->time == 2.0 && pd->play_state == 1 && pd->eval_done && !leave->active_self() && !revert->active_self() &&
+                   near(x_of(a), 2.0),
+               "end-eval None: Evaluate() at clipEnd leaves time=clipEnd, marks eval_done, animates to end, does not activate [1.5, 2.0)");
+        player::director_advance(pd, 0.02);
+        animate();
+        expect(pd->play_state == 0 && !pd->eval_done && near(pd->time, 0.0) && leave->active_self() && revert->active_self(),
+               "end-eval None: next DirectorUpdate clamps to duration, activates clip-to-end targets, and stops");
+        player::flush_director_post_playback();
+        expect(leave->active_self() && !revert->active_self(),
+               "end-eval None: post-playback flush keeps LeaveAsIs active and reverts Revert");
+
+        // 8b. Far past duration (duration + 5.0) + Evaluate() on None, Hold, Loop.
+        for (int32_t wrap : {2, 0, 1}) {
+            GameObject* o = make_go("far");
+            GameObject* t = make_go("far-target", false);
+            PlayableDirector* d = director(2.0, o, t, 3 /* LeaveAsIs */, 1.5, 2.0, nullptr, nullptr);
+            d->wrap_mode = wrap;
+            player::director_play(d);
+            const double far_t = d->duration + 5.0;
+            player::director_set_time(d, far_t);
+            player::director_evaluate(d);
+            const bool eval_ok = (d->time == far_t) && !t->active_self() && (d->eval_done == (wrap == 2));
+            player::director_advance(d, 0.02);
+            if (wrap == 2) {
+                expect(eval_ok && d->play_state == 0 && t->active_self(),
+                       "far-past None: Evaluate() marks eval_done, next advance clamps to duration, activates, and stops");
+            } else if (wrap == 0) {
+                expect(eval_ok && d->play_state == 1 && d->time == d->duration && t->active_self(),
+                       "far-past Hold: next advance clamps to duration and activates clip-to-end target");
+            } else {
+                // dur ~= 2.0, far_t = dur + 5.0 ~= 7.0, +0.02 -> fmod(7.02, 2.0) ~= 1.02.
+                expect(eval_ok && d->play_state == 1 && near(d->time, 1.02) && !t->active_self(),
+                       "far-past Loop: next advance wraps modulo duration");
+            }
+            player::director_stop(d);
+            player::flush_director_post_playback();
+        }
+
+        // 8c. set_time(clipEnd) WITHOUT Evaluate(): next advance consumes time_dirty with dt = 0 (unclamped).
+        {
+            GameObject* o_none = make_go("no-eval-none");
+            GameObject* t_none = make_go("no-eval-none-target", false);
+            PlayableDirector* d_none = director(2.0, o_none, t_none, 3, 1.5, 2.0, nullptr, nullptr);
+            d_none->wrap_mode = 2;
+            player::director_play(d_none);
+            player::director_set_time(d_none, 2.0);
+            player::director_advance(d_none, 0.02);
+            expect(d_none->play_state == 0 && !t_none->active_self(),
+                   "no-eval None: first advance evaluates at unclamped clipEnd (dt=0, target stays off) and stops");
+
+            GameObject* o_hold = make_go("no-eval-hold");
+            GameObject* t_hold = make_go("no-eval-hold-target", false);
+            PlayableDirector* d_hold = director(2.0, o_hold, t_hold, 3, 1.5, 2.0, nullptr, nullptr);
+            d_hold->wrap_mode = 0;
+            player::director_play(d_hold);
+            player::director_set_time(d_hold, 2.0);
+            player::director_advance(d_hold, 0.02);
+            const bool first_held = d_hold->time == 2.0 && !t_hold->active_self();
+            player::director_advance(d_hold, 0.02);
+            expect(first_held && d_hold->time == d_hold->duration && t_hold->active_self(),
+                   "no-eval Hold: first advance holds at clipEnd (target off), second clamps to duration (target on)");
+            player::director_stop(d_hold);
+            player::flush_director_post_playback();
+        }
+
+        // 8d. Negative time (-1.0) + Evaluate() + forward advance: unclamped across None/Hold/Loop, pose untouched.
+        for (int32_t wrap : {2, 0, 1}) {
+            GameObject* o = make_go("neg");
+            GameObject* t = make_go("neg-target", false);
+            Animator* na = actor("neg-actor");
+            PlayableDirector* d = director(2.0, o, t, 3, 0.0, 1.0, na, walk);
+            d->wrap_mode = wrap;
+            player::director_play(d);
+            player::director_advance(d, 0.5);
+            animate();
+            const bool before = t->active_self() && near(x_of(na), 0.5);
+            player::director_set_time(d, -1.0);
+            player::director_evaluate(d);
+            const bool after_eval = d->time == -1.0 && !t->active_self() && near(x_of(na), 0.5);
+            player::director_advance(d, 0.02);
+            animate();
+            expect(before && after_eval && near(d->time, -0.98) && !t->active_self() && near(x_of(na), 0.5),
+                   "negative time: unclamped on Evaluate() and forward advance, AnimationTrack pose untouched");
+            player::director_stop(d);
+            player::flush_director_post_playback();
+        }
+    }
+
+    // 9. Overlapping AnimationTrack clips: Unity's TrackAsset.CalculateExtrapolationTimes() suppresses
+    //    post-extrapolation for clips contained in another clip and extends the outer clip to the next non-overlapping clip.
+    {
+        auto make_clip = [&](double start, double end, int32_t pre_mode, int32_t post_mode) {
+            PlayableDirector::AnimationClipState c;
+            c.start = start;
+            c.end = end;
+            c.pre_mode = pre_mode;
+            c.post_mode = post_mode;
+            c.clip_id = walk->instance_id;
+            return c;
+        };
+
+        // Pass unsorted to verify sorting by start time: [12, 13], [2, 3], [0, 10] (all Hold).
+        std::vector<PlayableDirector::AnimationClipState> clips = {
+            make_clip(12.0, 13.0, 1, 1),
+            make_clip(2.0, 3.0, 1, 1),
+            make_clip(0.0, 10.0, 1, 1),
+        };
+        anim::calculate_extrapolation_times(clips);
+        expect(near(clips[0].start, 0.0) && near(clips[0].end, 10.0) && near(clips[0].pre_time, 0.0) &&
+                   near(clips[0].post_time, 2.0),
+               "overlapping Hold [0,10], [2,3], [12,13]: [0,10] extends post_time to 12 (gap = 2)");
+        expect(near(clips[1].start, 2.0) && near(clips[1].end, 3.0) && near(clips[1].pre_time, 0.0) &&
+                   near(clips[1].post_time, 0.0),
+               "overlapping Hold [0,10], [2,3], [12,13]: contained [2,3] has pre_time = 0 and post_time = 0");
+        expect(near(clips[2].start, 12.0) && near(clips[2].end, 13.0) && near(clips[2].pre_time, 0.0) &&
+                   std::isinf(clips[2].post_time),
+               "overlapping Hold [0,10], [2,3], [12,13]: [12,13] has pre_time = 0 (preceded by Hold) and post_time = +inf");
+
+        double local = 0.0;
+        float weight = 0.0f;
+        expect(!anim::timeline_clip_at(clips[1], 3.0, false, local, weight),
+               "contained [2,3] with zero-length post-extrapolation does not contribute at exact end t = 3");
+        expect(!anim::timeline_clip_at(clips[1], 5.0, false, local, weight),
+               "contained [2,3] does not post-extrapolate into t = 5");
+        expect(!anim::timeline_clip_at(clips[1], 11.0, false, local, weight),
+               "contained [2,3] does not post-extrapolate into t = 11");
+        expect(anim::timeline_clip_at(clips[0], 11.0, false, local, weight) && near(local, 10.0),
+               "outer [0,10] post-extrapolates at t = 11 (clamped to clip duration 10)");
+        expect(!anim::timeline_clip_at(clips[0], 12.0, false, local, weight) &&
+                   anim::timeline_clip_at(clips[2], 12.0, false, local, weight) && near(local, 0.0),
+               "outer [0,10] post-extrapolation is exclusive at gap endpoint t = 12 (only [12,13] contributes)");
+
+        // When [0, 10] has post_mode = None (0), [12, 13] with pre_mode = Hold (1) fills the gap back to 10 (pre_time = 2),
+        // while [2, 3] still gets pre_time = 0 because [0, 10] overlaps its start.
+        std::vector<PlayableDirector::AnimationClipState> pre_clips = {
+            make_clip(0.0, 10.0, 0, 0),
+            make_clip(2.0, 3.0, 1, 0),
+            make_clip(12.0, 13.0, 1, 0),
+        };
+        anim::calculate_extrapolation_times(pre_clips);
+        expect(near(pre_clips[0].post_time, 0.0) && near(pre_clips[1].pre_time, 0.0) &&
+                   near(pre_clips[2].pre_time, 2.0),
+               "overlapping pre-extrapolation: [2,3] suppressed by overlap, [12,13] fills gap to nearest preceding end 10");
     }
 
     flush_graveyard();

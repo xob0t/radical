@@ -16,6 +16,11 @@ namespace radical::anim {
 bool timeline_clip_at(const PlayableDirector::AnimationClipState& c, double t, bool at_end, double& local,
                       float& weight);
 
+// Unity Timeline's Extrapolation.CalculateExtrapolationTimes(): sorts clips by start time and recomputes each
+// clip's pre_time and post_time from the surrounding gaps, suppressing extrapolation across overlapping clips
+// (script-created TimelineAssets serialize 0 for both).
+void calculate_extrapolation_times(std::vector<PlayableDirector::AnimationClipState>& clips);
+
 // Unity's Quaternion.Euler (degrees; Z, then X, then Y).
 Quaternion euler_degrees(const Vector3& e);
 

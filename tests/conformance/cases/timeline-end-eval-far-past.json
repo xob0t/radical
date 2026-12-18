@@ -1,0 +1,5 @@
+{
+  "probe": "timeline-end-eval",
+  "case": "far-past-eval",
+  "fps": 50
+}

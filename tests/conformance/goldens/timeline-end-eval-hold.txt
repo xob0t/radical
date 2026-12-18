@@ -1,0 +1,21 @@
+BEGIN timeline-end-eval hold-eval
+event f=-1 what=played who=hold t=d:0000000000000000 st=play
+frame f=0 t=d:0000000000000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+frame f=1 t=d:3F947AE0C0000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+before_set f=2 t=d:3F947AE0C0000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+after_set f=2 t=d:3FF0000000000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:00000000
+after_eval f=2 t=d:3FF0000000000000 dur=d:3FEFFFFFFFFFDCD1 st=play leave=0 rev=0 act=0 inact=0 x=f:40000000
+cb f=2 who=HoldEval.Leave what=Awake
+cb f=2 who=HoldEval.Leave what=OnEnable
+cb f=2 who=HoldEval.Revert what=Awake
+cb f=2 who=HoldEval.Revert what=OnEnable
+cb f=2 who=HoldEval.Active what=Awake
+cb f=2 who=HoldEval.Active what=OnEnable
+cb f=2 who=HoldEval.Inactive what=Awake
+cb f=2 who=HoldEval.Inactive what=OnEnable
+frame f=2 t=d:3FEFFFFFFFFFDCD1 dur=d:3FEFFFFFFFFFDCD1 st=play leave=1 rev=1 act=1 inact=1 x=f:40000000
+frame f=3 t=d:3FEFFFFFFFFFDCD1 dur=d:3FEFFFFFFFFFDCD1 st=play leave=1 rev=1 act=1 inact=1 x=f:40000000
+frame f=4 t=d:3FEFFFFFFFFFDCD1 dur=d:3FEFFFFFFFFFDCD1 st=play leave=1 rev=1 act=1 inact=1 x=f:40000000
+frame f=5 t=d:3FEFFFFFFFFFDCD1 dur=d:3FEFFFFFFFFFDCD1 st=play leave=1 rev=1 act=1 inact=1 x=f:40000000
+frame f=6 t=d:3FEFFFFFFFFFDCD1 dur=d:3FEFFFFFFFFFDCD1 st=play leave=1 rev=1 act=1 inact=1 x=f:40000000
+END

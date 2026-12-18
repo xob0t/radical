@@ -1,0 +1,40 @@
+BEGIN timeline-end-eval far-past-eval
+event f=-1 what=played who=fNone t=d:0000000000000000 st=play
+event f=-1 what=played who=fHold t=d:0000000000000000 st=play
+event f=-1 what=played who=fLoop t=d:0000000000000000 st=play
+frame f=0 who=fNone t=d:0000000000000000 st=play on=0 x=f:00000000
+frame f=0 who=fHold t=d:0000000000000000 st=play on=0 x=f:00000000
+frame f=0 who=fLoop t=d:0000000000000000 st=play on=0 x=f:00000000
+frame f=1 who=fNone t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+frame f=1 who=fHold t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+frame f=1 who=fLoop t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+before_set f=2 who=fNone t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+after_set f=2 who=fNone t=d:4017FFFFFFFFFB9A st=play on=0 x=f:00000000
+after_eval f=2 who=fNone t=d:4017FFFFFFFFFB9A st=pause on=0 x=f:40000000
+before_set f=2 who=fHold t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+after_set f=2 who=fHold t=d:4017FFFFFFFFFB9A st=play on=0 x=f:00000000
+after_eval f=2 who=fHold t=d:4017FFFFFFFFFB9A st=play on=0 x=f:40000000
+before_set f=2 who=fLoop t=d:3F947AE0C0000000 st=play on=0 x=f:00000000
+after_set f=2 who=fLoop t=d:4017FFFFFFFFFB9A st=play on=0 x=f:00000000
+after_eval f=2 who=fLoop t=d:4017FFFFFFFFFB9A st=play on=0 x=f:40000000
+cb f=2 who=FNone.Target what=Awake
+cb f=2 who=FNone.Target what=OnEnable
+cb f=2 who=FHold.Target what=Awake
+cb f=2 who=FHold.Target what=OnEnable
+event f=2 what=stopped who=fNone t=d:0000000000000000 st=pause
+frame f=2 who=fNone t=d:0000000000000000 st=pause on=1 x=f:40000000
+frame f=2 who=fHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=2 who=fLoop t=d:3F947AE0C015FD40 st=play on=0 x=f:00000000
+frame f=3 who=fNone t=d:0000000000000000 st=pause on=1 x=f:40000000
+frame f=3 who=fHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=3 who=fLoop t=d:3FA47AE0C00AFEA0 st=play on=0 x=f:00000000
+frame f=4 who=fNone t=d:0000000000000000 st=pause on=1 x=f:40000000
+frame f=4 who=fHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=4 who=fLoop t=d:3FAEB851200AFEA0 st=play on=0 x=f:00000000
+frame f=5 who=fNone t=d:0000000000000000 st=pause on=1 x=f:40000000
+frame f=5 who=fHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=5 who=fLoop t=d:3FB47AE0C0057F50 st=play on=0 x=f:00000000
+frame f=6 who=fNone t=d:0000000000000000 st=pause on=1 x=f:40000000
+frame f=6 who=fHold t=d:3FEFFFFFFFFFDCD1 st=play on=1 x=f:40000000
+frame f=6 who=fLoop t=d:3FB99998F0057F50 st=play on=0 x=f:00000000
+END
