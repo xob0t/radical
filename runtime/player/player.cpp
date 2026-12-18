@@ -1658,30 +1658,38 @@ struct PhysicsMessage {
     bool is_coroutine = false;
 };
 
-constexpr const char* kPhysics2DMessageNames[6] = {
+constexpr int kPhysicsMessageCount = 12;
+constexpr const char* kPhysicsMessageNames[kPhysicsMessageCount] = {
     "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D",
     "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D",
+    "OnTriggerEnter", "OnTriggerStay", "OnTriggerExit",
+    "OnCollisionEnter", "OnCollisionStay", "OnCollisionExit",
 };
 
-int physics2d_message_index(const char* message) {
+int physics_message_index(const char* message) {
     if (!message || message[0] != 'O' || message[1] != 'n') return -1;
-    for (int i = 0; i < 6; i++)
-        if (std::strcmp(message, kPhysics2DMessageNames[i]) == 0) return i;
+    // Fast dispatch on 3rd char ('T' vs 'C') to avoid scanning all 12 names.
+    const int base = (message[2] == 'T') ? 0 : (message[2] == 'C' ? 3 : -1);
+    if (base < 0) return -1;
+    for (int j = 0; j < 3; j++) {
+        if (std::strcmp(message, kPhysicsMessageNames[base + j]) == 0) return base + j;
+        if (std::strcmp(message, kPhysicsMessageNames[base + 6 + j]) == 0) return base + 6 + j;
+    }
     return -1;
 }
 
-struct ClassPhysics2DMessages {
-    PhysicsMessage msg[6];
-    uint8_t mask = 0;
+struct ClassPhysicsMessages {
+    PhysicsMessage msg[kPhysicsMessageCount];
+    uint16_t mask = 0;
 };
 
-struct Physics2DDirectSlot {
+struct PhysicsDirectSlot {
     Il2CppClass* klass = nullptr;
-    const ClassPhysics2DMessages* entry = nullptr;
+    const ClassPhysicsMessages* entry = nullptr;
 };
 
-std::unordered_map<Il2CppClass*, ClassPhysics2DMessages>& physics2d_class_cache() {
-    static std::unordered_map<Il2CppClass*, ClassPhysics2DMessages> cache;
+std::unordered_map<Il2CppClass*, ClassPhysicsMessages>& physics_class_cache() {
+    static std::unordered_map<Il2CppClass*, ClassPhysicsMessages> cache;
     return cache;
 }
 
@@ -1690,14 +1698,14 @@ std::map<std::pair<Il2CppClass*, std::string>, PhysicsMessage>& physics_other_ca
     return cache;
 }
 
-Physics2DDirectSlot g_physics2d_direct_slots[256];
-il2cpp::il2cpp_class_get_methods_fn g_physics2d_cache_api = nullptr;
+PhysicsDirectSlot g_physics_direct_slots[256];
+il2cpp::il2cpp_class_get_methods_fn g_physics_cache_api = nullptr;
 
-void clear_physics2d_message_caches() {
-    physics2d_class_cache().clear();
+void clear_physics_message_caches() {
+    physics_class_cache().clear();
     physics_other_cache().clear();
-    std::memset(g_physics2d_direct_slots, 0, sizeof(g_physics2d_direct_slots));
-    g_physics2d_cache_api = il2cpp::il2cpp_class_get_methods;
+    for (auto& s : g_physics_direct_slots) s = {};
+    g_physics_cache_api = il2cpp::il2cpp_class_get_methods;
 }
 
 void populate_physics_message(Il2CppClass* klass, const std::string& full_name, const char* asm_name,
@@ -1710,37 +1718,37 @@ void populate_physics_message(Il2CppClass* klass, const std::string& full_name, 
     if (profile::enabled()) f.prof = profile::script_counter(klass, asm_name, full_name.c_str(), msg_name);
 }
 
-const ClassPhysics2DMessages& class_physics2d_messages(Il2CppClass* klass) {
-    if (g_physics2d_cache_api != il2cpp::il2cpp_class_get_methods) clear_physics2d_message_caches();
-    auto& cache = physics2d_class_cache();
+const ClassPhysicsMessages& class_physics_messages(Il2CppClass* klass) {
+    if (g_physics_cache_api != il2cpp::il2cpp_class_get_methods) clear_physics_message_caches();
+    auto& cache = physics_class_cache();
     auto it = cache.find(klass);
     if (it != cache.end()) return it->second;
-    ClassPhysics2DMessages entry;
+    ClassPhysicsMessages entry;
     const std::string full_name = managed::class_full_name(klass);
     const char* asm_name = profile::enabled() ? class_assembly_name(klass) : "";
-    for (int i = 0; i < 6; i++) {
-        populate_physics_message(klass, full_name, asm_name, kPhysics2DMessageNames[i], entry.msg[i]);
-        if (entry.msg[i].method) entry.mask |= uint8_t(1u << i);
+    for (int i = 0; i < kPhysicsMessageCount; i++) {
+        populate_physics_message(klass, full_name, asm_name, kPhysicsMessageNames[i], entry.msg[i]);
+        if (entry.msg[i].method) entry.mask |= uint16_t(1u << i);
     }
     return cache.emplace(klass, entry).first->second;
 }
 
-// Direct-mapped main-thread cache for ClassPhysics2DMessages* (node-based unordered_map keeps entry pointers stable).
-// Physics2D reads both the bitmask (make_events / send_event) and the resolved MethodInfo/MessageSlot (send_physics_message)
-// on every contact; this avoids hash lookups on the hot path.
-const ClassPhysics2DMessages* class_physics2d_entry(Il2CppClass* klass) {
-    if (g_physics2d_cache_api != il2cpp::il2cpp_class_get_methods) clear_physics2d_message_caches();
+// Direct-mapped main-thread cache for ClassPhysicsMessages* (node-based unordered_map keeps entry pointers stable).
+// Physics2D and Physics3D read both the bitmask and the resolved MethodInfo/MessageSlot on every contact;
+// this avoids hash lookups and std::string allocations on the hot path.
+const ClassPhysicsMessages* class_physics_entry(Il2CppClass* klass) {
+    if (g_physics_cache_api != il2cpp::il2cpp_class_get_methods) clear_physics_message_caches();
     const uintptr_t k = reinterpret_cast<uintptr_t>(klass);
-    Physics2DDirectSlot& s = g_physics2d_direct_slots[((k >> 4) ^ (k >> 12)) & 255u];
+    PhysicsDirectSlot& s = g_physics_direct_slots[((k >> 4) ^ (k >> 12)) & 255u];
     if (s.klass != klass) {
-        s.entry = &class_physics2d_messages(klass);
+        s.entry = &class_physics_messages(klass);
         s.klass = klass;
     }
     return s.entry;
 }
 
 const PhysicsMessage& physics_message_other(Il2CppClass* klass, const char* message) {
-    if (g_physics2d_cache_api != il2cpp::il2cpp_class_get_methods) clear_physics2d_message_caches();
+    if (g_physics_cache_api != il2cpp::il2cpp_class_get_methods) clear_physics_message_caches();
     auto& cache = physics_other_cache();
     auto key = std::make_pair(klass, std::string(message));
     auto it = cache.find(key);
@@ -1756,8 +1764,8 @@ const PhysicsMessage& physics_message_other(Il2CppClass* klass, const char* mess
 
 // A physics message's overload on a class: one parameter first, else none (cached).
 const PhysicsMessage& physics_message(Il2CppClass* klass, const char* message) {
-    const int idx = physics2d_message_index(message);
-    if (idx >= 0) return class_physics2d_entry(klass)->msg[idx];
+    const int idx = physics_message_index(message);
+    if (idx >= 0) return class_physics_entry(klass)->msg[idx];
     return physics_message_other(klass, message);
 }
 
@@ -1778,7 +1786,7 @@ void send_physics_message_impl(GameObject* go, int idx, const char* message, Il2
         auto* mb = static_cast<MonoBehaviour*>(c);
         Il2CppClass* klass = mb->managed_class.load(std::memory_order_acquire);
         if (!klass) continue;
-        const PhysicsMessage& m = (idx >= 0) ? class_physics2d_entry(klass)->msg[idx]
+        const PhysicsMessage& m = (idx >= 0) ? class_physics_entry(klass)->msg[idx]
                                              : physics_message_other(klass, message);
         if (!m.method) continue;
         const Entry e{mb, mb->instance_id, &m};
@@ -1810,25 +1818,29 @@ void send_physics_message_impl(GameObject* go, int idx, const char* message, Il2
         if (ok && m.is_coroutine) start_message_coroutine(e.id, ret, message);
     }
 }
-}  // namespace
 
-void reset_physics_message_cache_for_test() { clear_physics2d_message_caches(); }
-
-// An inactive GameObject's scripts count (send_physics_message).
-uint8_t physics_message_mask(const GameObject* go) {
+uint16_t physics_all_message_mask(const GameObject* go) {
     if (!go || go->destroyed || go->destroying || go->persistent_asset) return 0;
-    uint8_t mask = 0;
+    uint16_t mask = 0;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
         if (Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire))
-            mask |= class_physics2d_entry(klass)->mask;
+            mask |= class_physics_entry(klass)->mask;
     }
     return mask;
 }
+}  // namespace
+
+void reset_physics_message_cache_for_test() { clear_physics_message_caches(); }
+
+// An inactive GameObject's scripts count (send_physics_message).
+uint8_t physics_message_mask(const GameObject* go) {
+    return uint8_t(physics_all_message_mask(go) & 0x3Fu);
+}
 
 bool has_physics_message(const GameObject* go, const char* message) {
-    const int idx = physics2d_message_index(message);
-    if (idx >= 0) return (physics_message_mask(go) & uint8_t(1u << idx)) != 0;
+    const int idx = physics_message_index(message);
+    if (idx >= 0) return (physics_all_message_mask(go) & uint16_t(1u << idx)) != 0;
     if (!go || go->destroyed || go->destroying || go->persistent_asset) return false;
     for (Component* c : go->components) {
         if (!c || c->class_id != ClassID::MonoBehaviour || c->destroying) continue;
@@ -1843,13 +1855,13 @@ bool has_physics_message(const GameObject* go, const char* message) {
 // make messages, so no other message finds its GameObject inactive.
 void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg) {
     if (!message) return;
-    send_physics_message_impl(go, physics2d_message_index(message), message, arg);
+    send_physics_message_impl(go, physics_message_index(message), message, arg);
 }
 
 void send_physics_message(GameObject* go, Physics2DMessage message, Il2CppObject* arg) {
     const int idx = int(message);
     if (idx < 0 || idx >= 6) return;
-    send_physics_message_impl(go, idx, kPhysics2DMessageNames[idx], arg);
+    send_physics_message_impl(go, idx, kPhysicsMessageNames[idx], arg);
 }
 
 namespace detail {

@@ -161,6 +161,8 @@ public:
     size_t available() const { return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed); }
     size_t read(float* dst, size_t frames);
     size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
+    // Mixer-thread seek for mixer-decodable in-memory streams resuming from O(1) virtual/silent skip.
+    bool seek_mixer(int64_t frame);
     // The producer will write no more (end without loop, a decode error, or no opening) and all was read.
     bool drained() const;
     // The producer has finished writing (EOF without loop, decode error, or failed open); unread frames may remain.

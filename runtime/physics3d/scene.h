@@ -208,6 +208,8 @@ public:
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
     DynamicHandle dynamic_handle(BodyId id) const;
     bool set_pose_fast(DynamicHandle handle, Pose pose, bool autowake = true);
+    Pose pose_fast(DynamicHandle handle) const;
+    Velocity velocity_fast(DynamicHandle handle) const;
     bool sleeping_fast(DynamicHandle handle) const;
     std::optional<Velocity> velocity(BodyId id) const;
     std::optional<MassProperties> mass_properties(BodyId id) const;

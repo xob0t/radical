@@ -158,16 +158,18 @@ void exercise() {
     expect(step() == 2 && received(listener, "OnCollisionExit"), "moving a static actor ends the contact");
     floor->transform()->set_position({});
     box->is_trigger = true;
+    mark_dirty();
     expect(step() == 0, "trigger is never a solid collision");
     box->is_trigger = false;
+    mark_dirty();
     expect(step() == 2 && received(listener, "OnCollisionEnter"), "restoring solid contact");
     rb->detect_collisions = false;
     expect(step() == 0, "detectCollisions silently drops contact");
     rb->detect_collisions = true;
     expect(step() == 2 && received(listener, "OnCollisionEnter"), "restored detection starts fresh");
-    box->enabled = false;
+    player::set_behaviour_enabled(box, false);
     sync_transforms();
-    box->enabled = true;
+    player::set_behaviour_enabled(box, true);
     on_enter = [&] { retire_object(box); sync_transforms(); };
     expect(step() == 1 && !resolve(65432), "callback removal suppresses the opposite side and retires the ID");
     on_enter = {};
@@ -182,9 +184,9 @@ void exercise() {
     support->dynamics.kinematic = false;
     support->dynamics.use_gravity = false;
     expect(step() == 2 && received(disabled, "OnCollisionStay"), "dynamic pair stays across mode change");
-    replacement->enabled = false;
+    player::set_behaviour_enabled(replacement, false);
     expect(step() == 0, "disable drops dynamic contact without Exit");
-    replacement->enabled = true;
+    player::set_behaviour_enabled(replacement, true);
     on_enter = [&] { settings().layers[31] &= ~1u; };
     expect(step() == 1 && step() == 0, "one-sided mask edit during dispatch suppresses later deliveries");
 }
