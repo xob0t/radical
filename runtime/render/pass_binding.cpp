@@ -3498,11 +3498,40 @@ const gfx::PipelineState& ensure_pass_draw_plan_state(Material* material, const 
     return plan.base_state;
 }
 
+inline uint64_t hash_grid_bytes64(uint64_t h, const void* ptr, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * 0x100000001b3ull;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+
+inline gfx::Viewport union_viewport(const gfx::Viewport& a, const gfx::Viewport& b) {
+    if (a.width <= 0 || a.height <= 0) return b;
+    if (b.width <= 0 || b.height <= 0) return a;
+    const int x0 = std::min(a.x, b.x);
+    const int y0 = std::min(a.y, b.y);
+    const int x1 = std::max(a.x + a.width, b.x + b.width);
+    const int y1 = std::max(a.y + a.height, b.y + b.height);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+inline bool viewport_contains(const gfx::Viewport& outer, const gfx::Viewport& inner) {
+    return inner.x >= outer.x && inner.y >= outer.y &&
+           inner.x + inner.width <= outer.x + outer.width &&
+           inner.y + inner.height <= outer.y + outer.height;
+}
+
 // Reuse lattice-aligned CPU light grids across sprites sharing camera, viewport, sprite Z and
 // canonical additive light blocks. Stores plain CPU bytes only (never device textures).
 struct LightGridCacheEntry {
     bool valid = false;
     uint64_t stamp = 0;
+    uint64_t key_hash = 0;
     Matrix4 cam_vp{};
     gfx::Viewport vp{};
     float z = 0.0f;
@@ -3517,10 +3546,10 @@ struct LightGridCacheEntry {
     SpriteLightGrid grid;
 
     bool key_matches(const Matrix4& cvp, const gfx::Viewport& v, float pz, int st, const ObjectLights& ol,
-                     const uint8_t* order) const {
-        if (!valid || step != st || add_count != ol.add_count || std::memcmp(&z, &pz, sizeof(float)) != 0 ||
-            vp.x != v.x || vp.y != v.y || vp.width != v.width || vp.height != v.height ||
-            std::memcmp(cam_vp.m, cvp.m, sizeof(cam_vp.m)) != 0)
+                     const uint8_t* order, uint64_t kh) const {
+        if (!valid || key_hash != kh || step != st || add_count != ol.add_count ||
+            std::memcmp(&z, &pz, sizeof(float)) != 0 || vp.x != v.x || vp.y != v.y || vp.width != v.width ||
+            vp.height != v.height || std::memcmp(cam_vp.m, cvp.m, sizeof(cam_vp.m)) != 0)
             return false;
         for (unsigned i = 0; i < add_count; ++i) {
             const unsigned oi = order[i];
@@ -3546,41 +3575,181 @@ struct LightGridCacheEntry {
 };
 
 const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane, const Matrix4& cam_vp,
-                                                   const gfx::Viewport& vp, const ObjectLights& ol, int step) {
+                                                   const gfx::Viewport& vp, const ObjectLights& ol,
+                                                   const ObjectLights* shared_ol, uint64_t shared_sig_hash,
+                                                   int step) {
     constexpr size_t kSlots = 8;
     static LightGridCacheEntry cache[kSlots];
     static uint64_t clock = 0;
-    // Remembers Z planes that saw multiple disjoint sprites on a recent frame so a moving camera or
-    // blinking light computes the shared full-viewport grid once instead of thrashing on the first two sprites.
-    struct MultiZEntry {
+
+    // Tracks per-(Z, step) sprite count, light-pixel work, covered union rect, and viewport light/camera
+    // stability across consecutive frames so static-light multi-sprite planes amortize one shared full-viewport
+    // grid across frames while dynamic-light planes only share/expand when cheaper within a single frame.
+    struct ZPlaneStats {
         bool valid = false;
         float z = 0.0f;
         int step = 0;
-        int last_frame = -1;
+        uint64_t stamp = 0;
+        int cur_frame = -1;
+        uint32_t cur_sprites = 0;
+        int64_t cur_cost = 0;
+        gfx::Viewport cur_union{};
+        uint64_t cur_shared_hash = 0;
+        Matrix4 cur_cam_vp{};
+        gfx::Viewport cur_vp{};
+
+        int prev_frame = -1;
+        uint32_t prev_sprites = 0;
+        int64_t prev_cost = 0;
+        gfx::Viewport prev_union{};
+        uint64_t prev_shared_hash = 0;
+        Matrix4 prev_cam_vp{};
+        gfx::Viewport prev_vp{};
     };
-    static MultiZEntry multi_z[4];
-    static uint8_t multi_z_next = 0;
+    constexpr size_t kZTrack = 16;
+    static ZPlaneStats z_track[kZTrack];
+    static uint64_t z_clock = 0;
+
+    const float pz = plane.lo.z;
+    const int cur_frame = player::state.frame_count;
+    ZPlaneStats* zs = nullptr;
+    size_t z_victim = 0;
+    uint64_t z_oldest = UINT64_MAX;
+    for (size_t i = 0; i < kZTrack; ++i) {
+        if (z_track[i].valid && z_track[i].step == step && std::memcmp(&z_track[i].z, &pz, sizeof(float)) == 0) {
+            zs = &z_track[i];
+            break;
+        }
+        if (!z_track[i].valid) {
+            z_victim = i;
+            z_oldest = 0;
+        } else if (z_track[i].stamp < z_oldest) {
+            z_oldest = z_track[i].stamp;
+            z_victim = i;
+        }
+    }
+    if (!zs) {
+        zs = &z_track[z_victim];
+        *zs = ZPlaneStats{};
+        zs->valid = true;
+        zs->z = pz;
+        zs->step = step;
+    }
+    zs->stamp = ++z_clock;
+    if (zs->cur_frame != cur_frame) {
+        if (zs->cur_frame >= 0 && cur_frame > zs->cur_frame && cur_frame - zs->cur_frame <= 2) {
+            zs->prev_frame = zs->cur_frame;
+            zs->prev_sprites = zs->cur_sprites;
+            zs->prev_cost = zs->cur_cost;
+            zs->prev_union = zs->cur_union;
+            zs->prev_shared_hash = zs->cur_shared_hash;
+            zs->prev_cam_vp = zs->cur_cam_vp;
+            zs->prev_vp = zs->cur_vp;
+        } else if (zs->cur_frame >= 0) {
+            zs->prev_frame = -1;
+            zs->prev_sprites = 0;
+            zs->prev_cost = 0;
+            zs->prev_union = {};
+            zs->prev_shared_hash = 0;
+        }
+        zs->cur_frame = cur_frame;
+        zs->cur_sprites = 0;
+        zs->cur_cost = 0;
+        zs->cur_union = {};
+        zs->cur_shared_hash = 0;
+    }
+    const int64_t sprite_area = int64_t(plane.visible.width) * plane.visible.height;
+    ++zs->cur_sprites;
+    zs->cur_cost += sprite_area * int64_t(ol.add_count);
+    zs->cur_union = union_viewport(zs->cur_union, plane.visible);
+    if (shared_ol && shared_sig_hash) zs->cur_shared_hash = shared_sig_hash;
+    zs->cur_cam_vp = cam_vp;
+    zs->cur_vp = vp;
+
+    const bool vp_valid = vp.x >= 0 && vp.y >= 0 && vp.width > 0 && vp.height > 0 &&
+                          vp.width <= 960 - vp.x && vp.height <= 544 - vp.y;
+    const bool prev_valid = (zs->prev_frame >= 0 && cur_frame > zs->prev_frame && cur_frame - zs->prev_frame <= 2);
+    const bool shared_lights_static =
+        prev_valid && shared_ol && shared_sig_hash != 0 && zs->prev_shared_hash == shared_sig_hash;
+    const bool cam_static = prev_valid && zs->prev_vp.x == vp.x && zs->prev_vp.y == vp.y &&
+                            zs->prev_vp.width == vp.width && zs->prev_vp.height == vp.height &&
+                            std::memcmp(zs->prev_cam_vp.m, cam_vp.m, sizeof(cam_vp.m)) == 0;
+    const bool reusable_across_frames = shared_lights_static && cam_static;
+
+    // For single-frame sharing (dynamic lights or moving camera), prefer the padded previous-frame union rect
+    // when it still covers this sprite; otherwise fall back to the full viewport.
+    gfx::Viewport dyn_expand_rect = vp;
+    if (vp_valid && prev_valid && zs->prev_union.width > 0 && zs->prev_union.height > 0) {
+        const int px0 = std::max(vp.x, zs->prev_union.x - step);
+        const int py0 = std::max(vp.y, zs->prev_union.y - step);
+        const int px1 = std::min(vp.x + vp.width, zs->prev_union.x + zs->prev_union.width + step);
+        const int py1 = std::min(vp.y + vp.height, zs->prev_union.y + zs->prev_union.height + step);
+        const gfx::Viewport padded{px0, py0, std::max(0, px1 - px0), std::max(0, py1 - py0)};
+        if (padded.width > 0 && padded.height > 0 && viewport_contains(padded, plane.visible)) {
+            dyn_expand_rect = padded;
+        }
+    }
+    const int64_t per_sprite_overhead = int64_t(step) * step * 64;
+    const int64_t dyn_expand_area = int64_t(dyn_expand_rect.width) * dyn_expand_rect.height;
+    const int64_t prev_work_with_overhead =
+        prev_valid && zs->prev_sprites >= 2
+            ? zs->prev_cost + int64_t(zs->prev_sprites - 1) * per_sprite_overhead
+            : 0;
+    // Account for light_grid_cell_bounds() clamping localized lights to a fraction of dyn_expand_rect while
+    // still keeping high-light-count dynamic scenes (e.g. 16-24 rotating spotlights) on tight per-sprite grids.
+    const bool shared_single_frame_win =
+        vp_valid && shared_ol && prev_valid && zs->prev_sprites >= 2 &&
+        ((shared_lights_static && shared_ol->add_count <= 8) ||
+         2 * prev_work_with_overhead > dyn_expand_area * int64_t(shared_ol->add_count));
+
+    const bool use_shared =
+        shared_ol != nullptr &&
+        (shared_ol->add_count <= ol.add_count || (reusable_across_frames && zs->prev_sprites >= 2) ||
+         shared_single_frame_win);
+    const ObjectLights& active_ol = use_shared ? *shared_ol : ol;
 
     // Canonicalize light order by LightBlock pointer (stable within a frame; additive lighting is commutative).
     uint8_t order[32];
-    for (unsigned i = 0; i < ol.add_count; ++i) order[i] = uint8_t(i);
-    for (unsigned i = 1; i < ol.add_count; ++i) {
+    for (unsigned i = 0; i < active_ol.add_count; ++i) order[i] = uint8_t(i);
+    for (unsigned i = 1; i < active_ol.add_count; ++i) {
         const uint8_t v = order[i];
-        const auto* kv = ol.add[v];
+        const auto* kv = active_ol.add[v];
         unsigned j = i;
-        while (j > 0 && ol.add[order[j - 1]] > kv) {
+        while (j > 0 && active_ol.add[order[j - 1]] > kv) {
             order[j] = order[j - 1];
             --j;
         }
         order[j] = v;
     }
 
-    const float pz = plane.lo.z;
+    uint64_t light_hash = 0xcbf29ce484222325ull;
+    if (use_shared && shared_sig_hash != 0) {
+        // layer_shared_grid_lights emits FrameLight blocks in ascending pointer order and hashes the same bytes.
+        light_hash = shared_sig_hash;
+    } else {
+        for (unsigned i = 0; i < active_ol.add_count; ++i) {
+            const unsigned oi = order[i];
+            const uint8_t kbyte = uint8_t(active_ol.add_kind[oi]);
+            const auto& l = *active_ol.add[oi];
+            light_hash = hash_grid_bytes64(light_hash, &kbyte, sizeof(kbyte));
+            light_hash = hash_grid_bytes64(light_hash, l.light_pos, sizeof(l.light_pos));
+            light_hash = hash_grid_bytes64(light_hash, l.light_color, sizeof(l.light_color));
+            light_hash = hash_grid_bytes64(light_hash, l.world_to_light, sizeof(l.world_to_light));
+        }
+        if (!light_hash) light_hash = 1ull;
+    }
+    uint64_t kh = light_hash;
+    kh = hash_grid_bytes64(kh, cam_vp.m, sizeof(cam_vp.m));
+    kh = hash_grid_bytes64(kh, &vp, sizeof(vp));
+    kh = hash_grid_bytes64(kh, &pz, sizeof(pz));
+    kh = hash_grid_bytes64(kh, &step, sizeof(step));
+    kh = hash_grid_bytes64(kh, &active_ol.add_count, sizeof(active_ol.add_count));
+
     size_t same_key_slot = kSlots;
     size_t victim = 0;
     uint64_t oldest = UINT64_MAX;
     for (size_t i = 0; i < kSlots; ++i) {
-        if (cache[i].key_matches(cam_vp, vp, pz, step, ol, order)) {
+        if (cache[i].key_matches(cam_vp, vp, pz, step, active_ol, order, kh)) {
             if (cache[i].covers(plane.visible)) {
                 cache[i].stamp = ++clock;
                 return &cache[i].grid;
@@ -3595,44 +3764,46 @@ const SpriteLightGrid* compute_or_reuse_light_grid(const SpriteSpotPlane& plane,
             victim = i;
         }
     }
-    const int cur_frame = player::state.frame_count;
-    bool known_multi = false;
-    for (auto& mz : multi_z) {
-        if (mz.valid && mz.step == step && std::memcmp(&mz.z, &pz, sizeof(float)) == 0 &&
-            cur_frame >= mz.last_frame && cur_frame - mz.last_frame <= 2) {
-            known_multi = true;
-            mz.last_frame = cur_frame;
-            break;
+
+    bool expand = false;
+    gfx::Viewport expand_rect = vp;
+    if (vp_valid) {
+        if (reusable_across_frames && (same_key_slot < kSlots || zs->prev_sprites >= 2)) {
+            expand = true;
+            expand_rect = vp;
+        } else if (!prev_valid && same_key_slot < kSlots) {
+            expand = true;
+            expand_rect = vp;
+        } else if (use_shared && shared_single_frame_win) {
+            expand = true;
+            expand_rect = dyn_expand_rect;
+        } else if (!use_shared && same_key_slot < kSlots && prev_valid && zs->prev_sprites >= 2 &&
+                   2 * prev_work_with_overhead > dyn_expand_area * int64_t(active_ol.add_count)) {
+            expand = true;
+            expand_rect = dyn_expand_rect;
         }
-    }
-    const bool expand_full = (same_key_slot < kSlots) || known_multi;
-    if (same_key_slot < kSlots && !known_multi) {
-        MultiZEntry& mz = multi_z[multi_z_next++ & 3u];
-        mz = {true, pz, step, cur_frame};
     }
 
     SpriteSpotPlane compute_plane = plane;
-    if (expand_full && vp.x >= 0 && vp.y >= 0 && vp.width > 0 && vp.height > 0 &&
-        vp.width <= 960 - vp.x && vp.height <= 544 - vp.y) {
-        compute_plane.visible = vp;
-    }
+    if (expand) compute_plane.visible = expand_rect;
 
-    const size_t slot = same_key_slot < kSlots ? same_key_slot : victim;
+    const size_t slot = (expand && same_key_slot < kSlots) ? same_key_slot : victim;
     auto& e = cache[slot];
-    if (!e.grid.compute(compute_plane, cam_vp, vp, ol, step)) {
-        if (!expand_full || !e.grid.compute(plane, cam_vp, vp, ol, step)) return nullptr;
+    if (!e.grid.compute(compute_plane, cam_vp, vp, active_ol, step)) {
+        if (!expand || !e.grid.compute(plane, cam_vp, vp, active_ol, step)) return nullptr;
     }
     e.valid = true;
     e.stamp = ++clock;
+    e.key_hash = kh;
     e.cam_vp = cam_vp;
     e.vp = vp;
     e.z = pz;
     e.step = step;
-    e.add_count = ol.add_count;
-    for (unsigned i = 0; i < ol.add_count; ++i) {
+    e.add_count = active_ol.add_count;
+    for (unsigned i = 0; i < active_ol.add_count; ++i) {
         const unsigned oi = order[i];
-        e.kinds[i] = ol.add_kind[oi];
-        const auto& l = *ol.add[oi];
+        e.kinds[i] = active_ol.add_kind[oi];
+        const auto& l = *active_ol.add[oi];
         std::memcpy(e.lights[i].pos, l.light_pos, sizeof(l.light_pos));
         std::memcpy(e.lights[i].color, l.light_color, sizeof(l.light_color));
         std::memcpy(e.lights[i].m, l.world_to_light, sizeof(l.world_to_light));
@@ -3850,8 +4021,11 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
                    : dev->sprite_grid_program(grid_vs, base.programs.ps, base.ps->layout, draw_state.blend);
     if (!ps) return false;
     ObjectLights shared_ol;
-    const ObjectLights& grid_ol = layer_shared_grid_lights(ol, shared_ol) ? shared_ol : ol;
-    const SpriteLightGrid* grid = compute_or_reuse_light_grid(plane, cam.vp, vp, grid_ol, step);
+    uint64_t shared_sig_hash = 0;
+    const bool have_shared =
+        layer_shared_grid_lights(ol, cam.vp, vp, plane.lo.z, step, shared_ol, &shared_sig_hash);
+    const SpriteLightGrid* grid =
+        compute_or_reuse_light_grid(plane, cam.vp, vp, ol, have_shared ? &shared_ol : nullptr, shared_sig_hash, step);
     if (!grid) return false;
     auto tex = dev->sprite_grid_texture_versioned(grid->w, grid->h, grid->bytes.data(), grid->content_version);
     if (!tex || !dev->target_opaque(vp)) return false;

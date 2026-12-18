@@ -15,6 +15,7 @@
 #include "core/env_switch.h"
 #include "core/object.h"
 #include "gfx/device.h"
+#include "player/player.h"
 #include "render/camera.h"
 #include "render/formats.h"
 #include "render/lighting.h"
@@ -2040,6 +2041,130 @@ int main() {
                     ol.has_demoted_local = true;
                     expect(!layer_shared_grid_lights(ol, shared),
                            "layer_shared_grid_lights declines sharing when a local light was demoted");
+                }
+
+                // 7b) Viewport- and plane-Z-culled layer_shared_grid_lights excludes offscreen and behind-plane
+                // lights so moving offscreen spotlights keep shared_sig_hash and cached grids stable.
+                {
+                    const int32_t plc_prev = pixel_light_count();
+                    set_pixel_light_count(8);
+                    const Matrix4 vp0 = gpu_projection(proj0, true) * camera_world_to_camera(cam);
+                    const gfx::Viewport view0{0, 0, 960, 544};
+                    auto* off_go = new GameObject();
+                    auto* off_tr = new Transform();
+                    off_tr->local_position = {80.0f, 0.0f, -5.0f};
+                    off_go->add_component(off_tr);
+                    auto* off_spot = new Light();
+                    off_spot->type = Light::Spot;
+                    off_spot->range = 10.0f;
+                    off_spot->spot_angle = 45.0f;
+                    off_spot->intensity = 2.0f;
+                    off_go->add_component(off_spot);
+
+                    auto* back_go = new GameObject();
+                    auto* back_tr = new Transform();
+                    back_tr->local_position = {0.0f, 0.0f, 2.0f};  // behind plane z=0
+                    back_go->add_component(back_tr);
+                    auto* back_pt = new Light();
+                    back_pt->type = Light::Point;
+                    back_pt->range = 10.0f;
+                    back_pt->intensity = 2.0f;
+                    back_go->add_component(back_pt);
+
+                    note_light_changed();
+                    begin_camera_lighting();
+                    const ObjectLights ol = object_lights();
+                    ObjectLights full_shared{}, culled_a{}, culled_b{};
+                    uint64_t hash_a = 0, hash_b = 0;
+                    const bool ok_full = layer_shared_grid_lights(ol, full_shared);
+                    const bool ok_a = layer_shared_grid_lights(ol, vp0, view0, 0.0f, 24, culled_a, &hash_a);
+                    // Rotate the offscreen spotlight and advance lighting epoch: culled set and hash must match.
+                    off_tr->local_rotation = {0.0f, 0.3826834f, 0.0f, 0.9238795f};
+                    off_tr->mark_transform_changed();
+                    note_light_changed();
+                    begin_camera_lighting();
+                    const ObjectLights ol_b = object_lights();
+                    const bool ok_b = layer_shared_grid_lights(ol_b, vp0, view0, 0.0f, 24, culled_b, &hash_b);
+                    expect(ok_full && ok_a && ok_b && culled_a.add_count < full_shared.add_count &&
+                               culled_a.add_count == culled_b.add_count && hash_a != 0 && hash_a == hash_b,
+                           "layer_shared_grid_lights viewport+Z culling excludes offscreen/behind-plane lights and keeps hash stable");
+                    retire_object(off_spot);
+                    retire_object(off_tr);
+                    retire_object(off_go);
+                    retire_object(back_pt);
+                    retire_object(back_tr);
+                    retire_object(back_go);
+                    flush_graveyard();
+                    set_pixel_light_count(plc_prev);
+                    note_light_changed();
+                    begin_camera_lighting();
+                }
+
+                // 7c) Dynamic lights on a multi-sprite Z plane keep small disjoint sprites on tight grids
+                // instead of expanding to full viewport, while static lights expand and reuse across frames.
+                {
+                    const int saved_frame = player::state.frame_count;
+                    const float saved_i = wide_spot->intensity;
+                    const Matrix4 w_dyn_a = Matrix4::trs({-6.5f, 0.0f, 3.25f}, {0, 0, 0, 1}, {1.8f, 1.8f, 1});
+                    const Matrix4 w_dyn_b = Matrix4::trs({6.5f, 0.0f, 3.25f}, {0, 0, 0, 1}, {1.8f, 1.8f, 1});
+                    t0->local_position.z = 3.25f;
+                    t0->mark_transform_changed();
+
+                    // Frame N: seed z=3.25 with two small disjoint sprites.
+                    player::state.frame_count = saved_frame + 100;
+                    wide_spot->intensity = saved_i * 0.9f;
+                    note_light_changed();
+                    begin_camera_lighting();
+                    dev.draw_calls = 0;
+                    dev.grid_uploads = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_a, draw);
+                    dev.draw_calls = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_b, draw);
+
+                    // Frame N+1 (dynamic light changes again): both small sprites stay tight (< full 41x24 at step 24).
+                    player::state.frame_count = saved_frame + 101;
+                    wide_spot->intensity = saved_i * 0.8f;
+                    note_light_changed();
+                    begin_camera_lighting();
+                    dev.draw_calls = 0;
+                    dev.grid_uploads = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_a, draw);
+                    const int dyn_w1 = dev.last_grid_w, dyn_h1 = dev.last_grid_h;
+                    dev.draw_calls = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_b, draw);
+                    const int dyn_w2 = dev.last_grid_w, dyn_h2 = dev.last_grid_h;
+                    expect(dev.grid_uploads == 2 && dyn_w1 < 20 && dyn_h1 < 15 && dyn_w2 < 20 && dyn_h2 < 15,
+                           "light grid cache: dynamic lights keep small disjoint sprites on tight grids");
+
+                    // Frame N+2 (lights now static): existing tight rects still hit; a new disjoint sprite on z=3.25
+                    // promotes to the full-viewport shared grid (41x24) and reuses it across Frame N+3.
+                    const Matrix4 w_dyn_c = Matrix4::trs({0.0f, 0.0f, 3.25f}, {0, 0, 0, 1}, {1.8f, 1.8f, 1});
+                    const Matrix4 w_dyn_d = Matrix4::trs({0.0f, 2.0f, 3.25f}, {0, 0, 0, 1}, {1.8f, 1.8f, 1});
+                    player::state.frame_count = saved_frame + 102;
+                    begin_camera_lighting();
+                    dev.draw_calls = 0;
+                    dev.grid_uploads = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_c, draw);
+                    const int st_w1 = dev.last_grid_w, st_h1 = dev.last_grid_h;
+                    const auto st_bytes1 = dev.last_grid_bytes;
+                    dev.draw_calls = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_d, draw);
+                    const int st_w2 = dev.last_grid_w, st_h2 = dev.last_grid_h;
+                    player::state.frame_count = saved_frame + 103;
+                    begin_camera_lighting();
+                    dev.draw_calls = 0;
+                    submit_plain_sprite_draw(mat_diff, tex, w_dyn_d, draw);
+                    expect(dev.grid_uploads == 3 && st_w1 == 41 && st_h1 == 24 && st_w2 == st_w1 && st_h2 == st_h1 &&
+                               dev.last_grid_w == st_w1 && dev.last_grid_h == st_h1 &&
+                               dev.last_grid_bytes == st_bytes1,
+                           "light grid cache: static lights promote multi-sprite Z plane to full-viewport grid and reuse across frames");
+
+                    wide_spot->intensity = saved_i;
+                    player::state.frame_count = saved_frame;
+                    t0->local_position.z = 0.0f;
+                    t0->mark_transform_changed();
+                    note_light_changed();
+                    begin_camera_lighting();
                 }
 
                 // 8) sprite_spot_plane O(1) planar_bounds_ fast path matches full vertex scan on tight meshes.

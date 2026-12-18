@@ -188,6 +188,12 @@ const ObjectLights& object_lights(OnePassLightMode onepass = OnePassLightMode::O
 // (`!ol.vertex_lights && !ol.has_demoted_local`, count <= 32, and every light in `ol.add` is included).
 // Returns false when the sprite must use its exact `ol.add` list.
 bool layer_shared_grid_lights(const ObjectLights& ol, ObjectLights& out);
+// Viewport- and plane-Z-culled variant for orthographic constant-Z sprite light grids. Excludes lights whose
+// world AABB cannot reach the lattice-aligned viewport at `plane_z` or that lie behind/coplanar with `plane_z`
+// (where SpriteLightGrid::compute evaluates zero contribution), and optionally writes a value-based 64-bit
+// content hash of the shared light set.
+bool layer_shared_grid_lights(const ObjectLights& ol, const Matrix4& cam_vp, const gfx::Viewport& vp,
+                              float plane_z, int step, ObjectLights& out, uint64_t* out_sig_hash = nullptr);
 // Legacy deferred lights are per pixel regardless of the forward pixel-light budget. The final
 // shader gets ambient only, so light already in the buffer cannot also be folded into its SH.
 struct PrepassLight {
