@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cfloat>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -46,12 +47,39 @@ struct SkinBonePoses {
     std::vector<Matrix4> poses;
     std::vector<uint8_t> valid;  // 1 if bone[i] resolved and alive, 0 otherwise (poses[i] zeroed)
 
-    bool matches(const SkinBonePoses& other) const {
-        return poses.size() == other.poses.size() && valid.size() == other.valid.size() &&
-               (valid.empty() || std::memcmp(valid.data(), other.valid.data(), valid.size()) == 0) &&
-               (poses.empty() || std::memcmp(poses.data(), other.poses.data(), poses.size() * sizeof(Matrix4)) == 0);
+    bool matches(const SkinBonePoses& other, float eps = 0.0f) const {
+        if (poses.size() != other.poses.size() || valid.size() != other.valid.size()) return false;
+        if (!valid.empty() && std::memcmp(valid.data(), other.valid.data(), valid.size()) != 0) return false;
+        if (poses.empty()) return true;
+        if (eps <= 0.0f) {
+            return std::memcmp(poses.data(), other.poses.data(), poses.size() * sizeof(Matrix4)) == 0;
+        }
+        const size_t n = poses.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (!valid[i]) continue;
+            const float* a = poses[i].m;
+            const float* b = other.poses[i].m;
+            if (!(std::fabs(a[0] - b[0]) <= eps && std::fabs(a[1] - b[1]) <= eps && std::fabs(a[2] - b[2]) <= eps &&
+                  std::fabs(a[4] - b[4]) <= eps && std::fabs(a[5] - b[5]) <= eps && std::fabs(a[6] - b[6]) <= eps &&
+                  std::fabs(a[8] - b[8]) <= eps && std::fabs(a[9] - b[9]) <= eps && std::fabs(a[10] - b[10]) <= eps &&
+                  std::fabs(a[12] - b[12]) <= eps && std::fabs(a[13] - b[13]) <= eps &&
+                  std::fabs(a[14] - b[14]) <= eps)) {
+                return false;
+            }
+        }
+        return true;
     }
 };
+
+// Opt-in pose-change tolerance from RADICAL_SKIN_POSE_EPS (default 0.0f = exact memcmp).
+float skin_pose_epsilon();
+// Test hook: non-negative sets an explicit override; negative restores RADICAL_SKIN_POSE_EPS.
+void set_skin_pose_epsilon_for_test(float eps);
+
+// Releases cached per-Mesh pre-packed skinning stream when a Mesh retires or is destroyed.
+void forget_mesh_skin_cache(const Mesh* mesh);
+// Releases cached resolved bone Transform* pointers when a SkinnedMeshRenderer retires or is destroyed.
+void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin);
 
 namespace detail {
 struct TransformWorldCache;

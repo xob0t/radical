@@ -3015,6 +3015,7 @@ SkinnedVBCache g_skinned_vb_cache;
 
 void SkinnedMeshRenderer::release_skin_cache() const {
     g_skinned_vb_cache.detach(this);
+    forget_skinned_renderer_cache(this);
     auto& c = skin_cache_;
     c.dev = nullptr;
     c.mesh = nullptr;
@@ -3079,8 +3080,9 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
     static SkinBonePoses cur_poses;
     if (!compute_skin_bone_poses(*mesh, *skin, world, cur_poses, tcache)) return false;
 
+    const float pose_eps = skin_pose_epsilon();
     const bool same_mesh = (c.dev == dev && c.mesh == mesh && c.mesh_rev == mesh_rev);
-    const bool pose_unchanged = same_mesh && c.has_poses && c.poses.matches(cur_poses);
+    const bool pose_unchanged = same_mesh && c.has_poses && c.poses.matches(cur_poses, pose_eps);
 
     // Fast path 2: cross-frame pose hit on persistent GPU VB (0 CPU skinning, 0 GPU upload).
     if (pose_unchanged && c.persistent_buf) {
@@ -3126,7 +3128,7 @@ bool detail::skin_mesh_renderer_once(const SkinnedMeshRenderer* skin, const Matr
         c.bone_count = skin->bone_ids.size();
         c.bone_hash = bhash;
         c.world = world;
-        if (!pose_unchanged) {
+        if (!pose_unchanged || pose_eps > 0.0f) {
             c.poses = cur_poses;
             c.has_poses = true;
         }

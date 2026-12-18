@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
@@ -141,6 +143,46 @@ int32_t find_rigid_single_bone_typed(const IndexT* idx_src, size_t nv, int idim,
 #if RADICAL_SKIN_NEON
 // ARMv7 NEONv1 helpers (strictly Cortex-A9 safe: no vfma*, no vaddvq*, no vdivq*/vsqrtq*,
 // and zero NEON->ARM GPR transfers inside the vertex loop to avoid ~15-cycle VMOV stalls).
+
+// 3-component normalization assuming lane 3 == 0.0f (zero mask load / vandq needed).
+inline float32x4_t neon_unit3_z0(float32x4_t v) {
+    const float32x4_t v2 = vmulq_f32(v, v);
+    float32x2_t s = vpadd_f32(vget_low_f32(v2), vget_high_f32(v2));
+    s = vpadd_f32(s, s);  // (len2, len2)
+    const uint32x2_t nonzero = vcgt_f32(s, vdup_n_f32(0.0f));
+    const float32x2_t safe_s = vbsl_f32(nonzero, s, vdup_n_f32(1.0f));
+    float32x2_t e = vrsqrte_f32(safe_s);
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(safe_s, e), e));
+    e = vmul_f32(e, vrsqrts_f32(vmul_f32(safe_s, e), e));
+    const float32x2_t inv = vbsl_f32(nonzero, e, vdup_n_f32(0.0f));
+    return vmulq_lane_f32(v, inv, 0);
+}
+
+// Batch-normalizes 4 3-component vectors (each with lane 3 == 0.0f) in one 4-wide NEONv1
+// vrsqrteq_f32 + 2 Newton-Raphson dependency chain (~4x lower latency per normal on Cortex-A9).
+inline void neon_unit3_x4(float32x4_t& n0, float32x4_t& n1, float32x4_t& n2, float32x4_t& n3) {
+    const float32x4_t sq0 = vmulq_f32(n0, n0);
+    const float32x4_t sq1 = vmulq_f32(n1, n1);
+    const float32x4_t sq2 = vmulq_f32(n2, n2);
+    const float32x4_t sq3 = vmulq_f32(n3, n3);
+    const float32x2_t p0 = vpadd_f32(vget_low_f32(sq0), vget_high_f32(sq0));
+    const float32x2_t p1 = vpadd_f32(vget_low_f32(sq1), vget_high_f32(sq1));
+    const float32x2_t p2 = vpadd_f32(vget_low_f32(sq2), vget_high_f32(sq2));
+    const float32x2_t p3 = vpadd_f32(vget_low_f32(sq3), vget_high_f32(sq3));
+    const float32x4_t len2 = vcombine_f32(vpadd_f32(p0, p1), vpadd_f32(p2, p3));
+    const uint32x4_t nz = vcgtq_f32(len2, vdupq_n_f32(0.0f));
+    const float32x4_t safe = vbslq_f32(nz, len2, vdupq_n_f32(1.0f));
+    float32x4_t e = vrsqrteq_f32(safe);
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(safe, e), e));
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(safe, e), e));
+    const float32x4_t inv = vbslq_f32(nz, e, vdupq_n_f32(0.0f));
+    const float32x2_t inv_lo = vget_low_f32(inv);
+    const float32x2_t inv_hi = vget_high_f32(inv);
+    n0 = vmulq_lane_f32(n0, inv_lo, 0);
+    n1 = vmulq_lane_f32(n1, inv_lo, 1);
+    n2 = vmulq_lane_f32(n2, inv_hi, 0);
+    n3 = vmulq_lane_f32(n3, inv_hi, 1);
+}
 
 inline float32x4_t neon_transform_point(const float* m, float32x2_t vp01, float32x2_t vp2) {
     float32x4_t p = vmlaq_lane_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), vp01, 0);
@@ -657,36 +699,982 @@ void dispatch_fast_ortho(bool all_uniform_ortho, int dim, size_t nv, size_t coun
     }
 }
 
+enum class OrthoKind : uint8_t { Orthonormal, UniformOrtho, General };
+
+// Pre-packed per-Mesh skinning streams (built lazily once per Mesh::revision() when a mesh has
+// Float32 pos+normal, no tangents, and <= 65535 bind poses). Weights are pre-validated, duplicate
+// bone slots merged, weights normalized to sum=1.0, source normals pre-normalized (for bound
+// vertices), and vertices bucketed by influence count with 1-bone and 2-bone buckets sorted into
+// contiguous bone / bone-pair runs so bone matrices load once per run instead of per vertex.
+struct PackedSkin0 {
+    float px, py, pz, nx, ny, nz;
+    uint32_t dst;
+    uint32_t pad;
+};
+static_assert(sizeof(PackedSkin0) == 32, "PackedSkin0 is 32 bytes");
+
+struct PackedSkin1 {
+    float px, py, pz, nx, ny, nz;
+    uint32_t dst;
+    uint32_t pad;
+};
+static_assert(sizeof(PackedSkin1) == 32, "PackedSkin1 is 32 bytes");
+
+struct PackedSkin2 {
+    float px, py, pz, nx, ny, nz;
+    float w1;  // pre-normalized: w0 = 1.0f - w1
+    uint32_t dst;
+};
+static_assert(sizeof(PackedSkin2) == 32, "PackedSkin2 is 32 bytes");
+
+struct PackedSkin3 {
+    float px, py, pz, nx, ny, nz;
+    float w0, w1, w2;
+    uint16_t b0, b1, b2, pad;
+    uint32_t dst;
+};
+static_assert(sizeof(PackedSkin3) == 48, "PackedSkin3 is 48 bytes");
+
+struct PackedSkin4 {
+    float px, py, pz, nx, ny, nz;
+    float w0, w1, w2, w3;
+    uint16_t b0, b1, b2, b3;
+    uint32_t dst;
+    uint32_t pad;
+};
+static_assert(sizeof(PackedSkin4) == 56, "PackedSkin4 is 56 bytes");
+
+struct BoneRun1 {
+    uint16_t b0;
+    uint32_t begin, end;
+};
+
+struct BoneRun2 {
+    uint16_t b0, b1;
+    uint32_t begin, end;
+};
+
+struct PackedSkin {
+    uint64_t rev = 0;
+    uint64_t last_use = 0;
+    size_t bind_count = 0;
+    size_t nv = 0;
+    size_t max_bone_plus_one = 0;
+    size_t approx_bytes = 0;
+    std::vector<uint8_t> bone_used;
+    std::vector<PackedSkin0> v0;
+    std::vector<PackedSkin1> v1;
+    std::vector<BoneRun1> runs1;
+    std::vector<PackedSkin2> v2;
+    std::vector<BoneRun2> runs2;
+    std::vector<PackedSkin3> v3;
+    std::vector<PackedSkin4> v4;
+};
+
+struct PackedSkinCache {
+    static constexpr size_t kMaxBytes = 8u * 1024u * 1024u;  // 8 MiB cap across live skinned meshes
+    std::unordered_map<const Mesh*, PackedSkin> entries;
+    const Mesh* last_mesh = nullptr;
+    PackedSkin* last_entry = nullptr;
+    size_t total_bytes = 0;
+    uint64_t tick = 0;
+
+    void erase(const Mesh* mesh) {
+        auto it = entries.find(mesh);
+        if (it == entries.end()) return;
+        total_bytes = (it->second.approx_bytes <= total_bytes) ? (total_bytes - it->second.approx_bytes) : 0;
+        if (last_mesh == mesh) {
+            last_mesh = nullptr;
+            last_entry = nullptr;
+        }
+        entries.erase(it);
+    }
+
+    void evict_to_fit(size_t need, const Mesh* keep) {
+        while (total_bytes + need > kMaxBytes && !entries.empty()) {
+            const Mesh* victim = nullptr;
+            uint64_t oldest = UINT64_MAX;
+            for (const auto& kv : entries) {
+                if (kv.first == keep) continue;
+                if (kv.second.last_use < oldest) {
+                    oldest = kv.second.last_use;
+                    victim = kv.first;
+                }
+            }
+            if (!victim) break;
+            erase(victim);
+        }
+    }
+
+    const PackedSkin* get_or_build(const Mesh& mesh) {
+        const uint64_t rev = mesh.revision();
+        const size_t bind_count = mesh.bind_poses().size();
+        const size_t nv = size_t(mesh.vertex_count());
+        if (bind_count == 0 || bind_count > 65535u || nv == 0) return nullptr;
+
+        if (last_mesh == &mesh && last_entry && last_entry->rev == rev && last_entry->bind_count == bind_count) {
+            last_entry->last_use = ++tick;
+            return last_entry;
+        }
+        auto it = entries.find(&mesh);
+        if (it != entries.end() && it->second.rev == rev && it->second.bind_count == bind_count) {
+            it->second.last_use = ++tick;
+            last_mesh = &mesh;
+            last_entry = &it->second;
+            return last_entry;
+        }
+        if (it != entries.end()) erase(&mesh);
+
+        const MeshBlob *positions = mesh.channel(0), *normals = mesh.channel(1);
+        const MeshBlob *weights = mesh.channel(12), *indices = mesh.channel(13);
+        if (!positions || !normals || !indices) return nullptr;
+        if (positions->format != gfx::AttribFormat::Float32 || positions->dim != 3) return nullptr;
+        if (normals->format != gfx::AttribFormat::Float32 || normals->dim != 3) return nullptr;
+
+        const float* pos_f = reinterpret_cast<const float*>(positions->data());
+        const float* nrm_f = reinterpret_cast<const float*>(normals->data());
+        const int idim = indices->dim;
+        const int wdim = weights ? weights->dim : 0;
+        if (idim <= 0) return nullptr;
+        const int n_inf = std::min(4, idim);
+        const bool fast_wt = (weights && weights->format == gfx::AttribFormat::Float32 && wdim >= 1 && wdim <= 4);
+        const float* wt_f = fast_wt ? reinterpret_cast<const float*>(weights->data()) : nullptr;
+        const bool fast_idx_u32 =
+            (indices->format == gfx::AttribFormat::UInt32 || indices->format == gfx::AttribFormat::SInt32) && idim <= 4;
+        const bool fast_idx_u16 = (indices->format == gfx::AttribFormat::UInt16 && idim <= 4);
+        const bool fast_idx_u8 = (indices->format == gfx::AttribFormat::UInt8 && idim <= 4);
+        const uint32_t* idx_u32 = fast_idx_u32 ? reinterpret_cast<const uint32_t*>(indices->data()) : nullptr;
+        const uint16_t* idx_u16 = fast_idx_u16 ? reinterpret_cast<const uint16_t*>(indices->data()) : nullptr;
+        const uint8_t* idx_u8 = fast_idx_u8 ? reinterpret_cast<const uint8_t*>(indices->data()) : nullptr;
+
+        struct Tmp1 {
+            uint16_t b0;
+            PackedSkin1 v;
+        };
+        struct Tmp2 {
+            uint32_t key;  // (uint32_t(b0) << 16) | b1
+            PackedSkin2 v;
+        };
+
+        PackedSkin ps;
+        ps.rev = rev;
+        ps.bind_count = bind_count;
+        ps.nv = nv;
+        ps.bone_used.assign(bind_count, 0);
+        size_t max_bone_p1 = 0;
+
+        std::vector<Tmp1> tmp1;
+        std::vector<Tmp2> tmp2;
+        tmp1.reserve(nv);
+
+        for (size_t v = 0; v < nv; ++v) {
+            const float* psrc = pos_f + v * 3;
+            const float* nsrc = nrm_f + v * 3;
+            float wraw[4]{1.0f, 0.0f, 0.0f, 0.0f};
+            if (fast_wt) {
+                const float* ws = wt_f + v * size_t(wdim);
+                wraw[0] = wraw[1] = wraw[2] = wraw[3] = 0.0f;
+                for (int j = 0; j < wdim; ++j) wraw[j] = ws[j];
+            } else if (weights) {
+                weights->read_floats(v, wraw);
+            }
+
+            uint16_t b[4]{};
+            float w[4]{};
+            int nb = 0;
+
+            auto add_inf = [&](uint32_t bi, float wj) {
+                if (!valid_weight(wj) || bi >= bind_count) return;
+                const uint16_t b16 = uint16_t(bi);
+                for (int k = 0; k < nb; ++k) {
+                    if (b[k] == b16) {
+                        w[k] += wj;
+                        return;
+                    }
+                }
+                b[nb] = b16;
+                w[nb] = wj;
+                ++nb;
+            };
+
+            if (fast_idx_u32) {
+                const uint32_t* is = idx_u32 + v * size_t(idim);
+                for (int j = 0; j < n_inf; ++j) add_inf(is[j], wraw[j]);
+            } else if (fast_idx_u16) {
+                const uint16_t* is = idx_u16 + v * size_t(idim);
+                for (int j = 0; j < n_inf; ++j) add_inf(is[j], wraw[j]);
+            } else if (fast_idx_u8) {
+                const uint8_t* is = idx_u8 + v * size_t(idim);
+                for (int j = 0; j < n_inf; ++j) add_inf(is[j], wraw[j]);
+            } else {
+                float ids[4]{};
+                indices->read_floats(v, ids);
+                for (int j = 0; j < n_inf; ++j) {
+                    if (ids[j] >= 0.0f && ids[j] < float(bind_count)) add_inf(uint32_t(ids[j]), wraw[j]);
+                }
+            }
+
+            if (nb == 0) {
+                ps.v0.push_back({psrc[0], psrc[1], psrc[2], nsrc[0], nsrc[1], nsrc[2], uint32_t(v), 0u});
+                continue;
+            }
+
+            // Sort influences by bone index ascending so identical bone pairs/triples group cleanly.
+            for (int i = 1; i < nb; ++i) {
+                const uint16_t bi = b[i];
+                const float wi = w[i];
+                int k = i - 1;
+                while (k >= 0 && b[k] > bi) {
+                    b[k + 1] = b[k];
+                    w[k + 1] = w[k];
+                    --k;
+                }
+                b[k + 1] = bi;
+                w[k + 1] = wi;
+            }
+            for (int i = 0; i < nb; ++i) {
+                ps.bone_used[b[i]] = 1;
+                if (size_t(b[i]) + 1 > max_bone_p1) max_bone_p1 = size_t(b[i]) + 1;
+            }
+
+            // Pre-normalize source normal once: for any bound vertex (nb >= 1), scaling vn by positive
+            // 1/|vn| preserves unit(sum w_j N_j vn) identically and allows orthonormal 1-bone vertices
+            // to skip per-frame rsqrt/normalization completely (zero normals remain exact (0,0,0)).
+            float nx = nsrc[0], ny = nsrc[1], nz = nsrc[2];
+            const float nlen2 = nx * nx + ny * ny + nz * nz;
+            if (nlen2 > 0.0f && std::isfinite(nlen2) && std::fabs(nlen2 - 1.0f) > 1e-6f) {
+                const float inv_n = 1.0f / std::sqrt(nlen2);
+                nx *= inv_n;
+                ny *= inv_n;
+                nz *= inv_n;
+            }
+
+            if (nb == 1) {
+                tmp1.push_back({b[0], {psrc[0], psrc[1], psrc[2], nx, ny, nz, uint32_t(v), 0u}});
+            } else if (nb == 2) {
+                const float inv_sum = 1.0f / (w[0] + w[1]);
+                const float w1n = w[1] * inv_sum;
+                const uint32_t key = (uint32_t(b[0]) << 16) | uint32_t(b[1]);
+                tmp2.push_back({key, {psrc[0], psrc[1], psrc[2], nx, ny, nz, w1n, uint32_t(v)}});
+            } else if (nb == 3) {
+                const float inv_sum = 1.0f / (w[0] + w[1] + w[2]);
+                ps.v3.push_back({psrc[0], psrc[1], psrc[2], nx, ny, nz, w[0] * inv_sum, w[1] * inv_sum,
+                                 w[2] * inv_sum, b[0], b[1], b[2], 0u, uint32_t(v)});
+            } else {
+                const float inv_sum = 1.0f / (w[0] + w[1] + w[2] + w[3]);
+                ps.v4.push_back({psrc[0], psrc[1], psrc[2], nx, ny, nz, w[0] * inv_sum, w[1] * inv_sum,
+                                 w[2] * inv_sum, w[3] * inv_sum, b[0], b[1], b[2], b[3], uint32_t(v), 0u});
+            }
+        }
+
+        ps.max_bone_plus_one = max_bone_p1;
+        ps.bone_used.resize(max_bone_p1);
+
+        if (!tmp1.empty()) {
+            std::sort(tmp1.begin(), tmp1.end(), [](const Tmp1& a, const Tmp1& b) {
+                return a.b0 != b.b0 ? a.b0 < b.b0 : a.v.dst < b.v.dst;
+            });
+            ps.v1.reserve(tmp1.size());
+            size_t i = 0;
+            while (i < tmp1.size()) {
+                const uint16_t b0 = tmp1[i].b0;
+                const uint32_t begin = uint32_t(i);
+                while (i < tmp1.size() && tmp1[i].b0 == b0) {
+                    ps.v1.push_back(tmp1[i].v);
+                    ++i;
+                }
+                ps.runs1.push_back({b0, begin, uint32_t(i)});
+            }
+        }
+
+        if (!tmp2.empty()) {
+            std::sort(tmp2.begin(), tmp2.end(), [](const Tmp2& a, const Tmp2& b) {
+                return a.key != b.key ? a.key < b.key : a.v.dst < b.v.dst;
+            });
+            ps.v2.reserve(tmp2.size());
+            size_t i = 0;
+            while (i < tmp2.size()) {
+                const uint32_t key = tmp2[i].key;
+                const uint32_t begin = uint32_t(i);
+                while (i < tmp2.size() && tmp2[i].key == key) {
+                    ps.v2.push_back(tmp2[i].v);
+                    ++i;
+                }
+                ps.runs2.push_back({uint16_t(key >> 16), uint16_t(key & 0xffffu), begin, uint32_t(i)});
+            }
+        }
+
+        if (ps.v3.size() > 1) {
+            std::sort(ps.v3.begin(), ps.v3.end(), [](const PackedSkin3& a, const PackedSkin3& b) {
+                if (a.b0 != b.b0) return a.b0 < b.b0;
+                if (a.b1 != b.b1) return a.b1 < b.b1;
+                if (a.b2 != b.b2) return a.b2 < b.b2;
+                return a.dst < b.dst;
+            });
+        }
+        if (ps.v4.size() > 1) {
+            std::sort(ps.v4.begin(), ps.v4.end(), [](const PackedSkin4& a, const PackedSkin4& b) {
+                if (a.b0 != b.b0) return a.b0 < b.b0;
+                if (a.b1 != b.b1) return a.b1 < b.b1;
+                if (a.b2 != b.b2) return a.b2 < b.b2;
+                if (a.b3 != b.b3) return a.b3 < b.b3;
+                return a.dst < b.dst;
+            });
+        }
+
+        ps.approx_bytes = ps.v0.size() * sizeof(PackedSkin0) + ps.v1.size() * sizeof(PackedSkin1) +
+                          ps.runs1.size() * sizeof(BoneRun1) + ps.v2.size() * sizeof(PackedSkin2) +
+                          ps.runs2.size() * sizeof(BoneRun2) + ps.v3.size() * sizeof(PackedSkin3) +
+                          ps.v4.size() * sizeof(PackedSkin4) + ps.bone_used.size();
+        if (ps.approx_bytes > kMaxBytes) return nullptr;
+        evict_to_fit(ps.approx_bytes, &mesh);
+        ps.last_use = ++tick;
+        total_bytes += ps.approx_bytes;
+        auto [ins_it, _] = entries.emplace(&mesh, std::move(ps));
+        last_mesh = &mesh;
+        last_entry = &ins_it->second;
+        return last_entry;
+    }
+};
+
+PackedSkinCache& packed_skin_cache() {
+    static PackedSkinCache* c = new PackedSkinCache();  // outlives static teardown
+    return *c;
+}
+
+#if RADICAL_SKIN_NEON
+template <typename OutVertex>
+inline void neon_store_packed_pn(OutVertex& dst, float32x4_t p, float32x4_t n) {
+    vst1_f32(&dst.position.x, vget_low_f32(p));
+    vst1_lane_f32(&dst.position.z, vget_high_f32(p), 0);
+    vst1_f32(&dst.normal.x, vget_low_f32(n));
+    vst1_lane_f32(&dst.normal.z, vget_high_f32(n), 0);
+    if constexpr (std::is_same_v<OutVertex, SkinnedVertex>) dst.tangent = {0.0f, 0.0f, 0.0f, 0.0f};
+}
+
+template <typename OutVertex>
+inline void neon_store_packed_pos(OutVertex& dst, float32x4_t p) {
+    vst1_f32(&dst.position.x, vget_low_f32(p));
+    vst1_lane_f32(&dst.position.z, vget_high_f32(p), 0);
+    if constexpr (std::is_same_v<OutVertex, SkinnedVertex>) dst.tangent = {0.0f, 0.0f, 0.0f, 0.0f};
+}
+
+template <typename OutVertex>
+inline void neon_store_packed_nrm(OutVertex& dst, float32x4_t n) {
+    vst1_f32(&dst.normal.x, vget_low_f32(n));
+    vst1_lane_f32(&dst.normal.z, vget_high_f32(n), 0);
+}
+
+template <typename OutVertex, bool AllUniformOrtho>
+void skin_packed_neon(const PackedSkin& ps, OrthoKind ortho, float inv_scale, const Matrix4* pose_m,
+                      const Matrix4* norm_m, OutVertex* out_v) {
+    (void)ortho;
+    (void)inv_scale;
+    (void)norm_m;
+    // Copy used bone poses into a 16-byte-aligned L1-hot array with m[3]=m[7]=m[11]=0 guaranteed
+    // so transformed normals always have lane 3 == 0 (enabling zero-mask neon_unit3_x4).
+    const size_t nb = ps.max_bone_plus_one;
+    alignas(16) Matrix4 stack_poses[64];
+    static std::vector<Matrix4> heap_poses;
+    Matrix4* ap = stack_poses;
+    if (nb > 64) {
+        heap_poses.resize(nb);
+        ap = heap_poses.data();
+    }
+    for (size_t i = 0; i < nb; ++i) {
+        if (!ps.bone_used[i]) continue;
+        ap[i] = pose_m[i];
+        ap[i].m[3] = 0.0f;
+        ap[i].m[7] = 0.0f;
+        ap[i].m[11] = 0.0f;
+    }
+
+    // 0-bone vertices: copy raw source position & normal unchanged.
+    for (const PackedSkin0& v : ps.v0) {
+        write_skinned_vertex_no_tan(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz});
+    }
+
+    // 1-bone vertices grouped by bone index: load bone matrix ONCE per run, 2x interleaved.
+    if (!ps.runs1.empty()) {
+        const PackedSkin1* v1 = ps.v1.data();
+        if constexpr (AllUniformOrtho) {
+            const bool unit_scale = (ortho == OrthoKind::Orthonormal);
+            for (const BoneRun1& run : ps.runs1) {
+                const float* mp = ap[run.b0].m;
+                const float32x4_t c0 = vld1q_f32(mp + 0);
+                const float32x4_t c1 = vld1q_f32(mp + 4);
+                const float32x4_t c2 = vld1q_f32(mp + 8);
+                const float32x4_t c3 = vld1q_f32(mp + 12);
+                const float32x4_t nc0 = unit_scale ? c0 : vmulq_n_f32(c0, inv_scale);
+                const float32x4_t nc1 = unit_scale ? c1 : vmulq_n_f32(c1, inv_scale);
+                const float32x4_t nc2 = unit_scale ? c2 : vmulq_n_f32(c2, inv_scale);
+                uint32_t i = run.begin;
+                const uint32_t end = run.end;
+                for (; i + 1 < end; i += 2) {
+                    const PackedSkin1& a = v1[i];
+                    const PackedSkin1& b = v1[i + 1];
+                    const float32x2_t a01 = vld1_f32(&a.px);
+                    const float32x2_t a23 = vld1_f32(&a.pz);
+                    const float32x2_t a45 = vld1_f32(&a.ny);
+                    const float32x2_t b01 = vld1_f32(&b.px);
+                    const float32x2_t b23 = vld1_f32(&b.pz);
+                    const float32x2_t b45 = vld1_f32(&b.ny);
+                    float32x4_t pa = vmlaq_lane_f32(c3, c0, a01, 0);
+                    float32x4_t pb = vmlaq_lane_f32(c3, c0, b01, 0);
+                    float32x4_t na = vmulq_lane_f32(nc0, a23, 1);
+                    float32x4_t nbv = vmulq_lane_f32(nc0, b23, 1);
+                    pa = vmlaq_lane_f32(pa, c1, a01, 1);
+                    pb = vmlaq_lane_f32(pb, c1, b01, 1);
+                    na = vmlaq_lane_f32(na, nc1, a45, 0);
+                    nbv = vmlaq_lane_f32(nbv, nc1, b45, 0);
+                    pa = vmlaq_lane_f32(pa, c2, a23, 0);
+                    pb = vmlaq_lane_f32(pb, c2, b23, 0);
+                    na = vmlaq_lane_f32(na, nc2, a45, 1);
+                    nbv = vmlaq_lane_f32(nbv, nc2, b45, 1);
+                    // Orthonormal/uniform-ortho rotated unit normal is already unit length: zero rsqrt!
+                    neon_store_packed_pn(out_v[a.dst], pa, na);
+                    neon_store_packed_pn(out_v[b.dst], pb, nbv);
+                }
+                if (i < end) {
+                    const PackedSkin1& a = v1[i];
+                    const float32x2_t a01 = vld1_f32(&a.px);
+                    const float32x2_t a23 = vld1_f32(&a.pz);
+                    const float32x2_t a45 = vld1_f32(&a.ny);
+                    float32x4_t pa = vmlaq_lane_f32(c3, c0, a01, 0);
+                    float32x4_t na = vmulq_lane_f32(nc0, a23, 1);
+                    pa = vmlaq_lane_f32(pa, c1, a01, 1);
+                    na = vmlaq_lane_f32(na, nc1, a45, 0);
+                    pa = vmlaq_lane_f32(pa, c2, a23, 0);
+                    na = vmlaq_lane_f32(na, nc2, a45, 1);
+                    neon_store_packed_pn(out_v[a.dst], pa, na);
+                }
+            }
+        } else {
+            for (const BoneRun1& run : ps.runs1) {
+                const float* mp = ap[run.b0].m;
+                const float* nm = norm_m[run.b0].m;
+                const float32x4_t c0 = vld1q_f32(mp + 0), c1 = vld1q_f32(mp + 4);
+                const float32x4_t c2 = vld1q_f32(mp + 8), c3 = vld1q_f32(mp + 12);
+                const float32x4_t nc0 = vld1q_f32(nm + 0), nc1 = vld1q_f32(nm + 4), nc2 = vld1q_f32(nm + 8);
+                uint32_t i = run.begin;
+                const uint32_t end = run.end;
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t nv[4];
+                    uint32_t dsts[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const PackedSkin1& a = v1[i + uint32_t(k)];
+                        dsts[k] = a.dst;
+                        const float32x2_t a01 = vld1_f32(&a.px), a23 = vld1_f32(&a.pz), a45 = vld1_f32(&a.ny);
+                        float32x4_t p = vmlaq_lane_f32(c3, c0, a01, 0);
+                        float32x4_t n = vmulq_lane_f32(nc0, a23, 1);
+                        p = vmlaq_lane_f32(p, c1, a01, 1);
+                        n = vmlaq_lane_f32(n, nc1, a45, 0);
+                        p = vmlaq_lane_f32(p, c2, a23, 0);
+                        n = vmlaq_lane_f32(n, nc2, a45, 1);
+                        neon_store_packed_pos(out_v[dsts[k]], p);
+                        nv[k] = n;
+                    }
+                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+                }
+                for (; i < end; ++i) {
+                    const PackedSkin1& a = v1[i];
+                    const float32x2_t a01 = vld1_f32(&a.px), a23 = vld1_f32(&a.pz), a45 = vld1_f32(&a.ny);
+                    float32x4_t p = vmlaq_lane_f32(c3, c0, a01, 0);
+                    float32x4_t n = vmulq_lane_f32(nc0, a23, 1);
+                    p = vmlaq_lane_f32(p, c1, a01, 1);
+                    n = vmlaq_lane_f32(n, nc1, a45, 0);
+                    p = vmlaq_lane_f32(p, c2, a23, 0);
+                    n = vmlaq_lane_f32(n, nc2, a45, 1);
+                    neon_store_packed_pn(out_v[a.dst], p, neon_unit3_z0(n));
+                }
+            }
+        }
+    }
+
+    // 2-bone vertices grouped by (b0, b1) pair: hoist M0 and dM = M1 - M0 once per pair,
+    // blend column-by-column in-register (zero matrix loads per vertex), and batch-normalize 4 normals.
+    if (!ps.runs2.empty()) {
+        const PackedSkin2* v2 = ps.v2.data();
+        if constexpr (AllUniformOrtho) {
+            for (const BoneRun2& run : ps.runs2) {
+                const float* m0 = ap[run.b0].m;
+                const float* m1 = ap[run.b1].m;
+                const float32x4_t a0 = vld1q_f32(m0 + 0), d0 = vsubq_f32(vld1q_f32(m1 + 0), a0);
+                const float32x4_t a1 = vld1q_f32(m0 + 4), d1 = vsubq_f32(vld1q_f32(m1 + 4), a1);
+                const float32x4_t a2 = vld1q_f32(m0 + 8), d2 = vsubq_f32(vld1q_f32(m1 + 8), a2);
+                const float32x4_t a3 = vld1q_f32(m0 + 12), d3 = vsubq_f32(vld1q_f32(m1 + 12), a3);
+                uint32_t i = run.begin;
+                const uint32_t end = run.end;
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t nv[4];
+                    uint32_t dsts[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const PackedSkin2& v = v2[i + uint32_t(k)];
+                        dsts[k] = v.dst;
+                        const float w1 = v.w1;
+                        const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
+                        float32x4_t p = vmlaq_n_f32(a3, d3, w1);
+                        float32x4_t col = vmlaq_n_f32(a0, d0, w1);
+                        p = vmlaq_lane_f32(p, col, v01, 0);
+                        float32x4_t n = vmulq_lane_f32(col, v23, 1);
+                        col = vmlaq_n_f32(a1, d1, w1);
+                        p = vmlaq_lane_f32(p, col, v01, 1);
+                        n = vmlaq_lane_f32(n, col, v45, 0);
+                        col = vmlaq_n_f32(a2, d2, w1);
+                        p = vmlaq_lane_f32(p, col, v23, 0);
+                        n = vmlaq_lane_f32(n, col, v45, 1);
+                        neon_store_packed_pos(out_v[dsts[k]], p);
+                        nv[k] = n;
+                    }
+                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+                }
+                for (; i < end; ++i) {
+                    const PackedSkin2& v = v2[i];
+                    const float w1 = v.w1;
+                    const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
+                    float32x4_t p = vmlaq_n_f32(a3, d3, w1);
+                    float32x4_t col = vmlaq_n_f32(a0, d0, w1);
+                    p = vmlaq_lane_f32(p, col, v01, 0);
+                    float32x4_t n = vmulq_lane_f32(col, v23, 1);
+                    col = vmlaq_n_f32(a1, d1, w1);
+                    p = vmlaq_lane_f32(p, col, v01, 1);
+                    n = vmlaq_lane_f32(n, col, v45, 0);
+                    col = vmlaq_n_f32(a2, d2, w1);
+                    p = vmlaq_lane_f32(p, col, v23, 0);
+                    n = vmlaq_lane_f32(n, col, v45, 1);
+                    neon_store_packed_pn(out_v[v.dst], p, neon_unit3_z0(n));
+                }
+            }
+        } else {
+            for (const BoneRun2& run : ps.runs2) {
+                const float* m0 = ap[run.b0].m;
+                const float* m1 = ap[run.b1].m;
+                const float* nm0 = norm_m[run.b0].m;
+                const float* nm1 = norm_m[run.b1].m;
+                uint32_t i = run.begin;
+                const uint32_t end = run.end;
+                for (; i + 3 < end; i += 4) {
+                    float32x4_t nv[4];
+                    uint32_t dsts[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const PackedSkin2& v = v2[i + uint32_t(k)];
+                        dsts[k] = v.dst;
+                        const float w1 = v.w1, w0 = 1.0f - w1;
+                        const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
+                        const float32x4_t p0 = vmlaq_lane_f32(
+                            vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m0 + 12), vld1q_f32(m0 + 0), v01, 0),
+                                           vld1q_f32(m0 + 4), v01, 1),
+                            vld1q_f32(m0 + 8), v23, 0);
+                        const float32x4_t p1 = vmlaq_lane_f32(
+                            vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m1 + 12), vld1q_f32(m1 + 0), v01, 0),
+                                           vld1q_f32(m1 + 4), v01, 1),
+                            vld1q_f32(m1 + 8), v23, 0);
+                        const float32x4_t p = vmlaq_n_f32(vmulq_n_f32(p0, w0), p1, w1);
+                        const float32x4_t n0 = vmlaq_lane_f32(
+                            vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(nm0 + 0), v23, 1), vld1q_f32(nm0 + 4), v45, 0),
+                            vld1q_f32(nm0 + 8), v45, 1);
+                        const float32x4_t n1 = vmlaq_lane_f32(
+                            vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(nm1 + 0), v23, 1), vld1q_f32(nm1 + 4), v45, 0),
+                            vld1q_f32(nm1 + 8), v45, 1);
+                        neon_store_packed_pos(out_v[dsts[k]], p);
+                        nv[k] = vmlaq_n_f32(vmulq_n_f32(n0, w0), n1, w1);
+                    }
+                    neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+                    for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+                }
+                for (; i < end; ++i) {
+                    const PackedSkin2& v = v2[i];
+                    const float w1 = v.w1, w0 = 1.0f - w1;
+                    const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
+                    const float32x4_t p0 = vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m0 + 12), vld1q_f32(m0 + 0), v01, 0),
+                                       vld1q_f32(m0 + 4), v01, 1),
+                        vld1q_f32(m0 + 8), v23, 0);
+                    const float32x4_t p1 = vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m1 + 12), vld1q_f32(m1 + 0), v01, 0),
+                                       vld1q_f32(m1 + 4), v01, 1),
+                        vld1q_f32(m1 + 8), v23, 0);
+                    const float32x4_t p = vmlaq_n_f32(vmulq_n_f32(p0, w0), p1, w1);
+                    const float32x4_t n0 = vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(nm0 + 0), v23, 1), vld1q_f32(nm0 + 4), v45, 0),
+                        vld1q_f32(nm0 + 8), v45, 1);
+                    const float32x4_t n1 = vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(nm1 + 0), v23, 1), vld1q_f32(nm1 + 4), v45, 0),
+                        vld1q_f32(nm1 + 8), v45, 1);
+                    neon_store_packed_pn(out_v[v.dst], p, neon_unit3_z0(vmlaq_n_f32(vmulq_n_f32(n0, w0), n1, w1)));
+                }
+            }
+        }
+    }
+
+    // 3-bone vertices: branchless, pre-normalized weights, 4-wide batch normalizer.
+    if (!ps.v3.empty()) {
+        const PackedSkin3* v3 = ps.v3.data();
+        const size_t n3 = ps.v3.size();
+        auto eval3 = [&](const PackedSkin3& v, float32x4_t& out_p, float32x4_t& out_n) {
+            const float* m0 = ap[v.b0].m;
+            const float* m1 = ap[v.b1].m;
+            const float* m2 = ap[v.b2].m;
+            const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
+            const float32x2_t w01 = vld1_f32(&v.w0);
+            const float32x2_t w2d = vld1_dup_f32(&v.w2);
+            if constexpr (AllUniformOrtho) {
+                auto blend_col = [&](int off) {
+                    float32x4_t c = vmulq_lane_f32(vld1q_f32(m0 + off), w01, 0);
+                    c = vmlaq_lane_f32(c, vld1q_f32(m1 + off), w01, 1);
+                    return vmlaq_lane_f32(c, vld1q_f32(m2 + off), w2d, 0);
+                };
+                float32x4_t p = blend_col(12);
+                float32x4_t col = blend_col(0);
+                p = vmlaq_lane_f32(p, col, v01, 0);
+                float32x4_t n = vmulq_lane_f32(col, v23, 1);
+                col = blend_col(4);
+                p = vmlaq_lane_f32(p, col, v01, 1);
+                n = vmlaq_lane_f32(n, col, v45, 0);
+                col = blend_col(8);
+                out_p = vmlaq_lane_f32(p, col, v23, 0);
+                out_n = vmlaq_lane_f32(n, col, v45, 1);
+            } else {
+                const float* nm0 = norm_m[v.b0].m;
+                const float* nm1 = norm_m[v.b1].m;
+                const float* nm2 = norm_m[v.b2].m;
+                auto tp = [&](const float* m) {
+                    return vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), v01, 0), vld1q_f32(m + 4),
+                                       v01, 1),
+                        vld1q_f32(m + 8), v23, 0);
+                };
+                auto tn = [&](const float* m) {
+                    return vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(m + 0), v23, 1), vld1q_f32(m + 4), v45, 0),
+                        vld1q_f32(m + 8), v45, 1);
+                };
+                out_p = vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tp(m0), w01, 0), tp(m1), w01, 1), tp(m2), w2d, 0);
+                out_n =
+                    vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tn(nm0), w01, 0), tn(nm1), w01, 1), tn(nm2), w2d, 0);
+            }
+        };
+        size_t i = 0;
+        for (; i + 3 < n3; i += 4) {
+            float32x4_t nv[4];
+            uint32_t dsts[4];
+            for (int k = 0; k < 4; ++k) {
+                float32x4_t p;
+                dsts[k] = v3[i + size_t(k)].dst;
+                eval3(v3[i + size_t(k)], p, nv[k]);
+                neon_store_packed_pos(out_v[dsts[k]], p);
+            }
+            neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+            for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+        }
+        for (; i < n3; ++i) {
+            float32x4_t p, n;
+            eval3(v3[i], p, n);
+            neon_store_packed_pn(out_v[v3[i].dst], p, neon_unit3_z0(n));
+        }
+    }
+
+    // 4-bone vertices: branchless, pre-normalized weights, 4-wide batch normalizer.
+    if (!ps.v4.empty()) {
+        const PackedSkin4* v4 = ps.v4.data();
+        const size_t n4 = ps.v4.size();
+        auto eval4 = [&](const PackedSkin4& v, float32x4_t& out_p, float32x4_t& out_n) {
+            const float* m0 = ap[v.b0].m;
+            const float* m1 = ap[v.b1].m;
+            const float* m2 = ap[v.b2].m;
+            const float* m3 = ap[v.b3].m;
+            const float32x2_t v01 = vld1_f32(&v.px), v23 = vld1_f32(&v.pz), v45 = vld1_f32(&v.ny);
+            const float32x2_t w01 = vld1_f32(&v.w0), w23 = vld1_f32(&v.w2);
+            if constexpr (AllUniformOrtho) {
+                auto blend_col = [&](int off) {
+                    float32x4_t c = vmulq_lane_f32(vld1q_f32(m0 + off), w01, 0);
+                    c = vmlaq_lane_f32(c, vld1q_f32(m1 + off), w01, 1);
+                    c = vmlaq_lane_f32(c, vld1q_f32(m2 + off), w23, 0);
+                    return vmlaq_lane_f32(c, vld1q_f32(m3 + off), w23, 1);
+                };
+                float32x4_t p = blend_col(12);
+                float32x4_t col = blend_col(0);
+                p = vmlaq_lane_f32(p, col, v01, 0);
+                float32x4_t n = vmulq_lane_f32(col, v23, 1);
+                col = blend_col(4);
+                p = vmlaq_lane_f32(p, col, v01, 1);
+                n = vmlaq_lane_f32(n, col, v45, 0);
+                col = blend_col(8);
+                out_p = vmlaq_lane_f32(p, col, v23, 0);
+                out_n = vmlaq_lane_f32(n, col, v45, 1);
+            } else {
+                const float* nm0 = norm_m[v.b0].m;
+                const float* nm1 = norm_m[v.b1].m;
+                const float* nm2 = norm_m[v.b2].m;
+                const float* nm3 = norm_m[v.b3].m;
+                auto tp = [&](const float* m) {
+                    return vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmlaq_lane_f32(vld1q_f32(m + 12), vld1q_f32(m + 0), v01, 0), vld1q_f32(m + 4),
+                                       v01, 1),
+                        vld1q_f32(m + 8), v23, 0);
+                };
+                auto tn = [&](const float* m) {
+                    return vmlaq_lane_f32(
+                        vmlaq_lane_f32(vmulq_lane_f32(vld1q_f32(m + 0), v23, 1), vld1q_f32(m + 4), v45, 0),
+                        vld1q_f32(m + 8), v45, 1);
+                };
+                out_p = vmlaq_lane_f32(
+                    vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tp(m0), w01, 0), tp(m1), w01, 1), tp(m2), w23, 0),
+                    tp(m3), w23, 1);
+                out_n = vmlaq_lane_f32(
+                    vmlaq_lane_f32(vmlaq_lane_f32(vmulq_lane_f32(tn(nm0), w01, 0), tn(nm1), w01, 1), tn(nm2), w23, 0),
+                    tn(nm3), w23, 1);
+            }
+        };
+        size_t i = 0;
+        for (; i + 3 < n4; i += 4) {
+            float32x4_t nv[4];
+            uint32_t dsts[4];
+            for (int k = 0; k < 4; ++k) {
+                float32x4_t p;
+                dsts[k] = v4[i + size_t(k)].dst;
+                eval4(v4[i + size_t(k)], p, nv[k]);
+                neon_store_packed_pos(out_v[dsts[k]], p);
+            }
+            neon_unit3_x4(nv[0], nv[1], nv[2], nv[3]);
+            for (int k = 0; k < 4; ++k) neon_store_packed_nrm(out_v[dsts[k]], nv[k]);
+        }
+        for (; i < n4; ++i) {
+            float32x4_t p, n;
+            eval4(v4[i], p, n);
+            neon_store_packed_pn(out_v[v4[i].dst], p, neon_unit3_z0(n));
+        }
+    }
+}
+#else
+template <typename OutVertex, bool AllUniformOrtho>
+void skin_packed_scalar(const PackedSkin& ps, OrthoKind ortho, float inv_scale, const Matrix4* pose_m,
+                        const Matrix4* norm_m, OutVertex* out_v) {
+    (void)ortho;
+    (void)inv_scale;
+    (void)norm_m;
+    for (const PackedSkin0& v : ps.v0) {
+        write_skinned_vertex_no_tan(out_v[v.dst], {v.px, v.py, v.pz}, {v.nx, v.ny, v.nz});
+    }
+
+    if (!ps.runs1.empty()) {
+        const PackedSkin1* v1 = ps.v1.data();
+        if constexpr (AllUniformOrtho) {
+            const bool unit_scale = (ortho == OrthoKind::Orthonormal);
+            for (const BoneRun1& run : ps.runs1) {
+                const float* m = pose_m[run.b0].m;
+                const float m0 = m[0], m1 = m[1], m2 = m[2];
+                const float m4 = m[4], m5 = m[5], m6 = m[6];
+                const float m8 = m[8], m9 = m[9], m10 = m[10];
+                const float m12 = m[12], m13 = m[13], m14 = m[14];
+                const float n0 = unit_scale ? m0 : m0 * inv_scale;
+                const float n1 = unit_scale ? m1 : m1 * inv_scale;
+                const float n2 = unit_scale ? m2 : m2 * inv_scale;
+                const float n4 = unit_scale ? m4 : m4 * inv_scale;
+                const float n5 = unit_scale ? m5 : m5 * inv_scale;
+                const float n6 = unit_scale ? m6 : m6 * inv_scale;
+                const float n8 = unit_scale ? m8 : m8 * inv_scale;
+                const float n9 = unit_scale ? m9 : m9 * inv_scale;
+                const float n10 = unit_scale ? m10 : m10 * inv_scale;
+                for (uint32_t i = run.begin; i < run.end; ++i) {
+                    const PackedSkin1& v = v1[i];
+                    const Vector3 p{m0 * v.px + m4 * v.py + m8 * v.pz + m12,
+                                    m1 * v.px + m5 * v.py + m9 * v.pz + m13,
+                                    m2 * v.px + m6 * v.py + m10 * v.pz + m14};
+                    const Vector3 n{n0 * v.nx + n4 * v.ny + n8 * v.nz,
+                                    n1 * v.nx + n5 * v.ny + n9 * v.nz,
+                                    n2 * v.nx + n6 * v.ny + n10 * v.nz};
+                    write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+                }
+            }
+        } else {
+            for (const BoneRun1& run : ps.runs1) {
+                const Matrix4& pm = pose_m[run.b0];
+                const Matrix4& nm = norm_m[run.b0];
+                for (uint32_t i = run.begin; i < run.end; ++i) {
+                    const PackedSkin1& v = v1[i];
+                    write_skinned_vertex_no_tan(out_v[v.dst], pm.point({v.px, v.py, v.pz}),
+                                                unit(nm.vector({v.nx, v.ny, v.nz})));
+                }
+            }
+        }
+    }
+
+    if (!ps.runs2.empty()) {
+        const PackedSkin2* v2 = ps.v2.data();
+        if constexpr (AllUniformOrtho) {
+            for (const BoneRun2& run : ps.runs2) {
+                const float* a = pose_m[run.b0].m;
+                const float* b = pose_m[run.b1].m;
+                const float d0 = b[0] - a[0], d1 = b[1] - a[1], d2 = b[2] - a[2];
+                const float d4 = b[4] - a[4], d5 = b[5] - a[5], d6 = b[6] - a[6];
+                const float d8 = b[8] - a[8], d9 = b[9] - a[9], d10 = b[10] - a[10];
+                const float d12 = b[12] - a[12], d13 = b[13] - a[13], d14 = b[14] - a[14];
+                for (uint32_t i = run.begin; i < run.end; ++i) {
+                    const PackedSkin2& v = v2[i];
+                    const float w1 = v.w1;
+                    const float c0 = a[0] + w1 * d0, c1 = a[1] + w1 * d1, c2 = a[2] + w1 * d2;
+                    const float c4 = a[4] + w1 * d4, c5 = a[5] + w1 * d5, c6 = a[6] + w1 * d6;
+                    const float c8 = a[8] + w1 * d8, c9 = a[9] + w1 * d9, c10 = a[10] + w1 * d10;
+                    const float c12 = a[12] + w1 * d12, c13 = a[13] + w1 * d13, c14 = a[14] + w1 * d14;
+                    const Vector3 p{c0 * v.px + c4 * v.py + c8 * v.pz + c12,
+                                    c1 * v.px + c5 * v.py + c9 * v.pz + c13,
+                                    c2 * v.px + c6 * v.py + c10 * v.pz + c14};
+                    const Vector3 n = unit({c0 * v.nx + c4 * v.ny + c8 * v.nz,
+                                            c1 * v.nx + c5 * v.ny + c9 * v.nz,
+                                            c2 * v.nx + c6 * v.ny + c10 * v.nz});
+                    write_skinned_vertex_no_tan(out_v[v.dst], p, n);
+                }
+            }
+        } else {
+            for (const BoneRun2& run : ps.runs2) {
+                const Matrix4& pm0 = pose_m[run.b0];
+                const Matrix4& pm1 = pose_m[run.b1];
+                const Matrix4& nm0 = norm_m[run.b0];
+                const Matrix4& nm1 = norm_m[run.b1];
+                for (uint32_t i = run.begin; i < run.end; ++i) {
+                    const PackedSkin2& v = v2[i];
+                    const float w1 = v.w1, w0 = 1.0f - w1;
+                    const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
+                    const Vector3 p0 = pm0.point(vp), p1 = pm1.point(vp);
+                    const Vector3 n0 = nm0.vector(vn), n1 = nm1.vector(vn);
+                    write_skinned_vertex_no_tan(out_v[v.dst],
+                                                {p0.x * w0 + p1.x * w1, p0.y * w0 + p1.y * w1, p0.z * w0 + p1.z * w1},
+                                                unit({n0.x * w0 + n1.x * w1, n0.y * w0 + n1.y * w1,
+                                                      n0.z * w0 + n1.z * w1}));
+                }
+            }
+        }
+    }
+
+    for (const PackedSkin3& v : ps.v3) {
+        const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
+        if constexpr (AllUniformOrtho) {
+            const float* m0 = pose_m[v.b0].m;
+            const float* m1 = pose_m[v.b1].m;
+            const float* m2 = pose_m[v.b2].m;
+            const float w0 = v.w0, w1 = v.w1, w2 = v.w2;
+            const float c0 = m0[0] * w0 + m1[0] * w1 + m2[0] * w2;
+            const float c1 = m0[1] * w0 + m1[1] * w1 + m2[1] * w2;
+            const float c2 = m0[2] * w0 + m1[2] * w1 + m2[2] * w2;
+            const float c4 = m0[4] * w0 + m1[4] * w1 + m2[4] * w2;
+            const float c5 = m0[5] * w0 + m1[5] * w1 + m2[5] * w2;
+            const float c6 = m0[6] * w0 + m1[6] * w1 + m2[6] * w2;
+            const float c8 = m0[8] * w0 + m1[8] * w1 + m2[8] * w2;
+            const float c9 = m0[9] * w0 + m1[9] * w1 + m2[9] * w2;
+            const float c10 = m0[10] * w0 + m1[10] * w1 + m2[10] * w2;
+            const float c12 = m0[12] * w0 + m1[12] * w1 + m2[12] * w2;
+            const float c13 = m0[13] * w0 + m1[13] * w1 + m2[13] * w2;
+            const float c14 = m0[14] * w0 + m1[14] * w1 + m2[14] * w2;
+            write_skinned_vertex_no_tan(out_v[v.dst],
+                                        {c0 * vp.x + c4 * vp.y + c8 * vp.z + c12,
+                                         c1 * vp.x + c5 * vp.y + c9 * vp.z + c13,
+                                         c2 * vp.x + c6 * vp.y + c10 * vp.z + c14},
+                                        unit({c0 * vn.x + c4 * vn.y + c8 * vn.z,
+                                              c1 * vn.x + c5 * vn.y + c9 * vn.z,
+                                              c2 * vn.x + c6 * vn.y + c10 * vn.z}));
+        } else {
+            const Vector3 p0 = pose_m[v.b0].point(vp), p1 = pose_m[v.b1].point(vp), p2 = pose_m[v.b2].point(vp);
+            const Vector3 n0 = norm_m[v.b0].vector(vn), n1 = norm_m[v.b1].vector(vn), n2 = norm_m[v.b2].vector(vn);
+            write_skinned_vertex_no_tan(
+                out_v[v.dst],
+                {p0.x * v.w0 + p1.x * v.w1 + p2.x * v.w2, p0.y * v.w0 + p1.y * v.w1 + p2.y * v.w2,
+                 p0.z * v.w0 + p1.z * v.w1 + p2.z * v.w2},
+                unit({n0.x * v.w0 + n1.x * v.w1 + n2.x * v.w2, n0.y * v.w0 + n1.y * v.w1 + n2.y * v.w2,
+                      n0.z * v.w0 + n1.z * v.w1 + n2.z * v.w2}));
+        }
+    }
+
+    for (const PackedSkin4& v : ps.v4) {
+        const Vector3 vp{v.px, v.py, v.pz}, vn{v.nx, v.ny, v.nz};
+        if constexpr (AllUniformOrtho) {
+            const float* m0 = pose_m[v.b0].m;
+            const float* m1 = pose_m[v.b1].m;
+            const float* m2 = pose_m[v.b2].m;
+            const float* m3 = pose_m[v.b3].m;
+            const float w0 = v.w0, w1 = v.w1, w2 = v.w2, w3 = v.w3;
+            const float c0 = m0[0] * w0 + m1[0] * w1 + m2[0] * w2 + m3[0] * w3;
+            const float c1 = m0[1] * w0 + m1[1] * w1 + m2[1] * w2 + m3[1] * w3;
+            const float c2 = m0[2] * w0 + m1[2] * w1 + m2[2] * w2 + m3[2] * w3;
+            const float c4 = m0[4] * w0 + m1[4] * w1 + m2[4] * w2 + m3[4] * w3;
+            const float c5 = m0[5] * w0 + m1[5] * w1 + m2[5] * w2 + m3[5] * w3;
+            const float c6 = m0[6] * w0 + m1[6] * w1 + m2[6] * w2 + m3[6] * w3;
+            const float c8 = m0[8] * w0 + m1[8] * w1 + m2[8] * w2 + m3[8] * w3;
+            const float c9 = m0[9] * w0 + m1[9] * w1 + m2[9] * w2 + m3[9] * w3;
+            const float c10 = m0[10] * w0 + m1[10] * w1 + m2[10] * w2 + m3[10] * w3;
+            const float c12 = m0[12] * w0 + m1[12] * w1 + m2[12] * w2 + m3[12] * w3;
+            const float c13 = m0[13] * w0 + m1[13] * w1 + m2[13] * w2 + m3[13] * w3;
+            const float c14 = m0[14] * w0 + m1[14] * w1 + m2[14] * w2 + m3[14] * w3;
+            write_skinned_vertex_no_tan(out_v[v.dst],
+                                        {c0 * vp.x + c4 * vp.y + c8 * vp.z + c12,
+                                         c1 * vp.x + c5 * vp.y + c9 * vp.z + c13,
+                                         c2 * vp.x + c6 * vp.y + c10 * vp.z + c14},
+                                        unit({c0 * vn.x + c4 * vn.y + c8 * vn.z,
+                                              c1 * vn.x + c5 * vn.y + c9 * vn.z,
+                                              c2 * vn.x + c6 * vn.y + c10 * vn.z}));
+        } else {
+            const Vector3 p0 = pose_m[v.b0].point(vp), p1 = pose_m[v.b1].point(vp);
+            const Vector3 p2 = pose_m[v.b2].point(vp), p3 = pose_m[v.b3].point(vp);
+            const Vector3 n0 = norm_m[v.b0].vector(vn), n1 = norm_m[v.b1].vector(vn);
+            const Vector3 n2 = norm_m[v.b2].vector(vn), n3 = norm_m[v.b3].vector(vn);
+            write_skinned_vertex_no_tan(
+                out_v[v.dst],
+                {p0.x * v.w0 + p1.x * v.w1 + p2.x * v.w2 + p3.x * v.w3,
+                 p0.y * v.w0 + p1.y * v.w1 + p2.y * v.w2 + p3.y * v.w3,
+                 p0.z * v.w0 + p1.z * v.w1 + p2.z * v.w2 + p3.z * v.w3},
+                unit({n0.x * v.w0 + n1.x * v.w1 + n2.x * v.w2 + n3.x * v.w3,
+                      n0.y * v.w0 + n1.y * v.w1 + n2.y * v.w2 + n3.y * v.w3,
+                      n0.z * v.w0 + n1.z * v.w1 + n2.z * v.w2 + n3.z * v.w3}));
+        }
+    }
+}
+#endif
+
 // Checks whether every valid bone pose is affine + uniform-orthogonal with a shared positive scale.
-// If so, returns true without touching `norm_mats` (normal skinning reuses `poses.poses` directly).
-// Otherwise computes inverse-transpose 3x3 normal matrices into `norm_mats` and returns false.
-bool prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix4>& norm_mats) {
+// If so, returns Orthonormal (ref_s2 ~= 1) or UniformOrtho (with `out_inv_scale = 1/sqrt(ref_s2)`)
+// without touching `norm_mats`. Otherwise computes inverse-transpose 3x3 normal matrices (with row 3
+// zeroed for zero-mask NEON normalization) into `norm_mats` and returns General.
+OrthoKind prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix4>& norm_mats, float& out_inv_scale) {
     const size_t count = poses.poses.size();
     float ref_s2 = 1.0f;
     bool has_ref = false;
     bool all_uniform_ortho = true;
+    auto is_affine_row3 = [](const float* m) {
+        return std::fabs(m[3]) <= 1e-6f && std::fabs(m[7]) <= 1e-6f && std::fabs(m[11]) <= 1e-6f &&
+               std::fabs(m[15] - 1.0f) <= 1e-5f;
+    };
     for (size_t i = 0; i < count; ++i) {
         if (!poses.valid[i]) continue;
         const float* m = poses.poses[i].m;
-        if (!(m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f &&
-              is_uniform_orthogonal_3x3(m, ref_s2, has_ref))) {
+        if (!(is_affine_row3(m) && is_uniform_orthogonal_3x3(m, ref_s2, has_ref))) {
             all_uniform_ortho = false;
             break;
         }
     }
-    if (all_uniform_ortho) return true;
+    if (all_uniform_ortho) {
+        if (!has_ref || std::fabs(ref_s2 - 1.0f) <= 1e-4f) {
+            out_inv_scale = 1.0f;
+            return OrthoKind::Orthonormal;
+        }
+        out_inv_scale = 1.0f / std::sqrt(ref_s2);
+        return OrthoKind::UniformOrtho;
+    }
 
+    out_inv_scale = 1.0f;
     norm_mats.assign(count, Matrix4{});
     for (size_t i = 0; i < count; ++i) {
         if (!poses.valid[i]) continue;
         const float* m = poses.poses[i].m;
         Matrix4& nm = norm_mats[i];
-        if (m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f) {
+        if (is_affine_row3(m)) {
             float bone_s2 = 1.0f;
             bool bone_has_ref = false;
             if (is_uniform_orthogonal_3x3(m, bone_s2, bone_has_ref)) {
                 if (std::fabs(bone_s2 - 1.0f) <= 1e-4f) {
                     nm = poses.poses[i];
+                    nm.m[3] = nm.m[7] = nm.m[11] = 0.0f;
                 } else {
                     const float inv_s2 = 1.0f / bone_s2;
                     nm.m[0] = m[0] * inv_s2; nm.m[1] = m[1] * inv_s2; nm.m[2] = m[2] * inv_s2;
@@ -720,7 +1708,7 @@ bool prepare_normal_matrices(const SkinBonePoses& poses, std::vector<Matrix4>& n
                 for (int c = 0; c < 3; ++c) nm.at(r, c) = inv.at(c, r);
         }
     }
-    return false;
+    return OrthoKind::General;
 }
 
 template <typename OutVertex>
@@ -736,7 +1724,9 @@ bool skin_vertices_core(const Mesh& mesh, const SkinBonePoses& poses, OutVertex*
 
     const bool has_tangents = (tangents && tangents->size > 0);
     static std::vector<Matrix4> norm_mats;
-    const bool all_uniform_ortho = normals ? prepare_normal_matrices(poses, norm_mats) : true;
+    float inv_scale = 1.0f;
+    const OrthoKind ortho = normals ? prepare_normal_matrices(poses, norm_mats, inv_scale) : OrthoKind::Orthonormal;
+    const bool all_uniform_ortho = (ortho != OrthoKind::General);
     const Matrix4* pose_m = poses.poses.data();
     const Matrix4* norm_m = all_uniform_ortho ? pose_m : norm_mats.data();
     const uint8_t* valid_b = poses.valid.data();
@@ -746,6 +1736,39 @@ bool skin_vertices_core(const Mesh& mesh, const SkinBonePoses& poses, OutVertex*
     const int wdim = weights ? weights->dim : 0;
     const bool fast_pos = (positions->format == gfx::AttribFormat::Float32 && positions->dim == 3);
     const bool fast_nrm = (normals && normals->format == gfx::AttribFormat::Float32 && normals->dim == 3);
+
+    // Primary ultra-fast path: pre-packed per-Mesh bone-run streams (zero weight/bounds validation,
+    // hoisted per-run bone matrices, 0-rsqrt orthonormal 1-bone normals, 4-wide NEON normalizer).
+    if (!has_tangents && fast_pos && fast_nrm) {
+        if (const PackedSkin* ps = packed_skin_cache().get_or_build(mesh)) {
+            bool all_used_valid = (count >= ps->max_bone_plus_one);
+            if (all_used_valid) {
+                for (size_t i = 0; i < ps->max_bone_plus_one; ++i) {
+                    if (ps->bone_used[i] && !valid_b[i]) {
+                        all_used_valid = false;
+                        break;
+                    }
+                }
+            }
+            if (all_used_valid) {
+#if RADICAL_SKIN_NEON
+                if (all_uniform_ortho) {
+                    skin_packed_neon<OutVertex, true>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
+                } else {
+                    skin_packed_neon<OutVertex, false>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
+                }
+#else
+                if (all_uniform_ortho) {
+                    skin_packed_scalar<OutVertex, true>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
+                } else {
+                    skin_packed_scalar<OutVertex, false>(*ps, ortho, inv_scale, pose_m, norm_m, out_v);
+                }
+#endif
+                return true;
+            }
+        }
+    }
+
     const bool fast_tan = (has_tangents && tangents->format == gfx::AttribFormat::Float32 && tangents->dim == 4);
     const bool fast_wt = (weights && weights->format == gfx::AttribFormat::Float32 && wdim >= 1 && wdim <= 4);
     const bool fast_idx_u32 =
@@ -1077,6 +2100,114 @@ bool try_rigid_single_bone_world(const Mesh& mesh, const SkinnedMeshRenderer& sk
     return true;
 }
 
+namespace {
+
+float g_skin_pose_eps_override = -1.0f;
+
+// Fast 3D affine inverse with exact bottom row [0, 0, 0, 1] (avoids Matrix4::inverse()'s ~1 ULP
+// drift in m[15] that otherwise breaks mul_affine() and prepare_normal_matrices() affine checks).
+Matrix4 invert_affine_or_general(const Matrix4& a) {
+    const float* m = a.m;
+    if (m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f) {
+        const float c00 = m[5] * m[10] - m[9] * m[6];
+        const float c10 = -(m[4] * m[10] - m[8] * m[6]);
+        const float c20 = m[4] * m[9] - m[8] * m[5];
+        const float det = m[0] * c00 + m[1] * c10 + m[2] * c20;
+        if (det != 0.0f && std::isfinite(det)) {
+            const float inv = 1.0f / det;
+            if (std::isfinite(inv)) {
+                Matrix4 o{};
+                o.m[0] = c00 * inv;
+                o.m[4] = c10 * inv;
+                o.m[8] = c20 * inv;
+                o.m[1] = -(m[1] * m[10] - m[9] * m[2]) * inv;
+                o.m[5] = (m[0] * m[10] - m[8] * m[2]) * inv;
+                o.m[9] = -(m[0] * m[9] - m[8] * m[1]) * inv;
+                o.m[2] = (m[1] * m[6] - m[5] * m[2]) * inv;
+                o.m[6] = -(m[0] * m[6] - m[4] * m[2]) * inv;
+                o.m[10] = (m[0] * m[5] - m[4] * m[1]) * inv;
+                const float tx = m[12], ty = m[13], tz = m[14];
+                o.m[12] = -(o.m[0] * tx + o.m[4] * ty + o.m[8] * tz);
+                o.m[13] = -(o.m[1] * tx + o.m[5] * ty + o.m[9] * tz);
+                o.m[14] = -(o.m[2] * tx + o.m[6] * ty + o.m[10] * tz);
+                o.m[15] = 1.0f;
+                return o;
+            }
+        }
+    }
+    return a.inverse();
+}
+
+struct CachedBonePtrs {
+    uint64_t graveyard_epoch = 0;
+    size_t bone_count = 0;
+    uint64_t bone_hash = 0;
+    std::vector<Transform*> ptrs;
+};
+
+struct BoneResolveCache {
+    std::unordered_map<const SkinnedMeshRenderer*, CachedBonePtrs> entries;
+    const SkinnedMeshRenderer* last_skin = nullptr;
+    CachedBonePtrs* last_entry = nullptr;
+
+    void erase(const SkinnedMeshRenderer* skin) {
+        if (last_skin == skin) {
+            last_skin = nullptr;
+            last_entry = nullptr;
+        }
+        entries.erase(skin);
+    }
+
+    CachedBonePtrs& lookup(const SkinnedMeshRenderer* skin) {
+        if (last_skin == skin && last_entry) return *last_entry;
+        auto& e = entries[skin];
+        last_skin = skin;
+        last_entry = &e;
+        return e;
+    }
+};
+
+BoneResolveCache& bone_resolve_cache() {
+    static BoneResolveCache* c = new BoneResolveCache();  // outlives static teardown
+    return *c;
+}
+
+uint64_t hash_bone_ids(const std::vector<int32_t>& ids) {
+    uint64_t h = 14695981039346656037ull;
+    for (int32_t id : ids) {
+        h ^= uint64_t(uint32_t(id));
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+}  // namespace
+
+float skin_pose_epsilon() {
+    if (g_skin_pose_eps_override >= 0.0f) return g_skin_pose_eps_override;
+    static const float env_eps = []() -> float {
+        const char* s = std::getenv("RADICAL_SKIN_POSE_EPS");
+        if (!s || !*s) return 0.0f;
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end == s || !std::isfinite(v) || v < 0.0f) return 0.0f;
+        return v;
+    }();
+    return env_eps;
+}
+
+void set_skin_pose_epsilon_for_test(float eps) {
+    g_skin_pose_eps_override = (std::isfinite(eps) && eps >= 0.0f) ? eps : -1.0f;
+}
+
+void forget_mesh_skin_cache(const Mesh* mesh) {
+    if (mesh) packed_skin_cache().erase(mesh);
+}
+
+void forget_skinned_renderer_cache(const SkinnedMeshRenderer* skin) {
+    if (skin) bone_resolve_cache().erase(skin);
+}
+
 bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, const Matrix4& world,
                              SkinBonePoses& out, detail::TransformWorldCache* tcache) {
     const auto& binds = mesh.bind_poses();
@@ -1084,13 +2215,35 @@ bool compute_skin_bone_poses(const Mesh& mesh, const SkinnedMeshRenderer& skin, 
     const MeshBlob *positions = mesh.channel(0), *indices = mesh.channel(13);
     if (!positions || !indices || !count || !mesh.vertex_count() || !mesh.has_cpu_data()) return false;
 
+    const uint64_t g_epoch = graveyard_flush_epoch();
+    const uint64_t bhash = hash_bone_ids(skin.bone_ids);
+    CachedBonePtrs& cached = bone_resolve_cache().lookup(&skin);
+    const bool cache_ok = (cached.graveyard_epoch == g_epoch && cached.bone_count == skin.bone_ids.size() &&
+                           cached.bone_hash == bhash && cached.ptrs.size() >= count);
+    if (!cache_ok) {
+        cached.graveyard_epoch = g_epoch;
+        cached.bone_count = skin.bone_ids.size();
+        cached.bone_hash = bhash;
+        cached.ptrs.resize(skin.bone_ids.size(), nullptr);
+        for (size_t i = 0; i < skin.bone_ids.size(); ++i) {
+            cached.ptrs[i] = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
+        }
+    }
+
     // Bind poses map mesh space into each joint's space. Cancel the object matrix that the
     // material will apply, so a moving root (even one outside the renderer) is applied once.
-    const Matrix4 local = world.inverse();
+    const Matrix4 local = invert_affine_or_general(world);
     out.poses.resize(count);
     out.valid.resize(count);
     for (size_t i = 0; i < count; ++i) {
-        auto* t = fast_object_cast<Transform>(find_object(skin.bone_ids[i]));
+        Transform* t = cached.ptrs[i];
+        const int32_t want_id = skin.bone_ids[i];
+        if (want_id == 0) {
+            t = nullptr;
+        } else if (!t || t->is_destroyed() || t->instance_id != want_id) {
+            t = fast_object_cast<Transform>(find_object(want_id));
+            cached.ptrs[i] = t;
+        }
         if (!t || t->is_destroyed()) {
             out.poses[i] = Matrix4{};
             out.valid[i] = 0;
