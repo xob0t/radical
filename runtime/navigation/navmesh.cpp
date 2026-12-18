@@ -26,7 +26,8 @@ struct Filter final : dtQueryFilter {
 // Unity 2020 computes face heights with dot-product barycentrics and snaps
 // to edges with weighted endpoints. Even a one-ULP change in the projected
 // position feeds back into measured velocity and subsequent wall avoidance.
-bool project_detail(const dtMeshTile& tile, const dtPoly& poly, const float* point, float* result, bool& over) {
+bool project_detail(const dtMeshTile& tile, const dtPoly& poly, const float* point, float* result, bool& over,
+                    bool only_over = false) {
     const auto& detail = tile.detailMeshes[&poly - tile.polys];
     auto vertex = [&](int index) {
         if (index < poly.vertCount) return tile.verts + 3 * poly.verts[index];
@@ -36,6 +37,7 @@ bool project_detail(const dtMeshTile& tile, const dtPoly& poly, const float* poi
     for (int i = 0; i < poly.vertCount; ++i) dtVcopy(corners + 3 * i, vertex(i));
     over = dtPointInPolygon(point, corners, poly.vertCount);
     if (!over) {
+        if (only_over) return false;
         float best = INFINITY;
         for (int i = 0; i < detail.triCount; ++i) {
             const auto* tri = tile.detailTris + 4 * (detail.triBase + i);
@@ -75,11 +77,43 @@ bool project_detail(const dtMeshTile& tile, const dtPoly& poly, const float* poi
     return false;
 }
 
+// Lower-bound squared distance from `p` to an AABB expanded by `pad` on each side.
+inline float padded_aabb_dist_sq(const float* p, const float* bmin, const float* bmax, float pad) {
+    float d2 = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float lo = bmin[i] - pad;
+        const float hi = bmax[i] + pad;
+        if (p[i] < lo) {
+            const float d = lo - p[i];
+            d2 += d * d;
+        } else if (p[i] > hi) {
+            const float d = p[i] - hi;
+            d2 += d * d;
+        }
+    }
+    return d2;
+}
+
+inline void quantize_tile_bounds(const dtMeshHeader& h, const float* qmin, const float* qmax,
+                                 unsigned short bmin[3], unsigned short bmax[3]) {
+    const float* tbmin = h.bmin;
+    const float* tbmax = h.bmax;
+    const float qfac = h.bvQuantFactor;
+    for (int i = 0; i < 3; ++i) {
+        const float lo = dtClamp(qmin[i], tbmin[i], tbmax[i]) - tbmin[i];
+        const float hi = dtClamp(qmax[i], tbmin[i], tbmax[i]) - tbmin[i];
+        bmin[i] = static_cast<unsigned short>(qfac * lo) & 0xfffeu;
+        bmax[i] = static_cast<unsigned short>(qfac * hi + 1.0f) | 1u;
+    }
+}
+
 // Unity first projects along the surface's vertical axis, then searches in all directions.
 // Compare actual distance within each group, even on floors less than a climb apart.
-struct Nearest final : dtPolyQuery {
-    explicit Nearest(Vector3 source, float radius = INFINITY) : source(source), limit_sq(radius * radius) {}
+struct Nearest final {
+    explicit Nearest(Vector3 source, float radius = INFINITY)
+        : source(source), limit(radius), limit_sq(radius * radius) {}
     Vector3 source;
+    float limit;
     float limit_sq;
     bool projected = false;
     float point[3], position[3]{};
@@ -93,9 +127,13 @@ struct Nearest final : dtPolyQuery {
     void consider(dtPolyRef candidate, const dtMeshTile& tile, const dtPoly& poly) {
         float p[3];
         bool over = false;
+        const bool only_over = projected;
         // Retain Detour's fallback for thin triangles and gaps in the detail mesh.
-        if (!project_detail(tile, poly, point, p, over) &&
-            dtStatusFailed(current->active_mesh().query.closestPointOnPoly(candidate, point, p, &over))) return;
+        if (!project_detail(tile, poly, point, p, over, only_over)) {
+            if (only_over && !over) return;
+            if (dtStatusFailed(current->active_mesh().query.closestPointOnPoly(candidate, point, p, &over))) return;
+            if (only_over && !over) return;
+        }
         // BV queries use quantized, tile-clamped boxes and can include out-of-range edges.
         for (int i = 0; i < 3; ++i)
             if (std::abs(point[i] - p[i]) > extent[i]) return;
@@ -111,8 +149,84 @@ struct Nearest final : dtPolyQuery {
         }
     }
 
-    void process(const dtMeshTile* tile, dtPoly** polys, dtPolyRef* refs, int count) override {
-        for (int i = 0; i < count; ++i) consider(refs[i], *tile, *polys[i]);
+    // Walk a single tile's BV tree (or polygon list if no BV tree), dynamically shrinking
+    // the quantized query bounds as closer candidates are found.
+    void query_tile(const dtNavMesh& mesh, const dtMeshTile& tile, const Filter& filter, bool column_only) {
+        const dtMeshHeader& h = *tile.header;
+        constexpr float kBoundPad = 1e-2f;
+        const float max_d2 = std::min(limit_sq, distance_sq);
+        float qmin[3], qmax[3];
+        auto refresh_box = [&]() {
+            // In a column probe, a vertical projection (over == true) beats any non-vertical hit
+            // regardless of distance, so only shrink Y by distance_sq once projected == true.
+            const bool shrink_y = !column_only || projected;
+            const float cur_r =
+                (shrink_y && std::isfinite(distance_sq)) ? std::min(limit, std::sqrt(distance_sq) + 1e-3f) : limit;
+            const float ex = column_only ? kBoundPad : std::min(extent[0], cur_r);
+            const float ey = std::min(extent[1], cur_r);
+            const float ez = column_only ? kBoundPad : std::min(extent[2], cur_r);
+            qmin[0] = point[0] - ex;
+            qmin[1] = point[1] - ey;
+            qmin[2] = point[2] - ez;
+            qmax[0] = point[0] + ex;
+            qmax[1] = point[1] + ey;
+            qmax[2] = point[2] + ez;
+        };
+        refresh_box();
+        if (qmax[0] < h.bmin[0] - kBoundPad || qmin[0] > h.bmax[0] + kBoundPad ||
+            qmax[1] < h.bmin[1] - kBoundPad || qmin[1] > h.bmax[1] + kBoundPad ||
+            qmax[2] < h.bmin[2] - kBoundPad || qmin[2] > h.bmax[2] + kBoundPad)
+            return;
+        if (!column_only && std::isfinite(max_d2) && padded_aabb_dist_sq(point, h.bmin, h.bmax, kBoundPad) > max_d2)
+            return;
+
+        const dtPolyRef base = mesh.getPolyRefBase(&tile);
+        if (tile.bvTree && h.bvNodeCount > 0) {
+            unsigned short bmin[3], bmax[3];
+            quantize_tile_bounds(h, qmin, qmax, bmin, bmax);
+            const dtBVNode* node = &tile.bvTree[0];
+            const dtBVNode* end = &tile.bvTree[h.bvNodeCount];
+            while (node < end) {
+                const bool overlap = dtOverlapQuantBounds(bmin, bmax, node->bmin, node->bmax);
+                const bool is_leaf = node->i >= 0;
+                if (is_leaf && overlap) {
+                    const dtPolyRef r = base | dtPolyRef(node->i);
+                    const dtPoly& poly = tile.polys[node->i];
+                    if (filter.passFilter(r, &tile, &poly)) {
+                        const float prev_d2 = distance_sq;
+                        const bool prev_proj = projected;
+                        consider(r, tile, poly);
+                        if (distance_sq < prev_d2 || projected != prev_proj) {
+                            refresh_box();
+                            quantize_tile_bounds(h, qmin, qmax, bmin, bmax);
+                        }
+                    }
+                }
+                if (overlap || is_leaf) ++node;
+                else node += -node->i;
+            }
+            return;
+        }
+        for (int j = 0; j < h.polyCount; ++j) {
+            const dtPoly& poly = tile.polys[j];
+            if (poly.getType() == DT_POLYTYPE_OFFMESH_CONNECTION) continue;
+            const dtPolyRef r = base | dtPolyRef(j);
+            if (!filter.passFilter(r, &tile, &poly)) continue;
+            float pmin[3], pmax[3];
+            const float* v = &tile.verts[poly.verts[0] * 3];
+            dtVcopy(pmin, v);
+            dtVcopy(pmax, v);
+            for (int k = 1; k < poly.vertCount; ++k) {
+                v = &tile.verts[poly.verts[k] * 3];
+                dtVmin(pmin, v);
+                dtVmax(pmax, v);
+            }
+            if (!dtOverlapBounds(qmin, qmax, pmin, pmax)) continue;
+            const float prev_d2 = distance_sq;
+            const bool prev_proj = projected;
+            consider(r, tile, poly);
+            if (distance_sq < prev_d2 || projected != prev_proj) refresh_box();
+        }
     }
 
     void search_agent(int agent_type, const Filter& filter) {
@@ -134,21 +248,99 @@ struct Nearest final : dtPolyQuery {
         if (!active.nodes) return;
         const dtNavMesh& mesh = active.mesh;
         const float width = mesh.getParams()->tileWidth;
-        // Detour converts the box to signed grid coordinates and walks every cell, even empty
-        // ones. For huge radii (including infinity), bound the work by the loaded tiles instead.
-        if (horizontal / width < 32 && std::isfinite(vertical) &&
-            std::max(std::abs(point[0]), std::abs(point[2])) / width < 1e9f) {
-            active.query.queryPolygons(point, extent, &filter, this);
-            return;
-        }
-        for (int i = 0; i < mesh.getMaxTiles(); ++i) {
-            const auto* tile = mesh.getTile(i);
-            if (!tile->header) continue;
-            const auto base = mesh.getPolyRefBase(tile);
-            for (int j = 0; j < tile->header->polyCount; ++j) {
-                const dtPoly& p = tile->polys[j];
-                if (filter.passFilter(base | j, tile, &p)) consider(base | j, *tile, p);
+        const bool grid_safe = std::max(std::abs(point[0]), std::abs(point[2])) / width < 1e9f;
+
+        // Phase 1: Vertical column probe. Any vertical projection (over == true) strictly
+        // dominates all non-vertical hits in Unity, so if the tile(s) directly containing
+        // (point.x, point.z) yield a vertical projection, no other tile can beat it.
+        constexpr float kBoundPad = 1e-2f;
+        if (grid_safe) {
+            const float col_min[3]{point[0] - kBoundPad, point[1], point[2] - kBoundPad};
+            const float col_max[3]{point[0] + kBoundPad, point[1], point[2] + kBoundPad};
+            int minx, minz, maxx, maxz;
+            mesh.calcTileLoc(col_min, &minx, &minz);
+            mesh.calcTileLoc(col_max, &maxx, &maxz);
+            constexpr int kMaxNeis = 32;
+            const dtMeshTile* neis[kMaxNeis];
+            for (int tz = minz; tz <= maxz; ++tz) {
+                for (int tx = minx; tx <= maxx; ++tx) {
+                    const int n = mesh.getTilesAt(tx, tz, neis, kMaxNeis);
+                    for (int i = 0; i < n; ++i)
+                        if (neis[i]->header) query_tile(mesh, *neis[i], filter, true);
+                }
             }
+        } else {
+            for (int i = 0; i < mesh.getMaxTiles(); ++i) {
+                const auto* tile = mesh.getTile(i);
+                if (tile->header) query_tile(mesh, *tile, filter, true);
+            }
+        }
+        if (projected) return;
+
+        // Phase 2: 3D nearest search when no vertical projection exists.
+        // Gather candidate tiles overlapping the remaining search bounds, sort nearest-first
+        // by tile AABB distance so distance_sq shrinks immediately and prunes distant tiles.
+        struct TileCand {
+            const dtMeshTile* tile;
+            float dist_sq;
+        };
+        TileCand stack_cands[64];
+        std::vector<TileCand> heap_cands;
+        TileCand* cands = stack_cands;
+        size_t cand_count = 0;
+        auto push_cand = [&](const dtMeshTile* tile) {
+            if (!tile || !tile->header) return;
+            const dtMeshHeader& h = *tile->header;
+            const float cur_r = std::isfinite(distance_sq) ? std::min(limit, std::sqrt(distance_sq) + 1e-3f) : limit;
+            const float ex = std::min(extent[0], cur_r);
+            const float ey = std::min(extent[1], cur_r);
+            const float ez = std::min(extent[2], cur_r);
+            if (point[0] + ex < h.bmin[0] - kBoundPad || point[0] - ex > h.bmax[0] + kBoundPad ||
+                point[1] + ey < h.bmin[1] - kBoundPad || point[1] - ey > h.bmax[1] + kBoundPad ||
+                point[2] + ez < h.bmin[2] - kBoundPad || point[2] - ez > h.bmax[2] + kBoundPad)
+                return;
+            const float d2 = padded_aabb_dist_sq(point, h.bmin, h.bmax, kBoundPad);
+            if (d2 > limit_sq || d2 > distance_sq) return;
+            if (cand_count < 64 && heap_cands.empty()) {
+                stack_cands[cand_count++] = {tile, d2};
+            } else {
+                if (heap_cands.empty()) {
+                    heap_cands.assign(stack_cands, stack_cands + cand_count);
+                }
+                heap_cands.push_back({tile, d2});
+                cands = heap_cands.data();
+                cand_count = heap_cands.size();
+            }
+        };
+
+        const float eff_h = std::isfinite(distance_sq) ? std::min({horizontal, limit, std::sqrt(distance_sq) + 1e-3f})
+                                                       : std::min(horizontal, limit);
+        if (grid_safe && eff_h / width < 32 && std::isfinite(eff_h)) {
+            const float qmin[3]{point[0] - eff_h - kBoundPad, point[1], point[2] - eff_h - kBoundPad};
+            const float qmax[3]{point[0] + eff_h + kBoundPad, point[1], point[2] + eff_h + kBoundPad};
+            int minx, minz, maxx, maxz;
+            mesh.calcTileLoc(qmin, &minx, &minz);
+            mesh.calcTileLoc(qmax, &maxx, &maxz);
+            constexpr int kMaxNeis = 32;
+            const dtMeshTile* neis[kMaxNeis];
+            for (int tz = minz; tz <= maxz; ++tz) {
+                for (int tx = minx; tx <= maxx; ++tx) {
+                    const int n = mesh.getTilesAt(tx, tz, neis, kMaxNeis);
+                    for (int i = 0; i < n; ++i) push_cand(neis[i]);
+                }
+            }
+        } else {
+            for (int i = 0; i < mesh.getMaxTiles(); ++i) push_cand(mesh.getTile(i));
+        }
+
+        if (cand_count > 1) {
+            std::sort(cands, cands + cand_count, [](const TileCand& a, const TileCand& b) {
+                return a.dist_sq < b.dist_sq;
+            });
+        }
+        for (size_t i = 0; i < cand_count; ++i) {
+            if (cands[i].dist_sq > distance_sq) break;
+            query_tile(mesh, *cands[i].tile, filter, false);
         }
     }
 };

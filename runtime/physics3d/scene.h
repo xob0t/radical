@@ -39,6 +39,10 @@ struct TriangleMesh {
 enum class Motion { Static, Dynamic, Kinematic };
 using BodyId = uint32_t;  // scene-local, never reused within a scene
 constexpr BodyId no_body = 0;
+struct DynamicHandle {
+    void* ptr = nullptr;
+    explicit operator bool() const { return ptr != nullptr; }
+};
 
 struct Body {
     Shape shape;
@@ -202,6 +206,9 @@ public:
     // Keep the actor's mass properties and joints while hiding its shapes from simulation and queries.
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
+    DynamicHandle dynamic_handle(BodyId id) const;
+    bool set_pose_fast(DynamicHandle handle, Pose pose, bool autowake = true);
+    bool sleeping_fast(DynamicHandle handle) const;
     std::optional<Velocity> velocity(BodyId id) const;
     std::optional<MassProperties> mass_properties(BodyId id) const;
     Quaternion inertia_rotation(BodyId id) const;  // principal axes relative to the actor
@@ -240,6 +247,8 @@ public:
     // internally. By default, hits include initial overlaps (distance zero, point unspecified).
     std::optional<Hit> raycast(Vector3 origin, Vector3 direction, float distance, QueryMask mask = {},
                                InitialOverlap initial = InitialOverlap::Include) const;
+    bool raycast_any(Vector3 origin, Vector3 direction, float distance, QueryMask mask = {},
+                     InitialOverlap initial = InitialOverlap::Include) const;
     std::optional<Hit> sweep(const Shape& shape, Pose start, Vector3 direction, float distance,
                              QueryMask mask = {}, InitialOverlap initial = InitialOverlap::Include) const;
     std::vector<BodyId> overlap(const Shape& shape, Pose pose, QueryMask mask = {}) const;

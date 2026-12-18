@@ -460,12 +460,15 @@ MeshBlobStats mesh_blob_stats() {
 
 namespace {
 uint64_t g_mesh_revisions = 0;
+uint64_t g_mesh_physics3d_revisions = 0;
 }
 
-uint64_t Mesh::next_revision() {
+uint64_t Mesh::next_revision(bool physics3d) {
+    if (physics3d) ++g_mesh_physics3d_revisions;
     bump_mesh_cull_epoch();
     return ++g_mesh_revisions;
 }
+uint64_t Mesh::physics3d_revision() { return g_mesh_physics3d_revisions; }
 
 void Mesh::release_packed_ib() {
     if (!extra_) return;
@@ -563,6 +566,7 @@ void Mesh::on_retire() {
     bump_mesh_cull_epoch();
     texture_pack::forget_mesh(this);
     forget_mesh(this);
+    forget_mesh_skin_cache(this);
     release_packed_ib();
     MeshBlob* all[kChannels];
     gather(all);
@@ -584,6 +588,7 @@ Mesh::~Mesh() {
         texture_pack::forget_mesh(this);
         forget_mesh(this);
     }
+    forget_mesh_skin_cache(this);
     release_packed_ib();
     MeshBlob* all[kChannels];
     gather(all);

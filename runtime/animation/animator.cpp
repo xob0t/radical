@@ -351,17 +351,22 @@ void gather(Animator* a, AnimatorRuntime& rt, int32_t layer, LayerMotions& out, 
             if (!c || !c->data) return;
             if (events_only && c->data->events.empty()) return;
             out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw, prev_nt, nt, p.fresh, c->loop_time,
-                                c->length, offset + leaf.cycle_offset, which, events_only});
+                                c->length, offset + leaf.cycle_offset, which, events_only, leaf.clip_index});
             return;
         }
-        leaves.clear();
-        collect_leaves(rt, *tree, 0, 1.0f, 0, leaves);
-        for (const Leaf& l : leaves) {
+        const std::vector<Leaf>* active_leaves = nullptr;
+        if (which < 2) active_leaves = cached_blend_leaves(rt, layer, int(which), p.state, a->controller);
+        if (!active_leaves) {
+            leaves.clear();
+            collect_leaves(rt, *tree, 0, 1.0f, 0, leaves);
+            active_leaves = &leaves;
+        }
+        for (const Leaf& l : *active_leaves) {
             AnimationClip* c = resolve_clip_fast(a->controller, &rt, l.clip_index, asset_epoch);
             if (!c || !c->data || l.weight <= 0.0f) continue;
             if (events_only && c->data->events.empty()) continue;
             out.list.push_back({c, c->data.get(), events_only ? 0.0f : sw * l.weight, prev_nt, nt, p.fresh, c->loop_time,
-                                c->length, offset + l.cycle_offset, which, events_only});
+                                c->length, offset + l.cycle_offset, which, events_only, l.clip_index});
         }
     };
     for (const Playing& p : m->dropped) add(p, 0.0f, 2);
@@ -510,13 +515,20 @@ void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, co
     sb.w += w;
 }
 
-void normalize_quat(float* q) {
+inline void normalize_quat_inline(float* q) {
     const float n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (n > 1e-8f)
-        for (int i = 0; i < 4; i++) q[i] /= n;
-    else
-        q[0] = q[1] = q[2] = 0, q[3] = 1;
+    if (n > 1e-8f) {
+        q[0] /= n;
+        q[1] /= n;
+        q[2] /= n;
+        q[3] /= n;
+    } else {
+        q[0] = q[1] = q[2] = 0.0f;
+        q[3] = 1.0f;
+    }
 }
+
+void normalize_quat(float* q) { normalize_quat_inline(q); }
 
 namespace {
 
@@ -914,7 +926,13 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         const std::vector<int32_t>* direct_slots = nullptr;
                         lookup_clip_slots(clip, d, clip_index, compiled_map, direct_slots);
                         values.resize(d.curve_count());
-                        d.sample(t, values.data());
+                        std::vector<uint16_t>* cursor = nullptr;
+                        if (d.streamed_count > 0 && clip_index < 4096u) {
+                            if (rt->clip_cursors.size() <= clip_index)
+                                rt->clip_cursors.resize(size_t(clip_index) + 1);
+                            cursor = &rt->clip_cursors[clip_index];
+                        }
+                        d.sample(t, values.data(), cursor);
                         const float phase = d.loop_phase(t);
                         const float* vals = values.data();
                         const size_t nbind =
@@ -1027,12 +1045,18 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (a->fire_events) collect_events(a, c, events);
                 const std::vector<int32_t>* compiled_map = nullptr;
                 const std::vector<int32_t>* direct_slots = nullptr;
-                lookup_clip_slots(c.clip, *c.data, 0xffffffffu, compiled_map, direct_slots);
+                lookup_clip_slots(c.clip, *c.data, c.clip_index, compiled_map, direct_slots);
                 const ClipData& d = *c.data;
                 if (!d.bindings.empty()) {
                     values.resize(d.curve_count());
                     const float t = clip_time(c, c.nt);
-                    d.sample(t, values.data());
+                    std::vector<uint16_t>* cursor = nullptr;
+                    if (d.streamed_count > 0 && c.clip_index < 4096u) {
+                        if (rt->clip_cursors.size() <= c.clip_index)
+                            rt->clip_cursors.resize(size_t(c.clip_index) + 1);
+                        cursor = &rt->clip_cursors[c.clip_index];
+                    }
+                    d.sample(t, values.data(), cursor);
                     const float phase = d.loop_phase(t);
                     const size_t nbind =
                         std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
@@ -1083,40 +1107,191 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
         }
         const uint32_t layer_stamp = ++rt->stamp;
         const auto& mask = rt->data->layers[l].skeleton_mask;
+        const bool has_mask = bool(mask);
+        const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
+        const bool has_root = rt->root_motion;
+        Slot* const slot_data = rt->slots.data();
+        SlotBlend* const blend_data = rt->slot_blends.data();
         touched.clear();
         for (const Contribution& c : motions.list) {
             if (a->fire_events) collect_events(a, c, events);
             if (c.events_only) continue;
             const std::vector<int32_t>* compiled_map = nullptr;
             const std::vector<int32_t>* direct_slots = nullptr;
-            lookup_clip_slots(c.clip, *c.data, 0xffffffffu, compiled_map, direct_slots);
+            lookup_clip_slots(c.clip, *c.data, c.clip_index, compiled_map, direct_slots);
             const ClipData& d = *c.data;
             if (d.bindings.empty()) continue;
             values.resize(d.curve_count());
             const float t = clip_time(c, c.nt);
-            d.sample(t, values.data());
+            std::vector<uint16_t>* cursor = nullptr;
+            if (d.streamed_count > 0 && c.clip_index < 4096u) {
+                if (rt->clip_cursors.size() <= c.clip_index)
+                    rt->clip_cursors.resize(size_t(c.clip_index) + 1);
+                cursor = &rt->clip_cursors[c.clip_index];
+            }
+            d.sample(t, values.data(), cursor);
             const float phase = d.loop_phase(t);
             // An additive layer adds each clip's difference from its reference pose, its first frame (Unity's default
             // additive reference pose).
-            const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
             if (additive) {
                 ref_values.resize(d.curve_count());
                 d.sample(0.0f, ref_values.data());
             }
-            const size_t nbind = std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
+            const size_t nbind =
+                std::min(d.bindings.size(), compiled_map ? compiled_map->size() : direct_slots->size());
+            const int32_t* const unique_slots = compiled_map ? rt->compiled_unique_slots.data() : nullptr;
+            const int32_t* const map_data = compiled_map ? compiled_map->data() : direct_slots->data();
+            const Binding* const bind_data = d.bindings.data();
+            const float* const vals = values.data();
+            const float cw = c.weight;
+            const uint8_t cstate = c.state;
+
+            if (!additive && !has_mask) {
+                // Hot path: standard non-additive, unmasked blend/transition (including Loop Pose & Root Motion).
+                const Vector4* const loop_deltas =
+                    (phase != 0.0f && d.loop_deltas.size() >= nbind) ? d.loop_deltas.data() : nullptr;
+                for (size_t bi = 0; bi < nbind; bi++) {
+                    const int32_t si = compiled_map ? unique_slots[size_t(map_data[bi])] : map_data[bi];
+                    if (si < 0) continue;
+                    const Slot& s = slot_data[size_t(si)];
+                    const Binding& b = bind_data[bi];
+                    const Kind kind = s.kind;
+                    if (has_root && kind == Kind::Root) {
+                        const Vector3 p0 = root_at(c, b.first_curve, c.prev_nt);
+                        const Vector3 p1 = root_at(c, b.first_curve, c.nt);
+                        const float w = cw * (l == 0 ? 1.0f : lw);
+                        root_delta.x += (p1.x - p0.x) * w;
+                        root_delta.y += (p1.y - p0.y) * w;
+                        root_delta.z += (p1.z - p0.z) * w;
+                        continue;
+                    }
+                    SlotBlend& sb = blend_data[size_t(si)];
+                    if (!b.is_pptr && !s.discrete) {
+                        const uint32_t fc = b.first_curve;
+                        if (kind == Kind::Rotation) {
+                            float v0, v1, v2, v3;
+                            if (b.type_id == 4 && b.attribute == kTransformEuler) {
+                                const Quaternion q = euler_to_quat(vals[fc], vals[fc + 1], vals[fc + 2]);
+                                v0 = q.x, v1 = q.y, v2 = q.z, v3 = q.w;
+                            } else {
+                                v0 = vals[fc], v1 = vals[fc + 1], v2 = vals[fc + 2], v3 = vals[fc + 3];
+                                const float n = std::sqrt(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+                                if (n > 1e-8f) {
+                                    v0 /= n, v1 /= n, v2 /= n, v3 /= n;
+                                } else {
+                                    v0 = v1 = v2 = 0.0f, v3 = 1.0f;
+                                }
+                            }
+                            if (loop_deltas) {
+                                const Vector4& ld = loop_deltas[bi];
+                                if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
+                                    const Quaternion r = unity_math::qnormalize(
+                                        Quaternion{v0, v1, v2, v3} *
+                                        Quaternion{phase * ld.x, phase * ld.y, phase * ld.z, ld.w});
+                                    v0 = r.x, v1 = r.y, v2 = r.z, v3 = r.w;
+                                }
+                            }
+                            if (sb.layer_stamp != layer_stamp) {
+                                touched.push_back(si);
+                                sb.layer_stamp = layer_stamp;
+                                sb.acc[0] = cw * v0;
+                                sb.acc[1] = cw * v1;
+                                sb.acc[2] = cw * v2;
+                                sb.acc[3] = cw * v3;
+                                sb.w = cw;
+                                sb.w_state[0] = (cstate == 0) ? cw : 0.0f;
+                                sb.w_state[1] = (cstate == 1) ? cw : 0.0f;
+                            } else {
+                                const float dot = sb.acc[0] * v0 + sb.acc[1] * v1 + sb.acc[2] * v2 + sb.acc[3] * v3;
+                                const float sw = (dot < 0.0f) ? -cw : cw;
+                                sb.acc[0] += sw * v0;
+                                sb.acc[1] += sw * v1;
+                                sb.acc[2] += sw * v2;
+                                sb.acc[3] += sw * v3;
+                                sb.w += cw;
+                                if (cstate < 2) sb.w_state[cstate] += cw;
+                            }
+                            continue;
+                        }
+                        if (kind == Kind::Position || kind == Kind::Scale) {
+                            float v0 = vals[fc], v1 = vals[fc + 1], v2 = vals[fc + 2];
+                            if (loop_deltas) {
+                                const Vector4& ld = loop_deltas[bi];
+                                if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) {
+                                    v0 += phase * ld.x;
+                                    v1 += phase * ld.y;
+                                    v2 += phase * ld.z;
+                                }
+                            }
+                            if (sb.layer_stamp != layer_stamp) {
+                                touched.push_back(si);
+                                sb.layer_stamp = layer_stamp;
+                                sb.acc[0] = cw * v0;
+                                sb.acc[1] = cw * v1;
+                                sb.acc[2] = cw * v2;
+                                sb.acc[3] = 0.0f;
+                                sb.w = cw;
+                                sb.w_state[0] = (cstate == 0) ? cw : 0.0f;
+                                sb.w_state[1] = (cstate == 1) ? cw : 0.0f;
+                            } else {
+                                sb.acc[0] += cw * v0;
+                                sb.acc[1] += cw * v1;
+                                sb.acc[2] += cw * v2;
+                                sb.w += cw;
+                                if (cstate < 2) sb.w_state[cstate] += cw;
+                            }
+                            continue;
+                        }
+                        if (b.curves == 1) {
+                            float v0 = vals[fc];
+                            if (loop_deltas) {
+                                const Vector4& ld = loop_deltas[bi];
+                                if (ld.x != 0.0f || ld.y != 0.0f || ld.z != 0.0f) v0 += phase * ld.x;
+                            }
+                            if (sb.layer_stamp != layer_stamp) {
+                                touched.push_back(si);
+                                sb.layer_stamp = layer_stamp;
+                                sb.acc[0] = cw * v0;
+                                sb.acc[1] = sb.acc[2] = sb.acc[3] = 0.0f;
+                                sb.w = cw;
+                                sb.w_state[0] = (cstate == 0) ? cw : 0.0f;
+                                sb.w_state[1] = (cstate == 1) ? cw : 0.0f;
+                            } else {
+                                sb.acc[0] += cw * v0;
+                                sb.w += cw;
+                                if (cstate < 2) sb.w_state[cstate] += cw;
+                            }
+                            continue;
+                        }
+                    }
+                    float v[4] = {0, 0, 0, 0};
+                    int32_t obj = 0;
+                    Object* pobj = nullptr;
+                    if (b.is_pptr) {
+                        pobj = d.resolve_pptr_fast(round_pptr_index(vals[b.first_curve]), flush_epoch, &obj);
+                    } else {
+                        for (int k = 0; k < b.curves && k < 4; k++) v[k] = vals[b.first_curve + uint32_t(k)];
+                        if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
+                    }
+                    if (sb.layer_stamp != layer_stamp) touched.push_back(si);
+                    accumulate(s, sb, layer_stamp, v, nullptr, cw, b.is_pptr, obj, cstate, pobj);
+                }
+                continue;
+            }
+
+            const float* const rvals = additive ? ref_values.data() : nullptr;
             for (size_t bi = 0; bi < nbind; bi++) {
-                const int32_t si =
-                    compiled_map ? rt->compiled_unique_slots[size_t((*compiled_map)[bi])] : (*direct_slots)[bi];
+                const int32_t si = compiled_map ? unique_slots[size_t(map_data[bi])] : map_data[bi];
                 if (si < 0) continue;
-                Slot& s = rt->slots[size_t(si)];
-                const Binding& b = d.bindings[bi];
+                const Slot& s = slot_data[size_t(si)];
+                const Binding& b = bind_data[bi];
                 // An AvatarMask selects exact paths. A child can be active even if its parent is excluded.
                 // Filter before accumulating so masked curves never replace the lower layer or add root motion.
-                if (mask && b.type_id == 4 && !std::binary_search(mask->begin(), mask->end(), b.path)) continue;
+                if (has_mask && b.type_id == 4 && !std::binary_search(mask->begin(), mask->end(), b.path)) continue;
                 if (s.kind == Kind::Root) {
                     const Vector3 p0 = root_at(c, b.first_curve, c.prev_nt);
                     const Vector3 p1 = root_at(c, b.first_curve, c.nt);
-                    const float w = c.weight * (l == 0 ? 1.0f : lw);
+                    const float w = cw * (l == 0 ? 1.0f : lw);
                     root_delta.x += (p1.x - p0.x) * w;
                     root_delta.y += (p1.y - p0.y) * w;
                     root_delta.z += (p1.z - p0.z) * w;
@@ -1125,55 +1300,89 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 float v[4] = {0, 0, 0, 0}, ref[4] = {0, 0, 0, 0};
                 int32_t obj = 0;
                 Object* pobj = nullptr;
-                auto value_of = [&](const std::vector<float>& vals, float* out) {
+                auto value_of = [&](const float* src, float* out) {
                     if (b.type_id == 4 && b.attribute == kTransformEuler && s.kind == Kind::Rotation) {
-                        const Quaternion q = euler_to_quat(vals[b.first_curve], vals[b.first_curve + 1],
-                                                           vals[b.first_curve + 2]);
+                        const Quaternion q = euler_to_quat(src[b.first_curve], src[b.first_curve + 1],
+                                                           src[b.first_curve + 2]);
                         out[0] = q.x, out[1] = q.y, out[2] = q.z, out[3] = q.w;
                     } else {
-                        for (int k = 0; k < b.curves && k < 4; k++) out[k] = vals[b.first_curve + uint32_t(k)];
-                        if (s.kind == Kind::Rotation) normalize_quat(out);
+                        for (int k = 0; k < b.curves && k < 4; k++) out[k] = src[b.first_curve + uint32_t(k)];
+                        if (s.kind == Kind::Rotation) normalize_quat_inline(out);
                     }
                 };
                 if (b.is_pptr) {
-                    pobj = d.resolve_pptr_fast(int32_t(std::lround(values[b.first_curve])), flush_epoch, &obj);
+                    pobj = d.resolve_pptr_fast(round_pptr_index(vals[b.first_curve]), flush_epoch, &obj);
                 } else {
-                    value_of(values, v);
+                    value_of(vals, v);
                     if (phase && !s.discrete) d.apply_loop_pose(bi, phase, v);
-                    if (additive) value_of(ref_values, ref);
+                    if (additive) value_of(rvals, ref);
                 }
-                SlotBlend& sb = rt->slot_blends[size_t(si)];
+                SlotBlend& sb = blend_data[size_t(si)];
                 if (sb.layer_stamp != layer_stamp) touched.push_back(si);
-                accumulate(s, sb, layer_stamp, v, additive && !b.is_pptr ? ref : nullptr, c.weight, b.is_pptr, obj,
-                           c.state, pobj);
+                accumulate(s, sb, layer_stamp, v, additive && !b.is_pptr ? ref : nullptr, cw, b.is_pptr, obj,
+                           cstate, pobj);
             }
         }
         // This layer's values over the layers below.
+        const bool is_base_layer = (l == 0);
+        const bool full_override = is_base_layer || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride);
         for (int32_t si : touched) {
-            Slot& s = rt->slots[size_t(si)];
-            SlotBlend& sb = rt->slot_blends[size_t(si)];
+            Slot& s = slot_data[size_t(si)];
+            SlotBlend& sb = blend_data[size_t(si)];
             // The weight the layer's states leave to the default: what each state that writes defaults doesn't
             // animate of this property. A state that doesn't write defaults leaves its part to the others.
-            float wd_rest = 0;
-            for (int k = 0; k < 2; k++)
-                if (motions.state_wd[k]) wd_rest += std::max(0.0f, motions.state_weight[k] - sb.w_state[k]);
+            float wd_rest = 0.0f;
+            if (motions.state_wd[0]) wd_rest += std::max(0.0f, motions.state_weight[0] - sb.w_state[0]);
+            if (motions.state_wd[1]) wd_rest += std::max(0.0f, motions.state_weight[1] - sb.w_state[1]);
             // The layer's value from an accumulation: the weighted values, plus the default for wd_rest.
             auto layer_value = [&](const float* acc, float* out) {
                 const float total = sb.w + wd_rest;
                 if (s.kind == Kind::Rotation) {
-                    const float dot = acc[0] * s.def[0] + acc[1] * s.def[1] + acc[2] * s.def[2] + acc[3] * s.def[3];
-                    const float sign = dot < 0 ? -1.0f : 1.0f;
-                    for (int i = 0; i < 4; i++) out[i] = acc[i] + sign * wd_rest * s.def[i];
-                } else {
-                    for (int i = 0; i < 4; i++) out[i] = acc[i] + wd_rest * s.def[i];
+                    if (total > 0.0f) {
+                        if (wd_rest > 0.0f) {
+                            const float dot =
+                                acc[0] * s.def[0] + acc[1] * s.def[1] + acc[2] * s.def[2] + acc[3] * s.def[3];
+                            const float sw = (dot < 0.0f) ? -wd_rest : wd_rest;
+                            out[0] = acc[0] + sw * s.def[0];
+                            out[1] = acc[1] + sw * s.def[1];
+                            out[2] = acc[2] + sw * s.def[2];
+                            out[3] = acc[3] + sw * s.def[3];
+                        } else {
+                            out[0] = acc[0], out[1] = acc[1], out[2] = acc[2], out[3] = acc[3];
+                        }
+                        if (total != 1.0f) {
+                            out[0] /= total, out[1] /= total, out[2] /= total, out[3] /= total;
+                        }
+                        normalize_quat_inline(out);
+                    } else {
+                        out[0] = s.def[0], out[1] = s.def[1], out[2] = s.def[2], out[3] = s.def[3];
+                        normalize_quat_inline(out);
+                    }
+                    return;
                 }
-                if (total > 0)
-                    for (int i = 0; i < 4; i++) out[i] /= total;
-                else
+                if (total > 0.0f) {
+                    if (wd_rest > 0.0f) {
+                        for (int i = 0; i < s.width; i++) out[i] = (acc[i] + wd_rest * s.def[i]) / total;
+                    } else if (total == 1.0f) {
+                        for (int i = 0; i < s.width; i++) out[i] = acc[i];
+                    } else {
+                        for (int i = 0; i < s.width; i++) out[i] = acc[i] / total;
+                    }
+                    for (int i = s.width; i < 4; i++) out[i] = 0.0f;
+                } else {
                     std::memcpy(out, s.def, sizeof s.def);
-                if (s.kind == Kind::Rotation) normalize_quat(out);
+                }
             };
-            const bool additive = l > 0 && rt->data->layers[l].blending == kLayerAdditive;
+            if (full_override && !s.discrete) {
+                // Direct write to sb.out (base layer or full-weight override layer): avoids temporary lv/res copies.
+                layer_value(sb.acc, sb.out);
+                sb.out_obj = sb.obj;
+                sb.out_obj_ptr = sb.obj_ptr;
+                sb.out_obj_flush_epoch = sb.obj_ptr ? flush_epoch : 0;
+                if (is_base_layer && track_hold) set_hold(s, sb, sb.out, sb.out_obj);
+                s.out_stamp = out_stamp;
+                continue;
+            }
             float lv[4], ref[4];
             int32_t lobj = sb.obj;
             Object* lobj_ptr = sb.obj_ptr;
@@ -1197,17 +1406,17 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 std::memcpy(base, sb.out, sizeof base);
                 base_obj = sb.out_obj;
                 base_obj_ptr = (sb.out_obj_flush_epoch == flush_epoch) ? sb.out_obj_ptr : nullptr;
-            } else if (l > 0) {
+            } else if (!is_base_layer) {
                 rest_value(s, sb, base_wd, base, &base_obj, nullptr, flush_epoch);  // what the base layer leaves there
             } else {
                 std::memcpy(base, s.def, sizeof base);
                 base_obj = s.def_obj;
             }
-            if (l == 0) set_hold(s, sb, lv, lobj);
+            if (is_base_layer && track_hold) set_hold(s, sb, lv, lobj);
             float res[4];
             int32_t res_obj = lobj;
             Object* res_obj_ptr = lobj_ptr;
-            if (l == 0 || (lw >= 1.0f && rt->data->layers[l].blending == kLayerOverride)) {
+            if (full_override) {
                 std::memcpy(res, lv, sizeof res);
             } else if (additive) {
                 if (s.discrete) {
@@ -1229,7 +1438,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     const float dot = base[0] * lv[0] + base[1] * lv[1] + base[2] * lv[2] + base[3] * lv[3];
                     const float sign = dot < 0 ? -1.0f : 1.0f;
                     for (int i = 0; i < 4; i++) res[i] = base[i] * (1 - lw) + sign * lv[i] * lw;
-                    normalize_quat(res);
+                    normalize_quat_inline(res);
                 } else {
                     for (int i = 0; i < 4; i++) res[i] = base[i] + (lv[i] - base[i]) * lw;
                 }
@@ -1445,6 +1654,45 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     s.wrote_is_def = false;
                 }
                 const Kind kind = s.kind;
+                local_written++;
+                // Hot inline path for Transform TRS slots (dominant in skeletal 3D animation):
+                // avoids cross-TU write_slot() call, resolved_pre_obj(), and script-callback checks.
+                if (kind <= Kind::Scale && o->class_id == ClassID::Transform) {
+                    auto* tr = static_cast<Transform*>(o);
+                    if (kind == Kind::Rotation) {
+                        const Quaternion& q = tr->local_rotation;
+                        if (q.x != v[0] || q.y != v[1] || q.z != v[2] || q.w != v[3]) {
+                            tr->local_rotation = {v[0], v[1], v[2], v[3]};
+                            tr->mark_transform_changed_from_animator();
+                        }
+                    } else if (kind == Kind::Position) {
+                        const Vector3& p = tr->local_position;
+                        if (p.x != v[0] || p.y != v[1] || p.z != v[2]) {
+                            tr->local_position = {v[0], v[1], v[2]};
+                            tr->mark_transform_changed_from_animator();
+                        }
+                    } else {
+                        const Vector3& sc = tr->local_scale;
+                        if (sc.x != v[0] || sc.y != v[1] || sc.z != v[2]) {
+                            tr->local_scale = {v[0], v[1], v[2]};
+                            tr->mark_transform_changed_from_animator();
+                        }
+                    }
+                    if (dom < kAnimWriteDomainCount) {
+                        s.wrote_valid = true;
+                        if (!animated && base_wd >= 1.0f) {
+                            s.last_write_was_def = true;
+                        } else {
+                            s.last_write_was_def = false;
+                            SlotBlend& sb = blend_data[si];
+                            sb.last_v[0] = v[0];
+                            sb.last_v[1] = v[1];
+                            sb.last_v[2] = v[2];
+                            if (kind == Kind::Rotation) sb.last_v[3] = v[3];
+                        }
+                    }
+                    continue;
+                }
                 const Property* prop = s.prop;
                 const int32_t target = s.target;
                 Il2CppObject* pre_wrap = nullptr;
@@ -1457,8 +1705,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                         last_wrap = pre_wrap;
                     }
                 }
-                local_written++;
-                const bool changed = write_slot(s, o, v, obj, pre_wrap, true, resolved_pre_obj(si, animated, obj));
+                Object* pre_obj = (kind == Kind::Sprite || kind == Kind::MaterialRef || kind == Kind::ManagedObject)
+                                      ? resolved_pre_obj(si, animated, obj)
+                                      : nullptr;
+                const bool changed = write_slot(s, o, v, obj, pre_wrap, true, pre_obj);
                 if (dom < kAnimWriteDomainCount) {
                     s.wrote_valid = true;
                     if (!animated && base_wd >= 1.0f) {
@@ -1828,20 +2078,27 @@ struct ActiveAnimatorTable {
 };
 
 ActiveAnimatorTable g_active_animators;
+uint64_t g_anim_update_pass = 0;
+bool g_in_apply_timelines = false;
 
 void on_animator_game_object_activity_changed(GameObject* go) {
     if (!go) return;
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     for (Component* c : go->components) {
-        if (c && c->class_id == ClassID::Animator)
-            g_active_animators.sync_locked(static_cast<Animator*>(c));
+        if (c && c->class_id == ClassID::Animator) {
+            auto* a = static_cast<Animator*>(c);
+            if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+            g_active_animators.sync_locked(a);
+        }
     }
 }
 
 void on_animator_component_changed(Component* c) {
     if (!c || c->class_id != ClassID::Animator) return;
+    auto* a = static_cast<Animator*>(c);
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
-    g_active_animators.sync_locked(static_cast<Animator*>(c));
+    if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+    g_active_animators.sync_locked(a);
 }
 
 void ensure_animator_hooks() {
@@ -1895,7 +2152,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
             flush_epoch = graveyard_flush_epoch();
             asset_epoch = anim_asset_retire_epoch();
             g_active_animators.sync(a);
-        } else {
+        } else if (which != 0 || a->deferred_controller_pass != g_anim_update_pass) {
             AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
             if (rt) {
                 rt->was_active = true;
@@ -1956,7 +2213,9 @@ void Animator_ensure_initialized(Animator* a) { runtime(a); }
 void behaviour_enabled_changed(Behaviour* b) {
     if (!b || b->class_id != ClassID::Animator) return;
     ensure_animator_hooks();
-    g_active_animators.sync(static_cast<Animator*>(b));
+    auto* a = static_cast<Animator*>(b);
+    if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+    g_active_animators.sync(a);
 }
 
 void update_mode_changed(Animator* a) {
@@ -1976,8 +2235,17 @@ size_t active_fixed_animator_count() {
 }
 
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
+    ensure_animator_hooks();
+    ++g_anim_update_pass;
+    {
+        struct TimelinePassGuard {
+            bool prev;
+            TimelinePassGuard() : prev(g_in_apply_timelines) { g_in_apply_timelines = true; }
+            ~TimelinePassGuard() { g_in_apply_timelines = prev; }
+        } guard;
+        apply_timelines();
+    }
     update_mode(0, delta_time, unscaled_delta_time, time_scale);
-    apply_timelines();
 }
 
 void update_fixed(float fixed_delta_time, float time_scale) { update_mode(1, fixed_delta_time, fixed_delta_time, time_scale); }

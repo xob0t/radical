@@ -329,7 +329,7 @@ bool director_alive(int32_t id) {
 
 }  // namespace
 
-// The Animators directors hold, once the controllers have run: a destroyed director's Animators are let go
+// The Animators directors hold, before the controllers run: a destroyed director's Animators are let go
 // (release_timeline); the others get the pose set for this frame, in creation order.
 void apply_timelines() {
     std::vector<int32_t>& reg = timeline_animators();

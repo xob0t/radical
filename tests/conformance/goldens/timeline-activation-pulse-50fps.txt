@@ -1,0 +1,47 @@
+BEGIN timeline-activation pulse-50fps
+cb f=0 who=TlGap what=Awake
+cb f=0 who=TlGap what=OnEnable
+cb f=0 who=CtrlGap what=Awake
+cb f=0 who=CtrlGap what=OnEnable
+frame i=0 t=d:0000000000000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=1 t=d:3F947AE0C0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=2 t=d:3FA47AE0C0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=3 t=d:3FAEB85120000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=4 t=d:3FB47AE0C0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=5 t=d:3FB99998F0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=6 t=d:3FBEB85120000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=7 t=d:3FC1EB84A8000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=8 t=d:3FC47AE0C0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=9 t=d:3FC70A3CD8000000 gap=1 pulse=0 cGap=1 cPulse=0
+cb f=10 who=CtrlGap what=OnDisable
+cb f=10 who=CtrlPulse what=Awake
+cb f=10 who=CtrlPulse what=OnEnable
+frame i=10 t=d:3FC99998F0000000 gap=1 pulse=0 cGap=0 cPulse=1
+cb f=11 who=TlGap what=OnDisable
+cb f=11 who=TlPulse what=Awake
+cb f=11 who=TlPulse what=OnEnable
+frame i=11 t=d:3FCC28F508000000 gap=0 pulse=1 cGap=0 cPulse=1
+cb f=12 who=CtrlGap what=OnEnable
+cb f=12 who=CtrlPulse what=OnDisable
+frame i=12 t=d:3FCEB85120000000 gap=0 pulse=1 cGap=1 cPulse=0
+cb f=13 who=TlGap what=OnEnable
+cb f=13 who=TlPulse what=OnDisable
+frame i=13 t=d:3FD0A3D69C000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=14 t=d:3FD1EB84A8000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=15 t=d:3FD33332B4000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=16 t=d:3FD47AE0C0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=17 t=d:3FD5C28ECC000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=18 t=d:3FD70A3CD8000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=19 t=d:3FD851EAE4000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=20 t=d:3FD99998F0000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=21 t=d:3FDAE146FC000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=22 t=d:3FDC28F508000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=23 t=d:3FDD70A314000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=24 t=d:3FDEB85120000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=25 t=d:3FDFFFFF2C000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=26 t=d:3FE0A3D69C000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=27 t=d:3FE147ADA2000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=28 t=d:3FE1EB84A8000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=29 t=d:3FE28F5BAE000000 gap=1 pulse=0 cGap=1 cPulse=0
+frame i=30 t=d:3FE33332B4000000 gap=1 pulse=0 cGap=1 cPulse=0
+END

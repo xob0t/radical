@@ -2213,6 +2213,10 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
             rt->local_scale = old->local_scale;
             rt->physics_subtree_count = old->physics_subtree_count;
             old->physics_subtree_count = 0;
+#ifdef RADICAL_PHYSICS3D
+            rt->physics3d_watched = old->physics3d_watched;
+            old->clear_physics3d_dirty();
+#endif
             rt->mark_transform_changed();
             if (Transform* p = old->parent) {
                 auto it = std::find(p->children.begin(), p->children.end(), old);
@@ -3062,6 +3066,7 @@ void set_behaviour_enabled(Behaviour* b, bool enabled, bool from_animator) {
     physics2d::behaviour_enabled_changed(b);
 #ifdef RADICAL_PHYSICS3D
     if (!enabled) physics3d::note_disabled(b);
+    else physics3d::note_state_changed(b);
     if (auto* force = fast_object_cast<physics3d::ConstantForce>(b)) force->fixed_activation.reset();
 #endif
 #ifdef RADICAL_NAVMESH

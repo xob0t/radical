@@ -100,9 +100,21 @@ void set_bounce_threshold(float threshold);
 void note_disabled(const Component* c);
 void note_disabled(const GameObject* go);
 void note_destroyed_hierarchy(const GameObject* root);
+// Called when a Behaviour's enabled state flips or a 3D physics property is mutated through bindings.
+void note_state_changed(const Component* c);
+void mark_dirty();
+uint64_t activity_epoch();
 void sync_transforms();
 void sync_transforms_if_needed();
 const Scene* query_scene();
+const Scene* query_scene(uint32_t layer_mask);
+struct SyncStats {
+    uint64_t full_syncs = 0;
+    uint64_t dirty_syncs = 0;
+    uint64_t dirty_visits = 0;
+};
+SyncStats sync_stats_for_test();
+void reset_sync_stats_for_test();
 int32_t collider_instance_id(const Hit& hit);
 Il2CppObject* collision_argument(const ContactReport& report, bool flip, Behaviour* self,
                                  Behaviour* other, Component* other_body);

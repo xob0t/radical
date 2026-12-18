@@ -14,6 +14,8 @@ namespace radical::physics3d {
 // and replaced joints in that order. No allocation on the usual no-removal path.
 class RemovalBatch {
 public:
+    bool empty() const { return order_.empty() && pending_.empty(); }
+
     // A later destroy can report the same actor again before sync. Keep its first exit.
     void disabled(uint32_t serial) { order_.try_emplace(serial, order_.size()); }
 

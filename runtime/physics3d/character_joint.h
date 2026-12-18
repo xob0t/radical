@@ -40,6 +40,8 @@ private:
 
 class CharacterJoints {
 public:
+    bool empty() const;
+    bool generation_changed() const;
     void sync(Scene& scene, const Rigidbodies& bodies, class RemovalBatch& removals);
 
 private:
@@ -47,9 +49,14 @@ private:
         JointId id = no_joint;
         BodyId owner = no_body, connected = no_body;
         uint32_t revision = 0;
+        uint64_t t_version = ~uint64_t(0), target_version = ~uint64_t(0);
         Vector3 anchor{}, connected_anchor{};
         bool seen = false;
     };
+    uint64_t active_class_gen_ = ~uint64_t(0);
+    uint64_t active_epoch_ = ~uint64_t(0);
+    std::vector<CharacterJoint*> active_cache_;
+    const std::vector<CharacterJoint*>& active_joints();
     std::unordered_map<uint32_t, Entry> entries_;
 };
 

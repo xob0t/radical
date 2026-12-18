@@ -316,6 +316,7 @@ void exercise(CharacterController* c, BoxCollider* box) {
         "UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)");
     auto ignore = test_icall<void (*)(int32_t, int32_t, bool)>(
         "UnityEngine.Physics::IgnoreLayerCollision(System.Int32,System.Int32,System.Boolean)");
+    auto set_trigger = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Collider::set_isTrigger(System.Boolean)");
     if (g_failures) return;
 
     // m_CachedPtr is at offset zero before managed::init.
@@ -386,8 +387,10 @@ void exercise(CharacterController* c, BoxCollider* box) {
     v.y = 1.2f;
     set_center(self, &v);
     box->game_object->layer = 8;
+    bump_layer_generation();
     expect(drop() == 0 && t->position().y < -3, "box matrix row rejects controller layer 31");
     box->game_object->layer = 7;
+    bump_layer_generation();
     ignore(31, 7, true);
     expect(drop() == 0, "runtime ignore pair");
     ignore(7, 31, false);
@@ -398,9 +401,9 @@ void exercise(CharacterController* c, BoxCollider* box) {
     box->game_object->transform()->set_position({0, 1, 0});
     expect(drop() == 4, "re-enabled box");
     expect_near(t->position().y, 1.05, 0.003, "teleported box is seen before next fixed step");
-    box->is_trigger = true;
+    set_trigger(floor, true);
     expect(drop() == 0, "trigger is not solid");
-    box->is_trigger = false;
+    set_trigger(floor, false);
     box->game_object->set_active_self(false);
     expect(drop() == 0, "inactive box");
     box->game_object->set_active_self(true);

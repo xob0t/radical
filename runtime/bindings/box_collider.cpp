@@ -10,6 +10,7 @@
 #include "player/player.h"
 #include "scripting/icalls.h"
 #ifdef RADICAL_PHYSICS3D
+#include "physics3d/world.h"
 #include "scripting/managed.h"
 #endif
 #include "serialize/asset_db.h"
@@ -149,7 +150,12 @@ RADICAL_ICALL("UnityEngine.Collider::get_isTrigger_Injected(System.IntPtr)", boo
 
 RADICAL_ICALL("UnityEngine.Collider::set_isTrigger_Injected(System.IntPtr,System.Boolean)", void, collider_set_is_trigger,
               (intptr_t self, bool value)) {
-    if (BoxCollider* c = box(self)) c->is_trigger = value;
+    if (BoxCollider* c = box(self); c && c->is_trigger != value) {
+        c->is_trigger = value;
+#ifdef RADICAL_PHYSICS3D
+        physics3d::mark_dirty();
+#endif
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Collider::ClosestPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Vector3&)", void,
@@ -176,7 +182,12 @@ RADICAL_ICALL("UnityEngine.BoxCollider::get_center_Injected(System.IntPtr,UnityE
 
 RADICAL_ICALL("UnityEngine.BoxCollider::set_center_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               box_collider_set_center, (intptr_t self, const Vector3* value)) {
-    if (BoxCollider* c = box(self); c && value) c->center = *value;
+    if (BoxCollider* c = box(self); c && value) {
+        c->center = *value;
+#ifdef RADICAL_PHYSICS3D
+        physics3d::mark_dirty();
+#endif
+    }
 }
 
 RADICAL_ICALL("UnityEngine.BoxCollider::get_size_Injected(System.IntPtr,UnityEngine.Vector3&)", void, box_collider_get_size,
@@ -187,7 +198,12 @@ RADICAL_ICALL("UnityEngine.BoxCollider::get_size_Injected(System.IntPtr,UnityEng
 
 RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(System.IntPtr,UnityEngine.Vector3&)", void, box_collider_set_size,
               (intptr_t self, const Vector3* value)) {
-    if (BoxCollider* c = box(self); c && value) c->size = *value;
+    if (BoxCollider* c = box(self); c && value) {
+        c->size = *value;
+#ifdef RADICAL_PHYSICS3D
+        physics3d::mark_dirty();
+#endif
+    }
 }
 
 #ifdef RADICAL_PHYSICS3D

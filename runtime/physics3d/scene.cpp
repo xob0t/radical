@@ -165,9 +165,12 @@ struct Sdk {
     Owned<PxMaterial> material{physics ? physics->createMaterial(0.6f, 0.6f, 0) : nullptr};
     Owned<PxCooking> cooking;  // created on the first mesh, released before physics and foundation
     PxCooking* cooker() {
-        if (!cooking)
-            cooking.reset(PxCreateCooking(PX_PHYSICS_VERSION, *foundation,
-                                          PxCookingParams(physics->getTolerancesScale())));
+        if (!cooking) {
+            PxCookingParams params(physics->getTolerancesScale());
+            // Radical never queries triangle face remap indices; omitting the table saves RAM and cooking time.
+            params.suppressTriangleMeshRemapTable = true;
+            cooking.reset(PxCreateCooking(PX_PHYSICS_VERSION, *foundation, params));
+        }
         return cooking.get();
     }
 };
@@ -335,6 +338,78 @@ struct Scene::Impl {
     Owned<PxControllerManager> manager;
     std::unordered_map<ControllerId, Owned<PxController>> controllers;
     uint32_t next_controller = 1;
+    // PhysX's eDYNAMIC_AABB_TREE places actors added after the first query commit into a flat
+    // bucket pruner until 100 simulation steps finish an incremental rebuild. On scene transitions
+    // or bulk spawns (especially at low timeScale), force an immediate balanced tree rebuild.
+    mutable uint32_t unindexed_static_adds = 0;
+    mutable uint32_t unindexed_dynamic_adds = 0;
+    mutable bool query_committed = false;
+
+    // Per-layer active query shape counts and bitmasks, split by static vs dynamic pruner.
+    // Lets scene queries skip pruners (or the entire PhysX call) when no matching layer exists.
+    uint32_t static_solid_counts[32]{};
+    uint32_t static_trigger_counts[32]{};
+    uint32_t dynamic_solid_counts[32]{};
+    uint32_t dynamic_trigger_counts[32]{};
+    uint32_t static_solid_mask = 0;
+    uint32_t static_trigger_mask = 0;
+    uint32_t dynamic_solid_mask = 0;
+    uint32_t dynamic_trigger_mask = 0;
+
+    static void adjust_layer_mask(uint32_t (&counts)[32], uint32_t& mask, uint32_t bits, int delta) {
+        while (bits) {
+            const unsigned layer = unsigned(__builtin_ctz(bits));
+            bits &= bits - 1;
+            if (delta > 0) {
+                if (++counts[layer] == 1) mask |= (1u << layer);
+            } else if (counts[layer] > 0) {
+                if (--counts[layer] == 0) mask &= ~(1u << layer);
+            }
+        }
+    }
+
+    void track_actor_query_layers(const PxRigidActor& actor, int delta) {
+        const PxU32 total = actor.getNbShapes();
+        if (!total) return;
+        const bool is_static = actor.is<PxRigidStatic>() != nullptr;
+        auto& solid_counts = is_static ? static_solid_counts : dynamic_solid_counts;
+        auto& trigger_counts = is_static ? static_trigger_counts : dynamic_trigger_counts;
+        uint32_t& solid_mask = is_static ? static_solid_mask : dynamic_solid_mask;
+        uint32_t& trigger_mask = is_static ? static_trigger_mask : dynamic_trigger_mask;
+        PxShape* stack_buf[16];
+        for (PxU32 offset = 0; offset < total; offset += 16) {
+            const PxU32 n = actor.getShapes(stack_buf, 16, offset);
+            for (PxU32 i = 0; i < n; ++i) {
+                const PxShape* shape = stack_buf[i];
+                if (!shape || !shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
+                const auto qfd = shape->getQueryFilterData();
+                if (qfd.word0) adjust_layer_mask(solid_counts, solid_mask, qfd.word0, delta);
+                if (qfd.word1) adjust_layer_mask(trigger_counts, trigger_mask, qfd.word1, delta);
+            }
+        }
+    }
+
+    void ensure_pruners_built(bool want_static = true, bool want_dynamic = true) const {
+        constexpr uint32_t kBucketRebuildThreshold = 8;
+        const bool rebuild_static = want_static && unindexed_static_adds >= kBucketRebuildThreshold;
+        const bool rebuild_dynamic = want_dynamic && unindexed_dynamic_adds >= kBucketRebuildThreshold;
+        if (rebuild_static || rebuild_dynamic) {
+            scene->forceDynamicTreeRebuild(rebuild_static, rebuild_dynamic);
+            if (rebuild_static) unindexed_static_adds = 0;
+            if (rebuild_dynamic) unindexed_dynamic_adds = 0;
+        }
+        query_committed = true;
+    }
+
+    bool prepare_query(QueryMask mask, PxQueryFilterData& data) const {
+        const bool want_static = ((static_solid_mask & mask.solids) | (static_trigger_mask & mask.triggers)) != 0;
+        const bool want_dynamic = ((dynamic_solid_mask & mask.solids) | (dynamic_trigger_mask & mask.triggers)) != 0;
+        if (!want_static && !want_dynamic) return false;
+        if (!want_static) data.flags &= ~PxQueryFlag::eSTATIC;
+        if (!want_dynamic) data.flags &= ~PxQueryFlag::eDYNAMIC;
+        ensure_pruners_built(want_static, want_dynamic);
+        return true;
+    }
 
     PxMaterial* material(const Surface& s) {
         if (s == Surface{}) return sdk->material.get();
@@ -373,6 +448,11 @@ struct Scene::Impl {
         actor->userData = reinterpret_cast<void*>(uintptr_t(id));
         scene->addActor(*actor);
         if (!actor->getScene()) return no_body;
+        track_actor_query_layers(*actor, +1);
+        if (query_committed && actor->getNbShapes() > 0) {
+            if (actor->is<PxRigidStatic>()) ++unindexed_static_adds;
+            else ++unindexed_dynamic_adds;
+        }
         actors.emplace(id, std::move(actor));
         return id;
     }
@@ -535,6 +615,7 @@ bool Scene::remove(BodyId id) {
             else ++it;
         }
     }
+    w.track_actor_query_layers(*actor->second, -1);
     w.actors.erase(actor);
     return true;
 }
@@ -657,6 +738,7 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
         if (shapes[i].layer >= 32 || !rb->getShapes(&shape, 1, i) || collider_id(*shape) != shapes[i].collider)
             return false;
     }
+    impl_->track_actor_query_layers(*rb, -1);
     for (PxU32 i = 0; i < shapes.size(); ++i) {
         const auto& part = shapes[i];
         PxShape* shape = nullptr;
@@ -668,6 +750,7 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
         shape->setSimulationFilterData(filter);
         shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0));
     }
+    impl_->track_actor_query_layers(*rb, +1);
     return true;
 }
 
@@ -677,6 +760,7 @@ void Scene::set_detect_collisions(BodyId id, bool enabled) {
     auto* rb = it->second->is<PxRigidDynamic>();
     if (!rb) return;
     const auto count = rb->getNbShapes();
+    impl_->track_actor_query_layers(*rb, -1);
     for (PxU32 i = 0; i < count; ++i) {
         PxShape* shape = nullptr;
         if (!rb->getShapes(&shape, 1, i)) continue;
@@ -688,6 +772,7 @@ void Scene::set_detect_collisions(BodyId id, bool enabled) {
         shape->setSimulationFilterData(filter);
         shape->setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, enabled);
     }
+    impl_->track_actor_query_layers(*rb, +1);
 }
 
 bool Scene::set_pose(BodyId id, Pose pose) {
@@ -695,6 +780,24 @@ bool Scene::set_pose(BodyId id, Pose pose) {
     if (it == impl_->actors.end() || !it->second->is<PxRigidDynamic>() || !px(pose).isValid()) return false;
     it->second->setGlobalPose(px(pose));
     return true;
+}
+
+DynamicHandle Scene::dynamic_handle(BodyId id) const {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return {};
+    return {it->second->is<PxRigidDynamic>()};
+}
+
+bool Scene::set_pose_fast(DynamicHandle handle, Pose pose, bool autowake) {
+    auto* rb = static_cast<PxRigidDynamic*>(handle.ptr);
+    if (!rb || !px(pose).isValid()) return false;
+    rb->setGlobalPose(px(pose), autowake);
+    return true;
+}
+
+bool Scene::sleeping_fast(DynamicHandle handle) const {
+    auto* rb = static_cast<const PxRigidDynamic*>(handle.ptr);
+    return rb && rb->isSleeping();
 }
 
 std::optional<Velocity> Scene::velocity(BodyId id) const {
@@ -820,6 +923,7 @@ std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->cont
 bool Scene::has_body(BodyId id) const { return impl_->actors.count(id) != 0; }
 
 std::vector<TriggerPair> Scene::trigger_pairs() const {
+    impl_->ensure_pruners_built();
     std::vector<TriggerPair> pairs;
     auto sample = [&](const PxShape& source, const PxGeometry& geometry, PxTransform pose) {
         const auto mask = source.getSimulationFilterData().word1;
@@ -903,9 +1007,14 @@ std::optional<ControllerMove> Scene::move_controller(ControllerId id, Vector3 di
         !(seconds > 0) || !std::isfinite(seconds) || min_distance < 0 || !std::isfinite(min_distance))
         return {};
 
+    impl_->ensure_pruners_built();
     auto& c = *it->second;
     ControllerFilter filter(c);
-    const auto hits = c.move(px(displacement), min_distance, seconds, PxControllerFilters(nullptr, &filter, &filter));
+    // Reject triggers and layers excluded by the controller's own mask in PhysX's fast filter equation
+    // before invoking ControllerFilter::preFilter (which still enforces symmetric layer collision).
+    const PxFilterData query_data(filter.self.word1, 0, 0, 0);
+    const PxFilterData* qfd = filter.self.word1 ? &query_data : nullptr;
+    const auto hits = c.move(px(displacement), min_distance, seconds, PxControllerFilters(qfd, &filter, &filter));
     ControllerMove result{centre(c), 0};
     if (hits & PxControllerCollisionFlag::eCOLLISION_SIDES) result.flags |= ControllerMove::Sides;
     if (hits & PxControllerCollisionFlag::eCOLLISION_UP) result.flags |= ControllerMove::Above;
@@ -917,11 +1026,25 @@ std::optional<Hit> Scene::raycast(Vector3 origin, Vector3 direction, float dista
                                   InitialOverlap initial) const {
     auto dir = px(direction);
     if (!px(origin).isFinite() || !valid_cast(dir, distance, mask)) return {};
+    auto data = query_filter(mask, initial);
+    if (!impl_->prepare_query(mask, data)) return {};
     PxRaycastBuffer hits;
     CastFilter filter;
-    if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, query_filter(mask, initial),
-                               &filter)) return {};
+    if (!impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::ePOSITION | PxHitFlag::eNORMAL,
+                               data, &filter)) return {};
     return convert_hit(hits.block);
+}
+
+bool Scene::raycast_any(Vector3 origin, Vector3 direction, float distance, QueryMask mask,
+                        InitialOverlap initial) const {
+    auto dir = px(direction);
+    if (!px(origin).isFinite() || !valid_cast(dir, distance, mask)) return false;
+    auto data = query_filter(mask, initial);
+    if (!impl_->prepare_query(mask, data)) return false;
+    PxRaycastBuffer hits;
+    CastFilter filter;
+    data.flags |= PxQueryFlag::eANY_HIT;
+    return impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlags(0), data, &filter);
 }
 
 std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
@@ -929,10 +1052,12 @@ std::optional<Hit> Scene::sweep(const Shape& shape, Pose start, Vector3 directio
     Geometry geom;
     auto dir = px(direction);
     if (!px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return {};
+    auto data = query_filter(mask, initial);
+    if (!impl_->prepare_query(mask, data)) return {};
     PxSweepBuffer hits;
     CastFilter filter;
     if (!impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits,
-                             PxHitFlag::eDEFAULT, query_filter(mask, initial), &filter)) return {};
+                             PxHitFlag::eDEFAULT, data, &filter)) return {};
     return convert_hit(hits.block);
 }
 
@@ -940,12 +1065,13 @@ void Scene::raycast_all(Vector3 origin, Vector3 direction, float distance, Query
                         InitialOverlap initial, Visitor visit, void* context) const {
     auto dir = px(direction);
     if (!visit || !px(origin).isFinite() || !valid_cast(dir, distance, mask)) return;
+    auto data = query_filter(mask, initial);
+    if (!impl_->prepare_query(mask, data)) return;
     AllHits<PxRaycastHit> hits(visit, context);
     // PhysX 4.1 eNO_BLOCK also turns post-filter rejections into touches.
     // Return touches directly to keep initially overlapping shapes excluded.
     CastFilter filter(PxQueryHitType::eTOUCH);
-    auto data = query_filter(mask, initial);
-    impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
+    impl_->scene->raycast(px(origin), dir, distance, hits, PxHitFlag::ePOSITION | PxHitFlag::eNORMAL, data, &filter);
 }
 
 void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float distance, QueryMask mask,
@@ -953,17 +1079,19 @@ void Scene::sweep_all(const Shape& shape, Pose start, Vector3 direction, float d
     Geometry geom;
     auto dir = px(direction);
     if (!visit || !px(start).isValid() || !valid_cast(dir, distance, mask) || !geom.init(shape)) return;
+    auto data = query_filter(mask, initial);
+    if (!impl_->prepare_query(mask, data)) return;
     AllHits<PxSweepHit> hits(visit, context);
     CastFilter filter(PxQueryHitType::eTOUCH);
-    auto data = query_filter(mask, initial);
     impl_->scene->sweep(geom.value.any(), px(start) * geom.local, dir, distance, hits, PxHitFlag::eDEFAULT, data, &filter);
 }
 
 void Scene::overlap_all(const Shape& shape, Pose pose, QueryMask mask, Visitor visit, void* context) const {
     Geometry geom;
     if (!visit || !(mask.solids | mask.triggers) || !px(pose).isValid() || !geom.init(shape)) return;
-    AllHits<PxOverlapHit> hits(visit, context);
     auto data = query_filter(mask);
+    if (!impl_->prepare_query(mask, data)) return;
+    AllHits<PxOverlapHit> hits(visit, context);
     data.flags |= PxQueryFlag::eNO_BLOCK;
     impl_->scene->overlap(geom.value.any(), px(pose) * geom.local, hits, data);
 }

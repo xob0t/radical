@@ -11,6 +11,7 @@
 #include "render/geometry_pool.h"
 #include "render/matrix.h"
 #include "render/objects.h"
+#include "render/skinning.h"
 #include "gfx/device.h"
 
 namespace radical::render {
@@ -351,7 +352,8 @@ public:
 class SkinnedMeshRenderer final : public Renderer {
 public:
     SkinnedMeshRenderer() : Renderer(ClassID::SkinnedMeshRenderer, DeferRegister{}) { register_object(); }
-    ~SkinnedMeshRenderer() override { begin_destroy(); }
+    ~SkinnedMeshRenderer() override;
+    void on_retire() override;
 
     int32_t mesh_id = 0;
     int32_t root_bone_id = 0;
@@ -361,6 +363,7 @@ public:
     Mesh* active_mesh() const;
     void compute_local_bounds(Vector3& center, Vector3& extents) const override;
     void compute_world_bounds(Vector3& center, Vector3& extents) const override;
+    void release_skin_cache() const;
 
     struct SkinStreamCache {
         const gfx::Device* dev = nullptr;
@@ -373,6 +376,17 @@ public:
         uint64_t bone_hash = 0;
         Matrix4 world = Matrix4::identity();
         gfx::VertexStream stream{};
+
+        // Cross-frame local-space bone pose cache and bounded persistent GPU VB
+        // (budget/eviction managed by SkinnedVBCache in sprite.cpp).
+        SkinBonePoses poses;
+        bool has_poses = false;
+        std::unique_ptr<gfx::Buffer> persistent_buf;
+        size_t persistent_bytes = 0;
+        uint32_t persistent_stride = 0;
+        int persistent_last_frame = -1;
+        uint8_t consecutive_changes = 0;
+        int32_t cache_slot = -1;
     };
     mutable SkinStreamCache skin_cache_;
 

@@ -394,6 +394,67 @@ float state_length(const Animator* a, const AnimatorRuntime& rt, const State& st
     return len > 1e-6f ? len : 1.0f;
 }
 
+namespace {
+
+void add_tree_param(const AnimatorRuntime& rt, int32_t idx,
+                    std::vector<AnimatorRuntime::StateLengthCacheEntry::CachedParam>& out) {
+    if (idx < 0) return;
+    for (const auto& p : out)
+        if (p.index == idx) return;
+    out.push_back({idx, param_float_at(rt, idx)});
+}
+
+void collect_tree_params(const AnimatorRuntime& rt, const BlendTree& tree, uint32_t node, int depth,
+                         std::vector<AnimatorRuntime::StateLengthCacheEntry::CachedParam>& out) {
+    if (node >= tree.nodes.size() || depth > 16) return;
+    const BlendNode& n = tree.nodes[node];
+    if (n.children.empty()) return;
+    switch (n.type) {
+        case kBlend1D:
+            add_tree_param(rt, resolve_param_index(*rt.data, n.param_x, n.param_x_index), out);
+            break;
+        case kBlendSimpleDirectional2D:
+        case kBlendFreeformDirectional2D:
+        case kBlendFreeformCartesian2D:
+            add_tree_param(rt, resolve_param_index(*rt.data, n.param_x, n.param_x_index), out);
+            add_tree_param(rt, resolve_param_index(*rt.data, n.param_y, n.param_y_index), out);
+            break;
+        case kBlendDirect:
+            for (size_t i = 0; i < n.children.size() && i < n.direct_params.size(); i++)
+                add_tree_param(rt, rt.data->parameter_index(n.direct_params[i]), out);
+            break;
+        default: break;
+    }
+    for (uint32_t ch : n.children) collect_tree_params(rt, tree, ch, depth + 1, out);
+}
+
+bool bt_params_match(const AnimatorRuntime& rt,
+                     const std::vector<AnimatorRuntime::StateLengthCacheEntry::CachedParam>& params) {
+    for (const auto& cp : params) {
+        if (param_float_at(rt, cp.index) != cp.value) return false;
+    }
+    return true;
+}
+
+float length_from_leaves(const Animator* a, AnimatorRuntime* rt_mut, const std::vector<Leaf>& leaves,
+                         bool* loop, uint64_t asset_epoch) {
+    float len = 0, wsum = 0;
+    bool any_loop = false;
+    for (const Leaf& l : leaves) {
+        AnimationClip* c =
+            a->controller ? resolve_clip_fast(a->controller, rt_mut, l.clip_index, asset_epoch) : nullptr;
+        if (!c) continue;
+        len += l.weight * (c->length * l.duration_scale);
+        wsum += l.weight;
+        any_loop = any_loop || c->loop_time;
+    }
+    if (loop) *loop = any_loop;
+    if (wsum > 0) len /= wsum;
+    return len > 1e-6f ? len : 1.0f;
+}
+
+}  // namespace
+
 float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
                           const State& st, uint32_t motion_set, bool* loop, uint64_t asset_epoch,
                           std::vector<Leaf>* leaves_scratch) {
@@ -408,38 +469,56 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
         const RuntimeAnimatorController* owner = ctrl->data ? ctrl : ctrl->base_controller;
         const uint64_t ov_ver = ctrl->overrides.version();
         AnimatorRuntime::StateLengthCacheEntry& e = rt.layer_len_cache[size_t(layer)].slot[slot_idx];
-        if (e.state == state_idx && e.controller == ctrl && e.base_controller == ctrl->base_controller &&
-            e.override_version == ov_ver && e.asset_epoch == asset_epoch &&
-            (!e.is_blend_tree || e.param_version == rt.param_version)) {
-            bool clips_match = true;
-            if (e.is_blend_tree) {
-                for (const auto& [cidx, raw] : e.bt_raw_clips) {
-                    const AnimationClip* cur = cidx < owner->clips.size() ? owner->clips[cidx] : nullptr;
-                    if (cur != raw) {
-                        clips_match = false;
-                        break;
+        const bool meta_match = e.state == state_idx && e.controller == ctrl &&
+                                e.base_controller == ctrl->base_controller && e.override_version == ov_ver &&
+                                e.asset_epoch == asset_epoch;
+        if (meta_match) {
+            const bool params_ok = !e.is_blend_tree || e.param_version == rt.param_version ||
+                                   bt_params_match(rt, e.bt_params);
+            if (params_ok) {
+                bool clips_match = true;
+                if (e.is_blend_tree) {
+                    for (const auto& [cidx, raw] : e.bt_raw_clips) {
+                        const AnimationClip* cur = cidx < owner->clips.size() ? owner->clips[cidx] : nullptr;
+                        if (cur != raw) {
+                            clips_match = false;
+                            break;
+                        }
                     }
+                } else if (e.single_clip_index != 0xffffffffu) {
+                    const AnimationClip* cur =
+                        e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr;
+                    if (cur != e.single_base_raw_clip) clips_match = false;
                 }
-            } else if (e.single_clip_index != 0xffffffffu) {
-                const AnimationClip* cur =
-                    e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr;
-                if (cur != e.single_base_raw_clip) clips_match = false;
-            }
-            if (clips_match) {
-                if (loop) *loop = e.clip_loop;
-                return e.length;
+                if (clips_match) {
+                    e.param_version = rt.param_version;
+                    if (loop) *loop = e.clip_loop;
+                    return e.length;
+                }
             }
         }
         const BlendTree* t = st.tree(motion_set);
         const bool is_bt = t && !t->nodes.empty() && !t->nodes[0].children.empty();
         bool clip_loop = false;
         float len = 1.0f;
-        if (is_bt && !leaves_scratch) {
-            StateInfoLeavesLease lease;
-            len = state_length(a, rt, st, motion_set, &clip_loop, asset_epoch, &lease.vec, &rt);
+        if (is_bt) {
+            e.bt_leaves.clear();
+            collect_leaves(rt, *t, 0, 1.0f, 0, e.bt_leaves);
+            len = length_from_leaves(a, &rt, e.bt_leaves, &clip_loop, asset_epoch);
+            e.bt_leaves_valid = true;
+            if (meta_match && e.is_blend_tree) {
+                for (auto& cp : e.bt_params) cp.value = param_float_at(rt, cp.index);
+            } else {
+                e.bt_params.clear();
+                collect_tree_params(rt, *t, 0, 0, e.bt_params);
+            }
         } else {
+            e.bt_leaves_valid = false;
+            e.bt_leaves.clear();
+            e.bt_params.clear();
             len = state_length(a, rt, st, motion_set, &clip_loop, asset_epoch, leaves_scratch, &rt);
         }
+        const bool keep_bt_raw = meta_match && is_bt && e.is_blend_tree;
         e.state = state_idx;
         e.controller = ctrl;
         e.base_controller = ctrl->base_controller;
@@ -449,15 +528,16 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
         e.length = len;
         e.clip_loop = clip_loop;
         e.is_blend_tree = is_bt;
-        e.bt_raw_clips.clear();
         if (!is_bt && t && !t->nodes.empty()) {
+            e.bt_raw_clips.clear();
             e.single_clip_index = t->nodes[0].clip_index;
             e.single_base_raw_clip =
                 e.single_clip_index < owner->clips.size() ? owner->clips[e.single_clip_index] : nullptr;
         } else {
             e.single_clip_index = 0xffffffffu;
             e.single_base_raw_clip = nullptr;
-            if (is_bt && t) {
+            if (is_bt && t && !keep_bt_raw) {
+                e.bt_raw_clips.clear();
                 for (const auto& node : t->nodes) {
                     if (node.children.empty()) {
                         const AnimationClip* raw =
@@ -465,6 +545,8 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
                         e.bt_raw_clips.push_back({node.clip_index, raw});
                     }
                 }
+            } else if (!is_bt) {
+                e.bt_raw_clips.clear();
             }
         }
         if (loop) *loop = clip_loop;
@@ -478,6 +560,21 @@ float state_length_cached(const Animator* a, AnimatorRuntime& rt, int32_t layer,
         }
     }
     return state_length(a, rt, st, motion_set, loop, asset_epoch, leaves_scratch, &rt);
+}
+
+const std::vector<Leaf>* cached_blend_leaves(AnimatorRuntime& rt, int32_t layer, int slot_idx, int32_t state_idx,
+                                             const RuntimeAnimatorController* ctrl) {
+    if (slot_idx < 0 || slot_idx >= 2 || layer < 0 || size_t(layer) >= rt.layer_len_cache.size() || !ctrl)
+        return nullptr;
+    AnimatorRuntime::StateLengthCacheEntry& e = rt.layer_len_cache[size_t(layer)].slot[slot_idx];
+    if (!e.bt_leaves_valid || !e.is_blend_tree || e.state != state_idx || e.controller != ctrl ||
+        e.base_controller != ctrl->base_controller)
+        return nullptr;
+    if (e.param_version != rt.param_version) {
+        if (!bt_params_match(rt, e.bt_params)) return nullptr;
+        e.param_version = rt.param_version;
+    }
+    return &e.bt_leaves;
 }
 
 namespace {

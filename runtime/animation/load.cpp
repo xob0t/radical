@@ -1199,15 +1199,16 @@ inline uint32_t find_streamed_segment(const Segment* seg_data, uint32_t b, uint3
 
 }  // namespace
 
-void ClipData::sample(float t, float* out) const {
+void ClipData::sample(float t, float* out, std::vector<uint16_t>* cursor) const {
     // 1. Streamed curves: continuous [0, cont_end), then discrete [cont_end, streamed_count).
     const Segment* seg_data = segs.data();
     const uint32_t* sb = seg_begin.data();
     const uint32_t cont_end = continuous_streamed_count < streamed_count ? continuous_streamed_count : streamed_count;
     uint16_t* cursors = nullptr;
     if (streamed_count > 0) {
-        if (seg_cursor.size() != streamed_count) seg_cursor.assign(streamed_count, 0);
-        cursors = seg_cursor.data();
+        std::vector<uint16_t>& cur_vec = cursor ? *cursor : seg_cursor;
+        if (cur_vec.size() != streamed_count) cur_vec.assign(streamed_count, 0);
+        cursors = cur_vec.data();
     }
     for (uint32_t i = 0; i < cont_end; i++) {
         const uint32_t b = sb[i], e = sb[i + 1];

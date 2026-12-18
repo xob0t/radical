@@ -1,19 +1,22 @@
 """Ahead-of-time Cg -> GXP pre-compilation for PS Vita game VPKs.
 
 Enumerates every shader variant (built-in and game Cg programs, cross-variant pair alternates, plus
-GXM's two internal clear programs) from the game's serialized data using the PC host's
-`--export-cg-jobs`, compiles any missing entries with real `SceShaccCg` inside Vita3K on the Vita
-host (`tools/recovered/vita_emu.sh --probes --cg-jobs`), and stores validated RGXC `.gxp` entries
-in `--out` for the Vita package stage to ship in the VPK (`app0:shader-cache/`).
+GXM's internal clear / deferred / shadow programs) from the game's serialized data using the PC
+host's `--export-cg-jobs`, compiles any missing entries either natively on PC via a local `psp2cgc`
+executable (fast parallel path) or with real `SceShaccCg` inside Vita3K on the Vita host
+(`tools/recovered/vita_emu.sh --probes --cg-jobs`), and stores validated RGXC `.gxp` entries in
+`--out` for the Vita package stage to ship in the VPK (`app0:shader-cache.bin`).
 
 No compiled GXP blobs are committed to the repository: they live only in build output and VPKs.
 Bulk shader compilation runs on PC / Vita3K, never on a real console.
 
     python -I tools/recovered/precompile_shaders.py --game <dir> --schemas <dir> --out <dir>
-        [--cg-programs <manifest>] [--radical-exe <exe>] [--probe-vpk <vpk>] [--instance 42]
+        [--cg-programs <manifest>] [--radical-exe <exe>] [--backend auto|psp2cgc|vita3k]
+        [--psp2cgc <exe>] [--jobs <n>] [--probe-vpk <vpk>] [--instance 42]
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -24,6 +27,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -32,15 +36,42 @@ _fb_spec = importlib.util.spec_from_file_location("radical_find_bash", REPO / "t
 _find_bash_mod = importlib.util.module_from_spec(_fb_spec)
 _fb_spec.loader.exec_module(_find_bash_mod)
 
+_lc_spec = importlib.util.spec_from_file_location("radical_local_config", REPO / "tools" / "local_config.py")
+local_config = importlib.util.module_from_spec(_lc_spec)
+_lc_spec.loader.exec_module(local_config)
+
 RCGJ_MAGIC = b"RCGJ"
 RCGJ_VERSION = 1
 RGXC_MAGIC = b"RGXC"
 RGXC_SCHEMA = 2
 RGXP_MAGIC = b"RGXP"
 RGXP_VERSION = 1
+GXP_HEADER_SIZE = 156
 FNV_BASIS = 1469598103934665603
 FNV_PRIME = 1099511628211
 FNV_MASK = (1 << 64) - 1
+
+BACKENDS = ("auto", "psp2cgc", "vita3k")
+PSP2CGC_PROFILE = {0: "sce_vp_psp2", 1: "sce_fp_psp2"}
+# Exact 1:1 mapping of SceShaccCgCompileOptions in runtime/gfx/gxm/shader_compiler.cpp & shader_cache.h:
+#   entryFunctionName = "main"      -> -entry main
+#   useFx = 1                       -> -fx
+#   optimizationLevel = 3           -> -O3
+#   useFastmath = 0                 -> -nofastmath
+#   useFastprecision = 0            -> (default; neither -fastprecision nor -bestprecision)
+#   useFastint = 0                  -> -nofastint
+#   warningLevel = 1                -> -W1
+#   locale = SCE_SHACCCG_ENGLISH    -> -lang en
+PSP2CGC_BASE_FLAGS = (
+    "-entry", "main",
+    "-fx",
+    "-O3",
+    "-nofastmath",
+    "-nofastint",
+    "-W1",
+    "-lang", "en",
+    "-nocolor",
+)
 
 # Radical source files that determine Cg job enumeration, built-in Cg programs, defines, cache keys, and RGXP layout.
 SHADER_SOURCE_FILES = (
@@ -189,8 +220,76 @@ def encode_cg_jobs(jobs):
     return bytes(out)
 
 
+def validate_gxp(gxp):
+    """Validates a raw GXP binary matching gxm::validate_gxp() in runtime/gfx/gxm/shader_cache.cpp.
+    Returns None on success or an error string describing the first failure."""
+    n = len(gxp)
+    if n < GXP_HEADER_SIZE:
+        return "shorter than a GXP header"
+    if gxp[:4] != b"GXP\x00":
+        return "no GXP magic"
+
+    def at(off):
+        return struct.unpack_from("<I", gxp, off)[0]
+
+    size = at(8)
+    if size < GXP_HEADER_SIZE or size > n:
+        return f"the header says {size} bytes, the blob has {n}"
+
+    def check_table(field, count, elem, what):
+        if count == 0:
+            return None, 0
+        start = field + at(field)
+        if count > 65536 or start < GXP_HEADER_SIZE or start + count * elem > size:
+            return f"{what} ({count} x {elem} bytes at {start}) outside the {size}-byte program", 0
+        return None, start
+
+    param_count = at(36)
+    err, params = check_table(40, param_count, 16, "the parameter table")
+    if err:
+        return err
+    for i in range(param_count):
+        p = params + i * 16
+        name_rel = struct.unpack_from("<i", gxp, p)[0]
+        name = p + name_rel
+        if name < GXP_HEADER_SIZE or name >= size or gxp.find(b"\x00", name, size) == -1:
+            return f"parameter {i}'s name is outside the program"
+
+    if at(44):
+        err, _ = check_table(44, 1, 32, "the varyings")
+        if err:
+            return err
+    for field, count_off, elem, what in (
+        (64, 60, 8, "the primary program"),
+        (72, 68, 8, "the secondary program"),
+        (116, 112, 8, "the literals"),
+        (124, 120, 8, "the uniform buffers"),
+        (132, 128, 4, "the dependent samplers"),
+        (140, 136, 4, "the texture-buffer samplers"),
+        (148, 144, 8, "the parameter containers"),
+    ):
+        err, _ = check_table(field, at(count_off), elem, what)
+        if err:
+            return err
+    return None
+
+
+def wrap_rgxc_entry(key, identity, gxp):
+    """Wraps a raw GXP blob in an RGXC v2 cache entry matching gxm::wrap_entry()."""
+    ident = identity.encode("utf-8") if isinstance(identity, str) else bytes(identity)
+    if len(ident) > 1024:
+        ident = ident[:1024]
+    checksum = _fnv1a(gxp)
+    out = bytearray(RGXC_MAGIC)
+    out += struct.pack("<IQI", RGXC_SCHEMA, key, len(ident))
+    out += ident
+    out += struct.pack("<IQ", len(gxp), checksum)
+    out += gxp
+    return bytes(out)
+
+
 def verify_rgxc_entry(data, expected_key):
-    """Validates an RGXC cache file's header, key, FNV-1a checksum, and inner GXP magic/size."""
+    """Validates an RGXC cache file's header, key, FNV-1a checksum, and inner GXP layout."""
     if len(data) < 20 or data[:4] != RGXC_MAGIC:
         return "not an RGXC cache entry"
     schema, key, id_len = struct.unpack_from("<IQI", data, 4)
@@ -207,11 +306,9 @@ def verify_rgxc_entry(data, expected_key):
     gxp = data[at + 12:]
     if _fnv1a(gxp) != checksum:
         return "FNV-1a checksum mismatch"
-    if len(gxp) < 156 or gxp[:4] != b"GXP\x00":
-        return "invalid inner GXP header"
-    hdr_size = struct.unpack_from("<I", gxp, 8)[0]
-    if hdr_size < 156 or hdr_size > len(gxp):
-        return f"inner GXP header size {hdr_size} outside {len(gxp)}"
+    err = validate_gxp(gxp)
+    if err:
+        return f"invalid inner GXP: {err}"
     return None
 
 
@@ -370,6 +467,160 @@ def ensure_probe_vpk(probe_vpk=None, rebuild=False):
     return vpk
 
 
+def _resolve_executable(value, path_env=None):
+    """Resolves a path or command name to an existing executable file, or None."""
+    p = Path(value)
+    if p.is_file():
+        return p
+    found = shutil.which(str(value), path=path_env)
+    return Path(found) if found else None
+
+
+def find_psp2cgc(psp2cgc=None, env=None, config=None):
+    """Locates a local psp2cgc compiler executable via --psp2cgc, RADICAL_PSP2CGC, local.json (`psp2cgc`),
+    or PATH (in that order). Returns a Path or None. Raises PrecompileError if an explicit path is invalid."""
+    eff_env = os.environ if env is None else env
+    path_env = eff_env.get("PATH")
+    if psp2cgc:
+        exe = _resolve_executable(psp2cgc, path_env=path_env)
+        if not exe:
+            raise PrecompileError(f"--psp2cgc executable not found: {psp2cgc}")
+        return exe
+    env_val = eff_env.get("RADICAL_PSP2CGC")
+    if env_val:
+        try:
+            expanded = local_config.expand(env_val, eff_env)
+        except local_config.Missing as e:
+            raise PrecompileError(str(e))
+        exe = _resolve_executable(expanded, path_env=path_env)
+        if not exe:
+            raise PrecompileError(f"RADICAL_PSP2CGC executable not found: {expanded}")
+        return exe
+    try:
+        cfg_val = local_config.get("psp2cgc", env=eff_env, config=config)
+    except local_config.Missing as e:
+        raise PrecompileError(str(e))
+    if cfg_val:
+        try:
+            expanded = local_config.expand(cfg_val, eff_env)
+        except local_config.Missing as e:
+            raise PrecompileError(str(e))
+        exe = _resolve_executable(expanded, path_env=path_env)
+        if not exe:
+            raise PrecompileError(f"local config psp2cgc executable not found: {expanded}")
+        return exe
+    found = shutil.which("psp2cgc", path=path_env)
+    return Path(found) if found else None
+
+
+def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
+    """Selects ('psp2cgc', Path) or ('vita3k', None) according to backend='auto'|'psp2cgc'|'vita3k'."""
+    if backend not in BACKENDS:
+        raise PrecompileError(f"unknown backend {backend!r} (expected one of {', '.join(BACKENDS)})")
+    if backend == "vita3k":
+        return "vita3k", None
+    exe = find_psp2cgc(psp2cgc=psp2cgc, env=env, config=config)
+    if exe is not None:
+        return "psp2cgc", exe
+    if backend == "psp2cgc":
+        raise PrecompileError(
+            "psp2cgc not found (pass --psp2cgc, set RADICAL_PSP2CGC, set psp2cgc in local.json, or add psp2cgc to PATH)"
+        )
+    return "vita3k", None
+
+
+def psp2cgc_identity(psp2cgc_exe):
+    """Queries `psp2cgc -v` for a clean, path-free compiler identity string for RGXC entries."""
+    try:
+        r = subprocess.run([str(psp2cgc_exe), "-v"], capture_output=True, text=True, timeout=15)
+        for text in (r.stdout, r.stderr):
+            for line in (text or "").splitlines():
+                line = line.strip()
+                if line:
+                    return line.encode("utf-8")[:256].decode("utf-8", "ignore")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "psp2cgc"
+
+
+def build_psp2cgc_cmd(psp2cgc_exe, stage, defines, src_path, out_path):
+    """Builds the psp2cgc command line matching SceShaccCgCompileOptions in shader_compiler.cpp."""
+    if stage not in PSP2CGC_PROFILE:
+        raise PrecompileError(f"invalid shader stage {stage!r}")
+    cmd = [
+        str(psp2cgc_exe),
+        "-profile", PSP2CGC_PROFILE[stage],
+        *PSP2CGC_BASE_FLAGS,
+    ]
+    for d in defines:
+        ds = d.decode("utf-8") if isinstance(d, (bytes, bytearray)) else str(d)
+        cmd.append(f"-D{ds}")
+    cmd += ["-o", str(out_path), str(src_path)]
+    return cmd
+
+
+def compile_with_psp2cgc(missing_jobs, out_cache_dir, psp2cgc_exe, jobs=None, timeout=120):
+    """Compiles `missing_jobs` natively in parallel via `psp2cgc`, validates every GXP, and writes RGXC v2 entries."""
+    if jobs is not None and jobs < 1:
+        raise PrecompileError(f"--jobs must be >= 1 (got {jobs})")
+    if not missing_jobs:
+        return
+    workers = jobs if jobs is not None else (os.cpu_count() or 1)
+    workers = max(1, min(workers, len(missing_jobs)))
+    out_cache_dir = Path(out_cache_dir)
+    out_cache_dir.mkdir(parents=True, exist_ok=True)
+    identity = psp2cgc_identity(psp2cgc_exe)
+
+    with tempfile.TemporaryDirectory(prefix="radical-psp2cgc-") as tmp:
+        tmp_path = Path(tmp)
+
+        def compile_one(idx, job):
+            key = job["key"]
+            label = job["label"].decode("utf-8", "replace")
+            src_file = tmp_path / f"{idx:06d}_{key:016x}.cg"
+            out_file = tmp_path / f"{idx:06d}_{key:016x}.gxp"
+            src_file.write_bytes(job["source"])
+            cmd = build_psp2cgc_cmd(psp2cgc_exe, job["stage"], job["defines"], src_file, out_file)
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return key, label, f"failed to run psp2cgc: {e}"
+            if r.returncode != 0:
+                diag = (r.stderr or r.stdout or "").strip()
+                if len(diag) > 400:
+                    diag = diag[:400] + "..."
+                return key, label, f"exit {r.returncode}: {diag or 'no diagnostics'}"
+            if not out_file.is_file():
+                return key, label, "psp2cgc produced no output file"
+            gxp = out_file.read_bytes()
+            err = validate_gxp(gxp)
+            if err:
+                return key, label, f"GXP validation failed: {err}"
+            entry = wrap_rgxc_entry(key, identity, gxp)
+            err = verify_rgxc_entry(entry, key)
+            if err:
+                return key, label, f"RGXC verification failed: {err}"
+            final_path = out_cache_dir / f"{key:016x}.gxp"
+            tmp_out = out_cache_dir / f"{key:016x}.gxp.{idx}.tmp"
+            tmp_out.write_bytes(entry)
+            os.replace(tmp_out, final_path)
+            return None
+
+        failures = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(compile_one, idx, job) for idx, job in enumerate(missing_jobs)]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                if res is not None:
+                    failures.append(res)
+
+        if failures:
+            failures.sort(key=lambda item: item[0])
+            shown = "\n".join(f"  {key:016x} ({label}): {msg}" for key, label, msg in failures[:5])
+            extra = f"\n  ... +{len(failures) - 5} more" if len(failures) > 5 else ""
+            raise PrecompileError(f"psp2cgc failed on {len(failures)}/{len(missing_jobs)} shader(s):\n{shown}{extra}")
+
+
 def compile_on_vita3k(missing_jobs, out_cache_dir, probe_vpk, instance=42, seconds=600):
     """Compiles `missing_jobs` on Vita3K via vita_emu.sh --probes --cg-jobs and copies verified GXPs."""
     out_cache_dir = Path(out_cache_dir)
@@ -422,8 +673,11 @@ def compile_on_vita3k(missing_jobs, out_cache_dir, probe_vpk, instance=42, secon
 
 
 def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=None, probe_vpk=None,
-               rebuild_probe=False, instance=42, seconds=600):
+               rebuild_probe=False, instance=42, seconds=600, backend="auto", psp2cgc=None, jobs=None):
     """End-to-end AOT shader pre-compilation into `out_dir`; returns manifest dict."""
+    if jobs is not None and jobs < 1:
+        raise PrecompileError(f"--jobs must be >= 1 (got {jobs})")
+    chosen_backend, psp2cgc_exe = resolve_backend(backend=backend, psp2cgc=psp2cgc)
     radical_exe = Path(radical_exe) if radical_exe else default_radical_exe()
     if not radical_exe or not radical_exe.is_file():
         raise PrecompileError("radical.exe not found (build PC host first or pass --radical-exe)")
@@ -435,27 +689,36 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
     cache_dir = out_dir / "shader-cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
+    t0 = time.monotonic()
     bin_path, _ = export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=cg_programs)
     jobs_blob = bin_path.read_bytes()
     jobs_sha = hashlib.sha256(jobs_blob).hexdigest()
-    jobs = parse_cg_jobs(jobs_blob)
-    present, missing = select_missing_jobs(jobs, cache_dir)
-    print(f"precompile-shaders: {len(jobs)} unique GXP jobs ({len(present)} cached, {len(missing)} to compile)",
+    parsed_jobs = parse_cg_jobs(jobs_blob)
+    present, missing = select_missing_jobs(parsed_jobs, cache_dir)
+    print(f"precompile-shaders: {len(parsed_jobs)} unique GXP jobs ({len(present)} cached, {len(missing)} to compile)",
           flush=True)
 
     if missing:
-        vpk = ensure_probe_vpk(probe_vpk=probe_vpk, rebuild=rebuild_probe)
-        compile_on_vita3k(missing, cache_dir, vpk, instance=instance, seconds=seconds)
+        t_compile = time.monotonic()
+        if chosen_backend == "psp2cgc":
+            workers = jobs if jobs is not None else (os.cpu_count() or 1)
+            print(f"precompile-shaders: compiling {len(missing)} shader(s) with psp2cgc ({workers} jobs)", flush=True)
+            compile_with_psp2cgc(missing, cache_dir, psp2cgc_exe, jobs=jobs)
+        else:
+            print(f"precompile-shaders: compiling {len(missing)} shader(s) with vita3k (instance {instance})", flush=True)
+            vpk = ensure_probe_vpk(probe_vpk=probe_vpk, rebuild=rebuild_probe)
+            compile_on_vita3k(missing, cache_dir, vpk, instance=instance, seconds=seconds)
+        print(f"precompile-shaders: compiled {len(missing)} shader(s) in {time.monotonic() - t_compile:.2f}s", flush=True)
 
     # Prune stale .gxp files that are no longer in this game's job list so the VPK ships only needed blobs.
-    wanted = {f"{j['key']:016x}.gxp" for j in jobs}
+    wanted = {f"{j['key']:016x}.gxp" for j in parsed_jobs}
     for f in list(cache_dir.glob("*.gxp")):
         if f.name not in wanted:
             f.unlink()
 
     files = {}
     total_bytes = 0
-    for j in sorted(jobs, key=lambda x: x["key"]):
+    for j in sorted(parsed_jobs, key=lambda x: x["key"]):
         fname = f"{j['key']:016x}.gxp"
         p = cache_dir / fname
         data = p.read_bytes()
@@ -468,6 +731,7 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
     shader_sources = shader_sources_digest()
     manifest = {
         "schema": RGXC_SCHEMA,
+        "backend": chosen_backend,
         "shader_sources": shader_sources,
         "jobs_sha256": jobs_sha,
         "count": len(files),
@@ -475,8 +739,8 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
         "files": files,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"precompile-shaders: {len(files)} validated GXP blobs ({total_bytes / 1048576.0:.2f} MiB) in {cache_dir}",
-          flush=True)
+    print(f"precompile-shaders: {len(files)} validated GXP blobs ({total_bytes / 1048576.0:.2f} MiB) in {cache_dir} "
+          f"({time.monotonic() - t0:.2f}s total)", flush=True)
     return manifest
 
 
@@ -487,6 +751,11 @@ def main(argv=None):
     ap.add_argument("--cg-programs", help="optional game cg-programs.txt manifest")
     ap.add_argument("--out", required=True, help="output directory (writes shader-cache/*.gxp and manifest.json)")
     ap.add_argument("--radical-exe", help="path to PC radical.exe (default: build/radical.exe)")
+    ap.add_argument("--backend", choices=BACKENDS, default="auto",
+                    help="compiler backend: auto (psp2cgc if available, else vita3k), psp2cgc, or vita3k (default: auto)")
+    ap.add_argument("--psp2cgc", help="path to local psp2cgc executable (overrides RADICAL_PSP2CGC, local.json, PATH)")
+    ap.add_argument("--jobs", "-j", type=int, default=None,
+                    help="parallel psp2cgc compile jobs (default: CPU count)")
     ap.add_argument("--probe-vpk", help="path to RDCL00010 probe VPK (default: work/vita-engine/out/radical_vita.vpk)")
     ap.add_argument("--rebuild-probe", action="store_true", help="rebuild the RDCL00010 probe VPK before compiling")
     ap.add_argument("--instance", type=int, default=42, help="Vita3K instance on the Vita host (default 42)")
@@ -494,7 +763,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         precompile(a.game, a.schemas, a.out, cg_programs=a.cg_programs, radical_exe=a.radical_exe,
-                   probe_vpk=a.probe_vpk, rebuild_probe=a.rebuild_probe, instance=a.instance, seconds=a.seconds)
+                   probe_vpk=a.probe_vpk, rebuild_probe=a.rebuild_probe, instance=a.instance, seconds=a.seconds,
+                   backend=a.backend, psp2cgc=a.psp2cgc, jobs=a.jobs)
     except PrecompileError as e:
         sys.exit(f"precompile-shaders: {e}")
     return 0
