@@ -69,6 +69,11 @@ public:
     BodyId synced_dynamic(const Rigidbody& rb) const;
     bool synced_mass_properties(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
+    // Incremental simulation-step sync when no structural collider/body changes occurred.
+    // Returns false if any active body requires a full structural sync_world(true).
+    bool sync_step(Scene& scene);
+    // Flushes pending non-kinematic MovePosition/MoveRotation targets before a scene query.
+    void flush_dynamic_moves(Scene& scene);
     // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
     // When known_unit_anc_pose is provided, every strict ancestor has exact unit scale (1,1,1) and
     // known_tver is the max transform_version along the ancestor chain including rb->transform().

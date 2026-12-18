@@ -689,7 +689,7 @@ void simulate() {
     kinematic(self, false);
     for (int i = 0; i < 100; ++i) fixed_update(dt);
     expect_near(t->position().y, 1.5, 0.025, "compound body settles on kinematic box");
-    lower->enabled = false;
+    player::set_behaviour_enabled(lower, false);
     for (int i = 0; i < 70; ++i) fixed_update(dt);
     expect_near(t->position().y, 0.5, 0.025, "disabled child leaves only root shape");
     collide(self, false);
@@ -718,7 +718,7 @@ void capsule_contacts() {
     cap->shape.center.y = -0.25f;
     for (int i = 0; i < 100; ++i) fixed_update(dt);
     expect_near(root->transform()->position().y, 2, 0.025, "Y capsule child rests on static X capsule");
-    cap->enabled = false;
+    player::set_behaviour_enabled(cap, false);
     for (int i = 0; i < 80; ++i) fixed_update(dt);
     expect_near(root->transform()->position().y, 0.5, 0.025, "disabling capsule leaves root box in contact");
     retire_object(floor);
@@ -743,6 +743,7 @@ void sphere_contacts() {
     for (int i = 0; i < 100; ++i) fixed_update(dt);
     expect_near(root->transform()->position().y, 2.5, 0.025, "scaled child sphere supports compound body");
     ball->is_trigger = true;
+    mark_dirty();
     for (int i = 0; i < 80; ++i) fixed_update(dt);
     expect_near(root->transform()->position().y, 0.5, 0.025, "sphere trigger leaves only root box solid");
     retire_object(floor);

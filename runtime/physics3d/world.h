@@ -103,6 +103,9 @@ void note_destroyed_hierarchy(const GameObject* root);
 // Called when a Behaviour's enabled state flips or a 3D physics property is mutated through bindings.
 void note_state_changed(const Component* c);
 void mark_dirty();
+// Marks runtime Rigidbody state (velocity, force, sleep, MovePosition/MoveRotation) without
+// forcing a full structural collider walk on queries or fixed steps.
+void mark_body_state_dirty(bool dynamic_move = false);
 uint64_t activity_epoch();
 void sync_transforms();
 void sync_transforms_if_needed();

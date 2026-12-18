@@ -73,23 +73,25 @@ void exercise() {
            received(parent_script, "OnTriggerEnter", trigger) && received(parent_script, "OnTriggerStay", trigger),
            "disabled script and solid child's Rigidbody receive Enter and Stay with other collider");
     capsule->shape.radius = 0.4f;
+    mark_dirty();
     expect(set_instance_id(capsule, 65432) && step() == 2 && received(disabled, "OnTriggerStay", capsule),
            "rebuilding and reassigning an ID maintains the same overlap");
-    capsule->enabled = false;
+    player::set_behaviour_enabled(capsule, false);
     sync_transforms();
-    capsule->enabled = true;
+    player::set_behaviour_enabled(capsule, true);
     expect(step() == 4 && received(disabled, "OnTriggerEnter", capsule),
            "explicit sync removes disabled collider even when it returns before the next step");
     body->move_position = Vector3{5, 0, 0};
     expect(step() == 2 && received(parent_script, "OnTriggerExit", trigger) && step() == 0,
            "kinematic target exits after simulation, once");
     capsule->is_trigger = true;
+    mark_dirty();
     body->move_position = Vector3{};
     expect(step() == 6 && received(child_script, "OnTriggerEnter", trigger) &&
            received(parent_script, "OnTriggerEnter", trigger), "trigger child and its body both receive messages");
-    trigger->enabled = false;
+    player::set_behaviour_enabled(trigger, false);
     expect(step() == 0, "disable silently removes a pair");
-    trigger->enabled = true;
+    player::set_behaviour_enabled(trigger, true);
     body->detect_collisions = false;
     expect(step() == 0, "detectCollisions excludes triggers");
     body->detect_collisions = true;
@@ -105,7 +107,7 @@ void exercise() {
            "new collider with reused instance ID gets fresh Enter");
     retire_object(parent_script);
     expect(step() == 1 && received(disabled, "OnTriggerStay", replacement), "retired scripts are skipped");
-    replacement->enabled = false;
+    player::set_behaviour_enabled(replacement, false);
     expect(step() == 0, "disabled recipient drops its pair");
 
     auto* ball = add<SphereCollider>(child);
@@ -113,11 +115,13 @@ void exercise() {
     expect(attached && attached(managed::wrapper_of(ball)) == managed::wrapper_of(body),
            "sphere attachedRigidbody resolves the parent wrapper");
     ball->is_trigger = true;
+    mark_dirty();
     child->transform()->local_scale = {1, 3, 1};
     child->transform()->set_local_position({1.75f, 0, 0});
     expect(step() == 4 && received(disabled, "OnTriggerEnter", ball) &&
            received(child_script, "OnTriggerEnter", trigger), "scaled sphere trigger notifies both sides");
     ball->shape.radius = 0.25f;
+    mark_dirty();
     expect(step() == 2 && received(disabled, "OnTriggerExit", ball), "shrinking sphere exits the trigger");
     retire_object(ball);
     expect(step() == 0, "separated sphere does not send another exit");

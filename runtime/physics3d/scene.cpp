@@ -355,6 +355,9 @@ struct Scene::Impl {
     uint32_t static_trigger_mask = 0;
     uint32_t dynamic_solid_mask = 0;
     uint32_t dynamic_trigger_mask = 0;
+    // Actors currently owning at least one active trigger query shape (maintained by track_actor_query_layers).
+    std::vector<const PxRigidStatic*> static_trigger_actors;
+    std::vector<const PxRigidDynamic*> dynamic_trigger_actors;
 
     static void adjust_layer_mask(uint32_t (&counts)[32], uint32_t& mask, uint32_t bits, int delta) {
         while (bits) {
@@ -368,14 +371,27 @@ struct Scene::Impl {
         }
     }
 
+    template<class T>
+    static void track_trigger_actor(std::vector<const T*>& list, const T* actor, int delta) {
+        auto it = std::find(list.begin(), list.end(), actor);
+        if (delta > 0) {
+            if (it == list.end()) list.push_back(actor);
+        } else if (it != list.end()) {
+            *it = list.back();
+            list.pop_back();
+        }
+    }
+
     void track_actor_query_layers(const PxRigidActor& actor, int delta) {
         const PxU32 total = actor.getNbShapes();
         if (!total) return;
-        const bool is_static = actor.is<PxRigidStatic>() != nullptr;
+        const auto* st = actor.is<PxRigidStatic>();
+        const bool is_static = st != nullptr;
         auto& solid_counts = is_static ? static_solid_counts : dynamic_solid_counts;
         auto& trigger_counts = is_static ? static_trigger_counts : dynamic_trigger_counts;
         uint32_t& solid_mask = is_static ? static_solid_mask : dynamic_solid_mask;
         uint32_t& trigger_mask = is_static ? static_trigger_mask : dynamic_trigger_mask;
+        bool has_trigger_shape = false;
         PxShape* stack_buf[16];
         for (PxU32 offset = 0; offset < total; offset += 16) {
             const PxU32 n = actor.getShapes(stack_buf, 16, offset);
@@ -384,8 +400,15 @@ struct Scene::Impl {
                 if (!shape || !shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
                 const auto qfd = shape->getQueryFilterData();
                 if (qfd.word0) adjust_layer_mask(solid_counts, solid_mask, qfd.word0, delta);
-                if (qfd.word1) adjust_layer_mask(trigger_counts, trigger_mask, qfd.word1, delta);
+                if (qfd.word1) {
+                    adjust_layer_mask(trigger_counts, trigger_mask, qfd.word1, delta);
+                    has_trigger_shape = true;
+                }
             }
+        }
+        if (has_trigger_shape) {
+            if (st) track_trigger_actor(static_trigger_actors, st, delta);
+            else if (const auto* dy = actor.is<PxRigidDynamic>()) track_trigger_actor(dynamic_trigger_actors, dy, delta);
         }
     }
 
@@ -795,6 +818,17 @@ bool Scene::set_pose_fast(DynamicHandle handle, Pose pose, bool autowake) {
     return true;
 }
 
+Pose Scene::pose_fast(DynamicHandle handle) const {
+    const auto* rb = static_cast<const PxRigidDynamic*>(handle.ptr);
+    const auto p = rb->getGlobalPose();
+    return {vec(p.p), {p.q.x, p.q.y, p.q.z, p.q.w}};
+}
+
+Velocity Scene::velocity_fast(DynamicHandle handle) const {
+    const auto* rb = static_cast<const PxRigidDynamic*>(handle.ptr);
+    return {vec(rb->getLinearVelocity()), vec(rb->getAngularVelocity())};
+}
+
 bool Scene::sleeping_fast(DynamicHandle handle) const {
     auto* rb = static_cast<const PxRigidDynamic*>(handle.ptr);
     return rb && rb->isSleeping();
@@ -923,36 +957,63 @@ std::vector<ContactReport> Scene::take_contacts() { return std::move(impl_->cont
 bool Scene::has_body(BodyId id) const { return impl_->actors.count(id) != 0; }
 
 std::vector<TriggerPair> Scene::trigger_pairs() const {
-    impl_->ensure_pruners_built();
     std::vector<TriggerPair> pairs;
-    auto sample = [&](const PxShape& source, const PxGeometry& geometry, PxTransform pose) {
-        const auto mask = source.getSimulationFilterData().word1;
-        if (!mask) return;
-        // A moving trigger tests both kinds of shape. A moving solid only tests triggers.
-        auto data = query_filter({source.getQueryFilterData().word1 ? mask : 0, mask});
-        data.flags |= PxQueryFlag::eNO_BLOCK;
-        TriggerHits hits(source, pairs);
-        impl_->scene->overlap(geometry, pose, hits, data);
+    if (impl_->static_trigger_actors.empty() && impl_->dynamic_trigger_actors.empty()) return pairs;
+
+    // Trigger-centric overlap sampling: every valid trigger pair has at least one trigger shape
+    // and at least one moving participant (PxRigidDynamic or PxController; static/static pairs are
+    // excluded). Querying from the small set of trigger shapes produces the exact same pair set as
+    // querying from every PxRigidDynamic actor, while avoiding hundreds of solid/convex overlaps.
+    PxShape* stack_shapes[16];
+    std::vector<PxShape*> heap_shapes;
+    auto query_trigger_actor = [&](const PxRigidActor& actor, bool dynamic_only) {
+        const PxU32 n = actor.getNbShapes();
+        if (!n) return;
+        PxShape** shapes_ptr = stack_shapes;
+        if (n > 16) {
+            heap_shapes.resize(n);
+            shapes_ptr = heap_shapes.data();
+        }
+        actor.getShapes(shapes_ptr, n);
+        const PxTransform actor_pose = actor.getGlobalPose();
+        for (PxU32 i = 0; i < n; ++i) {
+            PxShape* shape = shapes_ptr[i];
+            if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
+            if (!shape->getQueryFilterData().word1) continue;  // not a trigger shape
+            const auto mask = shape->getSimulationFilterData().word1;
+            if (!mask) continue;
+            const auto geom_holder = shape->getGeometry();
+            if (geom_holder.getType() == PxGeometryType::eTRIANGLEMESH) continue;
+            PxQueryFilterData data = query_filter({mask, mask});
+            if (dynamic_only) {
+                if (((impl_->dynamic_solid_mask | impl_->dynamic_trigger_mask) & mask) == 0) continue;
+                data.flags = PxQueryFlag::eDYNAMIC | PxQueryFlag::eNO_BLOCK;
+                impl_->ensure_pruners_built(false, true);
+            } else {
+                if (!impl_->prepare_query({mask, mask}, data)) continue;
+                data.flags |= PxQueryFlag::eNO_BLOCK;
+            }
+            TriggerHits hits(*shape, pairs);
+            impl_->scene->overlap(geom_holder.any(), actor_pose * shape->getLocalPose(), hits, data);
+        }
     };
 
-    // Only moving actors initiate queries, excluding static/static pairs. Sample even sleeping
-    // actors so moving or resizing a static trigger is observed on the next step.
-    std::vector<PxShape*> shapes;
-    for (const auto& [id, actor] : impl_->actors) {
-        if (!actor->is<PxRigidDynamic>()) continue;
-        shapes.resize(actor->getNbShapes());
-        if (shapes.empty()) continue;
-        actor->getShapes(shapes.data(), PxU32(shapes.size()));
-        for (auto* shape : shapes) {
-            if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
-            sample(*shape, shape->getGeometry().any(), actor->getGlobalPose() * shape->getLocalPose());
-        }
-    }
+    for (const PxRigidStatic* actor : impl_->static_trigger_actors) query_trigger_actor(*actor, true);
+    for (const PxRigidDynamic* actor : impl_->dynamic_trigger_actors) query_trigger_actor(*actor, false);
+
+    // CharacterController proxies have eSCENE_QUERY_SHAPE cleared so dynamic queries never see them;
+    // sample each upright controller capsule against triggers directly.
     for (const auto& [id, controller] : impl_->controllers) {
-        // Use the full upright capsule at the end of Move, not the smaller simulation proxy.
         auto& c = static_cast<const PxCapsuleController&>(*controller);
-        sample(proxy(c), PxCapsuleGeometry(c.getRadius(), c.getHeight() * 0.5f),
-               PxTransform(px(centre(c)), PxQuat(PxHalfPi, PxVec3(0, 0, 1))));
+        const PxShape& source = proxy(c);
+        const auto mask = source.getSimulationFilterData().word1;
+        if (!mask) continue;
+        PxQueryFilterData data = query_filter({0, mask});
+        if (!impl_->prepare_query({0, mask}, data)) continue;
+        data.flags |= PxQueryFlag::eNO_BLOCK;
+        TriggerHits hits(source, pairs);
+        impl_->scene->overlap(PxCapsuleGeometry(c.getRadius(), c.getHeight() * 0.5f),
+                              PxTransform(px(centre(c)), PxQuat(PxHalfPi, PxVec3(0, 0, 1))), hits, data);
     }
     std::sort(pairs.begin(), pairs.end());
     pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());

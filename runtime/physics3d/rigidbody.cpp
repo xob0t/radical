@@ -621,11 +621,86 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     if (actors_.size() != before) bump_entry_epoch();
 }
 
+bool Rigidbodies::sync_step(Scene& scene) {
+    const auto& active = active_bodies();
+    if (active.size() != actors_.size()) return false;
+    for (auto* rb : active) {
+        auto* ep = find_entry(*rb);
+        if (!ep || !ep->id) return false;
+        auto& entry = *ep;
+        const auto& d = rb->dynamics;
+        if (properties(d) != properties(entry.dynamics)) return false;
+        if (entry.pose_dirty) {
+            auto* t = rb->transform();
+            if (!t) return false;
+            uint64_t tver = t->transform_version;
+            for (const Transform* p = t->parent; p; p = p->parent)
+                if (p->transform_version > tver) tver = p->transform_version;
+            const Pose visible{t->position(), t->rotation()};
+            const auto current = entry.simulation_pose(visible);
+            if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
+            else scene.set_pose(entry.id, current);
+            entry.pose_dirty = false;
+            entry.transform = visible;
+            entry.fixed = current;
+            entry.transform_ver = tver;
+            entry.previous.reset();
+        }
+        if (entry.detect_collisions != rb->detect_collisions) return false;
+        if (rb->interpolation == 1) entry.previous = entry.fixed;
+        else entry.previous.reset();
+        if (!d.kinematic) {
+            if (!same(entry.velocity.linear, rb->velocity.linear)) scene.set_velocity(entry.id, rb->velocity.linear);
+            if (!same(entry.velocity.angular, rb->velocity.angular))
+                scene.set_angular_velocity(entry.id, rb->velocity.angular);
+            entry.velocity = rb->velocity;
+            if (rb->move_position || rb->move_rotation) {
+                const Pose target{rb->move_position.value_or(entry.fixed.position),
+                                  rb->move_rotation.value_or(entry.fixed.rotation)};
+                if (entry.handle) scene.set_pose_fast(entry.handle, target, true);
+                else scene.set_pose(entry.id, target);
+            }
+            if (rb->sleep_changed) {
+                scene.set_sleeping(entry.id, rb->sleeping);
+                rb->sleep_changed = false;
+            }
+            if (rb->forces.pending) {
+                scene.apply(entry.id, rb->forces);
+                rb->forces = {};
+            }
+        } else if (rb->move_position || rb->move_rotation) {
+            const Pose target{rb->move_position.value_or(entry.fixed.position),
+                              rb->move_rotation.value_or(entry.fixed.rotation)};
+            scene.move_kinematic(entry.id, target);
+        }
+    }
+    return true;
+}
+
+void Rigidbodies::flush_dynamic_moves(Scene& scene) {
+    for (auto* rb : active_bodies()) {
+        if (rb->dynamics.kinematic || (!rb->move_position && !rb->move_rotation)) continue;
+        auto* ep = find_entry(*rb);
+        if (!ep || !ep->id) continue;
+        const Pose target{rb->move_position.value_or(ep->fixed.position),
+                          rb->move_rotation.value_or(ep->fixed.rotation)};
+        if (ep->handle) scene.set_pose_fast(ep->handle, target, true);
+        else scene.set_pose(ep->id, target);
+    }
+}
+
 namespace {
 unsigned hierarchy_depth(Transform* t) {
     unsigned depth = 0;
     for (auto* p = t->parent; p; p = p->parent) ++depth;
     return depth;
+}
+
+uint64_t chain_transform_version(const Transform* t) {
+    uint64_t v = t->transform_version;
+    for (const Transform* p = t->parent; p; p = p->parent)
+        if (p->transform_version > v) v = p->transform_version;
+    return v;
 }
 }  // namespace
 
@@ -633,27 +708,83 @@ void Rigidbodies::write_back(const Scene& scene) {
     has_history_ = false;
     // Nested bodies are independent actors. Resolve parent world poses before converting a
     // child's result back to local space, regardless of serialized component order.
-    std::vector<std::pair<unsigned, Rigidbody*>> order;
+    struct Item {
+        unsigned depth;
+        Rigidbody* rb;
+        Entry* entry;
+    };
+    static std::vector<Item> order;
+    order.clear();
     order.reserve(actors_.size());
+    bool any_nested = false;
     for (auto* rb : active_bodies()) {
-        if (!actors_.count(rb->creation)) continue;
-        order.emplace_back(hierarchy_depth(rb->transform()), rb);
+        auto* ep = find_entry(*rb);
+        if (!ep || !ep->id) continue;
+        // A kinematic body without a MovePosition/MoveRotation target (and not interpolated)
+        // cannot be moved by PhysX::simulate; only its velocity can drop back to zero on the
+        // step after a MovePosition/MoveRotation.
+        if (rb->dynamics.kinematic && !rb->move_position && !rb->move_rotation && !ep->displayed) {
+            if (!same(rb->velocity.linear, {}) || !same(rb->velocity.angular, {})) {
+                if (ep->handle) ep->velocity = rb->velocity = scene.velocity_fast(ep->handle);
+                else if (auto v = scene.velocity(ep->id)) ep->velocity = rb->velocity = *v;
+            }
+            has_history_ |= ep->previous.has_value();
+            continue;
+        }
+        // A dynamic body that entered the step sleeping and stayed sleeping did not move.
+        if (!rb->dynamics.kinematic && !ep->displayed && rb->sleeping && ep->handle &&
+            scene.sleeping_fast(ep->handle)) {
+            has_history_ |= ep->previous.has_value();
+            rb->move_position.reset();
+            rb->move_rotation.reset();
+            continue;
+        }
+        const unsigned d = hierarchy_depth(rb->transform());
+        any_nested |= (d > 0);
+        order.push_back({d, rb, ep});
     }
-    std::sort(order.begin(), order.end(), [](auto a, auto b) { return a.first < b.first; });
-    for (auto [depth, rb] : order) {
-        auto& entry = actors_.at(rb->creation);
-        auto pose = scene.pose(entry.id);
-        if (!pose) continue;
+    if (order.empty()) return;
+    if (any_nested && order.size() > 1) {
+        std::sort(order.begin(), order.end(), [](const Item& a, const Item& b) { return a.depth < b.depth; });
+    }
+    for (const auto& item : order) {
+        Rigidbody* rb = item.rb;
+        Entry& entry = *item.entry;
+        Pose pose;
+        bool now_sleeping;
+        if (entry.handle) {
+            pose = scene.pose_fast(entry.handle);
+            now_sleeping = scene.sleeping_fast(entry.handle);
+        } else {
+            auto p = scene.pose(entry.id);
+            if (!p) continue;
+            pose = *p;
+            now_sleeping = scene.sleeping(entry.id);
+        }
         auto* t = rb->transform();
-        t->set_position(pose->position);
-        t->set_rotation(pose->rotation);
+        const uint64_t cur_tver = chain_transform_version(t);
+        if (!entry.displayed && same(entry.fixed, pose) && cur_tver == entry.transform_ver) {
+            // Unchanged resting/kinematic body: avoid dirtying Transform/render caches.
+            if (!now_sleeping || !rb->sleeping) {
+                if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
+                else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
+            }
+            rb->sleeping = now_sleeping;
+            has_history_ |= entry.previous.has_value();
+            rb->move_position.reset();
+            rb->move_rotation.reset();
+            continue;
+        }
+        t->set_position(pose.position);
+        t->set_rotation(pose.rotation);
         entry.transform = {t->position(), t->rotation()};
-        entry.fixed = *pose;
-        entry.transform_ver = ~uint64_t(0);
+        entry.fixed = pose;
+        entry.transform_ver = chain_transform_version(t);
         entry.displayed = false;
         has_history_ |= entry.previous.has_value();
-        if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
-        rb->sleeping = scene.sleeping(entry.id);
+        if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
+        else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
+        rb->sleeping = now_sleeping;
         rb->move_position.reset();
         rb->move_rotation.reset();
     }

@@ -214,7 +214,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_freezeRotation(System.Boolean)", void,
         if (auto* rb = body(self); rb && v && !rb->dynamics.kinematic) {                                          \
             rb->velocity.field = (value);                                                                          \
             rb->set_sleeping(false);                                                                               \
-            mark_dirty();                                                                                          \
+            mark_body_state_dirty(false);                                                                          \
         }                                                                                                          \
     }
 VELOCITY(velocity, linear, *v)
@@ -282,7 +282,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&
               (Il2CppObject* self, const Vector3* value)) {
     if (auto* rb = body(self); rb && value) {
         rb->move_position = *value;
-        mark_dirty();
+        mark_body_state_dirty(!rb->dynamics.kinematic);
     }
 }
 
@@ -290,7 +290,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaterni
               (Il2CppObject* self, const Quaternion* value)) {
     if (auto* rb = body(self); rb && value) {
         rb->move_rotation = *value;
-        mark_dirty();
+        mark_body_state_dirty(!rb->dynamics.kinematic);
     }
 }
 
@@ -335,7 +335,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(System.IntPtr,UnityE
               rb_move_position_native, (intptr_t self, const Vector3* value)) {
     if (auto* rb = object_cast<Rigidbody>(self); rb && value) {
         rb->move_position = *value;
-        mark_dirty();
+        mark_body_state_dirty(!rb->dynamics.kinematic);
     }
 }
 
@@ -343,7 +343,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(System.IntPtr,UnityE
               rb_move_rotation_native, (intptr_t self, const Quaternion* value)) {
     if (auto* rb = object_cast<Rigidbody>(self); rb && value) {
         rb->move_rotation = *value;
-        mark_dirty();
+        mark_body_state_dirty(!rb->dynamics.kinematic);
     }
 }
 

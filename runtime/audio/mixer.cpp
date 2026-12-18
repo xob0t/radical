@@ -243,6 +243,32 @@ size_t Stream::skip(size_t frames) {
     return n;
 }
 
+bool Stream::seek_mixer(int64_t frame) {
+    if (!opened() || !mixer_decodable_ || !decoder_ || error_.load()) return false;
+    const int64_t len = clip_->length();
+    if (len <= 0) return false;
+    if (frame < 0) frame = 0;
+    if (frame >= len) {
+        if (!loop.load(std::memory_order_relaxed)) {
+            read_.store(write_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            position_ = len;
+            finished_.store(true, std::memory_order_release);
+            return true;
+        }
+        frame %= len;
+    }
+    if (!decoder_->seek(frame)) {
+        error_.store(true);
+        finished_.store(true, std::memory_order_release);
+        return false;
+    }
+    read_.store(0, std::memory_order_relaxed);
+    write_.store(0, std::memory_order_relaxed);
+    position_ = frame;
+    finished_.store(false, std::memory_order_release);
+    return true;
+}
+
 bool Stream::drained() const {
     if (state_.load(std::memory_order_acquire) == kFailed) return true;
     return finished_.load(std::memory_order_acquire) && (error_.load() || !loop.load()) && available() == 0;
@@ -405,7 +431,7 @@ struct Mixer::Voice {
     int64_t cur_index = 0;
     int64_t first_frame = 0;  // where the stream starts
     double due = 0;           // the output frame it was asked to start at: the clock at its Play, or its schedule
-    bool primed = false, next_wrapped = false, mixer_fills = false;
+    bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false;
     uint32_t record = 0;      // its StartRecord's index + 1 (0: none)
     // A wrapped first frame set aside when the loop was turned off at the boundary, in case it
     // is turned on again before the end.
@@ -493,6 +519,7 @@ struct Mixer::Voice {
         missing = 0;
         held_valid = false;
         primed = false;
+        resync_stream = false;
         frac = 0;
         first_frame = frame;
         cur_index = frame;
@@ -2623,7 +2650,6 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         const int64_t left = v.length - (v.primed ? v.cur_index + 2 : v.first_frame);
         need = std::min<uint64_t>(need, uint64_t(std::max<int64_t>(0, left)));
     }
-    if (v.mixer_fills && v.buffered() < need) st.fill();
     // A stream that is behind doesn't hold the voice: its cursor keeps time with the DSP clock
     // (silence for what is missing, dropped when it arrives), so scheduled joins still land.
     const int64_t missing_before = v.missing;
@@ -2671,10 +2697,12 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         return;
     }
 
-    // Virtual real-time worker-filled voice that has already ramped silent: advance its cursor on the
-    // DSP clock in O(1) without draining the ring buffer, waking Vorbis workers, or counting underruns.
+    // Virtual (past real_voices) or silent in-memory voice that has already ramped silent: advance its
+    // cursor on the DSP clock in O(1) without decoding, resampling, or running SVF filters on zeros.
     // Frame-driven runs keep the exact sample-pull path for bit-identical deterministic output.
-    if (!audible && !ramp && !config_.frame_driven && !v.mixer_fills) {
+    const bool fast_silent = !config_.frame_driven && !ramp &&
+                             (!audible || (v.mixer_fills && (v.mute || vol == 0.0f)));
+    if (fast_silent) {
         const bool loop_now = st.loop.load(std::memory_order_relaxed);
         if (!v.primed) {
             v.primed = true;
@@ -2690,6 +2718,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
         v.frac = uint32_t(total_acc);
         v.cur_index += int64_t(total_acc >> 32);
+        if (v.mixer_fills) v.resync_stream = true;
         if (v.length <= 0) {
             finish_voice(v);
         } else if (v.cur_index >= v.length) {
@@ -2699,6 +2728,33 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         if (!v.done && ends_here) finish_voice(v);
         return;
     }
+
+    if (v.resync_stream) {
+        v.resync_stream = false;
+        if (v.mixer_fills) {
+            if (!st.seek_mixer(v.cur_index)) {
+                finish_voice(v);
+                return;
+            }
+            v.chunk_pos = v.chunk_len = 0;
+            v.missing = 0;
+            v.held_valid = false;
+            v.next_wrapped = false;
+            st.fill();
+            if (!v.pull(v.cur) && st.drained()) {
+                finish_voice(v);
+                return;
+            }
+            if (!v.pull(v.next)) {
+                v.next[0] = v.next[1] = 0;
+            } else {
+                v.next_wrapped = (v.cur_index + 1 >= v.length) && loop;
+            }
+            v.primed = true;
+        }
+    }
+
+    if (v.mixer_fills && v.buffered() < need) st.fill();
 
     if (!v.primed) {
         v.primed = true;
@@ -2718,23 +2774,26 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
             }
     }
 
+    const bool loop_now = st.loop.load(std::memory_order_relaxed);
+    if (v.next_wrapped && !loop_now) {
+        // Loop turned off with the next pass's first frame already fetched: interpolate
+        // toward silence instead, and keep that frame in case the loop comes back on.
+        v.held[0] = v.next[0];
+        v.held[1] = v.next[1];
+        v.held_valid = true;
+        v.next[0] = v.next[1] = 0;
+        v.next_wrapped = false;
+    }
+    const bool has_filters = (v.filters.params.low_hz > 0.0f && !v.filters.params.low_after) ||
+                             (v.filters.params.high_hz > 0.0f && !v.filters.params.high_after);
+    const int ramp_end = ramp ? std::min(e, s + kRampFrames) : s;
     for (int i = s; i < e; i++) {
-        const bool loop_now = st.loop.load(std::memory_order_relaxed);
-        if (v.next_wrapped && !loop_now) {
-            // Loop turned off with the next pass's first frame already fetched: interpolate
-            // toward silence instead, and keep that frame in case the loop comes back on.
-            v.held[0] = v.next[0];
-            v.held[1] = v.next[1];
-            v.held_valid = true;
-            v.next[0] = v.next[1] = 0;
-            v.next_wrapped = false;
-        }
         const float f = float(v.frac) * (1.0f / 4294967296.0f);
         float l = v.cur[0] + (v.next[0] - v.cur[0]) * f;
         float r = v.cur[1] + (v.next[1] - v.cur[1]) * f;
-        v.filters.process(l, r);
+        if (has_filters) v.filters.process(l, r);
         StereoGains gains = target;
-        if (ramp && i - s < kRampFrames) {
+        if (i < ramp_end) {
             const float t = float(i - s + 1) / float(kRampFrames);
             gains.ll = from.ll + (target.ll - from.ll) * t;
             gains.lr = from.lr + (target.lr - from.lr) * t;
