@@ -3165,6 +3165,263 @@ int main() {
             destroy(parent);
             flush_graveyard();
         }
+
+        // 10. Rigid-body basis cache invalidation across write_pose() and build_fixtures():
+        //     - write_pose() sub-tolerance skip at large coordinate (-94) leaving rb->synced != transform_pose(body_t),
+        //       followed by child collider activation while offset exists, then external body move must bump
+        //       collider_pose_seq and rebuild the child collider cleanly to built_relative.tx == 0;
+        //     - normal unparented dynamic translation via write_pose() preserves has_synced_body_basis;
+        //     - write_pose() rotation under a non-uniformly scaled or mirrored parent invalidates the basis cache so a
+        //       collider built while rotated rebuilds when rotated back;
+        //     - build_fixtures() invalidates has_synced_body_basis when built while rb->synced != transform_pose(body_t)
+        //       or while body_t's unrotated linear basis differs from synced_body_basis.
+        {
+            // 10a. Exact write_pose() sub-tolerance skip at x=-94 -> child collider activated -> external move.
+            begin();
+            settings().gravity = {0, 0};
+            settings().auto_sync_transforms = true;
+            GameObject* body = make_go("subtol_body", {-94.0f, 0.0f, 0.0f});
+            auto* rb = add_body(body, 0);  // Dynamic
+            rb->linear_damping = 0.0f;
+            rb->angular_damping = 0.0f;
+            rb->constraints = 4;  // FreezeRotation
+            GameObject* child = make_go("subtol_child", {0.0f, 0.0f, 0.0f});
+            child->transform()->set_parent(body->transform(), false);
+            Collider2D* child_col = add_box(child, {1.0f, 1.0f});
+            player::set_active(child, false);
+            sync_transforms();
+            expect(rb->has_synced_body_basis && rb->synced.x == -94.0f,
+                   "subtol: initial sync records synced_body_basis at x=-94");
+
+            // Step with tiny velocity so Box2D moves by ~ -3.82e-5 <= 1e-6 * (1 + 94) = 9.5e-5.
+            // write_pose() skips set_position(), leaving Transform at -94 while rb->synced moves by -3.82e-5.
+            set_body_velocity(rb, {-0.00191f, 0.0f});
+            simulate(0.02f);
+            expect(body->transform()->position().x == -94.0f && std::fabs(rb->synced.x - (-94.0f)) > 2e-5f,
+                   "subtol: write_pose skipped set_position while advancing rb->synced");
+            expect(!rb->has_synced_body_basis,
+                   "subtol: write_pose sub-tolerance skip invalidates has_synced_body_basis");
+
+            // Activate child collider while rb->synced != transform_pose(body_t) and sync:
+            // build_fixtures() bakes the +3.82e-5 residual into built_relative.tx, and sync_body_pose() takes
+            // the written_version fast path so child_col syncs to current collider_pose_seq with that residual.
+            player::set_active(child, true);
+            sync_transforms();
+            expect(std::fabs(child_col->built_relative.tx) > 2e-5f,
+                   "subtol: child collider built while rb->synced diverged bakes residual offset");
+            expect(!rb->has_synced_body_basis,
+                   "subtol: has_synced_body_basis remains invalidated until external sync catches up");
+
+            // External body move snaps rb->synced back to Transform: collider_pose_seq must bump and rebuild child.
+            const uint32_t seq_before = rb->collider_pose_seq;
+            const uint32_t build_before = child_col->build_seq;
+            body->transform()->set_position({-93.0f, 0.0f, 0.0f});
+            sync_transforms();
+            expect(rb->collider_pose_seq == seq_before + 1 && child_col->build_seq > build_before,
+                   "subtol: external body move bumps collider_pose_seq and rebuilds shifted child collider");
+            expect(child_col->built_relative.tx == 0.0f && rb->has_synced_body_basis,
+                   "subtol: child collider rebuilds cleanly to tx==0 and re-establishes synced_body_basis");
+
+            // Subsequent rigid external move reuses the re-established basis cache without rebuilding.
+            const uint32_t seq_after = rb->collider_pose_seq;
+            const uint32_t build_after = child_col->build_seq;
+            body->transform()->set_position({-92.0f, 0.0f, 0.0f});
+            sync_transforms();
+            expect(rb->collider_pose_seq == seq_after && child_col->build_seq == build_after,
+                   "subtol: subsequent rigid move preserves collider_pose_seq with no redundant rebuild");
+
+            destroy(child);
+            destroy(body);
+            flush_graveyard();
+
+            // 10b. Normal unparented dynamic translation via write_pose() preserves has_synced_body_basis.
+            begin();
+            settings().gravity = {0, 0};
+            settings().auto_sync_transforms = true;
+            GameObject* dyn = make_go("dyn_body", {0.0f, 0.0f, 0.0f});
+            auto* dyn_rb = add_body(dyn, 0);
+            dyn_rb->linear_damping = 0.0f;
+            dyn_rb->constraints = 4;  // FreezeRotation
+            GameObject* dyn_child = make_go("dyn_child", {2.0f, 0.0f, 0.0f});
+            dyn_child->transform()->set_parent(dyn->transform(), false);
+            Collider2D* dyn_col = add_box(dyn_child, {1.0f, 1.0f});
+            sync_transforms();
+            expect(dyn_rb->has_synced_body_basis, "dyn: initial sync records synced_body_basis");
+            set_body_velocity(dyn_rb, {5.0f, 0.0f});  // moves 0.1 > write tolerance, no rotation
+            simulate(0.02f);
+            expect(dyn_rb->has_synced_body_basis,
+                   "dyn: unparented dynamic translation via write_pose preserves has_synced_body_basis");
+            const uint32_t dyn_seq = dyn_rb->collider_pose_seq;
+            const uint32_t dyn_build = dyn_col->build_seq;
+            dyn->transform()->set_position({10.0f, 0.0f, 0.0f});
+            sync_transforms();
+            expect(dyn_rb->collider_pose_seq == dyn_seq && dyn_col->build_seq == dyn_build,
+                   "dyn: external move after normal write_pose still skips redundant collider rebuilds");
+
+            destroy(dyn_child);
+            destroy(dyn);
+            flush_graveyard();
+
+            // 10c. write_pose() rotation under a non-uniformly scaled parent + mirrored parent invalidates
+            // has_synced_body_basis so a collider built while rotated rebuilds cleanly when rotated back.
+            for (int mode = 0; mode < 2; mode++) {
+                begin();
+                settings().gravity = {0, 0};
+                settings().auto_sync_transforms = true;
+                GameObject* p_go = make_go("rot_parent", {0.0f, 0.0f, 0.0f});
+                set_scale(p_go, mode == 0 ? Vector3{2.0f, 1.0f, 1.0f} : Vector3{-1.0f, 1.0f, 1.0f});
+                GameObject* b_go = make_go("rot_body", {0.0f, 0.0f, 0.0f});
+                b_go->transform()->set_parent(p_go->transform(), false);
+                auto* b_rb = add_body(b_go, 0);
+                b_rb->angular_damping = 0.0f;
+                GameObject* c_go = make_go("rot_child", {1.0f, 0.0f, 0.0f});
+                c_go->transform()->set_parent(b_go->transform(), false);
+                Collider2D* c_col = add_box(c_go, {1.0f, 1.0f});
+                player::set_active(c_go, false);
+                sync_transforms();
+                expect(b_rb->has_synced_body_basis,
+                       mode == 0 ? "rot non-uniform: initial sync records basis"
+                                 : "rot mirrored: initial sync records basis");
+
+                // Rotate body via physics step (write_pose() writes rotation).
+                set_body_angular_velocity(b_rb, 900.0f);  // 18 deg in 0.02s
+                simulate(0.02f);
+                expect(!b_rb->has_synced_body_basis,
+                       mode == 0 ? "rot non-uniform: write_pose rotation invalidates basis cache"
+                                 : "rot mirrored: write_pose rotation invalidates basis cache");
+
+                // Activate child collider while body is rotated; sync with auto_sync_transforms=false so it builds now.
+                settings().auto_sync_transforms = false;
+                player::set_active(c_go, true);
+                prepare_query();
+                const float rot_a = c_col->built_relative.a;
+                const float rot_b = c_col->built_relative.b;
+                const uint32_t rot_build = c_col->build_seq;
+
+                // Rotate body back to angle 0 (matching the original synced_body_basis before the step).
+                // Because has_synced_body_basis was invalidated, sync_transforms() must rebuild c_col to the angle-0 basis.
+                b_go->transform()->set_local_rotation({0.0f, 0.0f, 0.0f, 1.0f});
+                sync_transforms();
+                const float want_a = mode == 0 ? 2.0f : -1.0f;
+                expect(c_col->build_seq > rot_build &&
+                           std::fabs(c_col->built_relative.a - want_a) < 1e-5f &&
+                           std::fabs(c_col->built_relative.b) < 1e-5f &&
+                           (std::fabs(rot_a - want_a) > 1e-3f || std::fabs(rot_b) > 1e-3f),
+                       mode == 0 ? "rot non-uniform: collider built while rotated rebuilds cleanly on return to 0"
+                                 : "rot mirrored: collider built while rotated rebuilds cleanly on return to 0");
+
+                destroy(c_go);
+                destroy(b_go);
+                destroy(p_go);
+                flush_graveyard();
+            }
+
+            // 10d. build_fixtures() invalidation when collider is built while rb->synced != transform_pose(body_t)
+            // or while body_t's unrotated linear basis differs from synced_body_basis (without write_pose()).
+            {
+                begin();
+                settings().auto_sync_transforms = false;
+                GameObject* k_go = make_go("bf_body", {0.0f, 0.0f, 0.0f});
+                auto* k_rb = add_body(k_go, 1);  // Kinematic
+                GameObject* c1_go = make_go("bf_c1", {0.0f, 0.0f, 0.0f});
+                c1_go->transform()->set_parent(k_go->transform(), false);
+                Collider2D* c1 = add_box(c1_go, {1.0f, 1.0f});
+                player::set_active(c1_go, false);
+                GameObject* c2_go = make_go("bf_c2", {0.0f, 0.0f, 0.0f});
+                c2_go->transform()->set_parent(k_go->transform(), false);
+                Collider2D* c2 = add_box(c2_go, {1.0f, 1.0f});
+                player::set_active(c2_go, false);
+                sync_transforms();
+                expect(k_rb->has_synced_body_basis, "bf: initial sync records synced_body_basis");
+
+                // Diverge Transform position from rb->synced without running pose_sync, then build c1.
+                k_go->transform()->set_position({10.0f, 0.0f, 0.0f});
+                player::set_active(c1_go, true);
+                prepare_query();  // structural only (auto_sync_transforms=false) -> build_fixtures(c1, k_rb)
+                expect(std::fabs(c1->built_relative.tx - 10.0f) < 1e-5f,
+                       "bf pos: c1 built with offset while Transform ahead of rb->synced");
+                expect(!k_rb->has_synced_body_basis,
+                       "bf pos: build_fixtures clears has_synced_body_basis when transform_pose != rb->synced");
+                sync_transforms();
+                expect(std::fabs(c1->built_relative.tx) < 1e-5f && k_rb->has_synced_body_basis,
+                       "bf pos: sync_transforms rebuilds c1 to tx==0 and restores basis cache");
+
+                // Diverge Transform scale from synced_body_basis (same position) without running pose_sync, build c2,
+                // then restore original scale before sync_transforms().
+                set_scale(k_go, {2.0f, 1.0f, 1.0f});
+                player::set_active(c2_go, true);
+                prepare_query();  // build_fixtures(c2, k_rb) sees scale (2,1) != cached (1,1)
+                expect(std::fabs(c2->built_relative.a - 2.0f) < 1e-5f,
+                       "bf basis: c2 built with temporary scale (2,1)");
+                expect(!k_rb->has_synced_body_basis,
+                       "bf basis: build_fixtures clears has_synced_body_basis when basis differs from cached");
+                const uint32_t seq_scale = k_rb->collider_pose_seq;
+                const uint32_t build_c2 = c2->build_seq;
+                set_scale(k_go, {1.0f, 1.0f, 1.0f});  // back to original cached basis (1,1)
+                sync_transforms();
+                expect(k_rb->collider_pose_seq == seq_scale + 1 && c2->build_seq > build_c2 &&
+                           std::fabs(c2->built_relative.a - 1.0f) < 1e-5f,
+                       "bf basis: restoring original scale still bumps collider_pose_seq and rebuilds c2 to scale 1");
+
+                destroy(c2_go);
+                destroy(c1_go);
+                destroy(k_go);
+                flush_graveyard();
+            }
+
+            // 10e. Parented dynamic body write_pose(): identity parent keeps exact pose & preserves basis cache,
+            // while parent float rounding (e.g. non-power-of-two scale) clears has_synced_body_basis if
+            // Transform::position() does not round-trip bit-exactly to rb->synced.
+            {
+                begin();
+                settings().gravity = {0, 0};
+                settings().auto_sync_transforms = true;
+                GameObject* id_parent = make_go("id_parent", {0.0f, 0.0f, 0.0f});
+                GameObject* id_body = make_go("id_body", {1.0f, 0.0f, 0.0f});
+                id_body->transform()->set_parent(id_parent->transform(), false);
+                auto* id_rb = add_body(id_body, 0);
+                id_rb->linear_damping = 0.0f;
+                id_rb->constraints = 4;
+                sync_transforms();
+                expect(id_rb->has_synced_body_basis, "parented exact: initial sync records basis");
+                set_body_velocity(id_rb, {5.0f, 0.0f});
+                simulate(0.02f);
+                expect(id_body->transform()->position().x == id_rb->synced.x && id_rb->has_synced_body_basis,
+                       "parented exact: write_pose with exact round-trip preserves has_synced_body_basis");
+
+                // Rotated + scaled parent with body far from parent origin: inverse/forward transform_point rounds off
+                // vs Box2D's world position.
+                GameObject* rd_parent = make_go("rd_parent", {0.0f, 0.0f, 0.0f});
+                set_scale(rd_parent, {3.0f, 3.0f, 3.0f});
+                rd_parent->transform()->set_local_rotation({0.0f, 0.0f, std::sin(0.25f), std::cos(0.25f)});
+                GameObject* rd_body = make_go("rd_body", {33.7f, 17.3f, 0.0f});
+                rd_body->transform()->set_parent(rd_parent->transform(), false);
+                auto* rd_rb = add_body(rd_body, 0);
+                rd_rb->linear_damping = 0.0f;
+                rd_rb->constraints = 4;
+                sync_transforms();
+                set_body_velocity(rd_rb, {10.0f, 3.0f});
+                bool saw_roundoff = false;
+                for (int i = 0; i < 20; i++) {
+                    sync_transforms();
+                    simulate(0.02f);
+                    const Vector3 pos_after = rd_body->transform()->position();
+                    if (pos_after.x != rd_rb->synced.x || pos_after.y != rd_rb->synced.y) {
+                        saw_roundoff = true;
+                        expect(!rd_rb->has_synced_body_basis,
+                               "parented roundoff: write_pose clears has_synced_body_basis when position rounds");
+                        break;
+                    }
+                }
+                expect(saw_roundoff, "parented roundoff: exercised non-exact parent position round-trip");
+
+                destroy(rd_body);
+                destroy(rd_parent);
+                destroy(id_body);
+                destroy(id_parent);
+                flush_graveyard();
+            }
+        }
     }
 
     if (g_failures) {
