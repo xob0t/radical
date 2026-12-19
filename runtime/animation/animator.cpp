@@ -793,6 +793,12 @@ bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t wri
     return true;
 }
 
+bool has_same_bound_plan(const Animator* a, const AnimatorRuntime& rt, const Transform* root) {
+    return rt.bound && root && root->instance_id == rt.bound_root_id &&
+           a->apply_root_motion == rt.bound_apply_root_motion && rt.compiled_plan &&
+           controller_live(a) && compiled_controller_bindings(a->controller) == rt.compiled_plan;
+}
+
 void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_slots, uint64_t& flush_epoch,
                   uint64_t& asset_epoch) {
     if (rt.revalidate) {
@@ -800,9 +806,7 @@ void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_
         // A changed hierarchy or a material curve still needs fresh target resolution.
         rt.revalidate = false;
         const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
-        const bool same_plan = rt.bound && root && root->instance_id == rt.bound_root_id &&
-                               a->apply_root_motion == rt.bound_apply_root_motion && rt.compiled_plan &&
-                               controller_live(a) && compiled_controller_bindings(a->controller) == rt.compiled_plan;
+        const bool same_plan = has_same_bound_plan(a, rt, root);
         if (same_plan && root->subtree_structure_version == rt.bound_root_version &&
             !rt.compiled_plan->has_material_bindings) {
             resume_binding(rt);
@@ -2408,9 +2412,7 @@ void prebind_runnable_animators(int which) {
             AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
             if (!rt || rt->evaluating || !rt->bound || !rt->revalidate) continue;
             const Transform* tr = a->game_object ? a->game_object->transform() : nullptr;
-            const bool same_plan = tr && tr->instance_id == rt->bound_root_id &&
-                                   a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
-                                   controller_live(a) && compiled_controller_bindings(a->controller) == rt->compiled_plan;
+            const bool same_plan = has_same_bound_plan(a, *rt, tr);
             if (same_plan && tr->subtree_structure_version == rt->bound_root_version &&
                 !rt->compiled_plan->has_material_bindings) {
                 continue;
@@ -2515,7 +2517,7 @@ void prebind_for_timeline_writes(int which, const Transform* scope_root, const s
             }
             if (rt->evaluating || (rt->bound && !rt->revalidate)) break;
             bool already_captured = false;
-            if (rt->bound) {
+            if (rt->bound && has_same_bound_plan(a, *rt, tr)) {
                 for (const Slot& s : rt->slots) {
                     if (slot_matches_timeline_write(s, *ts)) {
                         already_captured = true;

@@ -4298,6 +4298,56 @@ int main() {
                 flush_graveyard();
             }
 
+            // 29b6d. Waking kept Animator whose override controller changes while sleeping (discarding its
+            //        old bound plan while retaining the same "child" position property) must snapshot the
+            //        pre-Timeline scene pose (3) before an ancestor Timeline writes (-5), not restore (-5).
+            {
+                AnimationClip* ov_clip = make_pos_clip("ov_pos_29b6d", "child", 6.0f);
+                auto* ov = new RuntimeAnimatorController(ClassID::AnimatorOverrideController);
+                ov->base_controller = ctrl29;
+                ov->overrides = {{clip, ov_clip}};
+                for (int scheduled = 0; scheduled < 2; scheduled++) {
+                    auto* tl_a = make_animator("kept_ov_tl", nullptr);
+                    auto* tl_dir = new PlayableDirector();
+                    tl_a->game_object->add_component(tl_dir);
+                    auto* a29 = make_animator("fresh_play_prebind", ctrl29);
+                    a29->game_object->transform()->set_parent(tl_a->game_object->transform(), false);
+                    auto* child = make_go("child", a29->game_object->transform())->transform();
+                    a29->keep_state_on_disable = true;
+                    step(2, 0.1f);
+                    expect(near(child->local_position.x, 3.0f), "sleep 29b6d: initial pose at 3");
+                    a29->enabled = false;
+                    anim::behaviour_enabled_changed(a29);
+                    step(1, 0.1f);
+                    // Switch to override (different compiled plan, same child position binding) while sleeping.
+                    anim::set_controller(a29, ov);
+                    a29->enabled = true;
+                    anim::behaviour_enabled_changed(a29);
+                    anim::set_timeline_pose(tl_a, tl_dir->instance_id,
+                                            {{anim::TimelineSample{tl_fresh_child_clip->instance_id, 0.0f, 1.0f}}});
+                    if (!scheduled) anim::apply_timeline_now(tl_a);
+                    step(1, 0.1f);
+                    expect(near(child->local_position.x, 6.0f),
+                           scheduled ? "sleep 29b6d: override animates child to 6 (scheduled TL)"
+                                     : "sleep 29b6d: override animates child to 6 (manual TL)");
+                    anim::write_defaults(a29);
+                    expect(near(child->local_position.x, 3.0f),
+                           scheduled ? "sleep 29b6d: override wake restores pre-Timeline pose 3 (scheduled TL)"
+                                     : "sleep 29b6d: override wake restores pre-Timeline pose 3 (manual TL)");
+                    anim::release_timeline(tl_a, tl_dir->instance_id);
+                    retire_object(child->game_object);
+                    retire_object(a29->game_object);
+                    retire_object(a29);
+                    retire_object(tl_dir);
+                    retire_object(tl_a->game_object);
+                    retire_object(tl_a);
+                    flush_graveyard();
+                }
+                retire_object(ov);
+                retire_object(ov_clip);
+                flush_graveyard();
+            }
+
             retire_object(tl_fresh_child_clip);
             retire_object(tl_child_clip);
             retire_object(tl_other_clip);
