@@ -63,7 +63,27 @@ public static class ForceProbe
         body.AddForceAtPosition(force, Vector3.zero, ForceMode.Impulse);
         Step(body, "kinematic");
         Object.DestroyImmediate(go);
+        NestedForces();
         RotationLocks();
+    }
+
+    static void NestedForces()
+    {
+        var root = new GameObject();
+        var child = new GameObject();
+        child.transform.SetParent(root.transform, false);
+        root.transform.localRotation = new Quaternion(.10259783f, .20519567f, .3077935f, .9233805f);
+        child.transform.localRotation = new Quaternion(.35634834f, .4454354f, .5345225f, .62360954f);
+        child.AddComponent<BoxCollider>();
+        var body = child.AddComponent<Rigidbody>();
+        body.useGravity = false;
+        body.angularDrag = 0;
+        body.maxAngularVelocity = 100;
+        Physics.SyncTransforms();
+        body.AddForceAtPosition(Vector3.up, Vector3.right, ForceMode.Impulse);
+        body.AddTorque(Vector3.forward, ForceMode.VelocityChange);
+        Step(body, "nested");
+        Object.DestroyImmediate(root);
     }
 
     static void RotationLocks()
