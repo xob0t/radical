@@ -172,6 +172,46 @@ struct ColliderRef {
     uint8_t trig_stay_mask = 0;  // 1 if collider go or body go has OnTriggerStay
 };
 
+// Full scene synchronization publishes the entire reverse index at once.
+// Keep the metadata dense and clear only the smaller table of 1-based indices
+// on a rebuild. No deletion or rehash is needed between publications.
+struct ColliderIndex {
+    struct Entry {
+        uint32_t serial;
+        ColliderRef ref;
+    };
+    std::vector<Entry> entries;
+    std::vector<uint32_t> slots;
+
+    void reset(size_t count) {
+        size_t capacity = 8;
+        while (capacity < count * 2) capacity *= 2;
+        slots.assign(capacity, 0);
+        entries.clear();
+        if (entries.capacity() < count) entries.reserve(capacity / 2);
+    }
+
+    size_t slot(uint32_t serial) const {
+        const size_t mask = slots.size() - 1;
+        size_t i = (serial * 2654435761u) & mask;
+        while (slots[i] && entries[slots[i] - 1].serial != serial) i = (i + 1) & mask;
+        return i;
+    }
+
+    void add(Behaviour* collider, uint64_t flush) {
+        const auto serial = collider->creation;
+        auto& index = slots[slot(serial)];
+        entries.push_back({serial, {collider->instance_id, collider, flush}});
+        index = static_cast<uint32_t>(entries.size());
+    }
+
+    ColliderRef* find(uint32_t serial) {
+        if (entries.empty()) return nullptr;
+        const auto index = slots[slot(serial)];
+        return index ? &entries[index - 1].ref : nullptr;
+    }
+};
+
 // Key components by creation serial. A retired component can be freed between
 // two syncs, and both its address and its Unity instance ID can be reused.
 struct World {
@@ -186,7 +226,7 @@ struct World {
     std::unordered_map<uint32_t, StaticCollider<SphereShape>> spheres;
     std::unordered_map<uint32_t, StaticCollider<CapsuleShape>> capsules;
     std::unordered_map<uint32_t, ControllerEntry> controllers;
-    std::unordered_map<uint32_t, ColliderRef> colliders;
+    ColliderIndex colliders;
     std::vector<TriggerPair> overlaps;
     std::map<ColliderPair, Touch> touching;
     ActiveList<MeshCollider> active_meshes;
@@ -725,9 +765,9 @@ struct Participant {
 };
 
 Participant participant(uint32_t serial) {
-    auto it = world.colliders.find(serial);
-    if (it == world.colliders.end()) return {};
-    auto& ref = it->second;
+    auto* hit = world.colliders.find(serial);
+    if (!hit) return {};
+    auto& ref = *hit;
     Object* obj = nullptr;
     const uint64_t cur_flush = graveyard_flush_epoch();
     if (ref.ptr && ref.flush_epoch == cur_flush) {
@@ -901,9 +941,9 @@ void dispatch_collisions() {
 }
 
 static bool collider_wants_trigger_stay(uint32_t serial, uint64_t meta_epoch) {
-    auto it = world.colliders.find(serial);
-    if (it == world.colliders.end()) return false;
-    auto& ref = it->second;
+    auto* hit = world.colliders.find(serial);
+    if (!hit) return false;
+    auto& ref = *hit;
     if (ref.meta_epoch == meta_epoch) return ref.trig_stay_mask != 0;
     ref.meta_epoch = meta_epoch;
     auto p = participant(serial);
@@ -1118,16 +1158,17 @@ static void sync_world(bool simulate) {
     }
     const uint64_t cur_flush = graveyard_flush_epoch();
     // Every PhysX shape carries its own creation serial, even when multiple shapes share an actor.
+    const size_t count = live_meshes.size() + live_boxes.size() + live_spheres.size() +
+                         live_capsules.size() + live.size();
     if (meshes_changed || boxes_changed || spheres_changed || capsules_changed || controllers_changed ||
         world.instance_epoch != instance_id_change_epoch() ||
-        world.colliders.size() != live_meshes.size() + live_boxes.size() + live_spheres.size() +
-                                  live_capsules.size() + live.size()) {
-        world.colliders.clear();
-        for (auto* c : live_meshes) world.colliders.emplace(c->creation, ColliderRef{c->instance_id, c, cur_flush});
-        for (auto* c : live_boxes) world.colliders.emplace(c->creation, ColliderRef{c->instance_id, c, cur_flush});
-        for (auto* c : live_spheres) world.colliders.emplace(c->creation, ColliderRef{c->instance_id, c, cur_flush});
-        for (auto* c : live_capsules) world.colliders.emplace(c->creation, ColliderRef{c->instance_id, c, cur_flush});
-        for (auto* c : live) world.colliders.emplace(c->creation, ColliderRef{c->instance_id, c, cur_flush});
+        world.colliders.entries.size() != count) {
+        world.colliders.reset(count);
+        for (auto* c : live_meshes) world.colliders.add(c, cur_flush);
+        for (auto* c : live_boxes) world.colliders.add(c, cur_flush);
+        for (auto* c : live_spheres) world.colliders.add(c, cur_flush);
+        for (auto* c : live_capsules) world.colliders.add(c, cur_flush);
+        for (auto* c : live) world.colliders.add(c, cur_flush);
     }
     world.has_triggers = false;
     const auto& act_meshes = world.active_meshes.get(live_meshes, meshes.generation(), aep);
@@ -1951,8 +1992,8 @@ void apply_constant_forces() {
 }
 
 int32_t collider_instance_id(const Hit& hit) {
-    auto it = world.colliders.find(hit.collider);
-    return it == world.colliders.end() ? 0 : it->second.instance_id;
+    auto* ref = world.colliders.find(hit.collider);
+    return ref ? ref->instance_id : 0;
 }
 
 Pose Rigidbody::pose() const { return world.bodies.pose(*this); }

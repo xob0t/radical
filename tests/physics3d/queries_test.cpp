@@ -1,6 +1,7 @@
 // Exercise the Unity 2020 injected signatures without loading a managed runtime.
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #include "bindings/box_collider.h"
 #include "physics3d/rigidbody.h"
@@ -35,6 +36,36 @@ BoxCollider* box(float x, int layer) {
     auto* c = new BoxCollider();
     go->add_component(c);
     return c;
+}
+
+void collider_index_rebuild() {
+    auto resolve = [](uint32_t serial) {
+        physics3d::Hit hit{};
+        hit.collider = serial;
+        return physics3d::collider_instance_id(hit);
+    };
+    auto* survivor = box(0, 0);
+    const auto serial = survivor->creation;
+    physics3d::sync_transforms();
+    expect(resolve(serial) == survivor->instance_id, "initial collider lookup");
+    std::vector<BoxCollider*> extra;
+    for (int i = 1; i <= 257; ++i) extra.push_back(box(2.f * i, 0));
+    physics3d::sync_transforms();
+    bool matched = resolve(serial) == survivor->instance_id;
+    for (auto* c : extra) matched &= resolve(c->creation) == c->instance_id;
+    expect(matched, "growth preserves every collider serial");
+    const auto retired = extra.front()->creation;
+    const int32_t id = extra.front()->instance_id;
+    for (auto* c : extra) retire_object(c);
+    auto* replacement = box(2, 0);
+    expect(set_instance_id(replacement, id), "reuse a retired collider instance ID");
+    physics3d::sync_transforms();
+    expect(!resolve(retired) && resolve(replacement->creation) == id &&
+               resolve(serial) == survivor->instance_id, "shrink drops old serials despite ID reuse");
+    retire_object(replacement);
+    retire_object(survivor);
+    physics3d::shutdown();
+    expect(!resolve(serial), "shutdown clears collider lookup");
 }
 
 void mesh_floor() {
@@ -962,6 +993,7 @@ void layer_filtered_dirty_sync() {
 }  // namespace
 
 int main() {
+    collider_index_rebuild();
     mesh_floor();
     convex_mesh();
     exercise();
