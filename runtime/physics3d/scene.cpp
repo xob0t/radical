@@ -106,18 +106,26 @@ PxFilterFlags filter(PxFilterObjectAttributes attr_a, PxFilterData a, PxFilterOb
                      PxPairFlags& pair, const void*, PxU32) {
     if (!collide(a, b)) return PxFilterFlag::eSUPPRESS;
     pair = PxPairFlag::eCONTACT_DEFAULT;
+    const unsigned ccd_a = a.word2 & 0xFFu;
+    const unsigned ccd_b = b.word2 & 0xFFu;
+    const unsigned listen = ((a.word2 | b.word2) >> 8) & 3u;
     // Only identified solid shapes participate in the player's collision messages.
     // Controller proxies have no body ID and take part in simulation only.
-    if (a.word3 && b.word3)
-        pair |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
-                PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS;
+    // Always track TOUCH_FOUND and TOUCH_LOST so world.touching remains accurate if a listener is
+    // attached mid-contact, but skip per-step TOUCH_PERSISTS and contact-point extraction when
+    // neither side listens for them.
+    if (a.word3 && b.word3) {
+        pair |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_LOST;
+        if (listen != 0) pair |= PxPairFlag::eNOTIFY_CONTACT_POINTS;
+        if (listen & kContactListenStay) pair |= PxPairFlag::eNOTIFY_TOUCH_PERSISTS;
+    }
     // Unity's ContinuousDynamic sweeps even against a discrete Rigidbody. Continuous
     // also sweeps against speculative bodies, including kinematic ones, and statics.
     auto sweeps = [](unsigned mode, unsigned other, PxFilterObjectAttributes attr) {
         return mode == 2 || (mode == 1 && (other == 3 ||
                                            PxGetFilterObjectType(attr) == PxFilterObjectType::eRIGID_STATIC));
     };
-    if (sweeps(a.word2, b.word2, attr_b) || sweeps(b.word2, a.word2, attr_a))
+    if (sweeps(ccd_a, ccd_b, attr_b) || sweeps(ccd_b, ccd_a, attr_a))
         pair |= PxPairFlag::eDETECT_CCD_CONTACT;
     return PxFilterFlag::eDEFAULT;
 }
@@ -211,7 +219,7 @@ struct ContactListener final : PxSimulationEventCallback {
             if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1)) continue;
             ContactReport report{collider_id(*pair.shapes[0]), collider_id(*pair.shapes[1]), a, b,
                                  pair.events.isSet(PxPairFlag::eNOTIFY_TOUCH_LOST), vec(relative), {}, {}};
-            if (!report.lost) {
+            if (!report.lost && pair.contactCount > 0) {
                 points.resize(pair.contactCount);
                 const auto n = pair.extractContacts(points.data(), pair.contactCount);
                 report.contacts.reserve(n);
@@ -356,8 +364,42 @@ struct Scene::Impl {
     uint32_t dynamic_solid_mask = 0;
     uint32_t dynamic_trigger_mask = 0;
     // Actors currently owning at least one active trigger query shape (maintained by track_actor_query_layers).
+    struct DynamicActorCache {
+        const PxRigidDynamic* actor = nullptr;
+        PxTransform last_st_pose{PxIdentity};
+        uint64_t last_st_shape_epoch = 0;
+        uint64_t last_st_trig_epoch = 0;
+        std::vector<TriggerPair> st_trig_pairs;
+    };
+    struct DynamicTriggerCache {
+        const PxRigidDynamic* actor = nullptr;
+        PxTransform last_pose{PxIdentity};
+        uint64_t last_static_epoch = 0;
+        uint64_t last_shape_epoch = 0;
+        std::vector<TriggerPair> static_pairs;
+    };
+    struct StaticTriggerShape {
+        const PxRigidStatic* actor = nullptr;
+        const PxShape* shape = nullptr;
+        PxGeometryHolder geom;
+        PxTransform world_pose{PxIdentity};
+        PxBounds3 bounds;
+        PxFilterData sim_filter;
+    };
     std::vector<const PxRigidStatic*> static_trigger_actors;
-    std::vector<const PxRigidDynamic*> dynamic_trigger_actors;
+    mutable std::vector<StaticTriggerShape> static_trigger_shapes;
+    mutable uint64_t static_trigger_shapes_epoch = 0;
+    mutable std::vector<DynamicTriggerCache> dynamic_trigger_actors;
+    mutable std::vector<DynamicActorCache> dynamic_actors;
+    uint64_t static_actor_epoch = 1;
+    uint64_t static_trigger_epoch = 1;
+    uint64_t dyn_shape_epoch = 1;
+    uint64_t removal_epoch = 1;
+
+    static bool same_px_transform(const PxTransform& a, const PxTransform& b) {
+        return a.p.x == b.p.x && a.p.y == b.p.y && a.p.z == b.p.z &&
+               a.q.x == b.q.x && a.q.y == b.q.y && a.q.z == b.q.z && a.q.w == b.q.w;
+    }
 
     static void adjust_layer_mask(uint32_t (&counts)[32], uint32_t& mask, uint32_t bits, int delta) {
         while (bits) {
@@ -378,6 +420,18 @@ struct Scene::Impl {
             if (it == list.end()) list.push_back(actor);
         } else if (it != list.end()) {
             *it = list.back();
+            list.pop_back();
+        }
+    }
+
+    template<class Entry>
+    static void track_cached_actor(std::vector<Entry>& list, const PxRigidDynamic* actor, int delta) {
+        auto it = std::find_if(list.begin(), list.end(),
+                               [actor](const Entry& e) { return e.actor == actor; });
+        if (delta > 0) {
+            if (it == list.end()) list.push_back(Entry{actor});
+        } else if (it != list.end()) {
+            *it = std::move(list.back());
             list.pop_back();
         }
     }
@@ -407,8 +461,12 @@ struct Scene::Impl {
             }
         }
         if (has_trigger_shape) {
-            if (st) track_trigger_actor(static_trigger_actors, st, delta);
-            else if (const auto* dy = actor.is<PxRigidDynamic>()) track_trigger_actor(dynamic_trigger_actors, dy, delta);
+            if (st) {
+                track_trigger_actor(static_trigger_actors, st, delta);
+                ++static_trigger_epoch;
+            } else if (const auto* dy = actor.is<PxRigidDynamic>()) {
+                track_cached_actor(dynamic_trigger_actors, dy, delta);
+            }
         }
     }
 
@@ -449,7 +507,8 @@ struct Scene::Impl {
     }
 
     bool attach(PxRigidActor& actor, const PxGeometry& geometry, const PxTransform& local, unsigned layer,
-                uint32_t mask, uint32_t collider, bool trigger, unsigned ccd, const Surface& surface) {
+                uint32_t mask, uint32_t collider, bool trigger, unsigned ccd, const Surface& surface,
+                uint8_t contact_listen = kContactListenAll) {
         auto* m = material(surface);
         if (!m) return false;
         Owned<PxShape> shape{sdk->physics->createShape(geometry, *m, true)};
@@ -462,7 +521,8 @@ struct Scene::Impl {
         // including trigger/trigger pairs that PhysX 4.1 native trigger notifications omit.
         if (trigger) shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
         shape->setQueryFilterData(PxFilterData(trigger ? 0 : bit, trigger ? bit : 0, 0, 0));
-        shape->setSimulationFilterData(PxFilterData(bit, mask, ccd, collider));
+        const uint32_t word2 = (ccd & 0xFFu) | (uint32_t(contact_listen & 3u) << 8);
+        shape->setSimulationFilterData(PxFilterData(bit, mask, word2, collider));
         return actor.attachShape(*shape);
     }
 
@@ -472,6 +532,11 @@ struct Scene::Impl {
         scene->addActor(*actor);
         if (!actor->getScene()) return no_body;
         track_actor_query_layers(*actor, +1);
+        if (const auto* dy = actor->is<PxRigidDynamic>()) {
+            track_cached_actor(dynamic_actors, dy, +1);
+        } else {
+            ++static_actor_epoch;
+        }
         if (query_committed && actor->getNbShapes() > 0) {
             if (actor->is<PxRigidStatic>()) ++unindexed_static_adds;
             else ++unindexed_dynamic_adds;
@@ -513,7 +578,8 @@ std::unique_ptr<Scene> Scene::create(Vector3 gravity, float contact_offset, floa
 bool Scene::empty() const { return impl_->actors.empty() && impl_->controllers.empty(); }
 
 BodyId Scene::add(const Body& body) {
-    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger, body.surface};
+    const Attachment shape{body.shape, {}, body.layer, body.collision_mask, body.collider, body.trigger,
+                           body.surface, body.contact_listen};
     Dynamics d;
     d.kinematic = body.motion == Motion::Kinematic;
     if (body.motion == Motion::Dynamic) d.mass = body.mass;
@@ -548,7 +614,7 @@ std::shared_ptr<const ConvexHull> Scene::cook_convex(const std::vector<Vector3>&
 }
 
 BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
-                              uint32_t collider, const Surface& surface) {
+                              uint32_t collider, const Surface& surface, uint8_t contact_listen) {
     auto& w = *impl_;
     const auto transform = px(pose);
     if (!w.next || !transform.isValid() || layer >= 32 || mesh.vertices.size() < 3 ||
@@ -584,7 +650,7 @@ BodyId Scene::add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned laye
     // The attached shape retains its own mesh reference until actor removal.
     Owned<PxRigidActor> actor{physics.createRigidStatic(transform)};
     if (!actor || !w.attach(*actor, PxTriangleMeshGeometry(cooked.get()), PxTransform(PxIdentity),
-                            layer, collision_mask, collider, false, 0, surface)) return no_body;
+                            layer, collision_mask, collider, false, 0, surface, contact_listen)) return no_body;
     return w.insert(std::move(actor));
 }
 
@@ -609,7 +675,8 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         Geometry geom;
         if (part.layer >= 32 || !px(part.local).isValid() || !geom.init(part.shape)) return no_body;
         if (!w.attach(*actor, geom.value.any(), px(part.local) * geom.local, part.layer,
-                      part.collision_mask, part.collider, part.trigger, ccd, part.surface)) return no_body;
+                      part.collision_mask, part.collider, part.trigger, ccd, part.surface, part.contact_listen))
+            return no_body;
         if (!part.trigger) has_solid = true;
     }
     if (d) {
@@ -632,16 +699,22 @@ bool Scene::remove(BodyId id) {
     auto& w = *impl_;
     auto actor = w.actors.find(id);
     if (actor == w.actors.end()) return false;
-    if (actor->second->is<PxRigidDynamic>()) {
+    if (const auto* dy = actor->second->is<PxRigidDynamic>()) {
         for (auto it = w.joints.begin(); it != w.joints.end();) {
             if (it->second.owner == id || it->second.connected == id) it = w.joints.erase(it);
             else ++it;
         }
+        w.track_cached_actor(w.dynamic_actors, dy, -1);
+    } else {
+        ++w.static_actor_epoch;
     }
     w.track_actor_query_layers(*actor->second, -1);
     w.actors.erase(actor);
+    ++w.removal_epoch;
     return true;
 }
+
+uint64_t Scene::removal_epoch() const { return impl_->removal_epoch; }
 
 bool Scene::remove_joint(JointId id) { return impl_->joints.erase(id) != 0; }
 
@@ -743,11 +816,32 @@ bool Scene::set_motion(BodyId id, const Dynamics& d) {
         PxShape* shape = nullptr;
         if (!rb->getShapes(&shape, 1, i)) continue;
         auto filter = shape->getSimulationFilterData();
-        if (filter.word2 == mode) continue;
-        filter.word2 = mode;
+        const uint32_t next_w2 = (filter.word2 & ~0xFFu) | (mode & 0xFFu);
+        if (filter.word2 == next_w2) continue;
+        filter.word2 = next_w2;
         shape->setSimulationFilterData(filter);
     }
     return true;
+}
+
+void Scene::set_contact_listen(BodyId id, uint8_t contact_listen) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end()) return;
+    auto& actor = *it->second;
+    const auto count = actor.getNbShapes();
+    const uint32_t listen_bits = uint32_t(contact_listen & 3u) << 8;
+    bool changed = false;
+    for (PxU32 i = 0; i < count; ++i) {
+        PxShape* shape = nullptr;
+        if (!actor.getShapes(&shape, 1, i)) continue;
+        auto filter = shape->getSimulationFilterData();
+        const uint32_t next_w2 = (filter.word2 & ~(3u << 8)) | listen_bits;
+        if (filter.word2 == next_w2) continue;
+        filter.word2 = next_w2;
+        shape->setSimulationFilterData(filter);
+        changed = true;
+    }
+    if (changed) impl_->scene->resetFiltering(actor);
 }
 
 bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled) {
@@ -774,6 +868,7 @@ bool Scene::set_layers(BodyId id, const std::vector<Attachment>& shapes, bool en
         shape->setQueryFilterData(PxFilterData(part.trigger ? 0 : bit, part.trigger ? bit : 0, 0, 0));
     }
     impl_->track_actor_query_layers(*rb, +1);
+    ++impl_->dyn_shape_epoch;
     return true;
 }
 
@@ -796,12 +891,30 @@ void Scene::set_detect_collisions(BodyId id, bool enabled) {
         shape->setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, enabled);
     }
     impl_->track_actor_query_layers(*rb, +1);
+    ++impl_->dyn_shape_epoch;
 }
 
 bool Scene::set_pose(BodyId id, Pose pose) {
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end() || !it->second->is<PxRigidDynamic>() || !px(pose).isValid()) return false;
     it->second->setGlobalPose(px(pose));
+    return true;
+}
+
+bool Scene::set_static_pose(BodyId id, Pose pose) {
+    auto it = impl_->actors.find(id);
+    if (it == impl_->actors.end() || !px(pose).isValid()) return false;
+    auto* st = it->second->is<PxRigidStatic>();
+    if (!st) return false;
+    const PxTransform next = px(pose);
+    if (Impl::same_px_transform(st->getGlobalPose(), next)) return true;
+    st->setGlobalPose(next);
+    ++impl_->static_actor_epoch;
+    if (!impl_->static_trigger_actors.empty() &&
+        std::find(impl_->static_trigger_actors.begin(), impl_->static_trigger_actors.end(), st) !=
+            impl_->static_trigger_actors.end()) {
+        ++impl_->static_trigger_epoch;
+    }
     return true;
 }
 
@@ -960,46 +1073,148 @@ std::vector<TriggerPair> Scene::trigger_pairs() const {
     std::vector<TriggerPair> pairs;
     if (impl_->static_trigger_actors.empty() && impl_->dynamic_trigger_actors.empty()) return pairs;
 
-    // Trigger-centric overlap sampling: every valid trigger pair has at least one trigger shape
-    // and at least one moving participant (PxRigidDynamic or PxController; static/static pairs are
-    // excluded). Querying from the small set of trigger shapes produces the exact same pair set as
-    // querying from every PxRigidDynamic actor, while avoiding hundreds of solid/convex overlaps.
+    // Incremental trigger-centric overlap sampling:
+    // Every valid trigger pair has at least one trigger shape and at least one moving participant
+    // (PxRigidDynamic or PxController; static/static pairs are excluded).
+    // 1. Static triggers vs dynamic solid shapes: cache each dynamic actor's overlaps against static
+    //    triggers keyed by (pose, static_trigger_epoch, dyn_shape_epoch) so sleeping and stationary
+    //    bodies skip PhysX overlap queries completely.
+    // 2. Dynamic triggers vs static actors: cache each dynamic trigger actor's static overlaps keyed
+    //    by (pose, static_actor_epoch, dyn_shape_epoch), and always query against dynamic actors.
     PxShape* stack_shapes[16];
     std::vector<PxShape*> heap_shapes;
-    auto query_trigger_actor = [&](const PxRigidActor& actor, bool dynamic_only) {
-        const PxU32 n = actor.getNbShapes();
-        if (!n) return;
-        PxShape** shapes_ptr = stack_shapes;
-        if (n > 16) {
-            heap_shapes.resize(n);
-            shapes_ptr = heap_shapes.data();
+    auto get_shapes = [&](const PxRigidActor& actor, PxU32& out_n) -> PxShape** {
+        out_n = actor.getNbShapes();
+        if (!out_n) return nullptr;
+        PxShape** ptr = stack_shapes;
+        if (out_n > 16) {
+            heap_shapes.resize(out_n);
+            ptr = heap_shapes.data();
         }
-        actor.getShapes(shapes_ptr, n);
-        const PxTransform actor_pose = actor.getGlobalPose();
-        for (PxU32 i = 0; i < n; ++i) {
-            PxShape* shape = shapes_ptr[i];
-            if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
-            if (!shape->getQueryFilterData().word1) continue;  // not a trigger shape
-            const auto mask = shape->getSimulationFilterData().word1;
-            if (!mask) continue;
-            const auto geom_holder = shape->getGeometry();
-            if (geom_holder.getType() == PxGeometryType::eTRIANGLEMESH) continue;
-            PxQueryFilterData data = query_filter({mask, mask});
-            if (dynamic_only) {
-                if (((impl_->dynamic_solid_mask | impl_->dynamic_trigger_mask) & mask) == 0) continue;
-                data.flags = PxQueryFlag::eDYNAMIC | PxQueryFlag::eNO_BLOCK;
-                impl_->ensure_pruners_built(false, true);
-            } else {
-                if (!impl_->prepare_query({mask, mask}, data)) continue;
-                data.flags |= PxQueryFlag::eNO_BLOCK;
-            }
-            TriggerHits hits(*shape, pairs);
-            impl_->scene->overlap(geom_holder.any(), actor_pose * shape->getLocalPose(), hits, data);
-        }
+        actor.getShapes(ptr, out_n);
+        return ptr;
     };
 
-    for (const PxRigidStatic* actor : impl_->static_trigger_actors) query_trigger_actor(*actor, true);
-    for (const PxRigidDynamic* actor : impl_->dynamic_trigger_actors) query_trigger_actor(*actor, false);
+    if (!impl_->static_trigger_actors.empty() && impl_->static_trigger_mask != 0) {
+        const uint64_t st_epoch = impl_->static_trigger_epoch;
+        const uint64_t sh_epoch = impl_->dyn_shape_epoch;
+        if (impl_->static_trigger_shapes_epoch != st_epoch) {
+            impl_->static_trigger_shapes.clear();
+            for (const PxRigidStatic* st : impl_->static_trigger_actors) {
+                PxU32 n = 0;
+                PxShape** shapes_ptr = get_shapes(*st, n);
+                if (!shapes_ptr) continue;
+                const PxTransform ap = st->getGlobalPose();
+                for (PxU32 i = 0; i < n; ++i) {
+                    PxShape* shape = shapes_ptr[i];
+                    if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
+                    if (!shape->getQueryFilterData().word1) continue;
+                    const auto sim = shape->getSimulationFilterData();
+                    if (!sim.word1) continue;
+                    const auto gh = shape->getGeometry();
+                    if (gh.getType() == PxGeometryType::eTRIANGLEMESH) continue;
+                    const PxTransform wp = ap * shape->getLocalPose();
+                    impl_->static_trigger_shapes.push_back(
+                        {st, shape, gh, wp, PxGeometryQuery::getWorldBounds(gh.any(), wp, 1.0f), sim});
+                }
+            }
+            impl_->static_trigger_shapes_epoch = st_epoch;
+        }
+        const auto& st_shapes = impl_->static_trigger_shapes;
+        if (!st_shapes.empty()) {
+            for (auto& entry : impl_->dynamic_actors) {
+                const PxRigidDynamic* dy = entry.actor;
+                const PxTransform pose = dy->getGlobalPose();
+                if (entry.last_st_trig_epoch != st_epoch || entry.last_st_shape_epoch != sh_epoch ||
+                    !Impl::same_px_transform(entry.last_st_pose, pose)) {
+                    entry.st_trig_pairs.clear();
+                    PxU32 n = 0;
+                    if (PxShape** shapes_ptr = get_shapes(*dy, n)) {
+                        for (PxU32 i = 0; i < n; ++i) {
+                            PxShape* shape = shapes_ptr[i];
+                            if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
+                            // Dynamic trigger shapes are already tested against eSTATIC below.
+                            if (!shape->getQueryFilterData().word0) continue;
+                            const auto dsim = shape->getSimulationFilterData();
+                            if ((impl_->static_trigger_mask & dsim.word1) == 0) continue;
+                            const auto gh = shape->getGeometry();
+                            if (gh.getType() == PxGeometryType::eTRIANGLEMESH) continue;
+                            const PxTransform dpose = pose * shape->getLocalPose();
+                            const PxBounds3 dbounds = PxGeometryQuery::getWorldBounds(gh.any(), dpose, 1.0f);
+                            const uint32_t da = collider_id(*shape);
+                            for (const auto& ts : st_shapes) {
+                                if (!collide(dsim, ts.sim_filter)) continue;
+                                if (!dbounds.intersects(ts.bounds)) continue;
+                                if (PxGeometryQuery::overlap(gh.any(), dpose, ts.geom.any(), ts.world_pose)) {
+                                    const uint32_t tb = collider_id(*ts.shape);
+                                    entry.st_trig_pairs.emplace_back(std::min(da, tb), std::max(da, tb));
+                                }
+                            }
+                        }
+                    }
+                    entry.last_st_pose = pose;
+                    entry.last_st_shape_epoch = sh_epoch;
+                    entry.last_st_trig_epoch = st_epoch;
+                }
+                pairs.insert(pairs.end(), entry.st_trig_pairs.begin(), entry.st_trig_pairs.end());
+            }
+        }
+    }
+
+    if (!impl_->dynamic_trigger_actors.empty()) {
+        const uint64_t sa_epoch = impl_->static_actor_epoch;
+        const uint64_t sh_epoch = impl_->dyn_shape_epoch;
+        bool static_pruner_ready = false;
+        bool dynamic_pruner_ready = false;
+        const uint32_t any_static = impl_->static_solid_mask | impl_->static_trigger_mask;
+        const uint32_t any_dynamic = impl_->dynamic_solid_mask | impl_->dynamic_trigger_mask;
+        for (auto& entry : impl_->dynamic_trigger_actors) {
+            const PxRigidDynamic* dy = entry.actor;
+            const PxTransform pose = dy->getGlobalPose();
+            const bool need_static = entry.last_static_epoch != sa_epoch || entry.last_shape_epoch != sh_epoch ||
+                                     !Impl::same_px_transform(entry.last_pose, pose);
+            if (need_static) entry.static_pairs.clear();
+            PxU32 n = 0;
+            if (PxShape** shapes_ptr = get_shapes(*dy, n)) {
+                for (PxU32 i = 0; i < n; ++i) {
+                    PxShape* shape = shapes_ptr[i];
+                    if (!shape->getFlags().isSet(PxShapeFlag::eSCENE_QUERY_SHAPE)) continue;
+                    if (!shape->getQueryFilterData().word1) continue;
+                    const auto mask = shape->getSimulationFilterData().word1;
+                    if (!mask) continue;
+                    const auto geom_holder = shape->getGeometry();
+                    if (geom_holder.getType() == PxGeometryType::eTRIANGLEMESH) continue;
+                    const PxTransform shape_pose = pose * shape->getLocalPose();
+                    if (need_static && (any_static & mask) != 0) {
+                        if (!static_pruner_ready) {
+                            impl_->ensure_pruners_built(true, false);
+                            static_pruner_ready = true;
+                        }
+                        PxQueryFilterData data = query_filter({mask, mask});
+                        data.flags = PxQueryFlag::eSTATIC | PxQueryFlag::eNO_BLOCK;
+                        TriggerHits hits(*shape, entry.static_pairs);
+                        impl_->scene->overlap(geom_holder.any(), shape_pose, hits, data);
+                    }
+                    if ((any_dynamic & mask) != 0) {
+                        if (!dynamic_pruner_ready) {
+                            impl_->ensure_pruners_built(false, true);
+                            dynamic_pruner_ready = true;
+                        }
+                        PxQueryFilterData data = query_filter({mask, mask});
+                        data.flags = PxQueryFlag::eDYNAMIC | PxQueryFlag::eNO_BLOCK;
+                        TriggerHits hits(*shape, pairs);
+                        impl_->scene->overlap(geom_holder.any(), shape_pose, hits, data);
+                    }
+                }
+            }
+            if (need_static) {
+                entry.last_pose = pose;
+                entry.last_static_epoch = sa_epoch;
+                entry.last_shape_epoch = sh_epoch;
+            }
+            pairs.insert(pairs.end(), entry.static_pairs.begin(), entry.static_pairs.end());
+        }
+    }
 
     // CharacterController proxies have eSCENE_QUERY_SHAPE cleared so dynamic queries never see them;
     // sample each upright controller capsule against triggers directly.

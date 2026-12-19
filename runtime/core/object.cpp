@@ -1376,10 +1376,19 @@ void Transform::unlink_transform() {
         parent = nullptr;
         mark_transform_changed();
         bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+        if (physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D)))
+            bump_physics3d_reparent_generation();
+#endif
     }
     std::vector<Transform*> detached;
     detached.swap(children);
-    if (!detached.empty()) bump_transform_reparent_generation();
+    if (!detached.empty()) {
+        bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+        if (physics3d_watched) bump_physics3d_reparent_generation();
+#endif
+    }
     for (Transform* child : detached) {
         if (child && child->parent == this) {
             if (child->physics_subtree_count > 0) adjust_physics_subtree_count(-int32_t(child->physics_subtree_count));
@@ -1883,6 +1892,10 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (old_parent) old_parent->bump_subtree_structure();
     parent = new_parent;
     bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+    if (physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D)))
+        bump_physics3d_reparent_generation();
+#endif
     if (parent) {
         if (sub_phys > 0) parent->adjust_physics_subtree_count(int32_t(sub_phys));
 #ifdef RADICAL_PHYSICS3D
@@ -2149,6 +2162,15 @@ void Transform::clear_physics3d_dirty() noexcept {
         }
         g_physics3d_dirty_transforms.pop_back();
     }
+}
+static std::atomic<uint64_t> g_physics3d_reparent_gen{1};
+
+uint64_t physics3d_reparent_generation() noexcept {
+    return g_physics3d_reparent_gen.load(std::memory_order_relaxed);
+}
+
+uint64_t bump_physics3d_reparent_generation() noexcept {
+    return g_physics3d_reparent_gen.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 #endif
 

@@ -357,6 +357,63 @@ void trigger_pairs() {
     CHECK(s->trigger_pairs() == expected);
     for (int i = 1; i < 20; ++i) CHECK(s->step(dt));
     CHECK(near(s->pose(moving)->position.x, 2) && s->trigger_pairs().empty());
+
+    // Static trigger moved via set_static_pose invalidates cached dynamic-body overlaps.
+    auto st_trig = s->add({unit, {{10, 0, 0}}, Motion::Static, 1, 0, ~0u, 100, true});
+    auto dyn_solid = s->add({unit, {{10, 0, 0}}, Motion::Dynamic, 1, 0, ~0u, 101, false});
+    CHECK(st_trig && dyn_solid && s->step(dt));
+    CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{100, 101}}));
+    // Cached result remains valid when nothing moves.
+    CHECK(s->step(dt) && s->trigger_pairs() == (std::vector<TriggerPair>{{100, 101}}));
+    // Moving the static trigger away in place clears the pair; set_static_pose rejects dynamics.
+    CHECK(!s->set_static_pose(dyn_solid, {{20, 0, 0}}));
+    CHECK(s->set_static_pose(st_trig, {{20, 0, 0}}));
+    CHECK(s->trigger_pairs().empty());
+    CHECK(s->set_static_pose(st_trig, {{10, 0, 0}}));
+    CHECK(s->trigger_pairs() == (std::vector<TriggerPair>{{100, 101}}));
+}
+
+void static_pose_and_contact_listen() {
+    auto s = Scene::create({0, -10, 0});
+    CHECK(s);
+    // Static mesh moved via set_static_pose updates raycasts in place without actor recreation.
+    TriangleMesh tri;
+    tri.vertices = {{-1, 0, -1}, {1, 0, -1}, {1, 0, 1}, {-1, 0, 1}};
+    tri.indices = {0, 2, 1, 0, 3, 2};
+    auto floor = s->add_static_mesh(tri, {{0, 0, 0}}, 0, ~0u, 1);
+    CHECK(floor);
+    CHECK(s->raycast({0, 2, 0}, down, 5, 1));
+    CHECK(!s->raycast({5, 2, 0}, down, 5, 1));
+    CHECK(s->set_static_pose(floor, {{5, 0, 0}}));
+    CHECK(!s->raycast({0, 2, 0}, down, 5, 1));
+    CHECK(s->raycast({5, 2, 0}, down, 5, 1));
+
+    // Contact listener bits: without kContactListenStay, Enter fires (with contact points) while Stay is skipped.
+    auto ground = s->add({Box{{5, 0.5f, 5}}, {{0, -0.5f, 0}}, Motion::Static, 1, 0, ~0u, 10, false, {},
+                          kContactListenNone});
+    auto block = s->add({Box{{0.5f, 0.5f, 0.5f}}, {{0, 0.52f, 0}}, Motion::Dynamic, 1, 0, ~0u, 11, false, {},
+                         kContactListenEnterExit});
+    CHECK(ground && block);
+    int touch_reports = 0;
+    for (int i = 0; i < 6; ++i) {
+        CHECK(s->step(dt));
+        for (const auto& c : s->take_contacts()) {
+            if (!c.lost) {
+                ++touch_reports;
+                CHECK(!c.contacts.empty());
+            }
+        }
+    }
+    CHECK(touch_reports == 1);
+    // Dynamically enabling stay listener starts delivering subsequent persistent contact reports.
+    s->set_contact_listen(block, kContactListenAll);
+    int stay_reports = 0;
+    for (int i = 0; i < 4; ++i) {
+        CHECK(s->step(dt));
+        for (const auto& c : s->take_contacts())
+            if (!c.lost) ++stay_reports;
+    }
+    CHECK(stay_reports > 0);
 }
 
 void character_joint() {
@@ -800,6 +857,7 @@ int main() {
     rotation_locks();
     compound();
     trigger_pairs();
+    static_pose_and_contact_listen();
     character_joint();
     continuous_collision();
     continuous_pairs();

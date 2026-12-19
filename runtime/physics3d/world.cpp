@@ -72,6 +72,10 @@ struct StaticCollider {
     bool trigger = false;
     bool seen = false;
     Surface surface{};
+    uint8_t contact_listen = kContactListenAll;
+    Vector3 cached_scale{1, 1, 1};
+    Quaternion cached_shape_rot{0, 0, 0, 1};
+    Vector3 basis_a{1, 0, 0}, basis_b{0, 1, 0}, basis_c{0, 0, 1};
     int32_t mesh_id = 0;
     render::Mesh* mesh_ptr = nullptr;
     uint64_t mesh_flush_epoch = 0;
@@ -159,6 +163,13 @@ struct ColliderRef {
     int32_t instance_id = 0;
     Behaviour* ptr = nullptr;
     uint64_t flush_epoch = 0;
+    // Cached participant & physics-message metadata for fast trigger stay filtering.
+    uint64_t meta_epoch = 0;
+    GameObject* go = nullptr;
+    Rigidbody* body = nullptr;
+    bool is_trigger = false;
+    bool valid = false;
+    uint8_t trig_stay_mask = 0;  // 1 if collider go or body go has OnTriggerStay
 };
 
 // Key components by creation serial. A retired component can be freed between
@@ -214,6 +225,13 @@ struct World {
     uint64_t structure_epoch = 0;
     uint64_t mesh_rev_epoch = 0;
     uint64_t controller_activity_epoch = 0;
+    uint64_t last_removal_epoch = 0;
+    uint64_t trigger_meta_epoch = 1;
+    uint64_t trig_meta_flush = 0;
+    uint64_t trig_meta_act = 0;
+    uint64_t trig_meta_struct = 0;
+    uint64_t trig_meta_reparent = 0;
+    uint64_t trig_meta_mb_gen = 0;
     std::array<uint32_t, 32> synced_layers{};
 };
 World world;
@@ -260,12 +278,32 @@ void on_game_object_activity(GameObject* go) {
     }
 }
 
+uint8_t contact_listen_for(const GameObject* go) {
+    const uint8_t m = player::physics3d_message_mask(go);
+    uint8_t bits = kContactListenNone;
+    if (m & (player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionExit3D)) bits |= kContactListenEnterExit;
+    if (m & player::kPhysicsCollisionStay3D) bits |= kContactListenStay;
+    return bits;
+}
+
 void on_component_attach(Component* c) {
-    if (!c || !is_physics3d_component(c->class_id)) return;
-    g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
-    g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
-    if (c->class_id == ClassID::CharacterController)
-        g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (!c) return;
+    if (is_physics3d_component(c->class_id)) {
+        g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
+        if (c->class_id == ClassID::CharacterController)
+            g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (c->class_id == ClassID::MonoBehaviour && c->game_object &&
+        c->game_object->has_activity_observer(GameObject::kObserverPhysics3D)) {
+        Il2CppClass* klass = c->managed_class.load(std::memory_order_acquire);
+        if (!klass || (player::physics3d_message_mask(c->game_object) &
+                       (player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionStay3D |
+                        player::kPhysicsCollisionExit3D))) {
+            g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 }
 
 const bool hooks_registered = [] {
@@ -391,41 +429,67 @@ Convex convex_geometry(const render::Mesh& mesh, const Transform& t) {
     return {hull, lengths};
 }
 
-void sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidbody* rb, uint64_t version,
+bool sync_convex(MeshCollider* c, Transform* t, const render::Mesh& mesh, Rigidbody* rb, uint64_t version,
                  bool mark_seen = true) {
-    if (rb && rb->persistent_asset) return;
+    if (rb && rb->persistent_asset) return false;
     auto& entry = world.convexes[c->creation];
     if (mark_seen) entry.seen = true;
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
     const bool changed = version != entry.version || entry.shape.revision != mesh.revision();
     const auto surface = c->material.value_or(settings().default_material);
+    const uint8_t listen = rb ? uint8_t(kContactListenAll) : contact_listen_for(c->game_object);
     world.has_triggers |= c->is_trigger;
     if (!rb && entry.id && !changed && layer == entry.layer && mask == entry.mask &&
-        entry.trigger == c->is_trigger && entry.surface == surface) return;
+        entry.trigger == c->is_trigger && entry.surface == surface) {
+        if (entry.contact_listen != listen) {
+            world.scene->set_contact_listen(entry.id, listen);
+            entry.contact_listen = listen;
+        }
+        return false;
+    }
+    Convex next_geom = changed ? convex_geometry(mesh, *t) : entry.shape.geometry;
+    // Static convex collider whose geometry, layer, mask, trigger and surface are unchanged only
+    // needs an in-place pose update (avoids remove/add and static pruner rebuilds).
+    if (!rb && entry.id && layer == entry.layer && mask == entry.mask &&
+        entry.trigger == c->is_trigger && entry.surface == surface &&
+        next_geom.hull == entry.shape.geometry.hull && same(next_geom.scale, entry.shape.geometry.scale)) {
+        entry.version = version;
+        entry.shape.revision = mesh.revision();
+        if (entry.contact_listen != listen) {
+            world.scene->set_contact_listen(entry.id, listen);
+            entry.contact_listen = listen;
+        }
+        world.scene->set_static_pose(entry.id, {t->position(), t->rotation()});
+        return false;
+    }
+    const bool hull_changed = next_geom.hull != entry.shape.geometry.hull;
     if (entry.id) world.scene->remove(entry.id);
-    if (changed) entry.shape = {mesh.revision(), convex_geometry(mesh, *t)};
+    if (changed) entry.shape = {mesh.revision(), std::move(next_geom)};
     entry.version = version;
     entry.layer = layer;
     entry.mask = mask;
     entry.trigger = c->is_trigger;
     entry.surface = surface;
+    entry.contact_listen = listen;
     entry.id = no_body;
     const auto& shape = entry.shape.geometry;
-    if (!shape.valid()) return;
+    if (!shape.valid()) return hull_changed;
     if (rb) {
         world.bodies.attach(rb, t, {shape, {}, layer, mask, c->creation, c->is_trigger, surface});
     } else {
         entry.id = world.scene->add({shape, {t->position(), t->rotation()}, Motion::Static,
-                                     1, layer, mask, c->creation, c->is_trigger, surface});
+                                     1, layer, mask, c->creation, c->is_trigger, surface, listen});
     }
+    return hull_changed;
 }
 
-// Bake the full linear transform once, including shear from a rotated child of a
-// scaled parent. Keep translation on the actor to preserve local precision.
-void sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0) {
+// Bake the local linear transform (scale/reflection/shear in the collider's rotation frame) once,
+// keeping rigid translation and rotation on the PxRigidStatic actor so moving or rotating static
+// MeshColliders update in-place without re-cooking the triangle mesh.
+bool sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0) {
     auto* t = active_transform(c);
-    if (!t) return;
+    if (!t) return false;
     if (!t->physics3d_watched) t->watch_physics3d();
     uint64_t version = 0;
     auto* rb = attached_body_and_version(t, version);
@@ -433,54 +497,94 @@ void sync_mesh(MeshCollider* c, bool mark_seen = true, uint64_t cur_flush = 0) {
         auto& centry = world.convexes[c->creation];
         const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
         auto* mesh = resolve_mesh_fast(c->mesh_id, centry.mesh_id, centry.mesh_ptr, centry.mesh_flush_epoch, flush);
-        if (!mesh) return;
+        if (!mesh) return false;
         mesh->watch_physics3d();
         return sync_convex(c, t, *mesh, rb, version, mark_seen);
     }
-    if (c->is_trigger || rb) return;
+    if (c->is_trigger || rb) return false;
     auto& entry = world.meshes[c->creation];
     const uint64_t flush = cur_flush ? cur_flush : graveyard_flush_epoch();
     auto* mesh = resolve_mesh_fast(c->mesh_id, entry.mesh_id, entry.mesh_ptr, entry.mesh_flush_epoch, flush);
-    if (!mesh) return;
+    if (!mesh) return false;
     mesh->watch_physics3d();
     if (mark_seen) entry.seen = true;
     const unsigned layer = c->game_object->layer;
     const auto mask = settings().layers[layer];
     const auto surface = c->material.value_or(settings().default_material);
+    const uint8_t listen = contact_listen_for(c->game_object);
     if (entry.version == version && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
-        entry.surface == surface)
-        return;
+        entry.surface == surface) {
+        if (entry.id && entry.contact_listen != listen) {
+            world.scene->set_contact_listen(entry.id, listen);
+            entry.contact_listen = listen;
+        }
+        return false;
+    }
+    const Quaternion rot = t->rotation();
+    const Quaternion inv = unity_math::inverse(rot);
+    const Vector3 a = rotate(inv, t->transform_vector({1, 0, 0}));
+    const Vector3 b = rotate(inv, t->transform_vector({0, 1, 0}));
+    const Vector3 cv = rotate(inv, t->transform_vector({0, 0, 1}));
+    auto basis_close = [](Vector3 u, Vector3 v) {
+        const Vector3 d{u.x - v.x, u.y - v.y, u.z - v.z};
+        return d.x * d.x + d.y * d.y + d.z * d.z < 1e-10f;
+    };
+    if (entry.id && entry.shape == mesh->revision() && entry.layer == layer && entry.mask == mask &&
+        entry.surface == surface && basis_close(entry.basis_a, a) && basis_close(entry.basis_b, b) &&
+        basis_close(entry.basis_c, cv)) {
+        entry.version = version;
+        if (entry.contact_listen != listen) {
+            world.scene->set_contact_listen(entry.id, listen);
+            entry.contact_listen = listen;
+        }
+        world.scene->set_static_pose(entry.id, {t->position(), rot});
+        return false;
+    }
+
     if (entry.id) world.scene->remove(entry.id);
     const int32_t cached_mesh_id = entry.mesh_id;
     render::Mesh* cached_mesh_ptr = entry.mesh_ptr;
     const uint64_t cached_flush = entry.mesh_flush_epoch;
-    entry = {no_body, version, mesh->revision(), layer, mask, false, mark_seen, surface,
-             cached_mesh_id, cached_mesh_ptr, cached_flush};
+    entry = {};
+    entry.version = version;
+    entry.shape = mesh->revision();
+    entry.layer = layer;
+    entry.mask = mask;
+    entry.seen = mark_seen;
+    entry.surface = surface;
+    entry.contact_listen = listen;
+    entry.basis_a = a;
+    entry.basis_b = b;
+    entry.basis_c = cv;
+    entry.mesh_id = cached_mesh_id;
+    entry.mesh_ptr = cached_mesh_ptr;
+    entry.mesh_flush_epoch = cached_flush;
 
     const auto* positions = mesh->channel(0);
-    if (!positions || !mesh->has_cpu_data() || positions->count() < 3) return;
-    const auto matrix = render::transform_local_to_world(t);
-    const float det = unity_math::dot(matrix.vector({1, 0, 0}),
-        unity_math::cross(matrix.vector({0, 1, 0}), matrix.vector({0, 0, 1})));
-    if (!std::isfinite(det) || det == 0) return;
+    if (!positions || !mesh->has_cpu_data() || positions->count() < 3) return false;
+    const float det = unity_math::dot(a, unity_math::cross(b, cv));
+    if (!std::isfinite(det) || det == 0) return false;
     TriangleMesh data;
     data.vertices.reserve(positions->count());
     for (uint32_t i = 0; i < positions->count(); ++i) {
         float p[4];
         positions->read_floats(i, p);
-        data.vertices.push_back(matrix.vector({p[0], p[1], p[2]}));
+        data.vertices.push_back({a.x * p[0] + b.x * p[1] + cv.x * p[2],
+                                 a.y * p[0] + b.y * p[1] + cv.y * p[2],
+                                 a.z * p[0] + b.z * p[1] + cv.z * p[2]});
     }
     std::vector<uint32_t> indices;
     for (int s = 0; s < mesh->submesh_count(); ++s) {
         if (mesh->topology(s) != 0) continue;  // MeshTopology.Triangles
-        if (!mesh->read_indices(s, true, indices) || indices.size() % 3) return;
+        if (!mesh->read_indices(s, true, indices) || indices.size() % 3) return false;
         data.indices.insert(data.indices.end(), indices.begin(), indices.end());
     }
-    if (data.indices.empty()) return;
+    if (data.indices.empty()) return false;
     if (det < 0) {
         for (size_t i = 0; i < data.indices.size(); i += 3) std::swap(data.indices[i + 1], data.indices[i + 2]);
     }
-    entry.id = world.scene->add_static_mesh(data, {t->position()}, layer, mask, c->creation, surface);
+    entry.id = world.scene->add_static_mesh(data, {t->position(), rot}, layer, mask, c->creation, surface, listen);
+    return false;
 }
 
 template<class C, class T>
@@ -510,14 +614,42 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
 
     auto& entry = statics[c->creation];
     if (mark_seen) entry.seen = true;
+    const uint8_t listen = contact_listen_for(c->game_object);
     // Transform versions use one monotonic counter, including reparenting. Avoid rebuilding unchanged statics.
     if (version == entry.version && same(shape, entry.shape) && part.layer == entry.layer &&
-        part.collision_mask == entry.mask && part.trigger == entry.trigger && part.surface == entry.surface)
+        part.collision_mask == entry.mask && part.trigger == entry.trigger && part.surface == entry.surface) {
+        if (entry.id && entry.contact_listen != listen) {
+            world.scene->set_contact_listen(entry.id, listen);
+            entry.contact_listen = listen;
+        }
         return;
+    }
+
+    const Vector3 ls = t->lossy_scale();
+    if (entry.id && same(shape, entry.shape) && same(ls, entry.cached_scale) && part.layer == entry.layer &&
+        part.collision_mask == entry.mask && part.trigger == entry.trigger && part.surface == entry.surface) {
+        entry.version = version;
+        if (entry.contact_listen != listen) {
+            world.scene->set_contact_listen(entry.id, listen);
+            entry.contact_listen = listen;
+        }
+        world.scene->set_static_pose(entry.id, {t->transform_point(shape.center), t->rotation() * entry.cached_shape_rot});
+        return;
+    }
 
     if (entry.id) world.scene->remove(entry.id);
-    entry = {no_body, version, shape, part.layer, part.collision_mask, part.trigger, mark_seen, part.surface};
-    if (!geometry(shape, t->lossy_scale(), part)) return;
+    entry = {};
+    entry.version = version;
+    entry.shape = shape;
+    entry.layer = part.layer;
+    entry.mask = part.collision_mask;
+    entry.trigger = part.trigger;
+    entry.seen = mark_seen;
+    entry.surface = part.surface;
+    entry.contact_listen = listen;
+    entry.cached_scale = ls;
+    if (!geometry(shape, ls, part)) return;
+    entry.cached_shape_rot = part.local.rotation;
     Body body;
     body.shape = part.shape;
     body.pose = {t->transform_point(shape.center), t->rotation() * part.local.rotation};
@@ -526,6 +658,7 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     body.collider = part.collider;
     body.trigger = part.trigger;
     body.surface = part.surface;
+    body.contact_listen = listen;
     entry.id = world.scene->add(body);
 }
 
@@ -612,10 +745,11 @@ Participant participant(uint32_t serial) {
 
 // A trigger sends to its own GameObject and its Rigidbody. A solid child sends
 // only to the body. Resolve both sides again after every call into game code.
-bool send_trigger_pair(uint32_t first, uint32_t second, const char* message) {
+bool send_trigger_pair(uint32_t first, uint32_t second, player::Physics3DMessage message) {
+    const uint8_t msg_bit = uint8_t(1u << uint8_t(message));
     bool invoked = false;
-    auto send = [message, &invoked](GameObject* go, Behaviour* collider) {
-        if (!player::has_physics_message(go, message)) return;
+    auto send = [message, msg_bit, &invoked](GameObject* go, Behaviour* collider) {
+        if ((player::physics3d_message_mask(go) & msg_bit) == 0) return;
         if (auto* arg = managed::wrapper_of(collider)) {
             invoked = true;
             player::send_physics_message(go, message, arg);
@@ -676,7 +810,7 @@ void forget_inactive_pairs() {
 void dispatch_collisions() {
     struct Event {
         ContactReport report;
-        const char* message;
+        player::Physics3DMessage message;
         uint32_t body_a, body_b;
         Participant cached_a, cached_b;
         bool has_cached;
@@ -689,29 +823,36 @@ void dispatch_collisions() {
         const ColliderPair key = std::minmax(r.first, r.second);
         auto a = participant(r.first), b = participant(r.second);
         if (!solid_pair(a, b)) continue;
-        const char* message;
+        player::Physics3DMessage message;
         if (r.lost) {
             if (!world.touching.erase(key)) continue;
-            message = "OnCollisionExit";
+            message = player::Physics3DMessage::CollisionExit;
         } else {
             Touch touch{r.actor_a, r.actor_b, a.body_id(), b.body_id()};
             if (r.first != key.first) std::swap(touch.body_a, touch.body_b);
             bool entered = world.touching.insert_or_assign(key, touch).second;
-            message = entered ? "OnCollisionEnter" : "OnCollisionStay";
+            message = entered ? player::Physics3DMessage::CollisionEnter
+                              : player::Physics3DMessage::CollisionStay;
         }
         events.push_back({std::move(r), message, a.body_id(), b.body_id(), a, b, true});
     }
     // A removed actor cannot report a usable lost pair. A sleeping pair also
     // has no report, but both its actors are still present and must stay paired.
-    for (auto it = world.touching.begin(); it != world.touching.end();) {
-        const auto& t = it->second;
-        if (world.scene->has_body(t.actor_a) && world.scene->has_body(t.actor_b)) {
-            ++it;
-            continue;
+    // Only scan world.touching when at least one actor was removed since the last check.
+    const uint64_t rem_ep = world.scene->removal_epoch();
+    if (rem_ep != world.last_removal_epoch) {
+        world.last_removal_epoch = rem_ep;
+        for (auto it = world.touching.begin(); it != world.touching.end();) {
+            const auto& t = it->second;
+            if (world.scene->has_body(t.actor_a) && world.scene->has_body(t.actor_b)) {
+                ++it;
+                continue;
+            }
+            const auto [a, b] = it->first;
+            events.push_back({{a, b, 0, 0, true, {}, {}, {}}, player::Physics3DMessage::CollisionExit,
+                              t.body_a, t.body_b, {}, {}, false});
+            it = world.touching.erase(it);
         }
-        const auto [a, b] = it->first;
-        events.push_back({{a, b, 0, 0, true, {}, {}, {}}, "OnCollisionExit", t.body_a, t.body_b, {}, {}, false});
-        it = world.touching.erase(it);
     }
     bool invoked_any = false;
     for (const auto& e : events) {
@@ -724,10 +865,11 @@ void dispatch_collisions() {
             b = participant(e.report.second);
             if (!solid_pair(a, b) || a.body_id() != e.body_a || b.body_id() != e.body_b) continue;
         }
+        const uint8_t msg_bit = uint8_t(1u << uint8_t(e.message));
         bool invoked_first = false;
         {
             auto* go = a.body ? a.body->game_object : a.collider->game_object;
-            if (player::has_physics_message(go, e.message)) {
+            if (player::physics3d_message_mask(go) & msg_bit) {
                 auto* arg = collision_argument(e.report, false, a.collider, b.collider, b.body);
                 invoked_first = true;
                 invoked_any = true;
@@ -742,7 +884,7 @@ void dispatch_collisions() {
         }
         {
             auto* go = b.body ? b.body->game_object : b.collider->game_object;
-            if (player::has_physics_message(go, e.message)) {
+            if (player::physics3d_message_mask(go) & msg_bit) {
                 auto* arg = collision_argument(e.report, true, b.collider, a.collider, a.body);
                 invoked_any = true;
                 player::send_physics_message(go, e.message, arg);
@@ -751,23 +893,96 @@ void dispatch_collisions() {
     }
 }
 
+static bool collider_wants_trigger_stay(uint32_t serial, uint64_t meta_epoch) {
+    auto it = world.colliders.find(serial);
+    if (it == world.colliders.end()) return false;
+    auto& ref = it->second;
+    if (ref.meta_epoch == meta_epoch) return ref.trig_stay_mask != 0;
+    ref.meta_epoch = meta_epoch;
+    auto p = participant(serial);
+    ref.valid = (p.collider != nullptr);
+    ref.go = p.collider ? p.collider->game_object : nullptr;
+    ref.body = p.body;
+    ref.is_trigger = p.trigger;
+    uint8_t stay = 0;
+    if (p.collider) {
+        if (p.trigger || !p.body) {
+            if (player::physics3d_message_mask(p.collider->game_object) & player::kPhysicsTriggerStay3D)
+                stay = 1;
+        }
+        if (!stay && p.body) {
+            if (player::physics3d_message_mask(p.body->game_object) & player::kPhysicsTriggerStay3D)
+                stay = 1;
+        }
+    }
+    ref.trig_stay_mask = stay;
+    return stay != 0;
+}
+
 void dispatch_triggers(const std::vector<TriggerPair>& current) {
     std::vector<TriggerPair> previous;
     previous.swap(world.overlaps);
     world.overlaps = current;
+    const uint64_t str0 = g_structure_epoch.load(std::memory_order_relaxed);
+    const uint64_t act0 = g_activity_epoch.load(std::memory_order_relaxed);
+    const uint64_t rep0 = physics3d_reparent_generation();
+    const uint64_t flush0 = graveyard_flush_epoch();
+    const uint64_t mb0 = class_generation(ClassID::MonoBehaviour);
+    if (flush0 != world.trig_meta_flush || act0 != world.trig_meta_act ||
+        str0 != world.trig_meta_struct || rep0 != world.trig_meta_reparent ||
+        mb0 != world.trig_meta_mb_gen) {
+        ++world.trigger_meta_epoch;
+        world.trig_meta_flush = flush0;
+        world.trig_meta_act = act0;
+        world.trig_meta_struct = str0;
+        world.trig_meta_reparent = rep0;
+        world.trig_meta_mb_gen = mb0;
+    }
     bool invoked_any = false;
     // No iterators into the world or PhysX objects survive a callback. A handler
     // can destroy either collider, move a controller or call SyncTransforms.
-    auto send = [&invoked_any](TriggerPair pair, const char* message) {
-        invoked_any |= send_trigger_pair(pair.first, pair.second, message);
+    auto send = [&invoked_any](TriggerPair pair, player::Physics3DMessage message) {
+        if (send_trigger_pair(pair.first, pair.second, message)) {
+            invoked_any = true;
+            const uint64_t str = g_structure_epoch.load(std::memory_order_relaxed);
+            const uint64_t act = g_activity_epoch.load(std::memory_order_relaxed);
+            const uint64_t rep = physics3d_reparent_generation();
+            const uint64_t fl = graveyard_flush_epoch();
+            const uint64_t mb = class_generation(ClassID::MonoBehaviour);
+            if (fl != world.trig_meta_flush || act != world.trig_meta_act ||
+                str != world.trig_meta_struct || rep != world.trig_meta_reparent ||
+                mb != world.trig_meta_mb_gen) {
+                ++world.trigger_meta_epoch;
+                world.trig_meta_flush = fl;
+                world.trig_meta_act = act;
+                world.trig_meta_struct = str;
+                world.trig_meta_reparent = rep;
+                world.trig_meta_mb_gen = mb;
+            }
+        }
     };
     for (auto pair : previous)
-        if (!std::binary_search(current.begin(), current.end(), pair)) send(pair, "OnTriggerExit");
+        if (!std::binary_search(current.begin(), current.end(), pair))
+            send(pair, player::Physics3DMessage::TriggerExit);
     for (auto pair : current)
-        if (!std::binary_search(previous.begin(), previous.end(), pair)) send(pair, "OnTriggerEnter");
+        if (!std::binary_search(previous.begin(), previous.end(), pair))
+            send(pair, player::Physics3DMessage::TriggerEnter);
     // Unity also sends Stay on the entering step (physics3d-trigger probe).
-    for (auto pair : current) send(pair, "OnTriggerStay");
-    if (invoked_any) forget_inactive_pairs();
+    for (auto pair : current) {
+        const uint64_t mep = world.trigger_meta_epoch;
+        if (!collider_wants_trigger_stay(pair.first, mep) &&
+            !collider_wants_trigger_stay(pair.second, mep))
+            continue;
+        send(pair, player::Physics3DMessage::TriggerStay);
+    }
+    if (invoked_any) {
+        const bool dirty =
+            g_structure_epoch.load(std::memory_order_relaxed) != str0 ||
+            g_activity_epoch.load(std::memory_order_relaxed) != act0 ||
+            physics3d_reparent_generation() != rep0 ||
+            !world.removals.empty();
+        if (dirty) forget_inactive_pairs();
+    }
 }
 
 }  // namespace
@@ -869,7 +1084,7 @@ static void sync_world(bool simulate) {
     clear_physics3d_dirty_transforms();
     clear_pending_dirty();
     world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
-    world.reparent_epoch = transform_reparent_generation();
+    world.reparent_epoch = physics3d_reparent_generation();
     world.structure_epoch = g_structure_epoch.load(std::memory_order_relaxed);
     world.mesh_rev_epoch = render::Mesh::physics3d_revision();
     world.controller_activity_epoch = g_controller_activity_epoch.load(std::memory_order_relaxed);
@@ -956,7 +1171,7 @@ static bool full_sync_needed() {
     return query_structural_sync_needed() ||
            world.bodies.generation_changed() ||
            world.joints.generation_changed() ||
-           world.reparent_epoch != transform_reparent_generation() ||
+           world.reparent_epoch != physics3d_reparent_generation() ||
            world.structure_epoch != g_structure_epoch.load(std::memory_order_relaxed) ||
            world.mesh_rev_epoch != render::Mesh::physics3d_revision() ||
            !world.removals.empty();
@@ -1514,8 +1729,8 @@ static void flush_pending_dirty(uint64_t query_layers) {
     sort_unique(world.dirty_spheres);
     sort_unique(world.dirty_capsules);
     sort_unique(world.dirty_controllers);
-    const bool touched_convex = !world.dirty_meshes.empty();
-    for (auto* mc : world.dirty_meshes) sync_mesh(mc, false);
+    bool convex_rebuilt = false;
+    for (auto* mc : world.dirty_meshes) convex_rebuilt |= sync_mesh(mc, false);
     for (auto* bc : world.dirty_boxes) sync_collider(bc, BoxShape{bc->center, bc->size}, world.boxes, false);
     for (auto* sc : world.dirty_spheres) sync_collider(sc, sc->shape, world.spheres, false);
     for (auto* cc : world.dirty_capsules) sync_collider(cc, cc->shape, world.capsules, false);
@@ -1552,7 +1767,6 @@ static void flush_pending_dirty(uint64_t query_layers) {
                                     item.has_pose ? &item.pose : nullptr, item.tver))
             world.dirty_body_shapes.push_back(item.rb);
     }
-    bool convex_rebuilt = touched_convex;
     if (!world.dirty_body_shapes.empty()) {
         sort_unique(world.dirty_body_shapes);
         bool body_structural = false;
@@ -1662,7 +1876,12 @@ void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const V
     const auto* scene = world.scene.get();
     if (!scene) return;
     auto id = world.bodies.synced_dynamic(*this);
-    if (!id || full_sync_needed()) {
+    // Pure linear forces (no application point, no torque) depend only on this body's mass, which
+    // synced_dynamic() already verified; skip per-body subtree resync when the actor is valid.
+    // Even for torque/point forces, accumulate() only reads this body's pose, CoM, and inertia, so
+    // syncing this body's subtree avoids walking the entire scene on every AddForce / ConstantForce.
+    const bool pure_linear = !position && torque.x == 0 && torque.y == 0 && torque.z == 0;
+    if (!id || (!pure_linear && full_sync_needed())) {
         sync_body_subtree_shapes(this);
         const bool structural = world.bodies.sync_one(*world.scene, this, false, false);
         if (structural) {

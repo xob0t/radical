@@ -370,6 +370,9 @@ bool has_physics3d_dirty_transforms() noexcept;
 bool take_physics3d_dirty_transforms(std::vector<Transform*>& out) noexcept;
 void clear_physics3d_dirty_flags(std::vector<Transform*>& list) noexcept;
 void clear_physics3d_dirty_transforms() noexcept;
+// Incremented when a Transform that is physics3d-watched (or owns a Physics3D component) changes parent.
+uint64_t physics3d_reparent_generation() noexcept;
+uint64_t bump_physics3d_reparent_generation() noexcept;
 #endif
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
