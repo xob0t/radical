@@ -59,6 +59,8 @@ void configure_motion(PxRigidDynamic& rb, const Dynamics& d) {
     if (!d.kinematic && (d.constraints & Dynamics::freeze_rotation))
         rb.setMassSpaceInertiaTensor(px(d.unlocked_rotation(vec(rb.getMassSpaceInertiaTensor()))));
     rb.setRigidDynamicLockFlags(PxRigidDynamicLockFlags((d.constraints >> 1) & (d.kinematic ? 63 : 7)));
+    rb.setSleepThreshold(d.sleep_threshold);
+    rb.setSolverIterationCounts(std::clamp(d.iterations, 1, 255), std::clamp(d.velocity_iterations, 1, 255));
 }
 
 struct Geometry {
@@ -689,8 +691,6 @@ BodyId Scene::add_actor(Pose pose, const Dynamics* d, const Attachment* shapes, 
         rb->setAngularDamping(d->angular_drag);
         rb->setMaxAngularVelocity(d->max_angular_velocity);
         rb->setMaxDepenetrationVelocity(d->max_depenetration_velocity);
-        rb->setSleepThreshold(d->sleep_threshold);
-        rb->setSolverIterationCounts(std::clamp(d->iterations, 1, 255), std::clamp(d->velocity_iterations, 1, 255));
     }
     return w.insert(std::move(actor));
 }
@@ -805,6 +805,7 @@ bool Scene::has_joint(BodyId id) const {
 }
 
 bool Scene::set_motion(BodyId id, const Dynamics& d) {
+    if (!std::isfinite(d.sleep_threshold) || d.sleep_threshold < 0) return false;
     auto it = impl_->actors.find(id);
     if (it == impl_->actors.end()) return false;
     auto* rb = it->second->is<PxRigidDynamic>();

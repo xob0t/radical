@@ -212,7 +212,7 @@ public:
     bool remove(BodyId id);
     uint64_t removal_epoch() const;
     bool has_joint(BodyId id) const;
-    // Change only kinematic and collision detection modes on an existing actor.
+    // Change kinematic and CCD modes, solver iterations and sleep threshold in place.
     bool set_motion(BodyId id, const Dynamics& dynamics);
     // Same shapes in attachment order, with new layers or collision masks.
     bool set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled);

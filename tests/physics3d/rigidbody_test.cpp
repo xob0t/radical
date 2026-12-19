@@ -841,7 +841,7 @@ void collision_detection() {
 
 // Unity 2020.3.49f1. Recreating the hub changes the solve order of its four joints
 // relative to the outer links. Compare the very first step, before the errors settle.
-void joint_switch(bool prefab, bool change_filters = false) {
+void joint_switch(bool prefab, bool change_filters = false, bool change_solver = false) {
     auto change = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
     if (!change) return;
     constexpr int parent[] = {-1, 0, 1, 2, 2, 2, 3, 4, 5};
@@ -857,7 +857,7 @@ void joint_switch(bool prefab, bool change_filters = false) {
         d.kinematic = i == 2;
         d.use_gravity = false;
         d.mass = mass[i];
-        d.iterations = 7;
+        d.iterations = change_solver ? 2 : 7;
     }
     // A prefab's hierarchy can visit the branches in a different order from the
     // serialized joints. Both orders must reproduce the same first correction.
@@ -883,6 +883,12 @@ void joint_switch(bool prefab, bool change_filters = false) {
     sync_transforms();
     if (change_filters) links[2]->game_object->layer = 2;
     change(reinterpret_cast<Il2CppObject*>(&links[2]), false);
+    if (change_solver) {
+        for (auto* link : links) {
+            link->dynamics.sleep_threshold = .12f;
+            link->dynamics.iterations = 7;
+        }
+    }
     if (change_filters) {
         auto set_mode = test_icall<void (*)(intptr_t, int32_t)>(
             "UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System.IntPtr,UnityEngine.CollisionDetectionMode)");
@@ -921,6 +927,12 @@ void joint_switch(bool prefab, bool change_filters = false) {
     sync_transforms();
     const auto repinned = hub();
     expect(released && repinned && released->body == repinned->body, "repin preserves the jointed actor");
+    if (change_solver) {
+        links[2]->dynamics.velocity_iterations = 3;
+        sync_transforms();
+        const auto retuned = hub();
+        expect(retuned && repinned && retuned->body == repinned->body, "solver edit keeps the pinned actor");
+    }
     for (auto* link : links) link->game_object->set_active_self(false);
     fixed_update(dt);
 }
@@ -1361,6 +1373,8 @@ int main() {
     joint_switch(true);
     physics3d::shutdown();
     joint_switch(true, true);
+    physics3d::shutdown();
+    joint_switch(true, true, true);
     kinematic_motion();
     collision_detection();
     forces();
