@@ -484,7 +484,7 @@ def _resolve_executable(value, path_env=None):
     return Path(found) if found else None
 
 
-def find_psp2cgc(psp2cgc=None, env=None, config=None, *, auto=False):
+def find_psp2cgc(psp2cgc=None, env=None, config=None):
     """Locates a local psp2cgc compiler executable via --psp2cgc, RADICAL_PSP2CGC, local.json (`psp2cgc`),
     or PATH (in that order). Returns a Path or None. Raises PrecompileError if an explicit path is invalid."""
     eff_env = os.environ if env is None else env
@@ -518,15 +518,6 @@ def find_psp2cgc(psp2cgc=None, env=None, config=None, *, auto=False):
             raise PrecompileError(f"local config psp2cgc executable not found: {expanded}")
         return exe
     found = shutil.which("psp2cgc", path=path_env)
-    if not found and sys.platform.startswith("linux"):
-        # A PE found incidentally on PATH must not displace Vita3K without Wine.
-        if auto and not all(shutil.which(tool, path=path_env) for tool in ("wine", "wineserver")):
-            return None
-        # Wine can read a PE without the Unix executable bit.
-        for folder in (path_env if path_env is not None else os.defpath).split(os.pathsep):
-            exe = Path(folder) / "psp2cgc.exe"
-            if exe.is_file():
-                return exe
     return Path(found) if found else None
 
 
@@ -536,7 +527,7 @@ def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
         raise PrecompileError(f"unknown backend {backend!r} (expected one of {', '.join(BACKENDS)})")
     if backend == "vita3k":
         return "vita3k", None
-    exe = find_psp2cgc(psp2cgc=psp2cgc, env=env, config=config, auto=backend == "auto")
+    exe = find_psp2cgc(psp2cgc=psp2cgc, env=env, config=config)
     if exe is not None:
         return "psp2cgc", exe
     if backend == "psp2cgc":
@@ -546,30 +537,10 @@ def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
     return "vita3k", None
 
 
-def _wine_prefix(exe):
-    """Start one server for this batch. Let it expire after 60 idle seconds."""
-    if not sys.platform.startswith("linux") or Path(exe).suffix.lower() != ".exe":
-        return []
-    wine = shutil.which("wine")
-    server = shutil.which("wineserver")
-    if not wine or not server:
-        raise PrecompileError("psp2cgc.exe on Linux requires wine and wineserver on PATH")
-    try:
-        # Don't leave a pipe open in the background server or stop other Wine users.
-        result = subprocess.run([server, "-p60"], timeout=15,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Wine exits with 2 when another server already owns this prefix's lock.
-        if result.returncode != 2:
-            result.check_returncode()
-    except (OSError, subprocess.SubprocessError) as e:
-        raise PrecompileError(f"cannot start persistent wineserver: {e}") from e
-    return [wine]
-
-
-def psp2cgc_identity(psp2cgc_exe, prefix=()):
+def psp2cgc_identity(psp2cgc_exe):
     """Queries `psp2cgc -v` for a clean, path-free compiler identity string for RGXC entries."""
     try:
-        r = subprocess.run([*prefix, str(psp2cgc_exe), "-v"], capture_output=True, text=True, timeout=15)
+        r = subprocess.run([str(psp2cgc_exe), "-v"], capture_output=True, text=True, timeout=15)
         for text in (r.stdout, r.stderr):
             for line in (text or "").splitlines():
                 line = line.strip()
@@ -606,10 +577,7 @@ def compile_with_psp2cgc(missing_jobs, out_cache_dir, psp2cgc_exe, jobs=None, ti
     workers = max(1, min(workers, len(missing_jobs)))
     out_cache_dir = Path(out_cache_dir)
     out_cache_dir.mkdir(parents=True, exist_ok=True)
-    prefix = _wine_prefix(psp2cgc_exe)
-    if prefix:
-        psp2cgc_exe = Path(psp2cgc_exe).resolve()
-    identity = psp2cgc_identity(psp2cgc_exe, prefix)
+    identity = psp2cgc_identity(psp2cgc_exe)
 
     with tempfile.TemporaryDirectory(prefix="radical-psp2cgc-") as tmp:
         tmp_path = Path(tmp)
@@ -620,14 +588,9 @@ def compile_with_psp2cgc(missing_jobs, out_cache_dir, psp2cgc_exe, jobs=None, ti
             src_file = tmp_path / f"{idx:06d}_{key:016x}.cg"
             out_file = tmp_path / f"{idx:06d}_{key:016x}.gxp"
             src_file.write_bytes(job["source"])
-            # Wine resolves bare filenames in its working directory. POSIX absolute
-            # arguments would look like compiler switches to the Windows executable.
-            cmd = prefix + build_psp2cgc_cmd(psp2cgc_exe, job["stage"], job["defines"],
-                                              src_file.name if prefix else src_file,
-                                              out_file.name if prefix else out_file)
+            cmd = build_psp2cgc_cmd(psp2cgc_exe, job["stage"], job["defines"], src_file, out_file)
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                                   **({"cwd": tmp_path} if prefix else {}))
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
             except (OSError, subprocess.TimeoutExpired) as e:
                 return key, label, f"failed to run psp2cgc: {e}"
             if r.returncode != 0:

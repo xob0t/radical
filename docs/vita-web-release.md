@@ -70,17 +70,3 @@ a complete port export with just `psp2cgc.exe` in an isolated folder and
 only System32 on PATH. The PE imports are Windows components
 (`KERNEL32.dll`, `SHLWAPI.dll`, `dbghelp.dll`). Check other compiler versions
 locally before provisioning them.
-
-On a private Linux host install Wine with support for the compiler's PE
-architecture. Initialize a dedicated writable `WINEPREFIX` with `wineboot -u`
-before the build. Set `RADICAL_PSP2CGC` to the Unix path of `psp2cgc.exe`.
-The shader tool uses `wine` for both the version probe and compilation,
-starts `wineserver -p60` once per batch and lets it expire after 60 idle seconds.
-A native wrapper named `psp2cgc` still runs directly. Test the tool independently
-with a built Linux host and the port's Cg manifest.
-
-```sh
-python -I tools/recovered/precompile_shaders.py --backend psp2cgc --jobs 4 \
-  --game "$GAME" --schemas work/typetrees --cg-programs "$CG_MANIFEST" \
-  --radical-exe build/radical --out work/release-shaders
-```

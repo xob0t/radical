@@ -405,34 +405,6 @@ class PrecompileShadersTest(unittest.TestCase):
             with self.assertRaisesRegex(precomp.PrecompileError, "unknown backend"):
                 precomp.resolve_backend("bogus", env=clean_env)
 
-    def test_wineserver_already_running_and_start_failure(self):
-        def server(cmd, *, check=False, **kwargs):
-            result = subprocess.CompletedProcess(cmd, code)
-            if check:
-                result.check_returncode()
-            return result
-
-        with mock.patch.object(sys, "platform", "linux"), \
-                mock.patch.object(precomp.shutil, "which", side_effect=lambda name: name), \
-                mock.patch.object(subprocess, "run", side_effect=server):
-            code = 2
-            self.assertEqual(precomp._wine_prefix("psp2cgc.exe"), ["wine"])
-            code = 1
-            with self.assertRaisesRegex(precomp.PrecompileError, "cannot start persistent wineserver"):
-                precomp._wine_prefix("psp2cgc.exe")
-
-    def test_linux_auto_needs_wine_for_path_exe(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "platform", "linux"):
-            exe = Path(tmp) / "psp2cgc.exe"
-            exe.touch()
-            env = {"PATH": tmp, "RADICAL_LOCAL_CONFIG": str(Path(tmp) / "empty.json")}
-            tools = {"wine": "wine"}
-            with mock.patch.object(precomp.shutil, "which", side_effect=lambda name, **kw: tools.get(name)):
-                self.assertEqual(precomp.resolve_backend("auto", env=env), ("vita3k", None))
-                self.assertEqual(precomp.resolve_backend("psp2cgc", env=env), ("psp2cgc", exe))
-                tools["wineserver"] = "wineserver"
-                self.assertEqual(precomp.resolve_backend("auto", env=env), ("psp2cgc", exe))
-
     def test_psp2cgc_cache_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             entry = Path(tmp) / "0000000000000001.gxp"
@@ -442,48 +414,6 @@ class PrecompileShadersTest(unittest.TestCase):
                 self.assertEqual(precomp.select_missing_jobs(jobs, tmp, require_psp2cgc=True), ([1], []))
             entry.write_bytes(make_valid_rgxc(1, b"ur0:data/libshacccg.suprx"))
             self.assertEqual(precomp.select_missing_jobs(jobs, tmp, require_psp2cgc=True), ([], jobs))
-
-    def test_wine_batch(self):
-        calls = []
-
-        def run(cmd, **kwargs):
-            calls.append(cmd)
-            if cmd[0] == "wineserver":
-                self.assertEqual(cmd, ["wineserver", "-p60"])
-            elif cmd[-1] == "-v":
-                return subprocess.CompletedProcess(cmd, 0, "psp2cgc: test", "")
-            else:
-                self.assertEqual(cmd[:2], ["wine", str(exe)])
-                self.assertEqual(Path(cmd[-1]).name, cmd[-1])
-                self.assertEqual(Path(cmd[-2]).name, cmd[-2])
-                self.assertEqual((kwargs["cwd"] / cmd[-1]).read_bytes(), b"source")
-                (kwargs["cwd"] / cmd[-2]).write_bytes(make_valid_gxp())
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "platform", "linux"):
-            folder = Path(tmp).resolve() / "with spaces"
-            folder.mkdir()
-            exe = folder / "psp2cgc.exe"
-            exe.touch()
-            env = {"PATH": str(folder), "RADICAL_LOCAL_CONFIG": str(folder / "empty.json")}
-            self.assertEqual(precomp.find_psp2cgc(env=env), exe)
-            jobs = [dict(key=i, stage=i, label=b"job", source=b"source", defines=[]) for i in range(2)]
-            with mock.patch.object(precomp.shutil, "which", side_effect=lambda name: name), \
-                    mock.patch.object(subprocess, "run", side_effect=run):
-                precomp.compile_with_psp2cgc(jobs, folder, exe, jobs=2)
-            self.assertEqual(calls[:2], [["wineserver", "-p60"], ["wine", str(exe), "-v"]])
-            self.assertEqual(len(calls), 4)
-            self.assertEqual(precomp.select_missing_jobs(jobs, folder, require_psp2cgc=True), ([0, 1], []))
-            (folder / "0000000000000001.gxp").write_bytes(make_valid_rgxc(1))
-            self.assertEqual(precomp.select_missing_jobs(jobs, folder, require_psp2cgc=True), ([0], jobs[1:]))
-            with mock.patch.object(precomp.shutil, "which", return_value=None):
-                self.assertEqual(precomp._wine_prefix("native-wrapper"), [])
-                with self.assertRaisesRegex(precomp.PrecompileError, "wine and wineserver"):
-                    precomp.compile_with_psp2cgc(jobs, folder, exe)
-            with mock.patch.object(precomp.shutil, "which", side_effect=lambda name: name), \
-                    mock.patch.object(subprocess, "run", side_effect=OSError("bad prefix")):
-                with self.assertRaisesRegex(precomp.PrecompileError, "bad prefix"):
-                    precomp.compile_with_psp2cgc(jobs, folder, exe)
 
     def test_compile_with_psp2cgc_mocked(self):
         jobs = [
