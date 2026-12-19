@@ -377,6 +377,19 @@ void carving() {
     set_carve_boxes({box});
     set_carve_boxes({box});
     CHECK(revision() == before + 1);
+    // An unchanged cut can border a polygon that vanishes, then returns.
+    // Its old portal references must not survive either rebuild.
+    const Vector3 near_left{1, 0, 1};
+    const CarveBox block_left{near_left, {0.7f, 1, 0.7f}, identity};
+    set_carve_boxes({block_left, box});
+    CHECK(!sample_position(near_left, 0.1f, -1, hit));
+    CHECK(!sample_position(center, 0.1f, -1, hit));
+    set_carve_boxes({block_left, box, {{30, 0, 1}, {1, 1, 1}, identity}});
+    CHECK(!sample_position(near_left, 0.1f, -1, hit));
+    set_carve_boxes({box});
+    CHECK(sample_position(near_left, 0.1f, -1, hit));
+    CHECK(calculate_path(near_left, right, -1, path) && path.status == Status::Complete);
+    CHECK(!sample_position(center, 0.1f, -1, hit));
     // An active carve rebuilds all the tiles. Keep both the original portal
     // at x=2 and the new seams between the pieces below the cut traversable.
     const Vector3 east{2, 0, 0}, lane{1.5f, 0, 0.2f};
