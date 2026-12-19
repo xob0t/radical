@@ -3955,6 +3955,36 @@ int main() {
             retire_object(a29);
             flush_graveyard();
         }
+        // 29b3. Fresh Animator that receives Play() -> unrelated speculative prebind -> script edit ->
+        //       disable before its first evaluation must drop speculative defaults (no writeDefaultValuesOnDisable
+        //       clobber and fresh default capture if kept).
+        {
+            auto* a29 = make_animator("fresh_play_prebind", ctrl29);
+            auto* child = make_go("child", a29->game_object->transform())->transform();
+            auto* tl_a = make_animator("fresh_play_prebind_tl", nullptr);
+            auto* tl_dir = new PlayableDirector();
+            tl_a->game_object->add_component(tl_dir);
+            child->local_position = {1.0f, 0, 0};
+            a29->write_defaults_on_disable = true;
+            a29->keep_state_on_disable = true;
+            anim::play(a29, 0, 0, 0.0f, false);
+            anim::set_timeline_pose(tl_a, tl_dir->instance_id, {});
+            anim::apply_timeline_now(tl_a);
+            child->local_position = {9.0f, 0, 0};
+            a29->enabled = false;
+            anim::behaviour_enabled_changed(a29);
+            step(1, 0.1f);
+            expect(near(child->local_position.x, 9.0f),
+                   "sleep 29b3: Play() + speculative prebind + disable before evaluate does not clobber via write_defaults_on_disable");
+            anim::release_timeline(tl_a, tl_dir->instance_id);
+            retire_object(tl_dir);
+            retire_object(tl_a->game_object);
+            retire_object(tl_a);
+            retire_object(child->game_object);
+            retire_object(a29->game_object);
+            retire_object(a29);
+            flush_graveyard();
+        }
         // 29c. An override switched while it sleeps: woken, it binds to the new override's curves. The old one's scale
         //      curve leaves no slot behind to write its default over the script's scale.
         {

@@ -2229,6 +2229,7 @@ void reset_speculative_prebind(Animator* a) {
         // previously evaluated runtime (e.g. keepAnimatorStateOnDisable) whose original defaults must survive.
         a->runtime->bound = false;
         a->runtime->prebound_only = false;
+        a->runtime->revalidate = false;
     } else if (a->runtime->bound && !a->runtime->was_active) {
         // Speculative prebinding may have consumed `revalidate` on a sleeping kept Animator before it
         // evaluated; restore it so the next activation still checks for hierarchy changes.
@@ -2416,7 +2417,7 @@ void prebind_runnable_animators(int which) {
         const bool had_revalidate = rt->revalidate;
         ensure_bound(a, *rt, previous_slots, flush_epoch, asset_epoch);
         if (rt->bound) {
-            if (was_unbound && !rt->was_active) rt->prebound_only = true;
+            if (was_unbound) rt->prebound_only = true;
             // Keep pending hierarchy revalidation until the first actual evaluate() runs (even if
             // Play()/CrossFade() already set was_active before evaluation), so a hierarchy restructure
             // between speculative prebinding (e.g. PlayableDirector.Evaluate()) and the next animation
