@@ -682,6 +682,16 @@ void add_gpu_wait(double seconds) {
 class GxmDevice : public Device {
 public:
     bool init(void (*clear_failed)(Device*));
+    // Before any scenes or queued flips, the CPU owns the display ring. Wait for the new
+    // front buffer to latch before handing back the previous one, including the last boot frame.
+    void present_boot_frame(const uint32_t* pixels) {
+        static_assert(kDisplayStride == kDisplayWidth);
+        std::memcpy(display_data_[back_], pixels, kDisplayWidth * kDisplayHeight * sizeof(uint32_t));
+        DisplayData frame{display_data_[back_], 1};
+        display_callback(&frame);
+        front_ = back_;
+        back_ = (back_ + 1) % kDisplayBuffers;
+    }
     ~GxmDevice() override { shutdown(); }
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
@@ -5001,6 +5011,10 @@ Device* gxm::boot_device(void (*clear_failed)(Device*)) {
     }
     g_device = d;
     return g_device;
+}
+
+void gxm::present_boot_frame(const uint32_t* pixels) {
+    g_device->present_boot_frame(pixels);
 }
 
 Device* existing_device() { return g_device; }

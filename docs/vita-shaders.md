@@ -16,8 +16,16 @@ a current Radical build and the game's type-tree schemas. The package contains `
 carry that file through to the VPK and protect it like the game's other derived files.
 
 Before the first launch, install `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`. The host prepares the shaders
-before loading the game. A native progress bar counts completed jobs, including reused entries. Closing the game
-leaves finished entries in `ux0:data/radical-game/<title ID>/shader-cache/`. A later launch reuses them and
+before loading the game. The launch screen shows the completed job count, percentage and elapsed time. Reused
+entries count toward progress. The CPU draws the screen at 30 Hz from an embedded mask of the Raster wordmark
+and text, so a slow shader does not stall the animation.
+
+Two workers compile independent jobs. Each worker reuses up to 2 MiB of freed compiler payloads to reduce
+contention on the game heap. To compare with a single worker, set `RADICAL_SHADER_WORKERS=1` in the run
+environment and start with an empty cache. If the Vita cannot start either worker, the boot thread prepares
+the shaders and updates the screen between jobs.
+
+Closing the game leaves finished entries in `ux0:data/radical-game/<title ID>/shader-cache/`. A later launch reuses them and
 compiles only what is missing or invalid. Once complete, `ready.bin` in that directory supplies the same resident
 index as a shipped pack, including optional rendering paths. Startup verifies the keys, compiler identity when
 available, checksums and GXP layout before skipping preparation. Unexpected variants can still compile on demand.

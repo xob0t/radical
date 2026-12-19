@@ -9,18 +9,22 @@
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/shacccg.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 
 #include "core/log.h"
+#include "core/mutex.h"
+#include "core/native_thread.h"
 #include "core/platform.h"
 #include "gfx/gxm/gxm.h"
+#include "gfx/gxm/compiler_scratch.h"
 #include "render/program_source.h"
 #include "serialize/io.h"
 #include "serialize/pooled_fs.h"
-#include "core/mutex.h"
 
 namespace radical::gfx::gxm {
 
@@ -40,8 +44,6 @@ std::vector<uint8_t> g_pack_bytes;
 bool g_identity_known = false;
 std::string g_identity;  // the installed compiler module: path, size and time; "" if none
 ShaderCacheStats g_stats;
-
-void* compiler_malloc(unsigned int n) { return std::malloc(n); }
 
 void make_dirs(const std::string& path) {
     for (size_t i = 0; i < path.size(); i++)
@@ -98,8 +100,8 @@ std::string compiler_identity() {
     return g_identity;
 }
 
-// The compiler reads its one source through this callback.
-SceShaccCgSourceFile g_source;
+// openFile has no user-data pointer. Each synchronous compile reads its own thread's source.
+thread_local SceShaccCgSourceFile g_source;
 SceShaccCgSourceFile* open_source(const char* name, const SceShaccCgSourceLocation*, const SceShaccCgCompileOptions*,
                                   const char** error) {
     if (std::strcmp(name, g_source.fileName) == 0) return &g_source;
@@ -204,7 +206,7 @@ bool compiler_available(std::string* why) {
                 g_why += code;
                 continue;
             }
-            sceShaccCgSetDefaultAllocator(compiler_malloc, std::free);
+            sceShaccCgSetDefaultAllocator(CompilerScratch::allocate, CompilerScratch::release);
             g_state = 1;
             const char* v = sceShaccCgGetVersionString();
             RLOG("shacccg", "SceShaccCg loaded from %s (version %s)", path, v ? v : "?");
@@ -285,7 +287,6 @@ std::string cache_path(Stage stage, const std::string& source, const std::vector
 // The compiler on `source`, with the given fastmath and fastprecision; no cache. The caller has loaded it.
 bool run_compiler(Stage stage, const std::string& source, const std::vector<std::string>& defines, int fastmath,
                   int fastprecision, CompileResult& out) {
-    std::lock_guard<platform::Mutex> lock(g_mutex);  // the compiler isn't known to be reentrant
     g_source.fileName = "<radical>";
     g_source.text = source.c_str();
     g_source.size = SceUInt32(source.size());
@@ -412,6 +413,12 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
         if (j.key != cache_key(j.stage, j.source, j.defines))
             return why = "Shader list does not match this build. Reinstall the game.", false;
 
+    std::vector<uint64_t> keys;
+    keys.reserve(jobs.size());
+    for (const auto& j : jobs) keys.push_back(j.key);
+    std::sort(keys.begin(), keys.end());
+    if (std::adjacent_find(keys.begin(), keys.end()) != keys.end())
+        return why = "Duplicate shader job. Reinstall the game.", false;
     const std::string identity = compiler_identity();
     std::vector<uint8_t> pack;
     std::string reason;
@@ -422,22 +429,64 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
         // compile() validates and saves each job independently. Interruptions, updates and
         // invalid packs all resume from these files. Publish only after the last job succeeded.
         std::vector<std::pair<uint64_t, std::vector<uint8_t>>> entries;
-        entries.reserve(jobs.size());
         const unsigned total = unsigned(jobs.size());
+        entries.resize(total);
         const auto before = shader_cache_stats();
         if (!progress(0, total)) return why = "Could not start the shader display.", false;
-        for (const auto& j : jobs) {
-            CompileResult result;
-            if (!compile(j.stage, j.source, j.defines, result))
-                return why = "Could not prepare " + j.label + ". " + result.log, false;
-            if (result.write_failed)
-                return why = "Cannot save shaders. Check free space on ux0: and restart the game.", false;
-            entries.emplace_back(j.key, wrap_entry(j.key, identity, result.gxp));
-            if (entries.size() % 50 == 0)
-                RLOG("shacccg", "preparing shaders %u/%u", unsigned(entries.size()), total);
-            if (entries.size() < total && !progress(unsigned(entries.size()), total))
-                return why = "Shader preparation interrupted.", false;
+        // Unique keys give workers disjoint files and result slots. Only the first failure
+        // writes why. Join both workers before reading it or publishing the completed pack.
+        std::atomic<unsigned> next{0}, done{0};
+        std::atomic<bool> stopped{false};
+        auto compile_jobs = [&](bool inline_run) {
+            while (!stopped.load()) {
+                unsigned i = next.fetch_add(1);
+                if (i >= total) return;
+                const auto& j = jobs[i];
+                CompileResult result;
+                if (!compile(j.stage, j.source, j.defines, result) || result.write_failed) {
+                    if (!stopped.exchange(true))
+                        why = result.write_failed ? "Cannot save shaders. Check free space on ux0: and restart the game."
+                                                  : "Could not prepare " + j.label + ". " + result.log;
+                    return;
+                }
+                entries[i] = {j.key, wrap_entry(j.key, identity, result.gxp)};
+                unsigned count = done.fetch_add(1) + 1;
+                if (inline_run && count < total && !progress(count, total)) {
+                    why = "Shader preparation interrupted.";
+                    stopped.store(true);
+                    return;
+                }
+                if (count % 50 == 0) RLOG("shacccg", "preparing shaders %u/%u", count, total);
+            }
+        };
+        auto worker = [&] {
+            CompilerScratch cache;
+            compile_jobs(false);
+        };
+        // Leave one of the three application cores for display and I/O. Keep ticking the
+        // screen during slow jobs. With no worker stacks available, update between jobs.
+        platform::NativeThread workers[2];
+        unsigned started = 0;
+        const char* setting = std::getenv("RADICAL_SHADER_WORKERS");
+        for (auto& thread : workers) {
+            if (started && setting && std::strcmp(setting, "1") == 0) break;
+            if (!thread.start("radical_shader", worker, 1024 * 1024)) break;
+            ++started;
         }
+        RLOG("shacccg", "compiler workers: %u", started);
+        if (!started) compile_jobs(true);
+        while (!stopped.load()) {
+            const unsigned n = done.load();
+            if (n == total) break;
+            const double deadline = platform::now() + 1.0 / 30;
+            if (!progress(n, total)) {
+                if (!stopped.exchange(true)) why = "Shader preparation interrupted.";
+                break;
+            }
+            platform::sleep_until(deadline);
+        }
+        for (auto& thread : workers) thread.join();
+        if (stopped.load()) return false;
         pack = encode_cache_pack(entries);
         if (!valid_launch_pack(jobs, pack, identity, why)) return false;
         if (!write_file(pack_path, pack))

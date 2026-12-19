@@ -101,6 +101,7 @@
 #include <cstring>
 #include <algorithm>
 #include <exception>
+#include <memory>
 #include <new>
 #include <typeinfo>
 #include <cxxabi.h>
@@ -122,10 +123,12 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/stats.h"
+#include "render/image.h"
 #include "render/texture_budget.h"
 #include "render/program_source.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
+#include "shader_screen.h"
 #include "scripting/gc.h"
 #include "scripting/gc_rules.h"
 #include "scripting/icalls.h"
@@ -1408,51 +1411,29 @@ void show_boot_error_dialog(const std::string& message, gfx::Device* dev = nullp
 }
 
 bool prepare_launch_shaders() {
-    gfx::Device* dev = nullptr;
-    bool active = false;
-    int last_percent = -1;
-    char text[96] = "Preparing shaders";
+    static constexpr uint8_t mask[] = {
+#include "shader_boot.inc"
+    };
+    std::vector<uint8_t> atlas;
+    std::unique_ptr<vita::ShaderScreen> screen;
+    double start = 0;
     auto progress = [&](unsigned done, unsigned total) {
-        if (!done) {
-            dev = gfx::gxm::boot_device([](gfx::Device* display) {
-                show_boot_error_dialog("Cannot start the shader compiler. Check that libshacccg.suprx is installed "
-                                       "in ur0:data/ or ur0:data/external/ and restart the game.", display);
-            });
-            if (!dev) return false;
-            SceMsgDialogProgressBarParam bar{};
-            bar.barType = SCE_MSG_DIALOG_PROGRESSBAR_TYPE_PERCENTAGE;
-            bar.msg = reinterpret_cast<const SceChar8*>(text);
-            SceMsgDialogParam param;
-            sceMsgDialogParamInit(&param);
-            param.mode = SCE_MSG_DIALOG_MODE_PROGRESS_BAR;
-            param.progBarParam = &bar;
-            const int rc = sceMsgDialogInit(&param);
-            if (rc < 0) RWARN("host", "shader progress dialog unavailable: 0x%08x", unsigned(rc));
-            active = rc >= 0;
-            if (active) gfx::gxm::set_common_dialog_active(true);
+        if (!screen) {
+            if (!gfx::gxm::boot_device([](gfx::Device* display) {
+                    show_boot_error_dialog("Cannot start the shader compiler. Check that libshacccg.suprx is installed "
+                                           "in ur0:data/ or ur0:data/external/ and restart the game.", display);
+                })) return false;
+            int w, h;
+            if (!render::image::decode(mask, sizeof mask, atlas, w, h) ||
+                w != vita::ShaderScreen::mask_width || h != vita::ShaderScreen::mask_height) return false;
+            screen = std::make_unique<vita::ShaderScreen>(atlas.data());
+            start = platform::now();
         }
-        // Cached jobs can finish much faster than display flips.
-        const int percent = int(done * 100 / total);
-        if (active && percent != last_percent) {
-            last_percent = percent;
-            std::snprintf(text, sizeof text, "Preparing shaders  %u / %u", done, total);
-            constexpr auto target = SCE_MSG_DIALOG_PROGRESSBAR_TARGET_BAR_DEFAULT;
-            sceMsgDialogProgressBarSetMsg(target, reinterpret_cast<const SceChar8*>(text));
-            sceMsgDialogProgressBarSetValue(target, percent);
-            present_dialog(dev);
-        }
+        gfx::gxm::present_boot_frame(screen->frame(done, total, platform::now() - start));
         return true;
     };
     std::string why;
     const bool ok = gfx::gxm::prepare_shaders("app0:cg-jobs.bin", g_out + "/shader-cache/ready.bin", progress, why);
-    if (active) {
-        sceMsgDialogClose();
-        for (int i = 0; i < 120 && sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING; ++i)
-            present_dialog(dev);
-        if (sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) sceMsgDialogAbort();
-        sceMsgDialogTerm();
-        gfx::gxm::set_common_dialog_active(false);
-    }
     if (!ok) {
         RERROR("host", "shader preparation failed: %s", why.c_str());
         show_boot_error_dialog(why);
