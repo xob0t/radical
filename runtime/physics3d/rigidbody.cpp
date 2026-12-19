@@ -563,6 +563,9 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         auto switched = entry.dynamics;
         switched.kinematic = d.kinematic;
         switched.collision_mode = d.collision_mode;
+        switched.iterations = d.iterations;
+        switched.velocity_iterations = d.velocity_iterations;
+        switched.sleep_threshold = d.sleep_threshold;
         if (entry.id && !shapes_changed && properties(switched) == properties(d) &&
             scene.has_joint(entry.id) && scene.set_motion(entry.id, d)) {
             if (edited) scene.set_pose(entry.id, current);
@@ -584,7 +587,8 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
         else scene.set_pose(entry.id, current);
     }
-    if (!rebuild && entry.id && entry.contact_listen != listen_mask) {
+    // A settings change can keep the actor. New actors already have this mask.
+    if (entry.id && entry.contact_listen != listen_mask) {
         scene.set_contact_listen(entry.id, listen_mask);
         entry.contact_listen = listen_mask;
     }
