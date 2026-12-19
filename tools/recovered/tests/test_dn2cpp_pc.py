@@ -1372,46 +1372,30 @@ namespace AppMain {
         # 4. Per-interface itfmethods_ tables omitted under --trim-reflection.
         self.assertNotIn("itfmethods_", gen)
 
-        # 5. Contiguous static array tail markers: arrayStart and identityArrayStart partition non-array and array rows.
-        # Dn2CppTypeRegistryInfo { count, forwarderCount, forwarders, namePool, literalNames, identityTypes,
-        # identityCount, arrayStart, identityArrayStart }, the last two added by the patch.
+        # 5. Upstream binary-searches for the start of the array tail in each index.
         info_m = re.search(
             r"const Dn2CppTypeRegistryInfo dn2cpp_type_registry_info = \{ (\d+), \d+, [^,]+, [^,]+, [^,]+, "
-            r"[^,]+, (\d+), (\d+), (\d+) \};",
+            r"[^,]+, (\d+) \};",
             gen,
         )
-        self.assertIsNotNone(info_m, "dn2cpp_type_registry_info with arrayStart/identityArrayStart not found")
-        reg_count = int(info_m.group(1))
-        id_count = int(info_m.group(2))
-        arr_start = int(info_m.group(3))
-        id_arr_start = int(info_m.group(4))
-        self.assertGreater(arr_start, 0)
-        self.assertLessEqual(arr_start, reg_count)
-        self.assertGreaterEqual(id_arr_start, 0)
-        self.assertLessEqual(id_arr_start, id_count)
-        self.assertGreater((reg_count - arr_start) + (id_count - id_arr_start), 0,
-                           "expected at least one static array type in registry or identity index")
+        self.assertIsNotNone(info_m, "dn2cpp_type_registry_info not found")
+        reg_count, id_count = map(int, info_m.groups())
         reg_m = re.search(r"const Dn2CppTypeRegEntry dn2cpp_type_registry\[\] = \{ (.*?) \};", gen)
         self.assertIsNotNone(reg_m, "dn2cpp_type_registry[] not found")
         handles = re.findall(r"\{ [^{},]+, \d+u, (&[A-Za-z0-9_]+) \}", reg_m.group(1))
         self.assertEqual(len(handles), reg_count)
-        for idx, h in enumerate(handles):
-            is_arr = h.startswith("&ti_arr_") or h.startswith("&ti_md_")
-            if idx < arr_start:
-                self.assertFalse(is_arr, f"array handle {h} appeared before array_start {arr_start} at {idx}")
-            else:
-                self.assertTrue(is_arr, f"non-array handle {h} appeared at/after array_start {arr_start} at {idx}")
+        id_handles = []
         if id_count > 0:
             id_m = re.search(r"static const Dn2CppTypeInfo\* const dn2cpp_type_identity_index\[\] = \{ (.*?) \};", gen)
             self.assertIsNotNone(id_m, "dn2cpp_type_identity_index[] not found")
             id_handles = re.findall(r"&[A-Za-z0-9_]+", id_m.group(1))
             self.assertEqual(len(id_handles), id_count)
-            for idx, h in enumerate(id_handles):
-                is_arr = h.startswith("&ti_arr_") or h.startswith("&ti_md_")
-                if idx < id_arr_start:
-                    self.assertFalse(is_arr, f"identity array handle {h} appeared before identityArrayStart {id_arr_start} at {idx}")
-                else:
-                    self.assertTrue(is_arr, f"identity non-array handle {h} appeared at/after identityArrayStart {id_arr_start} at {idx}")
+        arrays = ("&ti_arr_", "&ti_md_")
+        self.assertTrue(any(h.startswith(arrays) for h in handles + id_handles))
+        self.assertTrue(any(not h.startswith(arrays) for h in handles))
+        for label, rows in (("registry", handles), ("identity index", id_handles)):
+            is_array = [h.startswith(arrays) for h in rows]
+            self.assertEqual(is_array, sorted(is_array), f"non-array after array in {label}")
 
 
 if __name__ == "__main__":
