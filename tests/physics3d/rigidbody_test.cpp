@@ -337,6 +337,31 @@ void forces() {
     go->set_active_self(false);
 }
 
+void nested_forces() {
+    auto* parent = player::create_game_object("Rotated parent")->transform();
+    auto* child = player::create_game_object("Rotated child");
+    child->transform()->set_parent(parent, false);
+    parent->set_local_rotation({.10259783f, .20519567f, .3077935f, .9233805f});
+    child->transform()->set_local_rotation({.35634834f, .4454354f, .5345225f, .62360954f});
+    component<BoxCollider>(child);
+    auto* rb = component<Rigidbody>(child);
+    rb->dynamics.use_gravity = false;
+    sync_transforms();
+    reset_sync_stats_for_test();
+    const Vector3 point{1, 0, 0};
+    rb->add_force(ForceMode::Impulse, {0, 1, 0}, {}, &point);
+    rb->add_force(ForceMode::VelocityChange, {}, {0, 0, 1});
+    expect_near(rb->forces.velocity_change.linear.y, 1, 1e-5, "nested body receives point impulse");
+    expect_near(rb->forces.velocity_change.angular.z, 7, 1e-4, "nested body accumulates both moments");
+    expect(sync_stats_for_test().full_syncs == 0, "nested forces do not resync the world");
+    parent->set_position(point);
+    rb->forces = {};
+    rb->add_force(ForceMode::Impulse, {0, 1, 0}, {}, &point);
+    expect_near(rb->forces.velocity_change.linear.y, 1, 1e-5, "nested impulse after parent edit");
+    expect_near(rb->forces.velocity_change.angular.z, 0, 1e-4, "parent edit moves the centre of mass");
+    parent->game_object->set_active_self(false);
+}
+
 void rotation_locks() {
     using Set = void (*)(Il2CppObject*, const Vector3*);
     using Constraints = void (*)(Il2CppObject*, int32_t);
@@ -1339,6 +1364,7 @@ int main() {
     kinematic_motion();
     collision_detection();
     forces();
+    nested_forces();
     rotation_locks();
     constant_forces();
     interpolation();

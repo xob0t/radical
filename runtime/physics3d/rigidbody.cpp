@@ -138,6 +138,13 @@ auto properties(const Dynamics& d) {
                     d.iterations, d.velocity_iterations, d.constraints, d.collision_mode, d.use_gravity, d.kinematic);
 }
 
+uint64_t chain_transform_version(const Transform* t) {
+    uint64_t v = t->transform_version;
+    for (const Transform* p = t->parent; p; p = p->parent)
+        if (p->transform_version > v) v = p->transform_version;
+    return v;
+}
+
 bool same(Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; }
 
 bool same(Quaternion a, Quaternion b) {
@@ -262,7 +269,11 @@ BodyId Rigidbodies::synced_dynamic(const Rigidbody& rb) const {
     const auto& entry = *ep;
     auto* t = rb.transform();
     if (entry.pose_dirty || entry.dynamics.kinematic || entry.dynamics.mass != rb.dynamics.mass ||
-        entry.dynamics.constraints != rb.dynamics.constraints ||
+        entry.dynamics.constraints != rb.dynamics.constraints) return no_body;
+    // Use the same identity check as sync_one. Its fused hierarchy walk can round
+    // a nested rotation differently from Transform::rotation(), even immediately
+    // after syncing. Rejecting that actor again after a full sync loses the force.
+    if (entry.transform_ver != chain_transform_version(t) &&
         !same(entry.transform, {t->position(), t->rotation()})) return no_body;
     return entry.id;
 }
@@ -495,9 +506,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
         return bits;
     }();
     for (auto& p : entry.pending) p.contact_listen = listen_mask;
-    uint64_t tver = t->transform_version;
-    for (const Transform* p = t->parent; p; p = p->parent)
-        if (p->transform_version > tver) tver = p->transform_version;
+    const uint64_t tver = chain_transform_version(t);
     const bool t_unchanged = entry.id && tver == entry.transform_ver;
     Pose visible;
     Vector3 prod{1, 1, 1};
@@ -646,9 +655,7 @@ bool Rigidbodies::sync_step(Scene& scene) {
         if (entry.pose_dirty) {
             auto* t = rb->transform();
             if (!t) return false;
-            uint64_t tver = t->transform_version;
-            for (const Transform* p = t->parent; p; p = p->parent)
-                if (p->transform_version > tver) tver = p->transform_version;
+            const uint64_t tver = chain_transform_version(t);
             const Pose visible{t->position(), t->rotation()};
             const auto current = entry.simulation_pose(visible);
             if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
@@ -707,13 +714,6 @@ unsigned hierarchy_depth(Transform* t) {
     unsigned depth = 0;
     for (auto* p = t->parent; p; p = p->parent) ++depth;
     return depth;
-}
-
-uint64_t chain_transform_version(const Transform* t) {
-    uint64_t v = t->transform_version;
-    for (const Transform* p = t->parent; p; p = p->parent)
-        if (p->transform_version > v) v = p->transform_version;
-    return v;
 }
 }  // namespace
 
