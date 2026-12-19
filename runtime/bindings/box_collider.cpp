@@ -183,6 +183,7 @@ RADICAL_ICALL("UnityEngine.BoxCollider::get_center_Injected(System.IntPtr,UnityE
 RADICAL_ICALL("UnityEngine.BoxCollider::set_center_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               box_collider_set_center, (intptr_t self, const Vector3* value)) {
     if (BoxCollider* c = box(self); c && value) {
+        if (c->center.x == value->x && c->center.y == value->y && c->center.z == value->z) return;
         c->center = *value;
 #ifdef RADICAL_PHYSICS3D
         physics3d::mark_dirty();
@@ -199,6 +200,7 @@ RADICAL_ICALL("UnityEngine.BoxCollider::get_size_Injected(System.IntPtr,UnityEng
 RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(System.IntPtr,UnityEngine.Vector3&)", void, box_collider_set_size,
               (intptr_t self, const Vector3* value)) {
     if (BoxCollider* c = box(self); c && value) {
+        if (c->size.x == value->x && c->size.y == value->y && c->size.z == value->z) return;
         c->size = *value;
 #ifdef RADICAL_PHYSICS3D
         physics3d::mark_dirty();

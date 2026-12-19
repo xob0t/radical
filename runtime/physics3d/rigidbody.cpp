@@ -287,11 +287,17 @@ bool Rigidbodies::synced_mass_properties(const Rigidbody& rb) const {
            entry.dynamics.kinematic == rb.dynamics.kinematic;
 }
 
-bool Rigidbodies::cached_lossy_scale(const Rigidbody& rb, uint64_t transform_ver, Vector3& out) const {
+Vector3 Rigidbodies::collider_scale(const Rigidbody& rb, uint64_t transform_ver) const {
+    // A pose-only update retains the actor's established shape dimensions.
     const auto* ep = find_entry(rb);
-    if (!ep || !ep->id || ep->transform_ver != transform_ver) return false;
-    out = ep->lossy_scale;
-    return true;
+    if (ep && ep->id && ep->transform_ver == transform_ver) return ep->lossy_scale;
+    return root_scale(rb, transform_ver);
+}
+
+Vector3 Rigidbodies::root_scale(const Rigidbody& rb, uint64_t transform_ver) const {
+    const auto* ep = find_entry(rb);
+    const auto* t = rb.transform();
+    return ep ? ep->sample_scale(*t, transform_ver) : t->lossy_scale();
 }
 
 void Rigidbodies::attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale) {
@@ -601,7 +607,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     entry.transform = visible;
     entry.fixed = current;
     if (!t_unchanged) {
-        entry.lossy_scale = t->lossy_scale();
+        entry.lossy_scale = entry.sample_scale(*t, tver);
         entry.own_local_scale = t->local_scale;
         entry.anc_scale_prod = prod;
         if (entry.shear_sensitive) world_basis(t, visible.rotation, entry.basis_x, entry.basis_y, entry.basis_z);
