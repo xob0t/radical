@@ -409,6 +409,10 @@ struct AnimatorRuntime {
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
+    // Set only when prebind_runnable_animators() bound this runtime ahead of its first evaluate(); cleared on
+    // evaluate(). Distinguishes speculative prebinds (whose defaults may be discarded if deactivated before first
+    // evaluate) from kept runtimes (keepAnimatorStateOnDisable) whose original rest defaults must survive sleep.
+    bool prebound_only = false;
     // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
@@ -518,7 +522,7 @@ Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
-void prebind_runnable_animators();
+void prebind_runnable_animators(int which = -1);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 
 // animator_binding.cpp
@@ -560,7 +564,6 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
                   std::vector<Leaf>* leaves_scratch = nullptr);
 
 // animator_timeline.cpp
-bool has_pending_timelines();
 void apply_timelines();
 
 inline uint16_t transform_depth(const Transform* t) noexcept {

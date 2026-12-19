@@ -21,21 +21,108 @@ namespace RadicalConformance
         public PlayableDirector subDirector;
         public Transform subWdTarget, subActiveTarget;
 
-        // Case 4: ctrl-vs-ctrl
-        public GameObject ctrlRoot;
-        public Animator ctrlParentEarlyAnim, ctrlParentLateAnim;
-        public Transform ctrlChildEarly, ctrlSubEarly;
-        public Transform ctrlChildLate, ctrlSubLate;
-        public TimelineTransformPrecedenceValue ctrlValEarly, ctrlValLate;
+        // Case 4: ctrl-vs-ctrl (runtime-created so Parent-first vs Child-first creation order is exact)
+        public RuntimeAnimatorController ctrlParentAsset;
+        public RuntimeAnimatorController ctrlChildAsset;
+        Animator ctrlParentEarlyAnim, ctrlParentLateAnim;
+        Transform ctrlChildEarly, ctrlSubEarly;
+        Transform ctrlChildLate, ctrlSubLate;
+        TimelineTransformPrecedenceValue ctrlValEarly, ctrlValLate;
+
+        // Case 5: ctrl-wd-default-capture (controller-only WD default capture in both creation orders, Normal + Fixed)
+        public RuntimeAnimatorController wdChildCtrlAsset;
+        public RuntimeAnimatorController wdParentCtrlAsset;
+        Animator wdCtrlParentEarly, wdCtrlParentLate;
+        Animator wdCtrlParentFixedEarly, wdCtrlParentFixedLate;
+        Transform wdCtrlChildEarly, wdCtrlChildLate;
+        Transform wdCtrlChildFixedEarly, wdCtrlChildFixedLate;
+
+        // Case 6: disable-while-claimed (writeDefaultValuesOnDisable=true when Timeline/Controller disables Child)
+        public GameObject disableRoot;
+        public PlayableDirector disableTlDirector;
+        public Transform disableTlChild, disableCtrlChild;
 
         public override int Frames { get { return 40; } }
+
+        static Animator AddPlainAnimator(GameObject go, RuntimeAnimatorController ctrl, AnimatorUpdateMode mode)
+        {
+            Animator a = go.AddComponent<Animator>();
+            a.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+            a.updateMode = mode;
+            a.applyRootMotion = false;
+            a.runtimeAnimatorController = ctrl;
+            return a;
+        }
+
+        void BuildRuntimeCtrlVsCtrl()
+        {
+            // Pair A: hierarchy built first, then Parent Animator added BEFORE Child Animator
+            // (Parent.creation < Child.creation -> generic val = 70, Transforms = 55)
+            GameObject parentA = new GameObject("ParentEarly");
+            parentA.transform.SetParent(transform, false);
+            GameObject childA = new GameObject("Child");
+            childA.transform.SetParent(parentA.transform, false);
+            ctrlValEarly = childA.AddComponent<TimelineTransformPrecedenceValue>();
+            GameObject subA = new GameObject("Sub");
+            subA.transform.SetParent(childA.transform, false);
+            ctrlParentEarlyAnim = AddPlainAnimator(parentA, ctrlParentAsset, AnimatorUpdateMode.Normal);
+            AddPlainAnimator(childA, ctrlChildAsset, AnimatorUpdateMode.Normal);
+            ctrlChildEarly = childA.transform;
+            ctrlSubEarly = subA.transform;
+
+            // Pair B: hierarchy built first, then Child Animator added BEFORE Parent Animator
+            // (Child.creation < Parent.creation -> generic val = 55, Transforms = 55)
+            GameObject parentB = new GameObject("ParentLate");
+            parentB.transform.SetParent(transform, false);
+            GameObject childB = new GameObject("Child");
+            childB.transform.SetParent(parentB.transform, false);
+            ctrlValLate = childB.AddComponent<TimelineTransformPrecedenceValue>();
+            GameObject subB = new GameObject("Sub");
+            subB.transform.SetParent(childB.transform, false);
+            AddPlainAnimator(childB, ctrlChildAsset, AnimatorUpdateMode.Normal);
+            ctrlParentLateAnim = AddPlainAnimator(parentB, ctrlParentAsset, AnimatorUpdateMode.Normal);
+            ctrlChildLate = childB.transform;
+            ctrlSubLate = subB.transform;
+        }
+
+        void BuildRuntimeCtrlWdPair(string prefix, AnimatorUpdateMode mode,
+            out Animator pEarly, out Transform cEarly, out Animator pLate, out Transform cLate)
+        {
+            // Parent Animator added BEFORE Child Animator
+            GameObject pa = new GameObject(prefix + "ParentEarly");
+            pa.transform.SetParent(transform, false);
+            GameObject ca = new GameObject("Child");
+            ca.transform.SetParent(pa.transform, false);
+            ca.transform.localPosition = new Vector3(-2.18f, 0.73f, 0f);
+            pEarly = AddPlainAnimator(pa, wdParentCtrlAsset, mode);
+            AddPlainAnimator(ca, wdChildCtrlAsset, mode);
+            cEarly = ca.transform;
+
+            // Child Animator added BEFORE Parent Animator
+            GameObject pb = new GameObject(prefix + "ParentLate");
+            pb.transform.SetParent(transform, false);
+            GameObject cb = new GameObject("Child");
+            cb.transform.SetParent(pb.transform, false);
+            cb.transform.localPosition = new Vector3(-2.18f, 0.73f, 0f);
+            AddPlainAnimator(cb, wdChildCtrlAsset, mode);
+            pLate = AddPlainAnimator(pb, wdParentCtrlAsset, mode);
+            cLate = cb.transform;
+        }
 
         void Awake()
         {
             if (Conf.Case == "timeline-wd-root") wdRoot.SetActive(true);
             else if (Conf.Case == "timeline-active-root") activeRoot.SetActive(true);
             else if (Conf.Case == "timeline-sub-default-capture") subRoot.SetActive(true);
-            else if (Conf.Case == "ctrl-vs-ctrl") ctrlRoot.SetActive(true);
+            else if (Conf.Case == "ctrl-vs-ctrl") BuildRuntimeCtrlVsCtrl();
+            else if (Conf.Case == "ctrl-wd-default-capture")
+            {
+                BuildRuntimeCtrlWdPair("Norm", AnimatorUpdateMode.Normal,
+                    out wdCtrlParentEarly, out wdCtrlChildEarly, out wdCtrlParentLate, out wdCtrlChildLate);
+                BuildRuntimeCtrlWdPair("Fixed", AnimatorUpdateMode.Fixed,
+                    out wdCtrlParentFixedEarly, out wdCtrlChildFixedEarly, out wdCtrlParentFixedLate, out wdCtrlChildFixedLate);
+            }
+            else if (Conf.Case == "disable-while-claimed") disableRoot.SetActive(true);
         }
 
         protected override void Step()
@@ -62,6 +149,22 @@ namespace RadicalConformance
                     ctrlParentLateAnim.enabled = false;
                 }
                 if (Frame == 14) Finish();
+            }
+            else if (Conf.Case == "ctrl-wd-default-capture")
+            {
+                if (Frame == 6)
+                {
+                    wdCtrlParentEarly.enabled = false;
+                    wdCtrlParentLate.enabled = false;
+                    wdCtrlParentFixedEarly.enabled = false;
+                    wdCtrlParentFixedLate.enabled = false;
+                }
+                if (Frame == 12) Finish();
+            }
+            else if (Conf.Case == "disable-while-claimed")
+            {
+                if (Frame == 4) disableTlDirector.Play();
+                if (Frame == 12) Finish();
             }
         }
 
@@ -103,6 +206,24 @@ namespace RadicalConformance
                 Conf.Add("lcsx", Conf.F(ctrlChildLate.localScale.x));
                 Conf.Add("lsubx", Conf.F(ctrlSubLate.localPosition.x));
                 Conf.Add("lval", Conf.F(ctrlValLate.val));
+            }
+            else if (Conf.Case == "ctrl-wd-default-capture")
+            {
+                Conf.Add("nex", Conf.F(wdCtrlChildEarly.localPosition.x));
+                Conf.Add("nesx", Conf.F(wdCtrlChildEarly.localScale.x));
+                Conf.Add("nlx", Conf.F(wdCtrlChildLate.localPosition.x));
+                Conf.Add("nlsx", Conf.F(wdCtrlChildLate.localScale.x));
+                Conf.Add("fex", Conf.F(wdCtrlChildFixedEarly.localPosition.x));
+                Conf.Add("fesx", Conf.F(wdCtrlChildFixedEarly.localScale.x));
+                Conf.Add("flx", Conf.F(wdCtrlChildFixedLate.localPosition.x));
+                Conf.Add("flsx", Conf.F(wdCtrlChildFixedLate.localScale.x));
+            }
+            else if (Conf.Case == "disable-while-claimed")
+            {
+                Conf.Add("tlAct", Conf.B(disableTlChild.gameObject.activeSelf));
+                Conf.Add("tlx", Conf.F(disableTlChild.localPosition.x));
+                Conf.Add("ctrlAct", Conf.B(disableCtrlChild.gameObject.activeSelf));
+                Conf.Add("ctrlx", Conf.F(disableCtrlChild.localPosition.x));
             }
             Conf.End();
         }

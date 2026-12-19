@@ -1,0 +1,15 @@
+BEGIN timeline-transform-precedence disable-while-claimed
+frame i=0 tlAct=1 tlx=f:40E00000 ctrlAct=1 ctrlx=f:42040000
+frame i=1 tlAct=1 tlx=f:40E00000 ctrlAct=1 ctrlx=f:42040000
+frame i=2 tlAct=1 tlx=f:40E00000 ctrlAct=1 ctrlx=f:42040000
+frame i=3 tlAct=1 tlx=f:40E00000 ctrlAct=1 ctrlx=f:42040000
+frame i=4 tlAct=0 tlx=f:C00B851F ctrlAct=0 ctrlx=f:C00B851F
+frame i=5 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=6 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=7 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=8 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=9 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=10 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=11 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+frame i=12 tlAct=0 tlx=f:BFD5C28F ctrlAct=0 ctrlx=f:425C0000
+END

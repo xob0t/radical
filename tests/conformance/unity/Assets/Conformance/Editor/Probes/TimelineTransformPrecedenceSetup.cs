@@ -31,6 +31,7 @@ namespace RadicalConformance
             // ChildEarly (created before Parent) and ChildLate (created after Parent) from -4.87 to -1.67.
             // Both children have scene rest localPosition.x = -2.18 and a WriteDefaultValues=true controller
             // whose default state animates <root> localScale.x = 2 while an unplayed state binds <root> localPosition.x.
+            AnimatorController wdChildCtrl;
             {
                 p.wdRoot = Child(p.transform, "WdRoot");
                 p.wdRoot.SetActive(false);
@@ -47,12 +48,12 @@ namespace RadicalConformance
                 unplayedPosClip.SetCurve("", typeof(Transform), "m_LocalPosition.z", AnimationCurve.Constant(0f, 1f, 0f));
                 Save(unplayedPosClip, "TxWdUnplayedPos.anim");
 
-                AnimatorController childCtrl = NewController("TxWdChildCtrl.controller");
-                AnimatorState idle = childCtrl.layers[0].stateMachine.AddState("Idle");
+                wdChildCtrl = NewController("TxWdChildCtrl.controller");
+                AnimatorState idle = wdChildCtrl.layers[0].stateMachine.AddState("Idle");
                 idle.writeDefaultValues = true;
                 idle.motion = idleScaleClip;
-                childCtrl.layers[0].stateMachine.defaultState = idle;
-                AnimatorState other = childCtrl.layers[0].stateMachine.AddState("Other");
+                wdChildCtrl.layers[0].stateMachine.defaultState = idle;
+                AnimatorState other = wdChildCtrl.layers[0].stateMachine.AddState("Other");
                 other.writeDefaultValues = true;
                 other.motion = unplayedPosClip;
 
@@ -60,7 +61,7 @@ namespace RadicalConformance
                 GameObject childEarly = Child(p.wdRoot.transform, "ChildEarly");
                 childEarly.transform.localPosition = new Vector3(-2.18f, 0.73f, 0f);
                 Animator earlyAnim = PlainAnimator(childEarly);
-                earlyAnim.runtimeAnimatorController = childCtrl;
+                earlyAnim.runtimeAnimatorController = wdChildCtrl;
 
                 GameObject parent = Child(p.wdRoot.transform, "Parent");
                 Animator parentAnim = PlainAnimator(parent);
@@ -70,7 +71,7 @@ namespace RadicalConformance
                 GameObject childLate = Child(parent.transform, "ChildLate");
                 childLate.transform.localPosition = new Vector3(-2.18f, 0.73f, 0f);
                 Animator lateAnim = PlainAnimator(childLate);
-                lateAnim.runtimeAnimatorController = childCtrl;
+                lateAnim.runtimeAnimatorController = wdChildCtrl;
 
                 parent.SetActive(false);
 
@@ -109,7 +110,7 @@ namespace RadicalConformance
 
             // ---- Case 2: timeline-active-root ----
             // Parent Timeline drives Child Position + Rotation, while Child Controller actively drives <root>
-            // Position + Rotation + non-conflicting Scale, plus a applyRootMotion=true child with moving <root> Position.
+            // Position + Rotation + non-conflicting Scale, plus an applyRootMotion=true child with moving <root> Position.
             {
                 p.activeRoot = Child(p.transform, "ActiveRoot");
                 p.activeRoot.SetActive(false);
@@ -290,16 +291,8 @@ namespace RadicalConformance
                 p.subDirector.SetGenericBinding(animTrack, parentAnim);
             }
 
-            // ---- Case 4: ctrl-vs-ctrl ----
-            // Parent AnimatorController vs Child AnimatorController in both creation orders:
-            // Parent drives Child.localPosition.x = 55, Child/Sub.localPosition.x = 55, Child.val = 55.
-            // Child drives <root> localPosition.x = 70, <root> localScale.x = 2.5, Sub.localPosition.x = 70, val = 70.
-            // Unity: Parent Controller wins on both Child and Child/Sub Transforms regardless of creation order;
-            // non-conflicting Scale applies; generic property `val` follows creation order; disabling Parent hands off.
+            // ---- Case 4: ctrl-vs-ctrl (controllers created at runtime in Awake for exact creation order) ----
             {
-                p.ctrlRoot = Child(p.transform, "CtrlRoot");
-                p.ctrlRoot.SetActive(false);
-
                 var parentClip = new AnimationClip { name = "TxCtrlParent" };
                 parentClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Constant(0f, 1f, 55f));
                 parentClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Constant(0f, 1f, 0f));
@@ -335,31 +328,111 @@ namespace RadicalConformance
                 cSt.motion = childClip;
                 childCtrl.layers[0].stateMachine.defaultState = cSt;
 
-                // Pair A: Parent created BEFORE Child (ParentEarly)
-                GameObject parentA = Child(p.ctrlRoot.transform, "ParentEarly");
-                p.ctrlParentEarlyAnim = PlainAnimator(parentA);
-                p.ctrlParentEarlyAnim.runtimeAnimatorController = parentCtrl;
-                GameObject childA = Child(parentA.transform, "Child");
-                p.ctrlValEarly = childA.AddComponent<TimelineTransformPrecedenceValue>();
-                Animator childAAnim = PlainAnimator(childA);
-                childAAnim.runtimeAnimatorController = childCtrl;
-                GameObject subA = Child(childA.transform, "Sub");
-                p.ctrlChildEarly = childA.transform;
-                p.ctrlSubEarly = subA.transform;
+                p.ctrlParentAsset = parentCtrl;
+                p.ctrlChildAsset = childCtrl;
+            }
 
-                // Pair B: Child created BEFORE Parent (ParentLate)
-                GameObject childB = Child(p.ctrlRoot.transform, "Child");
-                p.ctrlValLate = childB.AddComponent<TimelineTransformPrecedenceValue>();
-                Animator childBAnim = PlainAnimator(childB);
-                childBAnim.runtimeAnimatorController = childCtrl;
-                GameObject subB = Child(childB.transform, "Sub");
+            // ---- Case 5: ctrl-wd-default-capture (controller-only WD default capture, both creation orders) ----
+            {
+                var wdParentClip = new AnimationClip { name = "TxCtrlWdParent" };
+                wdParentClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Constant(0f, 1f, 55f));
+                wdParentClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Constant(0f, 1f, 0f));
+                wdParentClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.z", AnimationCurve.Constant(0f, 1f, 0f));
+                Save(wdParentClip, "TxCtrlWdParent.anim");
 
-                GameObject parentB = Child(p.ctrlRoot.transform, "ParentLate");
-                p.ctrlParentLateAnim = PlainAnimator(parentB);
-                p.ctrlParentLateAnim.runtimeAnimatorController = parentCtrl;
-                childB.transform.SetParent(parentB.transform, false);
-                p.ctrlChildLate = childB.transform;
-                p.ctrlSubLate = subB.transform;
+                AnimatorController wdParentCtrl = NewController("TxCtrlWdParent.controller");
+                AnimatorState ps = wdParentCtrl.layers[0].stateMachine.AddState("Run");
+                ps.writeDefaultValues = true;
+                ps.motion = wdParentClip;
+                wdParentCtrl.layers[0].stateMachine.defaultState = ps;
+
+                p.wdParentCtrlAsset = wdParentCtrl;
+                p.wdChildCtrlAsset = wdChildCtrl;
+            }
+
+            // ---- Case 6: disable-while-claimed ----
+            // Previously running Child Animator (writeDefaultValuesOnDisable=true, keepAnimatorStateOnDisable=false,
+            // rest localPosition.x=-2.18, active curve=7.0) disabled on the same frame an ancestor Timeline or
+            // ancestor Controller writes Child.localPosition.x=-1.67 / 55.0.
+            {
+                p.disableRoot = Child(p.transform, "DisableRoot");
+                p.disableRoot.SetActive(false);
+
+                var childPos7 = new AnimationClip { name = "TxDisChild7" };
+                childPos7.SetCurve("", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Constant(0f, 1f, 7f));
+                childPos7.SetCurve("", typeof(Transform), "m_LocalPosition.y", AnimationCurve.Constant(0f, 1f, 0f));
+                childPos7.SetCurve("", typeof(Transform), "m_LocalPosition.z", AnimationCurve.Constant(0f, 1f, 0f));
+                Save(childPos7, "TxDisChild7.anim");
+
+                AnimatorController disChildCtrl = NewController("TxDisChildCtrl.controller");
+                AnimatorState ds = disChildCtrl.layers[0].stateMachine.AddState("Run");
+                ds.writeDefaultValues = true;
+                ds.motion = childPos7;
+                disChildCtrl.layers[0].stateMachine.defaultState = ds;
+
+                // 6a: Timeline starts at frame 4, sets ChildAct pos=-1.67 & m_IsActive=0.
+                GameObject tlParent = Child(p.disableRoot.transform, "TlParent");
+                Animator tlParentAnim = PlainAnimator(tlParent);
+
+                GameObject tlChild = Child(tlParent.transform, "ChildAct");
+                tlChild.transform.localPosition = new Vector3(-2.18f, 0f, 0f);
+                Animator tlChildAnim = PlainAnimator(tlChild);
+                tlChildAnim.runtimeAnimatorController = disChildCtrl;
+                tlChildAnim.writeDefaultValuesOnDisable = true;
+                tlChildAnim.keepAnimatorStateOnDisable = false;
+
+                p.disableTlChild = tlChild.transform;
+
+                var t = ScriptableObject.CreateInstance<TimelineAsset>();
+                t.name = "TTxDisableClaimed";
+                Save(t, "TTxDisableClaimed.playable");
+                AnimationTrack animTrack = t.CreateTrack<AnimationTrack>(null, "Anim");
+                animTrack.CreateInfiniteClip("Recorded");
+                animTrack.infiniteClip.SetCurve("ChildAct", typeof(Transform), "m_LocalPosition.x",
+                    AnimationCurve.Constant(0f, 1f, -1.67f));
+                animTrack.infiniteClip.SetCurve("ChildAct", typeof(Transform), "m_LocalPosition.y",
+                    AnimationCurve.Constant(0f, 1f, 0f));
+                animTrack.infiniteClip.SetCurve("ChildAct", typeof(Transform), "m_LocalPosition.z",
+                    AnimationCurve.Constant(0f, 1f, 0f));
+                animTrack.infiniteClip.SetCurve("ChildAct", typeof(GameObject), "m_IsActive",
+                    StepCurve(new Keyframe(0f, 0f), new Keyframe(1f, 0f)));
+                EditorUtility.SetDirty(t);
+
+                p.disableTlDirector = tlParent.AddComponent<PlayableDirector>();
+                p.disableTlDirector.playableAsset = t;
+                p.disableTlDirector.playOnAwake = false;
+                p.disableTlDirector.extrapolationMode = DirectorWrapMode.Hold;
+                p.disableTlDirector.timeUpdateMode = DirectorUpdateMode.GameTime;
+                p.disableTlDirector.SetGenericBinding(animTrack, tlParentAnim);
+
+                // 6c: Parent AnimatorController holds Child active until t=0.08 (frame 4), then sets pos=55 & m_IsActive=0.
+                var ctrlDisClip = new AnimationClip { name = "TxDisCtrlParent" };
+                ctrlDisClip.SetCurve("Child", typeof(GameObject), "m_IsActive",
+                    StepCurve(new Keyframe(0f, 1f), new Keyframe(0.08f, 0f), new Keyframe(1f, 0f)));
+                ctrlDisClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.x",
+                    StepCurve(new Keyframe(0f, 33f), new Keyframe(0.08f, 55f), new Keyframe(1f, 55f)));
+                ctrlDisClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.y",
+                    AnimationCurve.Constant(0f, 1f, 0f));
+                ctrlDisClip.SetCurve("Child", typeof(Transform), "m_LocalPosition.z",
+                    AnimationCurve.Constant(0f, 1f, 0f));
+                Save(ctrlDisClip, "TxDisCtrlParent.anim");
+
+                AnimatorController ctrlDisCtrl = NewController("TxDisCtrlParent.controller");
+                AnimatorState cds = ctrlDisCtrl.layers[0].stateMachine.AddState("Run");
+                cds.writeDefaultValues = true;
+                cds.motion = ctrlDisClip;
+                ctrlDisCtrl.layers[0].stateMachine.defaultState = cds;
+
+                GameObject ctrlParent = Child(p.disableRoot.transform, "CtrlParent");
+                Animator ctrlParentAnim = PlainAnimator(ctrlParent);
+                ctrlParentAnim.runtimeAnimatorController = ctrlDisCtrl;
+                GameObject ctrlChild = Child(ctrlParent.transform, "Child");
+                ctrlChild.transform.localPosition = new Vector3(-2.18f, 0f, 0f);
+                Animator ctrlChildAnim = PlainAnimator(ctrlChild);
+                ctrlChildAnim.runtimeAnimatorController = disChildCtrl;
+                ctrlChildAnim.writeDefaultValuesOnDisable = true;
+                ctrlChildAnim.keepAnimatorStateOnDisable = false;
+                p.disableCtrlChild = ctrlChild.transform;
             }
         }
     }

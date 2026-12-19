@@ -162,6 +162,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->root_motion = false;
             rt->has_on_animator_move = false;
             rt->was_active = false;
+            rt->prebound_only = false;
             rt->revalidate = false;
             rt->slots.clear();
             rt->slot_blends.clear();
@@ -703,17 +704,17 @@ void resume_binding(AnimatorRuntime& rt) {
 }
 
 // Per-pass Transform TRS write claims matching Unity's PreLateUpdate / FixedUpdate Transform precedence:
-// - Ancestor Timeline Transform writes beat Child Controller <root> (path == "") Transform writes per TRS component.
-// - Ancestor Controller Transform writes beat Descendant Controller Transform writes per TRS component (both <root>
-//   and nested children), regardless of Animator creation order.
+// An ancestor Timeline AnimationTrack or AnimatorController writing a descendant Transform's TRS component
+// beats that descendant's own AnimatorController writing <root> (path == "", tr == anim_root) on the same
+// TRS component, regardless of Animator creation order. Non-root child Transform writes (e.g. Child/Sub)
+// follow normal evaluation order (Timeline before Controller; Controllers in creation order).
 // Generation-stamped open-addressed table: begin_pass() is O(1) with zero per-frame heap allocations.
 struct TransformClaimTable {
     static constexpr uint16_t kNone = 0xffffu;
     struct Entry {
         Transform* target = nullptr;
         uint32_t gen = 0;
-        uint16_t tl_depth[3] = {kNone, kNone, kNone};
-        uint16_t ctrl_depth[3] = {kNone, kNone, kNone};
+        uint16_t min_depth[3] = {kNone, kNone, kNone};
     };
     std::vector<Entry> table;
     uint32_t gen = 1;
@@ -763,8 +764,7 @@ struct TransformClaimTable {
         Entry& e = table[i];
         e.target = t;
         e.gen = gen;
-        e.tl_depth[0] = e.tl_depth[1] = e.tl_depth[2] = kNone;
-        e.ctrl_depth[0] = e.ctrl_depth[1] = e.ctrl_depth[2] = kNone;
+        e.min_depth[0] = e.min_depth[1] = e.min_depth[2] = kNone;
         count++;
         return e;
     }
@@ -786,9 +786,8 @@ bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t wri
     if (!g_transform_claims.active || !target || kind > Kind::Scale) return true;
     auto& e = g_transform_claims.find_or_insert(target);
     const size_t c = size_t(kind);
-    if (is_root && e.tl_depth[c] < writer_depth) return false;
-    if (e.ctrl_depth[c] < writer_depth) return false;
-    if (writer_depth < e.ctrl_depth[c]) e.ctrl_depth[c] = writer_depth;
+    if (is_root && e.min_depth[c] < writer_depth) return false;
+    if (writer_depth < e.min_depth[c]) e.min_depth[c] = writer_depth;
     return true;
 }
 
@@ -844,6 +843,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
     ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
+    rt->prebound_only = false;
 
     bool write = true;
     if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
@@ -2093,6 +2093,8 @@ void note_inactive(Animator* a) {
         std::shared_ptr<AnimatorRuntime> hold = a->runtime;
         AnimatorRuntime* rt = hold.get();
         const int32_t id = a->instance_id;
+        // Unity writes defaults directly on disable even when an ancestor Timeline or Controller claimed the
+        // Transform on the same pass (verified in Unity 6000.3.23f1); the ancestor's write takes over next frame.
         write_defaults(a);
         // The writes may run OnEnable/OnDisable, which may destroy the Animator or give it another controller (and
         // runtime): then this one is no longer the Animator's to drop or keep.
@@ -2201,6 +2203,15 @@ struct ActiveAnimatorTable {
 ActiveAnimatorTable g_active_animators;
 uint64_t g_anim_update_pass = 0;
 bool g_in_apply_timelines = false;
+int g_in_update_mode = -1;
+std::vector<int32_t> g_mid_pass_inactive;
+
+void record_mid_pass_inactive_locked(Animator* a) {
+    if (g_in_update_mode >= 0 && a && a->runtime && a->runtime->was_active &&
+        ((g_in_update_mode == 1) == (a->update_mode == 1))) {
+        g_mid_pass_inactive.push_back(a->instance_id);
+    }
+}
 
 void mark_subtree_anim_bound_transforms_shared(Transform* t, int depth = 0) {
     if (!t || depth > 64) return;
@@ -2219,9 +2230,13 @@ void on_animator_game_object_activity_changed(GameObject* go) {
             auto* a = static_cast<Animator*>(c);
             const bool runs = animator_runs(a);
             if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
-            // Drop pre-bound defaults if a pre-Timeline bind was deactivated before ever evaluating.
-            if (!runs && a->runtime && a->runtime->bound && !a->runtime->was_active && !a->runtime->evaluating)
+            // Drop speculatively pre-bound defaults if deactivated before ever evaluating; never touch a
+            // previously evaluated runtime (e.g. keepAnimatorStateOnDisable) whose original defaults must survive.
+            if (!runs && a->runtime && a->runtime->prebound_only && !a->runtime->evaluating) {
                 a->runtime->bound = false;
+                a->runtime->prebound_only = false;
+            }
+            if (!runs) record_mid_pass_inactive_locked(a);
             g_active_animators.sync_locked(a);
         }
     }
@@ -2234,8 +2249,11 @@ void on_animator_component_changed(Component* c) {
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     const bool runs = animator_runs(a);
     if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
-    if (!runs && a->runtime && a->runtime->bound && !a->runtime->was_active && !a->runtime->evaluating)
+    if (!runs && a->runtime && a->runtime->prebound_only && !a->runtime->evaluating) {
         a->runtime->bound = false;
+        a->runtime->prebound_only = false;
+    }
+    if (!runs) record_mid_pass_inactive_locked(a);
     g_active_animators.sync_locked(a);
 }
 
@@ -2251,6 +2269,15 @@ void ensure_animator_hooks() {
     }();
     (void)installed;
 }
+
+const bool g_animator_component_registered =
+    (player::register_component_maker(
+         "UnityEngine.Animator", []() -> Component* { return new Animator(); }, nullptr,
+         [](Component* c) {
+             ensure_animator_hooks();
+             if (c && c->class_id == ClassID::Animator) on_animator_component_changed(c);
+         }),
+     true);
 
 std::shared_ptr<const std::vector<Animator*>> snapshot_active_animators(uint64_t& out_insert_ver) {
     // Main-thread snapshot cache: avoids mutex lock when ActiveAnimatorTable::version is unchanged.
@@ -2281,6 +2308,11 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     size_t idx = 0;
     uint32_t last_creation = 0;
     bool have_last = false;
+    struct UpdateModeGuard {
+        int prev;
+        explicit UpdateModeGuard(int mode) : prev(g_in_update_mode) { g_in_update_mode = mode; }
+        ~UpdateModeGuard() { g_in_update_mode = prev; }
+    } mode_guard(which);
     while (idx < anims->size()) {
         Animator* a = (*anims)[idx++];
         if (!a || a->creation >= start_creation) break;
@@ -2327,12 +2359,33 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
             }
         }
     }
+    // Flush any previously-active Animator disabled mid-pass by a later-creation Animator (e.g. a parent
+    // controller animating child m_IsActive=0) so writeDefaultValuesOnDisable runs on the same frame as in Unity.
+    std::vector<int32_t> pending_inactive;
+    while (true) {
+        {
+            std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
+            if (g_mid_pass_inactive.empty()) break;
+            pending_inactive.swap(g_mid_pass_inactive);
+        }
+        for (int32_t id : pending_inactive) {
+            auto* a = fast_object_cast<Animator>(find_object(id));
+            if (!a || a->destroyed || a->destroying) continue;
+            if ((which == 1) != (a->update_mode == 1)) continue;
+            if (!animator_runs(a) && a->runtime && a->runtime->was_active) {
+                note_inactive(a);
+                g_active_animators.sync(a);
+            }
+        }
+        pending_inactive.clear();
+    }
 }
 
 }  // namespace
 
-void prebind_runnable_animators() {
+void prebind_runnable_animators(int which) {
     ensure_animator_hooks();
+    if (which == 1 && g_active_animators.fixed_count() == 0) return;
     uint64_t insert_ver = 0;
     std::shared_ptr<const std::vector<Animator*>> anims = snapshot_active_animators(insert_ver);
     if (anims->empty()) return;
@@ -2340,10 +2393,12 @@ void prebind_runnable_animators() {
     uint64_t asset_epoch = anim_asset_retire_epoch();
     std::vector<Slot> previous_slots;
     for (Animator* a : *anims) {
-        if (!a || a->destroyed || a->destroying || a->timeline || !animator_runs(a)) continue;
+        if (!a || a->destroyed || a->destroying || a->timeline || !a->controller) continue;
+        if (which >= 0 && ((which == 1) != (a->update_mode == 1))) continue;
+        if (!animator_runs(a)) continue;
         AnimatorRuntime* existing = a->runtime.get();
         if (existing && existing->bound && !existing->revalidate &&
-            existing->controller_id == (a->controller ? a->controller->instance_id : 0) &&
+            existing->controller_id == a->controller->instance_id &&
             existing->cached_controller == a->controller &&
             existing->cached_controller_epoch == asset_epoch) {
             continue;
@@ -2351,14 +2406,16 @@ void prebind_runnable_animators() {
         AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
         if (!rt || rt->evaluating) continue;
         if (rt->bound && !rt->revalidate) continue;
+        const bool was_unbound = !rt->bound;
         ensure_bound(a, *rt, previous_slots, flush_epoch, asset_epoch);
+        if (was_unbound && rt->bound && !rt->was_active) rt->prebound_only = true;
     }
 }
 
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth) {
     if (!g_transform_claims.active || !target || kind > Kind::Scale) return;
     auto& e = g_transform_claims.find_or_insert(target);
-    uint16_t& cur = e.tl_depth[size_t(kind)];
+    uint16_t& cur = e.min_depth[size_t(kind)];
     if (writer_depth < cur) cur = writer_depth;
 }
 
@@ -2388,8 +2445,14 @@ void behaviour_enabled_changed(Behaviour* b) {
     auto* a = static_cast<Animator*>(b);
     const bool runs = animator_runs(a);
     if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
-    if (!runs && a->runtime && a->runtime->bound && !a->runtime->was_active && !a->runtime->evaluating)
+    if (!runs && a->runtime && a->runtime->prebound_only && !a->runtime->evaluating) {
         a->runtime->bound = false;
+        a->runtime->prebound_only = false;
+    }
+    if (!runs) {
+        std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
+        record_mid_pass_inactive_locked(a);
+    }
     g_active_animators.sync(a);
 }
 
@@ -2412,7 +2475,10 @@ size_t active_fixed_animator_count() {
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
     ensure_animator_hooks();
     ++g_anim_update_pass;
-    if (has_pending_timelines()) prebind_runnable_animators();
+    // Prebind all runnable Animators before either Timeline writes or earlier-created Controllers mutate
+    // shared scene Transforms, so WriteDefaultValues captures pre-pass scene rest poses regardless of
+    // creation order or whether any Timeline is pending.
+    prebind_runnable_animators(-1);
     TransformPassGuard tx_guard;
     {
         struct TimelinePassGuard {
@@ -2426,6 +2492,7 @@ void update(float delta_time, float unscaled_delta_time, float time_scale) {
 }
 
 void update_fixed(float fixed_delta_time, float time_scale) {
+    prebind_runnable_animators(1);
     TransformPassGuard tx_guard;
     update_mode(1, fixed_delta_time, fixed_delta_time, time_scale);
 }

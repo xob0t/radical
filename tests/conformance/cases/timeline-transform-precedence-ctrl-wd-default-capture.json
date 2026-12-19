@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-transform-precedence",
+  "case": "ctrl-wd-default-capture",
+  "fps": 50,
+  "ulps": 4
+}

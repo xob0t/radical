@@ -332,15 +332,6 @@ bool director_alive(int32_t id) {
 
 }  // namespace
 
-bool has_pending_timelines() {
-    const std::vector<int32_t>& reg = timeline_animators();
-    for (int32_t id : reg) {
-        auto* a = fast_object_cast<Animator>(find_object(id));
-        if (a && !a->destroying && a->timeline && a->timeline->pending && animator_runs(a)) return true;
-    }
-    return false;
-}
-
 // The Animators directors hold, before the controllers run: a destroyed director's Animators are let go
 // (release_timeline); the others get the pose set for this frame, in creation order.
 void apply_timelines() {
