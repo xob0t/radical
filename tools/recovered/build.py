@@ -2191,7 +2191,7 @@ def stage_package_vita(p, a, after):
         p.need("game")
         cache_work = p.root / "armv7-shader-cache"
         try:
-            precomp.precompile(
+            compiled = precomp.precompile(
                 p.game,
                 getattr(a, "schemas", None),
                 cache_work,
@@ -2272,6 +2272,11 @@ def stage_package_vita(p, a, after):
                              "Radical shader sources; rebuild PC radical.exe and pass --radical-exe, or re-run "
                              "precompile_shaders.py")
         pack_bytes = precomp.encode_cache_pack(pack_entries)
+        if ran_precompile:
+            packed_keys = precomp.parse_cache_pack_keys(pack_bytes)
+            if {f"{key:016x}.gxp" for key in packed_keys} != set(compiled["files"]):
+                shutil.rmtree(dst)
+                sys.exit("package: shader-cache.bin does not match the exported shader jobs")
         (dst / "shader-cache.bin").write_bytes(pack_bytes)
         copied["shader-cache.bin"] = hashlib.sha256(pack_bytes).hexdigest()
         shader_cache_sources = want_shader_sources

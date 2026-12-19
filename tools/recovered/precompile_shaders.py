@@ -389,6 +389,7 @@ def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, c
         "--game", str(game_dir),
         "--schemas", str(schemas_dir),
         "--work", str(work_dir),
+        "--frames", "1",
         "--export-cg-jobs", str(out_dir),
     ]
     if cg_programs:
@@ -442,17 +443,23 @@ def format_missing_keys(missing, total, limit=5):
     return f"missing {len(missing)}/{total} exported shader key(s) [{sample}]; re-run precompile_shaders.py"
 
 
-def select_missing_jobs(jobs, cache_dir):
+def select_missing_jobs(jobs, cache_dir, *, require_psp2cgc=False):
     """Returns (present_keys, missing_jobs) after verifying every existing RGXC file in cache_dir."""
     cache_dir = Path(cache_dir)
     present, missing = [], []
     for j in jobs:
         fname = f"{j['key']:016x}.gxp"
         f = cache_dir / fname
-        if f.is_file() and verify_rgxc_entry(f.read_bytes(), j["key"]) is None:
-            present.append(j["key"])
-        else:
-            missing.append(j)
+        if f.is_file():
+            data = f.read_bytes()
+            if verify_rgxc_entry(data, j["key"]) is None:
+                # An auto build may have mixed in Vita3K blobs. Check each
+                # entry's recorded compiler, not just the last run's manifest.
+                size, = struct.unpack_from("<I", data, 16)
+                if not require_psp2cgc or data[20:20 + size].startswith(b"psp2cgc"):
+                    present.append(j["key"])
+                    continue
+        missing.append(j)
     return present, missing
 
 
@@ -510,6 +517,12 @@ def find_psp2cgc(psp2cgc=None, env=None, config=None):
             raise PrecompileError(f"local config psp2cgc executable not found: {expanded}")
         return exe
     found = shutil.which("psp2cgc", path=path_env)
+    if not found and sys.platform.startswith("linux"):
+        # Wine can read a PE without the Unix executable bit.
+        for folder in (path_env if path_env is not None else os.defpath).split(os.pathsep):
+            exe = Path(folder) / "psp2cgc.exe"
+            if exe.is_file():
+                return exe
     return Path(found) if found else None
 
 
@@ -529,10 +542,27 @@ def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
     return "vita3k", None
 
 
-def psp2cgc_identity(psp2cgc_exe):
+def _wine_prefix(exe):
+    """Start one server for this batch. Let it expire after 60 idle seconds."""
+    if not sys.platform.startswith("linux") or Path(exe).suffix.lower() != ".exe":
+        return []
+    wine = shutil.which("wine")
+    server = shutil.which("wineserver")
+    if not wine or not server:
+        raise PrecompileError("psp2cgc.exe on Linux requires wine and wineserver on PATH")
+    try:
+        # Don't leave a pipe open in the background server or stop other Wine users.
+        subprocess.run([server, "-p60"], check=True, timeout=15,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise PrecompileError(f"cannot start persistent wineserver: {e}") from e
+    return [wine]
+
+
+def psp2cgc_identity(psp2cgc_exe, prefix=()):
     """Queries `psp2cgc -v` for a clean, path-free compiler identity string for RGXC entries."""
     try:
-        r = subprocess.run([str(psp2cgc_exe), "-v"], capture_output=True, text=True, timeout=15)
+        r = subprocess.run([*prefix, str(psp2cgc_exe), "-v"], capture_output=True, text=True, timeout=15)
         for text in (r.stdout, r.stderr):
             for line in (text or "").splitlines():
                 line = line.strip()
@@ -569,7 +599,10 @@ def compile_with_psp2cgc(missing_jobs, out_cache_dir, psp2cgc_exe, jobs=None, ti
     workers = max(1, min(workers, len(missing_jobs)))
     out_cache_dir = Path(out_cache_dir)
     out_cache_dir.mkdir(parents=True, exist_ok=True)
-    identity = psp2cgc_identity(psp2cgc_exe)
+    prefix = _wine_prefix(psp2cgc_exe)
+    if prefix:
+        psp2cgc_exe = Path(psp2cgc_exe).resolve()
+    identity = psp2cgc_identity(psp2cgc_exe, prefix)
 
     with tempfile.TemporaryDirectory(prefix="radical-psp2cgc-") as tmp:
         tmp_path = Path(tmp)
@@ -580,9 +613,14 @@ def compile_with_psp2cgc(missing_jobs, out_cache_dir, psp2cgc_exe, jobs=None, ti
             src_file = tmp_path / f"{idx:06d}_{key:016x}.cg"
             out_file = tmp_path / f"{idx:06d}_{key:016x}.gxp"
             src_file.write_bytes(job["source"])
-            cmd = build_psp2cgc_cmd(psp2cgc_exe, job["stage"], job["defines"], src_file, out_file)
+            # Wine resolves bare filenames in its working directory. POSIX absolute
+            # arguments would look like compiler switches to the Windows executable.
+            cmd = prefix + build_psp2cgc_cmd(psp2cgc_exe, job["stage"], job["defines"],
+                                              src_file.name if prefix else src_file,
+                                              out_file.name if prefix else out_file)
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                                   **({"cwd": tmp_path} if prefix else {}))
             except (OSError, subprocess.TimeoutExpired) as e:
                 return key, label, f"failed to run psp2cgc: {e}"
             if r.returncode != 0:
@@ -694,7 +732,7 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
     jobs_blob = bin_path.read_bytes()
     jobs_sha = hashlib.sha256(jobs_blob).hexdigest()
     parsed_jobs = parse_cg_jobs(jobs_blob)
-    present, missing = select_missing_jobs(parsed_jobs, cache_dir)
+    present, missing = select_missing_jobs(parsed_jobs, cache_dir, require_psp2cgc=backend == "psp2cgc")
     print(f"precompile-shaders: {len(parsed_jobs)} unique GXP jobs ({len(present)} cached, {len(missing)} to compile)",
           flush=True)
 
