@@ -2,7 +2,7 @@
 
 ## Trusted build host
 
-Keep the compiler, game installation, local config, generated code and shader jobs
+Keep the game installation, local config, generated code and shader jobs
 on a trusted machine. Use a dedicated Windows runner registered **only to a private
 release mirror**. Restrict its `vita-release` environment to protected version tags,
 allow only maintainers to create those tags and run trusted workflows, and exclude
@@ -11,17 +11,16 @@ forks and pull requests. A runner label alone is not an access boundary.
 Provision the port's usual command-line build environment, including Git Bash,
 Python, the game and port-specific conversion tools, the Vita build host, a built
 Radical PC checkout and its generated schemas. Set `RADICAL_ROOT` to that checkout.
-For precompiled releases, set `RADICAL_PSP2CGC` to an absolute path outside the Actions workspace. Use the
-matching pinned dn2cpp checkout. Keep private inputs outside the checkout that
-Actions cleans. Never commit or download the compiler in a workflow.
+Use the matching pinned dn2cpp checkout. Keep private inputs outside the checkout
+that Actions cleans. Release builds do not need a Cg compiler on the build host.
 
 ## Tag workflow
 
 Install this as `.github/workflows/vita-release.yml` in the private mirror.
-The tag runs the port's `scripts/vita/build_web_base.py` with its default shader mode.
-For a port that defaults to first-launch compilation and offers `--precompile-shaders`,
-append that flag to the build step below to ship a precompiled cache. Confirm that the
-wrapper passes `--arch armv7 --precompile-shaders --precompile-backend psp2cgc` for that mode.
+Use the port's release wrapper or its documented staging commands. Ports that
+prepare shaders up front pass `--arch armv7 --first-launch-shaders`, encrypt
+`cg-jobs.bin` in the web base and copy it into the player's VPK in the browser.
+Ports that compile on demand can omit the job list. Both compile on the Vita.
 Keep the public Pages workflow on hosted runners with only the published base.
 
 ```yaml
@@ -56,17 +55,16 @@ jobs:
             work/web-base/*-web-base.tar.gz.sha256
 ```
 
-For a precompiled cache, the compiler checks each GXP and the packager compares
-the final index with every exported key. A cached Vita3K entry is rebuilt for an explicit psp2cgc run.
-Zero missing keys covers the exported variants. Check runtime misses separately
-on representative routes before publishing. Only promote the port's reviewed
-web bundle and checksum following its release instructions. Keep the VPK,
-compiler, unencrypted game data and job files off public runners and Releases.
+Reject `shader-cache.bin` and loose `shader-cache/` files when packing a new release.
+Keep previously published bundles readable. Check first launch, interrupted preparation,
+cache reuse and unexpected gameplay misses before publishing. Tell players to install
+`libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`. Only publish the reviewed
+web bundle and checksum. Keep the VPK, unencrypted game data and raw job files private.
 
-## Compiler setup
+## Local development
 
-On Windows, SDK 3.5.0 build 13284 compiled vertex and fragment probes and
-a complete port export with just `psp2cgc.exe` in an isolated folder and
-only System32 on PATH. The PE imports are Windows components
-(`KERNEL32.dll`, `SHLWAPI.dll`, `dbghelp.dll`). Check other compiler versions
-locally before provisioning them.
+To skip preparation during iteration, pass `--precompile-shaders` to the port's
+ARMv7 build. The default backend uses a local `psp2cgc` when available and otherwise
+uses Vita3K. Set `RADICAL_PSP2CGC` to the local executable or select a backend with
+`--precompile-backend`. Stage a test site without `--bundle`. See
+[Vita shaders](vita-shaders.md) for cache selection and validation.

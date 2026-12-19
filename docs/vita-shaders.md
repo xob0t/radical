@@ -2,7 +2,10 @@
 
 For tag builds on a private Windows runner, see [Vita web releases](vita-web-release.md).
 
-On PC, Radical runs a game's own DXBC. On the Vita no DXBC runs: every shader pass draws with a Cg program compiled to GXP by `SceShaccCg` — ahead of time on Vita3K during packaging into `app0:shader-cache.bin` inside the VPK, with runtime compilation kept as a lazy fallback for cache misses ([vita-engine.md](vita-engine.md), "Shaders: the route"). No compiled GXP blobs are committed to the repository. This page covers where those Cg programs come from.
+On PC, Radical runs a game's own DXBC. Vita releases use the console's `SceShaccCg`
+to compile Cg programs to GXP. Games can prepare the full list on first launch or
+compile on demand. Cache misses during play compile on the Vita too. Developers can
+precompile shaders locally for faster iteration. Keep compiled blobs out of git.
 
 A program is found by the Unity shader's name and pass, plus keywords where needed. It comes from one of two places:
 - **Radical's built-in programs**, for Unity's built-in shaders (`runtime/render/builtin_cg.cpp`). Every game that uses those shaders gets these programs.
@@ -44,7 +47,7 @@ still compile on demand.
 The preparation log reports elapsed time, groups reused, cumulative compiler time across workers, and
 time spent reading and writing the writable cache. Worker times overlap each other and storage I/O.
 
-Choose one of `--first-launch-shaders`, `--precompile-shaders` or `--vita-shader-cache DIR`. Without any of them,
+For local builds, choose one of `--first-launch-shaders`, `--precompile-shaders` or `--vita-shader-cache DIR`. Without any of them,
 compilation stays on demand. A shipped cache or explicit shader cache override takes precedence over first-launch
 preparation. Test bulk compilation in Vita3K. Run once with a fresh cache, then with `--keep-cache` to check reuse.
 
