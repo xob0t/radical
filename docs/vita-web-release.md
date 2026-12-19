@@ -18,8 +18,10 @@ Actions cleans. Never commit or download the compiler in a workflow.
 ## Tag workflow
 
 Install this as `.github/workflows/vita-release.yml` in the private mirror.
-The port supplies `scripts/vita/build_web_base.py`. A tag runs the same script
-as a local release, including `--arch armv7 --precompile-shaders --precompile-backend psp2cgc`.
+The tag runs the port's `scripts/vita/build_web_base.py` with its default shader mode.
+For a port that defaults to first-launch compilation and offers `--precompile-shaders`,
+append that flag to the build step below to ship a precompiled cache. Confirm that the
+wrapper passes `--arch armv7 --precompile-shaders --precompile-backend psp2cgc` for that mode.
 Keep the public Pages workflow on hosted runners with only the published base.
 
 ```yaml
@@ -54,8 +56,8 @@ jobs:
             work/web-base/*-web-base.tar.gz.sha256
 ```
 
-The compiler checks each GXP and the packager compares the final index with
-every exported key. A cached Vita3K entry is rebuilt for an explicit psp2cgc run.
+For a precompiled cache, the compiler checks each GXP and the packager compares
+the final index with every exported key. A cached Vita3K entry is rebuilt for an explicit psp2cgc run.
 Zero missing keys covers the exported variants. Check runtime misses separately
 on representative routes before publishing. Only promote the port's reviewed
 web bundle and checksum following its release instructions. Keep the VPK,
