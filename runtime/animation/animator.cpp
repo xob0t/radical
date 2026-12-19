@@ -2390,7 +2390,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
 
 }  // namespace
 
-void prebind_runnable_animators(int which) {
+void prebind_runnable_animators(int which, const Transform* scope_root) {
     ensure_animator_hooks();
     if (which == 1 && g_active_animators.fixed_count() == 0) return;
     uint64_t insert_ver = 0;
@@ -2403,6 +2403,10 @@ void prebind_runnable_animators(int which) {
         if (!a || a->destroyed || a->destroying || a->timeline || !a->controller) continue;
         if (which >= 0 && ((which == 1) != (a->update_mode == 1))) continue;
         if (!animator_runs(a)) continue;
+        if (scope_root) {
+            const Transform* tr = a->game_object ? a->game_object->transform() : nullptr;
+            if (!tr || (tr != scope_root && !tr->is_child_of(scope_root))) continue;
+        }
         AnimatorRuntime* existing = a->runtime.get();
         if (existing && existing->bound && !existing->revalidate &&
             existing->controller_id == a->controller->instance_id &&
@@ -2487,10 +2491,10 @@ size_t active_fixed_animator_count() {
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
     ensure_animator_hooks();
     ++g_anim_update_pass;
-    // Prebind all runnable Animators before either Timeline writes or earlier-created Controllers mutate
-    // shared scene Transforms, so WriteDefaultValues captures pre-pass scene rest poses regardless of
-    // creation order or whether any Timeline is pending.
-    prebind_runnable_animators(-1);
+    // Prebind runnable Normal/UnscaledTime Animators about to evaluate in update_mode(0) before
+    // Timeline writes or earlier-created Controllers mutate shared scene Transforms. (AnimatePhysics
+    // Animators inside a pending Timeline's subtree are prebound by apply_timelines() on demand.)
+    prebind_runnable_animators(0);
     TransformPassGuard tx_guard;
     {
         struct TimelinePassGuard {

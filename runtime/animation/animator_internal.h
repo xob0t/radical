@@ -522,7 +522,7 @@ Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
-void prebind_runnable_animators(int which = -1);
+void prebind_runnable_animators(int which = -1, const Transform* scope_root = nullptr);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 
 // animator_binding.cpp

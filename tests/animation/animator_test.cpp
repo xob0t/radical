@@ -3903,94 +3903,137 @@ int main() {
             retire_object(a29);
             flush_graveyard();
         }
-        // 29b2. Speculative prebind on a sleeping kept Animator must preserve pending hierarchy revalidation
-        //       when disabled again before evaluation (component or GO), when staying continuously enabled,
-        //       and when Play() sets was_active before speculative prebind + restructure.
-        for (int mode = 0; mode < 4; mode++) {
-            auto* a29 = make_animator("sleeper_prebind", ctrl29);
-            auto* original = make_go("child", a29->game_object->transform())->transform();
-            auto* tl_a = make_animator("sleeper_prebind_tl", nullptr);
-            auto* tl_dir = new PlayableDirector();
-            tl_a->game_object->add_component(tl_dir);
-            a29->keep_state_on_disable = true;
-            step(2, 0.1f);
-            a29->enabled = false;
-            anim::behaviour_enabled_changed(a29);
-            step(1, 0.1f);
-            // Enable -> (optional Play) -> speculative prebind (without evaluation) -> optionally disable -> restructure.
-            a29->enabled = true;
-            anim::behaviour_enabled_changed(a29);
-            if (mode == 3) anim::play(a29, 0, 0, 0.0f, false);
-            anim::set_timeline_pose(tl_a, tl_dir->instance_id, {});
-            anim::apply_timeline_now(tl_a);
-            if (mode == 0) {
-                a29->enabled = false;
-                anim::behaviour_enabled_changed(a29);
-            } else if (mode == 1) {
-                a29->game_object->set_active_self(false);
-            }
-            original->game_object->name = "renamed";
-            original->bump_subtree_structure();
-            Transform* replacement = make_go("child", a29->game_object->transform())->transform();
-            if (mode == 0) {
-                a29->enabled = true;
-                anim::behaviour_enabled_changed(a29);
-            } else if (mode == 1) {
-                a29->game_object->set_active_self(true);
-            }
-            original->local_position = {0, 0, 0};
-            step(1, 0.1f);
-            expect(near(replacement->local_position.x, 3) && near(original->local_position.x, 0),
-                   mode == 0   ? "sleep 29b2: kept Animator revalidates after speculative prebind + component disable"
-                   : mode == 1 ? "sleep 29b2: kept Animator revalidates after speculative prebind + GO deactivate"
-                   : mode == 2 ? "sleep 29b2: kept Animator revalidates while continuously enabled after prebind"
-                               : "sleep 29b2: kept Animator revalidates after Play() + speculative prebind");
-            anim::release_timeline(tl_a, tl_dir->instance_id);
-            retire_object(tl_dir);
-            retire_object(tl_a->game_object);
-            retire_object(tl_a);
-            retire_object(replacement->game_object);
-            retire_object(original->game_object);
-            retire_object(a29->game_object);
-            retire_object(a29);
-            flush_graveyard();
-        }
-        // 29b3. Fresh Animator that receives Play() -> unrelated speculative prebind -> script edit ->
-        //       disable / rebind / set_controller(nullptr) before its first evaluation must not write back
-        //       speculative prebound defaults over script edits.
-        for (int op = 0; op < 3; op++) {
-            auto* a29 = make_animator("fresh_play_prebind", ctrl29);
-            auto* child = make_go("child", a29->game_object->transform())->transform();
-            auto* tl_a = make_animator("fresh_play_prebind_tl", nullptr);
-            auto* tl_dir = new PlayableDirector();
-            tl_a->game_object->add_component(tl_dir);
-            child->local_position = {1.0f, 0, 0};
-            a29->write_defaults_on_disable = true;
-            a29->keep_state_on_disable = true;
-            anim::play(a29, 0, 0, 0.0f, false);
-            anim::set_timeline_pose(tl_a, tl_dir->instance_id, {});
-            anim::apply_timeline_now(tl_a);
-            child->local_position = {9.0f, 0, 0};
-            if (op == 0) {
+        // 29b2. Speculative prebind on a sleeping kept Animator inside a Timeline subtree must preserve
+        //       pending hierarchy revalidation when disabled again before evaluation (component or GO),
+        //       when staying continuously enabled, and when Play() sets was_active before prebind + restructure.
+        {
+            AnimationClip* tl_dummy_clip = make_clip("tl_dummy_29b", 1.0f, true, std::make_shared<anim::ClipData>());
+            for (int mode = 0; mode < 4; mode++) {
+                auto* tl_a = make_animator("sleeper_prebind_tl", nullptr);
+                auto* tl_dir = new PlayableDirector();
+                tl_a->game_object->add_component(tl_dir);
+                auto* a29 = make_animator("sleeper_prebind", ctrl29);
+                a29->game_object->transform()->set_parent(tl_a->game_object->transform(), false);
+                auto* original = make_go("child", a29->game_object->transform())->transform();
+                a29->keep_state_on_disable = true;
+                step(2, 0.1f);
                 a29->enabled = false;
                 anim::behaviour_enabled_changed(a29);
                 step(1, 0.1f);
-            } else if (op == 1) {
-                anim::rebind(a29);
-            } else {
-                anim::set_controller(a29, nullptr);
+                // Enable -> (optional Play) -> ancestor speculative prebind (without evaluation) -> restructure.
+                a29->enabled = true;
+                anim::behaviour_enabled_changed(a29);
+                if (mode == 3) anim::play(a29, 0, 0, 0.0f, false);
+                anim::set_timeline_pose(tl_a, tl_dir->instance_id, {{anim::TimelineSample{tl_dummy_clip->instance_id, 0.0f, 1.0f}}});
+                anim::apply_timeline_now(tl_a);
+                if (mode == 0) {
+                    a29->enabled = false;
+                    anim::behaviour_enabled_changed(a29);
+                } else if (mode == 1) {
+                    a29->game_object->set_active_self(false);
+                }
+                original->game_object->name = "renamed";
+                original->bump_subtree_structure();
+                Transform* replacement = make_go("child", a29->game_object->transform())->transform();
+                if (mode == 0) {
+                    a29->enabled = true;
+                    anim::behaviour_enabled_changed(a29);
+                } else if (mode == 1) {
+                    a29->game_object->set_active_self(true);
+                }
+                original->local_position = {0, 0, 0};
+                step(1, 0.1f);
+                expect(near(replacement->local_position.x, 3) && near(original->local_position.x, 0),
+                       mode == 0   ? "sleep 29b2: kept Animator revalidates after speculative prebind + component disable"
+                       : mode == 1 ? "sleep 29b2: kept Animator revalidates after speculative prebind + GO deactivate"
+                       : mode == 2 ? "sleep 29b2: kept Animator revalidates while continuously enabled after prebind"
+                                   : "sleep 29b2: kept Animator revalidates after Play() + speculative prebind");
+                anim::release_timeline(tl_a, tl_dir->instance_id);
+                retire_object(replacement->game_object);
+                retire_object(original->game_object);
+                retire_object(a29->game_object);
+                retire_object(a29);
+                retire_object(tl_dir);
+                retire_object(tl_a->game_object);
+                retire_object(tl_a);
+                flush_graveyard();
             }
-            expect(near(child->local_position.x, 9.0f),
-                   op == 0   ? "sleep 29b3: Play() + prebind + disable before evaluate does not clobber"
-                   : op == 1 ? "sleep 29b3: Play() + prebind + rebind before evaluate does not clobber"
-                             : "sleep 29b3: Play() + prebind + set_controller(null) before evaluate does not clobber");
-            anim::release_timeline(tl_a, tl_dir->instance_id);
-            retire_object(tl_dir);
-            retire_object(tl_a->game_object);
-            retire_object(tl_a);
-            retire_object(child->game_object);
-            retire_object(a29->game_object);
-            retire_object(a29);
+            // 29b3. An unrelated Timeline's manual apply_timeline_now() (empty or non-empty) must NEVER
+            //       speculatively prebind an outside Animator: a script edit before first evaluation still
+            //       becomes its captured default (verified through first evaluation + write_defaults()).
+            for (int non_empty = 0; non_empty < 2; non_empty++) {
+                auto* a29 = make_animator("fresh_unrelated_tl", ctrl29);
+                auto* child = make_go("child", a29->game_object->transform())->transform();
+                auto* tl_a = make_animator("unrelated_tl", nullptr);
+                auto* tl_dir = new PlayableDirector();
+                tl_a->game_object->add_component(tl_dir);
+                child->local_position = {1.0f, 0, 0};
+                anim::play(a29, 0, 0, 0.0f, false);
+                if (non_empty) {
+                    anim::set_timeline_pose(tl_a, tl_dir->instance_id,
+                                            {{anim::TimelineSample{tl_dummy_clip->instance_id, 0.0f, 1.0f}}});
+                } else {
+                    anim::set_timeline_pose(tl_a, tl_dir->instance_id, {});
+                }
+                anim::apply_timeline_now(tl_a);
+                child->local_position = {9.0f, 0, 0};
+                step(1, 0.1f);
+                expect(near(child->local_position.x, 3.0f),
+                       "sleep 29b3: first evaluation after unrelated Timeline animates to 3");
+                anim::write_defaults(a29);
+                expect(near(child->local_position.x, 9.0f),
+                       non_empty ? "sleep 29b3: unrelated non-empty Timeline does not capture stale default"
+                                 : "sleep 29b3: unrelated empty Timeline does not capture stale default");
+                anim::release_timeline(tl_a, tl_dir->instance_id);
+                retire_object(tl_dir);
+                retire_object(tl_a->game_object);
+                retire_object(tl_a);
+                retire_object(child->game_object);
+                retire_object(a29->game_object);
+                retire_object(a29);
+                flush_graveyard();
+            }
+            // 29b4. Fresh Animator inside a Timeline subtree that receives Play() -> ancestor speculative
+            //       prebind -> script edit -> disable / rebind / set_controller(nullptr) before first
+            //       evaluation must not write back speculative prebound defaults over script edits.
+            for (int op = 0; op < 3; op++) {
+                auto* tl_a = make_animator("fresh_play_prebind_tl", nullptr);
+                auto* tl_dir = new PlayableDirector();
+                tl_a->game_object->add_component(tl_dir);
+                auto* a29 = make_animator("fresh_play_prebind", ctrl29);
+                a29->game_object->transform()->set_parent(tl_a->game_object->transform(), false);
+                auto* child = make_go("child", a29->game_object->transform())->transform();
+                child->local_position = {1.0f, 0, 0};
+                a29->write_defaults_on_disable = true;
+                a29->keep_state_on_disable = true;
+                anim::play(a29, 0, 0, 0.0f, false);
+                anim::set_timeline_pose(tl_a, tl_dir->instance_id,
+                                        {{anim::TimelineSample{tl_dummy_clip->instance_id, 0.0f, 1.0f}}});
+                anim::apply_timeline_now(tl_a);
+                child->local_position = {9.0f, 0, 0};
+                if (op == 0) {
+                    a29->enabled = false;
+                    anim::behaviour_enabled_changed(a29);
+                    step(1, 0.1f);
+                } else if (op == 1) {
+                    anim::rebind(a29);
+                } else {
+                    anim::set_controller(a29, nullptr);
+                }
+                expect(near(child->local_position.x, 9.0f),
+                       op == 0   ? "sleep 29b4: Play() + ancestor prebind + disable before evaluate does not clobber"
+                       : op == 1 ? "sleep 29b4: Play() + ancestor prebind + rebind before evaluate does not clobber"
+                                 : "sleep 29b4: Play() + ancestor prebind + set_controller(null) before evaluate does not clobber");
+                anim::release_timeline(tl_a, tl_dir->instance_id);
+                retire_object(child->game_object);
+                retire_object(a29->game_object);
+                retire_object(a29);
+                retire_object(tl_dir);
+                retire_object(tl_a->game_object);
+                retire_object(tl_a);
+                flush_graveyard();
+            }
+            retire_object(tl_dummy_clip);
             flush_graveyard();
         }
         // 29c. An override switched while it sleeps: woken, it binds to the new override's curves. The old one's scale

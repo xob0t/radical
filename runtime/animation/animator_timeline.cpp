@@ -332,6 +332,12 @@ bool director_alive(int32_t id) {
 
 }  // namespace
 
+static bool timeline_has_samples(const TimelineRuntime& tl) {
+    for (const auto& layer : tl.layers)
+        if (!layer.empty()) return true;
+    return false;
+}
+
 // The Animators directors hold, before the controllers run: a destroyed director's Animators are let go
 // (release_timeline); the others get the pose set for this frame, in creation order.
 void apply_timelines() {
@@ -366,6 +372,8 @@ void apply_timelines() {
             a->timeline->pending = false;
             continue;
         }
+        if (timeline_has_samples(*a->timeline) && a->game_object)
+            prebind_runnable_animators(1, a->game_object->transform());
         apply_timeline(a);
     }
 }
@@ -390,7 +398,8 @@ int32_t timeline_director(const Animator* a) { return a && a->timeline ? a->time
 void apply_timeline_now(Animator* a) {
     if (!a || a->destroying || !a->timeline || !a->timeline->pending) return;
     if (!animator_runs(a)) return;  // applied when it runs again, as in the update
-    prebind_runnable_animators();
+    if (timeline_has_samples(*a->timeline) && a->game_object)
+        prebind_runnable_animators(-1, a->game_object->transform());
     apply_timeline(a);
 }
 
