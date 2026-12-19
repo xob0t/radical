@@ -456,7 +456,8 @@ def select_missing_jobs(jobs, cache_dir, *, require_psp2cgc=False):
                 # An auto build may have mixed in Vita3K blobs. Check each
                 # entry's recorded compiler, not just the last run's manifest.
                 size, = struct.unpack_from("<I", data, 16)
-                if not require_psp2cgc or data[20:20 + size].startswith(b"psp2cgc"):
+                identity = data[20:20 + size]
+                if not require_psp2cgc or re.search(rb"(?:^|[\\/])psp2cgc(?:\.exe)?(?:[:\s]|$)", identity, re.I):
                     present.append(j["key"])
                     continue
         missing.append(j)
@@ -483,7 +484,7 @@ def _resolve_executable(value, path_env=None):
     return Path(found) if found else None
 
 
-def find_psp2cgc(psp2cgc=None, env=None, config=None):
+def find_psp2cgc(psp2cgc=None, env=None, config=None, *, auto=False):
     """Locates a local psp2cgc compiler executable via --psp2cgc, RADICAL_PSP2CGC, local.json (`psp2cgc`),
     or PATH (in that order). Returns a Path or None. Raises PrecompileError if an explicit path is invalid."""
     eff_env = os.environ if env is None else env
@@ -518,6 +519,9 @@ def find_psp2cgc(psp2cgc=None, env=None, config=None):
         return exe
     found = shutil.which("psp2cgc", path=path_env)
     if not found and sys.platform.startswith("linux"):
+        # A PE found incidentally on PATH must not displace Vita3K without Wine.
+        if auto and not all(shutil.which(tool, path=path_env) for tool in ("wine", "wineserver")):
+            return None
         # Wine can read a PE without the Unix executable bit.
         for folder in (path_env if path_env is not None else os.defpath).split(os.pathsep):
             exe = Path(folder) / "psp2cgc.exe"
@@ -532,7 +536,7 @@ def resolve_backend(backend="auto", psp2cgc=None, env=None, config=None):
         raise PrecompileError(f"unknown backend {backend!r} (expected one of {', '.join(BACKENDS)})")
     if backend == "vita3k":
         return "vita3k", None
-    exe = find_psp2cgc(psp2cgc=psp2cgc, env=env, config=config)
+    exe = find_psp2cgc(psp2cgc=psp2cgc, env=env, config=config, auto=backend == "auto")
     if exe is not None:
         return "psp2cgc", exe
     if backend == "psp2cgc":
@@ -552,8 +556,11 @@ def _wine_prefix(exe):
         raise PrecompileError("psp2cgc.exe on Linux requires wine and wineserver on PATH")
     try:
         # Don't leave a pipe open in the background server or stop other Wine users.
-        subprocess.run([server, "-p60"], check=True, timeout=15,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = subprocess.run([server, "-p60"], timeout=15,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Wine exits with 2 when another server already owns this prefix's lock.
+        if result.returncode != 2:
+            result.check_returncode()
     except (OSError, subprocess.SubprocessError) as e:
         raise PrecompileError(f"cannot start persistent wineserver: {e}") from e
     return [wine]

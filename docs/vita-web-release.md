@@ -10,8 +10,8 @@ forks and pull requests. A runner label alone is not an access boundary.
 
 Provision the port's usual command-line build environment, including Git Bash,
 Python, the game and port-specific conversion tools, the Vita build host, a built
-Radical PC checkout and its generated schemas. Set `RADICAL_ROOT` to that checkout
-and `RADICAL_PSP2CGC` to an absolute path outside the Actions workspace. Use the
+Radical PC checkout and its generated schemas. Set `RADICAL_ROOT` to that checkout.
+For precompiled releases, set `RADICAL_PSP2CGC` to an absolute path outside the Actions workspace. Use the
 matching pinned dn2cpp checkout. Keep private inputs outside the checkout that
 Actions cleans. Never commit or download the compiler in a workflow.
 
