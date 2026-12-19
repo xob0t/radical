@@ -2222,6 +2222,20 @@ void mark_subtree_anim_bound_transforms_shared(Transform* t, int depth = 0) {
     for (Transform* c : t->children) mark_subtree_anim_bound_transforms_shared(c, depth + 1);
 }
 
+void reset_speculative_prebind(Animator* a) {
+    if (!a || !a->runtime || a->runtime->evaluating) return;
+    if (a->runtime->prebound_only) {
+        // Drop speculatively pre-bound defaults if deactivated before ever evaluating; never touch a
+        // previously evaluated runtime (e.g. keepAnimatorStateOnDisable) whose original defaults must survive.
+        a->runtime->bound = false;
+        a->runtime->prebound_only = false;
+    } else if (a->runtime->bound && !a->runtime->was_active) {
+        // Speculative prebinding may have consumed `revalidate` on a sleeping kept Animator before it
+        // evaluated; restore it so the next activation still checks for hierarchy changes.
+        a->runtime->revalidate = true;
+    }
+}
+
 void on_animator_game_object_activity_changed(GameObject* go) {
     if (!go) return;
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
@@ -2230,12 +2244,7 @@ void on_animator_game_object_activity_changed(GameObject* go) {
             auto* a = static_cast<Animator*>(c);
             const bool runs = animator_runs(a);
             if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
-            // Drop speculatively pre-bound defaults if deactivated before ever evaluating; never touch a
-            // previously evaluated runtime (e.g. keepAnimatorStateOnDisable) whose original defaults must survive.
-            if (!runs && a->runtime && a->runtime->prebound_only && !a->runtime->evaluating) {
-                a->runtime->bound = false;
-                a->runtime->prebound_only = false;
-            }
+            if (!runs) reset_speculative_prebind(a);
             if (!runs) record_mid_pass_inactive_locked(a);
             g_active_animators.sync_locked(a);
         }
@@ -2249,10 +2258,7 @@ void on_animator_component_changed(Component* c) {
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     const bool runs = animator_runs(a);
     if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
-    if (!runs && a->runtime && a->runtime->prebound_only && !a->runtime->evaluating) {
-        a->runtime->bound = false;
-        a->runtime->prebound_only = false;
-    }
+    if (!runs) reset_speculative_prebind(a);
     if (!runs) record_mid_pass_inactive_locked(a);
     g_active_animators.sync_locked(a);
 }
@@ -2445,10 +2451,7 @@ void behaviour_enabled_changed(Behaviour* b) {
     auto* a = static_cast<Animator*>(b);
     const bool runs = animator_runs(a);
     if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
-    if (!runs && a->runtime && a->runtime->prebound_only && !a->runtime->evaluating) {
-        a->runtime->bound = false;
-        a->runtime->prebound_only = false;
-    }
+    if (!runs) reset_speculative_prebind(a);
     if (!runs) {
         std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
         record_mid_pass_inactive_locked(a);
