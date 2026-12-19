@@ -4,6 +4,7 @@
 // checked first so normal boots need zero runtime compiles and never load libshacccg.suprx. Any
 // miss falls back to the writable runtime cache (ux0:data), and only an uncached miss loads
 // ur0:data/libshacccg.suprx and compiles with SceShaccCg.
+#include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/modulemgr.h>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
 
 #include "core/log.h"
 #include "core/mutex.h"
@@ -395,9 +397,31 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
     std::lock_guard<platform::Mutex> lock(g_mutex);
     g_stats.runtime_compiles++;
     make_dirs(g_cache_dir);
-    out.write_failed = !write_file(path, wrap_entry(key, identity, out.gxp));
-    if (out.write_failed) RWARN("shacccg", "could not write %s", path.c_str());
+    if (!write_file(path, wrap_entry(key, identity, out.gxp)))
+        RWARN("shacccg", "could not write %s", path.c_str());
     return true;
+}
+
+// Look up legacy per-key files and the two clear programs created during display
+// startup. One directory scan avoids an open for every absent key on the memory card.
+static void restore_loose_shaders(const std::vector<CgCompileJob>& jobs, std::vector<LaunchGroup>& groups,
+                                  const std::string& identity) {
+    SceUID dir = sceIoDopen(g_cache_dir.c_str());
+    if (dir < 0) return;
+    std::unordered_set<std::string> names;
+    SceIoDirent ent{};
+    while (sceIoDread(dir, &ent) > 0) names.emplace(ent.d_name);
+    sceIoDclose(dir);
+    std::vector<uint8_t> file;
+    std::string why;
+    for (auto& group : groups) {
+        if (!group.gxp.empty()) continue;
+        for (unsigned i : group.jobs) {
+            const auto key = jobs[i].key;
+            if (names.count(cache_filename(key)) && read_file(cache_file(key), file) &&
+                unwrap_entry(file, key, identity, true, group.gxp, why)) break;
+        }
+    }
 }
 
 bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
@@ -426,39 +450,87 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
         RLOG("shacccg", "first launch: verified %u shaders in %.2f s", unsigned(jobs.size()), platform::now() - start);
     } else {
         if (!reason.empty()) RLOG("shacccg", "rebuilding shader pack: %s", reason.c_str());
-        // compile() validates and saves each job independently. Interruptions, updates and
-        // invalid packs all resume from these files. Publish only after the last job succeeded.
-        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> entries;
         const unsigned total = unsigned(jobs.size());
-        entries.resize(total);
-        const auto before = shader_cache_stats();
         if (!progress(0, total)) return why = "Could not start the shader display.", false;
-        // Unique keys give workers disjoint files and result slots. Only the first failure
-        // writes why. Join all workers before reading it or publishing the completed pack.
+        if (compile_options_text() != render::kCgCompileOptions)
+            return why = "Shader compiler options do not match this build.", false;
+        auto groups = group_launch_jobs(jobs);
+        const std::string checkpoint = pack_path + ".partial";
+        const double read_start = platform::now();
+        // Reuse intact members of an outdated pack, then the last checkpoint. A power
+        // loss between remove and rename can leave only the temporary file.
+        restore_launch_groups(jobs, groups, pack, identity);
+        if (read_file(checkpoint, pack) || read_file(checkpoint + ".tmp", pack))
+            restore_launch_groups(jobs, groups, pack, identity);
+        pack.clear();
+        make_dirs(g_cache_dir);
+        restore_loose_shaders(jobs, groups, identity);
+        const double read_seconds = platform::now() - read_start;
+
+        // Checkpoints need just one validated entry per group. Seed them with every
+        // recovered group so interrupting a resume cannot discard earlier progress.
+        using Entry = std::pair<uint64_t, std::vector<uint8_t>>;
+        std::vector<Entry> saved;
+        std::vector<Entry> entries(total);
+        for (const auto& group : groups) {
+            if (group.gxp.empty()) continue;
+            const auto key = jobs[group.jobs.front()].key;
+            saved.emplace_back(key, wrap_entry(key, identity, group.gxp));
+        }
+        const unsigned reused = unsigned(saved.size());
+        constexpr unsigned checkpoint_interval = 24;
+        unsigned compiled = 0;
+        double compiler_seconds = 0, write_seconds = 0;
+        platform::Mutex save_mutex;
+        auto save_checkpoint = [&] {
+            const auto bytes = encode_cache_pack(saved);
+            const double t = platform::now();
+            const bool ok = write_file(checkpoint, bytes);
+            write_seconds += platform::now() - t;
+            return ok;
+        };
+        // Workers own disjoint groups and result slots. Only the first failure writes
+        // why. Join all workers before reading it or publishing the completed pack.
         std::atomic<unsigned> next{0}, done{0};
         std::atomic<bool> stopped{false};
         auto compile_jobs = [&](bool inline_run) {
             while (!stopped.load()) {
-                unsigned i = next.fetch_add(1);
-                if (i >= total) return;
-                const auto& j = jobs[i];
-                CompileResult result;
-                if (!compile(j.stage, j.source, j.defines, result) || result.write_failed) {
-                    if (!stopped.exchange(true))
-                        why = result.write_failed ? "Cannot save shaders. Check free space on ux0: and restart the game."
-                                                  : "Could not prepare " + j.label + ". " + result.log;
-                    return;
+                const unsigned index = next.fetch_add(1);
+                if (index >= groups.size()) return;
+                auto& group = groups[index];
+                const auto& j = jobs[group.jobs.front()];
+                if (group.gxp.empty()) {
+                    CompileResult result;
+                    const double t = platform::now();
+                    if (!compiler_available(&result.log) ||
+                        !run_compiler(j.stage, j.source, j.defines, kCompileFastmath, kCompileFastprecision, result)) {
+                        if (!stopped.exchange(true)) why = "Could not prepare " + j.label + ". " + result.log;
+                        return;
+                    }
+                    const double seconds = platform::now() - t;
+                    group.gxp = std::move(result.gxp);
+                    std::lock_guard<platform::Mutex> lock(save_mutex);
+                    compiler_seconds += seconds;
+                    saved.emplace_back(j.key, wrap_entry(j.key, identity, group.gxp));
+                    if (++compiled % checkpoint_interval == 0 && !save_checkpoint()) {
+                        if (!stopped.exchange(true))
+                            why = "Cannot save shaders. Check free space on ux0: and restart the game.";
+                        return;
+                    }
                 }
-                entries[i] = {j.key, wrap_entry(j.key, identity, result.gxp)};
-                unsigned count = done.fetch_add(1) + 1;
+                for (unsigned i : group.jobs)
+                    entries[i] = {jobs[i].key, wrap_entry(jobs[i].key, identity, group.gxp)};
+                const unsigned n = unsigned(group.jobs.size());
+                const unsigned count = done.fetch_add(n) + n;
                 if (inline_run && count < total && !progress(count, total)) {
                     why = "Shader preparation interrupted.";
                     stopped.store(true);
                     return;
                 }
-                if (count % 50 == 0) RLOG("shacccg", "preparing shaders %u/%u", count, total);
+                if (count / 50 != (count - n) / 50) RLOG("shacccg", "preparing shaders %u/%u", count, total);
             }
         };
+
         auto worker = [&] {
             CompilerScratch cache;
             compile_jobs(false);
@@ -466,7 +538,7 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
         // Keep ticking the screen during slow jobs. If a thread cannot start, use the
         // workers already running, or update between jobs if no stack was available.
         platform::NativeThread workers[kMaxShaderWorkers];
-        const unsigned wanted = shader_worker_count(std::getenv("RADICAL_SHADER_WORKERS"), total);
+        const unsigned wanted = shader_worker_count(std::getenv("RADICAL_SHADER_WORKERS"), unsigned(groups.size()));
         unsigned started = 0;
         using Priority = platform::NativeThread::Priority;
         while (started < wanted) {
@@ -488,14 +560,30 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
             platform::sleep_until(deadline);
         }
         for (auto& thread : workers) thread.join();
-        if (stopped.load()) return false;
+        {
+            std::lock_guard<platform::Mutex> lock(g_mutex);
+            g_stats.runtime_compiles += compiled;
+            g_stats.misses += compiled;
+            g_stats.runtime_cache_hits += reused;
+        }
+        if (stopped.load()) {
+            if (compiled % checkpoint_interval != 0) save_checkpoint();
+            return false;
+        }
         pack = encode_cache_pack(entries);
         if (!valid_launch_pack(jobs, pack, identity, why)) return false;
-        if (!write_file(pack_path, pack))
+        const double publish = platform::now();
+        if (!write_file(pack_path, pack)) {
+            if (compiled % checkpoint_interval != 0) save_checkpoint();
             return why = "Cannot save the shader pack. Check free space on ux0: and restart the game.", false;
+        }
+        sceIoRemove(checkpoint.c_str());
+        sceIoRemove((checkpoint + ".tmp").c_str());
+        write_seconds += platform::now() - publish;
         progress(total, total);
-        RLOG("shacccg", "prepared %u shaders (%u compiled) in %.2f s", total,
-             unsigned(shader_cache_stats().runtime_compiles - before.runtime_compiles), platform::now() - start);
+        RLOG("shacccg", "prepared %u shaders (%u compiled) in %.2f s", total, compiled, platform::now() - start);
+        RLOG("shacccg", "%u groups, %u reused; compiler %.2f worker-s, cache reads %.2f s, writes %.2f s",
+             unsigned(groups.size()), reused, compiler_seconds, read_seconds, write_seconds);
     }
     // Install the verified bytes directly. Optional render paths use this same resident
     // index for has_precompiled_entry() and load_precompiled() as for a shipped pack.

@@ -24,13 +24,23 @@ By default the Vita starts up to three compiler workers to use all three applica
 priority so the display thread can update while all three workers are busy. Each worker requests a 1 MiB
 stack and reuses up to 2 MiB of freed compiler payloads to reduce contention on the game heap.
 Set `RADICAL_SHADER_WORKERS` to `1`, `2` or `3` to override the count. Other values use the default.
-The host starts at most one worker per job. If a thread cannot start, the others continue. If none start,
+The host starts at most one worker per group. If a thread cannot start, the others continue. If none start,
 the boot thread prepares the shaders and updates the screen between jobs.
 
-Closing the game leaves finished entries in `ux0:data/radical-game/<title ID>/shader-cache/`. A later launch reuses them and
-compiles only what is missing or invalid. Once complete, `ready.bin` in that directory supplies the same resident
-index as a shipped pack, including optional rendering paths. Startup verifies the keys, compiler identity when
-available, checksums and GXP layout before skipping preparation. Unexpected variants can still compile on demand.
+Preparation groups variants with the same stage, exact Cg source and ordered defines that occur as
+identifiers in that source. A group compiles one unmodified job. Token pasting, includes and complex
+defines prevent sharing. Each original key gets its own validated entry in the final pack, so progress
+can advance by several jobs at once. The job list and the cache format stay unchanged.
+
+The host saves one representative per completed group to `ready.bin.partial` under
+`ux0:data/radical-game/<title ID>/shader-cache/` every 24 new compiles. After an interruption it can
+repeat work since the last checkpoint. It also reuses valid entries from an older pack and individual
+`.gxp` files. Only a complete, validated pack becomes `ready.bin`. Startup verifies the keys, compiler
+identity when available, checksums and GXP layout before skipping preparation. Unexpected variants can
+still compile on demand.
+
+The preparation log reports elapsed time, groups reused, cumulative compiler time across workers, and
+time spent reading and writing the writable cache. Worker times overlap each other and storage I/O.
 
 Choose one of `--first-launch-shaders`, `--precompile-shaders` or `--vita-shader-cache DIR`. Without any of them,
 compilation stays on demand. A shipped cache or explicit shader cache override takes precedence over first-launch

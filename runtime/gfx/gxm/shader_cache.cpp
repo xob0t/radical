@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <string_view>
+#include <tuple>
 
 namespace radical::gfx::gxm {
 
@@ -854,6 +857,84 @@ const CachePackEntry* find_in_cache_pack(const std::vector<CachePackEntry>& inde
                                [](const CachePackEntry& e, uint64_t k) { return e.key < k; });
     if (it != index.end() && it->key == key) return &*it;
     return nullptr;
+}
+
+namespace {
+
+bool ident_start(char c) {
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+bool ident_char(char c) { return ident_start(c) || (c >= '0' && c <= '9'); }
+
+// Keep comments and inactive branches. A false positive only costs an extra compile.
+// Join continued lines before checking identifiers and token paste operators.
+bool launch_defines(const CgCompileJob& job, std::vector<std::string_view>& used) {
+    std::string_view source = job.source;
+    std::string joined;
+    if (source.find('\\') != source.npos) {
+        joined.reserve(source.size());
+        for (size_t i = 0; i < source.size(); ++i) {
+            if (source[i] != '\\') {
+                joined += source[i];
+                continue;
+            }
+            if (source.substr(i, 2) == "\\\n") ++i;
+            else if (source.substr(i, 3) == "\\\r\n") i += 2;
+            else return false;
+        }
+        source = joined;
+    }
+    // These can introduce tokens absent from the original text.
+    for (auto token : {"##", "%:", "??", "include", "import"})
+        if (source.find(token) != source.npos) return false;
+    for (const auto& d : job.defines) {
+        if (d.empty() || !ident_start(d.front()) || !std::all_of(d.begin(), d.end(), ident_char))
+            return false;  // e.g. NAME=VALUE may itself reference another define
+        for (size_t i = source.find(d); i != source.npos; i = source.find(d, i + d.size())) {
+            const size_t end = i + d.size();
+            if ((!i || !ident_char(source[i - 1])) && (end == source.size() || !ident_char(source[end]))) {
+                used.push_back(d);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+std::vector<LaunchGroup> group_launch_jobs(const std::vector<CgCompileJob>& jobs) {
+    using Key = std::tuple<Stage, std::string_view, std::vector<std::string_view>>;
+    std::map<Key, size_t> seen;
+    std::vector<LaunchGroup> groups;
+    for (unsigned i = 0; i < jobs.size(); ++i) {
+        const auto& job = jobs[i];
+        size_t group = groups.size();
+        std::vector<std::string_view> used;
+        if (launch_defines(job, used))
+            group = seen.emplace(Key{job.stage, job.source, std::move(used)}, group).first->second;
+        if (group == groups.size()) groups.emplace_back();
+        groups[group].jobs.push_back(i);
+    }
+    return groups;
+}
+
+void restore_launch_groups(const std::vector<CgCompileJob>& jobs, std::vector<LaunchGroup>& groups,
+                           const std::vector<uint8_t>& pack, const std::string& identity) {
+    std::vector<CachePackEntry> index;
+    std::string why;
+    if (!parse_cache_pack_index(pack.data(), pack.size(), pack.size(), index, why)) return;
+    std::vector<uint8_t> entry;
+    for (auto& group : groups) {
+        if (!group.gxp.empty()) continue;
+        for (unsigned i : group.jobs) {
+            const auto* e = find_in_cache_pack(index, jobs[i].key);
+            if (!e) continue;
+            entry.assign(pack.begin() + e->offset, pack.begin() + e->offset + e->size);
+            if (unwrap_entry(entry, e->key, identity, true, group.gxp, why)) break;
+        }
+    }
 }
 
 bool valid_launch_pack(const std::vector<CgCompileJob>& jobs, const std::vector<uint8_t>& pack,

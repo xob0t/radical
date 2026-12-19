@@ -152,7 +152,6 @@ struct CompileResult {
     std::string log;  // the compiler's diagnostics, or why nothing was compiled
     bool from_cache = false;
     bool from_precompiled = false;
-    bool write_failed = false;  // a live draw can still use the result, first-launch setup must report it
     double seconds = 0;  // compile (or cache read) time
 };
 struct ShaderCacheStats {
