@@ -114,6 +114,7 @@ struct Slot {
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
     bool last_write_was_def = false;
+    bool retain_prebound_def = false;     // keep this slot's captured default across partial speculative prebind
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
 };
@@ -413,6 +414,10 @@ struct AnimatorRuntime {
     // evaluate(). Distinguishes speculative prebinds (whose defaults may be discarded if deactivated before first
     // evaluate) from kept runtimes (keepAnimatorStateOnDisable) whose original rest defaults must survive sleep.
     bool prebound_only = false;
+    // Set when speculative prebinding (manual PlayableDirector.Evaluate() or cross-mode Timeline write)
+    // retained defaults only for specific slots written by a Timeline (Slot::retain_prebound_def); untouched
+    // slots recapture fresh scene defaults when the Animator next binds for evaluation.
+    bool prebound_partial = false;
     // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
@@ -512,7 +517,7 @@ struct TimelineRuntime {
 
 // ---- shared by the Animator's translation units ----------------------------------------------------------------
 
-void apply_layered_pose(Component* owner, const std::shared_ptr<TimelineRuntime>& pose);
+void apply_layered_pose(Component* owner, const std::shared_ptr<TimelineRuntime>& pose, int prebind_which = -2);
 
 // animator.cpp
 void collect_events(const Component* a, const Contribution& c, std::vector<PendingEvent>& out);
@@ -523,6 +528,7 @@ void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, co
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
 void prebind_runnable_animators(int which = -1, const Transform* scope_root = nullptr);
+void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 
 // animator_binding.cpp
@@ -542,7 +548,7 @@ int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
-void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous, bool only_retained = false);
 
 // animator_state_machine.cpp
 const StateMachine* machine_of(const AnimatorRuntime& rt, int32_t layer);

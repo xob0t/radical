@@ -1153,11 +1153,12 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
 // A new child or material can require resolving paths again while the controller is kept.
 // Retain defaults only for the same property on the same object. Material properties depend
 // on the current material, which can change independently of its renderer.
-void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) {
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous, bool only_retained) {
     previous.swap(rt.slots);
     bind(a, rt);
     ensure_slot_keys_built(rt);
     for (const Slot& old : previous) {
+        if (only_retained && !old.retain_prebound_def) continue;
         const int32_t i = rt.slot_keys.find({old.target, old.key_attr, uint8_t(old.kind), old.key_custom_type, 0});
         if (i < 0) continue;
         Slot& s = rt.slots[size_t(i)];
@@ -1165,6 +1166,7 @@ void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) 
             continue;
         std::memcpy(s.def, old.def, sizeof s.def);
         s.def_obj = old.def_obj;
+        if (only_retained) s.retain_prebound_def = true;
     }
     previous.clear();
 }

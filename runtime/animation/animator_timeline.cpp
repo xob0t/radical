@@ -31,14 +31,14 @@ std::vector<int32_t>& timeline_animators() {
 // The pose a director set for this frame, over what the Animator's controller wrote: each layer's clips blended by
 // their weights, over the layers before it (the first over the defaults, so gaps and partial weights reach them).
 // Lifetime as in evaluate(): writes may run scripts that destroy the Animator or drop its timeline.
-void apply_timeline(Animator* a) {
-    apply_layered_pose(a, a->timeline);
+void apply_timeline(Animator* a, int prebind_which) {
+    apply_layered_pose(a, a->timeline, prebind_which);
 }
 
 }  // namespace
 
 // Timeline and legacy Animation both supply a stack of weighted clip samples without a controller.
-void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& pose) {
+void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& pose, int prebind_which) {
     const auto hold = pose;  // a callback may destroy the owner or release the timeline
     TimelineRuntime* tl = hold.get();
     const bool legacy = a->class_id == ClassID::Animation;
@@ -280,6 +280,24 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
         }
     }
 
+    // Prebind descendant Animators ONLY for the exact slots this Timeline is actually about to write
+    // (including cached slot defaults written during Timeline gaps), so pre-Timeline rest poses are
+    // captured without pinning defaults for untouched properties.
+    if (!legacy && prebind_which >= -1 && !rt.slots.empty()) {
+        std::vector<const Slot*> written_slots;
+        written_slots.reserve(rt.slots.size());
+        for (size_t si = 0; si < rt.slots.size(); si++) {
+            Slot& s = rt.slots[si];
+            if (s.kind == Kind::Root) continue;
+            if (!slot_target(s)) continue;
+            written_slots.push_back(&s);
+        }
+        if (!written_slots.empty()) {
+            prebind_for_timeline_writes(prebind_which, root, written_slots);
+            if (!still_ours()) return;
+        }
+    }
+
     // The scene: every property the tracks' clips bind, the default where no clip animates it now.
     const uint16_t writer_depth = legacy ? 0 : transform_depth(root);
     std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
@@ -332,12 +350,6 @@ bool director_alive(int32_t id) {
 
 }  // namespace
 
-static bool timeline_has_samples(const TimelineRuntime& tl) {
-    for (const auto& layer : tl.layers)
-        if (!layer.empty()) return true;
-    return false;
-}
-
 // The Animators directors hold, before the controllers run: a destroyed director's Animators are let go
 // (release_timeline); the others get the pose set for this frame, in creation order.
 void apply_timelines() {
@@ -372,9 +384,7 @@ void apply_timelines() {
             a->timeline->pending = false;
             continue;
         }
-        if (timeline_has_samples(*a->timeline) && a->game_object)
-            prebind_runnable_animators(1, a->game_object->transform());
-        apply_timeline(a);
+        apply_timeline(a, 1);
     }
 }
 
@@ -398,9 +408,7 @@ int32_t timeline_director(const Animator* a) { return a && a->timeline ? a->time
 void apply_timeline_now(Animator* a) {
     if (!a || a->destroying || !a->timeline || !a->timeline->pending) return;
     if (!animator_runs(a)) return;  // applied when it runs again, as in the update
-    if (timeline_has_samples(*a->timeline) && a->game_object)
-        prebind_runnable_animators(-1, a->game_object->transform());
-    apply_timeline(a);
+    apply_timeline(a, -1);
 }
 
 void release_timeline(Animator* a, int32_t director_id) {
