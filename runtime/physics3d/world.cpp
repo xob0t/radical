@@ -223,6 +223,7 @@ struct World {
     uint64_t transform_epoch = 0;
     uint64_t reparent_epoch = 0;
     uint64_t structure_epoch = 0;
+    uint64_t contact_listen_epoch = 0;
     uint64_t mesh_rev_epoch = 0;
     uint64_t controller_activity_epoch = 0;
     uint64_t last_removal_epoch = 0;
@@ -245,6 +246,7 @@ ClassCache<ConstantForce> constant_forces(ClassID::ConstantForce);
 
 std::atomic<uint64_t> g_activity_epoch{1};
 std::atomic<uint64_t> g_structure_epoch{1};
+std::atomic<uint64_t> g_contact_listen_epoch{1};
 std::atomic<uint64_t> g_controller_activity_epoch{1};
 SyncStats g_sync_stats{};
 
@@ -288,6 +290,11 @@ uint8_t contact_listen_for(const GameObject* go) {
 
 void on_component_attach(Component* c) {
     if (!c) return;
+    if (c->class_id == ClassID::CharacterJoint) {
+        g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_contact_listen_epoch.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (is_physics3d_component(c->class_id)) {
         g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
         g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -301,7 +308,8 @@ void on_component_attach(Component* c) {
         if (!klass || (player::physics3d_message_mask(c->game_object) &
                        (player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionStay3D |
                         player::kPhysicsCollisionExit3D))) {
-            g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
+            // Contact listener bits only affect simulation steps, not scene queries or CharacterController.Move.
+            g_contact_listen_epoch.fetch_add(1, std::memory_order_relaxed);
         }
     }
 }
@@ -1086,6 +1094,7 @@ static void sync_world(bool simulate) {
     world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
     world.reparent_epoch = physics3d_reparent_generation();
     world.structure_epoch = g_structure_epoch.load(std::memory_order_relaxed);
+    world.contact_listen_epoch = g_contact_listen_epoch.load(std::memory_order_relaxed);
     world.mesh_rev_epoch = render::Mesh::physics3d_revision();
     world.controller_activity_epoch = g_controller_activity_epoch.load(std::memory_order_relaxed);
     const uint64_t aep = g_activity_epoch.load(std::memory_order_relaxed);
@@ -1167,14 +1176,19 @@ static bool query_structural_sync_needed() {
            world.controller_activity_epoch != g_controller_activity_epoch.load(std::memory_order_relaxed);
 }
 
-static bool full_sync_needed() {
+static bool query_full_sync_needed() {
     return query_structural_sync_needed() ||
            world.bodies.generation_changed() ||
-           world.joints.generation_changed() ||
            world.reparent_epoch != physics3d_reparent_generation() ||
            world.structure_epoch != g_structure_epoch.load(std::memory_order_relaxed) ||
            world.mesh_rev_epoch != render::Mesh::physics3d_revision() ||
            !world.removals.empty();
+}
+
+static bool full_sync_needed() {
+    return query_full_sync_needed() ||
+           world.joints.generation_changed() ||
+           world.contact_listen_epoch != g_contact_listen_epoch.load(std::memory_order_relaxed);
 }
 
 static Rigidbody* own_rigidbody(GameObject* go) {
@@ -1807,7 +1821,7 @@ static bool pending_auto_sync(uint64_t query_layers = kAllSyncLayers) {
 }
 
 static void sync_incremental_or_full(uint64_t query_layers = kAllSyncLayers) {
-    if (full_sync_needed()) {
+    if (query_full_sync_needed()) {
         sync_world(false);
     } else if (world.transform_epoch != Transform::physics3d_change_generation.load(std::memory_order_relaxed) ||
                (world.pending_dirty_layers & query_layers) != 0) {

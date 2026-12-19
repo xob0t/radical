@@ -189,6 +189,27 @@ void exercise() {
     player::set_behaviour_enabled(replacement, true);
     on_enter = [&] { settings().layers[31] &= ~1u; };
     expect(step() == 1 && step() == 0, "one-sided mask edit during dispatch suppresses later deliveries");
+    on_enter = {};
+    settings().layers[31] |= 1u;
+
+    // Attaching a MonoBehaviour with OnCollision* must update contact notification on the next fixed step
+    // without forcing a full structural collider walk on scene queries (Raycast / CharacterController.Move).
+    auto* wall = player::create_game_object("Wall");
+    wall->transform()->set_position({10, 0, 0});
+    add<BoxCollider>(wall);
+    auto* ball = player::create_game_object("Ball");
+    ball->transform()->set_position({10, 1.0f, 0});
+    add<BoxCollider>(ball);
+    auto* ball_rb = add<Rigidbody>(ball);
+    ball_rb->dynamics.use_gravity = false;
+    sync_transforms();
+    reset_sync_stats_for_test();
+    auto* late_listener = listen(wall);
+    expect(query_scene() != nullptr && sync_stats_for_test().full_syncs == 0,
+           "attaching a collision listener does not trigger a full query sync");
+    ball_rb->velocity.linear.y = -2;
+    expect(step() >= 1 && received(late_listener, "OnCollisionEnter") != nullptr,
+           "newly attached collision listener still receives OnCollisionEnter on fixed_update");
 }
 
 }  // namespace

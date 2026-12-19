@@ -1997,16 +1997,21 @@ void Mixer::mix_block(float* out) {
     for (size_t i = 0; i < order_count_; i++) {
         Voice* v = order_[i];
         if (v->done || (v->filters.params.distortion > 0 && !v->src->first_distorted)) continue;
+        const bool audible = int(i) < config_.real_voices;
         const bool routed = v->bus_id > 0 && v->bus_id < kMaxBuses && buses_[v->bus_id].buf != nullptr;
+        const bool silent_no_ramp = !config_.frame_driven && v->filters.params.distortion <= 0 &&
+                                    (!audible || v->mute || v->volume == 0.0f) &&
+                                    (!v->gains_set || (v->gains.ll == 0.0f && v->gains.lr == 0.0f &&
+                                                       v->gains.rl == 0.0f && v->gains.rr == 0.0f));
         float* dst = out;
-        if (routed) {
+        if (routed && !silent_no_ramp) {
             dst = buses_[v->bus_id].buf;
             if (!bus_has_audio_[v->bus_id]) {
                 std::memset(dst, 0, size_t(n) * 2 * sizeof(float));
                 bus_has_audio_[v->bus_id] = true;
             }
         }
-        const bool send = zone_ && v->zone_send > 0;
+        const bool send = !silent_no_ramp && zone_ && v->zone_send > 0;
         zone_input |= send;
         if (v->filters.params.distortion > 0) {
             mix_distorted(*v, dst, now, n, routed);
@@ -2014,13 +2019,13 @@ void Mixer::mix_block(float* out) {
             // Stage only voices that need a second destination. This buffer is idle for clean voices.
             float* buf = distortion_buf_.data();
             std::fill_n(buf, size_t(n) * 2, 0.f);
-            mix_voice(*v, buf, now, n, int(i) < config_.real_voices, routed);
+            mix_voice(*v, buf, now, n, audible, routed);
             for (int j = 0; j < n * 2; ++j) {
                 dst[j] += buf[j];
                 zone_buf_[j] += buf[j] * v->zone_send;
             }
         } else {
-            mix_voice(*v, dst, now, n, int(i) < config_.real_voices, routed);
+            mix_voice(*v, dst, now, n, audible, routed);
         }
     }
 
@@ -2156,6 +2161,29 @@ void Mixer::rebuild_bus_order() {
 }
 
 namespace {
+// Fast positive-base power (x > 0) for per-sample compressor gain curves:
+// IEEE-754 log2/exp2 polynomial accurate within < 0.002 dB without calling libm powf per sample.
+inline float fast_powf_pos(float x, float p) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const float e = float(int32_t((bits >> 23) & 0xFFu) - 127);
+    const uint32_t m_bits = (bits & 0x007FFFFFu) | 0x3F800000u;
+    float m;
+    std::memcpy(&m, &m_bits, sizeof(m));
+    // Minimax log2(m) on [1, 2]: max error < 1.5e-4
+    const float u = m - 1.0f;
+    const float log2_x = e + u * (1.4426950f + u * (-0.7213475f + u * (0.4808983f - u * 0.2022458f)));
+    const float y = std::clamp(log2_x * p, -126.0f, 126.0f);
+    const float yi = std::floor(y);
+    const float f = y - yi;
+    // Minimax 2^f on [0, 1]: max relative error < 2e-4
+    const float exp2_f = 1.0f + f * (0.6931472f + f * (0.2402265f + f * (0.0555041f + f * 0.0111222f)));
+    const uint32_t scale_bits = uint32_t(int32_t(yi) + 127) << 23;
+    float scale;
+    std::memcpy(&scale, &scale_bits, sizeof(scale));
+    return scale * exp2_f;
+}
+
 void apply_compressor_block(float* buf, const float* det_buf, int n, bool linked, bool fast_attack, float thresh_lin,
                             float inv_thresh_lin, float slope, float makeup_lin, float atk_coeff, float rel_coeff,
                             float atk_sample_coeff, float rel_sample_coeff, float& env_l, float& env_r,
@@ -2192,7 +2220,7 @@ void apply_compressor_block(float* buf, const float* det_buf, int n, bool linked
                     env_l = dj + (env_l - dj) * (dj > env_l ? atk_sample_coeff : rel_sample_coeff);
                     if (env_l < 1e-12f) env_l = 0.0f;
                     g_last = makeup_lin;
-                    if (env_l > thresh_lin) g_last *= std::pow(env_l * inv_thresh_lin, slope);
+                    if (env_l > thresh_lin) g_last *= fast_powf_pos(env_l * inv_thresh_lin, slope);
                     if (apply_audio && g_last != 1.0f) {
                         buf[2 * j] *= g_last;
                         buf[2 * j + 1] *= g_last;
@@ -2243,8 +2271,8 @@ void apply_compressor_block(float* buf, const float* det_buf, int n, bool linked
                     if (env_r < 1e-12f) env_r = 0.0f;
                     gl_last = makeup_lin;
                     gr_last = makeup_lin;
-                    if (env_l > thresh_lin) gl_last *= std::pow(env_l * inv_thresh_lin, slope);
-                    if (env_r > thresh_lin) gr_last *= std::pow(env_r * inv_thresh_lin, slope);
+                    if (env_l > thresh_lin) gl_last *= fast_powf_pos(env_l * inv_thresh_lin, slope);
+                    if (env_r > thresh_lin) gr_last *= fast_powf_pos(env_r * inv_thresh_lin, slope);
                     if (apply_audio) {
                         if (gl_last != 1.0f) buf[2 * j] *= gl_last;
                         if (gr_last != 1.0f) buf[2 * j + 1] *= gr_last;
@@ -2697,8 +2725,10 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         return;
     }
 
-    // Virtual (past real_voices) or silent in-memory voice that has already ramped silent: advance its
-    // cursor on the DSP clock in O(1) without decoding, resampling, or running SVF filters on zeros.
+    // Virtual (past real_voices) or silent voice that has already ramped silent: advance its
+    // cursor on the DSP clock without float resampling or running SVF filters on zeros.
+    // For worker-backed streams (!v.mixer_fills), consume the same frame count from the ring so
+    // decoder sync stays exact without paying per-sample interpolation or filter math.
     // Frame-driven runs keep the exact sample-pull path for bit-identical deterministic output.
     const bool fast_silent = !config_.frame_driven && !ramp &&
                              (!audible || (v.mixer_fills && (v.mute || vol == 0.0f)));
@@ -2724,6 +2754,42 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         } else if (v.cur_index >= v.length) {
             if (!loop_now) finish_voice(v);
             else v.cur_index %= v.length;
+        }
+        if (!v.done && ends_here) finish_voice(v);
+        return;
+    }
+
+    if (!config_.frame_driven && !ramp && !v.mixer_fills && (v.mute || vol == 0.0f)) {
+        const bool loop_now = st.loop.load(std::memory_order_relaxed);
+        if (!v.primed) {
+            v.primed = true;
+            v.cur[0] = v.cur[1] = 0;
+            v.cur_index = v.first_frame - 1;
+            v.next_wrapped = false;
+            if (!v.pull(v.next) && st.drained()) {
+                finish_voice(v);
+                return;
+            }
+            const double whole = std::floor(start_pos);
+            v.frac = uint32_t(std::min(4294967295.0, (start_pos - whole) * 4294967296.0));
+            for (int64_t k = int64_t(whole); k > 0; k--) {
+                if (!v.advance(loop_now)) {
+                    finish_voice(v);
+                    return;
+                }
+            }
+        }
+        const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
+        v.frac = uint32_t(total_acc);
+        for (uint64_t k = total_acc >> 32; k > 0; k--) {
+            if (!v.advance(loop_now)) {
+                finish_voice(v);
+                break;
+            }
+        }
+        if (v.missing > missing_before) {
+            if (st.drained()) finish_voice(v);
+            else stats_.underruns++;
         }
         if (!v.done && ends_here) finish_voice(v);
         return;

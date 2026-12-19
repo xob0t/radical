@@ -449,6 +449,11 @@ void start() {
         }
         auto [rate, name] = rate_future.get();
         cfg.rate = rate;
+#if defined(__vita__)
+        // Keep DSP block duration at ~21.3 ms (512 frames @ 24 kHz) when VitaOutput 2x-upsamples a half-rate mix
+        // into a 1024-frame 48 kHz hardware grain, so every grain mixes exactly one block with no alternating spikes.
+        if (cfg.rate <= 24000 && cfg.block >= 1024) cfg.block /= 2;
+#endif
         g.mode = name;
         g.mixer = std::make_unique<Mixer>(cfg);
         mixer_promise.set_value(g.mixer.get());

@@ -1411,11 +1411,50 @@ void test_bus_reverb_and_sends() {
     }
 }
 
+void test_silent_stream_fast_path() {
+    std::printf("Silent worker-backed stream fast path:\n");
+    constexpr int kRate = 44100;
+    constexpr int kLength = 20000;
+    auto bank = std::make_shared<MemoryBytes>(make_vorbis_bank(kLength, 0, nullptr));
+    std::string error;
+    auto clip = ClipAudio::load("silent_vorbis", bank, LoadType::CompressedInMemory, &error);
+    const auto ref = clip ? decode_all(*clip, 0) : std::vector<float>();
+    check(clip && ref.size() >= size_t(kLength) * 2, "decoded reference Vorbis clip for silent fast path");
+    if (!clip || ref.size() < size_t(kLength) * 2) return;
+
+    auto cfg = Rig::cfg(kRate, 32, 512);
+    Rig rig(cfg);
+    rig.mixer.set_bus(7, 0, 1.0f, 1.0f);
+    Source s;
+    s.clip = clip;
+    s.volume = 0.0f;
+    rig.mixer.set_source_bus(s, 7, 1.0f);
+    rig.mixer.play(s);
+    rig.run(4096);
+    float max_silent = 0.0f;
+    for (int i = 0; i < 4096; i++)
+        max_silent = std::max(max_silent, std::max(std::fabs(rig.l(i)), std::fabs(rig.r(i))));
+    check(max_silent == 0.0f && rig.mixer.is_playing(s), "zero-volume Vorbis stream stays silent and keeps playing");
+
+    s.volume = 1.0f;
+    rig.mixer.update_params(s);
+    rig.run(4096);
+    // After the gain ramp (~256 frames), samples must match the decoded reference at the exact elapsed offset.
+    float worst = 0.0f;
+    for (int i = 4096 + 512; i < 8192; i++) {
+        worst = std::max(worst, std::fabs(rig.l(i) - ref[2 * size_t(i)]));
+        worst = std::max(worst, std::fabs(rig.r(i) - ref[2 * size_t(i) + 1]));
+    }
+    check(worst < 1e-4f && rig.mixer.stats().underruns.load() == 0,
+          "unmuted Vorbis stream resumes frame-exact after silent fast path (worst=%.6f)", double(worst));
+}
+
 int main() {
     test_play_scheduled_intro_loop();
     test_fast_resampling(true);
     test_fast_resampling(false);
     test_fast_vorbis();
+    test_silent_stream_fast_path();
     test_play_stop_position();
     test_play_one_shot();
     test_pause_loop_params_listener_delayed();
