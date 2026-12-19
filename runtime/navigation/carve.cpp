@@ -28,6 +28,9 @@ Point point(const float* p) { return {p[0], p[1], p[2]}; }
 
 struct Plane {
     double x, y, z, limit;
+    bool operator==(const Plane& other) const {
+        return x == other.x && y == other.y && z == other.z && limit == other.limit;
+    }
     double distance(Point p) const { return p.x*x + p.y*y + p.z*z - limit; }
 };
 
@@ -35,6 +38,9 @@ struct Cutter {
     std::array<Plane, 10> planes{};
     int count = 0;
     int horizontal = 0;
+    bool operator==(const Cutter& other) const {
+        return count == other.count && std::equal(begin(), end(), other.begin());
+    }
     const Plane* begin() const { return planes.data(); }
     const Plane* end() const { return planes.data() + count; }
 };
@@ -783,11 +789,41 @@ struct Tile {
     bool changed = false;
 };
 
+}  // namespace
+
+struct CarveCache {
+    struct Entry {
+        std::vector<Cutter> cutters;
+        std::vector<Piece> pieces;
+    };
+    std::vector<Entry> entries;
+};
+
+namespace {
+
+// Reject only when every hull and detail vertex lies outside the same
+// half-space. A rotated box can reach past its centre's tile, and a detail
+// triangle can rise above the baked hull.
+bool may_cut(const dtMeshTile& tile, int index, const Cutter& cutter) {
+    const auto& poly = tile.polys[index];
+    const auto& detail = tile.detailMeshes[index];
+    for (const auto& plane : cutter) {
+        bool inside = false;
+        for (int j = 0; j < poly.vertCount && !inside; ++j)
+            inside = plane.distance(point(tile.verts + 3 * poly.verts[j])) <= 0;
+        for (int j = 0; j < detail.vertCount && !inside; ++j)
+            inside = plane.distance(point(tile.detailVerts + 3 * (detail.vertBase + j))) <= 0;
+        if (!inside) return false;
+    }
+    return true;
+}
+
 bool clip_poly(Tile& out, int index, const std::vector<Cutter>& boxes) {
     const auto& tile = *out.baked;
     const auto& poly = tile.polys[index];
     const auto& detail = tile.detailMeshes[index];
     Polygon hull;
+    hull.reserve(poly.vertCount);
     for (int j = 0; j < poly.vertCount; ++j) hull.push_back(point(tile.verts + 3 * poly.verts[j]));
     if (boxes.empty()) {
         out.pieces.push_back({std::move(hull), index, true});
@@ -1024,29 +1060,59 @@ bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, cons
     return true;
 }
 
-std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes) {
-    if (boxes.empty()) return {};
+std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>& boxes) {
+    if (boxes.empty()) {
+        surface.carve_cache.reset();
+        return {};
+    }
     std::vector<Cutter> cutters;
     for (const auto& b : boxes) cutters.push_back(local_box(surface, b));
-    auto params = *surface.mesh.getParams();
+    const auto& baked = surface.mesh;
+    auto params = *baked.getParams();
     std::vector<Tile> tiles(params.maxTiles);
     std::vector<Cutter> nearby;
+    if (!surface.carve_cache) surface.carve_cache = std::make_shared<CarveCache>();
+    auto& cache = surface.carve_cache->entries;
+    std::vector<Cutter> candidates;
+    size_t entry = 0;
+    bool recut = false;
     bool changed = false;
     for (int i = 0; i < params.maxTiles; ++i) {
         auto& tile = tiles[i];
-        tile.baked = surface.mesh.getTile(i);
+        tile.baked = baked.getTile(i);
         nearby.clear();
         for (const auto& cutter : cutters)
             if (overlaps(cutter, *tile.baked->header)) nearby.push_back(cutter);
         for (int j = 0; j < tile.baked->header->polyCount; ++j) {
             tile.first.push_back(tile.pieces.size());
-            tile.changed |= clip_poly(tile, j, nearby);
+            // The bake and visit order are immutable. Reuse only the geometry
+            // for an identical ordered set of local cutting planes. A neighbour
+            // may still have split or vanished, so rebuild links below.
+            candidates.clear();
+            for (const auto& c : nearby)
+                if (may_cut(*tile.baked, j, c)) candidates.push_back(c);
+            if (entry == cache.size()) cache.emplace_back();
+            auto& prev = cache[entry++];
+            if (candidates.empty()) {
+                recut |= !prev.cutters.empty();
+                prev = {};
+                clip_poly(tile, j, candidates);
+            } else if (prev.cutters == candidates) {
+                tile.pieces.insert(tile.pieces.end(), prev.pieces.begin(), prev.pieces.end());
+                tile.changed |= prev.pieces.empty() || !prev.pieces.front().original;
+            } else {
+                recut = true;
+                tile.changed |= clip_poly(tile, j, candidates);
+                prev.cutters = candidates;
+                prev.pieces.assign(tile.pieces.begin() + tile.first.back(), tile.pieces.end());
+            }
         }
         changed |= tile.changed;
         tile.first.push_back(tile.pieces.size());
         params.maxPolys = std::max(params.maxPolys, int(tile.pieces.size()));
     }
     if (!changed) return {};
+    if (!recut && surface.carved) return std::move(surface.carved);
 
     // As in decode(), leave ten salt bits in a 32-bit Detour reference. A
     // failed rebuild must not expose the original walkable floor through boxes.

@@ -45,7 +45,10 @@ struct CarvedMesh : QueryMesh {
     }
 };
 
+struct CarveCache;
 struct Surface : QueryMesh {
+    // One generation of clipped polygons for this immutable bake.
+    std::shared_ptr<CarveCache> carve_cache;
     std::unique_ptr<CarvedMesh> carved;
     QueryMesh& active_mesh() { return carved ? static_cast<QueryMesh&>(*carved) : *this; }
 
@@ -70,6 +73,6 @@ const Surface* local_boundary(Boundary& boundary, Vector3 point, float speed, in
                               Boundary* cache, float range);
 std::unique_ptr<Surface> decode(const Bake& bake);
 bool path_clear(const Surface& surface, const std::vector<CarveBox>& boxes, const float* points, int count);
-std::unique_ptr<CarvedMesh> carve(const Surface& surface, const std::vector<CarveBox>& boxes);
+std::unique_ptr<CarvedMesh> carve(Surface& surface, const std::vector<CarveBox>& boxes);
 
 }  // namespace radical::navigation
