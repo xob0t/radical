@@ -8,6 +8,24 @@ A program is found by the Unity shader's name and pass, plus keywords where need
 
 A shader pass that has no program in either place draws nothing on the Vita and logs one warning. The first draw of each vertex and fragment variant pair with no Cg program logs `drawn with no Cg program: <shader> pass <n> (keywords: ...)`, on PC as on the Vita (on PC the DXBC still draws it), so a PC run of a scene lists what a port's `cg-programs.txt` still needs for it. A DXBC-to-Cg translator for the long tail of a game's own shaders is not written yet ([plan.md](plan.md), "Shaders").
 
+## Compiling on first launch
+
+For an ARMv7 package, pass `--first-launch-shaders` to the port's build wrapper. The PC host needs the game,
+a current Radical build and the game's type-tree schemas. The package contains `app0:cg-jobs.bin`, the full
+`--export-cg-jobs` list with sources and defines. No build-time Cg compiler is required. Browser builders must
+carry that file through to the VPK and protect it like the game's other derived files.
+
+Before the first launch, install `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`. The host prepares the shaders
+before loading the game. A native progress bar counts completed jobs, including reused entries. Closing the game
+leaves finished entries in `ux0:data/radical-game/<title ID>/shader-cache/`. A later launch reuses them and
+compiles only what is missing or invalid. Once complete, `ready.bin` in that directory supplies the same resident
+index as a shipped pack, including optional rendering paths. Startup verifies the keys, compiler identity when
+available, checksums and GXP layout before skipping preparation. Unexpected variants can still compile on demand.
+
+Choose one of `--first-launch-shaders`, `--precompile-shaders` or `--vita-shader-cache DIR`. Without any of them,
+compilation stays on demand. A shipped cache or explicit shader cache override takes precedence over first-launch
+preparation. Test bulk compilation in Vita3K. Run once with a fresh cache, then with `--keep-cache` to check reuse.
+
 ## What is where
 
 | Path | What |

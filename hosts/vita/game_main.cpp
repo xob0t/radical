@@ -1369,11 +1369,20 @@ bool is_interactive_launch() {
     return true;
 }
 
+void present_dialog(gfx::Device* dev) {
+    const float bg[4] = {0.06f, 0.06f, 0.08f, 1.0f};
+    dev->set_render_target(nullptr, nullptr);
+    dev->set_viewport({0, 0, 960, 544});
+    dev->set_scissor({0, 0, 960, 544});
+    dev->clear(true, bg, false, 1.0f, false, 0);
+    dev->present(1);
+}
+
 // Presents a native Vita OK message dialog for boot-time errors when launched interactively by a player.
 // Automated runs (run.txt, --frames, input scripts, test calls) skip the modal dialog so they never hang.
-void show_boot_error_dialog(const std::string& message) {
+void show_boot_error_dialog(const std::string& message, gfx::Device* dev = nullptr) {
     if (!is_interactive_launch()) return;
-    gfx::Device* dev = gfx::device();
+    if (!dev) dev = gfx::device();
     if (!dev) return;
 
     std::string text = message;
@@ -1393,16 +1402,62 @@ void show_boot_error_dialog(const std::string& message) {
         return;
     }
     gfx::gxm::set_common_dialog_active(true);
-    const float bg[4] = {0.06f, 0.06f, 0.08f, 1.0f};
-    while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) {
-        dev->set_render_target(nullptr, nullptr);
-        dev->set_viewport({0, 0, 960, 544});
-        dev->set_scissor({0, 0, 960, 544});
-        dev->clear(true, bg, false, 1.0f, false, 0);
-        dev->present(1);
-    }
+    while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) present_dialog(dev);
     sceMsgDialogTerm();
     gfx::gxm::set_common_dialog_active(false);
+}
+
+bool prepare_launch_shaders() {
+    gfx::Device* dev = nullptr;
+    bool active = false;
+    int last_percent = -1;
+    char text[96] = "Preparing shaders";
+    auto progress = [&](unsigned done, unsigned total) {
+        if (!done) {
+            dev = gfx::gxm::boot_device([](gfx::Device* display) {
+                show_boot_error_dialog("Cannot start the shader compiler. Check that libshacccg.suprx is installed "
+                                       "in ur0:data/ or ur0:data/external/ and restart the game.", display);
+            });
+            if (!dev) return false;
+            SceMsgDialogProgressBarParam bar{};
+            bar.barType = SCE_MSG_DIALOG_PROGRESSBAR_TYPE_PERCENTAGE;
+            bar.msg = reinterpret_cast<const SceChar8*>(text);
+            SceMsgDialogParam param;
+            sceMsgDialogParamInit(&param);
+            param.mode = SCE_MSG_DIALOG_MODE_PROGRESS_BAR;
+            param.progBarParam = &bar;
+            const int rc = sceMsgDialogInit(&param);
+            if (rc < 0) RWARN("host", "shader progress dialog unavailable: 0x%08x", unsigned(rc));
+            active = rc >= 0;
+            if (active) gfx::gxm::set_common_dialog_active(true);
+        }
+        // Cached jobs can finish much faster than display flips.
+        const int percent = int(done * 100 / total);
+        if (active && percent != last_percent) {
+            last_percent = percent;
+            std::snprintf(text, sizeof text, "Preparing shaders  %u / %u", done, total);
+            constexpr auto target = SCE_MSG_DIALOG_PROGRESSBAR_TARGET_BAR_DEFAULT;
+            sceMsgDialogProgressBarSetMsg(target, reinterpret_cast<const SceChar8*>(text));
+            sceMsgDialogProgressBarSetValue(target, percent);
+            present_dialog(dev);
+        }
+        return true;
+    };
+    std::string why;
+    const bool ok = gfx::gxm::prepare_shaders("app0:cg-jobs.bin", g_out + "/shader-cache/ready.bin", progress, why);
+    if (active) {
+        sceMsgDialogClose();
+        for (int i = 0; i < 120 && sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING; ++i)
+            present_dialog(dev);
+        if (sceMsgDialogGetStatus() == SCE_COMMON_DIALOG_STATUS_RUNNING) sceMsgDialogAbort();
+        sceMsgDialogTerm();
+        gfx::gxm::set_common_dialog_active(false);
+    }
+    if (!ok) {
+        RERROR("host", "shader preparation failed: %s", why.c_str());
+        show_boot_error_dialog(why);
+    }
+    return ok;
 }
 
 int fail_data_check(const std::string& detail) {
@@ -1534,6 +1589,8 @@ int run_game() {
         } else {
             gfx::gxm::set_precompiled_cache_dir("");
             RLOG("host", "pre-compiled GXP shader cache: disabled");
+            if (!bench && pre_dir.empty() && file_exists("app0:cg-jobs.bin") && !prepare_launch_shaders())
+                return 1;
         }
     }
 

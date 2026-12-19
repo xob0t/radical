@@ -33,6 +33,25 @@ std::vector<uint8_t> minimal_valid_gxp() {
     return gxp;
 }
 
+void test_launch_pack() {
+    std::vector<CgCompileJob> jobs{sprite_grid_job(), sprite_alpha_job()};
+    const auto gxp = minimal_valid_gxp();
+    auto entry = [&](const CgCompileJob& j) { return std::make_pair(j.key, wrap_entry(j.key, "compiler", gxp)); };
+    auto pack = encode_cache_pack({entry(jobs[0]), entry(jobs[1])});
+    std::string why;
+    expect(valid_launch_pack(jobs, pack, "compiler", why), "warm launch accepts a complete pack");
+    expect(valid_launch_pack(jobs, pack, "", why), "complete pack works without installed compiler");
+    expect(!valid_launch_pack(jobs, pack, "updated", why), "compiler change invalidates pack");
+    expect(!valid_launch_pack(jobs, encode_cache_pack({entry(jobs[0])}), "compiler", why), "partial pack");
+    jobs[1] = sprite_grid_base_job();
+    expect(!valid_launch_pack(jobs, pack, "compiler", why), "changed key with same count invalidates pack");
+    jobs[1] = sprite_alpha_job();
+    pack.back() ^= 1;
+    expect(!valid_launch_pack(jobs, pack, "compiler", why), "damage to one shader invalidates pack");
+    pack.resize(12);
+    expect(!valid_launch_pack(jobs, pack, "compiler", why), "interrupted pack write");
+}
+
 void test_options_and_keys() {
     expect(compile_options_text() == radical::render::kCgCompileOptions,
            "compile_options_text matches render::kCgCompileOptions");
@@ -199,6 +218,7 @@ void test_optional_sprite_pack(uint64_t key) {
 
 int main() {
     test_options_and_keys();
+    test_launch_pack();
     test_wrap_unwrap_and_identity();
     test_cg_jobs_roundtrip();
     test_cache_pack_roundtrip();

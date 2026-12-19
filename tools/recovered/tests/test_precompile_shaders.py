@@ -60,6 +60,22 @@ def make_valid_rgxc(key, identity=b"vita3k-test", gxp=None):
 
 
 class PrecompileShadersTest(unittest.TestCase):
+    def test_first_launch_exports_without_compiler(self):
+        job = dict(key=1, stage=0, source=b"void main() {}", defines=[], label=b"one")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(precomp, "export_jobs") as export, \
+                mock.patch.object(precomp, "resolve_backend", side_effect=AssertionError):
+            path = Path(tmp) / "cg-jobs.bin"
+            export.return_value = path, None
+            for jobs in ([], [job, job], [job]):
+                blob = precomp.encode_cg_jobs(jobs)
+                path.write_bytes(blob)
+                if len(jobs) == 1:
+                    self.assertEqual(precomp.first_launch_jobs(tmp, tmp, "cg.txt", sys.executable), (blob, 1))
+                else:
+                    with self.assertRaises(precomp.PrecompileError):
+                        precomp.first_launch_jobs(tmp, tmp, "cg.txt", sys.executable)
+                self.assertEqual(export.call_args.kwargs["cg_programs"], "cg.txt")
+
     def test_rcgj_roundtrip_and_errors(self):
         jobs = [
             {

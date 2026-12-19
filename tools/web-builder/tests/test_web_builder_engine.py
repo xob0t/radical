@@ -245,6 +245,16 @@ class WebBuilderEngineTests(unittest.TestCase):
         self.assertEqual(paths, ['cg/a.frag.cg', 'cg/a.vert.cg', 'cg/cg-programs.txt'])
         self.assertEqual((out_base / 'cg' / 'a.vert.cg').read_bytes(), b'void main() {}\n')
 
+    def test_export_web_base_keeps_first_launch_shaders(self):
+        pack_dir, _, vpk, schemas = self._make_synthetic_pack_and_vpk(
+            backend='dn2cpp', shader_cache={'cg-jobs.bin': b'RCGJ'})
+        base = self.tmp / 'first-launch' / 'base'
+        manifest = export_base.export_web_base(
+            pack_dir, vpk, 'Build 1', schemas, ('6000.0.60f1',), base, require_current_radical=False)
+        self.assertIn({'path': 'cg-jobs.bin', 'size': 4, 'sha256': _sha(b'RCGJ')}, manifest['files'])
+        self.assertEqual((base / 'cg-jobs.bin').read_bytes(), b'RCGJ')
+        self.assertNotIn('shader_cache ', (base / 'radical-game.txt').read_text(encoding='utf-8'))
+
     def test_export_web_base_carries_shader_cache(self):
         """The VPK's pre-compiled GXP cache goes into the base and its radical-game.txt, as the vpk stage names it."""
         pack_dir, _loaded, vpk_path, schemas_dir = self._make_synthetic_pack_and_vpk(

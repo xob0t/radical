@@ -394,7 +394,65 @@ bool compile(Stage stage, const std::string& source, const std::vector<std::stri
     std::lock_guard<platform::Mutex> lock(g_mutex);
     g_stats.runtime_compiles++;
     make_dirs(g_cache_dir);
-    if (!write_file(path, wrap_entry(key, identity, out.gxp))) RWARN("shacccg", "could not write %s", path.c_str());
+    out.write_failed = !write_file(path, wrap_entry(key, identity, out.gxp));
+    if (out.write_failed) RWARN("shacccg", "could not write %s", path.c_str());
+    return true;
+}
+
+bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
+                     const std::function<bool(unsigned, unsigned)>& progress, std::string& why) {
+    const double start = platform::now();
+    std::vector<CgCompileJob> jobs;
+    {
+        std::vector<uint8_t> raw;
+        if (!read_file(jobs_path, raw) || !decode_cg_jobs(raw.data(), raw.size(), jobs, why) || jobs.empty())
+            return why = "Cannot read the shader list. Reinstall the game. " + why, false;
+    }
+    for (const auto& j : jobs)
+        if (j.key != cache_key(j.stage, j.source, j.defines))
+            return why = "Shader list does not match this build. Reinstall the game.", false;
+
+    const std::string identity = compiler_identity();
+    std::vector<uint8_t> pack;
+    std::string reason;
+    if (read_file(pack_path, pack) && valid_launch_pack(jobs, pack, identity, reason)) {
+        RLOG("shacccg", "first launch: verified %u shaders in %.2f s", unsigned(jobs.size()), platform::now() - start);
+    } else {
+        if (!reason.empty()) RLOG("shacccg", "rebuilding shader pack: %s", reason.c_str());
+        // compile() validates and saves each job independently. Interruptions, updates and
+        // invalid packs all resume from these files. Publish only after the last job succeeded.
+        std::vector<std::pair<uint64_t, std::vector<uint8_t>>> entries;
+        entries.reserve(jobs.size());
+        const unsigned total = unsigned(jobs.size());
+        const auto before = shader_cache_stats();
+        if (!progress(0, total)) return why = "Could not start the shader display.", false;
+        for (const auto& j : jobs) {
+            CompileResult result;
+            if (!compile(j.stage, j.source, j.defines, result))
+                return why = "Could not prepare " + j.label + ". " + result.log, false;
+            if (result.write_failed)
+                return why = "Cannot save shaders. Check free space on ux0: and restart the game.", false;
+            entries.emplace_back(j.key, wrap_entry(j.key, identity, result.gxp));
+            if (entries.size() % 50 == 0)
+                RLOG("shacccg", "preparing shaders %u/%u", unsigned(entries.size()), total);
+            if (entries.size() < total && !progress(unsigned(entries.size()), total))
+                return why = "Shader preparation interrupted.", false;
+        }
+        pack = encode_cache_pack(entries);
+        if (!valid_launch_pack(jobs, pack, identity, why)) return false;
+        if (!write_file(pack_path, pack))
+            return why = "Cannot save the shader pack. Check free space on ux0: and restart the game.", false;
+        progress(total, total);
+        RLOG("shacccg", "prepared %u shaders (%u compiled) in %.2f s", total,
+             unsigned(shader_cache_stats().runtime_compiles - before.runtime_compiles), platform::now() - start);
+    }
+    // Install the verified bytes directly. Optional render paths use this same resident
+    // index for has_precompiled_entry() and load_precompiled() as for a shipped pack.
+    set_precompiled_cache_dir(pack_path);
+    std::lock_guard<platform::Mutex> lock(g_mutex);
+    if (!parse_cache_pack_index(pack.data(), pack.size(), pack.size(), g_pack_index, why)) return false;
+    g_pack_bytes = std::move(pack);
+    g_precompiled_loaded = true;
     return true;
 }
 

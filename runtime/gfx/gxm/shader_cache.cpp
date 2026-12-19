@@ -856,4 +856,19 @@ const CachePackEntry* find_in_cache_pack(const std::vector<CachePackEntry>& inde
     return nullptr;
 }
 
+bool valid_launch_pack(const std::vector<CgCompileJob>& jobs, const std::vector<uint8_t>& pack,
+                       const std::string& identity, std::string& why) {
+    std::vector<CachePackEntry> index;
+    if (!parse_cache_pack_index(pack.data(), pack.size(), pack.size(), index, why)) return false;
+    if (index.size() != jobs.size()) return why = "shader count changed", false;
+    std::vector<uint8_t> entry, gxp;
+    for (const auto& job : jobs) {
+        const auto* e = find_in_cache_pack(index, job.key);
+        if (!e) return why = "shader keys changed", false;
+        entry.assign(pack.begin() + e->offset, pack.begin() + e->offset + e->size);
+        if (!unwrap_entry(entry, job.key, identity, true, gxp, why)) return false;
+    }
+    return true;
+}
+
 }  // namespace radical::gfx::gxm

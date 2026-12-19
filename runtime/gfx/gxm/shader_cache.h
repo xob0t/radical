@@ -104,4 +104,8 @@ bool parse_cache_pack_index(const uint8_t* data, size_t size, size_t total_file_
                             std::vector<CachePackEntry>& out, std::string& why);
 const CachePackEntry* find_in_cache_pack(const std::vector<CachePackEntry>& index, uint64_t key);
 
+// A writable pack must cover this launch's jobs and pass the same checks as individual cache files.
+bool valid_launch_pack(const std::vector<CgCompileJob>& jobs, const std::vector<uint8_t>& pack,
+                       const std::string& identity, std::string& why);
+
 }  // namespace radical::gfx::gxm

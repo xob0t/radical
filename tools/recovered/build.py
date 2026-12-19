@@ -885,6 +885,8 @@ def _verify_packaged_shader_cache(p, a, rec):
         raise Refused(f"package: {e}")
     if rec.get("shader_cache_sources") == want_ss:
         return None
+    if "cg-jobs.bin" in outputs:
+        raise Refused("package: first-launch shader list is stale. Rebuild the PC host and run package again.")
     pack_path = p.package / "shader-cache.bin"
     pack_sha = outputs.get("shader-cache.bin")
     if pack_path.is_file() and pack_sha:
@@ -2207,6 +2209,7 @@ def stage_package_vita(p, a, after):
         shader_cache_src = cache_work / "shader-cache"
         ran_precompile = True
     shader_cache_count = 0
+    launch_count = 0
     shader_cache_sources = None
     if shader_cache_src is not None:
         import precompile_shaders as precomp  # noqa: E402
@@ -2277,6 +2280,19 @@ def stage_package_vita(p, a, after):
         shader_cache_sources = want_shader_sources
         log(f"package: packed {shader_cache_count} pre-compiled GXP blobs into shader-cache.bin "
             f"({len(pack_bytes) / 1048576.0:.2f} MiB)")
+    elif getattr(a, "first_launch_shaders", False):
+        import precompile_shaders as precomp
+        p.need("game")
+        try:
+            blob, launch_count = precomp.first_launch_jobs(
+                p.game, getattr(a, "schemas", None), p.pack.vita.cg_programs, getattr(a, "radical_exe", None))
+            shader_cache_sources = precomp.shader_sources_digest()
+        except precomp.PrecompileError as e:
+            shutil.rmtree(dst)
+            sys.exit(f"package: --first-launch-shaders failed: {e}")
+        (dst / "cg-jobs.bin").write_bytes(blob)
+        copied["cg-jobs.bin"] = hashlib.sha256(blob).hexdigest()
+        log(f"package: {launch_count} shaders for first launch in cg-jobs.bin")
     elif prev_shader_count > 0:
         log(f"package: WARNING: previous package included {prev_shader_count} pre-compiled GXP shaders, "
             "but neither --precompile-shaders nor --vita-shader-cache was passed; runtime will compile shaders on the Vita")
@@ -2309,6 +2325,9 @@ def stage_package_vita(p, a, after):
         vita_info["cg_programs"] = sorted(k[len("cg/"):] for k in copied if k.startswith("cg/"))
     if shader_cache_count:
         vita_info["shader_cache_count"] = shader_cache_count
+    if launch_count:
+        vita_info["shader_job_count"] = launch_count
+    if shader_cache_sources is not None:
         vita_info["shader_cache_sources"] = shader_cache_sources
     if p.pack.vita.short_title:
         vita_info["short_title"] = p.pack.vita.short_title
@@ -2699,16 +2718,19 @@ def parser():
                     help="vpk: local LiveArea directory (flat or structured sce_sys/) to validate and inject into the VPK")
     ap.add_argument("--vita-trophy", metavar="COMM_ID=TRP_PATH",
                     help="vpk: inject a verified TROPHY.TRP locally at sce_sys/trophy/<COMM_ID>/TROPHY.TRP")
-    ap.add_argument("--precompile-shaders", action="store_true",
-                    help="package (armv7): pre-compile all Vita Cg shaders ahead of time (local psp2cgc if available, else Vita3K) and pack into app0:shader-cache.bin")
+    shaders = ap.add_mutually_exclusive_group()
+    shaders.add_argument("--first-launch-shaders", action="store_true",
+                         help="package (armv7): export cg-jobs.bin for resumable compilation on the Vita at startup")
+    shaders.add_argument("--precompile-shaders", action="store_true",
+                         help="package (armv7): pre-compile all Vita Cg shaders ahead of time (local psp2cgc if available, else Vita3K) and pack into app0:shader-cache.bin")
     ap.add_argument("--precompile-backend", choices=("auto", "psp2cgc", "vita3k"), default="auto",
                     help="package (armv7 --precompile-shaders): compiler backend (default: auto)")
     ap.add_argument("--psp2cgc", metavar="EXE",
                     help="package (armv7 --precompile-shaders): path to local psp2cgc executable")
     ap.add_argument("--precompile-jobs", type=int, default=None, metavar="N",
                     help="package (armv7 --precompile-shaders): parallel psp2cgc jobs (default: CPU count)")
-    ap.add_argument("--vita-shader-cache", metavar="DIR",
-                    help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
+    shaders.add_argument("--vita-shader-cache", metavar="DIR",
+                         help="package (armv7): pack pre-compiled RGXC *.gxp blobs from DIR (or DIR/shader-cache) into app0:shader-cache.bin")
     ap.add_argument("--vita-data-stage-sha256", metavar="HEX",
                     help="package (armv7): pin expected .radical-stage SHA-256 in app0:radical-game.txt")
     ap.add_argument("--vita-texture-subst-sha256", metavar="HEX",

@@ -681,7 +681,7 @@ void add_gpu_wait(double seconds) {
 
 class GxmDevice : public Device {
 public:
-    bool init();
+    bool init(void (*clear_failed)(Device*));
     ~GxmDevice() override { shutdown(); }
 
     std::unique_ptr<Texture> create_texture(const TextureDesc& desc, const void* data, size_t pitch) override;
@@ -1308,7 +1308,7 @@ void* GxmDevice::usse_alloc(bool vertex, size_t size, unsigned& offset) {
     return p;
 }
 
-bool GxmDevice::init() {
+bool GxmDevice::init(void (*clear_failed)(Device*)) {
     track_alpha_ = env_switch("RADICAL_SPRITE_SPOT_OPAQUE", false);
     if (const char* step = std::getenv("RADICAL_SPRITE_LIGHT_GRID"); track_alpha_ && step) {
         if (!std::strcmp(step, "16")) grid_spacing_ = 16;
@@ -1458,8 +1458,6 @@ bool GxmDevice::init() {
         }
     }
 
-    // The device can't clear without its clear programs, so it isn't up without them.
-    if (!make_internal_programs()) return false;
     // Configure SceCommonDialog once GXM is ready (required before SceNpTrophySetupDialogInit).
     {
         static bool common_dialog_configured = false;
@@ -1478,6 +1476,10 @@ bool GxmDevice::init() {
             if (cr < 0) RWARN("gxm", "sceCommonDialogSetConfigParam failed: 0x%08x", unsigned(cr));
             common_dialog_configured = true;
         }
+    }
+    if (!make_internal_programs()) {
+        if (clear_failed) clear_failed(this);
+        return false;
     }
     if (const char* gp = std::getenv("RADICAL_GPU_PROFILE"); gp && *gp) {
         if (std::strcmp(gp, "1") == 0) {
@@ -4510,6 +4512,8 @@ void GxmDevice::present(int vsync) {
     }
     // Frame ended on the back buffer: its depth and stencil never persist across present().
     discard_depth_stencil(nullptr);
+    // During a failed cold boot the display ring still contains its initial opaque black.
+    if (g_common_dialog_active && !clear_vp_) back_clear_.mark_cleared();
     if (!back_clear_.pending()) {
         // CommonDialog must update strictly outside a GXM scene and before queueing the display flip.
         const bool trophy_dialog = trophy::is_setup_running();
@@ -4984,11 +4988,13 @@ GxmBuffer::~GxmBuffer() {
 
 }  // namespace
 
-Device* device() {
+Device* device() { return gxm::boot_device(nullptr); }
+
+Device* gxm::boot_device(void (*clear_failed)(Device*)) {
     if (g_device || g_tried) return g_device;
     g_tried = true;
     auto* d = new GxmDevice();
-    if (!d->init()) {
+    if (!d->init(clear_failed)) {
         RERROR("gxm", "no GXM device");
         delete d;
         return nullptr;
