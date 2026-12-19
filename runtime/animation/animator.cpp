@@ -2668,7 +2668,7 @@ void write_defaults(Animator* a) {
     // Held across the writes, which may run scripts that replace the runtime (see evaluate()).
     const std::shared_ptr<AnimatorRuntime> hold = a->runtime;
     AnimatorRuntime* rt = hold.get();
-    if (!rt || !rt->bound) return;
+    if (!rt || !rt->bound || rt->prebound_only) return;
     rt->written_valid = false;
     const int32_t id = a->instance_id;
     for (size_t i = 0; i < rt->slots.size(); i++) {

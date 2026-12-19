@@ -3956,9 +3956,9 @@ int main() {
             flush_graveyard();
         }
         // 29b3. Fresh Animator that receives Play() -> unrelated speculative prebind -> script edit ->
-        //       disable before its first evaluation must drop speculative defaults (no writeDefaultValuesOnDisable
-        //       clobber and fresh default capture if kept).
-        {
+        //       disable / rebind / set_controller(nullptr) before its first evaluation must not write back
+        //       speculative prebound defaults over script edits.
+        for (int op = 0; op < 3; op++) {
             auto* a29 = make_animator("fresh_play_prebind", ctrl29);
             auto* child = make_go("child", a29->game_object->transform())->transform();
             auto* tl_a = make_animator("fresh_play_prebind_tl", nullptr);
@@ -3971,11 +3971,19 @@ int main() {
             anim::set_timeline_pose(tl_a, tl_dir->instance_id, {});
             anim::apply_timeline_now(tl_a);
             child->local_position = {9.0f, 0, 0};
-            a29->enabled = false;
-            anim::behaviour_enabled_changed(a29);
-            step(1, 0.1f);
+            if (op == 0) {
+                a29->enabled = false;
+                anim::behaviour_enabled_changed(a29);
+                step(1, 0.1f);
+            } else if (op == 1) {
+                anim::rebind(a29);
+            } else {
+                anim::set_controller(a29, nullptr);
+            }
             expect(near(child->local_position.x, 9.0f),
-                   "sleep 29b3: Play() + speculative prebind + disable before evaluate does not clobber via write_defaults_on_disable");
+                   op == 0   ? "sleep 29b3: Play() + prebind + disable before evaluate does not clobber"
+                   : op == 1 ? "sleep 29b3: Play() + prebind + rebind before evaluate does not clobber"
+                             : "sleep 29b3: Play() + prebind + set_controller(null) before evaluate does not clobber");
             anim::release_timeline(tl_a, tl_dir->instance_id);
             retire_object(tl_dir);
             retire_object(tl_a->game_object);
