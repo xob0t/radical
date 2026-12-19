@@ -72,7 +72,7 @@ DN2CPP_PC_PARTS = ("runtime/core", "third_party/bdwgc-upstream")
 DN2CPP_PARTS = DN2CPP_PC_PARTS + ("third_party/zlib",)
 # The dn2cpp a build may use: takuma-komatsu/dn2cpp at this commit with Radical's patch applied (docs/aot-runtime.md,
 # "Setup"). dn2cpp_source refuses any other checkout.
-DN2CPP_BASE = "abfc70f3d411756154766634ff7270ac769db5d7"
+DN2CPP_BASE = "6d496ed1aa6ce8a9c45d1015542b2c974cd1ca2c"
 DN2CPP_PATCH = REPO / "tools" / "dn2cpp-radical" / "dn2cpp-radical.patch"
 PACKAGE_PARTS = ("cpp", "radical-game.txt")
 # Optional package parts: the game's Cg programs (cg/cg-programs.txt and its files; docs/vita-shaders.md) and
