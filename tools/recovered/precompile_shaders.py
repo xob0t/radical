@@ -389,6 +389,7 @@ def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, c
         "--game", str(game_dir),
         "--schemas", str(schemas_dir),
         "--work", str(work_dir),
+        "--frames", "1",
         "--export-cg-jobs", str(out_dir),
     ]
     if cg_programs:
@@ -442,17 +443,24 @@ def format_missing_keys(missing, total, limit=5):
     return f"missing {len(missing)}/{total} exported shader key(s) [{sample}]; re-run precompile_shaders.py"
 
 
-def select_missing_jobs(jobs, cache_dir):
+def select_missing_jobs(jobs, cache_dir, *, require_psp2cgc=False):
     """Returns (present_keys, missing_jobs) after verifying every existing RGXC file in cache_dir."""
     cache_dir = Path(cache_dir)
     present, missing = [], []
     for j in jobs:
         fname = f"{j['key']:016x}.gxp"
         f = cache_dir / fname
-        if f.is_file() and verify_rgxc_entry(f.read_bytes(), j["key"]) is None:
-            present.append(j["key"])
-        else:
-            missing.append(j)
+        if f.is_file():
+            data = f.read_bytes()
+            if verify_rgxc_entry(data, j["key"]) is None:
+                # An auto build may have mixed in Vita3K blobs. Check each
+                # entry's recorded compiler, not just the last run's manifest.
+                size, = struct.unpack_from("<I", data, 16)
+                identity = data[20:20 + size]
+                if not require_psp2cgc or re.search(rb"(?:^|[\\/])psp2cgc(?:\.exe)?(?:[:\s]|$)", identity, re.I):
+                    present.append(j["key"])
+                    continue
+        missing.append(j)
     return present, missing
 
 
@@ -694,7 +702,7 @@ def precompile(game_dir, schemas_dir, out_dir, cg_programs=None, radical_exe=Non
     jobs_blob = bin_path.read_bytes()
     jobs_sha = hashlib.sha256(jobs_blob).hexdigest()
     parsed_jobs = parse_cg_jobs(jobs_blob)
-    present, missing = select_missing_jobs(parsed_jobs, cache_dir)
+    present, missing = select_missing_jobs(parsed_jobs, cache_dir, require_psp2cgc=backend == "psp2cgc")
     print(f"precompile-shaders: {len(parsed_jobs)} unique GXP jobs ({len(present)} cached, {len(missing)} to compile)",
           flush=True)
 

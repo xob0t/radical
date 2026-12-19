@@ -405,6 +405,16 @@ class PrecompileShadersTest(unittest.TestCase):
             with self.assertRaisesRegex(precomp.PrecompileError, "unknown backend"):
                 precomp.resolve_backend("bogus", env=clean_env)
 
+    def test_psp2cgc_cache_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = Path(tmp) / "0000000000000001.gxp"
+            jobs = [{"key": 1}]
+            for identity in (b"psp2cgc", b"PSP2CGC.EXE: SDK 3.5", rb"Z:\bin\psp2cgc.exe: SDK 3.5"):
+                entry.write_bytes(make_valid_rgxc(1, identity))
+                self.assertEqual(precomp.select_missing_jobs(jobs, tmp, require_psp2cgc=True), ([1], []))
+            entry.write_bytes(make_valid_rgxc(1, b"ur0:data/libshacccg.suprx"))
+            self.assertEqual(precomp.select_missing_jobs(jobs, tmp, require_psp2cgc=True), ([], jobs))
+
     def test_compile_with_psp2cgc_mocked(self):
         jobs = [
             {

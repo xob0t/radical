@@ -1,5 +1,7 @@
 # Shaders on the PS Vita
 
+For tag builds on a private Windows runner, see [Vita web releases](vita-web-release.md).
+
 On PC, Radical runs a game's own DXBC. On the Vita no DXBC runs: every shader pass draws with a Cg program compiled to GXP by `SceShaccCg` — ahead of time on Vita3K during packaging into `app0:shader-cache.bin` inside the VPK, with runtime compilation kept as a lazy fallback for cache misses ([vita-engine.md](vita-engine.md), "Shaders: the route"). No compiled GXP blobs are committed to the repository. This page covers where those Cg programs come from.
 
 A program is found by the Unity shader's name and pass, plus keywords where needed. It comes from one of two places:
