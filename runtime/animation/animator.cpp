@@ -2415,11 +2415,12 @@ void prebind_runnable_animators(int which) {
         const bool was_unbound = !rt->bound;
         const bool had_revalidate = rt->revalidate;
         ensure_bound(a, *rt, previous_slots, flush_epoch, asset_epoch);
-        if (rt->bound && !rt->was_active) {
-            if (was_unbound) rt->prebound_only = true;
-            // Keep pending hierarchy revalidation until the first actual evaluate() runs, so a
-            // hierarchy restructure between speculative prebinding (e.g. PlayableDirector.Evaluate())
-            // and the next animation pass still rebinds changed targets while retaining captured defaults.
+        if (rt->bound) {
+            if (was_unbound && !rt->was_active) rt->prebound_only = true;
+            // Keep pending hierarchy revalidation until the first actual evaluate() runs (even if
+            // Play()/CrossFade() already set was_active before evaluation), so a hierarchy restructure
+            // between speculative prebinding (e.g. PlayableDirector.Evaluate()) and the next animation
+            // pass still rebinds changed targets while retaining captured defaults.
             if (was_unbound || had_revalidate) rt->revalidate = true;
         }
     }
