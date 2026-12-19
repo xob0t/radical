@@ -4141,6 +4141,123 @@ int main() {
                 flush_graveyard();
             }
 
+            // 29b6a. Kept Animator waking with a new hierarchy child + Play() + ancestor apply_timeline_now()
+            //        must not speculatively bind/overwrite untouched new slots on disable / rebind / set_controller.
+            {
+                auto d_two = std::make_shared<anim::ClipData>();
+                anim::Binding b0, b1;
+                b0.path = h("child");
+                b0.type_id = 4;
+                b0.attribute = anim::kTransformPosition;
+                b0.curves = 3;
+                b0.first_curve = 0;
+                b1.path = h("other");
+                b1.type_id = 4;
+                b1.attribute = anim::kTransformPosition;
+                b1.curves = 3;
+                b1.first_curve = 3;
+                d_two->bindings = {b0, b1};
+                d_two->constants = {3, 0, 0, 4, 0, 0};
+                AnimationClip* clip_two = make_clip("two_29b6", 1.0f, true, d_two);
+                anim::StateMachine m_two;
+                m_two.states = {state("LoopTwo6", 0)};
+                auto* ctrl_two = make_ctrl({clip_two}, {}, {m_two}, {anim::Layer{}});
+                for (int op = 0; op < 3; op++) {
+                    auto* tl_a = make_animator("kept_partial_tl", nullptr);
+                    auto* tl_dir = new PlayableDirector();
+                    tl_a->game_object->add_component(tl_dir);
+                    auto* a29 = make_animator("fresh_play_prebind", ctrl_two);
+                    a29->game_object->transform()->set_parent(tl_a->game_object->transform(), false);
+                    auto* child = make_go("child", a29->game_object->transform())->transform();
+                    child->local_position = {1.0f, 0, 0};
+                    a29->keep_state_on_disable = true;
+                    a29->write_defaults_on_disable = true;
+                    step(1, 0.1f);
+                    a29->enabled = false;
+                    anim::behaviour_enabled_changed(a29);
+                    step(1, 0.1f);
+                    // Add a new untouched child while asleep, then wake + Play() + ancestor apply_timeline_now().
+                    auto* other = make_go("other", a29->game_object->transform())->transform();
+                    other->local_position = {2.0f, 0, 0};
+                    a29->enabled = true;
+                    anim::behaviour_enabled_changed(a29);
+                    anim::play(a29, 0, 0, 0.0f, false);
+                    anim::set_timeline_pose(tl_a, tl_dir->instance_id,
+                                            {{anim::TimelineSample{tl_fresh_child_clip->instance_id, 0.0f, 1.0f}}});
+                    anim::apply_timeline_now(tl_a);
+                    other->local_position = {9.0f, 0, 0};
+                    if (op == 0) {
+                        a29->enabled = false;
+                        anim::behaviour_enabled_changed(a29);
+                        step(1, 0.1f);
+                    } else if (op == 1) {
+                        anim::rebind(a29);
+                    } else {
+                        anim::set_controller(a29, nullptr);
+                    }
+                    expect(near(other->local_position.x, 9.0f),
+                           op == 0   ? "sleep 29b6a: kept Animator disable does not overwrite untouched new slot"
+                           : op == 1 ? "sleep 29b6a: kept Animator rebind does not overwrite untouched new slot"
+                                     : "sleep 29b6a: kept Animator set_controller does not overwrite untouched new slot");
+                    anim::release_timeline(tl_a, tl_dir->instance_id);
+                    retire_object(other->game_object);
+                    retire_object(child->game_object);
+                    retire_object(a29->game_object);
+                    retire_object(a29);
+                    retire_object(tl_dir);
+                    retire_object(tl_a->game_object);
+                    retire_object(tl_a);
+                    flush_graveyard();
+                }
+                retire_object(ctrl_two);
+                retire_object(clip_two);
+                flush_graveyard();
+            }
+
+            // 29b6b. Temporarily reparenting a kept Animator's child away during an ancestor manual
+            //        Timeline evaluation and restoring it before resumed evaluation preserves its original
+            //        kept default (no speculative rebind_kept() discarding the temporarily missing slot).
+            {
+                auto* tl_a = make_animator("kept_reparent_tl", nullptr);
+                auto* tl_dir = new PlayableDirector();
+                tl_a->game_object->add_component(tl_dir);
+                auto* other = make_go("unrelated_prop", tl_a->game_object->transform())->transform();
+                auto* a29 = make_animator("kept_reparent", ctrl29);
+                a29->game_object->transform()->set_parent(tl_a->game_object->transform(), false);
+                auto* child = make_go("child", a29->game_object->transform())->transform();
+                auto* tmp_parent = make_go("tmp_parent", nullptr)->transform();
+                child->local_position = {1.0f, 0, 0};
+                a29->keep_state_on_disable = true;
+                step(1, 0.1f);
+                expect(near(child->local_position.x, 3.0f), "sleep 29b6b: initial evaluation moves child to 3");
+                a29->enabled = false;
+                anim::behaviour_enabled_changed(a29);
+                step(1, 0.1f);
+                // Temporarily reparent child away while awake + manual Timeline evaluation runs, then restore.
+                child->set_parent(tmp_parent, false);
+                child->local_position = {8.0f, 0, 0};
+                a29->enabled = true;
+                anim::behaviour_enabled_changed(a29);
+                anim::set_timeline_pose(tl_a, tl_dir->instance_id,
+                                        {{anim::TimelineSample{tl_other_clip->instance_id, 0.0f, 1.0f}}});
+                anim::apply_timeline_now(tl_a);
+                child->set_parent(a29->game_object->transform(), false);
+                step(1, 0.1f);
+                anim::write_defaults(a29);
+                expect(near(child->local_position.x, 1.0f),
+                       "sleep 29b6b: temporarily reparented child keeps original default 1 across manual Timeline eval");
+                anim::release_timeline(tl_a, tl_dir->instance_id);
+                retire_object(tmp_parent->game_object);
+                retire_object(child->game_object);
+                retire_object(a29->game_object);
+                retire_object(a29);
+                retire_object(other->game_object);
+                retire_object(tl_dir);
+                retire_object(tl_a->game_object);
+                retire_object(tl_a);
+                flush_graveyard();
+            }
+
             retire_object(tl_fresh_child_clip);
             retire_object(tl_child_clip);
             retire_object(tl_other_clip);

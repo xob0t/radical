@@ -114,7 +114,6 @@ struct Slot {
     uint32_t key_attr = 0;                // SlotKey attribute (for lazy slot_keys rebuild on bind-cache hit)
     uint8_t key_custom_type = 0;          // SlotKey custom_type
     bool last_write_was_def = false;
-    bool retain_prebound_def = false;     // keep this slot's captured default across partial speculative prebind
     float def[4] = {0, 0, 0, 0};
     int32_t def_obj = 0;
 };
@@ -410,14 +409,13 @@ struct AnimatorRuntime {
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
-    // Set only when prebind_runnable_animators() bound this runtime ahead of its first evaluate(); cleared on
-    // evaluate(). Distinguishes speculative prebinds (whose defaults may be discarded if deactivated before first
-    // evaluate) from kept runtimes (keepAnimatorStateOnDisable) whose original rest defaults must survive sleep.
+    // Set only when prebind_runnable_animators() bound an unbound runtime at the start of its
+    // evaluation pass ahead of evaluate(); cleared on evaluate().
     bool prebound_only = false;
-    // Set when speculative prebinding (manual PlayableDirector.Evaluate() or cross-mode Timeline write)
-    // retained defaults only for specific slots written by a Timeline (Slot::retain_prebound_def); untouched
-    // slots recapture fresh scene defaults when the Animator next binds for evaluation.
-    bool prebound_partial = false;
+    // Pre-Timeline scene defaults snapshotted for exact slots a manual/cross-mode Timeline overwrote
+    // while this Animator was unbound or sleeping; applied and cleared on next bind()/resume_binding()
+    // without mutating `bound`, `slots`, or `revalidate` ahead of evaluation.
+    std::vector<Slot> prebound_defs;
     // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
@@ -527,9 +525,10 @@ Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
-void prebind_runnable_animators(int which = -1, const Transform* scope_root = nullptr);
+void prebind_runnable_animators(int which = -1);
 void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
 void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
+bool slot_matches_timeline_write(const Slot& cs, const Slot& ts);
 
 // animator_binding.cpp
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
@@ -548,7 +547,7 @@ int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
 void bind(Animator* a, AnimatorRuntime& rt);
-void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous, bool only_retained = false);
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous);
 
 // animator_state_machine.cpp
 const StateMachine* machine_of(const AnimatorRuntime& rt, int32_t layer);

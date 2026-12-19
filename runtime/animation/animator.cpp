@@ -163,7 +163,7 @@ void drop_runtime(std::shared_ptr<AnimatorRuntime>& slot) {
             rt->has_on_animator_move = false;
             rt->was_active = false;
             rt->prebound_only = false;
-            rt->prebound_partial = false;
+            rt->prebound_defs.clear();
             rt->revalidate = false;
             rt->slots.clear();
             rt->slot_blends.clear();
@@ -701,6 +701,7 @@ void resume_binding(AnimatorRuntime& rt) {
     }
     rt.slot_blends.assign(rt.slots.size(), SlotBlend{});
     rt.written_valid = false;
+    rt.prebound_defs.clear();
     invalidate_single_cache(rt);
 }
 
@@ -796,20 +797,17 @@ void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_
                   uint64_t& asset_epoch) {
     if (rt.revalidate) {
         // Retain defaults across sleep only for the same root, root motion and controller plan.
-        // A changed hierarchy, a material curve, or a partial speculative Timeline prebind still needs
-        // fresh target/default resolution.
+        // A changed hierarchy or a material curve still needs fresh target resolution.
         rt.revalidate = false;
-        const bool partial = rt.prebound_partial;
-        rt.prebound_partial = false;
         const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
         const bool same_plan = rt.bound && root && root->instance_id == rt.bound_root_id &&
                                a->apply_root_motion == rt.bound_apply_root_motion && rt.compiled_plan &&
                                controller_live(a) && compiled_controller_bindings(a->controller) == rt.compiled_plan;
-        if (same_plan && !partial && root->subtree_structure_version == rt.bound_root_version &&
+        if (same_plan && root->subtree_structure_version == rt.bound_root_version &&
             !rt.compiled_plan->has_material_bindings) {
             resume_binding(rt);
         } else if (same_plan) {
-            rebind_kept(a, rt, previous_slots, partial);
+            rebind_kept(a, rt, previous_slots);
             flush_epoch = graveyard_flush_epoch();
             asset_epoch = anim_asset_retire_epoch();
         } else {
@@ -2228,17 +2226,13 @@ void mark_subtree_anim_bound_transforms_shared(Transform* t, int depth = 0) {
 
 void reset_speculative_prebind(Animator* a) {
     if (!a || !a->runtime || a->runtime->evaluating) return;
+    a->runtime->prebound_defs.clear();
     if (a->runtime->prebound_only) {
         // Drop speculatively pre-bound defaults if deactivated before ever evaluating; never touch a
         // previously evaluated runtime (e.g. keepAnimatorStateOnDisable) whose original defaults must survive.
         a->runtime->bound = false;
         a->runtime->prebound_only = false;
-        a->runtime->prebound_partial = false;
         a->runtime->revalidate = false;
-    } else if (a->runtime->bound && !a->runtime->was_active) {
-        // Speculative prebinding may have consumed `revalidate` on a sleeping kept Animator before it
-        // evaluated; restore it so the next activation still checks for hierarchy changes.
-        a->runtime->revalidate = true;
     }
 }
 
@@ -2395,7 +2389,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
 
 }  // namespace
 
-void prebind_runnable_animators(int which, const Transform* scope_root) {
+void prebind_runnable_animators(int which) {
     ensure_animator_hooks();
     if (which == 1 && g_active_animators.fixed_count() == 0) return;
     uint64_t insert_ver = 0;
@@ -2408,35 +2402,17 @@ void prebind_runnable_animators(int which, const Transform* scope_root) {
         if (!a || a->destroyed || a->destroying || a->timeline || !a->controller) continue;
         if (which >= 0 && ((which == 1) != (a->update_mode == 1))) continue;
         if (!animator_runs(a)) continue;
-        if (scope_root) {
-            const Transform* tr = a->game_object ? a->game_object->transform() : nullptr;
-            if (!tr || (tr != scope_root && !tr->is_child_of(scope_root))) continue;
-        }
         AnimatorRuntime* existing = a->runtime.get();
-        if (existing && existing->bound && !existing->revalidate &&
-            existing->controller_id == a->controller->instance_id &&
-            existing->cached_controller == a->controller &&
-            existing->cached_controller_epoch == asset_epoch) {
-            continue;
-        }
+        if (existing && existing->bound) continue;
         AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
-        if (!rt || rt->evaluating) continue;
-        if (rt->bound && !rt->revalidate) continue;
-        const bool was_unbound = !rt->bound;
-        const bool had_revalidate = rt->revalidate;
+        if (!rt || rt->evaluating || rt->bound) continue;
         ensure_bound(a, *rt, previous_slots, flush_epoch, asset_epoch);
         if (rt->bound) {
-            if (was_unbound) rt->prebound_only = true;
-            // Keep pending hierarchy revalidation until the first actual evaluate() runs (even if
-            // Play()/CrossFade() already set was_active before evaluation), so a hierarchy restructure
-            // between speculative prebinding and the next animation pass still rebinds changed targets
-            // while retaining captured defaults.
-            if (was_unbound || had_revalidate) rt->revalidate = true;
+            rt->prebound_only = true;
+            rt->revalidate = true;
         }
     }
 }
-
-namespace {
 
 bool slot_matches_timeline_write(const Slot& cs, const Slot& ts) {
     if (cs.target != ts.target || cs.target == 0) return false;
@@ -2447,43 +2423,14 @@ bool slot_matches_timeline_write(const Slot& cs, const Slot& ts) {
     return true;
 }
 
-bool mark_matching_prebound_slots(AnimatorRuntime& rt, const std::vector<const Slot*>& written_slots) {
-    bool any = false;
-    for (Slot& cs : rt.slots) {
-        for (const Slot* ts : written_slots) {
-            if (ts && slot_matches_timeline_write(cs, *ts)) {
-                cs.retain_prebound_def = true;
-                any = true;
-                break;
-            }
-        }
-    }
-    return any;
-}
+namespace {
 
-void clear_speculative_bind(AnimatorRuntime& rt) {
-    rt.bound = false;
-    rt.prebound_only = false;
-    rt.prebound_partial = false;
-    rt.revalidate = false;
-    rt.paths_full = false;
-    rt.slot_keys_built = false;
-    rt.slots.clear();
-    rt.slot_blends.clear();
-    rt.slot_keys.clear();
-    rt.compiled_plan.reset();
-    rt.bind_cache_ref.reset();
-    rt.compiled_unique_slots.clear();
-    rt.clip_slots.clear();
-    rt.last_clip_id = 0;
-    rt.last_compiled_map = nullptr;
-    rt.last_direct_slots = nullptr;
-    rt.clip_cache.clear();
-    rt.path_snapshot.clear();
-    rt.paths.clear();
-    rt.renderers.clear();
-    rt.renderer_ptrs.clear();
-    rt.renderer_ptrs_epoch = 0;
+const Transform* slot_target_transform(const Slot& s, Object* o) {
+    if (!o) return nullptr;
+    if (s.kind == Kind::Active) return static_cast<GameObject*>(o)->transform();
+    if (s.kind <= Kind::Scale || s.kind == Kind::Root) return static_cast<Transform*>(o);
+    const GameObject* go = static_cast<Component*>(o)->game_object;
+    return go ? go->transform() : nullptr;
 }
 
 }  // namespace
@@ -2496,7 +2443,6 @@ void prebind_for_timeline_writes(int which, const Transform* scope_root, const s
     std::shared_ptr<const std::vector<Animator*>> anims = snapshot_active_animators(insert_ver);
     if (anims->empty()) return;
     uint64_t asset_epoch = anim_asset_retire_epoch();
-    std::vector<Slot> previous_slots;
     for (Animator* a : *anims) {
         if (!a || a->destroyed || a->destroying || a->timeline || !a->controller) continue;
         if (which >= 0 && ((which == 1) != (a->update_mode == 1))) continue;
@@ -2504,68 +2450,47 @@ void prebind_for_timeline_writes(int which, const Transform* scope_root, const s
         const Transform* tr = a->game_object ? a->game_object->transform() : nullptr;
         if (!tr || (tr != scope_root && !tr->is_child_of(scope_root))) continue;
         AnimatorRuntime* existing = a->runtime.get();
-        if (existing && existing->bound && !existing->revalidate && !existing->prebound_partial &&
+        if (existing && existing->bound && !existing->revalidate &&
             existing->controller_id == a->controller->instance_id &&
             existing->cached_controller == a->controller &&
             existing->cached_controller_epoch == asset_epoch) {
             continue;
         }
-        AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
-        if (!rt || rt->evaluating) continue;
-        if (rt->bound && !rt->revalidate && !rt->prebound_partial) continue;
-
-        if (!rt->bound) {
-            bind(a, *rt);
-            asset_epoch = anim_asset_retire_epoch();
-            if (!mark_matching_prebound_slots(*rt, written_slots)) {
-                clear_speculative_bind(*rt);
-                continue;
+        // Snapshot pre-Timeline scene values only for written slots inside this Animator's subtree,
+        // without mutating `bound`, `slots`, or `revalidate` ahead of actual evaluation.
+        AnimatorRuntime* rt = existing;
+        for (const Slot* ts : written_slots) {
+            if (!ts || ts->kind == Kind::Root || ts->kind == Kind::AnimatorFloat) continue;
+            Object* o = find_object(ts->target);
+            if (!o || o->destroyed || o->destroying) continue;
+            const Transform* target_tr = slot_target_transform(*ts, o);
+            if (!target_tr || (target_tr != tr && !target_tr->is_child_of(tr))) continue;
+            if (!rt) {
+                rt = runtime_fast(a, asset_epoch);
+                if (!rt || rt->evaluating || (rt->bound && !rt->revalidate)) break;
             }
-            rt->prebound_only = true;
-            rt->prebound_partial = true;
-            rt->revalidate = true;
-        } else if (rt->prebound_partial) {
-            // Refresh untouched slots from current scene state while preserving previously retained
-            // Timeline-written defaults, then lock in any newly-written Timeline slots.
-            rebind_kept(a, *rt, previous_slots, /*only_retained=*/true);
-            asset_epoch = anim_asset_retire_epoch();
-            mark_matching_prebound_slots(*rt, written_slots);
-            rt->prebound_partial = true;
-            rt->revalidate = true;
-        } else {
-            // Sleeping kept Animator (keepAnimatorStateOnDisable): existing slots already hold real
-            // defaults. Only rebind if the hierarchy/plan changed, keeping all pre-existing defaults
-            // plus any newly-bound slots that this Timeline actually writes.
-            const bool same_plan = tr->instance_id == rt->bound_root_id &&
-                                   a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
-                                   controller_live(a) && compiled_controller_bindings(a->controller) == rt->compiled_plan;
-            if (same_plan && tr->subtree_structure_version == rt->bound_root_version &&
-                !rt->compiled_plan->has_material_bindings) {
-                continue;
-            }
-            if (same_plan) {
-                for (Slot& old : rt->slots) old.retain_prebound_def = true;
-                rebind_kept(a, *rt, previous_slots, /*only_retained=*/true);
-                asset_epoch = anim_asset_retire_epoch();
-                mark_matching_prebound_slots(*rt, written_slots);
+            if (rt->evaluating || (rt->bound && !rt->revalidate)) break;
+            bool already_captured = false;
+            if (rt->bound) {
                 for (const Slot& s : rt->slots) {
-                    if (!s.retain_prebound_def) {
-                        rt->prebound_partial = true;
+                    if (slot_matches_timeline_write(s, *ts)) {
+                        already_captured = true;
                         break;
                     }
                 }
-                rt->revalidate = true;
-            } else {
-                bind(a, *rt);
-                asset_epoch = anim_asset_retire_epoch();
-                if (!mark_matching_prebound_slots(*rt, written_slots)) {
-                    clear_speculative_bind(*rt);
-                    continue;
-                }
-                rt->prebound_only = true;
-                rt->prebound_partial = true;
-                rt->revalidate = true;
             }
+            if (!already_captured) {
+                for (const Slot& p : rt->prebound_defs) {
+                    if (slot_matches_timeline_write(p, *ts)) {
+                        already_captured = true;
+                        break;
+                    }
+                }
+            }
+            if (already_captured) continue;
+            Slot snap = *ts;
+            read_slot(snap, o, snap.def, &snap.def_obj);
+            rt->prebound_defs.push_back(snap);
         }
     }
 }
@@ -3189,6 +3114,9 @@ void for_each_saved_asset_id(const Animator* a, void (*visit)(int32_t, void*), v
     if (!a || !visit) return;
     auto visit_rt = [&](const AnimatorRuntime& rt) {
         if (rt.controller_id != 0) visit(rt.controller_id, ctx);
+        for (const Slot& p : rt.prebound_defs) {
+            if (p.def_obj != 0) visit(p.def_obj, ctx);
+        }
         for (size_t i = 0; i < rt.slots.size(); i++) {
             const Slot& s = rt.slots[i];
             if (s.def_obj != 0) visit(s.def_obj, ctx);

@@ -1153,12 +1153,30 @@ std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(c
 // A new child or material can require resolving paths again while the controller is kept.
 // Retain defaults only for the same property on the same object. Material properties depend
 // on the current material, which can change independently of its renderer.
-void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous, bool only_retained) {
+namespace {
+
+void apply_prebound_defs(AnimatorRuntime& rt) {
+    if (rt.prebound_defs.empty()) return;
+    for (Slot& s : rt.slots) {
+        if (s.kind == Kind::Root) continue;
+        for (const Slot& p : rt.prebound_defs) {
+            if (slot_matches_timeline_write(s, p)) {
+                std::memcpy(s.def, p.def, sizeof s.def);
+                s.def_obj = p.def_obj;
+                break;
+            }
+        }
+    }
+    rt.prebound_defs.clear();
+}
+
+}  // namespace
+
+void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous) {
     previous.swap(rt.slots);
     bind(a, rt);
     ensure_slot_keys_built(rt);
     for (const Slot& old : previous) {
-        if (only_retained && !old.retain_prebound_def) continue;
         const int32_t i = rt.slot_keys.find({old.target, old.key_attr, uint8_t(old.kind), old.key_custom_type, 0});
         if (i < 0) continue;
         Slot& s = rt.slots[size_t(i)];
@@ -1166,7 +1184,6 @@ void rebind_kept(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous, 
             continue;
         std::memcpy(s.def, old.def, sizeof s.def);
         s.def_obj = old.def_obj;
-        if (only_retained) s.retain_prebound_def = true;
     }
     previous.clear();
 }
@@ -1198,7 +1215,10 @@ void bind(Animator* a, AnimatorRuntime& rt) {
     invalidate_single_cache(rt);
     Transform* root = a->game_object ? a->game_object->transform() : nullptr;
     rt.revalidate = false;
-    if (!root || !controller_live(a)) return;
+    if (!root || !controller_live(a)) {
+        rt.prebound_defs.clear();
+        return;
+    }
     rt.bound_root_id = root->instance_id;
     rt.bound_root_version = root->subtree_structure_version;
     rt.bound_apply_root_motion = a->apply_root_motion;
@@ -1275,6 +1295,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                             mark_shared_if_descendant_has_animator(static_cast<Transform*>(s.target_ptr), root);
                     }
                 }
+                apply_prebound_defs(rt);
                 return;
             }
         }
@@ -1353,6 +1374,8 @@ void bind(Animator* a, AnimatorRuntime& rt) {
             rt.clip_slots.emplace(c->instance_id, std::move(per));
         }
     }
+
+    apply_prebound_defs(rt);
 
     static const bool trace = env_switch("RADICAL_ANIM_TRACE", false);
     if (trace) {
