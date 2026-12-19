@@ -4258,6 +4258,46 @@ int main() {
                 flush_graveyard();
             }
 
+            // 29b6c. Waking kept Normal Animator whose newly added child is overwritten by either a manual
+            //        OR scheduled Timeline on its wake frame must capture the pre-Timeline default (1), not (-5).
+            for (int scheduled = 0; scheduled < 2; scheduled++) {
+                auto* tl_a = make_animator("kept_wake_tl", nullptr);
+                auto* tl_dir = new PlayableDirector();
+                tl_a->game_object->add_component(tl_dir);
+                auto* a29 = make_animator("fresh_play_prebind", ctrl29);
+                a29->game_object->transform()->set_parent(tl_a->game_object->transform(), false);
+                a29->keep_state_on_disable = true;
+                // Initial evaluation before "child" exists, then sleep.
+                step(1, 0.1f);
+                a29->enabled = false;
+                anim::behaviour_enabled_changed(a29);
+                step(1, 0.1f);
+                // Add "child" while asleep at x = 1, then wake with ancestor Timeline writing x = -5.
+                auto* child = make_go("child", a29->game_object->transform())->transform();
+                child->local_position = {1.0f, 0, 0};
+                a29->enabled = true;
+                anim::behaviour_enabled_changed(a29);
+                anim::set_timeline_pose(tl_a, tl_dir->instance_id,
+                                        {{anim::TimelineSample{tl_fresh_child_clip->instance_id, 0.0f, 1.0f}}});
+                if (!scheduled) anim::apply_timeline_now(tl_a);
+                step(1, 0.1f);
+                expect(near(child->local_position.x, 3.0f),
+                       scheduled ? "sleep 29b6c: waking kept Animator animates new child to 3 (scheduled TL)"
+                                 : "sleep 29b6c: waking kept Animator animates new child to 3 (manual TL)");
+                anim::write_defaults(a29);
+                expect(near(child->local_position.x, 1.0f),
+                       scheduled ? "sleep 29b6c: waking kept Animator restores pre-Timeline default 1 (scheduled TL)"
+                                 : "sleep 29b6c: waking kept Animator restores pre-Timeline default 1 (manual TL)");
+                anim::release_timeline(tl_a, tl_dir->instance_id);
+                retire_object(child->game_object);
+                retire_object(a29->game_object);
+                retire_object(a29);
+                retire_object(tl_dir);
+                retire_object(tl_a->game_object);
+                retire_object(tl_a);
+                flush_graveyard();
+            }
+
             retire_object(tl_fresh_child_clip);
             retire_object(tl_child_clip);
             retire_object(tl_other_clip);

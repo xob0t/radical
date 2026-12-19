@@ -384,7 +384,7 @@ void apply_timelines() {
             a->timeline->pending = false;
             continue;
         }
-        apply_timeline(a, 1);
+        apply_timeline(a, -1);
     }
 }
 
