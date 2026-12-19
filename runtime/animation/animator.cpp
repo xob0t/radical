@@ -2403,7 +2403,51 @@ void prebind_runnable_animators(int which) {
         if (which >= 0 && ((which == 1) != (a->update_mode == 1))) continue;
         if (!animator_runs(a)) continue;
         AnimatorRuntime* existing = a->runtime.get();
-        if (existing && existing->bound) continue;
+        if (existing && existing->bound) {
+            if (!existing->revalidate) continue;
+            AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
+            if (!rt || rt->evaluating || !rt->bound || !rt->revalidate) continue;
+            const Transform* tr = a->game_object ? a->game_object->transform() : nullptr;
+            const bool same_plan = tr && tr->instance_id == rt->bound_root_id &&
+                                   a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
+                                   controller_live(a) && compiled_controller_bindings(a->controller) == rt->compiled_plan;
+            if (same_plan && tr->subtree_structure_version == rt->bound_root_version &&
+                !rt->compiled_plan->has_material_bindings) {
+                continue;
+            }
+            // Snapshot newly-resolvable targets into prebound_defs without mutating `rt->slots` or
+            // `rt->revalidate`, so earlier Controllers/Timelines cannot poison new targets' defaults
+            // while existing kept defaults and pending revalidation stay untouched until evaluate().
+            AnimatorRuntime probe;
+            probe.data = rt->data;
+            auto saved_cache = a->bind_cache;
+            bind(a, probe);
+            a->bind_cache = std::move(saved_cache);
+            flush_epoch = graveyard_flush_epoch();
+            asset_epoch = anim_asset_retire_epoch();
+            for (const Slot& ps : probe.slots) {
+                if (ps.kind == Kind::Root || ps.kind == Kind::AnimatorFloat) continue;
+                bool already = false;
+                if (same_plan) {
+                    for (const Slot& s : rt->slots) {
+                        if (slot_matches_timeline_write(s, ps)) {
+                            already = true;
+                            break;
+                        }
+                    }
+                }
+                if (!already) {
+                    for (const Slot& p : rt->prebound_defs) {
+                        if (slot_matches_timeline_write(p, ps)) {
+                            already = true;
+                            break;
+                        }
+                    }
+                }
+                if (!already) rt->prebound_defs.push_back(ps);
+            }
+            continue;
+        }
         AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
         if (!rt || rt->evaluating || rt->bound) continue;
         ensure_bound(a, *rt, previous_slots, flush_epoch, asset_epoch);

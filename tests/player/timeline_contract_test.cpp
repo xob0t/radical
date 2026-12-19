@@ -1413,6 +1413,72 @@ int main() {
             player::set_active(ctrl_parent_late, false);
             anim::update(0.02f, 0.02f, 1.0f);
         }
+
+        // 10g. Controller-only waking kept Animator with newly attached Sub (no Timeline in scene):
+        //      earlier-created Parent Controller must not poison Sub's default on either Normal or AnimatePhysics.
+        for (int fixed_mode = 0; fixed_mode < 2; fixed_mode++) {
+            AnimationClip* parent_sub_clip = make_trs_clip("KeptWakeParentSub", "Child/Sub", anim::kTransformPosition,
+                                                           {{0.0f, 55.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* parent_sub_ctrl = idle_controller();
+            parent_sub_ctrl->clips[0] = parent_sub_clip;
+
+            AnimationClip* child_sub_clip = make_trs_clip("KeptWakeChildSub", "Sub", anim::kTransformPosition,
+                                                          {{0.0f, 70.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* child_sub_ctrl = idle_controller();
+            child_sub_ctrl->clips[0] = child_sub_clip;
+
+            for (int parent_first = 0; parent_first < 2; parent_first++) {
+                GameObject* parent = make_go(parent_first ? "KWParentFirst" : "KWParentSecond");
+                GameObject* child = make_go("Child");
+                child->transform()->set_parent(parent->transform(), false);
+                Animator* p_anim = nullptr;
+                Animator* c_anim = nullptr;
+                auto make_p = [&]() {
+                    p_anim = new Animator();
+                    p_anim->controller = parent_sub_ctrl;
+                    p_anim->update_mode = fixed_mode;
+                    parent->add_component(p_anim);
+                };
+                auto make_c = [&]() {
+                    c_anim = new Animator();
+                    c_anim->controller = child_sub_ctrl;
+                    c_anim->update_mode = fixed_mode;
+                    c_anim->keep_state_on_disable = true;
+                    child->add_component(c_anim);
+                };
+                if (parent_first) { make_p(); make_c(); } else { make_c(); make_p(); }
+
+                auto tick = [&]() {
+                    if (fixed_mode) anim::update_fixed(0.02f, 1.0f);
+                    else anim::update(0.02f, 0.02f, 1.0f);
+                };
+
+                // Initial evaluation without Sub, then sleep child Animator.
+                tick();
+                player::set_behaviour_enabled(c_anim, false);
+                tick();
+
+                // Attach Sub at x = 1 while child Animator sleeps, rebind parent so it writes Sub=55, then wake child.
+                GameObject* sub = make_go("Sub");
+                sub->transform()->set_parent(child->transform(), false);
+                sub->transform()->set_local_position({1.0f, 0.0f, 0.0f});
+                anim::rebind(p_anim);
+                player::set_behaviour_enabled(c_anim, true);
+                tick();
+
+                // Parent first -> Child ran second (70); Child first -> Parent ran second (55).
+                expect(near(sub->transform()->local_position.x, parent_first ? 70.0f : 55.0f),
+                       parent_first ? "kept-ctrl-wake: Parent-first evaluates Child Sub to 70"
+                                    : "kept-ctrl-wake: Child-first evaluates Parent Sub to 55");
+                anim::write_defaults(c_anim);
+                expect(near(sub->transform()->local_position.x, 1.0f),
+                       parent_first ? "kept-ctrl-wake: Parent-first waking kept Child restores Sub default 1 (not 55)"
+                                    : "kept-ctrl-wake: Child-first waking kept Child restores Sub default 1");
+
+                player::set_active(parent, false);
+                tick();
+            }
+        }
     }
 
     flush_graveyard();
