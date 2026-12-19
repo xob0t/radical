@@ -440,6 +440,7 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
       param.sfo
       il2cpp_data/...
       cg/... (the game's Cg programs, when the VPK has them)
+      cg-jobs.bin (first-launch Cg shader jobs, when present)
       shader-cache.bin or shader-cache/... (the pre-compiled GXP shader cache, when the VPK has it)
       typetrees/<ver>.bin (for each ver in schema_versions)
       radical-game.txt (self-contained app0:/ config)
@@ -487,7 +488,7 @@ def export_web_base(pack_path, vpk_path, build_name, schemas_dir, schema_version
             write_entry('param.sfo', zf.read('sce_sys/param.sfo'))
             for info in sorted(zf.infolist(), key=lambda x: x.filename):
                 if info.is_dir() or not (info.filename.startswith(('il2cpp_data/', 'cg/', 'shader-cache/'))
-                                         or info.filename == 'shader-cache.bin'):
+                                         or info.filename in ('shader-cache.bin', 'cg-jobs.bin')):
                     continue
                 if '..' in info.filename.split('/') or not REL_PATH_RE.fullmatch(info.filename):
                     raise ExportError(f'{vpk_path}: unsafe member path {info.filename!r}')

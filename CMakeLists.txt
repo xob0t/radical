@@ -635,6 +635,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(gxm_memory SOURCES tests/core/gxm_memory_test.cpp)
   radical_add_test(gxm_swizzle SOURCES tests/core/gxm_swizzle_test.cpp)
   radical_add_test(gxm_mips SOURCES tests/core/gxm_mips_test.cpp)
+  radical_add_test(vita_shader_boot SOURCES tests/render/vita_shader_boot_test.cpp INCLUDES hosts/vita RUNTIME
+    DEFINES RADICAL_BOOT_MASK="${CMAKE_SOURCE_DIR}/hosts/vita/shader_boot.png")
   radical_add_test(gxm_image SOURCES tests/core/gxm_image_test.cpp)
   radical_add_test(gxm_backbuffer_clear SOURCES tests/core/gxm_backbuffer_clear_test.cpp)
   radical_add_test(gxm_opaque_viewport SOURCES tests/core/gxm_opaque_viewport_test.cpp)

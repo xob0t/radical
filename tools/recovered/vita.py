@@ -525,7 +525,7 @@ def package_files(package, backend=None, verified_shader_cache_sha256=None):
             raise Failed(f"{f} is gone; run the package stage again")
         if package not in r.parents or not stat.S_ISREG(os.lstat(f).st_mode):
             raise Failed(f"{f} is not a regular file inside {package}")
-        if rel in ("radical-game.txt", "shader-cache.bin") or rel.split("/", 1)[0] in ("cpp", "cg", "shader-cache"):
+        if rel in ("radical-game.txt", "shader-cache.bin", "cg-jobs.bin") or rel.split("/", 1)[0] in ("cpp", "cg", "shader-cache"):
             fh_hash = hashlib.sha256()
             h.update(rel.encode("utf-8") + b"\0")
             with open(r, "rb") as fh:

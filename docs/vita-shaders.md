@@ -10,6 +10,44 @@ A program is found by the Unity shader's name and pass, plus keywords where need
 
 A shader pass that has no program in either place draws nothing on the Vita and logs one warning. The first draw of each vertex and fragment variant pair with no Cg program logs `drawn with no Cg program: <shader> pass <n> (keywords: ...)`, on PC as on the Vita (on PC the DXBC still draws it), so a PC run of a scene lists what a port's `cg-programs.txt` still needs for it. A DXBC-to-Cg translator for the long tail of a game's own shaders is not written yet ([plan.md](plan.md), "Shaders").
 
+## Compiling on first launch
+
+For an ARMv7 package, pass `--first-launch-shaders` to the port's build wrapper. The PC host needs the game,
+a current Radical build and the game's type-tree schemas. The package contains `app0:cg-jobs.bin`, the full
+`--export-cg-jobs` list with sources and defines. No build-time Cg compiler is required. Browser builders must
+carry that file through to the VPK and protect it like the game's other derived files.
+
+Before the first launch, install `libshacccg.suprx` in `ur0:data/` or `ur0:data/external/`. The host prepares the shaders
+before loading the game. The launch screen shows the completed job count, percentage and elapsed time. Reused
+entries count toward progress. The CPU targets 30 Hz using an embedded mask of the Radical wordmark
+and text, so a slow shader does not stall the animation.
+
+By default the Vita starts up to three compiler workers to use all three application cores. The third runs at lower
+priority so the display thread can update while all three workers are busy. Each worker requests a 1 MiB
+stack and reuses up to 2 MiB of freed compiler payloads to reduce contention on the game heap.
+Set `RADICAL_SHADER_WORKERS` to `1`, `2` or `3` to override the count. Other values use the default.
+The host starts at most one worker per group. If a thread cannot start, the others continue. If none start,
+the boot thread prepares the shaders and updates the screen between jobs.
+
+Preparation groups variants with the same stage, exact Cg source and ordered defines that occur as
+identifiers in that source. A group compiles one unmodified job. Token pasting, includes and complex
+defines prevent sharing. Each original key gets its own validated entry in the final pack, so progress
+can advance by several jobs at once. The job list and the cache format stay unchanged.
+
+The host saves one representative per completed group to `ready.bin.partial` under
+`ux0:data/radical-game/<title ID>/shader-cache/` every 24 new compiles. After an interruption it can
+repeat work since the last checkpoint. It also reuses valid entries from an older pack and individual
+`.gxp` files. Only a complete, validated pack becomes `ready.bin`. Startup verifies the keys, compiler
+identity when available, checksums and GXP layout before skipping preparation. Unexpected variants can
+still compile on demand.
+
+The preparation log reports elapsed time, groups reused, cumulative compiler time across workers, and
+time spent reading and writing the writable cache. Worker times overlap each other and storage I/O.
+
+Choose one of `--first-launch-shaders`, `--precompile-shaders` or `--vita-shader-cache DIR`. Without any of them,
+compilation stays on demand. A shipped cache or explicit shader cache override takes precedence over first-launch
+preparation. Test bulk compilation in Vita3K. Run once with a fresh cache, then with `--keep-cache` to check reuse.
+
 ## What is where
 
 | Path | What |

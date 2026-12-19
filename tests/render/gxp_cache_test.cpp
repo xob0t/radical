@@ -33,6 +33,64 @@ std::vector<uint8_t> minimal_valid_gxp() {
     return gxp;
 }
 
+void test_launch_groups() {
+    auto make = [](const std::string& source, std::vector<std::string> defs, Stage stage = Stage::Vertex) {
+        return CgCompileJob{cache_key(stage, source, defs), stage, "test", source, defs};
+    };
+    const std::string src = "#if A && B\nfloat4 main() { return LONG_FLAG; }\n#endif";
+    const std::vector<CgCompileJob> jobs{
+        make(src, {"A", "B", "FLAG"}), make(src, {"A", "UNUSED", "B"}), make(src, {"B", "A"}),
+        make(src, {"A"}), make(src, {"A", "B"}, Stage::Fragment), make(src + " ", {"A", "B"})};
+    auto groups = group_launch_jobs(jobs);
+    expect(groups.size() == 5 && groups[0].jobs == std::vector<unsigned>{0, 1},
+           "only unused identifiers differ; stage, source, live defines and order matter");
+    auto separate = [&](const std::string& code, const std::string& define) {
+        return group_launch_jobs({make(code, {}), make(code, {define})}).size() == 2;
+    };
+    expect(separate("#ifdef FEAT\\\nURE\n#endif", "FEATURE") &&
+           separate("FEAT\\\r\nURE", "FEATURE"), "continued identifiers are live");
+    expect(separate("#define F(a,b) a##b", "AB") && separate("#define F(a,b) a#\\\n#b", "AB") &&
+           separate("# include <file>", "X") && separate("main", "X=1") &&
+           separate("main", "X(Y)") && separate("main", ""), "ambiguous inputs stay separate");
+    const auto gxp = minimal_valid_gxp();
+    const auto second = jobs[1].key;
+    const auto checkpoint = encode_cache_pack({{second, wrap_entry(second, "v1", gxp)}});
+    restore_launch_groups(jobs, groups, checkpoint, "v2");
+    expect(groups.front().gxp.empty(), "do not reuse another compiler's checkpoint");
+    auto broken = checkpoint;
+    broken.back() ^= 1;
+    restore_launch_groups(jobs, groups, broken, "v1");
+    expect(groups.front().gxp.empty(), "corrupt checkpoint entry rejected");
+    restore_launch_groups(jobs, groups, checkpoint, "v1");
+    expect(groups.front().gxp == gxp && groups.back().gxp.empty(),
+           "a verified non-leading key restores the whole group, leaving unrelated jobs pending");
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> entries;
+    for (auto i : groups.front().jobs)
+        entries.emplace_back(jobs[i].key, wrap_entry(jobs[i].key, "v1", groups.front().gxp));
+    std::string why;
+    expect(valid_launch_pack({jobs[0], jobs[1]}, encode_cache_pack(entries), "v1", why),
+           "each member is published with its own key");
+}
+
+void test_launch_pack() {
+    std::vector<CgCompileJob> jobs{sprite_grid_job(), sprite_alpha_job()};
+    const auto gxp = minimal_valid_gxp();
+    auto entry = [&](const CgCompileJob& j) { return std::make_pair(j.key, wrap_entry(j.key, "compiler", gxp)); };
+    auto pack = encode_cache_pack({entry(jobs[0]), entry(jobs[1])});
+    std::string why;
+    expect(valid_launch_pack(jobs, pack, "compiler", why), "warm launch accepts a complete pack");
+    expect(valid_launch_pack(jobs, pack, "", why), "complete pack works without installed compiler");
+    expect(!valid_launch_pack(jobs, pack, "updated", why), "compiler change invalidates pack");
+    expect(!valid_launch_pack(jobs, encode_cache_pack({entry(jobs[0])}), "compiler", why), "partial pack");
+    jobs[1] = sprite_grid_base_job();
+    expect(!valid_launch_pack(jobs, pack, "compiler", why), "changed key with same count invalidates pack");
+    jobs[1] = sprite_alpha_job();
+    pack.back() ^= 1;
+    expect(!valid_launch_pack(jobs, pack, "compiler", why), "damage to one shader invalidates pack");
+    pack.resize(12);
+    expect(!valid_launch_pack(jobs, pack, "compiler", why), "interrupted pack write");
+}
+
 void test_options_and_keys() {
     expect(compile_options_text() == radical::render::kCgCompileOptions,
            "compile_options_text matches render::kCgCompileOptions");
@@ -199,6 +257,8 @@ void test_optional_sprite_pack(uint64_t key) {
 
 int main() {
     test_options_and_keys();
+    test_launch_groups();
+    test_launch_pack();
     test_wrap_unwrap_and_identity();
     test_cg_jobs_roundtrip();
     test_cache_pack_roundtrip();

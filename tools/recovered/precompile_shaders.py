@@ -408,6 +408,23 @@ def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, c
     return bin_path, out_dir / "cg-jobs.tsv"
 
 
+def first_launch_jobs(game_dir, schemas_dir=None, cg_programs=None, radical_exe=None):
+    """Export the game's complete RCGJ bundle without resolving a build-time compiler."""
+    exe = Path(radical_exe) if radical_exe else default_radical_exe()
+    schemas = Path(schemas_dir) if schemas_dir else default_schemas_dir()
+    if not exe or not exe.is_file():
+        raise PrecompileError("build the PC host first or pass --radical-exe")
+    if not schemas or not schemas.is_dir():
+        raise PrecompileError("type-tree schemas folder not found (pass --schemas)")
+    with tempfile.TemporaryDirectory(prefix="radical-launch-jobs-") as tmp:
+        path, _ = export_jobs(exe, game_dir, schemas, tmp, cg_programs=cg_programs)
+        blob = path.read_bytes()
+    jobs = parse_cg_jobs(blob)
+    if not jobs or len({j["key"] for j in jobs}) != len(jobs) or len(blob) >= 16 << 20:
+        raise PrecompileError("empty, duplicate or oversized first-launch shader list")
+    return blob, len(jobs)
+
+
 def export_job_keys(radical_exe, game_dir, schemas_dir, cg_programs=None, check_freshness=True):
     """Runs --export-cg-jobs into a temp folder and returns (jobs_sha256, jobs)."""
     with tempfile.TemporaryDirectory(prefix="radical-export-keys-") as tmp:

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -170,6 +171,15 @@ void set_cache_dir(const std::string& dir);
 // such as app0:shader-cache.bin or a directory of <key>.gxp files such as app0:shader-cache).
 // Checked before the writable runtime cache; empty disables pre-compiled lookup.
 void set_precompiled_cache_dir(const std::string& dir);
+// The clear programs themselves need the compiler on a cold boot. If they fail, the black
+// display buffers are still available for a native error dialog before the device shuts down.
+Device* boot_device(void (*clear_failed)(Device*));
+// Before the first GXM scene only. Presents an opaque 960x544 RGBA image from CPU memory.
+void present_boot_frame(const uint32_t* pixels);
+// Validates a per-title pack or builds one from resumable runtime cache entries.
+// The callback runs on the boot thread, only while rebuilding. False aborts setup.
+bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
+                     const std::function<bool(unsigned, unsigned)>& progress, std::string& why);
 // Counters of pre-compiled hits, runtime cache hits, runtime compiles, and compiler module load state.
 ShaderCacheStats shader_cache_stats();
 // Only read the shipped cache. Never invoke SceShaccCg or consult the writable cache for optional jobs.

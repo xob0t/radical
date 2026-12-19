@@ -235,6 +235,25 @@ class VitaPackage(Chain):
         with self.assertRaisesRegex(vita.Failed, "not the file the package stage wrote"):
             vita.package_files(pkg)
 
+    def test_first_launch_shader_jobs_are_packaged(self):
+        import precompile_shaders as precomp
+        self.chain()
+        self.a.first_launch_shaders = True
+        self.a.game = str(self.dir)
+        with mock.patch.object(precomp, "first_launch_jobs", return_value=(b"RCGJ", 3)), \
+                mock.patch.object(precomp, "resolve_backend", side_effect=AssertionError):
+            build.stage_package(self.p, self.a)
+        pkg = self.p.package
+        self.assertEqual((pkg / "cg-jobs.bin").read_bytes(), b"RCGJ")
+        self.assertFalse((pkg / "shader-cache.bin").exists())
+        self.assertNotIn("shader_cache ", (pkg / "radical-game.txt").read_text(encoding="utf-8"))
+        self.assertIn("cg-jobs.bin", [n for _, n in vita.package_files(pkg)[0]])
+        info = json.loads((pkg / "build-info.json").read_text(encoding="utf-8"))
+        self.assertEqual(info["vita"]["shader_job_count"], 3)
+        with mock.patch.object(precomp, "shader_sources_digest", return_value="b" * 64):
+            with self.assertRaisesRegex(vita.Failed, "shader sources"):
+                vita.package_files(pkg)
+
     def test_precompiled_shader_cache_is_packaged(self):
         """Pre-compiled RGXC *.gxp blobs passed via --vita-shader-cache are validated, copied to shader-cache/,
         listed in provenance, sent by vita.package_files, and named in radical-game.txt."""

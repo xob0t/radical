@@ -101,6 +101,7 @@
 #include <cstring>
 #include <algorithm>
 #include <exception>
+#include <memory>
 #include <new>
 #include <typeinfo>
 #include <cxxabi.h>
@@ -122,10 +123,12 @@
 #include "player/player.h"
 #include "player/report.h"
 #include "player/stats.h"
+#include "render/image.h"
 #include "render/texture_budget.h"
 #include "render/program_source.h"
 #include "render/texture_pack.h"
 #include "render/texture_subst.h"
+#include "shader_screen.h"
 #include "scripting/gc.h"
 #include "scripting/gc_rules.h"
 #include "scripting/icalls.h"
@@ -1369,11 +1372,20 @@ bool is_interactive_launch() {
     return true;
 }
 
+void present_dialog(gfx::Device* dev) {
+    const float bg[4] = {0.06f, 0.06f, 0.08f, 1.0f};
+    dev->set_render_target(nullptr, nullptr);
+    dev->set_viewport({0, 0, 960, 544});
+    dev->set_scissor({0, 0, 960, 544});
+    dev->clear(true, bg, false, 1.0f, false, 0);
+    dev->present(1);
+}
+
 // Presents a native Vita OK message dialog for boot-time errors when launched interactively by a player.
 // Automated runs (run.txt, --frames, input scripts, test calls) skip the modal dialog so they never hang.
-void show_boot_error_dialog(const std::string& message) {
+void show_boot_error_dialog(const std::string& message, gfx::Device* dev = nullptr) {
     if (!is_interactive_launch()) return;
-    gfx::Device* dev = gfx::device();
+    if (!dev) dev = gfx::device();
     if (!dev) return;
 
     std::string text = message;
@@ -1393,16 +1405,40 @@ void show_boot_error_dialog(const std::string& message) {
         return;
     }
     gfx::gxm::set_common_dialog_active(true);
-    const float bg[4] = {0.06f, 0.06f, 0.08f, 1.0f};
-    while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) {
-        dev->set_render_target(nullptr, nullptr);
-        dev->set_viewport({0, 0, 960, 544});
-        dev->set_scissor({0, 0, 960, 544});
-        dev->clear(true, bg, false, 1.0f, false, 0);
-        dev->present(1);
-    }
+    while (sceMsgDialogGetStatus() != SCE_COMMON_DIALOG_STATUS_FINISHED) present_dialog(dev);
     sceMsgDialogTerm();
     gfx::gxm::set_common_dialog_active(false);
+}
+
+bool prepare_launch_shaders() {
+    static constexpr uint8_t mask[] = {
+#include "shader_boot.inc"
+    };
+    std::vector<uint8_t> atlas;
+    std::unique_ptr<vita::ShaderScreen> screen;
+    double start = 0;
+    auto progress = [&](unsigned done, unsigned total) {
+        if (!screen) {
+            if (!gfx::gxm::boot_device([](gfx::Device* display) {
+                    show_boot_error_dialog("Cannot start the shader compiler. Check that libshacccg.suprx is installed "
+                                           "in ur0:data/ or ur0:data/external/ and restart the game.", display);
+                })) return false;
+            int w, h;
+            if (!render::image::decode(mask, sizeof mask, atlas, w, h) ||
+                w != vita::ShaderScreen::mask_width || h != vita::ShaderScreen::mask_height) return false;
+            screen = std::make_unique<vita::ShaderScreen>(atlas.data());
+            start = platform::now();
+        }
+        gfx::gxm::present_boot_frame(screen->frame(done, total, platform::now() - start));
+        return true;
+    };
+    std::string why;
+    const bool ok = gfx::gxm::prepare_shaders("app0:cg-jobs.bin", g_out + "/shader-cache/ready.bin", progress, why);
+    if (!ok) {
+        RERROR("host", "shader preparation failed: %s", why.c_str());
+        show_boot_error_dialog(why);
+    }
+    return ok;
 }
 
 int fail_data_check(const std::string& detail) {
@@ -1534,6 +1570,8 @@ int run_game() {
         } else {
             gfx::gxm::set_precompiled_cache_dir("");
             RLOG("host", "pre-compiled GXP shader cache: disabled");
+            if (!bench && pre_dir.empty() && file_exists("app0:cg-jobs.bin") && !prepare_launch_shaders())
+                return 1;
         }
     }
 

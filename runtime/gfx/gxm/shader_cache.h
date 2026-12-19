@@ -72,6 +72,15 @@ struct CgCompileJob {
     std::vector<std::string> defines;
 };
 
+// Members share a compiler result, but each keeps its original key in the final pack.
+struct LaunchGroup {
+    std::vector<unsigned> jobs;
+    std::vector<uint8_t> gxp;  // empty until restored or compiled
+};
+std::vector<LaunchGroup> group_launch_jobs(const std::vector<CgCompileJob>& jobs);
+void restore_launch_groups(const std::vector<CgCompileJob>& jobs, std::vector<LaunchGroup>& groups,
+                           const std::vector<uint8_t>& pack, const std::string& identity);
+
 // Shared by the job exporter and GXM's optional sprite replay. Its key has no variant defines.
 const CgCompileJob& sprite_grid_job();
 const CgCompileJob& sprite_grid_base_job();
@@ -103,5 +112,9 @@ std::vector<uint8_t> encode_cache_pack(const std::vector<std::pair<uint64_t, std
 bool parse_cache_pack_index(const uint8_t* data, size_t size, size_t total_file_size,
                             std::vector<CachePackEntry>& out, std::string& why);
 const CachePackEntry* find_in_cache_pack(const std::vector<CachePackEntry>& index, uint64_t key);
+
+// A writable pack must cover this launch's jobs and pass the same checks as individual cache files.
+bool valid_launch_pack(const std::vector<CgCompileJob>& jobs, const std::vector<uint8_t>& pack,
+                       const std::string& identity, std::string& why);
 
 }  // namespace radical::gfx::gxm
