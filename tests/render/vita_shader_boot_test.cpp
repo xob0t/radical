@@ -1,5 +1,5 @@
 // The first-launch UI must render before game assets or compiled shaders are available.
-#include "gfx/gxm/compiler_scratch.h"
+#include "gfx/gxm/compiler_worker.h"
 #include "render/image.h"
 #include "shader_screen.h"
 #include "test_assert.h"
@@ -13,6 +13,17 @@ namespace {
 using radical::gfx::gxm::CompilerScratch;
 using radical::test::expect;
 using radical::vita::ShaderScreen;
+
+void test_worker_count() {
+    using radical::gfx::gxm::shader_worker_count;
+    expect(shader_worker_count(nullptr, 20) == 3, "default worker count");
+    for (const char* invalid : {"", "0", "-1", "4", "11", "3x"})
+        expect(shader_worker_count(invalid, 20) == 3, "invalid override uses default");
+    for (const char* valid : {"1", "2", "3"})
+        expect(shader_worker_count(valid, 20) == unsigned(valid[0] - '0'), "requested worker count");
+    expect(shader_worker_count("3", 2) == 2 && shader_worker_count(nullptr, 1) == 1 &&
+           shader_worker_count("1", 0) == 0, "no more workers than jobs");
+}
 
 void test_scratch() {
     // Both sides of each bin boundary, including allocations which bypass the cache.
@@ -85,6 +96,7 @@ void test_screen() {
 }  // namespace
 
 int main() {
+    test_worker_count();
     test_scratch();
     test_screen();
     return radical::test::summary("vita shader boot");

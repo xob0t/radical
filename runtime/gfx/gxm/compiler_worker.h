@@ -1,7 +1,3 @@
-// SceShaccCg allocates many short-lived objects. Keep freed blocks on the compiling thread
-// so two compilers don't contend for newlib's process-wide malloc lock on every allocation.
-// Only blocks the compiler has returned belong to a cache. A live allocation can be freed
-// by any thread, even after the allocating worker exits.
 #pragma once
 
 #include <cstddef>
@@ -11,6 +7,22 @@
 
 namespace radical::gfx::gxm {
 
+// Vita applications have three CPU cores. Ignore malformed run.txt overrides.
+constexpr unsigned kMaxShaderWorkers = 3;
+
+inline unsigned shader_worker_count(const char* setting, unsigned jobs) {
+    unsigned count = kMaxShaderWorkers;
+    if (setting && setting[0] && !setting[1]) {
+        const unsigned requested = unsigned(setting[0] - '0');
+        if (requested >= 1 && requested <= kMaxShaderWorkers) count = requested;
+    }
+    return jobs < count ? jobs : count;
+}
+
+// SceShaccCg allocates many short-lived objects. Keep freed blocks on the compiling thread
+// so compilers don't contend for newlib's process-wide malloc lock on every allocation.
+// Only blocks the compiler has returned belong to a cache. A live allocation can be freed
+// by any thread, even after the allocating worker exits.
 class CompilerScratch {
     struct alignas(std::max_align_t) Block {
         Block* next;

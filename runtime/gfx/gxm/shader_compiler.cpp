@@ -21,7 +21,7 @@
 #include "core/native_thread.h"
 #include "core/platform.h"
 #include "gfx/gxm/gxm.h"
-#include "gfx/gxm/compiler_scratch.h"
+#include "gfx/gxm/compiler_worker.h"
 #include "render/program_source.h"
 #include "serialize/io.h"
 #include "serialize/pooled_fs.h"
@@ -434,7 +434,7 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
         const auto before = shader_cache_stats();
         if (!progress(0, total)) return why = "Could not start the shader display.", false;
         // Unique keys give workers disjoint files and result slots. Only the first failure
-        // writes why. Join both workers before reading it or publishing the completed pack.
+        // writes why. Join all workers before reading it or publishing the completed pack.
         std::atomic<unsigned> next{0}, done{0};
         std::atomic<bool> stopped{false};
         auto compile_jobs = [&](bool inline_run) {
@@ -463,14 +463,16 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
             CompilerScratch cache;
             compile_jobs(false);
         };
-        // Leave one of the three application cores for display and I/O. Keep ticking the
-        // screen during slow jobs. With no worker stacks available, update between jobs.
-        platform::NativeThread workers[2];
+        // Keep ticking the screen during slow jobs. If a thread cannot start, use the
+        // workers already running, or update between jobs if no stack was available.
+        platform::NativeThread workers[kMaxShaderWorkers];
+        const unsigned wanted = shader_worker_count(std::getenv("RADICAL_SHADER_WORKERS"), total);
         unsigned started = 0;
-        const char* setting = std::getenv("RADICAL_SHADER_WORKERS");
-        for (auto& thread : workers) {
-            if (started && setting && std::strcmp(setting, "1") == 0) break;
-            if (!thread.start("radical_shader", worker, 1024 * 1024)) break;
+        using Priority = platform::NativeThread::Priority;
+        while (started < wanted) {
+            // Let the progress display preempt the worker on the last application core.
+            const auto priority = started + 1 == kMaxShaderWorkers ? Priority::Low : Priority::Normal;
+            if (!workers[started].start("radical_shader", worker, 1024 * 1024, priority)) break;
             ++started;
         }
         RLOG("shacccg", "compiler workers: %u", started);
