@@ -3903,9 +3903,10 @@ int main() {
             retire_object(a29);
             flush_graveyard();
         }
-        // 29b2. Speculative prebind on a sleeping kept Animator that disables again before evaluating
-        //       (via Behaviour.enabled or GameObject.SetActive) must preserve pending hierarchy revalidation.
-        for (int via_go = 0; via_go < 2; via_go++) {
+        // 29b2. Speculative prebind on a sleeping kept Animator must preserve pending hierarchy revalidation
+        //       both when disabled again before evaluation (component or GO) and when staying continuously
+        //       enabled while the hierarchy is restructured before the first resumed evaluation.
+        for (int mode = 0; mode < 3; mode++) {
             auto* a29 = make_animator("sleeper_prebind", ctrl29);
             auto* original = make_go("child", a29->game_object->transform())->transform();
             auto* tl_a = make_animator("sleeper_prebind_tl", nullptr);
@@ -3916,31 +3917,32 @@ int main() {
             a29->enabled = false;
             anim::behaviour_enabled_changed(a29);
             step(1, 0.1f);
-            // Enable -> speculative prebind (without evaluation) -> disable again before restructuring.
+            // Enable -> speculative prebind (without evaluation) -> optionally disable -> restructure.
             a29->enabled = true;
             anim::behaviour_enabled_changed(a29);
             anim::set_timeline_pose(tl_a, tl_dir->instance_id, {});
             anim::apply_timeline_now(tl_a);
-            if (!via_go) {
+            if (mode == 0) {
                 a29->enabled = false;
                 anim::behaviour_enabled_changed(a29);
-            } else {
+            } else if (mode == 1) {
                 a29->game_object->set_active_self(false);
             }
             original->game_object->name = "renamed";
             original->bump_subtree_structure();
             Transform* replacement = make_go("child", a29->game_object->transform())->transform();
-            if (!via_go) {
+            if (mode == 0) {
                 a29->enabled = true;
                 anim::behaviour_enabled_changed(a29);
-            } else {
+            } else if (mode == 1) {
                 a29->game_object->set_active_self(true);
             }
             original->local_position = {0, 0, 0};
             step(1, 0.1f);
             expect(near(replacement->local_position.x, 3) && near(original->local_position.x, 0),
-                   !via_go ? "sleep 29b2: kept Animator revalidates after speculative prebind + component disable"
-                           : "sleep 29b2: kept Animator revalidates after speculative prebind + GO deactivate");
+                   mode == 0   ? "sleep 29b2: kept Animator revalidates after speculative prebind + component disable"
+                   : mode == 1 ? "sleep 29b2: kept Animator revalidates after speculative prebind + GO deactivate"
+                               : "sleep 29b2: kept Animator revalidates while continuously enabled after prebind");
             anim::release_timeline(tl_a, tl_dir->instance_id);
             retire_object(tl_dir);
             retire_object(tl_a->game_object);
