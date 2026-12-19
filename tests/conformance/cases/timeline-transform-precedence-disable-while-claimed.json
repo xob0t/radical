@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-transform-precedence",
+  "case": "disable-while-claimed",
+  "fps": 50,
+  "ulps": 4
+}

@@ -1,0 +1,15 @@
+BEGIN timeline-transform-precedence ctrl-wd-default-capture
+frame i=0 nex=f:425C0000 nesx=f:40000000 nlx=f:425C0000 nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=1 nex=f:425C0000 nesx=f:40000000 nlx=f:425C0000 nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=2 nex=f:425C0000 nesx=f:40000000 nlx=f:425C0000 nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=3 nex=f:425C0000 nesx=f:40000000 nlx=f:425C0000 nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=4 nex=f:425C0000 nesx=f:40000000 nlx=f:425C0000 nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=5 nex=f:425C0000 nesx=f:40000000 nlx=f:425C0000 nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=6 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:425C0000 fesx=f:40000000 flx=f:425C0000 flsx=f:40000000
+frame i=7 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:C00B851F fesx=f:40000000 flx=f:C00B851F flsx=f:40000000
+frame i=8 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:C00B851F fesx=f:40000000 flx=f:C00B851F flsx=f:40000000
+frame i=9 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:C00B851F fesx=f:40000000 flx=f:C00B851F flsx=f:40000000
+frame i=10 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:C00B851F fesx=f:40000000 flx=f:C00B851F flsx=f:40000000
+frame i=11 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:C00B851F fesx=f:40000000 flx=f:C00B851F flsx=f:40000000
+frame i=12 nex=f:C00B851F nesx=f:40000000 nlx=f:C00B851F nlsx=f:40000000 fex=f:C00B851F fesx=f:40000000 flx=f:C00B851F flsx=f:40000000
+END

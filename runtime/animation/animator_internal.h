@@ -76,6 +76,8 @@ enum class Kind : uint8_t {
     ManagedObject,
     Root,  // the root position curve, when it is root motion
 };
+static_assert(uint8_t(Kind::Position) == 0 && uint8_t(Kind::Rotation) == 1 && uint8_t(Kind::Scale) == 2,
+              "Transform TRS kinds must be 0, 1, 2 for TransformClaimTable indexing");
 
 enum class VType : uint8_t { F32, F64, I32, U32, I16, U16, I8, U8, Bool };
 
@@ -407,6 +409,13 @@ struct AnimatorRuntime {
     bool root_motion = false;  // the root position curve moves the Animator instead of being written
     bool has_on_animator_move = false;
     bool was_active = false;
+    // Set only when prebind_runnable_animators() bound an unbound runtime at the start of its
+    // evaluation pass ahead of evaluate(); cleared on evaluate().
+    bool prebound_only = false;
+    // Pre-Timeline scene defaults snapshotted for exact slots a manual/cross-mode Timeline overwrote
+    // while this Animator was unbound or sleeping; applied and cleared on next bind()/resume_binding()
+    // without mutating `bound`, `slots`, or `revalidate` ahead of evaluation.
+    std::vector<Slot> prebound_defs;
     // Kept with keepAnimatorStateOnDisable through a stretch of not running: the next step checks the binding still
     // fits the hierarchy (bound_root_*) before using it, and binds again when it doesn't.
     bool revalidate = false;
@@ -506,7 +515,7 @@ struct TimelineRuntime {
 
 // ---- shared by the Animator's translation units ----------------------------------------------------------------
 
-void apply_layered_pose(Component* owner, const std::shared_ptr<TimelineRuntime>& pose);
+void apply_layered_pose(Component* owner, const std::shared_ptr<TimelineRuntime>& pose, int prebind_which = -2);
 
 // animator.cpp
 void collect_events(const Component* a, const Contribution& c, std::vector<PendingEvent>& out);
@@ -516,6 +525,10 @@ Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
+void prebind_runnable_animators(int which = -1);
+void prebind_for_timeline_writes(int which, const Transform* scope_root, const std::vector<const Slot*>& written_slots);
+void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
+bool slot_matches_timeline_write(const Slot& cs, const Slot& ts);
 
 // animator_binding.cpp
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
@@ -529,7 +542,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
                 bool from_animator = false, Object* pre_obj = nullptr);
 void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain);
 int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
-                          uint32_t owner_anim_creation);
+                          uint32_t owner_anim_creation, Transform* root = nullptr);
 int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
@@ -557,6 +570,12 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
 
 // animator_timeline.cpp
 void apply_timelines();
+
+inline uint16_t transform_depth(const Transform* t) noexcept {
+    uint16_t d = 0;
+    for (const Transform* p = t ? t->parent : nullptr; p && d < 0xfffeu; p = p->parent) ++d;
+    return d;
+}
 
 // ---- parameters and states (animator_state_machine.cpp has the rest) ----
 

@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-transform-precedence",
+  "case": "timeline-wd-root",
+  "fps": 50,
+  "ulps": 4
+}

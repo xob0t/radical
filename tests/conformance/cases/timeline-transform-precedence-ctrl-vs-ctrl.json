@@ -1,0 +1,6 @@
+{
+  "probe": "timeline-transform-precedence",
+  "case": "ctrl-vs-ctrl",
+  "fps": 50,
+  "ulps": 4
+}

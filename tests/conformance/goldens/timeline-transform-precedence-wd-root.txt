@@ -1,0 +1,27 @@
+BEGIN timeline-transform-precedence timeline-wd-root
+frame i=0 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=1 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=2 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=3 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=4 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=5 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=6 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=7 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=8 ex=f:C09BD70A esx=f:40000000 lx=f:C09BD70A lsx=f:40000000
+frame i=9 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=10 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=11 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=12 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=13 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=14 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=15 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=16 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=17 ex=f:BFD5C28F esx=f:40000000 lx=f:BFD5C28F lsx=f:40000000
+frame i=18 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+frame i=19 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+frame i=20 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+frame i=21 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+frame i=22 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+frame i=23 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+frame i=24 ex=f:C00B851F esx=f:40000000 lx=f:C00B851F lsx=f:40000000
+END

@@ -835,6 +835,652 @@ int main() {
                "overlapping pre-extrapolation: [2,3] suppressed by overlap, [12,13] fills gap to nearest preceding end 10");
     }
 
+    // 10. Transform write precedence & pre-Timeline WriteDefaultValues capture in PreLateUpdate / FixedUpdate.
+    {
+        auto make_trs_clip = [](const char* name, const char* path, uint32_t attr,
+                                const std::vector<std::pair<float, float>>& x_keys, float y_val, float z_val,
+                                float len = 1.0f) {
+            auto d = std::make_shared<anim::ClipData>();
+            anim::Binding b;
+            b.path = path[0] ? anim::crc32(std::string(path)) : 0u;
+            b.attribute = attr;
+            b.type_id = 4;
+            b.curves = 3;
+            b.first_curve = 0;
+            d->bindings.push_back(b);
+            add_curve(*d, x_keys);
+            add_curve(*d, {{0.0f, y_val}});
+            add_curve(*d, {{0.0f, z_val}});
+            if (b.path == 0 && attr == anim::kTransformPosition) {
+                d->has_root_curve = true;
+                d->root_binding = 0;
+            }
+            d->start = 0.0f;
+            d->stop = len;
+            auto* c = new AnimationClip();
+            c->name = name;
+            c->length = len;
+            c->data = std::move(d);
+            return c;
+        };
+
+        auto make_two_state_ctrl = [](AnimationClip* default_clip, AnimationClip* unplayed_clip, bool wd = true) {
+            anim::State s0;
+            s0.name_hash = anim::crc32(std::string("Idle"));
+            s0.full_path_hash = anim::crc32(std::string("Base Layer.Idle"));
+            s0.write_defaults = wd;
+            s0.blend_tree_index = {0};
+            anim::BlendTree t0;
+            anim::BlendNode leaf0;
+            leaf0.clip_index = 0;
+            t0.nodes.push_back(leaf0);
+            s0.blend_trees.push_back(t0);
+
+            anim::State s1;
+            s1.name_hash = anim::crc32(std::string("Other"));
+            s1.full_path_hash = anim::crc32(std::string("Base Layer.Other"));
+            s1.write_defaults = wd;
+            s1.blend_tree_index = {0};
+            anim::BlendTree t1;
+            anim::BlendNode leaf1;
+            leaf1.clip_index = 1;
+            t1.nodes.push_back(leaf1);
+            s1.blend_trees.push_back(t1);
+
+            anim::StateMachine sm;
+            sm.states = {s0, s1};
+            auto* c = new RuntimeAnimatorController(ClassID::AnimatorController);
+            c->clips = {default_clip, unplayed_clip};
+            auto cd = std::make_shared<anim::ControllerData>();
+            cd->state_machines = {sm};
+            cd->layers = {anim::Layer{}};
+            c->data = std::move(cd);
+            return c;
+        };
+
+        // 10a. Inactive Parent activated by ActivationTrack + AnimationTrack moving ChildEarly & ChildLate from -4.87
+        //      to -1.67, while Child controllers have WriteDefaultValues=true (rest pose -2.18), unplayed <root> pos,
+        //      and active <root> scale.x = 2. Also includes an applyRootMotion=true child.
+        {
+            AnimationClip* scale_clip = make_trs_clip("Scale2", "", anim::kTransformScale, {{0.0f, 2.0f}}, 1.0f, 1.0f);
+            AnimationClip* unplayed_pos = make_trs_clip("UnplayedPos", "", anim::kTransformPosition, {{0.0f, 99.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* wd_ctrl = make_two_state_ctrl(scale_clip, unplayed_pos, true);
+
+            AnimationClip* rm_walk = make_trs_clip("RmWalk", "", anim::kTransformPosition, {{0.0f, 0.0f}, {1.0f, 10.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* rm_ctrl = idle_controller();
+            rm_ctrl->clips[0] = rm_walk;
+
+            // Build timeline clip driving ChildEarly, ChildLate, and ChildRM localPosition.
+            auto tl_data = std::make_shared<anim::ClipData>();
+            const char* names[3] = {"ChildEarly", "ChildLate", "ChildRM"};
+            for (int i = 0; i < 3; i++) {
+                anim::Binding b;
+                b.path = anim::crc32(std::string(names[i]));
+                b.attribute = anim::kTransformPosition;
+                b.type_id = 4;
+                b.curves = 3;
+                b.first_curve = uint32_t(i * 3);
+                tl_data->bindings.push_back(b);
+                if (i < 2) add_curve(*tl_data, {{0.0f, -4.87f}, {0.5f, -1.67f}, {1.0f, -1.67f}});
+                else add_curve(*tl_data, {{0.0f, -3.5f}, {1.0f, -3.5f}});
+                add_curve(*tl_data, {{0.0f, 0.52f}});
+                add_curve(*tl_data, {{0.0f, 0.0f}});
+            }
+            tl_data->start = 0.0f;
+            tl_data->stop = 1.0f;
+            auto* tl_clip = new AnimationClip();
+            tl_clip->name = "RecordedMove";
+            tl_clip->length = 1.0f;
+            tl_clip->data = std::move(tl_data);
+
+            GameObject* owner = make_go("tx-prec-owner");
+            GameObject* child_early = make_go("ChildEarly", true);
+            child_early->transform()->set_local_position({-2.18f, 0.73f, 0.0f});
+            auto* early_anim = new Animator();
+            early_anim->controller = wd_ctrl;
+            child_early->add_component(early_anim);
+            early_anim->ensure_initialized();
+
+            GameObject* parent = make_go("Parent", true);
+            auto* parent_anim = new Animator();
+            parent->add_component(parent_anim);
+            parent_anim->ensure_initialized();
+            child_early->transform()->set_parent(parent->transform(), false);
+
+            GameObject* child_late = make_go("ChildLate", true);
+            child_late->transform()->set_parent(parent->transform(), false);
+            child_late->transform()->set_local_position({-2.18f, 0.73f, 0.0f});
+            auto* late_anim = new Animator();
+            late_anim->controller = wd_ctrl;
+            child_late->add_component(late_anim);
+            late_anim->ensure_initialized();
+
+            GameObject* child_rm = make_go("ChildRM", true);
+            child_rm->transform()->set_parent(parent->transform(), false);
+            auto* rm_anim = new Animator();
+            rm_anim->apply_root_motion = true;
+            rm_anim->controller = rm_ctrl;
+            child_rm->add_component(rm_anim);
+            rm_anim->ensure_initialized();
+
+            player::set_active(parent, false);
+
+            PlayableDirector* pd = director(1.0, owner, parent, 3 /* LeaveAsIs */, 0.0, 1.0, parent_anim, tl_clip);
+            player::director_play(pd);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(child_early->transform()->local_position.x, -4.87f) &&
+                       near(child_late->transform()->local_position.x, -4.87f) &&
+                       near(child_early->transform()->local_scale.x, 2.0f) &&
+                       near(child_late->transform()->local_scale.x, 2.0f) &&
+                       near(child_rm->transform()->local_position.x, -3.5f),
+                   "tx-prec: frame 0 Timeline wins on Child <root> Position (both orders + rootMotion) while Child Scale applies");
+
+            player::director_advance(pd, 0.5);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(child_early->transform()->local_position.x, -1.67f) &&
+                       near(child_late->transform()->local_position.x, -1.67f) &&
+                       near(child_rm->transform()->local_position.x, -3.5f),
+                   "tx-prec: Timeline moves Child to -1.67 without Child WriteDefaultValues overwriting it");
+
+            // Hold same pose across another tick (exercises unchanged-write skip paths).
+            player::director_advance(pd, 0.1);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(child_early->transform()->local_position.x, -1.67f) &&
+                       near(child_late->transform()->local_position.x, -1.67f),
+                   "tx-prec: held Timeline pose stays in effect on subsequent frames");
+
+            // Stopping Timeline must immediately restore Child's pre-Timeline scene rest pose (-2.18, NOT -4.87).
+            player::director_stop(pd);
+            player::flush_director_post_playback();
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(child_early->transform()->local_position.x, -2.18f) &&
+                       near(child_late->transform()->local_position.x, -2.18f) &&
+                       near(child_early->transform()->local_scale.x, 2.0f),
+                   "tx-prec: Stop immediately hands <root> back to Child and restores pre-Timeline rest pose -2.18");
+        }
+
+        // 10b. Parent Timeline writing Child/Sub at t=0 vs Child Controller WriteDefaultValues on Sub:
+        //      Child captures scene rest pose (-2.18) AND Child Controller beats Parent Timeline on non-root Child/Sub.
+        {
+            AnimationClip* empty_clip = idle_controller()->clips[0];
+            AnimationClip* unplayed_sub = make_trs_clip("UnplayedSub", "Sub", anim::kTransformPosition, {{0.0f, 99.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* sub_wd_ctrl = make_two_state_ctrl(empty_clip, unplayed_sub, true);
+
+            AnimationClip* tl_sub_clip = make_trs_clip("TlSub", "Child/Sub", anim::kTransformPosition, {{0.0f, -4.87f}}, 0.0f, 0.0f);
+
+            GameObject* owner = make_go("tx-sub-owner");
+            GameObject* parent = make_go("Parent", true);
+            auto* parent_anim = new Animator();
+            parent->add_component(parent_anim);
+            parent_anim->ensure_initialized();
+            GameObject* child = make_go("Child", true);
+            child->transform()->set_parent(parent->transform(), false);
+            auto* child_anim = new Animator();
+            child_anim->controller = sub_wd_ctrl;
+            child->add_component(child_anim);
+            child_anim->ensure_initialized();
+            GameObject* sub = make_go("Sub", true);
+            sub->transform()->set_parent(child->transform(), false);
+            sub->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            player::set_active(parent, false);
+
+            PlayableDirector* pd = director(1.0, owner, parent, 3, 0.0, 1.0, parent_anim, tl_sub_clip);
+            player::director_play(pd);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(sub->transform()->local_position.x, -2.18f),
+                   "tx-sub: Child Controller captures pre-Timeline rest pose -2.18 and beats Parent Timeline on Child/Sub");
+            player::director_stop(pd);
+            player::flush_director_post_playback();
+        }
+
+        // 10c. Parent Controller vs Child Controller on <root> and Child/Sub in both creation orders,
+        //      including AnimatePhysics (update_fixed) and disable handoff.
+        for (int fixed_mode = 0; fixed_mode < 2; fixed_mode++) {
+            auto p_data = std::make_shared<anim::ClipData>();
+            {
+                anim::Binding b0;
+                b0.path = anim::crc32(std::string("Child"));
+                b0.attribute = anim::kTransformPosition;
+                b0.type_id = 4;
+                b0.curves = 3;
+                b0.first_curve = 0;
+                p_data->bindings.push_back(b0);
+                add_curve(*p_data, {{0.0f, 55.0f}});
+                add_curve(*p_data, {{0.0f, 0.0f}});
+                add_curve(*p_data, {{0.0f, 0.0f}});
+
+                anim::Binding b1;
+                b1.path = anim::crc32(std::string("Child/Sub"));
+                b1.attribute = anim::kTransformPosition;
+                b1.type_id = 4;
+                b1.curves = 3;
+                b1.first_curve = 3;
+                p_data->bindings.push_back(b1);
+                add_curve(*p_data, {{0.0f, 55.0f}});
+                add_curve(*p_data, {{0.0f, 0.0f}});
+                add_curve(*p_data, {{0.0f, 0.0f}});
+                p_data->start = 0.0f;
+                p_data->stop = 1.0f;
+            }
+            auto* p_clip = new AnimationClip();
+            p_clip->name = "ParentPos55";
+            p_clip->length = 1.0f;
+            p_clip->data = std::move(p_data);
+            RuntimeAnimatorController* p_ctrl = idle_controller();
+            p_ctrl->clips[0] = p_clip;
+
+            auto c_data = std::make_shared<anim::ClipData>();
+            {
+                anim::Binding b0;
+                b0.path = 0;
+                b0.attribute = anim::kTransformPosition;
+                b0.type_id = 4;
+                b0.curves = 3;
+                b0.first_curve = 0;
+                c_data->bindings.push_back(b0);
+                add_curve(*c_data, {{0.0f, 70.0f}});
+                add_curve(*c_data, {{0.0f, 0.0f}});
+                add_curve(*c_data, {{0.0f, 0.0f}});
+
+                anim::Binding b1;
+                b1.path = 0;
+                b1.attribute = anim::kTransformScale;
+                b1.type_id = 4;
+                b1.curves = 3;
+                b1.first_curve = 3;
+                c_data->bindings.push_back(b1);
+                add_curve(*c_data, {{0.0f, 2.5f}});
+                add_curve(*c_data, {{0.0f, 1.0f}});
+                add_curve(*c_data, {{0.0f, 1.0f}});
+
+                anim::Binding b2;
+                b2.path = anim::crc32(std::string("Sub"));
+                b2.attribute = anim::kTransformPosition;
+                b2.type_id = 4;
+                b2.curves = 3;
+                b2.first_curve = 6;
+                c_data->bindings.push_back(b2);
+                add_curve(*c_data, {{0.0f, 70.0f}});
+                add_curve(*c_data, {{0.0f, 0.0f}});
+                add_curve(*c_data, {{0.0f, 0.0f}});
+                c_data->start = 0.0f;
+                c_data->stop = 1.0f;
+            }
+            auto* c_clip = new AnimationClip();
+            c_clip->name = "ChildPos70";
+            c_clip->length = 1.0f;
+            c_clip->data = std::move(c_data);
+            RuntimeAnimatorController* c_ctrl = idle_controller();
+            c_ctrl->clips[0] = c_clip;
+
+            // Pair A: Parent created before Child.
+            GameObject* pa = make_go("CtrlParentEarly");
+            auto* pa_anim = new Animator();
+            pa_anim->controller = p_ctrl;
+            pa_anim->update_mode = fixed_mode;
+            pa->add_component(pa_anim);
+            GameObject* ca = make_go("Child");
+            ca->transform()->set_parent(pa->transform(), false);
+            auto* ca_anim = new Animator();
+            ca_anim->controller = c_ctrl;
+            ca_anim->update_mode = fixed_mode;
+            ca->add_component(ca_anim);
+            GameObject* sa = make_go("Sub");
+            sa->transform()->set_parent(ca->transform(), false);
+
+            // Pair B: Child created before Parent.
+            GameObject* cb = make_go("Child");
+            auto* cb_anim = new Animator();
+            cb_anim->controller = c_ctrl;
+            cb_anim->update_mode = fixed_mode;
+            cb->add_component(cb_anim);
+            GameObject* sb = make_go("Sub");
+            sb->transform()->set_parent(cb->transform(), false);
+            GameObject* pb = make_go("CtrlParentLate");
+            auto* pb_anim = new Animator();
+            pb_anim->controller = p_ctrl;
+            pb_anim->update_mode = fixed_mode;
+            pb->add_component(pb_anim);
+            cb->transform()->set_parent(pb->transform(), false);
+
+            auto tick = [&]() {
+                if (fixed_mode) anim::update_fixed(0.02f, 1.0f);
+                else anim::update(0.02f, 0.02f, 1.0f);
+            };
+
+            tick();
+            tick();  // second tick checks unchanged-write skip stability
+            expect(near(ca->transform()->local_position.x, 55.0f) && near(sa->transform()->local_position.x, 70.0f) &&
+                       near(ca->transform()->local_scale.x, 2.5f) && near(cb->transform()->local_position.x, 55.0f) &&
+                       near(sb->transform()->local_position.x, 55.0f) && near(cb->transform()->local_scale.x, 2.5f),
+                   fixed_mode ? "ctrl-vs-ctrl (AnimatePhysics): Parent wins on <root> in both orders while Child/Sub follows creation order and Scale applies"
+                              : "ctrl-vs-ctrl (Normal): Parent wins on <root> in both orders while Child/Sub follows creation order and Scale applies");
+
+            player::set_behaviour_enabled(pa_anim, false);
+            player::set_behaviour_enabled(pb_anim, false);
+            tick();
+            expect(near(ca->transform()->local_position.x, 70.0f) && near(sa->transform()->local_position.x, 70.0f) &&
+                       near(cb->transform()->local_position.x, 70.0f) && near(sb->transform()->local_position.x, 70.0f),
+                   fixed_mode ? "ctrl-vs-ctrl (AnimatePhysics): disabling Parent immediately hands Child & Child/Sub to Child"
+                              : "ctrl-vs-ctrl (Normal): disabling Parent immediately hands Child & Child/Sub to Child");
+
+            player::set_active(pa, false);
+            player::set_active(pb, false);
+            tick();
+        }
+
+        // 10d. keepAnimatorStateOnDisable=true preserves original rest defaults across Animator disable +
+        //      GameObject deactivation (must not be mistaken for a speculative prebind).
+        {
+            AnimationClip* pos7_clip = make_trs_clip("KeepPos7", "", anim::kTransformPosition, {{0.0f, 7.0f}}, 0.0f, 0.0f);
+            AnimationClip* scale2_clip = make_trs_clip("KeepScale2", "", anim::kTransformScale, {{0.0f, 2.0f}}, 1.0f, 1.0f);
+            RuntimeAnimatorController* keep_ctrl = make_two_state_ctrl(pos7_clip, scale2_clip, true);
+
+            GameObject* go = make_go("KeepStateTarget");
+            go->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            auto* a = new Animator();
+            a->controller = keep_ctrl;
+            a->keep_state_on_disable = true;
+            a->write_defaults_on_disable = false;
+            go->add_component(a);
+
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(go->transform()->local_position.x, 7.0f),
+                   "keep-state: initial evaluation animates position to 7.0");
+
+            // Disable Animator -> update runs note_inactive() (was_active=false, revalidate=true, bound stays true).
+            player::set_behaviour_enabled(a, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+            // Deactivate GameObject -> activity hook must NOT drop kept bindings (prebound_only is false).
+            player::set_active(go, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+
+            // Re-enable both and switch to state that writes defaults for localPosition.x.
+            player::set_active(go, true);
+            player::set_behaviour_enabled(a, true);
+            anim::play(a, int32_t(anim::crc32(std::string("Other"))), 0, 0.0f, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(near(go->transform()->local_position.x, -2.18f) && near(go->transform()->local_scale.x, 2.0f),
+                   "keep-state: original rest pose -2.18 is preserved after Animator disable + GO deactivate");
+
+            player::set_active(go, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+        }
+
+        // 10e. Controller-only (no Timeline) WriteDefaultValues capture is creation-order independent in both
+        //      Normal and AnimatePhysics modes: disabling Parent restores Child's rest pose -2.18 (not 55.0).
+        for (int fixed_mode = 0; fixed_mode < 2; fixed_mode++) {
+            AnimationClip* p_clip = make_trs_clip("CtrlWdParent55", "Child", anim::kTransformPosition, {{0.0f, 55.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* p_ctrl = idle_controller();
+            p_ctrl->clips[0] = p_clip;
+
+            AnimationClip* scale2_clip = make_trs_clip("CtrlWdScale2", "", anim::kTransformScale, {{0.0f, 2.0f}}, 1.0f, 1.0f);
+            AnimationClip* unplayed_pos = make_trs_clip("CtrlWdUnplayedPos", "", anim::kTransformPosition, {{0.0f, 99.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* c_ctrl = make_two_state_ctrl(scale2_clip, unplayed_pos, true);
+
+            // Pair A: Parent Animator created BEFORE Child Animator.
+            GameObject* pa = make_go("CtrlWdParentEarly");
+            GameObject* ca = make_go("Child");
+            ca->transform()->set_parent(pa->transform(), false);
+            ca->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            auto* pa_anim = new Animator();
+            pa_anim->controller = p_ctrl;
+            pa_anim->update_mode = fixed_mode;
+            pa->add_component(pa_anim);
+            auto* ca_anim = new Animator();
+            ca_anim->controller = c_ctrl;
+            ca_anim->update_mode = fixed_mode;
+            ca->add_component(ca_anim);
+
+            // Pair B: Child Animator created BEFORE Parent Animator.
+            GameObject* pb = make_go("CtrlWdParentLate");
+            GameObject* cb = make_go("Child");
+            cb->transform()->set_parent(pb->transform(), false);
+            cb->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            auto* cb_anim = new Animator();
+            cb_anim->controller = c_ctrl;
+            cb_anim->update_mode = fixed_mode;
+            cb->add_component(cb_anim);
+            auto* pb_anim = new Animator();
+            pb_anim->controller = p_ctrl;
+            pb_anim->update_mode = fixed_mode;
+            pb->add_component(pb_anim);
+
+            auto tick = [&]() {
+                if (fixed_mode) anim::update_fixed(0.02f, 1.0f);
+                else anim::update(0.02f, 0.02f, 1.0f);
+            };
+
+            tick();
+            tick();
+            expect(near(ca->transform()->local_position.x, 55.0f) && near(ca->transform()->local_scale.x, 2.0f) &&
+                       near(cb->transform()->local_position.x, 55.0f) && near(cb->transform()->local_scale.x, 2.0f),
+                   fixed_mode ? "ctrl-wd-default (AnimatePhysics): Parent drives Child to 55 in both orders"
+                              : "ctrl-wd-default (Normal): Parent drives Child to 55 in both orders");
+
+            player::set_behaviour_enabled(pa_anim, false);
+            player::set_behaviour_enabled(pb_anim, false);
+            tick();
+            expect(near(ca->transform()->local_position.x, -2.18f) && near(cb->transform()->local_position.x, -2.18f),
+                   fixed_mode ? "ctrl-wd-default (AnimatePhysics): disabling Parent restores scene rest pose -2.18 in both orders"
+                              : "ctrl-wd-default (Normal): disabling Parent restores scene rest pose -2.18 in both orders");
+
+            player::set_active(pa, false);
+            player::set_active(pb, false);
+            tick();
+        }
+
+        // 10f. writeDefaultValuesOnDisable on a previously running Child disabled on the same frame an ancestor
+        //      Timeline or Controller claims Child.localPosition (matches Unity 6000.3.23f1 golden: disable frame
+        //      writes -2.18, next frame ancestor takes over with -1.67 / 55.0).
+        {
+            AnimationClip* child7 = make_trs_clip("DisChild7", "", anim::kTransformPosition, {{0.0f, 7.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* child_ctrl = idle_controller();
+            child_ctrl->clips[0] = child7;
+
+            // Timeline case: Parent Timeline starts on frame 4 setting Child.m_IsActive=0 & localPosition.x=-1.67.
+            auto tl_data = std::make_shared<anim::ClipData>();
+            {
+                anim::Binding b0;
+                b0.path = anim::crc32(std::string("Child"));
+                b0.attribute = anim::kTransformPosition;
+                b0.type_id = 4;
+                b0.curves = 3;
+                b0.first_curve = 0;
+                tl_data->bindings.push_back(b0);
+                add_curve(*tl_data, {{0.0f, -1.67f}, {1.0f, -1.67f}});
+                add_curve(*tl_data, {{0.0f, 0.0f}});
+                add_curve(*tl_data, {{0.0f, 0.0f}});
+
+                anim::Binding b1;
+                b1.path = anim::crc32(std::string("Child"));
+                b1.attribute = anim::crc32(std::string("m_IsActive"));
+                b1.type_id = 1;
+                b1.curves = 1;
+                b1.first_curve = 3;
+                tl_data->bindings.push_back(b1);
+                add_curve(*tl_data, {{0.0f, 0.0f}, {1.0f, 0.0f}});
+                tl_data->start = 0.0f;
+                tl_data->stop = 1.0f;
+            }
+            auto* tl_clip = new AnimationClip();
+            tl_clip->name = "DisTlParent";
+            tl_clip->length = 1.0f;
+            tl_clip->data = std::move(tl_data);
+
+            GameObject* owner = make_go("dis-claimed-owner");
+            GameObject* tl_parent = make_go("DisTlParent");
+            auto* tl_parent_anim = new Animator();
+            tl_parent->add_component(tl_parent_anim);
+            GameObject* tl_child = make_go("Child");
+            tl_child->transform()->set_parent(tl_parent->transform(), false);
+            tl_child->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            auto* tl_child_anim = new Animator();
+            tl_child_anim->controller = child_ctrl;
+            tl_child_anim->write_defaults_on_disable = true;
+            tl_child_anim->keep_state_on_disable = false;
+            tl_child->add_component(tl_child_anim);
+
+            // Controller case: Parent Controller holds Child active at 33 until t>=0.08, then sets active=0 & 55.
+            auto ctrl_data = std::make_shared<anim::ClipData>();
+            {
+                anim::Binding b0;
+                b0.path = anim::crc32(std::string("Child"));
+                b0.attribute = anim::kTransformPosition;
+                b0.type_id = 4;
+                b0.curves = 3;
+                b0.first_curve = 0;
+                ctrl_data->bindings.push_back(b0);
+                add_curve(*ctrl_data, {{0.0f, 33.0f}, {0.079f, 33.0f}, {0.08f, 55.0f}, {1.0f, 55.0f}});
+                add_curve(*ctrl_data, {{0.0f, 0.0f}});
+                add_curve(*ctrl_data, {{0.0f, 0.0f}});
+
+                anim::Binding b1;
+                b1.path = anim::crc32(std::string("Child"));
+                b1.attribute = anim::crc32(std::string("m_IsActive"));
+                b1.type_id = 1;
+                b1.curves = 1;
+                b1.first_curve = 3;
+                ctrl_data->bindings.push_back(b1);
+                add_curve(*ctrl_data, {{0.0f, 1.0f}, {0.079f, 1.0f}, {0.08f, 0.0f}, {1.0f, 0.0f}});
+                ctrl_data->start = 0.0f;
+                ctrl_data->stop = 1.0f;
+            }
+            auto* ctrl_clip = new AnimationClip();
+            ctrl_clip->name = "DisCtrlParent";
+            ctrl_clip->length = 1.0f;
+            ctrl_clip->data = std::move(ctrl_data);
+            RuntimeAnimatorController* p_ctrl = idle_controller();
+            p_ctrl->clips[0] = ctrl_clip;
+
+            // Controller case A: Parent created BEFORE Child.
+            GameObject* ctrl_parent = make_go("DisCtrlParent");
+            auto* ctrl_parent_anim = new Animator();
+            ctrl_parent_anim->controller = p_ctrl;
+            ctrl_parent->add_component(ctrl_parent_anim);
+            GameObject* ctrl_child = make_go("Child");
+            ctrl_child->transform()->set_parent(ctrl_parent->transform(), false);
+            ctrl_child->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            auto* ctrl_child_anim = new Animator();
+            ctrl_child_anim->controller = child_ctrl;
+            ctrl_child_anim->write_defaults_on_disable = true;
+            ctrl_child_anim->keep_state_on_disable = false;
+            ctrl_child->add_component(ctrl_child_anim);
+
+            // Controller case B: Child created BEFORE Parent (exercises mid-pass note_inactive flush).
+            GameObject* ctrl_parent_late = make_go("DisCtrlParentLate");
+            GameObject* ctrl_child_early = make_go("Child");
+            ctrl_child_early->transform()->set_parent(ctrl_parent_late->transform(), false);
+            ctrl_child_early->transform()->set_local_position({-2.18f, 0.0f, 0.0f});
+            auto* ctrl_child_early_anim = new Animator();
+            ctrl_child_early_anim->controller = child_ctrl;
+            ctrl_child_early_anim->write_defaults_on_disable = true;
+            ctrl_child_early_anim->keep_state_on_disable = false;
+            ctrl_child_early->add_component(ctrl_child_early_anim);
+            auto* ctrl_parent_late_anim = new Animator();
+            ctrl_parent_late_anim->controller = p_ctrl;
+            ctrl_parent_late->add_component(ctrl_parent_late_anim);
+
+            PlayableDirector* pd = director(1.0, owner, tl_parent, 3, 0.0, 1.0, tl_parent_anim, tl_clip);
+
+            // First 3 ticks (t = 0.02, 0.04, 0.06): all children active (tl_child at 7.0, ctrl children at 33.0).
+            for (int f = 0; f < 3; f++) anim::update(0.02f, 0.02f, 1.0f);
+            expect(tl_child->active_self() && near(tl_child->transform()->local_position.x, 7.0f) &&
+                       ctrl_child->active_self() && near(ctrl_child->transform()->local_position.x, 33.0f) &&
+                       ctrl_child_early->active_self() && near(ctrl_child_early->transform()->local_position.x, 33.0f),
+                   "disable-while-claimed: active frames hold child/parent poses before disable");
+
+            // 4th tick (t = 0.08): Timeline starts & Parent Controllers cross t=0.08 -> deactivate Child & write new pos.
+            player::director_play(pd);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(!tl_child->active_self() && near(tl_child->transform()->local_position.x, -2.18f) &&
+                       !ctrl_child->active_self() && near(ctrl_child->transform()->local_position.x, -2.18f) &&
+                       !ctrl_child_early->active_self() && near(ctrl_child_early->transform()->local_position.x, -2.18f),
+                   "disable-while-claimed: disable frame writes rest default -2.18 in both orders (matching Unity)");
+
+            // Frame 5: ancestor writes take over (-1.67 for Timeline, 55.0 for Controllers).
+            player::director_advance(pd, 0.02);
+            anim::update(0.02f, 0.02f, 1.0f);
+            expect(!tl_child->active_self() && near(tl_child->transform()->local_position.x, -1.67f) &&
+                       !ctrl_child->active_self() && near(ctrl_child->transform()->local_position.x, 55.0f) &&
+                       !ctrl_child_early->active_self() && near(ctrl_child_early->transform()->local_position.x, 55.0f),
+                   "disable-while-claimed: next frame ancestor takes over (-1.67 / 55.0)");
+
+            player::director_stop(pd);
+            player::flush_director_post_playback();
+            player::set_active(tl_parent, false);
+            player::set_active(ctrl_parent, false);
+            player::set_active(ctrl_parent_late, false);
+            anim::update(0.02f, 0.02f, 1.0f);
+        }
+
+        // 10g. Controller-only waking kept Animator with newly attached Sub (no Timeline in scene):
+        //      earlier-created Parent Controller must not poison Sub's default on either Normal or AnimatePhysics.
+        for (int fixed_mode = 0; fixed_mode < 2; fixed_mode++) {
+            AnimationClip* parent_sub_clip = make_trs_clip("KeptWakeParentSub", "Child/Sub", anim::kTransformPosition,
+                                                           {{0.0f, 55.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* parent_sub_ctrl = idle_controller();
+            parent_sub_ctrl->clips[0] = parent_sub_clip;
+
+            AnimationClip* child_sub_clip = make_trs_clip("KeptWakeChildSub", "Sub", anim::kTransformPosition,
+                                                          {{0.0f, 70.0f}}, 0.0f, 0.0f);
+            RuntimeAnimatorController* child_sub_ctrl = idle_controller();
+            child_sub_ctrl->clips[0] = child_sub_clip;
+
+            for (int parent_first = 0; parent_first < 2; parent_first++) {
+                GameObject* parent = make_go(parent_first ? "KWParentFirst" : "KWParentSecond");
+                GameObject* child = make_go("Child");
+                child->transform()->set_parent(parent->transform(), false);
+                Animator* p_anim = nullptr;
+                Animator* c_anim = nullptr;
+                auto make_p = [&]() {
+                    p_anim = new Animator();
+                    p_anim->controller = parent_sub_ctrl;
+                    p_anim->update_mode = fixed_mode;
+                    parent->add_component(p_anim);
+                };
+                auto make_c = [&]() {
+                    c_anim = new Animator();
+                    c_anim->controller = child_sub_ctrl;
+                    c_anim->update_mode = fixed_mode;
+                    c_anim->keep_state_on_disable = true;
+                    child->add_component(c_anim);
+                };
+                if (parent_first) { make_p(); make_c(); } else { make_c(); make_p(); }
+
+                auto tick = [&]() {
+                    if (fixed_mode) anim::update_fixed(0.02f, 1.0f);
+                    else anim::update(0.02f, 0.02f, 1.0f);
+                };
+
+                // Initial evaluation without Sub, then sleep child Animator.
+                tick();
+                player::set_behaviour_enabled(c_anim, false);
+                tick();
+
+                // Attach Sub at x = 1 while child Animator sleeps, rebind parent so it writes Sub=55, then wake child.
+                GameObject* sub = make_go("Sub");
+                sub->transform()->set_parent(child->transform(), false);
+                sub->transform()->set_local_position({1.0f, 0.0f, 0.0f});
+                anim::rebind(p_anim);
+                player::set_behaviour_enabled(c_anim, true);
+                tick();
+
+                // Parent first -> Child ran second (70); Child first -> Parent ran second (55).
+                expect(near(sub->transform()->local_position.x, parent_first ? 70.0f : 55.0f),
+                       parent_first ? "kept-ctrl-wake: Parent-first evaluates Child Sub to 70"
+                                    : "kept-ctrl-wake: Child-first evaluates Parent Sub to 55");
+                anim::write_defaults(c_anim);
+                expect(near(sub->transform()->local_position.x, 1.0f),
+                       parent_first ? "kept-ctrl-wake: Parent-first waking kept Child restores Sub default 1 (not 55)"
+                                    : "kept-ctrl-wake: Child-first waking kept Child restores Sub default 1");
+
+                player::set_active(parent, false);
+                tick();
+            }
+        }
+    }
+
     flush_graveyard();
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);
     return g_failures ? 1 : 0;
