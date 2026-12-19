@@ -702,6 +702,124 @@ void resume_binding(AnimatorRuntime& rt) {
     invalidate_single_cache(rt);
 }
 
+// Per-pass Transform TRS write claims matching Unity's PreLateUpdate / FixedUpdate Transform precedence:
+// - Ancestor Timeline Transform writes beat Child Controller <root> (path == "") Transform writes per TRS component.
+// - Ancestor Controller Transform writes beat Descendant Controller Transform writes per TRS component (both <root>
+//   and nested children), regardless of Animator creation order.
+// Generation-stamped open-addressed table: begin_pass() is O(1) with zero per-frame heap allocations.
+struct TransformClaimTable {
+    static constexpr uint16_t kNone = 0xffffu;
+    struct Entry {
+        Transform* target = nullptr;
+        uint32_t gen = 0;
+        uint16_t tl_depth[3] = {kNone, kNone, kNone};
+        uint16_t ctrl_depth[3] = {kNone, kNone, kNone};
+    };
+    std::vector<Entry> table;
+    uint32_t gen = 1;
+    size_t count = 0;
+    bool active = false;
+
+    void begin_pass() {
+        count = 0;
+        if (++gen == 0) {
+            for (Entry& e : table) e.gen = 0;
+            gen = 1;
+        }
+        active = true;
+    }
+
+    void end_pass() { active = false; }
+
+    static size_t hash_ptr(const Transform* p) noexcept {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        v ^= v >> 16;
+        v *= 0x45d9f3bu;
+        v ^= v >> 16;
+        return size_t(v);
+    }
+
+    void grow() {
+        const size_t new_cap = table.empty() ? 32 : table.size() * 2;
+        std::vector<Entry> next(new_cap);
+        const size_t mask = new_cap - 1;
+        for (const Entry& e : table) {
+            if (e.gen != gen) continue;
+            size_t i = hash_ptr(e.target) & mask;
+            while (next[i].gen == gen) i = (i + 1) & mask;
+            next[i] = e;
+        }
+        table.swap(next);
+    }
+
+    Entry& find_or_insert(Transform* t) {
+        if (count * 2 >= table.size()) grow();
+        const size_t mask = table.size() - 1;
+        size_t i = hash_ptr(t) & mask;
+        while (table[i].gen == gen) {
+            if (table[i].target == t) return table[i];
+            i = (i + 1) & mask;
+        }
+        Entry& e = table[i];
+        e.target = t;
+        e.gen = gen;
+        e.tl_depth[0] = e.tl_depth[1] = e.tl_depth[2] = kNone;
+        e.ctrl_depth[0] = e.ctrl_depth[1] = e.ctrl_depth[2] = kNone;
+        count++;
+        return e;
+    }
+};
+
+TransformClaimTable g_transform_claims;
+
+struct TransformPassGuard {
+    bool outer;
+    TransformPassGuard() : outer(!g_transform_claims.active) {
+        if (outer) g_transform_claims.begin_pass();
+    }
+    ~TransformPassGuard() {
+        if (outer) g_transform_claims.end_pass();
+    }
+};
+
+bool allow_controller_transform_write(Transform* target, Kind kind, uint16_t writer_depth, bool is_root) {
+    if (!g_transform_claims.active || !target || kind > Kind::Scale) return true;
+    auto& e = g_transform_claims.find_or_insert(target);
+    const size_t c = size_t(kind);
+    if (is_root && e.tl_depth[c] < writer_depth) return false;
+    if (e.ctrl_depth[c] < writer_depth) return false;
+    if (writer_depth < e.ctrl_depth[c]) e.ctrl_depth[c] = writer_depth;
+    return true;
+}
+
+void ensure_bound(Animator* a, AnimatorRuntime& rt, std::vector<Slot>& previous_slots, uint64_t& flush_epoch,
+                  uint64_t& asset_epoch) {
+    if (rt.revalidate) {
+        // Retain defaults across sleep only for the same root, root motion and controller plan.
+        // A changed hierarchy or a material curve still needs fresh target resolution.
+        rt.revalidate = false;
+        const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
+        const bool same_plan = rt.bound && root && root->instance_id == rt.bound_root_id &&
+                               a->apply_root_motion == rt.bound_apply_root_motion && rt.compiled_plan &&
+                               controller_live(a) && compiled_controller_bindings(a->controller) == rt.compiled_plan;
+        if (same_plan && root->subtree_structure_version == rt.bound_root_version &&
+            !rt.compiled_plan->has_material_bindings) {
+            resume_binding(rt);
+        } else if (same_plan) {
+            rebind_kept(a, rt, previous_slots);
+            flush_epoch = graveyard_flush_epoch();
+            asset_epoch = anim_asset_retire_epoch();
+        } else {
+            rt.bound = false;
+        }
+    }
+    if (!rt.bound) {
+        bind(a, rt);
+        flush_epoch = graveyard_flush_epoch();
+        asset_epoch = anim_asset_retire_epoch();
+    }
+}
+
 // One step of one Animator: the state machines, then the scene. `dt` is already the Animator's own time step.
 // Returns true if any managed script or registered property setter may have executed (so callers invalidate caches).
 //
@@ -725,30 +843,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     const int32_t id = a->instance_id;
     auto still_ours = [&]() { return find_object(id) == a && a->runtime.get() == rt; };
     const float step = dt * a->speed;
-    if (rt->revalidate) {
-        // Retain defaults across sleep only for the same root, root motion and controller plan.
-        // A changed hierarchy or a material curve still needs fresh target resolution.
-        rt->revalidate = false;
-        const Transform* root = a->game_object ? a->game_object->transform() : nullptr;
-        const bool same_plan = rt->bound && root && root->instance_id == rt->bound_root_id &&
-                               a->apply_root_motion == rt->bound_apply_root_motion && rt->compiled_plan &&
-                               controller_live(a) && compiled_controller_bindings(a->controller) == rt->compiled_plan;
-        if (same_plan && root->subtree_structure_version == rt->bound_root_version &&
-            !rt->compiled_plan->has_material_bindings) {
-            resume_binding(*rt);
-        } else if (same_plan) {
-            rebind_kept(a, *rt, scope.scratch->previous_slots);
-            flush_epoch = graveyard_flush_epoch();
-            asset_epoch = anim_asset_retire_epoch();
-        } else {
-            rt->bound = false;
-        }
-    }
-    if (!rt->bound) {
-        bind(a, *rt);
-        flush_epoch = graveyard_flush_epoch();
-        asset_epoch = anim_asset_retire_epoch();
-    }
+    ensure_bound(a, *rt, scope.scratch->previous_slots, flush_epoch, asset_epoch);
 
     bool write = true;
     if (a->culling_mode != 0 && !animator_visible(*rt, culling, flush_epoch)) {
@@ -1473,6 +1568,16 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
     }
 
     // The scene. Properties no layer animated get what the base layer's states leave them (rest_value).
+    Transform* const anim_root = a->game_object ? a->game_object->transform() : nullptr;
+    uint16_t anim_depth = 0;
+    bool anim_depth_valid = false;
+    auto get_anim_depth = [&]() -> uint16_t {
+        if (!anim_depth_valid) {
+            anim_depth = transform_depth(anim_root);
+            anim_depth_valid = true;
+        }
+        return anim_depth;
+    };
     if (write) {
         std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
         applied_scripts.clear();
@@ -1524,6 +1629,11 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                 if (!animated && base_wd <= 0.0f) continue;
                 Object* o = slot_target_fast(s, flush_epoch);
                 if (!o) continue;
+                if (s.kind <= Kind::Scale && __builtin_expect(o->anim_shared, 0)) {
+                    rt->written_valid = false;
+                    auto* tr = static_cast<Transform*>(o);
+                    if (!allow_controller_transform_write(tr, s.kind, get_anim_depth(), tr == anim_root)) continue;
+                }
                 const float* v = nullptr;
                 int32_t obj = 0;
                 if (animated) {
@@ -1568,6 +1678,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             g_skip_stats.slot_written += local_written;
         } else {
             bool write_ran_scripts = false;
+            bool saw_shared_transform = false;
             size_t local_skipped = 0;
             size_t local_written = 0;
             for (size_t si = 0; si < nslots; si++) {
@@ -1625,6 +1736,14 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                     s.last_write_was_def = false;
                     continue;
                 }
+                const bool shared_tx = (s.kind <= Kind::Scale) && __builtin_expect(o->anim_shared, 0);
+                if (shared_tx) {
+                    saw_shared_transform = true;
+                    s.wrote_valid = false;
+                    s.last_write_was_def = false;
+                    auto* tr = static_cast<Transform*>(o);
+                    if (!allow_controller_transform_write(tr, s.kind, get_anim_depth(), tr == anim_root)) continue;
+                }
                 if (animated) {
                     if (track_hold) {
                         SlotBlend& sb = blend_data[si];
@@ -1678,7 +1797,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                             tr->mark_transform_changed_from_animator();
                         }
                     }
-                    if (dom < kAnimWriteDomainCount) {
+                    if (!shared_tx && dom < kAnimWriteDomainCount) {
                         s.wrote_valid = true;
                         if (!animated && base_wd >= 1.0f) {
                             s.last_write_was_def = true;
@@ -1709,7 +1828,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
                                       ? resolved_pre_obj(si, animated, obj)
                                       : nullptr;
                 const bool changed = write_slot(s, o, v, obj, pre_wrap, true, pre_obj);
-                if (dom < kAnimWriteDomainCount) {
+                if (!shared_tx && dom < kAnimWriteDomainCount) {
                     s.wrote_valid = true;
                     if (!animated && base_wd >= 1.0f) {
                         s.last_write_was_def = true;
@@ -1757,7 +1876,7 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             }
             g_skip_stats.slot_skipped += local_skipped;
             g_skip_stats.slot_written += local_written;
-            if (skip_on && !write_ran_scripts) {
+            if (skip_on && !write_ran_scripts && !saw_shared_transform) {
                 const uint64_t end_retire_ep = anim_retire_epoch();
                 if (end_retire_ep == cur_retire_ep) {
                     uint8_t mask = rt->skippable_domain_mask;
@@ -1816,8 +1935,10 @@ bool evaluate(Animator* a, float dt, float time_scale, bool unscaled, CullingCac
             }
         } else if (a->apply_root_motion) {
             if (Transform* t = a->game_object->transform()) {
-                const Vector3 p = t->position();
-                t->set_position({p.x + rt->delta_position.x, p.y + rt->delta_position.y, p.z + rt->delta_position.z});
+                if (!t->anim_shared || allow_controller_transform_write(t, Kind::Position, get_anim_depth(), true)) {
+                    const Vector3 p = t->position();
+                    t->set_position({p.x + rt->delta_position.x, p.y + rt->delta_position.y, p.z + rt->delta_position.z});
+                }
             }
         }
     }
@@ -2081,13 +2202,26 @@ ActiveAnimatorTable g_active_animators;
 uint64_t g_anim_update_pass = 0;
 bool g_in_apply_timelines = false;
 
+void mark_subtree_anim_bound_transforms_shared(Transform* t, int depth = 0) {
+    if (!t || depth > 64) return;
+    if (t->anim_bound && !t->anim_shared) {
+        t->anim_shared = true;
+        bump_anim_write_epoch(AnimWriteDomain::Transform);
+    }
+    for (Transform* c : t->children) mark_subtree_anim_bound_transforms_shared(c, depth + 1);
+}
+
 void on_animator_game_object_activity_changed(GameObject* go) {
     if (!go) return;
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
     for (Component* c : go->components) {
         if (c && c->class_id == ClassID::Animator) {
             auto* a = static_cast<Animator*>(c);
-            if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+            const bool runs = animator_runs(a);
+            if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
+            // Drop pre-bound defaults if a pre-Timeline bind was deactivated before ever evaluating.
+            if (!runs && a->runtime && a->runtime->bound && !a->runtime->was_active && !a->runtime->evaluating)
+                a->runtime->bound = false;
             g_active_animators.sync_locked(a);
         }
     }
@@ -2096,8 +2230,12 @@ void on_animator_game_object_activity_changed(GameObject* go) {
 void on_animator_component_changed(Component* c) {
     if (!c || c->class_id != ClassID::Animator) return;
     auto* a = static_cast<Animator*>(c);
+    if (a->game_object) mark_subtree_anim_bound_transforms_shared(a->game_object->transform());
     std::lock_guard<platform::Mutex> lock(g_active_animators.mutex);
-    if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+    const bool runs = animator_runs(a);
+    if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
+    if (!runs && a->runtime && a->runtime->bound && !a->runtime->was_active && !a->runtime->evaluating)
+        a->runtime->bound = false;
     g_active_animators.sync_locked(a);
 }
 
@@ -2114,12 +2252,7 @@ void ensure_animator_hooks() {
     (void)installed;
 }
 
-void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
-    static profile::Counter* const counter = profile::counter("anim: animators");
-    profile::Scope timed(counter);
-    ensure_animator_hooks();
-    if (which == 1 && g_active_animators.fixed_count() == 0) return;
-    const uint32_t start_creation = next_object_creation();
+std::shared_ptr<const std::vector<Animator*>> snapshot_active_animators(uint64_t& out_insert_ver) {
     // Main-thread snapshot cache: avoids mutex lock when ActiveAnimatorTable::version is unchanged.
     static std::shared_ptr<const std::vector<Animator*>> s_snap;
     static uint64_t s_snap_ver = ~uint64_t(0);
@@ -2128,8 +2261,18 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
     if (s_snap_ver != cur_ver || !s_snap) {
         s_snap = g_active_animators.snapshot(s_snap_insert_ver, &s_snap_ver);
     }
-    uint64_t snap_insert_ver = s_snap_insert_ver;
-    std::shared_ptr<const std::vector<Animator*>> anims = s_snap;
+    out_insert_ver = s_snap_insert_ver;
+    return s_snap;
+}
+
+void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
+    static profile::Counter* const counter = profile::counter("anim: animators");
+    profile::Scope timed(counter);
+    ensure_animator_hooks();
+    if (which == 1 && g_active_animators.fixed_count() == 0) return;
+    const uint32_t start_creation = next_object_creation();
+    uint64_t snap_insert_ver = 0;
+    std::shared_ptr<const std::vector<Animator*>> anims = snapshot_active_animators(snap_insert_ver);
     if (anims->empty()) return;
     static CullingCache s_culling;
     s_culling.valid = false;
@@ -2174,9 +2317,7 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
         // note_inactive evictions after SetActive(false) on a subtree) only shrink entries for the
         // next frame, avoiding O(N^2 log N) re-copy/re-sort passes.
         if (g_active_animators.insert_version_relaxed() != snap_insert_ver) {
-            s_snap = g_active_animators.snapshot(s_snap_insert_ver, &s_snap_ver);
-            snap_insert_ver = s_snap_insert_ver;
-            anims = s_snap;
+            anims = snapshot_active_animators(snap_insert_ver);
             if (have_last) {
                 auto it = std::upper_bound(anims->begin(), anims->end(), last_creation,
                                            [](uint32_t c, const Animator* x) { return c < x->creation; });
@@ -2189,6 +2330,37 @@ void update_mode(int which, float dt, float unscaled_dt, float time_scale) {
 }
 
 }  // namespace
+
+void prebind_runnable_animators() {
+    ensure_animator_hooks();
+    uint64_t insert_ver = 0;
+    std::shared_ptr<const std::vector<Animator*>> anims = snapshot_active_animators(insert_ver);
+    if (anims->empty()) return;
+    uint64_t flush_epoch = graveyard_flush_epoch();
+    uint64_t asset_epoch = anim_asset_retire_epoch();
+    std::vector<Slot> previous_slots;
+    for (Animator* a : *anims) {
+        if (!a || a->destroyed || a->destroying || a->timeline || !animator_runs(a)) continue;
+        AnimatorRuntime* existing = a->runtime.get();
+        if (existing && existing->bound && !existing->revalidate &&
+            existing->controller_id == (a->controller ? a->controller->instance_id : 0) &&
+            existing->cached_controller == a->controller &&
+            existing->cached_controller_epoch == asset_epoch) {
+            continue;
+        }
+        AnimatorRuntime* rt = runtime_fast(a, asset_epoch);
+        if (!rt || rt->evaluating) continue;
+        if (rt->bound && !rt->revalidate) continue;
+        ensure_bound(a, *rt, previous_slots, flush_epoch, asset_epoch);
+    }
+}
+
+void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth) {
+    if (!g_transform_claims.active || !target || kind > Kind::Scale) return;
+    auto& e = g_transform_claims.find_or_insert(target);
+    uint16_t& cur = e.tl_depth[size_t(kind)];
+    if (writer_depth < cur) cur = writer_depth;
+}
 
 // ---- public API ----------------------------------------------------------------------------------------------
 
@@ -2214,7 +2386,10 @@ void behaviour_enabled_changed(Behaviour* b) {
     if (!b || b->class_id != ClassID::Animator) return;
     ensure_animator_hooks();
     auto* a = static_cast<Animator*>(b);
-    if (g_in_apply_timelines && animator_runs(a)) a->deferred_controller_pass = g_anim_update_pass;
+    const bool runs = animator_runs(a);
+    if (g_in_apply_timelines && runs) a->deferred_controller_pass = g_anim_update_pass;
+    if (!runs && a->runtime && a->runtime->bound && !a->runtime->was_active && !a->runtime->evaluating)
+        a->runtime->bound = false;
     g_active_animators.sync(a);
 }
 
@@ -2237,6 +2412,8 @@ size_t active_fixed_animator_count() {
 void update(float delta_time, float unscaled_delta_time, float time_scale) {
     ensure_animator_hooks();
     ++g_anim_update_pass;
+    if (has_pending_timelines()) prebind_runnable_animators();
+    TransformPassGuard tx_guard;
     {
         struct TimelinePassGuard {
             bool prev;
@@ -2248,7 +2425,10 @@ void update(float delta_time, float unscaled_delta_time, float time_scale) {
     update_mode(0, delta_time, unscaled_delta_time, time_scale);
 }
 
-void update_fixed(float fixed_delta_time, float time_scale) { update_mode(1, fixed_delta_time, fixed_delta_time, time_scale); }
+void update_fixed(float fixed_delta_time, float time_scale) {
+    TransformPassGuard tx_guard;
+    update_mode(1, fixed_delta_time, fixed_delta_time, time_scale);
+}
 
 void update_one(Animator* a, float delta_time) {
     if (!a || !a->game_object || !player::active_in_hierarchy(a->game_object)) return;
@@ -2262,6 +2442,11 @@ void update_one(Animator* a, float delta_time) {
             rt->was_active = true;
             g_active_animators.sync(a);
         }
+        struct TransformPassPauseGuard {
+            bool prev;
+            TransformPassPauseGuard() : prev(g_transform_claims.active) { g_transform_claims.active = false; }
+            ~TransformPassPauseGuard() { g_transform_claims.active = prev; }
+        } pause_guard;
         evaluate(a, delta_time, 1.0f, true);
     }
 }

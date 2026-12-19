@@ -281,6 +281,7 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
     }
 
     // The scene: every property the tracks' clips bind, the default where no clip animates it now.
+    const uint16_t writer_depth = legacy ? 0 : transform_depth(root);
     std::vector<int32_t>& applied_scripts = scope.scratch->applied_scripts;
     applied_scripts.clear();
     for (size_t si = 0; si < rt.slots.size(); si++) {
@@ -290,6 +291,8 @@ void apply_layered_pose(Component* a, const std::shared_ptr<TimelineRuntime>& po
         if (!o) continue;
         const bool animated = s.out_stamp == out_stamp;
         if (legacy && !animated) continue;
+        if (!legacy && s.kind <= Kind::Scale)
+            record_timeline_transform_write(static_cast<Transform*>(o), s.kind, writer_depth);
         const SlotBlend& sb = rt.slot_blends[si];
         float v[4];
         std::memcpy(v, animated ? sb.out : s.def, sizeof v);
@@ -328,6 +331,15 @@ bool director_alive(int32_t id) {
 }
 
 }  // namespace
+
+bool has_pending_timelines() {
+    const std::vector<int32_t>& reg = timeline_animators();
+    for (int32_t id : reg) {
+        auto* a = fast_object_cast<Animator>(find_object(id));
+        if (a && !a->destroying && a->timeline && a->timeline->pending && animator_runs(a)) return true;
+    }
+    return false;
+}
 
 // The Animators directors hold, before the controllers run: a destroyed director's Animators are let go
 // (release_timeline); the others get the pose set for this frame, in creation order.
@@ -387,6 +399,7 @@ int32_t timeline_director(const Animator* a) { return a && a->timeline ? a->time
 void apply_timeline_now(Animator* a) {
     if (!a || a->destroying || !a->timeline || !a->timeline->pending) return;
     if (!animator_runs(a)) return;  // applied when it runs again, as in the update
+    prebind_runnable_animators();
     apply_timeline(a);
 }
 

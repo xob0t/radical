@@ -465,6 +465,22 @@ bool assignable(const Slot& s, Il2CppObject* ref, const Object* target) {
     return false;
 }
 
+// Marks `t` as anim_shared when an ancestor Animator binds a Transform inside a nested Animator's subtree,
+// so even on frame 0 (before the nested Animator binds) Transform precedence and write-skipping see the sharing.
+void mark_shared_if_descendant_has_animator(Transform* t, Transform* root) {
+    if (!t || !root || t == root || t->anim_shared) return;
+    for (Transform* cur = t; cur && cur != root; cur = cur->parent) {
+        if (!cur->game_object) continue;
+        for (Component* c : cur->game_object->components) {
+            if (c && c->class_id == ClassID::Animator && !c->destroyed && !c->destroying) {
+                t->anim_shared = true;
+                bump_anim_write_epoch(AnimWriteDomain::Transform);
+                return;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 bool in_controller_write() noexcept { return g_in_controller_write; }
@@ -705,7 +721,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
 
 // Finds (or makes) the slot a binding drives on a resolved Transform, -1 when it binds to nothing.
 int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
-                          uint32_t owner_anim_creation) {
+                          uint32_t owner_anim_creation, Transform* root) {
     if (!t || !t->game_object) return -1;
     GameObject* go = t->game_object;
 
@@ -906,7 +922,14 @@ int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, I
         }
     } else if (s.kind != Kind::Root) {
         add_non_skippable_slot(rt, index, rt.slots[size_t(index)]);
+        // RectTransform Position is non-skippable (aliases anchoredPosition), but still participates in shared
+        // Transform precedence tracking.
+        if (s.kind == Kind::Position) register_bound_target(owner_anim_creation, target, AnimWriteDomain::Transform);
+    } else {
+        // Root-motion Position (`Kind::Root`) also participates in shared Transform precedence tracking.
+        register_bound_target(owner_anim_creation, target, AnimWriteDomain::Transform);
     }
+    if (s.kind <= Kind::Scale || s.kind == Kind::Root) mark_shared_if_descendant_has_animator(t, root);
     rt.written_valid = false;
     return index;
 }
@@ -925,7 +948,7 @@ int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t
         t = fast_object_cast<Transform>(find_object(it->second));
     }
     Il2CppClass* sk = b.type_id == 114 ? clip.resolve_binding_script(binding_index) : nullptr;
-    return bind_one_resolved(rt, t, b, sk, owner_anim_creation);
+    return bind_one_resolved(rt, t, b, sk, owner_anim_creation, root);
 }
 
 namespace {
@@ -1244,6 +1267,10 @@ void bind(Animator* a, AnimatorRuntime& rt) {
                         capture_default(rt, s, s.target_ptr);
                         if (s.write_domain < kAnimWriteDomainCount)
                             register_bound_target(a->creation, s.target_ptr, AnimWriteDomain(s.write_domain));
+                        else if (s.kind == Kind::Position || s.kind == Kind::Root)
+                            register_bound_target(a->creation, s.target_ptr, AnimWriteDomain::Transform);
+                        if ((s.kind <= Kind::Scale || s.kind == Kind::Root) && s.target_ptr != root)
+                            mark_shared_if_descendant_has_animator(static_cast<Transform*>(s.target_ptr), root);
                     }
                 }
                 return;
@@ -1274,7 +1301,7 @@ void bind(Animator* a, AnimatorRuntime& rt) {
         rt.compiled_unique_slots.reserve(plan->unique.size());
         for (const auto& ub : plan->unique) {
             Transform* t = ub.path_index < 0 ? root : resolved[size_t(ub.path_index)];
-            rt.compiled_unique_slots.push_back(t ? bind_one_resolved(rt, t, ub.binding, ub.script_class, a->creation)
+            rt.compiled_unique_slots.push_back(t ? bind_one_resolved(rt, t, ub.binding, ub.script_class, a->creation, root)
                                                  : -1);
         }
         rt.compiled_plan = plan;

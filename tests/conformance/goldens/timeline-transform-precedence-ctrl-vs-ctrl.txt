@@ -1,0 +1,17 @@
+BEGIN timeline-transform-precedence ctrl-vs-ctrl
+frame i=0 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=1 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=2 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=3 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=4 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=5 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=6 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=7 ecx=f:425C0000 ecsx=f:40200000 esubx=f:425C0000 eval=f:425C0000 lcx=f:425C0000 lcsx=f:40200000 lsubx=f:425C0000 lval=f:425C0000
+frame i=8 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+frame i=9 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+frame i=10 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+frame i=11 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+frame i=12 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+frame i=13 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+frame i=14 ecx=f:428C0000 ecsx=f:40200000 esubx=f:428C0000 eval=f:428C0000 lcx=f:428C0000 lcsx=f:40200000 lsubx=f:428C0000 lval=f:428C0000
+END

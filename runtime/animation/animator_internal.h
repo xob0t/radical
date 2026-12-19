@@ -76,6 +76,8 @@ enum class Kind : uint8_t {
     ManagedObject,
     Root,  // the root position curve, when it is root motion
 };
+static_assert(uint8_t(Kind::Position) == 0 && uint8_t(Kind::Rotation) == 1 && uint8_t(Kind::Scale) == 2,
+              "Transform TRS kinds must be 0, 1, 2 for TransformClaimTable indexing");
 
 enum class VType : uint8_t { F32, F64, I32, U32, I16, U16, I8, U8, Bool };
 
@@ -516,6 +518,8 @@ Quaternion euler_to_quat(float x, float y, float z);
 void accumulate(const Slot& s, SlotBlend& sb, uint32_t stamp, const float* v, const float* ref, float w,
                 bool discrete_obj, int32_t obj, uint8_t state, Object* obj_ptr = nullptr);
 void normalize_quat(float* q);
+void prebind_runnable_animators();
+void record_timeline_transform_write(Transform* target, Kind kind, uint16_t writer_depth);
 
 // animator_binding.cpp
 void collect_paths_full(Transform* t, uint32_t prefix_crc, bool prefix_nonempty,
@@ -529,7 +533,7 @@ bool write_slot(const Slot& s, Object* o, const float* v, int32_t obj, Il2CppObj
                 bool from_animator = false, Object* pre_obj = nullptr);
 void register_bound_target(uint32_t owner_anim_creation, Object* target, AnimWriteDomain domain);
 int32_t bind_one_resolved(AnimatorRuntime& rt, Transform* t, const Binding& b, Il2CppClass* script_class,
-                          uint32_t owner_anim_creation);
+                          uint32_t owner_anim_creation, Transform* root = nullptr);
 int32_t bind_one(Component* a, AnimatorRuntime& rt, const ClipData& clip, size_t binding_index, const Binding& b,
                  uint32_t owner_anim_creation);
 std::shared_ptr<const CompiledControllerBindings> compiled_controller_bindings(const RuntimeAnimatorController* ctrl);
@@ -556,7 +560,14 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
                   std::vector<Leaf>* leaves_scratch = nullptr);
 
 // animator_timeline.cpp
+bool has_pending_timelines();
 void apply_timelines();
+
+inline uint16_t transform_depth(const Transform* t) noexcept {
+    uint16_t d = 0;
+    for (const Transform* p = t ? t->parent : nullptr; p && d < 0xfffeu; p = p->parent) ++d;
+    return d;
+}
 
 // ---- parameters and states (animator_state_machine.cpp has the rest) ----
 

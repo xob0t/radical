@@ -1,0 +1,21 @@
+BEGIN timeline-transform-precedence timeline-active-root
+frame i=0 ex=f:C09BD70A erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:C09BD70A lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=1 ex=f:C09BD70A erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:C09BD70A lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=2 ex=f:C09BD70A erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:C09BD70A lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=3 ex=f:C09BD70A erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:C09BD70A lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=4 ex=f:C09BD70A erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:C09BD70A lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=5 ex=f:C09BD70A erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:C09BD70A lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=6 ex=f:BFD5C28F erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:BFD5C28F lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=7 ex=f:BFD5C28F erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:BFD5C28F lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=8 ex=f:BFD5C28F erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:BFD5C28F lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=9 ex=f:BFD5C28F erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:BFD5C28F lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=10 ex=f:BFD5C28F erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:BFD5C28F lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=11 ex=f:BFD5C28F erz=f:3EC3EF15 erw=f:3F6C835F esx=f:40400000 lx=f:BFD5C28F lrz=f:3EC3EF15 lrw=f:3F6C835F lsx=f:40400000 rmx=f:C0600000
+frame i=12 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C0533333
+frame i=13 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C0466667
+frame i=14 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C039999B
+frame i=15 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C02CCCCF
+frame i=16 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C0200003
+frame i=17 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C0133337
+frame i=18 ex=f:40E00000 erz=f:3F5DB3D8 erw=f:3EFFFFFE esx=f:40400000 lx=f:40E00000 lrz=f:3F5DB3D8 lrw=f:3EFFFFFE lsx=f:40400000 rmx=f:C006666B
+END

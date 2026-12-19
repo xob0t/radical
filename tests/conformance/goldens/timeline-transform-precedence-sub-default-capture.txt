@@ -1,0 +1,17 @@
+BEGIN timeline-transform-precedence timeline-sub-default-capture
+frame i=0 wdx=f:C00B851F actx=f:40E00000
+frame i=1 wdx=f:C00B851F actx=f:40E00000
+frame i=2 wdx=f:C00B851F actx=f:40E00000
+frame i=3 wdx=f:C00B851F actx=f:40E00000
+frame i=4 wdx=f:C00B851F actx=f:40E00000
+frame i=5 wdx=f:C00B851F actx=f:40E00000
+frame i=6 wdx=f:C00B851F actx=f:40E00000
+frame i=7 wdx=f:C00B851F actx=f:40E00000
+frame i=8 wdx=f:C00B851F actx=f:40E00000
+frame i=9 wdx=f:C00B851F actx=f:40E00000
+frame i=10 wdx=f:C00B851F actx=f:40E00000
+frame i=11 wdx=f:C00B851F actx=f:40E00000
+frame i=12 wdx=f:C00B851F actx=f:40E00000
+frame i=13 wdx=f:C00B851F actx=f:40E00000
+frame i=14 wdx=f:C00B851F actx=f:40E00000
+END
