@@ -108,6 +108,7 @@ private:
         uint64_t transform_ver = ~uint64_t(0);
         std::optional<Pose> previous;
         bool detect_collisions = true;
+        uint8_t contact_listen = kContactListenAll;
         bool displayed = false;
         bool pose_dirty = false;
         bool shear_sensitive = false;

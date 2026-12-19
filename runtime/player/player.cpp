@@ -1838,6 +1838,10 @@ uint8_t physics_message_mask(const GameObject* go) {
     return uint8_t(physics_all_message_mask(go) & 0x3Fu);
 }
 
+uint8_t physics3d_message_mask(const GameObject* go) {
+    return uint8_t((physics_all_message_mask(go) >> 6) & 0x3Fu);
+}
+
 bool has_physics_message(const GameObject* go, const char* message) {
     const int idx = physics_message_index(message);
     if (idx >= 0) return (physics_all_message_mask(go) & uint16_t(1u << idx)) != 0;
@@ -1861,6 +1865,12 @@ void send_physics_message(GameObject* go, const char* message, Il2CppObject* arg
 void send_physics_message(GameObject* go, Physics2DMessage message, Il2CppObject* arg) {
     const int idx = int(message);
     if (idx < 0 || idx >= 6) return;
+    send_physics_message_impl(go, idx, kPhysicsMessageNames[idx], arg);
+}
+
+void send_physics_message(GameObject* go, Physics3DMessage message, Il2CppObject* arg) {
+    const int idx = 6 + int(message);
+    if (idx < 6 || idx >= 12) return;
     send_physics_message_impl(go, idx, kPhysicsMessageNames[idx], arg);
 }
 
@@ -2236,9 +2246,18 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
                 rt->parent = p;
                 old->parent = nullptr;
                 bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+                if (old->physics3d_watched || go->has_activity_observer(GameObject::kObserverPhysics3D))
+                    bump_physics3d_reparent_generation();
+#endif
             }
             rt->children = std::move(old->children);
-            if (!rt->children.empty()) bump_transform_reparent_generation();
+            if (!rt->children.empty()) {
+                bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+                if (old->physics3d_watched) bump_physics3d_reparent_generation();
+#endif
+            }
             for (Transform* ch : rt->children)
                 if (ch) ch->parent = rt;
             rt->game_object = go;
@@ -3388,6 +3407,10 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 if (new_root_t->physics_subtree_count > 0) bump_physics_transform_change_generation();
                 parent->bump_subtree_structure();
                 bump_transform_reparent_generation();
+#ifdef RADICAL_PHYSICS3D
+                if (new_root_t->physics3d_watched || new_root_go->has_activity_observer(GameObject::kObserverPhysics3D))
+                    bump_physics3d_reparent_generation();
+#endif
                 if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))
                     notify_ui_structure_changed_for(parent->game_object);
                 new_root_t->set_position(*pos);

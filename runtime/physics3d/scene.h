@@ -44,6 +44,15 @@ struct DynamicHandle {
     explicit operator bool() const { return ptr != nullptr; }
 };
 
+// Contact notification hint flags packed into simulation filter word2 (bits 8..9).
+// Default (kContactListenAll) preserves full contact reporting when callers do not supply listener hints.
+enum ContactListenBits : uint8_t {
+    kContactListenNone      = 0,
+    kContactListenEnterExit = 1u << 0,
+    kContactListenStay      = 1u << 1,
+    kContactListenAll       = kContactListenEnterExit | kContactListenStay,
+};
+
 struct Body {
     Shape shape;
     Pose pose{};
@@ -54,6 +63,7 @@ struct Body {
     uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
     bool trigger = false;
     Surface surface{};
+    uint8_t contact_listen = kContactListenAll;
 };
 
 // Local shapes on one actor. An empty list is valid for a moving body without a collider.
@@ -65,6 +75,7 @@ struct Attachment {
     uint32_t collider = 0;  // optional caller-owned identifier, returned with a hit
     bool trigger = false;
     Surface surface{};
+    uint8_t contact_listen = kContactListenAll;
 };
 
 // PhysX 4.1 defaults for unit scale, retained when the player has no PhysicsManager fields.
@@ -195,17 +206,22 @@ public:
     std::shared_ptr<const ConvexHull> cook_convex(const std::vector<Vector3>& points);
     // Cooks a static solid synchronously. The caller may discard the arrays on return.
     BodyId add_static_mesh(const TriangleMesh& mesh, Pose pose, unsigned layer, uint32_t collision_mask,
-                           uint32_t collider, const Surface& surface = {});
+                           uint32_t collider, const Surface& surface = {},
+                           uint8_t contact_listen = kContactListenAll);
     BodyId add_moving(Pose pose, const Dynamics& dynamics, const std::vector<Attachment>& shapes);
     bool remove(BodyId id);
+    uint64_t removal_epoch() const;
     bool has_joint(BodyId id) const;
     // Change only kinematic and collision detection modes on an existing actor.
     bool set_motion(BodyId id, const Dynamics& dynamics);
     // Same shapes in attachment order, with new layers or collision masks.
     bool set_layers(BodyId id, const std::vector<Attachment>& shapes, bool enabled);
+    // Update contact listener hint bits on all shapes of an existing actor (static or dynamic).
+    void set_contact_listen(BodyId id, uint8_t contact_listen);
     // Keep the actor's mass properties and joints while hiding its shapes from simulation and queries.
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
+    bool set_static_pose(BodyId id, Pose pose);  // move an existing static body in-place
     DynamicHandle dynamic_handle(BodyId id) const;
     bool set_pose_fast(DynamicHandle handle, Pose pose, bool autowake = true);
     Pose pose_fast(DynamicHandle handle) const;

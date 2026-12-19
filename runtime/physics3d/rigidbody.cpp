@@ -487,6 +487,14 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     const BodyId prev_id = entry.id;
     const Vector3 prev_scale = entry.lossy_scale;
     const auto& d = rb->dynamics;
+    const uint8_t listen_mask = [&]() -> uint8_t {
+        const uint8_t m = player::physics3d_message_mask(go);
+        uint8_t bits = kContactListenNone;
+        if (m & (player::kPhysicsCollisionEnter3D | player::kPhysicsCollisionExit3D)) bits |= kContactListenEnterExit;
+        if (m & player::kPhysicsCollisionStay3D) bits |= kContactListenStay;
+        return bits;
+    }();
+    for (auto& p : entry.pending) p.contact_listen = listen_mask;
     uint64_t tver = t->transform_version;
     for (const Transform* p = t->parent; p; p = p->parent)
         if (p->transform_version > tver) tver = p->transform_version;
@@ -558,6 +566,7 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
             entry.handle = entry.id ? scene.dynamic_handle(entry.id) : DynamicHandle{};
             // Inertia comes from every solid shape even when contact detection is disabled.
             entry.detect_collisions = true;
+            entry.contact_listen = listen_mask;
             entry.velocity = {};
             entry.update_query_layer_mask();
         }
@@ -565,6 +574,10 @@ bool Rigidbodies::sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark
     } else if (edited) {
         if (entry.handle) scene.set_pose_fast(entry.handle, current, !d.kinematic);
         else scene.set_pose(entry.id, current);
+    }
+    if (!rebuild && entry.id && entry.contact_listen != listen_mask) {
+        scene.set_contact_listen(entry.id, listen_mask);
+        entry.contact_listen = listen_mask;
     }
     if (entry.detect_collisions != rb->detect_collisions) sync_detection(scene, *rb);
     const bool became_shear_sensitive = entry.pending_shear_sensitive && !entry.shear_sensitive;
