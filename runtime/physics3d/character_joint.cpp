@@ -97,9 +97,7 @@ const bool registered = [] {
 
 ClassCache<CharacterJoint> joints(ClassID::CharacterJoint);
 
-Vector3 scaled(Vector3 anchor, Transform* t) {
-    if (!t) return anchor;
-    const auto scale = t->lossy_scale();
+Vector3 scaled(Vector3 anchor, Vector3 scale) {
     return {anchor.x * scale.x, anchor.y * scale.y, anchor.z * scale.z};
 }
 
@@ -236,8 +234,8 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch
         if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&
             e.t_version == tv && e.target_version == tgt_v) continue;
         auto c = j->settings;
-        c.anchor = scaled(c.anchor, t);
-        c.connected_anchor = scaled(j->solver_anchor_, target);
+        c.anchor = scaled(c.anchor, bodies.root_scale(*rb, tv));
+        c.connected_anchor = target ? scaled(j->solver_anchor_, bodies.root_scale(*other, tgt_v)) : j->solver_anchor_;
         e.t_version = tv;
         e.target_version = tgt_v;
         if (e.id != no_joint && e.owner == owner && e.connected == connected && e.revision == j->revision &&

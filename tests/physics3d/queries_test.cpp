@@ -529,6 +529,10 @@ void exercise() {
 }
 
 void dirty_transform_sync() {
+    auto set_size = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.BoxCollider::set_size_Injected(UnityEngine.Vector3&)");
+    auto set_iterations = test_icall<void (*)(Il2CppObject*, int32_t)>(
+        "UnityEngine.Rigidbody::set_solverIterations(System.Int32)");
     auto get = test_icall<void (*)(int32_t*)>("UnityEngine.Physics::get_defaultPhysicsScene_Injected(UnityEngine.PhysicsScene&)");
     auto set_auto = test_icall<void (*)(bool)>("UnityEngine.Physics::set_autoSyncTransforms(System.Boolean)");
     auto raycast = test_icall<bool (*)(const int32_t*, const Ray*, float, Hit*, int32_t, int32_t)>(
@@ -582,6 +586,10 @@ void dirty_transform_sync() {
 
     // 2. Unrelated render::Mesh revisions + single static move use incremental dirty sync (1 visit, 0 full syncs).
     unrelated_mesh->changed();
+    // Reapplying a script's current settings must not force a full scene walk.
+    const Vector3 size = mover->size;
+    set_size(reinterpret_cast<Il2CppObject*>(&mover), &size);
+    set_iterations(reinterpret_cast<Il2CppObject*>(&rb), rb->dynamics.iterations);
     mover_t->set_position({8.f, 0, 0});
     expect(raycast(&scene, &ray_mover, 20, &hit, mask, 1) && hit.collider == mover->instance_id &&
            std::abs(hit.distance - 7.5f) < 0.001f, "incremental sync sees moved static collider");

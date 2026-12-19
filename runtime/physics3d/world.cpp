@@ -612,9 +612,8 @@ void sync_collider(C* c, const T& shape, std::unordered_map<uint32_t, StaticColl
     uint64_t version = 0;
     if (auto* rb = attached_body_and_version(t, version)) {
         if (!rb->persistent_asset) {
-            Vector3 ls;
             const bool same_root = (t == rb->transform());
-            if (!(same_root && world.bodies.cached_lossy_scale(*rb, version, ls))) ls = t->lossy_scale();
+            const Vector3 ls = same_root ? world.bodies.collider_scale(*rb, version) : t->lossy_scale();
             if (geometry(shape, ls, part)) world.bodies.attach(rb, t, part, same_root ? &ls : nullptr);
         }
         return;

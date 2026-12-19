@@ -44,7 +44,9 @@ RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, co
     RADICAL_ICALL("UnityEngine.Rigidbody::set_" #name "(" managed_type ")", void, rb_set_##name,                    \
                   (Il2CppObject* self, type v)) {                                                                  \
         if (auto* rb = body(self)) {                                                                               \
-            rb->field = (value);                                                                                   \
+            const type next = (value);                                                                             \
+            if (rb->field == next) return;                                                                         \
+            rb->field = next;                                                                                      \
             mark_dirty();                                                                                          \
         }                                                                                                          \
     }
@@ -71,7 +73,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System
 
 RADICAL_ICALL("UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System.IntPtr,UnityEngine.CollisionDetectionMode)",
               void, rb_set_collision_mode_native, (intptr_t self, int32_t value)) {
-    if (auto* rb = object_cast<Rigidbody>(self)) {
+    if (auto* rb = object_cast<Rigidbody>(self); rb && rb->dynamics.collision_mode != value) {
         rb->dynamics.collision_mode = value;
         mark_dirty();
     }

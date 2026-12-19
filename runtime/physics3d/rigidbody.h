@@ -65,7 +65,8 @@ public:
     bool generation_changed() const;
     BodyId id(const Rigidbody* rb) const;
     void attach(Rigidbody* rb, Transform* t, Attachment part, const Vector3* known_root_scale = nullptr);
-    bool cached_lossy_scale(const Rigidbody& rb, uint64_t transform_ver, Vector3& out) const;
+    Vector3 root_scale(const Rigidbody& rb, uint64_t transform_ver) const;
+    Vector3 collider_scale(const Rigidbody& rb, uint64_t transform_ver) const;
     BodyId synced_dynamic(const Rigidbody& rb) const;
     bool synced_mass_properties(const Rigidbody& rb) const;
     void sync(Scene& scene, bool simulate, class RemovalBatch& removals);
@@ -102,6 +103,17 @@ private:
         Pose transform;  // last Transform readback, including parent-space rounding
         Pose fixed;      // simulation pose before presentation
         Vector3 lossy_scale{1, 1, 1};
+        // The actor scale above may predate the current pose (writeback and
+        // interpolation). Only share exact samples for the same hierarchy version.
+        mutable uint64_t sampled_scale_ver = ~uint64_t(0);
+        mutable Vector3 sampled_scale{};
+        Vector3 sample_scale(const Transform& t, uint64_t version) const {
+            if (sampled_scale_ver != version) {
+                sampled_scale = t.lossy_scale();
+                sampled_scale_ver = version;
+            }
+            return sampled_scale;
+        }
         Vector3 own_local_scale{1, 1, 1};
         Vector3 anc_scale_prod{1, 1, 1};
         Vector3 basis_x{1, 0, 0}, basis_y{0, 1, 0}, basis_z{0, 0, 1};
