@@ -183,7 +183,10 @@ public:
     bool mixer_decodable_snapshot() const { return mixer_decodable_; }
     void configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused);
     void update_catch_up_due(double due_frame) { catch_up_due_.store(due_frame, std::memory_order_release); }
-    void update_catch_up_pitch(double pitch) { catch_up_pitch_.store(pitch, std::memory_order_release); }
+    void update_catch_up_pitch(double pitch) {
+        if (!std::isfinite(pitch) || pitch <= 0.0) catch_up_ever_paused_.store(true, std::memory_order_release);
+        catch_up_pitch_.store(pitch, std::memory_order_release);
+    }
     void mark_catch_up_paused() { catch_up_ever_paused_.store(true, std::memory_order_release); }
     int64_t catch_up_skipped() const { return catch_up_skipped_.load(std::memory_order_acquire); }
     // Mixer thread: request the owning worker to re-seek the decoder back to `target_frame` (lock-free,
@@ -205,8 +208,10 @@ public:
     bool drained() const;
     // The producer has finished writing (EOF without loop, decode error, or failed open); unread frames may remain.
     bool producer_done() const {
-        return state_.load(std::memory_order_acquire) == kFailed || finished_.load(std::memory_order_acquire) ||
-               error_.load(std::memory_order_acquire);
+        const int st = state_.load(std::memory_order_acquire);
+        if (st == kFailed) return true;
+        if (st == kReseeking) return false;
+        return finished_.load(std::memory_order_acquire) || error_.load(std::memory_order_acquire);
     }
 
     const std::shared_ptr<const ClipAudio>& clip() const { return clip_; }

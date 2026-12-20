@@ -401,6 +401,27 @@ void run_realtime_mode() {
                       "failed prewarm: UnloadAudioData resets Failed back to Unloaded");
                 audio::clip_gone(bc.get());
             }
+
+            // Ready clip still queued in prime_queue_ must be removed on UnloadAudioData (weak_ptr expires).
+            {
+                const auto fr = write_bank("ready_primed_unload.resource");
+                LoaderBlocker blocker;
+                check(blocker.start(m), "ready-in-prime unload: block loader");
+                std::unique_ptr<AudioClip> rc(make_clip("ready_primed_unload", fr, bank.size(),
+                                                        int32_t(audio::LoadType::Streaming), true));
+                intptr_t rc_ptr = reinterpret_cast<intptr_t>(rc.get());
+                auto ca_r = audio::clip_audio(rc.get());
+                check(m->prime_clip(ca_r), "ready-in-prime unload: queued into prime_queue_");
+                // Finish reading ca_r synchronously so state() == Ready WHILE prime_queue_ still holds strong ref!
+                check(ca_r->read() && ca_r->ready(), "ready-in-prime unload: clip became Ready while still in prime_queue_");
+                std::weak_ptr<const audio::ClipAudio> weak_r = ca_r;
+                ca_r.reset();
+                check(unload_inj(rc_ptr), "ready-in-prime unload: UnloadAudioData succeeded");
+                check(weak_r.expired(),
+                      "ready-in-prime unload: Ready clip removed from prime_queue_ immediately while loader blocked");
+                check(blocker.finish(), "ready-in-prime unload: loader blocker released");
+                audio::clip_gone(rc.get());
+            }
         }
     }
 

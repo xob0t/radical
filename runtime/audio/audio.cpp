@@ -1579,7 +1579,7 @@ void end_clip_forget_batch() {
             if (it->second) {
                 if (g.mixer) {
                     g.mixer->cancel_prewarm(it->second);
-                    if (it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
+                    g.mixer->cancel_load(it->second);
                 }
                 if (!g_background_loads.empty()) dead_audio.push_back(it->second.get());
             }
@@ -1621,7 +1621,7 @@ void clip_gone(AudioClip* clip) {
         if (it->second) {
             if (g.mixer) {
                 g.mixer->cancel_prewarm(it->second);
-                if (it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
+                g.mixer->cancel_load(it->second);
             }
             if (!g_background_loads.empty()) {
                 g_background_loads.erase(
@@ -1690,7 +1690,7 @@ bool unload_clip_data(AudioClip* clip) {
         if (g.mixer) {
             g.mixer->cancel_prewarm(unloaded_data);
             g.mixer->stop_clip_voices(unloaded_data);
-            if (unloaded_data->state() == ClipAudio::State::Pending) g.mixer->cancel_load(unloaded_data);
+            g.mixer->cancel_load(unloaded_data);
         }
         if (!g_background_loads.empty()) {
             g_background_loads.erase(

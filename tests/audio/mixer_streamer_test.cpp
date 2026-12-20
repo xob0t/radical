@@ -2373,6 +2373,25 @@ void test_streaming_prewarm_and_cleanup() {
               "stream prewarm cap: oldest 2 clips evicted from pool");
         rig.mixer.stop_workers();
     }
+
+    // 5. Mid-prefill I/O error during streaming prewarm must propagate failure (prewarm_failed == true,
+    //    never falsely prewarm_ready / Loaded).
+    {
+        ClipAudio::set_read_ahead(4096, 8 << 20);  // header + ~1007 frames only; 4096-frame prefill hits disk
+        auto bytes = std::make_shared<LoggedBytes>(bank);
+        bytes->fail_past = 4096;  // initial load (4096 B) succeeds; prefill read past 4096 B fails with I/O error!
+        std::string err;
+        auto clip = ClipAudio::load("prefill_io_fail", bytes, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        check(clip && clip->ready(), "stream prewarm (mid-prefill I/O error): ClipAudio loaded to Ready");
+        RtRig rig(44100);
+        check(rig.mixer.prewarm_stream(clip), "stream prewarm (mid-prefill I/O error): prewarm_stream accepted");
+        check(wait_for([&] { return rig.mixer.prewarm_failed(clip); }),
+              "stream prewarm (mid-prefill I/O error): reports prewarm_failed == true");
+        check(!rig.mixer.prewarm_ready(clip) && !rig.mixer.prewarm_pending(clip),
+              "stream prewarm (mid-prefill I/O error): not falsely ready or pending");
+        rig.mixer.stop_workers();
+    }
 }
 
 void test_urgent_open_priority_over_healthy_rest() {
@@ -2710,6 +2729,122 @@ void test_late_open_cursor_catchup() {
             exact_dyn = std::fabs(rig2.out[size_t(2 * (s02 + k))] - clip_l(expected_clip + k / 2)) < 1e-5f;
         check(exact_dyn, "catch-up 0.5x bus pitch (dynamic): worker re-seeked cleanly without overshoot (s0=%lld clip=%lld exact=%d)",
               (long long)s02, (long long)expected_clip, int(exact_dyn));
+        rig2.mixer.stop(s2);
+        rig2.mixer.stop_workers();
+
+        // 7c. Mid-reseek EOF drained() safety: initial open at 8192 reaches EOF (only 1808 frames left < 4096),
+        //     then bus pitch drops to 0.5x triggering reseek while disk is held; rendering MULTIPLE blocks mid-reseek
+        //     must NOT observe drained() or retire the voice!
+        ClipAudio::set_read_ahead(4096, 8 << 20);  // header only so reseek hits HoldBytes
+        auto hold_eof = std::make_shared<HoldBytes>(bank);
+        hold_eof->hold = true;
+        auto clip_eof = ClipAudio::deferred("reseek_eof_hold", LoadType::Streaming, 2, 44100, spec.samples,
+                                            [hold_eof](std::string*, double*) -> std::shared_ptr<Bytes> {
+                                                return hold_eof;
+                                            });
+        RtRig rig3(44100);
+        rig3.mixer.set_bus(1, 0, 1.0f, 1.0f);
+        rig3.mixer.set_bus_pitch(1, 1.0f);
+        Source s3;
+        s3.clip = clip_eof;
+        rig3.mixer.set_source_bus(s3, 1, 1.0f);
+        rig3.mixer.play(s3, Mixer::When::AtDsp, 2048.0 / 44100.0);
+        rig3.run(10240, 1);  // missed_out = 8192 -> only 1808 frames remain to EOF (10000)
+        hold_eof->hold = false;
+        wait_for([&] { return clip_eof->ready() && s3.stream && s3.stream->opened() && s3.stream->producer_done(); });
+        check(s3.stream->first_frame() == 8192 && s3.stream->producer_done(),
+              "mid-reseek EOF: initial prefill reached EOF at 8192 (first=%lld done=%d)",
+              (long long)s3.stream->first_frame(), int(s3.stream->producer_done()));
+        // Hold disk so reseek blocks in kReseeking, drop bus pitch to 0.5x, and render while kReseeking!
+        hold_eof->waiting = false;
+        hold_eof->hold = true;
+        rig3.mixer.set_bus_pitch(1, 0.5f);
+        rig3.run(1024);  // requests kReseeking (target 4096)
+        // Render 3 more blocks while reseek is still pending/blocked on HoldBytes!
+        bool stayed_alive = true;
+        for (int b = 0; b < 3; b++) {
+            rig3.run(1024, 1);
+            stayed_alive &= rig3.mixer.is_playing(s3) && !s3.stream->drained();
+        }
+        check(stayed_alive,
+              "mid-reseek EOF: voice stays alive and !drained() across multiple mix_blocks while reseek is in progress");
+        hold_eof->hold = false;
+        wait_for([&] { return s3.stream->opened() && s3.stream->available() >= 4096; });
+        for (int b = 0; b < 4; b++) rig3.run(1024);
+        const int64_t s03 = rig3.first_sound();
+        const int64_t exp_clip3 = (s03 - 2048) / 2;
+        bool exact3 = s03 >= 14336 && exp_clip3 < spec.samples - 512;
+        for (int64_t k = 0; exact3 && k < 512; k += 2)
+            exact3 = std::fabs(rig3.out[size_t(2 * (s03 + k))] - clip_l(exp_clip3 + k / 2)) < 1e-5f;
+        check(exact3, "mid-reseek EOF: resumes cleanly once reseek completes (s0=%lld clip=%lld exact=%d)",
+              (long long)s03, (long long)exp_clip3, int(exact3));
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        rig3.mixer.stop(s3);
+        rig3.mixer.stop_workers();
+    }
+
+    // 7d. Zero-pitch hold before open excludes zero-pitch elapsed interval from catch-up.
+    {
+        BankSpec spec;
+        spec.samples = 16000;
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+
+        // Zero pitch from the start until past due (now = 10240), then restored to 1.0: starts at frame 0!
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("zero_pitch_start", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        s.pitch = 0.0f;
+        rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100.0);
+        rig.run(6144, 1);  // past original due 4096 while held at pitch 0
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        rig.run(4096, 1);  // now = 10240 (still pitch 0)
+        s.pitch = 1.0f;
+        rig.mixer.update_params(s);
+        for (int b = 0; b < 6; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 10240;
+        for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (10240 + f))] == clip_l(f);
+        check(exact, "catch-up zero-pitch hold (from start): plays from clip[0] on restore (s0=%lld exact=%d)",
+              (long long)s0, int(exact));
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+
+        // Positive pitch until 2048 frames late, then zero pitch for 8192 frames, then restored to 1.0:
+        // skips ONLY the 2048 positive-pitch late frames!
+        auto gated2 = std::make_shared<GatedBytes>(bank);
+        auto clip2 = ClipAudio::deferred("zero_pitch_mid", LoadType::Streaming, 2, 44100, spec.samples,
+                                         [gated2](std::string*, double*) -> std::shared_ptr<Bytes> { return gated2; });
+        RtRig rig2(44100);
+        Source s2;
+        s2.clip = clip2;
+        rig2.mixer.play(s2, Mixer::When::AtDsp, 4096.0 / 44100.0);
+        rig2.run(6144, 1);  // 2048 frames late at pitch 1.0
+        s2.pitch = 0.0f;
+        rig2.mixer.update_params(s2);
+        rig2.run(4096, 1);  // now = 10240
+        gated2->open_all = true;
+        wait_for([&] { return clip2->ready() && s2.stream && s2.stream->opened() && s2.stream->available() >= 4096; });
+        rig2.run(4096, 1);  // now = 14336 (8192 frames held at pitch 0)
+        s2.pitch = 1.0f;
+        rig2.mixer.update_params(s2);
+        for (int b = 0; b < 6; b++) {
+            wait_for([&] { return s2.stream->available() >= 1024 || s2.stream->producer_done(); });
+            rig2.run(1024);
+        }
+        const int64_t s02 = rig2.first_sound();
+        bool exact2 = s02 == 14336;
+        for (int64_t f = 0; exact2 && f < 4096; f++) exact2 = rig2.out[size_t(2 * (14336 + f))] == clip_l(2048 + f);
+        check(exact2, "catch-up zero-pitch hold (mid-late): skips only 2048 positive-pitch frames (s0=%lld exact=%d)",
+              (long long)s02, int(exact2));
         rig2.mixer.stop(s2);
         rig2.mixer.stop_workers();
     }
