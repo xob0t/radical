@@ -1997,6 +1997,52 @@ void with_mask_test(const Renderer* r, F&& draw_fn) {
     if (masked.stencil.enabled) set_stencil_override(nullptr);
 }
 
+bool sprite_zero_alpha_cull_enabled() {
+    static int on = -1;
+    if (on < 0) {
+        on = env_switch("RADICAL_SPRITE_ZERO_ALPHA_CULL", true);
+        if (!on) RLOG("render", "zero-alpha sprite culling off (RADICAL_SPRITE_ZERO_ALPHA_CULL=0)");
+    }
+    return on != 0;
+}
+
+inline bool texture_may_hold_non_finite(const Texture2D* t) {
+    if (!t || t->is_destroyed()) return false;
+    if (t->pixel_format == gfx::Format::RGBA16F || t->pixel_format == gfx::Format::RGBA32F) return true;
+    // Unity TextureFormat: RHalf(15), RGHalf(16), RGBAHalf(17), RFloat(18), RGFloat(19), RGBAFloat(20), BC6H(24).
+    const int32_t f = t->texture_format;
+    return (f >= 15 && f <= 20) || f == 24;
+}
+
+// Fast per-sprite precondition for provably no-op zero-alpha sprite culling: exact color.a == 0.0f
+// (negative alpha can produce positive premultiplied RGB when paired with negative RGB or write negative
+// alpha on float targets), finite RGB, no MaterialPropertyBlock overrides, and non-floating-point sprite
+// textures so texture * 0 cannot produce Inf * 0 = NaN.
+inline bool sprite_has_zero_alpha_candidate(const SpriteRenderer* sr) {
+    if (!sr || sr->color.a != 0.0f) return false;
+    if (!std::isfinite(sr->color.r) || !std::isfinite(sr->color.g) || !std::isfinite(sr->color.b)) return false;
+    if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return false;
+    if (const Sprite* sp = sr->sprite; sp && !sp->is_destroyed()) {
+        if (texture_may_hold_non_finite(sp->texture) || texture_may_hold_non_finite(sp->alpha_texture)) return false;
+    }
+    return true;
+}
+
+inline bool stencil_override_writes(const StencilOverride* ovr) {
+    if (!ovr || !ovr->stencil.enabled || ovr->stencil.write_mask == 0) return false;
+    const auto& f = ovr->stencil.front;
+    const auto& b = ovr->stencil.back;
+    return f.pass != 0 || f.fail != 0 || f.zfail != 0 || b.pass != 0 || b.fail != 0 || b.zfail != 0;
+}
+
+inline bool sprite_is_zero_alpha_noop(const SpriteRenderer* sr, const Material* mat,
+                                      const StencilOverride* pretested_stencil = nullptr) {
+    if (!sprite_zero_alpha_cull_enabled()) return false;
+    if (!sprite_has_zero_alpha_candidate(sr)) return false;
+    if (stencil_override_writes(pretested_stencil)) return false;
+    return material_allows_zero_alpha_sprite_cull(mat);
+}
+
 void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Material* resolved_mat = nullptr,
                           const StencilOverride* pretested_stencil = nullptr,
                           const MaskPlan* preplanned_mask = nullptr) {
@@ -2006,6 +2052,7 @@ void draw_sprite_renderer(const SpriteRenderer* sr, const Matrix4& world, Materi
     Material* mat = resolved_mat ? resolved_mat : sr->active_material_0();
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return;
+    if (sprite_is_zero_alpha_noop(sr, mat, pretested_stencil)) return;
 
     // Early mask visibility check before any sliced/tiled mesh build, flip copy, or transient buffer upload.
     StencilOverride local_stencil;
@@ -2300,6 +2347,7 @@ SpriteBatchKey sprite_batch_key_impl(const SpriteRenderer* sr, BatchTransform tr
     Material* mat = resolved_mat ? resolved_mat : sr->active_material_0();
     if (!mat) mat = default_sprite_material();
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return k;
+    if (sprite_is_zero_alpha_noop(sr, mat)) return k;
     k.mat = mat;
     k.main_tex = (sp->texture && !sp->texture->is_destroyed()) ? static_cast<Texture*>(sp->texture)
                                                               : static_cast<Texture*>(white_texture());
@@ -4235,11 +4283,12 @@ inline bool is_xy_planar_affine(BatchTransform transform) {
 void SceneDraw::draw_sprite_item(size_t& i) {
     const Drawable& d = list[i];
     auto* sr0 = static_cast<SpriteRenderer*>(d.obj);
+    Material* mat0 = sr0->active_material_0();
+    if (!mat0) mat0 = default_sprite_material();
+    if (sprite_is_zero_alpha_noop(sr0, mat0)) return;
     // Pure read-only mask planning: NEVER mutate the dynamic stencil bit cache during batch lookahead.
     MaskPlan plan0;
     if (!plan_mask_test(sr0, plan0)) return;
-    Material* mat0 = sr0->active_material_0();
-    if (!mat0) mat0 = default_sprite_material();
     if (mat0 && sr0->sprite && i + 1 < list.size() && list[i + 1].kind == Drawable::SpriteR) {
         auto* sr1 = static_cast<SpriteRenderer*>(list[i + 1].obj);
         // Fast reject on texture mismatch before running mask-plan checks or full material equivalence
@@ -4874,6 +4923,39 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             set_reserved_stencil_bits(0);
         }
     } scoped_mask_state;
+
+    // Drop provably no-op zero-alpha SpriteRenderers after cull/visibility bookkeeping (cull_sprites already
+    // ran note_culled_in) and before SpriteMask setup and batching, so invisible sprites neither thrash dynamic
+    // stencil mask slots nor split adjacent visible sprite batches. When RADICAL_DRAW_LOG is enabled, defer
+    // skipping to draw_sprite_item so draw_log still records every culled drawable in exact draw order.
+    if (!draw_log::g_on && sprite_zero_alpha_cull_enabled()) {
+        const Material* last_za_mat = nullptr;
+        bool last_za_ok = false;
+        size_t w = 0;
+        const size_t n_list = list.size();
+        for (size_t r = 0; r < n_list; ++r) {
+            const Drawable& d = list[r];
+            if (d.kind == Drawable::SpriteR) {
+                const auto* sr = static_cast<const SpriteRenderer*>(d.obj);
+                if (sr->color.a == 0.0f && sprite_has_zero_alpha_candidate(sr)) {
+                    const Material* mat = sr->active_material_0();
+                    if (!mat) mat = default_sprite_material();
+                    bool ok = false;
+                    if (mat == last_za_mat) {
+                        ok = last_za_ok;
+                    } else {
+                        last_za_mat = mat;
+                        last_za_ok = material_allows_zero_alpha_sprite_cull(mat);
+                        ok = last_za_ok;
+                    }
+                    if (ok) continue;
+                }
+            }
+            if (w != r) list[w] = d;
+            ++w;
+        }
+        if (w != n_list) list.resize(w);
+    }
 
     // The masks this camera sees, into the stencil (or indexed for dynamic 4-bit LRU materialization when > 4
     // distinct sorting ranges are visible); only when it draws a renderer that interacts with masks. Meanwhile

@@ -693,6 +693,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(light_grid SOURCES tests/render/light_grid_test.cpp RUNTIME)
   # SpriteRenderer dynamic batching: texture/mask batch breaks and single-axis flip winding swap.
   radical_add_test(sprite_batch SOURCES tests/render/sprite_batch_test.cpp RUNTIME)
+  # CachedDrawBinding under engine StencilOverride and provably safe zero-alpha SpriteRenderer culling.
+  radical_add_test(masked_sprite_cache SOURCES tests/render/masked_sprite_cache_test.cpp RUNTIME)
   # Sprite::simplify_tight_mesh (RADICAL_SPRITE_RECT_MESH_OVER): exact quad collapse & safety rejections.
   radical_add_test(sprite_rect_mesh SOURCES tests/render/sprite_rect_mesh_test.cpp RUNTIME)
   # SpriteShapeRenderer static GPU geometry cache: Prepare upload, zero-write replay, tint reuse, invalidation.

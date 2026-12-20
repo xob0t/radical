@@ -212,6 +212,12 @@ uint16_t material_vs_channel_mask(const Material* mat, const std::vector<std::st
 // True when any active pass of `mat` writes depth (`ZWrite On`), writes stencil (`write_mask != 0` and any
 // non-Keep stencil op), or is a non-normal pass (e.g. GrabPass). Returns true conservatively when unknown.
 bool material_writes_depth_or_stencil(const Material* mat, bool camera_pass_only = false);
+// True when a plain SpriteRenderer draw (no MaterialPropertyBlock, exact color.a == 0 with finite RGB,
+// non-floating-point sprite texture) using `mat` is provably a no-op across all rendered passes:
+// built-in Sprites/Default or Sprites/Diffuse (not overridden by a port Cg program), finite _Color,
+// ZWrite Off, no stencil write (accounting for any active engine stencil override), and a blend state
+// that leaves dst unchanged for a (0,0,0,0) fragment output.
+bool material_allows_zero_alpha_sprite_cull(const Material* mat);
 // True when `mat`'s vertex shader may displace vertices away from their CPU mesh positions
 // (e.g. TextMeshPro with non-zero _VertexOffsetX/Y, vertex-texture sampling, time-driven VS, or
 // non-canonical custom VS). Sets `*out_watch_vertex_offset = true` when _VertexOffsetX/Y was inspected.
@@ -289,9 +295,19 @@ struct CBParam;
 struct ShaderData;
 struct SubShader;
 
+// A stencil state the engine imposes on the draws submitted while it is set, over the one the shader declares
+// (SpriteMask: masks write their bit, masked sprites test it). `color_off` also turns color writes off;
+// `depth_off` makes the draw ignore depth (ZTest Always, no ZWrite).
+struct StencilOverride {
+    gfx::StencilState stencil;
+    bool color_off = false;
+    bool depth_off = false;
+};
+
 // Cached single-pass shader/CB/texture/state binding for repeated static draws (e.g. CanvasDrawCache).
-// Validated against device, material/shader/keyword/property-sheet versions, target state, and texture
-// dimensions; dynamic builtins (matrices, _Time, camera params) are updated in place when needed.
+// Validated against device, material/shader/keyword/property-sheet versions, target state, engine stencil
+// override/reserved bits, and texture dimensions; dynamic builtins (matrices, _Time, camera params) are
+// updated in place when needed.
 // Note: TexSlot/TexelDep/GlobalDep store raw Texture* pointers (including textures sourced from
 // global_properties() or Material::props), so callers must invalidate any binding that references a
 // retiring Texture/Material before graveyard flush (e.g. forget_texture_in_ui / forget_material_in_ui).
@@ -349,6 +365,8 @@ struct CachedDrawBinding {
     mutable uint64_t tex_state_gen = 0;
     bool into_texture = false;
     uint8_t reserved_stencil = 0;
+    bool has_stencil_override = false;
+    StencilOverride stencil_override{};
     bool valid = false;
 
     bool reads_camera_params = false;
@@ -383,6 +401,8 @@ struct CachedDrawBinding {
 
     void clear() {
         valid = false;
+        has_stencil_override = false;
+        stencil_override = StencilOverride{};
         reads_camera_params = false;
         reads_world_or_view = false;
         reads_mvp = false;
@@ -451,14 +471,6 @@ void end_transient_ring_frame_for_test();
 // suitable for binding as a stride-0 constant vertex color stream.
 bool upload_transient_constant_color(const Color& color, gfx::Buffer*& out_buf, uint32_t& out_offset);
 
-// A stencil state the engine imposes on the draws submitted while it is set, over the one the shader declares
-// (SpriteMask: masks write their bit, masked sprites test it). `color_off` also turns color writes off;
-// `depth_off` makes the draw ignore depth (ZTest Always, no ZWrite).
-struct StencilOverride {
-    gfx::StencilState stencil;
-    bool color_off = false;
-    bool depth_off = false;
-};
 // Null: the shaders' own states. Not owned; the caller keeps it alive while it is set.
 void set_stencil_override(const StencilOverride* override);
 // Stencil bits the engine holds for itself (SpriteMask's): a shader's own stencil state (uGUI's Mask) leaves them
