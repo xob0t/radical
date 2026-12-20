@@ -1664,24 +1664,38 @@ bool unload_clip_data(AudioClip* clip) {
     g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
                               g_background_primes.end());
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
+    std::shared_ptr<const ClipAudio> unloaded_data;
     if (auto it = g_clips.find(clip); it != g_clips.end()) {
-        if (it->second) {
-            if (g.mixer) {
-                g.mixer->cancel_prewarm(it->second);
-                if (it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
-            }
-            if (!g_background_loads.empty()) {
-                g_background_loads.erase(
-                    std::remove(g_background_loads.begin(), g_background_loads.end(), it->second),
-                    g_background_loads.end());
-            }
-        }
+        unloaded_data = std::move(it->second);
         g_clips.erase(it);
     }
+    // Unity's AudioClip.UnloadAudioData() stops any AudioSource playing or paused on this clip and drops its
+    // backing ClipAudio/Stream references while keeping AudioSource.clip assigned so later LoadAudioData/Play works.
     for (AudioSourceComponent* s : g_sources) {
-        if (s->clip == clip) {
-            s->clip_resolved = false;
-            if (g.mixer && !g.mixer->is_playing(s->source)) g.mixer->set_clip(s->source, nullptr);
+        if (s->clip == clip || (unloaded_data && s->source.clip == unloaded_data)) {
+            if (g.mixer) {
+                g.mixer->stop(s->source, false);
+                g.mixer->set_clip(s->source, nullptr);
+            } else {
+                s->source.clip.reset();
+                s->source.stream.reset();
+                s->source.active = false;
+                s->source.paused = false;
+                s->source.start_frame = 0;
+            }
+            if (s->clip == clip) s->clip_resolved = false;
+        }
+    }
+    if (unloaded_data) {
+        if (g.mixer) {
+            g.mixer->cancel_prewarm(unloaded_data);
+            g.mixer->stop_clip_voices(unloaded_data);
+            if (unloaded_data->state() == ClipAudio::State::Pending) g.mixer->cancel_load(unloaded_data);
+        }
+        if (!g_background_loads.empty()) {
+            g_background_loads.erase(
+                std::remove(g_background_loads.begin(), g_background_loads.end(), unloaded_data),
+                g_background_loads.end());
         }
     }
     return true;
@@ -1704,8 +1718,10 @@ AudioDataLoadState clip_load_state(const AudioClip* clip) {
                 return AudioDataLoadState::Loading;
             return AudioDataLoadState::Unloaded;
         case ClipAudio::State::Ready:
-            if (data->load_type() == LoadType::Streaming && g.mixer && g.mixer->prewarm_pending(data))
-                return AudioDataLoadState::Loading;
+            if (data->load_type() == LoadType::Streaming && g.mixer) {
+                if (g.mixer->prewarm_failed(data)) return AudioDataLoadState::Failed;
+                if (g.mixer->prewarm_pending(data)) return AudioDataLoadState::Loading;
+            }
             return AudioDataLoadState::Loaded;
     }
     return AudioDataLoadState::Unloaded;

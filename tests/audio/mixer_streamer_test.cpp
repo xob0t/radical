@@ -2577,6 +2577,230 @@ void test_late_open_cursor_catchup() {
         check(intact, "short unscheduled one-shot (< 2s): preserved intact from frame 0 (s0=%lld)", (long long)s0);
         rig.mixer.stop_workers();
     }
+
+    // 6. Paused before open: paused duration is completely excluded from catch-up on both worker and mixer.
+    {
+        BankSpec spec;
+        spec.samples = 16000;
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+
+        // 6a. Paused before scheduled start (at 2048), disk opens during pause (at 6144), resumed at 14336:
+        //     paused_dur = 12288 shifts due 4096 -> 16384, so it plays from frame 0 at output frame 16384!
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("pause_before_due", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100.0);
+        rig.run(2048, 1);
+        rig.mixer.pause(s);
+        rig.run(4096, 1);  // now = 6144 (past original due 4096, still paused)
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        rig.run(8192, 1);  // now = 14336 (total paused = 12288; even past original clip end if not pause-aware!)
+        rig.mixer.unpause(s);
+        for (int b = 0; b < 8; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 16384;
+        for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (16384 + f))] == clip_l(f);
+        check(exact && rig.mixer.is_playing(s),
+              "catch-up paused before due: excludes paused interval (s0=%lld exact=%d)", (long long)s0, int(exact));
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+
+        // 6b. Paused AFTER due (2048 frames late), paused for 8192 frames while disk opens, then resumed:
+        //     skips ONLY the 2048 unpaused late frames, never the 8192 paused frames.
+        auto gated2 = std::make_shared<GatedBytes>(bank);
+        auto clip2 = ClipAudio::deferred("pause_after_due", LoadType::Streaming, 2, 44100, spec.samples,
+                                         [gated2](std::string*, double*) -> std::shared_ptr<Bytes> { return gated2; });
+        RtRig rig2(44100);
+        Source s2;
+        s2.clip = clip2;
+        rig2.mixer.play(s2, Mixer::When::AtDsp, 4096.0 / 44100.0);
+        rig2.run(6144, 1);  // 2048 frames past due while waiting on disk
+        rig2.mixer.pause(s2);
+        rig2.run(4096, 1);  // now = 10240
+        gated2->open_all = true;
+        wait_for([&] { return clip2->ready() && s2.stream && s2.stream->opened() && s2.stream->available() >= 4096; });
+        rig2.run(4096, 1);  // now = 14336 (total paused = 8192)
+        rig2.mixer.unpause(s2);
+        for (int b = 0; b < 6; b++) {
+            wait_for([&] { return s2.stream->available() >= 1024 || s2.stream->producer_done(); });
+            rig2.run(1024);
+        }
+        const int64_t s02 = rig2.first_sound();
+        bool exact2 = s02 == 14336;
+        for (int64_t f = 0; exact2 && f < 4096; f++) exact2 = rig2.out[size_t(2 * (14336 + f))] == clip_l(2048 + f);
+        check(exact2, "catch-up paused after due: skips only unpaused late frames (s0=%lld clip[2048] exact=%d)",
+              (long long)s02, int(exact2));
+        rig2.mixer.stop(s2);
+        rig2.mixer.stop_workers();
+    }
+
+    // 7. Bus pitch 0.5x during late-open catch-up (static AND dynamic drop mid-open):
+    //    no overshoot, no false past-end discard, exact re-seek when pitch drops dynamically.
+    {
+        BankSpec spec;
+        spec.samples = 10000;
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+
+        // 7a. Static 0.5x bus pitch: missed_out = 12288 -> at 1.0x that exceeds length (10000),
+        //     but at 0.5x bus pitch missed_clip = 6144 < 10000 so it MUST play from frame 6144!
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("bus_half_static", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        rig.mixer.set_bus(1, 0, 1.0f, 1.0f);
+        rig.mixer.set_bus_pitch(1, 0.5f);
+        Source s;
+        s.clip = clip;
+        rig.mixer.set_source_bus(s, 1, 1.0f);
+        rig.mixer.play(s, Mixer::When::AtDsp, 2048.0 / 44100.0);
+        rig.run(14336, 1);  // missed_out = 12288 -> missed_clip = 6144
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 3856; });
+        for (int b = 0; b < 4; b++) rig.run(1024);
+        const int64_t s0 = rig.first_sound();
+        bool exact_even = s0 == 14336;
+        // At 0.5x pitch, every even output sample k (0, 2, 4, ...) lands exactly on clip[6144 + k/2].
+        for (int64_t k = 0; exact_even && k < 1024; k += 2)
+            exact_even = std::fabs(rig.out[size_t(2 * (14336 + k))] - clip_l(6144 + k / 2)) < 1e-5f;
+        check(exact_even && rig.mixer.is_playing(s),
+              "catch-up 0.5x bus pitch (static): no overshoot or false past-end discard (s0=%lld exact=%d)",
+              (long long)s0, int(exact_even));
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+
+        // 7b. Dynamic bus pitch drop (1.0x -> 0.5x) AFTER worker already seeked to frame 8192:
+        //     mix_block detects remaining < 0 and triggers lock-free worker re-seek back to frame 4096!
+        auto gated2 = std::make_shared<GatedBytes>(bank);
+        auto clip2 = ClipAudio::deferred("bus_half_dynamic", LoadType::Streaming, 2, 44100, spec.samples,
+                                         [gated2](std::string*, double*) -> std::shared_ptr<Bytes> { return gated2; });
+        RtRig rig2(44100);
+        rig2.mixer.set_bus(1, 0, 1.0f, 1.0f);
+        rig2.mixer.set_bus_pitch(1, 1.0f);
+        Source s2;
+        s2.clip = clip2;
+        rig2.mixer.set_source_bus(s2, 1, 1.0f);
+        rig2.mixer.play(s2, Mixer::When::AtDsp, 2048.0 / 44100.0);
+        rig2.run(10240, 1);  // missed_out = 8192; bus is still 1.0x so worker seeks to frame 8192
+        gated2->open_all = true;
+        wait_for([&] { return clip2->ready() && s2.stream && s2.stream->opened(); });
+        check(s2.stream->first_frame() == 8192,
+              "catch-up 0.5x bus pitch (dynamic): worker initially seeked to 8192 at 1.0x (got %lld)",
+              (long long)s2.stream->first_frame());
+        // Now drop bus pitch to 0.5x before the next mix_block runs! Authoritative target = 4096 (< 8192).
+        rig2.mixer.set_bus_pitch(1, 0.5f);
+        rig2.run(1024);  // triggers request_reseek(4096) on mixer thread
+        wait_for([&] { return s2.stream->opened() && s2.stream->available() >= 4096; });
+        for (int b = 0; b < 4; b++) rig2.run(1024);
+        const int64_t s02 = rig2.first_sound();
+        // After 1 reseek block (now = 11264), missed_out = 11264 - 2048 = 9216 -> missed_clip = 4608!
+        const int64_t expected_clip = (s02 - 2048) / 2;
+        bool exact_dyn = s02 >= 11264 && expected_clip < spec.samples - 512;
+        for (int64_t k = 0; exact_dyn && k < 1024; k += 2)
+            exact_dyn = std::fabs(rig2.out[size_t(2 * (s02 + k))] - clip_l(expected_clip + k / 2)) < 1e-5f;
+        check(exact_dyn, "catch-up 0.5x bus pitch (dynamic): worker re-seeked cleanly without overshoot (s0=%lld clip=%lld exact=%d)",
+              (long long)s02, (long long)expected_clip, int(exact_dyn));
+        rig2.mixer.stop(s2);
+        rig2.mixer.stop_workers();
+    }
+
+    // 8. 1:1 fractional PlayScheduled phase parity between on-time and late-open playback (.4 and .6 fractions).
+    for (double frac : {0.4, 0.6}) {
+        BankSpec spec;
+        spec.samples = 32768;
+        const std::vector<uint8_t> bank = make_bank(spec);
+        const double sched_time = (4096.0 + frac) / 44100.0;
+
+        // On-time reference rig
+        auto bytes_a = std::make_shared<GatedBytes>(bank);
+        bytes_a->open_all = true;
+        auto clip_a = ClipAudio::deferred("frac_ontime", LoadType::Streaming, 2, 44100, spec.samples,
+                                          [bytes_a](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes_a; });
+        RtRig rig_a(44100);
+        Source sa;
+        sa.clip = clip_a;
+        rig_a.mixer.play(sa, Mixer::When::AtDsp, sched_time);
+        wait_for([&] { return clip_a->ready() && sa.stream && sa.stream->opened() && sa.stream->available() >= 4096; });
+        for (int b = 0; b < 16; b++) {
+            wait_for([&] { return sa.stream->available() >= 1024 || sa.stream->producer_done(); });
+            rig_a.run(1024);
+        }
+
+        // Late-open rig (gated until output frame 10240)
+        auto bytes_b = std::make_shared<GatedBytes>(bank);
+        auto clip_b = ClipAudio::deferred("frac_late", LoadType::Streaming, 2, 44100, spec.samples,
+                                          [bytes_b](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes_b; });
+        RtRig rig_b(44100);
+        Source sb;
+        sb.clip = clip_b;
+        rig_b.mixer.play(sb, Mixer::When::AtDsp, sched_time);
+        rig_b.run(10240, 1);
+        bytes_b->open_all = true;
+        wait_for([&] { return clip_b->ready() && sb.stream && sb.stream->opened() && sb.stream->available() >= 4096; });
+        for (int b = 0; b < 6; b++) {
+            wait_for([&] { return sb.stream->available() >= 1024 || sb.stream->producer_done(); });
+            rig_b.run(1024);
+        }
+
+        bool bit_exact = rig_b.first_sound() == 10240;
+        for (int64_t i = 10240; bit_exact && i < 14336; i++)
+            bit_exact = (rig_b.out[size_t(2 * i)] == rig_a.out[size_t(2 * i)]) &&
+                        (rig_b.out[size_t(2 * i + 1)] == rig_a.out[size_t(2 * i + 1)]);
+        check(bit_exact, "fractional 1:1 PlayScheduled parity (+%.1f frame): late-open matches on-time bit-for-bit",
+              frac);
+        rig_a.mixer.stop(sa);
+        rig_b.mixer.stop(sb);
+        rig_a.mixer.stop_workers();
+        rig_b.mixer.stop_workers();
+    }
+}
+
+void test_cancel_load_erases_prime_queue() {
+    std::printf("cancel_load removes clip from prime_queue_:\n");
+    BankSpec spec;
+    spec.samples = 16000;
+    const std::vector<uint8_t> bank = make_bank(spec);
+
+    // Block loader_ with a gated urgent load, enqueue a streaming clip in prime_queue_, then cancel_load().
+    auto blocker_bytes = std::make_shared<HoldBytes>(bank);
+    blocker_bytes->hold = true;
+    auto blocker = ClipAudio::deferred("prime_cancel_blocker", LoadType::CompressedInMemory, 2, 44100, spec.samples,
+                                       [blocker_bytes](std::string*, double*) -> std::shared_ptr<Bytes> {
+                                           return blocker_bytes;
+                                       });
+    RtRig rig(44100);
+    rig.mixer.load_clip(blocker, Mixer::LoadPriority::Urgent);
+    check(wait_for([&] { return blocker_bytes->waiting.load(); }), "cancel_load prime: loader busy on blocker");
+
+    std::atomic<int> primed_opens{0};
+    auto victim = ClipAudio::deferred("prime_cancel_victim", LoadType::Streaming, 2, 44100, spec.samples,
+                                      [&primed_opens, bank](std::string*, double*) -> std::shared_ptr<Bytes> {
+                                          primed_opens++;
+                                          return std::make_shared<MemoryBytes>(bank);
+                                      });
+    std::weak_ptr<const ClipAudio> weak_victim = victim;
+    check(rig.mixer.prime_clip(victim), "cancel_load prime: queued victim into prime_queue_");
+    rig.mixer.cancel_load(victim);
+    victim.reset();
+    check(weak_victim.expired(),
+          "cancel_load prime: victim ClipAudio expired immediately while loader is still blocked");
+
+    blocker_bytes->hold = false;
+    check(wait_for([&] { return blocker->ready(); }), "cancel_load prime: blocker finished");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    check(primed_opens.load() == 0, "cancel_load prime: cancelled prime clip was never opened (opens=%d)",
+          primed_opens.load());
+    rig.mixer.stop_workers();
 }
 
 int main() {
@@ -2605,5 +2829,6 @@ int main() {
     test_streaming_prewarm_and_cleanup();
     test_urgent_open_priority_over_healthy_rest();
     test_late_open_cursor_catchup();
+    test_cancel_load_erases_prime_queue();
     return finish_suite("audio_mixer_streamer");
 }

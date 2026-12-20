@@ -292,7 +292,115 @@ void run_realtime_mode() {
                   "streaming LoadAudioData_Injected: loads again after UnloadAudioData");
             check(unload_inj(sc_ptr) && state_inj(sc_ptr) == int32_t(audio::AudioDataLoadState::Unloaded),
                   "streaming UnloadAudioData_Injected: returns loadState to Unloaded");
+
+            // UnloadAudioData() while playing AND while paused stops matching voices cleanly, drops old
+            // ClipAudio/stream without zombie retention, and keeps source.clip reloadable.
+            {
+                check(load_direct(sc_obj) &&
+                          wait_until([&] { return state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Loaded); }),
+                      "unload-while-playing: loaded");
+                auto ca_live = audio::clip_audio(sc.get());
+                std::weak_ptr<const audio::ClipAudio> weak_live = ca_live;
+                auto* s_play = new audio::AudioSourceComponent();
+                auto* s_pause = new audio::AudioSourceComponent();
+                s_play->source.loop = true;
+                s_pause->source.loop = true;
+                audio::set_source_clip(s_play, sc.get());
+                audio::set_source_clip(s_pause, sc.get());
+                audio::source_clip(s_play);
+                audio::source_clip(s_pause);
+                m->play(s_play->source);
+                m->play(s_pause->source);
+                m->pause(s_pause->source);
+                check(m->is_playing(s_play->source) && s_pause->source.paused,
+                      "unload-while-playing: one source playing and one source paused");
+                ca_live.reset();
+
+                check(unload_direct(sc_obj), "unload-while-playing: UnloadAudioData succeeded");
+                check(!m->is_playing(s_play->source) && !s_play->source.active && !s_play->source.clip &&
+                          !s_play->source.stream && s_play->clip == sc.get(),
+                      "unload-while-playing: playing source stopped and backing clip/stream dropped");
+                check(!m->is_playing(s_pause->source) && !s_pause->source.paused && !s_pause->source.clip &&
+                          !s_pause->source.stream && s_pause->clip == sc.get(),
+                      "unload-while-playing: paused source stopped and backing clip/stream dropped");
+                check(m->position(s_play->source) == 0 && m->position(s_pause->source) == 0,
+                      "unload-while-playing: position reads 0 cleanly with no zombie state");
+                check(wait_until([&] { return weak_live.expired(); }),
+                      "unload-while-playing: unloaded ClipAudio expired completely (no zombie retention)");
+                check(state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Unloaded),
+                      "unload-while-playing: loadState is Unloaded");
+
+                // Reload and replay cleanly via the still-assigned source.clip.
+                check(load_direct(sc_obj) &&
+                          wait_until([&] { return state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Loaded); }),
+                      "unload-while-playing: reloads cleanly");
+                auto reloaded = audio::source_clip(s_play);
+                check(reloaded && reloaded->ready(), "unload-while-playing: source_clip resolves freshly loaded clip");
+                m->play(s_play->source);
+                check(m->is_playing(s_play->source) && s_play->source.stream && s_play->source.stream->opened(),
+                      "unload-while-playing: re-play starts immediately from reloaded pre-warmed stream");
+                m->stop(s_play->source, true);
+                delete s_play;
+                delete s_pause;
+                check(unload_direct(sc_obj), "unload-while-playing: cleanup unload succeeded");
+            }
             audio::clip_gone(sc.get());
+
+            // Rejected prime budget (no_room): loadState must return to Unloaded, never stay stuck Loading!
+            {
+                const auto fp = write_bank("prime_noroom.resource");
+                std::unique_ptr<AudioClip> pc(make_clip("prime_noroom", fp, bank.size(),
+                                                        int32_t(audio::LoadType::Streaming), true));
+                intptr_t pc_ptr = reinterpret_cast<intptr_t>(pc.get());
+                auto ca_p = audio::clip_audio(pc.get());
+                audio::ClipAudio::set_read_ahead(32 * 1024, 4096, 0);  // 0 prime budget -> guaranteed no_room
+                const uint64_t no_room_before = m->prime_stats().no_room;
+                check(m->prime_clip(ca_p), "rejected prime: prime_clip accepted");
+                check(wait_until([&] { return m->prime_stats().no_room > no_room_before; }),
+                      "rejected prime: loader rejected prime with no_room");
+                check(ca_p->state() == audio::ClipAudio::State::Pending &&
+                          state_inj(pc_ptr) == int32_t(audio::AudioDataLoadState::Unloaded),
+                      "rejected prime: loadState returns to Unloaded instead of sticking in Loading");
+                audio::ClipAudio::set_read_ahead(256 * 1024, 40 * 1024 * 1024, 16 * 1024 * 1024);
+                audio::clip_gone(pc.get());
+            }
+
+            // Failed decoder prewarm (unknown Vorbis setup CRC: ClipAudio::read succeeds, Stream::open fails):
+            // loadState must report Failed (3), never falsely Loaded (2)!
+            {
+                std::vector<uint8_t> sh;
+                // has_chunks=1 (bit 0), rate_index=9 (48000 Hz), ch_index=0 (mono), samples=4096
+                const uint64_t packed = 1ull | (9ull << 1) | (0ull << 5) | (4096ull << 34);
+                put64(sh, packed);
+                // Vorbis chunk (type 11), size=4, bogus CRC that matches no libvorbis VBR mode
+                put32(sh, (11u << 25) | (4u << 1));
+                put32(sh, 0xDEADBEEFu);
+                while (sh.size() % 32 != 0) sh.push_back(0);
+                std::vector<uint8_t> bad_vorbis;
+                put_tag(bad_vorbis, "FSB5");
+                put32(bad_vorbis, 1);
+                put32(bad_vorbis, 1);
+                put32(bad_vorbis, uint32_t(sh.size()));
+                put32(bad_vorbis, 0);
+                put32(bad_vorbis, 64);
+                put32(bad_vorbis, uint32_t(audio::Codec::Vorbis));
+                bad_vorbis.resize(0x3c, 0);
+                bad_vorbis.insert(bad_vorbis.end(), sh.begin(), sh.end());
+                bad_vorbis.resize(bad_vorbis.size() + 64, 0);
+                const fs::path fbad = tmp.path / "bad_vorbis_crc.resource";
+                check(write_bytes(fbad, bad_vorbis), "failed prewarm: wrote bad-CRC Vorbis bank");
+
+                std::unique_ptr<AudioClip> bc(make_clip("bad_vorbis_prewarm", fbad, bad_vorbis.size(),
+                                                        int32_t(audio::LoadType::Streaming), false, 4096));
+                bc->compression_format = 1;  // Vorbis
+                intptr_t bc_ptr = reinterpret_cast<intptr_t>(bc.get());
+                check(load_inj(bc_ptr), "failed prewarm: LoadAudioData accepted");
+                check(wait_until([&] { return state_inj(bc_ptr) == int32_t(audio::AudioDataLoadState::Failed); }),
+                      "failed prewarm: loadState reports Failed (3), not falsely Loaded");
+                check(unload_inj(bc_ptr) && state_inj(bc_ptr) == int32_t(audio::AudioDataLoadState::Unloaded),
+                      "failed prewarm: UnloadAudioData resets Failed back to Unloaded");
+                audio::clip_gone(bc.get());
+            }
         }
     }
 

@@ -139,6 +139,7 @@ public:
         int64_t now_dsp = 0;
         int mixer_rate = 0;
         int block = 0;
+        uint64_t bus_pitch_gen = 0;
     };
 
     // A stream opened now, with its decoder (and whether that decoder's byte snapshot is mixer-decodable).
@@ -180,9 +181,16 @@ public:
     }
     void set_prewarm_state(PrewarmState s) { prewarm_state_.store(uint8_t(s), std::memory_order_release); }
     bool mixer_decodable_snapshot() const { return mixer_decodable_; }
-    void configure_catch_up(double due_frame, double pitch, bool scheduled);
+    void configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused);
     void update_catch_up_due(double due_frame) { catch_up_due_.store(due_frame, std::memory_order_release); }
+    void update_catch_up_pitch(double pitch) { catch_up_pitch_.store(pitch, std::memory_order_release); }
+    void mark_catch_up_paused() { catch_up_ever_paused_.store(true, std::memory_order_release); }
     int64_t catch_up_skipped() const { return catch_up_skipped_.load(std::memory_order_acquire); }
+    // Mixer thread: request the owning worker to re-seek the decoder back to `target_frame` (lock-free,
+    // zero allocations) if a concurrent pitch drop or pause caused the initial worker seek to overshoot.
+    void request_reseek(int64_t target_frame, int64_t total_missed);
+    bool needs_reseek() const { return state_.load(std::memory_order_acquire) == kReseeking; }
+    bool reseek_on_worker(size_t prefill);
     // Producer: decodes into the free space (up to max_frames when >= 0), wrapping to the start
     // while `loop` is set. Returns frames written. Only on an opened stream.
     size_t fill(int64_t max_frames = -1);
@@ -237,7 +245,7 @@ public:
 
 private:
     size_t fill_frames(int64_t max_frames);
-    enum { kUnopened, kOpened, kFailed };
+    enum { kUnopened, kOpened, kFailed, kReseeking };
     std::shared_ptr<const ClipAudio> clip_;
     std::unique_ptr<Decoder> decoder_;
     int channels_;
@@ -250,9 +258,13 @@ private:
     std::atomic<uint8_t> prewarm_state_{uint8_t(PrewarmState::Live)};
     std::atomic<uint8_t> worker_mask_{0};
     std::atomic<double> catch_up_due_{-1.0};
-    double catch_up_pitch_ = 1.0;
+    std::atomic<double> catch_up_pitch_{1.0};
+    std::atomic<bool> catch_up_ever_paused_{false};
+    uint64_t catch_up_bus_gen_ = 0;
     bool catch_up_scheduled_ = false;
     std::atomic<int64_t> catch_up_skipped_{0};
+    std::atomic<int64_t> reseek_frame_{-1};
+    std::atomic<int64_t> reseek_skipped_{0};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
     std::vector<float> ring_;
@@ -448,9 +460,12 @@ public:
     bool prewarm_stream(const std::shared_ptr<const ClipAudio>& clip);
     // Cancels and drops any pre-warmed stream for `clip` (AudioClip.UnloadAudioData / clip destruction). Main thread.
     void cancel_prewarm(const std::shared_ptr<const ClipAudio>& clip);
-    // True if `clip` has a pre-warmed stream still opening/pending or ready in the prewarm pool. Main thread.
+    // Stops all live/paused voices (main and one-shot) playing `clip` (AudioClip.UnloadAudioData). Main thread.
+    void stop_clip_voices(const std::shared_ptr<const ClipAudio>& clip);
+    // True if `clip` has a pre-warmed stream still opening/pending, ready, or failed in the prewarm pool. Main thread.
     bool prewarm_pending(const std::shared_ptr<const ClipAudio>& clip) const;
     bool prewarm_ready(const std::shared_ptr<const ClipAudio>& clip) const;
+    bool prewarm_failed(const std::shared_ptr<const ClipAudio>& clip) const;
     // Primes a clip that isn't read yet: the loader reads it when nothing more urgent is waiting ("Priming"
     // above). False, and nothing done, in frame-driven runs, without a loader thread, or for a clip read (or
     // queued to be primed) already. Main thread.
@@ -570,6 +585,8 @@ private:
     void process_buses(float* out, int n);
     // Source pitch including Doppler, times its buses up the chain, at most kMaxVoicePitch (mixer thread).
     float voice_pitch(const Voice& v) const;
+    // Main-thread mirror of the bus pitch chain (for worker catch-up initialization).
+    float effective_bus_pitch_main(int bus_id) const;
     static constexpr float kMaxVoicePitch = 256.0f;
     void rebuild_bus_order();
     void ensure_bus_buf(int bus_id, std::unique_ptr<float[]>& out_buf);
@@ -621,6 +638,8 @@ private:
     };
     SendShadow send_shadow_[kMaxBuses];
     int parent_shadow_[kMaxBuses] = {};
+    float bus_pitch_shadow_[kMaxBuses];
+    std::atomic<uint64_t> bus_pitch_gen_{0};
     std::unique_ptr<Command> staged_[kMaxBuses];
     int staged_count_ = 0;
     // Queue (intrusive lists so the mixer thread never allocates or drops shared_ptrs).
