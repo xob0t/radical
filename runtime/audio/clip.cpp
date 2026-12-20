@@ -865,6 +865,10 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
         data = std::make_shared<MemoryBytes>(std::move(bytes));
         s.codec = Codec::PCM16;
         s.vorbis_seek.clear();
+    } else if (s.codec == Codec::Vorbis && on_worker_thread()) {
+        // Pre-warm the Vorbis setup header and shared codebook decode tables on the loader thread so the
+        // first Play() never pays the 15-70 ms setup rebuild stall.
+        (void)prewarm_vorbis_setup(s);
     }
     original_codec_ = original_codec;
     sound_ = s;
@@ -1050,6 +1054,10 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
         data = std::make_shared<MemoryBytes>(std::move(bytes));
         s.codec = Codec::PCM16;
         s.vorbis_seek.clear();
+    } else if (s.codec == Codec::Vorbis && on_worker_thread()) {
+        // Pre-warm the Vorbis setup header and shared codebook decode tables on the loader thread so the
+        // first Play() never pays the 15-70 ms setup rebuild stall.
+        (void)prewarm_vorbis_setup(s);
     }
     original_codec_ = original_codec;
     sound_ = std::move(s);

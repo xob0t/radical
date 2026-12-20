@@ -127,32 +127,62 @@ class Stream {
 public:
     // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
     enum class Owner : uint8_t { Streamer, MemWorker };
+    // Lifecycle of a pre-warmed stream (LoadAudioData on LoadType::Streaming):
+    //   Live      — normal stream owned by a playing Voice
+    //   Queued    — parked in prewarm pool, waiting for worker to open with compact prefill ring
+    //   Opening   — worker is currently inside open()
+    //   Ready     — worker finished compact open() and published kOpened; parked idle until Play() claims it
+    //   Claiming  — Play() claimed it while Opening; worker expands ring and publishes Live + kOpened
+    //   Expanding — Play() claimed it from Ready; main thread expands ring before flipping to Live
+    enum class PrewarmState : uint8_t { Live = 0, Queued = 1, Opening = 2, Ready = 3, Claiming = 4, Expanding = 5 };
+    struct CatchUpClock {
+        int64_t now_dsp = 0;
+        int mixer_rate = 0;
+        int block = 0;
+    };
 
     // A stream opened now, with its decoder (and whether that decoder's byte snapshot is mixer-decodable).
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop);
     Stream(std::shared_ptr<const ClipAudio> clip, std::unique_ptr<Decoder> decoder, size_t capacity_frames, bool loop,
            bool mixer_decodable);
     // A stream opened later by open(), at clip frame `frame` (owned by `owner` for its entire lifetime).
-    Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer);
+    Stream(std::shared_ptr<const ClipAudio> clip, int64_t frame, bool loop, Owner owner = Owner::Streamer,
+           bool prewarm = false);
     ~Stream();
     Stream(const Stream&) = delete;
     Stream& operator=(const Stream&) = delete;
     // Producer, on a stream made unopened whose clip is read: makes the decoder and a ring of
-    // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened (Opened). Failed if
-    // the clip can't be decoded: the stream ends then (drained). `times` gets where the time went.
+    // `capacity_frames`, decodes the first `prefill` frames, then shows the stream opened (Opened)
+    // when `publish_opened` is true. Failed if the clip can't be decoded: the stream ends then (drained).
     // With `from_memory` it reads no file: if the first part isn't all in memory (a Vorbis clip's packets
     // needn't be the size start_cached estimates), it keeps what it decoded, stays unopened and returns
     // NeedsFile (needs_file() is then set); a later open() without it goes on from there.
     enum class Opening { Opened, Failed, NeedsFile };
     Opening open(size_t capacity_frames, size_t prefill, OpenTimes* times = nullptr, bool from_memory = false,
-                 size_t mixer_capacity_frames = 0);
+                 size_t mixer_capacity_frames = 0, bool publish_opened = true, const CatchUpClock* catch_up = nullptr);
+    void publish_opened() { state_.store(kOpened, std::memory_order_release); }
+    // Expands a pre-warmed stream's compact ring to full playback capacity while exclusively owned
+    // (read_ == 0 and write_ <= capacity_), preserving already-decoded prefill frames in place.
+    void expand_ring(size_t full_capacity);
     bool needs_file() const { return needs_file_; }
     // Ends a stream that can't be opened (its clip's read failed).
     void fail();
     bool opened() const { return state_.load(std::memory_order_acquire) == kOpened; }
     bool settled() const { return state_.load(std::memory_order_acquire) != kUnopened; }  // opened or failed
-    // Below half its ring, and more to come: the streamer tops it up before it opens another stream.
+    // Below half its ring (capped at 0.5 s), and more to come.
     bool low() const;
+    // Critically low (below a quarter of its ring, capped at 0.25 s): at real risk of underrun during a disk open.
+    bool critical() const;
+    PrewarmState prewarm_state() const { return PrewarmState(prewarm_state_.load(std::memory_order_acquire)); }
+    bool try_transition_prewarm(PrewarmState expected, PrewarmState desired) {
+        uint8_t exp = uint8_t(expected);
+        return prewarm_state_.compare_exchange_strong(exp, uint8_t(desired), std::memory_order_acq_rel);
+    }
+    void set_prewarm_state(PrewarmState s) { prewarm_state_.store(uint8_t(s), std::memory_order_release); }
+    bool mixer_decodable_snapshot() const { return mixer_decodable_; }
+    void configure_catch_up(double due_frame, double pitch, bool scheduled);
+    void update_catch_up_due(double due_frame) { catch_up_due_.store(due_frame, std::memory_order_release); }
+    int64_t catch_up_skipped() const { return catch_up_skipped_.load(std::memory_order_acquire); }
     // Producer: decodes into the free space (up to max_frames when >= 0), wrapping to the start
     // while `loop` is set. Returns frames written. Only on an opened stream.
     size_t fill(int64_t max_frames = -1);
@@ -217,7 +247,12 @@ private:
     int64_t requested_frame_ = 0;       // immutable after construction
     std::atomic<int64_t> first_frame_{0};
     std::atomic<int> state_{kUnopened};
+    std::atomic<uint8_t> prewarm_state_{uint8_t(PrewarmState::Live)};
     std::atomic<uint8_t> worker_mask_{0};
+    std::atomic<double> catch_up_due_{-1.0};
+    double catch_up_pitch_ = 1.0;
+    bool catch_up_scheduled_ = false;
+    std::atomic<int64_t> catch_up_skipped_{0};
     bool needs_file_ = false;  // an open from memory stopped short of the file (the producer's)
     size_t capacity_ = 0;
     std::vector<float> ring_;
@@ -403,6 +438,19 @@ public:
     void load_clip(const std::shared_ptr<const ClipAudio>& clip, LoadPriority priority = LoadPriority::Urgent);
     // Cancels a queued (not yet started) load for `clip` if no live uncancelled stream still needs it. Main thread.
     void cancel_load(const std::shared_ptr<const ClipAudio>& clip);
+    // Queues background Vorbis setup header + shared codebook table rebuild on the loader thread (no-op if cached
+    // or in frame-driven mode). Main thread.
+    void prewarm_vorbis_setup(int channels, int rate, uint32_t crc);
+    // Pre-warms a LoadType::Streaming clip asynchronously (AudioClip.LoadAudioData): reads its header/read-ahead
+    // on the loader thread and pre-opens a compact prefilled Stream on the worker thread so Play() consumes it
+    // immediately with ~0 ms latency. Bounded to kMaxPrewarmedStreams (LRU evicted). Main thread.
+    static constexpr size_t kMaxPrewarmedStreams = 8;
+    bool prewarm_stream(const std::shared_ptr<const ClipAudio>& clip);
+    // Cancels and drops any pre-warmed stream for `clip` (AudioClip.UnloadAudioData / clip destruction). Main thread.
+    void cancel_prewarm(const std::shared_ptr<const ClipAudio>& clip);
+    // True if `clip` has a pre-warmed stream still opening/pending or ready in the prewarm pool. Main thread.
+    bool prewarm_pending(const std::shared_ptr<const ClipAudio>& clip) const;
+    bool prewarm_ready(const std::shared_ptr<const ClipAudio>& clip) const;
     // Primes a clip that isn't read yet: the loader reads it when nothing more urgent is waiting ("Priming"
     // above). False, and nothing done, in frame-driven runs, without a loader thread, or for a clip read (or
     // queued to be primed) already. Main thread.
@@ -536,8 +584,10 @@ private:
     void mem_worker_main();
     bool ensure_mem_worker();
     void loader_main();
+    std::shared_ptr<Stream> claim_prewarm(const std::shared_ptr<const ClipAudio>& clip, int64_t frame, bool loop);
     // Opens a stream on the owning worker; with `from_memory` false if it stopped short of the file (Stream::open).
     bool open_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener);
+    bool open_prewarm_on_worker(Stream& s, bool from_memory, OpenTimes::Opener opener);
     size_t prefill() const { return size_t(config_.block) * 4; }  // the frames an open decodes
     size_t capacity_for(const ClipAudio& clip, bool mixer_decodable) const;
     bool main_alive(const Source& s) const;  // the main voice was started and hasn't ended
@@ -643,6 +693,20 @@ private:
     std::vector<std::shared_ptr<const ClipAudio>> load_queue_;     // Play-requested urgent loads
     std::vector<std::shared_ptr<const ClipAudio>> upgrade_queue_;  // Play-requested full-cache upgrades
     std::vector<std::weak_ptr<const ClipAudio>> decode_queue_;     // Play-requested decodes (ClipAudio::begin_decode)
+    struct VorbisPrewarmKey {
+        int channels = 0;
+        int rate = 0;
+        uint32_t crc = 0;
+    };
+    std::vector<VorbisPrewarmKey> vorbis_prewarm_queue_;  // background Vorbis setup rebuilds (zero disk I/O)
+    struct PrewarmEntry {
+        std::shared_ptr<const ClipAudio> clip;
+        std::shared_ptr<Stream> stream;
+        uint64_t lru = 0;
+    };
+    mutable platform::Mutex prewarm_mutex_;  // main-thread pool of pre-warmed streaming Streams
+    std::vector<PrewarmEntry> prewarmed_;
+    uint64_t prewarm_lru_ = 0;
     std::vector<std::weak_ptr<const ClipAudio>> preload_queue_;    // Low-priority creation-time / loadInBackground reads (weak so released clips drop immediately)
     struct Prime {
         int64_t length;  // the clip's declared length: the shortest first
@@ -659,6 +723,7 @@ private:
     std::atomic<int> worker_reads_{0}, worker_opens_{0};
     std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
     std::atomic<bool> cached_pending_{false};  // a Play made a stream whose first part is in memory (streamer_main)
+    std::atomic<bool> open_pending_{false};    // a Play made a live Streamer stream waiting to open (streamer_main)
     std::atomic<uint64_t> streamer_idle_timeouts_{0};
     std::atomic<int64_t> worker_ns_{0};
     std::atomic<int> waiting_{0};

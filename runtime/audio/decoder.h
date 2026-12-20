@@ -163,6 +163,13 @@ struct VorbisHeaders {
 };
 std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc);
 
+// True if the Vorbis setup header (and shared codebook state, when enabled) is already cached. Thread-safe.
+bool vorbis_setup_cached(int channels, int rate, uint32_t crc);
+// Rebuilds and caches the Vorbis setup header and shared codebook decode tables for (channels, rate, crc)
+// or for a Vorbis Fsb5Sound (no-op for non-Vorbis sounds). Thread-safe.
+bool prewarm_vorbis_setup(int channels, int rate, uint32_t crc);
+bool prewarm_vorbis_setup(const Fsb5Sound& sound);
+
 // Tests: override RADICAL_AUDIO_VORBIS_SHARED (-1 = follow env, 0 = per decoder, 1 = shared).
 void set_vorbis_shared_for_tests(int mode);
 

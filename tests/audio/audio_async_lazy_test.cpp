@@ -230,6 +230,72 @@ void run_realtime_mode() {
         check(false, "LoadAudioData registered");
     }
 
+    // Streaming AudioClip LoadAudioData() pre-warms asynchronously, updates loadState accurately,
+    // is consumed immediately by Play(), and UnloadAudioData() cleans up and returns to Unloaded.
+    {
+        using LoadInj = bool (*)(intptr_t);
+        using UnloadDirect = bool (*)(Il2CppObject*);
+        using UnloadInj = bool (*)(intptr_t);
+        using StateDirect = int32_t (*)(Il2CppObject*);
+        using StateInj = int32_t (*)(intptr_t);
+        auto load_direct = icall<Load>("UnityEngine.AudioClip::LoadAudioData()");
+        auto load_inj = icall<LoadInj>("UnityEngine.AudioClip::LoadAudioData_Injected(System.IntPtr)");
+        auto unload_direct = icall<UnloadDirect>("UnityEngine.AudioClip::UnloadAudioData()");
+        auto unload_inj = icall<UnloadInj>("UnityEngine.AudioClip::UnloadAudioData_Injected(System.IntPtr)");
+        auto state_direct = icall<StateDirect>("UnityEngine.AudioClip::get_loadState()");
+        auto state_inj = icall<StateInj>("UnityEngine.AudioClip::get_loadState_Injected(System.IntPtr)");
+        check(load_direct && load_inj && unload_direct && unload_inj && state_direct && state_inj,
+              "streaming LoadAudioData / UnloadAudioData / get_loadState direct & injected icalls registered");
+        if (load_direct && load_inj && unload_direct && unload_inj && state_direct && state_inj) {
+            const auto f = write_bank("streaming_prewarm.resource");
+            LoaderBlocker blocker;
+            check(blocker.start(m), "streaming LoadAudioData: block loader");
+            std::unique_ptr<AudioClip> sc(make_clip("stream_prewarm_icall", f, bank.size(),
+                                                    int32_t(audio::LoadType::Streaming), false));
+            intptr_t sc_ptr = reinterpret_cast<intptr_t>(sc.get());
+            auto* sc_obj = reinterpret_cast<Il2CppObject*>(&sc_ptr);
+
+            check(state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Unloaded) &&
+                      state_inj(sc_ptr) == int32_t(audio::AudioDataLoadState::Unloaded),
+                  "streaming LoadAudioData: initial loadState is Unloaded");
+            check(load_direct(sc_obj), "streaming LoadAudioData: accepted asynchronously");
+            check(state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Loading) &&
+                      state_inj(sc_ptr) == int32_t(audio::AudioDataLoadState::Loading),
+                  "streaming LoadAudioData: loadState is Loading while loader is blocked");
+            check(blocker.finish() &&
+                      wait_until([&] { return state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Loaded); }),
+                  "streaming LoadAudioData: transitions to Loaded once read + prefill complete");
+            auto ca = audio::clip_audio(sc.get());
+            check(ca && ca->ready() && m->prewarm_ready(ca),
+                  "streaming LoadAudioData: pre-warmed stream is Ready in mixer pool");
+
+            // Play() consumes the pre-warmed stream immediately (already opened with prefilled frames).
+            auto* src = new audio::AudioSourceComponent();
+            audio::set_source_clip(src, sc.get());
+            audio::source_clip(src);
+            m->play(src->source);
+            check(src->source.stream && src->source.stream->opened() && src->source.stream->available() >= 4096,
+                  "streaming LoadAudioData: Play() consumes pre-warmed stream immediately with prefilled frames");
+            m->stop(src->source, true);
+            delete src;
+
+            // UnloadAudioData() releases pre-warmed state & clip data -> loadState returns to Unloaded.
+            check(load_inj(sc_ptr) &&
+                      wait_until([&] { return state_inj(sc_ptr) == int32_t(audio::AudioDataLoadState::Loaded); }),
+                  "streaming LoadAudioData_Injected: re-warms stream cleanly");
+            check(unload_direct(sc_obj), "streaming UnloadAudioData: succeeded");
+            check(state_direct(sc_obj) == int32_t(audio::AudioDataLoadState::Unloaded) && !audio::clip_audio_read(sc.get()),
+                  "streaming UnloadAudioData: loadState returns to Unloaded and drops ClipAudio");
+            // Verify injected UnloadAudioData as well after reload.
+            check(load_inj(sc_ptr) &&
+                      wait_until([&] { return state_inj(sc_ptr) == int32_t(audio::AudioDataLoadState::Loaded); }),
+                  "streaming LoadAudioData_Injected: loads again after UnloadAudioData");
+            check(unload_inj(sc_ptr) && state_inj(sc_ptr) == int32_t(audio::AudioDataLoadState::Unloaded),
+                  "streaming UnloadAudioData_Injected: returns loadState to Unloaded");
+            audio::clip_gone(sc.get());
+        }
+    }
+
     // 1. Play() on a lazy RADICAL_AUDIO_PRELOAD=0 clip (KEEP_COMPRESSED=1): 0 main-thread reads,
     //    worker loads off main thread and playback starts cleanly.
     {

@@ -155,10 +155,12 @@ void first_play_tests() {
             rig.run(1024);
         }
         const int64_t s0 = rig.first_sound();
-        bool whole = s0 >= 10240;
-        for (int64_t f = 0; whole && f < spec.samples; f++) whole = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
-        check(whole, "PlayScheduled whose read comes after its time: it starts late (%lld), from its first frame, "
-              "whole", (long long)s0);
+        const int64_t missed = s0 - 4096;
+        bool synced = s0 == 10240 && missed == 6144 && missed < spec.samples;
+        for (int64_t f = 0; synced && f < spec.samples - missed; f++)
+            synced = rig.out[size_t(2 * (s0 + f))] == clip_l(missed + f);
+        check(synced, "PlayScheduled whose read comes after its time: catches up phase-locked (output %lld -> clip %lld)",
+              (long long)s0, (long long)missed);
     }
     {
         Opened o;
@@ -861,25 +863,25 @@ void test_loader_to_streamer_handoff() {
         for (int i = 0; i < 6; i++) render_block(rig);
         wait_for([&] { return a1_bytes->waiting.load(); });
         // Now pass 1 is blocked inside a1->fill() (a2 is full, b isn't queued yet).
-        // Pause a1, unpause a2, drain 6 blocks from a2 (~15,906 frames left: wants_fill() && !low()),
-        // hold a2, and queue b.
+        // Pause a1, unpause a2, drain 12 blocks from a2 (~9,762 frames left: low() so a2 is in `urgent`,
+        // and after one 8192-frame refill it has ~17,954 frames: !low() && !critical()), hold a2, and queue b.
         rig.mixer.pause(sa1);
         rig.mixer.unpause(sa2);
         a2_bytes->hold = true;
-        for (int i = 0; i < 6; i++) render_block(rig);
+        for (int i = 0; i < 12; i++) render_block(rig);
         rig.mixer.play(sb);
-        // Release pass 1: pass 2 now snapshots BOTH a2 (in `rest`, !low) and b (in `opening`),
+        // Release pass 1: pass 2 now snapshots BOTH a2 (in `urgent`) and b (in `opening`),
         // then blocks inside a2->fill().
         a1_bytes->hold = false;
         wait_for([&] { return a2_bytes->waiting.load(); });
-        // Cancel b while pass 2 is inside a2's top-up (which will end with low == false).
+        // Cancel b while pass 2 is inside a2's urgent top-up (which ends with !low && !critical).
         rig.mixer.stop(sb);
         a2_bytes->hold = false;
-        // Wait for pass 2's top-up of a2 to finish (ring refilled past 20,000 frames) and streamer to settle.
-        wait_for([&] { return sa2.stream && sa2.stream->available() > 20000; });
+        // Wait for pass 2's top-up of a2 to finish (ring refilled past 15,000 frames) and streamer to settle.
+        wait_for([&] { return sa2.stream && sa2.stream->available() > 15000; });
         rig.mixer.stop_workers();
         check(a2_bytes->waiting.load() && b_opens.load() == 0 && b_bytes->reads.size() == b_reads_after_load,
-              "3b: stream cancelled during top-ups is never opened (opens=%d, extra reads=%llu)", b_opens.load(),
+              "3b: stream cancelled during urgent top-ups is never opened (opens=%d, extra reads=%llu)", b_opens.load(),
               (unsigned long long)(b_bytes->reads.size() - b_reads_after_load));
     }
 
@@ -2119,6 +2121,464 @@ void test_virtual_compressed_voice_storm() {
     m.stop_workers();
 }
 
+// --- Cutscene / streaming pre-warm, setup caching, fair open priority & late-open catch-up -------
+
+static std::vector<uint8_t> make_vorbis_bank_custom(int channels, int rate, float quality, int64_t samples,
+                                                    uint32_t& crc_out, int64_t* samples_out = nullptr) {
+    vorbis_info vi{};
+    vorbis_info_init(&vi);
+    if (vorbis_encode_init_vbr(&vi, channels, rate, quality) != 0) {
+        vorbis_info_clear(&vi);
+        return {};
+    }
+    vorbis_dsp_state vd{};
+    vorbis_block vb{};
+    vorbis_comment vc{};
+    vorbis_comment_init(&vc);
+    vorbis_analysis_init(&vd, &vi);
+    vorbis_block_init(&vd, &vb);
+    ogg_packet id{}, comm{}, setup{};
+    vorbis_analysis_headerout(&vd, &vc, &id, &comm, &setup);
+    crc_out = crc32(setup.packet, size_t(setup.bytes));
+
+    std::vector<uint8_t> packets;
+    auto drain = [&] {
+        while (vorbis_analysis_blockout(&vd, &vb) == 1) {
+            vorbis_analysis(&vb, nullptr);
+            vorbis_bitrate_addblock(&vb);
+            ogg_packet op{};
+            while (vorbis_bitrate_flushpacket(&vd, &op)) {
+                const uint16_t sz = uint16_t(op.bytes);
+                packets.push_back(uint8_t(sz & 0xff));
+                packets.push_back(uint8_t(sz >> 8));
+                packets.insert(packets.end(), op.packet, op.packet + op.bytes);
+            }
+        }
+    };
+    int64_t written = 0;
+    while (written < samples) {
+        const int chunk = int(std::min<int64_t>(1024, samples - written));
+        float** buf = vorbis_analysis_buffer(&vd, chunk);
+        for (int i = 0; i < chunk; i++) {
+            const float v = 0.4f * std::sin(2.0 * kPi * 440.0 * double(written + i) / double(rate));
+            for (int c = 0; c < channels; c++) buf[c][i] = v;
+        }
+        vorbis_analysis_wrote(&vd, chunk);
+        drain();
+        written += chunk;
+    }
+    vorbis_analysis_wrote(&vd, 0);
+    drain();
+    packets.push_back(0);
+    packets.push_back(0);
+    vorbis_block_clear(&vb);
+    vorbis_dsp_clear(&vd);
+    vorbis_comment_clear(&vc);
+    vorbis_info_clear(&vi);
+
+    if (samples_out) *samples_out = samples;
+    auto put32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; i++) b.push_back(uint8_t(v >> (8 * i)));
+    };
+    auto put64 = [](std::vector<uint8_t>& b, uint64_t v) {
+        for (int i = 0; i < 8; i++) b.push_back(uint8_t(v >> (8 * i)));
+    };
+    // Rate table index in FSB5: 44100=8, 48000=9, 32000=7, 24000=6, 22050=5
+    int rate_idx = 8;
+    if (rate == 48000) rate_idx = 9;
+    else if (rate == 32000) rate_idx = 7;
+    else if (rate == 24000) rate_idx = 6;
+    else if (rate == 22050) rate_idx = 5;
+    const uint64_t ch_idx = channels == 1 ? 0u : 1u;
+
+    std::vector<uint8_t> sh;
+    // has_chunks=1 (bit 0)
+    const uint64_t packed = 1ull | (uint64_t(rate_idx) << 1) | (ch_idx << 5) | (uint64_t(samples) << 34);
+    put64(sh, packed);
+    // Vorbis chunk (type 11): size=4 (CRC only, no seek table), last chunk (bit 0 = 0)
+    put32(sh, (11u << 25) | (4u << 1));
+    put32(sh, crc_out);
+    while (sh.size() % 32 != 0) sh.push_back(0);
+
+    std::vector<uint8_t> bank;
+    bank.insert(bank.end(), {'F', 'S', 'B', '5'});
+    put32(bank, 1);  // version
+    put32(bank, 1);  // num_samples
+    put32(bank, uint32_t(sh.size()));
+    put32(bank, 0);  // name_table_size
+    put32(bank, uint32_t(packets.size()));
+    put32(bank, uint32_t(Codec::Vorbis));
+    bank.resize(0x3c, 0);
+    bank.insert(bank.end(), sh.begin(), sh.end());
+    bank.insert(bank.end(), packets.begin(), packets.end());
+    return bank;
+}
+
+void test_vorbis_setup_prewarm() {
+    std::printf("Vorbis setup header pre-warm:\n");
+    // Use distinct uncommon (channels, rate, quality) setups not touched by earlier tests.
+    uint32_t crc1 = 0;
+    const std::vector<uint8_t> bank1 = make_vorbis_bank_custom(1, 32000, 0.37f, 16000, crc1);
+    check(!bank1.empty() && crc1 != 0, "vorbis prewarm: built synthetic 1ch 32 kHz Vorbis bank");
+    check(!vorbis_setup_cached(1, 32000, crc1), "vorbis prewarm: setup not cached before pre-warm");
+
+    {
+        RtRig rig(48000);
+        rig.mixer.prewarm_vorbis_setup(1, 32000, crc1);
+        const bool warmed = wait_for([&] { return vorbis_setup_cached(1, 32000, crc1); });
+        check(warmed, "vorbis prewarm: Mixer::prewarm_vorbis_setup caches headers + shared codebook tables on loader");
+        rig.mixer.stop_workers();
+    }
+
+    // Loading a deferred Vorbis clip on the loader thread also pre-warms its setup before any Play().
+    uint32_t crc2 = 0;
+    const std::vector<uint8_t> bank2 = make_vorbis_bank_custom(2, 24000, 0.43f, 16000, crc2);
+    check(!bank2.empty() && crc2 != 0 && !vorbis_setup_cached(2, 24000, crc2),
+          "vorbis prewarm: second setup (2ch 24 kHz) not cached before load");
+    {
+        RtRig rig(48000);
+        auto bytes = std::make_shared<MemoryBytes>(bank2);
+        auto clip = ClipAudio::deferred("vorbis_deferred", LoadType::Streaming, 2, 24000, 16000,
+                                        [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; },
+                                        Codec::Vorbis);
+        rig.mixer.load_clip(clip, Mixer::LoadPriority::Background);
+        const bool warmed = wait_for([&] { return clip->ready() && vorbis_setup_cached(2, 24000, crc2); });
+        check(warmed, "vorbis prewarm: worker ClipAudio::read pre-warms Vorbis setup before Play()");
+        rig.mixer.stop_workers();
+    }
+}
+
+void test_streaming_prewarm_and_cleanup() {
+    std::printf("Streaming clip pre-warm, immediate Play consumption & cleanup:\n");
+    BankSpec spec;
+    spec.samples = 96000;  // ~2.18 s @ 44100 Hz
+    std::vector<int16_t> pcm;
+    const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+    auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+
+    // 1. Pre-warm opens compact prefill stream on worker; Play() at frame 0 consumes it immediately with
+    //    ~0 ms latency, expands ring to full playback capacity, and does 0 extra opens.
+    {
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        auto bytes = std::make_shared<HoldBytes>(bank);
+        bytes->hold = true;
+        auto clip = ClipAudio::deferred("stream_prewarm", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; },
+                                        Codec::PCM16);
+        RtRig rig(44100);
+        std::atomic<int> stream_opens{0};
+        rig.mixer.set_open_hook([&](const OpenTimes& o) {
+            if (!o.clip_read && o.clip == clip.get()) stream_opens++;
+        });
+        check(rig.mixer.prewarm_stream(clip), "stream prewarm: prewarm_stream accepted");
+        check(rig.mixer.prewarm_pending(clip) && !rig.mixer.prewarm_ready(clip),
+              "stream prewarm: prewarm_pending true while read is gated");
+        bytes->hold = false;
+        const bool ready = wait_for([&] { return clip->ready() && rig.mixer.prewarm_ready(clip); });
+        check(ready && !rig.mixer.prewarm_pending(clip),
+              "stream prewarm: transitions to prewarm_ready once read + prefill complete");
+
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);
+        check(s.stream && s.stream->opened() && s.stream->available() >= 4096 && s.stream->capacity() > 4096,
+              "stream prewarm: Play() consumes already-opened stream and expands ring (avail=%llu cap=%llu)",
+              (unsigned long long)(s.stream ? s.stream->available() : 0),
+              (unsigned long long)(s.stream ? s.stream->capacity() : 0));
+        check(!rig.mixer.prewarm_ready(clip), "stream prewarm: consumed stream removed from prewarm pool");
+        rig.run(4096);
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 0;
+        for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * f)] == clip_l(f);
+        check(exact && stream_opens.load() == 1,
+              "stream prewarm: plays on very first DSP block from frame 0 with 0 extra opens (s0=%lld opens=%d)",
+              (long long)s0, stream_opens.load());
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+    }
+
+    // 2. Non-zero start_frame Play() does NOT consume frame-0 prewarm stream; cancel_prewarm cleans up.
+    {
+        auto bytes = std::make_shared<LoggedBytes>(bank);
+        auto clip = ClipAudio::deferred("stream_nonzero", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [bytes](std::string*, double*) -> std::shared_ptr<Bytes> { return bytes; },
+                                        Codec::PCM16);
+        RtRig rig(44100);
+        check(rig.mixer.prewarm_stream(clip), "stream prewarm (nonzero): queued");
+        check(wait_for([&] { return rig.mixer.prewarm_ready(clip); }), "stream prewarm (nonzero): ready");
+        Source s;
+        s.clip = clip;
+        s.start_frame = 20000;
+        rig.mixer.play(s);
+        check(rig.mixer.prewarm_ready(clip), "stream prewarm (nonzero): frame-0 prewarm kept untouched");
+        wait_for([&] { return s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        rig.run(1024);
+        check(rig.out[0] == clip_l(20000), "stream prewarm (nonzero): non-zero Play starts at frame 20000");
+        rig.mixer.cancel_prewarm(clip);
+        check(!rig.mixer.prewarm_ready(clip) && !rig.mixer.prewarm_pending(clip),
+              "stream prewarm: cancel_prewarm removes stream from pool");
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+    }
+
+    // 3. Mid-open claim race (Play() while worker is inside Stream::open()): never blocks main thread,
+    //    expands ring before publishing kOpened, plays exact with 0 underruns.
+    {
+        ClipAudio::set_read_ahead(4096, 8 << 20);  // header only so Stream::open reads file
+        auto bytes = std::make_shared<HoldBytes>(bank);
+        std::string err;
+        auto clip = ClipAudio::load("stream_midopen", bytes, LoadType::Streaming, &err);
+        ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+        bytes->waiting = false;
+        bytes->hold = true;
+        RtRig rig(44100);
+        check(rig.mixer.prewarm_stream(clip), "stream prewarm (mid-open): queued");
+        check(wait_for([&] { return bytes->waiting.load(); }),
+              "stream prewarm (mid-open): worker blocked inside Stream::open()");
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);  // must claim Opening -> Claiming without blocking
+        check(s.stream && !s.stream->opened(), "stream prewarm (mid-open): Play returned immediately while Opening");
+        bytes->hold = false;
+        check(wait_for([&] { return s.stream->opened() && s.stream->available() >= 4096; }),
+              "stream prewarm (mid-open): worker finished open, expanded ring, and published kOpened");
+        check(s.stream->capacity() > 4096,
+              "stream prewarm (mid-open): ring expanded to full capacity (%llu)",
+              (unsigned long long)s.stream->capacity());
+        rig.run(4096);
+        check(rig.first_sound() == 0 && rig.out[0] == clip_l(0) && rig.mixer.stats().underruns.load() == 0,
+              "stream prewarm (mid-open): plays exact from frame 0 with 0 underruns");
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+    }
+
+    // 4. Pool cap (kMaxPrewarmedStreams): pre-warming 10 clips evicts oldest 2 cleanly via LRU.
+    {
+        RtRig rig(44100);
+        std::vector<std::shared_ptr<ClipAudio>> clips;
+        std::string err;
+        for (size_t i = 0; i < Mixer::kMaxPrewarmedStreams + 2; i++) {
+            auto bytes = std::make_shared<LoggedBytes>(bank);
+            clips.push_back(ClipAudio::load("cap_" + std::to_string(i), bytes, LoadType::Streaming, &err));
+            check(rig.mixer.prewarm_stream(clips.back()), "stream prewarm cap: queued clip %llu",
+                  (unsigned long long)i);
+        }
+        check(wait_for([&] {
+                  for (size_t i = 2; i < clips.size(); i++)
+                      if (!rig.mixer.prewarm_ready(clips[i])) return false;
+                  return true;
+              }),
+              "stream prewarm cap: newest %llu clips ready", (unsigned long long)Mixer::kMaxPrewarmedStreams);
+        check(!rig.mixer.prewarm_ready(clips[0]) && !rig.mixer.prewarm_ready(clips[1]),
+              "stream prewarm cap: oldest 2 clips evicted from pool");
+        rig.mixer.stop_workers();
+    }
+}
+
+void test_urgent_open_priority_over_healthy_rest() {
+    std::printf("Urgent stream open priority over healthy top-up rings:\n");
+    BankSpec spec;
+    spec.samples = 96000;
+    const std::vector<uint8_t> bank = make_bank(spec);
+    std::string err;
+    // Header-only read-ahead so both top-ups and new opens hit the file (not open_cached).
+    ClipAudio::set_read_ahead(4096, 8 << 20);
+    auto a1_bytes = std::make_shared<HoldBytes>(bank);
+    auto a2_bytes = std::make_shared<HoldBytes>(bank);
+    auto b_bytes = std::make_shared<LoggedBytes>(bank);
+    auto a1 = ClipAudio::load("bgm1", a1_bytes, LoadType::Streaming, &err);
+    auto a2 = ClipAudio::load("bgm2", a2_bytes, LoadType::Streaming, &err);
+    auto b = ClipAudio::load("cutscene", b_bytes, LoadType::Streaming, &err);
+    ClipAudio::set_read_ahead(32 * 1024, 8 << 20);
+
+    RtRig rig(44100);
+    Source sa1, sa2, sb;
+    sa1.clip = a1;
+    sa1.loop = true;
+    sa2.clip = a2;
+    sa2.loop = true;
+    sb.clip = b;
+    rig.mixer.play(sa1);
+    rig.mixer.play(sa2);
+    run_realtime(rig, 12 * 1024);  // both rings full and topped_up = true
+
+    // Drain a1 1 block more than a2 so both are healthy (`!low()` -> `rest`) and a1 sorts before a2.
+    a1_bytes->waiting = false;
+    a1_bytes->hold = true;
+    rig.mixer.pause(sa2);
+    render_block(rig);
+    rig.mixer.unpause(sa2);
+    for (int i = 0; i < 6; i++) render_block(rig);
+    wait_for([&] { return a1_bytes->waiting.load(); });
+
+    // Hold a2 as a barrier. Play uncached `b` while streamer is inside a1's `rest` fill.
+    // Once a1 is released, `open_pending_` must interrupt `rest` and open `b` BEFORE a2's healthy top-up!
+    a2_bytes->waiting = false;
+    a2_bytes->hold = true;
+    rig.mixer.play(sb);
+    a1_bytes->hold = false;
+    const bool b_opened_before_a2 = wait_for([&] { return sb.stream && sb.stream->opened(); });
+    const bool a2_still_held_after_b = wait_for([&] { return a2_bytes->waiting.load(); });
+    a2_bytes->hold = false;
+    check(b_opened_before_a2 && a2_still_held_after_b && !b->start_cached(0, 4096),
+          "urgent open priority: uncached new stream opened ahead of healthy rest top-up (b_opened=%d a2_barrier=%d)",
+          int(b_opened_before_a2), int(a2_still_held_after_b));
+    rig.mixer.stop(sa1);
+    rig.mixer.stop(sa2);
+    rig.mixer.stop(sb);
+    rig.mixer.stop_workers();
+}
+
+void test_late_open_cursor_catchup() {
+    std::printf("Late-open cursor catch-up (PlayScheduled, long streams, and short one-shot preservation):\n");
+
+    // 1. Non-looping PlayScheduled + SetScheduledEndTime: catches up phase-locked and ends on exact schedule.
+    {
+        BankSpec spec;
+        spec.samples = 44100;  // 1 s @ 44100 Hz
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("sched_nonloop", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s, Mixer::When::AtDsp, 4096.0 / 44100.0);
+        rig.mixer.set_scheduled_end(s, (4096.0 + 16384.0) / 44100.0);  // ends at output frame 20480
+        rig.run(10240, 1);  // 6144 frames past due
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 16; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 10240;
+        for (int64_t f = 0; exact && f < 10240; f++) exact = rig.out[size_t(2 * (10240 + f))] == clip_l(6144 + f);
+        bool silent_after_end = true;
+        for (int64_t i = 20480; i < int64_t(rig.out.size() / 2); i++)
+            if (rig.out[size_t(2 * i)] != 0.0f) silent_after_end = false;
+        check(exact && silent_after_end && !rig.mixer.is_playing(s) && rig.mixer.stats().underruns.load() == 0,
+              "catch-up non-looping PlayScheduled + end: phase-locked from clip frame 6144 to 16384, silent after 20480 "
+              "(s0=%lld exact=%d silent_end=%d underruns=%llu)",
+              (long long)s0, int(exact), int(silent_after_end), (unsigned long long)rig.mixer.stats().underruns.load());
+        rig.mixer.stop_workers();
+    }
+
+    // 2. Looping PlayScheduled wrapping modulo clip length across multiple periods.
+    {
+        BankSpec spec;
+        spec.samples = 4000;
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * (f % spec.samples))]) / 32768.0f; };
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("sched_loop", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        s.loop = true;
+        rig.mixer.play(s, Mixer::When::AtDsp, 2048.0 / 44100.0);
+        rig.run(12288, 1);  // missed = 10240 -> 10240 % 4000 = 2240
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 8; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 12288;
+        for (int64_t f = 0; exact && f < 6000; f++) exact = rig.out[size_t(2 * (12288 + f))] == clip_l(10240 + f);
+        check(exact && rig.mixer.is_playing(s),
+              "catch-up looping PlayScheduled: wraps modulo length (10240 %% 4000 = 2240, s0=%lld exact=%d)",
+              (long long)s0, int(exact));
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+    }
+
+    // 3. Non-looping PlayScheduled opening completely past clip end stops cleanly with 0 audio.
+    {
+        BankSpec spec;
+        spec.samples = 5000;
+        const std::vector<uint8_t> bank = make_bank(spec);
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("sched_past_end", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s, Mixer::When::AtDsp, 1024.0 / 44100.0);
+        rig.run(8192, 1);  // missed = 7168 >= 5000
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->settled(); });
+        rig.run(4096);
+        check(!rig.mixer.is_playing(s) && rig.first_sound() < 0,
+              "catch-up past-end PlayScheduled: stops cleanly with zero audio (first_sound=%lld)",
+              (long long)rig.first_sound());
+        rig.mixer.stop_workers();
+    }
+
+    // 4. Long unscheduled streaming clip (>= 2 s) opening late catches up to missed elapsed frames.
+    {
+        BankSpec spec;
+        spec.samples = 132300;  // 3.0 s @ 44100 Hz
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("long_stream", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.clip = clip;
+        rig.mixer.play(s);  // due = 0
+        rig.run(10240, 1);  // missed = 10240
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && s.stream && s.stream->opened() && s.stream->available() >= 4096; });
+        for (int b = 0; b < 6; b++) {
+            wait_for([&] { return s.stream->available() >= 1024 || s.stream->producer_done(); });
+            rig.run(1024);
+        }
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == 10240;
+        for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (10240 + f))] == clip_l(10240 + f);
+        check(exact && rig.mixer.stats().underruns.load() == 0,
+              "catch-up long streaming clip (>= 2s): catches up phase-locked to frame 10240 (s0=%lld exact=%d)",
+              (long long)s0, int(exact));
+        rig.mixer.stop(s);
+        rig.mixer.stop_workers();
+    }
+
+    // 5. Short unscheduled one-shot SFX (< 2 s) opening late stays intact at frame 0 (no transient chop).
+    {
+        BankSpec spec;
+        spec.samples = 22050;  // 0.5 s @ 44100 Hz (< 2 s)
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("short_oneshot", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        rig.mixer.play_one_shot(s, clip, 1.0f);
+        rig.run(8192, 1);
+        gated->open_all = true;
+        wait_for([&] { return clip->ready() && rig.mixer.waiting() == 0; });
+        // Render until the one-shot finishes cleanly.
+        for (int b = 0; b < 32; b++) rig.run(1024, 1);
+        const int64_t s0 = rig.first_sound();
+        bool intact = s0 >= 8192;
+        for (int64_t f = 0; intact && f < spec.samples; f++)
+            intact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(intact, "short unscheduled one-shot (< 2s): preserved intact from frame 0 (s0=%lld)", (long long)s0);
+        rig.mixer.stop_workers();
+    }
+}
+
 int main() {
     test_decode_once_stress();
     test_decode_once_tight_budget_and_shutdown();
@@ -2141,5 +2601,9 @@ int main() {
     test_mem_worker_start_interleaving();
     test_orphaned_set_stream_released();
     test_streaming_stall_resilience();
+    test_vorbis_setup_prewarm();
+    test_streaming_prewarm_and_cleanup();
+    test_urgent_open_priority_over_healthy_rest();
+    test_late_open_cursor_catchup();
     return finish_suite("audio_mixer_streamer");
 }

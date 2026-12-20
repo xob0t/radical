@@ -83,6 +83,10 @@ public:
     bool load_claimed() const { return load_claimed_.load(std::memory_order_acquire); }
     bool claim_preload() const { return !preload_claimed_.exchange(true, std::memory_order_acq_rel); }
     bool claim_prime() const { return !prime_claimed_.exchange(true, std::memory_order_acq_rel); }
+    bool load_queued() const {
+        return load_claimed_.load(std::memory_order_acquire) || preload_claimed_.load(std::memory_order_acquire) ||
+               prime_claimed_.load(std::memory_order_acquire);
+    }
     // In-progress claim for full-cache upgrade; cleared on failure or shutdown so a later play can retry.
     bool claim_upgrade() const { return !upgrade_claimed_.exchange(true, std::memory_order_acq_rel); }
     void release_upgrade_claim() const { upgrade_claimed_.store(false, std::memory_order_release); }
@@ -160,6 +164,7 @@ public:
     int rate() const { return ready() ? sound_.rate : declared_.rate; }
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
     Codec codec() const { return ready() ? original_codec_ : declared_.codec; }
+    uint32_t vorbis_crc() const { return ready() ? sound_.vorbis_crc : declared_.vorbis_crc; }
     LoadType load_type() const { return load_type_; }
     // True when playing never reads a file (non-streaming clips loaded into memory).
     bool in_memory() const { return ready() && in_memory_; }

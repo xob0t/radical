@@ -416,19 +416,39 @@ bool vorbis_shared_enabled() {
     return on;
 }
 
+struct VorbisSharedCache {
+    platform::Mutex mutex;
+    std::map<const VorbisHeaders*, std::shared_ptr<const VorbisSharedInfo>> entries;
+};
+// Never destroyed: worker threads may still open streams while statics are torn down at exit.
+VorbisSharedCache& vorbis_shared_cache() {
+    static VorbisSharedCache* cache = new VorbisSharedCache();
+    return *cache;
+}
+
+bool vorbis_shared_cached(const VorbisHeaders* headers) {
+    if (!headers) return false;
+    VorbisSharedCache& c = vorbis_shared_cache();
+    std::lock_guard<platform::Mutex> lock(c.mutex);
+    return c.entries.find(headers) != c.entries.end();
+}
+
 // The shared state for a setup's headers (vorbis_headers keeps those for the process, so the pointer names the
 // setup). Null when it can't be built: the decoder then builds its own, as it would without sharing.
+// Builds outside the cache lock so a cold codebook unpack on the loader thread never stalls warm cache hits.
 std::shared_ptr<const VorbisSharedInfo> vorbis_shared_info(const std::shared_ptr<const VorbisHeaders>& headers) {
-    static auto* mutex = new platform::Mutex();
-    // Never destroyed: worker threads may still open streams while statics are torn down at exit.
-    static auto* cache = new std::map<const VorbisHeaders*, std::shared_ptr<const VorbisSharedInfo>>();
-    std::lock_guard<platform::Mutex> lock(*mutex);
-    auto it = cache->find(headers.get());
-    if (it != cache->end()) return it->second;
+    if (!headers) return nullptr;
+    VorbisSharedCache& c = vorbis_shared_cache();
+    {
+        std::lock_guard<platform::Mutex> lock(c.mutex);
+        auto it = c.entries.find(headers.get());
+        if (it != c.entries.end()) return it->second;
+    }
     auto info = std::make_shared<const VorbisSharedInfo>(*headers);
     if (!info->ok) info.reset();
-    (*cache)[headers.get()] = info;
-    return info;
+    std::lock_guard<platform::Mutex> lock(c.mutex);
+    auto [it, inserted] = c.entries.emplace(headers.get(), std::move(info));
+    return it->second;
 }
 
 // FSB5 Vorbis data: packets one after another, each a little-endian u16 size and the packet;
@@ -613,13 +633,26 @@ bool can_decode(Codec c) {
            c == Codec::IMAADPCM;
 }
 
+namespace {
+struct VorbisHeadersCache {
+    platform::Mutex mutex;
+    std::map<std::tuple<int, int, uint32_t>, std::shared_ptr<const VorbisHeaders>> entries;
+};
+// Never destroyed: worker threads may still open/prewarm streams while statics are torn down at exit.
+VorbisHeadersCache& vorbis_headers_cache() {
+    static VorbisHeadersCache* cache = new VorbisHeadersCache();
+    return *cache;
+}
+}  // namespace
+
 std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint32_t crc) {
-    static platform::Mutex mutex;
-    static std::map<std::tuple<int, int, uint32_t>, std::shared_ptr<const VorbisHeaders>> cache;
-    std::lock_guard<platform::Mutex> lock(mutex);
-    auto key = std::make_tuple(channels, rate, crc);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
+    VorbisHeadersCache& c = vorbis_headers_cache();
+    const auto key = std::make_tuple(channels, rate, crc);
+    {
+        std::lock_guard<platform::Mutex> lock(c.mutex);
+        auto it = c.entries.find(key);
+        if (it != c.entries.end()) return it->second;
+    }
     const double t0 = now_seconds();
     std::shared_ptr<VorbisHeaders> found;
     // libvorbis's VBR modes from quality -0.1 to 1.0 (in 0.01 steps). Its setup header depends only on
@@ -627,6 +660,7 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
     // from the encoder's setup alone (vorbis_setup.c): the same bytes as through vorbis_analysis_init,
     // without building the encoder's tables. Try Unity's default (0.7) and the 0.1 steps first so
     // common settings match quickly, then the remaining 0.01 steps so every quality is still covered.
+    // Built outside the cache lock so a cold rebuild on the loader thread never stalls warm cache hits.
     auto try_quality = [&](int qi) {
         const float q = float(qi) / 100.0f;
         vorbis_info vi;
@@ -653,14 +687,49 @@ std::shared_ptr<const VorbisHeaders> vorbis_headers(int channels, int rate, uint
         if (qi % 10 == 0) continue;  // already tried in kCommon
         try_quality(qi);
     }
-    if (found)
-        AUDIO_LOG(Info, "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",
-             crc, channels, rate, double(found->quality), found->setup.size(), (now_seconds() - t0) * 1000);
-    else
-        AUDIO_LOG(Error, "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header (%.1f ms)", crc,
-               channels, rate, (now_seconds() - t0) * 1000);
-    cache[key] = found;
-    return found;
+    bool inserted = false;
+    std::shared_ptr<const VorbisHeaders> result;
+    {
+        std::lock_guard<platform::Mutex> lock(c.mutex);
+        auto [it, ok] = c.entries.emplace(key, std::move(found));
+        inserted = ok;
+        result = it->second;
+    }
+    if (inserted) {
+        if (result)
+            AUDIO_LOG(Info, "Vorbis setup %08x (%d ch, %d Hz): rebuilt with libvorbis at quality %.2f (%zu bytes) in %.1f ms",
+                      crc, channels, rate, double(result->quality), result->setup.size(), (now_seconds() - t0) * 1000);
+        else
+            AUDIO_LOG(Error, "Vorbis setup %08x (%d ch, %d Hz): no libvorbis VBR mode has this setup header (%.1f ms)",
+                      crc, channels, rate, (now_seconds() - t0) * 1000);
+    }
+    return result;
+}
+
+bool vorbis_setup_cached(int channels, int rate, uint32_t crc) {
+    VorbisHeadersCache& c = vorbis_headers_cache();
+    std::shared_ptr<const VorbisHeaders> h;
+    {
+        std::lock_guard<platform::Mutex> lock(c.mutex);
+        auto it = c.entries.find(std::make_tuple(channels, rate, crc));
+        if (it == c.entries.end()) return false;
+        h = it->second;
+    }
+    if (!h) return true;  // negative-cached
+    return !vorbis_shared_enabled() || vorbis_shared_cached(h.get());
+}
+
+bool prewarm_vorbis_setup(int channels, int rate, uint32_t crc) {
+    if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate) return false;
+    auto h = vorbis_headers(channels, rate, crc);
+    if (!h) return false;
+    if (vorbis_shared_enabled()) (void)vorbis_shared_info(h);
+    return true;
+}
+
+bool prewarm_vorbis_setup(const Fsb5Sound& sound) {
+    if (sound.codec != Codec::Vorbis) return true;
+    return prewarm_vorbis_setup(sound.channels, sound.rate, sound.vorbis_crc);
 }
 
 void set_vorbis_shared_for_tests(int mode) { g_vorbis_shared_override.store(mode, std::memory_order_release); }
