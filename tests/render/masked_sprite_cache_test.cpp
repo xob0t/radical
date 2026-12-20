@@ -820,6 +820,47 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         flush_graveyard();
     }
 
+    // 7. Split-alpha and secondary-texture sprites are excluded from zero-alpha culling
+    //    (split-alpha sets _EnableExternalAlpha = 1 at draw time, which can toggle property-driven state).
+    {
+        PassOpts p;
+        Material* mat = make_test_material(dev, "Sprites/Default", p);
+        // Also test a pass whose ZWrite is driven by [_EnableExternalAlpha].
+        mat->shader->data->subshaders[0].passes[0].state.zwrite = {0.0f, property_id("_EnableExternalAlpha")};
+
+        Texture2D* alpha_tex = make_rgba8_tex();
+        Sprite* sp_split = make_quad_sprite(tex);
+        sp_split->alpha_texture = alpha_tex;
+        SpriteRenderer* sr_split = make_sprite_obj(sp_split, mat, {1.0f, 1.0f, 1.0f, 0.0f}, 0.0f);
+        dev.reset_counts();
+        render_camera_scene_components(cam);
+        expect_eq(dev.draw_calls, 1, "split-alpha sprite with color.a == 0 is NOT culled");
+        if (!dev.states.empty()) {
+            expect(dev.states[0].zwrite, "split-alpha ZWrite [_EnableExternalAlpha] writes depth");
+        }
+        retire_object(sr_split->game_object);
+        retire_object(sp_split);
+        retire_object(alpha_tex);
+
+        Texture2D* sec_tex = make_rgba8_tex();
+        Sprite* sp_sec = make_quad_sprite(tex);
+        Sprite::SecondaryTexture st_entry{};
+        st_entry.name = "_NormalMap";
+        st_entry.texture = sec_tex;
+        sp_sec->secondary_textures.push_back(st_entry);
+        SpriteRenderer* sr_sec = make_sprite_obj(sp_sec, mat, {1.0f, 1.0f, 1.0f, 0.0f}, 0.0f);
+        dev.reset_counts();
+        render_camera_scene_components(cam);
+        expect_eq(dev.draw_calls, 1, "secondary-texture sprite with color.a == 0 is NOT culled");
+        retire_object(sr_sec->game_object);
+        retire_object(sp_sec);
+        retire_object(sec_tex);
+
+        retire_object(mat->shader);
+        retire_object(mat);
+        flush_graveyard();
+    }
+
     retire_object(cam->game_object);
     retire_object(sp);
     retire_object(tex);

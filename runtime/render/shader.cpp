@@ -2716,6 +2716,7 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, b
 #endif
         );
     }
+    out.cg = program;
     const std::vector<std::string> vs_extra =
         (program && program->cross_stage_light_defines)
             ? forward_add_vs_extra_defines(vs.key, vs.layout, ps.key, ps.layout)

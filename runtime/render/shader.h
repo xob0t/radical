@@ -180,6 +180,7 @@ struct PairPrograms {
     gfx::Program* ps = nullptr;
     const uint8_t* vs_cg = nullptr;
     const uint8_t* ps_cg = nullptr;
+    const CgProgram* cg = nullptr;
 };
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, bool spot_cookie = false);
 // Built-in sprite-grid vertex variant (RADICAL_SPRITE_GRID): computes non-dependent grid UV and base lighting in VS.

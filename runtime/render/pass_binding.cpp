@@ -4148,9 +4148,8 @@ bool material_allows_zero_alpha_sprite_cull(const Material* mat) {
     if (!pc || !pc->valid_single_pass || pc->lit_base || pc->grab_pass_index >= 0 || pc->single_pass_index != 0 ||
         !pc->vs || !pc->ps || !pc->programs.vs || !pc->programs.ps || pc->programs.ps->blend_override)
         return false;
-    // Verify the resolved program pair is Radical's built-in unlit Sprites/Default (not a port Cg override).
-    const CgProgram* cg = pick_cg_pair_program(pc->vs->cg, pc->ps->cg, pc->vs->key.shader, pc->vs->key.pass,
-                                               pc->vs->key.keywords, pc->ps->key.keywords);
+    // Verify the resolved pair's cached Cg provenance is Radical's built-in unlit Sprites/Default (O(1), no registry scan).
+    const CgProgram* cg = pc->programs.cg;
     if (!cg || cg->game || !cg->zero_alpha_sprite_cull || cg->pass != 0 || pc->vs->key.pass != 0 ||
         pc->ps->key.pass != 0 || cg->shader != pc->vs->key.shader || cg->shader != pc->ps->key.shader)
         return false;

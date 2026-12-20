@@ -2032,7 +2032,11 @@ inline bool sprite_has_zero_alpha_candidate(const SpriteRenderer* sr) {
         return false;
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return false;
     if (const Sprite* sp = sr->sprite; sp && !sp->is_destroyed()) {
-        if (texture_may_hold_non_finite(sp->texture) || texture_may_hold_non_finite(sp->alpha_texture)) return false;
+        // Exclude split-alpha and secondary-texture sprites: split-alpha sets _EnableExternalAlpha = 1 at
+        // draw time, which can recompute property-driven pipeline state (e.g. ZWrite [_EnableExternalAlpha]).
+        if (sp->alpha_texture && !sp->alpha_texture->is_destroyed()) return false;
+        if (!sp->secondary_textures.empty()) return false;
+        if (texture_may_hold_non_finite(sp->texture)) return false;
     }
     return true;
 }
