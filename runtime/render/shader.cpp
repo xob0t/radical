@@ -2468,7 +2468,15 @@ std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, seria
 
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
     std::shared_ptr<ShaderData> d = load_shader_impl(db, h);
-    if (d) d->source = serialize::ObjectRef::from(h);
+    if (d) {
+        d->source = serialize::ObjectRef::from(h);
+        if (h && h.file) {
+            const std::string& fn = h.file->name();
+            d->from_unity_builtin_resources =
+                (strcasecmp(fn.c_str(), "Resources/unity default resources") == 0 ||
+                 strcasecmp(fn.c_str(), "Resources/unity_builtin_extra") == 0);
+        }
+    }
     return d;
 }
 

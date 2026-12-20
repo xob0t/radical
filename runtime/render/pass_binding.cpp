@@ -4125,37 +4125,50 @@ bool pipeline_state_is_zero_rgba_noop(const gfx::PipelineState& st, const gfx::P
     return blend_is_zero_rgba_noop(gfx::draw_blend(ps, st.blend));
 }
 
+constexpr float kMaxZeroAlphaColorChannel = 128.0f;
+
+inline bool zero_alpha_color_bounded(float v) {
+    return std::isfinite(v) && std::fabs(v) <= kMaxZeroAlphaColorChannel;
+}
+
 }  // namespace
 
 bool material_allows_zero_alpha_sprite_cull(const Material* mat) {
     if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return false;
     const ShaderData& sd = *mat->shader->data;
-    const bool is_sprites_default = (sd.name == "Sprites/Default");
-    const bool is_sprites_diffuse = (sd.name == "Sprites/Diffuse");
-    if (!is_sprites_default && !is_sprites_diffuse) return false;
-    // Refuse if a port replaced this built-in shader with a custom Cg program.
-    for (const CgProgram& gcg : game_cg_programs()) {
-        if (gcg.shader == sd.name) return false;
-    }
+    if (sd.name != "Sprites/Default") return false;
+#ifndef __vita__
+    // On PC the device executes shipped DXBC rather than builtin_cg.cpp: require provenance from Unity's
+    // built-in resource files so a custom shader asset named "Sprites/Default" is never trusted by name alone.
+    if (!sd.from_unity_builtin_resources) return false;
+#endif
     const SubShader* sub = sd.active();
     if (!sub) return false;
     const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, true, false);
-    if (!pc || !pc->valid_single_pass || pc->grab_pass_index >= 0 || !pc->vs || !pc->ps || !pc->programs.vs ||
-        !pc->programs.ps)
+    if (!pc || !pc->valid_single_pass || pc->lit_base || pc->grab_pass_index >= 0 || pc->single_pass_index != 0 ||
+        !pc->vs || !pc->ps || !pc->programs.vs || !pc->programs.ps || pc->programs.ps->blend_override)
         return false;
-    if (is_sprites_default && pc->lit_base) return false;
-    // Guard against a custom shader reusing a built-in name without consuming vertex COLOR.
-    if (!pc->programs.vs->inputs.empty()) {
-        bool reads_color = false;
-        for (const gfx::ProgramInput& in : pc->programs.vs->inputs) {
-            if (in.semantic == gfx::Semantic::Color && in.index == 0) {
-                reads_color = true;
-                break;
-            }
+    // Verify the resolved program pair is Radical's built-in unlit Sprites/Default (not a port Cg override).
+    const CgProgram* cg = pick_cg_pair_program(pc->vs->cg, pc->ps->cg, pc->vs->key.shader, pc->vs->key.pass,
+                                               pc->vs->key.keywords, pc->ps->key.keywords);
+    if (!cg || cg->game || !cg->zero_alpha_sprite_cull || cg->pass != 0 || pc->vs->key.pass != 0 ||
+        pc->ps->key.pass != 0 || cg->shader != pc->vs->key.shader || cg->shader != pc->ps->key.shader)
+        return false;
+#ifdef __vita__
+    if (!pc->programs.vs_cg || !pc->programs.ps_cg) return false;
+#endif
+    // Require non-empty VS input reflection confirming vertex COLOR0 is actually consumed.
+    if (pc->programs.vs->inputs.empty()) return false;
+    bool reads_color = false;
+    for (const gfx::ProgramInput& in : pc->programs.vs->inputs) {
+        if (in.semantic == gfx::Semantic::Color && in.index == 0) {
+            reads_color = true;
+            break;
         }
-        if (!reads_color) return false;
     }
-    // Verify _Color has finite components so color * _Color cannot produce Inf * 0 = NaN.
+    if (!reads_color) return false;
+    // Bound _Color components to |v| <= 128 so color.rgb * _Color.rgb <= 16384 < 65504 (safe in both FP16
+    // on SGX543 and FP32 on D3D11, eliminating any possibility of Inf * 0 = NaN).
     static const int32_t kColorProp = property_id("_Color");
     const PropValue* col_v = mat->props.find(kColorProp);
     if (!col_v) col_v = global_properties().find(kColorProp);
@@ -4163,29 +4176,23 @@ bool material_allows_zero_alpha_sprite_cull(const Material* mat) {
         if (col_v->type() == PropValue::Type::Vector) {
             float v[4];
             col_v->copy_vec4(v);
-            if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3]))
+            if (!zero_alpha_color_bounded(v[0]) || !zero_alpha_color_bounded(v[1]) ||
+                !zero_alpha_color_bounded(v[2]) || !zero_alpha_color_bounded(v[3]))
                 return false;
         } else if (col_v->type() == PropValue::Type::Float) {
-            if (!std::isfinite(col_v->as_float())) return false;
+            if (!zero_alpha_color_bounded(col_v->as_float())) return false;
+        } else {
+            return false;
         }
     } else if (const ShaderProperty* sp = sd.property(kColorProp)) {
-        if (!std::isfinite(sp->def[0]) || !std::isfinite(sp->def[1]) || !std::isfinite(sp->def[2]) ||
-            !std::isfinite(sp->def[3]))
+        if (!zero_alpha_color_bounded(sp->def[0]) || !zero_alpha_color_bounded(sp->def[1]) ||
+            !zero_alpha_color_bounded(sp->def[2]) || !zero_alpha_color_bounded(sp->def[3]))
             return false;
     }
     const Props state_props{&plain_sprite_ids().state_sheet, &mat->props, &sd, nullptr};
     gfx::PipelineState st = resolve_state(sub->passes[size_t(pc->single_pass_index)].state, state_props, false);
     apply_engine_stencil(st, g_stencil_override, g_reserved_stencil_bits);
-    if (!pipeline_state_is_zero_rgba_noop(st, pc->programs.ps)) return false;
-    if (is_sprites_diffuse) {
-        if (const ShaderPass* add = add_pass_of(*sub)) {
-            if (add->type != 0) return false;
-            gfx::PipelineState add_st = resolve_state(add->state, state_props, false);
-            apply_engine_stencil(add_st, g_stencil_override, g_reserved_stencil_bits);
-            if (!pipeline_state_is_zero_rgba_noop(add_st, nullptr)) return false;
-        }
-    }
-    return true;
+    return pipeline_state_is_zero_rgba_noop(st, pc->programs.ps);
 }
 
 bool material_allows_onepass_lit_sprite_batching(const Material* mat, OnePassLightMode& out_mode) {
@@ -4879,7 +4886,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     }
     if (!pc->programs.vs || !pc->programs.ps) {
         b.clear();
-        return true;
+        return false;
     }
 
     b.clear();

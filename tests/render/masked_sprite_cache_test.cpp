@@ -1,15 +1,20 @@
 // Unit tests for:
-// 1. CachedDrawBinding with engine StencilOverride (g_stencil_override):
+// 1. CachedDrawBinding with engine StencilOverride (g_stencil_override) and reserved_stencil:
 //    - hits on matching StencilOverride (value equality, including distinct stack instances);
-//    - misses and switches cleanly on ref, comp/func, pass op, read_mask, write_mask, color_off,
-//      depth_off, stencil.enabled, and non-null <-> nullptr transitions with zero state leakage.
-// 2. Provably safe zero-alpha SpriteRenderer culling (Sprites/Default & Sprites/Diffuse):
-//    - skips no-op color.a == 0.0f draws (premultiplied, straight alpha, additive, read-only SpriteMask);
-//    - preserves draws with ZWrite On, stencil writes (shader or engine override), non-noop blends
-//      (e.g. One Zero, DstColor Zero, Subtract), custom shaders, missing vertex COLOR input,
-//      negative alpha, non-finite RGB/_Color, floating-point textures, and MaterialPropertyBlocks;
-//    - preserves Renderer.isVisible visibility tracking and merges visible sprites across culled
-//      zero-alpha neighbors in draw_scene_list.
+//    - misses and switches cleanly on ref, front/back comp/pass/fail/zfail, read_mask, write_mask,
+//      color_off, depth_off, stencil.enabled, reserved_stencil (0 <-> 0xf0), and non-null <-> nullptr;
+//    - missing-program parity: clears binding and returns false when !vs || !ps (matching submit_draw_call).
+// 2. Provably safe zero-alpha SpriteRenderer culling (verified built-in unlit Sprites/Default only):
+//    - skips no-op color.a == 0.0f draws (premultiplied, straight alpha, additive, read-only SpriteMask,
+//      bounded finite RGB/_Color |c| <= 128.0f);
+//    - preserves draws for same-name custom "Sprites/Default" (non-builtin provenance), empty VS reflection,
+//      missing COLOR semantic, port Cg override, Sprites/Diffuse, custom shaders, ZWrite On, stencil writes
+//      (shader or engine override), non-noop blends (One Zero, DstColor Zero, Subtract), negative alpha,
+//      overflow-prone finite RGB/_Color (> 128.0f or 1e30f), non-finite RGB/_Color, floating-point textures,
+//      and MaterialPropertyBlocks;
+//    - preserves Renderer.isVisible visibility tracking, merges visible sprites across culled zero-alpha
+//      neighbors in draw_scene_list, and preserves camera-level 0xf0 stencil reservation identically with
+//      and without RADICAL_DRAW_LOG when the only masked sprite in a camera has color.a == 0.0f.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,8 +27,10 @@
 #include "gfx/device.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/draw_log.h"
 #include "render/material.h"
 #include "render/objects.h"
+#include "render/program_source.h"
 #include "render/renderer.h"
 #include "render/scene_internal.h"
 #include "render/shader.h"
@@ -132,11 +139,16 @@ struct PassOpts {
     uint8_t st_comp = 8;
     uint8_t st_pass = 0;
     bool vs_reads_color = true;
+    bool vs_empty_reflection = false;
     bool canonical_batch = true;
+    bool from_unity_builtin = true;
+    bool attach_builtin_cg = true;
+    const CgProgram* cg_override = nullptr;
+    bool missing_ps = false;
     const char* light_mode = nullptr;
 };
 
-ShaderPass make_pass(RecordingDevice& dev, const PassOpts& opts) {
+ShaderPass make_pass(RecordingDevice& dev, const char* shader_name, int pass_idx, const PassOpts& opts) {
     ShaderPass pass;
     pass.type = 0;
     if (opts.light_mode) pass.tags["LIGHTMODE"] = opts.light_mode;
@@ -161,11 +173,21 @@ ShaderPass make_pass(RecordingDevice& dev, const PassOpts& opts) {
     }
 
     dev.next_vs_inputs.clear();
-    dev.next_vs_inputs.push_back({gfx::Semantic::Position, 0});
-    dev.next_vs_inputs.push_back({gfx::Semantic::TexCoord, 0});
-    if (opts.vs_reads_color) dev.next_vs_inputs.push_back({gfx::Semantic::Color, 0});
+    if (!opts.vs_empty_reflection) {
+        dev.next_vs_inputs.push_back({gfx::Semantic::Position, 0});
+        dev.next_vs_inputs.push_back({gfx::Semantic::TexCoord, 0});
+        if (opts.vs_reads_color) dev.next_vs_inputs.push_back({gfx::Semantic::Color, 0});
+    }
+
+    const CgProgram* cg = opts.cg_override;
+    if (!cg && opts.attach_builtin_cg) cg = find_cg_program(shader_name, pass_idx, {});
 
     ProgramVariant vv;
+    vv.key.shader = shader_name;
+    vv.key.pass = pass_idx;
+    vv.key.stage = gfx::Stage::Vertex;
+    vv.cg = cg;
+    vv.has_cg = (cg != nullptr);
     vv.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
     vv.canonical_object_transform = opts.canonical_batch;
     CBLayout cb;
@@ -184,7 +206,14 @@ ShaderPass make_pass(RecordingDevice& dev, const PassOpts& opts) {
     pass.vs.variants.push_back(std::move(vv));
 
     ProgramVariant pv;
-    pv.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+    pv.key.shader = shader_name;
+    pv.key.pass = pass_idx;
+    pv.key.stage = gfx::Stage::Fragment;
+    pv.cg = cg;
+    pv.has_cg = (cg != nullptr);
+    if (!opts.missing_ps) {
+        pv.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+    }
     pass.ps.variants.push_back(std::move(pv));
 
     dev.next_vs_inputs.clear();
@@ -198,9 +227,10 @@ Material* make_test_material(RecordingDevice& dev, const char* shader_name, cons
     auto sd = std::make_shared<ShaderData>();
     sd->name = shader_name;
     sd->ok = true;
+    sd->from_unity_builtin_resources = pass0.from_unity_builtin;
     SubShader sub;
-    sub.passes.push_back(make_pass(dev, pass0));
-    if (pass1) sub.passes.push_back(make_pass(dev, *pass1));
+    sub.passes.push_back(make_pass(dev, shader_name, 0, pass0));
+    if (pass1) sub.passes.push_back(make_pass(dev, shader_name, 1, *pass1));
     sd->subshaders.push_back(std::move(sub));
     sh->data = std::move(sd);
 
@@ -268,9 +298,9 @@ SpriteRenderer* make_sprite_obj(Sprite* sp, Material* mat, const Color& col, flo
 void test_cached_draw_binding_stencil_override(RecordingDevice& dev) {
     PassOpts opts;
     opts.has_stencil = true;
-    opts.st_ref = 7;
-    opts.st_read = 0x0f;
-    opts.st_write = 0x0f;
+    opts.st_ref = 0xf7;
+    opts.st_read = 0xff;
+    opts.st_write = 0xff;
     opts.st_comp = 3;  // Equal
     opts.st_pass = 2;  // Replace
     Material* mat = make_test_material(dev, "Sprites/Default", opts);
@@ -324,42 +354,60 @@ void test_cached_draw_binding_stencil_override(RecordingDevice& dev) {
            "ready again after ref change repopulate");
     expect_eq(int(dev.last_state.stencil.ref), 0x40, "new stencil ref applied");
 
-    // 4. Changing stencil compare func (front.comp) invalidates and cleanly switches.
-    StencilOverride diff_func = diff_ref;
-    diff_func.stencil.front.comp = 6;  // NotEqual
-    diff_func.stencil.back.comp = 6;
-    set_stencil_override(&diff_func);
-    expect(!cached_draw_binding_ready(binding, mat, nullptr, false),
-           "changing stencil func invalidates CachedDrawBinding");
-    expect(submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc),
-           "repopulates cleanly after func change");
-    expect_eq(int(dev.last_state.stencil.front.comp), 6, "new stencil front.comp applied");
-    expect_eq(int(dev.last_state.stencil.back.comp), 6, "new stencil back.comp applied");
+    // 4. Independent front and back face comp/pass/fail/zfail mutations all invalidate and switch cleanly.
+    StencilOverride cur = diff_ref;
+    auto check_face_mutation = [&](auto mutate, const char* label, auto verify_state) {
+        mutate(cur);
+        set_stencil_override(&cur);
+        expect(!cached_draw_binding_ready(binding, mat, nullptr, false), label);
+        expect(submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc), label);
+        expect(cached_draw_binding_ready(binding, mat, nullptr, false), label);
+        expect(verify_state(dev.last_state.stencil), label);
+    };
+    check_face_mutation([](StencilOverride& s) { s.stencil.front.comp = 6; },
+                        "front.comp mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.front.comp == 6 && st.back.comp == 3; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.front.pass = 2; },
+                        "front.pass mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.front.pass == 2 && st.back.pass == 0; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.front.fail = 1; },
+                        "front.fail mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.front.fail == 1 && st.back.fail == 0; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.front.zfail = 3; },
+                        "front.zfail mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.front.zfail == 3 && st.back.zfail == 0; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.back.comp = 5; },
+                        "back.comp mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.back.comp == 5 && st.front.comp == 6; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.back.pass = 4; },
+                        "back.pass mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.back.pass == 4 && st.front.pass == 2; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.back.fail = 2; },
+                        "back.fail mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.back.fail == 2 && st.front.fail == 1; });
+    check_face_mutation([](StencilOverride& s) { s.stencil.back.zfail = 5; },
+                        "back.zfail mutation invalidates and applies",
+                        [](const gfx::StencilState& st) { return st.back.zfail == 5 && st.front.zfail == 3; });
 
-    // 5. Changing read_mask / write_mask / front.pass invalidates and switches.
-    StencilOverride diff_mask = diff_func;
-    diff_mask.stencil.read_mask = 0xC0;
-    set_stencil_override(&diff_mask);
+    // 5. Changing read_mask / write_mask invalidates and switches.
+    cur.stencil.read_mask = 0xC0;
+    set_stencil_override(&cur);
     expect(!cached_draw_binding_ready(binding, mat, nullptr, false),
            "changing stencil read_mask invalidates CachedDrawBinding");
     submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc);
     expect_eq(int(dev.last_state.stencil.read_mask), 0xC0, "new stencil read_mask applied");
 
-    StencilOverride diff_wmask = diff_mask;
-    diff_wmask.stencil.write_mask = 0x20;
-    diff_wmask.stencil.front.pass = 2;  // Replace
-    set_stencil_override(&diff_wmask);
+    cur.stencil.write_mask = 0x20;
+    set_stencil_override(&cur);
     expect(!cached_draw_binding_ready(binding, mat, nullptr, false),
-           "changing stencil write_mask/op invalidates CachedDrawBinding");
+           "changing stencil write_mask invalidates CachedDrawBinding");
     submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc);
     expect_eq(int(dev.last_state.stencil.write_mask), 0x20, "new stencil write_mask applied");
-    expect_eq(int(dev.last_state.stencil.front.pass), 2, "new stencil pass op applied");
 
     // 6. Changing color_off / depth_off invalidates and applies state.
-    StencilOverride diff_flags = diff_wmask;
-    diff_flags.color_off = true;
-    diff_flags.depth_off = true;
-    set_stencil_override(&diff_flags);
+    cur.color_off = true;
+    cur.depth_off = true;
+    set_stencil_override(&cur);
     expect(!cached_draw_binding_ready(binding, mat, nullptr, false),
            "changing color_off/depth_off invalidates CachedDrawBinding");
     submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc);
@@ -374,11 +422,33 @@ void test_cached_draw_binding_stencil_override(RecordingDevice& dev) {
            "repopulates cleanly with nullptr override");
     expect(cached_draw_binding_ready(binding, mat, nullptr, false),
            "ready under nullptr override");
-    expect(dev.last_state.stencil.enabled && dev.last_state.stencil.ref == 7 &&
-               dev.last_state.stencil.read_mask == 0x0f && dev.last_state.blend.write_mask == 15,
+    expect(dev.last_state.stencil.enabled && dev.last_state.stencil.ref == 0xf7 &&
+               dev.last_state.stencil.read_mask == 0xff && dev.last_state.stencil.write_mask == 0xff &&
+               dev.last_state.blend.write_mask == 15,
            "shader's own stencil & color write mask restored without leakage");
 
-    // 8. Non-null override with stencil.enabled == false differs from nullptr (disables shader stencil).
+    // 8. reserved_stencil transitions (0 -> 0xf0 -> 0) invalidate and mask/restore shader stencil bits.
+    set_reserved_stencil_bits(0xf0);
+    expect(!cached_draw_binding_ready(binding, mat, nullptr, false),
+           "reserved_stencil 0 -> 0xf0 invalidates CachedDrawBinding");
+    expect(submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc),
+           "repopulates cleanly with reserved_stencil 0xf0");
+    expect(cached_draw_binding_ready(binding, mat, nullptr, false),
+           "ready under reserved_stencil 0xf0");
+    expect_eq(int(dev.last_state.stencil.ref), 0x07, "reserved_stencil masks shader ref");
+    expect_eq(int(dev.last_state.stencil.read_mask), 0x0f, "reserved_stencil masks shader read_mask");
+    expect_eq(int(dev.last_state.stencil.write_mask), 0x0f, "reserved_stencil masks shader write_mask");
+
+    set_reserved_stencil_bits(0);
+    expect(!cached_draw_binding_ready(binding, mat, nullptr, false),
+           "reserved_stencil 0xf0 -> 0 invalidates CachedDrawBinding");
+    expect(submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc),
+           "repopulates cleanly after clearing reserved_stencil");
+    expect_eq(int(dev.last_state.stencil.ref), 0xf7, "clearing reserved_stencil restores shader ref");
+    expect_eq(int(dev.last_state.stencil.read_mask), 0xff, "clearing reserved_stencil restores shader read_mask");
+    expect_eq(int(dev.last_state.stencil.write_mask), 0xff, "clearing reserved_stencil restores shader write_mask");
+
+    // 9. Non-null override with stencil.enabled == false differs from nullptr (disables shader stencil).
     StencilOverride disable_st{};
     disable_st.stencil.enabled = false;
     set_stencil_override(&disable_st);
@@ -386,8 +456,27 @@ void test_cached_draw_binding_stencil_override(RecordingDevice& dev) {
            "non-null disabled StencilOverride differs from nullptr");
     submit_draw_call_cached(binding, mat, &ov, nullptr, Matrix4::identity(), false, dc);
     expect(!dev.last_state.stencil.enabled, "non-null disabled override disables shader stencil");
-
     set_stencil_override(nullptr);
+
+    // 10. Missing-program parity: submit_draw_call_cached clears stale cache and returns false (matching
+    //     uncached submit_draw_call), so UI mask tracking does not falsely record a pushed mask.
+    {
+        PassOpts no_ps;
+        no_ps.missing_ps = true;
+        Material* missing_mat = make_test_material(dev, "Custom/MissingPS", no_ps);
+        dev.reset_counts();
+        const bool uncached_ok = submit_draw_call(missing_mat, &ov, nullptr, Matrix4::identity(), false, dc);
+        expect(!uncached_ok, "uncached submit_draw_call returns false on missing fragment program");
+        expect(binding.valid, "binding starts valid before missing-program cached call");
+        const bool cached_ok =
+            submit_draw_call_cached(binding, missing_mat, &ov, nullptr, Matrix4::identity(), false, dc);
+        expect(!cached_ok, "submit_draw_call_cached returns false on missing fragment program");
+        expect(!binding.valid, "submit_draw_call_cached clears binding on missing fragment program");
+        expect_eq(dev.draw_calls, 0, "missing fragment program emits zero draws");
+        retire_object(missing_mat->shader);
+        retire_object(missing_mat);
+    }
+
     retire_object(mat->shader);
     retire_object(mat);
     flush_graveyard();
@@ -398,12 +487,12 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
     Sprite* sp = make_quad_sprite(tex);
     Camera* cam = make_ortho_camera();
 
-    // 1. Built-in Sprites/Default (Blend One OneMinusSrcAlpha, ZWrite Off): color.a == 0 is culled.
+    // 1. Verified built-in Sprites/Default (Blend One OneMinusSrcAlpha, ZWrite Off): color.a == 0 is culled.
     {
         PassOpts p;
         Material* mat = make_test_material(dev, "Sprites/Default", p);
         expect(material_allows_zero_alpha_sprite_cull(mat),
-               "Sprites/Default (One OneMinusSrcAlpha, ZWrite Off) allows zero-alpha cull");
+               "verified built-in Sprites/Default (One OneMinusSrcAlpha, ZWrite Off) allows zero-alpha cull");
 
         SpriteRenderer* sr_zero = make_sprite_obj(sp, mat, {1.0f, 1.0f, 1.0f, 0.0f}, 0.0f);
         dev.reset_counts();
@@ -413,6 +502,15 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         expect_eq(dev.draw_calls, 0, "Sprites/Default color.a == 0.0f skips GPU draw");
         expect(renderer_is_visible(sr_zero),
                "zero-alpha culled sprite still updates visibility (Renderer.isVisible)");
+
+        // Boundary bounded finite RGB (|c| <= 128.0f) with color.a == 0.0f IS culled.
+        sr_zero->color = {128.0f, -128.0f, 0.0f, 0.0f};
+        const float max_col[4] = {128.0f, -128.0f, 128.0f, 128.0f};
+        mat->props.set_vector(property_id("_Color"), max_col);
+        dev.reset_counts();
+        render_camera_scene_components(cam);
+        expect_eq(dev.draw_calls, 0, "bounded |RGB| <= 128 and |_Color| <= 128 with color.a == 0 is culled");
+        mat->props.clear();
 
         // Non-zero alpha draws normally.
         sr_zero->color = {1.0f, 1.0f, 1.0f, 0.25f};
@@ -425,6 +523,17 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         dev.reset_counts();
         render_camera_scene_components(cam);
         expect_eq(dev.draw_calls, 1, "negative color.a is NOT culled");
+
+        // Overflow-prone finite RGB (> 128.0f or 1e30f) is NOT culled (could overflow FP16/FP32 to Inf * 0 = NaN).
+        sr_zero->color = {1e30f, 1.0f, 1.0f, 0.0f};
+        dev.reset_counts();
+        render_camera_scene_components(cam);
+        expect_eq(dev.draw_calls, 1, "overflow-prone finite RGB (1e30f) with color.a == 0 is NOT culled");
+
+        sr_zero->color = {129.0f, 1.0f, 1.0f, 0.0f};
+        dev.reset_counts();
+        render_camera_scene_components(cam);
+        expect_eq(dev.draw_calls, 1, "above-bound finite RGB (129.0f) with color.a == 0 is NOT culled");
 
         // Non-finite RGB with color.a == 0 is NOT culled (Inf * 0 = NaN).
         sr_zero->color = {std::numeric_limits<float>::infinity(), 1.0f, 1.0f, 0.0f};
@@ -440,13 +549,21 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         expect_eq(dev.draw_calls, 1, "non-empty MaterialPropertyBlock is NOT culled");
         sr_zero->clear_property_block();
 
-        // Non-finite _Color on Material is NOT culled.
+        // Overflow-prone and non-finite _Color on Material are NOT culled.
+        const float big_col[4] = {1e30f, 1.0f, 1.0f, 1.0f};
+        mat->props.set_vector(property_id("_Color"), big_col);
+        expect(!material_allows_zero_alpha_sprite_cull(mat), "overflow-prone material _Color (1e30f) disallows cull");
+        dev.reset_counts();
+        render_camera_scene_components(cam);
+        expect_eq(dev.draw_calls, 1, "overflow-prone material _Color (1e30f) is NOT culled");
+
+        const float above_col[4] = {200.0f, 1.0f, 1.0f, 1.0f};
+        mat->props.set_vector(property_id("_Color"), above_col);
+        expect(!material_allows_zero_alpha_sprite_cull(mat), "above-bound material _Color (200.0f) disallows cull");
+
         const float inf_col[4] = {std::numeric_limits<float>::infinity(), 1.0f, 1.0f, 1.0f};
         mat->props.set_vector(property_id("_Color"), inf_col);
         expect(!material_allows_zero_alpha_sprite_cull(mat), "non-finite material _Color disallows cull");
-        dev.reset_counts();
-        render_camera_scene_components(cam);
-        expect_eq(dev.draw_calls, 1, "non-finite material _Color is NOT culled");
         mat->props.clear();
 
         // Active stencil-writing engine override prevents cull; read-only SpriteMask test allows cull.
@@ -479,9 +596,7 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         flush_graveyard();
     }
 
-    // 2. Alternative safe blends (SrcAlpha OneMinusSrcAlpha, One One, SrcAlpha One) allow cull;
-    //    unsafe states (ZWrite On, stencil write, One Zero, DstColor Zero, Subtract, custom shader,
-    //    missing vertex COLOR input) are strictly preserved.
+    // 2. Provenance, reflection, blend, depth, stencil, and shader checks.
     {
         auto check_mat = [&](const char* shader_name, const PassOpts& opts, bool want_cull, const char* label) {
             Material* m = make_test_material(dev, shader_name, opts);
@@ -516,6 +631,26 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         src_alpha_add.src_a = 5;
         src_alpha_add.dst_a = 1;
         check_mat("Sprites/Default", src_alpha_add, true, "SrcAlpha One additive culls zero-alpha");
+
+        // Same-name custom shader (not from Unity built-in resources) must NOT be culled.
+        PassOpts same_name_custom;
+        same_name_custom.from_unity_builtin = false;
+        check_mat("Sprites/Default", same_name_custom, false,
+                  "same-name custom Sprites/Default (non-builtin provenance) preserves draw");
+
+        // Empty VS reflection must NOT be culled.
+        PassOpts empty_refl;
+        empty_refl.vs_empty_reflection = true;
+        check_mat("Sprites/Default", empty_refl, false, "empty VS reflection preserves zero-alpha draw");
+
+        // Port Cg override on Sprites/Default must NOT be culled.
+        CgProgram port_cg;
+        port_cg.shader = "Sprites/Default";
+        port_cg.pass = 0;
+        port_cg.game = true;
+        PassOpts port_override;
+        port_override.cg_override = &port_cg;
+        check_mat("Sprites/Default", port_override, false, "port Cg override preserves zero-alpha draw");
 
         PassOpts zwrite_on;
         zwrite_on.zwrite = 1.0f;
@@ -558,8 +693,7 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         check_mat("Unlit/Texture", custom_ok_state, false, "Unlit/Texture preserves zero-alpha draw");
     }
 
-    // 3. Built-in Sprites/Diffuse (ForwardBase + ForwardAdd): culled when both passes are no-ops,
-    //    preserved if ForwardAdd writes depth or uses an opaque blend.
+    // 3. Sprites/Diffuse is intentionally excluded from zero-alpha culling (lighting/cookie inputs unvalidated).
     {
         PassOpts base;
         base.light_mode = "ForwardBase";
@@ -569,19 +703,11 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         add_ok.dst = 1;
         add_ok.src_a = 1;
         add_ok.dst_a = 1;
-        Material* m_ok = make_test_material(dev, "Sprites/Diffuse", base, &add_ok);
-        expect(material_allows_zero_alpha_sprite_cull(m_ok),
-               "Sprites/Diffuse with no-op ForwardBase + ForwardAdd allows cull");
-        retire_object(m_ok->shader);
-        retire_object(m_ok);
-
-        PassOpts add_zwrite = add_ok;
-        add_zwrite.zwrite = 1.0f;
-        Material* m_bad = make_test_material(dev, "Sprites/Diffuse", base, &add_zwrite);
-        expect(!material_allows_zero_alpha_sprite_cull(m_bad),
-               "Sprites/Diffuse with ZWrite On in ForwardAdd disallows cull");
-        retire_object(m_bad->shader);
-        retire_object(m_bad);
+        Material* m_diff = make_test_material(dev, "Sprites/Diffuse", base, &add_ok);
+        expect(!material_allows_zero_alpha_sprite_cull(m_diff),
+               "Sprites/Diffuse is excluded from zero-alpha culling");
+        retire_object(m_diff->shader);
+        retire_object(m_diff);
         flush_graveyard();
     }
 
@@ -629,31 +755,68 @@ void test_zero_alpha_sprite_cull(RecordingDevice& dev) {
         flush_graveyard();
     }
 
-    // 6. Masked zero-alpha SpriteRenderer skips both mask setup draws and sprite draws when no visible masked
-    //    renderers remain.
+    // 6. Camera-level 0xf0 stencil reservation is preserved independently of zero-alpha culling and
+    //    RADICAL_DRAW_LOG when the only masked sprite in the camera has color.a == 0.0f.
     {
-        PassOpts p;
-        Material* mat = make_test_material(dev, "Sprites/Default", p);
+        PassOpts default_opts;
+        Material* mat_default = make_test_material(dev, "Sprites/Default", default_opts);
+
+        PassOpts stencil_opts;
+        stencil_opts.has_stencil = true;
+        stencil_opts.st_ref = 0xf5;
+        stencil_opts.st_read = 0xff;
+        stencil_opts.st_write = 0xff;
+        stencil_opts.st_comp = 3;  // Equal
+        stencil_opts.st_pass = 2;  // Replace
+        Material* mat_stencil = make_test_material(dev, "Custom/StencilUser", stencil_opts);
+
         auto* mask_go = new GameObject();
         auto* mask_tr = new Transform();
         mask_go->add_component(mask_tr);
         auto* sm = new SpriteMask();
         mask_go->add_component(sm);
         sm->sprite = sp;
-        sm->set_shared_material(0, mat);
+        sm->set_shared_material(0, mat_default);
         sm->enabled = true;
 
-        SpriteRenderer* sr_masked_zero = make_sprite_obj(sp, mat, {1.0f, 1.0f, 1.0f, 0.0f}, 0.0f);
+        SpriteRenderer* sr_masked_zero = make_sprite_obj(sp, mat_default, {1.0f, 1.0f, 1.0f, 0.0f}, -1.0f);
         sr_masked_zero->mask_interaction = 1;  // VisibleInsideMask
 
-        dev.reset_counts();
-        render_camera_scene_components(cam);
-        expect_eq(dev.draw_calls, 0, "masked zero-alpha sprite emits zero mask and sprite draws");
+        SpriteRenderer* sr_unmasked_stencil = make_sprite_obj(sp, mat_stencil, {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f);
+        sr_unmasked_stencil->mask_interaction = 0;
+
+        auto run_and_verify = [&](bool with_draw_log, const char* tag) {
+            const bool saved_log = draw_log::g_on;
+            draw_log::g_on = with_draw_log;
+            dev.reset_counts();
+            render_camera_scene_components(cam);
+            draw_log::g_on = saved_log;
+
+            // Expect exactly 2 draws: 1 SpriteMask stencil write (color_off) + 1 unmasked stencil sprite
+            // (zero-alpha masked sprite itself emits no draw).
+            expect_eq(dev.draw_calls, 2, tag);
+            if (dev.states.size() >= 2) {
+                const gfx::PipelineState& mask_st = dev.states[0];
+                const gfx::PipelineState& user_st = dev.states[1];
+                expect(mask_st.stencil.enabled && mask_st.blend.write_mask == 0, tag);
+                expect(user_st.stencil.enabled && user_st.blend.write_mask == 15, tag);
+                // Camera reserved 0xf0 from SpriteMask, masking the unrelated stencil user's ref/read/write to 0x0f.
+                expect_eq(int(user_st.stencil.ref), 0x05, tag);
+                expect_eq(int(user_st.stencil.read_mask), 0x0f, tag);
+                expect_eq(int(user_st.stencil.write_mask), 0x0f, tag);
+            }
+        };
+
+        run_and_verify(false, "0xf0 stencil reservation preserved with compaction (RADICAL_DRAW_LOG=0)");
+        run_and_verify(true, "0xf0 stencil reservation matches identically with RADICAL_DRAW_LOG=1");
 
         retire_object(sr_masked_zero->game_object);
+        retire_object(sr_unmasked_stencil->game_object);
         retire_object(mask_go);
-        retire_object(mat->shader);
-        retire_object(mat);
+        retire_object(mat_stencil->shader);
+        retire_object(mat_stencil);
+        retire_object(mat_default->shader);
+        retire_object(mat_default);
         flush_graveyard();
     }
 

@@ -2014,13 +2014,22 @@ inline bool texture_may_hold_non_finite(const Texture2D* t) {
     return (f >= 15 && f <= 20) || f == 24;
 }
 
+constexpr float kMaxZeroAlphaColorChannel = 128.0f;
+
+inline bool zero_alpha_channel_bounded(float v) {
+    return std::isfinite(v) && std::fabs(v) <= kMaxZeroAlphaColorChannel;
+}
+
 // Fast per-sprite precondition for provably no-op zero-alpha sprite culling: exact color.a == 0.0f
 // (negative alpha can produce positive premultiplied RGB when paired with negative RGB or write negative
-// alpha on float targets), finite RGB, no MaterialPropertyBlock overrides, and non-floating-point sprite
-// textures so texture * 0 cannot produce Inf * 0 = NaN.
+// alpha on float targets), bounded finite RGB (|c| <= 128 so color.rgb * _Color.rgb <= 16384 < 65504 in
+// FP16/FP32, preventing Inf * 0 = NaN), no MaterialPropertyBlock overrides, and non-floating-point sprite
+// textures.
 inline bool sprite_has_zero_alpha_candidate(const SpriteRenderer* sr) {
     if (!sr || sr->color.a != 0.0f) return false;
-    if (!std::isfinite(sr->color.r) || !std::isfinite(sr->color.g) || !std::isfinite(sr->color.b)) return false;
+    if (!zero_alpha_channel_bounded(sr->color.r) || !zero_alpha_channel_bounded(sr->color.g) ||
+        !zero_alpha_channel_bounded(sr->color.b))
+        return false;
     if (const PropertySheet* pb = sr->property_block_if_any(); pb && !pb->all().empty()) return false;
     if (const Sprite* sp = sr->sprite; sp && !sp->is_destroyed()) {
         if (texture_may_hold_non_finite(sp->texture) || texture_may_hold_non_finite(sp->alpha_texture)) return false;
@@ -4924,10 +4933,41 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
         }
     } scoped_mask_state;
 
+    // The masks this camera sees, into the stencil (or indexed for dynamic 4-bit LRU materialization when > 4
+    // distinct sorting ranges are visible); only when it draws a renderer that interacts with masks. Meanwhile
+    // SpriteMask's bits are reserved from other stencil users (uGUI's Mask). Computed from the pre-cull visible
+    // list so zero-alpha sprite culling (and RADICAL_DRAW_LOG) never changes camera-level 0xf0 stencil reservation
+    // for unrelated draws in the same camera.
+    bool masked = false;
+    bool has_masks = false;
+    if (use_fast) {
+        has_masks = !g_active_masks.empty_in_mask(mask);
+    } else {
+        g_cache_masks.refresh(ClassID::SpriteMask);
+        has_masks = !g_cache_masks.empty();
+    }
+    if (has_masks)
+        for (const Drawable& d : list)
+            if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
+                d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
+                const int32_t mi = static_cast<Renderer*>(d.obj)->mask_interaction;
+                if (mi == 1 || mi == 2) {
+                    masked = true;
+                    break;
+                }
+            }
+    if (masked) {
+        static profile::Counter* const c_masks = profile::counter("render: sprite_masks");
+        profile::Scope sc_masks(c_masks);
+        prepare_sprite_masks(cam, tcache, list);
+        if (!g_masks.ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
+    }
+
     // Drop provably no-op zero-alpha SpriteRenderers after cull/visibility bookkeeping (cull_sprites already
-    // ran note_culled_in) and before SpriteMask setup and batching, so invisible sprites neither thrash dynamic
-    // stencil mask slots nor split adjacent visible sprite batches. When RADICAL_DRAW_LOG is enabled, defer
-    // skipping to draw_sprite_item so draw_log still records every culled drawable in exact draw order.
+    // ran note_culled_in) and camera-level SpriteMask stencil reservation, and before sprite batching/drawing,
+    // so invisible sprites neither thrash dynamic stencil mask slots during draws nor split adjacent visible
+    // sprite batches. When RADICAL_DRAW_LOG is enabled, defer skipping to draw_sprite_item so draw_log still
+    // records every culled drawable in exact draw order.
     if (!draw_log::g_on && sprite_zero_alpha_cull_enabled()) {
         const Material* last_za_mat = nullptr;
         bool last_za_ok = false;
@@ -4955,34 +4995,6 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             ++w;
         }
         if (w != n_list) list.resize(w);
-    }
-
-    // The masks this camera sees, into the stencil (or indexed for dynamic 4-bit LRU materialization when > 4
-    // distinct sorting ranges are visible); only when it draws a renderer that interacts with masks. Meanwhile
-    // SpriteMask's bits are reserved from other stencil users (uGUI's Mask).
-    bool masked = false;
-    bool has_masks = false;
-    if (use_fast) {
-        has_masks = !g_active_masks.empty_in_mask(mask);
-    } else {
-        g_cache_masks.refresh(ClassID::SpriteMask);
-        has_masks = !g_cache_masks.empty();
-    }
-    if (has_masks)
-        for (const Drawable& d : list)
-            if (d.kind == Drawable::SpriteR || d.kind == Drawable::ParticleR || d.kind == Drawable::TilemapR ||
-                d.kind == Drawable::ShapeR || d.kind == Drawable::LineR || d.kind == Drawable::TrailR) {
-                const int32_t mi = static_cast<Renderer*>(d.obj)->mask_interaction;
-                if (mi == 1 || mi == 2) {
-                    masked = true;
-                    break;
-                }
-            }
-    if (masked) {
-        static profile::Counter* const c_masks = profile::counter("render: sprite_masks");
-        profile::Scope sc_masks(c_masks);
-        prepare_sprite_masks(cam, tcache, list);
-        if (!g_masks.ranges.empty()) set_reserved_stencil_bits(kSpriteMaskBits);
     }
     static profile::Counter* const c_kind[8] = {
         profile::counter("render: scene_sprites"),  profile::counter("render: scene_meshes"),

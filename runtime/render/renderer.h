@@ -212,11 +212,12 @@ uint16_t material_vs_channel_mask(const Material* mat, const std::vector<std::st
 // True when any active pass of `mat` writes depth (`ZWrite On`), writes stencil (`write_mask != 0` and any
 // non-Keep stencil op), or is a non-normal pass (e.g. GrabPass). Returns true conservatively when unknown.
 bool material_writes_depth_or_stencil(const Material* mat, bool camera_pass_only = false);
-// True when a plain SpriteRenderer draw (no MaterialPropertyBlock, exact color.a == 0 with finite RGB,
-// non-floating-point sprite texture) using `mat` is provably a no-op across all rendered passes:
-// built-in Sprites/Default or Sprites/Diffuse (not overridden by a port Cg program), finite _Color,
-// ZWrite Off, no stencil write (accounting for any active engine stencil override), and a blend state
-// that leaves dst unchanged for a (0,0,0,0) fragment output.
+// True when a plain SpriteRenderer draw (no MaterialPropertyBlock, exact color.a == 0 with bounded finite
+// RGB, non-floating-point sprite texture) using `mat` is provably a no-op: verified built-in unlit
+// Sprites/Default (bound to Radical's built-in Cg program on Vita, or loaded from Unity's built-in
+// resource files with verified COLOR reflection on PC; never a same-name custom shader or port Cg override),
+// bounded finite _Color (preventing FP16/FP32 Inf * 0 = NaN), ZWrite Off, no stencil write (accounting for
+// any active engine stencil override), and a blend state that leaves dst unchanged for a (0,0,0,0) output.
 bool material_allows_zero_alpha_sprite_cull(const Material* mat);
 // True when `mat`'s vertex shader may displace vertices away from their CPU mesh positions
 // (e.g. TextMeshPro with non-zero _VertexOffsetX/Y, vertex-texture sampling, time-driven VS, or
