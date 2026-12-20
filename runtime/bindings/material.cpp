@@ -58,8 +58,10 @@ RADICAL_ICALL("UnityEngine.Material::CreateWithMaterial_Injected(UnityEngine.Mat
         m->shader = src->shader;
         m->props = src->props;
         m->keywords = src->keywords;
+        m->keywords_version = src->keywords_version;
         m->render_queue = src->render_queue;
         m->name = src->name;
+        clone_material_pass_caches(*src, *m);
     }
 }
 

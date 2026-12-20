@@ -556,7 +556,9 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetMaterial_Injected(System.IntPtr,Sy
     if (!cr || index < 0) return;
     auto& mats = cr->ensure_data().materials;
     if (size_t(index) >= mats.size()) mats.resize(size_t(index) + 1, nullptr);
-    mats[size_t(index)] = object_cast<Material>(mat);
+    Material* m = object_cast<Material>(mat);
+    if (m) m->note_ui_ref();
+    mats[size_t(index)] = m;
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetMaterial_Injected(System.IntPtr,System.Int32)", intptr_t, cr_get_material,
@@ -573,7 +575,9 @@ RADICAL_ICALL("UnityEngine.CanvasRenderer::SetPopMaterial_Injected(System.IntPtr
     if (!cr || index < 0) return;
     auto& mats = cr->ensure_data().pop_materials;
     if (size_t(index) >= mats.size()) mats.resize(size_t(index) + 1, nullptr);
-    mats[size_t(index)] = object_cast<Material>(mat);
+    Material* m = object_cast<Material>(mat);
+    if (m) m->note_ui_ref();
+    mats[size_t(index)] = m;
 }
 
 RADICAL_ICALL("UnityEngine.CanvasRenderer::GetPopMaterial_Injected(System.IntPtr,System.Int32)", intptr_t,

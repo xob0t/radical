@@ -102,6 +102,11 @@ void note_disabled(const GameObject* go);
 void note_destroyed_hierarchy(const GameObject* root);
 // Called when a Behaviour's enabled state flips or a 3D physics property is mutated through bindings.
 void note_state_changed(const Component* c);
+// Records a dynamics-property change on a single Rigidbody without forcing a full scene sync on queries
+// or scanning unrelated colliders on the next fixed step.
+void note_body_dirty(class Rigidbody* rb);
+// Records a CharacterJoint property/connection change without forcing a full collider rescan.
+void note_joints_dirty();
 void mark_dirty();
 // Marks runtime Rigidbody state (velocity, force, sleep, MovePosition/MoveRotation) without
 // forcing a full structural collider walk on queries or fixed steps.

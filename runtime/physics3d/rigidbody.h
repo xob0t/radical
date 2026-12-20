@@ -84,9 +84,12 @@ public:
     // Bitmask of Unity layers (0..31) currently queryable on this Rigidbody's synced actor.
     uint32_t query_layer_mask(const Rigidbody& rb) const;
     bool is_pose_dirty(const Rigidbody& rb) const;
+    bool is_pose_current(const Rigidbody& rb) const;
     // Incremental full sync for one Rigidbody after the caller has populated its pending attachments.
     // Returns true if the actor's BodyId or lossy_scale changed (callers may need to re-sync joints).
     bool sync_one(Scene& scene, Rigidbody* rb, bool simulate, bool mark_seen = true);
+    bool remove_one(uint32_t creation, class RemovalBatch& removals);
+    void refresh_generation();
     void sync_detection(Scene& scene, const Rigidbody& rb);
     void write_back(const Scene& scene);
     Pose pose(const Rigidbody& rb, bool synchronized = false) const;

@@ -1356,7 +1356,10 @@ Component::~Component() {
 
 void Transform::unlink_transform() {
     Transform* old_parent = parent;
-    bump_subtree_structure();
+    const bool self_destroying = destroying || (game_object && game_object->destroying);
+    if (!self_destroying) bump_subtree_structure();
+    else if (old_parent && (!old_parent->game_object || !old_parent->game_object->destroying))
+        old_parent->bump_subtree_structure();
     const bool ui_touched =
         (game_object && game_object->has_activity_observer(GameObject::kObserverUi)) ||
         (old_parent && old_parent->game_object && old_parent->game_object->has_activity_observer(GameObject::kObserverUi));
@@ -1374,33 +1377,55 @@ void Transform::unlink_transform() {
         auto& kids = parent->children;
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
         parent = nullptr;
-        mark_transform_changed();
-        bump_transform_reparent_generation();
+        if (!self_destroying) {
+            mark_transform_changed();
+            bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
-        if (physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D)))
-            bump_physics3d_reparent_generation();
+            if (physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D)))
+                notify_physics3d_reparent(this);
 #endif
+        } else if (!old_parent->destroying && (!old_parent->game_object || !old_parent->game_object->destroying)) {
+            bump_transform_reparent_generation();
+        }
     }
     std::vector<Transform*> detached;
     detached.swap(children);
     if (!detached.empty()) {
-        bump_transform_reparent_generation();
+        bool any_live_child = false;
+        for (Transform* child : detached) {
+            if (child && !child->destroying && (!child->game_object || !child->game_object->destroying)) {
+                any_live_child = true;
+                break;
+            }
+        }
+        if (any_live_child || !self_destroying) {
+            bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
-        if (physics3d_watched) bump_physics3d_reparent_generation();
+            if (physics3d_watched) {
+                for (Transform* child : detached) {
+                    if (child && (!child->destroying && (!child->game_object || !child->game_object->destroying)))
+                        notify_physics3d_reparent(child);
+                }
+            }
 #endif
+        }
     }
     for (Transform* child : detached) {
         if (child && child->parent == this) {
             if (child->physics_subtree_count > 0) adjust_physics_subtree_count(-int32_t(child->physics_subtree_count));
             child->parent = nullptr;
-            child->mark_transform_changed();
+            if (!child->destroying && (!child->game_object || !child->game_object->destroying))
+                child->mark_transform_changed();
         }
     }
-    if (game_object) game_object->refresh_active_in_hierarchy(false);
+    if (game_object && !self_destroying) game_object->refresh_active_in_hierarchy(false);
     for (Transform* child : detached) {
-        if (!child) continue;
-        if (child->game_object) child->game_object->refresh_active_in_hierarchy(false);
-        else propagate_active_to_children(child, false, false);
+        if (!child || child->destroying) continue;
+        if (child->game_object) {
+            if (!child->game_object->destroying) child->game_object->refresh_active_in_hierarchy(false);
+        } else {
+            propagate_active_to_children(child, false, false);
+        }
     }
     clear_physics_dirty();
 #ifdef RADICAL_PHYSICS3D
@@ -1890,11 +1915,15 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
         kids.erase(std::remove(kids.begin(), kids.end(), this), kids.end());
     }
     if (old_parent) old_parent->bump_subtree_structure();
+#ifdef RADICAL_PHYSICS3D
+    const bool notify_p3d =
+        physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D));
+    if (notify_p3d && old_parent) notify_physics3d_reparent(this);
+#endif
     parent = new_parent;
     bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
-    if (physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D)))
-        bump_physics3d_reparent_generation();
+    if (notify_p3d) notify_physics3d_reparent(this);
 #endif
     if (parent) {
         if (sub_phys > 0) parent->adjust_physics_subtree_count(int32_t(sub_phys));
@@ -2164,6 +2193,7 @@ void Transform::clear_physics3d_dirty() noexcept {
     }
 }
 static std::atomic<uint64_t> g_physics3d_reparent_gen{1};
+static std::atomic<Physics3DReparentHook> g_physics3d_reparent_hook{nullptr};
 
 uint64_t physics3d_reparent_generation() noexcept {
     return g_physics3d_reparent_gen.load(std::memory_order_relaxed);
@@ -2171,6 +2201,20 @@ uint64_t physics3d_reparent_generation() noexcept {
 
 uint64_t bump_physics3d_reparent_generation() noexcept {
     return g_physics3d_reparent_gen.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void set_physics3d_reparent_hook(Physics3DReparentHook hook) {
+    g_physics3d_reparent_hook.store(hook, std::memory_order_release);
+}
+
+void notify_physics3d_reparent(Transform* t) noexcept {
+    if (t) {
+        if (Physics3DReparentHook hook = g_physics3d_reparent_hook.load(std::memory_order_acquire)) {
+            hook(t);
+            return;
+        }
+    }
+    bump_physics3d_reparent_generation();
 }
 #endif
 
@@ -2199,10 +2243,34 @@ uint64_t bump_physics_component_move_generation() noexcept {
 }
 
 static std::atomic<uint64_t> g_layer_generation{0};
+static std::atomic<uint64_t> g_physics3d_layer_generation{0};
+static std::atomic<Physics3DLayerHook> g_physics3d_layer_hook{nullptr};
 
 uint64_t layer_generation() { return g_layer_generation.load(std::memory_order_acquire); }
 
-void bump_layer_generation() { g_layer_generation.fetch_add(1, std::memory_order_release); }
+void bump_layer_generation() {
+    g_layer_generation.fetch_add(1, std::memory_order_release);
+    g_physics3d_layer_generation.fetch_add(1, std::memory_order_release);
+}
+
+uint64_t physics3d_layer_generation() noexcept {
+    return g_physics3d_layer_generation.load(std::memory_order_acquire);
+}
+
+void set_physics3d_layer_hook(Physics3DLayerHook hook) {
+    g_physics3d_layer_hook.store(hook, std::memory_order_release);
+}
+
+void bump_layer_generation_for(GameObject* go) {
+    g_layer_generation.fetch_add(1, std::memory_order_release);
+    if (go) {
+        if (Physics3DLayerHook hook = g_physics3d_layer_hook.load(std::memory_order_acquire)) {
+            hook(go);
+            return;
+        }
+    }
+    g_physics3d_layer_generation.fetch_add(1, std::memory_order_release);
+}
 
 int32_t instance_id_offset() {
     // Object is not standard-layout (it has a vtable), but GCC and Clang define offsetof for

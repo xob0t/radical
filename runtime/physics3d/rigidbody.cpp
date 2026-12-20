@@ -255,7 +255,8 @@ const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     if (cgen == active_class_gen_ && aep == active_epoch_) return active_cache_;
     active_cache_.clear();
     for (auto* rb : bodies.view()) {
-        if (rb && !rb->persistent_asset && player::active_in_hierarchy_for_scripts(rb->game_object))
+        if (rb && !rb->destroying && !rb->persistent_asset &&
+            player::active_in_hierarchy_for_scripts(rb->game_object) && !rb->game_object->destroying)
             active_cache_.push_back(rb);
     }
     active_class_gen_ = cgen;
@@ -385,6 +386,14 @@ uint32_t Rigidbodies::query_layer_mask(const Rigidbody& rb) const {
 bool Rigidbodies::is_pose_dirty(const Rigidbody& rb) const {
     const auto* ep = find_entry(rb);
     return ep && ep->id && ep->pose_dirty;
+}
+
+bool Rigidbodies::is_pose_current(const Rigidbody& rb) const {
+    const auto* ep = find_entry(rb);
+    if (!ep || !ep->id || ep->pose_dirty) return false;
+    const auto* t = rb.transform();
+    if (!t) return false;
+    return ep->transform_ver == chain_transform_version(t);
 }
 
 bool is_uniform_scale(Vector3 s) {
@@ -651,6 +660,16 @@ void Rigidbodies::sync(Scene& scene, bool simulate, RemovalBatch& removals) {
     const size_t before = actors_.size();
     removals.collect(actors_);
     if (actors_.size() != before) bump_entry_epoch();
+}
+
+bool Rigidbodies::remove_one(uint32_t creation, RemovalBatch& removals) {
+    if (!removals.collect_one(actors_, creation)) return false;
+    bump_entry_epoch();
+    return true;
+}
+
+void Rigidbodies::refresh_generation() {
+    (void)bodies.view();
 }
 
 bool Rigidbodies::sync_step(Scene& scene) {

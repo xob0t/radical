@@ -153,7 +153,7 @@ RADICAL_ICALL("UnityEngine.Collider::set_isTrigger_Injected(System.IntPtr,System
     if (BoxCollider* c = box(self); c && c->is_trigger != value) {
         c->is_trigger = value;
 #ifdef RADICAL_PHYSICS3D
-        physics3d::mark_dirty();
+        physics3d::note_state_changed(c);
 #endif
     }
 }
@@ -186,7 +186,7 @@ RADICAL_ICALL("UnityEngine.BoxCollider::set_center_Injected(System.IntPtr,UnityE
         if (c->center.x == value->x && c->center.y == value->y && c->center.z == value->z) return;
         c->center = *value;
 #ifdef RADICAL_PHYSICS3D
-        physics3d::mark_dirty();
+        physics3d::note_state_changed(c);
 #endif
     }
 }
@@ -203,7 +203,7 @@ RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(System.IntPtr,UnityEng
         if (c->size.x == value->x && c->size.y == value->y && c->size.z == value->z) return;
         c->size = *value;
 #ifdef RADICAL_PHYSICS3D
-        physics3d::mark_dirty();
+        physics3d::note_state_changed(c);
 #endif
     }
 }

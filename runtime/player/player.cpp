@@ -814,6 +814,7 @@ void flush_pending_destroys(uint64_t before_seq = UINT64_MAX) {
         else keep.push_back(pd);
     }
     g_pending_destroys.swap(keep);
+    render::RenderForgetBatch render_forget_batch(ready.size() > 1);
     for (const PendingDestroy& pd : ready) {
         if (pd.timed)
             if (Object* o = find_object(pd.instance_id); o && !o->destroying) disable_scripts_for_destroy(o, true);
@@ -2128,14 +2129,15 @@ managed::AttrLookup engine_required_components(Il2CppClass* klass, const std::fu
 // enforces them in AddComponent; saved scenes and prefabs already hold them. Reading them constructs RequireComponent
 // instances, so it runs with no lock held, and only a complete answer is cached: a failed lookup is logged once and
 // tried again on the next AddComponent of that class.
-std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
+const std::vector<Il2CppClass*>& required_components(Il2CppClass* klass) {
+    static const std::vector<Il2CppClass*> kEmpty;
     static platform::Mutex mu;
-    static std::unordered_map<Il2CppClass*, std::vector<Il2CppClass*>> cache;
+    static std::unordered_map<Il2CppClass*, std::unique_ptr<std::vector<Il2CppClass*>>> cache;
     static std::unordered_set<Il2CppClass*> failed;
     {
         std::lock_guard<platform::Mutex> lock(mu);
         auto it = cache.find(klass);
-        if (it != cache.end()) return it->second;
+        if (it != cache.end()) return it->second ? *it->second : kEmpty;
     }
     static Il2CppClass* require = managed::find_class("UnityEngine", "RequireComponent");
     static FieldInfo* type_fields[3] = {
@@ -2175,15 +2177,18 @@ std::vector<Il2CppClass*> required_components(Il2CppClass* klass) {
                   " it could read%s", managed::class_full_name(failed_at).c_str(), managed::class_full_name(klass).c_str(),
                   il2cpp::il2cpp_array_data_ptr && !il2cpp::radical_custom_attrs_of_type
                       ? " (this dn2cpp build predates radical_custom_attrs_of_type: rebuild it)" : "");
-        return out;
+        static thread_local std::vector<Il2CppClass*> partial;
+        partial = std::move(out);
+        return partial;
     }
     std::lock_guard<platform::Mutex> lock(mu);
-    if (cache.try_emplace(klass, out).second && !out.empty()) {
+    auto [it, inserted] = cache.try_emplace(klass, out.empty() ? nullptr : std::make_unique<std::vector<Il2CppClass*>>(std::move(out)));
+    if (inserted && it->second && !it->second->empty()) {
         std::string names;
-        for (Il2CppClass* r : out) names += (names.empty() ? "" : ", ") + managed::class_full_name(r);
+        for (Il2CppClass* r : *it->second) names += (names.empty() ? "" : ", ") + managed::class_full_name(r);
         RLOG("player", "%s requires %s", managed::class_full_name(klass).c_str(), names.c_str());
     }
-    return out;
+    return it->second ? *it->second : kEmpty;
 }
 
 }  // namespace
@@ -2194,7 +2199,7 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
     // added to the same GameObject further up this thread's stack is skipped, which ends a cycle of requirements; the
     // same class added to another GameObject (from an Awake, say) still gets its own requirements.
     static thread_local std::vector<std::pair<GameObject*, Il2CppClass*>> adding;
-    const std::vector<Il2CppClass*> required = required_components(klass);
+    const std::vector<Il2CppClass*>& required = required_components(klass);
     if (!required.empty()) {
         adding.emplace_back(go, klass);
         for (Il2CppClass* req : required) {
@@ -2246,23 +2251,20 @@ Component* add_component(GameObject* go, Il2CppClass* klass) {
                 rt->parent = p;
                 old->parent = nullptr;
                 bump_transform_reparent_generation();
-#ifdef RADICAL_PHYSICS3D
-                if (old->physics3d_watched || go->has_activity_observer(GameObject::kObserverPhysics3D))
-                    bump_physics3d_reparent_generation();
-#endif
             }
             rt->children = std::move(old->children);
             if (!rt->children.empty()) {
                 bump_transform_reparent_generation();
-#ifdef RADICAL_PHYSICS3D
-                if (old->physics3d_watched) bump_physics3d_reparent_generation();
-#endif
             }
             for (Transform* ch : rt->children)
                 if (ch) ch->parent = rt;
             rt->game_object = go;
             go->components[0] = rt;
             old->game_object = nullptr;
+#ifdef RADICAL_PHYSICS3D
+            if (old->physics3d_watched || go->has_activity_observer(GameObject::kObserverPhysics3D))
+                notify_physics3d_reparent(rt);
+#endif
             rt->bump_subtree_structure();
             bump_canvas_drive_generation();
             if (go->has_activity_observer(GameObject::kObserverUi) ||
@@ -3409,7 +3411,7 @@ Object* instantiate(Object* original, Transform* parent, bool world_position_sta
                 bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
                 if (new_root_t->physics3d_watched || new_root_go->has_activity_observer(GameObject::kObserverPhysics3D))
-                    bump_physics3d_reparent_generation();
+                    notify_physics3d_reparent(new_root_t);
 #endif
                 if (parent->game_object && parent->game_object->has_activity_observer(GameObject::kObserverUi))
                     notify_ui_structure_changed_for(parent->game_object);
@@ -3612,6 +3614,10 @@ void destroy_immediate(Object* obj) {
                     if (c && !c->destroyed && c->class_id == ClassID::PlayableDirector)
                         director_destroyed(static_cast<PlayableDirector*>(c));
         // Retire components and GameObjects bottom-up.
+        render::RenderForgetBatch render_forget_batch(tree_ids.size() > 1);
+        AnimationForgetBatch anim_forget_batch(tree_ids.size() > 1);
+        std::vector<Object*> to_forget;
+        if (tree_ids.size() > 1) to_forget.reserve(tree_ids.size() * 4);
         for (auto it = tree_ids.rbegin(); it != tree_ids.rend(); ++it) {
             GameObject* g = live_game_object(*it);
             if (!g) continue;
@@ -3619,10 +3625,21 @@ void destroy_immediate(Object* obj) {
             for (Component* c : comps) {
                 if (!c || c->destroyed) continue;
                 if (c->class_id == ClassID::MonoBehaviour) send_destroy(static_cast<MonoBehaviour*>(c));
-                retire(c);
+                if (tree_ids.size() > 1) {
+                    to_forget.push_back(c);
+                    retire_object(c);
+                } else {
+                    retire(c);
+                }
             }
-            retire(g);
+            if (tree_ids.size() > 1) {
+                to_forget.push_back(g);
+                retire_object(g);
+            } else {
+                retire(g);
+            }
         }
+        if (!to_forget.empty()) assets::forget_objects_batch(to_forget);
         return;
     }
     if (auto* c = fast_object_cast<Component>(obj)) {
@@ -4853,7 +4870,11 @@ int run(const Options& options) {
                 tick_invokes(where);
                 tick_coroutines(WaitKind::NextFrame, where);
             }
-            flush_pending_destroys(update_pass_destroys);
+            {
+                static profile::Counter* const update_destroys = profile::counter("player: update destroys");
+                profile::Scope timed_upd_d(update_destroys);
+                flush_pending_destroys(update_pass_destroys);
+            }
             player_loop::run_to(player_loop::Native::ScriptRunDelayedTasks);
             player_loop::execute_synchronization_context_tasks();
             player_loop::run_to(player_loop::Native::DirectorUpdate);

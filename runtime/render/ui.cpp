@@ -4270,6 +4270,7 @@ Material* default_material(DefaultMaterial& d, const char* shader, const char* f
     if (!d.tried) {
         d.tried = true;
         d.m = make_builtin_material(shader, fallback, name);
+        if (d.m) d.m->note_ui_ref();
     }
     return d.m;
 }
@@ -5075,7 +5076,7 @@ void forget_texture_in_ui(const Texture* t) {
 }
 
 void forget_material_in_ui(const Material* m) {
-    if (!m) return;
+    if (!m || !m->has_ui_ref()) return;
     if (!g_overlay_composites.empty()) {
         g_overlay_composites.erase(
             std::remove_if(g_overlay_composites.begin(), g_overlay_composites.end(),

@@ -575,6 +575,7 @@ void Renderer::on_retire() {
 
 Renderer::~Renderer() {
     begin_destroy();
+    if (!retired_) clear_materials();
     remove_active_renderer(this);
 }
 
@@ -637,10 +638,12 @@ Material* Renderer::get_or_clone_material(size_t index) {
     auto& inst = ensure_rare().instanced_materials;
     if (inst.size() <= index) inst.resize(index + 1, nullptr);
     inst[index] = clone;
+    clone->note_renderer_ref(this);
     return clone;
 }
 
 void Renderer::push_shared_material(Material* m) {
+    if (m) m->note_renderer_ref(this);
     if (!has_primary_shared_) {
         primary_shared_material_ = m;
         has_primary_shared_ = true;
@@ -650,6 +653,7 @@ void Renderer::push_shared_material(Material* m) {
 }
 
 void Renderer::set_shared_material(size_t index, Material* m) {
+    if (m) m->note_renderer_ref(this);
     if (index == 0) {
         primary_shared_material_ = m;
         has_primary_shared_ = true;
@@ -666,6 +670,7 @@ void Renderer::set_shared_material(size_t index, Material* m) {
 }
 
 void Renderer::set_material(size_t index, Material* m) {
+    if (m) m->note_renderer_ref(this);
     auto& inst = ensure_rare().instanced_materials;
     if (inst.size() <= index) inst.resize(index + 1, nullptr);
     inst[index] = m;
@@ -687,12 +692,7 @@ void Renderer::set_material(size_t index, Material* m) {
 
 void Renderer::set_shared_materials(Material* const* mats, size_t count) {
     if (count == 0 || !mats) {
-        primary_shared_material_ = nullptr;
-        has_primary_shared_ = false;
-        if (rare_) {
-            rare_->extra_shared.clear();
-            rare_->instanced_materials.clear();
-        }
+        clear_materials();
         return;
     }
     const size_t cur_extra = rare_ ? rare_->extra_shared.size() : 0;
@@ -710,6 +710,8 @@ void Renderer::set_shared_materials(Material* const* mats, size_t count) {
         }
         if (same) return;
     }
+    for (size_t i = 0; i < count; ++i)
+        if (mats[i]) mats[i]->note_renderer_ref(this);
     primary_shared_material_ = mats[0];
     has_primary_shared_ = true;
     if (count > 1) {
@@ -721,9 +723,15 @@ void Renderer::set_shared_materials(Material* const* mats, size_t count) {
 }
 
 void Renderer::clear_materials() {
+    if (primary_shared_material_ && !primary_shared_material_->is_destroyed())
+        primary_shared_material_->clear_sole_renderer(this);
     primary_shared_material_ = nullptr;
     has_primary_shared_ = false;
     if (rare_) {
+        for (Material* m : rare_->extra_shared)
+            if (m && !m->is_destroyed()) m->clear_sole_renderer(this);
+        for (Material* m : rare_->instanced_materials)
+            if (m && !m->is_destroyed()) m->clear_sole_renderer(this);
         rare_->extra_shared.clear();
         rare_->instanced_materials.clear();
     }
@@ -788,6 +796,7 @@ bool Renderer::get_custom_bounds(Vector3& center, Vector3& extents) const {
 
 void Renderer::copy_rare_from(const Renderer& src) {
     primary_shared_material_ = src.primary_shared_material_;
+    if (primary_shared_material_) primary_shared_material_->note_renderer_ref(this);
     has_primary_shared_ = src.has_primary_shared_;
     has_property_block = src.has_property_block;
     has_custom_bounds = src.has_custom_bounds;
@@ -797,6 +806,8 @@ void Renderer::copy_rare_from(const Renderer& src) {
             !sr.baked.is_default() || !sr.realtime.is_default()) {
             Rare& dr = ensure_rare();
             dr.extra_shared = sr.extra_shared;
+            for (Material* m : dr.extra_shared)
+                if (m) m->note_renderer_ref(this);
             dr.baked = sr.baked;
             dr.realtime = sr.realtime;
             if (src.has_property_block) dr.property_block = sr.property_block;
@@ -5282,8 +5293,12 @@ void forget_texture_in_sprites(const Texture* t) {
 
 void forget_material_in_sprites(const Material* m) {
     if (!m) return;
-    g_static_sprite_batches.evict_matching_material(m);
+    if (!g_static_sprite_batches.entries.empty()) g_static_sprite_batches.evict_matching_material(m);
     if (m == g_default_sprite_material) g_default_sprite_material = nullptr;
+    if (!m->has_multiple_renderers()) {
+        if (Renderer* r = m->sole_renderer(); r && !r->is_destroyed()) r->forget_material(m);
+        return;
+    }
     for (ClassID cid : {ClassID::SpriteRenderer, ClassID::MeshRenderer, ClassID::SkinnedMeshRenderer, ClassID::SpriteMask,
                         ClassID::ParticleSystemRenderer, ClassID::TilemapRenderer, ClassID::SpriteShapeRenderer,
                         ClassID::LineRenderer, ClassID::TrailRenderer}) {

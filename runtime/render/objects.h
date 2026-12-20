@@ -24,6 +24,8 @@ struct Texture2D;
 
 namespace radical::render {
 
+class Renderer;
+
 // Monotonic counter bumped whenever any Texture retires or changes its sampled size/dimensions.
 uint64_t texture_state_generation() noexcept;
 void bump_texture_state_generation() noexcept;
@@ -557,6 +559,35 @@ public:
         bool opaque_coalesce_ok = false;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;
+
+    // Fast-path material teardown tracking (sprite.cpp / ui.cpp): packs into one pointer-sized word
+    // (bit 0 = referenced by UI CanvasRenderer/default slot, bit 1 = referenced by 2+ Renderers,
+    // upper bits = sole Renderer* when bit 1 is 0) so Material stays <= 192 bytes and retiring
+    // per-instance cloned Materials avoids O(N) scans over all live Renderers and CanvasRenderers.
+    static constexpr uintptr_t kUiRefBit = 1u;
+    static constexpr uintptr_t kMultiRendererBit = 2u;
+    static constexpr uintptr_t kRendererPtrMask = ~uintptr_t(3u);
+
+    void note_renderer_ref(Renderer* r) noexcept {
+        if (!r || (sole_renderer_bits_ & kMultiRendererBit)) return;
+        const uintptr_t cur = sole_renderer_bits_ & kRendererPtrMask;
+        const uintptr_t ptr = reinterpret_cast<uintptr_t>(r);
+        if (!cur) sole_renderer_bits_ = (sole_renderer_bits_ & kUiRefBit) | ptr;
+        else if (cur != ptr) sole_renderer_bits_ = (sole_renderer_bits_ & kUiRefBit) | kMultiRendererBit;
+    }
+    void clear_sole_renderer(const Renderer* r) noexcept {
+        if ((sole_renderer_bits_ & kMultiRendererBit) == 0 &&
+            (sole_renderer_bits_ & kRendererPtrMask) == reinterpret_cast<uintptr_t>(r)) {
+            sole_renderer_bits_ &= kUiRefBit;
+        }
+    }
+    void note_ui_ref() noexcept { sole_renderer_bits_ |= kUiRefBit; }
+    bool has_ui_ref() const noexcept { return (sole_renderer_bits_ & kUiRefBit) != 0; }
+    bool has_multiple_renderers() const noexcept { return (sole_renderer_bits_ & kMultiRendererBit) != 0; }
+    Renderer* sole_renderer() const noexcept {
+        return has_multiple_renderers() ? nullptr : reinterpret_cast<Renderer*>(sole_renderer_bits_ & kRendererPtrMask);
+    }
+    uintptr_t sole_renderer_bits_ = 0;
 
 private:
     mutable uint64_t crc_props_version_ = 0;

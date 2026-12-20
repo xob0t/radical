@@ -1348,6 +1348,85 @@ void creation() {
     expect(required && required->game_object == driven, "ConstantForce adds its own body without attribute metadata");
 }
 
+void targeted_body_dirty_and_query_pose() {
+    auto sleep = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Rigidbody::Sleep()");
+    auto wake = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Rigidbody::WakeUp()");
+    auto set_kinematic = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)");
+    auto set_gravity = test_icall<void (*)(Il2CppObject*, bool)>("UnityEngine.Rigidbody::set_useGravity(System.Boolean)");
+    auto set_mass = test_icall<void (*)(Il2CppObject*, float)>("UnityEngine.Rigidbody::set_mass(System.Single)");
+    auto set_interp = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.Rigidbody::set_interpolation(UnityEngine.RigidbodyInterpolation)");
+    auto get_pos = test_icall<void (*)(Il2CppObject*, Vector3*)>("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)");
+    if (g_failures) return;
+
+    auto* go = player::create_game_object("TargetedBody");
+    go->transform()->set_position({50, 10, 0});
+    auto* box = new BoxCollider();
+    box->size = {1, 1, 1};
+    go->add_component(box);
+    auto* rb = new Rigidbody();
+    go->add_component(rb);
+    auto* self = reinterpret_cast<Il2CppObject*>(&rb);
+
+    auto* other = player::create_game_object("UnrelatedStatic");
+    other->transform()->set_position({-50, 0, 0});
+    auto* other_box = new BoxCollider();
+    other->add_component(other_box);
+
+    settings().auto_sync_transforms = true;
+    sync_transforms();
+    reset_sync_stats_for_test();
+
+    // Dynamics edits, sleep/wake, and interpolation stay off the full-scene sync path.
+    sleep(self);
+    wake(self);
+    set_interp(self, 1);
+    set_gravity(self, false);
+    set_mass(self, 3.0f);
+    set_kinematic(self, true);
+    expect(query_scene() != nullptr && sync_stats_for_test().full_syncs == 0,
+           "body dynamics edits do not trigger a full query sync");
+    fixed_update(1.f / 60.f);
+    expect(sync_stats_for_test().full_syncs == 0,
+           "body dynamics edits flush incrementally on fixed_update");
+    expect_near(rb->mass_properties().inertia_tensor.x, 0.5f, 1e-4, "targeted mass update reaches PhysX");
+
+    // Unrelated static collider edit does not force Rigidbody.position into a full sync.
+    other_box->enabled = false;
+    note_disabled(other_box);
+    Vector3 p{};
+    get_pos(self, &p);
+    expect(sync_stats_for_test().full_syncs == 0 && std::abs(p.x - 50.f) < 1e-4f,
+           "Rigidbody.position skips full sync when its own pose is current");
+
+    // Pending Transform edit on this body is published to its query actor without a full sync.
+    go->transform()->set_position({55, 10, 0});
+    get_pos(self, &p);
+    expect(sync_stats_for_test().full_syncs == 0 && std::abs(p.x - 55.f) < 1e-4f,
+           "Rigidbody.position publishes own Transform edit without a full sync");
+
+    // Targeted layer change updates raycast masks without a full-scene sync.
+    go->layer = 9;
+    bump_layer_generation_for(go);
+    const auto hit_old = query_scene(1u << 0)->raycast({55, 10, -5}, {0, 0, 1}, 10, 1u << 0);
+    const auto hit_new = query_scene(1u << 9)->raycast({55, 10, -5}, {0, 0, 1}, 10, 1u << 9);
+    expect(sync_stats_for_test().full_syncs == 0 && !hit_old && hit_new && hit_new->collider == box->creation,
+           "targeted GameObject layer change updates Physics3D queries without full sync");
+
+    // Attaching and destroying a CharacterJoint stays off the full-scene sync path.
+    auto* j = new CharacterJoint();
+    go->add_component(j);
+    fixed_update(1.f / 60.f);
+    expect(sync_stats_for_test().full_syncs == 0, "CharacterJoint attach syncs incrementally");
+    player::destroy_immediate(j);
+    fixed_update(1.f / 60.f);
+    expect(sync_stats_for_test().full_syncs == 0, "CharacterJoint destroy syncs incrementally");
+
+    settings().auto_sync_transforms = false;
+    player::destroy_immediate(go);
+    player::destroy_immediate(other);
+    sync_transforms();
+}
+
 }  // namespace
 
 int main() {
@@ -1391,6 +1470,8 @@ int main() {
     joint_lifetime();
     mass_properties();
     creation();
+    physics3d::shutdown();
+    targeted_body_dirty_and_query_pose();
     physics3d::shutdown();
     return summary("physics3d_rigidbody");
 }
