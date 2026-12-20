@@ -2468,7 +2468,15 @@ std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, seria
 
 std::shared_ptr<ShaderData> load_shader(serialize::AssetDatabase& db, serialize::ObjectHandle h) {
     std::shared_ptr<ShaderData> d = load_shader_impl(db, h);
-    if (d) d->source = serialize::ObjectRef::from(h);
+    if (d) {
+        d->source = serialize::ObjectRef::from(h);
+        if (h && h.file) {
+            const std::string& fn = h.file->name();
+            d->from_unity_builtin_resources =
+                (strcasecmp(fn.c_str(), "Resources/unity default resources") == 0 ||
+                 strcasecmp(fn.c_str(), "Resources/unity_builtin_extra") == 0);
+        }
+    }
     return d;
 }
 
@@ -2708,6 +2716,7 @@ PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, b
 #endif
         );
     }
+    out.cg = program;
     const std::vector<std::string> vs_extra =
         (program && program->cross_stage_light_defines)
             ? forward_add_vs_extra_defines(vs.key, vs.layout, ps.key, ps.layout)

@@ -69,6 +69,9 @@ struct CgProgram {
     // Blend One OneMinusSrcAlpha) and must define RADICAL_UI_STRAIGHT when the ShaderPass blends straight alpha
     // (Unity 5.x-2019.x UI/Default: Blend SrcAlpha OneMinusSrcAlpha).
     bool match_pass_alpha_mode = false;
+    // True only for Radical's built-in unlit Sprites/Default program, whose VS/FS formula guarantees
+    // (0, 0, 0, 0) output for bounded finite color.rgb with exact color.a == 0.0f. Port programs never inherit this.
+    bool zero_alpha_sprite_cull = false;
 };
 
 // Parses a manifest's seventh field into `out` (has_blend set); false with `error` when it isn't

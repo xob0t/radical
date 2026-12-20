@@ -180,6 +180,7 @@ struct PairPrograms {
     gfx::Program* ps = nullptr;
     const uint8_t* vs_cg = nullptr;
     const uint8_t* ps_cg = nullptr;
+    const CgProgram* cg = nullptr;
 };
 PairPrograms pair_programs(const ProgramVariant& vs, const ProgramVariant& ps, bool spot_cookie = false);
 // Built-in sprite-grid vertex variant (RADICAL_SPRITE_GRID): computes non-dependent grid UV and base lighting in VS.
@@ -283,6 +284,9 @@ struct ShaderData {
     std::string fallback;
     int render_queue = 2000;  // from the first subshader's "Queue" tag
     bool ok = false;
+    // True only when loaded from Unity's shipped built-in resource files ("Resources/unity default resources"
+    // or "Resources/unity_builtin_extra"), never from game asset files or synthetic shaders by name alone.
+    bool from_unity_builtin_resources = false;
     // The Shader object it was loaded from (none for a shader built from bytes): what first-use traces name.
     serialize::ObjectRef source;
 

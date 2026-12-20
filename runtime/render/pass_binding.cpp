@@ -4096,7 +4096,103 @@ void draw_lit(Material* material, const ShaderData& sd, const SubShader* sub, Ma
     g_lit_block = nullptr;
 }
 
+bool blend_is_zero_rgba_noop(const gfx::BlendState& b) {
+    // For a fragment output of (0, 0, 0, 0), blending leaves dst bit-identical iff every written channel uses
+    // Add (0), a src factor in {Zero(0), One(1), SrcAlpha(5)} (multiplying 0 by a finite non-dst factor), and
+    // a dst factor in {One(1), OneMinusSrcColor(6), OneMinusSrcAlpha(10)} (evaluating to 1 for src == 0).
+    auto src_zero_ok = [](uint8_t f) { return f == 0 || f == 1 || f == 5; };
+    auto dst_id_ok = [](uint8_t f) { return f == 1 || f == 6 || f == 10; };
+    if (b.write_mask & 14) {
+        if (b.op != 0 || !src_zero_ok(b.src) || !dst_id_ok(b.dst)) return false;
+    }
+    if (b.write_mask & 1) {
+        if (b.op_alpha != 0 || !src_zero_ok(b.src_alpha) || !dst_id_ok(b.dst_alpha)) return false;
+    }
+    return true;
+}
+
+bool stencil_state_writes(const gfx::StencilState& s) {
+    if (!s.enabled || s.write_mask == 0) return false;
+    auto face_writes = [](const gfx::StencilFace& f) {
+        return f.pass != 0 || f.fail != 0 || f.zfail != 0;
+    };
+    return face_writes(s.front) || face_writes(s.back);
+}
+
+bool pipeline_state_is_zero_rgba_noop(const gfx::PipelineState& st, const gfx::Program* ps) {
+    if (st.zwrite) return false;
+    if (stencil_state_writes(st.stencil)) return false;
+    return blend_is_zero_rgba_noop(gfx::draw_blend(ps, st.blend));
+}
+
+constexpr float kMaxZeroAlphaColorChannel = 128.0f;
+
+inline bool zero_alpha_color_bounded(float v) {
+    return std::isfinite(v) && std::fabs(v) <= kMaxZeroAlphaColorChannel;
+}
+
 }  // namespace
+
+bool material_allows_zero_alpha_sprite_cull(const Material* mat) {
+    if (!mat || mat->is_destroyed() || !mat->shader || mat->shader->is_destroyed() || !mat->shader->data) return false;
+    const ShaderData& sd = *mat->shader->data;
+    if (sd.name != "Sprites/Default") return false;
+#ifndef __vita__
+    // On PC the device executes shipped DXBC rather than builtin_cg.cpp: require provenance from Unity's
+    // built-in resource files so a custom shader asset named "Sprites/Default" is never trusted by name alone.
+    if (!sd.from_unity_builtin_resources) return false;
+#endif
+    const SubShader* sub = sd.active();
+    if (!sub) return false;
+    const Material::PassCache* pc = resolve_material_pass_cache(mat, sd, sub, nullptr, true, false);
+    if (!pc || !pc->valid_single_pass || pc->lit_base || pc->grab_pass_index >= 0 || pc->single_pass_index != 0 ||
+        !pc->vs || !pc->ps || !pc->programs.vs || !pc->programs.ps || pc->programs.ps->blend_override)
+        return false;
+    // Verify the resolved pair's cached Cg provenance is Radical's built-in unlit Sprites/Default (O(1), no registry scan).
+    const CgProgram* cg = pc->programs.cg;
+    if (!cg || cg->game || !cg->zero_alpha_sprite_cull || cg->pass != 0 || pc->vs->key.pass != 0 ||
+        pc->ps->key.pass != 0 || cg->shader != pc->vs->key.shader || cg->shader != pc->ps->key.shader)
+        return false;
+#ifdef __vita__
+    if (!pc->programs.vs_cg || !pc->programs.ps_cg) return false;
+#endif
+    // Require non-empty VS input reflection confirming vertex COLOR0 is actually consumed.
+    if (pc->programs.vs->inputs.empty()) return false;
+    bool reads_color = false;
+    for (const gfx::ProgramInput& in : pc->programs.vs->inputs) {
+        if (in.semantic == gfx::Semantic::Color && in.index == 0) {
+            reads_color = true;
+            break;
+        }
+    }
+    if (!reads_color) return false;
+    // Bound _Color components to |v| <= 128 so color.rgb * _Color.rgb <= 16384 < 65504 (safe in both FP16
+    // on SGX543 and FP32 on D3D11, eliminating any possibility of Inf * 0 = NaN).
+    static const int32_t kColorProp = property_id("_Color");
+    const PropValue* col_v = mat->props.find(kColorProp);
+    if (!col_v) col_v = global_properties().find(kColorProp);
+    if (col_v) {
+        if (col_v->type() == PropValue::Type::Vector) {
+            float v[4];
+            col_v->copy_vec4(v);
+            if (!zero_alpha_color_bounded(v[0]) || !zero_alpha_color_bounded(v[1]) ||
+                !zero_alpha_color_bounded(v[2]) || !zero_alpha_color_bounded(v[3]))
+                return false;
+        } else if (col_v->type() == PropValue::Type::Float) {
+            if (!zero_alpha_color_bounded(col_v->as_float())) return false;
+        } else {
+            return false;
+        }
+    } else if (const ShaderProperty* sp = sd.property(kColorProp)) {
+        if (!zero_alpha_color_bounded(sp->def[0]) || !zero_alpha_color_bounded(sp->def[1]) ||
+            !zero_alpha_color_bounded(sp->def[2]) || !zero_alpha_color_bounded(sp->def[3]))
+            return false;
+    }
+    const Props state_props{&plain_sprite_ids().state_sheet, &mat->props, &sd, nullptr};
+    gfx::PipelineState st = resolve_state(sub->passes[size_t(pc->single_pass_index)].state, state_props, false);
+    apply_engine_stencil(st, g_stencil_override, g_reserved_stencil_bits);
+    return pipeline_state_is_zero_rgba_noop(st, pc->programs.ps);
+}
 
 bool material_allows_onepass_lit_sprite_batching(const Material* mat, OnePassLightMode& out_mode) {
     out_mode = OnePassLightMode::Off;
@@ -4500,11 +4596,27 @@ void record_pass_state_global_deps(CachedDrawBinding& b, const PassState& s, con
     }
 }
 
+inline bool stencil_face_equal(const gfx::StencilFace& a, const gfx::StencilFace& b) {
+    return a.comp == b.comp && a.pass == b.pass && a.fail == b.fail && a.zfail == b.zfail;
+}
+
+inline bool stencil_state_equal(const gfx::StencilState& a, const gfx::StencilState& b) {
+    return a.enabled == b.enabled && a.ref == b.ref && a.read_mask == b.read_mask && a.write_mask == b.write_mask &&
+           stencil_face_equal(a.front, b.front) && stencil_face_equal(a.back, b.back);
+}
+
+inline bool stencil_override_equal(const StencilOverride& a, const StencilOverride& b) {
+    return a.color_off == b.color_off && a.depth_off == b.depth_off && stencil_state_equal(a.stencil, b.stencil);
+}
+
 }  // namespace
 
 bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* material,
                                const std::vector<std::string>* extra_keywords, bool camera_pass_only) {
-    if (!b.valid || g_stencil_override != nullptr) return false;
+    if (!b.valid) return false;
+    const bool has_override = (g_stencil_override != nullptr);
+    if (b.has_stencil_override != has_override) return false;
+    if (has_override && !stencil_override_equal(b.stencil_override, *g_stencil_override)) return false;
     gfx::Device* dev = device();
     if (!dev || !material || material->is_destroyed() || !material->shader || material->shader->is_destroyed() ||
         !material->shader->data)
@@ -4767,11 +4879,14 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     if (!sub) return false;
     const Material::PassCache* pc =
         resolve_material_pass_cache(material, sd, sub, extra_keywords, camera_pass_only, false);
-    if (!pc || !pc->valid_single_pass || pc->grab_pass_index >= 0 || g_stencil_override != nullptr) {
+    if (!pc || !pc->valid_single_pass || pc->grab_pass_index >= 0 || pc->lit_base) {
         b.clear();
         return submit_draw_call(material, override_props, extra_keywords, world, camera_pass_only, call);
     }
-    if (!pc->programs.vs || !pc->programs.ps) return true;
+    if (!pc->programs.vs || !pc->programs.ps) {
+        b.clear();
+        return false;
+    }
 
     b.clear();
     const Props props{override_props, &material->props, &sd, nullptr};
@@ -4883,6 +4998,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     b.tex_state_gen = texture_state_generation();
     b.into_texture = g_target_is_texture;
     b.reserved_stencil = g_reserved_stencil_bits;
+    b.has_stencil_override = (g_stencil_override != nullptr);
+    b.stencil_override = g_stencil_override ? *g_stencil_override : StencilOverride{};
     b.world = world;
     b.view = g_gl.view;
     b.proj = g_gl.proj;

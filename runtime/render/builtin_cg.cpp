@@ -1760,7 +1760,11 @@ const std::vector<CgProgram>& builtin_cg_programs() {
         v.push_back(builtin("Hidden/Internal-Colored", kColoredVertex, kColoredFragment));
 
         const std::string sprite_vs = cat({kObjectToClip, kSpriteVertexBody});
-        v.push_back(builtin("Sprites/Default", sprite_vs, kSpriteFragment));
+        {
+            CgProgram sd = builtin("Sprites/Default", sprite_vs, kSpriteFragment);
+            sd.zero_alpha_sprite_cull = true;
+            v.push_back(std::move(sd));
+        }
         v.push_back(builtin("Sprites/Mask", sprite_vs, kSpriteMaskFragment));
         {
             CgProgram sd0 = builtin("Sprites/Diffuse", kDiffuseSprite + kDiffuseVertex, kDiffuseSprite + kDiffuseFragment, 0);
