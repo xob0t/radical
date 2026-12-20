@@ -200,6 +200,59 @@ SceneLoadState* g_scene_load = nullptr;
 platform::Mutex g_origin_mutex;
 OriginTable g_origin;
 std::vector<Object*> g_loaded;
+std::vector<uint32_t> g_loaded_pos;  // indexed by Object::slot, ~0u when absent
+
+void loaded_add(Object* o) {
+    if (!o) return;
+    const uint32_t idx = static_cast<uint32_t>(g_loaded.size());
+    g_loaded.push_back(o);
+    if (o->slot >= g_loaded_pos.size()) g_loaded_pos.resize(size_t(o->slot) + 1, ~uint32_t(0));
+    if (g_loaded_pos[o->slot] == ~uint32_t(0)) g_loaded_pos[o->slot] = idx;
+}
+
+void loaded_remove(const Object* o) {
+    if (!o || g_loaded.empty()) return;
+    uint32_t idx = ~uint32_t(0);
+    if (o->slot < g_loaded_pos.size()) {
+        const uint32_t pos = g_loaded_pos[o->slot];
+        if (pos < g_loaded.size() && g_loaded[pos] == o) {
+            idx = pos;
+            g_loaded_pos[o->slot] = ~uint32_t(0);
+        }
+    }
+    if (idx == ~uint32_t(0)) {
+        auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
+        if (lit == g_loaded.end()) return;
+        idx = static_cast<uint32_t>(lit - g_loaded.begin());
+    }
+    Object* back = g_loaded.back();
+    g_loaded.pop_back();
+    if (idx < g_loaded.size()) {
+        g_loaded[idx] = back;
+        if (back && back->slot < g_loaded_pos.size() && g_loaded_pos[back->slot] == static_cast<uint32_t>(g_loaded.size()))
+            g_loaded_pos[back->slot] = idx;
+    }
+}
+
+void loaded_replace(const Object* old_obj, Object* new_obj) {
+    if (!old_obj || !new_obj || g_loaded.empty()) return;
+    uint32_t idx = ~uint32_t(0);
+    if (old_obj->slot < g_loaded_pos.size()) {
+        const uint32_t pos = g_loaded_pos[old_obj->slot];
+        if (pos < g_loaded.size() && g_loaded[pos] == old_obj) {
+            idx = pos;
+            g_loaded_pos[old_obj->slot] = ~uint32_t(0);
+        }
+    }
+    if (idx == ~uint32_t(0)) {
+        auto lit = std::find(g_loaded.begin(), g_loaded.end(), old_obj);
+        if (lit == g_loaded.end()) return;
+        idx = static_cast<uint32_t>(lit - g_loaded.begin());
+    }
+    g_loaded[idx] = new_obj;
+    if (new_obj->slot >= g_loaded_pos.size()) g_loaded_pos.resize(size_t(new_obj->slot) + 1, ~uint32_t(0));
+    if (g_loaded_pos[new_obj->slot] == ~uint32_t(0)) g_loaded_pos[new_obj->slot] = idx;
+}
 int32_t g_next_persistent_id = 0;
 
 struct PersistentIdKey {
@@ -407,7 +460,7 @@ void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
         g_origin.insert_or_assign(o, h);
         o->has_asset_origin = true;
     }
-    if (!sc || o->class_id == ClassID::TextAsset) g_loaded.push_back(o);
+    if (!sc || o->class_id == ClassID::TextAsset) loaded_add(o);
     int32_t persistent_id = 0;
     if (!scene && !g_retired_persistent_ids.empty()) {
         auto it = g_retired_persistent_ids.find({h.file, h.info->path_id});
@@ -735,10 +788,7 @@ void forget_object(const Object* o) {
             }
         }
     }
-    if (in_global || o->class_id == ClassID::TextAsset) {
-        auto lit = std::find(g_loaded.begin(), g_loaded.end(), o);
-        if (lit != g_loaded.end()) g_loaded.erase(lit);
-    }
+    if (in_global || o->class_id == ClassID::TextAsset) loaded_remove(o);
     forget_scene_metadata(o);
 }
 
@@ -752,7 +802,6 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
     erased_global.reserve(objs.size());
     std::vector<const Object*> drop_list;
     drop_list.reserve(objs.size());
-    uint32_t max_slot = 0;
 
     {
         std::lock_guard<platform::Mutex> lock(g_origin_mutex);
@@ -767,7 +816,6 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
             }
             if (in_global || o->class_id == ClassID::TextAsset) {
                 drop_list.push_back(o);
-                if (o->slot >= max_slot) max_slot = o->slot + 1;
             }
         }
     }
@@ -797,22 +845,7 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
         if (o) forget_scene_metadata(o);
     }
     if (!drop_list.empty()) {
-        std::vector<const Object*> drop_by_slot(max_slot, nullptr);
-        std::unordered_set<const Object*> drop_overflow;
-        for (const Object* o : drop_list) {
-            if (drop_by_slot[o->slot] == nullptr || drop_by_slot[o->slot] == o) {
-                drop_by_slot[o->slot] = o;
-            } else {
-                drop_overflow.insert(o);
-            }
-        }
-        g_loaded.erase(std::remove_if(g_loaded.begin(), g_loaded.end(),
-                                      [&](Object* o) {
-                                          if (!o) return false;
-                                          if (o->slot < drop_by_slot.size() && drop_by_slot[o->slot] == o) return true;
-                                          return !drop_overflow.empty() && drop_overflow.count(o) != 0;
-                                      }),
-                       g_loaded.end());
+        for (const Object* o : drop_list) loaded_remove(o);
     }
 }
 
@@ -848,10 +881,7 @@ void replace_object(const Object* old_obj, Object* new_obj) {
             }
         }
     }
-    if (in_global || old_obj->class_id == ClassID::TextAsset) {
-        auto lit = std::find(g_loaded.begin(), g_loaded.end(), old_obj);
-        if (lit != g_loaded.end()) *lit = new_obj;
-    }
+    if (in_global || old_obj->class_id == ClassID::TextAsset) loaded_replace(old_obj, new_obj);
 }
 
 const std::vector<Object*>& loaded() { return g_loaded; }

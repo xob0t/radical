@@ -284,6 +284,9 @@ bool submit_legacy_particle_draw(Material* material, const PropertySheet& overri
 // True when `material` has at least one pass that produces GPU work on the active device (a compiled VS+PS
 // pair, or a GrabPass when the device supports grabs). Lets callers skip CPU geometry work for skipped shaders.
 bool material_has_drawable_pass(Material* material, bool camera_pass_only);
+// Copies resolved pass/draw-plan caches from `src` to a freshly cloned `dst` Material (whose shader,
+// keywords, and PropertySheet entries were just copied verbatim from `src`), avoiding first-draw stalls.
+void clone_material_pass_caches(const Material& src, Material& dst);
 
 struct CBParam;
 struct ShaderData;

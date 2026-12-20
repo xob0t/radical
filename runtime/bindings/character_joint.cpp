@@ -18,7 +18,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_connectedBody(UnityEngine.Rigidbody)", voi
               (Il2CppObject* self, Il2CppObject* value)) {
     if (auto* j = joint(self)) {
         j->connect(object_cast<Rigidbody>(managed::cached_ptr(value)));
-        mark_dirty();
+        note_joints_dirty();
     }
 }
 
@@ -31,7 +31,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_connectedBody(UnityEngine.Rigidbody)", voi
         if (auto* j = joint(self); j && j->field != v) {                                                             \
             j->field = v;                                                                                           \
             ++j->revision;                                                                                           \
-            mark_dirty();                                                                                            \
+            note_joints_dirty();                                                                                            \
         }                                                                                                            \
     }
 
@@ -50,7 +50,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolea
         j->auto_anchor = value;
         j->capture_frame();
         ++j->revision;
-        mark_dirty();
+        note_joints_dirty();
     }
 }
 
@@ -66,7 +66,7 @@ RADICAL_ICALL("UnityEngine.Joint::set_autoConfigureConnectedAnchor(System.Boolea
             j->settings.field = *v;                                                                                \
             update;                                                                                                \
             ++j->revision;                                                                                          \
-            mark_dirty();                                                                                           \
+            note_joints_dirty();                                                                                           \
         }                                                                                                           \
     }
 

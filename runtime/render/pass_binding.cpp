@@ -6118,6 +6118,148 @@ void submit_mesh_draw(Mesh* mesh, int submesh, const Matrix4& world, Material* m
 
 uint64_t detail::pass_draw_plan_builds_for_test() { return g_pass_draw_plan_builds; }
 
+namespace {
+
+std::unique_ptr<Material::PassDrawPlan, Material::PassDrawPlanDeleter> clone_draw_plan(
+    const Material::PassDrawPlan* src_plan, const Material& src, const Material& dst) {
+    if (!src_plan || src_plan->mat_layout_ver != src.props.layout_version()) return nullptr;
+    auto* copy = new Material::PassDrawPlan(*src_plan);
+    copy->mat_layout_ver = dst.props.layout_version();
+    copy->mat_props_ver = (src_plan->mat_props_ver == src.props.version()) ? dst.props.version() : 0;
+    return std::unique_ptr<Material::PassDrawPlan, Material::PassDrawPlanDeleter>(copy);
+}
+
+void clone_pass_cache(const Material::PassCache& src_pc, Material::PassCache& dst_pc, const Material& src,
+                      const Material& dst) {
+    dst_pc.global_kw_gen = src_pc.global_kw_gen;
+    dst_pc.mat_kw_ver = src_pc.mat_kw_ver;
+    dst_pc.sd = src_pc.sd;
+    dst_pc.sub = src_pc.sub;
+    dst_pc.dev = src_pc.dev;
+    dst_pc.vs = src_pc.vs;
+    dst_pc.ps = src_pc.ps;
+    dst_pc.programs = src_pc.programs;
+    dst_pc.mat_kw_count = src_pc.mat_kw_count;
+    dst_pc.shader_id = src_pc.shader_id;
+    dst_pc.single_pass_index = src_pc.single_pass_index;
+    dst_pc.grab_pass_index = src_pc.grab_pass_index;
+    dst_pc.camera_pass_only = src_pc.camera_pass_only;
+    dst_pc.valid_single_pass = src_pc.valid_single_pass;
+    dst_pc.batch_checked = src_pc.batch_checked;
+    dst_pc.allows_cpu_xform = src_pc.allows_cpu_xform;
+    dst_pc.allows_sprite_cpu_xform = src_pc.allows_sprite_cpu_xform;
+    dst_pc.allows_geom_batch = src_pc.allows_geom_batch;
+    dst_pc.drawable_pass_checked = src_pc.drawable_pass_checked;
+    dst_pc.has_drawable_pass = src_pc.has_drawable_pass;
+    dst_pc.lit_base = src_pc.lit_base;
+    dst_pc.light_reads = src_pc.light_reads;
+    dst_pc.lit = src_pc.lit;
+    dst_pc.vs_channel_mask = src_pc.vs_channel_mask;
+    std::memcpy(dst_pc.cpu_xform_order, src_pc.cpu_xform_order, sizeof(dst_pc.cpu_xform_order));
+    dst_pc.plan_direct = clone_draw_plan(src_pc.plan_direct.get(), src, dst);
+    dst_pc.plan_sprite = clone_draw_plan(src_pc.plan_sprite.get(), src, dst);
+    dst_pc.plan_particle = clone_draw_plan(src_pc.plan_particle.get(), src, dst);
+    dst_pc.plan_particle_tex = clone_draw_plan(src_pc.plan_particle_tex.get(), src, dst);
+}
+
+}  // namespace
+
+void clone_material_pass_caches(const Material& src, Material& dst) {
+    if (!src.pass_cache_) return;
+    const Material::PassCaches& sc = *src.pass_cache_;
+    auto dc_ptr = std::make_unique<Material::PassCaches>();
+    Material::PassCaches& dc = *dc_ptr;
+    for (int i = 0; i < 2; ++i) clone_pass_cache(sc.slots[i], dc.slots[i], src, dst);
+    dc.slot1_extra_kw = sc.slot1_extra_kw;
+    for (int i = 0; i < 2; ++i) dc.lit_class[i] = sc.lit_class[i];
+    dc.lit_class_next = sc.lit_class_next;
+    dc.opaque_coalesce_shader_id = sc.opaque_coalesce_shader_id;
+    dc.opaque_coalesce_sd = sc.opaque_coalesce_sd;
+    dc.opaque_coalesce_sub = sc.opaque_coalesce_sub;
+    dc.opaque_coalesce_props_ver =
+        (sc.opaque_coalesce_props_ver == src.props.version()) ? dst.props.version() : ~uint64_t(0);
+    dc.opaque_coalesce_queue = sc.opaque_coalesce_queue;
+    dc.opaque_coalesce_deferred = sc.opaque_coalesce_deferred;
+    dc.opaque_coalesce_ok = sc.opaque_coalesce_ok;
+
+    if (sc.lit) {
+        const Material::LitPasses& sl = *sc.lit;
+        auto* dl = new Material::LitPasses();
+        dl->shader_id = sl.shader_id;
+        dl->sd = sl.sd;
+        dl->sub = sl.sub;
+        dl->dev = sl.dev;
+        dl->global_kw_gen = sl.global_kw_gen;
+        dl->mat_kw_ver = sl.mat_kw_ver;
+        dl->mat_kw_count = sl.mat_kw_count;
+        dl->base_index = sl.base_index;
+        dl->add_index = sl.add_index;
+        for (int i = 0; i < Material::LitPasses::kEntries; ++i) {
+            dl->resolved[i] = sl.resolved[i];
+            if (sl.resolved[i]) clone_pass_cache(sl.entries[i], dl->entries[i], src, dst);
+        }
+        dl->onepass_checked = sl.onepass_checked;
+        dl->onepass_mode = sl.onepass_mode;
+        dl->allows_lit_sprite_batch = sl.allows_lit_sprite_batch;
+        for (int i = 0; i < 2; ++i) {
+            dl->sprite_spot_pair[i] = sl.sprite_spot_pair[i];
+            dl->sprite_grid_vs_checked[i] = sl.sprite_grid_vs_checked[i];
+            dl->sprite_grid_vs[i] = sl.sprite_grid_vs[i];
+            for (int j = 0; j < 2; ++j) dl->sprite_grid_pair[i][j] = sl.sprite_grid_pair[i][j];
+        }
+        dc.lit.reset(dl);
+    }
+
+    if (sc.legacy_prepass) {
+        const Material::LegacyPrepassCache& slp = *sc.legacy_prepass;
+        auto* dlp = new Material::LegacyPrepassCache();
+        dlp->dev = slp.dev;
+        dlp->sd = slp.sd;
+        dlp->sub = slp.sub;
+        dlp->shader_id = slp.shader_id;
+        dlp->global_kw_gen = slp.global_kw_gen;
+        dlp->mat_kw_ver = slp.mat_kw_ver;
+        dlp->mat_kw_count = slp.mat_kw_count;
+        dlp->base_idx = slp.base_idx;
+        dlp->final_idx = slp.final_idx;
+        dlp->pass_count = slp.pass_count;
+        dlp->base_resolved = slp.base_resolved;
+        dlp->base_valid = slp.base_valid;
+        dlp->base_reads_lightmap = slp.base_reads_lightmap;
+        dlp->base_state_valid = slp.base_state_valid;
+        dlp->base_indexed_gen = slp.base_indexed_gen;
+        dlp->base_state_mat_ver = (slp.base_state_mat_ver == src.props.version()) ? dst.props.version() : 0;
+        dlp->base_state_snap = slp.base_state_snap;
+        dlp->base_resolved_snap = slp.base_resolved_snap;
+        dlp->base_resolved_state = slp.base_resolved_state;
+        if (slp.base_resolved) clone_pass_cache(slp.base_pc, dlp->base_pc, src, dst);
+        for (int i = 0; i < 16; ++i) {
+            const auto& sf = slp.finals[i];
+            if (!sf.resolved) continue;
+            auto& df = dlp->finals[i];
+            df.resolved = sf.resolved;
+            df.valid = sf.valid;
+            df.hdr = sf.hdr;
+            df.reads_light_buffer = sf.reads_light_buffer;
+            df.reads_normals = sf.reads_normals;
+            df.has_unsupported_override = sf.has_unsupported_override;
+            df.has_last_lm = sf.has_last_lm;
+            clone_pass_cache(sf.pc, df.pc, src, dst);
+            df.indexed_plan_gen = sf.indexed_plan_gen;
+            df.state_snap = sf.state_snap;
+            df.tex_override_kind = sf.tex_override_kind;
+            df.lm_st_slots = sf.lm_st_slots;
+            df.lm_hdr_slots = sf.lm_hdr_slots;
+            df.lm_cb_vers = sf.lm_cb_vers;
+            std::memcpy(df.last_lm_st, sf.last_lm_st, sizeof(df.last_lm_st));
+            std::memcpy(df.last_lm_hdr, sf.last_lm_hdr, sizeof(df.last_lm_hdr));
+        }
+        dc.legacy_prepass.reset(dlp);
+    }
+
+    dst.pass_cache_ = std::move(dc_ptr);
+}
+
 void set_stencil_override(const StencilOverride* override) { g_stencil_override = override; }
 
 void set_reserved_stencil_bits(uint8_t bits) { g_reserved_stencil_bits = bits; }

@@ -47,7 +47,7 @@ RADICAL_ICALL("UnityEngine.Collider::get_attachedRigidbody()", Il2CppObject*, co
             const type next = (value);                                                                             \
             if (rb->field == next) return;                                                                         \
             rb->field = next;                                                                                      \
-            mark_dirty();                                                                                          \
+            note_body_dirty(rb);                                                                                   \
         }                                                                                                          \
     }
 
@@ -61,9 +61,17 @@ PROPERTY(sleepThreshold, float, "System.Single", dynamics.sleep_threshold, std::
 PROPERTY(useGravity, bool, "System.Boolean", dynamics.use_gravity, v)
 PROPERTY(solverIterations, int32_t, "System.Int32", dynamics.iterations, std::clamp(v, 1, 255))
 PROPERTY(solverVelocityIterations, int32_t, "System.Int32", dynamics.velocity_iterations, std::clamp(v, 1, 255))
-PROPERTY(interpolation, int32_t, "UnityEngine.RigidbodyInterpolation", interpolation, v)
 PROPERTY(collisionDetectionMode, int32_t, "UnityEngine.CollisionDetectionMode", dynamics.collision_mode, v)
 #undef PROPERTY
+
+RADICAL_ICALL("UnityEngine.Rigidbody::get_interpolation()", int32_t, rb_get_interpolation, (Il2CppObject* self)) {
+    auto* rb = body(self);
+    return rb ? rb->interpolation : 0;
+}
+RADICAL_ICALL("UnityEngine.Rigidbody::set_interpolation(UnityEngine.RigidbodyInterpolation)", void, rb_set_interpolation,
+              (Il2CppObject* self, int32_t v)) {
+    if (auto* rb = body(self)) rb->interpolation = v;
+}
 
 RADICAL_ICALL("UnityEngine.Rigidbody::get_collisionDetectionMode_Injected(System.IntPtr)", int32_t,
               rb_get_collision_mode_native, (intptr_t self)) {
@@ -75,7 +83,7 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System
               void, rb_set_collision_mode_native, (intptr_t self, int32_t value)) {
     if (auto* rb = object_cast<Rigidbody>(self); rb && rb->dynamics.collision_mode != value) {
         rb->dynamics.collision_mode = value;
-        mark_dirty();
+        note_body_dirty(rb);
     }
 }
 
@@ -115,7 +123,7 @@ void set_kinematic(Rigidbody* rb, bool value) {
         rb->sleep_changed = !value;
         rb->move_position.reset();
         rb->move_rotation.reset();
-        mark_dirty();
+        note_body_dirty(rb);
     }
 }
 
@@ -138,14 +146,12 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic_Injected(System.IntPtr,Sys
 RADICAL_ICALL("UnityEngine.Rigidbody::Sleep()", void, rb_sleep, (Il2CppObject* self)) {
     if (auto* rb = body(self)) {
         rb->set_sleeping(true);
-        mark_dirty();
     }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::WakeUp()", void, rb_wake, (Il2CppObject* self)) {
     if (auto* rb = body(self)) {
         rb->set_sleeping(false);
-        mark_dirty();
     }
 }
 

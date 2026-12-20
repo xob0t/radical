@@ -30,6 +30,19 @@ public:
     }
 
     template<class Map>
+    bool collect_one(Map& entries, uint32_t serial) {
+        auto it = entries.find(serial);
+        if (it == entries.end()) return false;
+        const auto pos = order_.find(serial);
+        const uint64_t order = pos == order_.end() ? (uint64_t{1} << 32) + serial : pos->second;
+        pending_.push_back({order, it->second.id});
+        if constexpr (std::is_same_v<decltype(it->second.id), ControllerId>)
+            pending_.back().body = it->second.query_body;
+        entries.erase(it);
+        return true;
+    }
+
+    template<class Map>
     void collect(Map& entries) {
         for (auto it = entries.begin(); it != entries.end();) {
             auto& entry = it->second;

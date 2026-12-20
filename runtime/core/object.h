@@ -373,6 +373,11 @@ void clear_physics3d_dirty_transforms() noexcept;
 // Incremented when a Transform that is physics3d-watched (or owns a Physics3D component) changes parent.
 uint64_t physics3d_reparent_generation() noexcept;
 uint64_t bump_physics3d_reparent_generation() noexcept;
+// Scoped reparent notification: tells Physics3D which Transform subtree changed parent so untouched
+// static collider classes can stay clean; falls back to bump_physics3d_reparent_generation() when unset.
+using Physics3DReparentHook = void (*)(Transform* t);
+void set_physics3d_reparent_hook(Physics3DReparentHook hook);
+void notify_physics3d_reparent(Transform* t) noexcept;
 #endif
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
@@ -856,6 +861,12 @@ void note_object_reclassified(Object* o) noexcept;
 // Incremented whenever a GameObject's layer changes, so per-layer renderer caches can tell they are stale.
 uint64_t layer_generation();
 void bump_layer_generation();
+// Targeted layer-change notification for a single GameObject: bumps layer_generation() for render/physics2d/ui
+// caches, and invokes the Physics3D layer hook without forcing a global Physics3D full-scene layer rescan.
+uint64_t physics3d_layer_generation() noexcept;
+using Physics3DLayerHook = void (*)(GameObject* go);
+void set_physics3d_layer_hook(Physics3DLayerHook hook);
+void bump_layer_generation_for(GameObject* go);
 // Main-thread convenience copy: takes a short-lived snapshot and releases it before returning,
 // for main-thread loops (player script/camera dispatch) that invoke managed callbacks or render.
 template <class T>

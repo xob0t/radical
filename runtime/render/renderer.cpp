@@ -251,11 +251,12 @@ size_t temp_rt_color_bytes(const RenderTexture* rt) {
 size_t temp_rt_idle_budget() {
     if (g_temp_rt_budget_override > 0) return g_temp_rt_budget_override;
 #ifdef __vita__
-    // 2.5 MiB holds one full-screen 960x544 RGBA8/RGBX8 post-process target (~1.99 MiB CDRAM) plus
-    // a small quarter-res auxiliary target, while keeping steady CDRAM usage tightly bounded.
+    // 4.5 MiB holds a full-screen 960x544 RGBA16F HDR or dual RGBA8 post-process/overlay target
+    // (~3.99 MiB CDRAM) across idle gaps so toggling overlays or effects avoids mid-frame CDRAM reallocations,
+    // while keeping steady CDRAM usage tightly bounded via the headroom floor.
     constexpr size_t kVitaCdramHeadroomFloor = size_t(6) << 20;
     if (gfx::gxm::free_memory().cdram_for_textures < kVitaCdramHeadroomFloor) return 0;
-    return (size_t(5) << 20) / 2u;
+    return (size_t(9) << 20) / 2u;
 #else
     return size_t(16) << 20;
 #endif

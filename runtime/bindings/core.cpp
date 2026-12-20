@@ -540,7 +540,7 @@ RADICAL_ICALL("UnityEngine.GameObject::set_layer_Injected(System.IntPtr,System.I
     if (GameObject* go = object_cast<GameObject>(self)) {
         if (go->layer != layer) {
             go->layer = layer;
-            bump_layer_generation();
+            bump_layer_generation_for(go);
         }
     }
 }
