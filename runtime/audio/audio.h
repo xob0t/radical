@@ -165,6 +165,16 @@ void update_frame(float delta_time, float unscaled_delta_time);
 // Called when an AudioClip is loaded: with preloadAudioData, its data is loaded now (a streaming clip's is
 // primed on the mixer's loader thread once the engine has started; audio.cpp, clip_loaded).
 void clip_loaded(AudioClip* clip);
+// UnityEngine.AudioDataLoadState values.
+enum class AudioDataLoadState : int32_t { Unloaded = 0, Loading = 1, Loaded = 2, Failed = 3 };
+// Explicit AudioClip.LoadAudioData(): loads non-streaming clips (async when loadInBackground) and pre-warms
+// LoadType::Streaming clips asynchronously (read-ahead + Vorbis setup + compact prefilled Stream) in real-time runs.
+bool load_clip_data(AudioClip* clip);
+// Explicit AudioClip.UnloadAudioData(): drops any pre-warmed stream, queued load, and cached ClipAudio data so
+// memory and read-ahead budget are reclaimed; loadState returns to Unloaded.
+bool unload_clip_data(AudioClip* clip);
+// AudioClip.loadState: reflects Unloaded, Loading (pending read or in-flight streaming pre-warm), Loaded, or Failed.
+AudioDataLoadState clip_load_state(const AudioClip* clip);
 // Called when an AudioClip is destroyed: removes it from the prime queues and the clip map. Main thread.
 void clip_gone(AudioClip* clip);
 // preloadAudioData streaming clips waiting to be handed to the mixer's loader (the probe's check). Main thread.

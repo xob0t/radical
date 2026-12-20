@@ -865,6 +865,10 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
         data = std::make_shared<MemoryBytes>(std::move(bytes));
         s.codec = Codec::PCM16;
         s.vorbis_seek.clear();
+    } else if (s.codec == Codec::Vorbis && on_worker_thread()) {
+        // Pre-warm the Vorbis setup header and shared codebook decode tables on the loader thread so the
+        // first Play() never pays the 15-70 ms setup rebuild stall.
+        (void)prewarm_vorbis_setup(s);
     }
     original_codec_ = original_codec;
     sound_ = s;
@@ -1050,6 +1054,10 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
         data = std::make_shared<MemoryBytes>(std::move(bytes));
         s.codec = Codec::PCM16;
         s.vorbis_seek.clear();
+    } else if (s.codec == Codec::Vorbis && on_worker_thread()) {
+        // Pre-warm the Vorbis setup header and shared codebook decode tables on the loader thread so the
+        // first Play() never pays the 15-70 ms setup rebuild stall.
+        (void)prewarm_vorbis_setup(s);
     }
     original_codec_ = original_codec;
     sound_ = std::move(s);
@@ -1136,11 +1144,13 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
         if (skip) {
             // Either no room remains at all, or a fixed-width PCM prime with the same bytes-per-frame and at
             // most as many frames already failed to fit: leave this clip unread for its first play.
+            prime_queued_.store(false, std::memory_order_release);
             if (times) times->no_room = true;
             return false;
         }
         if (!heap_allows(kPrimeHeapBytes)) {
             log_heap_short("the prime", name_);
+            prime_queued_.store(false, std::memory_order_release);
             if (times) times->no_room = true;
             return false;
         }
@@ -1179,8 +1189,12 @@ bool ClipAudio::read(ReadTimes* times, const Yield& between_reads, size_t prime_
         times->read = true;
         times->no_room = no_room;
     }
-    if (no_room) return false;  // still Pending: its first play reads it
+    if (no_room) {
+        prime_queued_.store(false, std::memory_order_release);
+        return false;  // still Pending: its first play reads it
+    }
     primed_ = ok && prime_frames > 0;
+    prime_queued_.store(false, std::memory_order_release);
     if (!ok)
         AUDIO_LOG(Error, "AudioClip '%s': %s", name_.c_str(), error.c_str());
     else if (sound_.samples > 0 && declared_.rate > 0 &&

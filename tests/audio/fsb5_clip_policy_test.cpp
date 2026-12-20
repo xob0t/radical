@@ -256,6 +256,60 @@ void run_default_mode() {
           "post-start async clip loads asynchronously to Ready (TRACE=1)");
     (void)audio::take_frame();
 
+    // 4b. Streaming CreateFsb5Clip: Unloaded -> LoadAudioData pre-warms -> Loaded -> Play consumes ->
+    //     UnloadAudioData drops prewarm & read-ahead -> Unloaded -> reloadable cleanly.
+    {
+        AudioClip* stream_clip = audio::create_fsb5_clip("sfx.bank", 0, true);
+        check(stream_clip != nullptr, "streaming fsb5: create_fsb5_clip(..., true) succeeds");
+        if (stream_clip) {
+            check(audio::clip_load_state(stream_clip) == audio::AudioDataLoadState::Unloaded,
+                  "streaming fsb5: initial loadState is Unloaded");
+            check(audio::load_clip_data(stream_clip), "streaming fsb5: load_clip_data accepted");
+            const auto d0 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (audio::clip_load_state(stream_clip) != audio::AudioDataLoadState::Loaded &&
+                   std::chrono::steady_clock::now() < d0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            check(audio::clip_load_state(stream_clip) == audio::AudioDataLoadState::Loaded,
+                  "streaming fsb5: loadState reaches Loaded after pre-warm");
+            auto ca = audio::clip_audio(stream_clip);
+            check(ca && ca->ready() && m->prewarm_ready(ca),
+                  "streaming fsb5: pre-warmed stream ready in mixer pool");
+
+            audio::Source src;
+            m->set_clip(src, ca);
+            m->play(src);
+            check(src.stream && src.stream->opened() && src.stream->available() >= 2048,
+                  "streaming fsb5: Play() consumes pre-warmed stream immediately");
+            m->stop(src, true);
+            m->set_clip(src, nullptr);
+
+            check(audio::unload_clip_data(stream_clip), "streaming fsb5: unload_clip_data succeeds");
+            check(audio::clip_load_state(stream_clip) == audio::AudioDataLoadState::Unloaded,
+                  "streaming fsb5: loadState returns to Unloaded after unload_clip_data");
+            check(audio::load_clip_data(stream_clip), "streaming fsb5: load_clip_data reloads after unload");
+            const auto d1 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (audio::clip_load_state(stream_clip) != audio::AudioDataLoadState::Loaded &&
+                   std::chrono::steady_clock::now() < d1)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            check(audio::clip_load_state(stream_clip) == audio::AudioDataLoadState::Loaded,
+                  "streaming fsb5: reloaded clip reaches Loaded cleanly");
+            std::weak_ptr<const audio::ClipAudio> weak_ca1 = ca;
+            std::weak_ptr<const audio::ClipAudio> weak_ca2 = audio::clip_audio(stream_clip);
+            ca.reset();
+            check(audio::unload_clip_data(stream_clip), "streaming fsb5: final unload_clip_data succeeds");
+            audio::release_fsb5_clip(stream_clip);
+            // Wait for mixer thread to retire the stopped Voice (freed via collect()) and streamer to
+            // drop unreferenced pre-warmed streams so no streaming ClipAudio pins the bank file handle.
+            const auto d2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while ((!weak_ca1.expired() || !weak_ca2.expired()) && std::chrono::steady_clock::now() < d2) {
+                m->collect();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            check(weak_ca1.expired() && weak_ca2.expired(),
+                  "streaming fsb5: all unloaded streaming ClipAudios expired and released bank handles");
+        }
+    }
+
     // 5. Post-start RADICAL_AUDIO_ASYNC_FSB5=0 switches back to synchronous from_sound().
     test::set_env("RADICAL_AUDIO_ASYNC_FSB5", "0");
     AudioClip* sync_post = audio::create_fsb5_clip("sfx.bank", 2, false);

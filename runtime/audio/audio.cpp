@@ -141,8 +141,22 @@ struct CachedFsb5BankPath {
     std::shared_ptr<const CachedFsb5Bank> bank;
 };
 
+struct Fsb5ClipMeta {
+    std::string bank_path;
+    int32_t subsound_index = 0;
+    bool stream = false;
+};
+
+struct PendingVorbisPrewarm {
+    int channels = 0;
+    int rate = 0;
+    uint32_t crc = 0;
+};
+
 std::unordered_map<const AudioClip*, std::shared_ptr<const ClipAudio>> g_clips;
 std::unordered_set<AudioClip*> g_owned_fsb5_clips;  // runtime clips owned by create_fsb5_clip(); main thread
+std::unordered_map<const AudioClip*, Fsb5ClipMeta> g_fsb5_clip_meta;  // reload metadata after UnloadAudioData()
+std::vector<PendingVorbisPrewarm> g_pending_vorbis_prewarms;  // Vorbis setups seen before engine start
 std::unordered_set<AudioSourceComponent*> g_sources;
 std::vector<AudioSourceComponent*> g_awake_queue;  // Play On Awake candidates since the last update_frame; main thread  // live AudioSourceComponents; main thread
 uint64_t g_clip_reads = 0;
@@ -501,6 +515,11 @@ void start() {
     // any Play() promotes its clip ahead of them (frame-driven: read here synchronously).
     for (const auto& c : g_background_loads) g.mixer->load_clip(c, Mixer::LoadPriority::Background);
     g_background_loads.clear();
+    if (!g.frame_driven && g.mixer->has_loader()) {
+        for (const PendingVorbisPrewarm& vp : g_pending_vorbis_prewarms)
+            g.mixer->prewarm_vorbis_setup(vp.channels, vp.rate, vp.crc);
+    }
+    g_pending_vorbis_prewarms.clear();
     // preloadAudioData streaming clips loaded before the engine: primed in real-time runs (frame-driven ones read at
     // the Play, as before, and so make nothing here). Their data is made at the frames' ends, a few at a time, the
     // shortest first (feed_primes): making 841 at once cost T2D's frame 392 53 ms on a PS Vita. (No log line here
@@ -644,6 +663,108 @@ size_t bank_header_bytes(const CachedFsb5Bank& b) {
 std::string bank_basename(const std::string& path) {
     const size_t slash = path.find_last_of("/\\:");
     return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+void queue_vorbis_prewarm(int channels, int rate, uint32_t crc) {
+    if (channels < 1 || channels > kMaxChannels || rate <= 0 || rate > kMaxSampleRate) return;
+    if (vorbis_setup_cached(channels, rate, crc)) return;
+    if (g.mixer && !g.frame_driven && g.mixer->has_loader()) {
+        g.mixer->prewarm_vorbis_setup(channels, rate, crc);
+        return;
+    }
+    if (!g.tried) {
+        for (const PendingVorbisPrewarm& vp : g_pending_vorbis_prewarms)
+            if (vp.channels == channels && vp.rate == rate && vp.crc == crc) return;
+        g_pending_vorbis_prewarms.push_back(PendingVorbisPrewarm{channels, rate, crc});
+    }
+}
+
+bool make_fsb5_clip_audio(const std::string& bank_path, int32_t subsound_index, bool stream,
+                          std::shared_ptr<const ClipAudio>& audio_out, Fsb5Sound& sound_out, std::string& name_out,
+                          bool& async_payload_out) {
+    if (subsound_index < 0) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): negative subsound index", bank_path.c_str(), subsound_index);
+        return false;
+    }
+    const std::string& streaming_dir = player::state.streaming_assets_path;
+    const std::string data_dir = !player::state.data_path.empty() ? player::state.data_path
+                                                                  : (assets::is_open() ? assets::db().data_dir() : "");
+    std::string err;
+    std::string matched;
+    std::shared_ptr<const CachedFsb5Bank> bank =
+        open_fsb5_bank_cached(bank_path, streaming_dir, data_dir, matched, &err);
+    if (!bank) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): %s", bank_path.c_str(), subsound_index, err.c_str());
+        return false;
+    }
+    if (size_t(subsound_index) >= bank->bank.sounds.size()) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): subsound index out of range (bank has %zu)", matched.c_str(),
+              subsound_index, bank->bank.sounds.size());
+        return false;
+    }
+
+    const Fsb5Sound& s = bank->bank.sounds[size_t(subsound_index)];
+    if (!can_decode(s.codec)) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): codec %s is not decoded", matched.c_str(), subsound_index,
+              codec_name(s.codec));
+        return false;
+    }
+    const uint64_t payload_offset = bank->location.offset + s.data_offset;
+    const uint64_t payload_size = s.data_size;
+    if (payload_offset > bank->file->size() || payload_size > bank->file->size() - payload_offset) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): subsound data range out of bounds", matched.c_str(), subsound_index);
+        return false;
+    }
+
+    constexpr uint64_t kMaxInMemorySoundBytes = 32u * 1024u * 1024u;
+    if (!stream && payload_size > kMaxInMemorySoundBytes) {
+        RWARN("audio", "CreateFsb5Clip('%s', %d): non-streaming subsound exceeds in-memory size limit", matched.c_str(),
+              subsound_index);
+        return false;
+    }
+
+    name_out = bank_basename(matched) + "#" + std::to_string(subsound_index);
+    sound_out = s;
+    const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
+    // Decide sync vs async before creating the clip: pre-start clips (before start() confirms a live
+    // loader), frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, a deterministic null),
+    // startup-failure fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
+    // header, bounds, and size validation above stays synchronous in all modes; only the payload read
+    // is deferred once a real-time loader is running.
+    async_payload_out = !stream && use_async_fsb5();
+    const bool deferred = stream || async_payload_out;
+    if (deferred) {
+        std::shared_ptr<SharedFile> file = bank->file;
+        audio_out = ClipAudio::deferred_sound(
+            name_out, s, load_type,
+            [file = std::move(file), payload_offset, payload_size](std::string* err_out,
+                                                                   double*) -> std::shared_ptr<Bytes> {
+                try {
+                    return std::make_shared<FileBytes>(file, payload_offset, payload_size);
+                } catch (const std::bad_alloc&) {
+                    if (err_out) *err_out = "out of memory";
+                    return nullptr;
+                }
+            });
+    } else {
+        std::shared_ptr<FileBytes> slice;
+        try {
+            slice = std::make_shared<FileBytes>(bank->file, payload_offset, payload_size);
+        } catch (const std::bad_alloc&) {
+            RWARN("audio", "CreateFsb5Clip('%s', %d): out of memory", matched.c_str(), subsound_index);
+            return false;
+        }
+        const double t0 = platform::now();
+        audio_out = ClipAudio::from_sound(name_out, s, std::move(slice), load_type, &err);
+        // A real-time run's loader reads this payload (use_async_fsb5): not the frame's work (Engine).
+        if (g.off_main_excluded && g.mixer && async_fsb5_enabled())
+            player::timing::exclude_from_frame_work(platform::now() - t0);
+        if (!audio_out) {
+            RWARN("audio", "CreateFsb5Clip('%s', %d): %s", matched.c_str(), subsound_index, err.c_str());
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -1156,6 +1277,20 @@ std::shared_ptr<const ClipAudio> clip_audio(AudioClip* clip) {
     g_clip_reads++;
     std::shared_ptr<const ClipAudio> audio;
     if (clip->resource.empty()) {
+        if (auto mit = g_fsb5_clip_meta.find(clip); mit != g_fsb5_clip_meta.end()) {
+            Fsb5Sound s;
+            std::string clip_name;
+            bool async_payload = false;
+            if (make_fsb5_clip_audio(mit->second.bank_path, mit->second.subsound_index, mit->second.stream, audio, s,
+                                     clip_name, async_payload)) {
+                g_clips[clip] = audio;
+                if (s.codec == Codec::Vorbis) queue_vorbis_prewarm(s.channels, s.rate, s.vorbis_crc);
+                if (async_payload && g.mixer) g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
+                return audio;
+            }
+            g_clips[clip] = nullptr;
+            return nullptr;
+        }
         RWARN("audio", "AudioClip '%s' has no audio data", clip->name.c_str());
         g_clips[clip] = audio;
         return audio;
@@ -1442,12 +1577,16 @@ void end_clip_forget_batch() {
     for (AudioClip* clip : clips) {
         if (auto it = g_clips.find(clip); it != g_clips.end()) {
             if (it->second) {
-                if (g.mixer && it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
+                if (g.mixer) {
+                    g.mixer->cancel_prewarm(it->second);
+                    g.mixer->cancel_load(it->second);
+                }
                 if (!g_background_loads.empty()) dead_audio.push_back(it->second.get());
             }
             g_clips.erase(it);
         }
         g_owned_fsb5_clips.erase(clip);
+        g_fsb5_clip_meta.erase(clip);
     }
     if (!dead_audio.empty() && !g_background_loads.empty()) {
         const std::less<const ClipAudio*> audio_lt;
@@ -1480,7 +1619,10 @@ void clip_gone(AudioClip* clip) {
     g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
     if (auto it = g_clips.find(clip); it != g_clips.end()) {
         if (it->second) {
-            if (g.mixer && it->second->state() == ClipAudio::State::Pending) g.mixer->cancel_load(it->second);
+            if (g.mixer) {
+                g.mixer->cancel_prewarm(it->second);
+                g.mixer->cancel_load(it->second);
+            }
             if (!g_background_loads.empty()) {
                 g_background_loads.erase(
                     std::remove(g_background_loads.begin(), g_background_loads.end(), it->second),
@@ -1490,92 +1632,114 @@ void clip_gone(AudioClip* clip) {
         g_clips.erase(it);
     }
     g_owned_fsb5_clips.erase(clip);
+    g_fsb5_clip_meta.erase(clip);
+}
+
+bool load_clip_data(AudioClip* clip) {
+    if (!clip) return false;
+    auto data = clip_audio(clip);
+    if (!data || data->state() == ClipAudio::State::Failed) return false;
+    if (data->load_type() == LoadType::Streaming) {
+        if (Mixer* m = mixer(); m && !g.frame_driven && m->has_loader()) return m->prewarm_stream(data);
+        if (!data->ready() && !data->read()) return false;
+        return true;
+    }
+    if (data->ready()) {
+        if (data->codec() == Codec::Vorbis && data->vorbis_crc() != 0)
+            queue_vorbis_prewarm(data->channels(), data->rate(), data->vorbis_crc());
+        return true;
+    }
+    // Explicit loads wait even for lazy clips unless the asset requests background loading.
+    if (clip->load_in_background) {
+        if (Mixer* m = mixer()) {
+            m->load_clip(data, Mixer::LoadPriority::Background);
+            return data->state() != ClipAudio::State::Failed;
+        }
+    }
+    return data->read();
+}
+
+bool unload_clip_data(AudioClip* clip) {
+    if (!clip || !g_clip_tables_alive) return false;
+    g_background_primes.erase(std::remove(g_background_primes.begin(), g_background_primes.end(), clip),
+                              g_background_primes.end());
+    g_prime_backlog.erase(std::remove(g_prime_backlog.begin(), g_prime_backlog.end(), clip), g_prime_backlog.end());
+    std::shared_ptr<const ClipAudio> unloaded_data;
+    if (auto it = g_clips.find(clip); it != g_clips.end()) {
+        unloaded_data = std::move(it->second);
+        g_clips.erase(it);
+    }
+    // Unity's AudioClip.UnloadAudioData() stops any AudioSource playing or paused on this clip and drops its
+    // backing ClipAudio/Stream references while keeping AudioSource.clip assigned so later LoadAudioData/Play works.
+    for (AudioSourceComponent* s : g_sources) {
+        if (s->clip == clip || (unloaded_data && s->source.clip == unloaded_data)) {
+            if (g.mixer) {
+                g.mixer->stop(s->source, false);
+                g.mixer->set_clip(s->source, nullptr);
+            } else {
+                s->source.clip.reset();
+                s->source.stream.reset();
+                s->source.active = false;
+                s->source.paused = false;
+                s->source.start_frame = 0;
+            }
+            if (s->clip == clip) s->clip_resolved = false;
+        }
+    }
+    if (unloaded_data) {
+        if (g.mixer) {
+            g.mixer->cancel_prewarm(unloaded_data);
+            g.mixer->stop_clip_voices(unloaded_data);
+            g.mixer->cancel_load(unloaded_data);
+        }
+        if (!g_background_loads.empty()) {
+            g_background_loads.erase(
+                std::remove(g_background_loads.begin(), g_background_loads.end(), unloaded_data),
+                g_background_loads.end());
+        }
+    }
+    return true;
+}
+
+AudioDataLoadState clip_load_state(const AudioClip* clip) {
+    if (!clip || !g_clip_tables_alive) return AudioDataLoadState::Unloaded;
+    auto it = g_clips.find(clip);
+    if (it == g_clips.end()) return AudioDataLoadState::Unloaded;
+    const std::shared_ptr<const ClipAudio>& data = it->second;
+    if (!data) {
+        return (clip->resource.empty() && g_fsb5_clip_meta.find(clip) == g_fsb5_clip_meta.end())
+                   ? AudioDataLoadState::Unloaded
+                   : AudioDataLoadState::Failed;
+    }
+    switch (data->state()) {
+        case ClipAudio::State::Failed: return AudioDataLoadState::Failed;
+        case ClipAudio::State::Pending:
+            if (g.mixer) {
+                const Mixer::PrewarmStatus ps = g.mixer->prewarm_status(data);
+                if (ps == Mixer::PrewarmStatus::Failed) return AudioDataLoadState::Failed;
+                if (ps == Mixer::PrewarmStatus::Pending) return AudioDataLoadState::Loading;
+            }
+            if (data->load_queued()) return AudioDataLoadState::Loading;
+            return AudioDataLoadState::Unloaded;
+        case ClipAudio::State::Ready:
+            if (data->load_type() == LoadType::Streaming && g.mixer) {
+                const Mixer::PrewarmStatus ps = g.mixer->prewarm_status(data);
+                if (ps == Mixer::PrewarmStatus::Failed) return AudioDataLoadState::Failed;
+                if (ps == Mixer::PrewarmStatus::Pending) return AudioDataLoadState::Loading;
+            }
+            return AudioDataLoadState::Loaded;
+    }
+    return AudioDataLoadState::Unloaded;
 }
 
 AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index, bool stream) {
-    if (subsound_index < 0) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): negative subsound index", bank_path.c_str(), subsound_index);
-        return nullptr;
-    }
-    const std::string& streaming_dir = player::state.streaming_assets_path;
-    const std::string data_dir = !player::state.data_path.empty() ? player::state.data_path
-                                                                  : (assets::is_open() ? assets::db().data_dir() : "");
-    std::string err;
-    std::string matched;
-    std::shared_ptr<const CachedFsb5Bank> bank =
-        open_fsb5_bank_cached(bank_path, streaming_dir, data_dir, matched, &err);
-    if (!bank) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): %s", bank_path.c_str(), subsound_index, err.c_str());
-        return nullptr;
-    }
-    if (size_t(subsound_index) >= bank->bank.sounds.size()) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): subsound index out of range (bank has %zu)", matched.c_str(),
-              subsound_index, bank->bank.sounds.size());
-        return nullptr;
-    }
-
-    const Fsb5Sound& s = bank->bank.sounds[size_t(subsound_index)];
-    if (!can_decode(s.codec)) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): codec %s is not decoded", matched.c_str(), subsound_index,
-              codec_name(s.codec));
-        return nullptr;
-    }
-    const uint64_t payload_offset = bank->location.offset + s.data_offset;
-    const uint64_t payload_size = s.data_size;
-    if (payload_offset > bank->file->size() || payload_size > bank->file->size() - payload_offset) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): subsound data range out of bounds", matched.c_str(), subsound_index);
-        return nullptr;
-    }
-
-    constexpr uint64_t kMaxInMemorySoundBytes = 32u * 1024u * 1024u;
-    if (!stream && payload_size > kMaxInMemorySoundBytes) {
-        RWARN("audio", "CreateFsb5Clip('%s', %d): non-streaming subsound exceeds in-memory size limit", matched.c_str(),
-              subsound_index);
-        return nullptr;
-    }
-
-    const std::string clip_name = bank_basename(matched) + "#" + std::to_string(subsound_index);
-    const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
-    // Decide sync vs async before creating the clip: pre-start clips (before start() confirms a live
-    // loader), frame-driven runs (RADICAL_AUDIO=wav:..., RADICAL_AUDIO_CLOCK=frames, a deterministic null),
-    // startup-failure fallbacks, and RADICAL_AUDIO_ASYNC_FSB5=0 all use synchronous ClipAudio::from_sound(). Bank open,
-    // header, bounds, and size validation above stays synchronous in all modes; only the payload read
-    // is deferred once a real-time loader is running.
-    const bool async_payload = !stream && use_async_fsb5();
-    const bool deferred = stream || async_payload;
     std::shared_ptr<const ClipAudio> audio;
-    if (deferred) {
-        std::shared_ptr<SharedFile> file = bank->file;
-        audio = ClipAudio::deferred_sound(
-            clip_name, s, load_type,
-            [file = std::move(file), payload_offset, payload_size](std::string* err_out,
-                                                                   double*) -> std::shared_ptr<Bytes> {
-                try {
-                    return std::make_shared<FileBytes>(file, payload_offset, payload_size);
-                } catch (const std::bad_alloc&) {
-                    if (err_out) *err_out = "out of memory";
-                    return nullptr;
-                }
-            });
-    } else {
-        std::shared_ptr<FileBytes> slice;
-        try {
-            slice = std::make_shared<FileBytes>(bank->file, payload_offset, payload_size);
-        } catch (const std::bad_alloc&) {
-            RWARN("audio", "CreateFsb5Clip('%s', %d): out of memory", matched.c_str(), subsound_index);
-            return nullptr;
-        }
-        const double t0 = platform::now();
-        audio = ClipAudio::from_sound(clip_name, s, std::move(slice), load_type, &err);
-        // A real-time run's loader reads this payload (use_async_fsb5): not the frame's work (Engine).
-        if (g.off_main_excluded && g.mixer && async_fsb5_enabled())
-            player::timing::exclude_from_frame_work(platform::now() - t0);
-        if (!audio) {
-            RWARN("audio", "CreateFsb5Clip('%s', %d): %s", matched.c_str(), subsound_index, err.c_str());
-            return nullptr;
-        }
-    }
+    Fsb5Sound s;
+    std::string clip_name;
+    bool async_payload = false;
+    if (!make_fsb5_clip_audio(bank_path, subsound_index, stream, audio, s, clip_name, async_payload)) return nullptr;
 
+    const LoadType load_type = stream ? LoadType::Streaming : LoadType::CompressedInMemory;
     auto* clip = new AudioClip();
     clip->name = clip_name;
     clip->hide_flags = 32;  // HideFlags.DontUnloadUnusedAsset: explicitly owned via release_fsb5_clip()
@@ -1593,7 +1757,9 @@ AudioClip* create_fsb5_clip(const std::string& bank_path, int32_t subsound_index
     clip->load_in_background = async_payload;
     clip->set_samples(s.samples);
     g_owned_fsb5_clips.insert(clip);
+    g_fsb5_clip_meta[clip] = Fsb5ClipMeta{bank_path, subsound_index, stream};
     g_clips[clip] = audio;
+    if (s.codec == Codec::Vorbis) queue_vorbis_prewarm(s.channels, s.rate, s.vorbis_crc);
     if (async_payload) {
         // use_async_fsb5() guarantees g.mixer is live with a confirmed loader thread.
         g.mixer->load_clip(audio, Mixer::LoadPriority::Background);
@@ -1620,6 +1786,9 @@ bool preopen_fsb5_bank(const std::string& name, size_t* header_bytes) {
         return false;
     }
     if (header_bytes) *header_bytes = bank_header_bytes(*bank);
+    for (const Fsb5Sound& s : bank->bank.sounds) {
+        if (s.codec == Codec::Vorbis) queue_vorbis_prewarm(s.channels, s.rate, s.vorbis_crc);
+    }
     return true;
 }
 
@@ -1806,6 +1975,8 @@ void shutdown() {
         g_owned_fsb5_clips.erase(it);
         delete c;
     }
+    g_fsb5_clip_meta.clear();
+    g_pending_vorbis_prewarms.clear();
     clear_fsb5_bank_cache();
     {
         std::lock_guard<platform::Mutex> lock(g_files_mutex);

@@ -80,9 +80,16 @@ public:
     bool read(ReadTimes* times = nullptr, const Yield& between_reads = nullptr, size_t prime_frames = 0) const;
     // For the mixer's loader: true the first time each is called (the clip is queued once for each).
     bool claim_load() const { return !load_claimed_.exchange(true, std::memory_order_acq_rel); }
+    void release_load_claim() const { load_claimed_.store(false, std::memory_order_release); }
     bool load_claimed() const { return load_claimed_.load(std::memory_order_acquire); }
     bool claim_preload() const { return !preload_claimed_.exchange(true, std::memory_order_acq_rel); }
+    void release_preload_claim() const { preload_claimed_.store(false, std::memory_order_release); }
     bool claim_prime() const { return !prime_claimed_.exchange(true, std::memory_order_acq_rel); }
+    void set_prime_queued(bool queued) const { prime_queued_.store(queued, std::memory_order_release); }
+    bool load_queued() const {
+        return load_claimed_.load(std::memory_order_acquire) || preload_claimed_.load(std::memory_order_acquire) ||
+               prime_queued_.load(std::memory_order_acquire);
+    }
     // In-progress claim for full-cache upgrade; cleared on failure or shutdown so a later play can retry.
     bool claim_upgrade() const { return !upgrade_claimed_.exchange(true, std::memory_order_acq_rel); }
     void release_upgrade_claim() const { upgrade_claimed_.store(false, std::memory_order_release); }
@@ -160,6 +167,7 @@ public:
     int rate() const { return ready() ? sound_.rate : declared_.rate; }
     int64_t length() const { return ready() ? sound_.samples : declared_.samples; }
     Codec codec() const { return ready() ? original_codec_ : declared_.codec; }
+    uint32_t vorbis_crc() const { return ready() ? sound_.vorbis_crc : declared_.vorbis_crc; }
     LoadType load_type() const { return load_type_; }
     // True when playing never reads a file (non-streaming clips loaded into memory).
     bool in_memory() const { return ready() && in_memory_; }
@@ -257,6 +265,7 @@ private:
     mutable std::atomic<bool> load_claimed_{false};
     mutable std::atomic<bool> preload_claimed_{false};
     mutable std::atomic<bool> prime_claimed_{false};
+    mutable std::atomic<bool> prime_queued_{false};
     mutable std::atomic<bool> upgrade_claimed_{false};
     mutable std::atomic<double> upgrade_retry_after_{0.0};
     mutable bool primed_ = false;  // written before state_ is Ready (release), read after (acquire)

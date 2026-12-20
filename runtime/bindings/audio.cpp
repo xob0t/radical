@@ -922,20 +922,35 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_frequency()", int32_t, audio_clip_get_
     return audio_clip_get_frequency(managed::cached_ptr(self));
 }
 
-RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData()", bool, audio_clip_load_data_direct, (Il2CppObject* self)) {
+RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData_Injected(System.IntPtr)", bool, audio_clip_load_data,
+              (intptr_t self)) {
     audio::MainCall timed;
-    auto* clip = object_cast<AudioClip>(managed::cached_ptr(self));
-    auto data = audio::clip_audio(clip);
-    if (!data || data->state() == audio::ClipAudio::State::Failed) return false;
-    if (data->ready()) return true;
-    // Explicit loads wait even for lazy clips unless the asset requests background loading.
-    if (clip->load_in_background) {
-        if (auto* m = audio::mixer()) {
-            m->load_clip(data, audio::Mixer::LoadPriority::Background);
-            return data->state() != audio::ClipAudio::State::Failed;
-        }
-    }
-    return data->read();
+    return audio::load_clip_data(object_cast<AudioClip>(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData()", bool, audio_clip_load_data_direct, (Il2CppObject* self)) {
+    return audio_clip_load_data(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::UnloadAudioData_Injected(System.IntPtr)", bool, audio_clip_unload_data,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    return audio::unload_clip_data(object_cast<AudioClip>(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::UnloadAudioData()", bool, audio_clip_unload_data_direct, (Il2CppObject* self)) {
+    return audio_clip_unload_data(managed::cached_ptr(self));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_loadState_Injected(System.IntPtr)", int32_t, audio_clip_get_load_state,
+              (intptr_t self)) {
+    audio::MainCall timed;
+    return int32_t(audio::clip_load_state(object_cast<AudioClip>(self)));
+}
+
+RADICAL_ICALL("UnityEngine.AudioClip::get_loadState()", int32_t, audio_clip_get_load_state_direct,
+              (Il2CppObject* self)) {
+    return audio_clip_get_load_state(managed::cached_ptr(self));
 }
 
 // static extern UnityEngine.AudioClip Radical.Audio.CreateFsb5Clip(string bankPath, int subsoundIndex, bool stream)
