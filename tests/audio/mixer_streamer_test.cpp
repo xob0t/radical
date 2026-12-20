@@ -2760,7 +2760,8 @@ void test_late_open_cursor_catchup() {
         hold_eof->hold = true;
         rig3.mixer.set_bus_pitch(1, 0.5f);
         rig3.run(1024);  // requests kReseeking (target 4096)
-        wait_for([&] { return hold_eof->waiting.load(); });
+        check(wait_for([&] { return hold_eof->waiting.load(); }),
+              "mid-reseek EOF: worker reached blocked reseek in HoldBytes");
         // Render 3 more blocks while reseek is actively blocked inside HoldBytes!
         bool stayed_alive = true;
         for (int b = 0; b < 3; b++) {

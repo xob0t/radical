@@ -149,10 +149,10 @@ Stream::Opening Stream::open(size_t capacity_frames, size_t prefill, OpenTimes* 
             const double due = catch_up_due_.load(std::memory_order_acquire);
             // Skip worker-side seek if the source was ever paused/zero-pitched/changed pitch before open or if bus
             // pitch/routing changed since Play(): open cleanly at `clamped` and let mix_block() apply exact catch-up.
-            const bool src_unchanged =
-                !catch_up_src_ || catch_up_src_->catch_up_gen.load(std::memory_order_acquire) == catch_up_src_gen_;
+            // Check catch_up_src_ ONLY after due >= 0.0 (acquire) synchronizes with configure_catch_up()'s release store.
             if (due >= 0.0 && !catch_up_ever_paused_.load(std::memory_order_acquire) &&
-                catch_up_bus_gen_ == catch_up->bus_pitch_gen && src_unchanged) {
+                catch_up_bus_gen_ == catch_up->bus_pitch_gen &&
+                (!catch_up_src_ || catch_up_src_->catch_up_gen.load(std::memory_order_acquire) == catch_up_src_gen_)) {
                 const double pitch = catch_up_pitch_.load(std::memory_order_acquire);
                 const int clip_rate = clip_->rate();
                 const double eff_due =
