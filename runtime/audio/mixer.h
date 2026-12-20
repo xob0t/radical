@@ -123,6 +123,8 @@ struct DecodeTally {
 };
 DecodeTally& decode_tally();
 
+struct SourceShared;
+
 class Stream {
 public:
     // Which worker owns opening/filling this stream (immutable once constructed in open_stream()).
@@ -169,7 +171,13 @@ public:
     // Ends a stream that can't be opened (its clip's read failed).
     void fail();
     bool opened() const { return state_.load(std::memory_order_acquire) == kOpened; }
-    bool settled() const { return state_.load(std::memory_order_acquire) != kUnopened; }  // opened or failed
+    bool settled() const { return state_.load(std::memory_order_acquire) != kUnopened; }
+    // Single atomic load snapshot of (opened, failed) so callers cannot observe a torn state transition.
+    void state_snapshot(bool& is_opened, bool& is_failed) const {
+        const int st = state_.load(std::memory_order_acquire);
+        is_opened = st == kOpened;
+        is_failed = st == kFailed;
+    }  // opened or failed
     // Below half its ring (capped at 0.5 s), and more to come.
     bool low() const;
     // Critically low (below a quarter of its ring, capped at 0.25 s): at real risk of underrun during a disk open.
@@ -181,7 +189,8 @@ public:
     }
     void set_prewarm_state(PrewarmState s) { prewarm_state_.store(uint8_t(s), std::memory_order_release); }
     bool mixer_decodable_snapshot() const { return mixer_decodable_; }
-    void configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused);
+    void configure_catch_up(double due_frame, double pitch, bool scheduled, uint64_t bus_pitch_gen, bool paused,
+                            std::shared_ptr<SourceShared> src = nullptr);
     void update_catch_up_due(double due_frame) { catch_up_due_.store(due_frame, std::memory_order_release); }
     void update_catch_up_pitch(double pitch) {
         if (!std::isfinite(pitch) || pitch <= 0.0) catch_up_ever_paused_.store(true, std::memory_order_release);
@@ -266,6 +275,8 @@ private:
     std::atomic<double> catch_up_pitch_{1.0};
     std::atomic<bool> catch_up_ever_paused_{false};
     uint64_t catch_up_bus_gen_ = 0;
+    std::shared_ptr<SourceShared> catch_up_src_;
+    uint64_t catch_up_src_gen_ = 0;
     bool catch_up_scheduled_ = false;
     std::atomic<int64_t> catch_up_skipped_{0};
     std::atomic<int64_t> reseek_frame_{-1};
@@ -292,6 +303,7 @@ struct SourceShared {
     std::atomic<int32_t> oneshots_live{0};   // one-shot voices the mixer holds
     std::atomic<int64_t> position{0};        // clip frame of the main voice
     std::atomic<uint64_t> position_tag{0};   // the voice's serial and seek it is of (position_tag_of), stored after it
+    std::atomic<uint64_t> catch_up_gen{0};   // bumped on pause / pitch <= 0 / pitch or bus change (covers one-shots)
     size_t first_distorted = 0;  // mixer-thread scratch only, one-based index into the current block's voice order
 };
 
@@ -340,6 +352,7 @@ struct Source {
     double scheduled_start = -1;  // DSP frame of a PlayScheduled start still ahead, else -1
     uint32_t record = 0;          // the main voice's start record (Mixer::start_records) + 1, 0 for none
     uint32_t oneshot_serial = 0, oneshot_mark = 0, stop_serial = 0;
+    float last_catch_up_pitch = 1.0f;  // main-thread snapshot to detect pitch changes for pending one-shots
     std::shared_ptr<Stream> stream;  // the main voice's
     std::shared_ptr<SourceShared> shared;
 };
@@ -467,10 +480,18 @@ public:
     void cancel_prewarm(const std::shared_ptr<const ClipAudio>& clip);
     // Stops all live/paused voices (main and one-shot) playing `clip` (AudioClip.UnloadAudioData). Main thread.
     void stop_clip_voices(const std::shared_ptr<const ClipAudio>& clip);
-    // True if `clip` has a pre-warmed stream still opening/pending, ready, or failed in the prewarm pool. Main thread.
-    bool prewarm_pending(const std::shared_ptr<const ClipAudio>& clip) const;
-    bool prewarm_ready(const std::shared_ptr<const ClipAudio>& clip) const;
-    bool prewarm_failed(const std::shared_ptr<const ClipAudio>& clip) const;
+    // Atomic single-lock prewarm status query for `clip` (avoids torn transitions between pending/failed/ready).
+    enum class PrewarmStatus : uint8_t { None, Pending, Ready, Failed };
+    PrewarmStatus prewarm_status(const std::shared_ptr<const ClipAudio>& clip) const;
+    bool prewarm_pending(const std::shared_ptr<const ClipAudio>& clip) const {
+        return prewarm_status(clip) == PrewarmStatus::Pending;
+    }
+    bool prewarm_ready(const std::shared_ptr<const ClipAudio>& clip) const {
+        return prewarm_status(clip) == PrewarmStatus::Ready;
+    }
+    bool prewarm_failed(const std::shared_ptr<const ClipAudio>& clip) const {
+        return prewarm_status(clip) == PrewarmStatus::Failed;
+    }
     // Primes a clip that isn't read yet: the loader reads it when nothing more urgent is waiting ("Priming"
     // above). False, and nothing done, in frame-driven runs, without a loader thread, or for a clip read (or
     // queued to be primed) already. Main thread.

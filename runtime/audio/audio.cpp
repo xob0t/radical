@@ -1714,13 +1714,18 @@ AudioDataLoadState clip_load_state(const AudioClip* clip) {
     switch (data->state()) {
         case ClipAudio::State::Failed: return AudioDataLoadState::Failed;
         case ClipAudio::State::Pending:
-            if (data->load_queued() || (g.mixer && g.mixer->prewarm_pending(data)))
-                return AudioDataLoadState::Loading;
+            if (g.mixer) {
+                const Mixer::PrewarmStatus ps = g.mixer->prewarm_status(data);
+                if (ps == Mixer::PrewarmStatus::Failed) return AudioDataLoadState::Failed;
+                if (ps == Mixer::PrewarmStatus::Pending) return AudioDataLoadState::Loading;
+            }
+            if (data->load_queued()) return AudioDataLoadState::Loading;
             return AudioDataLoadState::Unloaded;
         case ClipAudio::State::Ready:
             if (data->load_type() == LoadType::Streaming && g.mixer) {
-                if (g.mixer->prewarm_failed(data)) return AudioDataLoadState::Failed;
-                if (g.mixer->prewarm_pending(data)) return AudioDataLoadState::Loading;
+                const Mixer::PrewarmStatus ps = g.mixer->prewarm_status(data);
+                if (ps == Mixer::PrewarmStatus::Failed) return AudioDataLoadState::Failed;
+                if (ps == Mixer::PrewarmStatus::Pending) return AudioDataLoadState::Loading;
             }
             return AudioDataLoadState::Loaded;
     }

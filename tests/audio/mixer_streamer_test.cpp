@@ -2760,14 +2760,15 @@ void test_late_open_cursor_catchup() {
         hold_eof->hold = true;
         rig3.mixer.set_bus_pitch(1, 0.5f);
         rig3.run(1024);  // requests kReseeking (target 4096)
-        // Render 3 more blocks while reseek is still pending/blocked on HoldBytes!
+        wait_for([&] { return hold_eof->waiting.load(); });
+        // Render 3 more blocks while reseek is actively blocked inside HoldBytes!
         bool stayed_alive = true;
         for (int b = 0; b < 3; b++) {
             rig3.run(1024, 1);
-            stayed_alive &= rig3.mixer.is_playing(s3) && !s3.stream->drained();
+            stayed_alive &= rig3.mixer.is_playing(s3) && !s3.stream->drained() && !s3.stream->producer_done();
         }
         check(stayed_alive,
-              "mid-reseek EOF: voice stays alive and !drained() across multiple mix_blocks while reseek is in progress");
+              "mid-reseek EOF: voice stays alive with !drained() && !producer_done() while reseek is blocked");
         hold_eof->hold = false;
         wait_for([&] { return s3.stream->opened() && s3.stream->available() >= 4096; });
         for (int b = 0; b < 4; b++) rig3.run(1024);
@@ -2847,6 +2848,45 @@ void test_late_open_cursor_catchup() {
               (long long)s02, int(exact2));
         rig2.mixer.stop(s2);
         rig2.mixer.stop_workers();
+    }
+
+    // 7e. Long streaming one-shot started at pitch 1, then set to pitch 0 BEFORE the first mix_block:
+    //     advance clock while held at pitch 0, let open complete, then restore pitch 1 -> must start at clip[0]
+    //     with zero skipped frames (both source catch_up_gen and zero-pitch mix_block tracking cover one-shots).
+    {
+        BankSpec spec;
+        spec.samples = 132300;  // 3.0 s @ 44100 Hz (>= 2 s long stream)
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto clip_l = [&](int64_t f) { return float(pcm[size_t(2 * f)]) / 32768.0f; };
+        auto gated = std::make_shared<GatedBytes>(bank);
+        auto clip = ClipAudio::deferred("oneshot_zero_pitch", LoadType::Streaming, 2, 44100, spec.samples,
+                                        [gated](std::string*, double*) -> std::shared_ptr<Bytes> { return gated; });
+        RtRig rig(44100);
+        Source s;
+        s.pitch = 1.0f;
+        rig.mixer.play_one_shot(s, clip, 1.0f);
+        // Drop pitch to 0 BEFORE the first mix_block!
+        s.pitch = 0.0f;
+        rig.mixer.update_params(s);
+        rig.run(10240, 1);  // advance 10240 frames while held at pitch 0 and disk gated
+        gated->open_all = true;
+        // Wait for worker to open the one-shot stream while pitch is still 0 (waiting() drops to 0).
+        wait_for([&] {
+            rig.run(1024, 1);
+            return clip->ready() && rig.mixer.waiting() == 0;
+        });
+        const int64_t resume_at = rig.mixer.dsp_frames();
+        s.pitch = 1.0f;
+        rig.mixer.update_params(s);
+        for (int b = 0; b < 6; b++) rig.run(1024, 1);
+        const int64_t s0 = rig.first_sound();
+        bool exact = s0 == resume_at;
+        for (int64_t f = 0; exact && f < 4096; f++) exact = rig.out[size_t(2 * (s0 + f))] == clip_l(f);
+        check(exact, "catch-up long one-shot zero-pitch hold: starts at clip[0] with zero skip (s0=%lld resume=%lld exact=%d)",
+              (long long)s0, (long long)resume_at, int(exact));
+        rig.mixer.stop(s, true);
+        rig.mixer.stop_workers();
     }
 
     // 8. 1:1 fractional PlayScheduled phase parity between on-time and late-open playback (.4 and .6 fractions).
