@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "assets/settings.h"
+#include "bindings/direct.h"
 #include "core/log.h"
 #include "render/formats.h"
 #include "render/half_color.h"
@@ -192,53 +193,19 @@ RADICAL_ICALL("UnityEngine.Texture::get_mipmapCount_Injected(System.IntPtr)", in
     return t ? std::max(1, t->mip_count) : 1;
 }
 
-RADICAL_ICALL("UnityEngine.Texture::GetDataWidth()", int32_t, texture_width_direct, (Il2CppObject* self)) {
-    return texture_get_data_width(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture::GetDataHeight()", int32_t, texture_height_direct, (Il2CppObject* self)) {
-    return texture_get_data_height(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture::get_isReadable()", bool, texture_readable_direct, (Il2CppObject* self)) {
-    return texture_get_is_readable(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture::get_mipmapCount()", int32_t, texture_mips_direct, (Il2CppObject* self)) {
-    return texture_get_mipmap_count(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture::get_texelSize_Injected(UnityEngine.Vector2&)", void, texture_texel_size_direct,
-              (Il2CppObject* self, Vector2* ret)) {
-    texture_get_texel_size(managed::cached_ptr(self), ret);
-}
-
-RADICAL_ICALL("UnityEngine.Texture::set_filterMode(UnityEngine.FilterMode)", void, texture_set_filter_direct,
-              (Il2CppObject* self, int32_t mode)) {
-    texture_set_filter_mode(managed::cached_ptr(self), mode);
-}
-
-RADICAL_ICALL("UnityEngine.Texture::get_filterMode()", int32_t, texture_get_filter_direct, (Il2CppObject* self)) {
-    return texture_get_filter_mode(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture::get_anisoLevel()", int32_t, texture_get_aniso_direct, (Il2CppObject* self)) {
-    return texture_get_aniso(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture::set_anisoLevel(System.Int32)", void, texture_set_aniso_direct,
-              (Il2CppObject* self, int32_t value)) {
-    texture_set_aniso(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Texture::set_wrapMode(UnityEngine.TextureWrapMode)", void, texture_set_wrap_direct,
-              (Il2CppObject* self, int32_t mode)) {
-    texture_set_wrap_mode(managed::cached_ptr(self), mode);
-}
-
-RADICAL_ICALL("UnityEngine.Texture::get_wrapMode()", int32_t, texture_get_wrap_direct, (Il2CppObject* self)) {
-    return texture_get_wrap_mode(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_CALL0("UnityEngine.Texture::GetDataWidth()", int32_t, texture_width_direct, texture_get_data_width)
+RADICAL_DIRECT_CALL0("UnityEngine.Texture::GetDataHeight()", int32_t, texture_height_direct, texture_get_data_height)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_isReadable()", bool, texture_readable_direct, texture_get_is_readable)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_mipmapCount()", int32_t, texture_mips_direct, texture_get_mipmap_count)
+RADICAL_DIRECT_VOID1("UnityEngine.Texture::get_texelSize_Injected(UnityEngine.Vector2&)", texture_texel_size_direct,
+                     texture_get_texel_size, Vector2*)
+RADICAL_DIRECT_SET("UnityEngine.Texture::set_filterMode(UnityEngine.FilterMode)", texture_set_filter_direct,
+                   texture_set_filter_mode, int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_filterMode()", int32_t, texture_get_filter_direct, texture_get_filter_mode)
+RADICAL_DIRECT_PROP("UnityEngine.Texture", anisoLevel, int32_t, "System.Int32", texture_get_aniso, texture_set_aniso)
+RADICAL_DIRECT_SET("UnityEngine.Texture::set_wrapMode(UnityEngine.TextureWrapMode)", texture_set_wrap_direct,
+                   texture_set_wrap_mode, int32_t)
+RADICAL_DIRECT_GET("UnityEngine.Texture::get_wrapMode()", int32_t, texture_get_wrap_direct, texture_get_wrap_mode)
 
 // --- Texture2D ----------------------------------------------------------------------------
 
@@ -508,13 +475,8 @@ RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.IntPtr,System
     write_color(t->pixels.data() + (size_t(y) * t->width + x) * stride, stride, *c);
 }
 
-RADICAL_ICALL("UnityEngine.Texture2D::get_isReadable()", bool, texture2d_readable_direct, (Il2CppObject* self)) {
-    return texture2d_get_is_readable(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Texture2D::get_format()", int32_t, texture2d_format_direct, (Il2CppObject* self)) {
-    return texture2d_get_format(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.Texture2D::get_isReadable()", bool, texture2d_readable_direct, texture2d_get_is_readable)
+RADICAL_DIRECT_GET("UnityEngine.Texture2D::get_format()", int32_t, texture2d_format_direct, texture2d_get_format)
 
 RADICAL_ICALL("UnityEngine.Texture2D::get_whiteTexture()", Il2CppObject*, texture2d_white_direct, ()) {
     return managed::wrapper_of(white_texture());
@@ -524,10 +486,8 @@ RADICAL_ICALL("UnityEngine.Texture2D::get_blackTexture()", Il2CppObject*, textur
     return managed::wrapper_of(black_texture());
 }
 
-RADICAL_ICALL("UnityEngine.Texture2D::ApplyImpl(System.Boolean,System.Boolean)", void, texture2d_apply_direct,
-              (Il2CppObject* self, bool update_mips, bool make_non_readable)) {
-    texture2d_apply(managed::cached_ptr(self), update_mips, make_non_readable);
-}
+RADICAL_DIRECT_VOID2("UnityEngine.Texture2D::ApplyImpl(System.Boolean,System.Boolean)", texture2d_apply_direct,
+                     texture2d_apply, bool, bool)
 
 RADICAL_ICALL("UnityEngine.Texture2D::SetPixelImpl_Injected(System.Int32,System.Int32,System.Int32,UnityEngine.Color&)",
               void, texture2d_set_pixel_direct, (Il2CppObject* self, int mip, int x, int y, const Color* c)) {
@@ -544,10 +504,8 @@ RADICAL_ICALL("UnityEngine.Texture2D::GetPixels(System.Int32,System.Int32,System
     return texture2d_get_pixels(managed::cached_ptr(self), x, y, w, h, mip);
 }
 
-RADICAL_ICALL("UnityEngine.Texture2D::GetPixels32(System.Int32)", Il2CppArray*, texture2d_get_pixels32_direct,
-              (Il2CppObject* self, int mip)) {
-    return texture2d_get_pixels32(managed::cached_ptr(self), mip);
-}
+RADICAL_DIRECT_CALL1("UnityEngine.Texture2D::GetPixels32(System.Int32)", Il2CppArray*, texture2d_get_pixels32_direct,
+                     texture2d_get_pixels32, int)
 
 static ManagedSpanWrapper pixel_span(Il2CppArray* colors) {
     return {managed::array_data(colors), colors ? int32_t(il2cpp::il2cpp_array_length(colors)) : 0};
@@ -651,11 +609,8 @@ RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(System.IntPtr,Unit
     t->dirty = true;
 }
 
-RADICAL_ICALL("UnityEngine.Texture2D::ReadPixelsImpl_Injected(UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)",
-              void, texture2d_read_pixels_direct,
-              (Il2CppObject* self, const Rect* source, int32_t x, int32_t y, bool recalculate_mips)) {
-    texture2d_read_pixels(managed::cached_ptr(self), source, x, y, recalculate_mips);
-}
+RADICAL_DIRECT_VOID4("UnityEngine.Texture2D::ReadPixelsImpl_Injected(UnityEngine.Rect&,System.Int32,System.Int32,System.Boolean)",
+                     texture2d_read_pixels_direct, texture2d_read_pixels, const Rect*, int32_t, int32_t, bool)
 
 // GetPixelData / GetRawTextureData<T>: a pointer to the texture's data, which the script may write before Apply.
 RADICAL_ICALL("UnityEngine.Texture2D::GetWritableImageData_Injected(System.IntPtr,System.Int32)", intptr_t,
@@ -846,35 +801,18 @@ RADICAL_ICALL("UnityEngine.RenderTexture::ReleaseTemporary_Injected(System.IntPt
     release_temporary(object_cast<RenderTexture>(rt));
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::Create()", bool, render_texture_create_direct, (Il2CppObject* self)) {
-    return render_texture_create(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::IsCreated()", bool, render_texture_created_direct, (Il2CppObject* self)) {
-    return render_texture_is_created(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::Release()", void, render_texture_release_direct, (Il2CppObject* self)) {
-    render_texture_release(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::get_width()", int32_t, render_texture_width_direct, (Il2CppObject* self)) {
-    return render_texture_get_width(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::get_height()", int32_t, render_texture_height_direct, (Il2CppObject* self)) {
-    return render_texture_get_height(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::set_width(System.Int32)", void, render_texture_set_width_direct,
-              (Il2CppObject* self, int32_t width)) {
-    render_texture_set_width(managed::cached_ptr(self), width);
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::set_height(System.Int32)", void, render_texture_set_height_direct,
-              (Il2CppObject* self, int32_t height)) {
-    render_texture_set_height(managed::cached_ptr(self), height);
-}
+RADICAL_DIRECT_CALL0("UnityEngine.RenderTexture::Create()", bool, render_texture_create_direct, render_texture_create)
+RADICAL_DIRECT_CALL0("UnityEngine.RenderTexture::IsCreated()", bool, render_texture_created_direct,
+                     render_texture_is_created)
+RADICAL_DIRECT_VOID0("UnityEngine.RenderTexture::Release()", render_texture_release_direct, render_texture_release)
+RADICAL_DIRECT_GET("UnityEngine.RenderTexture::get_width()", int32_t, render_texture_width_direct,
+                   render_texture_get_width)
+RADICAL_DIRECT_GET("UnityEngine.RenderTexture::get_height()", int32_t, render_texture_height_direct,
+                   render_texture_get_height)
+RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_width(System.Int32)", render_texture_set_width_direct,
+                   render_texture_set_width, int32_t)
+RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_height(System.Int32)", render_texture_set_height_direct,
+                   render_texture_set_height, int32_t)
 
 RADICAL_ICALL("UnityEngine.RenderTexture::get_depth()", int32_t, render_texture_depth_direct, (Il2CppObject* self)) {
     auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
@@ -890,44 +828,30 @@ RADICAL_ICALL("UnityEngine.RenderTexture::get_graphicsFormat()", int32_t, render
     return render_texture_get_color_format(managed::cached_ptr(self), false);
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::set_graphicsFormat(UnityEngine.Experimental.Rendering.GraphicsFormat)", void,
-              render_texture_set_format_direct, (Il2CppObject* self, int32_t format)) {
-    render_texture_set_color_format(managed::cached_ptr(self), format);
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::SetSRGBReadWrite(System.Boolean)", void, render_texture_set_srgb_direct,
-              (Il2CppObject* self, bool srgb)) {
-    render_texture_set_srgb(managed::cached_ptr(self), srgb);
-}
+RADICAL_DIRECT_SET("UnityEngine.RenderTexture::set_graphicsFormat(UnityEngine.Experimental.Rendering.GraphicsFormat)",
+                   render_texture_set_format_direct, render_texture_set_color_format, int32_t)
+RADICAL_DIRECT_VOID1("UnityEngine.RenderTexture::SetSRGBReadWrite(System.Boolean)", render_texture_set_srgb_direct,
+                     render_texture_set_srgb, bool)
 
 RADICAL_ICALL("UnityEngine.RenderTexture::get_sRGB()", bool, render_texture_srgb_direct, (Il2CppObject* self)) {
     auto* rt = object_cast<RenderTexture>(managed::cached_ptr(self));
     return rt && rt->srgb;
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::GetDescriptor_Injected(UnityEngine.RenderTextureDescriptor&)", void,
-              render_texture_descriptor_direct, (Il2CppObject* self, void* ret)) {
-    render_texture_get_descriptor(managed::cached_ptr(self), ret);
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected(UnityEngine.RenderTextureDescriptor&)", void,
-              render_texture_set_descriptor_direct, (Il2CppObject* self, const void* desc)) {
-    render_texture_set_descriptor(managed::cached_ptr(self), desc);
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::ReleaseTemporary(UnityEngine.RenderTexture)", void,
-              render_texture_release_temporary_direct, (Il2CppObject* rt)) {
-    render_texture_release_temporary(managed::cached_ptr(rt));
-}
+RADICAL_DIRECT_VOID1("UnityEngine.RenderTexture::GetDescriptor_Injected(UnityEngine.RenderTextureDescriptor&)",
+                     render_texture_descriptor_direct, render_texture_get_descriptor, void*)
+RADICAL_DIRECT_VOID1(
+    "UnityEngine.RenderTexture::SetRenderTextureDescriptor_Injected(UnityEngine.RenderTextureDescriptor&)",
+    render_texture_set_descriptor_direct, render_texture_set_descriptor, const void*)
+RADICAL_DIRECT_VOID0("UnityEngine.RenderTexture::ReleaseTemporary(UnityEngine.RenderTexture)",
+                     render_texture_release_temporary_direct, render_texture_release_temporary)
 
 RADICAL_ICALL("UnityEngine.RenderTexture::GetActive()", Il2CppObject*, render_texture_active_direct, ()) {
     return managed::wrapper_of(active_target());
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::SetActive(UnityEngine.RenderTexture)", void, render_texture_set_active_direct,
-              (Il2CppObject* rt)) {
-    render_texture_set_active(managed::cached_ptr(rt));
-}
+RADICAL_DIRECT_VOID0("UnityEngine.RenderTexture::SetActive(UnityEngine.RenderTexture)",
+                     render_texture_set_active_direct, render_texture_set_active)
 
 // --- GraphicsFormatUtility, SystemInfo -------------------------------------------------------------
 

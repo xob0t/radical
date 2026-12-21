@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "assets/settings.h"
+#include "bindings/direct.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "player/player.h"
@@ -124,9 +125,7 @@ RADICAL_ICALL("UnityEngine.Sprite::get_texture_Injected(System.IntPtr)", intptr_
     return managed::return_object(sprite_texture(self));
 }
 
-RADICAL_ICALL("UnityEngine.Sprite::get_texture()", Il2CppObject*, sprite_get_texture_direct, (Il2CppObject* self)) {
-    return managed::wrapper_of(sprite_texture(managed::cached_ptr(self)));
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Sprite::get_texture()", sprite_get_texture_direct, sprite_texture)
 
 RADICAL_ICALL("UnityEngine.Sprite::get_extrude_Injected(System.IntPtr)", uint32_t, sprite_get_extrude, (intptr_t self)) {
     auto* s = object_cast<Sprite>(self);
@@ -352,10 +351,8 @@ RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(System.IntPtr,UnityEngi
     r->compute_world_bounds(ret->center, ret->extents);
 }
 
-RADICAL_ICALL("UnityEngine.Renderer::get_bounds_Injected(UnityEngine.Bounds&)", void, renderer_get_bounds_direct,
-              (Il2CppObject* self, Bounds* ret)) {
-    renderer_get_bounds(managed::cached_ptr(self), ret);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.Renderer::get_bounds_Injected(UnityEngine.Bounds&)", renderer_get_bounds_direct,
+                     renderer_get_bounds, Bounds*)
 
 RADICAL_ICALL("UnityEngine.Renderer::set_bounds_Injected(System.IntPtr,UnityEngine.Bounds&)", void, renderer_set_bounds,
               (intptr_t self, const Bounds* b)) {
@@ -484,62 +481,30 @@ RADICAL_ICALL("UnityEngine.Renderer::SetMaterialArray_Injected(System.IntPtr,Uni
 
 // Unity 2020 passes object wrappers directly. Single materials come back as wrappers instead of
 // GCHandles, while both binding forms use managed Material[] for the array operations.
-RADICAL_ICALL("UnityEngine.Renderer::GetMaterial()", Il2CppObject*, renderer_get_material_direct, (Il2CppObject* self)) {
-    return managed::wrapper_of(renderer_material(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::GetSharedMaterial()", Il2CppObject*, renderer_get_shared_material_direct,
-              (Il2CppObject* self)) {
-    return managed::wrapper_of(renderer_shared_material(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::SetMaterial(UnityEngine.Material)", void, renderer_set_material_direct,
-              (Il2CppObject* self, Il2CppObject* mat)) {
-    renderer_set_material(managed::cached_ptr(self), managed::cached_ptr(mat));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::GetMaterialCount()", int32_t, renderer_get_material_count_direct,
-              (Il2CppObject* self)) {
-    return renderer_get_material_count(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::GetMaterialArray()", Il2CppArray*, renderer_get_material_array_direct,
-              (Il2CppObject* self)) {
-    return renderer_get_material_array(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::GetSharedMaterialArray()", Il2CppArray*, renderer_get_shared_material_array_direct,
-              (Il2CppObject* self)) {
-    return renderer_get_shared_material_array(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::CopyMaterialArray(UnityEngine.Material[])", void, renderer_copy_material_array_direct,
-              (Il2CppObject* self, Il2CppArray* out)) {
-    renderer_copy_material_array(managed::cached_ptr(self), out);
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::CopySharedMaterialArray(UnityEngine.Material[])", void,
-              renderer_copy_shared_material_array_direct, (Il2CppObject* self, Il2CppArray* out)) {
-    renderer_copy_shared_material_array(managed::cached_ptr(self), out);
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Renderer::GetMaterial()", renderer_get_material_direct, renderer_material)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Renderer::GetSharedMaterial()", renderer_get_shared_material_direct,
+                       renderer_shared_material)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Renderer::SetMaterial(UnityEngine.Material)", renderer_set_material_direct,
+                       renderer_set_material)
+RADICAL_DIRECT_CALL0("UnityEngine.Renderer::GetMaterialCount()", int32_t, renderer_get_material_count_direct,
+                     renderer_get_material_count)
+RADICAL_DIRECT_CALL0("UnityEngine.Renderer::GetMaterialArray()", Il2CppArray*, renderer_get_material_array_direct,
+                     renderer_get_material_array)
+RADICAL_DIRECT_CALL0("UnityEngine.Renderer::GetSharedMaterialArray()", Il2CppArray*,
+                     renderer_get_shared_material_array_direct, renderer_get_shared_material_array)
+RADICAL_DIRECT_VOID1("UnityEngine.Renderer::CopyMaterialArray(UnityEngine.Material[])",
+                     renderer_copy_material_array_direct, renderer_copy_material_array, Il2CppArray*)
+RADICAL_DIRECT_VOID1("UnityEngine.Renderer::CopySharedMaterialArray(UnityEngine.Material[])",
+                     renderer_copy_shared_material_array_direct, renderer_copy_shared_material_array, Il2CppArray*)
 
 RADICAL_ICALL("UnityEngine.Renderer::SetMaterialArray(UnityEngine.Material[])", void, renderer_set_material_array_direct,
               (Il2CppObject* self, Il2CppArray* mats)) {
     renderer_set_material_array(managed::cached_ptr(self), mats, mats ? int32_t(il2cpp::il2cpp_array_length(mats)) : 0);
 }
 
-RADICAL_ICALL("UnityEngine.Renderer::get_enabled()", bool, renderer_get_enabled_direct, (Il2CppObject* self)) {
-    return renderer_get_enabled(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::set_enabled(System.Boolean)", void, renderer_set_enabled_direct,
-              (Il2CppObject* self, bool value)) {
-    renderer_set_enabled(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::get_isVisible()", bool, renderer_get_is_visible_direct, (Il2CppObject* self)) {
-    return renderer_get_is_visible(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_PROP("UnityEngine.Renderer", enabled, bool, "System.Boolean", renderer_get_enabled, renderer_set_enabled)
+RADICAL_DIRECT_GET("UnityEngine.Renderer::get_isVisible()", bool, renderer_get_is_visible_direct,
+                   renderer_get_is_visible)
 
 RADICAL_ICALL("UnityEngine.Renderer::Internal_SetPropertyBlock_Injected(System.IntPtr,System.IntPtr)", void,
               renderer_set_property_block, (intptr_t self, intptr_t mpb_ptr)) {
@@ -687,23 +652,10 @@ RADICAL_ICALL("UnityEngine.Renderer::set_receiveShadows_Injected(System.IntPtr,S
 
 #ifndef __vita__
 // Older players pass the managed Renderer as the receiver.
-RADICAL_ICALL("UnityEngine.Renderer::get_shadowCastingMode()", int32_t, renderer_get_cast_direct, (Il2CppObject* self)) {
-    return renderer_get_cast(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::set_shadowCastingMode(UnityEngine.Rendering.ShadowCastingMode)", void,
-              renderer_set_cast_direct, (Il2CppObject* self, int32_t v)) {
-    renderer_set_cast(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::get_receiveShadows()", bool, renderer_get_receive_direct, (Il2CppObject* self)) {
-    return renderer_get_receive(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Renderer::set_receiveShadows(System.Boolean)", void, renderer_set_receive_direct,
-              (Il2CppObject* self, bool v)) {
-    renderer_set_receive(managed::cached_ptr(self), v);
-}
+RADICAL_DIRECT_PROP("UnityEngine.Renderer", shadowCastingMode, int32_t, "UnityEngine.Rendering.ShadowCastingMode",
+                    renderer_get_cast, renderer_set_cast)
+RADICAL_DIRECT_PROP("UnityEngine.Renderer", receiveShadows, bool, "System.Boolean", renderer_get_receive,
+                    renderer_set_receive)
 #endif
 
 RADICAL_ICALL("UnityEngine.Renderer::get_renderingLayerMask_Injected(System.IntPtr)", uint32_t, renderer_get_layer_mask,
@@ -738,10 +690,8 @@ RADICAL_ICALL("UnityEngine.Renderer::get_isPartOfStaticBatch_Injected(System.Int
 }
 
 #ifndef __vita__
-RADICAL_ICALL("UnityEngine.Renderer::get_isPartOfStaticBatch()", bool, renderer_is_part_of_static_batch_direct,
-              (Il2CppObject* self)) {
-    return renderer_is_part_of_static_batch(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.Renderer::get_isPartOfStaticBatch()", bool, renderer_is_part_of_static_batch_direct,
+                   renderer_is_part_of_static_batch)
 #endif
 
 RADICAL_ICALL("UnityEngine.Renderer::get_localToWorldMatrix_Injected(System.IntPtr,UnityEngine.Matrix4x4&)", void,
@@ -934,26 +884,14 @@ RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_updateWhenOffscreen_Injected
     if (auto* skin = object_cast<SkinnedMeshRenderer>(self)) skin->update_when_offscreen = value;
 }
 
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_updateWhenOffscreen()", bool, skinned_get_offscreen_direct,
-              (Il2CppObject* self)) {
-    return skinned_get_offscreen(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_updateWhenOffscreen(System.Boolean)", void,
-              skinned_set_offscreen_direct, (Il2CppObject* self, bool value)) {
-    skinned_set_offscreen(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.SkinnedMeshRenderer", updateWhenOffscreen, bool, "System.Boolean",
+                    skinned_get_offscreen, skinned_set_offscreen)
 
 // Unity 2020 exposes localBounds on SkinnedMeshRenderer via this pair.
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::GetLocalAABB_Injected(UnityEngine.Bounds&)", void,
-              skinned_get_local_aabb, (Il2CppObject* self, Bounds* ret)) {
-    renderer_get_local_bounds(managed::cached_ptr(self), ret);
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::SetLocalAABB_Injected(UnityEngine.Bounds&)", void,
-              skinned_set_local_aabb, (Il2CppObject* self, const Bounds* value)) {
-    renderer_set_local_bounds(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.SkinnedMeshRenderer::GetLocalAABB_Injected(UnityEngine.Bounds&)",
+                     skinned_get_local_aabb, renderer_get_local_bounds, Bounds*)
+RADICAL_DIRECT_VOID1("UnityEngine.SkinnedMeshRenderer::SetLocalAABB_Injected(UnityEngine.Bounds&)",
+                     skinned_set_local_aabb, renderer_set_local_bounds, const Bounds*)
 
 static Mesh* skinned_mesh(intptr_t self) {
     auto* skin = object_cast<SkinnedMeshRenderer>(self);
@@ -1019,35 +957,14 @@ RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_bones_Injected(System.IntPtr
     }
 }
 
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_sharedMesh()", Il2CppObject*, skinned_get_mesh_direct,
-              (Il2CppObject* self)) {
-    return managed::wrapper_of(skinned_mesh(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_sharedMesh(UnityEngine.Mesh)", void, skinned_set_mesh_direct,
-              (Il2CppObject* self, Il2CppObject* mesh)) {
-    skinned_set_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_rootBone()", Il2CppObject*, skinned_get_root_direct,
-              (Il2CppObject* self)) {
-    return managed::wrapper_of(skinned_root_bone(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_rootBone(UnityEngine.Transform)", void, skinned_set_root_direct,
-              (Il2CppObject* self, Il2CppObject* bone)) {
-    skinned_set_root(managed::cached_ptr(self), managed::cached_ptr(bone));
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::get_bones()", Il2CppArray*, skinned_get_bones_direct,
-              (Il2CppObject* self)) {
-    return skinned_get_bones(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.SkinnedMeshRenderer::set_bones(UnityEngine.Transform[])", void, skinned_set_bones_direct,
-              (Il2CppObject* self, Il2CppArray* bones)) {
-    skinned_set_bones(managed::cached_ptr(self), bones);
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.SkinnedMeshRenderer::get_sharedMesh()", skinned_get_mesh_direct, skinned_mesh)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.SkinnedMeshRenderer::set_sharedMesh(UnityEngine.Mesh)", skinned_set_mesh_direct,
+                       skinned_set_mesh)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.SkinnedMeshRenderer::get_rootBone()", skinned_get_root_direct, skinned_root_bone)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.SkinnedMeshRenderer::set_rootBone(UnityEngine.Transform)", skinned_set_root_direct,
+                       skinned_set_root)
+RADICAL_DIRECT_PROP("UnityEngine.SkinnedMeshRenderer", bones, Il2CppArray*, "UnityEngine.Transform[]",
+                    skinned_get_bones, skinned_set_bones)
 
 // --- MeshFilter -----------------------------------------------------------------------------
 
@@ -1087,24 +1004,13 @@ RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh_Injected(System.IntPtr,System.In
 }
 
 // Unity 2020 passes and returns managed Mesh wrappers directly.
-RADICAL_ICALL("UnityEngine.MeshFilter::get_sharedMesh()", Il2CppObject*, mesh_filter_get_shared_mesh_direct,
-              (Il2CppObject* self)) {
-    return managed::wrapper_of(mesh_filter_shared_mesh(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.MeshFilter::set_sharedMesh(UnityEngine.Mesh)", void, mesh_filter_set_shared_mesh_direct,
-              (Il2CppObject* self, Il2CppObject* mesh)) {
-    mesh_filter_set_shared_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
-}
-
-RADICAL_ICALL("UnityEngine.MeshFilter::get_mesh()", Il2CppObject*, mesh_filter_get_mesh_direct, (Il2CppObject* self)) {
-    return managed::wrapper_of(mesh_filter_active_mesh(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.MeshFilter::set_mesh(UnityEngine.Mesh)", void, mesh_filter_set_mesh_direct,
-              (Il2CppObject* self, Il2CppObject* mesh)) {
-    mesh_filter_set_mesh(managed::cached_ptr(self), managed::cached_ptr(mesh));
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.MeshFilter::get_sharedMesh()", mesh_filter_get_shared_mesh_direct,
+                       mesh_filter_shared_mesh)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.MeshFilter::set_sharedMesh(UnityEngine.Mesh)", mesh_filter_set_shared_mesh_direct,
+                       mesh_filter_set_shared_mesh)
+RADICAL_DIRECT_GET_OBJ("UnityEngine.MeshFilter::get_mesh()", mesh_filter_get_mesh_direct, mesh_filter_active_mesh)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.MeshFilter::set_mesh(UnityEngine.Mesh)", mesh_filter_set_mesh_direct,
+                       mesh_filter_set_mesh)
 
 // --- SpriteMask -----------------------------------------------------------------------------
 

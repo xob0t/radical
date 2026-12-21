@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "bindings/direct.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
 #include "core/native_handle_table.h"
@@ -13,7 +14,6 @@
 
 using namespace radical;
 using namespace radical::render;
-using bindings::string_class;
 using managed::ManagedSpanWrapper;
 
 namespace {
@@ -152,13 +152,7 @@ RADICAL_ICALL("UnityEngine.Material::ComputeCRC_Injected(System.IntPtr)", int32_
 RADICAL_ICALL("UnityEngine.Material::GetShaderKeywords_Injected(System.IntPtr)", Il2CppArray*, material_get_keywords,
               (intptr_t self)) {
     auto* m = object_cast<Material>(self);
-    size_t n = m ? m->keywords.size() : 0;
-    Il2CppArray* a = il2cpp::il2cpp_array_new(string_class(), n);
-    auto** slots = static_cast<Il2CppObject**>(managed::array_data(a));
-    for (size_t i = 0; i < n; i++)
-        managed::store_ref(reinterpret_cast<Il2CppObject*>(a), &slots[i],
-                           reinterpret_cast<Il2CppObject*>(il2cpp::il2cpp_string_new(m->keywords[i].c_str())));
-    return a;
+    return bindings::string_array(m ? m->keywords : std::vector<std::string>{});
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetShaderKeywords_Injected(System.IntPtr,System.String[])", void, material_set_keywords,
@@ -344,51 +338,26 @@ RADICAL_ICALL("UnityEngine.Material::get_shader()", Il2CppObject*, material_get_
     return managed::wrapper_of(m ? m->shader : nullptr);
 }
 
-RADICAL_ICALL("UnityEngine.Material::set_shader(UnityEngine.Shader)", void, material_set_shader_direct,
-              (Il2CppObject* self, Il2CppObject* shader)) {
-    material_set_shader(managed::cached_ptr(self), managed::cached_ptr(shader));
-}
-
-RADICAL_ICALL("UnityEngine.Material::HasProperty(System.Int32)", bool, material_has_property_direct,
-              (Il2CppObject* self, int32_t name)) {
-    return material_has_property(managed::cached_ptr(self), name);
-}
-
-RADICAL_ICALL("UnityEngine.Material::GetFirstPropertyNameIdByAttribute(UnityEngine.Rendering.ShaderPropertyFlags)",
-              int32_t, material_first_property_by_attribute_direct, (Il2CppObject* self, int32_t flags)) {
-    return material_first_property_by_attribute(managed::cached_ptr(self), flags);
-}
-
-RADICAL_ICALL("UnityEngine.Material::SetFloatImpl(System.Int32,System.Single)", void, material_set_float_direct,
-              (Il2CppObject* self, int32_t name, float value)) {
-    material_set_float(managed::cached_ptr(self), name, value);
-}
-
-RADICAL_ICALL("UnityEngine.Material::GetFloatImpl(System.Int32)", float, material_get_float_direct,
-              (Il2CppObject* self, int32_t name)) {
-    return material_get_float(managed::cached_ptr(self), name);
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Material::set_shader(UnityEngine.Shader)", material_set_shader_direct,
+                       material_set_shader)
+RADICAL_DIRECT_CALL1("UnityEngine.Material::HasProperty(System.Int32)", bool, material_has_property_direct,
+                     material_has_property, int32_t)
+RADICAL_DIRECT_CALL1("UnityEngine.Material::GetFirstPropertyNameIdByAttribute(UnityEngine.Rendering.ShaderPropertyFlags)",
+                     int32_t, material_first_property_by_attribute_direct, material_first_property_by_attribute, int32_t)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::SetFloatImpl(System.Int32,System.Single)", material_set_float_direct,
+                     material_set_float, int32_t, float)
+RADICAL_DIRECT_CALL1("UnityEngine.Material::GetFloatImpl(System.Int32)", float, material_get_float_direct,
+                     material_get_float, int32_t)
 
 // Color and Matrix4x4 are still passed by reference in 2020, with a managed Material receiver.
-RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
-              material_set_color_direct, (Il2CppObject* self, int32_t name, const Color* color)) {
-    material_set_color(managed::cached_ptr(self), name, color);
-}
-
-RADICAL_ICALL("UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)", void,
-              material_get_color_direct, (Il2CppObject* self, int32_t name, Color* ret)) {
-    material_get_color(managed::cached_ptr(self), name, ret);
-}
-
-RADICAL_ICALL("UnityEngine.Material::SetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)", void,
-              material_set_matrix_direct, (Il2CppObject* self, int32_t name, const Matrix4* mat)) {
-    material_set_matrix(managed::cached_ptr(self), name, mat);
-}
-
-RADICAL_ICALL("UnityEngine.Material::GetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)", void,
-              material_get_matrix_direct, (Il2CppObject* self, int32_t name, Matrix4* ret)) {
-    material_get_matrix(managed::cached_ptr(self), name, ret);
-}
+RADICAL_DIRECT_VOID2("UnityEngine.Material::SetColorImpl_Injected(System.Int32,UnityEngine.Color&)",
+                     material_set_color_direct, material_set_color, int32_t, const Color*)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::GetColorImpl_Injected(System.Int32,UnityEngine.Color&)",
+                     material_get_color_direct, material_get_color, int32_t, Color*)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::SetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)",
+                     material_set_matrix_direct, material_set_matrix, int32_t, const Matrix4*)
+RADICAL_DIRECT_VOID2("UnityEngine.Material::GetMatrixImpl_Injected(System.Int32,UnityEngine.Matrix4x4&)",
+                     material_get_matrix_direct, material_get_matrix, int32_t, Matrix4*)
 
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl(System.Int32,UnityEngine.Texture)", void, material_set_texture_direct,
               (Il2CppObject* self, int32_t name, Il2CppObject* tex)) {

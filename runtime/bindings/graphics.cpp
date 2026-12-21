@@ -1,4 +1,5 @@
 // Icalls of Graphics (DrawMesh, DrawMeshNow, Blit) and the built-in pipeline's settings.
+#include "bindings/direct.h"
 #include "core/log.h"
 #include "render/camera.h"
 #include "render/formats.h"
@@ -66,15 +67,10 @@ RADICAL_ICALL("UnityEngine.RenderTexture::GetDepthBuffer_Injected(System.IntPtr,
     *out = render_buffer(self, true);
 }
 
-RADICAL_ICALL("UnityEngine.RenderTexture::GetColorBuffer_Injected(UnityEngine.RenderBuffer&)", void,
-              render_texture_color_buffer_direct, (Il2CppObject* self, RenderBuffer* out)) {
-    render_texture_color_buffer(managed::cached_ptr(self), out);
-}
-
-RADICAL_ICALL("UnityEngine.RenderTexture::GetDepthBuffer_Injected(UnityEngine.RenderBuffer&)", void,
-              render_texture_depth_buffer_direct, (Il2CppObject* self, RenderBuffer* out)) {
-    render_texture_depth_buffer(managed::cached_ptr(self), out);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.RenderTexture::GetColorBuffer_Injected(UnityEngine.RenderBuffer&)",
+                     render_texture_color_buffer_direct, render_texture_color_buffer, RenderBuffer*)
+RADICAL_DIRECT_VOID1("UnityEngine.RenderTexture::GetDepthBuffer_Injected(UnityEngine.RenderBuffer&)",
+                     render_texture_depth_buffer_direct, render_texture_depth_buffer, RenderBuffer*)
 
 RADICAL_ICALL("UnityEngine.Graphics::Internal_SetRTSimple_Injected(UnityEngine.RenderBuffer&,UnityEngine.RenderBuffer&,System.Int32,UnityEngine.CubemapFace,System.Int32)",
               void, graphics_set_rt_simple,
@@ -123,10 +119,8 @@ RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMaterial5_Injected(System.IntP
     if (!set_rt) set_active_target(saved);
 }
 
-RADICAL_ICALL("UnityEngine.Graphics::Blit2(UnityEngine.Texture,UnityEngine.RenderTexture)", void, graphics_blit2_direct,
-              (Il2CppObject* source, Il2CppObject* dest)) {
-    graphics_blit2(managed::cached_ptr(source), managed::cached_ptr(dest));
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Graphics::Blit2(UnityEngine.Texture,UnityEngine.RenderTexture)",
+                       graphics_blit2_direct, graphics_blit2)
 
 RADICAL_ICALL("UnityEngine.Graphics::Internal_BlitMaterial5(UnityEngine.Texture,UnityEngine.RenderTexture,UnityEngine.Material,System.Int32,System.Boolean)",
               void, graphics_blit_material5_direct,

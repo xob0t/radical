@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "bindings/box_collider.h"
+#include "bindings/direct.h"
 #include "physics3d/scene.h"
 #include "physics3d/world.h"
 #include "player/active.h"
@@ -57,14 +58,9 @@ RADICAL_ICALL("UnityEngine.Collider::set_enabled_Injected(System.IntPtr,System.B
     }
 }
 
-RADICAL_ICALL("UnityEngine.Collider::get_enabled()", bool, collider_enabled, (Il2CppObject* self)) {
-    return collider_enabled_native(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Collider::set_enabled(System.Boolean)", void, collider_set_enabled,
-              (Il2CppObject* self, bool value)) {
-    collider_set_enabled_native(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_GET("UnityEngine.Collider::get_enabled()", bool, collider_enabled, collider_enabled_native)
+RADICAL_DIRECT_SET("UnityEngine.Collider::set_enabled(System.Boolean)", collider_set_enabled,
+                   collider_set_enabled_native, bool)
 
 RADICAL_ICALL("UnityEngine.Collider::get_isTrigger()", bool, collider_get_trigger, (Il2CppObject* self)) {
     auto* flag = trigger_flag(object_from_ptr(managed::cached_ptr(self)));
@@ -101,14 +97,9 @@ RADICAL_ICALL("UnityEngine.MeshCollider::set_sharedMesh_Injected(System.IntPtr,S
     }
 }
 
-RADICAL_ICALL("UnityEngine.MeshCollider::get_sharedMesh()", Il2CppObject*, mesh_get_shared, (Il2CppObject* self)) {
-    return managed::wrapper_of(shared_mesh(managed::cached_ptr(self)));
-}
-
-RADICAL_ICALL("UnityEngine.MeshCollider::set_sharedMesh(UnityEngine.Mesh)", void, mesh_set_shared,
-              (Il2CppObject* self, Il2CppObject* mesh)) {
-    mesh_set_shared_native(managed::cached_ptr(self), managed::cached_ptr(mesh));
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.MeshCollider::get_sharedMesh()", mesh_get_shared, shared_mesh)
+RADICAL_DIRECT_SET_OBJ("UnityEngine.MeshCollider::set_sharedMesh(UnityEngine.Mesh)", mesh_set_shared,
+                       mesh_set_shared_native)
 
 RADICAL_ICALL("UnityEngine.MeshCollider::get_convex_Injected(System.IntPtr)", bool, mesh_get_convex_native,
               (intptr_t self)) {
@@ -124,14 +115,8 @@ RADICAL_ICALL("UnityEngine.MeshCollider::set_convex_Injected(System.IntPtr,Syste
     }
 }
 
-RADICAL_ICALL("UnityEngine.MeshCollider::get_convex()", bool, mesh_get_convex, (Il2CppObject* self)) {
-    return mesh_get_convex_native(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.MeshCollider::set_convex(System.Boolean)", void, mesh_set_convex,
-              (Il2CppObject* self, bool value)) {
-    mesh_set_convex_native(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_GET("UnityEngine.MeshCollider::get_convex()", bool, mesh_get_convex, mesh_get_convex_native)
+RADICAL_DIRECT_SET("UnityEngine.MeshCollider::set_convex(System.Boolean)", mesh_set_convex, mesh_set_convex_native, bool)
 
 struct WorldCapsule {
     Vector3 center, axis;
@@ -305,15 +290,13 @@ RADICAL_ICALL("UnityEngine.CharacterController::set_center_Injected(UnityEngine.
     }
 }
 
-RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)", int32_t, cc_move,
-              (Il2CppObject* self, const Vector3* motion)) {
-    return motion ? move(controller(self), *motion) : 0;
-}
-
 RADICAL_ICALL("UnityEngine.CharacterController::Move_Injected(System.IntPtr,UnityEngine.Vector3&)", int32_t,
               cc_move_native, (intptr_t self, const Vector3* motion)) {
     return motion ? move(object_cast<CharacterController>(self), *motion) : 0;
 }
+
+RADICAL_DIRECT_CALL1("UnityEngine.CharacterController::Move_Injected(UnityEngine.Vector3&)", int32_t, cc_move,
+                     cc_move_native, const Vector3*)
 
 RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               cc_get_velocity_native, (intptr_t self, Vector3* ret)) {
@@ -321,10 +304,8 @@ RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(System.Int
     if (ret) *ret = c ? c->velocity : Vector3{};
 }
 
-RADICAL_ICALL("UnityEngine.CharacterController::get_velocity_Injected(UnityEngine.Vector3&)", void, cc_get_velocity,
-              (Il2CppObject* self, Vector3* ret)) {
-    cc_get_velocity_native(managed::cached_ptr(self), ret);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.CharacterController::get_velocity_Injected(UnityEngine.Vector3&)", cc_get_velocity,
+                     cc_get_velocity_native, Vector3*)
 
 RADICAL_ICALL("UnityEngine.CharacterController::set_radius_Injected(System.IntPtr,System.Single)", void,
               cc_set_radius_native, (intptr_t self, float value)) {

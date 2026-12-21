@@ -1,4 +1,5 @@
 // Unity 2020 direct icalls use managed receivers, including the injected struct accessors.
+#include "bindings/direct.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
 #include "scripting/icalls.h"
@@ -87,16 +88,6 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_collisionDetectionMode_Injected(System
     }
 }
 
-RADICAL_ICALL("UnityEngine.Rigidbody::get_detectCollisions()", bool, rb_get_detection, (Il2CppObject* self)) {
-    auto* rb = body(self);
-    return rb && rb->detect_collisions;
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::set_detectCollisions(System.Boolean)", void, rb_set_detection,
-              (Il2CppObject* self, bool value)) {
-    if (auto* rb = body(self)) rb->set_detect_collisions(value);
-}
-
 RADICAL_ICALL("UnityEngine.Rigidbody::get_detectCollisions_Injected(System.IntPtr)", bool, rb_get_detection_native,
               (intptr_t self)) {
     auto* rb = object_cast<Rigidbody>(self);
@@ -108,10 +99,9 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_detectCollisions_Injected(System.IntPt
     if (auto* rb = object_cast<Rigidbody>(self)) rb->set_detect_collisions(value);
 }
 
-RADICAL_ICALL("UnityEngine.Rigidbody::get_isKinematic()", bool, rb_kinematic, (Il2CppObject* self)) {
-    auto* rb = body(self);
-    return rb && rb->dynamics.kinematic;
-}
+RADICAL_DIRECT_GET("UnityEngine.Rigidbody::get_detectCollisions()", bool, rb_get_detection, rb_get_detection_native)
+RADICAL_DIRECT_SET("UnityEngine.Rigidbody::set_detectCollisions(System.Boolean)", rb_set_detection,
+                   rb_set_detection_native, bool)
 
 void set_kinematic(Rigidbody* rb, bool value) {
     if (rb && rb->dynamics.kinematic != value) {
@@ -127,11 +117,6 @@ void set_kinematic(Rigidbody* rb, bool value) {
     }
 }
 
-RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", void, rb_set_kinematic,
-              (Il2CppObject* self, bool value)) {
-    set_kinematic(body(self), value);
-}
-
 RADICAL_ICALL("UnityEngine.Rigidbody::get_isKinematic_Injected(System.IntPtr)", bool, rb_kinematic_native,
               (intptr_t self)) {
     auto* rb = object_cast<Rigidbody>(self);
@@ -142,6 +127,10 @@ RADICAL_ICALL("UnityEngine.Rigidbody::set_isKinematic_Injected(System.IntPtr,Sys
               rb_set_kinematic_native, (intptr_t self, bool value)) {
     set_kinematic(object_cast<Rigidbody>(self), value);
 }
+
+RADICAL_DIRECT_GET("UnityEngine.Rigidbody::get_isKinematic()", bool, rb_kinematic, rb_kinematic_native)
+RADICAL_DIRECT_SET("UnityEngine.Rigidbody::set_isKinematic(System.Boolean)", rb_set_kinematic, rb_set_kinematic_native,
+                   bool)
 
 RADICAL_ICALL("UnityEngine.Rigidbody::Sleep()", void, rb_sleep, (Il2CppObject* self)) {
     if (auto* rb = body(self)) {
@@ -230,79 +219,7 @@ VELOCITY(velocity, linear, *v)
 VELOCITY(angularVelocity, angular, rb->dynamics.unlocked_rotation(*v))
 #undef VELOCITY
 
-RADICAL_ICALL("UnityEngine.Rigidbody::get_centerOfMass_Injected(UnityEngine.Vector3&)", void, rb_center_of_mass,
-              (Il2CppObject* self, Vector3* out)) {
-    auto* rb = body(self);
-    if (out) *out = rb ? rb->mass_properties().center_of_mass : Vector3{};
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(UnityEngine.Vector3&)", void,
-              rb_world_center_of_mass, (Il2CppObject* self, Vector3* out)) {
-    auto* rb = body(self);
-    if (out) *out = rb ? rb->world_center_of_mass() : Vector3{};
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensor_Injected(UnityEngine.Vector3&)", void, rb_inertia_tensor,
-              (Il2CppObject* self, Vector3* out)) {
-    auto* rb = body(self);
-    if (out) *out = rb ? rb->mass_properties().inertia_tensor : Vector3{1, 1, 1};
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(UnityEngine.Quaternion&)", void,
-              rb_inertia_tensor_rotation, (Il2CppObject* self, Quaternion* out)) {
-    auto* rb = body(self);
-    if (out) *out = rb ? rb->mass_properties().inertia_rotation : Quaternion{0, 0, 0, 1};
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", void, rb_position,
-              (Il2CppObject* self, Vector3* out)) {
-    auto* rb = body(self);
-    if (out) *out = rb ? rb->query_pose().position : Vector3{};
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)", void, rb_set_position,
-              (Il2CppObject* self, const Vector3* value)) {
-    if (auto* rb = body(self); rb && value && rb->transform()) {
-        rb->prepare_teleport();
-        rb->transform()->set_position(*value);
-        rb->set_sleeping(false);
-        rb->move_position.reset();
-    }
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)", void, rb_rotation,
-              (Il2CppObject* self, Quaternion* out)) {
-    auto* rb = body(self);
-    if (out) *out = rb ? rb->query_pose().rotation : Quaternion{0, 0, 0, 1};
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaternion&)", void, rb_set_rotation,
-              (Il2CppObject* self, const Quaternion* value)) {
-    if (auto* rb = body(self); rb && value && rb->transform()) {
-        rb->prepare_teleport();
-        rb->transform()->set_rotation(*value);
-        rb->set_sleeping(false);
-        rb->move_rotation.reset();
-    }
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)", void, rb_move_position,
-              (Il2CppObject* self, const Vector3* value)) {
-    if (auto* rb = body(self); rb && value) {
-        rb->move_position = *value;
-        mark_body_state_dirty(!rb->dynamics.kinematic);
-    }
-}
-
-RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaternion&)", void, rb_move_rotation,
-              (Il2CppObject* self, const Quaternion* value)) {
-    if (auto* rb = body(self); rb && value) {
-        rb->move_rotation = *value;
-        mark_body_state_dirty(!rb->dynamics.kinematic);
-    }
-}
-
-// Unity 6 passes the native body pointer for these same pose and mass-property operations.
+// Unity 6 passes the native body pointer for these pose and mass-property operations; Unity 2020 forwards to them.
 RADICAL_ICALL("UnityEngine.Rigidbody::get_centerOfMass_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
               rb_center_of_mass_native, (intptr_t self, Vector3* out)) {
     auto* rb = object_cast<Rigidbody>(self);
@@ -333,10 +250,30 @@ RADICAL_ICALL("UnityEngine.Rigidbody::get_position_Injected(System.IntPtr,UnityE
     if (out) *out = rb ? rb->query_pose().position : Vector3{};
 }
 
+RADICAL_ICALL("UnityEngine.Rigidbody::set_position_Injected(UnityEngine.Vector3&)", void, rb_set_position,
+              (Il2CppObject* self, const Vector3* value)) {
+    if (auto* rb = body(self); rb && value && rb->transform()) {
+        rb->prepare_teleport();
+        rb->transform()->set_position(*value);
+        rb->set_sleeping(false);
+        rb->move_position.reset();
+    }
+}
+
 RADICAL_ICALL("UnityEngine.Rigidbody::get_rotation_Injected(System.IntPtr,UnityEngine.Quaternion&)", void,
               rb_rotation_native, (intptr_t self, Quaternion* out)) {
     auto* rb = object_cast<Rigidbody>(self);
     if (out) *out = rb ? rb->query_pose().rotation : Quaternion{0, 0, 0, 1};
+}
+
+RADICAL_ICALL("UnityEngine.Rigidbody::set_rotation_Injected(UnityEngine.Quaternion&)", void, rb_set_rotation,
+              (Il2CppObject* self, const Quaternion* value)) {
+    if (auto* rb = body(self); rb && value && rb->transform()) {
+        rb->prepare_teleport();
+        rb->transform()->set_rotation(*value);
+        rb->set_sleeping(false);
+        rb->move_rotation.reset();
+    }
 }
 
 RADICAL_ICALL("UnityEngine.Rigidbody::MovePosition_Injected(System.IntPtr,UnityEngine.Vector3&)", void,
@@ -354,6 +291,23 @@ RADICAL_ICALL("UnityEngine.Rigidbody::MoveRotation_Injected(System.IntPtr,UnityE
         mark_body_state_dirty(!rb->dynamics.kinematic);
     }
 }
+
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_centerOfMass_Injected(UnityEngine.Vector3&)", rb_center_of_mass,
+                     rb_center_of_mass_native, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_worldCenterOfMass_Injected(UnityEngine.Vector3&)",
+                     rb_world_center_of_mass, rb_world_center_of_mass_native, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_inertiaTensor_Injected(UnityEngine.Vector3&)", rb_inertia_tensor,
+                     rb_inertia_tensor_native, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_inertiaTensorRotation_Injected(UnityEngine.Quaternion&)",
+                     rb_inertia_tensor_rotation, rb_inertia_tensor_rotation_native, Quaternion*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_position_Injected(UnityEngine.Vector3&)", rb_position,
+                     rb_position_native, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::get_rotation_Injected(UnityEngine.Quaternion&)", rb_rotation,
+                     rb_rotation_native, Quaternion*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)", rb_move_position,
+                     rb_move_position_native, const Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.Rigidbody::MoveRotation_Injected(UnityEngine.Quaternion&)", rb_move_rotation,
+                     rb_move_rotation_native, const Quaternion*)
 
 }  // namespace
 }  // namespace radical::physics3d
