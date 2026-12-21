@@ -6,18 +6,19 @@ Radical is an open Unity-compatible runtime for the PS Vita, and for PC (Windows
 
 Radical stays generic; all game-specific rules, compat replacements, shaders, input scripts, and packaging live in each game's port repo.
 
-1. **Terminator 2D: NO FATE (T2D)** — Unity 6000.0.60f1, IL2CPP (recovered IL). Draws through custom meshes, render textures, and immediate/batched quads (`xob0t/t2d-radical`). All 19 levels are fully playable at 60 fps on PS Vita with `dn2cpp`.
-2. **Rubinite** — Unity 6000.3, Mono (direct-Mono assemblies, no Rewind recovery). Uses standard Unity 2D scenes, uGUI, TextMeshPro, `SpriteRenderer`, `Animator`, `PlayableDirector`, `UniTask`, and third-party middleware stubbed/replaced in the port (`rubinite-radical/recovered/compat/`). Runs on PC through story/tutorial and all boss fights. Runs on Vita3K and covers the title menu, tutorial, church hub and all 14 boss fights on PS Vita hardware with precompiled Cg shaders, whole-texture substitution, native Vita pad input, and LiveArea.
-3. **A third smaller 2D game** (e.g., Huntdown, Unity 2019.4 Mono) — planned later to validate generality across older Unity versions and classic 2D gameplay.
+1. **Mother Russia Bleeds** (`xob0t/mrb-radical`) — Full game playable end to end on PS Vita (all 34 story levels, Level 8-6, 10 Survival arenas, saves, native controls, LiveArea and 34 trophies) at 60 fps across all 46 playable scenes (59.9–60.0 fps median; only Level 7-3's heaviest boss wave briefly dips to ~50 fps).
+2. **Terminator 2D: NO FATE (T2D)** (`xob0t/t2d-radical`) — Unity 6000.0.60f1, IL2CPP (recovered IL). Draws through custom meshes, render textures, and immediate/batched quads. Fully playable end to end (all 19 levels, saves, native controls, LiveArea and 33 trophies) at 60 fps on PS Vita with `dn2cpp`.
+3. **Rubinite** (`xob0t/rubinite-radical`) — Unity 6000.3, Mono (direct-Mono assemblies, no Rewind recovery). Uses standard Unity 2D scenes, uGUI, TextMeshPro, `SpriteRenderer`, `Animator`, `PlayableDirector`, `UniTask`, and third-party middleware stubbed/replaced in the port (`rubinite-radical/recovered/compat/`). Fully playable on PS Vita (story, tutorial, church hub, all 14 boss fights, native controls, LiveArea and 33 trophies) at ~60 fps in most scenes (~2.2× Unity 2018.2's Vita player), with a few fights dipping fps briefly in certain moments.
+4. **SUPERHOT** (`xob0t/superhot-radical`) — Unity 2020.3, first 3D port in progress: running on Windows and PS Vita (3D physics, navigation, legacy deferred lighting/shadows, skinned meshes, cubemaps, precompiled single-pass FP16 shaders, `1.34 GiB` compacted data, QEM static mesh decimation; 60 fps menus and ~30 fps gameplay with occasional dips verified on real PS Vita hardware across early levels and heavy scenes; full story playthrough and Vita polish in progress).
 
 ## Current focus and next milestones
 
-1. **Universal 2D engine pillars and Vita frame-time / memory budgets:**
-   - Core **Physics2D**, **Animator**, **ParticleSystem**, **Tilemap**, **GXM stencil & depth/stencil retention across scene splits**, **ahead-of-time GXP shader precompilation**, **per-bus audio DSP and output peak limiter**, and **whole-texture Vita substitution** ([texture-subst.md](texture-subst.md)) are implemented (detailed under Engine below).
-   - Active and planned work: Vita frame-time and memory optimization toward 60 fps on real hardware; uGUI/TextMeshPro layout, navigation, and TMP SDF edge cases; Physics2D joints / composite colliders; ParticleSystem collisions / trails; and clean-room DXBC-to-Cg shader translation.
-2. **Rubinite Vita polish and full playthrough:** continue optimizing real-hardware frame times and memory budgets across boss fights and hub scenes, and validate end-to-end console gameplay.
-3. **Native Linux host:** headless engine, POSIX platform, SysV x64 icall thunks, and DXVK-native offscreen D3D11 rendering have landed ([linux.md](linux.md)), and so has the `dn2cpp` `GameAssembly.so` build pipeline (`tools/recovered/build.py --arch linux-x64`, [linux.md](linux.md#4-gameassembly-on-linux-dn2cpp-so)). A windowed desktop / Steam Deck host is planned.
-4. **Third-game validation (planned):** bring up a third smaller 2D game (such as Huntdown) on PC and Vita to prove engine generality without game-specific shortcuts.
+1. **3D gameplay & SUPERHOT Vita polish:** complete SUPERHOT's full story playthrough and PS Vita frame-time / memory polish across 3D physics (`Physics3D`), Detour navigation (`NavMesh`), legacy deferred lighting and shadows, skinned meshes, and cubemaps.
+2. **Universal 2D/3D engine pillars and Vita budgets:**
+   - Core **Physics2D**, **Physics3D** (PhysX 4.1.2), **NavMesh** (Detour), **Animator**, **ParticleSystem**, **Tilemap**, **SkinnedMeshRenderer**, **legacy deferred lighting & shadows** (PC D3D11 and Vita GXM), **GXM stencil, cubemaps, and depth/stencil retention across scene splits**, **ahead-of-time GXP shader precompilation**, **per-bus audio DSP and output peak limiter**, and **whole-texture Vita substitution** ([texture-subst.md](texture-subst.md)) are implemented (detailed under Engine below).
+   - Active and planned work: Vita frame-time and memory optimization on real hardware; uGUI/TextMeshPro layout, navigation, and TMP SDF edge cases; Physics2D joints / composite colliders; ParticleSystem collisions / trails; and clean-room DXBC-to-Cg shader translation.
+3. **Shipped 2D ports maintenance:** keep Mother Russia Bleeds, T2D, and Rubinite green under automated gates while refining remaining Rubinite boss-fight dips.
+4. **Native Linux host:** headless engine, POSIX platform, SysV x64 icall thunks, and DXVK-native offscreen D3D11 rendering have landed ([linux.md](linux.md)), and so has the `dn2cpp` `GameAssembly.so` build pipeline (`tools/recovered/build.py --arch linux-x64`, [linux.md](linux.md#4-gameassembly-on-linux-dn2cpp-so)). A windowed desktop / Steam Deck host is planned.
 
 ## Managed code
 
@@ -28,7 +29,7 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
 
 ## Engine
 
-- **Static navigation (PC).** Configure with `-DRADICAL_NAVMESH=ON` to load Unity 2020 baked VAND v16 tiles through
+- **Static navigation (PC and PS Vita).** Configure with `-DRADICAL_NAVMESH=ON` (or enable `vita.navmesh` / `--vita-navmesh` for PS Vita VPKs; [game-pack.md](game-pack.md)) to load Unity 2020 baked VAND v16 tiles through
   the scene's NavMeshSettings. [Navigation](../runtime/navigation/navmesh.h) uses Detour v1.6.0 for SamplePosition,
   CalculatePath and corners. Each loaded scene has its own surface. Queries can filter by agent type and area mask.
   CalculateTriangulation returns world-space triangles from all active surfaces, including carved geometry,
@@ -49,13 +50,11 @@ Radical stays generic; all game-specific rules, compat replacements, shaders, in
   and the stationary delay. Capsule obstacles, scripted obstacle properties, runtime baking, off-mesh links
   and crowd avoidance remain unsupported. The default PC build supports empty-world queries, NavMeshPath
   lifetime and serialized agent and obstacle settings without fetching Detour.
-
-The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and tests. Player integration is pending.
-
-- **Serialized files.** Versions 15 to 22 plus UnityFS bundles, tested on Unity 6000.0 and 6000.3 (including `app.info` fallback for `PlayerSettings` and `TagManager` sorting layers). Players strip type trees, so `tools/typetrees/gen_schema.py` writes per-version schemas from UnityPy's TPK into `work/typetrees/`. Each supported engine class compiles its type tree into a read program so unknown or renamed fields are skipped or defaulted. `MonoBehaviour` fields come from scripting metadata and Unity's serialization rules. Objects load lazily by PPtr, and `Destroy` / `DestroyImmediate` retire objects into a graveyard freed at safe points while clearing `m_CachedPtr` for Unity's fake-null semantics. The `bundle_and_typetree` test covers bundles with synthetic files. To run a game's own files through the bundle reader by hand, `tools/typetrees/make_test_bundle.py` packs them into a small LZ4 UnityFS bundle with small blocks, so members straddle block boundaries. Its output comes from game files, so it goes under `work/`.
+- **Physics3D (PC and PS Vita).** Configure with `-DRADICAL_PHYSICS3D=ON` (or enable `vita.physics3d` / `--vita-physics3d` for PS Vita VPKs; [game-pack.md](game-pack.md)) to build the single-threaded PhysX 4.1.2 backend and player integration ([physics3d.md](physics3d.md)). Supports `CharacterController`, `Box`/`Sphere`/`Capsule`/`Mesh` colliders, `Rigidbody`, `ConstantForce`, `CharacterJoint`, `PhysicMaterial`, triggers, solid collisions, `autoSyncTransforms`, and scene queries (raycasts, sphere casts, overlaps).
+- **Serialized files.** Versions 15 to 22 plus UnityFS bundles, tested on Unity 2020.3, 6000.0, and 6000.3 (including `app.info` fallback for `PlayerSettings` and `TagManager` sorting layers). Players strip type trees, so `tools/typetrees/gen_schema.py` writes per-version schemas from UnityPy's TPK into `work/typetrees/`. Each supported engine class compiles its type tree into a read program so unknown or renamed fields are skipped or defaulted. `MonoBehaviour` fields come from scripting metadata and Unity's serialization rules. Objects load lazily by PPtr, and `Destroy` / `DestroyImmediate` retire objects into a graveyard freed at safe points while clearing `m_CachedPtr` for Unity's fake-null semantics. The `bundle_and_typetree` test covers bundles with synthetic files. To run a game's own files through the bundle reader by hand, `tools/typetrees/make_test_bundle.py` packs them into a small LZ4 UnityFS bundle with small blocks, so members straddle block boundaries. Its output comes from game files, so it goes under `work/`.
 - **Icalls and lifecycle.** Generated stubs log their first call with a managed stack and count later calls; hand-written icalls are thin adapters checked against metadata. Standard Unity APIs are preferred over custom `Radical.*` hooks. Engine-to-managed messages (`Awake`, `OnEnable`, `Start`, `FixedUpdate`, `Update`, `LateUpdate`, `OnDisable`, `OnDestroy`, `OnPreRender`, `OnRenderImage`, coroutines) are cached per class. Multi-scene `LoadSceneAsync` / `UnloadSceneAsync`, `Instantiate`, `AddComponent` (including `[RequireComponent]`), and `PlayableDirector` / `Animator` lifecycles run through the shared player core.
 - **Player loop.** Unity's default order, with `fixedDeltaTime`, catch-up steps, `maximumDeltaTime`, `timeScale`, `targetFrameRate`, `vSyncCount`, and `dspTime` driven from the mixer's sample clock. `UnityEngine.LowLevel.PlayerLoop` exposes Unity 6's default system tree so libraries such as `UniTask` can insert custom runners ([player_loop.h](../runtime/player/player_loop.h)). `[RuntimeInitializeOnLoadMethod]` callbacks run from `RuntimeInitializeOnLoads.json` in Unity's load-type order ([runtime_init.h](../runtime/player/runtime_init.h)).
-- **Renderer.** A `gfx::Device` interface with a D3D11 backend on Windows and Linux (headless offscreen via DXVK-native, with a null device when absent; [linux.md](linux.md)) and raw `sceGxm` on the Vita (native `R8` and `RGBX8` HDR targets, stencil, and depth/stencil retention across scene splits; [vita-engine.md](vita-engine.md)). Above it sits Unity's rendering model: depth-ordered cameras, HDR cameras, `GrabPass`, sorting layers and transparent sorting, frustum culling, `SpriteRenderer`, `SpriteMask`, `SpriteShapeRenderer`, `LineRenderer`, `TrailRenderer`, `Tilemap`/`TilemapRenderer` (serialized cells, animated tiles included, built into cached per-chunk GPU buffers; [tilemap.h](../runtime/render/tilemap.h)), `MeshRenderer`, uGUI (`Canvas`, `RectTransform`, `CanvasRenderer`, `UI.Mask`), `Graphics.DrawMesh`, `DrawMeshNow`, `GL` immediate mode, `Blit`, `RenderTexture`, `MaterialPropertyBlock`, keyword variants, Crunch v2 / BC1–BC7 CPU fallback / Alpha8 texture decoding, whole-texture substitution ([texture-subst.md](texture-subst.md)), static sprite/canvas geometry caching, and order-preserving batching.
+- **Renderer.** A `gfx::Device` interface with a D3D11 backend on Windows and Linux (headless offscreen via DXVK-native, with a null device when absent; [linux.md](linux.md)) and raw `sceGxm` on the Vita (native `R8` and `RGBX8` HDR targets, cubemaps via `sceGxmTextureInitCube`, stencil, and depth/stencil retention across scene splits; [vita-engine.md](vita-engine.md)). Above it sits Unity's rendering model: depth-ordered cameras, HDR cameras, `GrabPass`, sorting layers and transparent sorting, frustum culling, `SpriteRenderer`, `SpriteMask`, `SpriteShapeRenderer`, `LineRenderer`, `TrailRenderer`, `Tilemap`/`TilemapRenderer` (serialized cells, animated tiles included, built into cached per-chunk GPU buffers; [tilemap.h](../runtime/render/tilemap.h)), `MeshRenderer`, `SkinnedMeshRenderer` (CPU skinning with pose-change caching; [skinning.h](../runtime/render/skinning.h)), cubemaps (`Cubemap`), uGUI (`Canvas`, `RectTransform`, `CanvasRenderer`, `UI.Mask`), `Graphics.DrawMesh`, `DrawMeshNow`, `GL` immediate mode, `Blit`, `RenderTexture`, `MaterialPropertyBlock`, keyword variants, Crunch v2 / BC1–BC7 CPU fallback / Alpha8 texture decoding, whole-texture substitution ([texture-subst.md](texture-subst.md)), static sprite/canvas geometry caching, and order-preserving batching.
 - **Shaders.** PC runs the game's own DXBC using Unity's serialized reflection data. On the Vita, every pass runs Cg compiled to GXP by `SceShaccCg` — precompiled ahead of time on Vita3K into a resident `app0:shader-cache.bin` pack inside the VPK, with the compiler loaded only on a cache miss from `ur0:data/libshacccg.suprx` or `ur0:data/external/libshacccg.suprx` ([vita-engine.md](vita-engine.md), [vita-shaders.md](vita-shaders.md)). A registry picks the Cg by shader name, pass, and keywords: Unity's built-in shaders (`Sprites/Default`, `Sprites/Mask`, `UI/Default`, TMP SDF, legacy/mobile particles, `BlitCopy`, `Internal-Colored`, `Unlit/*`) are built into Radical, while a game's custom shaders come from its port via `vita.cg_programs`. A clean-room DXBC-to-Cg emitter remains planned for the long tail of custom shaders (not USCSandbox, which is GPL).
 - **Animator.** `runtime/animation/` loads `AnimationClip`s in Unity's runtime form (streamed Hermite, dense and constant curves bound by `m_ClipBindingConstant`, `pptrCurveMapping`, events) and `AnimatorController`/`AnimatorOverrideController` state machines (layers, sub-state machine selectors, transitions with parameter conditions, exit time, fixed or normalized duration, offset, interruption sources, Any State; 1D, 2D and direct blend trees). Animators run after Update (AnimatePhysics ones in FixedUpdate) and write Transforms, GameObject active, enabled flags, sprites, colors, material properties (through the renderer's property block), CanvasGroup and RectTransform fields and script fields; write-defaults, layer weights, animation events (SendMessage), generic root motion and `OnAnimatorMove`, update and culling modes. Other modules add properties with `anim::register_float_property` (Physics2D's collider shapes).
 - **Legacy Animation.** The Animation component plays default and named clips at `PreLateUpdate.LegacyAnimationUpdate`. Uncompressed position, rotation, scale, Euler and float curves use the shared clip sampler. AnimationState supports scaled time, wrap modes, layers, weights, and additive blending. Events run after sampling, including callbacks on the last key. Compressed rotations, weighted tangents, mixing transforms, queues, crossfades, and fixed-step playback remain unsupported.
@@ -83,10 +82,12 @@ The [opt-in Physics3D backend](physics3d.md) builds a standalone PhysX scene and
 - **Saves.** `persistentDataPath` follows Unity's rule, defaulting to a sandbox under `work/sandbox/` on PC and `ux0:data/radical/<product>` on the Vita. `PlayerPrefs` is file-backed.
 - **Licence.** MIT for our code. AssetRipper (GPL-3.0) is reference-only. No game files, shader blobs, or Unity/Sony proprietary files live in this repository.
 
-### Legacy deferred lighting on PC
+### Legacy deferred lighting
 
 Perspective cameras explicitly set to `RenderingPath.DeferredLighting` can draw opaque meshes whose active
-subshader provides the legacy camera passes. On Windows D3D11, `MeshRenderer` and `Graphics.DrawMesh` draw
+subshader provides the legacy camera passes. On both PC D3D11 and PS Vita `sceGxm`
+([legacy_prepass.cpp](../runtime/render/legacy_prepass.cpp), [legacy_shadow.cpp](../runtime/render/legacy_shadow.cpp)),
+`MeshRenderer`, `SkinnedMeshRenderer`, and `Graphics.DrawMesh` draw
 `PrePassBase` into a normals and shininess texture with the camera's depth buffer. Adjacent compatible meshes
 share a screen-space lighting pass. Point lights, spotlights and shadowed directional lights reconstruct world
 positions from a depth copy. Spotlights use point-light range attenuation and a radial approximation of
@@ -100,12 +101,15 @@ follow the emitted quad and bend toward its corners according to Normal Directio
 particle renderer resolves separately before the transient geometry can be reused. Forward particle
 draws keep their compact vertex layouts and batching.
 
-The brightest eligible directional light and the brightest eligible spotlight set to Hard or Soft each
-use a reversed-Z depth map. The 2048-square spot map uses perspective projection from the light, with
+The brightest eligible directional light, the brightest eligible spotlight, and up to eight eligible point
+lights set to Hard or Soft use reversed-Z depth maps sized from each light's `shadowCustomResolution` or
+`shadowResolution`, active `QualitySettings` shadow resolution, and platform limits (on PS Vita, default
+shadow atlas dimensions cap at 1024 and can be overridden via `RADICAL_VITA_SHADOW_MAX_SIZE` or per-light
+`shadowCustomResolution`). The spot map uses perspective projection from the light, with
 the authored cone angle, shadow near plane and range. Additional spotlights contribute unshadowed light.
 Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Casters use the scene mesh geometry, including static batch ranges. For a `TransparentCutout` render type or
-`_ALPHATEST_ON` keyword, both maps sample `_MainTex` at transformed UV0 and compare its alpha times
+`_ALPHATEST_ON` keyword, shadow maps sample `_MainTex` at transformed UV0 and compare its alpha times
 `_Color.a` with `_Cutoff`. Other opaque materials cast solid silhouettes. The light and camera layer masks,
 rendering layers, shadow casting mode and receiver flags control participation. Strength attenuates only that
 light's diffuse and specular terms. Bias scales with the map's world-space texel size, with normal bias applied
@@ -121,20 +125,22 @@ New render textures clamp at the edges. Assets can override the sampling setting
 anisotropy level zero, even when the pool returns the same object.
 
 `QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
-retains script changes across switches. Zero disables both maps. The single directional map fits receivers
-within the camera's shadow range into a 2048-square target. Off-camera casters can shadow visible receivers.
-Single-map shadows fade over the last 10% of the radial distance, capped by the camera far plane.
+retains script changes across switches. Zero disables all three shadow types (directional, spot, and point).
+The single directional map fits receivers within the camera's shadow range into a square target sized by
+light/quality resolution and platform limits (2048 by default when `FromQualitySettings`, within the cap).
+Off-camera casters can shadow visible receivers. Single-map shadows fade over the last 10% of the radial
+distance, capped by the camera far plane.
 
 With two or four directional cascades, the active profile's split ratios divide the range from the near plane.
 CloseFit uses view depth and fits each slice to the receivers. StableFit uses overlapping bounding spheres
-with texel-snapped projections. The camera's longer dimension and shadow resolution determine the width
-of the atlas, up to 4096 pixels. Two tiles share one row and four use two rows. The shader selects the
-nearest containing tile before applying normal bias and filters within that tile. Cascaded shadows fade
-over the final 20% of the distance along the view axis or from the StableFit centre. The projection fit, fade
-and soft filter approximate Unity's built-in shadows. Quality-level shadow mode, per-light resolution
-overrides and custom shadow caster programs remain unsupported.
+with texel-snapped projections. Per-light `shadowCustomResolution`, or the camera's longer dimension and
+effective shadow resolution, determine the width of the atlas, up to 4096 pixels (or the platform cap). Two
+tiles share one row and four use two rows. The shader selects the nearest containing tile before applying
+normal bias and filters within that tile. Cascaded shadows fade over the final 20% of the distance along the
+view axis or from the StableFit centre. The projection fit, fade and soft filter approximate Unity's built-in
+shadows. Quality-level shadow mode and custom shadow caster programs remain unsupported.
 
-Without matching lights, camera depth, lighting scratch textures or the Windows shader compiler, the pair still
+Without matching lights, camera depth, lighting scratch textures or the required internal shaders (HLSL on PC or precompiled Cg on Vita), the pair still
 draws with zero direct light. An incomplete pair falls back to forward passes. Spotlights with custom cookies
 are skipped. A public camera normals texture and project-wide deferred path selection remain unsupported on this path.
 
@@ -150,12 +156,12 @@ assignment and realtime GI remain unsupported.
 
 - **Unity 2D subsystem fidelity:** Matching Unity's exact behaviour in Physics2D (Box2D), Animator state machines, ParticleSystem, and uGUI layout/masking across multiple games without overfitting to one game.
 - **Vita memory and VRAM budgets:** Fitting full 2D games (code, GC heap, C heap, CDRAM textures/render targets, audio) inside the Vita's extended-memory limits, especially for games with large `dn2cpp` code/metadata footprints or uncompressed atlases.
-- **GXM feature gaps:** Runtime `GenerateMips` and linear mip layout (swizzled power-of-two textures already support supplied mip chains), MSAA, cube/3D textures, non-square BC swizzle validation, and hardware instancing.
+- **GXM feature gaps:** Runtime `GenerateMips` and linear mip layout (swizzled power-of-two textures already support supplied mip chains), MSAA, 3D textures, non-square BC swizzle validation, and hardware instancing.
 - **DXBC-to-Cg long tail:** Maintaining hand-ported Cg shaders per port does not scale indefinitely for games with many custom shaders.
 - **Scope creep:** Reimplementing third-party middleware or adding game-specific hooks inside Radical instead of solving them in ports or through standard Unity APIs.
 
 ## Status
 
-- **PC, Linux (headless), and Vita foundation (complete):** Serialized loader (Unity 6000.0 & 6000.3, compiled FieldTables, lazy file opening, scene object-table release), D3D11 (Windows + Linux DXVK-native offscreen) + null + `sceGxm` renderers (native `R8` and `RGBX8` HDR targets, GXM stencil and depth/stencil retention across scene splits, frustum culling, static sprite/canvas/tilemap geometry caching), ahead-of-time GXP shader precompilation (`app0:shader-cache.bin`) with Cg registry + built-ins + TMP SDF, FSB5 PCM/Vorbis/IMA ADPCM audio mixer with per-bus dynamics DSP and 0 dBFS output limiter, input/saves, `dn2cpp` clean-room AOT backend with low-pause incremental Boehm GC and phycont-first Vita arena, ARMv7 relocation packer (`relpack`), whole-texture substitution (`texture-subst`), core scene/lifecycle/uGUI/`SpriteRenderer`/`SpriteMask`/`Tilemap`/`LineRenderer`/`TrailRenderer`/`SpriteShapeRenderer`/`PlayerLoop`/`RuntimeInitializeOnLoadMethod`, `Physics2D` (Box2D), `Animator`, and `ParticleSystem`.
-- **Verified on real games:** T2D is fully playable at 60 fps on PS Vita across all 19 levels with `dn2cpp`. In Vita3K, the title screen, Level 1 and the pause menu also run at 60 fps. Rubinite (direct-Mono, Unity 6000.3) runs through story/tutorial and all boss fights on PC. It runs on Vita3K and covers the title menu, tutorial, church hub and all 14 boss fights on PS Vita hardware.
-- **Active next:** Vita frame-time and memory optimization toward 60 fps, 2D parity hardening (uGUI/TMP edge cases, remaining Physics2D/Animator/ParticleSystem features), a windowed Linux desktop host later, then a third smaller 2D game.
+- **PC, Linux (headless), and Vita foundation (complete):** Serialized loader (Unity 2020.3, 6000.0 & 6000.3, compiled FieldTables, lazy file opening, scene object-table release), D3D11 (Windows + Linux DXVK-native offscreen) + null + `sceGxm` renderers (native `R8` and `RGBX8` HDR targets, cubemaps, GXM stencil and depth/stencil retention across scene splits, legacy deferred lighting & shadows, `SkinnedMeshRenderer` CPU skinning, frustum culling, static sprite/canvas/tilemap geometry caching), ahead-of-time GXP shader precompilation (`app0:shader-cache.bin`) with Cg registry + built-ins + TMP SDF, FSB5 PCM/Vorbis/IMA ADPCM audio mixer with per-bus dynamics DSP and 0 dBFS output limiter, input/saves, `dn2cpp` clean-room AOT backend with low-pause incremental Boehm GC and phycont-first Vita arena, ARMv7 relocation packer (`relpack`), whole-texture substitution (`texture-subst`), core scene/lifecycle/uGUI/`SpriteRenderer`/`SpriteMask`/`Tilemap`/`LineRenderer`/`TrailRenderer`/`SpriteShapeRenderer`/`PlayerLoop`/`RuntimeInitializeOnLoadMethod`, `Physics2D` (Box2D), `Physics3D` (PhysX 4.1.2, PC & Vita), `NavMesh` (Detour, PC & Vita), `Animator`, and `ParticleSystem`.
+- **Verified on real games:** Mother Russia Bleeds (all 46 playable scenes at 60 fps), T2D (all 19 levels at 60 fps), and Rubinite (story, tutorial, church hub and all 14 boss fights at ~60 fps in most scenes, ~2.2× Unity 2018.2's Vita player) are fully playable on real PS Vita hardware with `dn2cpp`. SUPERHOT (Unity 2020.3) is the first 3D port running on Windows and real PS Vita hardware (60 fps menus and ~30 fps gameplay across early levels and heavy scenes).
+- **Active next:** SUPERHOT full story playthrough and 3D Vita polish, Vita frame-time and memory optimization, 2D/3D parity hardening (uGUI/TMP edge cases, remaining Physics2D/Physics3D/Animator/ParticleSystem features), and a windowed Linux desktop host later.
