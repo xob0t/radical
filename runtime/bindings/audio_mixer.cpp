@@ -6,6 +6,7 @@
 
 #include "audio/audio.h"
 #include "audio/audio_mixer.h"
+#include "bindings/direct.h"
 #include "core/log.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -195,10 +196,8 @@ RADICAL_ICALL("UnityEngine.Audio.AudioMixerGroup::get_audioMixer_Injected(System
     return managed::return_object(group_mixer(self));
 }
 
-RADICAL_ICALL("UnityEngine.Audio.AudioMixerGroup::get_audioMixer()", Il2CppObject*, audio_mixer_group_get_mixer_direct,
-              (Il2CppObject* self)) {
-    return managed::wrapper_of(group_mixer(managed::cached_ptr(self)));
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.Audio.AudioMixerGroup::get_audioMixer()", audio_mixer_group_get_mixer_direct,
+                       group_mixer)
 
 RADICAL_ICALL("UnityEngine.Audio.AudioMixerSnapshot::get_audioMixer_Injected(System.IntPtr)", intptr_t,
               audio_mixer_snapshot_get_mixer, (intptr_t self)) {
@@ -211,10 +210,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_outputAudioMixerGroup_Injected(Syste
     return managed::return_object(source_output_group(self));
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::get_outputAudioMixerGroup()", Il2CppObject*, audio_source_get_output_group_direct,
-              (Il2CppObject* self)) {
-    return managed::wrapper_of(source_output_group(managed::cached_ptr(self)));
-}
+RADICAL_DIRECT_GET_OBJ("UnityEngine.AudioSource::get_outputAudioMixerGroup()", audio_source_get_output_group_direct,
+                       source_output_group)
 
 RADICAL_ICALL("UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected(System.IntPtr,System.IntPtr)", void,
               audio_source_set_output_group, (intptr_t self, intptr_t group)) {
@@ -228,9 +225,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_outputAudioMixerGroup_Injected(Syste
     audio::route_source(s);
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::set_outputAudioMixerGroup(UnityEngine.Audio.AudioMixerGroup)", void,
-              audio_source_set_output_group_direct, (Il2CppObject* self, Il2CppObject* group)) {
-    audio_source_set_output_group(managed::cached_ptr(self), managed::cached_ptr(group));
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.AudioSource::set_outputAudioMixerGroup(UnityEngine.Audio.AudioMixerGroup)",
+                       audio_source_set_output_group_direct, audio_source_set_output_group)
 
 }  // namespace radical

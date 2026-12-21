@@ -8,6 +8,7 @@
 #include "assets/assets.h"
 #include "audio/audio.h"
 #include "audio/clip.h"
+#include "bindings/direct.h"
 #include "core/log.h"
 #include "player/player.h"
 #include "scripting/icalls.h"
@@ -134,14 +135,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_bypassListenerEffects_Injected(Syste
     s->bypass_listener_effects = value;
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::get_bypassListenerEffects()", bool, get_listener_bypass_direct, (Il2CppObject* self)) {
-    return get_listener_bypass(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_bypassListenerEffects(System.Boolean)", void, set_listener_bypass_direct,
-              (Il2CppObject* self, bool value)) {
-    set_listener_bypass(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", bypassListenerEffects, bool, "System.Boolean", get_listener_bypass,
+                    set_listener_bypass)
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_bypassReverbZones_Injected(System.IntPtr)", bool,
               get_zone_bypass, (intptr_t self)) {
@@ -158,14 +153,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_bypassReverbZones_Injected(System.In
     audio::route_source(s);
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::get_bypassReverbZones()", bool, get_zone_bypass_direct, (Il2CppObject* self)) {
-    return get_zone_bypass(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_bypassReverbZones(System.Boolean)", void, set_zone_bypass_direct,
-              (Il2CppObject* self, bool value)) {
-    set_zone_bypass(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", bypassReverbZones, bool, "System.Boolean", get_zone_bypass,
+                    set_zone_bypass)
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_reverbZoneMix_Injected(System.IntPtr)", float,
               get_zone_mix, (intptr_t self)) {
@@ -182,14 +171,7 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_reverbZoneMix_Injected(System.IntPtr
     audio::route_source(s);
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::get_reverbZoneMix()", float, get_zone_mix_direct, (Il2CppObject* self)) {
-    return get_zone_mix(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_reverbZoneMix(System.Single)", void, set_zone_mix_direct,
-              (Il2CppObject* self, float value)) {
-    set_zone_mix(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", reverbZoneMix, float, "System.Single", get_zone_mix, set_zone_mix)
 
 RADICAL_ICALL("UnityEngine.AudioReverbZone::get_minDistance_Injected(System.IntPtr)", float,
               get_zone_min, (intptr_t self)) {
@@ -205,14 +187,7 @@ RADICAL_ICALL("UnityEngine.AudioReverbZone::set_minDistance_Injected(System.IntP
     s->settings.max_distance = std::max(s->settings.min_distance, s->settings.max_distance);
 }
 
-RADICAL_ICALL("UnityEngine.AudioReverbZone::get_minDistance()", float, get_zone_min_direct, (Il2CppObject* self)) {
-    return get_zone_min(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioReverbZone::set_minDistance(System.Single)", void, set_zone_min_direct,
-              (Il2CppObject* self, float value)) {
-    set_zone_min(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioReverbZone", minDistance, float, "System.Single", get_zone_min, set_zone_min)
 
 RADICAL_ICALL("UnityEngine.AudioReverbZone::get_maxDistance_Injected(System.IntPtr)", float,
               get_zone_max, (intptr_t self)) {
@@ -227,14 +202,7 @@ RADICAL_ICALL("UnityEngine.AudioReverbZone::set_maxDistance_Injected(System.IntP
     s->settings.max_distance = std::max(s->settings.min_distance, value);
 }
 
-RADICAL_ICALL("UnityEngine.AudioReverbZone::get_maxDistance()", float, get_zone_max_direct, (Il2CppObject* self)) {
-    return get_zone_max(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioReverbZone::set_maxDistance(System.Single)", void, set_zone_max_direct,
-              (Il2CppObject* self, float value)) {
-    set_zone_max(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioReverbZone", maxDistance, float, "System.Single", get_zone_max, set_zone_max)
 
 RADICAL_ICALL("UnityEngine.AudioDistortionFilter::get_distortionLevel_Injected(System.IntPtr)", float, distortion_get,
               (intptr_t self)) {
@@ -615,44 +583,14 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_generatorObject_Injected(System.IntP
 
 // Unity 2020 passes managed wrappers to instance calls and to the static pitch and playback helpers.
 // A direct object result is the managed wrapper itself (the injected generator getter returns a handle).
-RADICAL_ICALL("UnityEngine.AudioSource::get_bypassEffects()", bool, source_get_bypass_direct, (Il2CppObject* self)) {
-    return source_get_bypass(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_bypassEffects(System.Boolean)", void, source_set_bypass_direct,
-              (Il2CppObject* self, bool bypass)) {
-    source_set_bypass(managed::cached_ptr(self), bypass);
-}
-
-RADICAL_ICALL("UnityEngine.AudioDistortionFilter::get_distortionLevel()", float, distortion_get_direct,
-              (Il2CppObject* self)) {
-    return distortion_get(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioDistortionFilter::set_distortionLevel(System.Single)", void, distortion_set_direct,
-              (Il2CppObject* self, float level)) {
-    distortion_set(managed::cached_ptr(self), level);
-}
-
-RADICAL_ICALL("UnityEngine.AudioLowPassFilter::get_cutoffFrequency()", float, low_get_cutoff_direct,
-              (Il2CppObject* self)) {
-    return low_get_cutoff(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioLowPassFilter::set_cutoffFrequency(System.Single)", void, low_set_cutoff_direct,
-              (Il2CppObject* self, float hz)) {
-    low_set_cutoff(managed::cached_ptr(self), hz);
-}
-
-RADICAL_ICALL("UnityEngine.AudioHighPassFilter::get_cutoffFrequency()", float, high_get_cutoff_direct,
-              (Il2CppObject* self)) {
-    return high_get_cutoff(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioHighPassFilter::set_cutoffFrequency(System.Single)", void, high_set_cutoff_direct,
-              (Il2CppObject* self, float hz)) {
-    high_set_cutoff(managed::cached_ptr(self), hz);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", bypassEffects, bool, "System.Boolean", source_get_bypass,
+                    source_set_bypass)
+RADICAL_DIRECT_PROP("UnityEngine.AudioDistortionFilter", distortionLevel, float, "System.Single", distortion_get,
+                    distortion_set)
+RADICAL_DIRECT_PROP("UnityEngine.AudioLowPassFilter", cutoffFrequency, float, "System.Single", low_get_cutoff,
+                    low_set_cutoff)
+RADICAL_DIRECT_PROP("UnityEngine.AudioHighPassFilter", cutoffFrequency, float, "System.Single", high_get_cutoff,
+                    high_set_cutoff)
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_clip()", Il2CppObject*, audio_source_get_clip_direct, (Il2CppObject* self)) {
     audio::MainCall timed;
@@ -660,10 +598,8 @@ RADICAL_ICALL("UnityEngine.AudioSource::get_clip()", Il2CppObject*, audio_source
     return managed::wrapper_of(s ? s->clip : nullptr);
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::set_clip(UnityEngine.AudioClip)", void, audio_source_set_clip_direct,
-              (Il2CppObject* self, Il2CppObject* clip)) {
-    audio_source_set_resource(managed::cached_ptr(self), managed::cached_ptr(clip));
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.AudioSource::set_clip(UnityEngine.AudioClip)", audio_source_set_clip_direct,
+                       audio_source_set_resource)
 
 RADICAL_ICALL("UnityEngine.AudioSource::get_priority()", int32_t, audio_source_get_priority_direct,
               (Il2CppObject* self)) {
@@ -681,176 +617,49 @@ RADICAL_ICALL("UnityEngine.AudioSource::set_priority(System.Int32)", void, audio
     if (audio::Mixer* m = audio::mixer()) m->update_params(s->source);
 }
 
-RADICAL_ICALL("UnityEngine.AudioSource::get_volume()", float, audio_source_get_volume_direct, (Il2CppObject* self)) {
-    return audio_source_get_volume(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_volume(System.Single)", void, audio_source_set_volume_direct,
-              (Il2CppObject* self, float volume)) {
-    audio_source_set_volume(managed::cached_ptr(self), volume);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::GetPitch(UnityEngine.AudioSource)", float, audio_source_get_pitch_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_pitch(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::SetPitch(UnityEngine.AudioSource,System.Single)", void,
-              audio_source_set_pitch_direct, (Il2CppObject* self, float pitch)) {
-    audio_source_set_pitch(managed::cached_ptr(self), pitch);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_loop()", bool, audio_source_get_loop_direct, (Il2CppObject* self)) {
-    return audio_source_get_loop(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_loop(System.Boolean)", void, audio_source_set_loop_direct,
-              (Il2CppObject* self, bool loop)) {
-    audio_source_set_loop(managed::cached_ptr(self), loop);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_playOnAwake()", bool, audio_source_get_play_on_awake_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_play_on_awake(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_playOnAwake(System.Boolean)", void, audio_source_set_play_on_awake_direct,
-              (Il2CppObject* self, bool awake)) {
-    audio_source_set_play_on_awake(managed::cached_ptr(self), awake);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_panStereo()", float, audio_source_get_pan_stereo_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_pan_stereo(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_panStereo(System.Single)", void, audio_source_set_pan_stereo_direct,
-              (Il2CppObject* self, float v)) {
-    audio_source_set_pan_stereo(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_spread()", float, audio_source_get_spread_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_spread(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_spread(System.Single)", void, audio_source_set_spread_direct,
-              (Il2CppObject* self, float v)) {
-    audio_source_set_spread(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_spatialBlend()", float, audio_source_get_spatial_blend_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_spatial_blend(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_spatialBlend(System.Single)", void, audio_source_set_spatial_blend_direct,
-              (Il2CppObject* self, float blend)) {
-    audio_source_set_spatial_blend(managed::cached_ptr(self), blend);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_dopplerLevel()", float, audio_source_get_doppler_level_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_doppler_level(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_dopplerLevel(System.Single)", void,
-              audio_source_set_doppler_level_direct, (Il2CppObject* self, float v)) {
-    audio_source_set_doppler_level(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_rolloffMode()", int32_t, audio_source_get_rolloff_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_rolloff(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_rolloffMode(UnityEngine.AudioRolloffMode)", void,
-              audio_source_set_rolloff_direct, (Il2CppObject* self, int32_t v)) {
-    audio_source_set_rolloff(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_velocityUpdateMode()", int32_t, audio_source_get_velocity_mode_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_velocity_mode(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_velocityUpdateMode(UnityEngine.AudioVelocityUpdateMode)", void,
-              audio_source_set_velocity_mode_direct, (Il2CppObject* self, int32_t v)) {
-    audio_source_set_velocity_mode(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_minDistance()", float, audio_source_get_min_distance_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_min_distance(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_minDistance(System.Single)", void,
-              audio_source_set_min_distance_direct, (Il2CppObject* self, float v)) {
-    audio_source_set_min_distance(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_maxDistance()", float, audio_source_get_max_distance_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_max_distance(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_maxDistance(System.Single)", void,
-              audio_source_set_max_distance_direct, (Il2CppObject* self, float v)) {
-    audio_source_set_max_distance(managed::cached_ptr(self), v);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::PlayHelper(UnityEngine.AudioSource,System.UInt64)", void,
-              audio_source_play_helper_direct, (Il2CppObject* self, uint64_t delay)) {
-    audio_source_play_helper(managed::cached_ptr(self), delay);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::Play(System.Double)", void, audio_source_play_direct,
-              (Il2CppObject* self, double delay)) {
-    audio_source_play(managed::cached_ptr(self), delay);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::Stop(System.Boolean)", void, audio_source_stop_direct,
-              (Il2CppObject* self, bool stop_one_shots)) {
-    audio_source_stop(managed::cached_ptr(self), stop_one_shots);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_isPlaying()", bool, audio_source_is_playing_direct, (Il2CppObject* self)) {
-    return audio_source_is_playing(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_timeSamples()", int32_t, audio_source_get_time_samples_direct,
-              (Il2CppObject* self)) {
-    return audio_source_get_time_samples(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_timeSamples(System.Int32)", void, audio_source_set_time_samples_direct,
-              (Il2CppObject* self, int32_t samples)) {
-    audio_source_set_time_samples(managed::cached_ptr(self), samples);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::get_time()", float, audio_source_get_time_direct, (Il2CppObject* self)) {
-    return audio_source_get_time(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::set_time(System.Single)", void, audio_source_set_time_direct,
-              (Il2CppObject* self, float seconds)) {
-    audio_source_set_time(managed::cached_ptr(self), seconds);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::SetScheduledStartTime(System.Double)", void,
-              audio_source_set_scheduled_start_time_direct, (Il2CppObject* self, double time)) {
-    audio_source_set_scheduled_start_time(managed::cached_ptr(self), time);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::SetScheduledEndTime(System.Double)", void,
-              audio_source_set_scheduled_end_time_direct, (Il2CppObject* self, double time)) {
-    audio_source_set_scheduled_end_time(managed::cached_ptr(self), time);
-}
-
-RADICAL_ICALL("UnityEngine.AudioSource::PlayOneShotHelper(UnityEngine.AudioSource,UnityEngine.AudioClip,System.Single)",
-              void, audio_source_play_one_shot_direct, (Il2CppObject* self, Il2CppObject* clip, float volume_scale)) {
-    audio_source_play_one_shot(managed::cached_ptr(self), managed::cached_ptr(clip), volume_scale);
-}
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", volume, float, "System.Single", audio_source_get_volume,
+                    audio_source_set_volume)
+RADICAL_DIRECT_CALL0("UnityEngine.AudioSource::GetPitch(UnityEngine.AudioSource)", float, audio_source_get_pitch_direct,
+                     audio_source_get_pitch)
+RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::SetPitch(UnityEngine.AudioSource,System.Single)",
+                     audio_source_set_pitch_direct, audio_source_set_pitch, float)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", loop, bool, "System.Boolean", audio_source_get_loop,
+                    audio_source_set_loop)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", playOnAwake, bool, "System.Boolean", audio_source_get_play_on_awake,
+                    audio_source_set_play_on_awake)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", panStereo, float, "System.Single", audio_source_get_pan_stereo,
+                    audio_source_set_pan_stereo)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", spread, float, "System.Single", audio_source_get_spread,
+                    audio_source_set_spread)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", spatialBlend, float, "System.Single", audio_source_get_spatial_blend,
+                    audio_source_set_spatial_blend)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", dopplerLevel, float, "System.Single", audio_source_get_doppler_level,
+                    audio_source_set_doppler_level)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", rolloffMode, int32_t, "UnityEngine.AudioRolloffMode",
+                    audio_source_get_rolloff, audio_source_set_rolloff)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", velocityUpdateMode, int32_t, "UnityEngine.AudioVelocityUpdateMode",
+                    audio_source_get_velocity_mode, audio_source_set_velocity_mode)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", minDistance, float, "System.Single", audio_source_get_min_distance,
+                    audio_source_set_min_distance)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", maxDistance, float, "System.Single", audio_source_get_max_distance,
+                    audio_source_set_max_distance)
+RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::PlayHelper(UnityEngine.AudioSource,System.UInt64)",
+                     audio_source_play_helper_direct, audio_source_play_helper, uint64_t)
+RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::Play(System.Double)", audio_source_play_direct, audio_source_play, double)
+RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::Stop(System.Boolean)", audio_source_stop_direct, audio_source_stop, bool)
+RADICAL_DIRECT_GET("UnityEngine.AudioSource::get_isPlaying()", bool, audio_source_is_playing_direct,
+                   audio_source_is_playing)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", timeSamples, int32_t, "System.Int32", audio_source_get_time_samples,
+                    audio_source_set_time_samples)
+RADICAL_DIRECT_PROP("UnityEngine.AudioSource", time, float, "System.Single", audio_source_get_time,
+                    audio_source_set_time)
+RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::SetScheduledStartTime(System.Double)",
+                     audio_source_set_scheduled_start_time_direct, audio_source_set_scheduled_start_time, double)
+RADICAL_DIRECT_VOID1("UnityEngine.AudioSource::SetScheduledEndTime(System.Double)",
+                     audio_source_set_scheduled_end_time_direct, audio_source_set_scheduled_end_time, double)
+RADICAL_DIRECT_VOID_OBJ1(
+    "UnityEngine.AudioSource::PlayOneShotHelper(UnityEngine.AudioSource,UnityEngine.AudioClip,System.Single)",
+    audio_source_play_one_shot_direct, audio_source_play_one_shot, float)
 
 // The mixer's sample clock.
 RADICAL_ICALL("UnityEngine.AudioSettings::get_dspTime()", double, audio_settings_get_dsp_time, ()) {
@@ -910,17 +719,12 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_frequency_Injected(System.IntPtr)", in
     return c ? c->frequency : 0;
 }
 
-RADICAL_ICALL("UnityEngine.AudioClip::get_samples()", int32_t, audio_clip_get_samples_direct, (Il2CppObject* self)) {
-    return audio_clip_get_samples(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioClip::get_channels()", int32_t, audio_clip_get_channels_direct, (Il2CppObject* self)) {
-    return audio_clip_get_channels(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.AudioClip::get_frequency()", int32_t, audio_clip_get_frequency_direct, (Il2CppObject* self)) {
-    return audio_clip_get_frequency(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.AudioClip::get_samples()", int32_t, audio_clip_get_samples_direct,
+                   audio_clip_get_samples)
+RADICAL_DIRECT_GET("UnityEngine.AudioClip::get_channels()", int32_t, audio_clip_get_channels_direct,
+                   audio_clip_get_channels)
+RADICAL_DIRECT_GET("UnityEngine.AudioClip::get_frequency()", int32_t, audio_clip_get_frequency_direct,
+                   audio_clip_get_frequency)
 
 RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData_Injected(System.IntPtr)", bool, audio_clip_load_data,
               (intptr_t self)) {
@@ -928,9 +732,7 @@ RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData_Injected(System.IntPtr)", bo
     return audio::load_clip_data(object_cast<AudioClip>(self));
 }
 
-RADICAL_ICALL("UnityEngine.AudioClip::LoadAudioData()", bool, audio_clip_load_data_direct, (Il2CppObject* self)) {
-    return audio_clip_load_data(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_CALL0("UnityEngine.AudioClip::LoadAudioData()", bool, audio_clip_load_data_direct, audio_clip_load_data)
 
 RADICAL_ICALL("UnityEngine.AudioClip::UnloadAudioData_Injected(System.IntPtr)", bool, audio_clip_unload_data,
               (intptr_t self)) {
@@ -938,9 +740,8 @@ RADICAL_ICALL("UnityEngine.AudioClip::UnloadAudioData_Injected(System.IntPtr)", 
     return audio::unload_clip_data(object_cast<AudioClip>(self));
 }
 
-RADICAL_ICALL("UnityEngine.AudioClip::UnloadAudioData()", bool, audio_clip_unload_data_direct, (Il2CppObject* self)) {
-    return audio_clip_unload_data(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_CALL0("UnityEngine.AudioClip::UnloadAudioData()", bool, audio_clip_unload_data_direct,
+                     audio_clip_unload_data)
 
 RADICAL_ICALL("UnityEngine.AudioClip::get_loadState_Injected(System.IntPtr)", int32_t, audio_clip_get_load_state,
               (intptr_t self)) {
@@ -948,10 +749,8 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_loadState_Injected(System.IntPtr)", in
     return int32_t(audio::clip_load_state(object_cast<AudioClip>(self)));
 }
 
-RADICAL_ICALL("UnityEngine.AudioClip::get_loadState()", int32_t, audio_clip_get_load_state_direct,
-              (Il2CppObject* self)) {
-    return audio_clip_get_load_state(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.AudioClip::get_loadState()", int32_t, audio_clip_get_load_state_direct,
+                   audio_clip_get_load_state)
 
 // static extern UnityEngine.AudioClip Radical.Audio.CreateFsb5Clip(string bankPath, int subsoundIndex, bool stream)
 //

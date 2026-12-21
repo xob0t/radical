@@ -1,5 +1,6 @@
 // LightmapData is a managed class. Unity copies its three texture references across
 // the LightmapSettings boundary and never keeps the caller's array or data objects.
+#include "bindings/direct.h"
 #include "render/lightmap.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
@@ -102,23 +103,13 @@ RADICAL_ICALL("UnityEngine.Renderer::SetStaticLightmapST_Injected(System.IntPtr,
 }
 
 // Unity 2020 passes the managed Renderer itself, including on the injected Vector4 calls.
-RADICAL_ICALL("UnityEngine.Renderer::GetLightmapIndex(UnityEngineInternal.LightmapType)", int32_t, get_index_direct,
-              (Il2CppObject* self, int32_t type)) {
-    return get_index(managed::cached_ptr(self), type);
-}
-RADICAL_ICALL("UnityEngine.Renderer::SetLightmapIndex(System.Int32,UnityEngineInternal.LightmapType)", void,
-              set_index_direct, (Il2CppObject* self, int32_t index, int32_t type)) {
-    set_index(managed::cached_ptr(self), index, type);
-}
-RADICAL_ICALL("UnityEngine.Renderer::GetLightmapST_Injected(UnityEngineInternal.LightmapType,UnityEngine.Vector4&)",
-              void, get_st_direct, (Il2CppObject* self, int32_t type, Vector4* out)) {
-    get_st(managed::cached_ptr(self), type, out);
-}
-RADICAL_ICALL("UnityEngine.Renderer::SetLightmapST_Injected(UnityEngine.Vector4&,UnityEngineInternal.LightmapType)",
-              void, set_st_direct, (Il2CppObject* self, const Vector4* value, int32_t type)) {
-    set_st(managed::cached_ptr(self), value, type);
-}
-RADICAL_ICALL("UnityEngine.Renderer::SetStaticLightmapST_Injected(UnityEngine.Vector4&)", void, set_static_st_direct,
-              (Il2CppObject* self, const Vector4* value)) {
-    set_st(managed::cached_ptr(self), value, 0);
-}
+RADICAL_DIRECT_CALL1("UnityEngine.Renderer::GetLightmapIndex(UnityEngineInternal.LightmapType)", int32_t,
+                     get_index_direct, get_index, int32_t)
+RADICAL_DIRECT_VOID2("UnityEngine.Renderer::SetLightmapIndex(System.Int32,UnityEngineInternal.LightmapType)",
+                     set_index_direct, set_index, int32_t, int32_t)
+RADICAL_DIRECT_VOID2("UnityEngine.Renderer::GetLightmapST_Injected(UnityEngineInternal.LightmapType,UnityEngine.Vector4&)",
+                     get_st_direct, get_st, int32_t, Vector4*)
+RADICAL_DIRECT_VOID2("UnityEngine.Renderer::SetLightmapST_Injected(UnityEngine.Vector4&,UnityEngineInternal.LightmapType)",
+                     set_st_direct, set_st, const Vector4*, int32_t)
+RADICAL_DIRECT_VOID1("UnityEngine.Renderer::SetStaticLightmapST_Injected(UnityEngine.Vector4&)",
+                     set_static_st_direct, set_static_st, const Vector4*)

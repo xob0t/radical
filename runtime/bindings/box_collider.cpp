@@ -10,6 +10,7 @@
 #include "player/player.h"
 #include "scripting/icalls.h"
 #ifdef RADICAL_PHYSICS3D
+#include "bindings/direct.h"
 #include "physics3d/world.h"
 #include "scripting/managed.h"
 #endif
@@ -210,22 +211,14 @@ RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(System.IntPtr,UnityEng
 
 #ifdef RADICAL_PHYSICS3D
 // Unity 2020 passes the managed wrapper, including for injected vector accessors.
-RADICAL_ICALL("UnityEngine.BoxCollider::get_center_Injected(UnityEngine.Vector3&)", void, box_get_center_direct,
-              (Il2CppObject* self, Vector3* ret)) {
-    box_collider_get_center(managed::cached_ptr(self), ret);
-}
-RADICAL_ICALL("UnityEngine.BoxCollider::set_center_Injected(UnityEngine.Vector3&)", void, box_set_center_direct,
-              (Il2CppObject* self, const Vector3* value)) {
-    box_collider_set_center(managed::cached_ptr(self), value);
-}
-RADICAL_ICALL("UnityEngine.BoxCollider::get_size_Injected(UnityEngine.Vector3&)", void, box_get_size_direct,
-              (Il2CppObject* self, Vector3* ret)) {
-    box_collider_get_size(managed::cached_ptr(self), ret);
-}
-RADICAL_ICALL("UnityEngine.BoxCollider::set_size_Injected(UnityEngine.Vector3&)", void, box_set_size_direct,
-              (Il2CppObject* self, const Vector3* value)) {
-    box_collider_set_size(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.BoxCollider::get_center_Injected(UnityEngine.Vector3&)", box_get_center_direct,
+                     box_collider_get_center, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.BoxCollider::set_center_Injected(UnityEngine.Vector3&)", box_set_center_direct,
+                     box_collider_set_center, const Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.BoxCollider::get_size_Injected(UnityEngine.Vector3&)", box_get_size_direct,
+                     box_collider_get_size, Vector3*)
+RADICAL_DIRECT_VOID1("UnityEngine.BoxCollider::set_size_Injected(UnityEngine.Vector3&)", box_set_size_direct,
+                     box_collider_set_size, const Vector3*)
 #endif
 
 }  // namespace radical

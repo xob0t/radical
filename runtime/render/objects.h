@@ -242,10 +242,6 @@ public:
     bool create_on(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
     void release();
     gfx::Texture* gpu() override;
-    // Optional prewarm upload: allocates strictly in fast texture memory (CDRAM) without invoking
-    // reclaim handlers or falling back to slower memory (LPDDR). On failure, leaves the texture
-    // cleanly unloaded (no upload_failed_frame poison, no leaked CPU pixels for non-readable assets).
-    gfx::Texture* prewarm_gpu();
 };
 
 // Mesh data as the GPU and the CPU both read it: one vertex channel, or one submesh's indices.

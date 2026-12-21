@@ -9,6 +9,7 @@
 #include "animation/animation.h"
 #include "animation/data.h"
 #include "animation/objects.h"
+#include "bindings/direct.h"
 #include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
@@ -611,10 +612,8 @@ RADICAL_ICALL("UnityEngine.Animator::GetBehaviour_Injected(System.IntPtr,System.
     return managed::return_object(animator_behaviour(self, type));
 }
 
-RADICAL_ICALL("UnityEngine.Animator::GetBehaviour(System.Type)", Il2CppObject*,
-              animator_get_behaviour_direct, (Il2CppObject* self, Il2CppReflectionType* type)) {
-    return managed::wrapper_of(animator_behaviour(managed::cached_ptr(self), type));
-}
+RADICAL_DIRECT_CALL1_OBJ("UnityEngine.Animator::GetBehaviour(System.Type)", animator_get_behaviour_direct,
+                         animator_behaviour, Il2CppReflectionType*)
 
 RADICAL_ICALL("UnityEngine.Animator::InternalGetBehaviours_Injected(System.IntPtr,System.Type)", Il2CppArray*,
               animator_get_behaviours, (intptr_t self, Il2CppReflectionType* type)) {
@@ -767,20 +766,16 @@ RADICAL_ICALL("UnityEngine.Animator::get_runtimeAnimatorController()", Il2CppObj
     return managed::wrapper_of(a ? a->controller : nullptr);
 }
 
-RADICAL_ICALL("UnityEngine.Animator::set_runtimeAnimatorController(UnityEngine.RuntimeAnimatorController)", void,
-              animator_set_controller_direct, (Il2CppObject* self, Il2CppObject* controller)) {
-    animator_set_controller(managed::cached_ptr(self), managed::cached_ptr(controller));
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Animator::set_runtimeAnimatorController(UnityEngine.RuntimeAnimatorController)",
+                       animator_set_controller_direct, animator_set_controller)
 
 RADICAL_ICALL("UnityEngine.Animator::get_avatar()", Il2CppObject*, animator_get_avatar_direct, (Il2CppObject* self)) {
     auto* a = animator(managed::cached_ptr(self));
     return managed::wrapper_of(a ? a->avatar() : nullptr);
 }
 
-RADICAL_ICALL("UnityEngine.Animator::set_avatar(UnityEngine.Avatar)", void, animator_set_avatar_direct,
-              (Il2CppObject* self, Il2CppObject* avatar)) {
-    animator_set_avatar(managed::cached_ptr(self), managed::cached_ptr(avatar));
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Animator::set_avatar(UnityEngine.Avatar)", animator_set_avatar_direct,
+                       animator_set_avatar)
 
 RADICAL_ICALL("UnityEngine.AnimatorClipInfo::InstanceIDToAnimationClipPPtr(System.Int32)", Il2CppObject*,
               animator_clip_info_to_clip_direct, (int32_t id)) {

@@ -2,6 +2,7 @@
 #include <cstring>
 #include <unordered_map>
 
+#include "bindings/direct.h"
 #include "core/log.h"
 #include "render/material.h"
 #include "render/matrix.h"
@@ -42,9 +43,8 @@ RADICAL_ICALL("UnityEngine.Shader::get_isSupported_Injected(System.IntPtr)", boo
     return s && s->data && s->data->active() != nullptr;
 }
 
-RADICAL_ICALL("UnityEngine.Shader::get_isSupported()", bool, shader_get_is_supported_direct, (Il2CppObject* self)) {
-    return shader_get_is_supported(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.Shader::get_isSupported()", bool, shader_get_is_supported_direct,
+                   shader_get_is_supported)
 
 static const ShaderData* shader_data(Il2CppObject* self) {
     auto* s = object_cast<Shader>(managed::cached_ptr(self));

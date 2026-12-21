@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "bindings/direct.h"
 #include "core/log.h"
 #include "particles/particles.h"
 #include "player/active.h"
@@ -385,35 +386,18 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles_Injected(System.IntPtr,U
 
 // Unity 2020 passes the managed ParticleSystem as the implicit receiver. Forward its cached pointer
 // so reads, writes and child traversal follow the same rules as the injected calls.
-#define PS_DIRECT_GET(prop, type, handler)                                                                         \
-    RADICAL_ICALL("UnityEngine.ParticleSystem::get_" #prop "()", type, handler##_direct, (Il2CppObject* self)) {   \
-        return handler(managed::cached_ptr(self));                                                                 \
-    }
-
-PS_DIRECT_GET(isPlaying, bool, ps_is_playing)
-PS_DIRECT_GET(isEmitting, bool, ps_is_emitting)
-PS_DIRECT_GET(isStopped, bool, ps_is_stopped)
-PS_DIRECT_GET(isPaused, bool, ps_is_paused)
-PS_DIRECT_GET(particleCount, int32_t, ps_particle_count)
-PS_DIRECT_GET(time, float, ps_get_time)
-PS_DIRECT_GET(randomSeed, uint32_t, ps_get_seed)
-PS_DIRECT_GET(useAutoRandomSeed, bool, ps_get_auto_seed)
-#undef PS_DIRECT_GET
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::set_randomSeed(System.UInt32)", void, ps_set_seed_direct,
-              (Il2CppObject* self, uint32_t value)) {
-    ps_set_seed(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::set_useAutoRandomSeed(System.Boolean)", void, ps_set_auto_seed_direct,
-              (Il2CppObject* self, bool value)) {
-    ps_set_auto_seed(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::Simulate(System.Single,System.Boolean,System.Boolean,System.Boolean)",
-              void, ps_simulate_direct, (Il2CppObject* self, float t, bool children, bool restart, bool fixed_step)) {
-    ps_simulate(managed::cached_ptr(self), t, children, restart, fixed_step);
-}
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystem::get_isPlaying()", bool, ps_is_playing_direct, ps_is_playing)
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystem::get_isEmitting()", bool, ps_is_emitting_direct, ps_is_emitting)
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystem::get_isStopped()", bool, ps_is_stopped_direct, ps_is_stopped)
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystem::get_isPaused()", bool, ps_is_paused_direct, ps_is_paused)
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystem::get_particleCount()", int32_t, ps_particle_count_direct,
+                   ps_particle_count)
+RADICAL_DIRECT_PROP("UnityEngine.ParticleSystem", time, float, "System.Single", ps_get_time, ps_set_time)
+RADICAL_DIRECT_PROP("UnityEngine.ParticleSystem", randomSeed, uint32_t, "System.UInt32", ps_get_seed, ps_set_seed)
+RADICAL_DIRECT_PROP("UnityEngine.ParticleSystem", useAutoRandomSeed, bool, "System.Boolean", ps_get_auto_seed,
+                    ps_set_auto_seed)
+RADICAL_DIRECT_VOID4("UnityEngine.ParticleSystem::Simulate(System.Single,System.Boolean,System.Boolean,System.Boolean)",
+                     ps_simulate_direct, ps_simulate, float, bool, bool, bool)
 
 // Unity 2020 passes Particle[] directly. Its 132-byte elements match ManagedParticle.
 // Use the actual array capacity even when the caller requests all live particles.
@@ -434,35 +418,12 @@ RADICAL_ICALL("UnityEngine.ParticleSystem::SetParticles(UnityEngine.ParticleSyst
     ps_set_particles(managed::cached_ptr(self), &view, size, offset);
 }
 
-RADICAL_ICALL("UnityEngine.ParticleSystem::set_time(System.Single)", void, ps_set_time_direct,
-              (Il2CppObject* self, float t)) {
-    ps_set_time(managed::cached_ptr(self), t);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::Play(System.Boolean)", void, ps_play_direct,
-              (Il2CppObject* self, bool with_children)) {
-    ps_play(managed::cached_ptr(self), with_children);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::Stop(System.Boolean,UnityEngine.ParticleSystemStopBehavior)", void,
-              ps_stop_direct, (Il2CppObject* self, bool with_children, int32_t behavior)) {
-    ps_stop(managed::cached_ptr(self), with_children, behavior);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::Pause(System.Boolean)", void, ps_pause_direct,
-              (Il2CppObject* self, bool with_children)) {
-    ps_pause(managed::cached_ptr(self), with_children);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::Clear(System.Boolean)", void, ps_clear_direct,
-              (Il2CppObject* self, bool with_children)) {
-    ps_clear(managed::cached_ptr(self), with_children);
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystem::IsAlive(System.Boolean)", bool, ps_is_alive_direct,
-              (Il2CppObject* self, bool with_children)) {
-    return ps_is_alive(managed::cached_ptr(self), with_children);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Play(System.Boolean)", ps_play_direct, ps_play, bool)
+RADICAL_DIRECT_VOID2("UnityEngine.ParticleSystem::Stop(System.Boolean,UnityEngine.ParticleSystemStopBehavior)",
+                     ps_stop_direct, ps_stop, bool, int32_t)
+RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Pause(System.Boolean)", ps_pause_direct, ps_pause, bool)
+RADICAL_DIRECT_VOID1("UnityEngine.ParticleSystem::Clear(System.Boolean)", ps_clear_direct, ps_clear, bool)
+RADICAL_DIRECT_CALL1("UnityEngine.ParticleSystem::IsAlive(System.Boolean)", bool, ps_is_alive_direct, ps_is_alive, bool)
 
 // --- MainModule -----------------------------------------------------------------------------------------------------
 
@@ -927,15 +888,10 @@ PSR_PROP(applyActiveColorSpace, bool, "System.Boolean", apply_active_color_space
 #undef PSR_PROP
 
 #ifndef __vita__
-RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_velocityScale()", float, psr_get_velocity_scale_direct,
-              (Il2CppObject* self)) {
-    return psr_get_velocityScale(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::set_velocityScale(System.Single)", void,
-              psr_set_velocity_scale_direct, (Il2CppObject* self, float v)) {
-    psr_set_velocityScale(managed::cached_ptr(self), v);
-}
+RADICAL_DIRECT_GET("UnityEngine.ParticleSystemRenderer::get_velocityScale()", float, psr_get_velocity_scale_direct,
+                   psr_get_velocityScale)
+RADICAL_DIRECT_SET("UnityEngine.ParticleSystemRenderer::set_velocityScale(System.Single)",
+                   psr_set_velocity_scale_direct, psr_set_velocityScale, float)
 #endif
 
 RADICAL_ICALL("UnityEngine.ParticleSystemRenderer::get_maskInteraction_Injected(System.IntPtr)", int32_t,

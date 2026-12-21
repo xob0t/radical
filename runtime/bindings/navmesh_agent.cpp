@@ -1,3 +1,4 @@
+#include "bindings/direct.h"
 #include "navigation/agent.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -16,17 +17,13 @@ Agent* agent(Il2CppObject* self) { return object_cast<Agent>(managed::cached_ptr
         auto* a = object_cast<Agent>(self);                                                                   \
         return a ? type(expr) : type{};                                                                       \
     }                                                                                                         \
-    RADICAL_ICALL(AGENT "get_" #name "()", type, get_##name##_direct, (Il2CppObject* self)) {                 \
-        return get_##name(managed::cached_ptr(self));                                                         \
-    }
+    RADICAL_DIRECT_GET(AGENT "get_" #name "()", type, get_##name##_direct, get_##name)
 #define SET(name, type, cs, stmt)                                                                             \
     RADICAL_ICALL(AGENT "set_" #name "_Injected(System.IntPtr," cs ")", void, set_##name,                     \
                   (intptr_t self, type value)) {                                                              \
         if (auto* a = object_cast<Agent>(self)) { stmt; }                                                     \
     }                                                                                                         \
-    RADICAL_ICALL(AGENT "set_" #name "(" cs ")", void, set_##name##_direct, (Il2CppObject* self, type value)) { \
-        set_##name(managed::cached_ptr(self), value);                                                         \
-    }
+    RADICAL_DIRECT_SET(AGENT "set_" #name "(" cs ")", set_##name##_direct, set_##name, type)
 #define PROP(name, type, cs, member) GET(name, type, a->member) SET(name, type, cs, a->member = value)
 
 PROP(speed, float, "System.Single", settings.speed)
@@ -73,16 +70,13 @@ RADICAL_ICALL(AGENT "SetDestination_Injected(System.IntPtr,UnityEngine.Vector3&)
 }
 
 #define VECTOR_GET(name, expr)                                                                                \
-    RADICAL_ICALL(AGENT "get_" #name "_Injected(UnityEngine.Vector3&)", void, get_##name,                      \
-                  (Il2CppObject* self, Vector3* out)) {                                                       \
-        auto* a = agent(self);                                                                                \
-        if (out) *out = a ? (expr) : Vector3{};                                                              \
-    }                                                                                                         \
     RADICAL_ICALL(AGENT "get_" #name "_Injected(System.IntPtr,UnityEngine.Vector3&)", void, get_##name##_native, \
                   (intptr_t self, Vector3* out)) {                                                            \
         auto* a = object_cast<Agent>(self);                                                                   \
-        if (out) *out = a ? (expr) : Vector3{};                                                              \
-    }
+        if (out) *out = a ? (expr) : Vector3{};                                                               \
+    }                                                                                                         \
+    RADICAL_DIRECT_VOID1(AGENT "get_" #name "_Injected(UnityEngine.Vector3&)", get_##name,                    \
+                         get_##name##_native, Vector3*)
 VECTOR_GET(velocity, a->velocity)
 VECTOR_GET(desiredVelocity, a->desired)
 VECTOR_GET(nextPosition, a->next_position())
@@ -102,9 +96,7 @@ RADICAL_ICALL(AGENT "Warp_Injected(System.IntPtr,UnityEngine.Vector3&)", bool, w
     return a && value && a->warp(*value);
 }
 
-RADICAL_ICALL(AGENT "Warp_Injected(UnityEngine.Vector3&)", bool, warp, (Il2CppObject* self, const Vector3* value)) {
-    return warp_native(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_CALL1(AGENT "Warp_Injected(UnityEngine.Vector3&)", bool, warp, warp_native, const Vector3*)
 
 RADICAL_ICALL(AGENT "Move_Injected(UnityEngine.Vector3&)", void, move, (Il2CppObject* self, const Vector3* value)) {
     if (auto* a = agent(self); a && value) a->move(*value);
@@ -115,11 +107,8 @@ RADICAL_ICALL(AGENT "set_nextPosition_Injected(UnityEngine.Vector3&)", void, set
     if (auto* a = agent(self); a && value) a->set_next_position(*value);
 }
 
-RADICAL_ICALL(AGENT "SetDestination_Injected(UnityEngine.Vector3&)", bool, set_destination,
-              (Il2CppObject* self, const Vector3* value)) {
-    auto* a = agent(self);
-    return a && value && a->set_destination(*value);
-}
+RADICAL_DIRECT_CALL1(AGENT "SetDestination_Injected(UnityEngine.Vector3&)", bool, set_destination,
+                     set_destination_native, const Vector3*)
 
 RADICAL_ICALL(AGENT "set_destination_Injected(UnityEngine.Vector3&)", void, assign_destination,
               (Il2CppObject* self, const Vector3* value)) {
