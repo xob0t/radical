@@ -36,6 +36,7 @@
 #include "physics2d/physics2d.h"
 #include "player/director.h"
 #include "player/player.h"
+#include "scripting/icalls.h"
 #include "test_assert.h"
 
 using namespace radical;
@@ -4032,6 +4033,131 @@ int main() {
         destroy(go3);
         destroy(go2);
         flush_graveyard();
+    }
+
+    // 13. Rigidbody2D attached collider subtree walk (count, overlap point, closest point, is_touching).
+    {
+        begin();
+        using CountF = int32_t (*)(intptr_t, bool);
+        using OverlapPtF = bool (*)(intptr_t, Vector2*);
+        using ClosestPtF = void (*)(Vector2*, intptr_t, Vector2*);
+        using TouchingF = bool (*)(intptr_t, intptr_t);
+        auto rb_count = reinterpret_cast<CountF>(icalls::registered_for_test(
+            "UnityEngine.Rigidbody2D::GetAttachedColliderCount_Internal_Injected(System.IntPtr,System.Boolean)"));
+        auto rb_overlap_pt = reinterpret_cast<OverlapPtF>(icalls::registered_for_test(
+            "UnityEngine.Rigidbody2D::OverlapPoint_Injected(System.IntPtr,UnityEngine.Vector2&)"));
+        auto rb_closest_pt = reinterpret_cast<ClosestPtF>(icalls::registered_for_test(
+            "UnityEngine.Physics2D::ClosestPoint_Rigidbody_Injected(UnityEngine.Vector2&,System.IntPtr,UnityEngine.Vector2&)"));
+        auto rb_is_touching = reinterpret_cast<TouchingF>(icalls::registered_for_test(
+            "UnityEngine.Rigidbody2D::IsTouching_Injected(System.IntPtr,System.IntPtr)"));
+        expect(rb_count && rb_overlap_pt && rb_closest_pt && rb_is_touching,
+               "attached_colliders: Rigidbody2D query icalls registered");
+
+        if (rb_count && rb_overlap_pt && rb_closest_pt && rb_is_touching) {
+            GameObject* root = make_go("att_root", {200.0f, 0.0f, 0.0f});
+            Rigidbody2D* rb_root = add_body(root, 1);  // kinematic
+            Collider2D* c_root_solid = add_box(root, {2.0f, 2.0f}, false);
+            Collider2D* c_root_trig = add_box(root, {2.0f, 2.0f}, true);
+
+            // Child without RB (and grandchild under it) attach to rb_root.
+            GameObject* child = make_go("att_child", {4.0f, 0.0f, 0.0f});
+            player::set_parent(child->transform(), root->transform(), false);
+            Collider2D* c_child = add_box(child, {2.0f, 2.0f}, false);
+
+            GameObject* grand = make_go("att_grand", {4.0f, 0.0f, 0.0f});
+            player::set_parent(grand->transform(), child->transform(), false);
+            Collider2D* c_grand = add_box(grand, {2.0f, 2.0f}, true);
+
+            // Child WITH its own RB stops attachment descent: its collider & subchild attach to rb_sub, NOT rb_root.
+            GameObject* sub_rb_go = make_go("att_sub_rb", {0.0f, 6.0f, 0.0f});
+            player::set_parent(sub_rb_go->transform(), root->transform(), false);
+            Rigidbody2D* rb_sub = add_body(sub_rb_go, 1);
+            Collider2D* c_sub = add_box(sub_rb_go, {2.0f, 2.0f}, false);
+
+            GameObject* sub_child = make_go("att_sub_child", {2.0f, 0.0f, 0.0f});
+            player::set_parent(sub_child->transform(), sub_rb_go->transform(), false);
+            Collider2D* c_sub_child = add_box(sub_child, {2.0f, 2.0f}, false);
+
+            // Separate sensor overlapping grand's world position (208, 0) to test IsTouching via attached_colliders.
+            GameObject* probe_go = make_go("att_probe", {208.0f, 0.0f, 0.0f});
+            Collider2D* c_probe = add_box(probe_go, {1.0f, 1.0f}, true);
+
+            steps(1);
+
+            const intptr_t root_ptr = reinterpret_cast<intptr_t>(rb_root);
+            const intptr_t sub_ptr = reinterpret_cast<intptr_t>(rb_sub);
+            // root has: c_root_solid, c_root_trig, c_child (solid), c_grand (trig) -> 4 total, 2 non-trigger.
+            expect(rb_count(root_ptr, true) == 4 && rb_count(root_ptr, false) == 2,
+                   "attached_colliders: counts self, child, grandchild, excludes nested RB subtree");
+            expect(rb_count(sub_ptr, true) == 2 && rb_count(sub_ptr, false) == 2,
+                   "attached_colliders: nested child RB owns itself and its own children");
+
+            Vector2 pt_grand{208.0f, 0.0f};
+            Vector2 pt_sub{200.0f, 6.0f};
+            expect(rb_overlap_pt(root_ptr, &pt_grand) && !rb_overlap_pt(root_ptr, &pt_sub) &&
+                       rb_overlap_pt(sub_ptr, &pt_sub),
+                   "attached_colliders: OverlapPoint checks attached subtree only and stops at nested RB");
+            expect(rb_is_touching(root_ptr, reinterpret_cast<intptr_t>(c_probe)) &&
+                       !rb_is_touching(sub_ptr, reinterpret_cast<intptr_t>(c_probe)),
+                   "attached_colliders: IsTouching finds contact on attached grandchild collider");
+
+            Vector2 query_pt{210.0f, 0.0f}, closest{0, 0};
+            const Vector2 grand_closest = closest_point(c_grand, query_pt);
+            rb_closest_pt(&query_pt, root_ptr, &closest);
+            expect(std::fabs(closest.x - grand_closest.x) < 1e-4f && std::fabs(closest.y - grand_closest.y) < 1e-4f &&
+                       closest.x < 209.05f && closest.x > 208.95f,
+                   "attached_colliders: ClosestPoint_Rigidbody uses nearest attached child collider");
+
+            // Zero-fixture collider (empty PolygonCollider2D) still has c->host == rb->body && attached_id == rb->id.
+            auto* c_empty_poly = new Collider2D(ClassID::PolygonCollider2D);
+            root->add_component(c_empty_poly);
+            mark_dirty();
+            expect(rb_count(root_ptr, true) == 5 && rb_count(root_ptr, false) == 3,
+                   "attached_colliders: includes zero-fixture attached collider");
+
+            // Disabling a collider excludes it immediately via prepare_query().
+            player::set_behaviour_enabled(c_child, false);
+            expect(rb_count(root_ptr, true) == 4 && rb_count(root_ptr, false) == 2,
+                   "attached_colliders: disabled collider excluded");
+            player::set_behaviour_enabled(c_child, true);
+            expect(rb_count(root_ptr, true) == 5, "attached_colliders: re-enabled collider included");
+
+            // Deactivating child excludes both child and grandchild.
+            player::set_active(child, false);
+            expect(rb_count(root_ptr, true) == 3 && rb_count(root_ptr, false) == 2,
+                   "attached_colliders: deactivated child subtree excluded");
+            player::set_active(child, true);
+            expect(rb_count(root_ptr, true) == 5, "attached_colliders: reactivated child subtree included");
+
+            // Reparenting child out to world root detaches child+grand from rb_root; reparenting under sub_rb_go attaches to rb_sub.
+            player::set_parent(child->transform(), nullptr, false);
+            expect(rb_count(root_ptr, true) == 3 && rb_count(sub_ptr, true) == 2,
+                   "attached_colliders: reparenting child to root detaches it from parent RB");
+            player::set_parent(child->transform(), sub_rb_go->transform(), false);
+            expect(rb_count(root_ptr, true) == 3 && rb_count(sub_ptr, true) == 4,
+                   "attached_colliders: reparenting child under nested RB transfers it to nested RB");
+
+            // Inactive RB returns 0 attached colliders.
+            player::set_active(root, false);
+            expect(rb_count(root_ptr, true) == 0 && rb_count(sub_ptr, true) == 0,
+                   "attached_colliders: inactive RB GameObject returns 0");
+
+            (void)c_root_solid;
+            (void)c_root_trig;
+            (void)c_grand;
+            (void)c_sub;
+            (void)c_sub_child;
+            auto destroy_tree = [](auto& self, GameObject* go) -> void {
+                if (!go || go->is_destroyed()) return;
+                if (Transform* t = go->transform()) {
+                    for (Transform* ch : std::vector<Transform*>(t->children))
+                        if (ch && ch->game_object) self(self, ch->game_object);
+                }
+                destroy(go);
+            };
+            destroy_tree(destroy_tree, probe_go);
+            destroy_tree(destroy_tree, root);
+        }
     }
 
     if (g_failures) {
