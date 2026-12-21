@@ -17,6 +17,9 @@
 #endif
 
 namespace radical::render::detail {
+
+bool g_legacy_prepass_has_finals = false;
+
 namespace {
 
 #ifndef __vita__
@@ -481,6 +484,7 @@ void Prepass::resolve() {
         }
     }
     finals.clear();
+    g_legacy_prepass_has_finals = false;
     cb_data.clear();
     cbs.clear();
     textures.clear();
@@ -650,7 +654,7 @@ bool legacy_texture_pending(const gfx::Texture* texture) {
     return false;
 }
 
-void flush_legacy_prepass() {
+void legacy_prepass_flush_impl() {
     if (!batch.finals.empty()) batch.resolve();
 }
 
@@ -687,6 +691,7 @@ void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::D
 void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry,
                                        const gfx::DrawIndexRange* ranges, size_t range_count) {
     FinalDraw& draw = batch.finals.emplace_back();
+    g_legacy_prepass_has_finals = true;
     draw.vs = sub.vs;
     draw.ps = sub.ps;
     draw.state = sub.state;
@@ -770,6 +775,7 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
     submit_pass(base, geometry);
     batch.reset_dedup();
     FinalDraw& draw = batch.finals.emplace_back();
+    g_legacy_prepass_has_finals = true;
     draw.vs = final.programs.vs;
     draw.ps = final.programs.ps;
     draw.state = final.state;
@@ -805,3 +811,7 @@ void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const
 }
 
 }  // namespace radical::render::detail
+
+namespace radical::render {
+void flush_legacy_prepass() { detail::legacy_prepass_flush_impl(); }
+}  // namespace radical::render

@@ -370,14 +370,23 @@ bool has_physics3d_dirty_transforms() noexcept;
 bool take_physics3d_dirty_transforms(std::vector<Transform*>& out) noexcept;
 void clear_physics3d_dirty_flags(std::vector<Transform*>& list) noexcept;
 void clear_physics3d_dirty_transforms() noexcept;
+// Suppresses marking Transforms physics3d-dirty while Physics3D applies presentation/restore
+// interpolation poses whose simulation pose PhysX already owns.
+struct Physics3DDirtySuppressGuard {
+    Physics3DDirtySuppressGuard() noexcept;
+    ~Physics3DDirtySuppressGuard() noexcept;
+    Physics3DDirtySuppressGuard(const Physics3DDirtySuppressGuard&) = delete;
+    Physics3DDirtySuppressGuard& operator=(const Physics3DDirtySuppressGuard&) = delete;
+};
 // Incremented when a Transform that is physics3d-watched (or owns a Physics3D component) changes parent.
 uint64_t physics3d_reparent_generation() noexcept;
 uint64_t bump_physics3d_reparent_generation() noexcept;
-// Scoped reparent notification: tells Physics3D which Transform subtree changed parent so untouched
-// static collider classes can stay clean; falls back to bump_physics3d_reparent_generation() when unset.
-using Physics3DReparentHook = void (*)(Transform* t);
+// Scoped reparent notification: tells Physics3D which Transform subtree changed parent (and its
+// previous parent, if any) so untouched static collider classes can stay clean; falls back to
+// bump_physics3d_reparent_generation() when unset.
+using Physics3DReparentHook = void (*)(Transform* t, Transform* old_parent);
 void set_physics3d_reparent_hook(Physics3DReparentHook hook);
-void notify_physics3d_reparent(Transform* t) noexcept;
+void notify_physics3d_reparent(Transform* t, Transform* old_parent = nullptr) noexcept;
 #endif
 // Incremented whenever any Transform's parent pointer changes (set_parent, unlink, scene/clone/upgrade wiring).
 uint64_t transform_reparent_generation() noexcept;
@@ -482,6 +491,11 @@ public:
     Vector3 inverse_transform_vector(const Vector3& world_v) const;
     Vector3 transform_direction(const Vector3& local_d) const;
     Vector3 inverse_transform_direction(const Vector3& world_d) const;
+    // Fused single-walk world transform queries (bit-for-bit identical to separate calls).
+    void world_pose_and_basis(Vector3& out_pos, Quaternion& out_rot,
+                              Vector3& out_wx, Vector3& out_wy, Vector3& out_wz) const;
+    void world_point_rot_lossy_scale(const Vector3& local_p,
+                                     Vector3& out_wpoint, Quaternion& out_wrot, Vector3& out_lossy) const;
     void set_parent(Transform* new_parent, bool world_position_stays = true);
     bool is_child_of(const Transform* ancestor) const;
 

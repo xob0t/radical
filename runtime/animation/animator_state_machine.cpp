@@ -690,6 +690,15 @@ int32_t pick_transition(AnimatorRuntime& rt, const StateMachine& sm, const std::
     return -1;
 }
 
+// Like pick_transition, checking only the precomputed subset of time-dependent transitions.
+int32_t pick_time_transition(AnimatorRuntime& rt, const StateMachine& sm, const std::vector<Transition>& list,
+                             const std::vector<uint32_t>& indices, const Playing& from, int32_t avoid_state,
+                             float* out_at = nullptr) {
+    for (uint32_t idx : indices)
+        if (transition_fires(rt, sm, list[idx], from, avoid_state, out_at)) return int32_t(idx);
+    return -1;
+}
+
 // A state the machine stops playing in this step: what its last step crossed still fires its events.
 void drop(MachineRuntime& m, const Playing& p) {
     if (p.state >= 0) m.dropped.push_back(p);
@@ -719,6 +728,7 @@ void begin_transition(Animator* a, AnimatorRuntime& rt, MachineRuntime& m, const
         if (a->log_warnings) RLOG("anim", "%s: a transition goes nowhere (destination %u)", a->name.c_str(), t.destination);
         return;
     }
+    m.no_trans_state = -1;
     if (m.in_transition) drop(m, m.next);  // the interrupted transition's destination
     // The part of the step after the exit time (0: the transition starts at the step's end).
     float rest = 0;
@@ -830,13 +840,33 @@ void step_machine(Animator* a, AnimatorRuntime& rt, int32_t layer, float dt, uin
     if (!m.in_transition) {
         const State* st = state_at(sm, m.cur.state);
         float exit_at = m.cur.time;
-        int32_t i = pick_transition(rt, sm, sm.any_state, m.cur, m.cur.state, &exit_at);
+        const bool skip_param_only = rt.data->finalized && !sm.selectors_have_exit_time &&
+                                     m.no_trans_state == m.cur.state && m.no_trans_param_ver == rt.param_version;
+        int32_t i = skip_param_only
+                        ? (sm.any_time_indices.empty()
+                               ? -1
+                               : pick_time_transition(rt, sm, sm.any_state, sm.any_time_indices, m.cur, m.cur.state,
+                                                      &exit_at))
+                        : pick_transition(rt, sm, sm.any_state, m.cur, m.cur.state, &exit_at);
         if (i >= 0) {
             begin_transition(a, rt, m, sm, sm.any_state[size_t(i)], true, i, layer, motion_set, dt, exit_at,
                              asset_epoch, leaves_scratch);
-        } else if (st && (i = pick_transition(rt, sm, st->transitions, m.cur, -1, &exit_at)) >= 0) {
-            begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, layer, motion_set, dt, exit_at,
-                             asset_epoch, leaves_scratch);
+        } else if (st) {
+            i = skip_param_only
+                    ? (st->time_trans_indices.empty()
+                           ? -1
+                           : pick_time_transition(rt, sm, st->transitions, st->time_trans_indices, m.cur, -1, &exit_at))
+                    : pick_transition(rt, sm, st->transitions, m.cur, -1, &exit_at);
+            if (i >= 0) {
+                begin_transition(a, rt, m, sm, st->transitions[size_t(i)], false, i, layer, motion_set, dt, exit_at,
+                                 asset_epoch, leaves_scratch);
+            } else if (!skip_param_only && rt.data->finalized && !sm.selectors_have_exit_time) {
+                m.no_trans_state = m.cur.state;
+                m.no_trans_param_ver = rt.param_version;
+            }
+        } else if (!skip_param_only && rt.data->finalized && !sm.selectors_have_exit_time) {
+            m.no_trans_state = m.cur.state;
+            m.no_trans_param_ver = rt.param_version;
         }
         return;
     }

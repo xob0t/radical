@@ -212,6 +212,8 @@ struct Props {
     }
 };
 
+struct TransformWorldCache;
+
 struct CamEnv {
     uint64_t gl_ver = 0;
     Matrix4 view = Matrix4::identity();
@@ -223,6 +225,7 @@ struct CamEnv {
     mutable Matrix4 inv_v = Matrix4::identity();
     mutable Matrix4 inv_proj_gl = Matrix4::identity();
     bool into_texture = false;
+    bool want_hdr = false;
     int target_w = 0, target_h = 0;
     const Camera* camera = nullptr;
     Vector3 camera_pos = {0, 0, 0};
@@ -329,7 +332,8 @@ bool pass_drawn_lit(const Material* mat, const ShaderData& sd, const SubShader& 
 // Returns true iff at least one pass actually emitted a GPU draw.
 bool draw_pass_lit(const Material* mat, const ShaderData& sd, const SubShader& sub, const ShaderPass& base,
                    const Props& props, const std::vector<std::string>& keywords, const DrawEnv& env,
-                   const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords = nullptr);
+                   const gfx::DrawCall& call, const std::vector<std::string>* baked_keywords = nullptr,
+                   const gfx::DrawIndexRange* ranges = nullptr, size_t range_count = 0);
 bool pass_drawn_by_camera(const ShaderPass& p);
 
 // A mesh draw call and the attribute list it points at.
@@ -374,7 +378,16 @@ bool material_needs_legacy_prepass_targets(const Material* material, const Rende
 bool material_is_opaque_coalesceable(Material* material);
 // Submits a run of coalesced indexed draw ranges sharing `mesh`, `base_call`, `world`, and `material`.
 void submit_mesh_draw_runs(Mesh* mesh, const gfx::DrawCall& base_call, const gfx::DrawIndexRange* ranges,
-                           size_t range_count, const Matrix4& world, Material* material);
+                           size_t range_count, const Matrix4& world, Material* material,
+                           TransformWorldCache* tcache = nullptr, uint32_t world_idx = ~uint32_t(0));
+// Same as `submit_mesh_draw`, forwarding an optional `TransformWorldCache` slot so shaders reading
+// `unity_WorldToObject` reuse the lazily cached world inverse for static transforms.
+void submit_mesh_draw_cached(Mesh* mesh, int submesh, const Matrix4& world, Material* material,
+                             const PropertySheet* override_props, const std::vector<std::string>* extra_keywords,
+                             const gfx::VertexStream* skinned, TransformWorldCache* tcache, uint32_t world_idx);
+// Draws a single-pass Unlit skybox using the material's PassDrawPlan cache. Returns false if the
+// skybox requires a non-2D texture or cannot use the plan path (caller skips or falls back).
+bool submit_skybox_draw(Material* mat, const CamEnv& sky, const gfx::DrawCall& call);
 float parse_render_scale(const char* env_value);
 void compute_scaled_rt_size(int base_w, int base_h, float scale, int align, int& out_w, int& out_h);
 void legacy_prepass_begin_depth();
@@ -382,7 +395,6 @@ void legacy_prepass_enqueue_final(const LegacyFinalSubmission& sub, const gfx::D
 void legacy_prepass_enqueue_final_runs(const LegacyFinalSubmission& sub, const gfx::DrawCall& geometry,
                                        const gfx::DrawIndexRange* ranges, size_t range_count);
 void submit_legacy_prepass(const PreparedPass& base, PreparedPass&& final, const gfx::DrawCall& geometry);
-void flush_legacy_prepass();
 bool legacy_texture_pending(const gfx::Texture* texture);
 
 inline bool mesh_geometry(Mesh* mesh, int submesh, MeshCall& mc) {
@@ -426,6 +438,13 @@ struct LegacyPointShadows {
     float distance = 0;
 };
 extern LegacyPointShadows g_legacy_point_shadows;
+// Fast inline guard for flush_legacy_prepass() / legacy_prepass_active(): true only while deferred
+// PrePassFinal draws are queued in legacy_prepass.cpp.
+extern bool g_legacy_prepass_has_finals;
+using ::radical::render::flush_legacy_prepass;
+inline void flush_legacy_prepass_fast() {
+    if (__builtin_expect(g_legacy_prepass_has_finals, 0)) ::radical::render::flush_legacy_prepass();
+}
 void render_legacy_shadow(Camera* cam, const std::vector<Item>& items);
 struct ShadowCutout {
     gfx::Texture* texture = nullptr;  // null for a solid caster

@@ -6106,6 +6106,116 @@ int main() {
         retire_object(c_b);
     }
 
+    // 37. Masked upper-body layer (`ClipData::sample_subset` + cached active bindings) and multi-layer pose cache
+    //     (`whole_skip` on unchanged multi-layer pose + immediate invalidation on layer weight or time change).
+    {
+        auto make_two_bone_clip = [&](const char* name, float hip_x0, float hip_x1, float arm_y0, float arm_y1) {
+            auto d = std::make_shared<anim::ClipData>();
+            d->start = 0.0f;
+            d->stop = 1.0f;
+            // Streamed curves [0..2]: Hip position (only arm is in the mask, so hip is excluded on layer 1).
+            d->streamed_count = 3;
+            d->continuous_streamed_count = 3;
+            d->seg_begin = {0, 1, 2, 3};
+            d->segs = {
+                {0.0f, 0.0f, 0.0f, hip_x1 - hip_x0, hip_x0},
+                {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+                {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+            };
+            // Dense curves [3..5]: Arm position (2 frames at 1 Hz: linear from arm_y0 to arm_y1).
+            d->dense_count = 3;
+            d->dense_frames = 2;
+            d->dense_rate = 1.0f;
+            d->dense_begin = 0.0f;
+            d->dense = {0.0f, arm_y0, 0.0f, 0.0f, arm_y1, 0.0f};
+            // Constant curves [6..9]: Arm rotation identity.
+            d->constants = {0.0f, 0.0f, 0.0f, 1.0f};
+
+            anim::Binding b_hip;
+            b_hip.path = h("Hip");
+            b_hip.type_id = 4;
+            b_hip.attribute = anim::kTransformPosition;
+            b_hip.first_curve = 0;
+            b_hip.curves = 3;
+
+            anim::Binding b_arm_pos;
+            b_arm_pos.path = h("Arm");
+            b_arm_pos.type_id = 4;
+            b_arm_pos.attribute = anim::kTransformPosition;
+            b_arm_pos.first_curve = 3;
+            b_arm_pos.curves = 3;
+
+            anim::Binding b_arm_rot;
+            b_arm_rot.path = h("Arm");
+            b_arm_rot.type_id = 4;
+            b_arm_rot.attribute = anim::kTransformRotation;
+            b_arm_rot.first_curve = 6;
+            b_arm_rot.curves = 4;
+
+            d->bindings = {b_hip, b_arm_pos, b_arm_rot};
+            return make_clip(name, 1.0f, true, d);
+        };
+
+        AnimationClip* c_base = make_two_bone_clip("MaskBase", 1.0f, 5.0f, 10.0f, 10.0f);
+        AnimationClip* c_upper = make_two_bone_clip("MaskUpper", 99.0f, 99.0f, 20.0f, 30.0f);
+
+        anim::StateMachine m0;
+        m0.states = {state("Base", 0)};
+        anim::StateMachine m1;
+        m1.states = {state("Upper", 1)};
+
+        anim::Layer l0;
+        l0.state_machine = 0;
+        l0.default_weight = 1.0f;
+        anim::Layer l1;
+        l1.state_machine = 1;
+        l1.default_weight = 1.0f;
+        l1.blending = anim::kLayerOverride;
+        l1.skeleton_mask = std::vector<uint32_t>{h("Arm")};
+
+        RuntimeAnimatorController* mctrl = make_ctrl({c_base, c_upper}, {}, {m0, m1}, {l0, l1});
+        auto* root_go = make_go("MaskAgent", nullptr);
+        auto* hip_go = make_go("Hip", root_go->transform());
+        auto* arm_go = make_go("Arm", root_go->transform());
+        auto* ma = new Animator();
+        ma->controller = mctrl;
+        root_go->add_component(ma);
+
+        // Advance to t=0.5s: Base drives Hip.x=3.0 (Arm excluded from Upper mask -> Hip stays 3.0),
+        // Upper masked layer drives Arm.y=25.0 (dense curve subset).
+        anim::update_one(ma, 0.5f);
+        expect(near(hip_go->transform()->local_position.x, 3.0f, 1e-3f) &&
+                   near(arm_go->transform()->local_position.y, 25.0f, 1e-3f),
+               "masked layer sample_subset applies enabled Arm curve and preserves excluded Hip curve");
+
+        // Repeat with dt=0 -> must hit multi-layer pose cache and whole_skip without disturbing pose.
+        const uint64_t skips_before = anim::skip_write_stats().whole_skipped_animators;
+        anim::update_one(ma, 0.0f);
+        expect(anim::skip_write_stats().whole_skipped_animators > skips_before &&
+                   near(hip_go->transform()->local_position.x, 3.0f, 1e-3f) &&
+                   near(arm_go->transform()->local_position.y, 25.0f, 1e-3f),
+               "multi-layer pose cache triggers whole_skip on unchanged dt=0 evaluation");
+
+        // Change layer 1 weight to 0.5 -> must invalidate multi-layer pose cache immediately:
+        // Arm.y blends halfway between Base (10.0) and Upper (25.0) = 17.5.
+        anim::set_layer_weight(ma, 1, 0.5f);
+        anim::update_one(ma, 0.0f);
+        expect(near(hip_go->transform()->local_position.x, 3.0f, 1e-3f) &&
+                   near(arm_go->transform()->local_position.y, 17.5f, 1e-3f),
+               "multi-layer pose cache invalidates immediately on layer weight change");
+
+        // Advance time by +0.25s (t=0.75s): Hip.x = 4.0, Upper Arm.y = 27.5 -> blended 0.5*(10+27.5) = 18.75.
+        anim::update_one(ma, 0.25f);
+        expect(near(hip_go->transform()->local_position.x, 4.0f, 1e-3f) &&
+                   near(arm_go->transform()->local_position.y, 18.75f, 1e-3f),
+               "multi-layer pose cache invalidates immediately on time advance");
+
+        player::destroy_immediate(root_go);
+        retire_object(mctrl);
+        retire_object(c_base);
+        retire_object(c_upper);
+    }
+
     delete move;
     delete a;
     delete ctrl;

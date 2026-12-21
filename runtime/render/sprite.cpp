@@ -948,6 +948,18 @@ void SpriteRenderer::compute_local_bounds(Vector3& center, Vector3& extents) con
 }
 
 void MeshFilter::on_retire() {
+    if (game_object) {
+        for (Component* c : game_object->components) {
+            if (c && c->class_id == ClassID::MeshRenderer) {
+                auto* mr = static_cast<MeshRenderer*>(c);
+                mr->cull_cache.valid = false;
+                mr->cull_cache.mesh_filter = nullptr;
+                mr->cull_cache.mesh = nullptr;
+            }
+        }
+    }
+    shared_mesh.watched = false;
+    instanced_mesh.watched = false;
     shared_mesh = nullptr;
     instanced_mesh = nullptr;
     Component::on_retire();
@@ -989,6 +1001,11 @@ const MeshFilter* MeshRenderer::cached_mesh_filter() const {
 }
 
 Mesh* MeshRenderer::active_mesh() const {
+    if (!game_object) return nullptr;
+    if (cull_cache.valid && cull_cache.mesh_cull_epoch == mesh_cull_epoch() &&
+        cull_cache.cached_first_submesh == first_submesh && cull_cache.cached_batch_count == batch_count) {
+        return const_cast<Mesh*>(cull_cache.mesh);
+    }
     const MeshFilter* mf = cached_mesh_filter();
     if (!mf) return nullptr;
     Mesh* m = mf->active_mesh();
@@ -3297,7 +3314,8 @@ void detail::draw_mesh_renderer_shadow(const Renderer* mr, const Matrix4& world,
     }
 }
 
-void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache) {
+void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, TransformWorldCache* tcache,
+                                uint32_t world_idx) {
     if (!mr || mr->is_destroyed() || !mr->enabled || mr->force_rendering_off || !mr->game_object) return;
     const auto* rigid = fast_object_cast<MeshRenderer>(mr);
     const auto* skin = rigid ? nullptr : static_cast<const SkinnedMeshRenderer*>(mr);
@@ -3319,14 +3337,16 @@ void detail::draw_mesh_renderer(const Renderer* mr, const Matrix4& world, Transf
     const int first = rigid && rigid->batch_count ? rigid->first_submesh : 0;
     const int count = rigid && rigid->batch_count ? rigid->batch_count : mesh->submesh_count();
     const PropertySheet* mpb = mr->property_block_if_any();
+    TransformWorldCache* inv_tcache = (draw_world == &world) ? tcache : nullptr;
+    const uint32_t inv_idx = (draw_world == &world) ? world_idx : TransformWorldCache::kInvalid;
     for (int s = 0; s < count; s++) {
         Material* mat = mr->active_material(size_t(s));
         if (!mat && mr->shared_material_count() > 0) mat = mr->active_material(0);
         if (!mat) continue;
-        submit_mesh_draw(mesh, first + s, *draw_world, mat, mpb, nullptr, stream);
+        detail::submit_mesh_draw_cached(mesh, first + s, *draw_world, mat, mpb, nullptr, stream, inv_tcache, inv_idx);
     }
     // `large_buffer` is local to this draw; flush any pending legacy deferred finals that reference it.
-    if (large_buffer) flush_legacy_prepass();
+    if (large_buffer) flush_legacy_prepass_fast();
 }
 
 namespace {
@@ -4293,7 +4313,9 @@ void SceneDraw::draw_sprite_item(size_t& i) {
         Material* mat1 = sr1_vis ? sr1->active_material_0() : nullptr;
         if (sr1_vis && !mat1) mat1 = default_sprite_material();
         const bool mat01_same_ptr = (mat1 == mat0);
-        const bool mat01_equiv = sr1_vis && (mat01_same_ptr || materials_draw_equivalent(mat1, mat0));
+        const uint32_t mat0_equiv = (sr1_vis && !mat01_same_ptr) ? material_draw_equiv_id(mat0) : 0u;
+        const bool mat01_equiv =
+            sr1_vis && (mat01_same_ptr || (mat0_equiv != 0u && mat0_equiv == material_draw_equiv_id(mat1)));
         uint8_t xform_order[3] = {1, 0, 2};
         if (mat01_equiv && mask_plans_batch_compatible(plan0, plan1) &&
             material_allows_cpu_transform_batching(mat0, true, sprite_extended_batch_enabled(),
@@ -4342,7 +4364,8 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                             if (matn != k0.mat) {
                                 // Keep high-vertex static runs strictly pointer-equal so StaticSpriteBatchCache
                                 // remains eligible for them rather than demoting to unbatched dynamic draws.
-                                if (run_has_high_vert || !materials_draw_equivalent(matn, k0.mat)) break;
+                                const uint32_t k0_eq = mat0_equiv ? mat0_equiv : material_draw_equiv_id(k0.mat);
+                                if (run_has_high_vert || k0_eq == 0u || material_draw_equiv_id(matn) != k0_eq) break;
                             }
                             const bool allow_static_next = allow_static_batch && next_same_mat_ptr;
                             const SpriteBatchKey kn = sprite_batch_key_impl(
@@ -4433,7 +4456,10 @@ void SceneDraw::draw_sprite_item(size_t& i) {
                                             break;
                                         Material* matn = sr->active_material_0();
                                         if (!matn) matn = default_sprite_material();
-                                        if (matn != k0.mat && !materials_draw_equivalent(matn, k0.mat)) break;
+                                        if (matn != k0.mat) {
+                                            const uint32_t k0_eq = mat0_equiv ? mat0_equiv : material_draw_equiv_id(k0.mat);
+                                            if (k0_eq == 0u || material_draw_equiv_id(matn) != k0_eq) break;
+                                        }
                                         const BatchTransform wn = batch_transform(end);
                                         if (!is_xy_planar_affine(wn)) break;
                                         const SpriteBatchKey kn = sprite_batch_key_impl(sr, wn, false, matn, true);
@@ -4602,24 +4628,23 @@ bool mesh_static_coalesce_enabled() {
 struct StaticMeshBatchKey {
     Mesh* mesh = nullptr;
     Material* mat = nullptr;
-    int32_t mat_crc = 0;
+    uint32_t mat_equiv_id = 0;
     int32_t lm_index = -1;
     int32_t layer = 0;
     uint32_t rendering_layer_mask = 0;
     uint32_t world_key = TransformWorldCache::kInvalid;
     bool receive_shadows = false;
     bool operator==(const StaticMeshBatchKey& o) const {
-        return mesh == o.mesh && lm_index == o.lm_index && layer == o.layer &&
+        return mesh == o.mesh && mat_equiv_id == o.mat_equiv_id && lm_index == o.lm_index && layer == o.layer &&
                rendering_layer_mask == o.rendering_layer_mask && world_key == o.world_key &&
-               receive_shadows == o.receive_shadows && mat_crc == o.mat_crc &&
-               (mat == o.mat || materials_draw_equivalent(mat, o.mat));
+               receive_shadows == o.receive_shadows;
     }
 };
 
 struct StaticMeshBatchKeyHash {
     size_t operator()(const StaticMeshBatchKey& k) const {
         uint64_t h = uintptr_t(k.mesh) * 11400714819323198485ull;
-        h ^= uint64_t(uint32_t(k.mat_crc)) * 14029467366897019727ull;
+        h ^= uint64_t(k.mat_equiv_id) * 14029467366897019727ull;
         h ^= (uint64_t(uint32_t(k.lm_index)) << 32) | uint64_t(uint32_t(k.layer));
         h ^= uint64_t(k.rendering_layer_mask) * 2654435761ull ^ (uint64_t(k.world_key) * 2246822519ull) ^
              (k.receive_shadows ? 1ull : 0ull);
@@ -4690,6 +4715,8 @@ struct StaticMeshGroupScratch {
         int32_t head = -1;
         int32_t tail = -1;
         uint32_t count = 0;
+        int last_sub = INT_MIN;
+        bool sorted = true;
         bool has_multi_owner = false;
     };
     struct SubNode {
@@ -4698,6 +4725,9 @@ struct StaticMeshGroupScratch {
     };
     std::vector<HashSlot> table;
     uint32_t table_gen = 0;
+    bool has_last = false;
+    StaticMeshBatchKey last_key{};
+    uint32_t last_bid = 0;
     std::vector<BucketMeta> buckets;
     std::vector<SubNode> sub_nodes;
     std::vector<int32_t> item_bucket;  // -1: pass-through, >=0: single-submesh bid, -2: multi-submesh absorbed
@@ -4706,6 +4736,7 @@ struct StaticMeshGroupScratch {
     std::vector<Drawable> out;
 
     void reset_table(size_t max_entries) {
+        has_last = false;
         size_t cap = 64;
         while (cap < max_entries * 2) cap <<= 1;
         if (table.size() < cap) {
@@ -4731,6 +4762,7 @@ struct StaticMeshGroupScratch {
     }
 
     uint32_t find_or_insert(const StaticMeshBatchKey& key, const Renderer* rep) {
+        if (has_last && last_key == key) return last_bid;
         ensure_capacity_for_insert();
         const size_t mask = table.size() - 1;
         size_t slot = StaticMeshBatchKeyHash{}(key) & mask;
@@ -4738,12 +4770,20 @@ struct StaticMeshGroupScratch {
             HashSlot& hs = table[slot];
             if (hs.gen != table_gen) {
                 const uint32_t bid = uint32_t(buckets.size());
-                buckets.push_back({key, rep, -1, -1, 0});
+                buckets.push_back({key, rep, -1, -1, 0, INT_MIN, true, false});
                 hs.gen = table_gen;
                 hs.bid = bid;
+                has_last = true;
+                last_key = key;
+                last_bid = bid;
                 return bid;
             }
-            if (buckets[hs.bid].key == key) return hs.bid;
+            if (buckets[hs.bid].key == key) {
+                has_last = true;
+                last_key = key;
+                last_bid = hs.bid;
+                return hs.bid;
+            }
             slot = (slot + 1) & mask;
         }
     }
@@ -4757,9 +4797,12 @@ struct StaticMeshGroupScratch {
         if (multi_owner) b.has_multi_owner = true;
         if (b.head < 0) {
             b.head = b.tail = nid;
+            b.last_sub = submesh;
         } else {
             sub_nodes[size_t(b.tail)].next = nid;
             b.tail = nid;
+            if (submesh < b.last_sub) b.sorted = false;
+            b.last_sub = submesh;
         }
         if (++b.count >= 2) became_multi = true;
         return bid;
@@ -4782,11 +4825,17 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
 
     Material* last_coal_mat = nullptr;
     bool last_coal_ok = false;
-    auto is_coal = [&](Material* m) -> bool {
-        if (m == last_coal_mat) return last_coal_ok;
+    uint32_t last_coal_equiv = 0;
+    auto check_coal_equiv = [&](Material* m, uint32_t& out_equiv) -> bool {
+        if (m == last_coal_mat) {
+            out_equiv = last_coal_equiv;
+            return last_coal_ok;
+        }
         last_coal_mat = m;
         last_coal_ok = material_is_opaque_coalesceable(m);
-        return last_coal_ok;
+        last_coal_equiv = last_coal_ok ? material_draw_equiv_id(m) : 0u;
+        out_equiv = last_coal_equiv;
+        return last_coal_ok && last_coal_equiv != 0u;
     };
     const Material* last_leg_mat = nullptr;
     bool last_leg_ok = false;
@@ -4812,10 +4861,7 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
                          : rigid->active_mesh();
         if (!mesh || mesh->is_destroyed() || rigid->first_submesh + rigid->batch_count > mesh->submesh_count())
             continue;
-        const uint32_t world_key = (d.world_idx == TransformWorldCache::kInvalid ||
-                                    tcache.mesh_world_at(d.world_idx).is_identity())
-                                       ? TransformWorldCache::kInvalid
-                                       : d.world_idx;
+        const uint32_t world_key = tcache.is_identity_at(d.world_idx) ? TransformWorldCache::kInvalid : d.world_idx;
         const int raw_lm = rigid->lightmap().index;
         StaticMeshBatchKey key;
         key.mesh = mesh;
@@ -4827,9 +4873,10 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
 
         if (rigid->batch_count == 1) {
             Material* mat = rigid->active_material_0();
-            if (!mat || !is_coal(mat)) continue;
+            uint32_t eq = 0;
+            if (!mat || !check_coal_equiv(mat, eq)) continue;
             key.mat = mat;
-            key.mat_crc = mat->compute_crc();
+            key.mat_equiv_id = eq;
             ws.item_bucket[i] = int32_t(ws.add_submesh(key, rigid, rigid->first_submesh, false, any_multi));
             continue;
         }
@@ -4848,7 +4895,9 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
             if (!ms) ms = fallback_mat;
             sub_mats[s] = ms;
             if (!ms) continue;
-            if (ms->queue() != seg_q || !is_coal(ms) || (is_deferred_cam && is_leg(ms) != seg_is_deferred)) {
+            uint32_t unused_eq = 0;
+            if (ms->queue() != seg_q || !check_coal_equiv(ms, unused_eq) ||
+                (is_deferred_cam && is_leg(ms) != seg_is_deferred)) {
                 all_ok = false;
                 break;
             }
@@ -4858,8 +4907,10 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
         for (int s = 0; s < bc; ++s) {
             Material* ms = sub_mats[s];
             if (!ms) continue;
+            uint32_t eq = 0;
+            check_coal_equiv(ms, eq);
             key.mat = ms;
-            key.mat_crc = ms->compute_crc();
+            key.mat_equiv_id = eq;
             ws.add_submesh(key, rigid, rigid->first_submesh + s, true, any_multi);
         }
     }
@@ -4887,7 +4938,7 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
         for (int32_t cur = b.head; cur >= 0; cur = ws.sub_nodes[size_t(cur)].next) {
             ws.sub_sort.push_back(ws.sub_nodes[size_t(cur)].submesh);
         }
-        if (ws.sub_sort.size() > 1) std::sort(ws.sub_sort.begin(), ws.sub_sort.end());
+        if (!b.sorted && ws.sub_sort.size() > 1) std::sort(ws.sub_sort.begin(), ws.sub_sort.end());
         const uint32_t sub_first = uint32_t(static_runs.submeshes.size());
         static_runs.submeshes.insert(static_runs.submeshes.end(), ws.sub_sort.begin(), ws.sub_sort.end());
         static_runs.runs.push_back(
@@ -4902,7 +4953,7 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
 }  // namespace
 
 void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
-                             const Vector3& fwd, bool use_fast, bool use_shared) {
+                             const Vector3& fwd, bool use_fast, bool use_shared, bool need_prepass) {
     struct ScopedMaskState {
         ~ScopedMaskState() {
             g_masks.clear();
@@ -5009,12 +5060,16 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
     auto& static_runs = use_shared ? shared_static_runs : own_static_runs;
     static_runs.reset();
     const bool is_deferred_cam = (cam->rendering_path == Camera::DeferredLighting && !cam->orthographic);
+    const bool split_deferred = is_deferred_cam && need_prepass;
     bool has_deferred_opaque = false;
     uint32_t forward_opaque_bucket = UINT32_MAX;
-    if (is_deferred_cam) {
-        // In Legacy Deferred, opaque deferred drawables precede forward-only opaque drawables,
-        // grouped by receiver light signature (preserving original order within each group).
+    if (split_deferred) {
+        // In Legacy Deferred (when prepass targets are active), opaque deferred drawables precede
+        // forward-only opaque drawables, grouped by receiver light signature (preserving original
+        // order within each group). When no prepass targets are needed (e.g. single-pass PrePassFinal),
+        // skip this pass completely so opaque meshes stay contiguous for static-batch coalescing.
         if (opaque_end > 1) {
+            const bool any_lights = lighting_matters(1);
             static std::vector<uint64_t> shared_sigs;
             static std::vector<uint32_t> shared_groups;
             static std::vector<uint32_t> shared_offsets;
@@ -5028,6 +5083,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             auto& offsets = use_shared ? shared_offsets : own_offsets;
             auto& reordered = use_shared ? shared_reordered : own_reordered;
             group_sigs.clear();
+            if (!any_lights) group_sigs.push_back(0);
             item_group.resize(opaque_end);
             bool has_deferred = false;
             bool needs_reorder = false;
@@ -5055,29 +5111,33 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                     }
                     if (is_legacy) {
                         has_deferred = true;
-                        const int layer = r->game_object ? r->game_object->layer : 0;
-                        const uint32_t rmask = r->rendering_layer_mask;
-                        const bool recv = r->receive_shadows;
-                        if (has_last_sig && layer == last_layer && rmask == last_rmask && recv == last_recv) {
-                            g = last_group;
+                        if (!any_lights) {
+                            g = 0;
                         } else {
-                            const uint64_t sig = prepass_light_signature(
-                                layer, rmask, recv,
-                                g_legacy_shadow.light, g_legacy_spot_shadow.light,
-                                g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
-                            g = uint32_t(group_sigs.size());
-                            for (size_t s = 0; s < group_sigs.size(); ++s) {
-                                if (group_sigs[s] == sig) {
-                                    g = uint32_t(s);
-                                    break;
+                            const int layer = r->game_object ? r->game_object->layer : 0;
+                            const uint32_t rmask = r->rendering_layer_mask;
+                            const bool recv = r->receive_shadows;
+                            if (has_last_sig && layer == last_layer && rmask == last_rmask && recv == last_recv) {
+                                g = last_group;
+                            } else {
+                                const uint64_t sig = prepass_light_signature(
+                                    layer, rmask, recv,
+                                    g_legacy_shadow.light, g_legacy_spot_shadow.light,
+                                    g_legacy_point_shadows.lights, g_legacy_point_shadows.count);
+                                g = uint32_t(group_sigs.size());
+                                for (size_t s = 0; s < group_sigs.size(); ++s) {
+                                    if (group_sigs[s] == sig) {
+                                        g = uint32_t(s);
+                                        break;
+                                    }
                                 }
+                                if (g == group_sigs.size()) group_sigs.push_back(sig);
+                                has_last_sig = true;
+                                last_layer = layer;
+                                last_rmask = rmask;
+                                last_recv = recv;
+                                last_group = g;
                             }
-                            if (g == group_sigs.size()) group_sigs.push_back(sig);
-                            has_last_sig = true;
-                            last_layer = layer;
-                            last_rmask = rmask;
-                            last_recv = recv;
-                            last_group = g;
                         }
                     }
                 }
@@ -5135,7 +5195,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             }
             const bool seg_is_deferred = has_deferred_opaque && seg_grp != forward_opaque_bucket;
             if (end - seg >= 2) {
-                group_opaque_static_meshes(list, seg, end, opaque_end, seg_q, is_deferred_cam, seg_is_deferred,
+                group_opaque_static_meshes(list, seg, end, opaque_end, seg_q, split_deferred, seg_is_deferred,
                                            tcache, use_fast, use_shared, static_runs);
             }
             seg = end;
@@ -5148,7 +5208,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
 
     for (size_t i = 0; i < list.size(); ) {
         const Drawable::Kind kind = list[i].kind;
-        if (kind != Drawable::MeshR && kind != Drawable::ParticleR) flush_legacy_prepass();
+        if (kind != Drawable::MeshR && kind != Drawable::ParticleR) flush_legacy_prepass_fast();
         profile::Scope sc_kind(c_kind[int(kind)]);
         while (i < list.size() && list[i].kind == kind) {
             draw.pf_upto(i);
@@ -5175,13 +5235,21 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                             Material* run_mat = run.mat;
                             const Matrix4& run_world = tcache.mesh_world_at(run.world_idx);
                             if (run.sub_count == 1) {
-                                submit_mesh_draw(run_mesh, sub_data[run.sub_first], run_world, run_mat, nullptr, nullptr,
-                                                 nullptr);
+                                detail::submit_mesh_draw_cached(run_mesh, sub_data[run.sub_first], run_world, run_mat,
+                                                                nullptr, nullptr, nullptr, &tcache, run.world_idx);
                                 continue;
                             }
                             MeshCall base_mc;
-                            bool have_base = false;
                             mesh_runs.clear();
+                            if (run_mesh->gather_packed_submesh_runs(sub_data + run.sub_first, run.sub_count,
+                                                                     base_mc.call, base_mc.attribs, mesh_runs)) {
+                                if (!mesh_runs.empty()) {
+                                    submit_mesh_draw_runs(run_mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
+                                                          run_world, run_mat, &tcache, run.world_idx);
+                                }
+                                continue;
+                            }
+                            bool have_base = false;
                             for (uint32_t si = 0; si < run.sub_count; ++si) {
                                 const int subk = sub_data[run.sub_first + si];
                                 gfx::Buffer* ib = nullptr;
@@ -5204,7 +5272,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                                     }
                                 } else {
                                     submit_mesh_draw_runs(run_mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
-                                                          run_world, run_mat);
+                                                          run_world, run_mat, &tcache, run.world_idx);
                                     mesh_runs.clear();
                                     base_mc.call.index_buffer = ib;
                                     base_mc.call.index32 = idx32;
@@ -5215,13 +5283,14 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
                             }
                             if (have_base && !mesh_runs.empty()) {
                                 submit_mesh_draw_runs(run_mesh, base_mc.call, mesh_runs.data(), mesh_runs.size(),
-                                                      run_world, run_mat);
+                                                      run_world, run_mat, &tcache, run.world_idx);
                             }
                         }
                         i = j - 1;
                         break;
                     }
-                    draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache);
+                    draw_mesh_renderer(static_cast<Renderer*>(d.obj), tcache.mesh_world_at(d.world_idx), &tcache,
+                                       d.world_idx);
                     break;
                 }
                 case Drawable::ShapeR:
@@ -5236,7 +5305,7 @@ void detail::draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& 
             i++;
         }
     }
-    flush_legacy_prepass();
+    flush_legacy_prepass_fast();
 }
 
 // --- SpriteMask rules -----------------------------------------------------------------------

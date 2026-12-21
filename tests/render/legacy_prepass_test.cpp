@@ -2752,7 +2752,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     read_block.props.set_float(p_tint, 9.5f);
                     spy.last_ps_cb0[0] = 0.0f;
                     if (submit_legacy_particle_draw(&lp_sp_mat, read_block.props, pcall)) {
-                        detail::flush_legacy_prepass();
+                        flush_legacy_prepass();
                         read_ovr_val = spy.last_ps_cb0[0];
                     }
                 };

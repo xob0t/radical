@@ -443,9 +443,9 @@ uint64_t g_mesh_revisions = 0;
 uint64_t g_mesh_physics3d_revisions = 0;
 }
 
-uint64_t Mesh::next_revision(bool physics3d) {
+uint64_t Mesh::next_revision(bool physics3d, bool bump_cull) {
     if (physics3d) ++g_mesh_physics3d_revisions;
-    bump_mesh_cull_epoch();
+    if (bump_cull) bump_mesh_cull_epoch();
     return ++g_mesh_revisions;
 }
 uint64_t Mesh::physics3d_revision() { return g_mesh_physics3d_revisions; }
@@ -543,7 +543,7 @@ bool Mesh::try_build_packed_ib() {
 }
 
 void Mesh::on_retire() {
-    bump_mesh_cull_epoch();
+    if (cull_watched_) bump_mesh_cull_epoch();
     texture_pack::forget_mesh(this);
     forget_mesh(this);
     forget_mesh_skin_cache(this);
@@ -563,7 +563,7 @@ void Mesh::on_retire() {
 
 Mesh::~Mesh() {
     begin_destroy();
-    bump_mesh_cull_epoch();
+    if (cull_watched_) bump_mesh_cull_epoch();
     if (!retired_) {
         texture_pack::forget_mesh(this);
         forget_mesh(this);
@@ -1273,6 +1273,51 @@ bool Mesh::submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& ind
     return true;
 }
 
+bool Mesh::gather_packed_submesh_runs(const int* submeshes, size_t count, gfx::DrawCall& base_call,
+                                      gfx::VertexAttrib (&attribs)[kChannels],
+                                      std::vector<gfx::DrawIndexRange>& out_ranges) {
+    gfx::Device* dev = device();
+    if (!dev || !submeshes || count == 0 || vertex_count_ <= 0 || !has_channel(0)) return false;
+    if (submesh_count_ <= 1 || ever_mutated_ || !try_build_packed_ib()) return false;
+    const auto& pib = extra_->packed_ib;
+    const uint32_t* fi_arr = pib.first_index.data();
+    const uint32_t* ic_arr = pib.index_count.data();
+    const size_t n_subs = pib.index_count.size();
+
+    out_ranges.clear();
+    int first_valid = -1;
+    uint8_t base_topo = 0;
+    int32_t base_bv = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int subk = submeshes[i];
+        if (subk < 0 || size_t(subk) >= n_subs) continue;
+        const uint32_t ic = ic_arr[size_t(subk)];
+        if (!ic) continue;
+        const SubMesh* sm = sub(subk);
+        if (!sm) continue;
+        if (first_valid < 0) {
+            first_valid = subk;
+            base_topo = sm->topology;
+            base_bv = sm->base_vertex;
+        } else if (sm->topology != base_topo || sm->base_vertex != base_bv) {
+            out_ranges.clear();
+            return false;
+        }
+        const uint32_t fi = fi_arr[size_t(subk)];
+        if (!out_ranges.empty() && out_ranges.back().first_index + out_ranges.back().index_count == fi) {
+            out_ranges.back().index_count += ic;
+        } else {
+            out_ranges.push_back({fi, ic});
+        }
+    }
+    if (first_valid < 0 || out_ranges.empty()) return true;
+    if (!geometry(first_valid, base_call, attribs, nullptr)) {
+        out_ranges.clear();
+        return false;
+    }
+    return true;
+}
+
 bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[kChannels],
                     const gfx::VertexStream* skinned) {
     gfx::Device* dev = device();
@@ -1283,9 +1328,8 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     if (!skinned && extra_) {
         auto& gc = extra_->geo_cache;
         if (gc.dev == dev && gc.rev == revision_ && gc.attrib_count > 0) {
-            std::memcpy(attribs, gc.attribs, size_t(gc.attrib_count) * sizeof(gfx::VertexAttrib));
             std::memcpy(c.streams, gc.streams, size_t(gc.stream_count) * sizeof(gfx::VertexStream));
-            c.attribs = attribs;
+            c.attribs = gc.attribs;
             c.attrib_count = gc.attrib_count;
             c.stream_count = gc.stream_count;
             return true;
@@ -1323,8 +1367,8 @@ bool Mesh::geometry(int submesh, gfx::DrawCall& c, gfx::VertexAttrib (&attribs)[
     c.attribs = attribs;
     c.attrib_count = n;
     c.stream_count = streams;
-    if (!skinned && extra_) {
-        auto& gc = extra_->geo_cache;
+    if (!skinned) {
+        auto& gc = extra().geo_cache;
         gc.dev = dev;
         gc.rev = revision_;
         gc.attrib_count = n;

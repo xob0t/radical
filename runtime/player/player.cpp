@@ -1189,12 +1189,13 @@ void render_cameras(const std::string& where) {
     };
     std::vector<int32_t> cam_mb_ids;
     auto dispatch_camera_message = [&](Camera* cam, const MethodInfo* Messages::*msg, const char* msg_name) {
-        if (camera_gone(cam)) return;
+        if (camera_gone(cam) || !active_in_hierarchy(cam->game_object)) return;
         cam_mb_ids.clear();
         for (Component* c : cam->game_object->components) {
             if (c->class_id != ClassID::MonoBehaviour) continue;
             auto* mb = static_cast<MonoBehaviour*>(c);
-            if (active_and_enabled(mb) && mb->did_start && (messages_of(mb->managed_class).*msg) != nullptr)
+            if (!mb->enabled || !mb->did_start || mb->destroying || mb->destroyed) continue;
+            if ((messages_of(mb->managed_class).*msg) != nullptr)
                 cam_mb_ids.push_back(mb->instance_id);
         }
         if (cam_mb_ids.empty()) return;
@@ -1284,24 +1285,26 @@ void render_cameras(const std::string& where) {
         dispatch_camera_message(cam, &Messages::on_post_render, "OnPostRender");
     };
     hooks.image_effect_count = [&](Camera* cam) {
-        if (camera_gone(cam)) return 0;
+        if (camera_gone(cam) || !active_in_hierarchy(cam->game_object)) return 0;
         int n = 0;
         for (Component* c : cam->game_object->components) {
             if (c->class_id != ClassID::MonoBehaviour) continue;
             auto* mb = static_cast<MonoBehaviour*>(c);
-            if (active_and_enabled(mb) && mb->did_start && messages_of(mb->managed_class).on_render_image) n++;
+            if (mb->enabled && mb->did_start && !mb->destroying && !mb->destroyed &&
+                messages_of(mb->managed_class).on_render_image)
+                n++;
         }
         return n;
     };
     hooks.image_effect = [&](Camera* cam, int index, render::RenderTexture* src, render::RenderTexture* dst) {
-        if (camera_gone(cam)) return;
+        if (camera_gone(cam) || !active_in_hierarchy(cam->game_object)) return;
         int n = 0;
         MonoBehaviour* target = nullptr;
         const MethodInfo* method = nullptr;
         for (Component* c : cam->game_object->components) {
             if (c->class_id != ClassID::MonoBehaviour) continue;
             auto* mb = static_cast<MonoBehaviour*>(c);
-            if (!active_and_enabled(mb) || !mb->did_start) continue;
+            if (!mb->enabled || !mb->did_start || mb->destroying || mb->destroyed) continue;
             const MethodInfo* m = messages_of(mb->managed_class).on_render_image;
             if (!m) continue;
             if (n++ == index) {

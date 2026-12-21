@@ -109,6 +109,13 @@ struct ClipData {
     std::vector<Vector4> loop_deltas;
     bool has_root_curve = false;  // a position curve on the Animator's own Transform (generic root motion)
     int32_t root_binding = -1;
+    // Precomputed evaluation hints (populated at load time, or lazily on first evaluate for synthetic clips):
+    // - all_const_quats_unit: every constant Transform rotation quaternion is already unit-length (skips sqrt+div).
+    // - has_duplicate_slot_keys: true if two bindings could target the same (path, type_id, canonical attribute).
+    mutable bool meta_ready = false;
+    mutable bool all_const_quats_unit = false;
+    mutable bool has_duplicate_slot_keys = false;
+    void ensure_meta() const;
 
     // pptrCurveMapping: PPtr curve values are indices into it. Resolved on first use (instance ids, 0 = none).
     serialize::SerializedFile* file = nullptr;
@@ -129,6 +136,21 @@ struct ClipData {
     // Values of every curve at clip-local time t (seconds from `start`), into out[curve_count()].
     // Passing a per-instance cursor avoids shared cursor thrashing when multiple Animators sample one clip.
     void sample(float t, float* out, std::vector<uint16_t>* cursor = nullptr) const;
+    // Samples only dynamic (streamed + dense) curves into out[0..const_base), plus up to 3 leading
+    // constant floats at out[const_base..const_base+3) in case a multi-channel binding straddles const_base.
+    // Callers read constant curves (fc >= const_base) directly from constants[fc - const_base].
+    void sample_dynamic(float t, float* out, std::vector<uint16_t>* cursor = nullptr) const;
+    // Compact curve subset for AvatarMask-filtered clips: samples only curves belonging to active bindings.
+    struct CurveSubset {
+        std::vector<uint32_t> streamed_cont;
+        std::vector<uint32_t> streamed_disc;
+        std::vector<uint32_t> dense_idx;
+        std::vector<uint32_t> const_idx;
+    };
+    void build_curve_subset(const std::vector<uint32_t>& binding_indices, CurveSubset& out) const;
+    void sample_subset(float t, float* out, const CurveSubset& subset, std::vector<uint16_t>* cursor = nullptr) const;
+    void sample_subset_dynamic(float t, float* out, const CurveSubset& subset,
+                               std::vector<uint16_t>* cursor = nullptr) const;
     // Pose sampling uses clip-local time after wrapping. Root motion still reads the raw curves.
     void prepare_loop_pose(const std::vector<CurveEndpoints>& endpoints);
     float loop_phase(float t) const { return loop_deltas.empty() ? 0.0f : t / (stop - start); }
@@ -248,6 +270,8 @@ struct State {
     std::vector<int32_t> blend_tree_index;  // per motion set (layer m_StateMachineSynchronizedLayerIndex)
     std::vector<BlendTree> blend_trees;
     std::vector<Transition> transitions;
+    // Indices into `transitions` that depend on state normalized time (has_exit_time or kExitTime condition).
+    std::vector<uint32_t> time_trans_indices;
 
     // The motion of a motion set, or null.
     const BlendTree* tree(uint32_t motion_set) const {
@@ -262,6 +286,9 @@ struct StateMachine {
     std::vector<Transition> any_state;
     std::vector<Selector> selectors;
     uint32_t default_state = 0;
+    // Indices into `any_state` that depend on state normalized time (has_exit_time or kExitTime condition).
+    std::vector<uint32_t> any_time_indices;
+    bool selectors_have_exit_time = false;
 };
 
 // AnimatorLayerBlendingMode.
@@ -292,7 +319,8 @@ struct ControllerData {
     size_t param_hash_built_count = 0;
     uint32_t param_hash_mask = 0;
     uint8_t param_hash_shift = 0;
-    bool needs_hold_tracking = true;  // false iff single-layer and every state has write_defaults == true
+    bool needs_hold_tracking = true;  // false iff layer 0's states all have write_defaults == true
+    bool finalized = false;
 
     void finalize();
 

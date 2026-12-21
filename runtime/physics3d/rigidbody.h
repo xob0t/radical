@@ -76,11 +76,13 @@ public:
     // Flushes pending non-kinematic MovePosition/MoveRotation targets before a scene query.
     void flush_dynamic_moves(Scene& scene);
     // Incremental pose-only sync for a dirty Rigidbody whose scale and child colliders did not change.
-    // When known_unit_anc_pose is provided, every strict ancestor has exact unit scale (1,1,1) and
-    // known_tver is the max transform_version along the ancestor chain including rb->transform().
+    // When known_uniform_anc_pose is provided, every strict ancestor has near-uniform scale with
+    // cumulative product known_anc_scale, and known_tver is the max transform_version along the
+    // ancestor chain including rb->transform().
     // Returns false if the caller must collect this body's subtree colliders and call sync_one().
     bool sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk = false,
-                   const Pose* known_unit_anc_pose = nullptr, uint64_t known_tver = 0);
+                   const Pose* known_uniform_anc_pose = nullptr, uint64_t known_tver = 0,
+                   const Vector3* known_anc_scale = nullptr);
     // Bitmask of Unity layers (0..31) currently queryable on this Rigidbody's synced actor.
     uint32_t query_layer_mask(const Rigidbody& rb) const;
     bool is_pose_dirty(const Rigidbody& rb) const;
@@ -144,16 +146,28 @@ private:
     };
     struct PoseTarget {
         unsigned depth;
+        Rigidbody* rb;
         Transform* t;
         Entry* entry;
         Pose pose;
+        bool suppress_dirty;
+    };
+    struct BodyRef {
+        Rigidbody* ptr = nullptr;
+        int32_t instance_id = 0;
+        uint32_t creation = 0;
+        uint64_t flush_epoch = 0;
     };
     bool has_history_ = false;
     bool presenting_ = false;
+    bool has_nested_active_ = false;
     uint64_t active_class_gen_ = ~uint64_t(0);
     uint64_t active_epoch_ = ~uint64_t(0);
+    uint64_t active_reparent_gen_ = ~uint64_t(0);
     std::vector<Rigidbody*> active_cache_;
     std::vector<PoseTarget> pose_targets_;
+    std::vector<BodyRef> interp_bodies_;
+    std::vector<BodyRef> displayed_bodies_;
     const std::vector<Rigidbody*>& active_bodies();
     void apply_poses(bool restore, float fraction);
     Entry* find_entry(const Rigidbody& rb);

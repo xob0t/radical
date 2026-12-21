@@ -388,6 +388,7 @@ RADICAL_ICALL("UnityEngine.Physics::IgnoreLayerCollision(System.Int32,System.Int
               ignore_layers, (int32_t a, int32_t b, bool ignore)) {
     if (unsigned(a) >= 32 || unsigned(b) >= 32) return;
     auto& rows = settings().layers;
+    const uint32_t old_a = rows[a], old_b = rows[b];
     if (ignore) {
         rows[a] &= ~(1u << b);
         rows[b] &= ~(1u << a);
@@ -395,7 +396,7 @@ RADICAL_ICALL("UnityEngine.Physics::IgnoreLayerCollision(System.Int32,System.Int
         rows[a] |= 1u << b;
         rows[b] |= 1u << a;
     }
-    mark_dirty();
+    if (rows[a] != old_a || rows[b] != old_b) mark_dirty();
 }
 
 RADICAL_ICALL("UnityEngine.Physics::GetIgnoreLayerCollision(System.Int32,System.Int32)", bool,

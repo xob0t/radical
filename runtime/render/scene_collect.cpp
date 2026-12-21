@@ -79,11 +79,13 @@ struct Frustum {
         const float r1[4] = {vp.at(1, 0), vp.at(1, 1), vp.at(1, 2), vp.at(1, 3)};
         const float r2[4] = {vp.at(2, 0), vp.at(2, 1), vp.at(2, 2), vp.at(2, 3)};
         const float r3[4] = {vp.at(3, 0), vp.at(3, 1), vp.at(3, 2), vp.at(3, 3)};
-        f.planes[0] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]);
-        f.planes[1] = make_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]);
-        f.planes[2] = make_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]);
-        f.planes[3] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);
-        f.planes[4] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]);
+        // Test the Near plane first: in 3D perspective rooms ~50% of static meshes sit behind the camera
+        // and reject on plane 0 (6 muls instead of 30 muls), bit-identical to any plane ordering.
+        f.planes[0] = make_plane(r3[0] + r2[0], r3[1] + r2[1], r3[2] + r2[2], r3[3] + r2[3]);
+        f.planes[1] = make_plane(r3[0] + r0[0], r3[1] + r0[1], r3[2] + r0[2], r3[3] + r0[3]);
+        f.planes[2] = make_plane(r3[0] - r0[0], r3[1] - r0[1], r3[2] - r0[2], r3[3] - r0[3]);
+        f.planes[3] = make_plane(r3[0] + r1[0], r3[1] + r1[1], r3[2] + r1[2], r3[3] + r1[3]);
+        f.planes[4] = make_plane(r3[0] - r1[0], r3[1] - r1[1], r3[2] - r1[2], r3[3] - r1[3]);
         f.planes[5] = make_plane(r3[0] - r2[0], r3[1] - r2[1], r3[2] - r2[2], r3[3] - r2[3]);
         f.valid = true;
         for (const Plane& p : f.planes) {
@@ -269,6 +271,8 @@ struct SceneCull {
     Frustum frustum;
     Vector3 cam_pos, fwd;
     bool ortho_z_fwd;
+    bool persp_sq_opaque;
+    bool persp_sq_transparent;
     std::vector<Drawable>& raw_items;
     std::vector<SortKey>& sort_keys;
     std::vector<FullSortItem>& full_sort;
@@ -281,7 +285,7 @@ struct SceneCull {
     uint32_t last_sl_id = 0;
     int32_t last_sl_order = assets::sorting_layer_order(0);
 
-    float distance_of(const Vector3& wp) const;
+    float distance_of(const Vector3& wp, bool transparent = true) const;
     int32_t sorting_layer_order_cached(uint32_t id);
     void unpack_keys_to_full();
     void push_drawable(Drawable::Kind kind, Object* obj, uint32_t world_idx, uint32_t sub, bool transparent,
@@ -299,11 +303,13 @@ struct SceneCull {
     void sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>& list);
 };
 
-float SceneCull::distance_of(const Vector3& wp) const {
+float SceneCull::distance_of(const Vector3& wp, bool transparent) const {
     if (ortho_z_fwd) return wp.z - cam_pos.z;
-    Vector3 d{wp.x - cam_pos.x, wp.y - cam_pos.y, wp.z - cam_pos.z};
-    return cam->orthographic ? (d.x * fwd.x + d.y * fwd.y + d.z * fwd.z)
-                             : std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    const float dx = wp.x - cam_pos.x, dy = wp.y - cam_pos.y, dz = wp.z - cam_pos.z;
+    if (cam->orthographic) return dx * fwd.x + dy * fwd.y + dz * fwd.z;
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    if ((transparent ? persp_sq_transparent : persp_sq_opaque) && d2 < 1e38f) return d2;
+    return std::sqrt(d2);
 }
 
 int32_t SceneCull::sorting_layer_order_cached(uint32_t id) {
@@ -519,8 +525,8 @@ void SceneCull::cull_sprites() {
                 cc.sl_order = sl_order;
             }
         }
-        push_drawable(Drawable::SpriteR, sr, tslot, 0, q > 2500, sl_order, sr->sorting_order, q, distance_of(wp),
-                      sr->creation);
+        push_drawable(Drawable::SpriteR, sr, tslot, 0, q > 2500, sl_order, sr->sorting_order, q,
+                      distance_of(wp, q > 2500), sr->creation);
     }
 }
 
@@ -557,7 +563,7 @@ void SceneCull::cull_meshes() {
         Material* mat = mr->active_material_0();
         const int q = mat ? mat->queue() : 2000;
         push_drawable(Drawable::MeshR, mr, tslot, uint32_t(q), q > 2500, sorting_layer_order_cached(uint32_t(mr->sorting_layer_id)),
-                      mr->sorting_order, q, distance_of(wc), mr->creation);
+                      mr->sorting_order, q, distance_of(wc, q > 2500), mr->creation);
     };
     if (!use_fast) {
         g_cache_meshes.for_each_in_mask(mask, visit_mesh_slow);
@@ -598,7 +604,11 @@ void SceneCull::cull_meshes() {
             }
             if (mi + 1 < n_mr && mr_data[mi + 1]->class_id == ClassID::MeshRenderer) {
                 const auto* rigid = static_cast<const MeshRenderer*>(mr_data[mi + 1]);
-                if (!rigid->cull_cache.tf_is_null) {
+                if (rigid->batch_count == 0) {
+                    if (const Transform* pt = rigid->game_object ? rigid->game_object->transform() : nullptr) {
+                        tcache.prefetch_entry(pt);
+                    }
+                } else if (!rigid->cull_cache.tf_is_null) {
                     if (const Transform* pt = rigid->cull_cache.render_tf;
                         pt && rigid->cull_cache.graveyard_epoch == gy_epoch) {
                         tcache.prefetch_entry(pt);
@@ -610,15 +620,40 @@ void SceneCull::cull_meshes() {
         if (!mr->enabled || mr->force_rendering_off) continue;
         if (mr->shadow_casting_mode == 3 && deferred_persp) continue;
         if (mr->class_id != ClassID::MeshRenderer) {
-            visit_mesh_slow(mr);
+            // SkinnedMeshRenderer fast path: g_active_meshes guarantees alive, non-persistent, active_in_hierarchy.
+            auto* skin = static_cast<SkinnedMeshRenderer*>(mr);
+            GameObject* sgo = skin->game_object;
+            if (!sgo) continue;
+            Transform* st = skin->render_transform();
+            if (!st || !skin->active_mesh()) continue;
+            const uint32_t tslot = tcache.resolve_idx(st);
+            Vector3 wc, we, cull_extents;
+            if (skin->update_when_offscreen) {
+                skin->compute_world_bounds(wc, we);
+                cull_extents = we;
+            } else {
+                Vector3 lc;
+                skin->compute_local_bounds(lc, cull_extents);
+                transform_aabb(tcache.world_at(tslot), lc, cull_extents, wc, we);
+            }
+            if ((cull_extents.x > 0 || cull_extents.y > 0 || cull_extents.z > 0) && !frustum.intersects_aabb(wc, we))
+                continue;
+            Material* mat = skin->active_material_0();
+            const int q = mat ? mat->queue() : 2000;
+            push_drawable(Drawable::MeshR, skin, tslot, uint32_t(q), q > 2500,
+                          sorting_layer_order_cached(uint32_t(skin->sorting_layer_id)), skin->sorting_order, q,
+                          distance_of(wc, q > 2500), skin->creation);
             continue;
         }
         auto* rigid = static_cast<MeshRenderer*>(mr);
         MeshRenderer::CullCache& cc = rigid->cull_cache;
         const uint16_t bcount = rigid->batch_count;
         const int32_t broot = rigid->batch_root_id;
-        const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
-        const bool mesh_epoch_ok = fast_epoch && cc.valid && !rigid->has_custom_bounds &&
+        // g_active_meshes guarantees `rigid` and `rigid->game_object` are alive, non-persistent, and
+        // active_in_hierarchy(); `mc_epoch` bumps on every Mesh revision, Mesh/MeshFilter retire,
+        // MeshFilter slot write, and MeshFilter attach/detach. Only an external `batch_root_id`
+        // Transform pointer (`bcount != 0 && broot != 0`) depends on `gy_epoch`.
+        const bool mesh_epoch_ok = cc.valid && !rigid->has_custom_bounds &&
                                    cc.mesh_cull_epoch == mc_epoch &&
                                    cc.cached_first_submesh == rigid->first_submesh &&
                                    cc.cached_batch_count == bcount;
@@ -637,24 +672,15 @@ void SceneCull::cull_meshes() {
                 cc.sl_order = sl_order;
             }
             push_drawable(Drawable::MeshR, rigid, TransformWorldCache::kInvalid, uint32_t(q), q > 2500, sl_order,
-                          rigid->sorting_order, q, distance_of(cc.wc), rigid->creation);
+                          rigid->sorting_order, q, distance_of(cc.wc, q > 2500), rigid->creation);
             continue;
         }
         GameObject* go = rigid->game_object;
         if (!go) continue;
-        if (!fast_epoch) {
-            if (rigid->is_destroyed() || rigid->persistent_asset || go->is_destroyed() || go->persistent_asset ||
-                !go->active_in_hierarchy())
-                continue;
-        }
+        const bool fast_epoch = (cc.graveyard_epoch == gy_epoch);
         Transform* t = nullptr;
         if (bcount == 0) {
-            if (fast_epoch && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count == 0 &&
-                cc.render_tf->game_object == go) {
-                t = const_cast<Transform*>(cc.render_tf);
-            } else {
-                t = go->transform();
-            }
+            t = go->transform();
             if (!t) continue;
         } else if (broot != 0) {
             if (fast_epoch && cc.valid && !cc.tf_is_null && cc.render_tf && cc.cached_batch_count != 0 &&
@@ -673,18 +699,20 @@ void SceneCull::cull_meshes() {
             mesh_same = true;
         } else {
             const MeshFilter* mf = rigid->cached_mesh_filter();
+            if (mf) mf->watch_cull();
             mesh = mf ? mf->active_mesh() : nullptr;
+            if (mesh) mesh->watch_cull();
             if (mesh && bcount && rigid->first_submesh + bcount > mesh->submesh_count()) mesh = nullptr;
             if (bcount && !mesh) continue;
             mesh_same = (cc.mesh == mesh) &&
-                        (!mesh || ((fast_epoch || cc.mesh_creation == mesh->creation) && cc.mesh_rev == mesh->revision())) &&
+                        (!mesh || (cc.mesh_creation == mesh->creation && cc.mesh_rev == mesh->revision())) &&
                         cc.cached_first_submesh == rigid->first_submesh && cc.cached_batch_count == bcount;
         }
 
         const uint32_t tslot = t ? tcache.resolve_idx(t) : TransformWorldCache::kInvalid;
         const uint32_t wver = t ? tcache.world_ver_at(tslot) : 0u;
         const bool tf_same = (cc.render_tf == t) && (cc.tf_is_null == (t == nullptr)) &&
-                             (fast_epoch || !t || cc.tf_creation == t->creation) && (cc.world_ver == wver);
+                             (!t || cc.tf_creation == t->creation) && (cc.world_ver == wver);
 
         Vector3 wc, we;
         bool has_extents = false;
@@ -782,8 +810,8 @@ void SceneCull::cull_meshes() {
             cc.sl_gen = sl_gen;
             cc.sl_order = sl_order;
         }
-        push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q, distance_of(wc),
-                      rigid->creation);
+        push_drawable(Drawable::MeshR, rigid, tslot, uint32_t(q), q > 2500, sl_order, rigid->sorting_order, q,
+                      distance_of(wc, q > 2500), rigid->creation);
     }
 }
 
@@ -806,7 +834,7 @@ void SceneCull::cull_shapes() {
         const int q = mat ? mat->queue() : 3000;
         push_drawable(Drawable::ShapeR, ss, tslot, 0, q > 2500,
                       sorting_layer_order_cached(uint32_t(ss->sorting_layer_id)), ss->sorting_order, q,
-                      distance_of(wc), ss->creation);
+                      distance_of(wc, q > 2500), ss->creation);
     };
     if (use_fast) {
         g_active_shapes.collect_in_mask(mask, active_buf);
@@ -830,7 +858,7 @@ void SceneCull::cull_lines() {
         const int q = mat ? mat->queue() : 3000;
         const Vector3 wp = line_world_center(lr);
         push_drawable(Drawable::LineR, lr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(lr->sorting_layer_id)),
-                      lr->sorting_order, q, distance_of(wp), lr->creation);
+                      lr->sorting_order, q, distance_of(wp, q > 2500), lr->creation);
     };
     if (use_fast) {
         g_active_lines.collect_in_mask(mask, active_buf);
@@ -860,7 +888,7 @@ void SceneCull::cull_trails() {
                                        }())
                                     : t->position();
         push_drawable(Drawable::TrailR, tr, 0, 0, q > 2500, sorting_layer_order_cached(uint32_t(tr->sorting_layer_id)),
-                      tr->sorting_order, q, distance_of(wp), tr->creation);
+                      tr->sorting_order, q, distance_of(wp, q > 2500), tr->creation);
     };
     if (use_fast) {
         g_active_trails.collect_in_mask(mask, active_buf);
@@ -921,7 +949,7 @@ void SceneCull::cull_particles(const std::vector<particles::ParticleSystem*>& no
         // Sorting Fudge: lower values draw the system later (in front) among transparent renderers.
         push_drawable(Drawable::ParticleR, pr, 0, 0, q > 2500,
                       sorting_layer_order_cached(uint32_t(pr->sorting_layer_id)), pr->sorting_order, q,
-                      distance_of(sort_pos) + pr->sorting_fudge, pr->creation);
+                      distance_of(sort_pos, q > 2500) + pr->sorting_fudge, pr->creation);
     }
 }
 
@@ -951,7 +979,8 @@ void SceneCull::cull_tilemaps() {
     for (const TilemapItem& it : items) {
         push_drawable(Drawable::TilemapR, it.renderer, 0, it.tile, it.queue > 2500,
                       sorting_layer_order_cached(uint32_t(it.renderer->sorting_layer_id)),
-                      it.renderer->sorting_order, it.queue, distance_of(it.world_pos), it.renderer->creation);
+                      it.renderer->sorting_order, it.queue, distance_of(it.world_pos, it.queue > 2500),
+                      it.renderer->creation);
     }
 }
 
@@ -1106,7 +1135,7 @@ bool scan_prefetch_enabled() {
 }  // namespace detail
 
 void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
-                                    const std::function<bool()>* after_cull) {
+                                    const std::function<bool()>* after_cull, const bool* need_prepass_ptr) {
     // The caller's pre-draw work runs exactly once: after the cull below, or on the way out when there is nothing to
     // cull (it then draws nothing more here).
     struct ScopedVisibleList {
@@ -1139,15 +1168,25 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     const uint32_t mask = cam->culling_mask;
     const bool use_fast = cull_cache_enabled();
     const auto& nonempty_particles = particles::nonempty_systems();
+    bool have_sprites = true;
+    bool have_meshes = true;
+    bool have_shapes = true;
+    bool have_lines = true;
+    bool have_trails = true;
     bool have_canvases = false;
     bool have_tilemaps = false;
+    const bool have_particles = !nonempty_particles.empty();
     if (use_fast) {
+        have_sprites = !g_active_sprites.empty_in_mask(mask);
+        have_meshes = !g_active_meshes.empty_in_mask(mask);
         have_canvases = has_active_canvases_in_mask(mask);
         have_tilemaps = !g_active_tilemaps.empty_in_mask(mask);
+        have_shapes = !g_active_shapes.empty_in_mask(mask);
+        have_lines = !g_active_lines.empty_in_mask(mask);
+        have_trails = !g_active_trails.empty_in_mask(mask);
         // O(1) lock-free early-out when nothing active matches this camera's culling mask.
-        if (g_active_sprites.empty_in_mask(mask) && g_active_meshes.empty_in_mask(mask) && !have_canvases &&
-            nonempty_particles.empty() && !have_tilemaps && g_active_shapes.empty_in_mask(mask) &&
-            g_active_lines.empty_in_mask(mask) && g_active_trails.empty_in_mask(mask))
+        if (!have_sprites && !have_meshes && !have_canvases && !have_particles && !have_tilemaps && !have_shapes &&
+            !have_lines && !have_trails)
             return;
     } else {
         g_cache_meshes.refresh(ClassID::MeshRenderer);
@@ -1159,9 +1198,13 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
         g_cache_shapes.refresh(ClassID::SpriteShapeRenderer);
         g_cache_lines.refresh(ClassID::LineRenderer);
         g_cache_trails.refresh(ClassID::TrailRenderer);
-        if (g_active_sprites.empty() && g_cache_meshes.empty() && g_cache_skinned_meshes.empty() &&
-            !have_canvases && nonempty_particles.empty() &&
-            !have_tilemaps && g_cache_shapes.empty() && g_cache_lines.empty() && g_cache_trails.empty())
+        have_sprites = !g_active_sprites.empty();
+        have_meshes = !g_cache_meshes.empty() || !g_cache_skinned_meshes.empty();
+        have_shapes = !g_cache_shapes.empty();
+        have_lines = !g_cache_lines.empty();
+        have_trails = !g_cache_trails.empty();
+        if (!have_sprites && !have_meshes && !have_canvases && !have_particles && !have_tilemaps && !have_shapes &&
+            !have_lines && !have_trails)
             return;
     }
 
@@ -1173,10 +1216,33 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     Vector3 cam_pos{0, 0, 0}, fwd{0, 0, 1};
     if (Transform* ct = cam->game_object ? cam->game_object->transform() : nullptr) {
-        cam_pos = ct->position();
-        fwd = rotate(ct->rotation(), Vector3{0, 0, 1});
+        if (!ct->parent) {
+            cam_pos = ct->local_position;
+            fwd = rotate(ct->local_rotation, Vector3{0, 0, 1});
+        } else {
+            cam_pos = ct->position();
+            fwd = rotate(ct->rotation(), Vector3{0, 0, 1});
+        }
     }
     const bool ortho_z_fwd = cam->orthographic && fwd.x == 0.0f && fwd.y == 0.0f && fwd.z == 1.0f;
+    // Perspective sort order is preserved by squared distance unless a particle in that bucket applies
+    // a non-zero linear sortingFudge offset. Avoiding std::sqrt saves substantial VFP time on ARMv7.
+    bool persp_sq_opaque = !cam->orthographic;
+    bool persp_sq_transparent = !cam->orthographic;
+    if (!cam->orthographic && have_particles) {
+        for (particles::ParticleSystem* ps : nonempty_particles) {
+            if (!ps || ps->is_destroyed() || ps->particles.empty()) continue;
+            GameObject* go = ps->game_object;
+            if (!go || !((mask >> (go->layer & 31)) & 1u)) continue;
+            auto* pr = particles::renderer_of(ps);
+            if (!pr || pr->is_destroyed() || pr->sorting_fudge == 0.0f) continue;
+            Material* mat = pr->active_material_0();
+            const int q = mat ? mat->queue() : 3000;
+            if (q > 2500) persp_sq_transparent = false;
+            else persp_sq_opaque = false;
+            if (!persp_sq_opaque && !persp_sq_transparent) break;
+        }
+    }
 
     // Kept between calls (no allocation per camera once grown); a nested call gets its own.
     static profile::Counter* const c_cull_sort = profile::counter("render: cull_and_sort");
@@ -1217,18 +1283,32 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
     static std::vector<Renderer*> scratch_renderers;
     std::vector<Renderer*> own_renderers;
     std::vector<Renderer*>& active_buf = use_shared ? scratch_renderers : own_renderers;
-    SceneCull cull{cam,         mask,        use_fast,  use_shared, particle_bounds_stamp, vp_mat, frustum,
-                   cam_pos,     fwd,         ortho_z_fwd, raw_items, sort_keys,            full_sort, tcache,
+    SceneCull cull{cam,
+                   mask,
+                   use_fast,
+                   use_shared,
+                   particle_bounds_stamp,
+                   vp_mat,
+                   frustum,
+                   cam_pos,
+                   fwd,
+                   ortho_z_fwd,
+                   persp_sq_opaque,
+                   persp_sq_transparent,
+                   raw_items,
+                   sort_keys,
+                   full_sort,
+                   tcache,
                    active_buf};
 
     const uint64_t cull_tgen = transform_change_generation();
     const uint64_t cull_ui_tgen = ui_transform_change_generation();
-    cull.cull_sprites();
-    cull.cull_meshes();
-    cull.cull_shapes();
-    cull.cull_lines();
-    cull.cull_trails();
-    cull.cull_particles(nonempty_particles);
+    if (have_sprites) cull.cull_sprites();
+    if (have_meshes) cull.cull_meshes();
+    if (have_shapes) cull.cull_shapes();
+    if (have_lines) cull.cull_lines();
+    if (have_trails) cull.cull_trails();
+    if (have_particles) cull.cull_particles(nonempty_particles);
     if (have_canvases) cull.cull_canvases();
     if (have_tilemaps) cull.cull_tilemaps();
 
@@ -1270,7 +1350,8 @@ void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp,
 
     const detail::SpriteBoundsCacheContext bounds_ctx{&tcache, cull_tgen, cull_ui_tgen};
     detail::ScopedSpriteBoundsCache scoped_bounds((use_fast && use_shared) ? &bounds_ctx : nullptr);
-    draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared);
+    draw_scene_list(cam, mask, list, tcache, fwd, use_fast, use_shared,
+                    need_prepass_ptr ? *need_prepass_ptr : true);
 }
 
 }  // namespace radical::render

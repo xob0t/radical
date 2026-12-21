@@ -13,11 +13,48 @@
 
 namespace radical::render {
 
+namespace {
+
+struct MaterialEquivEntry {
+    uint32_t id = 0;
+    const Material* rep = nullptr;
+};
+struct MaterialEquivTable {
+    std::unordered_map<int32_t, std::vector<MaterialEquivEntry>> buckets;
+    std::vector<const Material*> reps;
+    uint64_t epoch = 1;
+    uint32_t next_id = 0;
+
+    void reset() {
+        for (const Material* rep : reps) {
+            if (rep && rep->pass_cache_) rep->pass_cache_->equiv_is_rep = false;
+        }
+        reps.clear();
+        buckets.clear();
+        ++epoch;
+        next_id = 0;
+    }
+};
+
+MaterialEquivTable& material_equiv_table() {
+    static MaterialEquivTable table;
+    return table;
+}
+
+void material_equiv_forget(const Material* m) {
+    if (m && m->pass_cache_ && m->pass_cache_->equiv_is_rep) {
+        material_equiv_table().reset();
+    }
+}
+
+}  // namespace
+
 static void detach_shader(Shader* s) {
     bool detached = false;
     for (Object* o : objects_of_class_raw(ClassID::Material)) {
         auto* m = static_cast<Material*>(o);
         if (m->shader == s) {
+            material_equiv_forget(m);
             m->shader = nullptr;
             detached = true;
         }
@@ -32,10 +69,14 @@ Shader::~Shader() {
     if (!retired_) detach_shader(this);
 }
 
-void Material::on_retire() { forget_material(this); }
+void Material::on_retire() {
+    material_equiv_forget(this);
+    forget_material(this);
+}
 
 Material::~Material() {
     begin_destroy();
+    material_equiv_forget(this);
     if (!retired_) forget_material(this);
 }
 
@@ -130,6 +171,53 @@ bool materials_draw_equivalent(const Material* a, const Material* b) {
         if (pa[i].first != pb[i].first || !pa[i].second.bit_equals(pb[i].second)) return false;
     }
     return true;
+}
+
+uint32_t material_draw_equiv_id(const Material* m) {
+    if (!m || m->is_destroyed()) return 0;
+    MaterialEquivTable& tbl = material_equiv_table();
+    const int32_t sid = m->shader ? m->shader->instance_id : 0;
+    const uint64_t pver = m->props.version();
+    const uint64_t kw_ver = m->keywords_version;
+    const size_t kw_cnt = m->keywords.size();
+    if (!m->pass_cache_) m->pass_cache_ = std::make_unique<Material::PassCaches>();
+    Material::PassCaches& pc = *m->pass_cache_;
+    if (pc.equiv_id != 0 && pc.equiv_table_epoch == tbl.epoch && pc.equiv_props_ver == pver &&
+        pc.equiv_kw_ver == kw_ver && pc.equiv_kw_count == kw_cnt && pc.equiv_shader == m->shader &&
+        pc.equiv_shader_id == sid && pc.equiv_queue == m->render_queue) {
+        return pc.equiv_id;
+    }
+    if (pc.equiv_is_rep) tbl.reset();
+    if (tbl.reps.size() >= 4096) tbl.reset();
+
+    const int32_t crc = m->compute_crc();
+    auto& vec = tbl.buckets[crc];
+    uint32_t found_id = 0;
+    for (const MaterialEquivEntry& e : vec) {
+        if (materials_draw_equivalent(m, e.rep)) {
+            found_id = e.id;
+            break;
+        }
+    }
+    if (found_id == 0) {
+        if (++tbl.next_id == 0) {
+            tbl.reset();
+            tbl.next_id = 1;
+        }
+        found_id = tbl.next_id;
+        tbl.buckets[crc].push_back({found_id, m});
+        tbl.reps.push_back(m);
+        pc.equiv_is_rep = true;
+    }
+    pc.equiv_id = found_id;
+    pc.equiv_table_epoch = tbl.epoch;
+    pc.equiv_props_ver = pver;
+    pc.equiv_kw_ver = kw_ver;
+    pc.equiv_kw_count = kw_cnt;
+    pc.equiv_shader = m->shader;
+    pc.equiv_shader_id = sid;
+    pc.equiv_queue = m->render_queue;
+    return found_id;
 }
 
 namespace {

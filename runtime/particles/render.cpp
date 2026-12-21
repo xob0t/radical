@@ -304,6 +304,7 @@ MeshTemplate* mesh_template(const ParticleSystemRenderer* r) {
     if (same_mesh_slot < kMeshTemplates) slot = same_mesh_slot;
     g_mesh_template_use[slot] = ++g_mesh_template_clock;
     MeshTemplate& t = g_mesh_templates[slot];
+    if (t.ib) render::flush_legacy_prepass();
     t = MeshTemplate{};
     t.mesh_id = m->instance_id;
     t.revision = m->revision();
@@ -445,6 +446,7 @@ bool get_mesh_index_buffer(MeshTemplate& mt, size_t instances, gfx::Buffer*& out
     }
 
     if (mt.ib && mt.ib_dev != dev) {
+        render::flush_legacy_prepass();
         mt.ib.reset();
         mt.ib_dev = nullptr;
         mt.ib_cap_instances = 0;
@@ -464,6 +466,7 @@ bool get_mesh_index_buffer(MeshTemplate& mt, size_t instances, gfx::Buffer*& out
 
     if (auto buf = dev->create_buffer(gfx::BufferKind::Index, want_instances * ni * sizeof(uint16_t),
                                       g_mesh_indices.data(), gfx::BufferUsage::Static)) {
+        if (mt.ib) render::flush_legacy_prepass();
         mt.ib = std::move(buf);
         mt.ib_dev = dev;
         mt.ib_cap_instances = want_instances;
@@ -2887,6 +2890,7 @@ void forget_mesh(const render::Mesh* m) {
     const int32_t id = m->instance_id;
     for (size_t i = 0; i < kMeshTemplates; ++i) {
         if (g_mesh_templates[i].mesh_id == id) {
+            if (g_mesh_templates[i].ib) render::flush_legacy_prepass();
             g_mesh_templates[i] = MeshTemplate{};
             g_mesh_template_use[i] = 0;
         }

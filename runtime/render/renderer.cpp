@@ -1179,10 +1179,16 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
     };
     static SeenSet seen;
     seen.reset();
+    const Material* last_m = nullptr;
+    int last_lm = -2;
 
     auto check_mat = [&](const Material* m, const Renderer* r) -> bool {
-        if (!m || m->is_destroyed() || m->queue() > 2500) return false;
+        if (!m || m->is_destroyed()) return false;
         const int lm_idx = (has_any_lm && r) ? r->lightmap().index : -1;
+        if (m == last_m && lm_idx == last_lm) return false;
+        last_m = m;
+        last_lm = lm_idx;
+        if (m->queue() > 2500) return false;
         if (!seen.insert(m, lm_idx)) return false;
         return material_needs_legacy_prepass_targets(m, r, want_hdr, has_lights);
     };
@@ -1202,10 +1208,15 @@ bool camera_needs_legacy_prepass_targets(const Camera* cam, const std::vector<It
                 if (!r || r->is_destroyed() || !r->enabled || r->force_rendering_off || r->shadow_casting_mode == 3)
                     continue;
                 const size_t n = r->material_count();
+                if (n == 1) {
+                    if (!d.transparent && check_mat(r->active_material_0(), r)) return true;
+                    continue;
+                }
                 for (size_t i = 0; i < n; ++i) {
                     if (check_mat(r->active_material(i), r)) return true;
                 }
             } else if (d.kind == Drawable::ParticleR) {
+                if (d.transparent) continue;
                 const auto* pr = static_cast<const Renderer*>(d.obj);
                 if (!pr || pr->is_destroyed() || !pr->enabled || pr->force_rendering_off) continue;
                 if (check_mat(pr->active_material_0(), pr)) return true;
@@ -1272,15 +1283,9 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
     // D3D reversed Z: z = 0 is the far plane, including when the unit cube crosses the camera's near plane.
     for (int i = 0; i < 4; ++i) sky.proj_gpu.at(2, i) = 0;
     sky.vp = sky.proj_gpu * sky.view;
+    static uint64_t g_sky_cam_ver = 1;
+    sky.gl_ver = (uint64_t(1) << 63) | (++g_sky_cam_ver);
     env.cam = &sky;
-
-    PreparedPass pass;
-    if (!prepare_pass(sd, sub->passes.front(), {nullptr, &mat->props, &sd}, mat->keywords, env, pass)) return;
-    // The PC texture backend only has 2D views. A cubemap sampler cannot use its default 2D texture.
-    for (const ProgramVariant* stage : {pass.vs, pass.ps})
-        for (const TexBinding& t : stage->textures)
-            if (t.dim != 2) return;
-    pass.state.zwrite = false;
 
     static constexpr Vector3 cube[] = {
         {-1,-1, 1}, {-1, 1, 1}, { 1, 1, 1}, {-1,-1, 1}, { 1, 1, 1}, { 1,-1, 1},
@@ -1309,6 +1314,15 @@ void draw_skybox(gfx::Device* dev, const Camera* cam) {
     call.stream_count = 1;
     call.topology = gfx::Topology::Triangles;
     call.index_count = std::size(cube);
+    if (detail::submit_skybox_draw(mat, sky, call)) return;
+
+    PreparedPass pass;
+    if (!prepare_pass(sd, sub->passes.front(), {nullptr, &mat->props, &sd}, mat->keywords, env, pass)) return;
+    // The PC texture backend only has 2D views. A cubemap sampler cannot use its default 2D texture.
+    for (const ProgramVariant* stage : {pass.vs, pass.ps})
+        for (const TexBinding& t : stage->textures)
+            if (t.dim != 2) return;
+    pass.state.zwrite = false;
     submit_pass(pass, call);
 }
 
@@ -1358,7 +1372,7 @@ void render_camera_scene(Camera* cam) {
     touch_gl();
     clear_camera(dev, cam);
     draw_items(cam, items);
-    render_camera_scene_components(cam, -1);
+    render_camera_scene_components(cam, -1, nullptr, &need_prepass);
     items.clear();
     end_of_camera(cam);
     g_current = saved_cam;
@@ -1501,6 +1515,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
         std::vector<Item> items;
         std::optional<gfx::ScopedGpuStage> gpu_scene_stage;
         ScopedCameraDepthTexture depth_scope;
+        bool cam_need_prepass = true;
         const std::function<bool()> prepare = [&]() -> bool {
             if (hooks.pre_render) hooks.pre_render(cam);
             if (!live_camera(cam)) {
@@ -1624,6 +1639,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             g_active = scene;
             bind_device_target(scene);
             const bool need_prepass = dev && camera_needs_legacy_prepass_targets(cam, items);
+            cam_need_prepass = need_prepass;
             if (need_prepass) dev->retain_depth(scene ? scene->depth.get() : dev->backbuffer_depth());
             // A camera's own effects/HDR/render-scale buffer (`src`) is sized to its pixel rect (scaled when
             // RADICAL_RENDER_SCALE < 1), so drawing covers all of `src`; the back buffer and shared `screen_accum`
@@ -1659,7 +1675,7 @@ void render_frame_cameras(const std::vector<Camera*>& cameras, const CameraHooks
             return true;
         };
         if (dev) {
-            render_camera_scene_components(cam, particle_bounds_stamp, &prepare);
+            render_camera_scene_components(cam, particle_bounds_stamp, &prepare, &cam_need_prepass);
             if (!camera_gone && !scene) drew_to_backbuffer = true;
         } else {
             prepare();

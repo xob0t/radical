@@ -10,6 +10,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "animation/data.h"
 #include "animation/objects.h"
@@ -452,7 +455,29 @@ Object* load_animation_clip(ser::ObjectHandle h) {
         d->bindings.clear();
         d->has_root_curve = false;
         d->root_binding = -1;
+    } else if (!d->constants.empty()) {
+        // Pre-normalize constant rotation quaternions once at load time with the exact
+        // same 1/sqrt formula used by normalize_quat_inline so runtime sampling can skip
+        // per-frame sqrt+div bit-identically.
+        const uint32_t const_base = d->streamed_count + d->dense_count;
+        const uint32_t total = const_base + uint32_t(d->constants.size());
+        float* cdata = d->constants.data();
+        for (const Binding& b : d->bindings) {
+            if (!b.is_pptr && b.type_id == 4 && b.attribute == kTransformRotation && b.curves == 4 &&
+                b.first_curve >= const_base && b.first_curve + 4u <= total) {
+                const uint32_t ci = b.first_curve - const_base;
+                const float x = cdata[ci], y = cdata[ci + 1], z = cdata[ci + 2], w = cdata[ci + 3];
+                const float n = std::sqrt(x * x + y * y + z * z + w * w);
+                if (n > 1e-8f) {
+                    cdata[ci] = x / n;
+                    cdata[ci + 1] = y / n;
+                    cdata[ci + 2] = z / n;
+                    cdata[ci + 3] = w / n;
+                }
+            }
+        }
     }
+    d->ensure_meta();
     c->data = std::move(d);
     return c;
 }
@@ -937,19 +962,32 @@ void ControllerData::finalize() {
             }
         }
     }
-    auto resolve_conds = [&](std::vector<Condition>& cs) {
+    auto resolve_conds = [&](std::vector<Condition>& cs) -> bool {
+        bool has_time = false;
         for (Condition& c : cs) {
-            c.param_index = (c.mode == kExitTime) ? -1 : parameter_index(c.param);
+            if (c.mode == kExitTime) {
+                c.param_index = -1;
+                has_time = true;
+            } else {
+                c.param_index = parameter_index(c.param);
+            }
         }
+        return has_time;
     };
-    bool all_wd = true;
     for (StateMachine& sm : state_machines) {
-        for (Transition& t : sm.any_state) resolve_conds(t.conditions);
+        sm.any_time_indices.clear();
+        sm.selectors_have_exit_time = false;
+        for (size_t ti = 0; ti < sm.any_state.size(); ++ti) {
+            Transition& t = sm.any_state[ti];
+            const bool cond_time = resolve_conds(t.conditions);
+            if (t.has_exit_time || cond_time) sm.any_time_indices.push_back(uint32_t(ti));
+        }
         for (Selector& sel : sm.selectors) {
-            for (SelectorTransition& t : sel.transitions) resolve_conds(t.conditions);
+            for (SelectorTransition& t : sel.transitions) {
+                if (resolve_conds(t.conditions)) sm.selectors_have_exit_time = true;
+            }
         }
         for (State& st : sm.states) {
-            if (!st.write_defaults) all_wd = false;
             st.speed_param_index =
                 (st.speed_param != 0xffffffffu && st.speed_param != 0) ? parameter_index(st.speed_param) : -1;
             st.time_param_index =
@@ -958,7 +996,12 @@ void ControllerData::finalize() {
                 (st.cycle_offset_param != 0xffffffffu && st.cycle_offset_param != 0)
                     ? parameter_index(st.cycle_offset_param)
                     : -1;
-            for (Transition& t : st.transitions) resolve_conds(t.conditions);
+            st.time_trans_indices.clear();
+            for (size_t ti = 0; ti < st.transitions.size(); ++ti) {
+                Transition& t = st.transitions[ti];
+                const bool cond_time = resolve_conds(t.conditions);
+                if (t.has_exit_time || cond_time) st.time_trans_indices.push_back(uint32_t(ti));
+            }
             for (BlendTree& bt : st.blend_trees) {
                 for (BlendNode& bn : bt.nodes) {
                     bn.param_x_index = (bn.param_x != 0xffffffffu) ? parameter_index(bn.param_x) : -1;
@@ -967,7 +1010,76 @@ void ControllerData::finalize() {
             }
         }
     }
-    needs_hold_tracking = layers.size() > 1 || !all_wd;
+    // `hold`/`wrote` are only read by rest_value() when base_wd < 1.0f, which can only happen if
+    // layer 0's state machine contains a state with write_defaults == false.
+    bool base_all_wd = true;
+    if (!layers.empty() && layers[0].state_machine < state_machines.size()) {
+        for (const State& st : state_machines[layers[0].state_machine].states) {
+            if (!st.write_defaults) {
+                base_all_wd = false;
+                break;
+            }
+        }
+    }
+    needs_hold_tracking = !base_all_wd;
+    finalized = true;
+}
+
+void ClipData::ensure_meta() const {
+    all_const_quats_unit = true;
+    has_duplicate_slot_keys = false;
+    const uint32_t const_base = streamed_count + dense_count;
+    const uint32_t total = const_base + uint32_t(constants.size());
+    const float* cdata = constants.data();
+    const size_t nbind = bindings.size();
+    for (size_t i = 0; i < nbind; ++i) {
+        const Binding& b = bindings[i];
+        if (!b.is_pptr && b.type_id == 4 && b.attribute == kTransformRotation && b.curves == 4) {
+            if (b.first_curve >= const_base && b.first_curve + 4u <= total) {
+                const uint32_t ci = b.first_curve - const_base;
+                const float x = cdata[ci], y = cdata[ci + 1], z = cdata[ci + 2], w = cdata[ci + 3];
+                const float len2 = x * x + y * y + z * z + w * w;
+                if (!(std::fabs(len2 - 1.0f) <= 2e-6f)) {
+                    all_const_quats_unit = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (nbind > 1) {
+        struct Key {
+            uint32_t path;
+            uint32_t attr;
+            int32_t type_id;
+            uint8_t custom_type;
+            bool operator<(const Key& o) const {
+                if (path != o.path) return path < o.path;
+                if (attr != o.attr) return attr < o.attr;
+                if (type_id != o.type_id) return type_id < o.type_id;
+                return custom_type < o.custom_type;
+            }
+            bool operator==(const Key& o) const {
+                return path == o.path && attr == o.attr && type_id == o.type_id && custom_type == o.custom_type;
+            }
+        };
+        std::vector<Key> keys;
+        keys.reserve(nbind);
+        for (const Binding& b : bindings) {
+            const uint32_t cattr =
+                (b.type_id == 4 && (b.attribute == kTransformRotation || b.attribute == kTransformEuler))
+                    ? uint32_t(kTransformRotation)
+                    : b.attribute;
+            keys.push_back({b.path, cattr, b.type_id, b.custom_type});
+        }
+        std::sort(keys.begin(), keys.end());
+        for (size_t i = 1; i < keys.size(); ++i) {
+            if (keys[i] == keys[i - 1]) {
+                has_duplicate_slot_keys = true;
+                break;
+            }
+        }
+    }
+    meta_ready = true;
 }
 
 Object* ClipData::resolve(int32_t file_id, int64_t path_id) const {
@@ -1199,7 +1311,7 @@ inline uint32_t find_streamed_segment(const Segment* seg_data, uint32_t b, uint3
 
 }  // namespace
 
-void ClipData::sample(float t, float* out, std::vector<uint16_t>* cursor) const {
+void ClipData::sample_dynamic(float t, float* out, std::vector<uint16_t>* cursor) const {
     // 1. Streamed curves: continuous [0, cont_end), then discrete [cont_end, streamed_count).
     const Segment* seg_data = segs.data();
     const uint32_t* sb = seg_begin.data();
@@ -1252,13 +1364,146 @@ void ClipData::sample(float t, float* out, std::vector<uint16_t>* cursor) const 
                 std::memcpy(out_d, row0, size_t(dense_count) * sizeof(float));
             } else {
                 const float* row1 = dense.data() + size_t(i1) * dense_count;
-                for (uint32_t i = 0; i < dense_count; i++) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
+                uint32_t i = 0;
+#if defined(__ARM_NEON)
+                const float32x4_t vw = vdupq_n_f32(w);
+                for (; i + 4 <= dense_count; i += 4) {
+                    const float32x4_t v0 = vld1q_f32(row0 + i);
+                    const float32x4_t v1 = vld1q_f32(row1 + i);
+                    vst1q_f32(out_d + i, vmlaq_f32(v0, vsubq_f32(v1, v0), vw));
+                }
+#endif
+                for (; i < dense_count; i++) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
             }
         }
     }
-    // 3. Constant curves.
-    if (!constants.empty()) {
-        std::memcpy(out_d + dense_count, constants.data(), constants.size() * sizeof(float));
+    // Copy at most 3 leading constant floats so any multi-channel binding starting < const_base
+    // and straddling const_base reads valid channels directly from `out`.
+    const size_t tail = constants.size() < 3u ? constants.size() : 3u;
+    if (tail) std::memcpy(out_d + dense_count, constants.data(), tail * sizeof(float));
+}
+
+void ClipData::sample(float t, float* out, std::vector<uint16_t>* cursor) const {
+    sample_dynamic(t, out, cursor);
+    if (constants.size() > 3u) {
+        std::memcpy(out + streamed_count + dense_count + 3u, constants.data() + 3u,
+                    (constants.size() - 3u) * sizeof(float));
+    }
+}
+
+void ClipData::build_curve_subset(const std::vector<uint32_t>& binding_indices, CurveSubset& out) const {
+    out.streamed_cont.clear();
+    out.streamed_disc.clear();
+    out.dense_idx.clear();
+    out.const_idx.clear();
+    const uint32_t cont_end = continuous_streamed_count < streamed_count ? continuous_streamed_count : streamed_count;
+    const uint32_t dense_end = streamed_count + dense_count;
+    const uint32_t total = dense_end + uint32_t(constants.size());
+    std::vector<uint32_t> curves;
+    curves.reserve(binding_indices.size() * 4);
+    for (uint32_t bi : binding_indices) {
+        if (bi >= bindings.size()) continue;
+        const Binding& b = bindings[bi];
+        const uint32_t n = std::min<uint32_t>(uint32_t(b.curves), 4u);
+        for (uint32_t k = 0; k < n; ++k) {
+            const uint32_t ci = b.first_curve + k;
+            if (ci < total) curves.push_back(ci);
+        }
+    }
+    std::sort(curves.begin(), curves.end());
+    curves.erase(std::unique(curves.begin(), curves.end()), curves.end());
+    for (uint32_t ci : curves) {
+        if (ci < cont_end) out.streamed_cont.push_back(ci);
+        else if (ci < streamed_count) out.streamed_disc.push_back(ci);
+        else if (ci < dense_end) out.dense_idx.push_back(ci - streamed_count);
+        else out.const_idx.push_back(ci - dense_end);
+    }
+}
+
+void ClipData::sample_subset_dynamic(float t, float* out, const CurveSubset& subset,
+                                     std::vector<uint16_t>* cursor) const {
+    if (!subset.streamed_cont.empty() || !subset.streamed_disc.empty()) {
+        const Segment* seg_data = segs.data();
+        const uint32_t* sb = seg_begin.data();
+        uint16_t* cursors = nullptr;
+        if (streamed_count > 0) {
+            std::vector<uint16_t>& cur_vec = cursor ? *cursor : seg_cursor;
+            if (cur_vec.size() != streamed_count) cur_vec.assign(streamed_count, 0);
+            cursors = cur_vec.data();
+        }
+        for (uint32_t i : subset.streamed_cont) {
+            const uint32_t b = sb[i], e = sb[i + 1];
+            if (b == e) {
+                out[i] = 0.0f;
+                continue;
+            }
+            const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
+            const Segment& s = seg_data[lo];
+            if (!(s.time > -1e30f) || s.time > 1e30f) {
+                out[i] = s.d;
+            } else {
+                const float dt = t - s.time;
+                out[i] = ((s.a * dt + s.b) * dt + s.c) * dt + s.d;
+            }
+        }
+        for (uint32_t i : subset.streamed_disc) {
+            const uint32_t b = sb[i], e = sb[i + 1];
+            if (b == e) {
+                out[i] = 0.0f;
+                continue;
+            }
+            const uint32_t lo = find_streamed_segment(seg_data, b, e, t, cursors ? &cursors[i] : nullptr);
+            out[i] = seg_data[lo].d;
+        }
+    }
+    if (!subset.dense_idx.empty()) {
+        float* out_d = out + streamed_count;
+        const bool dense_mostly_full = subset.dense_idx.size() * 4 >= size_t(dense_count) * 3;
+        if (dense_frames <= 0) {
+            if (dense_mostly_full) {
+                std::memset(out_d, 0, size_t(dense_count) * sizeof(float));
+            } else {
+                for (uint32_t i : subset.dense_idx) out_d[i] = 0.0f;
+            }
+        } else {
+            float f = (t - dense_begin) * dense_rate;
+            if (!(f > 0.0f)) f = 0.0f;
+            const float last = float(dense_frames - 1);
+            if (f > last) f = last;
+            const int32_t i0 = int32_t(f);
+            const int32_t i1 = i0 + 1 < dense_frames ? i0 + 1 : i0;
+            const float w = f - float(i0);
+            const float* row0 = dense.data() + size_t(i0) * dense_count;
+            if (i0 == i1 || w == 0.0f) {
+                if (dense_mostly_full) {
+                    std::memcpy(out_d, row0, size_t(dense_count) * sizeof(float));
+                } else {
+                    for (uint32_t i : subset.dense_idx) out_d[i] = row0[i];
+                }
+            } else {
+                const float* row1 = dense.data() + size_t(i1) * dense_count;
+                if (dense_mostly_full) {
+                    for (uint32_t i = 0; i < dense_count; i++) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
+                } else {
+                    for (uint32_t i : subset.dense_idx) out_d[i] = row0[i] + (row1[i] - row0[i]) * w;
+                }
+            }
+        }
+    }
+    const size_t tail = constants.size() < 3u ? constants.size() : 3u;
+    if (tail) std::memcpy(out + streamed_count + dense_count, constants.data(), tail * sizeof(float));
+}
+
+void ClipData::sample_subset(float t, float* out, const CurveSubset& subset, std::vector<uint16_t>* cursor) const {
+    sample_subset_dynamic(t, out, subset, cursor);
+    if (!subset.const_idx.empty()) {
+        float* out_c = out + streamed_count + dense_count;
+        const float* cdata = constants.data();
+        if (subset.const_idx.size() * 4 >= constants.size() * 3) {
+            std::memcpy(out_c, cdata, constants.size() * sizeof(float));
+        } else {
+            for (uint32_t i : subset.const_idx) out_c[i] = cdata[i];
+        }
     }
 }
 

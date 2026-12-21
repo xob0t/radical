@@ -231,6 +231,7 @@ struct TransformWorldCache {
         uint32_t parent_ver = 0;
         uint32_t parent_slot = kInvalid;
         SpriteMatrix sprite_matrix = SpriteMatrix::Unknown;  // classified lazily by the sprite batcher
+        bool is_identity = false;
         // Local TRS snapshot (touched when validating a new pass).
         Vector3 pos{0, 0, 0};
         Quaternion rot{0, 0, 0, 1};
@@ -238,6 +239,8 @@ struct TransformWorldCache {
     };
     std::vector<HotEntry> hot;
     std::vector<Matrix4> worlds;      // cold: parallel to `hot`, untouched on static culled hits
+    std::vector<Matrix4> world_invs;  // lazily populated parallel to `worlds` via world_inv_at()
+    std::vector<uint32_t> inv_vers;   // world_ver matching world_invs[idx] (0 = stale)
     std::vector<uint32_t> free_slots; // recycled in-place by sweep_stale() so live indices never move
     std::unordered_map<const Transform*, uint32_t> fallback_slots;  // only used by nested non-shared cache
     bool use_inline_slots = false;
@@ -252,6 +255,8 @@ struct TransformWorldCache {
     void reset_all() {
         hot.clear();
         worlds.clear();
+        world_invs.clear();
+        inv_vers.clear();
         free_slots.clear();
         fallback_slots.clear();
         last_frame_stamp = 0;
@@ -378,6 +383,12 @@ struct TransformWorldCache {
         if (!same_mat) {
             worlds[idx] = new_world;
             e.sprite_matrix = SpriteMatrix::Unknown;
+            e.is_identity = new_world.m[12] == 0.0f && new_world.m[13] == 0.0f && new_world.m[14] == 0.0f &&
+                            new_world.m[0] == 1.0f && new_world.m[5] == 1.0f && new_world.m[10] == 1.0f &&
+                            new_world.m[15] == 1.0f && new_world.m[1] == 0.0f && new_world.m[2] == 0.0f &&
+                            new_world.m[3] == 0.0f && new_world.m[4] == 0.0f && new_world.m[6] == 0.0f &&
+                            new_world.m[7] == 0.0f && new_world.m[8] == 0.0f && new_world.m[9] == 0.0f &&
+                            new_world.m[11] == 0.0f;
             e.world_ver = bump_ver();
         }
         e.checked_stamp = pass_stamp;
@@ -477,11 +488,27 @@ struct TransformWorldCache {
     }
 
     const Matrix4& world_at(uint32_t idx) const { return worlds[idx]; }
+    // Lazily computes and caches `worlds[idx].inverse_affine()`, invalidated automatically whenever
+    // `hot[idx].world_ver` advances. Zero memory/CPU cost for scenes that never query world inverses.
+    const Matrix4& world_inv_at(uint32_t idx) {
+        if (idx >= inv_vers.size()) {
+            const size_t n = worlds.size();
+            inv_vers.resize(n, 0u);
+            world_invs.resize(n);
+        }
+        const uint32_t wv = hot[idx].world_ver;
+        if (inv_vers[idx] != wv || wv == 0u) {
+            world_invs[idx] = worlds[idx].inverse_affine();
+            inv_vers[idx] = wv;
+        }
+        return world_invs[idx];
+    }
     // A static batch without a root has baked world-space vertices and needs no transform slot.
     const Matrix4& mesh_world_at(uint32_t idx) const {
         static const Matrix4 identity = Matrix4::identity();
         return idx == kInvalid ? identity : world_at(idx);
     }
+    bool is_identity_at(uint32_t idx) const { return idx == kInvalid || hot[idx].is_identity; }
     uint32_t world_ver_at(uint32_t idx) const { return hot[idx].world_ver; }
 
     Matrix4 world_of(const Transform* t) {
@@ -500,7 +527,8 @@ struct Drawable {
 };
 
 // Shared submission for the camera and its directional shadow map.
-void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world, TransformWorldCache* tcache = nullptr);
+void draw_mesh_renderer(const Renderer* renderer, const Matrix4& world, TransformWorldCache* tcache = nullptr,
+                        uint32_t world_idx = TransformWorldCache::kInvalid);
 // Fast shadow-caster submission (reuses precomputed world/inverse/det3 and optional skinned stream).
 void draw_mesh_renderer_shadow(const Renderer* renderer, const Matrix4& world, const Matrix4* world_inv,
                                const float* precomputed_det3, int casting_mode,
@@ -527,8 +555,9 @@ extern const std::vector<Drawable>* g_cull_visible_list;
 
 // Draws `cam`'s sorted scene `list` (sprite.cpp), batching what it can, under the SpriteMasks the camera sees.
 // `mask` is the culling mask the list was culled with; `cam_forward` is the camera's forward axis.
+// `need_prepass` is true when Legacy Deferred prepass targets are active for this camera.
 void draw_scene_list(Camera* cam, uint32_t mask, std::vector<Drawable>& list, TransformWorldCache& tcache,
-                     const Vector3& cam_forward, bool use_fast, bool use_shared);
+                     const Vector3& cam_forward, bool use_fast, bool use_shared, bool need_prepass = true);
 
 // Active sprite cull-bounds cache during draw_scene_list(): lets object_lights() reuse
 // SpriteRenderer::cull_cache.(wc, we) validated by cull_sprites() without recomputing transforms.

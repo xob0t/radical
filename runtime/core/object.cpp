@@ -1392,7 +1392,14 @@ void Component::unlink_component() {
         comps.erase(std::remove(comps.begin(), comps.end(), this), comps.end());
         game_object = nullptr;
         if (class_id == ClassID::MonoBehaviour) old_go->invalidate_visibility_msg_cache(false);
-        else if (class_id == ClassID::MeshFilter) bump_mesh_cull_epoch();
+        else if (class_id == ClassID::MeshFilter && !old_go->destroying && !old_go->destroyed) {
+            for (const Component* comp : old_go->components) {
+                if (comp && comp->class_id == ClassID::MeshRenderer) {
+                    bump_mesh_cull_epoch();
+                    break;
+                }
+            }
+        }
         if (old_go->has_activity_observer(GameObject::kObserverUi)) {
             if (class_id == ClassID::Canvas) notify_ui_structure_changed();
             else notify_ui_structure_changed_for(old_go);
@@ -1764,7 +1771,22 @@ void GameObject::add_component(Component* c, bool refresh_active) {
         invalidate_visibility_msg_cache(true);
         if (old_go) old_go->invalidate_visibility_msg_cache(false);
     } else if (c->class_id == ClassID::MeshFilter) {
-        bump_mesh_cull_epoch();
+        bool has_mr = false;
+        for (const Component* comp : components) {
+            if (comp && comp->class_id == ClassID::MeshRenderer) {
+                has_mr = true;
+                break;
+            }
+        }
+        if (!has_mr && old_go && !old_go->destroying && !old_go->destroyed) {
+            for (const Component* comp : old_go->components) {
+                if (comp && comp->class_id == ClassID::MeshRenderer) {
+                    has_mr = true;
+                    break;
+                }
+            }
+        }
+        if (has_mr) bump_mesh_cull_epoch();
     }
     if (is_physics2d_component(c->class_id)) {
         if (Transform* tr = transform()) {
@@ -1945,6 +1967,80 @@ Vector3 Transform::lossy_scale() const {
     return {cx.x, cy.y, cz.z};
 }
 
+void Transform::world_pose_and_basis(Vector3& out_pos, Quaternion& out_rot,
+                                     Vector3& out_wx, Vector3& out_wy, Vector3& out_wz) const {
+    Vector3 p = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+    Quaternion q = local_rotation;
+    Vector3 wx = rotate(q, {local_scale.x, 0.0f, 0.0f});
+    Vector3 wy = rotate(q, {0.0f, local_scale.y, 0.0f});
+    Vector3 wz = rotate(q, {0.0f, 0.0f, local_scale.z});
+    for (const Transform* t = parent; t; t = t->parent) {
+        const Vector3& ps = t->local_scale;
+        const Quaternion& pq = t->local_rotation;
+        p.x *= ps.x;
+        p.y *= ps.y;
+        p.z *= ps.z;
+        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
+        const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+        p.x += lp.x;
+        p.y += lp.y;
+        p.z += lp.z;
+        wx = rotate(pq, {wx.x * ps.x, wx.y * ps.y, wx.z * ps.z});
+        wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
+        wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
+        q = compose_rotation(pq, q);
+    }
+    out_pos = p;
+    out_rot = q;
+    out_wx = wx;
+    out_wy = wy;
+    out_wz = wz;
+}
+
+void Transform::world_point_rot_lossy_scale(const Vector3& local_p,
+                                            Vector3& out_wpoint, Quaternion& out_wrot, Vector3& out_lossy) const {
+    if (!parent) {
+        out_wpoint = transform_point_from(this, local_p);
+        out_wrot = local_rotation;
+        out_lossy = local_scale;
+        return;
+    }
+    Vector3 p = local_p;
+    p.x *= local_scale.x;
+    p.y *= local_scale.y;
+    p.z *= local_scale.z;
+    if (local_rotation.x != 0.0f || local_rotation.y != 0.0f || local_rotation.z != 0.0f)
+        p = rotate(local_rotation, p);
+    const Vector3 lp0 = (class_id == ClassID::Transform) ? local_position : effective_local_position();
+    p.x += lp0.x;
+    p.y += lp0.y;
+    p.z += lp0.z;
+    Quaternion q = local_rotation;
+    Vector3 wx = rotate(q, {local_scale.x, 0.0f, 0.0f});
+    Vector3 wy = rotate(q, {0.0f, local_scale.y, 0.0f});
+    Vector3 wz = rotate(q, {0.0f, 0.0f, local_scale.z});
+    for (const Transform* t = parent; t; t = t->parent) {
+        const Vector3& ps = t->local_scale;
+        const Quaternion& pq = t->local_rotation;
+        p.x *= ps.x;
+        p.y *= ps.y;
+        p.z *= ps.z;
+        if (pq.x != 0.0f || pq.y != 0.0f || pq.z != 0.0f) p = rotate(pq, p);
+        const Vector3 lp = (t->class_id == ClassID::Transform) ? t->local_position : t->effective_local_position();
+        p.x += lp.x;
+        p.y += lp.y;
+        p.z += lp.z;
+        wx = rotate(pq, {wx.x * ps.x, wx.y * ps.y, wx.z * ps.z});
+        wy = rotate(pq, {wy.x * ps.x, wy.y * ps.y, wy.z * ps.z});
+        wz = rotate(pq, {wz.x * ps.x, wz.y * ps.y, wz.z * ps.z});
+        q = compose_rotation(pq, q);
+    }
+    out_wpoint = p;
+    out_wrot = q;
+    const Quaternion inv_rot = quat_inverse(q);
+    out_lossy = {rotate(inv_rot, wx).x, rotate(inv_rot, wy).y, rotate(inv_rot, wz).z};
+}
+
 void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
     if (new_parent == this || parent == new_parent) return;
     if (new_parent && new_parent->is_child_of(this)) return;  // prevent cycle
@@ -1974,12 +2070,11 @@ void Transform::set_parent(Transform* new_parent, bool world_position_stays) {
 #ifdef RADICAL_PHYSICS3D
     const bool notify_p3d =
         physics3d_watched || (game_object && game_object->has_activity_observer(GameObject::kObserverPhysics3D));
-    if (notify_p3d && old_parent) notify_physics3d_reparent(this);
 #endif
     parent = new_parent;
     bump_transform_reparent_generation();
 #ifdef RADICAL_PHYSICS3D
-    if (notify_p3d) notify_physics3d_reparent(this);
+    if (notify_p3d) notify_physics3d_reparent(this, old_parent);
 #endif
     if (parent) {
         if (sub_phys > 0) parent->adjust_physics_subtree_count(int32_t(sub_phys));
@@ -2214,7 +2309,13 @@ void clear_physics3d_dirty_transforms() noexcept {
     g_physics3d_dirty_transforms.clear();
 }
 
+static uint32_t g_physics3d_dirty_suppress_depth = 0;
+
+Physics3DDirtySuppressGuard::Physics3DDirtySuppressGuard() noexcept { ++g_physics3d_dirty_suppress_depth; }
+Physics3DDirtySuppressGuard::~Physics3DDirtySuppressGuard() noexcept { --g_physics3d_dirty_suppress_depth; }
+
 void Transform::mark_physics3d_dirty() noexcept {
+    if (g_physics3d_dirty_suppress_depth != 0 && (!profile::main_thread_set() || profile::on_main())) return;
     if (!destroyed && !destroying) {
         if (profile::main_thread_set() && !profile::on_main()) {
             g_physics3d_dirty_overflow.store(true, std::memory_order_release);
@@ -2263,10 +2364,10 @@ void set_physics3d_reparent_hook(Physics3DReparentHook hook) {
     g_physics3d_reparent_hook.store(hook, std::memory_order_release);
 }
 
-void notify_physics3d_reparent(Transform* t) noexcept {
+void notify_physics3d_reparent(Transform* t, Transform* old_parent) noexcept {
     if (t) {
         if (Physics3DReparentHook hook = g_physics3d_reparent_hook.load(std::memory_order_acquire)) {
-            hook(t);
+            hook(t, old_parent);
             return;
         }
     }
