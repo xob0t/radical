@@ -166,5 +166,74 @@ int main() {
         GlyphQuad q;
         check(f->glyph('A', 21, 0, q) && q.u[0] == float(kMaxPadding) / 256, "a corrupt character padding is clamped");
     }
+    // Destroyed fallback font: Glyph::source_id safely resolves via find_object() without UAF,
+    // both when destroyed between measure() and glyph() and when destroyed before grow_or_reset().
+    {
+        auto make_z_ttf = []() {
+            using namespace test_fonts;
+            std::vector<std::vector<uint8_t>> glyphs(2);
+            glyphs[1] = simple_glyph({{{0, 0}, {0, 700}, {500, 700}, {500, 0}}});
+            Buf glyf, loca;
+            for (auto& g : glyphs) {
+                loca.u32(uint32_t(glyf.b.size()));
+                glyf.bytes(g);
+                glyf.pad4();
+            }
+            loca.u32(uint32_t(glyf.b.size()));
+            return sfnt(0x00010000, {{"cmap", common_cmap({{'Z', 1}})},
+                                     {"glyf", glyf.b},
+                                     {"head", common_head(true)},
+                                     {"hhea", common_hhea(2)},
+                                     {"hmtx", common_hmtx(2, -1)},
+                                     {"loca", loca.b},
+                                     {"maxp", common_maxp(2, false)}});
+        };
+
+        // Case 1: measure() records fallback glyph; fallback is destroyed & freed before glyph() rasterizes it.
+        Font* primary = new_font();
+        Font* fb1 = new Font();
+        fb1->name = "fallback_1";
+        fb1->data_bytes = make_z_ttf();
+        primary->set_fallbacks_for_test({fb1});
+        player::state.frame_count = 10;
+
+        GlyphQuad mq;
+        check(primary->measure('Z', 21, 0, mq) && mq.found && mq.advance == 13,
+              "measure() finds 'Z' in fallback font");
+        player::destroy_immediate(fb1);
+        flush_graveyard();
+
+        GlyphQuad rq;
+        check(primary->glyph('Z', 21, 0, rq) && rq.empty(),
+              "glyph() after fallback font destroyed skips rasterization safely without UAF");
+
+        // Case 2: fallback glyph rendered into atlas; fallback is destroyed & freed before grow_or_reset().
+        Font* primary2 = new_font();
+        Font* fb2 = new Font();
+        fb2->name = "fallback_2";
+        fb2->data_bytes = make_z_ttf();
+        primary2->set_fallbacks_for_test({fb2});
+        player::state.frame_count = 20;
+
+        GlyphQuad gq;
+        check(primary2->glyph('Z', 21, 0, gq) && !gq.empty() && gq.u[1] > gq.u[0],
+              "fallback glyph 'Z' renders into primary atlas while fallback is live");
+        player::destroy_immediate(fb2);
+        flush_graveyard();
+
+        // Fill atlas to kMaxAtlasSide x kMaxAtlasSide and force a reset on frame 21 while 'Z' is used this frame.
+        for (char c : std::string("ABCDEF")) primary2->glyph(uint32_t(c), 1000, 0, gq);
+        player::state.frame_count = 21;
+        check(primary2->glyph('Z', 21, 0, gq) && !gq.empty(), "cached fallback glyph still valid before reset");
+        for (char c : std::string("ABCDEF")) primary2->glyph(uint32_t(c), 999, 0, gq);
+        int rw = 0, rh = 0;
+        primary2->atlas_size_for_test(rw, rh);
+        check(rw == kMaxAtlasSide && rh == kMaxAtlasSide && primary2->take_rebuilt(),
+              "grow_or_reset() completes cleanly with a destroyed fallback font in kept glyphs");
+        check(primary2->glyph('A', 999, 0, gq) && !gq.empty() && gq.u[1] > gq.u[0],
+              "primary font's own glyphs remain drawable after reset with destroyed fallback");
+        check(primary2->glyph('Z', 21, 0, gq) && gq.empty(),
+              "destroyed fallback glyph is left unplaced after reset without UAF");
+    }
     return test::summary("font_atlas");
 }

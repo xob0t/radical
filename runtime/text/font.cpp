@@ -65,6 +65,13 @@ void Font::set_texture_for_test(render::Texture2D* t) {
     texture_id_ = t ? t->instance_id : 0;
 }
 
+void Font::set_fallbacks_for_test(const std::vector<Font*>& fbs) {
+    resolve_refs();
+    fallback_ids_.clear();
+    for (Font* fb : fbs)
+        if (fb && fb != this) fallback_ids_.push_back(fb->instance_id);
+}
+
 std::vector<Font*> Font::fallbacks() {
     resolve_refs();
     std::vector<Font*> out;
@@ -259,11 +266,13 @@ bool Font::take_rebuilt() {
 // --- glyphs ----------------------------------------------------------------------------------------------------------
 
 bool Font::render_into_atlas(Glyph& g, uint32_t cp, int size, int style) {
-    FontFace* f = g.source ? g.source->face() : nullptr;
+    Font* src = !g.source_id ? nullptr
+                : (g.source_id == instance_id ? this : fast_object_cast<Font>(find_object(g.source_id)));
+    FontFace* f = src ? src->face() : nullptr;
     if (!f) return false;
     Path path;
     if (!f->outline(g.glyph_index, path)) return false;
-    const RasterParams p = raster_params(*g.source, size, style);
+    const RasterParams p = raster_params(*src, size, style);
     GlyphBitmap bm;
     rasterize(path, f->metrics().units_per_em, p, bm);
     g.left = bm.left;
@@ -340,7 +349,7 @@ Font::Glyph* Font::entry(uint32_t cp, int size, int style) {
     if (src) {
         FontFace* f = src->face();
         g.found = true;
-        g.source = src;
+        g.source_id = src->instance_id;
         g.glyph_index = gi;
         float adv = advance_pixels(f->advance(gi), size, f->metrics().units_per_em);
         if (style & kStyleBold) adv += float(embolden_pixels(size));

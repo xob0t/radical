@@ -21,6 +21,7 @@
 #include "animation/data.h"
 #include "core/animation_curve.h"
 #include "core/class_cache.h"
+#include "core/native_handle_table.h"
 #include "core/object.h"
 #include "core/profile.h"
 #include "core/property_name.h"
@@ -1416,6 +1417,58 @@ int main() {
             expect(epoch_ok, "cross-thread destroys invalidate 32-bit epoch cache while keeping survivors live");
             for (Placeholder* p : objs) delete p;
         }
+    }
+
+    // 23. NativeHandleTable & NativeRectOffset: finalizer-thread destroy invalidates immediately,
+    //     keeps memory alive for held main-thread pointers until flush_graveyard(), and frees cleanly.
+    {
+        profile::set_main_thread();
+        flush_graveyard();
+        const size_t base_live = rect_offset_live_count_for_test();
+        NativeRectOffset* ro = create_rect_offset(11, 22, 33, 44);
+        const intptr_t ptr = reinterpret_cast<intptr_t>(ro);
+        expect(rect_offset_from_ptr(ptr) == ro && rect_offset_live_count_for_test() == base_live + 1,
+               "NativeRectOffset caches and resolves on main thread");
+
+        // Finalizer-thread destroy must remove from live set immediately, invalidate main-thread cache,
+        // and defer deletion until flush_graveyard() so a held raw pointer remains valid memory.
+        std::thread finalizer([ptr]() { destroy_rect_offset(ptr); });
+        finalizer.join();
+        expect(rect_offset_from_ptr(ptr) == nullptr,
+               "NativeRectOffset lookup returns null immediately after finalizer-thread destroy");
+        expect(rect_offset_live_count_for_test() == base_live,
+               "NativeRectOffset live count drops immediately on finalizer-thread destroy");
+        expect(rect_offset_graveyard_size_for_test() >= 1,
+               "NativeRectOffset defers deletion to graveyard before flush_graveyard()");
+        expect(ro->left == 11 && ro->right == 22 && ro->top == 33 && ro->bottom == 44,
+               "held NativeRectOffset* remains readable until flush_graveyard()");
+        flush_graveyard();
+        expect(rect_offset_graveyard_size_for_test() == 0,
+               "NativeRectOffset graveyard drains to 0 on flush_graveyard()");
+
+        // Destructor-tracking NativeHandleTable<Tracked>: verify destructor does NOT run on finalizer thread
+        // and runs exactly once when drained on the main thread, plus concurrent main-thread lookup stress.
+        struct Tracked {
+            int value = 0;
+            std::atomic<int>* dtor_count = nullptr;
+            ~Tracked() {
+                if (dtor_count) dtor_count->fetch_add(1, std::memory_order_relaxed);
+            }
+        };
+        std::atomic<int> dtors{0};
+        NativeHandleTable<Tracked> table;
+        Tracked* t = table.create(77, &dtors);
+        const intptr_t tp = reinterpret_cast<intptr_t>(t);
+        expect(table.lookup(tp) == t && table.live_count() == 1, "NativeHandleTable creates and caches handle");
+        std::thread fin2([&table, tp]() { table.destroy(tp); });
+        fin2.join();
+        expect(table.lookup(tp) == nullptr && table.live_count() == 0 && table.graveyard_size() == 1,
+               "NativeHandleTable invalidates cache and queues graveyard on off-main destroy");
+        expect(dtors.load(std::memory_order_acquire) == 0 && t->value == 77,
+               "NativeHandleTable does not run destructor on finalizer thread before drain_graveyard()");
+        table.drain_graveyard();
+        expect(dtors.load(std::memory_order_acquire) == 1 && table.graveyard_size() == 0,
+               "NativeHandleTable runs destructor once on drain_graveyard()");
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

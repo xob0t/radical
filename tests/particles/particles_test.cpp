@@ -4412,6 +4412,165 @@ int main() {
             }
             expect(match, "kTwoConstants zero-span Y/Z force fast path matches generic loop");
         }
+
+        // ParticleSystem MinMaxCurveBlittable getters cache NativeAnimationCurve on particles::Curve
+        // (no unbounded leak), preserve COW copy/move semantics, and free on flush_graveyard().
+        {
+            struct BlittableCurve {
+                int32_t mode;
+                float curve_multiplier;
+                intptr_t curve_min, curve_max;
+                float constant_min, constant_max;
+            };
+            struct BlittableBurst {
+                float time;
+                BlittableCurve count;
+                int32_t repeat_count;
+                float repeat_interval;
+                float inv_probability;
+            };
+            auto get_lifetime = test::test_icall<void (*)(Il2CppObject**, BlittableCurve*)>(
+                "UnityEngine.ParticleSystem/MainModule::get_startLifetimeBlittable_Injected("
+                "UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)");
+            auto set_lifetime = test::test_icall<void (*)(Il2CppObject**, BlittableCurve*)>(
+                "UnityEngine.ParticleSystem/MainModule::set_startLifetimeBlittable_Injected("
+                "UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)");
+            auto get_rate = test::test_icall<void (*)(Il2CppObject**, BlittableCurve*)>(
+                "UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeBlittable_Injected("
+                "UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)");
+            auto get_burst = test::test_icall<void (*)(Il2CppObject**, int32_t, BlittableBurst*)>(
+                "UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected("
+                "UnityEngine.ParticleSystem/EmissionModule&,System.Int32,UnityEngine.ParticleSystem/Burst&)");
+            if (get_lifetime && set_lifetime && get_rate && get_burst) {
+                flush_graveyard();
+                const size_t base_live = animation_curve_live_count_for_test();
+
+                ParticleSystem* ps1 = make_system("curve_cache_1");
+                {
+                    SystemConfig& cfg = ps1->edit();
+                    cfg.main.start_lifetime.mode = kTwoCurves;
+                    cfg.main.start_lifetime.scalar = 2.0f;
+                    cfg.main.start_lifetime.edit_max_curve() = linear01();
+                    cfg.main.start_lifetime.edit_min_curve().set_keys(
+                        {{0, 0.25f, 0, 0, 0, 0, 0}, {1, 0.75f, 0, 0, 0, 0, 0}});
+                    cfg.emission.rate_over_time.mode = kCurve;
+                    cfg.emission.rate_over_time.scalar = 10.0f;
+                    cfg.emission.rate_over_time.edit_max_curve() = linear01();
+                    Burst b{};
+                    b.count.mode = kCurve;
+                    b.count.scalar = 5.0f;
+                    b.count.edit_max_curve() = linear01();
+                    cfg.emission.bursts.push_back(b);
+                }
+                // Before any getter call, no NativeAnimationCurve is allocated (lazy).
+                expect(animation_curve_live_count_for_test() == base_live,
+                       "ParticleSystem curves lazily defer NativeAnimationCurve creation until queried");
+
+                intptr_t ptr1 = reinterpret_cast<intptr_t>(ps1);
+                auto* mod1 = reinterpret_cast<Il2CppObject*>(&ptr1);
+                BlittableCurve out_lt{}, out_rate{};
+                BlittableBurst out_burst{};
+                get_lifetime(&mod1, &out_lt);
+                get_rate(&mod1, &out_rate);
+                get_burst(&mod1, 0, &out_burst);
+                const intptr_t first_max = out_lt.curve_max;
+                const intptr_t first_min = out_lt.curve_min;
+                const intptr_t first_rate = out_rate.curve_max;
+                const intptr_t first_burst = out_burst.count.curve_max;
+                expect(first_max != 0 && first_min != 0 && first_rate != 0 && first_burst != 0 &&
+                           animation_curve_live_count_for_test() == base_live + 4,
+                       "ParticleSystem curve getters allocate one cached NativeAnimationCurve per queried curve");
+
+                // Repeated getter calls must reuse the cached handles without leaking.
+                bool stable_ptrs = true;
+                for (int i = 0; i < 200; ++i) {
+                    BlittableCurve lt2{}, rt2{};
+                    BlittableBurst bt2{};
+                    get_lifetime(&mod1, &lt2);
+                    get_rate(&mod1, &rt2);
+                    get_burst(&mod1, 0, &bt2);
+                    if (lt2.curve_max != first_max || lt2.curve_min != first_min || rt2.curve_max != first_rate ||
+                        bt2.count.curve_max != first_burst) {
+                        stable_ptrs = false;
+                        break;
+                    }
+                }
+                expect(stable_ptrs && animation_curve_live_count_for_test() == base_live + 4 &&
+                           near(evaluate_animation_curve(first_max, 0.5f), 0.5f, 1e-4f),
+                       "repeated ParticleSystem curve getters reuse cached NativeAnimationCurve with zero leak");
+
+                // COW sharing and divergence: ps2 shares config with ps1, then edit() deep-copies without aliasing.
+                ParticleSystem* ps2 = make_system("curve_cache_2");
+                ps2->config = ps1->config;
+                intptr_t ptr2 = reinterpret_cast<intptr_t>(ps2);
+                auto* mod2 = reinterpret_cast<Il2CppObject*>(&ptr2);
+                BlittableCurve shared_lt{};
+                get_lifetime(&mod2, &shared_lt);
+                expect(shared_lt.curve_max == first_max && animation_curve_live_count_for_test() == base_live + 4,
+                       "COW-shared ParticleSystem instances share cached native curve until edited");
+
+                ps2->edit().main.duration = 9.0f;  // forces SystemConfig COW copy
+                expect(animation_curve_live_count_for_test() == base_live + 4,
+                       "COW copy of Curve resets cached_native to null (no eager allocation)");
+                BlittableCurve diverged_lt{};
+                get_lifetime(&mod2, &diverged_lt);
+                expect(diverged_lt.curve_max != 0 && diverged_lt.curve_max != first_max &&
+                           diverged_lt.curve_min != 0 && diverged_lt.curve_min != first_min &&
+                           animation_curve_live_count_for_test() == base_live + 6,
+                       "edited COW clone lazily gets its own distinct NativeAnimationCurve handles");
+
+                // Mutating ps2's curve updates its cached handle in place without leaking or affecting ps1.
+                ps2->edit().main.start_lifetime.edit_max_curve().set_keys(
+                    {{0, 3.0f, 0, 0, 0, 0, 0}, {1, 3.0f, 0, 0, 0, 0, 0}});
+                expect(animation_curve_live_count_for_test() == base_live + 6 &&
+                           near(evaluate_animation_curve(diverged_lt.curve_max, 0.5f), 3.0f, 1e-4f) &&
+                           near(evaluate_animation_curve(first_max, 0.5f), 0.5f, 1e-4f),
+                       "Curve::set_keys updates cached NativeAnimationCurve in place without affecting COW sibling");
+
+                // Switching ps2's start_lifetime back to constant destroys its 2 curves via graveyard.
+                BlittableCurve as_const{};
+                as_const.mode = kConstant;
+                as_const.constant_max = 1.5f;
+                set_lifetime(&mod2, &as_const);
+                expect(animation_curve_live_count_for_test() == base_live + 4,
+                       "switching MinMaxCurve to kConstant retires cached native curves");
+                flush_graveyard();
+                expect(animation_curve_graveyard_size_for_test() == 0,
+                       "retired MinMaxCurve native curves drain on flush_graveyard()");
+
+                // Curve move construction and move assignment transfer cached_native without leaking.
+                {
+                    Curve a;
+                    a.set_keys({{0, 2.0f, 0, 0, 0, 0, 0}, {1, 4.0f, 0, 0, 0, 0, 0}});
+                    NativeAnimationCurve* na = a.native_curve();
+                    expect(na != nullptr && animation_curve_live_count_for_test() == base_live + 5,
+                           "Curve::native_curve allocates on demand");
+                    Curve b(std::move(a));
+                    expect(b.native_curve() == na && a.cached_native == nullptr &&
+                               animation_curve_live_count_for_test() == base_live + 5,
+                           "Curve move ctor transfers cached_native");
+                    Curve c;
+                    c.set_keys({{0, 1.0f, 0, 0, 0, 0, 0}, {1, 1.0f, 0, 0, 0, 0, 0}});
+                    (void)c.native_curve();
+                    c = std::move(b);
+                    expect(c.native_curve() == na && b.cached_native == nullptr &&
+                               animation_curve_live_count_for_test() == base_live + 5,
+                           "Curve move assign retires previous cached_native and transfers source");
+                }
+                flush_graveyard();
+                expect(animation_curve_live_count_for_test() == base_live + 4 &&
+                           animation_curve_graveyard_size_for_test() == 0,
+                       "Curve destruction frees moved cached_native on flush_graveyard()");
+
+                // Destroying both ParticleSystems frees all remaining cached curves on flush_graveyard().
+                player::destroy_immediate(ps1->game_object);
+                player::destroy_immediate(ps2->game_object);
+                flush_graveyard();
+                expect(animation_curve_live_count_for_test() == base_live &&
+                           animation_curve_graveyard_size_for_test() == 0,
+                       "destroying ParticleSystems frees all cached NativeAnimationCurves on flush_graveyard()");
+            }
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

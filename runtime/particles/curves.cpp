@@ -1,6 +1,7 @@
 // MinMaxCurve and MinMaxGradient evaluation (particles/particles.h).
 #include <algorithm>
 #include <cmath>
+#include <mutex>
 
 #include "particles/particles.h"
 
@@ -8,12 +9,95 @@ namespace radical::particles {
 
 // --- Curve ------------------------------------------------------------------------------------------------------
 
+Curve::~Curve() {
+    if (cached_native) {
+        destroy_animation_curve(reinterpret_cast<intptr_t>(cached_native));
+        cached_native = nullptr;
+    }
+}
+
+Curve::Curve(const Curve& o)
+    : keys(o.keys),
+      segs(o.segs),
+      first_time(o.first_time),
+      last_time(o.last_time),
+      first_value(o.first_value),
+      last_value(o.last_value),
+      cached_native(nullptr) {}
+
+Curve& Curve::operator=(const Curve& o) {
+    if (this == &o) return *this;
+    keys = o.keys;
+    segs = o.segs;
+    first_time = o.first_time;
+    last_time = o.last_time;
+    first_value = o.first_value;
+    last_value = o.last_value;
+    sync_cached_native();
+    return *this;
+}
+
+Curve::Curve(Curve&& o) noexcept
+    : keys(std::move(o.keys)),
+      segs(std::move(o.segs)),
+      first_time(o.first_time),
+      last_time(o.last_time),
+      first_value(o.first_value),
+      last_value(o.last_value),
+      cached_native(o.cached_native) {
+    o.cached_native = nullptr;
+}
+
+Curve& Curve::operator=(Curve&& o) noexcept {
+    if (this == &o) return *this;
+    if (cached_native) destroy_animation_curve(reinterpret_cast<intptr_t>(cached_native));
+    keys = std::move(o.keys);
+    segs = std::move(o.segs);
+    first_time = o.first_time;
+    last_time = o.last_time;
+    first_value = o.first_value;
+    last_value = o.last_value;
+    cached_native = o.cached_native;
+    o.cached_native = nullptr;
+    return *this;
+}
+
+void Curve::sync_cached_native() {
+    if (!cached_native) return;
+    if (keys.empty()) {
+        destroy_animation_curve(reinterpret_cast<intptr_t>(cached_native));
+        cached_native = nullptr;
+        return;
+    }
+    if (std::shared_ptr<NativeAnimationCurve> nc =
+            acquire_animation_curve(reinterpret_cast<intptr_t>(cached_native))) {
+        std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
+        nc->keys = keys;
+        nc->pre_wrap_mode = 8;
+        nc->post_wrap_mode = 8;
+        nc->rotation_order = 4;
+    } else {
+        cached_native = nullptr;
+    }
+}
+
+NativeAnimationCurve* Curve::native_curve() const {
+    if (keys.empty()) return nullptr;
+    if (cached_native) {
+        if (animation_curve_from_ptr(reinterpret_cast<intptr_t>(cached_native))) return cached_native;
+        cached_native = nullptr;
+    }
+    cached_native = create_animation_curve(keys.data(), keys.size());
+    return cached_native;
+}
+
 void Curve::set_keys(std::vector<NativeKeyframe> k) {
     std::stable_sort(k.begin(), k.end(), [](const NativeKeyframe& a, const NativeKeyframe& b) { return a.time < b.time; });
     keys = std::move(k);
     segs.clear();
     if (keys.empty()) {
         first_time = last_time = first_value = last_value = 0;
+        sync_cached_native();
         return;
     }
     first_time = keys.front().time;
@@ -42,6 +126,7 @@ void Curve::set_keys(std::vector<NativeKeyframe> k) {
         s.c3 = 2 * a.value + m0 - 2 * b.value + m1;
         segs.push_back(s);
     }
+    sync_cached_native();
 }
 
 float Curve::max_value() const {

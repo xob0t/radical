@@ -125,6 +125,7 @@ public:
     }
     void atlas_size_for_test(int& w, int& h) const { w = atlas_w_, h = atlas_h_; }
     void set_texture_for_test(render::Texture2D* t);
+    void set_fallbacks_for_test(const std::vector<Font*>& fbs);
 
 private:
     struct Glyph {
@@ -134,7 +135,7 @@ private:
         int x = -1, y = -1;                            // in the texture, bottom-left, rows bottom first
         uint64_t last_use = 0;  // the frame it was last drawn (glyphs only measured don't count)
         bool rendered = false;  // in the texture (or nothing to draw); false: measured only, or left out of a rebuild
-        Font* source = nullptr;  // the font whose file drew it (this one or a fallback)
+        int32_t source_id = 0;  // instance id of the font whose file drew it (this one or a fallback)
         uint32_t glyph_index = 0;
     };
     static uint64_t key(uint32_t cp, int size, int style) {
@@ -186,4 +187,8 @@ void notify_texture_rebuilt(Font* font);
 // returns are current. `notify` is notify_texture_rebuilt but for tests.
 void populate(Font& font, std::u16string_view text, const TextSettings& settings, TextLayout& out,
               void (*notify)(Font*) = notify_texture_rebuilt);
+
+// TEST-ONLY (bindings/text.cpp): TextGenerator native handle table counts.
+size_t text_generator_live_count_for_test();
+size_t text_generator_graveyard_size_for_test();
 }  // namespace radical::text

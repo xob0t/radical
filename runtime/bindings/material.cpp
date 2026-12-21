@@ -1,17 +1,15 @@
 // Icalls of Material and MaterialPropertyBlock.
 #include <algorithm>
 #include <cstring>
-#include <mutex>
-#include <unordered_set>
 
 #include "bindings/marshal.h"
 #include "core/log.h"
+#include "core/native_handle_table.h"
 #include "render/objects.h"
 #include "render/renderer.h"
 #include "render/sprite.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
-#include "core/mutex.h"
 
 using namespace radical;
 using namespace radical::render;
@@ -20,18 +18,13 @@ using managed::ManagedSpanWrapper;
 
 namespace {
 
-// Live blocks. DestroyImpl runs on the finalizer thread, so the set is locked.
-platform::Mutex g_blocks_lock;
-std::unordered_set<MaterialPropertyBlock*>& blocks() {
-    static std::unordered_set<MaterialPropertyBlock*> s;
-    return s;
+// Live blocks. DestroyImpl can run on the finalizer thread while main-thread icalls use a
+// MaterialPropertyBlock*, so deletion is deferred to flush_graveyard() via NativeHandleTable.
+NativeHandleTable<MaterialPropertyBlock>& mpb_table() {
+    return NativeHandleTable<MaterialPropertyBlock>::global();
 }
 
-MaterialPropertyBlock* block(intptr_t p) {
-    auto* b = reinterpret_cast<MaterialPropertyBlock*>(p);
-    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
-    return b && blocks().count(b) ? b : nullptr;
-}
+MaterialPropertyBlock* block(intptr_t p) { return mpb_table().lookup(p); }
 
 void init_material(Material* m, Il2CppObject* self, Shader* shader) {
     managed::bind_wrapper(m, self);
@@ -96,7 +89,7 @@ RADICAL_ICALL("UnityEngine.Material::SetFloatImpl_Injected(System.IntPtr,System.
 
 RADICAL_ICALL("UnityEngine.Material::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
               material_set_color, (intptr_t self, int32_t name, const Color* c)) {
-    if (auto* m = object_cast<Material>(self)) m->props.set_vector(name, &c->r);
+    if (auto* m = object_cast<Material>(self); m && c) m->props.set_vector(name, &c->r);
 }
 
 RADICAL_ICALL("UnityEngine.Material::SetTextureImpl_Injected(System.IntPtr,System.Int32,System.IntPtr)", void,
@@ -412,17 +405,12 @@ RADICAL_ICALL("UnityEngine.Material::GetTextureImpl(System.Int32)", Il2CppObject
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_create, ()) {
-    auto* b = new MaterialPropertyBlock();
-    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
-    blocks().insert(b);
-    return reinterpret_cast<intptr_t>(b);
+    return reinterpret_cast<intptr_t>(mpb_table().create());
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::DestroyImpl(System.IntPtr)", void, mpb_destroy, (intptr_t p)) {
-    // Called from the finalizer thread; the block is only unlinked and freed.
-    auto* b = reinterpret_cast<MaterialPropertyBlock*>(p);
-    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
-    if (b && blocks().erase(b)) delete b;
+    // May run on the finalizer thread: unregisters immediately and defers deletion to flush_graveyard().
+    mpb_table().destroy(p);
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::Clear_Injected(System.IntPtr,System.Boolean)", void, mpb_clear,
@@ -432,12 +420,12 @@ RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::Clear_Injected(System.IntPtr,S
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)", void,
               mpb_set_color, (intptr_t p, int32_t name, const Color* c)) {
-    if (MaterialPropertyBlock* b = block(p)) b->props.set_vector(name, &c->r);
+    if (MaterialPropertyBlock* b = block(p); b && c) b->props.set_vector(name, &c->r);
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetVectorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Vector4&)", void,
               mpb_set_vector, (intptr_t p, int32_t name, const Vector4* v)) {
-    if (MaterialPropertyBlock* b = block(p)) b->props.set_vector(name, &v->x);
+    if (MaterialPropertyBlock* b = block(p); b && v) b->props.set_vector(name, &v->x);
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::SetTextureImpl_Injected(System.IntPtr,System.Int32,System.IntPtr)", void,
@@ -565,10 +553,10 @@ namespace radical::render {
 MaterialPropertyBlock* property_block(intptr_t p) { return block(p); }
 
 void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx) {
-    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
-    for (MaterialPropertyBlock* b : blocks())
+    mpb_table().for_each_live([&](MaterialPropertyBlock* b) {
         for (const auto& [id, v] : b->props.all())
             if (Texture* t = v.texture()) f(t, ctx);
+    });
 }
 
 MaterialPropertyBlock* create_property_block_for_test() {
@@ -577,14 +565,16 @@ MaterialPropertyBlock* create_property_block_for_test() {
 
 void destroy_property_block_for_test(MaterialPropertyBlock* b) { mpb_destroy(reinterpret_cast<intptr_t>(b)); }
 
+size_t property_block_live_count_for_test() { return mpb_table().live_count(); }
+
+size_t property_block_graveyard_size_for_test() { return mpb_table().graveyard_size(); }
+
 void forget_texture_in_property_blocks(const Texture* t) {
-    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
-    for (MaterialPropertyBlock* b : blocks()) b->props.forget_texture(t);
+    mpb_table().for_each_live([t](MaterialPropertyBlock* b) { b->props.forget_texture(t); });
 }
 
 void forget_textures_in_property_blocks(const std::vector<const Texture*>& sorted) {
     if (sorted.empty()) return;
-    std::lock_guard<platform::Mutex> lock(g_blocks_lock);
-    for (MaterialPropertyBlock* b : blocks()) b->props.forget_textures(sorted);
+    mpb_table().for_each_live([&sorted](MaterialPropertyBlock* b) { b->props.forget_textures(sorted); });
 }
 }  // namespace radical::render

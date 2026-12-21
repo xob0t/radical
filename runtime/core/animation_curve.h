@@ -96,5 +96,7 @@ std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr);
 float evaluate_animation_curve(intptr_t ptr, float time);
 NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr);
 void destroy_animation_curve(intptr_t ptr);
+size_t animation_curve_live_count_for_test();
+size_t animation_curve_graveyard_size_for_test();
 
 }  // namespace radical

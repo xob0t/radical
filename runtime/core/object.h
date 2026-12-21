@@ -776,6 +776,10 @@ uint64_t graveyard_flush_epoch() noexcept;
 // frames (the renderer's draw queue) to let go of destroyed objects first. One hook.
 using GraveyardFlushHook = void (*)();
 void set_graveyard_flush_hook(GraveyardFlushHook hook);
+// Registers a drain callback invoked on the main thread during flush_graveyard() for deferred
+// non-Object native handle tables (RectOffset, MaterialPropertyBlock, TextGenerator, ...).
+using NativeGraveyardDrainFn = void (*)(void* ctx);
+void add_native_graveyard_drain(NativeGraveyardDrainFn fn, void* ctx);
 
 // Scoped snapshot of live native objects.
 // Guarantee: while an ObjectSnapshot is alive, every Object* in it was fully constructed before publication

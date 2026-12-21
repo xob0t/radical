@@ -5,8 +5,9 @@
 // - the ParticleSystem comes in as IntPtr (m_CachedPtr); module structs (MainModule, EmissionModule, ...) come in by
 //   reference, and their only field is the managed ParticleSystem;
 // - MinMaxCurve and MinMaxGradient cross as their Blittable forms: curves as native AnimationCurve pointers (read
-//   on set; a getter returns the mode and constants, and curves only for curve modes, as new native curves the
-//   managed AnimationCurve does not own), gradients as native Gradient pointers (not modelled: colours only);
+//   on set; a getter returns the mode and constants, and curves only for curve modes, as cached native curves owned
+//   by particles::Curve since the managed AnimationCurve does not own them), gradients as native Gradient pointers
+//   (not modelled: colours only);
 // - Particle[] arrays arrive as a BlittableArrayWrapper over the array, written and read in place.
 #include <algorithm>
 #include <cstring>
@@ -84,8 +85,7 @@ struct ManagedBurst {
 };
 
 intptr_t make_native_curve(const Curve& c) {
-    if (c.keys.empty()) return 0;
-    return reinterpret_cast<intptr_t>(create_animation_curve(c.keys.data(), c.keys.size()));
+    return reinterpret_cast<intptr_t>(c.native_curve());
 }
 
 void to_blittable(const MinMaxCurve& c, MinMaxCurveBlittable* out) {

@@ -94,8 +94,19 @@ struct Curve {
     std::vector<NativeKeyframe> keys;  // as loaded or set (for AnimationCurve getters)
     std::vector<Seg> segs;
     float first_time = 0, last_time = 0, first_value = 0, last_value = 0;
+    // Lazily created native AnimationCurve returned by MinMaxCurveBlittable getters (ownMemory = false).
+    // Owned by this Curve: deep copies leave it null; moves transfer ownership; ~Curve() retires it.
+    mutable NativeAnimationCurve* cached_native = nullptr;
+
+    Curve() = default;
+    ~Curve();
+    Curve(const Curve& o);
+    Curve& operator=(const Curve& o);
+    Curve(Curve&& o) noexcept;
+    Curve& operator=(Curve&& o) noexcept;
 
     void set_keys(std::vector<NativeKeyframe> k);
+    NativeAnimationCurve* native_curve() const;
     bool empty() const { return keys.empty(); }
     float eval(float t) const {
         if (keys.empty()) return 0;
@@ -112,6 +123,9 @@ struct Curve {
         return s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
     }
     float max_value() const;
+
+private:
+    void sync_cached_native();
 };
 
 // ParticleSystemCurveMode.

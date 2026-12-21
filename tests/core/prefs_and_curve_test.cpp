@@ -18,11 +18,13 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "bindings/marshal.h"
 #include "core/animation_curve.h"
 #include "core/object.h"
+#include "core/profile.h"
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/properties.h"
@@ -31,6 +33,7 @@
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "text/font.h"
 
 namespace {
 
@@ -699,6 +702,84 @@ void test_material_property_block() {
     alive_tex->wrapper_handle.store(nullptr);
     player::destroy_immediate(alive_tex);
     flush_graveyard();
+
+    // Null-pointer safety for Color* / Vector4* setters on Material and MaterialPropertyBlock.
+    {
+        auto mat_set_color = test_icall<void (*)(intptr_t, int32_t, const Color*)>(
+            "UnityEngine.Material::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)");
+        auto mpb_set_color = test_icall<void (*)(intptr_t, int32_t, const Color*)>(
+            "UnityEngine.MaterialPropertyBlock::SetColorImpl_Injected(System.IntPtr,System.Int32,UnityEngine.Color&)");
+        if (mat_set_color && mpb_set_color) {
+            auto* mat = new render::Material();
+            intptr_t b_null = create();
+            mat_set_color(reinterpret_cast<intptr_t>(mat), kTint, nullptr);
+            mpb_set_color(b_null, kTint, nullptr);
+            set_vec(b_null, kTint, nullptr);
+            expect(!has_prop(b_null, kTint), "null Color*/Vector4* setters safely no-op");
+            destroy(b_null);
+            player::destroy_immediate(mat);
+            flush_graveyard();
+        }
+    }
+
+    // Finalizer-thread DestroyImpl defers deletion until flush_graveyard() so a held main-thread pointer stays valid.
+    {
+        profile::set_main_thread();
+        flush_graveyard();
+        const size_t base_live = render::property_block_live_count_for_test();
+        intptr_t b_fin = create();
+        set_float(b_fin, kAlpha, 3.25f);
+        auto* held = reinterpret_cast<render::MaterialPropertyBlock*>(b_fin);
+        expect(render::property_block_live_count_for_test() == base_live + 1 && get_float(b_fin, kAlpha) == 3.25f,
+               "MaterialPropertyBlock resolves via main-thread cache");
+        std::thread fin([destroy, b_fin]() { destroy(b_fin); });
+        fin.join();
+        expect(render::property_block_live_count_for_test() == base_live &&
+                   render::property_block_graveyard_size_for_test() >= 1,
+               "MaterialPropertyBlock finalizer destroy removes from live set and queues graveyard");
+        expect(is_empty(b_fin) && get_float(b_fin, kAlpha) == 0.0f,
+               "MaterialPropertyBlock lookup returns null immediately after finalizer destroy");
+        expect(held->props.find(kAlpha) && held->props.find(kAlpha)->as_float() == 3.25f,
+               "held MaterialPropertyBlock* remains valid memory until flush_graveyard()");
+        flush_graveyard();
+        expect(render::property_block_graveyard_size_for_test() == 0,
+               "MaterialPropertyBlock graveyard drains to 0 on flush_graveyard()");
+    }
+}
+
+// ---- Test 4: TextGeneratorHandle finalizer-thread deferred lifetime ----
+
+void test_text_generator_lifetime() {
+    auto create = test_icall<intptr_t (*)()>("UnityEngine.TextGenerator::Internal_Create()");
+    auto destroy = test_icall<void (*)(intptr_t)>("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)");
+    auto vcount =
+        test_icall<int32_t (*)(intptr_t)>("UnityEngine.TextGenerator::get_vertexCount_Injected(System.IntPtr)");
+    auto extents = test_icall<void (*)(intptr_t, Rect*)>(
+        "UnityEngine.TextGenerator::get_rectExtents_Injected(System.IntPtr,UnityEngine.Rect&)");
+    if (!create || !destroy || !vcount || !extents) return;
+
+    profile::set_main_thread();
+    flush_graveyard();
+    const size_t base_live = text::text_generator_live_count_for_test();
+    intptr_t tg = create();
+    expect(tg != 0 && text::text_generator_live_count_for_test() == base_live + 1,
+           "TextGenerator::Internal_Create registers live handle");
+    expect_eq(vcount(tg), 0, "fresh TextGenerator has 0 vertices");
+
+    std::thread fin([destroy, tg]() { destroy(tg); });
+    fin.join();
+    expect(text::text_generator_live_count_for_test() == base_live &&
+               text::text_generator_graveyard_size_for_test() >= 1,
+           "TextGenerator finalizer destroy unregisters immediately and defers deletion to graveyard");
+    Rect r{1, 2, 3, 4};
+    extents(tg, &r);
+    expect(vcount(tg) == 0 && r.x == 0 && r.y == 0 && r.width == 0 && r.height == 0,
+           "queries on destroyed TextGenerator handle return safe defaults without UAF");
+    // Double-destroy on stale pointer is a safe no-op.
+    destroy(tg);
+    flush_graveyard();
+    expect(text::text_generator_graveyard_size_for_test() == 0,
+           "TextGenerator graveyard drains to 0 on flush_graveyard()");
 }
 
 }  // namespace
@@ -707,6 +788,7 @@ int main() {
     test_player_prefs();
     test_animation_curve();
     test_material_property_block();
+    test_text_generator_lifetime();
     test_direct_animation_curve();
     return radical::test::summary("prefs_and_curve");
 }
