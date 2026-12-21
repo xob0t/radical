@@ -700,8 +700,8 @@ int main() {
         }
         flush_graveyard();
 
-        // 11e. update_directors() ClassCache: steady-state ticks, mid-tick director creation, mid-tick sibling
-        //      destruction + flush_graveyard(), and clean return to 0 directors.
+        // 11e. update_directors() ClassCache: steady-state ticks, mid-pass sibling destruction + flush_graveyard()
+        //      and director creation during Pass 1 evaluation, set_instance_id() invalidation, and return to 0 directors.
         {
             // Clear all pre-existing directors so we also exercise the 0-director empty fast path.
             for (PlayableDirector* stale : objects_of_class<PlayableDirector>(ClassID::PlayableDirector))
@@ -712,22 +712,22 @@ int main() {
             auto* oa = new_game_object();
             auto* ob = new_game_object();
             auto* oc = new_game_object();
-            auto* ta = new_game_object(false);
-            auto* pa = new_director(1.0, oa);
+            auto* ta = new_game_object(true);
+            auto* pa = new_director(2.0, oa);
             auto* pb = new_director(5.0, ob);
             auto* pc = new_director(5.0, oc);
             pa->update_mode = pb->update_mode = pc->update_mode = 1;
-            pa->wrap_mode = 2;  // None (auto-stops at duration = 1.0)
-            pb->wrap_mode = pc->wrap_mode = 0;  // Hold
-            pa->activation_tracks = {track(ta, 3, 0.0, 1.0)};
+            pa->wrap_mode = pb->wrap_mode = pc->wrap_mode = 0;  // Hold
+            // Activation clip [0.0, 0.25) keeps ta active at hold pass t=0 and disables ta during Pass 1 at t=0.5,
+            // firing OnDisable mid-iteration BEFORE the pass loop reaches pb or pc.
+            pa->activation_tracks = {track(ta, 3, 0.0, 0.25)};
 
             PlayableDirector* spawned = nullptr;
             GameObject* spawned_go = nullptr;
             const int32_t pb_id = pb->instance_id;
-            int stop_cb_calls = 0;
-            // When pa stops at t=1.0, destroy sibling pb (+ flush_graveyard!) AND create & play a new director mid-tick.
-            bind_director_stop(pa, [&]() {
-                stop_cb_calls++;
+            int mid_pass_calls = 0;
+            attach_on_disable(ta, [&]() {
+                if (mid_pass_calls++ != 0) return;
                 if (auto* victim = fast_object_cast<PlayableDirector>(find_object(pb_id))) {
                     player::destroy_immediate(victim);
                     flush_graveyard();
@@ -744,35 +744,47 @@ int main() {
             player::director_play(pb);
             player::director_play(pc);
 
-            player::update_directors("test");  // hold pass (t = 0)
-            player::update_directors("test");  // steady-state cache hit (t = 0.5)
-            expect(near(pa->time, 0.5) && near(pb->time, 0.5) && near(pc->time, 0.5) && spawned == nullptr,
-                   "ClassCache update_directors: steady-state frame advances all directors in order");
-
-            // This tick finishes pa (t=1.0 -> auto_stop destroys pb + flushes graveyard + spawns `spawned`),
-            // while pc (in the same snapshot after pb) already advanced cleanly to 1.0.
+            // Hold pass (t=0): ta stays active; cache populated with [pa, pb, pc].
             player::update_directors("test");
-            expect(stop_cb_calls == 1 && pa->play_state == 0 && !find_object(pb_id) && near(pc->time, 1.0) &&
-                       spawned != nullptr && spawned->play_state == 1 && near(spawned->time, 0.0),
-                   "ClassCache update_directors: mid-tick sibling destroy + flush_graveyard + director creation safe");
+            expect(ta->active_self() && mid_pass_calls == 0 && near(pa->time, 0.0) && near(pb->time, 0.0) &&
+                       near(pc->time, 0.0),
+                   "ClassCache update_directors: hold pass evaluates all cached directors");
 
-            // Next tick sees cache rebuild: spawned holds at t=0 on its hold pass, pc advances to 1.5.
+            // Steady-state Pass 1: pa advances to 0.5 -> disables ta -> OnDisable destroys pb + flushes graveyard +
+            // spawns `spawned` mid-iteration. Loop safely skips freed pb, advances pc to 0.5, and defers spawned.
             player::update_directors("test");
-            expect(near(pc->time, 1.5) && near(spawned->time, 0.0),
+            expect(mid_pass_calls == 1 && !ta->active_self() && !find_object(pb_id) && near(pa->time, 0.5) &&
+                       near(pc->time, 0.5) && spawned != nullptr && spawned->play_state == 1 &&
+                       near(spawned->time, 0.0),
+                   "ClassCache update_directors: mid-pass Pass-1 sibling destroy + flush_graveyard + creation safe");
+
+            // Next tick rebuilds cache: spawned enters its hold pass (t=0), pa & pc advance to 1.0.
+            player::update_directors("test");
+            expect(near(pa->time, 1.0) && near(pc->time, 1.0) && near(spawned->time, 0.0),
                    "ClassCache update_directors: newly created director enters next pass (hold pass)");
-            // Following steady-state tick advances both pc and spawned.
+            // Following steady-state tick (cache hit) advances pa, pc, and spawned.
             player::update_directors("test");
-            expect(near(pc->time, 2.0) && near(spawned->time, 0.5),
-                   "ClassCache update_directors: newly created director advances on subsequent tick");
+            expect(near(pa->time, 1.5) && near(pc->time, 1.5) && near(spawned->time, 0.5),
+                   "ClassCache update_directors: steady-state cache hit advances all live directors");
 
-            // Destroy remaining directors -> back to 0-director empty fast path cleanly.
-            player::destroy_immediate(pa);
-            player::destroy_immediate(pc);
-            player::destroy_immediate(spawned);
+            // Reassigning a cached director's instance_id bumps instance_id_change_epoch() (not class_generation()):
+            // DirectorIdCache must invalidate and keep ticking pc under its new ID.
+            const int32_t new_pc_id = 777001;
+            const bool reid_ok = set_instance_id(pc, new_pc_id);
+            player::update_directors("test");
+            expect(reid_ok && pc->instance_id == new_pc_id && near(pc->time, 2.0) && near(spawned->time, 1.0),
+                   "ClassCache update_directors: set_instance_id() invalidates cached IDs so director keeps ticking");
+
+            // Clean up all 5 GameObjects (and their directors) -> back to 0-director empty fast path cleanly.
+            player::destroy_immediate(oa);
+            player::destroy_immediate(ob);
+            player::destroy_immediate(oc);
+            player::destroy_immediate(ta);
+            player::destroy_immediate(spawned_go);
             flush_graveyard();
             player::update_directors("test");
             expect(objects_of_class<PlayableDirector>(ClassID::PlayableDirector).empty(),
-                   "ClassCache update_directors: returns cleanly to 0-director empty fast path");
+                   "ClassCache update_directors: cleans up all GameObjects and returns to 0-director empty fast path");
         }
         flush_graveyard();
     }

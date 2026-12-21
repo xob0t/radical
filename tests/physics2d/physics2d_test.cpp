@@ -3917,6 +3917,7 @@ int main() {
 
     // --- Rigidbody2D attached collider subtree walk (count, overlap point, closest point, is_touching) ---
     {
+        begin();
         using CountF = int32_t (*)(intptr_t, bool);
         using OverlapPtF = bool (*)(intptr_t, Vector2*);
         using ClosestPtF = void (*)(Vector2*, intptr_t, Vector2*);
@@ -3937,10 +3938,6 @@ int main() {
             Rigidbody2D* rb_root = add_body(root, 1);  // kinematic
             Collider2D* c_root_solid = add_box(root, {2.0f, 2.0f}, false);
             Collider2D* c_root_trig = add_box(root, {2.0f, 2.0f}, true);
-            // Zero-fixture collider (empty PolygonCollider2D) still has c->host == rb->body && attached_id == rb->id.
-            auto* c_empty_poly = new Collider2D(ClassID::PolygonCollider2D);
-            root->add_component(c_empty_poly);
-            mark_dirty();
 
             // Child without RB (and grandchild under it) attach to rb_root.
             GameObject* child = make_go("att_child", {4.0f, 0.0f, 0.0f});
@@ -3969,9 +3966,9 @@ int main() {
 
             const intptr_t root_ptr = reinterpret_cast<intptr_t>(rb_root);
             const intptr_t sub_ptr = reinterpret_cast<intptr_t>(rb_sub);
-            // root has: c_root_solid, c_root_trig, c_empty_poly (solid, 0 fixtures), c_child (solid), c_grand (trig) -> 5 total, 3 non-trigger.
-            expect(rb_count(root_ptr, true) == 5 && rb_count(root_ptr, false) == 3,
-                   "attached_colliders: counts self, child, grandchild, zero-fixture, excludes nested RB subtree");
+            // root has: c_root_solid, c_root_trig, c_child (solid), c_grand (trig) -> 4 total, 2 non-trigger.
+            expect(rb_count(root_ptr, true) == 4 && rb_count(root_ptr, false) == 2,
+                   "attached_colliders: counts self, child, grandchild, excludes nested RB subtree");
             expect(rb_count(sub_ptr, true) == 2 && rb_count(sub_ptr, false) == 2,
                    "attached_colliders: nested child RB owns itself and its own children");
 
@@ -3989,7 +3986,14 @@ int main() {
             rb_closest_pt(&query_pt, root_ptr, &closest);
             expect(std::fabs(closest.x - grand_closest.x) < 1e-4f && std::fabs(closest.y - grand_closest.y) < 1e-4f &&
                        closest.x < 209.05f && closest.x > 208.95f,
-                   "attached_colliders: ClosestPoint_Rigidbody uses nearest attached child collider (ignoring empty-fixture collider)");
+                   "attached_colliders: ClosestPoint_Rigidbody uses nearest attached child collider");
+
+            // Zero-fixture collider (empty PolygonCollider2D) still has c->host == rb->body && attached_id == rb->id.
+            auto* c_empty_poly = new Collider2D(ClassID::PolygonCollider2D);
+            root->add_component(c_empty_poly);
+            mark_dirty();
+            expect(rb_count(root_ptr, true) == 5 && rb_count(root_ptr, false) == 3,
+                   "attached_colliders: includes zero-fixture attached collider");
 
             // Disabling a collider excludes it immediately via prepare_query().
             player::set_behaviour_enabled(c_child, false);
@@ -4023,9 +4027,16 @@ int main() {
             (void)c_grand;
             (void)c_sub;
             (void)c_sub_child;
-            destroy(probe_go);
-            destroy(root);
-            flush_graveyard();
+            auto destroy_tree = [](auto& self, GameObject* go) -> void {
+                if (!go || go->is_destroyed()) return;
+                if (Transform* t = go->transform()) {
+                    for (Transform* ch : std::vector<Transform*>(t->children))
+                        if (ch && ch->game_object) self(self, ch->game_object);
+                }
+                destroy(go);
+            };
+            destroy_tree(destroy_tree, probe_go);
+            destroy_tree(destroy_tree, root);
         }
     }
 

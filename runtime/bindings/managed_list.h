@@ -85,16 +85,18 @@ struct ListLayoutCacheState {
     }
 };
 
+inline constexpr size_t kMaxListCount = size_t(std::numeric_limits<int32_t>::max());
+
 inline size_t next_list_capacity(size_t current, size_t needed) {
-    const size_t grown = current <= (std::numeric_limits<size_t>::max() / 2) ? current * 2 : needed;
-    return std::max<size_t>({needed, grown, 4});
+    const size_t grown = current <= (kMaxListCount / 2) ? current * 2 : kMaxListCount;
+    return std::min(kMaxListCount, std::max<size_t>({needed, grown, 4}));
 }
 
 inline void bump_list_version(uint8_t* base, const ListLayout* l) {
     if (!l->has_version) return;
     int32_t ver = 0;
     std::memcpy(&ver, base + l->version, sizeof ver);
-    ver++;
+    ver = static_cast<int32_t>(static_cast<uint32_t>(ver) + 1u);
     std::memcpy(base + l->version, &ver, sizeof ver);
 }
 
@@ -157,6 +159,7 @@ const T* read_list(Il2CppObject* list, size_t& count, const char* what) {
 // `_items` and `_size` untouched on OOM).
 template <class T>
 T* resize_list(Il2CppObject* list, size_t n, const char* what) {
+    if (n > detail::kMaxListCount) return nullptr;
     const ListLayout* l = list_of(list, sizeof(T), what);
     if (!l) return nullptr;
     auto* base = reinterpret_cast<uint8_t*>(list);
@@ -208,7 +211,7 @@ inline Il2CppObject* const* read_ref_list(Il2CppObject* list, size_t& count) {
 // untouched if `il2cpp_array_new` returns null (OOM). Returns the number of elements written, or 0 on failure.
 template <class GetObj>
 int32_t fill_ref_list_with(Il2CppObject* list, size_t count, Il2CppClass* fallback_elem, GetObj&& get) {
-    if (!list) return 0;
+    if (!list || count > detail::kMaxListCount) return 0;
     const ListLayout* l = list_layout(il2cpp::il2cpp_object_get_class(list));
     if (!l) return 0;
     auto* base = reinterpret_cast<uint8_t*>(list);

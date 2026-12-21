@@ -931,6 +931,29 @@ int main() {
                "managed_list: OOM on growth leaves existing _items, _size, and _version untouched");
         g_fail_array_new = false;
 
+        // 4e2. Managed int32_t overflow guard, capacity cap at INT32_MAX, and _version uint32_t wrap (no signed UB).
+        {
+            const size_t over_i32 = size_t(std::numeric_limits<int32_t>::max()) + 1u;
+            const size_t allocs_before = g_array_new_calls;
+            const int32_t ver_before_ovf = ref_list._version;
+            const int32_t ovf_ref = bindings::fill_ref_list(ref_list_obj, dummy_items, over_i32);
+            TestElem* ovf_val = bindings::resize_list<TestElem>(oom_val_obj, over_i32, "test.overflow");
+            expect(ovf_ref == 0 && ovf_val == nullptr && g_array_new_calls == allocs_before &&
+                       ref_list._size == 17 && ref_list._version == ver_before_ovf && oom_val_list._items == nullptr &&
+                       oom_val_list._size == 0,
+                   "managed_list: counts > INT32_MAX rejected before allocation with list untouched");
+
+            const size_t half_plus_one = (bindings::detail::kMaxListCount / 2) + 1;
+            const size_t capped_cap = bindings::detail::next_list_capacity(half_plus_one, half_plus_one + 1);
+            expect(capped_cap == bindings::detail::kMaxListCount,
+                   "managed_list: geometric growth capacity is capped at INT32_MAX");
+
+            ref_list._version = std::numeric_limits<int32_t>::max();
+            const int32_t wrap_rc = bindings::fill_ref_list(ref_list_obj, dummy_items, 2);
+            expect(wrap_rc == 2 && ref_list._size == 2 && ref_list._version == std::numeric_limits<int32_t>::min(),
+                   "managed_list: _version increments via uint32_t wrap from INT32_MAX to INT32_MIN without signed UB");
+        }
+
         // 4f. Rigidbody2D::GetAttachedCollidersArray / List creation order, nested RB boundary, and trigger filtering.
         using AttachedArrF = int32_t (*)(intptr_t, Il2CppArray*, bool);
         using AttachedListF = int32_t (*)(intptr_t, Il2CppObject*, bool);

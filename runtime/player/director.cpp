@@ -457,6 +457,7 @@ struct AutoStopEntry {
 struct DirectorIdCache {
     ClassCache<PlayableDirector> cache{ClassID::PlayableDirector};
     std::shared_ptr<const std::vector<int32_t>> ids;
+    uint64_t id_epoch = ~uint64_t(0);
 
     std::shared_ptr<const std::vector<int32_t>> snapshot() {
         bool rebuilt = false;
@@ -466,11 +467,13 @@ struct DirectorIdCache {
             if (rebuilt) ids.reset();
             return nullptr;
         }
-        if (rebuilt || !ids) {
+        const uint64_t cur_id_epoch = instance_id_change_epoch();
+        if (rebuilt || !ids || cur_id_epoch != id_epoch) {
             auto v = std::make_shared<std::vector<int32_t>>();
             v->reserve(dirs.size());
             for (PlayableDirector* pd : dirs) v->push_back(pd->instance_id);
             ids = std::move(v);
+            id_epoch = cur_id_epoch;
         }
         return ids;
     }

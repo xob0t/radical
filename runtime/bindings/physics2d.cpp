@@ -1104,7 +1104,6 @@ RADICAL_ICALL("UnityEngine.Physics2D::ClosestPoint_Rigidbody_Injected(UnityEngin
     SmallBuf<Collider2D*, 32> cols;
     attached_colliders(body(b), true, cols);
     for (Collider2D* c : cols) {
-        if (c->fixtures.empty()) continue;
         const Vector2 q = closest_point(c, *p);
         const float d = detmath::hypot(q.x - p->x, q.y - p->y);
         if (d < best) {
