@@ -326,14 +326,24 @@ public:
     // A texture's whole mip chain as the device's memory holds it, made ahead of its upload (sceGxm: the swizzled
     // levels, laid out as create_texture lays them out), so the upload is a plain copy. A device whose layout is the
     // data's own, or that has no such layout for this description, has no function or returns null.
-    //   DeviceImageFn: `chain` is mip 0 onward, each level tightly packed (gfx::image_size), `chain_bytes` long, for
-    //   a texture of description `d` (not a render target). The image is in memory the device picks for the copy
-    //   (sceGxm: a main-memory block of its own, outside the C heap). Called on any thread, with no device state.
-    //   upload_device_image: what the function made for `t`'s description, copied into `t` whole; every level it
-    //   holds is sampled from then on. False, with nothing written, if `image` isn't that.
+    //   DeviceImageInput: layout of the `chain` bytes passed to DeviceImageFn (Linear: tightly packed row-major /
+    //   block-row-major per mip; GxmSwizzled: DXT levels already in GXM's Morton swizzled layout, gxm_image.h).
+    //   DeviceImageFn: `chain` is mip 0 onward, `chain_bytes` long, for a texture of description `d` (not a render
+    //   target). The image is in memory the device picks for the copy (sceGxm: a main-memory block of its own,
+    //   outside the C heap). Called on any thread, with no device state.
+    //   accepts_device_image_input: whether upload_device_image() accepts raw bytes already in `input` layout
+    //   without CPU swizzling (sceGxm: true for GxmSwizzled; D3D11: false, requires linear rows).
+    //   upload_device_image: what the function made for `t`'s description (or a DeviceImage holding bytes already in
+    //   an accepted layout), copied into `t` whole; every level it holds is sampled from then on. False, with nothing
+    //   written, if `image` isn't that.
+    enum class DeviceImageInput : uint8_t { Linear = 0, GxmSwizzled = 1 };
     using DeviceImageFn = std::unique_ptr<DeviceImage> (*)(const TextureDesc& d, const uint8_t* chain,
-                                                            size_t chain_bytes);
+                                                            size_t chain_bytes, DeviceImageInput input);
     virtual DeviceImageFn device_image_fn() const { return nullptr; }
+    virtual bool accepts_device_image_input(DeviceImageInput input) const {
+        (void)input;
+        return false;
+    }
     virtual bool upload_device_image(Texture* t, const DeviceImage& image) {
         (void)t;
         (void)image;

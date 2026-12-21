@@ -8,6 +8,11 @@ namespace radical::render::texture_subst {
 
 bool is_block(uint8_t f) { return f == kDXT1 || f == kDXT1A || f == kDXT5; }
 bool is_paletted(uint8_t f) { return f == kP4_ABGR || f == kP8_ABGR; }
+bool layout_supported(uint8_t layout, uint8_t f) {
+    if (layout == kLayoutLinear) return f >= kDXT1 && f <= kP8_ABGR;
+    if (layout == kLayoutGxmSwizzled) return is_block(f);
+    return false;
+}
 
 uint64_t level_bytes(uint8_t f, uint32_t w, uint32_t h) {
     w = std::max(1u, w);
@@ -183,7 +188,7 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         t.format = r.u8();
         t.codec = r.u8();
         t.mips = r.u8();
-        const uint8_t res2 = r.u8();
+        t.layout = r.u8();
         t.stored_width = r.u16();
         t.stored_height = r.u16();
         t.container = r.u32();
@@ -191,7 +196,7 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
         t.stored_size = r.u64();
         r.take(t.sha256, 32);
         if (r.bad) return fail(why, at + ": truncated");
-        if (res[0] | res[1] | res2) return fail(why, at + ": reserved bytes aren't 0");
+        if (res[0] | res[1]) return fail(why, at + ": reserved bytes aren't 0");
         if (t.flags & ~kApprovedReadable) return fail(why, at + ": unknown flags");
         if (t.file >= nn) return fail(why, at + ": file index past the names");
         const std::string key = at + " (" + m.names[t.file] + " " + std::to_string((long long)t.path_id) + ")";
@@ -212,6 +217,9 @@ bool parse(const uint8_t* data, size_t size, Manifest& m, std::string& why) {
             return fail(why, key + ": unknown data kind");
         }
         if (t.format < kDXT1 || t.format > kP8_ABGR) return fail(why, key + ": unknown stored format");
+        if (t.layout > kLayoutGxmSwizzled) return fail(why, key + ": unknown layout");
+        if (!layout_supported(t.layout, t.format))
+            return fail(why, key + ": GXM swizzled layout is only supported for DXT formats");
         if (t.format == kA8 && t.texture_format != kTextureFormatAlpha8) return fail(why, key + ": A8 for an asset that isn't Alpha8");
         if (t.format == kR8 && t.texture_format != kTextureFormatR8) return fail(why, key + ": R8 for an asset that isn't R8");
         if (t.stored_width == 0 || t.stored_height == 0 || t.stored_width > kMaxSide || t.stored_height > kMaxSide)

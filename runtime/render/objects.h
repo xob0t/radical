@@ -160,7 +160,8 @@ public:
     // isReadable. An asset a substitution pack lists as approved readable is loaded first, so the answer is the one the
     // texture keeps: not readable once its stored texels are in, readable if the pack refused them.
     bool is_readable();
-    gfx::Texture* upload_stored(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
+    gfx::Texture* upload_stored(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false,
+                                bool allow_staged_retry = true);
     // Resizes the CPU copy to w x h RGBA8 or RGBA16F (mips as asked), filled with `fill`.
     void reinitialize(int w, int h, bool mips, uint32_t fill_rgba);
     // Decodes PNG or JPEG bytes into the texture. False if they don't decode.
@@ -173,7 +174,7 @@ public:
     void sampled_size(int& w, int& h) const override;
 
 private:
-    gfx::Texture* gpu_upload(bool fast_memory_only, bool no_reclaim);
+    gfx::Texture* gpu_upload(bool fast_memory_only, bool no_reclaim, bool allow_staged_retry = true);
     void load_source_pixels(serialize::AssetDatabase& db, const serialize::unity::Texture2D& t);
     bool stream_upload(gfx::Device* dev, bool fast_memory_only = false, bool no_reclaim = false);
 };

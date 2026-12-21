@@ -715,8 +715,12 @@ public:
     void update_texture(Texture* t, int mip, const void* data, size_t pitch) override;
     void generate_mips(Texture* t) override;
     DeviceImageFn device_image_fn() const override { return &device_image; }
+    bool accepts_device_image_input(DeviceImageInput input) const override {
+        return input == DeviceImageInput::GxmSwizzled;
+    }
     bool upload_device_image(Texture* t, const DeviceImage& image) override;
-    static std::unique_ptr<DeviceImage> device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes);
+    static std::unique_ptr<DeviceImage> device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes,
+                                                     DeviceImageInput input);
     void copy_bench();  // RADICAL_GXM_COPY_BENCH=1: CPU and DMA copy rates into device memory, logged at init
     void mark_written(GxmTexture* t, int mip);
     std::unique_ptr<Buffer> create_buffer(BufferKind kind, size_t size, const void* data, BufferUsage usage) override;
@@ -2457,11 +2461,22 @@ private:
 
 // A swizzled texture's levels as create_texture lays them out (gxm_image.h). Linear ones are copied row by row into
 // their padded stride as they are (update_texture), which is already a plain copy: they have no image.
-std::unique_ptr<DeviceImage> GxmDevice::device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes) {
+std::unique_ptr<DeviceImage> GxmDevice::device_image(const TextureDesc& d, const uint8_t* chain, size_t chain_bytes,
+                                                     DeviceImageInput input) {
     if (d.render_target || is_depth(d.format) || d.width > kMaxSide || d.height > kMaxSide) return nullptr;
     SceGxmTextureFormat tf;
     if (!texture_format(d.format, tf)) return nullptr;
     const int w = std::max(1, d.width), h = std::max(1, d.height), mips = std::max(1, d.mips);
+    if (input == DeviceImageInput::GxmSwizzled) {
+        if (!is_block(d.format)) return nullptr;
+        const size_t bytes = gxm::swizzled_image_bytes(w, h, mips, true, format_bytes(d.format));
+        if (!bytes || chain_bytes < bytes) return nullptr;
+        std::unique_ptr<GxmStagedImage> img = GxmStagedImage::make(bytes);
+        if (!img || !gxm::write_preswizzled_image(img->bytes(), bytes, w, h, mips, true, format_bytes(d.format), chain,
+                                                  chain_bytes))
+            return nullptr;
+        return img;
+    }
     if (is_paletted(d.format)) {
         const size_t pal_bytes = palette_bytes(d.format);
         const size_t bytes = gxm::paletted_swizzled_image_bytes(w, h, mips, pal_bytes, format_bytes(d.format));

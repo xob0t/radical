@@ -45,7 +45,7 @@ struct Tex {
     uint8_t kind = kStream, flags = 0, res1 = 0;
     uint32_t stream = 1;
     uint64_t off = 0, size = 24000;
-    uint8_t fmt = kDXT5, codec = kCodecNone, mips = 1, res = 0;
+    uint8_t fmt = kDXT5, codec = kCodecNone, mips = 1, layout = kLayoutLinear;
     uint16_t sw = 128, sh = 64;
     uint32_t container = 0;
     uint64_t coff = 0, csize = 0;  // csize 0: the texels' bytes
@@ -110,7 +110,7 @@ std::vector<uint8_t> build(Spec s) {
         w.le(t.fmt, 1);
         w.le(t.codec, 1);
         w.le(t.mips, 1);
-        w.le(t.res, 1);
+        w.le(t.layout, 1);
         w.le(t.sw, 2);
         w.le(t.sh, 2);
         w.le(t.container, 4);
@@ -167,7 +167,39 @@ int main() {
         check(m.find("sharedassets0.assets", 8) == -1, "a path ID it doesn't list");
         check(m.find("level0", 7) == -1, "a file it doesn't name");
         check(m.textures[1].texel_bytes == chain_bytes(kRGBA4444, 128, 64, 8), "texel bytes of a mip chain");
-        check(m.textures[0].flags == 0, "no flags");
+        check(m.textures[0].flags == 0 && m.textures[0].layout == kLayoutLinear, "no flags and legacy linear layout");
+        check(layout_supported(kLayoutGxmSwizzled, kDXT1) && layout_supported(kLayoutGxmSwizzled, kDXT1A) &&
+                  layout_supported(kLayoutGxmSwizzled, kDXT5) && !layout_supported(kLayoutGxmSwizzled, kRGBA4444) &&
+                  !layout_supported(kLayoutGxmSwizzled, kRGBA8) && !layout_supported(kLayoutGxmSwizzled, kA8) &&
+                  !layout_supported(kLayoutGxmSwizzled, kR8) && !layout_supported(kLayoutGxmSwizzled, kP4_ABGR) &&
+                  !layout_supported(kLayoutGxmSwizzled, kP8_ABGR) && !layout_supported(2, kDXT1),
+              "layout_supported matrix");
+        {
+            Spec n = good();
+            n.tex[0].layout = kLayoutGxmSwizzled;  // DXT5 swizzled alongside linear RGBA4444 and A8
+            Tex d1;
+            d1.path_id = 11;
+            d1.fmt = kDXT1;
+            d1.layout = kLayoutGxmSwizzled;
+            d1.sw = 64;
+            d1.sh = 16;
+            d1.mips = 7;
+            Tex d1a;
+            d1a.path_id = 12;
+            d1a.fmt = kDXT1A;
+            d1a.layout = kLayoutGxmSwizzled;
+            d1a.sw = 16;
+            d1a.sh = 64;
+            d1a.mips = 7;
+            n.tex.push_back(d1);
+            n.tex.push_back(d1a);
+            auto nb = build(n);
+            Manifest nm;
+            check(parse(nb.data(), nb.size(), nm, why) && nm.textures[0].layout == kLayoutGxmSwizzled &&
+                      nm.textures[1].layout == kLayoutLinear && nm.textures[2].layout == kLayoutLinear &&
+                      nm.textures[3].layout == kLayoutGxmSwizzled && nm.textures[4].layout == kLayoutGxmSwizzled,
+                  "mixed linear and GXM-swizzled DXT1/DXT1A/DXT5 manifest parses (" + why + ")");
+        }
         {
             Spec n = good();
             n.tex[1].flags = kApprovedReadable;
@@ -255,7 +287,29 @@ int main() {
     refused("uncompressed of another size", [](Spec& s) { s.tex[0].csize = 100; });
     refused("LZ4 past its bound", [](Spec& s) { s.tex[2].csize = 128 * 64 + 128 * 64 / 255 + 17; });
     refused("codec", [](Spec& s) { s.tex[0].codec = 2; });
-    refused("reserved byte", [](Spec& s) { s.tex[0].res = 1; });
+    refused("unknown layout 2", [](Spec& s) { s.tex[0].layout = 2; }, "unknown layout");
+    refused("unknown layout 255", [](Spec& s) { s.tex[0].layout = 255; }, "unknown layout");
+    refused("GXM swizzled RGBA4444", [](Spec& s) { s.tex[1].layout = kLayoutGxmSwizzled; }, "GXM swizzled");
+    refused("GXM swizzled A8", [](Spec& s) { s.tex[2].layout = kLayoutGxmSwizzled; }, "GXM swizzled");
+    refused("GXM swizzled RGBA8", [](Spec& s) {
+        s.tex[1].fmt = kRGBA8;
+        s.tex[1].layout = kLayoutGxmSwizzled;
+    }, "GXM swizzled");
+    refused("GXM swizzled R8", [](Spec& s) {
+        s.tex[2].tf = kTextureFormatR8;
+        s.tex[2].fmt = kR8;
+        s.tex[2].layout = kLayoutGxmSwizzled;
+    }, "GXM swizzled");
+    refused("GXM swizzled P4_ABGR", [](Spec& s) {
+        s.tex[0].fmt = kP4_ABGR;
+        s.tex[0].mips = 1;
+        s.tex[0].layout = kLayoutGxmSwizzled;
+    }, "GXM swizzled");
+    refused("GXM swizzled P8_ABGR", [](Spec& s) {
+        s.tex[0].fmt = kP8_ABGR;
+        s.tex[0].mips = 1;
+        s.tex[0].layout = kLayoutGxmSwizzled;
+    }, "GXM swizzled");
     refused("reserved byte after the flags", [](Spec& s) { s.tex[0].res1 = 1; }, "reserved");
     refused("unknown texture flags", [](Spec& s) { s.tex[0].flags = 2; }, "unknown flags");
     refused("container name with a separator", [](Spec& s) { s.containers = {{"a/b.bin", 0}}; });

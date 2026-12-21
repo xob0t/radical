@@ -58,6 +58,13 @@ void check_case(uint32_t w, uint32_t h, size_t elem_bytes, size_t extra_pitch_by
     std::snprintf(label, sizeof label, "swizzle %ux%u elem=%zu extra_pitch=%zu matches frozen reference", w, h,
                   elem_bytes, extra_pitch_bytes);
     expect(got == ref, label);
+
+    // Exact inverse: unswizzle_blocks restores every element and leaves extra pitch padding untouched.
+    std::vector<uint8_t> unswiz(pitch * h, 0xCC);
+    radical::gfx::gxm::unswizzle_blocks(unswiz.data(), got.data(), w, h, pitch, elem_bytes);
+    std::snprintf(label, sizeof label, "unswizzle %ux%u elem=%zu extra_pitch=%zu round-trips to src", w, h,
+                  elem_bytes, extra_pitch_bytes);
+    expect(unswiz == src, label);
 }
 
 void check_non_pot_safe(uint32_t w, uint32_t h, size_t elem_bytes) {
@@ -84,6 +91,17 @@ void check_non_pot_safe(uint32_t w, uint32_t h, size_t elem_bytes) {
     char label[128];
     std::snprintf(label, sizeof label, "non-POT swizzle %ux%u elem=%zu falls back cleanly", w, h, elem_bytes);
     expect(got == ref, label);
+
+    // Non-POT swizzle_index_ref is not injective when w != h, so check unswizzle_blocks against the scalar reference.
+    std::vector<uint8_t> unswiz_ref(pitch * h, 0xEE);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            std::memcpy(unswiz_ref.data() + size_t(y) * pitch + size_t(x) * elem_bytes,
+                        got.data() + frozen_swizzle_index_ref(x, y, w, h) * elem_bytes, elem_bytes);
+    std::vector<uint8_t> unswiz(pitch * h, 0xEE);
+    radical::gfx::gxm::unswizzle_blocks(unswiz.data(), got.data(), w, h, pitch, elem_bytes);
+    std::snprintf(label, sizeof label, "non-POT unswizzle %ux%u elem=%zu falls back cleanly", w, h, elem_bytes);
+    expect(unswiz == unswiz_ref, label);
 }
 
 }  // namespace

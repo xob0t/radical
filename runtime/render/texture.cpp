@@ -788,7 +788,7 @@ struct FirstUploadTimer {
 };
 }  // namespace
 
-gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
+gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim, bool allow_staged_retry) {
     const bool optional_prewarm = fast_memory_only || no_reclaim;
     std::optional<FirstUploadTimer> first_upload;
     if (pack_source >= 0 || (source && !source_loaded) || dirty) {
@@ -809,12 +809,12 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     // texture now, a use in a later frame tries again.
     gfx::Device* dev = device();
     if (!dev || (!optional_prewarm && upload_failed_frame == player::state.frame_count)) return tex.get();
-    if (staged_image) return upload_stored(dev, fast_memory_only, no_reclaim);
+    if (staged_image) return upload_stored(dev, fast_memory_only, no_reclaim, allow_staged_retry);
     if (pixels.empty()) {
         dirty = false;  // nothing to upload
         return tex.get();
     }
-    if (stored_width > 0) return upload_stored(dev, fast_memory_only, no_reclaim);
+    if (stored_width > 0) return upload_stored(dev, fast_memory_only, no_reclaim, allow_staged_retry);
     // What goes to the device, checked against its limits before anything is allocated: `pixels` hold mip
     // `pixels_level` onward. A texture over the device's largest side starts at the first mip that fits, taken from
     // the data's own mips when it has them; a block format the device can't sample at that size (GXM: BC7, or sides
@@ -913,7 +913,8 @@ gfx::Texture* Texture2D::gpu_upload(bool fast_memory_only, bool no_reclaim) {
     return tex.get();
 }
 
-gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, bool no_reclaim) {
+gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, bool no_reclaim,
+                                       bool allow_staged_retry) {
     // A substitution pack's texels (texture_subst.h): powers of two, at most 4096, in a format the device samples,
     // with their own mip chain, uploaded as they are. A device whose largest side is smaller starts at the first mip
     // that fits, if the chain has it.
@@ -947,13 +948,18 @@ gfx::Texture* Texture2D::upload_stored(gfx::Device* dev, bool fast_memory_only, 
             log_if_spilled("Texture2D(subst)", name, dev, tex.get(), true, readable, upload_origin);
             return tex.get();
         }
-        // Not an image this texture takes (never expected: the device made it for this description): read again.
-        RERROR("texture", "%s: the device didn't take its staged memory image; its texels are read again", name.c_str());
+        // Not an image this texture takes (never expected: the device made it for this description): read again once.
+        RERROR("texture", "%s: the device didn't take its staged memory image; %s", name.c_str(),
+               (allow_staged_retry && source) ? "its texels are read again" : "upload aborted");
         clear_stored();
-        source_loaded = false;
-        dirty = true;
         tex.reset();
-        return gpu_upload(fast_memory_only, no_reclaim);
+        if (allow_staged_retry && source) {
+            source_loaded = false;
+            dirty = true;
+            return gpu_upload(fast_memory_only, no_reclaim, /*allow_staged_retry=*/false);
+        }
+        dirty = false;
+        return nullptr;
     }
     const int level = std::min(fmt::fit_level(stored_width, stored_height, std::max(1, dev->max_texture_side())),
                                std::max(0, stored_mips - 1));
