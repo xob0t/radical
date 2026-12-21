@@ -2,6 +2,7 @@
 #include "render/visibility.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -101,6 +102,9 @@ Rect g_pixel_viewport{0, 0, 0, 0};  // the last set_pixel_viewport
 std::vector<MatrixState> g_gl_stack;
 RenderTexture* g_active = nullptr;
 RenderProbeHooks g_render_probe_hooks;
+std::atomic<bool> g_render_texture_release_pending{false};
+uint64_t g_last_canvas_sweep_camera_gen = 0;
+FrameSweepStats g_frame_sweep_stats{};
 
 inline void touch_gl() { ++g_gl_ver; }
 
@@ -386,14 +390,15 @@ void draw_immediate_raw(const void* verts, uint32_t count, uint32_t stride, cons
     }
 }
 
+const gfx::VertexAttrib kImmVertexAttribs[3] = {
+    {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
+    {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 3, 0, 12},
+    {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 24},
+};
+
 void draw_immediate(const std::vector<ImmVertex>& tris, gfx::Topology topo, const ShaderData& sd, int pass_index,
                     const Props& props, const std::vector<std::string>& keywords, const Matrix4& world) {
-    static const gfx::VertexAttrib attribs[3] = {
-        {gfx::Semantic::Position, 0, gfx::AttribFormat::Float32, 3, 0, 0},
-        {gfx::Semantic::TexCoord, 0, gfx::AttribFormat::Float32, 3, 0, 12},
-        {gfx::Semantic::Color, 0, gfx::AttribFormat::Float32, 4, 0, 24},
-    };
-    draw_immediate_raw(tris.data(), uint32_t(tris.size()), uint32_t(sizeof(ImmVertex)), attribs, 3, topo, sd,
+    draw_immediate_raw(tris.data(), uint32_t(tris.size()), uint32_t(sizeof(ImmVertex)), kImmVertexAttribs, 3, topo, sd,
                        pass_index, props, keywords, world);
 }
 
@@ -1830,11 +1835,14 @@ void present_frame() {
     // Temporaries unused for a while give back their memory when idle pool exceeds its budget.
     trim_temporary_pool();
     // RenderTexture.Release() since the frame began: the device textures go now.
-    for (Object* o : objects_of_class_raw(ClassID::RenderTexture)) {
-        auto* rt = static_cast<RenderTexture*>(o);
-        if (rt && !rt->is_destroyed() && rt->released) {
-            rt->release();
-            rt->released = false;
+    if (g_render_texture_release_pending.exchange(false, std::memory_order_acq_rel)) {
+        g_frame_sweep_stats.rt_release_sweeps++;
+        for (Object* o : objects_of_class_raw(ClassID::RenderTexture)) {
+            auto* rt = static_cast<RenderTexture*>(o);
+            if (rt && !rt->is_destroyed() && rt->released) {
+                rt->release();
+                rt->released = false;
+            }
         }
     }
     g_frame++;
@@ -1931,12 +1939,13 @@ void blit_quad_rect(Texture* src, RenderTexture* dst, Material* mat, int pass, b
     g_gl.proj = Matrix4::ortho(0, 1, 0, 1, -1, 100);
     touch_gl();
     const float tv0 = flip_v ? (1.0f - v0) : v0, tv1 = flip_v ? (1.0f - v1) : v1;
-    std::vector<ImmVertex> v = {
+    const ImmVertex verts[6] = {
         {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}}, {{0, 1, 0.1f}, {u0, tv1, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}},
         {{0, 0, 0.1f}, {u0, tv0, 0}, {1, 1, 1, 1}}, {{1, 1, 0.1f}, {u1, tv1, 0}, {1, 1, 1, 1}}, {{1, 0, 0.1f}, {u1, tv0, 0}, {1, 1, 1, 1}},
     };
     Props p{nullptr, &mat->props, mat->shader->data.get()};
-    draw_immediate(v, gfx::Topology::Triangles, *mat->shader->data, pass, p, mat->keywords, Matrix4::identity());
+    draw_immediate_raw(verts, 6, uint32_t(sizeof(ImmVertex)), kImmVertexAttribs, 3, gfx::Topology::Triangles,
+                       *mat->shader->data, pass, p, mat->keywords, Matrix4::identity());
     g_gl = saved;
     touch_gl();
 }
@@ -2507,6 +2516,11 @@ void prewarm_postfx_temporary_rt() {
     release_temporary(rt);
 }
 
+void mark_render_texture_released() { g_render_texture_release_pending.store(true, std::memory_order_release); }
+
+FrameSweepStats frame_sweep_stats_for_test() { return g_frame_sweep_stats; }
+void reset_frame_sweep_stats_for_test() { g_frame_sweep_stats = FrameSweepStats{}; }
+
 // Queued draws outlive the frame they were queued in (a camera's own items wait for that camera,
 // items queued after rendering wait for the next frame), so before the graveyard frees anything
 // (core/object.h) the queue lets go of destroyed cameras, meshes and materials.
@@ -2527,9 +2541,14 @@ void drop_destroyed_references() {
                          g_staged_quads.end());
     for (StagedQuad& sq : g_staged_quads)
         if (sq.q.texture && sq.q.texture->is_destroyed()) sq.q.texture = nullptr;
-    for (Object* o : objects_of_class_raw(ClassID::Canvas)) {
-        auto* c = static_cast<Canvas*>(o);
-        if (c->world_camera && c->world_camera->is_destroyed()) c->world_camera = nullptr;
+    const uint64_t cam_gen = class_generation(ClassID::Camera);
+    if (cam_gen != g_last_canvas_sweep_camera_gen) {
+        g_last_canvas_sweep_camera_gen = cam_gen;
+        g_frame_sweep_stats.canvas_camera_sweeps++;
+        for (Object* o : objects_of_class_raw(ClassID::Canvas)) {
+            auto* c = static_cast<Canvas*>(o);
+            if (c->world_camera && c->world_camera->is_destroyed()) c->world_camera = nullptr;
+        }
     }
 }
 
