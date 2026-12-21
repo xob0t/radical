@@ -57,10 +57,16 @@ include_directories(SYSTEM "${PHYSX_ROOT_DIR}/include" "${PXSHARED_PATH}/include
 
 include(platform.cmake)
 
+if(NOT TARGET radical_det_math)
+  add_library(radical_det_math STATIC "${CMAKE_CURRENT_SOURCE_DIR}/../core/det_math.cpp")
+  target_include_directories(radical_det_math PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  target_compile_options(radical_det_math PRIVATE -Wall -Wextra -ffp-contract=off)
+endif()
+
 add_library(radical_physics3d STATIC scene.cpp)
 target_compile_features(radical_physics3d PUBLIC cxx_std_17)
 target_include_directories(radical_physics3d PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/..")
-target_link_libraries(radical_physics3d PRIVATE PhysXCharacterKinematic PhysXExtensions PhysXCooking)
+target_link_libraries(radical_physics3d PRIVATE radical_det_math PhysXCharacterKinematic PhysXExtensions PhysXCooking)
 if(NOT WIN32)
   target_link_libraries(radical_physics3d PRIVATE pthread)
 endif()

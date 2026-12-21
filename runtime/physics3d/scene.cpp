@@ -1,5 +1,7 @@
 #include "physics3d/scene.h"
 
+#include "core/det_math.h"
+
 #include <PxPhysicsAPI.h>
 
 #include <algorithm>
@@ -1252,7 +1254,7 @@ ControllerId Scene::add_controller(const CapsuleController& c) {
     desc.stepOffset = c.step_offset;
     desc.climbingMode = PxCapsuleClimbingMode::eCONSTRAINED;
     // PhysX uses the cosine, with exactly zero disabling slope checks.
-    desc.slopeLimit = c.slope_limit_degrees == 90 ? 0 : std::cos(c.slope_limit_degrees * (PxPi / 180));
+    desc.slopeLimit = c.slope_limit_degrees == 90 ? 0 : detmath::cos(c.slope_limit_degrees * (PxPi / 180));
     if (!desc.isValid()) return no_controller;
 
     if (!w.manager) w.manager.reset(PxCreateControllerManager(*w.scene));

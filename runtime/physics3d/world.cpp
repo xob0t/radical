@@ -1717,6 +1717,37 @@ static void sync_body_subtree_shapes(Rigidbody* rb) {
     }
 }
 
+struct BodyStructuralChange {
+    bool structural = false;
+    bool replaced_jointed = false;
+    bool convex_rebuilt = false;
+};
+
+static BodyStructuralChange sync_body_subtree_and_actor(Rigidbody* rb, BodyId prev_id) {
+    const bool had_joint = prev_id && !world.joints.empty() && world.scene->has_joint(prev_id);
+    sync_body_subtree_shapes(rb);
+    const bool convex_rebuilt = !world.dirty_meshes.empty();
+    const bool changed = world.bodies.sync_one(*world.scene, rb, false, false);
+    return {changed, changed && had_joint, convex_rebuilt};
+}
+
+static void finish_body_structural_sync(bool structural, bool replaced_jointed) {
+    if (!structural) return;
+    world.subtree_layers.clear();
+    if (replaced_jointed) {
+        world.joints.sync(*world.scene, world.bodies, world.removals);
+        world.removals.flush(*world.scene);
+    } else if (!world.joints.empty()) {
+        world.dirty_joints = true;
+    }
+}
+
+static void sync_single_body_structural(Rigidbody* rb) {
+    const BodyId prev_id = !world.joints.empty() ? world.bodies.id(rb) : no_body;
+    const auto res = sync_body_subtree_and_actor(rb, prev_id);
+    finish_body_structural_sync(res.structural, res.replaced_jointed);
+}
+
 static bool is_uniform_scale_vec(Vector3 s) {
     const float tol = 1e-5f * std::max({1.f, std::abs(s.x), std::abs(s.y), std::abs(s.z)});
     return std::abs(s.x - s.y) <= tol && std::abs(s.y - s.z) <= tol;
@@ -2248,22 +2279,12 @@ static void flush_pending_dirty(uint64_t query_layers) {
         bool replaced_jointed = false;
         for (auto* rb : world.dirty_body_shapes) {
             const BodyId prev_id = !world.joints.empty() ? world.bodies.id(rb) : no_body;
-            const bool had_joint = prev_id && world.scene->has_joint(prev_id);
-            sync_body_subtree_shapes(rb);
-            convex_rebuilt |= !world.dirty_meshes.empty();
-            const bool changed = world.bodies.sync_one(*world.scene, rb, false, false);
-            body_structural |= changed;
-            if (changed && had_joint) replaced_jointed = true;
+            const auto res = sync_body_subtree_and_actor(rb, prev_id);
+            body_structural |= res.structural;
+            replaced_jointed |= res.replaced_jointed;
+            convex_rebuilt |= res.convex_rebuilt;
         }
-        if (body_structural) {
-            world.subtree_layers.clear();
-            if (replaced_jointed) {
-                world.joints.sync(*world.scene, world.bodies, world.removals);
-                world.removals.flush(*world.scene);
-            } else if (!world.joints.empty()) {
-                world.dirty_joints = true;
-            }
-        }
+        finish_body_structural_sync(body_structural, replaced_jointed);
     }
     if (convex_rebuilt) prune_unused_hulls();
     for (auto* ctrl : world.dirty_controllers) {
@@ -2575,19 +2596,7 @@ void Rigidbody::add_force(ForceMode mode, Vector3 force, Vector3 torque, const V
     // syncing this body's subtree avoids walking the entire scene on every AddForce / ConstantForce.
     const bool pure_linear = !position && torque.x == 0 && torque.y == 0 && torque.z == 0;
     if (!id || (!pure_linear && query_full_sync_needed())) {
-        const BodyId prev_id = !world.joints.empty() ? world.bodies.id(this) : no_body;
-        const bool had_joint = prev_id && world.scene->has_joint(prev_id);
-        sync_body_subtree_shapes(this);
-        const bool structural = world.bodies.sync_one(*world.scene, this, false, false);
-        if (structural) {
-            world.subtree_layers.clear();
-            if (had_joint) {
-                world.joints.sync(*world.scene, world.bodies, world.removals);
-                world.removals.flush(*world.scene);
-            } else if (!world.joints.empty()) {
-                world.dirty_joints = true;
-            }
-        }
+        sync_single_body_structural(this);
         id = world.bodies.synced_dynamic(*this);
         if (!id) {
             sync_transforms();
@@ -2648,19 +2657,7 @@ Pose Rigidbody::query_pose() const {
         if (!world.bodies.id(this) || !world.bodies.is_pose_current(*this)) {
             auto* self = const_cast<Rigidbody*>(this);
             if (!world.bodies.sync_pose(*world.scene, self, true)) {
-                const BodyId prev_id = !world.joints.empty() ? world.bodies.id(self) : no_body;
-                const bool had_joint = prev_id && world.scene->has_joint(prev_id);
-                sync_body_subtree_shapes(self);
-                const bool structural = world.bodies.sync_one(*world.scene, self, false, false);
-                if (structural) {
-                    world.subtree_layers.clear();
-                    if (had_joint) {
-                        world.joints.sync(*world.scene, world.bodies, world.removals);
-                        world.removals.flush(*world.scene);
-                    } else if (!world.joints.empty()) {
-                        world.dirty_joints = true;
-                    }
-                }
+                sync_single_body_structural(self);
             }
         }
         return world.bodies.pose(*this, true);
@@ -2676,20 +2673,7 @@ MassProperties Rigidbody::mass_properties() const {
     const auto* scene = query_scene();
     if (scene && !world.bodies.synced_mass_properties(*this)) {
         if (world.bodies.id(this)) {
-            auto* self = const_cast<Rigidbody*>(this);
-            const BodyId prev_id = !world.joints.empty() ? world.bodies.id(self) : no_body;
-            const bool had_joint = prev_id && world.scene->has_joint(prev_id);
-            sync_body_subtree_shapes(self);
-            const bool structural = world.bodies.sync_one(*world.scene, self, false, false);
-            if (structural) {
-                world.subtree_layers.clear();
-                if (had_joint) {
-                    world.joints.sync(*world.scene, world.bodies, world.removals);
-                    world.removals.flush(*world.scene);
-                } else if (!world.joints.empty()) {
-                    world.dirty_joints = true;
-                }
-            }
+            sync_single_body_structural(const_cast<Rigidbody*>(this));
         }
         if (!world.bodies.synced_mass_properties(*this)) {
             sync_transforms();
@@ -2753,23 +2737,13 @@ static bool flush_dirty_state_bodies() {
             continue;
         const BodyId prev_id = world.bodies.id(rb);
         if (!prev_id) return false;
-        const bool had_joint = !world.joints.empty() && world.scene->has_joint(prev_id);
-        sync_body_subtree_shapes(rb);
-        convex_rebuilt |= !world.dirty_meshes.empty();
-        const bool changed = world.bodies.sync_one(*world.scene, rb, false, false);
-        structural |= changed;
-        if (changed && had_joint) replaced_jointed = true;
+        const auto res = sync_body_subtree_and_actor(rb, prev_id);
+        structural |= res.structural;
+        replaced_jointed |= res.replaced_jointed;
+        convex_rebuilt |= res.convex_rebuilt;
     }
     if (convex_rebuilt) prune_unused_hulls();
-    if (structural) {
-        world.subtree_layers.clear();
-        if (replaced_jointed) {
-            world.joints.sync(*world.scene, world.bodies, world.removals);
-            world.removals.flush(*world.scene);
-        } else if (!world.joints.empty()) {
-            world.dirty_joints = true;
-        }
-    }
+    finish_body_structural_sync(structural, replaced_jointed);
     return true;
 }
 

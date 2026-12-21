@@ -626,6 +626,112 @@ void interpolation() {
     reset_interpolation();
 }
 
+void interpolation_flat_and_nested() {
+    physics3d::shutdown();
+
+    // 1. Flat (all depth == 0) multiple interpolated bodies + non-interpolated root.
+    // Exercises the non-nested fast path (no sort) and scratch-buffer reuse across calls.
+    auto* flat_a = player::create_game_object("FlatA");
+    auto* flat_b = player::create_game_object("FlatB");
+    auto* flat_plain = player::create_game_object("FlatPlain");
+    flat_a->transform()->set_position({0, 0, 0});
+    flat_b->transform()->set_position({10, 0, 0});
+    flat_plain->transform()->set_position({20, 0, 0});
+    auto* rba = component<Rigidbody>(flat_a);
+    auto* rbb = component<Rigidbody>(flat_b);
+    auto* rbp = component<Rigidbody>(flat_plain);
+    for (auto* rb : {rba, rbb, rbp}) {
+        rb->dynamics.use_gravity = false;
+        rb->dynamics.kinematic = true;
+    }
+    rba->interpolation = 1;
+    rbb->interpolation = 1;
+    rbp->interpolation = 0;
+
+    // Small turn (<36 deg, nlerp) on FlatA, large turn (90 deg, slerp) on FlatB.
+    const Quaternion rot_small = unity_math::from_euler_rad({0, 20.f * unity_math::kDeg2Rad, 0});
+    const Quaternion rot_large = unity_math::from_euler_rad({0, 90.f * unity_math::kDeg2Rad, 0});
+    rba->move_position = {4, 0, 0};
+    rba->move_rotation = rot_small;
+    rbb->move_position = {10, 8, 0};
+    rbb->move_rotation = rot_large;
+    rbp->move_position = {24, 0, 0};
+    fixed_update(dt);
+
+    interpolate(0.25f);
+    expect_near(flat_a->transform()->position().x, 1.0f, 1e-4, "flat A quarter-step x");
+    expect_near(flat_b->transform()->position().y, 2.0f, 1e-4, "flat B quarter-step y");
+    expect_near(flat_plain->transform()->position().x, 24.0f, 1e-4, "flat non-interpolated stays at fixed");
+    // 25% of 90 degrees about Y = 22.5 degrees -> sin(11.25 deg) ~= 0.1950903
+    expect_near(std::abs(flat_b->transform()->rotation().y), 0.1950903f, 1e-4, "flat B slerp quarter-step");
+
+    reset_interpolation();
+    expect_near(flat_a->transform()->position().x, 4.0f, 1e-4, "flat A restored x");
+    expect_near(flat_b->transform()->position().y, 8.0f, 1e-4, "flat B restored y");
+    expect_near(std::abs(unity_math::qdot(flat_b->transform()->rotation(), rot_large)), 1.0f, 1e-4,
+                "flat B restored rotation");
+
+    // Repeat at a second fraction to exercise scratch buffer reuse; deactivate FlatA mid-display
+    // and verify reset_interpolation() still restores its fixed Transform pose.
+    interpolate(0.75f);
+    expect_near(flat_a->transform()->position().x, 3.0f, 1e-4, "flat A 3/4-step x");
+    expect_near(flat_b->transform()->position().y, 6.0f, 1e-4, "flat B 3/4-step y");
+    flat_a->set_active_self(false);
+    reset_interpolation();
+    expect_near(flat_a->transform()->position().x, 4.0f, 1e-4, "deactivated interpolated body restored on reset");
+    expect_near(flat_b->transform()->position().y, 8.0f, 1e-4, "active body restored alongside deactivated body");
+
+    // 2. Nested 3-level hierarchy created in reverse order (child -> mid -> root) so bodies.view()
+    // visits depth 2, 1, 0 unless sorted by hierarchy depth.
+    auto* child = player::create_game_object("NestedChild");
+    auto* child_rb = component<Rigidbody>(child);
+    auto* mid = player::create_game_object("NestedMid");
+    auto* mid_rb = component<Rigidbody>(mid);
+    auto* root = player::create_game_object("NestedRoot");
+    auto* root_rb = component<Rigidbody>(root);
+    root->transform()->set_position({100, 0, 0});
+    mid->transform()->set_parent(root->transform(), false);
+    mid->transform()->set_local_position({0, 5, 0});
+    child->transform()->set_parent(mid->transform(), false);
+    child->transform()->set_local_position({0, 0, 2});
+
+    for (auto* rb : {root_rb, mid_rb, child_rb}) {
+        rb->dynamics.use_gravity = false;
+        rb->dynamics.kinematic = true;
+    }
+    root_rb->interpolation = 1;
+    mid_rb->interpolation = 0;    // non-interpolated child stays at its fixed world pose
+    child_rb->interpolation = 1;  // interpolated grandchild interpolates its own world pose
+
+    root_rb->move_position = {104, 0, 0};
+    mid_rb->move_position = {100, 9, 0};
+    child_rb->move_position = {100, 5, 10};
+    fixed_update(dt);
+
+    interpolate(0.5f);
+    expect_near(root->transform()->position().x, 102.0f, 1e-4, "nested root midpoint x");
+    expect_near(mid->transform()->position().x, 100.0f, 1e-4, "nested non-interpolated mid keeps world x");
+    expect_near(mid->transform()->position().y, 9.0f, 1e-4, "nested non-interpolated mid keeps fixed world y");
+    expect_near(child->transform()->position().x, 100.0f, 1e-4, "nested child keeps independent world x");
+    expect_near(child->transform()->position().y, 5.0f, 1e-4, "nested child keeps independent world y");
+    expect_near(child->transform()->position().z, 6.0f, 1e-4, "nested child midpoint world z");
+
+    // Destroying a body while displayed must be ignored safely on reset.
+    retire_object(rbb);
+    reset_interpolation();
+    expect_near(root->transform()->position().x, 104.0f, 1e-4, "nested root restored x");
+    expect_near(mid->transform()->position().x, 100.0f, 1e-4, "nested mid restored x");
+    expect_near(mid->transform()->position().y, 9.0f, 1e-4, "nested mid restored y");
+    expect_near(child->transform()->position().x, 100.0f, 1e-4, "nested child restored x");
+    expect_near(child->transform()->position().z, 10.0f, 1e-4, "nested child restored z");
+
+    player::destroy_immediate(root);
+    player::destroy_immediate(flat_a);
+    player::destroy_immediate(flat_b);
+    player::destroy_immediate(flat_plain);
+    physics3d::shutdown();
+}
+
 void simulate() {
     using SetVec = void (*)(Il2CppObject*, const Vector3*);
     using GetVec = void (*)(Il2CppObject*, Vector3*);
@@ -1461,6 +1567,7 @@ int main() {
     rotation_locks();
     constant_forces();
     interpolation();
+    interpolation_flat_and_nested();
     simulate();
     capsule_contacts();
     sphere_contacts();
