@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -44,10 +45,12 @@ Fn get_icall(const char* name) {
 
 std::vector<int32_t> g_dims_self;
 std::vector<int32_t> g_dims_child;
+std::function<void(int32_t, DimensionMessage)> g_dims_hook;
 
 void observe_dims(int32_t id, DimensionMessage msg) {
     if (msg == DimensionMessage::Self) g_dims_self.push_back(id);
     else g_dims_child.push_back(id);
+    if (g_dims_hook) g_dims_hook(id, msg);
 }
 
 RectTransform* make_rt(Transform* parent, const char* name, Vector2 pos, Vector2 size, Vector3 scale = {1, 1, 1},
@@ -137,6 +140,22 @@ int main() {
         }
         expect(all_self_zero, "self zero-axis / NaN / Inf scales return Rect(0,0,0,0) and Vector2(0,0)");
         expect(all_anc_zero, "ancestor zero-axis / NaN / Inf scales return Rect(0,0,0,0) and Vector2(0,0)");
+
+        // Rotated zero-scale ancestor + rotated child: float32 matrix composition leaves det ~ -6.7e-9
+        // instead of 0; per-TRS local_scale check prevents > 28M coordinate blowup (both descendant and
+        // non-descendant paths).
+        bool all_rot_zero = true;
+        for (const Vector3& sc : {Vector3{0, 1, 1}, Vector3{1, 0, 1}, Vector3{1, 1, 0}}) {
+            auto* anc_r30 = make_rt(root, "ancR30", {1.25f, 2.25f}, {10, 10}, sc, 30.0f);
+            auto* ch_r30 = make_rt(anc_r30, "chR30", pos, sz, {1, 1, 1}, 30.0f);
+            if (!rect_zero(call_rect(ch_r30, c)) || !vec_zero(call_pt(pt, ch_r30, c))) all_rot_zero = false;
+
+            // Non-descendant fallback path (sibling outside canvas root).
+            auto* ext_anc = make_rt(nullptr, "extAncR30", {1.25f, 2.25f}, {10, 10}, sc, 30.0f);
+            auto* ext_ch = make_rt(ext_anc, "extChR30", pos, sz, {1, 1, 1}, 30.0f);
+            if (!rect_zero(call_rect(ext_ch, c)) || !vec_zero(call_pt(pt, ext_ch, c))) all_rot_zero = false;
+        }
+        expect(all_rot_zero, "rotated zero-scale ancestor (30 deg + child 30 deg) stays exact zero (no det noise blowup)");
     }
 
     // 2. Tiny scales (including 1e-20 without float32 determinant underflow), negative scales, rotations,
@@ -187,6 +206,36 @@ int main() {
         Rect r_rot_piv = call_rect(rt_rot_piv, c10);
         expect(rect_near(r_rot_piv, {-25.1023f, -59.3970f, 99.7021f, 79.1960f}, 1e-3f),
                "rotated non-0.5-pivot element matches Unity 4-edge-midpoint snapping");
+
+        // Collapsed-axis expansion matching Unity 6000.3.23f1:
+        // - negative collapsed rect (-0.1, -0.1) does NOT expand (width=0, height=0)
+        // - mirrored (-1, 1, 1) positive collapsed rect expands +1 in root X -> width=-1, height=1
+        // - 90-deg rotated positive collapsed rect expands +1 in root X/Y -> width=0, height=0 (or height=100)
+        // - 85-deg rotated (2, 100) collapses in root X only -> expands +1 in root X (+cos(85 deg) to width)
+        auto* rt_neg_sub = make_rt(c10->game_object->transform(), "negSub", pos, {-0.1f, -0.1f});
+        Rect r_neg_sub = call_rect(rt_neg_sub, c10);
+        expect(near(r_neg_sub.width, 0.0f, 1e-5f) && near(r_neg_sub.height, 0.0f, 1e-5f),
+               "negative collapsed rect (-0.1,-0.1) stays 0x0 (matches Unity r.width > 0 check)");
+
+        auto* rt_mir_sub = make_rt(c10->game_object->transform(), "mirSub", pos, {0.1f, 0.1f}, {-1, 1, 1});
+        Rect r_mir_sub = call_rect(rt_mir_sub, c10);
+        expect(near(r_mir_sub.width, -1.0f, 1e-4f) && near(r_mir_sub.height, 1.0f, 1e-4f),
+               "mirrored (-1,1,1) collapsed positive rect matches Unity (-1, 1)");
+
+        auto* rt_r90_sub = make_rt(c10->game_object->transform(), "r90Sub", pos, {0.1f, 0.1f}, {1, 1, 1}, 90.0f);
+        Rect r_r90_sub = call_rect(rt_r90_sub, c10);
+        expect(near(r_r90_sub.width, 0.0f, 1e-4f) && near(r_r90_sub.height, 0.0f, 1e-4f),
+               "rot90 collapsed (0.1,0.1) matches Unity (0, 0)");
+
+        auto* rt_r90_subw = make_rt(c10->game_object->transform(), "r90SubW", pos, {0.1f, 100.0f}, {1, 1, 1}, 90.0f);
+        Rect r_r90_subw = call_rect(rt_r90_subw, c10);
+        expect(near(r_r90_subw.width, 0.0f, 1e-4f) && near(r_r90_subw.height, 100.0f, 1e-3f),
+               "rot90 collapsed (0.1,100) matches Unity (0, 100)");
+
+        auto* rt_r85_subx = make_rt(c10->game_object->transform(), "r85SubX", pos, {2.0f, 100.0f}, {1, 1, 1}, 85.0f);
+        Rect r_r85_subx = call_rect(rt_r85_subx, c10);
+        expect(near(r_r85_subx.width, 2.07954454f, 1e-3f) && near(r_r85_subx.height, 100.403862f, 1e-2f),
+               "rot85 (2,100) root-X-only collapse matches Unity single-axis condition");
     }
 
     // 3. pixelPerfect=false, nested overridePixelPerfect, WorldSpace, null canvas return unadjusted.
@@ -322,6 +371,142 @@ int main() {
         g_dims_self.clear();
         prepare_canvases();
         expect(g_dims_self.empty(), "re-enabling pixel-perfect canvas re-baselines without stale notification");
+
+        // Disabled MonoBehaviour on active GO still receives OnRectTransformDimensionsChange (matching Unity),
+        // while an inactive GO (with enabled or disabled MonoBehaviour) is skipped.
+        auto* dis_rt = make_rt(pp->game_object->transform(), "DisabledRecv", {0, 0}, {50, 50});
+        auto* dis_mb = add_script(dis_rt->game_object, true);
+        dis_mb->enabled = false;
+        auto* inact_rt = make_rt(pp->game_object->transform(), "InactiveGo", {0, 0}, {50, 50});
+        auto* inact_en_mb = add_script(inact_rt->game_object, true);
+        auto* inact_dis_mb = add_script(inact_rt->game_object, false);
+        inact_dis_mb->enabled = false;
+        inact_rt->game_object->set_active_self(false);
+        (void)inact_en_mb;
+
+        // Initially inactive children activated later without any draw_cache (equivalent to RADICAL_CANVAS_CACHE=0):
+        //   - init_inact_next: activated on frame N (no move) -> moved on frame N+1 -> fires on N+1.
+        //   - init_inact_same: activated THEN moved on frame N -> fires on frame N (matching Unity).
+        //   - init_inact_before: moved BEFORE activation on frame N -> does NOT fire on frame N.
+        //   - deact_move: active -> deactivated + moved -> reactivated next frame -> no stale fire, then move fires.
+        auto* init_inact_next = make_rt(pp->game_object->transform(), "InitInactNext", {0, 0}, {50, 50});
+        auto* init_inact_next_mb = add_script(init_inact_next->game_object, true);
+        init_inact_next->game_object->set_active_self(false);
+
+        auto* init_inact_same = make_rt(pp->game_object->transform(), "InitInactSame", {0, 0}, {50, 50});
+        auto* init_inact_same_mb = add_script(init_inact_same->game_object, true);
+        init_inact_same->game_object->set_active_self(false);
+
+        auto* init_inact_before = make_rt(pp->game_object->transform(), "InitInactBefore", {0, 0}, {50, 50});
+        auto* init_inact_before_mb = add_script(init_inact_before->game_object, true);
+        init_inact_before->game_object->set_active_self(false);
+        (void)init_inact_before_mb;
+
+        auto* deact_move = make_rt(pp->game_object->transform(), "DeactMove", {0, 0}, {50, 50});
+        auto* deact_move_mb = add_script(deact_move->game_object, true);
+
+        // Baseline sync with no CanvasDrawCache present.
+        g_dims_self.clear();
+        prepare_canvases();
+        expect(pp->draw_cache == nullptr &&
+                   init_inact_next->game_object->has_activity_observer(GameObject::kObserverUi),
+               "pixel-perfect walk registers kObserverUi on initially inactive children without draw_cache");
+
+        // Move disabled receiver and inactive GO.
+        dis_rt->local_scale = {2, 2, 1};
+        dis_rt->mark_transform_changed();
+        inact_rt->local_scale = {2, 2, 1};
+        inact_rt->mark_transform_changed();
+        g_dims_self.clear();
+        prepare_canvases();
+        expect(g_dims_self.size() == 1 && g_dims_self[0] == dis_mb->instance_id,
+               "disabled MonoBehaviour on active GO receives dims; inactive GO (enabled+disabled) is skipped");
+
+        // Activate init_inact_next (no move), activate+move init_inact_same, move+activate init_inact_before,
+        // and deactivate+move deact_move.
+        init_inact_next->game_object->set_active_self(true);
+        init_inact_same->game_object->set_active_self(true);
+        init_inact_same->local_scale = {2, 2, 1};
+        init_inact_same->mark_transform_changed();
+        init_inact_before->local_scale = {2, 2, 1};
+        init_inact_before->mark_transform_changed();
+        init_inact_before->game_object->set_active_self(true);
+        deact_move->game_object->set_active_self(false);
+        deact_move->local_scale = {2, 2, 1};
+        deact_move->mark_transform_changed();
+        g_dims_self.clear();
+        prepare_canvases();
+        expect(g_dims_self.size() == 1 && g_dims_self[0] == init_inact_same_mb->instance_id,
+               "same-frame SetActive(true)+move fires; SetActive(true)-only and move-before-SetActive(true) do not");
+
+        // Next frame: move init_inact_next, reactivate deact_move without moving.
+        init_inact_next->local_scale = {2, 2, 1};
+        init_inact_next->mark_transform_changed();
+        deact_move->game_object->set_active_self(true);
+        g_dims_self.clear();
+        prepare_canvases();
+        expect(g_dims_self.size() == 1 && g_dims_self[0] == init_inact_next_mb->instance_id,
+               "initially inactive child activated without draw_cache fires on subsequent move; reactivated child has no stale fire");
+
+        // Move reactivated deact_move -> fires.
+        deact_move->local_scale = {3, 3, 1};
+        deact_move->mark_transform_changed();
+        g_dims_self.clear();
+        prepare_canvases();
+        expect(g_dims_self.size() == 1 && g_dims_self[0] == deact_move_mb->instance_id,
+               "reactivated child fires on subsequent move");
+
+        // Re-entrant callback mutation test: during OnRectTransformDimensionsChange of mut_a:
+        //   - disable mut_b's MonoBehaviour -> mut_b STILL receives dims (matching Unity)
+        //   - deactivate mut_c's GameObject -> mut_c is skipped
+        //   - destroy mut_d's GameObject -> mut_d is skipped without crashing
+        //   - reparent a new active child mut_new under pp -> mut_new is watched on subsequent frames
+        auto* mut_a = make_rt(pp->game_object->transform(), "MutA", {0, 0}, {50, 50});
+        auto* mut_a_mb = add_script(mut_a->game_object, true);
+        auto* mut_b = make_rt(pp->game_object->transform(), "MutB", {0, 0}, {50, 50});
+        auto* mut_b_mb = add_script(mut_b->game_object, true);
+        auto* mut_c = make_rt(pp->game_object->transform(), "MutC", {0, 0}, {50, 50});
+        auto* mut_c_mb = add_script(mut_c->game_object, true);
+        auto* mut_d = make_rt(pp->game_object->transform(), "MutD", {0, 0}, {50, 50});
+        auto* mut_d_mb = add_script(mut_d->game_object, true);
+        auto* mut_new = make_rt(nullptr, "MutNew", {0, 0}, {50, 50});
+        auto* mut_new_mb = add_script(mut_new->game_object, true);
+        (void)mut_c_mb;
+        (void)mut_d_mb;
+        prepare_canvases();
+
+        g_dims_hook = [&](int32_t id, DimensionMessage) {
+            if (id == mut_a_mb->instance_id) {
+                mut_b_mb->enabled = false;
+                mut_c->game_object->set_active_self(false);
+                retire_object(mut_d->game_object);
+                mut_new->set_parent(pp->game_object->transform(), false);
+            }
+        };
+        mut_a->local_scale = {2, 2, 1};
+        mut_a->mark_transform_changed();
+        mut_b->local_scale = {2, 2, 1};
+        mut_b->mark_transform_changed();
+        mut_c->local_scale = {2, 2, 1};
+        mut_c->mark_transform_changed();
+        mut_d->local_scale = {2, 2, 1};
+        mut_d->mark_transform_changed();
+        g_dims_self.clear();
+        prepare_canvases();
+        g_dims_hook = nullptr;
+        expect(g_dims_self.size() == 2 && g_dims_self[0] == mut_a_mb->instance_id &&
+                   g_dims_self[1] == mut_b_mb->instance_id,
+               "re-entrant dims callback safely delivers to disabled MB, skips deactivated/destroyed GO");
+
+        // Next frame syncs mut_new baseline, then moving mut_new fires.
+        g_dims_self.clear();
+        prepare_canvases();
+        mut_new->local_scale = {2, 2, 1};
+        mut_new->mark_transform_changed();
+        g_dims_self.clear();
+        prepare_canvases();
+        expect(g_dims_self.size() == 1 && g_dims_self[0] == mut_new_mb->instance_id,
+               "child reparented during re-entrant dims callback is watched on subsequent frames");
 
         set_dimensions_change_observer_for_test(nullptr);
     }

@@ -777,6 +777,15 @@ bool invert_4x4_strict(const Matrix4& m, Matrix4& out) {
     return true;
 }
 
+// True if any localScale axis is zero or non-finite. Checking per-node scale along the TRS chain before
+// float32 matrix composition avoids rounding noise (e.g. parent rot 30° scale (0,1,1) + child rot 30° gives
+// det ~ -6.7e-9 in float32 instead of 0, which would blow up the inverse to tens of millions).
+inline bool has_singular_scale(const Transform* t) {
+    const Vector3& s = t->local_scale;
+    return s.x == 0.0f || s.y == 0.0f || s.z == 0.0f || !std::isfinite(s.x) || !std::isfinite(s.y) ||
+           !std::isfinite(s.z);
+}
+
 // Element-local to root-canvas-local transform matrix, and its strict 4x4 inverse.
 // Returns true if the transform is invertible; false if singular (e.g. any zero-scale axis on elem or an ancestor).
 bool elem_to_root_matrices(const Transform* elem, const Transform* root_t, Matrix4& elem_to_root,
@@ -798,6 +807,11 @@ bool elem_to_root_matrices(const Transform* elem, const Transform* root_t, Matri
             under_root = true;
             break;
         }
+        if (has_singular_scale(cur)) {
+            elem_to_root = Matrix4{};
+            root_to_elem = Matrix4{};
+            return false;
+        }
         if (count < kStackMax) {
             stack_buf[count++] = cur;
         } else {
@@ -814,6 +828,14 @@ bool elem_to_root_matrices(const Transform* elem, const Transform* root_t, Matri
             elem_to_root = compose_transform_local(elem_to_root, node);
         }
         return invert_4x4_strict(elem_to_root, root_to_elem);
+    }
+    int root_depth = 0;
+    for (const Transform* cur = root_t; cur && !cur->is_destroyed() && ++root_depth <= 4096; cur = cur->parent) {
+        if (has_singular_scale(cur)) {
+            elem_to_root = Matrix4{};
+            root_to_elem = Matrix4{};
+            return false;
+        }
     }
     Matrix4 world_to_root;
     if (!invert_4x4_strict(transform_local_to_world(root_t), world_to_root)) {
@@ -871,9 +893,10 @@ bool prepare_pixel_adjust(Transform* elem, Canvas* canvas, PixelAdjustContext& c
 // grid on a pixel-perfect screen-space canvas (conformance probes pixeladjust and pixeladjust-edge).
 // Non-pixel-perfect, world-space, or null canvases return the unadjusted rect; singular transforms (any zero
 // scale axis on the element or an ancestor) return Rect(0,0,0,0), matching Unity's 4x4 matrix inversion.
-// Unity snaps the four edge midpoints — (x, cy), (x+w, cy), (cx, y), (cx, y+h) — and when both sides of a
-// non-zero dimension collapse to the same screen pixel, expands that axis by 1 canvas unit before transforming
-// back to local space.
+// Unity snaps the four edge midpoints — (x, cy), (x+w, cy), (cx, y), (cx, y+h) — and when a positive
+// width collapses in root X (right_root.x == left_root.x) or a positive height collapses in root Y
+// (top_root.y == bot_root.y), expands that root-space coordinate by +1 canvas unit before transforming
+// back to local space (matching Unity 6000.3.23f1 across negative, mirrored, and rotated rects).
 RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System.IntPtr,System.IntPtr,UnityEngine.Rect&)",
               void, rtu_pixel_adjust_rect, (intptr_t rt_ptr, intptr_t canvas_ptr, Rect* ret)) {
     if (!ret) return;
@@ -896,8 +919,8 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System
     Vector3 right_root = ctx.snap_to_root(Vector2{r.x + r.width, cy});
     Vector3 bot_root = ctx.snap_to_root(Vector2{cx, r.y});
     Vector3 top_root = ctx.snap_to_root(Vector2{cx, r.y + r.height});
-    if (r.width != 0.0f && left_root.x == right_root.x && left_root.y == right_root.y) right_root.x = left_root.x + 1.0f;
-    if (r.height != 0.0f && bot_root.x == top_root.x && bot_root.y == top_root.y) top_root.y = bot_root.y + 1.0f;
+    if (r.width > 0.0f && right_root.x == left_root.x) right_root.x = left_root.x + 1.0f;
+    if (r.height > 0.0f && top_root.y == bot_root.y) top_root.y = bot_root.y + 1.0f;
     const Vector3 left = ctx.root_to_elem.point(left_root);
     const Vector3 right = ctx.root_to_elem.point(right_root);
     const Vector3 bot = ctx.root_to_elem.point(bot_root);

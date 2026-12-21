@@ -11,5 +11,10 @@ M f=5 Glow OnRectTransformDimensionsChange
 M f=5 GlowChild OnRectTransformDimensionsChange
 F6 roundtrip_1_0_1
 M f=6 GlowChild OnRectTransformDimensionsChange
-F7 done
+F7 disabled_and_inactive
+M f=7 DisabledRecvCR OnRectTransformDimensionsChange
+M f=7 InitInactiveSameCR OnRectTransformDimensionsChange
+F8 move_activated
+M f=8 InitInactiveCR OnRectTransformDimensionsChange
+F9 done
 END

@@ -22,6 +22,7 @@ namespace RadicalConformance
         // Move case fields.
         Canvas _ppCanvas, _nonPpCanvas, _nestedOffCanvas, _nestedOnCanvas, _worldCanvas;
         RectTransform _light, _glow, _glowChild, _parentNoCr, _childNoCr;
+        RectTransform _disabledRecvRt, _inactiveGoRt, _initInactiveRt, _initInactiveSameFrameRt;
         RectTransform _nonPpRt, _nestedOffRt, _nestedOnRt, _worldRt;
 
         static RectTransform Element(Transform parent, string name, Vector2 pos, Vector2 size, float scale)
@@ -163,6 +164,10 @@ namespace RadicalConformance
                 LogElem(tag + "anc101", Element3(a101, "c", pos, sz, Vector3.one, 0f), c, pt);
                 var a110 = Element3(p, "a110", new Vector2(1.25f, 2.25f), new Vector2(10f, 10f), new Vector3(1f, 1f, 0f), 0f);
                 LogElem(tag + "anc110", Element3(a110, "c", pos, sz, Vector3.one, 0f), c, pt);
+                // Rotated zero-scale self and Z-zero ancestor (where Unity's matrix det is exact zero)
+                LogElem(tag + "rot30s011", Element3(p, "rot30s011", pos, sz, new Vector3(0f, 1f, 1f), 30f), c, pt);
+                var aR30z = Element3(p, "aR30z", new Vector2(1.25f, 2.25f), new Vector2(10f, 10f), new Vector3(1f, 1f, 0f), 30f);
+                LogElem(tag + "ancRot30s110", Element3(aR30z, "c", pos, sz, Vector3.one, 30f), c, pt);
                 // Negative scales
                 LogElem(tag + "snegx", Element3(p, "snegx", pos, sz, new Vector3(-1f, 1f, 1f), 0f), c, pt);
                 LogElem(tag + "snegxy", Element3(p, "snegxy", pos, sz, new Vector3(-1f, -1f, 1f), 0f), c, pt);
@@ -178,8 +183,8 @@ namespace RadicalConformance
                 LogElem(tag + "szNeg", Element3(p, "szNeg", pos, new Vector2(-10f, -10f), Vector3.one, 0f), c, pt);
             }
 
-            // Tiny scales, zero size, and sub-pixel collapse on binary-exact scale factors (0.5 and 1.0), plus
-            // sub-pixel collapse width/height on 1.5 (where origin cancellation does not affect width/height).
+            // Tiny scales, zero size, and sub-pixel collapse (positive, negative, mirrored, rotated 90/45/85) on
+            // binary-exact scale factors (0.5 and 1.0), plus sub-pixel collapse width/height on 1.5.
             foreach (Canvas c in new[] { _edge05, _edge10 })
             {
                 string tag = c.name + " ";
@@ -188,6 +193,12 @@ namespace RadicalConformance
                 LogElem(tag + "s1e6", Element3(p, "s1e6", pos, sz, new Vector3(1e-6f, 1e-6f, 1f), 0f), c, pt);
                 LogElem(tag + "sz0", Element3(p, "sz0", pos, Vector2.zero, Vector3.one, 0f), c, pt);
                 LogElem(tag + "szSub", Element3(p, "szSub", pos, new Vector2(0.1f, 0.1f), Vector3.one, 0f), c, pt);
+                LogElem(tag + "szNegSub", Element3(p, "szNegSub", pos, new Vector2(-0.1f, -0.1f), Vector3.one, 0f), c, pt);
+                LogElem(tag + "mirXSub", Element3(p, "mirXSub", pos, new Vector2(0.1f, 0.1f), new Vector3(-1f, 1f, 1f), 0f), c, pt);
+                LogElem(tag + "rot90Sub", Element3(p, "rot90Sub", pos, new Vector2(0.1f, 0.1f), Vector3.one, 90f), c, pt);
+                LogElem(tag + "rot90SubW", Element3(p, "rot90SubW", pos, new Vector2(0.1f, 100f), Vector3.one, 90f), c, pt);
+                LogElem(tag + "rot45Sub", Element3(p, "rot45Sub", new Vector2(3.25f, 5.125f), new Vector2(0.1f, 0.1f), Vector3.one, 45f), c, pt);
+                LogElem(tag + "rot85SubX", Element3(p, "rot85SubX", pos, new Vector2(2f, 100f), Vector3.one, 85f), c, pt);
             }
             {
                 Rect rSub15 = RectTransformUtility.PixelAdjustRect(
@@ -244,6 +255,24 @@ namespace RadicalConformance
                     AddRecv(_glow, "Glow", true);
                     _glowChild = Element(_glow, "GlowChild", Vector2.zero, new Vector2(40f, 40f), 1f);
                     AddRecv(_glowChild, "GlowChild", true);
+
+                    // Disabled MonoBehaviour on active GO (must STILL receive OnRectTransformDimensionsChange),
+                    // inactive GO (must NOT receive even when moved), and initially inactive GOs activated later.
+                    _disabledRecvRt = Element(_ppCanvas.transform, "DisabledRecvCR", Vector2.zero, new Vector2(50f, 50f), 1f);
+                    AddRecv(_disabledRecvRt, "DisabledRecvCR", true).enabled = false;
+
+                    _inactiveGoRt = Element(_ppCanvas.transform, "InactiveGoCR", Vector2.zero, new Vector2(50f, 50f), 1f);
+                    AddRecv(_inactiveGoRt, "InactiveGoEn", true);
+                    AddRecv(_inactiveGoRt, "InactiveGoDis", false).enabled = false;
+                    _inactiveGoRt.gameObject.SetActive(false);
+
+                    _initInactiveRt = Element(_ppCanvas.transform, "InitInactiveCR", Vector2.zero, new Vector2(50f, 50f), 1f);
+                    AddRecv(_initInactiveRt, "InitInactiveCR", true);
+                    _initInactiveRt.gameObject.SetActive(false);
+
+                    _initInactiveSameFrameRt = Element(_ppCanvas.transform, "InitInactiveSameCR", Vector2.zero, new Vector2(50f, 50f), 1f);
+                    AddRecv(_initInactiveSameFrameRt, "InitInactiveSameCR", true);
+                    _initInactiveSameFrameRt.gameObject.SetActive(false);
 
                     // Nested overridePixelPerfect=true, pixelPerfect=false under pp=true root.
                     var nOff = Element(_ppCanvas.transform, "NestedOff", Vector2.zero, new Vector2(100f, 100f), 1f);
@@ -305,7 +334,21 @@ namespace RadicalConformance
                     break;
 
                 case 7:
-                    Conf.Line("F7 done");
+                    Conf.Line("F7 disabled_and_inactive");
+                    _disabledRecvRt.localScale = new Vector3(2f, 2f, 1f);
+                    _inactiveGoRt.localScale = new Vector3(2f, 2f, 1f);
+                    _initInactiveRt.gameObject.SetActive(true);
+                    _initInactiveSameFrameRt.gameObject.SetActive(true);
+                    _initInactiveSameFrameRt.localScale = new Vector3(2f, 2f, 1f);
+                    break;
+
+                case 8:
+                    Conf.Line("F8 move_activated");
+                    _initInactiveRt.localScale = new Vector3(2f, 2f, 1f);
+                    break;
+
+                case 9:
+                    Conf.Line("F9 done");
                     Logging = false;
                     Finish();
                     break;
