@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdio>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -57,6 +59,25 @@ struct Platform {
 
     // Flushes stdout and terminates the process immediately without running destructors/atexit.
     [[noreturn]] void (*fast_exit)(int rc) = nullptr;
+};
+
+// Thread-safe stable string interning for P/Invoke plugin paths returned to libil2cpp
+// (which retains the raw pointer for the lifetime of the process).
+template <class String>
+class PluginPathCache {
+public:
+    const typename String::value_type* intern(const String& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const String& existing : paths_) {
+            if (existing == path) return existing.c_str();
+        }
+        paths_.push_back(path);
+        return paths_.back().c_str();
+    }
+
+private:
+    std::mutex mutex_;
+    std::deque<String> paths_;
 };
 
 // Portable software SHA-256 of a file using `os.fopen_rb` (lowercase hex, or empty on failure).

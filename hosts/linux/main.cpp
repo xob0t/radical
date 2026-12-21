@@ -1,11 +1,11 @@
 // Native Linux x86-64 host for Radical (OS glue over hosts/common/host_common.cpp; see docs/linux.md).
 #include <dlfcn.h>
 #include <dirent.h>
-#include <execinfo.h>
 #include <limits.h>
 #include <link.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -15,8 +15,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -169,9 +167,12 @@ std::string linux_to_unity_path(std::string path) { return path; }
 // --- GameAssembly and plugins -----------------------------------------------------------------
 
 void* g_game_assembly = nullptr;
+std::atomic<uintptr_t> g_game_base{0};
+std::atomic<uintptr_t> g_game_size{0};
+std::atomic<uintptr_t> g_exe_base{0};
+std::atomic<uintptr_t> g_exe_size{0};
 std::string g_plugins_dir;
-std::mutex g_plugin_paths_mutex;
-std::deque<std::string> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
+host::PluginPathCache<std::string> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
 std::vector<uint8_t> g_alt_stack;
 std::atomic<bool> g_in_crash{false};
 
@@ -186,20 +187,7 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
         for (const std::string& candidate : {g_plugins_dir + "/" + n, g_plugins_dir + "/" + n + ".so",
                                              g_plugins_dir + "/lib" + n + ".so"}) {
             if (linux_exists(candidate)) {
-                const char* stored = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(g_plugin_paths_mutex);
-                    for (const std::string& existing : g_plugin_paths) {
-                        if (existing == candidate) {
-                            stored = existing.c_str();
-                            break;
-                        }
-                    }
-                    if (!stored) {
-                        g_plugin_paths.push_back(candidate);
-                        stored = g_plugin_paths.back().c_str();
-                    }
-                }
+                const char* stored = g_plugin_paths.intern(candidate);
                 RLOG("plugin", "P/Invoke library '%s' -> %s", n.c_str(), candidate.c_str());
                 return stored;
             }
@@ -250,6 +238,8 @@ bool linux_load_game_assembly(const std::string& ga_path) {
         range.target = reinterpret_cast<uintptr_t>(sym);
         ::dl_iterate_phdr(find_module_range_cb, &range);
         if (range.found) {
+            g_game_base.store(range.base, std::memory_order_relaxed);
+            g_game_size.store(range.size, std::memory_order_release);
             icalls::set_game_module(range.base, range.size);
             RLOG("host", "GameAssembly.so at 0x%llx, %llu bytes", (unsigned long long)range.base,
                  (unsigned long long)range.size);
@@ -260,30 +250,130 @@ bool linux_load_game_assembly(const std::string& ga_path) {
     return il2cpp::load(resolve_export, nullptr);
 }
 
-void on_crash_signal(int sig) {
-    if (g_in_crash.exchange(true)) ::_exit(3);
-    log_enter_emergency();
-    char phase[256];
-    icalls::current_phase_copy(phase, sizeof phase);
-    RERROR("native", "signal %d [%s]", sig, phase);
-    void* bt[32];
-    const int n = ::backtrace(bt, 32);
-    for (int i = 0; i < n; i++) {
-        Dl_info info{};
-        if (::dladdr(bt[i], &info) && info.dli_fname) {
-            const uintptr_t off = uintptr_t(bt[i]) - uintptr_t(info.dli_fbase);
-            RERROR("native", "    %s+0x%llx (%s)", info.dli_fname, (unsigned long long)off,
-                   info.dli_sname ? info.dli_sname : "?");
+// Async-signal-safe bounded stack formatter: never allocates, never calls stdio/snprintf/dladdr/backtrace.
+struct SigBuf {
+    char data[512];
+    size_t len = 0;
+
+    void append_char(char c) {
+        if (len < sizeof data) data[len++] = c;
+    }
+    void append_str(const char* s) {
+        if (!s) return;
+        while (*s && len < sizeof data) data[len++] = *s++;
+    }
+    void append_dec(int v) {
+        unsigned int u = 0;
+        if (v < 0) {
+            append_char('-');
+            u = 0u - static_cast<unsigned int>(v);
         } else {
-            RERROR("native", "    0x%llx", (unsigned long long)uintptr_t(bt[i]));
+            u = static_cast<unsigned int>(v);
+        }
+        char tmp[16];
+        size_t n = 0;
+        do {
+            tmp[n++] = char('0' + (u % 10u));
+            u /= 10u;
+        } while (u != 0 && n < sizeof tmp);
+        while (n > 0) append_char(tmp[--n]);
+    }
+    void append_hex(uintptr_t v) {
+        append_str("0x");
+        char tmp[2 * sizeof(uintptr_t)];
+        size_t n = 0;
+        static constexpr char kHex[] = "0123456789abcdef";
+        do {
+            tmp[n++] = kHex[v & 0xfu];
+            v >>= 4;
+        } while (v != 0 && n < sizeof tmp);
+        while (n > 0) append_char(tmp[--n]);
+    }
+    void append_addr(uintptr_t a) {
+        const uintptr_t game_size = g_game_size.load(std::memory_order_acquire);
+        if (game_size) {
+            const uintptr_t game_base = g_game_base.load(std::memory_order_relaxed);
+            if (a >= game_base && a < game_base + game_size) {
+                append_str("GameAssembly+");
+                append_hex(a - game_base);
+                return;
+            }
+        }
+        const uintptr_t exe_size = g_exe_size.load(std::memory_order_acquire);
+        if (exe_size) {
+            const uintptr_t exe_base = g_exe_base.load(std::memory_order_relaxed);
+            if (a >= exe_base && a < exe_base + exe_size) {
+                append_str("radical+");
+                append_hex(a - exe_base);
+                return;
+            }
+        }
+        append_hex(a);
+    }
+};
+
+void write_all_sig(int fd, const char* data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t n = ::write(fd, data + off, len - off);
+        if (n > 0) {
+            off += size_t(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
         }
     }
+}
+
+uintptr_t crash_pc_from_ucontext(const void* uctx) {
+    if (!uctx) return 0;
+    const auto* uc = static_cast<const ucontext_t*>(uctx);
+#if defined(__x86_64__)
+    return static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__aarch64__)
+    return static_cast<uintptr_t>(uc->uc_mcontext.pc);
+#elif defined(__i386__)
+    return static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_EIP]);
+#elif defined(__arm__)
+    return static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+#else
+    (void)uc;
+    return 0;
+#endif
+}
+
+void on_crash_signal(int sig, siginfo_t* info, void* uctx) {
+    if (g_in_crash.exchange(true)) ::_exit(3);
+    const uintptr_t pc = crash_pc_from_ucontext(uctx);
+    SigBuf buf;
+    buf.append_str("E native   signal ");
+    buf.append_dec(sig);
+    if (pc) {
+        buf.append_str(" at ");
+        buf.append_addr(pc);
+    }
+    if (info && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE)) {
+        buf.append_str(" (addr ");
+        buf.append_hex(reinterpret_cast<uintptr_t>(info->si_addr));
+        buf.append_char(')');
+    }
+    buf.append_char('\n');
+    write_all_sig(STDERR_FILENO, buf.data, buf.len);
     ::_exit(3);
 }
 
 void linux_install_crash_handlers() {
-    // Give crash signals their own alternate stack so stack overflow can still be reported,
-    // and warm up backtrace() once so libgcc_s is already loaded outside signal context.
+    // Pre-record the executable range outside signal context so on_crash_signal never calls dladdr().
+    ModuleRange exe_range{};
+    exe_range.target = reinterpret_cast<uintptr_t>(&linux_install_crash_handlers);
+    ::dl_iterate_phdr(find_module_range_cb, &exe_range);
+    if (exe_range.found) {
+        g_exe_base.store(exe_range.base, std::memory_order_relaxed);
+        g_exe_size.store(exe_range.size, std::memory_order_release);
+    }
+
+    // Give crash signals their own alternate stack so stack overflow can still be reported.
     const long sys_stksz = ::sysconf(_SC_SIGSTKSZ);
     const size_t alt_size = std::max<size_t>(64 * 1024, sys_stksz > 0 ? size_t(sys_stksz) : 0);
     g_alt_stack.resize(alt_size);
@@ -293,13 +383,10 @@ void linux_install_crash_handlers() {
     ss.ss_flags = 0;
     ::sigaltstack(&ss, nullptr);
 
-    void* warmup_bt[4];
-    (void)::backtrace(warmup_bt, 4);
-
     struct sigaction sa {};
-    sa.sa_handler = on_crash_signal;
+    sa.sa_sigaction = on_crash_signal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_ONSTACK;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
     ::sigaction(SIGSEGV, &sa, nullptr);
     ::sigaction(SIGILL, &sa, nullptr);
     ::sigaction(SIGBUS, &sa, nullptr);
@@ -308,6 +395,7 @@ void linux_install_crash_handlers() {
 }
 
 [[noreturn]] void linux_fast_exit(int rc) {
+    // Flush stdout only: fflush(nullptr) locks stderr and can deadlock if the log console thread is blocked on a pipe.
     std::fflush(stdout);
     ::_exit(rc);
 }

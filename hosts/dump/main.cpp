@@ -53,7 +53,9 @@ void usage() {
     std::fprintf(stderr,
                  "usage: radical-dump <data dir> [--file <name>] [--object <pathid>] [--resources]\n"
                  "                    [--schemas <dir>] [--typed] [--program] [--max-items <n>]\n"
-                 "                    [--canon] [--canon-hash] [--typed-canon]\n");
+                 "                    [--canon] [--canon-hash] [--typed-canon]\n"
+                 "       radical-dump --bundle <path> [--schemas <dir>]\n"
+                 "       radical-dump --check-bindings <unity version> [--schemas <dir>]\n");
 }
 
 const char* class_name(SerializedFile* f, int32_t class_id, std::string& buf) {
@@ -623,7 +625,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (opt.data_dir.empty()) {
+    const bool standalone = !opt.check_version.empty() || !opt.bundle.empty();
+    if (!standalone && opt.data_dir.empty()) {
         usage();
         return 2;
     }

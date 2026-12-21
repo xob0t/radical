@@ -639,10 +639,9 @@ void* copy_gc(void* out) {
     return nullptr;
 }
 
-// Nearest rank, as frames.py and the log's other quantiles.
-double quantile_of(std::vector<float>& v, double q) {
+// Nearest rank on a sorted vector, as frames.py and the log's other quantiles.
+double quantile_of_sorted(const std::vector<float>& v, double q) {
     if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
     return double(v[size_t(q * double(v.size() - 1) + 0.5)]);
 }
 
@@ -652,14 +651,17 @@ void log_gc() {
     c.ms.reserve(kGcKept);
     c.pause_ms.reserve(kGcKept);
     GC_call_with_alloc_lock(copy_gc, &c);
+    std::sort(c.ms.begin(), c.ms.end());
+    std::sort(c.pause_ms.begin(), c.pause_ms.end());
     RLOG("gc", "%u collections, the collector's own time %.1f ms in all; %u run whole, %.1f ms in all, each p50 %.2f / "
          "p90 %.2f / max %.2f ms; the world stopped %u times, %.1f ms in all, each p50 %.2f / p90 %.2f / max %.2f ms; "
          "%u stop attempts failed and were retried, %.1f ms with the world running; frame slices %.1f ms in all, %d "
          "with a collection in progress, %d with the GC disabled; %.1f MiB allocated in all",
          unsigned(c.totals.collections), double(c.totals.busy_us) / 1000.0, unsigned(c.totals.whole),
-         double(c.totals.whole_us) / 1000.0, quantile_of(c.ms, 0.5), quantile_of(c.ms, 0.9), quantile_of(c.ms, 1.0),
-         unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0, quantile_of(c.pause_ms, 0.5),
-         quantile_of(c.pause_ms, 0.9), quantile_of(c.pause_ms, 1.0), unsigned(c.totals.stop_retries),
+         double(c.totals.whole_us) / 1000.0, quantile_of_sorted(c.ms, 0.5), quantile_of_sorted(c.ms, 0.9),
+         quantile_of_sorted(c.ms, 1.0), unsigned(c.totals.pauses), double(c.totals.pause_us) / 1000.0,
+         quantile_of_sorted(c.pause_ms, 0.5), quantile_of_sorted(c.pause_ms, 0.9),
+         quantile_of_sorted(c.pause_ms, 1.0), unsigned(c.totals.stop_retries),
          double(c.totals.stop_retry_us) / 1000.0, g_gc_slice_ms, g_gc_busy_slices, g_gc_disabled_slices,
          mib(double(c.totals.allocated)));
     // Each GC handle is a root every stop of the world scans again; the table's wrappers aren't (managed.cpp).
@@ -1783,7 +1785,6 @@ int run_game() {
         rc = player::run(options);
         g_stall_frame.store(-1, std::memory_order_release);  // no more frames: shutting down is not a stall
     }
-    trophy::shutdown();
     log_memory("end");
     gfx::gxm::MemoryStats g = gfx::gxm::memory_stats();
     RLOG("gxm", "peak CDRAM %.1f MiB, peak LPDDR %.1f MiB (peak LPDDR tex spill %.1f MiB); %zu vertex and %zu fragment program variants, %zu scenes, "

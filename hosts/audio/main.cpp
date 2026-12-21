@@ -191,17 +191,33 @@ std::shared_ptr<ClipAudio> load_clip(Data& d, const Args& a, const ClipInfo** in
 }
 
 int decode(Data& d, const Args& a) {
+    if (a.out.empty()) {
+        std::fprintf(stderr, "decode requires --out <file>\n");
+        return 2;
+    }
     auto clip = load_clip(d, a);
     if (!clip) return 1;
     auto dec = clip->open(a.from);
     if (!dec) return 1;
     std::FILE* f = std::fopen(a.out.c_str(), "wb");
-    if (!f) return 1;
+    if (!f) {
+        std::fprintf(stderr, "cannot open %s for writing\n", a.out.c_str());
+        return 1;
+    }
     std::vector<float> buf(4096 * size_t(clip->channels()));
     int64_t total = 0;
-    for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0; total += n)
-        std::fwrite(buf.data(), sizeof(float) * size_t(clip->channels()), size_t(n), f);
-    std::fclose(f);
+    bool write_ok = true;
+    for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0; total += n) {
+        if (std::fwrite(buf.data(), sizeof(float) * size_t(clip->channels()), size_t(n), f) != size_t(n)) {
+            write_ok = false;
+            break;
+        }
+    }
+    if (std::fclose(f) != 0) write_ok = false;
+    if (!write_ok) {
+        std::fprintf(stderr, "failed to write %s\n", a.out.c_str());
+        return 1;
+    }
     std::printf("%s: %s %s, %d ch, %d Hz, %lld frames decoded from %lld (length %lld)%s\n", clip->name().c_str(),
                 codec_name(clip->codec()), load_type_name(int(clip->load_type())), clip->channels(), clip->rate(),
                 (long long)total, (long long)a.from, (long long)clip->length(), dec->failed() ? " DECODE ERROR" : "");
@@ -209,6 +225,10 @@ int decode(Data& d, const Args& a) {
 }
 
 int ogg(Data& d, const Args& a) {
+    if (a.out.empty()) {
+        std::fprintf(stderr, "ogg requires --out <file>\n");
+        return 2;
+    }
     const ClipInfo* c = d.find(a.clip);
     if (!c) return 1;
     Fsb5Sound s;
@@ -219,22 +239,42 @@ int ogg(Data& d, const Args& a) {
     auto h = vorbis_headers(s.channels, s.rate, s.vorbis_crc);
     if (!h) return 1;
     auto bank = d.bank(c->clip);
+    if (!bank) return 1;
     std::vector<uint8_t> data(size_t(s.data_size));
     if (!bank->read(s.data_offset, data.data(), data.size())) return 1;
 
+    std::FILE* f = std::fopen(a.out.c_str(), "wb");
+    if (!f) {
+        std::fprintf(stderr, "cannot open %s for writing\n", a.out.c_str());
+        return 1;
+    }
     vorbis_info vi;
     vorbis_comment vc;
+    ogg_stream_state os;
     vorbis_info_init(&vi);
     vorbis_comment_init(&vc);
-    ogg_stream_state os;
     ogg_stream_init(&os, 1);
-    std::FILE* f = std::fopen(a.out.c_str(), "wb");
-    if (!f) return 1;
+    struct OggGuard {
+        std::FILE* f;
+        ogg_stream_state* os;
+        vorbis_comment* vc;
+        vorbis_info* vi;
+        ~OggGuard() {
+            if (f) std::fclose(f);
+            ogg_stream_clear(os);
+            vorbis_comment_clear(vc);
+            vorbis_info_clear(vi);
+        }
+    } guard{f, &os, &vc, &vi};
+
+    bool write_ok = true;
     auto flush = [&](bool force) {
         ogg_page og;
         while (force ? ogg_stream_flush(&os, &og) : ogg_stream_pageout(&os, &og)) {
-            std::fwrite(og.header, 1, size_t(og.header_len), f);
-            std::fwrite(og.body, 1, size_t(og.body_len), f);
+            if (std::fwrite(og.header, 1, size_t(og.header_len), guard.f) != size_t(og.header_len) ||
+                std::fwrite(og.body, 1, size_t(og.body_len), guard.f) != size_t(og.body_len)) {
+                write_ok = false;
+            }
         }
     };
     const std::vector<uint8_t>* hp[3] = {&h->ident, &h->comment, &h->setup};
@@ -272,44 +312,138 @@ int ogg(Data& d, const Args& a) {
         flush(false);
     }
     flush(true);
-    std::fclose(f);
+    std::FILE* to_close = guard.f;
+    guard.f = nullptr;
+    if (std::fclose(to_close) != 0) write_ok = false;
+    if (!write_ok) {
+        std::fprintf(stderr, "failed to write %s\n", a.out.c_str());
+        return 1;
+    }
     std::printf("%s: %zu packets, granule %lld, header samples %lld, setup at quality %.2f\n", c->clip.name.c_str(),
                 packets.size(), (long long)granule, (long long)s.samples, double(h->quality));
-    ogg_stream_clear(&os);
-    vorbis_comment_clear(&vc);
-    vorbis_info_clear(&vi);
     return 0;
 }
 
-std::vector<float> decode_all(const ClipAudio& clip, int64_t from) {
+bool decode_all(const ClipAudio& clip, int64_t from, std::vector<float>& out) {
+    out.clear();
+    const int ch = clip.channels();
+    if (ch <= 0 || from < 0) return false;
     auto d = clip.open(from);
-    std::vector<float> out;
-    if (!d) return out;
-    std::vector<float> buf(4096 * size_t(clip.channels()));
-    for (int64_t n; (n = d->read(buf.data(), 4096)) > 0;)
-        out.insert(out.end(), buf.begin(), buf.begin() + n * clip.channels());
-    return out;
+    if (!d) return false;
+    std::vector<float> buf(4096 * size_t(ch));
+    for (;;) {
+        const int64_t n = d->read(buf.data(), 4096);
+        if (n < 0 || d->failed()) return false;
+        if (n == 0) break;
+        out.insert(out.end(), buf.begin(), buf.begin() + n * ch);
+    }
+    return !d->failed();
+}
+
+// Matches Mixer::Voice::pull() stereo mapping / ITU-R BS.775 downmix.
+void downmix_frame_to_stereo(const float* f, int ch, float& l, float& r) {
+    constexpr float kInvSqrt2 = 0.7071067811865475f;
+    switch (ch) {
+        case 1:
+            l = f[0];
+            r = f[0];
+            break;
+        case 2:
+            l = f[0];
+            r = f[1];
+            break;
+        case 3:
+            l = f[0] + kInvSqrt2 * f[2];
+            r = f[1] + kInvSqrt2 * f[2];
+            break;
+        case 4:
+            l = f[0] + kInvSqrt2 * f[2];
+            r = f[1] + kInvSqrt2 * f[3];
+            break;
+        case 5:
+            l = f[0] + kInvSqrt2 * (f[2] + f[3]);
+            r = f[1] + kInvSqrt2 * (f[2] + f[4]);
+            break;
+        case 6:
+            l = f[0] + kInvSqrt2 * (f[2] + f[4]);
+            r = f[1] + kInvSqrt2 * (f[2] + f[5]);
+            break;
+        case 7:
+            l = f[0] + kInvSqrt2 * (f[2] + f[4] + f[5]);
+            r = f[1] + kInvSqrt2 * (f[2] + f[4] + f[6]);
+            break;
+        case 8:
+            l = f[0] + kInvSqrt2 * (f[2] + f[4] + f[6]);
+            r = f[1] + kInvSqrt2 * (f[2] + f[5] + f[7]);
+            break;
+        default:
+            l = f[0];
+            r = ch >= 2 ? f[1] : f[0];
+            break;
+    }
 }
 
 int seektest(Data& d, const Args& a) {
-    auto clip = load_clip(d, a);
-    if (!clip) return 1;
+    const ClipInfo* ci = nullptr;
+    auto clip = load_clip(d, a, &ci);
+    if (!clip || !ci) return 1;
     Fsb5Sound s;
-    d.header(d.find(a.clip)->clip, s);
-    const std::vector<float> full = decode_all(*clip, 0);
+    d.header(ci->clip, s);
     const int ch = clip->channels();
+    if (ch <= 0 || clip->length() < 0) {
+        std::fprintf(stderr, "invalid format (%d ch, %lld frames) for '%s'\n", ch, (long long)clip->length(),
+                     a.clip.c_str());
+        return 1;
+    }
+    std::vector<float> full;
+    if (!decode_all(*clip, 0, full)) {
+        std::fprintf(stderr, "full decode failed for '%s'\n", a.clip.c_str());
+        return 1;
+    }
+    const int64_t total_frames = int64_t(full.size() / size_t(ch));
+    if (total_frames != clip->length()) {
+        std::fprintf(stderr, "full decode returned %lld frames for '%s' (expected %lld)\n", (long long)total_frames,
+                     a.clip.c_str(), (long long)clip->length());
+        return 1;
+    }
     std::vector<int64_t> points;
     for (const auto& e : s.vorbis_seek) points.push_back(e.sample), points.push_back(e.sample + 777);
     for (int i = 1; i < 8; i++) points.push_back(clip->length() * i / 8 + 13);
     int bad = 0;
     double worst = 0;
     for (int64_t p : points) {
-        if (p >= clip->length()) continue;
+        if (p < 0 || p >= clip->length()) continue;
+        if (p >= total_frames) {
+            std::fprintf(stderr, "'%s': seek point %lld past decoded length %lld\n", a.clip.c_str(), (long long)p,
+                         (long long)total_frames);
+            bad++;
+            continue;
+        }
+        const int64_t expected = std::min<int64_t>(2048, total_frames - p);
         auto dec = clip->open(p);
-        std::vector<float> buf(2048 * size_t(ch));
-        int64_t n = dec->read(buf.data(), 2048);
+        if (!dec) {
+            std::fprintf(stderr, "cannot open '%s' at frame %lld\n", a.clip.c_str(), (long long)p);
+            bad++;
+            continue;
+        }
+        std::vector<float> buf(size_t(expected) * size_t(ch));
+        int64_t got = 0;
+        while (got < expected) {
+            const int64_t n = dec->read(buf.data() + size_t(got) * size_t(ch), expected - got);
+            if (n <= 0 || dec->failed()) break;
+            got += n;
+        }
+        if (dec->failed() || got != expected) {
+            std::fprintf(stderr, "'%s' at frame %lld: decoded %lld of %lld expected frames%s\n", a.clip.c_str(),
+                         (long long)p, (long long)got, (long long)expected, dec->failed() ? " (decode error)" : "");
+            bad++;
+            continue;
+        }
         double diff = 0;
-        for (int64_t i = 0; i < n * ch; i++) diff = std::max(diff, double(std::fabs(buf[i] - full[size_t(p * ch + i)])));
+        for (int64_t i = 0; i < got * ch; i++) {
+            const size_t idx = size_t(p) * size_t(ch) + size_t(i);
+            diff = std::max(diff, double(std::fabs(buf[size_t(i)] - full[idx])));
+        }
         worst = std::max(worst, diff);
         if (diff > 0) bad++;
     }
@@ -323,7 +457,17 @@ int seektest(Data& d, const Args& a) {
 int streamtest(Data& d, const Args& a) {
     auto clip = load_clip(d, a);
     if (!clip) return 1;
-    const std::vector<float> full = decode_all(*clip, 0);
+    const int ch = clip->channels();
+    const int64_t frames = clip->length();
+    if (ch <= 0 || frames < 0) {
+        std::fprintf(stderr, "invalid format (%d ch, %lld frames) for '%s'\n", ch, (long long)frames, a.clip.c_str());
+        return 1;
+    }
+    std::vector<float> full;
+    if (!decode_all(*clip, 0, full) || (frames > 0 && full.empty())) {
+        std::fprintf(stderr, "cannot decode '%s'\n", a.clip.c_str());
+        return 1;
+    }
     MixerConfig cfg;
     cfg.rate = clip->rate();
     cfg.frame_driven = false;
@@ -331,17 +475,55 @@ int streamtest(Data& d, const Args& a) {
     Source s;
     s.clip = clip;
     m.play(s);
-    const int64_t frames = clip->length();
+    if (!s.stream) {
+        std::fprintf(stderr, "streamtest: '%s' did not create a stream\n", a.clip.c_str());
+        return 1;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool is_opened = false, is_failed = false;
+    for (;;) {
+        s.stream->state_snapshot(is_opened, is_failed);
+        if (is_opened || is_failed) break;
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr, "streamtest: timed out waiting for '%s' to open\n", a.clip.c_str());
+            std::fflush(stdout);
+            std::fflush(stderr);
+            std::_Exit(1);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (is_failed || !is_opened) {
+        std::fprintf(stderr, "streamtest: failed to open '%s'\n", a.clip.c_str());
+        return 1;
+    }
     std::vector<float> out(size_t(frames + 4096) * 2);
     for (int64_t at = 0; at < frames; at += 1024) {
         m.render(&out[size_t(at) * 2], 1024);
         std::this_thread::sleep_for(std::chrono::microseconds(5000));
     }
+    const size_t decoded_samples = std::min<size_t>(full.size(), size_t(frames) * size_t(ch));
+    const int64_t decoded_frames = int64_t(decoded_samples / size_t(ch));
+    std::vector<float> expected(size_t(frames) * 2, 0.0f);
+    for (int64_t f = 0; f < frames; f++) {
+        if (f < decoded_frames)
+            downmix_frame_to_stereo(&full[size_t(f) * size_t(ch)], ch, expected[size_t(f) * 2],
+                                    expected[size_t(f) * 2 + 1]);
+    }
+    // Apply the same 0 dBFS stereo-linked output peak limiter as Mixer::mix_block so loud surround clips match.
+    float limiter_attenuation = 0.0f;
+    const float limiter_release = cfg.rate > 0 ? std::exp(-1.0f / (0.100f * float(cfg.rate))) : 0.0f;
+    for (int64_t at = 0; at < frames;) {
+        const int chunk = int(std::min<int64_t>(frames - at, 1024));
+        apply_output_limiter(&expected[size_t(at) * 2], chunk, limiter_attenuation, limiter_release);
+        at += chunk;
+    }
     double worst = 0;
-    for (int64_t i = 0; i < frames * 2; i++) worst = std::max(worst, double(std::fabs(out[size_t(i)] - full[size_t(i)])));
+    for (int64_t i = 0; i < frames * 2; i++) {
+        worst = std::max(worst, double(std::fabs(out[size_t(i)] - expected[size_t(i)])));
+    }
     const auto& st = m.stats();
-    std::printf("%s: streamed %lld frames from %s in real time: %llu underruns, max |mix - decode| %.3g, isPlaying after %d\n",
-                clip->name().c_str(), (long long)frames, clip->in_memory() ? "memory" : "the file",
+    std::printf("%s: streamed %lld frames (%d ch) from %s in real time: %llu underruns, max |mix - decode| %.3g, isPlaying after %d\n",
+                clip->name().c_str(), (long long)frames, ch, clip->in_memory() ? "memory" : "the file",
                 (unsigned long long)st.underruns.load(), worst, int(m.is_playing(s)));
     return worst == 0 && st.underruns.load() == 0 ? 0 : 1;
 }
@@ -358,7 +540,13 @@ int main(int argc, char** argv) {
     a.data_dir = argv[2];
     for (int i = 3; i < argc; i++) {
         std::string k = argv[i];
-        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "option %s requires a value\n", k.c_str());
+                std::exit(2);
+            }
+            return argv[++i];
+        };
         if (k == "--schemas") a.schemas = next();
         else if (k == "--clip") a.clip = next();
         else if (k == "--out") a.out = next();
@@ -369,6 +557,15 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (a.cmd != "census" && a.cmd != "list" && a.cmd != "decode" && a.cmd != "ogg" && a.cmd != "seektest" &&
+        a.cmd != "streamtest") {
+        std::fprintf(stderr, "unknown command %s\n", a.cmd.c_str());
+        return 2;
+    }
+    if ((a.cmd == "decode" || a.cmd == "ogg") && a.out.empty()) {
+        std::fprintf(stderr, "%s requires --out <file>\n", a.cmd.c_str());
+        return 2;
+    }
     Data d;
     if (!d.open(a)) return 1;
     if (a.cmd == "census") return census(d);
@@ -376,7 +573,5 @@ int main(int argc, char** argv) {
     if (a.cmd == "decode") return decode(d, a);
     if (a.cmd == "ogg") return ogg(d, a);
     if (a.cmd == "seektest") return seektest(d, a);
-    if (a.cmd == "streamtest") return streamtest(d, a);
-    std::fprintf(stderr, "unknown command %s\n", a.cmd.c_str());
-    return 2;
+    return streamtest(d, a);
 }

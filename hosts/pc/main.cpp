@@ -15,8 +15,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -85,16 +83,56 @@ bool win_is_dir(const std::string& p) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-// Creates a directory and its parents.
+// Creates a directory and its parents, preserving drive roots, UNC \\server\share roots, and \\?\ prefixes.
 void win_make_dirs(const std::string& path) {
     const std::wstring p = widen(path);
-    for (size_t i = 3; i <= p.size(); i++)
-        if (i == p.size() || p[i] == L'\\' || p[i] == L'/') CreateDirectoryW(p.substr(0, i).c_str(), nullptr);
+    auto is_sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    size_t start = 0;
+    if (p.size() >= 8 && is_sep(p[0]) && is_sep(p[1]) && p[2] == L'?' && is_sep(p[3]) &&
+        (p[4] == L'U' || p[4] == L'u') && (p[5] == L'N' || p[5] == L'n') && (p[6] == L'C' || p[6] == L'c') &&
+        is_sep(p[7])) {
+        // Extended UNC path: \\?\UNC\server\share\...
+        size_t pos = 8;
+        while (pos < p.size() && !is_sep(p[pos])) pos++;
+        if (pos >= p.size()) return;
+        pos++;
+        while (pos < p.size() && !is_sep(p[pos])) pos++;
+        if (pos >= p.size()) return;
+        start = pos + 1;
+    } else if (p.size() >= 4 && is_sep(p[0]) && is_sep(p[1]) && (p[2] == L'?' || p[2] == L'.') && is_sep(p[3])) {
+        // Extended or device path: \\?\C:\...
+        if (p.size() >= 6 && p[5] == L':') {
+            start = (p.size() >= 7 && is_sep(p[6])) ? 7 : 6;
+        } else {
+            size_t pos = 4;
+            while (pos < p.size() && !is_sep(p[pos])) pos++;
+            if (pos >= p.size()) return;
+            start = pos + 1;
+        }
+    } else if (p.size() >= 2 && is_sep(p[0]) && is_sep(p[1])) {
+        // UNC path: \\server\share\...
+        size_t pos = 2;
+        while (pos < p.size() && !is_sep(p[pos])) pos++;
+        if (pos >= p.size()) return;
+        pos++;
+        while (pos < p.size() && !is_sep(p[pos])) pos++;
+        if (pos >= p.size()) return;
+        start = pos + 1;
+    } else if (p.size() >= 2 && p[1] == L':') {
+        start = (p.size() >= 3 && is_sep(p[2])) ? 3 : 2;
+    } else if (!p.empty() && is_sep(p[0])) {
+        start = 1;
+    }
+    for (size_t i = start; i <= p.size(); i++) {
+        if (i > start && (i == p.size() || is_sep(p[i])) && !is_sep(p[i - 1])) {
+            CreateDirectoryW(p.substr(0, i).c_str(), nullptr);
+        }
+    }
 }
 
 bool win_chdir_to(const std::string& path, std::string& err) {
     if (SetCurrentDirectoryW(widen(path).c_str())) return true;
-    err.clear();
+    err = "error " + std::to_string(GetLastError());
     return false;
 }
 
@@ -157,11 +195,18 @@ std::string win_sha256_file(const std::string& path) {
 }
 
 std::string win_exe_dir() {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const std::wstring e = exe;
-    const size_t slash = e.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? "." : narrow(e.substr(0, slash));
+    std::vector<wchar_t> buf(MAX_PATH);
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size()) {
+            const std::wstring e(buf.data(), n);
+            const size_t slash = e.find_last_of(L"\\/");
+            return slash == std::wstring::npos ? "." : narrow(e.substr(0, slash));
+        }
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2);
+    }
 }
 
 bool win_get_env(const char* name, std::string& out) {
@@ -185,11 +230,18 @@ bool win_find_data_dir(const std::string& game_dir, std::string& data_dir, std::
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((gd + L"\\*_Data").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
-    data_dir = narrow(gd + L"\\" + fd.cFileName);
-    const std::wstring name = fd.cFileName;
-    exe_path = narrow(gd + L"\\" + name.substr(0, name.size() - 5) + L".exe");
+    bool found = false;
+    do {
+        const std::wstring name = fd.cFileName;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && name.size() > 5) {
+            data_dir = narrow(gd + L"\\" + name);
+            exe_path = narrow(gd + L"\\" + name.substr(0, name.size() - 5) + L".exe");
+            found = true;
+            break;
+        }
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
-    return true;
+    return found;
 }
 
 // The names of the *.dll files in a folder (none if it doesn't exist).
@@ -211,8 +263,7 @@ HMODULE g_game_assembly = nullptr;
 uintptr_t g_game_base = 0, g_game_size = 0;
 uintptr_t g_exe_base = 0, g_exe_size = 0;
 std::wstring g_plugins_dir;
-std::mutex g_plugin_paths_mutex;
-std::deque<std::wstring> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
+host::PluginPathCache<std::wstring> g_plugin_paths;  // stable storage: libil2cpp keeps the pointers we return
 
 void* resolve_export(const char* name, void*) {
     return reinterpret_cast<void*>(GetProcAddress(g_game_assembly, name));
@@ -226,20 +277,7 @@ const Il2CppNativeChar* find_plugin(const Il2CppNativeChar* name) {
     if (n.find(L'\\') == std::wstring::npos && n.find(L'/') == std::wstring::npos) {
         for (const std::wstring& candidate : {g_plugins_dir + L"\\" + n, g_plugins_dir + L"\\" + n + L".dll"}) {
             if (exists_w(candidate)) {
-                const wchar_t* stored = nullptr;
-                {
-                    std::lock_guard<std::mutex> lock(g_plugin_paths_mutex);
-                    for (const std::wstring& existing : g_plugin_paths) {
-                        if (existing == candidate) {
-                            stored = existing.c_str();
-                            break;
-                        }
-                    }
-                    if (!stored) {
-                        g_plugin_paths.push_back(candidate);
-                        stored = g_plugin_paths.back().c_str();
-                    }
-                }
+                const wchar_t* stored = g_plugin_paths.intern(candidate);
                 RLOG("plugin", "P/Invoke library '%s' -> %s", narrow(n).c_str(), narrow(candidate).c_str());
                 return stored;
             }
@@ -484,6 +522,7 @@ void win_install_crash_handlers() {
 
 [[noreturn]] void win_fast_exit(int rc) {
     // Native plugins and the GC may own threads we do not shut down; leave without unloading.
+    // Flush stdout only: fflush(nullptr) locks stderr and can deadlock if the log console thread is blocked on a pipe.
     std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), rc);
     std::_Exit(rc);

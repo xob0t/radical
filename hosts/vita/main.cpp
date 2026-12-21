@@ -2106,10 +2106,16 @@ int main() {
     // The probes run the device with lazy clears (RADICAL_GXM_LAZY_CLEARS, off by default in games): every probe's
     // expected pixels are those of the device drawing each clear, so they check that the lazy path keeps them.
     setenv("RADICAL_GXM_LAZY_CLEARS", "1", 1);
+    auto fail_exit = [&]() -> int {
+        RLOG("host", "RESULT FAIL");
+        log_close();
+        sceKernelExitProcess(1);
+        return 1;
+    };
     double t0 = platform::now();
     gfx::Device* dev = device();
     check(dev != nullptr, "GXM device");
-    if (!dev) return 1;
+    if (!dev) return fail_exit();
     RLOG("host", "GXM device up in %.1f ms", (platform::now() - t0) * 1000);
     probe_first_scene_fence(dev);  // first: it needs the device's first scene
     log_memory("device");
@@ -2162,7 +2168,7 @@ int main() {
     bool opened = assets::open(kData, kSchemas);
     double load_ms = (platform::now() - t0) * 1000;
     check(opened, std::string("asset database on ") + kData);
-    if (!opened) return 1;
+    if (!opened) return fail_exit();
     RLOG("host", "asset database opened in %.1f ms", load_ms);
     log_memory("assets open");
 
@@ -2173,7 +2179,7 @@ int main() {
     s.blit = material("Hidden/BlitCopy");
     double shader_ms = (platform::now() - t0) * 1000;
     check(s.sprite && s.blit, "Hidden/BlitCopy loads from the built-in resources");
-    if (!s.sprite || !s.blit) return 1;
+    if (!s.sprite || !s.blit) return fail_exit();
     {
         const SubShader* sub = s.sprite->shader->data->active();
         if (sub && !sub->passes.empty() && !sub->passes[0].vs.empty() && !sub->passes[0].ps.empty()) {
