@@ -345,8 +345,6 @@ uintptr_t crash_pc_from_ucontext(const void* uctx) {
 
 void on_crash_signal(int sig, siginfo_t* info, void* uctx) {
     if (g_in_crash.exchange(true)) ::_exit(3);
-    char phase[256];
-    icalls::current_phase_copy(phase, sizeof phase);
     const uintptr_t pc = crash_pc_from_ucontext(uctx);
     SigBuf buf;
     buf.append_str("E native   signal ");
@@ -360,9 +358,7 @@ void on_crash_signal(int sig, siginfo_t* info, void* uctx) {
         buf.append_hex(reinterpret_cast<uintptr_t>(info->si_addr));
         buf.append_char(')');
     }
-    buf.append_str(" [");
-    buf.append_str(phase);
-    buf.append_str("]\n");
+    buf.append_char('\n');
     write_all_sig(STDERR_FILENO, buf.data, buf.len);
     ::_exit(3);
 }

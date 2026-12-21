@@ -163,6 +163,8 @@ class AudioCliTest(unittest.TestCase):
             ("LoudSurround", 6, 24000.0, True, None),
             # Truncated bank declaring 4096 frames with only 256 frames of PCM payload.
             ("TruncatedMono", 1, 12000.0, False, 256),
+            # Near-tail truncation: 4096 declared frames with 4000 actual (all seek points lie inside prefix).
+            ("NearTailTruncMono", 1, 12000.0, False, 4000),
         )
         for idx, (name, ch, amp, corr, actual) in enumerate(specs, start=1):
             bank = build_fsb5_pcm16(ch, rate_index=9, frames=4096, amplitude=amp, correlated=corr,
@@ -217,9 +219,11 @@ class AudioCliTest(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("0 differ from the full decode", out)
 
-        rc_trunc, out_trunc, err_trunc = self.run_cli("seektest", str(data), "--clip", "TruncatedMono")
-        self.assertEqual(rc_trunc, 1, out_trunc + err_trunc)
-        self.assertIn("past decoded length", err_trunc)
+        for trunc_name, actual in (("TruncatedMono", 256), ("NearTailTruncMono", 4000)):
+            with self.subTest(truncated=trunc_name):
+                rc_trunc, out_trunc, err_trunc = self.run_cli("seektest", str(data), "--clip", trunc_name)
+                self.assertEqual(rc_trunc, 1, out_trunc + err_trunc)
+                self.assertIn(f"full decode returned {actual} frames", err_trunc)
 
         out_f32 = data / "mono.f32"
         rc, out, err = self.run_cli("decode", str(data), "--clip", "MonoTone", "--out", str(out_f32))

@@ -401,9 +401,9 @@ int seektest(Data& d, const Args& a) {
         return 1;
     }
     const int64_t total_frames = int64_t(full.size() / size_t(ch));
-    if (clip->length() > 0 && total_frames == 0) {
-        std::fprintf(stderr, "full decode returned 0 frames for '%s' (expected %lld)\n", a.clip.c_str(),
-                     (long long)clip->length());
+    if (total_frames != clip->length()) {
+        std::fprintf(stderr, "full decode returned %lld frames for '%s' (expected %lld)\n", (long long)total_frames,
+                     a.clip.c_str(), (long long)clip->length());
         return 1;
     }
     std::vector<int64_t> points;
