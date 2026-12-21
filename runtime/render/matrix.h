@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 #include "core/det_math.h"
@@ -20,6 +21,19 @@ struct Matrix4 {
         Matrix4 o{};
         o.m[0] = o.m[5] = o.m[10] = o.m[15] = 1;
         return o;
+    }
+    bool is_identity() const {
+        return m[12] == 0.0f && m[13] == 0.0f && m[14] == 0.0f && m[0] == 1.0f && m[5] == 1.0f &&
+               m[10] == 1.0f && m[15] == 1.0f && m[1] == 0.0f && m[2] == 0.0f && m[3] == 0.0f &&
+               m[4] == 0.0f && m[6] == 0.0f && m[7] == 0.0f && m[8] == 0.0f && m[9] == 0.0f && m[11] == 0.0f;
+    }
+    bool bit_equals(const Matrix4& o) const {
+        uint32_t ua[16], ub[16];
+        std::memcpy(ua, m, sizeof(ua));
+        std::memcpy(ub, o.m, sizeof(ub));
+        uint32_t diff = 0;
+        for (int i = 0; i < 16; ++i) diff |= (ua[i] ^ ub[i]);
+        return diff == 0;
     }
     static Matrix4 scale(float x, float y, float z) {
         Matrix4 o = identity();

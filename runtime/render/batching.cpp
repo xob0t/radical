@@ -724,7 +724,7 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
         bool exact = cpu_exact_matrix(q.matrix) && cpu_exact_positions(it.mesh->channel(0));
         if (!batch.items.empty()) {
             Item& f = *batch.items[0];
-            bool same = batch.same_matrix && std::memcmp(f.q->matrix.m, q.matrix.m, sizeof q.matrix.m) == 0;
+            bool same = batch.same_matrix && f.q->matrix.bit_equals(q.matrix);
             bool fits = batch.vertices + vc <= kMaxBatchVertices && same_layout(f.mesh, it.mesh) && batch.shader == &sd &&
                         batch.pass == only && same_pass(batch.prepared, cand);
             if (fits && (same || (batch.cpu_allowed && batch.cpu_exact && exact))) {

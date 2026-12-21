@@ -1013,8 +1013,6 @@ struct PreparedUpdate {
     float noise_str_val = 0.0f;
     float noise_stry_val = 0.0f;
     float noise_amt_val = 0.0f;
-    float noise_const_sx = 0.0f;
-    float noise_const_sy = 0.0f;
 
     bool rot_sep = false;
     bool rot_const = false;
@@ -1172,8 +1170,6 @@ void prepare_update(ParticleSystem* ps, const Frame& f, float dt, PreparedUpdate
             pu.noise_stry_const ? (noise.separate_axes ? noise.strength_y.scalar : pu.noise_str_val) : 0.0f;
         pu.noise_amt_val = pu.noise_amt_const ? noise.position_amount.scalar : 0.0f;
         pu.noise_scale_const = pu.noise_str_const && pu.noise_stry_const && pu.noise_amt_const;
-        pu.noise_const_sx = pu.noise_scale_const ? (pu.noise_str_val * pu.noise_amt_val) : 0.0f;
-        pu.noise_const_sy = pu.noise_scale_const ? (pu.noise_stry_val * pu.noise_amt_val) : 0.0f;
         pu.noise_active = !(pu.noise_amt_const && pu.noise_amt_val == 0.0f) &&
                           !(pu.noise_str_const && pu.noise_str_val == 0.0f &&
                             pu.noise_stry_const && pu.noise_stry_val == 0.0f);

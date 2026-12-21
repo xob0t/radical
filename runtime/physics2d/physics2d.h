@@ -202,6 +202,8 @@ public:
     uint32_t epoch = 0;
     // Object.Destroy was called on it (or its GameObject): out of the world until the destroy point retires it.
     bool doomed = false;
+    // Participated in an IgnoreCollision(..., true) pair: on_retire() purges g_ignored entries for this collider.
+    bool has_ignored = false;
     int32_t built_layer = -1;
     // The material in force (collider's, else the body's, else the project default), resolved at build.
     float friction = 0.4f, bounciness = 0.0f;
@@ -622,6 +624,8 @@ uint64_t pose_sync_walks_for_test();
 uint64_t pose_sync_full_walks_for_test();
 uint64_t pose_sync_dirty_visits_for_test();
 uint64_t joint_sync_calls_for_test();
+// TEST-ONLY: number of active IgnoreCollision pairs in g_ignored (tests/physics2d/physics2d_test.cpp).
+size_t ignored_pair_count_for_test();
 // Logs the cumulative RADICAL_PHYSICS2D_EVENT_HASH summary if enabled (no-op by default).
 void log_event_hash_summary();
 // Debug-only RADICAL_PHYSICS2D_EVENT_HASH=1|2 helpers (cached flag, zero work when off).
