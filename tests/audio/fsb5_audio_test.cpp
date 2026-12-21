@@ -2061,9 +2061,22 @@ void test_clip_decompress_safety() {
             for (size_t i = 0; i < n_floats; i++) match &= (got[i] == want[i]);
             check(match, "decompress safety (from_sound): NaN->0, +Inf->32767, -Inf->-32768, finite clamped");
         }
+        // Malformed pre-parsed zero-channel PCMFloat sound must be rejected before PcmDecoder divides by zero.
+        Fsb5Sound zero_ch = parsed;
+        zero_ch.channels = 0;
+        std::string zero_err;
+        auto zero_clip = ClipAudio::from_sound("pcmfloat_zero_ch", zero_ch, std::make_shared<MemoryBytes>(payload),
+                                               LoadType::DecompressOnLoad, &zero_err);
+        check(!zero_clip && zero_err.find("channel") != std::string::npos,
+              "decompress safety (from_sound): rejects zero-channel PCMFloat before make_decoder()");
+        std::string zero_cim_err;
+        auto zero_cim = ClipAudio::from_sound("pcmfloat_zero_ch_cim", zero_ch, std::make_shared<MemoryBytes>(payload),
+                                              LoadType::CompressedInMemory, &zero_cim_err);
+        check(!zero_cim || !zero_cim->open(0),
+              "decompress safety (from_sound): zero-channel PCMFloat CompressedInMemory never divides by zero on open()");
     }
 
-    // 2. Decompressed size cap (64 MiB), negative length, and uint64_t overflow rejection in both
+    // 2. Decompressed size cap (64 MiB), negative length, and genuine uint64_t overflow rejection in both
     //    ClipAudio::load and ClipAudio::from_sound.
     {
         std::vector<uint8_t> vdata;
@@ -2108,16 +2121,23 @@ void test_clip_decompress_safety() {
         check(!neg_sound && err.find("memory limit") != std::string::npos,
               "decompress safety (from_sound): rejects negative sample count");
 
-        // Overflow check: 0x4000000000000000 * 2 (stereo) wraps uint64_t to 0x8000000000000000;
-        // with 4 channels (or 0x8000000000000000 / 2 * 4 = 0) would wrap to 0 if multiplied unchecked.
-        Fsb5Sound ovf = parsed;
-        ovf.channels = 2;
-        ovf.samples = (INT64_MAX / 2) + 1;
+        // Genuine uint64_t multiplication overflow: 4-channel Vorbis with samples = 2^62 ->
+        // uint64_t(samples) * uint64_t(4) wraps around 2^64 to 0 if multiplied before bounds-checking.
+        std::vector<uint8_t> vdata4;
+        uint32_t crc4 = 0;
+        check(encode_fsb5_vorbis(4, 48000, 1024, 0.5f, vdata4, crc4),
+              "decompress safety (overflow): encoded 4-channel Vorbis payload");
+        Fsb5Sound ovf;
+        ovf.codec = Codec::Vorbis;
+        ovf.channels = 4;
+        ovf.rate = 48000;
+        ovf.vorbis_crc = crc4;
+        ovf.samples = int64_t(1ull << 62);
         err.clear();
-        auto ovf_sound = ClipAudio::from_sound("ovf_len_sound", ovf, std::make_shared<MemoryBytes>(vdata),
+        auto ovf_sound = ClipAudio::from_sound("ovf_len_sound", ovf, std::make_shared<MemoryBytes>(vdata4),
                                                LoadType::DecompressOnLoad, &err);
         check(!ovf_sound && err.find("memory limit") != std::string::npos,
-              "decompress safety (from_sound): rejects uint64_t multiplication overflow sample count");
+              "decompress safety (from_sound): rejects 4-ch 2^62 sample count that wraps uint64_t to 0");
     }
 }
 

@@ -404,7 +404,7 @@ bool Stream::seek_mixer(int64_t frame) {
 bool Stream::drained() const {
     const int st = state_.load(std::memory_order_acquire);
     if (st == kFailed) return true;
-    if (st == kReseeking) return false;
+    if (st != kOpened) return false;  // kUnopened or kReseeking: prefill not published yet
     return finished_.load(std::memory_order_acquire) && (error_.load() || !loop.load()) && available() == 0;
 }
 
@@ -569,7 +569,7 @@ struct Mixer::Voice {
     double catch_up_frac = 0; // sub-sample fractional phase from late-open cursor catch-up
     bool scheduled = false;   // PlayScheduled / PlayDelayed explicit DSP anchor
     bool waited_for_open = false;  // observed !st.opened() on at least one DSP block
-    bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false;
+    bool primed = false, next_wrapped = false, mixer_fills = false, resync_stream = false, resync_pending = false;
     uint32_t record = 0;      // its StartRecord's index + 1 (0: none)
     // A wrapped first frame set aside when the loop was turned off at the boundary, in case it
     // is turned on again before the end.
@@ -658,6 +658,7 @@ struct Mixer::Voice {
         held_valid = false;
         primed = false;
         resync_stream = false;
+        resync_pending = false;
         waited_for_open = false;
         catch_up_frac = 0.0;
         frac = 0;
@@ -1351,6 +1352,8 @@ size_t Mixer::capacity_for(const ClipAudio& clip, bool mixer_decodable) const {
 }
 
 void Mixer::collect() {
+    if (reseek_wake_mem_.exchange(false, std::memory_order_acq_rel)) mem_wake_.notify();
+    if (reseek_wake_streamer_.exchange(false, std::memory_order_acq_rel)) streamer_wake_.notify();
     const uint64_t cyc = bus_cycle_mask_.exchange(0, std::memory_order_relaxed);
     if (cyc != 0) {
         RWARN_ONCE("audio", "audio bus routing cycle detected (bus_mask=0x%llx); breaking deterministically",
@@ -2431,12 +2434,36 @@ void Mixer::mix_block(float* out) {
         if (!v->primed) {
             const Stream& st = *v->stream;
             if (!st.opened()) {
-                // Its stream isn't open yet (a first play, or a seek): the voice waits, silent, its cursor still.
+                // Its stream isn't open yet (a first play, a seek, or a virtual-to-real worker reseek).
                 // A clip that can't be read or decoded ends it; so does a scheduled end that falls in or before
                 // this block.
                 const bool expired = v->end_at <= now || (!paused_all_ && v->end_at < now + n);
                 if (st.drained() || expired) finish_voice(*v);
                 else {
+                    if (v->resync_pending && v->clip_rate > 0 && config_.rate > 0) {
+                        // Advance the virtual timeline while awaiting worker reseek so playback stays
+                        // phase-locked to the DSP clock even across slow or blocked reseeks.
+                        const double ratio = double(eff_pitch) * double(v->clip_rate) / double(config_.rate);
+                        const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));
+                        const uint64_t total_acc = uint64_t(v->frac) + step * uint64_t(n);
+                        v->frac = uint32_t(total_acc);
+                        v->cur_index += int64_t(total_acc >> 32);
+                        const bool loop_now = st.loop.load(std::memory_order_relaxed);
+                        if (v->length <= 0) {
+                            finish_voice(*v);
+                            continue;
+                        }
+                        if (v->cur_index >= v->length) {
+                            if (!loop_now) {
+                                finish_voice(*v);
+                                continue;
+                            }
+                            v->cur_index %= v->length;
+                        }
+                        v->first_frame = v->cur_index;
+                        v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
+                        v->stream->update_reseek_target(v->cur_index);
+                    }
                     v->waited_for_open = true;
                     waiting++;
                 }
@@ -2448,8 +2475,62 @@ void Mixer::mix_block(float* out) {
             v->clip_rate = st.clip()->rate();
             v->mixer_fills = config_.frame_driven || !st.streamer_filled();
             v->length = st.clip()->length();
-            v->first_frame = v->cur_index = st.first_frame();
-            v->catch_up_frac = 0.0;
+            if (v->resync_pending) {
+                const bool loop_now = st.loop.load(std::memory_order_relaxed);
+                if (v->length <= 0) {
+                    finish_voice(*v);
+                    continue;
+                }
+                const int64_t actual_start = st.first_frame();
+                int64_t delta = v->cur_index - actual_start;
+                if (delta < 0 && loop_now) delta = ((delta % v->length) + v->length) % v->length;
+                const double ratio = double(eff_pitch) * double(v->clip_rate) / double(config_.rate);
+                const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));
+                const uint64_t block_need = ((uint64_t(v->frac) + step * uint64_t(n)) >> 32) + 2;
+                const int64_t min_have =
+                    loop_now ? int64_t(block_need)
+                             : std::min<int64_t>(int64_t(block_need), std::max<int64_t>(0, v->length - v->cur_index));
+                const int64_t want_after_skip = std::min<int64_t>(min_have, int64_t(prefill()));
+                const size_t avail = st.available();
+                const bool can_skip = (delta == 0) || (delta > 0 && int64_t(avail) >= delta + want_after_skip);
+                if (!can_skip) {
+                    // Reseek fell too far behind the DSP clock (or loop turned off after a wrap): advance
+                    // across this silent block and request a fresh reseek directly to the current position.
+                    if (v->end_at <= now || (!paused_all_ && v->end_at < now + n)) {
+                        finish_voice(*v);
+                        continue;
+                    }
+                    const uint64_t total_acc = uint64_t(v->frac) + step * uint64_t(n);
+                    v->frac = uint32_t(total_acc);
+                    v->cur_index += int64_t(total_acc >> 32);
+                    if (v->cur_index >= v->length) {
+                        if (!loop_now) {
+                            finish_voice(*v);
+                            continue;
+                        }
+                        v->cur_index %= v->length;
+                    }
+                    v->first_frame = v->cur_index;
+                    v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
+                    v->stream->request_reseek(v->cur_index, 0);
+                    if (st.owner() == Stream::Owner::MemWorker) {
+                        reseek_wake_mem_.store(true, std::memory_order_release);
+                    } else {
+                        open_pending_.store(true, std::memory_order_release);
+                        reseek_wake_streamer_.store(true, std::memory_order_release);
+                    }
+                    v->waited_for_open = true;
+                    waiting++;
+                    continue;
+                }
+                if (delta > 0) v->stream->skip(size_t(delta));
+                v->first_frame = v->cur_index;
+                v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);
+                v->resync_pending = false;
+            } else {
+                v->first_frame = v->cur_index = st.first_frame();
+                v->catch_up_frac = 0.0;
+            }
             // Late-open cursor catch-up: when a PlayScheduled voice (explicit DSP schedule anchor) or a long
             // streaming clip (>= 2 s) opens past its due time, advance its cursor by the missed elapsed frames
             // so it lands phase-locked to the DSP timeline instead of permanently lagging (and getting its tail
@@ -2502,6 +2583,12 @@ void Mixer::mix_block(float* out) {
                             // Worker catch-up overshot target (e.g. concurrent pitch drop or pause mid-open):
                             // request a lock-free worker re-seek back to `target` before priming this voice.
                             v->stream->request_reseek(target, total_missed);
+                            if (st.owner() == Stream::Owner::MemWorker) {
+                                reseek_wake_mem_.store(true, std::memory_order_release);
+                            } else {
+                                open_pending_.store(true, std::memory_order_release);
+                                reseek_wake_streamer_.store(true, std::memory_order_release);
+                            }
                             v->waited_for_open = true;
                             waiting++;
                             continue;
@@ -3224,7 +3311,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
     // Where the resampler starts: before the first frame (a silent one) at a fraction.
     double start_pos = 0;
     if (!v.primed) {
-        const double t = start_time(v, now);
+        const double t = v.started ? double(k0) : start_time(v, now);
         start_pos = std::max(0.0, (double(k0) - t) * ratio + 1.0 + v.catch_up_frac);
     }
     // Input frames this block needs at most: what the resampler steps over, plus next.
@@ -3343,8 +3430,15 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
                 finish_voice(v);
                 return;
             }
-            int64_t target = v.cur_index;
-            if (target < 0) target = 0;
+            // Advance cursor across this silent promotion handoff block so elapsed DSP time and
+            // fractional phase stay exact once the worker finishes reseeking.
+            const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
+            v.frac = uint32_t(total_acc);
+            int64_t target = v.cur_index + int64_t(total_acc >> 32);
+            if (target < 0) {
+                target = 0;
+                v.frac = 0;
+            }
             if (target >= v.length) {
                 if (!loop) {
                     finish_voice(v);
@@ -3353,25 +3447,25 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
                 target %= v.length;
             }
             // Worker-backed stream advanced virtually without reading its ring: request a lock-free
-            // re-seek on the owning worker and wait (unprimed) until it refills at `target`.
+            // re-seek on the owning worker and track elapsed DSP time while waiting (unprimed).
             v.first_frame = target;
             v.cur_index = target;
             v.cur[0] = v.cur[1] = 0;
             v.next[0] = v.next[1] = 0;
-            v.frac = 0;
-            v.catch_up_frac = 0.0;
+            v.catch_up_frac = double(v.frac) * (1.0 / 4294967296.0);
             v.chunk_pos = v.chunk_len = 0;
             v.missing = 0;
             v.held_valid = false;
             v.next_wrapped = false;
             v.primed = false;
+            v.resync_pending = true;
             v.gains = from;  // emitted silence this block; keep prior gain so resumption ramps smoothly
             st.request_reseek(target, 0);
             if (st.owner() == Stream::Owner::MemWorker) {
-                mem_wake_.notify();
+                reseek_wake_mem_.store(true, std::memory_order_release);
             } else {
                 open_pending_.store(true, std::memory_order_release);
-                streamer_wake_.notify();
+                reseek_wake_streamer_.store(true, std::memory_order_release);
             }
             return;
         }

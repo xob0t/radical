@@ -836,13 +836,16 @@ bool reserve_read_ahead(const Fsb5Sound& s, uint64_t max_keep, size_t prime_fram
 // overflow and guards non-finite float samples before quantization (matching ClipAudio::to_decoded_pcm).
 bool decompress_to_pcm16(Fsb5Sound& s, std::shared_ptr<Bytes>& data, std::string* error, size_t prime_frames,
                          bool* no_room) {
+    if (s.channels < 1 || s.channels > kMaxChannels) {
+        if (error) *error = "invalid audio channel count";
+        return false;
+    }
     std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
     if (!dec) return false;
     constexpr uint64_t kMaxDecompressedBytes = 64u * 1024u * 1024u;
     constexpr uint64_t kMaxDecompressedSamples = kMaxDecompressedBytes / 2;
     const int64_t len = dec->length();
-    if (s.channels < 1 || s.channels > kMaxChannels || len < 0 ||
-        uint64_t(len) > kMaxDecompressedSamples / uint64_t(s.channels)) {
+    if (len < 0 || uint64_t(len) > kMaxDecompressedSamples / uint64_t(s.channels)) {
         if (error) *error = "decompressed audio clip exceeds memory limit";
         return false;
     }

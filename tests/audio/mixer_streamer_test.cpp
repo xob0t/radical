@@ -2979,13 +2979,59 @@ void test_cancel_load_erases_prime_queue() {
     rig.mixer.stop_workers();
 }
 
+void test_unpublished_prefill_not_drained() {
+    std::printf("Unpublished prefill & reseek drained state:\n");
+    // Short non-looping clip whose entire payload fits in a single prefill: fill() sets finished_=true
+    // before state_ transitions to kOpened. While kUnopened or kReseeking, available() is 0, and
+    // drained() / producer_done() must remain false so mix_block() never retires it prematurely.
+    BankSpec spec;
+    spec.codec = Codec::PCM16;
+    spec.channels = 2;
+    spec.rate_index = 8;  // 44100
+    spec.samples = 256;
+    const std::vector<uint8_t> bank = make_bank(spec);
+    std::string err;
+    auto clip = ClipAudio::load("short_unpub", std::make_shared<LoggedBytes>(bank), LoadType::Streaming, &err);
+    check(bool(clip), "unpublished prefill: loaded short streaming clip");
+    if (!clip) return;
+
+    auto st = std::make_shared<Stream>(clip, 0, /*loop=*/false, Stream::Owner::Streamer);
+    const Stream::Opening r = st->open(4096, 4096, nullptr, false, 0, /*publish_opened=*/false);
+    check(r == Stream::Opening::Opened && !st->opened() && st->available() == 0 && !st->drained() &&
+              !st->producer_done(),
+          "unpublished prefill: kUnopened with finished_=true reports available=0, drained=false, producer_done=false");
+
+    st->publish_opened();
+    check(st->opened() && st->available() == 256 && !st->drained() && st->producer_done(),
+          "unpublished prefill: after publish_opened(), available=256, drained=false, producer_done=true");
+
+    std::vector<float> buf(256 * 2);
+    const size_t got = st->read(buf.data(), 256);
+    check(got == 256 && st->available() == 0 && st->drained(),
+          "unpublished prefill: after reading all 256 frames, drained=true");
+
+    // Request reseek on the drained stream: while kReseeking, drained() and producer_done() must be false.
+    st->request_reseek(0, 0);
+    check(!st->opened() && st->needs_reseek() && st->available() == 0 && !st->drained() && !st->producer_done(),
+          "unpublished prefill: kReseeking on finished stream reports available=0, drained=false, producer_done=false");
+
+    check(st->reseek_on_worker(4096) && st->opened() && st->available() == 256 && !st->drained() && st->producer_done(),
+          "unpublished prefill: after reseek_on_worker(), stream reopens with 256 frames available");
+
+    auto failed = std::make_shared<Stream>(clip, 0, /*loop=*/false, Stream::Owner::Streamer);
+    failed->fail();
+    check(!failed->opened() && failed->available() == 0 && failed->drained() && failed->producer_done(),
+          "unpublished prefill: kFailed stream still reports drained=true and producer_done=true");
+}
+
 void test_virtual_worker_stream_resync() {
     std::printf("Virtualized worker-backed stream resync:\n");
     constexpr int kRate = 44100;
     constexpr int kBlock = 1024;
-    auto blocker_clip = ramp_clip("virt_resync_blocker", kRate * 4, kRate, 100);
+    auto blocker_clip = ramp_clip("virt_resync_blocker", kRate * 8, kRate, 100);
 
     // 1. CompressedInMemory Vorbis (MemWorker, non-looping): virtualized past real_voices, then promoted.
+    //    Verifies exact elapsed DSP position (including the promotion handoff block), gain ramp, and duration.
     {
         constexpr int64_t kLen = 40000;
         const std::vector<uint8_t> vbank = make_vorbis_bank(kLen, 12000, nullptr);
@@ -3029,7 +3075,7 @@ void test_virtual_worker_stream_resync() {
                   "virtual resync (MemWorker): virtualized without draining ring (pos=%lld)",
                   (long long)m.position(victim));
 
-            // Stop blocker; next block promotes victim and requests worker reseek to frame 16384.
+            // Stop blocker; block 16 promotes victim, advances cursor across block 16 to 17408, and requests reseek.
             m.stop(blocker);
             m.render(out.data(), kBlock);
             m.collect();
@@ -3038,48 +3084,157 @@ void test_virtual_worker_stream_resync() {
                   }),
                   "virtual resync (MemWorker): worker completed reseek");
 
-            // Render 4 blocks and compare against reference at exact resumed offset 16384.
+            // Render 4 blocks (blocks 17..20) and compare against reference at exact elapsed DSP offset 17408.
             std::vector<float> resumed;
             for (int b = 0; b < 4; b++) {
-                wait_for([&] { return victim.stream->available() >= size_t(kBlock) || victim.stream->producer_done(); });
+                check(wait_for([&] {
+                          return victim.stream->available() >= size_t(kBlock) || victim.stream->producer_done();
+                      }),
+                      "virtual resync (MemWorker): stream ready for resumed block %d", b);
                 m.render(out.data(), kBlock);
                 m.collect();
                 resumed.insert(resumed.end(), out.begin(), out.end());
             }
-            const int64_t expected_start = int64_t(kVirtBlocks) * kBlock;
+            const int64_t expected_start = int64_t(kVirtBlocks + 1) * kBlock;  // 17408 (includes promotion block)
+            float worst_ramp = 0.0f;
+            for (int i = 0; i < 64; i++) {
+                const float g = float(i + 1) / 64.0f;
+                worst_ramp = std::max(worst_ramp, std::fabs(resumed[size_t(2 * i)] - ref[size_t(2 * (expected_start + i))] * g));
+                worst_ramp = std::max(worst_ramp, std::fabs(resumed[size_t(2 * i + 1)] - ref[size_t(2 * (expected_start + i) + 1)] * g));
+            }
             float worst = 0.0f;
             float peak = 0.0f;
-            for (int i = 128; i < 4 * kBlock; i++) {
+            for (int i = 64; i < 4 * kBlock; i++) {
                 const float l = resumed[size_t(2 * i)];
                 const float r = resumed[size_t(2 * i + 1)];
                 peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
                 worst = std::max(worst, std::fabs(l - ref[size_t(2 * (expected_start + i))]));
                 worst = std::max(worst, std::fabs(r - ref[size_t(2 * (expected_start + i) + 1)]));
             }
-            check(worst < 2e-3f && peak < 0.05f && m.stats().underruns.load() == 0,
-                  "virtual resync (MemWorker): resumed Vorbis matches frame %lld (worst=%.5f peak=%.4f underruns=%llu)",
-                  (long long)expected_start, double(worst), double(peak),
+            check(worst_ramp < 2e-3f && worst < 2e-3f && peak < 0.05f && m.stats().underruns.load() == 0,
+                  "virtual resync (MemWorker): resumed Vorbis matches exact DSP frame %lld (ramp=%.5f worst=%.5f peak=%.4f underruns=%llu)",
+                  (long long)expected_start, double(worst_ramp), double(worst), double(peak),
                   (unsigned long long)m.stats().underruns.load());
 
-            // Verify non-looping duration: remaining 40000 - 16384 = 23616 frames (~23.06 blocks); we rendered 4.
-            for (int b = 0; b < 18; b++) {
-                wait_for([&] { return victim.stream->available() >= size_t(kBlock) || victim.stream->producer_done(); });
+            // Verify non-looping duration: remaining 40000 - 17408 = 22592 frames (~22.06 blocks); we rendered 4.
+            for (int b = 0; b < 17; b++) {
+                check(wait_for([&] {
+                          return victim.stream->available() >= size_t(kBlock) || victim.stream->producer_done();
+                      }),
+                      "virtual resync (MemWorker): stream ready for tail block %d", b);
                 m.render(out.data(), kBlock);
                 m.collect();
             }
             const bool still_alive = m.is_playing(victim);
             for (int b = 0; b < 3; b++) {
-                wait_for([&] { return victim.stream->available() >= size_t(kBlock) || victim.stream->producer_done(); });
+                check(wait_for([&] {
+                          return victim.stream->available() >= size_t(kBlock) || victim.stream->producer_done();
+                      }),
+                      "virtual resync (MemWorker): stream ready for end block %d", b);
                 m.render(out.data(), kBlock);
                 m.collect();
             }
             check(still_alive && !m.is_playing(victim) && m.stats().underruns.load() == 0,
-                  "virtual resync (MemWorker): non-looping voice finishes on schedule with no truncation");
+                  "virtual resync (MemWorker): non-looping voice finishes on exact DSP schedule with no truncation");
             m.stop_workers();
         }
     }
 
-    // 2. File-backed Streaming PCM16 (Streamer): looping wrap while virtual + muted virtual->real transition.
+    // 2. Fractional phase preservation (non-1:1 pitch = 1.13f on MemWorker Vorbis):
+    //    Compare a voice that was virtualized for 16 blocks and promoted on block 16 against an
+    //    identical reference voice that stayed real the whole time.
+    {
+        constexpr int64_t kLen = 48000;
+        const std::vector<uint8_t> vbank = make_vorbis_bank(kLen, 0, nullptr);  // smooth 440 Hz sine throughout
+        std::string err;
+        auto clip = ClipAudio::load("virt_resync_frac_vorbis", std::make_shared<MemoryBytes>(vbank),
+                                    LoadType::CompressedInMemory, &err);
+        check(bool(clip), "virtual resync (fractional phase): loaded Vorbis clip");
+        if (clip) {
+            MixerConfig cfg_ref;
+            cfg_ref.rate = kRate;
+            cfg_ref.block = kBlock;
+            cfg_ref.real_voices = 4;
+            cfg_ref.virtual_voices = 8;
+            cfg_ref.frame_driven = false;
+            Mixer m_ref(cfg_ref);
+
+            MixerConfig cfg_test = cfg_ref;
+            cfg_test.real_voices = 1;
+            Mixer m_test(cfg_test);
+
+            Source ref_s, blocker, victim;
+            ref_s.clip = clip;
+            ref_s.pitch = 1.13f;
+            ref_s.loop = true;
+            blocker.clip = blocker_clip;
+            blocker.priority = 0;
+            blocker.loop = true;
+            victim.clip = clip;
+            victim.priority = 128;
+            victim.pitch = 1.13f;
+            victim.loop = true;
+
+            m_ref.play(ref_s);
+            m_test.play(blocker);
+            m_test.play(victim);
+            check(wait_for([&] {
+                      return ref_s.stream && ref_s.stream->opened() && ref_s.stream->available() >= 4096 &&
+                             blocker.stream && blocker.stream->opened() && victim.stream && victim.stream->opened() &&
+                             victim.stream->available() >= 4096;
+                  }),
+                  "virtual resync (fractional phase): reference and test streams opened");
+
+            std::vector<float> out_ref(size_t(kBlock) * 2), out_test(size_t(kBlock) * 2);
+            for (int b = 0; b < 16; b++) {
+                check(wait_for([&] { return ref_s.stream->available() >= size_t(kBlock) * 2; }),
+                      "virtual resync (fractional phase): ref ready at block %d", b);
+                m_ref.render(out_ref.data(), kBlock);
+                m_ref.collect();
+                m_test.render(out_test.data(), kBlock);
+                m_test.collect();
+            }
+            // Block 16: promote victim (silent handoff block while reseeking).
+            m_test.stop(blocker);
+            check(wait_for([&] { return ref_s.stream->available() >= size_t(kBlock) * 2; }),
+                  "virtual resync (fractional phase): ref ready at promotion block");
+            m_ref.render(out_ref.data(), kBlock);
+            m_ref.collect();
+            m_test.render(out_test.data(), kBlock);
+            m_test.collect();
+            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= size_t(kBlock) * 2; }),
+                  "virtual resync (fractional phase): victim reseek completed");
+
+            // Blocks 17..20: compare against un-virtualized reference at exact same DSP blocks.
+            float worst = 0.0f;
+            for (int b = 0; b < 4; b++) {
+                check(wait_for([&] {
+                          return ref_s.stream->available() >= size_t(kBlock) * 2 &&
+                                 victim.stream->available() >= size_t(kBlock) * 2;
+                      }),
+                      "virtual resync (fractional phase): both ready at resumed block %d", b);
+                m_ref.render(out_ref.data(), kBlock);
+                m_ref.collect();
+                m_test.render(out_test.data(), kBlock);
+                m_test.collect();
+                const int start_i = (b == 0) ? 64 : 0;
+                for (int i = start_i; i < kBlock; i++) {
+                    worst = std::max(worst, std::fabs(out_test[size_t(2 * i)] - out_ref[size_t(2 * i)]));
+                    worst = std::max(worst, std::fabs(out_test[size_t(2 * i + 1)] - out_ref[size_t(2 * i + 1)]));
+                }
+            }
+            check(worst < 2e-3f && m_test.stats().underruns.load() == 0,
+                  "virtual resync (fractional phase): pitch=1.13 matches un-virtualized ref bit-locked (worst=%.6f underruns=%llu)",
+                  double(worst), (unsigned long long)m_test.stats().underruns.load());
+            m_ref.stop(ref_s);
+            m_test.stop(victim);
+            m_ref.stop_workers();
+            m_test.stop_workers();
+        }
+    }
+
+    // 3. File-backed Streaming PCM16 (Streamer): looping wrap while virtual + muted virtual->real transition
+    //    + explicit gain ramp check + non-looping EOF while virtual.
     {
         BankSpec spec;
         spec.codec = Codec::PCM16;
@@ -3126,7 +3281,7 @@ void test_virtual_worker_stream_resync() {
             check(victim.stream->virtual_paused.load() && m.is_playing(victim),
                   "virtual resync (Streamer): looping stream stayed virtual past wrap");
 
-            // Promote while muted first to verify resync runs before the muted worker fast path.
+            // Promote while muted on block 40 (advances +1024 -> 9216, triggers reseek to 9216).
             victim.mute = true;
             m.update_params(victim);
             m.stop(blocker);
@@ -3137,29 +3292,36 @@ void test_virtual_worker_stream_resync() {
                   }),
                   "virtual resync (Streamer): Streamer completed reseek after wrap while muted");
 
-            // Render 1 muted block (consumes 1024 frames from 8192 -> 9216), then unmute and check exact samples.
+            // Block 41: muted block (consumes 1024 frames from 9216 -> 10240).
             m.render(out.data(), kBlock);
             m.collect();
+            // Block 42: unmute and verify exact 64-frame gain ramp + exact samples at 10240.
             victim.mute = false;
             m.update_params(victim);
-            wait_for([&] { return victim.stream->available() >= size_t(kBlock); });
+            check(wait_for([&] { return victim.stream->available() >= size_t(kBlock); }),
+                  "virtual resync (Streamer): ring ready for unmuted block");
             m.render(out.data(), kBlock);
             m.collect();
 
-            const int64_t expected_start = (int64_t(kWrapBlocks) * kBlock) % spec.samples + kBlock;  // 8192 + 1024 = 9216
-            float worst = 0.0f;
-            for (int i = 128; i < kBlock; i++) {
+            const int64_t expected_start = (int64_t(kWrapBlocks + 2) * kBlock) % spec.samples;  // 10240
+            float worst_ramp = 0.0f;
+            for (int i = 0; i < 64; i++) {
                 const int64_t idx = (expected_start + i) % spec.samples;
-                const float ref_l = s16(pcm[size_t(2 * idx)]);
-                const float ref_r = s16(pcm[size_t(2 * idx + 1)]);
-                worst = std::max(worst, std::fabs(out[size_t(2 * i)] - ref_l));
-                worst = std::max(worst, std::fabs(out[size_t(2 * i + 1)] - ref_r));
+                const float g = float(i + 1) / 64.0f;
+                worst_ramp = std::max(worst_ramp, std::fabs(out[size_t(2 * i)] - s16(pcm[size_t(2 * idx)]) * g));
+                worst_ramp = std::max(worst_ramp, std::fabs(out[size_t(2 * i + 1)] - s16(pcm[size_t(2 * idx + 1)]) * g));
             }
-            check(worst < 1e-5f && m.stats().underruns.load() == 0,
-                  "virtual resync (Streamer): wrapped looping PCM16 matches frame %lld bit-exact (worst=%.7f)",
-                  (long long)expected_start, double(worst));
+            float worst = 0.0f;
+            for (int i = 64; i < kBlock; i++) {
+                const int64_t idx = (expected_start + i) % spec.samples;
+                worst = std::max(worst, std::fabs(out[size_t(2 * i)] - s16(pcm[size_t(2 * idx)])));
+                worst = std::max(worst, std::fabs(out[size_t(2 * i + 1)] - s16(pcm[size_t(2 * idx + 1)])));
+            }
+            check(worst_ramp < 1e-5f && worst < 1e-5f && m.stats().underruns.load() == 0,
+                  "virtual resync (Streamer): wrapped looping PCM16 matches exact DSP frame %lld (ramp=%.7f worst=%.7f)",
+                  (long long)expected_start, double(worst_ramp), double(worst));
 
-            // 3. Non-looping Streaming voice that finishes while virtual ends cleanly without dangling reseek.
+            // Non-looping Streaming voice that finishes while virtual ends cleanly without dangling reseek.
             Source short_v;
             short_v.clip = clip;
             short_v.priority = 128;
@@ -3176,6 +3338,139 @@ void test_virtual_worker_stream_resync() {
                   "virtual resync (Streamer): non-looping stream reaching EOF while virtual finishes cleanly");
 
             m.stop(blocker);
+            m.stop(victim);
+            m.stop_workers();
+        }
+    }
+
+    // 4. Deliberately blocked/delayed reseek on Streamer (HoldBytes):
+    //    Verifies exact DSP catch-up for both moderate delay (in-place ring skip) and long delay
+    //    exceeding prefill (fresh reseek catch-up), plus smooth gain ramp and zero underruns.
+    {
+        BankSpec spec;
+        spec.codec = Codec::PCM16;
+        spec.channels = 2;
+        spec.rate_index = 8;  // 44100
+        spec.samples = 65536;  // 256 KiB > 32 KiB read-ahead so reads past frame 8192 hit HoldBytes
+        std::vector<int16_t> pcm;
+        const std::vector<uint8_t> bank = make_bank(spec, &pcm);
+        auto hold_bytes = std::make_shared<HoldBytes>(bank);
+        std::string err;
+        auto clip = ClipAudio::load("virt_resync_blocked_pcm", hold_bytes, LoadType::Streaming, &err);
+        check(clip && !clip->fully_cached(), "virtual resync (blocked): loaded Streaming PCM16 clip");
+        if (clip && !clip->fully_cached()) {
+            MixerConfig cfg;
+            cfg.rate = kRate;
+            cfg.block = kBlock;
+            cfg.real_voices = 1;
+            cfg.virtual_voices = 8;
+            cfg.frame_driven = false;
+            Mixer m(cfg);
+
+            Source blocker, victim;
+            blocker.clip = blocker_clip;
+            blocker.priority = 0;
+            blocker.loop = false;
+            victim.clip = clip;
+            victim.priority = 128;
+            victim.loop = false;
+            m.play(blocker);
+            m.play(victim);
+            check(wait_for([&] {
+                      return blocker.stream && blocker.stream->opened() && victim.stream && victim.stream->opened() &&
+                             victim.stream->available() >= 4096;
+                  }),
+                  "virtual resync (blocked): both streams opened");
+
+            std::vector<float> out(size_t(kBlock) * 2);
+            // Blocks 0..15: virtualized (0..16383).
+            for (int b = 0; b < 16; b++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            // Hold disk reads so reseek to 17408 blocks inside reseek_on_worker() after reading target=17408.
+            hold_bytes->waiting.store(false);
+            hold_bytes->hold.store(true);
+            m.stop(blocker);
+            // Block 16: promotion -> advances to 17408, requests reseek to 17408.
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(wait_for([&] { return hold_bytes->waiting.load(); }),
+                  "virtual resync (blocked): streamer blocked inside reseek_on_worker()");
+
+            // Blocks 17..18 (2 blocked blocks): cursor advances to 19456 while awaiting reseek.
+            for (int b = 0; b < 2; b++) {
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            check(!victim.stream->opened() && m.position(victim) == 19 * kBlock,
+                  "virtual resync (blocked): position advances on DSP clock while blocked (pos=%lld want=%d)",
+                  (long long)m.position(victim), 19 * kBlock);
+
+            // Release disk read: worker finishes prefill at 17408 (4096 frames); block 19 skips 2048 in-place!
+            hold_bytes->hold.store(false);
+            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4096; }),
+                  "virtual resync (blocked): delayed reseek finished");
+            m.render(out.data(), kBlock);  // Block 19 -> exact frame 19456..20479
+            m.collect();
+
+            const int64_t mod_start = 19 * kBlock;
+            float worst_ramp = 0.0f;
+            for (int i = 0; i < 64; i++) {
+                const float g = float(i + 1) / 64.0f;
+                worst_ramp = std::max(worst_ramp, std::fabs(out[size_t(2 * i)] - s16(pcm[size_t(2 * (mod_start + i))]) * g));
+                worst_ramp = std::max(worst_ramp, std::fabs(out[size_t(2 * i + 1)] - s16(pcm[size_t(2 * (mod_start + i) + 1)]) * g));
+            }
+            float worst = 0.0f;
+            for (int i = 64; i < kBlock; i++) {
+                worst = std::max(worst, std::fabs(out[size_t(2 * i)] - s16(pcm[size_t(2 * (mod_start + i))])));
+                worst = std::max(worst, std::fabs(out[size_t(2 * i + 1)] - s16(pcm[size_t(2 * (mod_start + i) + 1)])));
+            }
+            check(worst_ramp < 1e-5f && worst < 1e-5f && m.stats().underruns.load() == 0,
+                  "virtual resync (blocked moderate): in-place skip lands at exact DSP frame %lld (ramp=%.7f worst=%.7f)",
+                  (long long)mod_start, double(worst_ramp), double(worst));
+
+            // Now test a long block (> prefill = 4096 frames): re-virtualize for 4 blocks (20..23), then
+            // promote on block 24 with HoldBytes blocked for 6 blocks (25..30 -> delta = 6144 > 4096).
+            m.play(blocker);
+            check(wait_for([&] { return blocker.stream && blocker.stream->opened(); }),
+                  "virtual resync (blocked long): blocker reopened");
+            for (int b = 0; b < 4; b++) {  // blocks 20..23 -> cursor at 24 * 1024
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            hold_bytes->waiting.store(false);
+            hold_bytes->hold.store(true);
+            m.stop(blocker);
+            m.render(out.data(), kBlock);  // block 24: promotion -> 25 * 1024
+            m.collect();
+            check(wait_for([&] { return hold_bytes->waiting.load(); }),
+                  "virtual resync (blocked long): streamer blocked inside reseek_on_worker()");
+            for (int b = 0; b < 6; b++) {  // blocks 25..30 -> cursor at 31 * 1024 (delta = 6144 > 4096)
+                m.render(out.data(), kBlock);
+                m.collect();
+            }
+            hold_bytes->hold.store(false);
+            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4096; }),
+                  "virtual resync (blocked long): stale reseek finished");
+            // Block 31 sees delta=6144 > avail=4096, advances to 32*1024 and requests fresh reseek.
+            m.render(out.data(), kBlock);
+            m.collect();
+            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4096; }),
+                  "virtual resync (blocked long): fresh catch-up reseek finished");
+            // Block 32 plays exact DSP frame 32 * 1024 = 32768!
+            m.render(out.data(), kBlock);
+            m.collect();
+            const int64_t long_start = 32 * kBlock;
+            float worst_long = 0.0f;
+            for (int i = 64; i < kBlock; i++) {
+                worst_long = std::max(worst_long, std::fabs(out[size_t(2 * i)] - s16(pcm[size_t(2 * (long_start + i))])));
+                worst_long = std::max(worst_long, std::fabs(out[size_t(2 * i + 1)] - s16(pcm[size_t(2 * (long_start + i) + 1)])));
+            }
+            check(worst_long < 1e-5f && m.stats().underruns.load() == 0,
+                  "virtual resync (blocked long): fresh reseek lands at exact DSP frame %lld with 0 underruns (worst=%.7f)",
+                  (long long)long_start, double(worst_long));
+
             m.stop(victim);
             m.stop_workers();
         }
@@ -3209,6 +3504,7 @@ int main() {
     test_urgent_open_priority_over_healthy_rest();
     test_late_open_cursor_catchup();
     test_cancel_load_erases_prime_queue();
+    test_unpublished_prefill_not_drained();
     test_virtual_worker_stream_resync();
     return finish_suite("audio_mixer_streamer");
 }
