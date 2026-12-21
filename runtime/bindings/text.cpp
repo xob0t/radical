@@ -205,7 +205,7 @@ RADICAL_ICALL("UnityEngine.Font::get_characterInfo_Injected(System.IntPtr,UnityE
               void, font_get_character_infos, (intptr_t self, BlittableArrayWrapper* ret)) {
     std::vector<ManagedCharacterInfo> out;
     if (auto* f = object_cast<Font>(self))
-        for (const Font::CharacterRect& r : f->character_rects) out.push_back(to_managed(r, 0, 0));
+        for (const Font::CharacterRect& r : f->character_rects()) out.push_back(to_managed(r, 0, 0));
     bindings::fill_blittable_array(ret, out);
 }
 
@@ -213,18 +213,21 @@ RADICAL_ICALL("UnityEngine.Font::set_characterInfo_Injected(System.IntPtr,UnityE
               void, font_set_character_infos, (intptr_t self, ManagedSpanWrapper* infos)) {
     auto* f = object_cast<Font>(self);
     if (!f) return;
-    f->character_rects.clear();
-    if (!infos || !infos->begin || infos->length <= 0) return;
-    const auto* src = static_cast<const ManagedCharacterInfo*>(infos->begin);
-    for (int32_t i = 0; i < infos->length; i++) {
-        Font::CharacterRect r;
-        r.index = uint32_t(src[i].index);
-        std::memcpy(r.uv, src[i].uv, sizeof r.uv);
-        std::memcpy(r.vert, src[i].vert, sizeof r.vert);
-        r.advance = src[i].width;
-        r.flipped = src[i].flipped;
-        f->character_rects.push_back(r);
+    std::vector<Font::CharacterRect> rects;
+    if (infos && infos->begin && infos->length > 0) {
+        const auto* src = static_cast<const ManagedCharacterInfo*>(infos->begin);
+        rects.reserve(size_t(infos->length));
+        for (int32_t i = 0; i < infos->length; i++) {
+            Font::CharacterRect r;
+            r.index = uint32_t(src[i].index);
+            std::memcpy(r.uv, src[i].uv, sizeof r.uv);
+            std::memcpy(r.vert, src[i].vert, sizeof r.vert);
+            r.advance = src[i].width;
+            r.flipped = src[i].flipped;
+            rects.push_back(r);
+        }
     }
+    f->set_character_rects(std::move(rects));
 }
 
 // --- TextGenerator ---------------------------------------------------------------------------------------------------

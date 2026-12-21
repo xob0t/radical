@@ -793,6 +793,7 @@ void test_text_generator_lifetime() {
     font->font_size = 16.0f;
     font->line_spacing = 20.0f;
     font->ascent = 14.0f;
+    std::vector<text::Font::CharacterRect> rects;
     for (uint32_t cp : {'A', 'B'}) {
         text::Font::CharacterRect r;
         r.index = cp;
@@ -805,8 +806,9 @@ void test_text_generator_lifetime() {
         r.vert[2] = 10.0f;
         r.vert[3] = -12.0f;
         r.advance = 12.0f;
-        font->character_rects.push_back(r);
+        rects.push_back(r);
     }
+    font->set_character_rects(std::move(rects));
     Utf16Span msg("AB");
     Color white{1, 1, 1, 1};
     uint32_t err = 0;
