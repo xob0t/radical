@@ -560,6 +560,33 @@ class PreswizzleDxtTest(unittest.TestCase):
             self.assertEqual([r.file for r in subst.read_manifest(m_ab_ord.read_bytes()).textures],
                              ['sharedassets1.assets', 'level0'])
 
+            # Writer.write(..., file_order=...) must register asset and stream names in final sorted order so
+            # inserting b.assets before a.assets matches inserting a.assets before b.assets AND matches merge_packs.
+            order_ab = ['a.assets', 'b.assets']
+            w_ba = subst.Writer('build-913', lz4=True, preswizzle_dxt=True)
+            w_ba.add('b.assets', 20, asset('b_d5', path='b.assets.resS', off=0), subst.DXT5, 16, 64, 7, d5)
+            w_ba.add('a.assets', 10, asset('a_d1', path='a.assets.resS', off=0), subst.DXT1, 64, 16, 7, d1)
+            man_w_ba = w_ba.write(tmp / 'writer_ba', file_order=order_ab)
+
+            w_ab = subst.Writer('build-913', lz4=True, preswizzle_dxt=True)
+            w_ab.add('a.assets', 10, asset('a_d1', path='a.assets.resS', off=0), subst.DXT1, 64, 16, 7, d1)
+            w_ab.add('b.assets', 20, asset('b_d5', path='b.assets.resS', off=0), subst.DXT5, 16, 64, 7, d5)
+            man_w_ab = w_ab.write(tmp / 'writer_ab', file_order=order_ab)
+
+            w_only_a = subst.Writer('build-913', lz4=True, preswizzle_dxt=True)
+            w_only_a.add('a.assets', 10, asset('a_d1', path='a.assets.resS', off=0), subst.DXT1, 64, 16, 7, d1)
+            p_only_a = w_only_a.write(tmp / 'only_a')
+
+            w_only_b = subst.Writer('build-913', lz4=True, preswizzle_dxt=True)
+            w_only_b.add('b.assets', 20, asset('b_d5', path='b.assets.resS', off=0), subst.DXT5, 16, 64, 7, d5)
+            p_only_b = w_only_b.write(tmp / 'only_b')
+
+            man_m_ab = subst.merge_packs([p_only_b, p_only_a], tmp / 'merge_only_ab', file_order=order_ab)
+            self.assertEqual(man_w_ba.read_bytes(), man_w_ab.read_bytes())
+            self.assertEqual(man_w_ba.read_bytes(), man_m_ab.read_bytes())
+            self.assertEqual(subst.manifest_sha256(man_w_ba), subst.manifest_sha256(man_w_ab))
+            self.assertEqual(subst.manifest_sha256(man_w_ba), subst.manifest_sha256(man_m_ab))
+
             # Repack linear -> --preswizzle-dxt -> linear round-trip via CLI.
             w_lin = subst.Writer('build-913', lz4=True, preswizzle_dxt=False)
             w_lin.add('sharedassets0.assets', 1, asset('d1', off=0), subst.DXT1, 64, 16, 7, d1)

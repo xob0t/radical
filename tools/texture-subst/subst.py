@@ -567,17 +567,21 @@ class Writer:
 
         unpacked = [self._unpack_item(it) for it in self.items]
         if file_order is not None:
-            present = {it[0].lower(): it[0] for it in unpacked}
-            for fname in file_order:
-                actual = present.get(fname.lower())
-                if actual is not None:
-                    name_index(actual)
-        for it in unpacked:
-            name_index(it[0])
-        for it in unpacked:
-            if it[2].data_kind == STREAM:
-                name_index(it[2].stream_path)
-        items = sorted(unpacked, key=lambda it: (index[it[0]], it[1]))
+            rank = {fname.lower(): idx for idx, fname in enumerate(file_order)}
+            fallback = len(rank)
+            items = sorted(unpacked, key=lambda it: (rank.get(it[0].lower(), fallback), it[0].lower(), it[0], it[1]))
+            for it in items:
+                name_index(it[0])
+            for it in items:
+                if it[2].data_kind == STREAM:
+                    name_index(it[2].stream_path)
+        else:
+            for it in unpacked:
+                name_index(it[0])
+            for it in unpacked:
+                if it[2].data_kind == STREAM:
+                    name_index(it[2].stream_path)
+            items = sorted(unpacked, key=lambda it: (index[it[0]], it[1]))
         for a, b in zip(items, items[1:]):
             if (a[0], a[1]) == (b[0], b[1]):
                 raise SubstError(f'{a[0]} {a[1]} added twice')
