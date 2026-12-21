@@ -14,9 +14,20 @@ namespace RadicalConformance
         Collider2D m_casterInside;
         Collider2D m_casterEdge;
         Collider2D m_casterFar;
+        Collider2D m_casterOffset;
+        Collider2D m_casterOffsetMove;
+        Collider2D m_casterChild;
+        Collider2D m_casterChildOffset;
+        Collider2D m_casterRotOffset;
+        Collider2D m_casterCapsule;
         Rigidbody2D m_rbInside;
         Rigidbody2D m_rbEdge;
         Rigidbody2D m_rbFar;
+        Rigidbody2D m_rbOffset;
+        Rigidbody2D m_rbOffsetMove;
+        Rigidbody2D m_rbChild;
+        Rigidbody2D m_rbChildOffset;
+        Rigidbody2D m_rbRotOffset;
         int m_step;
         public override int Frames { get { return 10; } }
 
@@ -25,6 +36,7 @@ namespace RadicalConformance
         const int LayerClusterA = 10;
         const int LayerClusterB = 11;
         const int LayerCaster = 12;
+        const int LayerCasterExtra = 13;
 
         static readonly Vector2 IsoCenter = new Vector2(100f, 0f);
         static readonly Vector2 IsoInside = new Vector2(100.3f, 0.2f);
@@ -52,6 +64,88 @@ namespace RadicalConformance
             MakeCaster("CasterIn", IsoInside, out m_casterInside, out m_rbInside, true);
             MakeCaster("CasterEdge", IsoEdge, out m_casterEdge, out m_rbEdge, false);
             MakeCaster("CasterFar", IsoFar, out m_casterFar, out m_rbFar, false);
+
+            // Offset, child, rotated, and capsule casters on LayerCasterExtra so in_sib tests on LayerCaster stay isolated.
+            {
+                var go = new GameObject("CasterOffset");
+                go.transform.SetParent(transform, false);
+                go.transform.position = new Vector3(IsoInside.x, IsoInside.y, 0f);
+                go.layer = LayerCasterExtra;
+                m_rbOffset = go.AddComponent<Rigidbody2D>();
+                m_rbOffset.bodyType = RigidbodyType2D.Kinematic;
+                var box = go.AddComponent<BoxCollider2D>();
+                box.size = new Vector2(0.5f, 0.9f);
+                box.offset = new Vector2(0.4f, -0.1f);
+                m_casterOffset = box;
+            }
+            {
+                var go = new GameObject("CasterOffsetMove");
+                go.transform.SetParent(transform, false);
+                go.transform.position = new Vector3(IsoFar.x, IsoFar.y, 0f);
+                go.layer = LayerCasterExtra;
+                m_rbOffsetMove = go.AddComponent<Rigidbody2D>();
+                m_rbOffsetMove.bodyType = RigidbodyType2D.Kinematic;
+                var box = go.AddComponent<BoxCollider2D>();
+                box.size = new Vector2(0.5f, 0.9f);
+                box.offset = new Vector2(0.4f, 0.1f);
+                m_casterOffsetMove = box;
+            }
+            {
+                var parent = new GameObject("CasterChildParent");
+                parent.transform.SetParent(transform, false);
+                parent.transform.position = new Vector3(99.8f, -0.2f, 0f);
+                parent.layer = LayerCasterExtra;
+                m_rbChild = parent.AddComponent<Rigidbody2D>();
+                m_rbChild.bodyType = RigidbodyType2D.Kinematic;
+                var child = new GameObject("CasterChild");
+                child.transform.SetParent(parent.transform, false);
+                child.transform.localPosition = new Vector3(0.5f, 0.4f, 0f);
+                child.layer = LayerCasterExtra;
+                var box = child.AddComponent<BoxCollider2D>();
+                box.size = new Vector2(0.5f, 0.9f);
+                m_casterChild = box;
+            }
+            {
+                var parent = new GameObject("CasterChildOffParent");
+                parent.transform.SetParent(transform, false);
+                parent.transform.position = new Vector3(99.8f, -0.2f, 0f);
+                parent.layer = LayerCasterExtra;
+                m_rbChildOffset = parent.AddComponent<Rigidbody2D>();
+                m_rbChildOffset.bodyType = RigidbodyType2D.Kinematic;
+                var child = new GameObject("CasterChildOff");
+                child.transform.SetParent(parent.transform, false);
+                child.transform.localPosition = new Vector3(0.5f, 0.4f, 0f);
+                child.layer = LayerCasterExtra;
+                var box = child.AddComponent<BoxCollider2D>();
+                box.size = new Vector2(0.5f, 0.9f);
+                box.offset = new Vector2(0.2f, -0.1f);
+                m_casterChildOffset = box;
+            }
+            {
+                var go = new GameObject("CasterRotOffset");
+                go.transform.SetParent(transform, false);
+                go.transform.position = new Vector3(IsoInside.x, IsoInside.y, 0f);
+                go.transform.rotation = Quaternion.Euler(0f, 0f, 90f);
+                go.layer = LayerCasterExtra;
+                m_rbRotOffset = go.AddComponent<Rigidbody2D>();
+                m_rbRotOffset.bodyType = RigidbodyType2D.Kinematic;
+                var box = go.AddComponent<BoxCollider2D>();
+                box.size = new Vector2(0.5f, 0.9f);
+                box.offset = new Vector2(0.2f, -0.1f);
+                m_casterRotOffset = box;
+            }
+            {
+                var go = new GameObject("CasterCapsule");
+                go.transform.SetParent(transform, false);
+                go.transform.position = new Vector3(IsoInside.x, IsoInside.y, 0f);
+                go.layer = LayerCasterExtra;
+                var rb = go.AddComponent<Rigidbody2D>();
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                var cap = go.AddComponent<CapsuleCollider2D>();
+                cap.size = new Vector2(0.5f, 0.9f);
+                cap.direction = CapsuleDirection2D.Vertical;
+                m_casterCapsule = cap;
+            }
         }
 
         BoxCollider2D MakeBox(string name, Vector3 pos, Vector2 size, int layer, bool isTrigger)
@@ -116,12 +210,33 @@ namespace RadicalConformance
                    ";n=" + Conf.V(h.normal);
         }
 
+        static string HitCentroidStr(RaycastHit2D[] hits, int n)
+        {
+            if (n == 0) return "0";
+            var h = hits[0];
+            return n + ":" + h.collider.name +
+                   "@d=" + Conf.F(h.distance) +
+                   ";fr=" + Conf.F(h.fraction) +
+                   ";pt=" + Conf.P(h.point.x) + "," + Conf.P(h.point.y) +
+                   ";ct=" + Conf.V(h.centroid) +
+                   ";n=" + Conf.P(h.normal.x) + "," + Conf.P(h.normal.y);
+        }
+
         static string HitsStr(RaycastHit2D[] hits, int n)
         {
             if (n == 0) return "0";
             var parts = new List<string>(n);
             for (int i = 0; i < n; i++) parts.Add(HitStr(hits[i]));
             return n + ":" + string.Join("|", parts.ToArray());
+        }
+
+        static string SortedHitNames(RaycastHit2D[] hits, int n)
+        {
+            if (n == 0) return "0";
+            var parts = new List<string>(n);
+            for (int i = 0; i < n; i++) parts.Add(hits[i].collider.name);
+            parts.Sort(System.StringComparer.Ordinal);
+            return n + ":" + string.Join(",", parts.ToArray());
         }
 
         static string HitNames(RaycastHit2D[] hits, int n)
@@ -252,9 +367,9 @@ namespace RadicalConformance
             n = m_casterInside.Cast(Vector2.right, filterIso, hits, 0f, true);
             Conf.Add("in_r_0", HitsStr(hits, n));
             n = m_casterInside.Cast(Vector2.zero, Filter(maskIsoAndCaster, true), hits, 0.01f, true);
-            Conf.Add("in_sib_ignore", HitNames(hits, n));
+            Conf.Add("in_sib_ignore", SortedHitNames(hits, n));
             n = m_casterInside.Cast(Vector2.zero, Filter(maskIsoAndCaster, true), hits, 0.01f, false);
-            Conf.Add("in_sib_keep", HitNames(hits, n));
+            Conf.Add("in_sib_keep", SortedHitNames(hits, n));
             n = m_casterInside.Raycast(Vector2.zero, filterIso, hits, 0.01f);
             Conf.Add("col_ray_in_001", HitsStr(hits, n));
             Conf.End();
@@ -274,6 +389,54 @@ namespace RadicalConformance
             Conf.Add("far_001", HitsStr(hits, n));
             n = m_rbInside.Cast(Vector2.right, filterIso, hits, 0f);
             Conf.Add("in_r_0", HitsStr(hits, n));
+            Conf.End();
+
+            // --- 7b. Offset, child, and rotated collider centroids (exact centroid bits, 1e-4 point/normal) ---
+            Conf.Begin("cast_centroids");
+            n = m_casterOffset.Cast(Vector2.zero, filterIso, hits, 0.01f, true);
+            Conf.Add("col_off_0", HitCentroidStr(hits, n));
+            n = m_rbOffset.Cast(Vector2.zero, filterIso, hits, 0.01f);
+            Conf.Add("rb_off_0", HitCentroidStr(hits, n));
+            n = m_casterOffsetMove.Cast(Vector2.left, filterIso, hits, 10f, true);
+            Conf.Add("col_off_move", n > 0 ? hits[0].collider.name + ";startx=" + Conf.P(hits[0].centroid.x + hits[0].distance) + ";cty=" + Conf.F(hits[0].centroid.y) : "0");
+            n = m_rbOffsetMove.Cast(Vector2.left, filterIso, hits, 10f);
+            Conf.Add("rb_off_move", n > 0 ? hits[0].collider.name + ";startx=" + Conf.P(hits[0].centroid.x + hits[0].distance) + ";cty=" + Conf.F(hits[0].centroid.y) : "0");
+            n = m_casterChild.Cast(Vector2.zero, filterIso, hits, 0.01f, true);
+            Conf.Add("col_child_0", HitCentroidStr(hits, n));
+            n = m_rbChild.Cast(Vector2.zero, filterIso, hits, 0.01f);
+            Conf.Add("rb_child_0", HitCentroidStr(hits, n));
+            n = m_casterChildOffset.Cast(Vector2.zero, filterIso, hits, 0.01f, true);
+            Conf.Add("col_child_off_0", HitCentroidStr(hits, n));
+            n = m_rbChildOffset.Cast(Vector2.zero, filterIso, hits, 0.01f);
+            Conf.Add("rb_child_off_0", HitCentroidStr(hits, n));
+            n = m_casterRotOffset.Cast(Vector2.zero, filterIso, hits, 0.01f, true);
+            Conf.Add("col_rot_off_0", HitCentroidStr(hits, n));
+            n = m_rbRotOffset.Cast(Vector2.zero, filterIso, hits, 0.01f);
+            Conf.Add("rb_rot_off_0", HitCentroidStr(hits, n));
+            Conf.End();
+
+            // --- 7c. CapsuleCast & CapsuleCollider2D.Cast normal-angle filtering ---
+            Conf.Begin("capsule_normal_filter");
+            n = Physics2D.CapsuleCast(IsoInside, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.zero, filterIso, hits, 0.01f);
+            Conf.Add("cap_all", HitsStr(hits, n));
+            n = Physics2D.CapsuleCast(IsoInside, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.zero, NormalFilter(maskIso, 0f, 10f, false), hits, 0.01f);
+            Conf.Add("cap_na_0_10", HitsStr(hits, n));
+            n = Physics2D.CapsuleCast(IsoInside, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.zero, NormalFilter(maskIso, 80f, 100f, false), hits, 0.01f);
+            Conf.Add("cap_na_80_100", HitsStr(hits, n));
+            n = Physics2D.CapsuleCast(IsoInside, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.zero, NormalFilter(maskIso, 170f, 190f, false), hits, 0.01f);
+            Conf.Add("cap_na_170_190", HitsStr(hits, n));
+            n = Physics2D.CapsuleCast(IsoInside, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.zero, NormalFilter(maskIso, 0f, 10f, true), hits, 0.01f);
+            Conf.Add("cap_na_out_0_10", HitsStr(hits, n));
+            n = m_casterCapsule.Cast(Vector2.zero, filterIso, hits, 0.01f, true);
+            Conf.Add("col_cap_all", HitsStr(hits, n));
+            n = m_casterCapsule.Cast(Vector2.zero, NormalFilter(maskIso, 0f, 10f, false), hits, 0.01f, true);
+            Conf.Add("col_cap_na_0_10", HitsStr(hits, n));
+            n = m_casterCapsule.Cast(Vector2.zero, NormalFilter(maskIso, 80f, 100f, false), hits, 0.01f, true);
+            Conf.Add("col_cap_na_80_100", HitsStr(hits, n));
+            n = m_casterCapsule.Cast(Vector2.zero, NormalFilter(maskIso, 170f, 190f, false), hits, 0.01f, true);
+            Conf.Add("col_cap_na_170_190", HitsStr(hits, n));
+            n = m_casterCapsule.Cast(Vector2.zero, NormalFilter(maskIso, 0f, 10f, true), hits, 0.01f, true);
+            Conf.Add("col_cap_na_out_0_10", HitsStr(hits, n));
             Conf.End();
 
             // --- 8. queriesStartInColliders = false ---

@@ -3746,6 +3746,132 @@ int main() {
         expect(ray_tiny_hi.size() == 1 && ray_tiny_hi[0].normal.x == -1.0f && ray_tiny_lo.size() == 1 &&
                    ray_tiny_lo[0].normal.x == 0.0f && ray_dir_nan.size() == 1 && ray_dir_nan[0].normal.x == 0.0f,
                "Raycast tiny/NaN direction matches Unity NormalizeSafe threshold");
+
+        // 11h. Strict weak ordering with NaN Transform.z ([1, NaN, -1]) across multi-hit and *_first queries.
+        {
+            GameObject* nz_pos = make_go("nz_pos", {350.0f, 0.0f, 1.0f}, 13);
+            Collider2D* nz_pos_c = add_box(nz_pos, {2.0f, 2.0f}, false);
+            GameObject* nz_nan = make_go("nz_nan", {350.0f, 0.0f, kNan}, 13);
+            Collider2D* nz_nan_c = add_box(nz_nan, {2.0f, 2.0f}, false);
+            GameObject* nz_neg = make_go("nz_neg", {350.0f, 0.0f, -1.0f}, 13);
+            Collider2D* nz_neg_c = add_box(nz_neg, {2.0f, 2.0f}, false);
+            steps(1);
+
+            ContactFilter f_nz;
+            f_nz.use_layer_mask = true;
+            f_nz.layer_mask = 1 << 13;
+            f_nz.use_triggers = true;
+
+            auto r_nz = raycast({350.0f, 0.0f}, {0.0f, 0.0f}, 0.01f, f_nz);
+            Hit rf_nz{};
+            const bool rf_ok = raycast_first({350.0f, 0.0f}, {0.0f, 0.0f}, 0.01f, f_nz, rf_nz);
+            expect(r_nz.size() == 3 && r_nz[0].collider == nz_neg_c && r_nz[1].collider == nz_pos_c &&
+                       r_nz[2].collider == nz_nan_c && rf_ok && rf_nz.collider == r_nz[0].collider,
+                   "NaN Transform.z [1, NaN, -1]: zero-dir raycast and raycast_first agree (finite sorted, NaN last)");
+
+            SmallBuf<Hit, 32> l_nz;
+            linecast({350.0f, 0.0f}, {350.0f, 0.0f}, f_nz, l_nz);
+            Hit lf_nz{};
+            const bool lf_ok = linecast_first({350.0f, 0.0f}, {350.0f, 0.0f}, f_nz, lf_nz);
+            expect(l_nz.size() == 3 && l_nz[0].collider == nz_neg_c && l_nz[2].collider == nz_nan_c && lf_ok &&
+                       lf_nz.collider == l_nz[0].collider,
+                   "NaN Transform.z [1, NaN, -1]: zero-length linecast and linecast_first agree");
+
+            auto ov_nz = overlap_point({350.0f, 0.0f}, f_nz);
+            Collider2D* ovf_nz = overlap_point_first({350.0f, 0.0f}, f_nz);
+            expect(ov_nz.size() == 3 && ov_nz[0] == nz_neg_c && ov_nz[1] == nz_pos_c && ov_nz[2] == nz_nan_c &&
+                       ovf_nz == ov_nz[0],
+                   "NaN Transform.z [1, NaN, -1]: overlap_point and overlap_point_first agree");
+
+            destroy(nz_neg);
+            destroy(nz_nan);
+            destroy(nz_pos);
+        }
+
+        // 11i. Offset & child collider centroids in Collider2D.Cast / Rigidbody2D.Cast (Unity uses body origin).
+        {
+            GameObject* off_go = make_go("off_caster", {100.3f, 0.2f, 0.0f}, 12);
+            add_body(off_go, 1);
+            Collider2D* off_col = add_box(off_go, {0.5f, 0.9f}, false);
+            off_col->offset = {0.4f, -0.1f};
+            collider_changed(off_col);
+
+            GameObject* off_move_go = make_go("off_move_caster", {105.0f, 0.0f, 0.0f}, 12);
+            add_body(off_move_go, 1);
+            Collider2D* off_move_col = add_box(off_move_go, {0.5f, 0.9f}, false);
+            off_move_col->offset = {0.4f, 0.1f};
+            collider_changed(off_move_col);
+
+            GameObject* ch_parent = make_go("ch_parent", {99.8f, -0.2f, 0.0f}, 12);
+            add_body(ch_parent, 1);
+            GameObject* ch_go = make_go("ch_child", {0.5f, 0.4f, 0.0f}, 12);
+            ch_go->transform()->set_parent(ch_parent->transform(), false);
+            Collider2D* ch_col = add_box(ch_go, {0.5f, 0.9f}, false);
+            ch_col->offset = {0.2f, -0.1f};
+            collider_changed(ch_col);
+
+            steps(1);
+
+            auto oh = collider_cast({off_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+            expect(oh.size() == 1 && oh[0].collider == iso_col && std::fabs(oh[0].point.x - 100.725f) < 1e-4f &&
+                       std::fabs(oh[0].point.y - 0.1f) < 1e-4f && std::fabs(oh[0].centroid.x - 100.3f) < 1e-5f &&
+                       std::fabs(oh[0].centroid.y - 0.2f) < 1e-5f,
+                   "offset Collider2D.Cast reports body origin as centroid and offset box manifold point (matches Unity)");
+
+            auto omh = collider_cast({off_move_col}, {-1.0f, 0.0f}, 10.0f, f_iso, true);
+            expect(omh.size() == 1 && omh[0].collider == iso_col &&
+                       std::fabs((omh[0].centroid.x + omh[0].distance) - 105.0f) < 1e-4f &&
+                       std::fabs(omh[0].centroid.y) < 1e-5f,
+                   "moving offset Collider2D.Cast tracks centroid from body origin (matches Unity)");
+
+            auto chh = collider_cast({ch_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+            expect(chh.size() == 1 && chh[0].collider == iso_col && std::fabs(chh[0].point.x - 100.625f) < 1e-4f &&
+                       std::fabs(chh[0].point.y - 0.1f) < 1e-4f && std::fabs(chh[0].centroid.x - 99.8f) < 1e-5f &&
+                       std::fabs(chh[0].centroid.y - (-0.2f)) < 1e-5f,
+                   "child+offset Collider2D.Cast reports attached Rigidbody2D origin as centroid (matches Unity)");
+
+            destroy(ch_go);
+            destroy(ch_parent);
+            destroy(off_move_go);
+            destroy(off_go);
+        }
+
+        // 11j. CapsuleCast & CapsuleCollider2D.Cast normal-angle filtering must not leak end-cap normals.
+        {
+            ContactFilter f_na_out = f_na_pass;
+            f_na_out.use_outside_normal_angle = true;
+
+            expect(shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_pass).size() == 1 &&
+                       shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_fail).empty() &&
+                       shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_out).empty(),
+                   "CapsuleCast useNormalAngle 80-100 deg rejects +X overlap without leaking +Y end-cap hit");
+
+            // End-cap-only overlap (capsule center at y=1.3 above IsoBox top y=1.0, bottom cap at y=1.1 with r=0.25)
+            // still resolves against the end cap with +Y normal (90 deg).
+            auto cap_tip = shape_cast(2, {100.3f, 1.3f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_fail);
+            expect(cap_tip.size() == 1 && cap_tip[0].collider == iso_col && cap_tip[0].normal.y > 0.99f,
+                   "CapsuleCast with end-cap-only overlap reports +Y normal and passes 80-100 deg filter");
+
+            GameObject* cap_go = make_go("cap_caster", {100.3f, 0.2f, 0.0f}, 12);
+            add_body(cap_go, 1);
+            auto* cap_col = new Collider2D(ClassID::CapsuleCollider2D);
+            cap_col->size = box_sz;
+            cap_col->direction = 0;
+            cap_go->add_component(cap_col);
+            mark_dirty();
+            steps(1);
+
+            auto ccap_all = collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+            expect(ccap_all.size() == 1 && ccap_all[0].collider == iso_col &&
+                       std::fabs(ccap_all[0].point.x - 100.53f) < 1e-4f &&
+                       std::fabs(ccap_all[0].point.y - 0.2f) < 1e-4f && ccap_all[0].normal.x == 1.0f &&
+                       collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_pass, true).size() == 1 &&
+                       collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_fail, true).empty() &&
+                       collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_out, true).empty(),
+                   "CapsuleCollider2D.Cast matches CapsuleCast point/normal and useNormalAngle filtering");
+
+            destroy(cap_go);
+        }
         (void)trig_col;
 
         destroy(far_caster_go);
