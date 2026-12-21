@@ -1,0 +1,427 @@
+// D3D11 pipeline state cache key exactness (RasterKey, blend_state_key, depth_state_key) and
+// Program::blend_override / gfx::draw_blend parity on the D3D11 device.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+#include <vector>
+
+#include "gfx/d3d11/hlsl.h"
+#include "gfx/d3d11/state_keys.h"
+#include "gfx/device.h"
+
+using namespace radical;
+using namespace radical::gfx;
+using namespace radical::gfx::d3d11;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) g_fail++;
+}
+
+float float_from_bits(uint32_t bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+uint64_t legacy_lossy_raster_key(const PipelineState& st) {
+    int32_t ofs_f = 0, ofs_u = 0;
+    std::memcpy(&ofs_f, &st.offset_factor, 4);
+    std::memcpy(&ofs_u, &st.offset_units, 4);
+    return uint64_t(st.cull) | (uint64_t(st.front_ccw) << 2) | (uint64_t(st.depth_clip) << 3) |
+           (uint64_t(st.scissor) << 4) | ((uint64_t(uint32_t(ofs_f)) * 31 + uint64_t(uint32_t(ofs_u))) << 5);
+}
+
+bool close_to(uint8_t a, int b) { return std::abs(int(a) - b) <= 1; }
+
+bool pixel_is(Device* dev, Texture* t, int x, int y, int r, int g, int b) {
+    std::vector<uint8_t> px;
+    if (!dev->read_pixels(t, x, y, 1, 1, px) || px.size() < 4) return false;
+    return close_to(px[0], r) && close_to(px[1], g) && close_to(px[2], b);
+}
+
+void test_raster_key_exactness() {
+    // 1. Pair with colliding legacy lossy hash: 31 * 0x06640210 + 0x00000010 == 0xc61c4000 (-10000.0f).
+    PipelineState a;
+    a.cull = 0;
+    a.offset_factor = float_from_bits(0x06640210u);
+    a.offset_units = float_from_bits(0x00000010u);
+
+    PipelineState b;
+    b.cull = 0;
+    b.offset_factor = 0.0f;
+    b.offset_units = -10000.0f;
+
+    check(legacy_lossy_raster_key(a) == legacy_lossy_raster_key(b),
+          "legacy raster key collides on distinct depth-bias states");
+    const RasterKey ka = RasterKey::from(a);
+    const RasterKey kb = RasterKey::from(b);
+    check(!(ka == kb), "RasterKey distinguishes colliding depth-bias states");
+    check(ka.depth_bias == 0 && kb.depth_bias == -10000, "RasterKey records exact int32 depth_bias");
+
+    // 2. Pair with colliding legacy hash via 64-bit shift overflow (top 5 bits shifted off in legacy key).
+    PipelineState hi1;
+    hi1.offset_factor = float_from_bits(0x40000000u);  // 2.0f
+    hi1.offset_units = 1.0f;                           // 0x3f800000u
+    PipelineState hi2 = hi1;
+    // Adding 2^59 / 31? Instead, vary offset_factor by 1 and offset_units by -31 (exact same 31*f + u).
+    hi2.offset_factor = float_from_bits(0x40000001u);
+    hi2.offset_units = float_from_bits(0x3f800000u - 31u);  // < 1.0f -> INT is 0, whereas hi1 is 1
+    check(legacy_lossy_raster_key(hi1) == legacy_lossy_raster_key(hi2),
+          "legacy raster key collides on nearby float bias pair");
+    check(!(RasterKey::from(hi1) == RasterKey::from(hi2)),
+          "RasterKey distinguishes nearby float bias pair");
+
+    // 3. Pair with colliding legacy key via out-of-range cull bit bleeding into front_ccw.
+    PipelineState c_back;
+    c_back.cull = 4;  // maps to D3D11_CULL_BACK (2)
+    c_back.front_ccw = false;
+    PipelineState c_none;
+    c_none.cull = 0;  // maps to D3D11_CULL_NONE (0)
+    c_none.front_ccw = true;
+    check(legacy_lossy_raster_key(c_back) == legacy_lossy_raster_key(c_none),
+          "legacy raster key collides when cull bit bleeds into front_ccw");
+    check(!(RasterKey::from(c_back) == RasterKey::from(c_none)),
+          "RasterKey separates cull from front_ccw");
+    PipelineState c_back2 = c_back;
+    c_back2.cull = 2;
+    check(RasterKey::from(c_back) == RasterKey::from(c_back2),
+          "RasterKey canonicalizes cull >= 2 to D3D11_CULL_BACK (2)");
+
+    // 4. -0.0f vs +0.0f normalization and fractional depth bias canonicalization.
+    PipelineState pos_zero;
+    pos_zero.offset_factor = +0.0f;
+    pos_zero.offset_units = +0.0f;
+    PipelineState neg_zero;
+    neg_zero.offset_factor = -0.0f;
+    neg_zero.offset_units = -0.0f;
+    check(RasterKey::from(pos_zero) == RasterKey::from(neg_zero),
+          "RasterKey normalizes -0.0f to +0.0f for offset_factor and offset_units");
+    check(RasterKeyHash{}(RasterKey::from(pos_zero)) == RasterKeyHash{}(RasterKey::from(neg_zero)),
+          "RasterKeyHash matches for -0.0f and +0.0f");
+
+    PipelineState trunc_a, trunc_b;
+    trunc_a.offset_units = 3.0f;
+    trunc_b.offset_units = 3.9f;
+    check(RasterKey::from(trunc_a) == RasterKey::from(trunc_b),
+          "RasterKey canonicalizes fractional offset_units that truncate to the same DepthBias");
+
+    // 5. All boolean/enum combinations stay distinct in an unordered_map.
+    std::unordered_map<RasterKey, int, RasterKeyHash> map;
+    int id = 0;
+    for (uint8_t cull = 0; cull <= 2; ++cull)
+        for (int ccw = 0; ccw <= 1; ++ccw)
+            for (int clip = 0; clip <= 1; ++clip)
+                for (int sc = 0; sc <= 1; ++sc) {
+                    PipelineState st;
+                    st.cull = cull;
+                    st.front_ccw = ccw != 0;
+                    st.depth_clip = clip != 0;
+                    st.scissor = sc != 0;
+                    map[RasterKey::from(st)] = ++id;
+                }
+    check(int(map.size()) == 24 && id == 24, "all 24 cull/ccw/depth_clip/scissor combinations are distinct");
+
+    // 6. Non-finite and extreme bias values stay well-defined and reflexive.
+    PipelineState nonfin;
+    nonfin.offset_factor = std::numeric_limits<float>::quiet_NaN();
+    nonfin.offset_units = std::numeric_limits<float>::quiet_NaN();
+    const RasterKey knan = RasterKey::from(nonfin);
+    check(knan == knan && knan.depth_bias == 0 && knan.slope_bias() == 0.0f,
+          "RasterKey sanitizes NaN biases to 0 and preserves reflexivity");
+
+    PipelineState huge;
+    huge.offset_units = 1e30f;
+    check(RasterKey::from(huge).depth_bias == std::numeric_limits<int32_t>::max(),
+          "RasterKey clamps +large offset_units to INT32_MAX without UB");
+    huge.offset_units = -1e30f;
+    check(RasterKey::from(huge).depth_bias == std::numeric_limits<int32_t>::min(),
+          "RasterKey clamps -large offset_units to INT32_MIN without UB");
+}
+
+void test_blend_and_depth_keys() {
+    // Blend key: each of the 7 uint8_t fields occupies its own disjoint lane.
+    BlendState base;
+    const uint64_t base_key = blend_state_key(base);
+    auto mutate_blend = [&](auto fn, const char* name) {
+        BlendState m = base;
+        fn(m);
+        check(blend_state_key(m) != base_key, name);
+    };
+    mutate_blend([](BlendState& b) { b.src = 5; }, "blend_state_key distinguishes src");
+    mutate_blend([](BlendState& b) { b.dst = 10; }, "blend_state_key distinguishes dst");
+    mutate_blend([](BlendState& b) { b.src_alpha = 5; }, "blend_state_key distinguishes src_alpha");
+    mutate_blend([](BlendState& b) { b.dst_alpha = 10; }, "blend_state_key distinguishes dst_alpha");
+    mutate_blend([](BlendState& b) { b.op = 1; }, "blend_state_key distinguishes op");
+    mutate_blend([](BlendState& b) { b.op_alpha = 2; }, "blend_state_key distinguishes op_alpha");
+    mutate_blend([](BlendState& b) { b.write_mask = 10; }, "blend_state_key distinguishes write_mask");
+
+    // Depth-stencil key: disabled stencil ignores masks/faces; enabled stencil distinguishes all fields.
+    PipelineState ds0;
+    ds0.stencil.enabled = false;
+    ds0.stencil.read_mask = 0xAA;
+    PipelineState ds1;
+    ds1.stencil.enabled = false;
+    ds1.stencil.read_mask = 0x55;
+    check(depth_state_key(ds0) == depth_state_key(ds1),
+          "depth_state_key ignores stencil fields when stencil is disabled");
+
+    // Out-of-range stencil compare/op must not alias valid values via bitmasking.
+    PipelineState ds_never;
+    ds_never.stencil.enabled = true;
+    ds_never.stencil.front.comp = 1;  // NEVER
+    PipelineState ds_oob_comp = ds_never;
+    ds_oob_comp.stencil.front.comp = 17;  // compare_func(17) -> ALWAYS, old (17 & 15) == 1 aliased NEVER
+    PipelineState ds_always = ds_never;
+    ds_always.stencil.front.comp = 8;  // ALWAYS
+    check(depth_state_key(ds_oob_comp) != depth_state_key(ds_never),
+          "depth_state_key does not alias out-of-range stencil comp (17) to NEVER (1)");
+    check(depth_state_key(ds_oob_comp) == depth_state_key(ds_always),
+          "depth_state_key canonicalizes out-of-range stencil comp (17) to ALWAYS (8)");
+
+    PipelineState ds_zero;
+    ds_zero.stencil.enabled = true;
+    ds_zero.stencil.back.pass = 1;  // ZERO
+    PipelineState ds_oob_op = ds_zero;
+    ds_oob_op.stencil.back.pass = 9;  // stencil_op(9) -> KEEP, old (9 & 7) == 1 aliased ZERO
+    PipelineState ds_keep = ds_zero;
+    ds_keep.stencil.back.pass = 0;  // KEEP
+    check(depth_state_key(ds_oob_op) != depth_state_key(ds_zero),
+          "depth_state_key does not alias out-of-range stencil op (9) to ZERO (1)");
+    check(depth_state_key(ds_oob_op) == depth_state_key(ds_keep),
+          "depth_state_key canonicalizes out-of-range stencil op (9) to KEEP (0)");
+
+    // draw_blend helper parity check.
+    struct DummyProgram : Program {};
+    DummyProgram ps;
+    BlendState draw_st;
+    draw_st.src = 1;
+    draw_st.dst = 0;
+    draw_st.write_mask = 10;  // R | B
+
+    BlendState r0 = draw_blend(nullptr, draw_st);
+    check(r0.src == 1 && r0.dst == 0 && r0.write_mask == 10, "draw_blend(nullptr) returns draw state");
+
+    ps.blend_override = false;
+    ps.blend.src = 5;
+    ps.blend.dst = 10;
+    ps.blend.write_mask = 15;
+    BlendState r1 = draw_blend(&ps, draw_st);
+    check(r1.src == 1 && r1.dst == 0 && r1.write_mask == 10, "draw_blend ignores ps->blend when blend_override=false");
+
+    ps.blend_override = true;
+    BlendState r2 = draw_blend(&ps, draw_st);
+    check(r2.src == 5 && r2.dst == 10 && r2.write_mask == 10,
+          "draw_blend uses ps->blend factors/ops while preserving draw write_mask");
+}
+
+void test_d3d11_gpu_behavior() {
+    Device* dev = device();
+    if (!dev) {
+        std::printf("SKIP no device for D3D11 GPU tests\n");
+        return;
+    }
+
+    // Full-screen triangle with CW winding in NDC: (-1,-1), (-1,3), (3,-1) at z = 0.5.
+    const char* vs_cw_src =
+        "float4 main(uint id : SV_VertexID) : SV_Position {"
+        "  float2 p = id == 0 ? float2(-1, -1) : (id == 1 ? float2(-1, 3) : float2(3, -1));"
+        "  return float4(p, 0.5, 1);"
+        "}";
+    // Full-screen triangle with CCW winding in NDC: (-1,-1), (3,-1), (-1,3) at z = 0.5.
+    const char* vs_ccw_src =
+        "float4 main(uint id : SV_VertexID) : SV_Position {"
+        "  float2 p = id == 0 ? float2(-1, -1) : (id == 1 ? float2(3, -1) : float2(-1, 3));"
+        "  return float4(p, 0.5, 1);"
+        "}";
+    const char* ps_green_src = "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
+    const char* ps_blend_src = "float4 main() : SV_Target { return float4(0.5, 0.25, 1.0, 1.0); }";
+
+    auto vs_cw = compile_hlsl(dev, Stage::Vertex, vs_cw_src);
+    auto vs_ccw = compile_hlsl(dev, Stage::Vertex, vs_ccw_src);
+    auto ps_green = compile_hlsl(dev, Stage::Fragment, ps_green_src);
+    auto ps_blend = compile_hlsl(dev, Stage::Fragment, ps_blend_src);
+    if (!vs_cw || !vs_ccw || !ps_green || !ps_blend) {
+        std::printf("SKIP no HLSL compiler for D3D11 GPU tests\n");
+        return;
+    }
+
+    TextureDesc color_desc;
+    color_desc.width = 64;
+    color_desc.height = 64;
+    color_desc.format = Format::RGBA8;
+    color_desc.render_target = true;
+    auto color = dev->create_texture(color_desc);
+
+    TextureDesc depth_desc = color_desc;
+    depth_desc.format = Format::D24S8;
+    auto depth = dev->create_texture(depth_desc);
+    check(color && depth, "created RGBA8 + D24S8 render targets");
+    if (!color || !depth) return;
+
+    dev->set_render_target(color.get(), depth.get());
+    dev->set_viewport(Viewport{0, 0, 64, 64});
+    const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+
+    // GPU Test 1: Depth-bias states that collided under the legacy lossy raster key.
+    {
+        DrawCall c;
+        c.vs = vs_cw.get();
+        c.ps = ps_green.get();
+        c.index_count = 3;
+        c.state.ztest = 2;  // Less (against depth cleared to 0.5, triangle is at z = 0.5)
+        c.state.zwrite = false;
+        c.state.cull = 0;
+
+        // First draw: bias 0 (with bits colliding against offset_units=-10000 in the legacy key).
+        c.state.offset_factor = float_from_bits(0x06640210u);
+        c.state.offset_units = float_from_bits(0x00000010u);
+        dev->clear(true, red, true, 0.5f, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 32, 32, 255, 0, 0),
+              "GPU: depth-bias 0 at z==0.5 fails Less test (background stays red)");
+
+        // Second draw: negative depth bias -10000 pushes z < 0.5 so Less test passes.
+        // Under the legacy lossy key, this collided with the first draw and stayed red.
+        c.state.offset_factor = 0.0f;
+        c.state.offset_units = -10000.0f;
+        dev->clear(true, red, true, 0.5f, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 32, 32, 0, 255, 0),
+              "GPU: depth-bias -10000 does not collide with prior raster state (draws green)");
+    }
+
+    // GPU Test 2: Cull vs front_ccw (collided in legacy key when cull=4 bled into front_ccw).
+    {
+        DrawCall c;
+        c.vs = vs_ccw.get();
+        c.ps = ps_green.get();
+        c.index_count = 3;
+        c.state.ztest = 8;  // Always
+        c.state.zwrite = false;
+
+        // First draw: cull = 4 (maps to D3D11_CULL_BACK), front_ccw = false -> CCW triangle is culled.
+        c.state.cull = 4;
+        c.state.front_ccw = false;
+        dev->clear(true, red, false, 0, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 32, 32, 255, 0, 0),
+              "GPU: cull=4 (Back) with front_ccw=false culls CCW triangle");
+
+        // Second draw: cull = 0 (None), front_ccw = true -> legacy key was identical (4), must draw green.
+        c.state.cull = 0;
+        c.state.front_ccw = true;
+        dev->clear(true, red, false, 0, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 32, 32, 0, 255, 0),
+              "GPU: cull=0 with front_ccw=true does not collide with cull=4 (draws green)");
+    }
+
+    // GPU Test 3: Scissor enable distinction.
+    {
+        DrawCall c;
+        c.vs = vs_cw.get();
+        c.ps = ps_green.get();
+        c.index_count = 3;
+        c.state.ztest = 8;
+        c.state.zwrite = false;
+        c.state.cull = 0;
+
+        dev->set_scissor(Viewport{0, 0, 16, 16});
+        c.state.scissor = true;
+        dev->clear(true, red, false, 0, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 8, 8, 0, 255, 0) && pixel_is(dev, color.get(), 48, 48, 255, 0, 0),
+              "GPU: scissor=true clips outside scissor rect");
+
+        c.state.scissor = false;
+        dev->clear(true, red, false, 0, false, 0);
+        dev->draw(c);
+        check(pixel_is(dev, color.get(), 8, 8, 0, 255, 0) && pixel_is(dev, color.get(), 48, 48, 0, 255, 0),
+              "GPU: scissor=false draws across full target");
+    }
+
+    // GPU Test 4: -0.0f and +0.0f offset_factor reuse the same cached ID3D11RasterizerState*.
+    {
+        DrawCall c;
+        c.vs = vs_cw.get();
+        c.ps = ps_green.get();
+        c.index_count = 3;
+        c.state.ztest = 8;
+        c.state.zwrite = false;
+        c.state.cull = 0;
+        c.state.offset_factor = +0.0f;
+        c.state.offset_units = +0.0f;
+        dev->draw(c);
+        const uint64_t before = counters().state_changes;
+        c.state.offset_factor = -0.0f;
+        c.state.offset_units = -0.0f;
+        dev->draw(c);
+        check(counters().state_changes == before,
+              "GPU: -0.0f and +0.0f offsets reuse the same cached rasterizer state");
+    }
+
+    // GPU Test 5: D3D11Device::draw() honors gfx::draw_blend(ps, c.state.blend).
+    {
+        const float bg[4] = {0.25f, 0.50f, 0.0f, 1.0f};  // (64, 128, 0, 255)
+        DrawCall c;
+        c.vs = vs_cw.get();
+        c.ps = ps_blend.get();  // outputs (0.50, 0.25, 1.0, 1.0)
+        c.index_count = 3;
+        c.state.ztest = 8;
+        c.state.zwrite = false;
+        c.state.cull = 0;
+        // Draw state requests opaque replace on R and B only (write_mask = R(8) | B(2) = 10).
+        c.state.blend.src = 1;
+        c.state.blend.dst = 0;
+        c.state.blend.src_alpha = 1;
+        c.state.blend.dst_alpha = 0;
+        c.state.blend.op = 0;
+        c.state.blend.op_alpha = 0;
+        c.state.blend.write_mask = 10;
+
+        // Enable program blend override: additive (One, One, Add) with a different write_mask (15) that must be ignored.
+        ps_blend->blend_override = true;
+        ps_blend->blend.src = 1;
+        ps_blend->blend.dst = 1;
+        ps_blend->blend.src_alpha = 1;
+        ps_blend->blend.dst_alpha = 1;
+        ps_blend->blend.op = 0;
+        ps_blend->blend.op_alpha = 0;
+        ps_blend->blend.write_mask = 15;
+
+        dev->clear(true, bg, false, 0, false, 0);
+        dev->draw(c);
+        // Expected: R = 0.25 + 0.50 = 0.75 (191), G = 0.50 (128, masked), B = 0.0 + 1.0 = 1.0 (255).
+        check(pixel_is(dev, color.get(), 32, 32, 191, 128, 255),
+              "GPU: blend_override applies ps->blend factors/ops and preserves draw write_mask");
+
+        // Disable blend_override: draw state's opaque replace on R and B runs instead.
+        ps_blend->blend_override = false;
+        dev->clear(true, bg, false, 0, false, 0);
+        dev->draw(c);
+        // Expected: R = 0.50 (128), G = 0.50 (128, masked), B = 1.0 (255).
+        check(pixel_is(dev, color.get(), 32, 32, 128, 128, 255),
+              "GPU: blend_override=false uses c.state.blend directly");
+    }
+
+    dev->set_render_target(nullptr, nullptr);
+}
+
+}  // namespace
+
+int main() {
+    test_raster_key_exactness();
+    test_blend_and_depth_keys();
+    test_d3d11_gpu_behavior();
+    std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "OK", g_fail);
+    return g_fail ? 1 : 0;
+}
