@@ -9,6 +9,7 @@
 
 #include "assets/assets.h"
 #include "core/log.h"
+#include "core/unity_math.h"
 #include "render/geometry_pool.h"
 #include "render/mesh_decode.h"
 #include "render/objects.h"
@@ -260,28 +261,7 @@ uint32_t index_at(const MeshBlob* b, size_t i) {
 
 // --- format conversion (GetAllocArrayFromChannel) ----------------------------------------------
 
-float half_to_float(uint16_t h) {
-    uint32_t sign = uint32_t(h >> 15) << 31, exp = (h >> 10) & 31, man = h & 1023, bits;
-    if (exp == 0) {
-        if (!man) bits = sign;
-        else {
-            exp = 113;
-            while (!(man & 1024)) {
-                man <<= 1;
-                exp--;
-            }
-            bits = sign | (exp << 23) | ((man & 1023) << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7f800000u | (man << 13);
-    } else {
-        bits = sign | ((exp + 112) << 23) | (man << 13);
-    }
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
+// Mesh Float16 encoder preserves ties-away-from-zero rounding (unlike unity_math::float_to_half's round-to-even).
 uint16_t float_to_half(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
@@ -306,7 +286,7 @@ uint16_t float_to_half(float f) {
 float read_component(gfx::AttribFormat f, const uint8_t* p) {
     switch (f) {
         case gfx::AttribFormat::Float32: { float v; std::memcpy(&v, p, 4); return v; }
-        case gfx::AttribFormat::Float16: { uint16_t v; std::memcpy(&v, p, 2); return half_to_float(v); }
+        case gfx::AttribFormat::Float16: { uint16_t v; std::memcpy(&v, p, 2); return unity_math::half_to_float(v); }
         case gfx::AttribFormat::UNorm8: return float(p[0]) / 255.0f;
         case gfx::AttribFormat::SNorm8: return std::max(float(int8_t(p[0])) / 127.0f, -1.0f);
         case gfx::AttribFormat::UNorm16: { uint16_t v; std::memcpy(&v, p, 2); return float(v) / 65535.0f; }

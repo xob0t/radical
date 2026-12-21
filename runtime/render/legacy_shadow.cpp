@@ -127,24 +127,6 @@ gfx::ProgramLayout cg_cutout_fragment_layout() {
     };
     return layout;
 }
-
-std::unique_ptr<gfx::Program> compile_gxm_program(gfx::Device* dev, gfx::Stage stage, const char* label,
-                                                  const char* source, const gfx::ProgramLayout* layout) {
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        gfx::gxm::CompileResult r;
-        if (!gfx::gxm::compile(stage, source, {}, r, attempt > 0)) {
-            RERROR("render", "%s: Cg to GXP failed: %s", label, r.log.c_str());
-            return nullptr;
-        }
-        if (auto p = dev->create_program(stage, r.gxp.data(), r.gxp.size(), layout)) {
-            p->debug_name = label;
-            return p;
-        }
-        if (!r.from_cache) return nullptr;
-        RWARN("render", "%s: cached GXP rejected by device; compiling again", label);
-    }
-    return nullptr;
-}
 #endif
 
 struct Resources {

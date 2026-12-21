@@ -22,6 +22,7 @@
 #include "render/material.h"
 #include "render/properties.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
@@ -34,6 +35,9 @@ namespace {
 
 namespace ser = serialize;
 namespace u = serialize::unity;
+
+using detail::color_bits_equal;
+using detail::float_bits_equal;
 
 float compute_inherited_alpha(const GameObject* go) {
     float a = 1.0f;
@@ -702,19 +706,6 @@ inline bool rt_bits_equal(const RectTransform* rt, const uint32_t cached[10]) {
 
 inline void pack_color_bits(const Color& c, uint32_t out[4]) { std::memcpy(out, &c, 16); }
 
-inline bool color_bits_equal(const Color& c, const uint32_t cached[4]) {
-    uint32_t cur[4];
-    std::memcpy(cur, &c, 16);
-    return ((cur[0] ^ cached[0]) | (cur[1] ^ cached[1]) | (cur[2] ^ cached[2]) | (cur[3] ^ cached[3])) == 0;
-}
-
-inline bool float_bits_equal(float a, float b) {
-    uint32_t ua, ub;
-    std::memcpy(&ua, &a, 4);
-    std::memcpy(&ub, &b, 4);
-    return ua == ub;
-}
-
 inline bool rect_bits_equal(const Rect& a, const Rect& b) {
     uint32_t ua[4], ub[4];
     std::memcpy(ua, &a, 16);
@@ -727,15 +718,6 @@ inline bool vec2_bits_equal(const Vector2& a, const Vector2& b) {
     std::memcpy(ua, &a, 8);
     std::memcpy(ub, &b, 8);
     return ((ua[0] ^ ub[0]) | (ua[1] ^ ub[1])) == 0;
-}
-
-inline bool mat4_bits_equal(const Matrix4& a, const Matrix4& b) {
-    uint32_t ua[16], ub[16];
-    std::memcpy(ua, a.m, 64);
-    std::memcpy(ub, b.m, 64);
-    uint32_t diff = 0;
-    for (int i = 0; i < 16; ++i) diff |= (ua[i] ^ ub[i]);
-    return diff == 0;
 }
 
 }  // namespace
@@ -1234,14 +1216,6 @@ inline int gather_canvas_extra_channels(const CanvasMesh& mesh, uint16_t vs_chan
     return n;
 }
 
-inline bool is_identity_matrix(const Matrix4& m) {
-    const float* a = m.m;
-    return a[0] == 1.0f && a[1] == 0.0f && a[2] == 0.0f && a[3] == 0.0f &&
-           a[4] == 0.0f && a[5] == 1.0f && a[6] == 0.0f && a[7] == 0.0f &&
-           a[8] == 0.0f && a[9] == 0.0f && a[10] == 1.0f && a[11] == 0.0f &&
-           a[12] == 0.0f && a[13] == 0.0f && a[14] == 0.0f && a[15] == 1.0f;
-}
-
 void pack_canvas_interleaved(const CanvasMesh& mesh, const CanvasMesh::Channel* pos_ch, int32_t vc,
                              const Matrix4& to_canvas, const Color& tint, float eff_a,
                              const CanvasInterleavedLayout& lay, const CanvasMesh::Channel* const* ex_chs,
@@ -1257,7 +1231,7 @@ void pack_canvas_interleaved(const CanvasMesh& mesh, const CanvasMesh::Channel* 
     const bool no_col = !col_ch || col_ch->dim < 3 || col_ch->data.empty();
 
     const uint8_t* psrc = pos_ch->data.data();
-    const bool identity = is_identity_matrix(to_canvas);
+    const bool identity = to_canvas.is_identity();
     const float m0 = to_canvas.m[0], m1 = to_canvas.m[1], m2 = to_canvas.m[2];
     const float m4 = to_canvas.m[4], m5 = to_canvas.m[5], m6 = to_canvas.m[6];
     const float m8 = to_canvas.m[8], m9 = to_canvas.m[9], m10 = to_canvas.m[10];
@@ -2309,7 +2283,7 @@ bool validate_canvas_cache(CanvasDrawCache& cache, const gfx::Device* dev, const
         cache.batching_on != draw_batching_enabled() || cache.is_overlay != is_overlay || cache.root_canvas != root ||
         cache.start_is_rt != start_is_rt || cache.start_child_count != start_child_count ||
         !float_bits_equal(cache.parent_alpha, parent_alpha) ||
-        !mat4_bits_equal(cache.start_to_canvas, start_to_canvas) ||
+        !cache.start_to_canvas.bit_equals(start_to_canvas) ||
         (start_is_rt && !rect_bits_equal(cache.start_rect, start_rect))) {
         return false;
     }
@@ -2783,8 +2757,8 @@ void replay_cached_draw_list(std::vector<CanvasDrawCache::CachedDraw>& draws,
                     return g && g->dev == dev && g->vb.valid() && g->ib.valid() && g->has_state &&
                            g->mesh_version == d->mesh_version && g->vb_vertex_count == uint32_t(vc) &&
                            g->vb_stride == cmd.layout.vertex_stride && g->vb_channel_mask == lay_ch_mask &&
-                           mat4_bits_equal(g->to_canvas, cmd.single_to_canvas) &&
-                           std::memcmp(&g->color, &cr->color, sizeof(Color)) == 0 &&
+                           g->to_canvas.bit_equals(cmd.single_to_canvas) &&
+                           color_bits_equal(g->color, cr->color) &&
                            float_bits_equal(g->eff_a, cmd.single_eff_a);
                 };
                 const bool gc_fast =
@@ -4738,7 +4712,7 @@ OverlayCompositeEntry* find_or_build_overlay_composite(const gfx::Device* dev, c
                                                        const std::vector<const Canvas*>& run_canvases,
                                                        const std::vector<uint64_t>& run_serials) {
     for (auto& e : g_overlay_composites) {
-        if (e && e->dev == dev && mat4_bits_equal(e->canvas_to_world, canvas_to_world) &&
+        if (e && e->dev == dev && e->canvas_to_world.bit_equals(canvas_to_world) &&
             e->canvases == run_canvases && e->build_serials == run_serials) {
             return e.get();
         }
@@ -4923,7 +4897,7 @@ void render_overlay_canvases() {
             ++i;
             while (i < n) {
                 PreparedOverlay next = prepare_one(overlays[i]);
-                if (next.eligible && mat4_bits_equal(next.c2w, first.c2w)) {
+                if (next.eligible && next.c2w.bit_equals(first.c2w)) {
                     run_items.push_back(next);
                     if (!next.c->draw_cache->draws.empty()) {
                         run_nonempty.push_back(next.c);

@@ -23,6 +23,7 @@
 #include "render/formats.h"
 #include "render/material.h"
 #include "render/renderer.h"
+#include "render/renderer_internal.h"
 #include "render/scene_prewarm.h"
 #include "render/shader.h"
 #include "serialize/asset_db.h"
@@ -35,11 +36,11 @@ namespace {
 namespace ser = serialize;
 namespace u = serialize::unity;
 
-int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
-int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
-int32_t prop_enable_ext_alpha() { static int32_t id = property_id("_EnableExternalAlpha"); return id; }
-int32_t prop_renderer_color() { static int32_t id = property_id("_RendererColor"); return id; }
-int32_t prop_flip() { static int32_t id = property_id("_Flip"); return id; }
+using detail::prop_alpha_tex;
+using detail::prop_enable_ext_alpha;
+using detail::prop_flip;
+using detail::prop_main_tex;
+using detail::prop_renderer_color;
 
 int32_t floor_div(int32_t a, int32_t b) {
     if (b <= 0) return 0;
@@ -48,8 +49,6 @@ int32_t floor_div(int32_t a, int32_t b) {
 }
 
 Color mul(const Color& a, const Color& b) { return {a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a}; }
-
-bool same_matrix(const Matrix4& a, const Matrix4& b) { return std::memcmp(a.m, b.m, sizeof a.m) == 0; }
 
 constexpr size_t kMaxSnapshotAnims = 32;
 constexpr size_t kMaxSnapshotsPerChunk = 32;
@@ -271,7 +270,7 @@ void Tilemap::clear() {
 
 uint32_t Tilemap::add_matrix(const Matrix4& m) {
     for (size_t i = 0; i < matrices.size(); i++)
-        if (same_matrix(matrices[i], m)) return uint32_t(i);
+        if (matrices[i].bit_equals(m)) return uint32_t(i);
     matrices.push_back(m);
     return uint32_t(matrices.size() - 1);
 }
@@ -918,13 +917,6 @@ void free_geometry(Cache& c, Cache::Chunk& ch) {
     std::vector<Cache::Run>().swap(ch.anim_runs);
 }
 
-inline bool is_identity_matrix(const Matrix4& m) {
-    return m.m[0] == 1.0f && m.m[1] == 0.0f && m.m[2] == 0.0f && m.m[3] == 0.0f &&
-           m.m[4] == 0.0f && m.m[5] == 1.0f && m.m[6] == 0.0f && m.m[7] == 0.0f &&
-           m.m[8] == 0.0f && m.m[9] == 0.0f && m.m[10] == 1.0f && m.m[11] == 0.0f &&
-           m.m[12] == 0.0f && m.m[13] == 0.0f && m.m[14] == 0.0f && m.m[15] == 1.0f;
-}
-
 inline bool is_standard_quad(const Sprite* sp) {
     return sp->positions.size() == 4 && sp->indices.size() == 6 &&
            sp->indices[0] == 0 && sp->indices[1] == 1 && sp->indices[2] == 2 &&
@@ -1246,7 +1238,7 @@ void build_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         r.unique_slot = uslot;
         r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
 
-        const bool tm_id = (t.matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t.matrix]);
+        const bool tm_id = (t.matrix >= tm.matrices.size()) || tm.matrices[t.matrix].is_identity();
         r.identity_mat = c.orientation_identity && tm_id;
         if (!r.identity_mat) {
             if (c.orientation_identity) r.mat = tm.matrices[t.matrix];
@@ -1430,7 +1422,7 @@ void rebuild_anim_layer(Cache& c, const Tilemap& tm, Cache::Chunk& ch) {
         r.anim_frame = af;
         r.unique_slot = uslot;
         r.color = mul(t.color < tm.colors.size() ? tm.colors[t.color] : Color{1, 1, 1, 1}, tm.color);
-        const bool tm_id = (t.matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t.matrix]);
+        const bool tm_id = (t.matrix >= tm.matrices.size()) || tm.matrices[t.matrix].is_identity();
         r.identity_mat = c.orientation_identity && tm_id;
         if (!r.identity_mat) {
             if (c.orientation_identity) r.mat = tm.matrices[t.matrix];
@@ -1546,7 +1538,7 @@ AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) 
         const bool valid_sp = sp && !sp->is_destroyed() && !sp->positions.empty() && !sp->indices.empty();
 
         if ((ch.split || ch.bucketed) && valid_sp) {
-            const bool tm_id = (t->matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t->matrix]);
+            const bool tm_id = (t->matrix >= tm.matrices.size()) || tm.matrices[t->matrix].is_identity();
             const bool id_mat = c.orientation_identity && tm_id;
             Matrix4 mat;
             if (!id_mat) {
@@ -1615,7 +1607,7 @@ AnimUpdate update_animated_chunk(Cache& c, const Tilemap& tm, Cache::Chunk& ch) 
         if (f == s.frame) continue;
         Sprite* sp = tm.anims[t->anim].sprites[size_t(f)];
         const Vector3 center = cell_center(c.geometry, c.anchor, t->pos);
-        const bool tm_id = (t->matrix >= tm.matrices.size()) || is_identity_matrix(tm.matrices[t->matrix]);
+        const bool tm_id = (t->matrix >= tm.matrices.size()) || tm.matrices[t->matrix].is_identity();
         const bool id_mat = c.orientation_identity && tm_id;
         Matrix4 mat;
         if (!id_mat) {
@@ -1678,7 +1670,7 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
     const Vector3 anchor = g.cell_to_local_interpolated(tm.tile_anchor);
     const Vector3Int cs{std::max(1, r->chunk_size.x), std::max(1, r->chunk_size.y), std::max(1, r->chunk_size.z)};
     const bool same_inputs = c.tilemap == &tm && c.geometry == g && c.anchor.x == anchor.x && c.anchor.y == anchor.y &&
-                             c.anchor.z == anchor.z && same_matrix(c.orientation, tm.orientation_matrix) &&
+                             c.anchor.z == anchor.z && c.orientation.bit_equals(tm.orientation_matrix) &&
                              c.color.r == tm.color.r && c.color.g == tm.color.g && c.color.b == tm.color.b &&
                              c.color.a == tm.color.a && c.chunk_size.x == cs.x && c.chunk_size.y == cs.y &&
                              c.chunk_size.z == cs.z && c.sort_order == r->sort_order;
@@ -1693,7 +1685,7 @@ void refresh_structure(TilemapRenderer* r, Tilemap& tm, int frame) {
         c.geometry = g;
         c.anchor = anchor;
         c.orientation = tm.orientation_matrix;
-        c.orientation_identity = is_identity_matrix(tm.orientation_matrix);
+        c.orientation_identity = tm.orientation_matrix.is_identity();
         c.color = tm.color;
         c.chunk_size = cs;
         c.sort_order = r->sort_order;
@@ -2085,7 +2077,7 @@ size_t tilemap_prepare_view(TilemapRenderer* r, const Matrix4& local_to_clip, in
         }
         return !ch.empty;
     };
-    if (c.last_view_valid && c.last_view_frame == frame && same_matrix(c.last_view_l2c, local_to_clip)) {
+    if (c.last_view_valid && c.last_view_frame == frame && c.last_view_l2c.bit_equals(local_to_clip)) {
         if (build) {
             size_t out = 0;
             for (size_t k = 0; k < c.visible.size(); k++) {
