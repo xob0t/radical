@@ -4412,6 +4412,182 @@ int main() {
             }
             expect(match, "kTwoConstants zero-span Y/Z force fast path matches generic loop");
         }
+
+        // 6. NoiseModule constant-scale fast path (noise_scale_const): 1-octave & 3-octave bit-identical
+        //    parity against non-const general path + single-axis zero-scale skipping + IEEE rounding order.
+        {
+            auto run_noise_case = [&](int octaves, float sx, float sy, float amt, bool force_non_const) {
+                ParticleSystem* ps = make_system(force_non_const ? "noise_dyn" : "noise_const");
+                NoiseModule& nm = ps->edit().noise.ensure();
+                nm.enabled = true;
+                nm.octaves = octaves;
+                nm.frequency = 1.35f;
+                nm.octave_multiplier = 0.5f;
+                nm.octave_scale = 2.0f;
+                nm.separate_axes = true;
+                nm.strength = MinMaxCurve(sx);
+                nm.strength_y = MinMaxCurve(sy);
+                if (force_non_const) {
+                    nm.position_amount.mode = kCurve;
+                    nm.position_amount.scalar = amt;
+                    nm.position_amount.edit_max_curve().set_keys({{0.0f, 1.0f, 0.0f, 0.0f, 0, 0, 0},
+                                                                  {1.0f, 1.0f, 0.0f, 0.0f, 0, 0, 0}});
+                } else {
+                    nm.position_amount = MinMaxCurve(amt);
+                }
+                for (int i = 0; i < 6; ++i) {
+                    Particle p{};
+                    p.position = {float(i) * 0.73f - 1.5f, float(i) * 0.41f + 0.25f, 0.0f};
+                    p.velocity = {0.2f, -0.3f, 0.0f};
+                    p.start_size = {1.0f, 1.0f, 1.0f};
+                    p.lifetime = p.start_lifetime = 5.0f;
+                    p.seed = uint32_t(500 + i * 19);
+                    ps->particles.push_back(p);
+                }
+                for (int s = 0; s < 4; ++s) step(ps, 0.025f);
+                return ps;
+            };
+
+            // 1-octave non-power-of-two strength & position_amount: exact bit parity.
+            ParticleSystem* n1_fast = run_noise_case(1, 1.7f, -0.9f, 0.6f, false);
+            ParticleSystem* n1_slow = run_noise_case(1, 1.7f, -0.9f, 0.6f, true);
+            bool n1_nonzero = false;
+            for (const Particle& p : n1_fast->particles)
+                if (p.animated_velocity.x != 0.0f && p.animated_velocity.y != 0.0f) n1_nonzero = true;
+            expect(n1_nonzero && n1_fast->particles.size() == n1_slow->particles.size() &&
+                       std::memcmp(n1_fast->particles.data(), n1_slow->particles.data(),
+                                   n1_fast->particles.size() * sizeof(Particle)) == 0,
+                   "NoiseModule 1-octave constant-scale path matches non-const path bit-identically");
+
+            // 3-octave non-power-of-two strength & position_amount: exact bit parity.
+            ParticleSystem* n3_fast = run_noise_case(3, -2.3f, 1.15f, 0.35f, false);
+            ParticleSystem* n3_slow = run_noise_case(3, -2.3f, 1.15f, 0.35f, true);
+            bool n3_nonzero = false;
+            for (const Particle& p : n3_fast->particles)
+                if (p.animated_velocity.x != 0.0f && p.animated_velocity.y != 0.0f) n3_nonzero = true;
+            expect(n3_nonzero && n3_fast->particles.size() == n3_slow->particles.size() &&
+                       std::memcmp(n3_fast->particles.data(), n3_slow->particles.data(),
+                                   n3_fast->particles.size() * sizeof(Particle)) == 0,
+                   "NoiseModule 3-octave constant-scale path matches non-const path bit-identically");
+
+            // Single-axis zero scale leaves zero axis untouched while displacing the non-zero axis.
+            ParticleSystem* nx_only = run_noise_case(1, 2.0f, 0.0f, 0.75f, false);
+            bool only_x_ok = !nx_only->particles.empty();
+            bool any_x_nonzero = false;
+            for (const Particle& p : nx_only->particles) {
+                if (p.animated_velocity.y != 0.0f) only_x_ok = false;
+                if (p.animated_velocity.x != 0.0f) any_x_nonzero = true;
+            }
+            expect(only_x_ok && any_x_nonzero, "NoiseModule zero strength_y leaves Y animated_velocity zero");
+
+            // Bit-exact IEEE-754 left-associative rounding check: (value_noise(1, 0, 17) * 1.7f) * 0.6f == 0xbf725c7e
+            // (reassociating to value_noise * (1.7f * 0.6f) would round to 0xbf725c7f).
+            ParticleSystem* n_ieee = make_system("noise_ieee_order");
+            NoiseModule& nm_ieee = n_ieee->edit().noise.ensure();
+            nm_ieee.enabled = true;
+            nm_ieee.octaves = 1;
+            nm_ieee.frequency = 1.0f;
+            nm_ieee.separate_axes = false;
+            nm_ieee.strength = MinMaxCurve(1.7f);
+            nm_ieee.position_amount = MinMaxCurve(0.6f);
+            Particle p_ieee{};
+            p_ieee.position = {1.0f, 0.0f, 0.0f};
+            p_ieee.start_size = {1.0f, 1.0f, 1.0f};
+            p_ieee.lifetime = p_ieee.start_lifetime = 5.0f;
+            p_ieee.seed = 1u;
+            n_ieee->particles.push_back(p_ieee);
+            step(n_ieee, 0.01f);
+            uint32_t av_x_bits = 0;
+            std::memcpy(&av_x_bits, &n_ieee->particles[0].animated_velocity.x, sizeof(av_x_bits));
+            expect(av_x_bits == 0xbf725c7eu,
+                   "NoiseModule preserves exact IEEE-754 left-associative (noise * strength) * amount rounding");
+        }
+
+        // 7. 3D particle rotation rendering (apply_particle_rotation via billboard_sincos) across quadrants
+        //    for both Billboard and Mesh render modes.
+        {
+            const Vector3 rots[] = {
+                {0.4f, -0.7f, 1.1f},
+                {-2.3f, 3.1f, -4.2f},
+                {5.5f, -6.2f, 2.7f},
+                {1.5707963f, -1.5707963f, 3.1415926f},
+            };
+            auto expected_zxy = [](const Vector3& r, bool is_mesh, Vector3& c0, Vector3& c1, Vector3& c2) {
+                const float ex = is_mesh ? r.x : -r.x;
+                const float ey = is_mesh ? r.y : -r.y;
+                const float ez = is_mesh ? r.z : -r.z;
+                const float cx = std::cos(ex), sx = std::sin(ex);
+                const float cy = std::cos(ey), sy = std::sin(ey);
+                const float cz = std::cos(ez), sz = std::sin(ez);
+                c0 = {cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz};
+                c1 = {-cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz};
+                c2 = {sy * cx, -sx, cy * cx};
+            };
+
+            GameObject* go = make_go("rot3d_render");
+            auto* ps = new ParticleSystem();
+            go->add_component(ps);
+            auto* pr = new ParticleSystemRenderer();
+            go->add_component(pr);
+            ps->edit().main.simulation_space = 1;  // World
+            pr->render_alignment = 1;              // World basis: right=(1,0,0), up=(0,1,0), fwd=(0,0,1)
+            for (const Vector3& r : rots) {
+                Particle p{};
+                p.position = {0.0f, 0.0f, 0.0f};
+                p.start_size = {2.0f, 2.0f, 2.0f};
+                p.rotation = r;
+                p.lifetime = p.start_lifetime = 1.0f;
+                p.start_color = 0xffffffffu;
+                ps->particles.push_back(p);
+            }
+
+            // Billboard mode (is_mesh = false): quad edges span 2*rr and 2*uu.
+            auto* baked = new render::Mesh();
+            expect(bake_mesh(pr, nullptr, 3, baked) && baked->vertex_count() == int(std::size(rots) * 4),
+                   "3D rotation BakeMesh billboard emits 4 verts per particle");
+            std::vector<uint8_t> bytes;
+            expect(baked->read_channel(0, gfx::AttribFormat::Float32, 3, bytes), "read 3D billboard positions");
+            const auto* bpos = reinterpret_cast<const Vector3*>(bytes.data());
+            float max_bb_err = 0.0f;
+            for (size_t i = 0; i < std::size(rots); ++i) {
+                Vector3 c0{}, c1{}, c2{};
+                expected_zxy(rots[i], false, c0, c1, c2);
+                const Vector3 gx = bpos[i * 4 + 3] - bpos[i * 4 + 0];  // 2 * rr
+                const Vector3 gy = bpos[i * 4 + 1] - bpos[i * 4 + 0];  // 2 * uu
+                max_bb_err = std::max({max_bb_err, std::fabs(gx.x - 2.0f * c0.x), std::fabs(gx.y - 2.0f * c0.y),
+                                       std::fabs(gx.z - 2.0f * c0.z), std::fabs(gy.x - 2.0f * c1.x),
+                                       std::fabs(gy.y - 2.0f * c1.y), std::fabs(gy.z - 2.0f * c1.z)});
+            }
+            expect(max_bb_err < 1e-5f, "3D billboard rotation across quadrants matches ZXY Euler within 1e-5");
+
+            // Mesh mode (is_mesh = true): unit basis triangle verifies rr, uu, and ff (all 3 axes).
+            auto* basis_mesh = new render::Mesh();
+            const Vector3 mp[3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
+            const uint32_t mi[3] = {0, 1, 2};
+            basis_mesh->set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(mp), 3, true);
+            basis_mesh->set_indices(-1, 0, mi, 3, true, 0);
+            pr->render_mode = 4;  // Mesh
+            pr->mesh_id = basis_mesh->instance_id;
+            expect(bake_mesh(pr, nullptr, 3, baked) && baked->vertex_count() == int(std::size(rots) * 3),
+                   "3D rotation BakeMesh mesh mode emits 3 verts per particle");
+            bytes.clear();
+            expect(baked->read_channel(0, gfx::AttribFormat::Float32, 3, bytes), "read 3D mesh positions");
+            const auto* mpos = reinterpret_cast<const Vector3*>(bytes.data());
+            float max_mesh_err = 0.0f;
+            for (size_t i = 0; i < std::size(rots); ++i) {
+                Vector3 c0{}, c1{}, c2{};
+                expected_zxy(rots[i], true, c0, c1, c2);
+                const Vector3 mx = mpos[i * 3 + 0];  // 2 * rr
+                const Vector3 my = mpos[i * 3 + 1];  // 2 * uu
+                const Vector3 mz = mpos[i * 3 + 2];  // 2 * ff
+                max_mesh_err = std::max({max_mesh_err, std::fabs(mx.x - 2.0f * c0.x), std::fabs(mx.y - 2.0f * c0.y),
+                                         std::fabs(mx.z - 2.0f * c0.z), std::fabs(my.x - 2.0f * c1.x),
+                                         std::fabs(my.y - 2.0f * c1.y), std::fabs(my.z - 2.0f * c1.z),
+                                         std::fabs(mz.x - 2.0f * c2.x), std::fabs(mz.y - 2.0f * c2.y),
+                                         std::fabs(mz.z - 2.0f * c2.z)});
+            }
+            expect(max_mesh_err < 1e-5f, "3D mesh rotation across quadrants matches ZXY Euler within 1e-5");
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "ok", g_failures, g_failures == 1 ? "" : "s");

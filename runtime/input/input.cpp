@@ -326,6 +326,16 @@ float move_towards(float v, float target, float step) {
     return v + (target > v ? step : -step);
 }
 
+// Input.GetJoystickNames from the live joysticks: index = number - 1, "" for a gap. Unity's list ends at the
+// last joystick it ever saw; trailing gaps are dropped here.
+void publish_joystick_names() {
+    int last = kMaxJoysticks;
+    while (last >= 1 && g_joy[last].name.empty()) --last;
+    g_joystick_names.clear();
+    g_joystick_names.reserve(size_t(last));
+    for (int n = 1; n <= last; n++) g_joystick_names.push_back(g_joy[n].name);
+}
+
 void update_axes(float dt, float mouse_dx, float mouse_dy) {
     const Snapshot& s = g_cur;
     for (Axis& a : g_axes) {
@@ -460,6 +470,7 @@ void joystick_connect(int number, const std::string& name) {
         std::memset(j.axes, 0, sizeof j.axes);
     }
     j.name = name;
+    publish_joystick_names();
 }
 
 std::string joystick_name(int number) {
@@ -533,14 +544,6 @@ void release_all() {
 }
 
 // --- frame -----------------------------------------------------------------------------------
-
-// Input.GetJoystickNames from the live joysticks: index = number - 1, "" for a gap. Unity's list ends at the
-// last joystick it ever saw; trailing gaps are dropped here.
-static void publish_joystick_names() {
-    g_joystick_names.clear();
-    for (int n = 1; n <= kMaxJoysticks; n++) g_joystick_names.push_back(g_joy[n].name);
-    while (!g_joystick_names.empty() && g_joystick_names.back().empty()) g_joystick_names.pop_back();
-}
 
 void init() {
     if (g_inited) return;
@@ -624,7 +627,6 @@ void begin_frame(int frame, float dt) {
         }
         std::memcpy(s.axes[n], j.axes, sizeof j.axes);
     }
-    publish_joystick_names();
     static bool first = true;
     float dx = g_mouse_locked ? g_mouse_dx : g_mouse_x - s.mouse_x;
     float dy = g_mouse_locked ? g_mouse_dy : g_mouse_y - s.mouse_y;
