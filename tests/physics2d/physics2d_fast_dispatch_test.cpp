@@ -1037,18 +1037,23 @@ void test_single_walk_and_zero_alloc_queries() {
         }
         expect(all_match, "SmallBuf raycast & linecast are bit-exact with std::vector raycast across 48 hits");
         expect(ray_vec[0].fraction == 0.0f && ray_vec[1].fraction == 0.0f &&
-                   ray_vec[0].collider->instance_id < ray_vec[1].collider->instance_id,
-               "start-in hits have fraction 0 and tie-break by ascending instance_id");
+                   ray_vec[0].collider->game_object->transform()->position().z <
+                       ray_vec[1].collider->game_object->transform()->position().z,
+               "start-in hits have fraction 0 and tie-break by ascending Transform.z");
 
-        // Verify strict distance/fraction ordering across all 48 hits.
+        // Verify strict (fraction, Transform.z, instance_id) ordering across all 48 hits (matches Unity).
         bool sorted = true;
         for (size_t i = 1; i < ray_vec.size(); i++) {
-            if (ray_vec[i].fraction < ray_vec[i - 1].fraction ||
-                (ray_vec[i].fraction == ray_vec[i - 1].fraction &&
-                 ray_vec[i].collider->instance_id <= ray_vec[i - 1].collider->instance_id))
+            const float prev_f = ray_vec[i - 1].fraction, cur_f = ray_vec[i].fraction;
+            const float prev_z = ray_vec[i - 1].collider->game_object->transform()->position().z;
+            const float cur_z = ray_vec[i].collider->game_object->transform()->position().z;
+            if (cur_f < prev_f ||
+                (cur_f == prev_f &&
+                 (cur_z < prev_z ||
+                  (cur_z == prev_z && ray_vec[i].collider->instance_id <= ray_vec[i - 1].collider->instance_id))))
                 sorted = false;
         }
-        expect(sorted, "all 48 multi-hits are strictly sorted by (fraction, instance_id)");
+        expect(sorted, "all 48 multi-hits are strictly sorted by (fraction, Transform.z, instance_id)");
 
         // Single-hit raycast_first & linecast_first match ray_vec[0] bit-for-bit!
         Hit rf{}, lf{};
@@ -1080,8 +1085,13 @@ void test_single_walk_and_zero_alloc_queries() {
                "zero-distance raycast_first matches z_ray[0]");
         SmallBuf<Hit, 32> z_line;
         linecast({0, 0}, {0, 0}, f, z_line);
+        expect(z_line.size() == 2 && linecast_first({0, 0}, {0, 0}, f, z_first) && hits_bit_equal(z_first, z_line[0]),
+               "zero-length linecast(p, p) returns start-in hits when queriesStartInColliders=true (matches Unity)");
+        settings().queries_start_in_colliders = false;
+        linecast({0, 0}, {0, 0}, f, z_line);
         expect(z_line.empty() && !linecast_first({0, 0}, {0, 0}, f, z_first),
-               "zero-length linecast(p, p) returns 0 hits (matches Unity)");
+               "zero-length linecast(p, p) returns 0 hits when queriesStartInColliders=false");
+        settings().queries_start_in_colliders = true;
     }
 
     // 3b. Layer mask pruning, trigger filtering, and depth filtering (inside & outside).
