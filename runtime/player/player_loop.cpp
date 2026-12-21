@@ -487,21 +487,12 @@ void locate_anchors() {
 
 // --- Running the game's systems --------------------------------------------------------------------------------
 
-// dn2cpp: calls a delegate's invocation list the way dn2cpp's generated invokers do (prev first, then
-// method(target)). No catch here: as in .NET, an exception out of one handler skips the rest of the list.
-void call_dn2cpp_delegate(Il2CppObject* del, size_t header) {
-    auto* base = reinterpret_cast<uint8_t*>(del);
-    void* target = *reinterpret_cast<void**>(base + header);
-    void* method = *reinterpret_cast<void**>(base + header + sizeof(void*));
-    auto* prev = *reinterpret_cast<Il2CppObject**>(base + header + 2 * sizeof(void*));
-    if (prev) call_dn2cpp_delegate(prev, header);
-    if (method) reinterpret_cast<void (*)(void*)>(method)(target);
-}
-
-// The whole invocation list; false if an exception left it.
+// The whole invocation list (oldest first); false if an exception left it (skipping later handlers, as in .NET).
 bool call_dn2cpp_update_function(Il2CppObject* del, size_t header) {
     try {
-        call_dn2cpp_delegate(del, header);
+        managed::for_each_dn2cpp_delegate_entry(del, header, [](void* target, void* method) {
+            reinterpret_cast<void (*)(void*)>(method)(target);
+        });
         return true;
     } catch (...) {
         return false;

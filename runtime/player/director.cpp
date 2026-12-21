@@ -44,13 +44,7 @@ void send_director_event(PlayableDirector* pd, const char* method_name, const ch
     if (il2cpp::il2cpp_array_data_ptr) {
         // dn2cpp backend: SendOnPlayableDirector* may not be rooted in older builds; invoke the delegate field directly.
         Il2CppObject* del = nullptr;
-        if (read_field_val(w, field_name, &del) && del) {
-            try {
-                invoke_dn2cpp_action1(del, w);
-            } catch (...) {
-                managed::record_delegate_exception(what.c_str());
-            }
-        }
+        if (read_field_val(w, field_name, &del) && del) managed::invoke_dn2cpp_delegate(del, what.c_str(), w);
     } else if (const MethodInfo* m = il2cpp::il2cpp_class_get_method_from_name(k, method_name, 0)) {
         managed::invoke(m, w, nullptr, what.c_str());
     }

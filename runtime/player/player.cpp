@@ -833,20 +833,6 @@ void collect_hierarchy(GameObject* root, std::vector<GameObject*>& out) {
     }
 }
 
-void invoke_dn2cpp_action1(Il2CppObject* del, Il2CppObject* arg) {
-    if (!del) return;
-    managed::DispatchScope dispatch;
-    size_t hdr = managed::object_header_size();
-    auto* base = reinterpret_cast<uint8_t*>(del);
-    void* target = *reinterpret_cast<void**>(base + hdr);
-    void* method = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
-    auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
-    if (prev) invoke_dn2cpp_action1(prev, arg);
-    if (!method) return;
-    // The target goes first even when null (a static handler's adapter), as invoke_dn2cpp_scene_cb1 says.
-    reinterpret_cast<void (*)(void*, void*)>(method)(target, arg);
-}
-
 namespace {
 
 // Normal and UnscaledTime Animators (animation/animation.h); AnimatePhysics ones step in FixedUpdate.
@@ -1172,11 +1158,7 @@ void render_cameras(const std::string& where) {
             Il2CppObject* w = managed::wrapper_of(cam);
             if (!w) return;
             icalls::set_phase(label(cam) + " Camera." + field_name);
-            try {
-                invoke_dn2cpp_action1(del, w);
-            } catch (...) {
-                managed::record_delegate_exception(invoke_name);
-            }
+            managed::invoke_dn2cpp_delegate(del, invoke_name, w);
             return;
         }
         if (m) {

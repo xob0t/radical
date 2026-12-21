@@ -19,6 +19,7 @@
 #include "player/player.h"
 #include "render/objects.h"
 #include "render/texture_pack.h"
+#include "bindings/direct.h"
 #include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "scripting/gc.h"
@@ -588,10 +589,8 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset_Injected(System.Int
               o ? o->effective_name().c_str() : "null");
 }
 
-RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::UnloadAsset(UnityEngine.Object)", void, resources_unload_asset_direct,
-              (Il2CppObject* asset)) {
-    resources_unload_asset(managed::cached_ptr(asset));
-}
+RADICAL_DIRECT_VOID0("UnityEngine.ResourcesAPIInternal::UnloadAsset(UnityEngine.Object)",
+                     resources_unload_asset_direct, resources_unload_asset)
 
 RADICAL_ICALL("UnityEngine.Resources::UnloadUnusedAssets_Injected()", intptr_t, resources_unload_unused, ()) {
     player::unload_unused_assets("Resources.UnloadUnusedAssets");
@@ -709,20 +708,10 @@ RADICAL_ICALL("UnityEngine.GameObject::Find(System.String)", Il2CppObject*, game
     return managed::wrapper_of(player::find_game_object(managed::to_utf8(name)));
 }
 
-// GameObject.Find (player::find_game_object). An ASCII name is read into a reused buffer: no allocation per call.
+// GameObject.Find (player::find_game_object).
 RADICAL_ICALL("UnityEngine.GameObject::Find_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", intptr_t,
               game_object_find, (ManagedSpanWrapper* name_span)) {
-    static std::string buf;
-    const auto* chars = name_span ? static_cast<const Il2CppChar*>(name_span->begin) : nullptr;
-    const int32_t len = chars && name_span->length > 0 ? name_span->length : 0;
-    buf.resize(size_t(len));
-    bool ascii = true;
-    for (int32_t i = 0; i < len && ascii; i++) {
-        ascii = chars[i] < 0x80;
-        buf[size_t(i)] = char(chars[i]);
-    }
-    if (!ascii) buf = managed::to_utf8(name_span);
-    return managed::return_object(player::find_game_object(buf));
+    return managed::return_object(player::find_game_object(managed::SpanUtf8(name_span).view()));
 }
 
 RADICAL_ICALL("UnityEngine.Object::FindObjectsOfType(System.Type,System.Boolean)", Il2CppArray*,
@@ -760,9 +749,7 @@ RADICAL_ICALL("UnityEngine.TextAsset::get_bytes_Injected(System.IntPtr)", Il2Cpp
     return arr;
 }
 
-RADICAL_ICALL("UnityEngine.TextAsset::get_bytes()", Il2CppArray*, text_asset_bytes_direct, (Il2CppObject* self)) {
-    return text_asset_get_bytes(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.TextAsset::get_bytes()", Il2CppArray*, text_asset_bytes_direct, text_asset_get_bytes)
 
 RADICAL_ICALL("UnityEngine.TextAsset::Internal_CreateInstance_Injected(UnityEngine.TextAsset,UnityEngine.Bindings.ManagedSpanWrapper&)",
               void, text_asset_create, (Il2CppObject* self, ManagedSpanWrapper* text)) {
@@ -778,9 +765,7 @@ RADICAL_ICALL("UnityEngine.AudioClip::get_length_Injected(System.IntPtr)", float
     return c ? c->length : 0.0f;
 }
 
-RADICAL_ICALL("UnityEngine.AudioClip::get_length()", float, audio_clip_get_length_direct, (Il2CppObject* self)) {
-    return audio_clip_get_length(managed::cached_ptr(self));
-}
+RADICAL_DIRECT_GET("UnityEngine.AudioClip::get_length()", float, audio_clip_get_length_direct, audio_clip_get_length)
 
 // --- SceneManager & Scene --------------------------------------------------------------------------
 
@@ -937,35 +922,12 @@ void scene_get_root_game_objects_impl(int32_t handle, Il2CppObject* result_list)
     if (!layout || layout->elem != managed::classes.game_object) return;
 
     // Scene.GetRootGameObjects reserves rootCount, clears the list and skips this call for an empty scene.
-    // Reuse its array, growing only if the roots changed since the count.
     const auto roots = player::scene_root_game_objects(handle);
-    auto* base = reinterpret_cast<uint8_t*>(result_list);
-    auto* arr = *reinterpret_cast<Il2CppArray**>(base + layout->items);
-    const size_t capacity = arr ? il2cpp::il2cpp_array_length(arr) : 0;
-    int32_t old_size;
-    std::memcpy(&old_size, base + layout->size, sizeof old_size);
-    if (roots.size() > capacity) {
-        arr = il2cpp::il2cpp_array_new(layout->elem, roots.size());
-        if (!arr) return;
-        managed::store_ref(result_list, base + layout->items, reinterpret_cast<Il2CppObject*>(arr));
-        old_size = 0;
-    }
-
-    auto* holder = reinterpret_cast<Il2CppObject*>(arr);
-    auto** slots = static_cast<Il2CppObject**>(managed::array_data(arr));
-    int32_t count = 0;
+    std::vector<Il2CppObject*> wrappers;
+    wrappers.reserve(roots.size());
     for (GameObject* go : roots)
-        if (Il2CppObject* w = managed::wrapper_of(go)) managed::store_ref(holder, &slots[count++], w);
-    for (int32_t i = count; i < old_size && size_t(i) < capacity; i++)
-        managed::store_ref(holder, &slots[i], nullptr);
-    std::memcpy(base + layout->size, &count, sizeof count);
-    // Unity increments once for the native fill in addition to List.Clear's increment.
-    if (layout->has_version) {
-        uint32_t version;
-        std::memcpy(&version, base + layout->version, sizeof version);
-        ++version;
-        std::memcpy(base + layout->version, &version, sizeof version);
-    }
+        if (Il2CppObject* w = managed::wrapper_of(go)) wrappers.push_back(w);
+    bindings::fill_ref_list(result_list, wrappers.data(), wrappers.size(), managed::classes.game_object);
 }
 
 }  // namespace

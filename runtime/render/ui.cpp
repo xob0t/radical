@@ -189,21 +189,6 @@ void notify_subtree_dimensions_change(GameObject* root) {
     send_dimensions_change(targets);
 }
 
-// dn2cpp multicast delegate invocation for zero-argument Canvas.WillRenderCanvases.
-void invoke_dn2cpp_void_delegate(Il2CppObject* del) {
-    if (!del) return;
-    managed::DispatchScope dispatch;
-    size_t hdr = managed::object_header_size();
-    auto* base = reinterpret_cast<uint8_t*>(del);
-    void* target = *reinterpret_cast<void**>(base + hdr);
-    void* method = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
-    auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
-    if (prev) invoke_dn2cpp_void_delegate(prev);
-    if (!method) return;
-    // The target goes first even when null: a static handler's generated adapter (dgadap_*) takes and drops it.
-    reinterpret_cast<void (*)(void*)>(method)(target);
-}
-
 void invoke_canvas_static_event(int slot, const char* method_name, const char* field_name, const char* phase_name) {
     Il2CppClass* cls = render_classes().canvas;
     if (!cls) return;
@@ -233,13 +218,7 @@ void invoke_canvas_static_event(int slot, const char* method_name, const char* f
     }
     Il2CppObject* del = nullptr;
     il2cpp::il2cpp_field_static_get_value(ce.field, &del);
-    if (del) {
-        try {
-            invoke_dn2cpp_void_delegate(del);
-        } catch (...) {
-            managed::record_delegate_exception(phase_name);
-        }
-    }
+    if (del) managed::invoke_dn2cpp_delegate(del, phase_name);
     icalls::set_phase(prev_phase);
 }
 

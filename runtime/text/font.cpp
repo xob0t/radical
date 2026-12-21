@@ -572,26 +572,18 @@ void notify_texture_rebuilt(Font* font) {
     }
     if (!field) return;
     // dn2cpp kept no invoker for the [RequiredByNativeCode] method: call the event's delegates (Action<Font>) as the
-    // method would. A dn2cpp delegate is (target, method, previous in the chain).
+    // method would, isolating exceptions per listener so other texts still rebuild.
     Il2CppObject* del = nullptr;
     il2cpp::il2cpp_field_static_get_value(field, &del);
+    if (!del) return;
     managed::DispatchScope dispatch;
-    const size_t hdr = managed::object_header_size();
-    std::vector<std::pair<void*, void*>> calls;  // the chain runs oldest first
-    for (int guard = 0; del && guard < 1024; guard++) {
-        auto* base = reinterpret_cast<uint8_t*>(del);
-        void* target = *reinterpret_cast<void**>(base + hdr);
-        void* fn = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
-        if (fn) calls.emplace_back(target, fn);
-        del = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
-    }
-    for (auto it = calls.rbegin(); it != calls.rend(); ++it) {
+    managed::for_each_dn2cpp_delegate_entry(del, managed::object_header_size(), [wrapper](void* target, void* fn) {
         try {
-            reinterpret_cast<void (*)(void*, Il2CppObject*)>(it->second)(it->first, wrapper);
+            reinterpret_cast<void (*)(void*, Il2CppObject*)>(fn)(target, wrapper);
         } catch (...) {
             managed::record_delegate_exception("Font.textureRebuilt");
         }
-    }
+    });
 }
 
 void populate(Font& font, std::u16string_view text, const TextSettings& settings, TextLayout& out,

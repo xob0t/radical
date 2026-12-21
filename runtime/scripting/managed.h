@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -249,6 +250,66 @@ const std::vector<ExceptionRecord>& exceptions();
 void record_exception(const char* what, const std::string& text);
 // Direct dn2cpp delegate calls expose no Il2CppException to format. Group failures by callback.
 void record_delegate_exception(const char* what);
+
+// Walks a dn2cpp multicast delegate's `prev` chain oldest-first (matching .NET invocation order), calling
+// `visit(target, method)` for each node with a non-null method pointer. Uses a small stack buffer for typical
+// chains (zero heap allocation) and caps depth at 1024 to guard against corrupt cycles.
+// A dn2cpp delegate's layout is [header][void* target][void* method][Il2CppObject* prev], where `method` always
+// takes `target` as its first parameter (a static handler's generated dgadap_* adapter ignores a null target).
+template <class Visitor>
+void for_each_dn2cpp_delegate_entry(Il2CppObject* del, size_t header_size, Visitor&& visit) {
+    if (!del) return;
+    struct Entry {
+        void* target;
+        void* method;
+    };
+    constexpr int kMaxChain = 1024;
+    constexpr size_t kInlineCap = 16;
+    Entry inline_buf[kInlineCap];
+    size_t inline_count = 0;
+    std::vector<Entry> heap;
+    for (int guard = 0; del && guard < kMaxChain; ++guard) {
+        auto* base = reinterpret_cast<const uint8_t*>(del);
+        void* target = nullptr;
+        void* method = nullptr;
+        Il2CppObject* prev = nullptr;
+        std::memcpy(&target, base + header_size, sizeof(void*));
+        std::memcpy(&method, base + header_size + sizeof(void*), sizeof(void*));
+        std::memcpy(&prev, base + header_size + 2 * sizeof(void*), sizeof(void*));
+        del = prev;
+        if (!method) continue;
+        if (heap.empty() && inline_count < kInlineCap) {
+            inline_buf[inline_count++] = {target, method};
+        } else {
+            if (heap.empty()) {
+                heap.reserve(kInlineCap * 2);
+                heap.assign(inline_buf, inline_buf + kInlineCap);
+            }
+            heap.push_back({target, method});
+        }
+    }
+    const Entry* entries = heap.empty() ? inline_buf : heap.data();
+    const size_t count = heap.empty() ? inline_count : heap.size();
+    for (size_t i = count; i-- > 0;) visit(entries[i].target, entries[i].method);
+}
+
+// Invokes a dn2cpp multicast delegate's chain oldest-first inside a managed::DispatchScope, passing `args...`
+// after the delegate's target pointer. An exception out of one handler skips later handlers (matching .NET),
+// is caught and recorded via record_delegate_exception(what) when `what` is non-null, and returns false.
+template <class... Args>
+bool invoke_dn2cpp_delegate(Il2CppObject* del, const char* what, Args... args) {
+    if (!del) return true;
+    DispatchScope dispatch;
+    try {
+        for_each_dn2cpp_delegate_entry(del, object_header_size(), [&](void* target, void* method) {
+            reinterpret_cast<void (*)(void*, Args...)>(method)(target, args...);
+        });
+        return true;
+    } catch (...) {
+        if (what) record_delegate_exception(what);
+        return false;
+    }
+}
 // Exception.StackTrace of a managed exception.
 std::string exception_stack_trace(Il2CppException* exc);
 
