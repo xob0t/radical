@@ -405,7 +405,7 @@ RADICAL_ICALL("UnityEngine.Material::GetTextureImpl(System.Int32)", Il2CppObject
 // --- MaterialPropertyBlock ------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::CreateImpl()", intptr_t, mpb_create, ()) {
-    return reinterpret_cast<intptr_t>(mpb_table().create());
+    return mpb_table().create();
 }
 
 RADICAL_ICALL("UnityEngine.MaterialPropertyBlock::DestroyImpl(System.IntPtr)", void, mpb_destroy, (intptr_t p)) {
@@ -560,10 +560,10 @@ void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx) {
 }
 
 MaterialPropertyBlock* create_property_block_for_test() {
-    return reinterpret_cast<MaterialPropertyBlock*>(mpb_create());
+    return mpb_table().lookup(mpb_create());
 }
 
-void destroy_property_block_for_test(MaterialPropertyBlock* b) { mpb_destroy(reinterpret_cast<intptr_t>(b)); }
+void destroy_property_block_for_test(MaterialPropertyBlock* b) { mpb_table().destroy_by_ptr(b); }
 
 size_t property_block_live_count_for_test() { return mpb_table().live_count(); }
 

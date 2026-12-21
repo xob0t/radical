@@ -374,12 +374,11 @@ int main() {
     // 13. NativeRectOffset and NativeAnimationCurve storage, evaluation, and lifetime safety.
     {
         auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
-        NativeRectOffset* ro = create_rect_offset(30, 10, 5, 15);
-        intptr_t ro_ptr = reinterpret_cast<intptr_t>(ro);
+        intptr_t ro_ptr = create_rect_offset(30, 10, 5, 15);
         NativeRectOffset* found_ro = rect_offset_from_ptr(ro_ptr);
-        expect(found_ro == ro && found_ro->left == 30 && found_ro->right == 10 && found_ro->top == 5 &&
+        expect(found_ro != nullptr && found_ro->left == 30 && found_ro->right == 10 && found_ro->top == 5 &&
                    found_ro->bottom == 15,
-               "NativeRectOffset stores padding values and resolves by pointer");
+               "NativeRectOffset stores padding values and resolves by handle");
         destroy_rect_offset(ro_ptr);
         expect(rect_offset_from_ptr(ro_ptr) == nullptr, "NativeRectOffset invalidates after destroy");
 
@@ -390,10 +389,10 @@ int main() {
         ks[1].time = 1.0f;
         ks[1].value = 2.0f;
         ks[1].in_tangent = 2.0f;
-        NativeAnimationCurve* curve = create_animation_curve(ks, 2, 8, 2);
-        intptr_t c_ptr = reinterpret_cast<intptr_t>(curve);
-        expect(animation_curve_from_ptr(c_ptr) == curve && approx(curve->evaluate(0.5f), 1.0f) &&
-                   approx(curve->evaluate(-1.0f), 0.0f) && approx(curve->evaluate(1.25f), 0.5f),
+        intptr_t c_ptr = create_animation_curve(ks, 2, 8, 2);
+        NativeAnimationCurve* curve = animation_curve_from_ptr(c_ptr);
+        expect(curve != nullptr && approx(curve->evaluate(0.5f), 1.0f) && approx(curve->evaluate(-1.0f), 0.0f) &&
+                   approx(curve->evaluate(1.25f), 0.5f),
                "NativeAnimationCurve evaluates linear/Hermite segments and wrap modes");
         destroy_animation_curve(c_ptr);
         expect(animation_curve_from_ptr(c_ptr) == nullptr, "NativeAnimationCurve invalidates after destroy");
@@ -498,39 +497,44 @@ int main() {
         st[0].time = 0.0f, st[0].value = 0.0f, st[0].out_tangent = inf;
         st[1].time = 1.0f, st[1].value = 5.0f, st[1].in_tangent = inf, st[1].out_tangent = inf;
         st[2].time = 2.0f, st[2].value = 10.0f, st[2].in_tangent = inf;
-        NativeAnimationCurve* stepped = create_animation_curve(st, 3);
-        expect(approx(stepped->evaluate(0.5f), 0.0f) && approx(stepped->evaluate(0.999f), 0.0f),
+        intptr_t stepped = create_animation_curve(st, 3);
+        expect(approx(evaluate_animation_curve(stepped, 0.5f), 0.0f) &&
+                   approx(evaluate_animation_curve(stepped, 0.999f), 0.0f),
                "stepped curve holds the previous key's value inside a segment");
-        expect(approx(stepped->evaluate(1.0f), 5.0f), "stepped curve takes the next key's value at its exact time");
-        expect(approx(stepped->evaluate(1.5f), 5.0f) && approx(stepped->evaluate(2.0f), 10.0f),
+        expect(approx(evaluate_animation_curve(stepped, 1.0f), 5.0f),
+               "stepped curve takes the next key's value at its exact time");
+        expect(approx(evaluate_animation_curve(stepped, 1.5f), 5.0f) &&
+                   approx(evaluate_animation_curve(stepped, 2.0f), 10.0f),
                "stepped curve takes the final key's value at its exact time");
-        destroy_animation_curve(reinterpret_cast<intptr_t>(stepped));
+        destroy_animation_curve(stepped);
 
         // Weights 1/3 on both sides are Unity's unweighted Hermite: smoothstep for flat tangents.
         NativeKeyframe wk[2] = {};
         wk[0].time = 0.0f, wk[0].value = 0.0f, wk[0].weighted_mode = 2, wk[0].out_weight = 1.0f / 3.0f;
         wk[1].time = 1.0f, wk[1].value = 1.0f, wk[1].weighted_mode = 1, wk[1].in_weight = 1.0f / 3.0f;
-        NativeAnimationCurve* third = create_animation_curve(wk, 2);
-        expect(approx(third->evaluate(0.25f), 0.15625f) && approx(third->evaluate(0.5f), 0.5f),
+        intptr_t third = create_animation_curve(wk, 2);
+        expect(approx(evaluate_animation_curve(third, 0.25f), 0.15625f) &&
+                   approx(evaluate_animation_curve(third, 0.5f), 0.5f),
                "weights of 1/3 evaluate as the unweighted Hermite segment");
-        destroy_animation_curve(reinterpret_cast<intptr_t>(third));
+        destroy_animation_curve(third);
 
         // outWeight 1, inWeight 0, flat tangents: x(s) = 1 - (1-s)^3, y(s) = 3s^2 - 2s^3.
         //   s = 0.5 -> (0.875, 0.5); s = 0.2 -> (0.488, 0.104).
         wk[0].out_weight = 1.0f;
         wk[1].in_weight = 0.0f;
-        NativeAnimationCurve* skew = create_animation_curve(wk, 2);
-        expect(approx(skew->evaluate(0.875f), 0.5f) && approx(skew->evaluate(0.488f), 0.104f),
+        intptr_t skew = create_animation_curve(wk, 2);
+        expect(approx(evaluate_animation_curve(skew, 0.875f), 0.5f) &&
+                   approx(evaluate_animation_curve(skew, 0.488f), 0.104f),
                "weighted tangents evaluate as a cubic Bezier in time and value");
-        destroy_animation_curve(reinterpret_cast<intptr_t>(skew));
+        destroy_animation_curve(skew);
 
         // Same weights, outTangent 2: P1.y = 0 + 1*1*2 = 2, so at s = 0.5:
         //   y = 3(0.25)(0.5)(2) + 3(0.5)(0.25)(1) + 0.125 = 0.75 + 0.375 + 0.125 = 1.25 at x = 0.875.
         wk[0].out_tangent = 2.0f;
-        NativeAnimationCurve* sloped = create_animation_curve(wk, 2);
-        expect(approx(sloped->evaluate(0.875f), 1.25f), "weighted tangent slope scales the Bezier control point");
+        intptr_t sloped_ptr = create_animation_curve(wk, 2);
+        expect(approx(evaluate_animation_curve(sloped_ptr, 0.875f), 1.25f),
+               "weighted tangent slope scales the Bezier control point");
         // A held curve outlives Internal_Destroy until its holder lets go.
-        const intptr_t sloped_ptr = reinterpret_cast<intptr_t>(sloped);
         std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(sloped_ptr);
         destroy_animation_curve(sloped_ptr);
         expect(held && acquire_animation_curve(sloped_ptr) == nullptr && approx(held->evaluate(0.875f), 1.25f),
@@ -858,8 +862,7 @@ int main() {
         ks[1].time = 1.0f;
         ks[1].value = 3.0f;
         ks[1].in_tangent = 2.0f;
-        NativeAnimationCurve* c1 = create_animation_curve(ks, 2);
-        const intptr_t p1 = reinterpret_cast<intptr_t>(c1);
+        const intptr_t p1 = create_animation_curve(ks, 2);
         // Prime cache and verify repeated main-thread cache hits.
         expect(approx(evaluate_animation_curve(p1, 0.5f), 2.0f) && approx(evaluate_animation_curve(p1, 0.25f), 1.5f),
                "evaluate_animation_curve() evaluates via main-thread cache");
@@ -1419,22 +1422,36 @@ int main() {
         }
     }
 
-    // 23. NativeHandleTable & NativeRectOffset: finalizer-thread destroy invalidates immediately,
-    //     keeps memory alive for held main-thread pointers until flush_graveyard(), and frees cleanly.
+    // 23. NativeHandleTable & NativeRectOffset: generational handles, synchronized overlapping lookup/destroy/drain,
+    //     worker lookup refusal vs scoped with_handle(), and deterministic destroy_gen_ wrap handling.
     {
         profile::set_main_thread();
         flush_graveyard();
         const size_t base_live = rect_offset_live_count_for_test();
-        NativeRectOffset* ro = create_rect_offset(11, 22, 33, 44);
-        const intptr_t ptr = reinterpret_cast<intptr_t>(ro);
-        expect(rect_offset_from_ptr(ptr) == ro && rect_offset_live_count_for_test() == base_live + 1,
+        const intptr_t ro_h1 = create_rect_offset(11, 22, 33, 44);
+        NativeRectOffset* ro = rect_offset_from_ptr(ro_h1);
+        expect(ro != nullptr && rect_offset_live_count_for_test() == base_live + 1,
                "NativeRectOffset caches and resolves on main thread");
 
-        // Finalizer-thread destroy must remove from live set immediately, invalidate main-thread cache,
-        // and defer deletion until flush_graveyard() so a held raw pointer remains valid memory.
-        std::thread finalizer([ptr]() { destroy_rect_offset(ptr); });
+        // Synchronized overlapping lookup & finalizer-thread destroy: main thread keeps calling lookup()
+        // and reading the held pointer while the finalizer destroys the handle, before flush_graveyard().
+        std::atomic<bool> go_destroy{false};
+        std::atomic<bool> destroy_done{false};
+        std::thread finalizer([&]() {
+            while (!go_destroy.load(std::memory_order_acquire)) std::this_thread::yield();
+            destroy_rect_offset(ro_h1);
+            destroy_done.store(true, std::memory_order_release);
+        });
+        bool overlap_ok = true;
+        go_destroy.store(true, std::memory_order_release);
+        while (!destroy_done.load(std::memory_order_acquire)) {
+            NativeRectOffset* cur = rect_offset_from_ptr(ro_h1);
+            if (cur && (cur != ro || cur->left != 11 || cur->bottom != 44)) overlap_ok = false;
+            if (ro->left != 11 || ro->right != 22 || ro->top != 33 || ro->bottom != 44) overlap_ok = false;
+        }
         finalizer.join();
-        expect(rect_offset_from_ptr(ptr) == nullptr,
+        expect(overlap_ok, "overlapping main-thread lookup/read and finalizer-thread destroy stay valid");
+        expect(rect_offset_from_ptr(ro_h1) == nullptr,
                "NativeRectOffset lookup returns null immediately after finalizer-thread destroy");
         expect(rect_offset_live_count_for_test() == base_live,
                "NativeRectOffset live count drops immediately on finalizer-thread destroy");
@@ -1446,8 +1463,57 @@ int main() {
         expect(rect_offset_graveyard_size_for_test() == 0,
                "NativeRectOffset graveyard drains to 0 on flush_graveyard()");
 
-        // Destructor-tracking NativeHandleTable<Tracked>: verify destructor does NOT run on finalizer thread
-        // and runs exactly once when drained on the main thread, plus concurrent main-thread lookup stress.
+        // Slot reuse after flush_graveyard() must mint a new generation so stale handle ro_h1 never aliases ro_h2.
+        const intptr_t ro_h2 = create_rect_offset(55, 66, 77, 88);
+        expect(ro_h2 != 0 && ro_h2 != ro_h1 && rect_offset_from_ptr(ro_h1) == nullptr,
+               "reused NativeRectOffset slot produces distinct generational handle and rejects stale handle");
+        destroy_rect_offset(ro_h1);  // stale destroy must not affect ro_h2
+        expect(rect_offset_from_ptr(ro_h2) != nullptr && rect_offset_from_ptr(ro_h2)->left == 55,
+               "stale NativeRectOffset destroy does not clobber reused slot");
+        destroy_rect_offset(ro_h2);
+        flush_graveyard();
+
+        // NativeAnimationCurve generational reuse: stale handle never aliases new curve after flush_graveyard().
+        {
+            NativeKeyframe k1[2] = {};
+            k1[0].time = 0.0f;
+            k1[0].value = 10.0f;
+            k1[1].time = 1.0f;
+            k1[1].value = 10.0f;
+            const intptr_t h1 = create_animation_curve(k1, 2);
+            expect(std::fabs(evaluate_animation_curve(h1, 0.5f) - 10.0f) < 1e-4f,
+                   "NativeAnimationCurve evaluates before destroy");
+            destroy_animation_curve(h1);
+            flush_graveyard();
+
+            NativeKeyframe k2[2] = {};
+            k2[0].time = 0.0f;
+            k2[0].value = 99.0f;
+            k2[1].time = 1.0f;
+            k2[1].value = 99.0f;
+            const intptr_t h2 = create_animation_curve(k2, 2);
+            expect(h2 != 0 && h2 != h1 && acquire_animation_curve(h1) == nullptr &&
+                       std::fabs(evaluate_animation_curve(h1, 0.5f)) < 1e-4f,
+                   "stale NativeAnimationCurve handle never aliases reused slot after reclamation");
+            destroy_animation_curve(h1);  // stale destroy must not touch h2
+            expect(std::fabs(evaluate_animation_curve(h2, 0.5f) - 99.0f) < 1e-4f,
+                   "stale NativeAnimationCurve destroy leaves reused slot intact");
+            // Off-main animation_curve_from_ptr() refuses raw pointer; acquire_animation_curve() succeeds.
+            std::atomic<bool> worker_raw_null{false};
+            std::atomic<bool> worker_acquire_ok{false};
+            std::thread worker([&]() {
+                worker_raw_null.store(animation_curve_from_ptr(h2) == nullptr, std::memory_order_release);
+                worker_acquire_ok.store(acquire_animation_curve(h2) != nullptr, std::memory_order_release);
+            });
+            worker.join();
+            expect(worker_raw_null.load() && worker_acquire_ok.load(),
+                   "off-main animation_curve_from_ptr() refuses raw pointer while acquire_animation_curve() succeeds");
+            destroy_animation_curve(h2);
+            flush_graveyard();
+        }
+
+        // Destructor-tracking NativeHandleTable<Tracked>: synchronized overlapping lookup/destroy/drain,
+        // worker lookup() refusal vs with_handle(), and deterministic 32-bit destroy_gen_ wrap handling.
         struct Tracked {
             int value = 0;
             std::atomic<int>* dtor_count = nullptr;
@@ -1457,18 +1523,63 @@ int main() {
         };
         std::atomic<int> dtors{0};
         NativeHandleTable<Tracked> table;
-        Tracked* t = table.create(77, &dtors);
-        const intptr_t tp = reinterpret_cast<intptr_t>(t);
-        expect(table.lookup(tp) == t && table.live_count() == 1, "NativeHandleTable creates and caches handle");
-        std::thread fin2([&table, tp]() { table.destroy(tp); });
+        const intptr_t tp = table.create(77, &dtors);
+        Tracked* t = table.lookup(tp);
+        expect(t != nullptr && table.live_count() == 1, "NativeHandleTable creates and caches handle");
+
+        // Off-main lookup() refuses raw pointer; off-main with_handle() safely reads under mutex.
+        std::atomic<bool> off_main_lookup_null{false};
+        std::atomic<int> off_main_scoped_val{0};
+        std::thread reader([&]() {
+            off_main_lookup_null.store(table.lookup(tp) == nullptr, std::memory_order_release);
+            table.with_handle(tp, [&](Tracked& obj) { off_main_scoped_val.store(obj.value, std::memory_order_release); });
+        });
+        reader.join();
+        expect(off_main_lookup_null.load() && off_main_scoped_val.load() == 77,
+               "NativeHandleTable::lookup() refuses off-main raw pointer while with_handle() succeeds");
+
+        // Synchronized overlapping lookup + off-main destroy before drain_graveyard().
+        std::atomic<bool> start_fin{false};
+        std::atomic<bool> fin_done{false};
+        std::thread fin2([&]() {
+            while (!start_fin.load(std::memory_order_acquire)) std::this_thread::yield();
+            table.destroy(tp);
+            fin_done.store(true, std::memory_order_release);
+        });
+        bool tracked_overlap_ok = true;
+        start_fin.store(true, std::memory_order_release);
+        while (!fin_done.load(std::memory_order_acquire)) {
+            Tracked* cur = table.lookup(tp);
+            if (cur && (cur != t || cur->value != 77)) tracked_overlap_ok = false;
+            if (dtors.load(std::memory_order_acquire) != 0 || t->value != 77) tracked_overlap_ok = false;
+        }
         fin2.join();
-        expect(table.lookup(tp) == nullptr && table.live_count() == 0 && table.graveyard_size() == 1,
-               "NativeHandleTable invalidates cache and queues graveyard on off-main destroy");
+        expect(tracked_overlap_ok && table.lookup(tp) == nullptr && table.live_count() == 0 &&
+                   table.graveyard_size() == 1,
+               "NativeHandleTable overlapping lookup/destroy invalidates cache and queues graveyard");
         expect(dtors.load(std::memory_order_acquire) == 0 && t->value == 77,
                "NativeHandleTable does not run destructor on finalizer thread before drain_graveyard()");
         table.drain_graveyard();
         expect(dtors.load(std::memory_order_acquire) == 1 && table.graveyard_size() == 0,
                "NativeHandleTable runs destructor once on drain_graveyard()");
+
+        // Deterministic near-wrap test: cache entry at gen=1 must NOT revive when destroy_gen_ wraps UINT32_MAX -> 1,
+        // even without calling drain_graveyard() in between.
+        {
+            NativeHandleTable<Tracked> wrap_table;
+            std::atomic<int> wrap_dtors{0};
+            const intptr_t h_victim = wrap_table.create(101, &wrap_dtors);
+            const intptr_t h_trigger = wrap_table.create(202, &wrap_dtors);
+            expect(wrap_table.lookup(h_victim) != nullptr, "wrap test primes main_cache_ at gen=1");
+            wrap_table.destroy(h_victim);  // gen: 1 -> 2 (h_victim cache slot still holds gen=1)
+            wrap_table.set_destroy_gen_for_test(UINT32_MAX);
+            wrap_table.destroy(h_trigger);  // wraps gen: UINT32_MAX -> 1, bumps wrap_epoch_
+            expect(wrap_table.lookup(h_victim) == nullptr && wrap_table.lookup(h_trigger) == nullptr,
+                   "destroy_gen_ wrap UINT32_MAX -> 1 never revives stale main_cache_ entries");
+            wrap_table.drain_graveyard();
+            expect(wrap_dtors.load(std::memory_order_acquire) == 2 && wrap_table.graveyard_size() == 0,
+                   "wrap test drains both retired entries cleanly");
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

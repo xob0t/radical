@@ -94,19 +94,8 @@ struct Curve {
     std::vector<NativeKeyframe> keys;  // as loaded or set (for AnimationCurve getters)
     std::vector<Seg> segs;
     float first_time = 0, last_time = 0, first_value = 0, last_value = 0;
-    // Lazily created native AnimationCurve returned by MinMaxCurveBlittable getters (ownMemory = false).
-    // Owned by this Curve: deep copies leave it null; moves transfer ownership; ~Curve() retires it.
-    mutable NativeAnimationCurve* cached_native = nullptr;
-
-    Curve() = default;
-    ~Curve();
-    Curve(const Curve& o);
-    Curve& operator=(const Curve& o);
-    Curve(Curve&& o) noexcept;
-    Curve& operator=(Curve&& o) noexcept;
 
     void set_keys(std::vector<NativeKeyframe> k);
-    NativeAnimationCurve* native_curve() const;
     bool empty() const { return keys.empty(); }
     float eval(float t) const {
         if (keys.empty()) return 0;
@@ -123,9 +112,6 @@ struct Curve {
         return s.c0 + u * (s.c1 + u * (s.c2 + u * s.c3));
     }
     float max_value() const;
-
-private:
-    void sync_cached_native();
 };
 
 // ParticleSystemCurveMode.
@@ -517,6 +503,20 @@ public:
     uint64_t geometry_version = 1;    // bumped on every particle or config mutation (for same-frame render cache)
     mutable ParticleSystemRenderer* cached_renderer = nullptr;
     void unlink_cached_renderer();
+
+    // Per-system cache of native AnimationCurve handles returned by MinMaxCurveBlittable getters
+    // (ownMemory = false). Kept on ParticleSystem rather than shared SystemConfig so COW clones never
+    // alias mutable handles, and refreshed from Curve::keys on every getter call.
+    struct CurveHandleEntry {
+        uint32_t slot = 0;
+        intptr_t handle = 0;
+    };
+    mutable std::unique_ptr<std::vector<CurveHandleEntry>> curve_handles;
+    intptr_t cached_curve_handle(uint32_t slot, const Curve& curve) const;
+    void sync_cached_curve_handle(uint32_t slot, const Curve& curve) const;
+    void release_cached_curve_handle(uint32_t slot) const;
+    void release_cached_curve_handles_from(uint32_t min_slot) const;
+    void release_all_cached_curve_handles() const;
 
     int32_t particle_count() const { return int32_t(particles.size()); }
 };

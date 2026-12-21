@@ -1859,7 +1859,7 @@ RADICAL_ICALL("UnityEngine.Playables.PlayableDirector::ResetFrameTiming()", void
 // --- RectOffset ----------------------------------------------------------------------------
 
 RADICAL_ICALL("UnityEngine.RectOffset::InternalCreate()", intptr_t, rect_offset_create, ()) {
-    return reinterpret_cast<intptr_t>(create_rect_offset());
+    return create_rect_offset();
 }
 
 RADICAL_ICALL("UnityEngine.RectOffset::InternalDestroy(System.IntPtr)", void, rect_offset_destroy, (intptr_t ptr)) {
@@ -1988,7 +1988,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Create_Injected(UnityEngine.
                                      ? static_cast<const NativeKeyframe*>(keys->begin)
                                      : nullptr;
     const size_t count = data ? size_t(keys->length) : 0;
-    return reinterpret_cast<intptr_t>(create_animation_curve(data, count));
+    return create_animation_curve(data, count);
 }
 
 // Unity 2020 passes a Keyframe[] (null for the default constructor). The wrapper stores
@@ -1997,7 +1997,7 @@ RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Create(UnityEngine.Keyframe[
               anim_curve_create_direct, (Il2CppArray* keys)) {
     const size_t count = keys ? il2cpp::il2cpp_array_length(keys) : 0;
     const auto* data = count ? static_cast<const NativeKeyframe*>(managed::array_data(keys)) : nullptr;
-    return reinterpret_cast<intptr_t>(create_animation_curve(data, count));
+    return create_animation_curve(data, count);
 }
 
 RADICAL_ICALL("UnityEngine.AnimationCurve::Internal_Destroy(System.IntPtr)", void, anim_curve_destroy, (intptr_t ptr)) {

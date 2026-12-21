@@ -90,12 +90,12 @@ struct NativeAnimationCurve {
     int32_t add_key(const NativeKeyframe& key);
     int32_t add_key_locked(const NativeKeyframe& key);
 };
-NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys = nullptr, size_t count = 0,
-                                             int32_t pre_wrap = 8, int32_t post_wrap = 8, int32_t rot_order = 4);
-std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr);
-float evaluate_animation_curve(intptr_t ptr, float time);
-NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr);
-void destroy_animation_curve(intptr_t ptr);
+intptr_t create_animation_curve(const NativeKeyframe* keys = nullptr, size_t count = 0,
+                                int32_t pre_wrap = 8, int32_t post_wrap = 8, int32_t rot_order = 4);
+std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t handle);
+float evaluate_animation_curve(intptr_t handle, float time);
+NativeAnimationCurve* animation_curve_from_ptr(intptr_t handle);
+void destroy_animation_curve(intptr_t handle);
 size_t animation_curve_live_count_for_test();
 size_t animation_curve_graveyard_size_for_test();
 

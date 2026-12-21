@@ -255,7 +255,7 @@ size_t text_generator_graveyard_size_for_test() { return text_generators().grave
 }  // namespace radical::text
 
 RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Create()", intptr_t, text_generator_create, ()) {
-    return reinterpret_cast<intptr_t>(text_generators().create());
+    return text_generators().create();
 }
 
 RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)", void, text_generator_destroy, (intptr_t ptr)) {

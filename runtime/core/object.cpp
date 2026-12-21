@@ -2691,18 +2691,26 @@ std::vector<AnimationClip*> RuntimeAnimatorController::all_clips() const {
 namespace {
 
 struct AnimCurveCacheEntry {
-    intptr_t ptr = 0;
+    intptr_t handle = 0;
     NativeAnimationCurve* curve = nullptr;
     uint64_t gen = 0;
 };
 constexpr size_t kAnimCurveCacheSize = 64;
 constexpr size_t kAnimCurveCacheMask = kAnimCurveCacheSize - 1;
 
-// Immortal singleton so process-exit destructors (e.g. ParticleSystem/Curve) never touch destroyed statics.
+struct AnimCurveSlot {
+    std::shared_ptr<NativeAnimationCurve> curve;
+    uintptr_t gen = 1;
+};
+
+// Immortal singleton so process-exit destructors never touch destroyed statics. Uses generational
+// handles (detail::pack_handle) so stale IntPtrs never alias newly created curves after reclamation.
 struct AnimCurveRegistry {
     platform::Mutex mutex;
-    std::unordered_map<NativeAnimationCurve*, std::shared_ptr<NativeAnimationCurve>> curves;
-    // Bumped whenever a curve is destroyed so the main-thread direct-mapped cache never returns a stale pointer.
+    std::vector<AnimCurveSlot> slots;
+    std::vector<size_t> free_slots;
+    size_t live_count = 0;
+    // Bumped whenever a curve is destroyed so the main-thread direct-mapped cache never returns a stale entry.
     std::atomic<uint64_t> destroy_gen{1};
     // destroy_animation_curve() defers freeing the shared_ptr here until the main thread runs flush_graveyard(),
     // guaranteeing that main-thread cached pointers remain valid memory for the duration of evaluate_animation_curve().
@@ -2716,14 +2724,10 @@ AnimCurveRegistry& anim_curve_registry() {
     return *reg;
 }
 
-inline size_t anim_curve_cache_slot(intptr_t ptr) {
-    const uintptr_t p = static_cast<uintptr_t>(ptr);
-    return ((p >> 5) ^ (p >> 11)) & kAnimCurveCacheMask;
-}
-
 void drain_anim_curve_graveyard() {
     AnimCurveRegistry& reg = anim_curve_registry();
     if (reg.graveyard_count.load(std::memory_order_acquire) == 0) return;
+    if (profile::on_main()) std::fill(std::begin(reg.main_cache), std::end(reg.main_cache), AnimCurveCacheEntry{});
     std::vector<std::shared_ptr<NativeAnimationCurve>> doomed;
     {
         std::lock_guard<platform::Mutex> lock(reg.mutex);
@@ -2812,16 +2816,16 @@ void SpinRwMutex::lock_shared_slow() noexcept {
     }
 }
 
-NativeRectOffset* create_rect_offset(int32_t left, int32_t right, int32_t top, int32_t bottom) {
+intptr_t create_rect_offset(int32_t left, int32_t right, int32_t top, int32_t bottom) {
     return NativeHandleTable<NativeRectOffset>::global().create(left, right, top, bottom);
 }
 
-NativeRectOffset* rect_offset_from_ptr(intptr_t ptr) {
-    return NativeHandleTable<NativeRectOffset>::global().lookup(ptr);
+NativeRectOffset* rect_offset_from_ptr(intptr_t handle) {
+    return NativeHandleTable<NativeRectOffset>::global().lookup(handle);
 }
 
-void destroy_rect_offset(intptr_t ptr) {
-    NativeHandleTable<NativeRectOffset>::global().destroy(ptr);
+void destroy_rect_offset(intptr_t handle) {
+    NativeHandleTable<NativeRectOffset>::global().destroy(handle);
 }
 
 size_t rect_offset_live_count_for_test() {
@@ -2945,8 +2949,8 @@ int32_t NativeAnimationCurve::add_key(const NativeKeyframe& key) {
     return add_key_locked(key);
 }
 
-NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t count, int32_t pre_wrap,
-                                             int32_t post_wrap, int32_t rot_order) {
+intptr_t create_animation_curve(const NativeKeyframe* keys, size_t count, int32_t pre_wrap,
+                                int32_t post_wrap, int32_t rot_order) {
     auto curve = std::make_shared<NativeAnimationCurve>();
     if (keys && count > 0) {
         curve->keys.assign(keys, keys + count);
@@ -2956,64 +2960,89 @@ NativeAnimationCurve* create_animation_curve(const NativeKeyframe* keys, size_t 
     curve->pre_wrap_mode = pre_wrap;
     curve->post_wrap_mode = post_wrap;
     curve->rotation_order = rot_order;
-    NativeAnimationCurve* raw = curve.get();
     AnimCurveRegistry& reg = anim_curve_registry();
     std::lock_guard<platform::Mutex> lock(reg.mutex);
-    reg.curves.emplace(raw, std::move(curve));
-    return raw;
+    size_t idx = 0;
+    if (!reg.free_slots.empty()) {
+        idx = reg.free_slots.back();
+        reg.free_slots.pop_back();
+        reg.slots[idx].curve = std::move(curve);
+    } else {
+        if (reg.slots.size() >= detail::kMaxHandleSlots) return 0;
+        detail::reserve_geometric_one(reg.slots);
+        idx = reg.slots.size();
+        reg.slots.push_back(AnimCurveSlot{std::move(curve), 1});
+    }
+    reg.live_count++;
+    return detail::pack_handle(idx, reg.slots[idx].gen);
 }
 
-std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t ptr) {
-    if (!ptr) return nullptr;
-    auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+std::shared_ptr<NativeAnimationCurve> acquire_animation_curve(intptr_t handle) {
+    size_t idx = 0;
+    uintptr_t slot_gen = 0;
+    if (!detail::unpack_handle(handle, idx, slot_gen)) return nullptr;
     AnimCurveRegistry& reg = anim_curve_registry();
     std::lock_guard<platform::Mutex> lock(reg.mutex);
-    auto it = reg.curves.find(curve);
-    return it == reg.curves.end() ? nullptr : it->second;
+    if (idx >= reg.slots.size() || reg.slots[idx].gen != slot_gen) return nullptr;
+    return reg.slots[idx].curve;
 }
 
-float evaluate_animation_curve(intptr_t ptr, float time) {
-    if (!ptr) return 0.0f;
+float evaluate_animation_curve(intptr_t handle, float time) {
+    size_t idx = 0;
+    uintptr_t slot_gen = 0;
+    if (!detail::unpack_handle(handle, idx, slot_gen)) return 0.0f;
     if (profile::on_main()) {
         AnimCurveRegistry& reg = anim_curve_registry();
         const uint64_t gen = reg.destroy_gen.load(std::memory_order_acquire);
-        AnimCurveCacheEntry& e = reg.main_cache[anim_curve_cache_slot(ptr)];
-        if (e.ptr == ptr && e.gen == gen) {
+        AnimCurveCacheEntry& e = reg.main_cache[idx & kAnimCurveCacheMask];
+        if (e.handle == handle && e.gen == gen) {
             NativeAnimationCurve* c = e.curve;
             if (!c->alive.load(std::memory_order_acquire)) return 0.0f;
             return c->evaluate(time);
         }
-        std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(ptr);
+        std::shared_ptr<NativeAnimationCurve> held = acquire_animation_curve(handle);
         if (!held) return 0.0f;
         const uint64_t post_gen = reg.destroy_gen.load(std::memory_order_acquire);
         if (post_gen == gen && held->alive.load(std::memory_order_acquire)) {
-            e.ptr = ptr;
+            e.handle = handle;
             e.curve = held.get();
             e.gen = post_gen;
         }
         return held->evaluate(time);
     }
-    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(ptr);
+    std::shared_ptr<NativeAnimationCurve> c = acquire_animation_curve(handle);
     return c ? c->evaluate(time) : 0.0f;
 }
 
-NativeAnimationCurve* animation_curve_from_ptr(intptr_t ptr) {
-    if (!ptr) return nullptr;
-    auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+NativeAnimationCurve* animation_curve_from_ptr(intptr_t handle) {
+    size_t idx = 0;
+    uintptr_t slot_gen = 0;
+    if (!detail::unpack_handle(handle, idx, slot_gen)) return nullptr;
+    if (__builtin_expect(!profile::on_main() && profile::main_thread_set(), 0)) {
+        static std::atomic<bool> warned_off_main{false};
+        if (!warned_off_main.exchange(true, std::memory_order_relaxed))
+            RWARN("object", "animation_curve_from_ptr() called off the main thread; use acquire_animation_curve()");
+        return nullptr;
+    }
     AnimCurveRegistry& reg = anim_curve_registry();
     std::lock_guard<platform::Mutex> lock(reg.mutex);
-    return reg.curves.count(curve) ? curve : nullptr;
+    if (idx >= reg.slots.size() || reg.slots[idx].gen != slot_gen) return nullptr;
+    return reg.slots[idx].curve.get();
 }
 
-void destroy_animation_curve(intptr_t ptr) {
-    if (!ptr) return;
-    auto* curve = reinterpret_cast<NativeAnimationCurve*>(ptr);
+void destroy_animation_curve(intptr_t handle) {
+    size_t idx = 0;
+    uintptr_t slot_gen = 0;
+    if (!detail::unpack_handle(handle, idx, slot_gen)) return;
     AnimCurveRegistry& reg = anim_curve_registry();
     std::lock_guard<platform::Mutex> lock(reg.mutex);
-    auto it = reg.curves.find(curve);
-    if (it == reg.curves.end()) return;
-    reg.graveyard.push_back(std::move(it->second));
-    reg.curves.erase(it);
+    if (idx >= reg.slots.size() || reg.slots[idx].gen != slot_gen || !reg.slots[idx].curve) return;
+    detail::reserve_geometric_one(reg.graveyard);
+    detail::reserve_geometric_one(reg.free_slots);
+    reg.graveyard.push_back(std::move(reg.slots[idx].curve));
+    reg.slots[idx].gen = detail::next_handle_gen(reg.slots[idx].gen);
+    reg.free_slots.push_back(idx);
+    reg.live_count--;
     reg.graveyard.back()->alive.store(false, std::memory_order_release);
     reg.destroy_gen.fetch_add(1, std::memory_order_release);
     reg.graveyard_count.store(reg.graveyard.size(), std::memory_order_release);
@@ -3022,7 +3051,7 @@ void destroy_animation_curve(intptr_t ptr) {
 size_t animation_curve_live_count_for_test() {
     AnimCurveRegistry& reg = anim_curve_registry();
     std::lock_guard<platform::Mutex> lock(reg.mutex);
-    return reg.curves.size();
+    return reg.live_count;
 }
 
 size_t animation_curve_graveyard_size_for_test() {

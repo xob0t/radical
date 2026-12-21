@@ -578,7 +578,7 @@ void test_direct_animation_curve() {
 
     // The field reader can populate m_Ptr without calling the managed constructor.
     const NativeKeyframe saved[] = {make_kf(0, 1, 4, 4), make_kf(1, 5, 4, 4)};
-    wrapper.ptr = reinterpret_cast<intptr_t>(create_animation_curve(saved, 2, 8, 2));
+    wrapper.ptr = create_animation_curve(saved, 2, 8, 2);
     expect(evaluate(self, 1.5f) == 3, "direct evaluation follows a deserialized handle and its post-wrap mode");
     key(self, 0, &result);
     expect(length(self) == 2 && result.value == 1 && result.out_tangent == 4, "direct read of a serialized key");
@@ -674,8 +674,8 @@ void test_material_property_block() {
 
     // Verify native PropertySheet pointers were nulled and for_each_property_block_texture skips them.
     {
-        auto* nb1 = reinterpret_cast<render::MaterialPropertyBlock*>(b1);
-        auto* nb2 = reinterpret_cast<render::MaterialPropertyBlock*>(b2);
+        auto* nb1 = render::property_block(b1);
+        auto* nb2 = render::property_block(b2);
         expect(nb1 && nb1->props.find(kMainTex) && nb1->props.find(kMainTex)->texture() == nullptr,
                "native b1 property sheet nulled doomed Texture2D pointer");
         expect(nb2 && nb2->props.find(kMaskTex) && nb2->props.find(kMaskTex)->texture() == nullptr,
@@ -729,8 +729,9 @@ void test_material_property_block() {
         const size_t base_live = render::property_block_live_count_for_test();
         intptr_t b_fin = create();
         set_float(b_fin, kAlpha, 3.25f);
-        auto* held = reinterpret_cast<render::MaterialPropertyBlock*>(b_fin);
-        expect(render::property_block_live_count_for_test() == base_live + 1 && get_float(b_fin, kAlpha) == 3.25f,
+        auto* held = render::property_block(b_fin);
+        expect(held != nullptr && render::property_block_live_count_for_test() == base_live + 1 &&
+                   get_float(b_fin, kAlpha) == 3.25f,
                "MaterialPropertyBlock resolves via main-thread cache");
         std::thread fin([destroy, b_fin]() { destroy(b_fin); });
         fin.join();
@@ -744,6 +745,13 @@ void test_material_property_block() {
         flush_graveyard();
         expect(render::property_block_graveyard_size_for_test() == 0,
                "MaterialPropertyBlock graveyard drains to 0 on flush_graveyard()");
+        // Reusing the slot after reclamation must mint a new handle so stale b_fin never aliases b_new.
+        intptr_t b_new = create();
+        set_float(b_new, kAlpha, 9.5f);
+        expect(b_new != b_fin && get_float(b_fin, kAlpha) == 0.0f && get_float(b_new, kAlpha) == 9.5f,
+               "stale MaterialPropertyBlock handle never aliases reused slot after reclamation");
+        destroy(b_new);
+        flush_graveyard();
     }
 }
 
@@ -752,11 +760,25 @@ void test_material_property_block() {
 void test_text_generator_lifetime() {
     auto create = test_icall<intptr_t (*)()>("UnityEngine.TextGenerator::Internal_Create()");
     auto destroy = test_icall<void (*)(intptr_t)>("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)");
+    auto populate = test_icall<bool (*)(intptr_t, ManagedSpanWrapper*, intptr_t, const Color*, int32_t, float, float,
+                                        int32_t, bool, bool, int32_t, int32_t, int32_t, int32_t, bool, int32_t, float,
+                                        float, float, float, bool, bool, uint32_t*)>(
+        "UnityEngine.TextGenerator::Populate_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,"
+        "System.IntPtr,UnityEngine.Color&,System.Int32,System.Single,System.Single,UnityEngine.FontStyle,"
+        "System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Boolean,"
+        "UnityEngine.TextAnchor,System.Single,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,"
+        "System.UInt32&)");
     auto vcount =
         test_icall<int32_t (*)(intptr_t)>("UnityEngine.TextGenerator::get_vertexCount_Injected(System.IntPtr)");
+    auto ccount =
+        test_icall<int32_t (*)(intptr_t)>("UnityEngine.TextGenerator::get_characterCount_Injected(System.IntPtr)");
+    auto lcount =
+        test_icall<int32_t (*)(intptr_t)>("UnityEngine.TextGenerator::get_lineCount_Injected(System.IntPtr)");
     auto extents = test_icall<void (*)(intptr_t, Rect*)>(
         "UnityEngine.TextGenerator::get_rectExtents_Injected(System.IntPtr,UnityEngine.Rect&)");
-    if (!create || !destroy || !vcount || !extents) return;
+    expect(create && destroy && populate && vcount && ccount && lcount && extents,
+           "TextGenerator icalls are registered");
+    if (!create || !destroy || !populate || !vcount || !ccount || !lcount || !extents) return;
 
     profile::set_main_thread();
     flush_graveyard();
@@ -764,7 +786,36 @@ void test_text_generator_lifetime() {
     intptr_t tg = create();
     expect(tg != 0 && text::text_generator_live_count_for_test() == base_live + 1,
            "TextGenerator::Internal_Create registers live handle");
-    expect_eq(vcount(tg), 0, "fresh TextGenerator has 0 vertices");
+
+    // Populate with a custom non-dynamic Font so live queries produce non-zero verts/chars/lines/extents,
+    // making live vs destroyed behavior genuinely distinguishable.
+    auto* font = new text::Font();
+    font->font_size = 16.0f;
+    font->line_spacing = 20.0f;
+    font->ascent = 14.0f;
+    for (uint32_t cp : {'A', 'B'}) {
+        text::Font::CharacterRect r;
+        r.index = cp;
+        r.uv[0] = 0.0f;
+        r.uv[1] = 0.0f;
+        r.uv[2] = 0.5f;
+        r.uv[3] = 0.5f;
+        r.vert[0] = 0.0f;
+        r.vert[1] = 12.0f;
+        r.vert[2] = 10.0f;
+        r.vert[3] = -12.0f;
+        r.advance = 12.0f;
+        font->character_rects.push_back(r);
+    }
+    Utf16Span msg("AB");
+    Color white{1, 1, 1, 1};
+    uint32_t err = 0;
+    const bool pop_ok = populate(tg, &msg.span, reinterpret_cast<intptr_t>(font), &white, 0, 1.0f, 1.0f, 0, false,
+                                 false, 10, 40, 1, 1, false, 0, 200.0f, 50.0f, 0.5f, 0.5f, false, false, &err);
+    Rect live_rect{};
+    extents(tg, &live_rect);
+    expect(pop_ok && vcount(tg) == 8 && ccount(tg) >= 2 && lcount(tg) == 1 && live_rect.width > 0.0f,
+           "populated TextGenerator reports non-zero vertices, characters, lines, and extents");
 
     std::thread fin([destroy, tg]() { destroy(tg); });
     fin.join();
@@ -773,13 +824,24 @@ void test_text_generator_lifetime() {
            "TextGenerator finalizer destroy unregisters immediately and defers deletion to graveyard");
     Rect r{1, 2, 3, 4};
     extents(tg, &r);
-    expect(vcount(tg) == 0 && r.x == 0 && r.y == 0 && r.width == 0 && r.height == 0,
-           "queries on destroyed TextGenerator handle return safe defaults without UAF");
-    // Double-destroy on stale pointer is a safe no-op.
+    expect(vcount(tg) == 0 && ccount(tg) == 0 && lcount(tg) == 0 && r.x == 0 && r.y == 0 && r.width == 0 &&
+               r.height == 0,
+           "queries on destroyed populated TextGenerator return safe empty defaults without UAF");
+    // Double-destroy on stale handle is a safe no-op.
     destroy(tg);
     flush_graveyard();
     expect(text::text_generator_graveyard_size_for_test() == 0,
            "TextGenerator graveyard drains to 0 on flush_graveyard()");
+
+    // Reusing the slot after reclamation must mint a new handle so stale tg never aliases tg2.
+    intptr_t tg2 = create();
+    populate(tg2, &msg.span, reinterpret_cast<intptr_t>(font), &white, 0, 1.0f, 1.0f, 0, false, false, 10, 40, 1, 1,
+             false, 0, 200.0f, 50.0f, 0.5f, 0.5f, false, false, &err);
+    expect(tg2 != tg && vcount(tg) == 0 && vcount(tg2) == 8,
+           "stale TextGenerator handle never aliases reused slot after reclamation");
+    destroy(tg2);
+    player::destroy_immediate(font);
+    flush_graveyard();
 }
 
 }  // namespace

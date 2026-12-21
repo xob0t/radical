@@ -925,8 +925,7 @@ private:
                         n->top = vals[2];
                         n->bottom = vals[3];
                     } else {
-                        n = create_rect_offset(vals[0], vals[1], vals[2], vals[3]);
-                        intptr_t np = reinterpret_cast<intptr_t>(n);
+                        intptr_t np = create_rect_offset(vals[0], vals[1], vals[2], vals[3]);
                         std::memcpy(rb + ptr_off, &np, sizeof np);
                     }
                     if (ti.has_field1) managed::store_ref(ro, rb + ti.field_off1, nullptr);
@@ -971,9 +970,8 @@ private:
                         nc->post_wrap_mode = post_wrap;
                         nc->rotation_order = rot_order;
                     } else {
-                        NativeAnimationCurve* nc =
+                        intptr_t np =
                             create_animation_curve(keys.data(), keys.size(), pre_wrap, post_wrap, rot_order);
-                        intptr_t np = reinterpret_cast<intptr_t>(nc);
                         std::memcpy(cb + ptr_off, &np, sizeof np);
                         if (ti.has_field1) {
                             uint8_t one = 1;
@@ -1288,9 +1286,8 @@ private:
                     intptr_t sp = 0;
                     std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_ro) + ptr_off, sizeof sp);
                     NativeRectOffset* sn = rect_offset_from_ptr(sp);
-                    NativeRectOffset* dn =
+                    intptr_t dp =
                         sn ? create_rect_offset(sn->left, sn->right, sn->top, sn->bottom) : create_rect_offset();
-                    intptr_t dp = reinterpret_cast<intptr_t>(dn);
                     std::memcpy(reinterpret_cast<uint8_t*>(dst_ro) + ptr_off, &dp, sizeof dp);
                 }
                 managed::store_ref(dst_holder, dst_slot, dst_ro);
@@ -1308,15 +1305,14 @@ private:
                     size_t ptr_off = ti.field_off0;
                     intptr_t sp = 0;
                     std::memcpy(&sp, reinterpret_cast<const uint8_t*>(src_c) + ptr_off, sizeof sp);
-                    NativeAnimationCurve* dn = nullptr;
+                    intptr_t dp = 0;
                     if (auto sn = acquire_animation_curve(sp)) {
                         std::lock_guard<NativeAnimationCurve::Mutex> lock(sn->mutex);
-                        dn = create_animation_curve(sn->keys.data(), sn->keys.size(), sn->pre_wrap_mode,
+                        dp = create_animation_curve(sn->keys.data(), sn->keys.size(), sn->pre_wrap_mode,
                                                     sn->post_wrap_mode, sn->rotation_order);
                     } else {
-                        dn = create_animation_curve();
+                        dp = create_animation_curve();
                     }
-                    intptr_t dp = reinterpret_cast<intptr_t>(dn);
                     auto* db = reinterpret_cast<uint8_t*>(dst_c);
                     std::memcpy(db + ptr_off, &dp, sizeof dp);
                     if (ti.has_field1) {

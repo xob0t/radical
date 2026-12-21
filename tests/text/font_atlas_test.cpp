@@ -234,6 +234,12 @@ int main() {
               "primary font's own glyphs remain drawable after reset with destroyed fallback");
         check(primary2->glyph('Z', 21, 0, gq) && gq.empty(),
               "destroyed fallback glyph is left unplaced after reset without UAF");
+
+        if (render::Texture2D* t1 = primary->texture()) player::destroy_immediate(t1);
+        if (render::Texture2D* t2 = primary2->texture()) player::destroy_immediate(t2);
+        player::destroy_immediate(primary);
+        player::destroy_immediate(primary2);
+        flush_graveyard();
     }
     return test::summary("font_atlas");
 }
