@@ -44,6 +44,11 @@ struct DynamicHandle {
     explicit operator bool() const { return ptr != nullptr; }
 };
 
+struct StaticHandle {
+    void* ptr = nullptr;
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
 // Contact notification hint flags packed into simulation filter word2 (bits 8..9).
 // Default (kContactListenAll) preserves full contact reporting when callers do not supply listener hints.
 enum ContactListenBits : uint8_t {
@@ -222,6 +227,8 @@ public:
     void set_detect_collisions(BodyId id, bool enabled);
     bool set_pose(BodyId id, Pose pose);  // teleport a moving body
     bool set_static_pose(BodyId id, Pose pose);  // move an existing static body in-place
+    StaticHandle static_handle(BodyId id) const;
+    bool set_static_pose_fast(StaticHandle handle, BodyId id, Pose pose, bool is_trigger);
     DynamicHandle dynamic_handle(BodyId id) const;
     bool set_pose_fast(DynamicHandle handle, Pose pose, bool autowake = true);
     Pose pose_fast(DynamicHandle handle) const;

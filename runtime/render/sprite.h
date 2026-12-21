@@ -267,16 +267,19 @@ public:
 
 class MeshFilter final : public Component {
 public:
-    // Zero-overhead Mesh* slot that bumps mesh_cull_epoch() on pointer changes (including direct
-    // member writes in C++ callers/tests) so static MeshRenderer::CullCache hits need zero chases.
+    // Zero-overhead Mesh* slot that bumps mesh_cull_epoch() on pointer changes ONLY once a
+    // MeshRenderer::CullCache has cached this MeshFilter (`watched == true`), so spawning new
+    // MeshFilters/shards never invalidates static level MeshRenderer caches.
     struct MeshSlot {
         Mesh* ptr = nullptr;
+        mutable bool watched = false;
         MeshSlot() = default;
         MeshSlot(Mesh* p) : ptr(p) {}
+        MeshSlot(const MeshSlot& o) noexcept : ptr(o.ptr), watched(false) {}
         MeshSlot& operator=(Mesh* p) {
             if (ptr != p) {
                 ptr = p;
-                bump_mesh_cull_epoch();
+                if (watched) bump_mesh_cull_epoch();
             }
             return *this;
         }
@@ -292,6 +295,10 @@ public:
 
     MeshSlot shared_mesh;
     MeshSlot instanced_mesh;
+    void watch_cull() const noexcept {
+        shared_mesh.watched = true;
+        instanced_mesh.watched = true;
+    }
 
     Mesh* active_mesh() const;
 };
@@ -675,7 +682,8 @@ Material* default_sprite_material();
 // the target, the clear, the queued draws); false stops the camera (it went in a script). It runs on every path,
 // whether or not the camera culls anything in.
 void render_camera_scene_components(Camera* cam, int64_t particle_bounds_stamp = -1,
-                                    const std::function<bool()>* after_cull = nullptr);
+                                    const std::function<bool()>* after_cull = nullptr,
+                                    const bool* need_prepass = nullptr);
 
 // The mesh of a sprite drawn in Tiled mode at `target_size` (local units, around the pivot): the borders keep their
 // size, the edges and middle repeat (Continuous) or stretch whole tiles (Adaptive, past `threshold`).

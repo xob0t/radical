@@ -252,15 +252,23 @@ bool Rigidbodies::generation_changed() const {
 const std::vector<Rigidbody*>& Rigidbodies::active_bodies() {
     const uint64_t cgen = class_generation(ClassID::Rigidbody);
     const uint64_t aep = activity_epoch();
-    if (cgen == active_class_gen_ && aep == active_epoch_) return active_cache_;
+    const uint64_t rgen = transform_reparent_generation();
+    if (cgen == active_class_gen_ && aep == active_epoch_ && rgen == active_reparent_gen_) return active_cache_;
     active_cache_.clear();
+    has_nested_active_ = false;
     for (auto* rb : bodies.view()) {
         if (rb && !rb->destroying && !rb->persistent_asset &&
-            player::active_in_hierarchy_for_scripts(rb->game_object) && !rb->game_object->destroying)
+            player::active_in_hierarchy_for_scripts(rb->game_object) && !rb->game_object->destroying) {
             active_cache_.push_back(rb);
+            if (!has_nested_active_) {
+                if (Transform* t = rb->transform(); t && t->parent && attached_rigidbody(t->parent) != nullptr)
+                    has_nested_active_ = true;
+            }
+        }
     }
     active_class_gen_ = cgen;
     active_epoch_ = aep;
+    active_reparent_gen_ = rgen;
     return active_cache_;
 }
 
@@ -409,7 +417,7 @@ void world_basis(const Transform* t, Quaternion world_rot, Vector3& bx, Vector3&
 }
 
 bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
-                            const Pose* known_unit_anc_pose, uint64_t known_tver) {
+                            const Pose* known_uniform_anc_pose, uint64_t known_tver, const Vector3* known_anc_scale) {
     auto* ep = find_entry(*rb);
     if (!ep || !ep->id) return false;
     auto* t = rb->transform();
@@ -425,12 +433,18 @@ bool Rigidbodies::sync_pose(Scene& scene, Rigidbody* rb, bool force_shear_risk,
     Pose visible;
     uint64_t tver = 0;
     bool shear_risk = force_shear_risk;
-    if (known_unit_anc_pose && !force_shear_risk && !entry.displayed) {
-        if (!entry.pose_dirty && entry.transform_ver == known_tver) return true;
+    if (known_uniform_anc_pose && known_anc_scale && !force_shear_risk) {
+        if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == known_tver) return true;
+        if (!near(t->local_scale, entry.own_local_scale) || !near(*known_anc_scale, entry.anc_scale_prod))
+            return false;
+        visible = *known_uniform_anc_pose;
+        tver = known_tver;
+    } else if (!t->parent && t->class_id == ClassID::Transform && !force_shear_risk) {
+        tver = t->transform_version;
+        if (!entry.pose_dirty && !entry.displayed && entry.transform_ver == tver) return true;
         if (!near(t->local_scale, entry.own_local_scale) || !near({1.f, 1.f, 1.f}, entry.anc_scale_prod))
             return false;
-        visible = *known_unit_anc_pose;
-        tver = known_tver;
+        visible = {t->local_position, t->local_rotation};
     } else {
         // Fused single bottom-up walk: identical floating-point ops as Transform::position()/rotation(),
         // while simultaneously accumulating ancestor scale product and shear risk.
@@ -672,6 +686,15 @@ void Rigidbodies::refresh_generation() {
     (void)bodies.view();
 }
 
+inline bool same_dynamics(const Dynamics& a, const Dynamics& b) {
+    return a.kinematic == b.kinematic && a.constraints == b.constraints && a.collision_mode == b.collision_mode &&
+           a.use_gravity == b.use_gravity && a.mass == b.mass && a.drag == b.drag &&
+           a.angular_drag == b.angular_drag && a.sleep_threshold == b.sleep_threshold &&
+           a.iterations == b.iterations && a.velocity_iterations == b.velocity_iterations &&
+           a.max_angular_velocity == b.max_angular_velocity &&
+           a.max_depenetration_velocity == b.max_depenetration_velocity;
+}
+
 bool Rigidbodies::sync_step(Scene& scene) {
     const auto& active = active_bodies();
     if (active.size() != actors_.size()) return false;
@@ -680,7 +703,17 @@ bool Rigidbodies::sync_step(Scene& scene) {
         if (!ep || !ep->id) return false;
         auto& entry = *ep;
         const auto& d = rb->dynamics;
-        if (properties(d) != properties(entry.dynamics)) return false;
+        if (!same_dynamics(d, entry.dynamics)) return false;
+        if (entry.detect_collisions != rb->detect_collisions) return false;
+        // Fast path for the ~95% steady-state sleeping/kinematic bodies whose pose, velocity,
+        // forces, sleep state, and kinematic targets have not changed since the last step.
+        if (!entry.pose_dirty && rb->interpolation != 1 && !rb->move_position && !rb->move_rotation &&
+            !rb->sleep_changed && !rb->forces.pending &&
+            (d.kinematic || (same(entry.velocity.linear, rb->velocity.linear) &&
+                             same(entry.velocity.angular, rb->velocity.angular)))) {
+            entry.previous.reset();
+            continue;
+        }
         if (entry.pose_dirty) {
             auto* t = rb->transform();
             if (!t) return false;
@@ -695,7 +728,6 @@ bool Rigidbodies::sync_step(Scene& scene) {
             entry.transform_ver = tver;
             entry.previous.reset();
         }
-        if (entry.detect_collisions != rb->detect_collisions) return false;
         if (rb->interpolation == 1) entry.previous = entry.fixed;
         else entry.previous.reset();
         if (!d.kinematic) {
@@ -748,6 +780,14 @@ unsigned hierarchy_depth(Transform* t) {
 
 void Rigidbodies::write_back(const Scene& scene) {
     has_history_ = false;
+    interp_bodies_.clear();
+    const uint64_t cur_flush = graveyard_flush_epoch();
+    auto note_history = [&](Rigidbody* rb, const Entry& e) {
+        if (e.previous.has_value()) {
+            has_history_ = true;
+            interp_bodies_.push_back({rb, rb->instance_id, rb->creation, cur_flush});
+        }
+    };
     // Nested bodies are independent actors. Resolve parent world poses before converting a
     // child's result back to local space, regardless of serialized component order.
     struct Item {
@@ -770,13 +810,13 @@ void Rigidbodies::write_back(const Scene& scene) {
                 if (ep->handle) ep->velocity = rb->velocity = scene.velocity_fast(ep->handle);
                 else if (auto v = scene.velocity(ep->id)) ep->velocity = rb->velocity = *v;
             }
-            has_history_ |= ep->previous.has_value();
+            note_history(rb, *ep);
             continue;
         }
         // A dynamic body that entered the step sleeping and stayed sleeping did not move.
         if (!rb->dynamics.kinematic && !ep->displayed && rb->sleeping && ep->handle &&
             scene.sleeping_fast(ep->handle)) {
-            has_history_ |= ep->previous.has_value();
+            note_history(rb, *ep);
             rb->move_position.reset();
             rb->move_rotation.reset();
             continue;
@@ -812,7 +852,7 @@ void Rigidbodies::write_back(const Scene& scene) {
                 else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
             }
             rb->sleeping = now_sleeping;
-            has_history_ |= entry.previous.has_value();
+            note_history(rb, entry);
             rb->move_position.reset();
             rb->move_rotation.reset();
             continue;
@@ -823,7 +863,7 @@ void Rigidbodies::write_back(const Scene& scene) {
         entry.fixed = pose;
         entry.transform_ver = chain_transform_version(t);
         entry.displayed = false;
-        has_history_ |= entry.previous.has_value();
+        note_history(rb, entry);
         if (entry.handle) entry.velocity = rb->velocity = scene.velocity_fast(entry.handle);
         else if (auto v = scene.velocity(entry.id)) entry.velocity = rb->velocity = *v;
         rb->sleeping = now_sleeping;
@@ -833,9 +873,9 @@ void Rigidbodies::write_back(const Scene& scene) {
 }
 
 void Rigidbodies::interpolate(float fraction) {
-    if (!has_history_) return;
+    if (!has_history_ || interp_bodies_.empty()) return;
     apply_poses(false, std::clamp(fraction, 0.f, 1.f));
-    presenting_ = true;
+    presenting_ = !displayed_bodies_.empty();
 }
 
 void Rigidbodies::reset_interpolation() {
@@ -846,56 +886,173 @@ void Rigidbodies::reset_interpolation() {
 
 void Rigidbodies::apply_poses(bool restore, float fraction) {
     // Collect world targets before changing any Transform. A child with interpolation
-    // disabled must also stay at its own world pose while the parent is displayed.
+    // disabled must also stay at its own world pose while an interpolated ancestor is displayed.
     pose_targets_.clear();
-    pose_targets_.reserve(actors_.size());
     bool any_nested = false;
-    for (auto* rb : bodies.view()) {
-        if (rb->destroying || !rb->transform()) continue;
-        auto* ep = find_entry(*rb);
-        if (!ep) continue;
-        auto& e = *ep;
-        if (!e.id || (restore && !e.displayed) || e.pose_dirty) continue;
-        auto* t = rb->transform();
-        Pose current{t->position(), t->rotation()};
-        if (!same(current, e.transform)) {
-            e.previous.reset();
-            if (!restore) continue;  // unsynchronized script edit after the step
-            e.pose_dirty = true;
+    const uint64_t cur_flush = graveyard_flush_epoch();
+    auto resolve_ref = [cur_flush](const BodyRef& ref) -> Rigidbody* {
+        if (ref.ptr && ref.flush_epoch == cur_flush) {
+            if (!ref.ptr->destroyed && !ref.ptr->destroying && ref.ptr->creation == ref.creation) return ref.ptr;
+            return nullptr;
         }
-        Pose target = e.simulation_pose(current);
-        if (!restore) {
-            if (!player::active_in_hierarchy_for_scripts(rb->game_object)) continue;
-            e.fixed = target;
-            if (rb->interpolation == 1 && e.previous) {
-                const auto& a = *e.previous;
-                const auto p = a.position, q = target.position;
-                target.position = {p.x + (q.x - p.x) * fraction, p.y + (q.y - p.y) * fraction,
-                                   p.z + (q.z - p.z) * fraction};
-                if (!same(a.rotation, target.rotation)) {
-                    // Unity uses normalized linear interpolation for small physics
-                    // turns. The quarter-step probe brackets the switch at 36.38 to 36.40 degrees.
-                    const auto& b = target.rotation;
-                    target.rotation = std::abs(unity_math::qdot(a.rotation, b)) > 0.95f
-                        ? unity_math::lerp_unclamped(a.rotation, b, fraction)
-                        : unity_math::slerp_unclamped(a.rotation, b, fraction);
+        auto* rb = fast_object_cast<Rigidbody>(find_object(ref.instance_id));
+        return (rb && !rb->destroyed && !rb->destroying && rb->creation == ref.creation) ? rb : nullptr;
+    };
+    if (restore) {
+        if (displayed_bodies_.empty()) return;
+        for (const BodyRef& ref : displayed_bodies_) {
+            Rigidbody* rb = resolve_ref(ref);
+            if (!rb) continue;
+            Transform* t = rb->transform();
+            if (!t) continue;
+            Entry* ep = find_entry(*rb);
+            if (!ep || !ep->id || !ep->displayed || ep->pose_dirty) continue;
+            Entry& e = *ep;
+            const uint64_t tver = chain_transform_version(t);
+            Pose target;
+            bool edited = false;
+            if (e.transform_ver != ~uint64_t(0) && e.transform_ver == tver) {
+                target = e.fixed;
+            } else {
+                const Pose current{t->position(), t->rotation()};
+                if (!same(current, e.transform)) {
+                    e.previous.reset();
+                    e.pose_dirty = true;
+                    edited = true;
                 }
-            } else if (!t->parent) continue;
+                target = e.simulation_pose(current);
+            }
+            const unsigned depth = hierarchy_depth(t);
+            any_nested |= (depth > 0);
+            pose_targets_.push_back({depth, rb, t, &e, target, !edited});
         }
-        const unsigned depth = hierarchy_depth(t);
-        any_nested |= (depth > 0);
-        pose_targets_.push_back({depth, t, &e, target});
+        displayed_bodies_.clear();
+    } else {
+        if (interp_bodies_.empty()) return;
+        for (const BodyRef& ref : interp_bodies_) {
+            Rigidbody* rb = resolve_ref(ref);
+            if (!rb || rb->interpolation != 1) continue;
+            if (!player::active_in_hierarchy_for_scripts(rb->game_object)) continue;
+            Transform* t = rb->transform();
+            if (!t) continue;
+            Entry* ep = find_entry(*rb);
+            if (!ep || !ep->id || ep->pose_dirty || !ep->previous) continue;
+            Entry& e = *ep;
+            const uint64_t tver = chain_transform_version(t);
+            Pose current;
+            if (e.transform_ver != ~uint64_t(0) && e.transform_ver == tver) {
+                current = e.transform;
+            } else {
+                current = {t->position(), t->rotation()};
+                if (!same(current, e.transform)) {
+                    e.previous.reset();
+                    continue;  // unsynchronized script edit after the step
+                }
+            }
+            Pose target = e.simulation_pose(current);
+            e.fixed = target;
+            const auto& a = *e.previous;
+            const auto p = a.position, q = target.position;
+            target.position = {p.x + (q.x - p.x) * fraction, p.y + (q.y - p.y) * fraction,
+                               p.z + (q.z - p.z) * fraction};
+            if (!same(a.rotation, target.rotation)) {
+                // Unity uses normalized linear interpolation for small physics
+                // turns. The quarter-step probe brackets the switch at 36.38 to 36.40 degrees.
+                const auto& b = target.rotation;
+                target.rotation = std::abs(unity_math::qdot(a.rotation, b)) > 0.95f
+                    ? unity_math::lerp_unclamped(a.rotation, b, fraction)
+                    : unity_math::slerp_unclamped(a.rotation, b, fraction);
+            }
+            if (same(target, current)) continue;
+            const unsigned depth = hierarchy_depth(t);
+            any_nested |= (depth > 0);
+            pose_targets_.push_back({depth, rb, t, &e, target, true});
+        }
+        if (pose_targets_.empty()) return;
+        const auto& active = active_bodies();
+        if (has_nested_active_) {
+            const size_t moved_count = pose_targets_.size();
+            for (auto* rb : active) {
+                if (!rb || rb->destroying) continue;
+                Transform* t = rb->transform();
+                if (!t || !t->parent) continue;
+                Entry* ep = find_entry(*rb);
+                if (!ep || !ep->id || ep->pose_dirty) continue;
+                bool already = false;
+                for (size_t i = 0; i < moved_count; ++i) {
+                    if (pose_targets_[i].rb == rb) {
+                        already = true;
+                        break;
+                    }
+                }
+                if (already) continue;
+                bool under_moved = false;
+                for (size_t i = 0; i < moved_count; ++i) {
+                    if (t->is_child_of(pose_targets_[i].t)) {
+                        under_moved = true;
+                        break;
+                    }
+                }
+                if (!under_moved) continue;
+                Pose current{t->position(), t->rotation()};
+                if (!same(current, ep->transform)) {
+                    ep->previous.reset();
+                    continue;
+                }
+                Pose target = ep->simulation_pose(current);
+                ep->fixed = target;
+                const unsigned depth = hierarchy_depth(t);
+                any_nested |= (depth > 0);
+                pose_targets_.push_back({depth, rb, t, ep, target, true});
+            }
+        }
+        displayed_bodies_.clear();
     }
+    if (pose_targets_.empty()) return;
     if (any_nested && pose_targets_.size() > 1) {
         std::sort(pose_targets_.begin(), pose_targets_.end(),
                   [](const PoseTarget& a, const PoseTarget& b) { return a.depth < b.depth; });
     }
-    for (auto& [depth, t, entry, target] : pose_targets_) {
-        if (!same(t->position(), target.position)) t->set_position(target.position);
-        if (!same(t->rotation(), target.rotation)) t->set_rotation(target.rotation);
-        entry->transform = {t->position(), t->rotation()};
-        entry->transform_ver = ~uint64_t(0);
+    auto can_keep_tver = [](const Transform* t) -> bool {
+        for (const Transform* p = t->parent; p; p = p->parent) {
+            const Vector3& s = p->local_scale;
+            if (s.x != s.y || s.y != s.z) return false;
+        }
+        return true;
+    };
+    for (auto& item : pose_targets_) {
+        Transform* t = item.t;
+        Entry* entry = item.entry;
+        const Pose& target = item.pose;
+        if (!t->parent && t->class_id == ClassID::Transform) {
+            if (item.suppress_dirty) {
+                Physics3DDirtySuppressGuard guard;
+                if (!same(t->local_position, target.position)) t->set_local_position(target.position);
+                if (!same(t->local_rotation, target.rotation)) t->set_local_rotation(target.rotation);
+            } else {
+                if (!same(t->local_position, target.position)) t->set_local_position(target.position);
+                if (!same(t->local_rotation, target.rotation)) t->set_local_rotation(target.rotation);
+            }
+            entry->transform = {t->local_position, t->local_rotation};
+            entry->transform_ver = t->transform_version;
+        } else {
+            const bool pos_diff = !same(t->position(), target.position);
+            const bool rot_diff = !same(t->rotation(), target.rotation);
+            if (item.suppress_dirty) {
+                Physics3DDirtySuppressGuard guard;
+                if (pos_diff) t->set_position(target.position);
+                if (rot_diff) t->set_rotation(target.rotation);
+            } else {
+                if (pos_diff) t->set_position(target.position);
+                if (rot_diff) t->set_rotation(target.rotation);
+            }
+            entry->transform = {t->position(), t->rotation()};
+            entry->transform_ver = can_keep_tver(t) ? chain_transform_version(t) : ~uint64_t(0);
+        }
         entry->displayed = !restore;
+        if (!restore) {
+            displayed_bodies_.push_back({item.rb, item.rb->instance_id, item.rb->creation, cur_flush});
+        }
     }
     pose_targets_.clear();
 }

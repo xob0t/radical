@@ -102,8 +102,11 @@ struct SpyDevice final : gfx::Device {
     void set_constants(gfx::Stage stage, int slot, const void* data, size_t size) override {
         if (stage == gfx::Stage::Vertex && slot == 0 && data && size >= 64) {
             std::memcpy(last_vs_world.m, data, 64);
+        } else if (stage == gfx::Stage::Fragment && slot == 0 && data && size >= 4) {
+            std::memcpy(&last_ps_val, data, 4);
         }
     }
+    float last_ps_val = 0.0f;
     void set_texture(gfx::Stage, int, gfx::Texture*) override {}
     void set_sampler(gfx::Stage, int, const gfx::Sampler&) override {}
     void draw(const gfx::DrawCall&) override { ++draw_calls; }
@@ -673,6 +676,178 @@ void test_prepass_lights_view_single_pass_cache() {
     note_light_changed();
 }
 
+void test_wave3_cull_epoch_world_inv_and_material_clone(SpyDevice& dev) {
+    // 1. TransformWorldCache::world_inv_at caches across calls and invalidates on transform motion.
+    {
+        auto* go = new GameObject();
+        auto* tr = new Transform();
+        tr->local_position = {3.0f, -4.0f, 5.0f};
+        tr->local_scale = {2.0f, 2.0f, 2.0f};
+        go->add_component(tr);
+
+        detail::TransformWorldCache tc(false);
+        tc.begin_pass(false, 1);
+        const uint32_t slot = tc.resolve_idx(tr);
+        const Matrix4& inv1 = tc.world_inv_at(slot);
+        const Matrix4& inv1_again = tc.world_inv_at(slot);
+        expect(&inv1 == &inv1_again, "world_inv_at: repeated query returns cached Matrix4 reference");
+        const Matrix4 expected1 = tc.world_at(slot).inverse_affine();
+        expect(std::memcmp(inv1.m, expected1.m, sizeof(expected1.m)) == 0,
+               "world_inv_at: cached inverse matches world.inverse_affine()");
+
+        // Move transform and start next pass -> inverse must refresh.
+        tr->local_position = {-7.0f, 2.0f, 1.0f};
+        tr->mark_transform_changed();
+        tc.begin_pass(true, 2);
+        const uint32_t slot2 = tc.resolve_idx(tr);
+        const Matrix4& inv2 = tc.world_inv_at(slot2);
+        const Matrix4 expected2 = tc.world_at(slot2).inverse_affine();
+        expect(std::memcmp(inv2.m, expected2.m, sizeof(expected2.m)) == 0 && inv2.m[12] != expected1.m[12],
+               "world_inv_at: transform mutation invalidates and refreshes cached world inverse");
+
+        retire_object(tr);
+        retire_object(go);
+        flush_graveyard();
+    }
+
+    // 2. MeshRenderer::CullCache survives unrelated object destruction, unrelated Mesh creation/mutation,
+    //    and new MeshFilter spawning without bumping mesh_cull_epoch(), while invalidating on watched mutations.
+    {
+        Shader* sh = make_opaque_mesh_shader(dev);
+        Material* mat = make_mat(sh, 1.0f);
+        Mesh* static_mesh = make_multi_submesh_mesh(2, 0.0f, 0.0f);
+        GameObject *cam_go = nullptr;
+        Transform *cam_tr = nullptr;
+        Camera* cam = make_ortho_camera(0.0f, 0.0f, 5.0f, cam_go, cam_tr);
+
+        auto* go = new GameObject();
+        auto* tr = new Transform();
+        go->add_component(tr);
+        auto* mf = new MeshFilter();
+        mf->shared_mesh = static_mesh;
+        go->add_component(mf);
+        auto* mr = new MeshRenderer();
+        mr->batch_count = 1;
+        mr->first_submesh = 0;
+        mr->set_shared_material(0, mat);
+        go->add_component(mr);
+
+        dev.draw_calls = 0;
+        render_camera_scene_components(cam, 1);
+        expect(mr->cull_cache.valid, "cull_watched: initial render populates static MeshRenderer::CullCache");
+        const uint64_t ep_after_first = mesh_cull_epoch();
+        expect_eq(mr->cull_cache.mesh_cull_epoch, ep_after_first, "cull_watched: cached epoch matches global epoch");
+
+        // Unrelated object destruction bumps graveyard_flush_epoch(), NOT mesh_cull_epoch().
+        auto* junk_go = new GameObject();
+        auto* junk_tr = new Transform();
+        junk_go->add_component(junk_tr);
+        retire_object(junk_tr);
+        retire_object(junk_go);
+        flush_graveyard();
+        expect_eq(mesh_cull_epoch(), ep_after_first,
+                  "cull_watched: unrelated GameObject destroy does not bump mesh_cull_epoch");
+
+        // Creating + mutating an unwatched Mesh and spawning a fresh MeshFilter does NOT bump mesh_cull_epoch().
+        Mesh* dyn_mesh = make_multi_submesh_mesh(1, 1.0f, 0.0f);
+        dyn_mesh->changed();
+        auto* shard_go = new GameObject();
+        auto* shard_tr = new Transform();
+        shard_go->add_component(shard_tr);
+        auto* shard_mf = new MeshFilter();
+        shard_mf->shared_mesh = dyn_mesh;
+        shard_go->add_component(shard_mf);
+        expect_eq(mesh_cull_epoch(), ep_after_first,
+                  "cull_watched: unwatched Mesh creation/change + new MeshFilter do not bump mesh_cull_epoch");
+
+        // Destroying unwatched shard MeshFilter + Mesh also preserves mesh_cull_epoch().
+        retire_object(shard_mf);
+        retire_object(shard_tr);
+        retire_object(shard_go);
+        retire_object(dyn_mesh);
+        flush_graveyard();
+        expect_eq(mesh_cull_epoch(), ep_after_first,
+                  "cull_watched: retiring unwatched Mesh/MeshFilter does not bump mesh_cull_epoch");
+
+        // Mutating the WATCHED MeshFilter's shared_mesh MUST bump mesh_cull_epoch().
+        Mesh* replacement = make_multi_submesh_mesh(2, 0.0f, 0.0f);
+        mf->shared_mesh = replacement;
+        expect(mesh_cull_epoch() > ep_after_first,
+               "cull_watched: mutating watched MeshFilter::shared_mesh bumps mesh_cull_epoch");
+
+        for (Object* o : std::vector<Object*>{mr, mf, tr, go, cam, cam_tr, cam_go, replacement, static_mesh, mat, sh})
+            retire_object(o);
+        flush_graveyard();
+    }
+
+    // 3. Cloned Material shares immutable PassDrawPlan::Layout (0 plan rebuilds) with isolated mutable CBs.
+    {
+        auto* sh = new Shader();
+        sh->data = std::make_shared<ShaderData>();
+        sh->data->render_queue = 2000;
+        const int32_t kValId = property_id("_CloneVal");
+        SubShader sub;
+        ShaderPass pass;
+        {
+            ProgramVariant vs;
+            vs.materialized = true;
+            vs.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Vertex, nullptr, 0, nullptr));
+            pass.vs.variants.push_back(std::move(vs));
+        }
+        {
+            ProgramVariant ps;
+            ps.materialized = true;
+            ps.program = std::shared_ptr<gfx::Program>(dev.create_program(gfx::Stage::Fragment, nullptr, 0, nullptr));
+            CBLayout cb0;
+            cb0.slot = 0;
+            cb0.size = 16;
+            CBParam p;
+            p.prop = kValId;
+            p.name = "_CloneVal";
+            p.offset = 0;
+            p.rows = 1;
+            p.columns = 1;
+            cb0.params.push_back(p);
+            ps.cbs.push_back(std::move(cb0));
+            pass.ps.variants.push_back(std::move(ps));
+        }
+        sub.passes.push_back(std::move(pass));
+        sh->data->subshaders.push_back(std::move(sub));
+
+        auto* src_mat = new Material();
+        src_mat->shader = sh;
+        src_mat->render_queue = 2000;
+        src_mat->props.set_float(kValId, 1.25f);
+
+        Mesh* mesh = make_multi_submesh_mesh(1, 0.0f, 0.0f);
+        submit_mesh_draw(mesh, 0, Matrix4::identity(), src_mat, nullptr, nullptr, nullptr);
+        expect_near(dev.last_ps_val, 1.25f, 1e-5f, "material clone: source draws initial property 1.25");
+
+        const uint64_t builds_before = detail::pass_draw_plan_builds_for_test();
+        auto* dst_mat = new Material();
+        dst_mat->shader = src_mat->shader;
+        dst_mat->props = src_mat->props;
+        dst_mat->keywords = src_mat->keywords;
+        dst_mat->keywords_version = src_mat->keywords_version;
+        dst_mat->render_queue = src_mat->render_queue;
+        clone_material_pass_caches(*src_mat, *dst_mat);
+
+        // Mutate clone property -> must update clone CB without rebuilding plan and without aliasing source!
+        dst_mat->props.set_float(kValId, 7.5f);
+        submit_mesh_draw(mesh, 0, Matrix4::identity(), dst_mat, nullptr, nullptr, nullptr);
+        expect_eq(detail::pass_draw_plan_builds_for_test(), builds_before,
+                  "material clone: drawing cloned Material reuses shared PassDrawPlan Layout with 0 rebuilds");
+        expect_near(dev.last_ps_val, 7.5f, 1e-5f, "material clone: mutated clone draws 7.5");
+
+        submit_mesh_draw(mesh, 0, Matrix4::identity(), src_mat, nullptr, nullptr, nullptr);
+        expect_near(dev.last_ps_val, 1.25f, 1e-5f,
+                    "material clone: source Material CB remains isolated at 1.25 after clone mutation");
+
+        for (Object* o : std::vector<Object*>{dst_mat, src_mat, mesh, sh}) retire_object(o);
+        flush_graveyard();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -685,6 +860,7 @@ int main() {
     test_visibility_go_listener_cache(dev);
     test_mesh_cull_cache_and_mesh_slot_epoch(dev);
     test_static_mesh_coalescing_multi_nonid_equiv(dev);
+    test_wave3_cull_epoch_world_inv_and_material_clone(dev);
     set_device_for_test(nullptr);
 
     return radical::test::summary("mesh_coalesce_opt");

@@ -353,7 +353,8 @@ public:
     uint64_t revision() const { return revision_; }
     static uint64_t physics3d_revision();
     void watch_physics3d() { physics3d_watched_ = true; }
-    void changed() { revision_ = next_revision(physics3d_watched_); }
+    void watch_cull() const noexcept { cull_watched_ = true; }
+    void changed() { revision_ = next_revision(physics3d_watched_, cull_watched_); }
     bool dynamic = false;  // MarkDynamic: a hint only (every span is written once anyway)
     bool readable = true;
 
@@ -370,6 +371,12 @@ public:
     // Returns the GPU index buffer slice for `submesh` (uploading if needed). False if empty or failed.
     bool submesh_index_info(int submesh, gfx::Buffer*& index_buffer, bool& index32, gfx::Topology& topology,
                             int32_t& base_vertex, uint32_t& first_index, uint32_t& index_count);
+    // Fast path for static-batch coalescing: when all `submeshes` live in a valid packed GPU index
+    // buffer with matching topology and base vertex, fills `base_call` once and appends coalesced
+    // index ranges into `out_ranges`. Returns false to fall back to per-submesh `submesh_index_info`.
+    bool gather_packed_submesh_runs(const int* submeshes, size_t count, gfx::DrawCall& base_call,
+                                    gfx::VertexAttrib (&attribs)[kChannels],
+                                    std::vector<gfx::DrawIndexRange>& out_ranges);
 
     // Heap bytes this mesh holds alone: the object and what it owns (not the shared blobs).
     HeapBytes native_bytes() const;
@@ -436,14 +443,15 @@ private:
     Extra* extra_ = nullptr;
     SubMesh sub0_;
     int32_t vertex_count_ = 0;
-    static uint64_t next_revision(bool physics3d = false);
-    uint64_t revision_ = next_revision(false);
+    static uint64_t next_revision(bool physics3d = false, bool bump_cull = false);
+    uint64_t revision_ = next_revision(false, false);
     mutable uint64_t collapsed_revision_ = 0;  // revision positions_collapsed() last looked at (0: never)
     mutable bool collapsed_ = false;
     uint16_t channel_mask_ = 0;
     uint16_t submesh_count_ = 1;  // Unity: a new or cleared mesh has one (empty) submesh
     bool ever_mutated_ = false;   // true once cleared or overwritten: skip BlobTable interning for dynamic updates
     bool physics3d_watched_ = false;
+    mutable bool cull_watched_ = false;
 };
 
 class Shader final : public Object {
@@ -528,6 +536,12 @@ public:
     struct LegacyPrepassCacheDeleter {
         void operator()(LegacyPrepassCache*) const;
     };
+    // Cached multi-pass Forward variants and draw plans (pass_binding.cpp, lazily allocated only for
+    // materials with 2..4 normal camera passes).
+    struct MultiPassCache;
+    struct MultiPassCacheDeleter {
+        void operator()(MultiPassCache*) const;
+    };
     // Whether a ForwardBase pass drawn through the per-pass loops (DrawMesh items, meshes) reads light inputs, as
     // renderer.cpp's classify_lit_pass found it for these keywords.
     struct LitClass {
@@ -543,6 +557,7 @@ public:
         std::string slot1_extra_kw;
         std::unique_ptr<LitPasses, LitPassesDeleter> lit;
         std::unique_ptr<LegacyPrepassCache, LegacyPrepassCacheDeleter> legacy_prepass;
+        std::unique_ptr<MultiPassCache, MultiPassCacheDeleter> multi_pass;
         LitClass lit_class[2];
         uint8_t lit_class_next = 0;
         // Cached eligibility for opaque static-batch grouping & index-run coalescing (pass_binding.cpp).
@@ -553,6 +568,16 @@ public:
         int opaque_coalesce_queue = -1;
         bool opaque_coalesce_deferred = false;
         bool opaque_coalesce_ok = false;
+        // Cached canonical draw-equivalence ID (material.cpp: material_draw_equiv_id).
+        uint64_t equiv_props_ver = ~uint64_t(0);
+        uint64_t equiv_kw_ver = ~uint64_t(0);
+        uint64_t equiv_table_epoch = 0;
+        size_t equiv_kw_count = 0;
+        const Shader* equiv_shader = nullptr;
+        int32_t equiv_shader_id = 0;
+        int equiv_queue = -2;
+        uint32_t equiv_id = 0;
+        bool equiv_is_rep = false;
     };
     mutable std::unique_ptr<PassCaches> pass_cache_;
 

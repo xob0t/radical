@@ -296,6 +296,8 @@ bool submit_plain_particle_draw(Material* material, Texture* override_tex, const
 // Deferred particles carry world-space normals. Keep camera-dependent eligibility out of the forward pass cache.
 bool particle_uses_legacy_prepass(Material* material);
 bool submit_legacy_particle_draw(Material* material, const PropertySheet& overrides, const gfx::DrawCall& call);
+// Resolves any queued Legacy Deferred final draws before releasing a GPU buffer they may reference.
+void flush_legacy_prepass();
 // True when `material` has at least one pass that produces GPU work on the active device (a compiled VS+PS
 // pair, or a GrabPass when the device supports grabs). Lets callers skip CPU geometry work for skipped shaders.
 bool material_has_drawable_pass(Material* material, bool camera_pass_only);

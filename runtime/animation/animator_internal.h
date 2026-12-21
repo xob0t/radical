@@ -55,6 +55,9 @@ struct MachineRuntime {
     uint32_t full_path = 0, name = 0, user_name = 0;
     bool started = false;        // a state has been entered
     bool entry_pending = false;  // the first step goes through Entry again, with the parameters scripts set by then
+    // Cached state/param_version where no non-time transition fired while !in_transition.
+    int32_t no_trans_state = -1;
+    uint64_t no_trans_param_ver = 0;
     // States this step left (a transition completed or was interrupted): their last step's events still fire.
     std::vector<Playing> dropped;
 };
@@ -119,10 +122,14 @@ struct Slot {
 };
 
 struct SlotBlend {
-    // A layer's accumulation (reset per layer) and the composed result of the frame.
-    float acc[4] = {0, 0, 0, 0};
+    // Hot per-layer accumulation and final composed pose packed into the first cache line.
+    uint32_t layer_stamp = 0;
     float w = 0;
     float w_state[2] = {0, 0};  // the part of w from the layer's current (0) and next (1) state
+    float acc[4] = {0, 0, 0, 0};
+    float out[4] = {0, 0, 0, 0};
+    int32_t out_obj = 0;
+    // Cold additive / hold / write-skip / object-reference fields.
     float ref_acc[4] = {0, 0, 0, 0};  // additive layers: the clips' reference poses (their first frames), weighted
     // What the scene holds under this Animator's layers where its base layer leaves a property alone (a state
     // without write defaults): captured from the scene only when something else changed it since this Animator's
@@ -139,9 +146,6 @@ struct SlotBlend {
     int32_t obj = 0;
     Object* obj_ptr = nullptr;
     float obj_w = -1;
-    uint32_t layer_stamp = 0;
-    float out[4] = {0, 0, 0, 0};
-    int32_t out_obj = 0;
     Object* out_obj_ptr = nullptr;
     uint64_t out_obj_flush_epoch = 0;
 };
@@ -432,6 +436,30 @@ struct AnimatorRuntime {
     int32_t last_clip_id = 0;
     const std::vector<int32_t>* last_compiled_map = nullptr;
     const std::vector<int32_t>* last_direct_slots = nullptr;
+    // Compact per-clip resolved binding list eliminating double-indirection and Slot/Binding reads
+    // inside evaluate()'s hot non-additive accumulation and direct-write loops.
+    struct FastBind {
+        static constexpr uint8_t kRotQuat = 0;
+        static constexpr uint8_t kRotQuatUnitConst = 1;
+        static constexpr uint8_t kPosOrScale = 2;
+        static constexpr uint8_t kFloat1 = 3;
+        static constexpr uint8_t kRotEuler = 4;
+        static constexpr uint8_t kFallback = 5;
+        int32_t slot_idx;   // >= 0 direct index into slots / slot_blends
+        uint32_t src_off;   // offset into vals (if !is_const) or const_data (if is_const)
+        uint16_t bind_idx;  // index in ClipData::bindings (for loop_deltas / fallback)
+        uint8_t mode;
+        uint8_t is_const;
+    };
+    struct FastClipMap {
+        const ClipData* data = nullptr;
+        const std::vector<int32_t>* map_ptr = nullptr;
+        bool has_root = false;
+        std::vector<FastBind> binds;
+    };
+    std::unordered_map<int32_t, FastClipMap> fast_clip_maps;
+    int32_t last_fast_clip_id = 0;
+    const FastClipMap* last_fast_clip = nullptr;
     // Cached live controller & clip pointers validated against anim_asset_retire_epoch() (main thread only).
     RuntimeAnimatorController* cached_controller = nullptr;
     RuntimeAnimatorController* cached_data_owner = nullptr;
@@ -456,6 +484,7 @@ struct AnimatorRuntime {
     std::vector<int32_t> renderers;                                // culling (captured at bind time)
     std::vector<Object*> renderer_ptrs;                            // cached renderer pointers (graveyard_flush_epoch)
     uint64_t renderer_ptrs_epoch = 0;
+    uint32_t last_visible_renderer = 0;
     uint32_t stamp = 0;
 
     // Single-layer (or layer-0-only active), single-clip same-(clip, t) evaluation cache (skips sample + binding loop when unchanged).
@@ -469,6 +498,33 @@ struct AnimatorRuntime {
     uint32_t last_single_out_stamp = 0;
     uint64_t last_single_pptr_epoch = 0;
     uint8_t last_single_pptr_kind = kSinglePptrNone;
+
+    // Inline zero-overhead multi-layer unchanged-pose snapshot (hits on dt==0 / stationary poses without
+    // pre-gathering layers or allocating a global hash map on moving frames).
+    struct MultiPoseSnap {
+        struct MachineSnap {
+            int32_t cur_state = -1;
+            int32_t next_state = -1;
+            float cur_time = 0.0f;
+            float next_time = 0.0f;
+            float progress = 0.0f;
+            bool in_transition = false;
+        };
+        bool valid = false;
+        uint32_t out_stamp = 0;
+        uint32_t end_stamp = 0;
+        float base_wd = 1.0f;
+        uint8_t pptr_kind = kSinglePptrNone;
+        uint64_t pptr_epoch = 0;
+        uint64_t param_version = 0;
+        uint64_t asset_epoch = 0;
+        uint64_t override_version = 0;
+        const RuntimeAnimatorController* controller = nullptr;
+        const RuntimeAnimatorController* base_controller = nullptr;
+        const CompiledControllerBindings* plan = nullptr;
+        std::vector<MachineSnap> machines;
+        std::vector<float> layer_weights;
+    } multi_pose;
 
     // Unchanged-write skip state (RADICAL_ANIM_SKIP_UNCHANGED).
     uint8_t skippable_domain_mask = 0;
@@ -643,6 +699,7 @@ inline bool controller_live(const Animator* a) {
 inline void invalidate_single_cache(AnimatorRuntime& rt) {
     rt.last_single_clip = nullptr;
     rt.last_single_pptr_kind = AnimatorRuntime::kSinglePptrNone;
+    rt.multi_pose.valid = false;
 }
 
 inline Object* slot_target(const Slot& s) {

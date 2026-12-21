@@ -334,6 +334,22 @@ public:
     uint8_t used_slot_count = 0;
     bool ub_use_zero_gaps = false;
     bool ub_direct_uncached_ok = false;
+    // Cached packed default uniform buffers (4-entry ring) for fragment programs whose layout
+    // needs zero-gap fills, F16 conversion, or multi-piece copies so alternating materials with
+    // unchanged constant slots copy in one memcpy.
+    bool ub_pack_cache_eligible = false;
+    struct UbPackCache {
+        static constexpr int kCap = 4;
+        struct Entry {
+            bool valid = false;
+            uint64_t keys[gxm::BoundUbState::kMaxTrackedSlots]{};
+        };
+        Entry entries[kCap]{};
+        uint8_t last = 0;
+        uint8_t next = 0;
+        std::vector<uint8_t> bytes;  // kCap * default_uniform_bytes
+    };
+    std::unique_ptr<UbPackCache> ub_pack_cache;
 
     // Lazy per-program patch caches (allocated only for drawn programs) so multi-shader frames
     // don't thrash a small global cache when switching shaders, layouts, or blend states.
@@ -2826,6 +2842,9 @@ std::unique_ptr<Program> GxmDevice::create_program(Stage stage, const void* blob
     for (uint32_t m = p->uniform_slot_mask; m != 0; m &= (m - 1u)) {
         p->used_slots[p->used_slot_count++] = uint8_t(__builtin_ctz(m));
     }
+    p->ub_pack_cache_eligible = stage == Stage::Fragment && !p->ub_direct_uncached_ok &&
+                                p->default_uniform_bytes > 0 && p->default_uniform_bytes <= 512u &&
+                                p->used_slot_count > 0 && p->used_slot_count <= gxm::BoundUbState::kMaxTrackedSlots;
     return p;
 }
 
@@ -3907,8 +3926,11 @@ void GxmDevice::set_texture(Stage stage, int slot, Texture* t) {
 
 void GxmDevice::set_sampler(Stage stage, int slot, const Sampler& s) {
     if (slot >= 0 && slot < kSlots) {
-        samplers_[int(stage)][slot] = s;
-        sampler_keys_[int(stage)][slot] = pack_sampler_key(s);
+        const uint32_t k = pack_sampler_key(s);
+        if (sampler_keys_[int(stage)][slot] != k) {
+            samplers_[int(stage)][slot] = s;
+            sampler_keys_[int(stage)][slot] = k;
+        }
     }
 }
 
@@ -4111,19 +4133,28 @@ void GxmDevice::draw(const DrawCall& c) {
     auto pack_uniforms = [&](int s, const GxmProgram* p, void* gpu_dst) {
         const size_t ub_bytes = p->default_uniform_bytes;
         if (p->ub_direct_uncached_ok) {
-            bool all_fit = true;
-            for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                if (constants_[s][du.slot].size() < size_t(du.src_off) + du.bytes) {
-                    all_fit = false;
-                    break;
+            if (p->direct_uniforms.size() == 1) {
+                const gxm::DirectUniform& du = p->direct_uniforms[0];
+                const ConstSlot& cs = constants_[s][du.slot];
+                if (cs.size() >= size_t(du.src_off) + du.bytes) {
+                    std::memcpy(static_cast<uint8_t*>(gpu_dst) + du.dst_off, cs.data() + du.src_off, du.bytes);
+                    return;
                 }
-            }
-            if (all_fit) {
-                auto* out = static_cast<uint8_t*>(gpu_dst);
+            } else {
+                bool all_fit = true;
                 for (const gxm::DirectUniform& du : p->direct_uniforms) {
-                    std::memcpy(out + du.dst_off, constants_[s][du.slot].data() + du.src_off, du.bytes);
+                    if (constants_[s][du.slot].size() < size_t(du.src_off) + du.bytes) {
+                        all_fit = false;
+                        break;
+                    }
                 }
-                return;
+                if (all_fit) {
+                    auto* out = static_cast<uint8_t*>(gpu_dst);
+                    for (const gxm::DirectUniform& du : p->direct_uniforms) {
+                        std::memcpy(out + du.dst_off, constants_[s][du.slot].data() + du.src_off, du.bytes);
+                    }
+                    return;
+                }
             }
         }
         auto fill_buf = [&](uint8_t* dst) {
@@ -4299,7 +4330,50 @@ void GxmDevice::draw(const DrawCall& c) {
                        unsigned(r));
             return;
         }
-        pack_uniforms(s, p, ub);
+        bool packed_from_cache = false;
+        if (p->ub_pack_cache_eligible) {
+            if (!p->ub_pack_cache) {
+                p->ub_pack_cache = std::make_unique<GxmProgram::UbPackCache>();
+                p->ub_pack_cache->bytes.resize(size_t(GxmProgram::UbPackCache::kCap) * p->default_uniform_bytes);
+            }
+            auto& pc = *p->ub_pack_cache;
+            const size_t stride = p->default_uniform_bytes;
+            auto match_entry = [&](const GxmProgram::UbPackCache::Entry& e) -> bool {
+                if (!e.valid) return false;
+                for (uint8_t i = 0; i < nslots; ++i) {
+                    if (e.keys[i] != cur_keys[i]) return false;
+                }
+                return true;
+            };
+            if (match_entry(pc.entries[pc.last])) {
+                std::memcpy(ub, pc.bytes.data() + size_t(pc.last) * stride, stride);
+                packed_from_cache = true;
+            } else {
+                for (uint8_t idx = 0; idx < GxmProgram::UbPackCache::kCap; ++idx) {
+                    if (idx != pc.last && match_entry(pc.entries[idx])) {
+                        pc.last = idx;
+                        std::memcpy(ub, pc.bytes.data() + size_t(idx) * stride, stride);
+                        packed_from_cache = true;
+                        break;
+                    }
+                }
+            }
+            if (!packed_from_cache) {
+                uint8_t slot_idx = pc.next;
+                if (slot_idx == pc.last && pc.entries[slot_idx].valid)
+                    slot_idx = uint8_t((slot_idx + 1u) & (GxmProgram::UbPackCache::kCap - 1u));
+                pc.next = uint8_t((slot_idx + 1u) & (GxmProgram::UbPackCache::kCap - 1u));
+                pc.last = slot_idx;
+                uint8_t* dst_cached = pc.bytes.data() + size_t(slot_idx) * stride;
+                pack_uniforms(s, p, dst_cached);
+                std::memcpy(ub, dst_cached, stride);
+                auto& e = pc.entries[slot_idx];
+                for (uint8_t i = 0; i < nslots; ++i) e.keys[i] = cur_keys[i];
+                e.valid = true;
+                packed_from_cache = true;
+            }
+        }
+        if (!packed_from_cache) pack_uniforms(s, p, ub);
         if (nslots == 1) state_cache_.ub[s].set1(p->serial, cur_keys[0]);
         else state_cache_.ub[s].set(p->serial, cur_keys, nslots);
         ctr.cb_uploads++;
@@ -4315,11 +4389,16 @@ void GxmDevice::draw(const DrawCall& c) {
         if (p->samplers.empty()) continue;
         for (const GxmProgram::Sampler& sm : p->samplers) {
             GxmTexture* t = sm.slot >= 0 && sm.slot < kSlots ? textures_[s][sm.slot] : nullptr;
+            const bool valid_ss = sm.sampler_slot >= 0 && sm.sampler_slot < kSlots;
+            const uint32_t smp_key = valid_ss ? sampler_keys_[s][sm.sampler_slot] : kDefaultSamplerKey;
+            // state_cache_.tex is cleared on scene start and on any texture update/evict/release,
+            // so a non-null hit already has valid device memory, last_use == scene_number_, and ever_used == true.
+            if (t && sm.unit < kSlots && state_cache_.tex[s][sm.unit] == t && state_cache_.smp_key[s][sm.unit] == smp_key) {
+                continue;
+            }
             if (!t || (!t->mem && !t->sampleable_depth)) t = fallback_texture_.get();
             if (t->last_use != scene_number_) t->last_use = scene_number_;
             if (!t->ever_used) t->ever_used = true;
-            const bool valid_ss = sm.sampler_slot >= 0 && sm.sampler_slot < kSlots;
-            const uint32_t smp_key = valid_ss ? sampler_keys_[s][sm.sampler_slot] : kDefaultSamplerKey;
             if (sm.unit < kSlots && state_cache_.tex[s][sm.unit] == t && state_cache_.smp_key[s][sm.unit] == smp_key) {
                 continue;
             }
