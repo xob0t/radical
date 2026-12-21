@@ -1580,6 +1580,89 @@ int main() {
             expect(wrap_dtors.load(std::memory_order_acquire) == 2 && wrap_table.graveyard_size() == 0,
                    "wrap test drains both retired entries cleanly");
         }
+
+        // Deterministic generation-exhaustion retirement for NativeHandleTable<Tracked>:
+        // destroying a slot at kHandleGenMask must permanently retire that slot (never wrap back to gen=1).
+        {
+            NativeHandleTable<Tracked> exh_table;
+            std::atomic<int> exh_dtors{0};
+            const intptr_t h_orig = exh_table.create(111, &exh_dtors);
+            const uintptr_t orig_slot = static_cast<uintptr_t>(h_orig) & detail::kHandleSlotMask;
+            const intptr_t h_max = exh_table.exhaust_slot_gen_for_test(h_orig);
+            expect(h_max != 0 && h_max != h_orig &&
+                       (static_cast<uintptr_t>(h_max) & detail::kHandleSlotMask) == orig_slot &&
+                       exh_table.lookup(h_orig) == nullptr && exh_table.lookup(h_max) != nullptr,
+                   "NativeHandleTable exhaust_slot_gen_for_test advances live slot to kHandleGenMask");
+            expect(exh_table.destroy(h_max) && exh_table.live_count() == 0,
+                   "NativeHandleTable destroys kHandleGenMask handle");
+            exh_table.drain_graveyard();
+
+            const intptr_t h_next = exh_table.create(222, &exh_dtors);
+            const uintptr_t next_slot = static_cast<uintptr_t>(h_next) & detail::kHandleSlotMask;
+            expect(h_next != 0 && h_next != h_orig && h_next != h_max && next_slot != orig_slot,
+                   "exhausted NativeHandleTable slot is permanently retired and next allocation takes a fresh slot");
+            expect(exh_table.lookup(h_orig) == nullptr && exh_table.lookup(h_max) == nullptr &&
+                       !exh_table.destroy(h_orig) && !exh_table.destroy(h_max),
+                   "stale lookup/destroy on original and kHandleGenMask handles safely fail/no-op");
+            expect(exh_table.lookup(h_next) != nullptr && exh_table.lookup(h_next)->value == 222,
+                   "fresh NativeHandleTable handle remains intact after stale operations");
+            exh_table.destroy(h_next);
+            exh_table.drain_graveyard();
+            expect(exh_dtors.load(std::memory_order_acquire) == 2 && exh_table.live_count() == 0 &&
+                       exh_table.graveyard_size() == 0,
+                   "NativeHandleTable generation-exhaustion test frees all objects cleanly");
+        }
+
+        // Deterministic generation-exhaustion retirement for AnimCurveRegistry:
+        // destroying a curve slot at kHandleGenMask permanently retires that slot (never aliases h_orig).
+        {
+            flush_graveyard();
+            const size_t base_curves = animation_curve_live_count_for_test();
+            NativeKeyframe k1[2] = {};
+            k1[0].time = 0.0f;
+            k1[0].value = 12.0f;
+            k1[1].time = 1.0f;
+            k1[1].value = 12.0f;
+            const intptr_t h_orig = create_animation_curve(k1, 2);
+            const uintptr_t orig_slot = static_cast<uintptr_t>(h_orig) & detail::kHandleSlotMask;
+            const intptr_t h_max = exhaust_animation_curve_slot_gen_for_test(h_orig);
+            expect(h_max != 0 && h_max != h_orig &&
+                       (static_cast<uintptr_t>(h_max) & detail::kHandleSlotMask) == orig_slot &&
+                       acquire_animation_curve(h_orig) == nullptr &&
+                       std::fabs(evaluate_animation_curve(h_max, 0.5f) - 12.0f) < 1e-4f,
+                   "AnimCurveRegistry exhaust_animation_curve_slot_gen_for_test advances slot to kHandleGenMask");
+            destroy_animation_curve(h_max);
+            flush_graveyard();
+
+            // Allocate until free_slots (from any earlier tests) would have recycled orig_slot if it hadn't been retired.
+            std::vector<intptr_t> allocated;
+            bool reused_exhausted_slot = false;
+            NativeKeyframe k2[2] = {};
+            k2[0].time = 0.0f;
+            k2[0].value = 34.0f;
+            k2[1].time = 1.0f;
+            k2[1].value = 34.0f;
+            for (int i = 0; i < 32; ++i) {
+                const intptr_t h = create_animation_curve(k2, 2);
+                allocated.push_back(h);
+                if ((static_cast<uintptr_t>(h) & detail::kHandleSlotMask) == orig_slot) reused_exhausted_slot = true;
+            }
+            expect(!reused_exhausted_slot && acquire_animation_curve(h_orig) == nullptr &&
+                       acquire_animation_curve(h_max) == nullptr &&
+                       std::fabs(evaluate_animation_curve(h_orig, 0.5f)) < 1e-4f &&
+                       std::fabs(evaluate_animation_curve(h_max, 0.5f)) < 1e-4f,
+                   "exhausted AnimCurveRegistry slot is permanently retired and never reused");
+            destroy_animation_curve(h_orig);
+            destroy_animation_curve(h_max);
+            expect(animation_curve_live_count_for_test() == base_curves + allocated.size() &&
+                       std::fabs(evaluate_animation_curve(allocated.back(), 0.5f) - 34.0f) < 1e-4f,
+                   "stale destroy on exhausted AnimCurveRegistry handles safely no-ops without affecting live curves");
+            for (intptr_t h : allocated) destroy_animation_curve(h);
+            flush_graveyard();
+            expect(animation_curve_live_count_for_test() == base_curves &&
+                       animation_curve_graveyard_size_for_test() == 0,
+                   "AnimCurveRegistry generation-exhaustion test frees all curves cleanly");
+        }
     }
 
     std::printf("object: %d passed, %d failed\n", g_passed, g_failed);

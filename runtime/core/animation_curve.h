@@ -98,5 +98,6 @@ NativeAnimationCurve* animation_curve_from_ptr(intptr_t handle);
 void destroy_animation_curve(intptr_t handle);
 size_t animation_curve_live_count_for_test();
 size_t animation_curve_graveyard_size_for_test();
+intptr_t exhaust_animation_curve_slot_gen_for_test(intptr_t handle);
 
 }  // namespace radical

@@ -61,9 +61,10 @@ inline bool unpack_handle(intptr_t handle, size_t& out_idx, uintptr_t& out_gen) 
     return true;
 }
 
+// Returns the next generation in [1..kHandleGenMask], or 0 when the slot's generation space is
+// exhausted (caller must permanently retire the slot and never push it back onto free_slots_).
 inline uintptr_t next_handle_gen(uintptr_t gen) noexcept {
-    uintptr_t next = (gen + 1u) & kHandleGenMask;
-    return next == 0 ? uintptr_t(1) : next;
+    return gen < kHandleGenMask ? (gen + 1u) : uintptr_t(0);
 }
 
 template <class Vec>
@@ -241,6 +242,24 @@ public:
         destroy_gen_.store(gen == 0 ? 1u : gen, std::memory_order_release);
     }
 
+    // TEST-ONLY: advances a live slot's generation to kHandleGenMask and returns its updated handle
+    // so tests can deterministically verify permanent slot retirement on generation exhaustion.
+    intptr_t exhaust_slot_gen_for_test(intptr_t handle) {
+        size_t idx = 0;
+        uintptr_t slot_gen = 0;
+        if (!detail::unpack_handle(handle, idx, slot_gen)) return 0;
+        std::lock_guard<platform::Mutex> lock(mutex_);
+        if (idx >= slots_.size() || slots_[idx].gen != slot_gen || !slots_[idx].obj) return 0;
+        slots_[idx].gen = detail::kHandleGenMask;
+        uint32_t next = destroy_gen_.load(std::memory_order_relaxed) + 1u;
+        if (next == 0) {
+            next = 1u;
+            wrap_epoch_.fetch_add(1u, std::memory_order_release);
+        }
+        destroy_gen_.store(next, std::memory_order_release);
+        return detail::pack_handle(idx, detail::kHandleGenMask);
+    }
+
 private:
     struct Slot {
         T* obj = nullptr;
@@ -254,13 +273,15 @@ private:
     };
 
     bool retire_slot_locked(size_t idx) {
-        // Grow both vectors before mutating slot state so bad_alloc leaves the table consistent.
+        const uintptr_t next_gen = detail::next_handle_gen(slots_[idx].gen);
+        // Grow vectors before mutating slot state so bad_alloc leaves the table consistent.
         detail::reserve_geometric_one(graveyard_);
-        detail::reserve_geometric_one(free_slots_);
+        if (next_gen != 0) detail::reserve_geometric_one(free_slots_);
         T* obj = slots_[idx].obj;
         slots_[idx].obj = nullptr;
-        slots_[idx].gen = detail::next_handle_gen(slots_[idx].gen);
-        free_slots_.push_back(idx);
+        // 0 marks a permanently retired slot (unpack_handle rejects gen == 0; never recycled).
+        slots_[idx].gen = next_gen;
+        if (next_gen != 0) free_slots_.push_back(idx);
         live_count_--;
         graveyard_.push_back(obj);
         uint32_t next = destroy_gen_.load(std::memory_order_relaxed) + 1u;

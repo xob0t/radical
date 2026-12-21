@@ -3037,11 +3037,13 @@ void destroy_animation_curve(intptr_t handle) {
     AnimCurveRegistry& reg = anim_curve_registry();
     std::lock_guard<platform::Mutex> lock(reg.mutex);
     if (idx >= reg.slots.size() || reg.slots[idx].gen != slot_gen || !reg.slots[idx].curve) return;
+    const uintptr_t next_gen = detail::next_handle_gen(reg.slots[idx].gen);
     detail::reserve_geometric_one(reg.graveyard);
-    detail::reserve_geometric_one(reg.free_slots);
+    if (next_gen != 0) detail::reserve_geometric_one(reg.free_slots);
     reg.graveyard.push_back(std::move(reg.slots[idx].curve));
-    reg.slots[idx].gen = detail::next_handle_gen(reg.slots[idx].gen);
-    reg.free_slots.push_back(idx);
+    // 0 marks a permanently retired slot (unpack_handle rejects gen == 0; never recycled).
+    reg.slots[idx].gen = next_gen;
+    if (next_gen != 0) reg.free_slots.push_back(idx);
     reg.live_count--;
     reg.graveyard.back()->alive.store(false, std::memory_order_release);
     reg.destroy_gen.fetch_add(1, std::memory_order_release);
@@ -3056,6 +3058,18 @@ size_t animation_curve_live_count_for_test() {
 
 size_t animation_curve_graveyard_size_for_test() {
     return anim_curve_registry().graveyard_count.load(std::memory_order_acquire);
+}
+
+intptr_t exhaust_animation_curve_slot_gen_for_test(intptr_t handle) {
+    size_t idx = 0;
+    uintptr_t slot_gen = 0;
+    if (!detail::unpack_handle(handle, idx, slot_gen)) return 0;
+    AnimCurveRegistry& reg = anim_curve_registry();
+    std::lock_guard<platform::Mutex> lock(reg.mutex);
+    if (idx >= reg.slots.size() || reg.slots[idx].gen != slot_gen || !reg.slots[idx].curve) return 0;
+    reg.slots[idx].gen = detail::kHandleGenMask;
+    reg.destroy_gen.fetch_add(1, std::memory_order_release);
+    return detail::pack_handle(idx, detail::kHandleGenMask);
 }
 
 }  // namespace radical
