@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import sys
@@ -2390,7 +2391,8 @@ class AbRunner(Quick):
         proc = run.subprocess.Popen([sys.executable, "-I", "-c", script])
         pool = run._WorkerPool()
         pool.add(HOST, proc, ctrl_ready)
-        pool.shutdown(grace_s=10.0, non_ready_s=0.1)
+        with mock.patch.object(run.time, "sleep", REAL_SLEEP):
+            pool.shutdown(grace_s=10.0, non_ready_s=0.1)
         self.assertEqual(proc.poll(), 0)
         self.assertTrue(cleaned.is_file())
 
@@ -2400,6 +2402,7 @@ class AbRunner(Quick):
         if os.name != "nt":
             self.skipTest("lock.py is Windows-only")
         cfg_dir = Path(tempfile.mkdtemp(prefix="radical-ab-int-"))
+        self.addCleanup(shutil.rmtree, cfg_dir, True)
         lock1 = cfg_dir / "c1.lock"
         lock2 = cfg_dir / "c2.lock"
         cfg = cfg_dir / "local.json"
@@ -2412,22 +2415,31 @@ class AbRunner(Quick):
 
         ctrl_root = cfg_dir / "ctrl"
         ctrl_root.mkdir()
-        ticks = {"n": 0}
+        orig_holds_lock = run._worker_holds_lock
+        orig_read_json = run._read_json_or_none
 
-        def interrupt_once_locked(s):
-            ticks["n"] += 1
-            # Trigger even as soon as lock2 is acquired (before ready.json lands) to test _worker_holds_lock too.
-            if lock2.is_file() or (ctrl_root / run._host_slug(FALLBACK) / "ready.json").is_file() or ticks["n"] > 100:
-                raise KeyboardInterrupt("simulated Ctrl-C during acquisition")
-            REAL_SLEEP(s)
+        def interrupt_on_lock(h, p):
+            held = orig_holds_lock(h, p)
+            if h == FALLBACK and held:
+                raise KeyboardInterrupt("simulated Ctrl-C on lock observation")
+            return held
+
+        def interrupt_on_ready(path):
+            data = orig_read_json(path)
+            if data is not None and Path(path).name == "ready.json":
+                raise KeyboardInterrupt("simulated Ctrl-C on ready observation")
+            return data
 
         pool = run._WorkerPool()
         with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run.time, "sleep", REAL_SLEEP), \
                 contextlib.redirect_stdout(io.StringIO()):
-            with mock.patch.object(run.time, "sleep", side_effect=interrupt_once_locked):
-                with self.assertRaises(KeyboardInterrupt):
-                    run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: interrupt", wait_s=30, pool=pool)
-            with mock.patch.object(run.time, "sleep", REAL_SLEEP):
+            try:
+                with mock.patch.object(run, "_worker_holds_lock", side_effect=interrupt_on_lock), \
+                        mock.patch.object(run, "_read_json_or_none", side_effect=interrupt_on_ready):
+                    with self.assertRaises(KeyboardInterrupt):
+                        run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: interrupt", wait_s=30, pool=pool)
+            finally:
                 pool.shutdown(grace_s=15.0, non_ready_s=0.2)
         self.assertFalse(lock2.exists(), "acquired lock2 must be released after interrupt during acquisition")
         self.assertTrue(lock1.exists(), "foreign busy lock1 must not be touched")
@@ -2438,6 +2450,7 @@ class AbRunner(Quick):
         if os.name != "nt":
             self.skipTest("lock.py is Windows-only")
         cfg_dir = Path(tempfile.mkdtemp(prefix="radical-ab-locks-"))
+        self.addCleanup(shutil.rmtree, cfg_dir, True)
         lock1 = cfg_dir / "c1.lock"
         lock2 = cfg_dir / "c2.lock"
         cfg = cfg_dir / "local.json"
@@ -2451,6 +2464,7 @@ class AbRunner(Quick):
         ctrl_root = cfg_dir / "ctrl"
         ctrl_root.mkdir()
         with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run.time, "sleep", REAL_SLEEP), \
                 contextlib.redirect_stdout(io.StringIO()):
             acquired = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: parallel", wait_s=0)
             try:
@@ -2486,6 +2500,504 @@ class AbRunner(Quick):
                         p.wait(timeout=5)
             self.assertFalse(lock1.exists())
             self.assertFalse(lock2.exists())
+
+    def _make_fake_acquire_harness(self, name, wave_plans, hosts=(HOST, FALLBACK)):
+        """Deterministic fake-clock / fake-Popen harness for _acquire_ab_workers (zero real sleeps).
+        `wave_plans` is a list of dicts: wave_idx -> {host: {lock_at, ready_at, exit_at, exit_code}}
+        with timestamps relative to each wave's start."""
+        cfg_dir = self.dir / name
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg = cfg_dir / "local.json"
+        cfg.write_text(json.dumps({"consoles": {
+            h: {"lock": str(cfg_dir / f"c{idx + 1}.lock")}
+            for idx, h in enumerate(hosts)
+        }}), encoding="utf-8")
+        ctrl_root = cfg_dir / "ctrl"
+        ctrl_root.mkdir(exist_ok=True)
+
+        clock = [0.0]
+        spawned = []
+        wave_seen = {}
+
+        class _FakeWorker:
+            def __init__(self, host, cdir, wave_wait, pid, t0, events):
+                self.host = host
+                self.cdir = Path(cdir)
+                self.wave_wait = wave_wait
+                self.pid = pid
+                self.t0 = t0
+                self.events = events
+                self.returncode = None
+                self.terminated = False
+                self.terminated_at = None
+                self.killed = False
+                self._wrote_ready = False
+
+            def _advance(self, now):
+                if self.returncode is not None:
+                    return
+                dt = now - self.t0
+                if not self._wrote_ready and self.events.get("ready_at") is not None and dt >= self.events["ready_at"]:
+                    self._wrote_ready = True
+                    self.cdir.mkdir(parents=True, exist_ok=True)
+                    run._write_json_atomic(self.cdir / "ready.json", {"host": self.host, "pid": self.pid})
+                if self.events.get("exit_at") is not None and dt >= self.events["exit_at"]:
+                    self.returncode = self.events["exit_code"]
+
+            def holds_lock(self, now):
+                self._advance(now)
+                if self.returncode is not None:
+                    return False
+                lock_at = self.events.get("lock_at")
+                return lock_at is not None and (now - self.t0) >= lock_at
+
+            def poll(self):
+                self._advance(clock[0])
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+                if self.terminated_at is None:
+                    self.terminated_at = clock[0]
+                if self.returncode is None:
+                    self.returncode = -15
+
+            def kill(self):
+                self.killed = True
+                if self.terminated_at is None:
+                    self.terminated_at = clock[0]
+                if self.returncode is None:
+                    self.returncode = -9
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+        def fake_spawn(host, cdir, holder, wave_wait):
+            Path(cdir).mkdir(parents=True, exist_ok=True)
+            idx = wave_seen.get(host, 0)
+            wave_seen[host] = idx + 1
+            events = wave_plans[idx][host]
+            proc = _FakeWorker(host, cdir, wave_wait, 1000 + len(spawned), clock[0], events)
+            spawned.append(proc)
+            return proc
+
+        def fake_holds_lock(host, proc):
+            return proc.holds_lock(clock[0])
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(s):
+            clock[0] += s
+
+        return cfg, ctrl_root, spawned, fake_spawn, fake_holds_lock, fake_monotonic, fake_sleep
+
+    def test_acquire_waits_for_locked_worker_past_probe_grace_and_join_window(self):
+        """A live worker that already holds its console lock is not cancelled when probe_grace or the wave_wait > 0
+        post-first-acquire join window expires; it is waited on up to ready_grace until ready.json lands."""
+        # 1. Non-blocking wave (wait_s=0): FALLBACK acquires lock before probe_grace (5.0s) and writes ready.json
+        #    at 6.5s (past probe_grace, within locked_at + ready_grace = 9.0s).
+        cfg, ctrl_root, spawned, f_spawn, f_holds, f_mono, f_sleep = self._make_fake_acquire_harness(
+            "acq-locked-probe",
+            [{
+                HOST: {"exit_at": 0.5, "exit_code": run.LOCK_NOT_TAKEN},
+                FALLBACK: {"lock_at": 4.0, "ready_at": 6.5},
+            }],
+        )
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep), \
+                contextlib.redirect_stdout(out):
+            acquired = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: locked-probe", wait_s=0,
+                                               ready_grace=5.0)
+        self.assertEqual(list(acquired.keys()), [FALLBACK])
+        self.assertFalse(acquired[FALLBACK][0].terminated)
+        self.assertFalse((acquired[FALLBACK][1] / "abort.json").exists())
+        self.assertIn("busy (lock held)", out.getvalue())
+
+        # 2. Waiting wave (wait_s=20): wave 1 finds both busy; in wave 2, HOST writes ready.json at 1.0s
+        #    (2.0s join window ends at 3.0s), FALLBACK grabs its lock at 2.5s and writes ready.json at 4.5s.
+        #    FALLBACK must NOT be cancelled at 3.0s; both consoles must be acquired.
+        cfg2, ctrl_root2, spawned2, f_spawn2, f_holds2, f_mono2, f_sleep2 = self._make_fake_acquire_harness(
+            "acq-locked-join",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"lock_at": 0.8, "ready_at": 1.0},
+                    FALLBACK: {"lock_at": 2.5, "ready_at": 4.5},
+                },
+            ],
+        )
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg2)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn2), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds2), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono2), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            acquired2 = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root2, "test: locked-join", wait_s=20,
+                                                ready_grace=5.0)
+        self.assertEqual(set(acquired2.keys()), {HOST, FALLBACK})
+        self.assertFalse(acquired2[HOST][0].terminated)
+        self.assertFalse(acquired2[FALLBACK][0].terminated)
+
+        # 3. A locked worker that STILL never writes ready.json past locked_at + ready_grace times out cleanly
+        #    and is shut down while the other acquired console proceeds.
+        cfg3, ctrl_root3, spawned3, f_spawn3, f_holds3, f_mono3, f_sleep3 = self._make_fake_acquire_harness(
+            "acq-locked-hang",
+            [{
+                HOST: {"lock_at": 0.2, "ready_at": 0.5},
+                FALLBACK: {"lock_at": 2.0},
+            }],
+        )
+        out3 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg3)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn3), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds3), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono3), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep3), \
+                contextlib.redirect_stdout(out3):
+            acquired3 = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root3, "test: locked-hang", wait_s=0,
+                                                ready_grace=3.0)
+        self.assertEqual(list(acquired3.keys()), [HOST])
+        self.assertTrue(spawned3[1].terminated)
+        self.assertIn(FALLBACK, out3.getvalue())
+        self.assertIn("timed out", out3.getvalue())
+
+    def test_acquire_reports_startup_failure_and_timeout_instead_of_busy(self):
+        """Non-LOCK_NOT_TAKEN exits and startup timeouts raise clear startup errors (and do not enter the --wait
+        retry wave) instead of misreporting 'all requested consoles are busy'."""
+        # 1. Non-LOCK_NOT_TAKEN exit code with wait_s=30: fails immediately without spawning a second wave.
+        cfg, ctrl_root, spawned, f_spawn, f_holds, f_mono, f_sleep = self._make_fake_acquire_harness(
+            "acq-fail-rc",
+            [{
+                HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                FALLBACK: {"exit_at": 0.3, "exit_code": 2},
+            }],
+        )
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e:
+                run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: fail-rc", wait_s=30, ready_grace=5.0)
+        msg = str(e.exception)
+        self.assertNotIn("all requested consoles are busy", msg)
+        self.assertIn(FALLBACK, msg)
+        self.assertIn("exit 2", msg)
+        self.assertEqual(len(spawned), 2)  # did NOT enter wave 2
+
+        # 2. Startup timeout (still running without ready.json at deadline) with wait_s=0 and wait_s=30.
+        for label, wait_s, fb_events, expect_sub in (
+            ("timeout-unlocked", 0, {}, "timed out waiting for worker startup"),
+            ("timeout-locked", 30, {"lock_at": 1.0}, "timed out waiting for ready.json after acquiring lock"),
+        ):
+            with self.subTest(label=label):
+                cfg2, ctrl_root2, spawned2, f_spawn2, f_holds2, f_mono2, f_sleep2 = self._make_fake_acquire_harness(
+                    f"acq-{label}",
+                    [{
+                        HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                        FALLBACK: fb_events,
+                    }],
+                )
+                with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg2)}), \
+                        mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn2), \
+                        mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds2), \
+                        mock.patch.object(run.time, "monotonic", side_effect=f_mono2), \
+                        mock.patch.object(run.time, "sleep", side_effect=f_sleep2), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(device.Failed) as e2:
+                        run._acquire_ab_workers([HOST, FALLBACK], ctrl_root2, f"test: {label}", wait_s=wait_s,
+                                                ready_grace=3.0)
+                msg2 = str(e2.exception)
+                self.assertNotIn("all requested consoles are busy", msg2)
+                self.assertIn(FALLBACK, msg2)
+                self.assertIn(expect_sub, msg2)
+                self.assertTrue(spawned2[1].terminated)
+                self.assertEqual(len(spawned2), 2)  # did NOT enter wave 2
+
+        # 3. Genuine all-busy (every host exits LOCK_NOT_TAKEN) still reports "all requested consoles are busy".
+        cfg3, ctrl_root3, spawned3, f_spawn3, f_holds3, f_mono3, f_sleep3 = self._make_fake_acquire_harness(
+            "acq-all-busy",
+            [{
+                HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                FALLBACK: {"exit_at": 0.3, "exit_code": run.LOCK_NOT_TAKEN},
+            }],
+        )
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg3)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn3), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds3), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono3), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep3), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e3:
+                run._acquire_ab_workers([HOST, FALLBACK], ctrl_root3, "test: all-busy", wait_s=0, ready_grace=3.0)
+        self.assertIn("all requested consoles are busy", str(e3.exception))
+        self.assertIn("--wait is 0", str(e3.exception))
+
+        # 4. Wave 2 crash (both busy in wave 1, one crashes with rc=1 in wave 2) reports failure, not busy.
+        cfg4, ctrl_root4, spawned4, f_spawn4, f_holds4, f_mono4, f_sleep4 = self._make_fake_acquire_harness(
+            "acq-wave2-crash",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"exit_at": 10.0, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 1.0, "exit_code": 1},
+                },
+            ],
+        )
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg4)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn4), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds4), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono4), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep4), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e4:
+                run._acquire_ab_workers([HOST, FALLBACK], ctrl_root4, "test: wave2-crash", wait_s=10, ready_grace=3.0)
+        msg4 = str(e4.exception)
+        self.assertNotIn("no console became free", msg4)
+        self.assertIn(FALLBACK, msg4)
+        self.assertIn("exit 1", msg4)
+        self.assertEqual(len(spawned4), 4)
+
+    def test_acquire_per_host_ready_deadline_and_join_window_isolation(self):
+        """Locked workers time out individually at locked_at + ready_grace (even during a long --wait wave),
+        and unlocked candidates are stopped immediately once the 2s post-first-acquire join window closes."""
+        # 1. Long --wait 1800 wave: HOST acquires lock at 1s and hangs (ready_grace=5s); it must time out and be
+        #    shut down around t=6s (+ cleanup grace), NOT stay locked until t=1805s, while FALLBACK acquires at 100s.
+        cfg, ctrl_root, spawned, f_spawn, f_holds, f_mono, f_sleep = self._make_fake_acquire_harness(
+            "acq-long-wait-locked-timeout",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"lock_at": 1.0},
+                    FALLBACK: {"lock_at": 100.0, "ready_at": 101.0},
+                },
+            ],
+        )
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep), \
+                contextlib.redirect_stdout(out):
+            acquired = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: long-wait", wait_s=1800,
+                                               ready_grace=5.0)
+        self.assertEqual(list(acquired.keys()), [FALLBACK])
+        wave2_host = spawned[2]
+        self.assertTrue(wave2_host.terminated)
+        self.assertLess(wave2_host.terminated_at, 100.0)
+        self.assertIn(HOST, out.getvalue())
+        self.assertIn("timed out waiting for ready.json", out.getvalue())
+
+        # 2. Single-host long --wait 1800 wave where worker acquires lock at 1s and hangs: fails promptly at
+        #    locked_at + ready_grace instead of waiting until 1805s.
+        cfg2, ctrl_root2, spawned2, f_spawn2, f_holds2, f_mono2, f_sleep2 = self._make_fake_acquire_harness(
+            "acq-single-long-wait-hang",
+            [
+                {HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN}},
+                {HOST: {"lock_at": 1.0}},
+            ],
+            hosts=(HOST,),
+        )
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg2)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn2), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds2), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono2), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e2:
+                run._acquire_ab_workers([HOST], ctrl_root2, "test: single-hang", wait_s=1800, ready_grace=5.0)
+        self.assertIn("timed out waiting for ready.json", str(e2.exception))
+        self.assertLess(f_mono2(), 100.0)
+
+        # 3. 3-host --wait wave: HOST becomes ready at 1.0s (join window closes at 3.0s); FALLBACK already holds
+        #    its lock at 2.5s and finishes at 6.0s; THIRD is still unlocked at 3.0s and attempts to acquire at 3.5s
+        #    / write ready.json at 4.0s while FALLBACK is still starting. THIRD must be retired at 3.0s and MUST NOT
+        #    join, while HOST and FALLBACK are acquired.
+        third = "192.0.2.12"
+        cfg3, ctrl_root3, spawned3, f_spawn3, f_holds3, f_mono3, f_sleep3 = self._make_fake_acquire_harness(
+            "acq-3host-join-window",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    third: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"lock_at": 0.8, "ready_at": 1.0},
+                    FALLBACK: {"lock_at": 2.5, "ready_at": 6.0},
+                    third: {"lock_at": 3.5, "ready_at": 4.0},
+                },
+            ],
+            hosts=(HOST, FALLBACK, third),
+        )
+        out3 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg3)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn3), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds3), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono3), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep3), \
+                contextlib.redirect_stdout(out3):
+            acquired3 = run._acquire_ab_workers([HOST, FALLBACK, third], ctrl_root3, "test: 3host-join",
+                                                wait_s=30, ready_grace=5.0)
+        self.assertEqual(set(acquired3.keys()), {HOST, FALLBACK})
+        self.assertNotIn(third, acquired3)
+        wave2_third = spawned3[5]
+        self.assertTrue(wave2_third.terminated)
+        self.assertTrue((wave2_third.cdir / "abort.json").is_file())
+        self.assertIn(f"{third} is still busy", out3.getvalue())
+
+        # 4a. Overlapping per-host readiness deadlines: HOST acquires lock at 1.0s and hangs (expires at 6.0s);
+        #     FALLBACK acquires lock at 2.0s and writes ready.json LATE at 9.0s (past its 7.0s deadline). Because
+        #     retiring HOST at 6.0s is non-blocking, polling continues and FALLBACK still times out at 7.0s rather
+        #     than slipping past its deadline during a 45s shutdown block.
+        cfg4, ctrl_root4, spawned4, f_spawn4, f_holds4, f_mono4, f_sleep4 = self._make_fake_acquire_harness(
+            "acq-overlap-ready-deadline",
+            [{
+                HOST: {"lock_at": 1.0},
+                FALLBACK: {"lock_at": 2.0, "ready_at": 9.0},
+                third: {"lock_at": 0.5, "ready_at": 0.8},
+            }],
+            hosts=(HOST, FALLBACK, third),
+        )
+        out4 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg4)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn4), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds4), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono4), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep4), \
+                contextlib.redirect_stdout(out4):
+            acquired4 = run._acquire_ab_workers([HOST, FALLBACK, third], ctrl_root4, "test: overlap-deadlines",
+                                                wait_s=0, ready_grace=5.0)
+        self.assertEqual(list(acquired4.keys()), [third])
+        self.assertTrue(spawned4[0].terminated)
+        self.assertTrue(spawned4[1].terminated)
+        self.assertIn(f"{HOST} timed out waiting for ready.json", out4.getvalue())
+        self.assertIn(f"{FALLBACK} timed out waiting for ready.json", out4.getvalue())
+
+        # 4b. Retiring an unlocked 3rd candidate at the 2s join window does not block polling for a locked 2nd
+        #     candidate: HOST ready at 1.0s (join window closes at 3.0s); THIRD retired at 3.0s (grabs lock at 3.5s);
+        #     FALLBACK locked at 2.5s and writes ready.json LATE at 10.0s (past its 7.5s deadline). Only HOST wins.
+        cfg5, ctrl_root5, spawned5, f_spawn5, f_holds5, f_mono5, f_sleep5 = self._make_fake_acquire_harness(
+            "acq-join-retire-nonblocking",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    third: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"lock_at": 0.8, "ready_at": 1.0},
+                    FALLBACK: {"lock_at": 2.5, "ready_at": 10.0},
+                    third: {"lock_at": 3.5, "ready_at": 4.0},
+                },
+            ],
+            hosts=(HOST, FALLBACK, third),
+        )
+        out5 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg5)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn5), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds5), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono5), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep5), \
+                contextlib.redirect_stdout(out5):
+            acquired5 = run._acquire_ab_workers([HOST, FALLBACK, third], ctrl_root5, "test: join-nonblocking",
+                                                wait_s=30, ready_grace=5.0)
+        self.assertEqual(list(acquired5.keys()), [HOST])
+        self.assertTrue(spawned5[4].terminated)
+        self.assertTrue(spawned5[5].terminated)
+        self.assertIn(f"{FALLBACK} timed out waiting for ready.json", out5.getvalue())
+        self.assertIn(f"{third} is still busy", out5.getvalue())
+
+    def test_acquire_rechecks_acquired_worker_for_mid_wave_crash(self):
+        """An already-acquired worker that crashes before the wave finishes is reclassified as failed rather than
+        returned as acquired."""
+        # 1. HOST writes ready.json at 1.5s then crashes at 3.0s while FALLBACK is still starting up (ready at 6.0s):
+        #    HOST is dropped into failed and only FALLBACK is returned.
+        cfg, ctrl_root, spawned, f_spawn, f_holds, f_mono, f_sleep = self._make_fake_acquire_harness(
+            "acq-crash-with-survivor",
+            [{
+                HOST: {"lock_at": 0.5, "ready_at": 1.5, "exit_at": 3.0, "exit_code": 1},
+                FALLBACK: {"lock_at": 2.0, "ready_at": 6.0},
+            }],
+        )
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep), \
+                contextlib.redirect_stdout(out):
+            acquired = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root, "test: crash-survivor", wait_s=0,
+                                               ready_grace=5.0)
+        self.assertEqual(list(acquired.keys()), [FALLBACK])
+        self.assertIn(f"{HOST} failed to start (exit 1)", out.getvalue())
+
+        # 2. HOST writes ready.json at 1.5s then crashes at 3.0s while FALLBACK exits busy at 4.0s:
+        #    acquired becomes empty and _acquire_ab_workers raises a startup failure naming HOST (exit 1).
+        cfg2, ctrl_root2, spawned2, f_spawn2, f_holds2, f_mono2, f_sleep2 = self._make_fake_acquire_harness(
+            "acq-crash-no-survivor",
+            [{
+                HOST: {"lock_at": 0.5, "ready_at": 1.5, "exit_at": 3.0, "exit_code": 1},
+                FALLBACK: {"exit_at": 4.0, "exit_code": run.LOCK_NOT_TAKEN},
+            }],
+        )
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg2)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn2), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds2), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono2), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep2), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(device.Failed) as e2:
+                run._acquire_ab_workers([HOST, FALLBACK], ctrl_root2, "test: crash-empty", wait_s=0, ready_grace=5.0)
+        msg2 = str(e2.exception)
+        self.assertNotIn("all requested consoles are busy", msg2)
+        self.assertIn(HOST, msg2)
+        self.assertIn("exit 1", msg2)
+
+        # 3. In a --wait wave, HOST acquires at 1.0s and crashes at 2.0s before the 2s join window expires:
+        #    first_acq resets so FALLBACK is NOT cut off at 3.0s and succeeds at 6.0s.
+        cfg3, ctrl_root3, spawned3, f_spawn3, f_holds3, f_mono3, f_sleep3 = self._make_fake_acquire_harness(
+            "acq-crash-resets-join",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"lock_at": 0.5, "ready_at": 1.0, "exit_at": 2.0, "exit_code": 1},
+                    FALLBACK: {"lock_at": 5.0, "ready_at": 6.0},
+                },
+            ],
+        )
+        out3 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg3)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn3), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds3), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono3), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep3), \
+                contextlib.redirect_stdout(out3):
+            acquired3 = run._acquire_ab_workers([HOST, FALLBACK], ctrl_root3, "test: crash-join", wait_s=20,
+                                                ready_grace=5.0)
+        self.assertEqual(list(acquired3.keys()), [FALLBACK])
+        self.assertIn(f"{HOST} failed to start (exit 1)", out3.getvalue())
 
     def test_run_ab_forwards_arg_into_worker_plan_and_rejects_newlines(self):
         """run_ab forwards --arg into each worker's plan.json and validates newlines upfront."""
