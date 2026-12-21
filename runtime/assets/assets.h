@@ -40,7 +40,8 @@ Object* find_loaded(serialize::SerializedFile* from, int32_t file_id, int64_t pa
 // Native object for a class, built from its serialized data. Registered by static initializers
 // in other areas (the renderer registers Texture2D, Shader, Material, Mesh, RenderTexture).
 using Factory = Object* (*)(serialize::ObjectHandle h);
-void register_factory(ClassID id, Factory f);
+// Registers (or clears, when `f == nullptr`) the factory for `id`, returning the previous factory (or nullptr).
+Factory register_factory(ClassID id, Factory f);
 // The managed wrapper for a native object, created on demand (right UnityEngine class, m_CachedPtr set,
 // GC handle kept). Reuse the spike's existing wrapper code if it has one.
 Il2CppObject* managed(Object* o);

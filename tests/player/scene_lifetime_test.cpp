@@ -596,7 +596,7 @@ int main() {
         player::move_game_object_to_scene(survivor, -1);
         expect(survivor->scene_handle == -1, "move_game_object_to_scene(-1) moves root to DontDestroyOnLoad");
 
-        retire_object(survivor);
+        player::destroy_immediate(survivor);
         player::unload_scene_runtime(keep_scene);
         flush_graveyard();
     }

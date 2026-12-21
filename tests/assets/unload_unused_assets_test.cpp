@@ -904,13 +904,19 @@ int main() {
             static Il2CppClass* reentrant_cls = reinterpret_cast<Il2CppClass*>(uintptr_t(0xDEAD));
             factory_ran = false;
             reentrant_cls = reinterpret_cast<Il2CppClass*>(uintptr_t(0xDEAD));
-            assets::register_factory(ClassID::MonoBehaviour, [](serialize::ObjectHandle h) -> Object* {
-                factory_ran = true;
-                // Called before adopt(), while g_cache[h] == kLoadingSentinel() (0x1).
-                reentrant_cls = assets::managed_class_of(h);
-                auto* mb = new MonoBehaviour();
-                return mb;
-            });
+            struct FactoryGuard {
+                ClassID id;
+                assets::Factory prev;
+                ~FactoryGuard() { assets::register_factory(id, prev); }
+            } restore_mb_factory{
+                ClassID::MonoBehaviour,
+                assets::register_factory(ClassID::MonoBehaviour, [](serialize::ObjectHandle h) -> Object* {
+                    factory_ran = true;
+                    // Called before adopt(), while g_cache[h] == kLoadingSentinel() (0x1).
+                    reentrant_cls = assets::managed_class_of(h);
+                    auto* mb = new MonoBehaviour();
+                    return mb;
+                })};
             Object* loaded_mb = assets::load(assets::db().find(sf, 302));
             expect(factory_ran && loaded_mb != nullptr && reentrant_cls == nullptr,
                    "assets::managed_class_of() skips kLoadingSentinel() without crashing during re-entrant load");

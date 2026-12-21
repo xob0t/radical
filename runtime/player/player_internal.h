@@ -47,8 +47,6 @@ inline FieldInfo* find_field_hier(Il2CppClass* klass, const char* name) {
     return nullptr;
 }
 
-void invoke_dn2cpp_action1(Il2CppObject* del, Il2CppObject* arg);
-
 // ---- coroutines.cpp ----
 
 enum class WaitKind { NextFrame, Time, FixedUpdate, EndOfFrame, AsyncOp, Coroutine, CustomYield };

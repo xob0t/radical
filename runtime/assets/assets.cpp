@@ -553,11 +553,15 @@ const bool g_registered = (register_factory(ClassID::MonoScript, load_mono_scrip
 
 }  // namespace
 
-void register_factory(ClassID id, Factory f) {
+Factory register_factory(ClassID id, Factory f) {
     auto& fs = registry().factories;
-    if (fs.count(int32_t(id)) && fs[int32_t(id)] != f)
+    auto it = fs.find(int32_t(id));
+    Factory prev = it != fs.end() ? it->second : nullptr;
+    if (f && prev && prev != f)
         RWARN("assets", "factory for class %d registered twice; the later one wins", int32_t(id));
-    fs[int32_t(id)] = f;
+    if (f) fs[int32_t(id)] = f;
+    else if (it != fs.end()) fs.erase(it);
+    return prev;
 }
 
 bool open(const std::string& data_dir, const std::string& schema_dir) {

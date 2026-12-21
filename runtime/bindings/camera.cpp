@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "bindings/direct.h"
 #include "core/class_cache.h"
 #include "core/object.h"
 #include "render/camera.h"
@@ -365,94 +366,26 @@ RADICAL_ICALL("UnityEngine.Camera::set_targetTexture_Injected(System.IntPtr,Syst
     }
 }
 
-RADICAL_ICALL("UnityEngine.Camera::get_depth()", float, camera_get_depth_direct, (Il2CppObject* self)) {
-    return camera_get_depth(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_depth(System.Single)", void, camera_set_depth_direct,
-              (Il2CppObject* self, float value)) {
-    camera_set_depth(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_cullingMask()", int32_t, camera_get_culling_mask_direct, (Il2CppObject* self)) {
-    return camera_get_culling_mask(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_cullingMask(System.Int32)", void, camera_set_culling_mask_direct,
-              (Il2CppObject* self, int32_t value)) {
-    camera_set_culling_mask(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_rect_Injected(UnityEngine.Rect&)", void, camera_get_rect_direct,
-              (Il2CppObject* self, Rect* ret)) {
-    camera_get_rect(managed::cached_ptr(self), ret);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)", void, camera_set_rect_direct,
-              (Il2CppObject* self, Rect* value)) {
-    camera_set_rect(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_renderingPath()", int32_t, camera_get_rendering_path_direct,
-              (Il2CppObject* self)) {
-    return camera_get_rendering_path(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_renderingPath(UnityEngine.RenderingPath)", void,
-              camera_set_rendering_path_direct, (Il2CppObject* self, int32_t value)) {
-    camera_set_rendering_path(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_fieldOfView()", float, camera_get_fov_direct, (Il2CppObject* self)) {
-    return camera_get_fov(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_fieldOfView(System.Single)", void, camera_set_fov_direct,
-              (Il2CppObject* self, float value)) {
-    camera_set_fov(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_aspect()", float, camera_get_aspect_direct, (Il2CppObject* self)) {
-    return camera_get_aspect(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_aspect(System.Single)", void, camera_set_aspect_direct,
-              (Il2CppObject* self, float value)) {
-    camera_set_aspect(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::ResetAspect()", void, camera_reset_aspect_direct, (Il2CppObject* self)) {
-    camera_reset_aspect(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_nearClipPlane()", float, camera_get_near_direct, (Il2CppObject* self)) {
-    return camera_get_near(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_nearClipPlane(System.Single)", void, camera_set_near_direct,
-              (Il2CppObject* self, float value)) {
-    camera_set_near(managed::cached_ptr(self), value);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::get_farClipPlane()", float, camera_get_far_direct, (Il2CppObject* self)) {
-    return camera_get_far(managed::cached_ptr(self));
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_farClipPlane(System.Single)", void, camera_set_far_direct,
-              (Il2CppObject* self, float value)) {
-    camera_set_far(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_PROP("UnityEngine.Camera", depth, float, "System.Single", camera_get_depth, camera_set_depth)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", cullingMask, int32_t, "System.Int32", camera_get_culling_mask,
+                    camera_set_culling_mask)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_rect_Injected(UnityEngine.Rect&)", camera_get_rect_direct,
+                     camera_get_rect, Rect*)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_rect_Injected(UnityEngine.Rect&)", camera_set_rect_direct,
+                     camera_set_rect, Rect*)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", renderingPath, int32_t, "UnityEngine.RenderingPath",
+                    camera_get_rendering_path, camera_set_rendering_path)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", fieldOfView, float, "System.Single", camera_get_fov, camera_set_fov)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", aspect, float, "System.Single", camera_get_aspect, camera_set_aspect)
+RADICAL_DIRECT_VOID0("UnityEngine.Camera::ResetAspect()", camera_reset_aspect_direct, camera_reset_aspect)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", nearClipPlane, float, "System.Single", camera_get_near, camera_set_near)
+RADICAL_DIRECT_PROP("UnityEngine.Camera", farClipPlane, float, "System.Single", camera_get_far, camera_set_far)
 
 // Older Unity also uses the _Injected suffix for struct byrefs, with a managed instance receiver.
-RADICAL_ICALL("UnityEngine.Camera::get_backgroundColor_Injected(UnityEngine.Color&)", void,
-              camera_get_bg_color_direct, (Il2CppObject* self, Color* ret)) {
-    camera_get_bg_color(managed::cached_ptr(self), ret);
-}
-
-RADICAL_ICALL("UnityEngine.Camera::set_backgroundColor_Injected(UnityEngine.Color&)", void,
-              camera_set_bg_color_direct, (Il2CppObject* self, const Color* value)) {
-    camera_set_bg_color(managed::cached_ptr(self), value);
-}
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::get_backgroundColor_Injected(UnityEngine.Color&)", camera_get_bg_color_direct,
+                     camera_get_bg_color, Color*)
+RADICAL_DIRECT_VOID1("UnityEngine.Camera::set_backgroundColor_Injected(UnityEngine.Color&)", camera_set_bg_color_direct,
+                     camera_set_bg_color, const Color*)
 
 RADICAL_ICALL("UnityEngine.Camera::get_targetTexture()", Il2CppObject*, camera_get_target_texture_direct,
               (Il2CppObject* self)) {
@@ -460,10 +393,8 @@ RADICAL_ICALL("UnityEngine.Camera::get_targetTexture()", Il2CppObject*, camera_g
     return managed::wrapper_of(c ? c->target_texture : nullptr);
 }
 
-RADICAL_ICALL("UnityEngine.Camera::set_targetTexture(UnityEngine.RenderTexture)", void, camera_set_target_texture_direct,
-              (Il2CppObject* self, Il2CppObject* texture)) {
-    camera_set_target_texture(managed::cached_ptr(self), managed::cached_ptr(texture));
-}
+RADICAL_DIRECT_SET_OBJ("UnityEngine.Camera::set_targetTexture(UnityEngine.RenderTexture)",
+                       camera_set_target_texture_direct, camera_set_target_texture)
 
 // Camera.Render: the camera draws now, into its targetTexture (the screen when none), enabled or not, as Unity's does.
 // Its scripts' OnPreRender / OnPostRender and image effects aren't run for it.
@@ -560,10 +491,9 @@ RADICAL_ICALL("UnityEngine.Camera::WorldToScreenPoint_Injected(System.IntPtr,Uni
     *ret = c ? render::camera_viewport_to_screen(c, render::camera_world_to_viewport(c, *pos)) : *pos;
 }
 
-RADICAL_ICALL("UnityEngine.Camera::WorldToScreenPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
-              void, camera_world_to_screen_direct, (Il2CppObject* self, const Vector3* pos, int32_t eye, Vector3* ret)) {
-    camera_world_to_screen(managed::cached_ptr(self), pos, eye, ret);
-}
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Camera::WorldToScreenPoint_Injected(UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
+    camera_world_to_screen_direct, camera_world_to_screen, const Vector3*, int32_t, Vector3*)
 
 RADICAL_ICALL("UnityEngine.Camera::WorldToViewportPoint_Injected(System.IntPtr,UnityEngine.Vector3&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Vector3&)",
               void, camera_world_to_viewport, (intptr_t self, const Vector3* pos, int32_t eye, Vector3* ret)) {
@@ -597,7 +527,6 @@ RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(System.IntPtr,Uni
     *ret = {a, d};
 }
 
-RADICAL_ICALL("UnityEngine.Camera::ViewportPointToRay_Injected(UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
-              void, camera_viewport_point_to_ray_direct, (Il2CppObject* self, const Vector2* pos, int32_t eye, Ray* ret)) {
-    camera_viewport_point_to_ray(managed::cached_ptr(self), pos, eye, ret);
-}
+RADICAL_DIRECT_VOID3(
+    "UnityEngine.Camera::ViewportPointToRay_Injected(UnityEngine.Vector2&,UnityEngine.Camera/MonoOrStereoscopicEye,UnityEngine.Ray&)",
+    camera_viewport_point_to_ray_direct, camera_viewport_point_to_ray, const Vector2*, int32_t, Ray*)

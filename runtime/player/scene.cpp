@@ -124,11 +124,7 @@ void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
             auto* slot = reinterpret_cast<uint8_t*>(self) + il2cpp::il2cpp_field_get_offset(f);
             Il2CppObject* del = *reinterpret_cast<Il2CppObject**>(slot);
             if (del) {
-                try {
-                    invoke_dn2cpp_action1(del, self);
-                } catch (...) {
-                    managed::record_delegate_exception("AsyncOperation.completed");
-                }
+                managed::invoke_dn2cpp_delegate(del, "AsyncOperation.completed", self);
                 managed::store_ref(self, slot, nullptr);
             }
         }
@@ -332,36 +328,6 @@ int32_t resolve_build_index(const std::string& name_or_path, int32_t build_index
     return -1;
 }
 
-// dn2cpp delegates are called straight through their method pointer, so they count as managed
-// dispatch here (managed::DispatchScope) as managed::invoke does.
-// A dn2cpp delegate's method always takes the target first: an instance method's `this`, or, for a static method,
-// the null target its generated adapter (dgadap_*) drops before calling the method.
-void invoke_dn2cpp_scene_cb1(Il2CppObject* del, int32_t a) {
-    if (!del) return;
-    managed::DispatchScope dispatch;
-    size_t hdr = managed::object_header_size();
-    auto* base = reinterpret_cast<uint8_t*>(del);
-    void* target = *reinterpret_cast<void**>(base + hdr);
-    void* method = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
-    auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
-    if (prev) invoke_dn2cpp_scene_cb1(prev, a);
-    if (!method) return;
-    reinterpret_cast<void (*)(void*, int32_t)>(method)(target, a);
-}
-
-void invoke_dn2cpp_scene_cb2(Il2CppObject* del, int32_t a, int32_t b) {
-    if (!del) return;
-    managed::DispatchScope dispatch;
-    size_t hdr = managed::object_header_size();
-    auto* base = reinterpret_cast<uint8_t*>(del);
-    void* target = *reinterpret_cast<void**>(base + hdr);
-    void* method = *reinterpret_cast<void**>(base + hdr + sizeof(void*));
-    auto* prev = *reinterpret_cast<Il2CppObject**>(base + hdr + 2 * sizeof(void*));
-    if (prev) invoke_dn2cpp_scene_cb2(prev, a, b);
-    if (!method) return;
-    reinterpret_cast<void (*)(void*, int32_t, int32_t)>(method)(target, a, b);
-}
-
 SceneLoadedObserver g_scene_loaded_observer = nullptr;
 
 }  // namespace
@@ -374,13 +340,7 @@ void fire_scene_loaded_event(int32_t scene_handle, int32_t load_mode) {
         if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(sm, "sceneLoaded")) {
             Il2CppObject* del = nullptr;
             il2cpp::il2cpp_field_static_get_value(f, &del);
-            if (del) {
-                try {
-                    invoke_dn2cpp_scene_cb2(del, scene_handle, load_mode);
-                } catch (...) {
-                    managed::record_delegate_exception("SceneManager.sceneLoaded");
-                }
-            }
+            if (del) managed::invoke_dn2cpp_delegate(del, "SceneManager.sceneLoaded", scene_handle, load_mode);
             return;
         }
     }
@@ -402,13 +362,7 @@ void fire_scene_unloaded_event(int32_t scene_handle) {
         if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(sm, "sceneUnloaded")) {
             Il2CppObject* del = nullptr;
             il2cpp::il2cpp_field_static_get_value(f, &del);
-            if (del) {
-                try {
-                    invoke_dn2cpp_scene_cb1(del, scene_handle);
-                } catch (...) {
-                    managed::record_delegate_exception("SceneManager.sceneUnloaded");
-                }
-            }
+            if (del) managed::invoke_dn2cpp_delegate(del, "SceneManager.sceneUnloaded", scene_handle);
             return;
         }
     }
@@ -429,13 +383,7 @@ void fire_active_scene_changed_event(int32_t prev_handle, int32_t next_handle) {
         if (FieldInfo* f = il2cpp::il2cpp_class_get_field_from_name(sm, "activeSceneChanged")) {
             Il2CppObject* del = nullptr;
             il2cpp::il2cpp_field_static_get_value(f, &del);
-            if (del) {
-                try {
-                    invoke_dn2cpp_scene_cb2(del, prev_handle, next_handle);
-                } catch (...) {
-                    managed::record_delegate_exception("SceneManager.activeSceneChanged");
-                }
-            }
+            if (del) managed::invoke_dn2cpp_delegate(del, "SceneManager.activeSceneChanged", prev_handle, next_handle);
             return;
         }
     }
