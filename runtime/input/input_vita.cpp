@@ -18,7 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <vector>
+#include <utility>
 
 #include "core/log.h"
 #include "input/devices.h"
@@ -36,8 +36,34 @@ struct Contact {
     int id;
     float x, y;
 };
-std::vector<Contact> g_contacts;       // the front panel's contacts at the previous poll
-std::vector<Contact> g_back_contacts;  // the rear panel's contacts at the previous poll
+struct ContactList {
+    Contact items[SCE_TOUCH_MAX_REPORT];
+    unsigned count = 0;
+};
+ContactList g_contacts;       // the front panel's contacts at the previous poll
+ContactList g_back_contacts;  // the rear panel's contacts at the previous poll
+
+void update_touch_contacts(ContactList& prev, const Contact* now, unsigned now_count,
+                           void (*report)(int, bool, float, float)) {
+    now_count = std::min<unsigned>(now_count, SCE_TOUCH_MAX_REPORT);
+    // Lifted contacts first, then the ones down (new, or moved).
+    for (unsigned i = 0; i < prev.count; i++) {
+        const Contact& c = prev.items[i];
+        bool still = false;
+        for (unsigned j = 0; j < now_count; j++) {
+            if (now[j].id == c.id) {
+                still = true;
+                break;
+            }
+        }
+        if (!still) report(c.id, false, c.x, c.y);
+    }
+    for (unsigned i = 0; i < now_count; i++) {
+        report(now[i].id, true, now[i].x, now[i].y);
+        prev.items[i] = now[i];
+    }
+    prev.count = now_count;
+}
 
 // A stick byte (0..255, 128 centre) to -1..1 with a small dead zone the hardware needs.
 float stick(uint8_t v) {
@@ -139,22 +165,15 @@ void platform_poll(int) {
             w = 1920;
             h = 1088;
         }
-        std::vector<Contact> now;
+        Contact now[SCE_TOUCH_MAX_REPORT];
         const unsigned n = std::min<unsigned>(touch.reportNum, SCE_TOUCH_MAX_REPORT);
         for (unsigned i = 0; i < n; i++) {
             const SceTouchReport& r = touch.report[i];
-            float x = (float(r.x) - float(g_panel.minAaX)) / w * 960.0f;
-            float y = 544.0f - (float(r.y) - float(g_panel.minAaY)) / h * 544.0f;
-            now.push_back({int(r.id), x, y});
+            const float x = (float(r.x) - float(g_panel.minAaX)) / w * 960.0f;
+            const float y = 544.0f - (float(r.y) - float(g_panel.minAaY)) / h * 544.0f;
+            now[i] = {int(r.id), x, y};
         }
-        // Lifted contacts first, then the ones down (new, or moved).
-        for (const Contact& c : g_contacts) {
-            bool still = false;
-            for (const Contact& k : now) still = still || k.id == c.id;
-            if (!still) touch_contact(c.id, false, c.x, c.y);
-        }
-        for (const Contact& c : now) touch_contact(c.id, true, c.x, c.y);
-        g_contacts = std::move(now);
+        update_touch_contacts(g_contacts, now, n, touch_contact);
     }
     if (g_back_ready) {
         SceTouchData back{};
@@ -163,22 +182,15 @@ void platform_poll(int) {
             const float w = float(g_back_panel.maxAaX) - min_x;
             const float h = float(g_back_panel.maxAaY) - min_y;
             if (w > 0.0f && h > 0.0f) {
-                std::vector<Contact> now;
+                Contact now[SCE_TOUCH_MAX_REPORT];
                 const unsigned n = std::min<unsigned>(back.reportNum, SCE_TOUCH_MAX_REPORT);
                 for (unsigned i = 0; i < n; i++) {
                     const SceTouchReport& r = back.report[i];
                     const float x = std::clamp((float(r.x) - min_x) / w, 0.0f, 1.0f);
                     const float y = std::clamp(1.0f - (float(r.y) - min_y) / h, 0.0f, 1.0f);
-                    now.push_back({int(r.id), x, y});
+                    now[i] = {int(r.id), x, y};
                 }
-                // Lifted contacts first, then the ones down (new, or moved).
-                for (const Contact& c : g_back_contacts) {
-                    bool still = false;
-                    for (const Contact& k : now) still = still || k.id == c.id;
-                    if (!still) back_touch_contact(c.id, false, c.x, c.y);
-                }
-                for (const Contact& c : now) back_touch_contact(c.id, true, c.x, c.y);
-                g_back_contacts = std::move(now);
+                update_touch_contacts(g_back_contacts, now, n, back_touch_contact);
             }
         }
     }

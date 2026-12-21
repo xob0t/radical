@@ -1358,9 +1358,10 @@ inline void apply_particle_rotation(const Vector3& right, const Vector3& up, con
     const float ex = is_mesh ? rot.x : -rot.x;
     const float ey = is_mesh ? rot.y : -rot.y;
     const float ez = is_mesh ? rot.z : -rot.z;
-    const float cx = std::cos(ex), sx = std::sin(ex);
-    const float cy = std::cos(ey), sy = std::sin(ey);
-    const float cz = std::cos(ez), sz = std::sin(ez);
+    float sx, cx, sy, cy, sz, cz;
+    billboard_sincos(ex, sx, cx);
+    billboard_sincos(ey, sy, cy);
+    billboard_sincos(ez, sz, cz);
     const Vector3 c0{cy * cz + sy * sx * sz, cx * sz, -sy * cz + cy * sx * sz};
     const Vector3 c1{-cy * sz + sy * sx * cz, cx * cz, sy * sz + cy * sx * cz};
     const Vector3 c2{sy * cx, -sx, cy * cx};

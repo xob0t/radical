@@ -19,6 +19,13 @@
 #include <fstream>
 #include <limits>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <process.h>
 #else
 #include <sys/wait.h>
@@ -434,6 +441,66 @@ void test_input_script_playback(const std::string& script_path) {
     il2cpp::il2cpp_string_length = nullptr;
     il2cpp::il2cpp_string_chars = nullptr;
     il2cpp::il2cpp_string_new_utf16 = nullptr;
+}
+
+// ---- Test 1b: Joystick name publishing on connect/disconnect/rename & stability across frames ----
+
+void test_joystick_names_publishing() {
+    int frame = 6;
+    expect(input::joystick_names().empty(), "joystick_names starts empty after script teardown");
+
+    // Connect updates joystick_names() immediately, before begin_frame().
+    input::joystick_connect(1, "Pad One");
+    auto names = input::joystick_names();
+    expect(names.size() == 1 && names[0] == "Pad One",
+           "joystick_connect(1) publishes name immediately without waiting for begin_frame");
+
+    // begin_frame() preserves published names across frames.
+    input::begin_frame(frame++, 0.016f);
+    input::begin_frame(frame++, 0.016f);
+    names = input::joystick_names();
+    expect(names.size() == 1 && names[0] == "Pad One",
+           "begin_frame preserves joystick_names across frames");
+
+    // Connecting slot 3 leaves an empty gap at slot 2 and publishes immediately.
+    input::joystick_connect(3, "Pad Three");
+    names = input::joystick_names();
+    expect(names.size() == 3 && names[0] == "Pad One" && names[1].empty() && names[2] == "Pad Three",
+           "joystick_connect(3) publishes gap-preserved names immediately");
+    input::begin_frame(frame++, 0.016f);
+    names = input::joystick_names();
+    expect(names.size() == 3 && names[0] == "Pad One" && names[1].empty() && names[2] == "Pad Three",
+           "begin_frame preserves gap-padded joystick_names");
+
+    // No-op reconnect with identical name and release_all/reset_input_axes leave names intact.
+    input::joystick_connect(1, "Pad One");
+    input::release_all();
+    input::reset_input_axes();
+    names = input::joystick_names();
+    expect(names.size() == 3 && names[0] == "Pad One" && names[2] == "Pad Three",
+           "release_all and reset_input_axes preserve connected joystick_names");
+
+    // Renaming updates immediately without requiring begin_frame().
+    input::joystick_connect(1, "Pad One Renamed");
+    names = input::joystick_names();
+    expect(names.size() == 3 && names[0] == "Pad One Renamed" && names[2] == "Pad Three",
+           "joystick_connect rename updates joystick_names immediately");
+
+    // Disconnecting trailing slot trims trailing empty entries immediately.
+    input::joystick_connect(3, "");
+    names = input::joystick_names();
+    expect(names.size() == 1 && names[0] == "Pad One Renamed",
+           "disconnecting trailing joystick trims trailing gaps immediately");
+    input::begin_frame(frame++, 0.016f);
+    names = input::joystick_names();
+    expect(names.size() == 1 && names[0] == "Pad One Renamed",
+           "begin_frame preserves trimmed joystick_names");
+
+    // Disconnecting remaining joystick clears list immediately and stays empty across frames.
+    input::joystick_connect(1, "");
+    expect(input::joystick_names().empty(), "disconnecting last joystick clears joystick_names immediately");
+    input::begin_frame(frame++, 0.016f);
+    expect(input::joystick_names().empty(), "begin_frame keeps joystick_names empty after full disconnect");
 }
 
 // ---- Test 2: Axis gravity, sensitivity, deadzone, snap, invert, mouse delta, GetButton ----
@@ -1108,6 +1175,22 @@ int run_focus_order_script_check(const char* script_path) {
     expect(!input::get_key(kSpace) && !input::get_key(kA) && !input::get_key(kReturn),
            "frame 3: all keys remain released after end");
 
+#ifdef _WIN32
+    // WM_CHAR surrogate reset: a non-low-surrogate arriving after a stray high surrogate must clear the
+    // pending high surrogate so a later stray low surrogate is not fused with it.
+    if (HWND hwnd = static_cast<HWND>(gfx::native_window())) {
+        SendMessageW(hwnd, WM_CHAR, 0xD83Du, 0);  // stray high surrogate
+        SendMessageW(hwnd, WM_CHAR, WPARAM('A'), 0);
+        SendMessageW(hwnd, WM_CHAR, 0xDE00u, 0);  // unpaired low surrogate (must NOT combine with 0xD83D)
+        SendMessageW(hwnd, WM_CHAR, 0xD83Du, 0);  // valid pair -> U+1F600
+        SendMessageW(hwnd, WM_CHAR, 0xDE00u, 0);
+        input::begin_frame(4, 0.016f);
+        const std::u16string expected{u'A', char16_t(0xDE00), char16_t(0xD83D), char16_t(0xDE00)};
+        expect(input::input_string() == expected,
+               "WM_CHAR non-low-surrogate clears stray high surrogate without breaking valid pairs");
+    }
+#endif
+
     return radical::test::g_failures ? 1 : 0;
 }
 
@@ -1217,6 +1300,7 @@ int main(int argc, char** argv) {
 
     test_keycode_names();
     test_input_script_playback(script_path);
+    test_joystick_names_publishing();
     test_axes_and_smoothing();
     test_locked_mouse();
     test_key_frame_transitions();
