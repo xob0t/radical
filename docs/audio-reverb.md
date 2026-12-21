@@ -10,7 +10,7 @@ Unity's Dry Level, Room, Reflections and Reverb levels are millibels. Dry gain i
 network and a sparse approximation of the early reflections. It normalizes each path's impulse energy
 and approximates Room HF with a wet input low-pass. The echo pattern, spectral shape and short delays
 can differ from Unity. The shortest feedback line sets a lower bound on late arrival. Decay HF Ratio is
-limited to 0.1?1. A bus supports four effects with a single gain before or after the chain. Split chains
+limited to 0.1–1. A bus supports four effects with a single gain before or after the chain. Split chains
 with attenuation between reverbs, parallel wet mixing, sends and other serialized effects are unsupported.
 
 ## Offline conformance
@@ -37,9 +37,9 @@ ctest --test-dir build -R '^audio_mixer$' --output-on-failure
 ./build/radical_audio_mixer_test.exe "$root/player/Reverb_Data" work/typetrees
 ```
 
-At 48 kHz stereo, Unity returned dry gains of 0.501187 at ?600 mB, 0.251189 at ?1200 mB and
-0.00001 at ?10000 mB. Both bypass controls returned 1. With Decay HF Ratio at 1, the isolated early
+At 48 kHz stereo, Unity returned dry gains of 0.501187 at −600 mB, 0.251189 at −1200 mB and
+0.00001 at −10000 mB. Both bypass controls returned 1. With Decay HF Ratio at 1, the isolated early
 and late responses at 0 mB each measured +3.01 dB from 1 to 1000 ms relative to the input, averaging
-the two channels' energies. Room or Reverb at ?600 mB reduced the late response to ?2.99 dB.
-Room HF at ?3000 mB measured ?12.40 dB. Shortening Decay Time from 1 to 0.35 seconds reduced late
-energy in the 500?1000 ms window from ?25.09 to ?71.03 dB.
+the two channels' energies. Room or Reverb at −600 mB reduced the late response to −2.99 dB.
+Room HF at −3000 mB measured −12.40 dB. Shortening Decay Time from 1 to 0.35 seconds reduced late
+energy in the 500–1000 ms window from −25.09 to −71.03 dB.

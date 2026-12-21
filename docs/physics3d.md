@@ -2,7 +2,8 @@
 
 [Scene](../runtime/physics3d/scene.h) is a single-threaded CPU physics backend. The
 `RADICAL_PHYSICS3D` CMake option defaults to `OFF`. With it off, Radical skips the SDK download,
-compilation and tests. With it on, the PC player connects Unity 2020 CharacterControllers,
+compilation and tests. With it on (and in PS Vita VPKs via `vita.physics3d` in `game-pack.json` or
+`build.py --vita-physics3d`; see [game-pack.md](game-pack.md)), the player connects Unity 2020 CharacterControllers,
 BoxColliders, SphereColliders, CapsuleColliders, MeshColliders, Rigidbodies, ConstantForces and CharacterJoints to PhysX. The scene library and its
 test can also be built independently.
 
@@ -38,10 +39,12 @@ The [platform edits](../runtime/physics3d/platform.cmake) generate build-local f
 the Win32 foundation with GCC alignment and SSE2 headers, COFF linkage for vector constants and
 no MSVC debugger thread-naming exception. VitaSDK uses the Unix foundation with newlib and
 pthreads, without Linux affinity syscalls, mutex priority inheritance or GNU floating-point trap
-controls. Neither target starts a worker pool. The Vita test is a link check only. It does not
-produce a VPK or establish device performance, stack usage or floating-point behaviour.
+controls. Neither target starts a worker pool. The standalone `radical_physics3d_test` ELF above is
+only a cross-link check (it does not produce a VPK); full PS Vita game VPKs compile and link PhysX
+into `radical_runtime` when `vita.physics3d` is set in `game-pack.json` or `build.py --vita-physics3d`
+passes `-DRADICAL_PHYSICS3D=ON` ([game-pack.md](game-pack.md)).
 
-## PC player
+## Player
 
 The [player bridge](../runtime/physics3d/world.cpp) shares one scene across loaded levels. It
 reads gravity, the default contact material and the 32 layer masks from `PhysicsManager` in `globalgamemanagers`. The
@@ -225,7 +228,7 @@ probe below with `-executeMethod DetectionProbe.Run`.
   Rigidbody pose getters and physics queries use the completed pose. `None` and the currently unsupported
   `Extrapolate` display the latest fixed pose. Explosion forces, other joints,
   and manual inertia tensors are outside this implementation. The player
-  also lacks shear for primitive colliders, `SimpleMove` and the `autoSyncTransforms` switch.
+  also lacks shear for primitive colliders and `SimpleMove`.
 
 ### Solid collisions
 
