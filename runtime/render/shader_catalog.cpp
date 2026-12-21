@@ -1,9 +1,14 @@
-// Optional radical-shaders.bin (tools/shader_catalog.py). Validate on the rare miss only.
-// Never open a serialized file to check a catalog, or assume a previous miss is still valid.
+// Optional radical-shaders.bin (tools/shader_catalog.py). Validate the stationary pack once,
+// without opening any serialized file that Shader.Find has not already searched.
 #include "render/shader_catalog.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #ifdef __vita__
 #include <psp2/io/dirent.h>
@@ -12,122 +17,177 @@
 #include <filesystem>
 #ifdef _WIN32
 #include <windows.h>
-#else
-#include <sys/stat.h>
+#elif defined(__linux__)
+#include <poll.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 #endif
 #endif
 
+#include "core/log.h"
 #include "serialize/asset_db.h"
+#include "serialize/value.h"
 
 namespace radical::render {
 namespace {
 
 using namespace serialize;
 
-struct Stamp {
-    uint64_t size, modified, extra;
-};
-using Files = std::unordered_map<std::string, Stamp>;
-
-#ifdef __vita__
-bool matches(const SceIoStat& st, Stamp expected) {
-    const auto& t = st.st_mtime;
-    uint64_t date = (uint64_t(t.year) * 100 + t.month) * 100 + t.day;
-    uint64_t time = (t.hour * 100 + t.minute) * 100 + t.second;
-    return SCE_S_ISREG(st.st_mode) && uint64_t(st.st_size) == expected.size &&
-           date * 1000000 + time == expected.modified && t.microsecond == expected.extra;
-}
-#endif
-
-bool matches(const std::string& path, Stamp expected) {
-#ifdef __vita__
-    SceIoStat st{};
-    return sceIoGetstat(path.c_str(), &st) >= 0 && matches(st, expected);
-#elif defined(_WIN32)
-    WIN32_FILE_ATTRIBUTE_DATA st{};
-    if (!GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &st) ||
-        (st.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
-    auto ns = [](FILETIME t) {
-        return (((uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime) - 116444736000000000ull) * 100;
-    };
-    return ((uint64_t(st.nFileSizeHigh) << 32) | st.nFileSizeLow) == expected.size &&
-           ns(st.ftLastWriteTime) == expected.modified && ns(st.ftCreationTime) == expected.extra;
-#else
-    struct stat st{};
-    if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) return false;
-    auto ns = [](timespec t) { return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec; };
-    return uint64_t(st.st_size) == expected.size && ns(st.st_mtim) == expected.modified &&
-           ns(st.st_ctim) == expected.extra;
-#endif
+bool reject(const char* reason, const std::string& path = {}) {
+    RWARN_ONCE("shader", "shader catalog ignored: %s%s%s", reason, path.empty() ? "" : ": ", path.c_str());
+    return false;
 }
 
 // A new sharedassets file may be a BuildSettings root even before any PPtr opens it.
-bool covers_data(const std::string& dir, Files& pending) {
-    auto asset = [](const std::string& name) {
-        return name.size() >= 7 && to_lower(name.substr(name.size() - 7)) == ".assets";
+// Consume the expected root files as we see them, so an incomplete listing also fails.
+bool check_root(const std::string& dir, std::unordered_map<std::string, uint64_t>& pending) {
+    auto entry = [&](const std::string& name, uint64_t size) {
+        const std::string key = to_lower(name);
+        auto it = pending.find(key);
+        if (it == pending.end()) {
+            if (key.size() >= 7 && key.compare(key.size() - 7, 7, ".assets") == 0)
+                return reject("unlisted asset file", name);
+            return true;
+        }
+        if (size != it->second) return reject("file size changed", name);
+        pending.erase(it);
+        return true;
     };
 #ifdef __vita__
-    // d_stat already covers most of the pack. Only nested resources need separate lookups.
     const int fd = sceIoDopen(dir.c_str());
-    if (fd < 0) return false;
-    SceIoDirent entry{};
+    if (fd < 0) return reject("cannot open data directory", dir);
+    SceIoDirent item;
     int rc;
-    while ((rc = sceIoDread(fd, &entry)) > 0) {
-        auto it = pending.find(entry.d_name);
-        if (it != pending.end()) {
-            if (!matches(entry.d_stat, it->second)) break;
-            pending.erase(it);
-        } else if (asset(entry.d_name)) break;
+    for (;;) {
+        std::memset(&item, 0, sizeof(item));
+        rc = sceIoDread(fd, &item);
+        if (rc <= 0) break;
+        const SceIoStat& st = item.d_stat;
+        if (!SCE_S_ISREG(st.st_mode)) continue;
+        if (st.st_size < 0 || !entry(item.d_name, uint64_t(st.st_size))) break;
     }
     sceIoDclose(fd);
-    if (rc != 0) return false;
+    if (rc != 0) return reject("cannot read data directory", dir);
 #else
+    namespace fs = std::filesystem;
     std::error_code ec;
-    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        const auto name = it->path().filename().u8string();
-        if (asset(name) && !pending.count(name)) return false;
+    for (fs::directory_iterator it(fs::u8path(dir), ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) {
+            if (ec) break;
+            continue;
+        }
+        const auto size = it->file_size(ec);
+        if (ec) break;
+        if (!entry(it->path().filename().u8string(), size)) return false;
     }
-    if (ec) return false;
+    if (ec) return reject("cannot read data directory", dir);
 #endif
-    for (const auto& [key, stamp] : pending)
-        if (!matches(join_path(dir, key), stamp)) return false;
-    return true;
+    return pending.empty() || reject("missing file", pending.begin()->first);
+}
+
+bool check_nested(const std::string& path, uint64_t expected) {
+#ifdef __vita__
+    SceIoStat st{};
+    return sceIoGetstat(path.c_str(), &st) >= 0 && SCE_S_ISREG(st.st_mode) &&
+           st.st_size >= 0 && uint64_t(st.st_size) == expected;
+#else
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto p = fs::u8path(path);
+    return fs::is_regular_file(p, ec) && fs::file_size(p, ec) == expected && !ec;
+#endif
+}
+
+// globalgamemanagers is open before any lookup. Check its contents through the existing
+// handle, in bounded chunks even for large games. Copying a pack can change all its timestamps.
+bool check_build(SerializedFile* ggm, uint64_t size, uint32_t expected) {
+    if (!ggm || ggm->file_size() != size) return false;
+    std::vector<uint8_t> chunk(64 * 1024);
+    uint32_t crc = 0;
+    for (uint64_t pos = 0; pos < size;) {
+        const size_t n = std::min<uint64_t>(size - pos, chunk.size());
+        if (!ggm->read_range(pos, chunk.data(), n)) return false;
+        crc = crc32(chunk.data(), n, crc);
+        pos += n;
+    }
+    return crc == expected;
 }
 
 }  // namespace
 
-bool shader_catalog_excludes(serialize::AssetDatabase& db, const std::string& name) {
-    // Metadata below is for native files only. A mounted or overlaid file may have the same relative name.
-    if (!db.overlay_dir().empty() || &db.file_system() != &serialize::default_file_system()) return false;
-    const char* override_path = std::getenv("RADICAL_SHADER_CATALOG");
-    auto file = db.file_system().open(override_path && *override_path ? override_path :
-                                      join_path(db.data_dir(), "radical-shaders.bin"));
-    if (!file || file->size() < 16 || file->size() > 1024 * 1024) return false;
+ShaderCatalog::~ShaderCatalog() {
+#ifdef _WIN32
+    if (changes_ && changes_ != INVALID_HANDLE_VALUE) FindCloseChangeNotification(changes_);
+#elif defined(__linux__)
+    if (changes_ >= 0) close(changes_);
+#endif
+}
+
+bool ShaderCatalog::load(serialize::AssetDatabase& db) {
+    const char* path = std::getenv("RADICAL_SHADER_CATALOG");
+    if (path && (!std::strcmp(path, "0") || !std::strcmp(path, "none"))) return false;
+    auto file = db.file_system().open(path && *path ? path : join_path(db.data_dir(), "radical-shaders.bin"));
+    if (!file) return false;  // Most packs don't ship a catalog.
+    if (!db.overlay_dir().empty()) return reject("data overlay active");
+    if (&db.file_system() != &default_file_system()) return reject("non-native filesystem");
+    if (file->size() < 20 || file->size() > 1024 * 1024) return reject("invalid catalog size");
     std::vector<uint8_t> bytes(file->size());
-    if (!file->read(0, bytes.data(), bytes.size())) return false;
+    if (!file->read(0, bytes.data(), bytes.size())) return reject("catalog read failed");
     const size_t payload = bytes.size() - 4;
     ByteReader r(bytes.data(), payload);
-    if (r.u32() != 0x31435352 || crc32(bytes.data(), payload) != ByteReader(bytes.data() + payload, 4).u32())
-        return false;  // RSC1
-    const uint32_t file_count = r.u32(), name_count = r.u32();
-    Files files;
+    if (r.u32() != 0x32435352) return reject("expected RSC2");
+    if (crc32(bytes.data(), payload) != ByteReader(bytes.data() + payload, 4).u32())
+        return reject("catalog CRC mismatch");
+    const uint32_t file_count = r.u32(), name_count = r.u32(), build_crc = r.u32();
+    std::unordered_map<std::string, uint64_t> roots;
     std::string key;
     for (uint32_t i = 0; i < file_count; ++i) {
         if (!r.cstr(key) || key.empty() || key.front() == '/' || key.find_first_of("\\:") != std::string::npos ||
-            key.find("..") != std::string::npos) return false;
-        const Stamp stamp{r.u64(), r.u64(), r.u64()};
-        if (!r.ok() || !files.emplace(key, stamp).second) return false;
+            key.find("..") != std::string::npos) return reject("invalid file path");
+        const uint64_t size = r.u64();
+        const std::string lower = to_lower(key);
+        if (!r.ok() || !files_.insert(lower).second) return reject("invalid file record", key);
+        if (key.find('/') == std::string::npos) roots.emplace(lower, size);
+        else if (!check_nested(join_path(db.data_dir(), key), size)) return reject("missing or resized file", key);
     }
-    std::string previous;
     for (uint32_t i = 0; i < name_count; ++i) {
-        if (!r.cstr(key) || key <= previous || key == name) return false;
-        previous.swap(key);
+        if (!r.cstr(key) || key.empty() || (!names_.empty() && key <= names_.back()))
+            return reject("invalid shader name list");
+        names_.push_back(key);
     }
-    if (r.remaining() || !files.count("globalgamemanagers")) return false;
+    if (r.remaining()) return reject("trailing data");
+    auto ggm = roots.find("globalgamemanagers");
+    if (ggm == roots.end() || !check_build(db.file("globalgamemanagers"), ggm->second, build_crc))
+        return reject("globalgamemanagers build mismatch");
+    // On PC a sharedassets file can appear between lookups. Subscribe before taking the
+    // directory snapshot so later misses need no directory walks, stats or timestamp checks.
+#ifdef _WIN32
+    changes_ = FindFirstChangeNotificationW(std::filesystem::u8path(db.data_dir()).c_str(), FALSE,
+                                            FILE_NOTIFY_CHANGE_FILE_NAME);
+    if (changes_ == INVALID_HANDLE_VALUE) return reject("cannot monitor data directory");
+#elif defined(__linux__)
+    changes_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (changes_ < 0 || inotify_add_watch(changes_, db.data_dir().c_str(), IN_CREATE | IN_MOVED_TO | IN_MOVE_SELF |
+                                         IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM) < 0)
+        return reject("cannot monitor data directory");
+#endif
+    return check_root(db.data_dir(), roots);
+}
+
+bool ShaderCatalog::excludes(serialize::AssetDatabase& db, const std::string& name) {
+    const bool first = files_.empty();
+    if (first && !load(db)) return false;
     // discover_shared follows externals from *all* open files, including scenes and later additions.
     for (const SerializedFile* f : db.files())
-        if (!files.count(f->name())) return false;
-    return covers_data(db.data_dir(), files);
+        if (!files_.count(to_lower(f->name()))) return reject("uncovered open file", f->name());
+#ifdef _WIN32
+    if (WaitForSingleObject(changes_, 0) != WAIT_TIMEOUT) return reject("data directory changed during play");
+#elif defined(__linux__)
+    pollfd event{changes_, POLLIN, 0};
+    if (poll(&event, 1, 0) != 0) return reject("data directory changed during play");
+#endif
+    if (first) RLOG("shader", "accepted shader catalog: %zu names in %zu files", names_.size(), files_.size());
+    return !std::binary_search(names_.begin(), names_.end(), name);
 }
 
 }  // namespace radical::render

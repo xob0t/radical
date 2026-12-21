@@ -1,6 +1,7 @@
 // Shader and Material objects: loading from data, Shader.Find, shader defaults.
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -289,12 +290,14 @@ Shader* find_shader(const std::string& name) {
         const serialize::AssetDatabase* db = nullptr;
         std::unordered_set<const serialize::SerializedFile*> indexed_files;
         std::unordered_map<std::string, serialize::ObjectHandle> by_name;
+        std::optional<ShaderCatalog> catalog;
     };
     static ShaderFileIndex idx;
     if (idx.db != &db) {
         idx.db = &db;
         idx.indexed_files.clear();
         idx.by_name.clear();
+        idx.catalog.reset();
     }
     auto is_level_file = [](const std::string& fname) {
         if (fname.size() <= 5 || fname.compare(0, 5, "level") != 0) return false;
@@ -319,7 +322,10 @@ Shader* find_shader(const std::string& name) {
     auto it = idx.by_name.find(name);
     if (it != idx.by_name.end()) return fast_object_cast<Shader>(assets::load(it->second));
     // A covered miss leaves discovery pending. A later hit still follows the original file order.
-    if (db.shared_discovered() || shader_catalog_excludes(db, name)) return nullptr;
+    if (db.shared_discovered()) return nullptr;
+    if (!idx.catalog) idx.catalog.emplace();
+    if (idx.catalog->excludes(db, name)) return nullptr;
+    idx.catalog.reset();  // No more catalog lookups once the shared files are indexed.
     db.discover_shared();
     for (serialize::SerializedFile* f : db.files()) index_file(f);
     it = idx.by_name.find(name);

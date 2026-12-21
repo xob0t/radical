@@ -656,10 +656,11 @@ int main(int argc, char** argv) {
         for (const ObjectInfo& o : f->objects()) {
             if (f->object_class_id(o) != u::Shader::kClassId) continue;
             u::Shader shader;
-            if (!f->layout(o).hash_ok || !db.load({f, &o}, shader) || shader.name.empty()) {
+            if (!f->layout(o).hash_ok || !db.load({f, &o}, shader)) {
                 std::fprintf(stderr, "%s: unreadable shader %" PRId64 "\n", opt.file.c_str(), o.path_id);
                 return 1;
             }
+            if (shader.name.empty()) continue;  // Shader.Find indexes only nonempty names.
             emit('S', shader.name);
             ++count;
         }

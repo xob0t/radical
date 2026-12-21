@@ -1,7 +1,5 @@
 """Build radical-shaders.bin from a final, stationary Unity data directory. See docs/shader-catalog.md."""
 import argparse
-import datetime
-import os
 from pathlib import Path
 import re
 import struct
@@ -9,14 +7,37 @@ import subprocess
 import zlib
 
 BUILTINS = ("Resources/unity default resources", "Resources/unity_builtin_extra")
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def actual_name(data, name):
+    """Fold ASCII as AssetDatabase::file does and keep the on-disk spelling for case-sensitive hosts."""
+    if "\\" in name or ":" in name or ".." in name or any(part in ("", ".") for part in name.split("/")):
+        raise ValueError(f"unsupported external path: {name!r}")
+    path = data
+    for part in name.split("/"):
+        key = part.translate(ASCII_LOWER)
+        matches = [p for p in path.iterdir() if p.name.translate(ASCII_LOWER) == key]
+        if not matches:
+            raise FileNotFoundError(data / name)
+        if len(matches) != 1:
+            raise ValueError(f"ambiguous serialized file casing: {name}")
+        path = matches[0]
+    return path.relative_to(data).as_posix()
 
 
 def roots(data):
-    files = {"globalgamemanagers"}
+    files = {actual_name(data, "globalgamemanagers")}
     for path in data.iterdir():
-        if re.fullmatch(r"level[0-9]+|.*\.assets", path.name, re.I):
+        if re.fullmatch(r"level[0-9]+|.*\.assets", path.name, re.I) and path.is_file():
             files.add(path.name)
-    files.update(name for name in BUILTINS if (data / name).exists())
+    for name in BUILTINS:
+        try:
+            actual = actual_name(data, name)
+        except FileNotFoundError:
+            continue
+        if (data / actual).is_file():
+            files.add(actual)
     return files
 
 
@@ -37,40 +58,39 @@ def scan(dump, data, schemas, name):
     return shaders, externals
 
 
-def identity(path, vita):
-    st = path.stat()
-    if vita:
-        # sceIoGetstat exposes a broken-down timestamp, to microseconds.
-        sec, ns = divmod(st.st_mtime_ns, 10**9)
-        dt = datetime.datetime.fromtimestamp(sec, datetime.timezone.utc)
-        return st.st_size, int(dt.strftime("%Y%m%d%H%M%S")), ns // 1000
-    if os.name == "nt":
-        return st.st_size, st.st_mtime_ns, st.st_birthtime_ns if hasattr(st, "st_birthtime_ns") else st.st_ctime_ns
-    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+def checksum(path):
+    crc = 0
+    with path.open("rb") as f:
+        while chunk := f.read(65536):
+            crc = zlib.crc32(chunk, crc)
+    return crc
 
 
-def generate(data, schemas, dump, vita=False):
+def generate(data, schemas, dump):
     initial = roots(data)
+    ggm = data / actual_name(data, "globalgamemanagers")
+    build_crc = checksum(ggm)
     pending = set(initial)
     files, names = {}, set()
     while pending:
-        name = pending.pop()
+        name = actual_name(data, pending.pop())
         if name in files:
             continue
-        if "\\" in name or ":" in name or ".." in name or any(part in ("", ".") for part in name.split("/")):
-            raise ValueError(f"unsupported external path: {name!r}")
-        files[name] = identity(data / name, vita)
+        files[name] = (data / name).stat()
         shaders, externals = scan(dump, data, schemas, name)
         names.update(shaders)
         pending.update(n for n in externals if n not in files)
-    if len({s.lower() for s in files}) != len(files):
-        raise ValueError("ambiguous serialized file casing")
-    if initial != roots(data) or any(identity(data / n, vita) != stamp for n, stamp in files.items()):
+    # Only check for concurrent writes during generation. No timestamps travel with the pack.
+    if initial != roots(data) or checksum(ggm) != build_crc:
         raise ValueError("data changed during scan")
+    for name, before in files.items():
+        after = (data / name).stat()
+        if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+            raise ValueError(f"{name} changed during scan")
 
-    payload = bytearray(struct.pack("<4sII", b"RSC1", len(files), len(names)))
+    payload = bytearray(struct.pack("<4sIII", b"RSC2", len(files), len(names), build_crc))
     for name, stamp in sorted(files.items()):
-        payload += name.encode() + b"\0" + struct.pack("<QQQ", *stamp)
+        payload += name.encode() + b"\0" + struct.pack("<Q", stamp.st_size)
     for name in sorted(names):
         payload += name.encode() + b"\0"
     payload += struct.pack("<I", zlib.crc32(payload))
@@ -84,10 +104,9 @@ def main():
     parser.add_argument("data", type=Path)
     parser.add_argument("--schemas", type=Path, default=Path("work/typetrees"))
     parser.add_argument("--dump", type=Path, default=Path("build/radical-dump"))
-    parser.add_argument("--vita", action="store_true", help="use UTC Vita timestamps (requires preserved mtimes)")
     parser.add_argument("-o", type=Path, required=True)
     args = parser.parse_args()
-    catalog = generate(args.data, args.schemas, args.dump, args.vita)
+    catalog = generate(args.data, args.schemas, args.dump)
     args.o.write_bytes(catalog)
     files, names = struct.unpack_from("<II", catalog, 4)
     print(f"{args.o}: {files} files, {names} unique shader names, {len(catalog)} bytes")

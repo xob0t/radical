@@ -1,6 +1,7 @@
 """Exercise the generator and Shader.Find together on stripped format-17 files, one process per pack."""
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -91,21 +92,60 @@ class CatalogTests(unittest.TestCase):
             self.skipTest("build radical-dump first")
         return catalog.generate(self.data, self.data, DUMP)
 
-    def lookup(self, mode, overlay=None):
+    def lookup(self, mode, overlay=None, override=None, data=None):
         if not TEST.exists():
             self.skipTest("build radical_shader_catalog_test first")
         env = {k: v for k, v in os.environ.items() if not k.startswith("RADICAL_")}
         if overlay:
             env["RADICAL_DATA_OVERLAY"] = str(overlay)
-        result = subprocess.run([TEST, self.data, mode], env=env, capture_output=True, timeout=30)
+        if override is not None:
+            env["RADICAL_SHADER_CATALOG"] = override
+        data = data or self.data
+        result = subprocess.run([TEST, data, mode], env=env, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout + result.stderr
 
     def test_exact_names_and_late_hit(self):
         blob = self.generate()
         self.assertEqual(blob, self.generate())
-        self.assertEqual(struct.unpack_from("<4sII", blob), (b"RSC1", 8, 7))
+        self.assertEqual(struct.unpack_from("<4sII", blob), (b"RSC2", 8, 7))
         self.assertTrue(blob[:-4].endswith("Common\0Default\0Duplicate\0External\0Extra\0Late\0水\0".encode()))
         self.path.write_bytes(blob)
+        log = self.lookup("valid")
+        self.assertEqual(log.count(b"accepted shader catalog: 7 names in 8 files"), 1)
+
+    def test_copied_pack_and_timestamp_changes(self):
+        blob = self.generate()
+        self.path.write_bytes(blob)
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = shutil.copytree(self.data, Path(tmp) / "copy", copy_function=shutil.copyfile)
+            for path in copy.rglob("*"):
+                if path.is_file():
+                    os.utime(path, (1577836800, 1577836800))
+            self.lookup("valid", data=copy)
+            self.assertEqual(catalog.generate(copy, copy, DUMP), blob)
+
+    def test_disable(self):
+        self.path.write_bytes(self.generate())
+        for value in ("0", "none"):
+            with self.subTest(value=value):
+                self.lookup("disabled", override=value)
+
+    def test_extra_asset_before_validation(self):
+        self.path.write_bytes(self.generate())
+        (self.data / "sharedassets2.assets").write_bytes(serialized("Absent"))
+        self.assertIn(b"unlisted asset file", self.lookup("extra"))
+
+    def test_casing_directories_and_empty_names(self):
+        (self.data / "level99").mkdir()
+        (self.data / "ignored.assets").mkdir()
+        (self.data / "資料.txt").write_bytes(b"")
+        (self.data / "globalgamemanagers.assets").write_bytes(
+            serialized("", externals=["Library/Unity Default Resources"]))
+        blob = self.generate()
+        self.assertEqual(struct.unpack_from("<II", blob, 4), (8, 7))
+        self.path.write_bytes(blob)
+        (self.data / "sharedassets1.assets").rename(self.data / "SHAREDASSETS1.ASSETS")
         self.lookup("valid")
 
     def test_new_shared_file_after_miss(self):
@@ -126,13 +166,25 @@ class CatalogTests(unittest.TestCase):
         (overlay / "sharedassets0.assets").write_bytes(serialized("Edit"))
         self.lookup("changed", overlay)
 
-    def test_same_size_edit(self):
+    def test_same_size_build_change(self):
         self.path.write_bytes(self.generate())
-        path = self.data / "sharedassets0.assets"
-        stamp = path.stat().st_mtime_ns
-        path.write_bytes(path.read_bytes().replace(b"Late", b"Edit"))
-        os.utime(path, ns=(stamp, stamp + 10**10))
-        self.lookup("changed")
+        path = self.data / "globalgamemanagers"
+        # A platform field change leaves a readable file with exactly the same length.
+        path.write_bytes(path.read_bytes().replace(VERSION.encode() + b"\0\x05", VERSION.encode() + b"\0\x06"))
+        self.assertIn(b"globalgamemanagers build mismatch", self.lookup("fallback"))
+
+    def test_changed_size(self):
+        self.path.write_bytes(self.generate())
+        (self.data / "sharedassets0.assets").write_bytes(serialized("Edit", "Longer shader name"))
+        self.assertIn(b"file size changed", self.lookup("changed"))
+
+    def test_missing_external_or_resized_builtin(self):
+        self.path.write_bytes(self.generate())
+        (self.data / "other").unlink()
+        self.assertIn(b"missing file", self.lookup("fallback"))
+        (self.data / "other").write_bytes(serialized("External", externals=["sharedassets0.assets"]))
+        (self.data / catalog.BUILTINS[0]).write_bytes(serialized("Default", "New"))
+        self.assertIn(b"missing or resized file", self.lookup("fallback"))
 
     def test_missing_corrupt_or_incomplete(self):
         self.lookup("fallback")
@@ -148,7 +200,8 @@ class CatalogTests(unittest.TestCase):
         path.unlink()
         with self.assertRaises(FileNotFoundError):
             self.generate()
-        for bad in (b"broken", serialized(""), serialized("External").replace(bytes.fromhex("ba9d49c4"), bytes(4))):
+        for bad in (b"broken", serialized("External").replace(b"\x08\0\0\0External", b"\x7f\0\0\0External"),
+                    serialized("External").replace(bytes.fromhex("ba9d49c4"), bytes(4))):
             path.write_bytes(bad)
             with self.assertRaises(subprocess.CalledProcessError):
                 self.generate()
@@ -165,12 +218,6 @@ class CatalogTests(unittest.TestCase):
 
         with patch.object(catalog, "scan", scan), self.assertRaisesRegex(ValueError, "changed"):
             catalog.generate(self.data, self.data, DUMP)
-
-    def test_vita_stamp(self):
-        path = self.data / "other"
-        stamp = 1704067200123456000
-        os.utime(path, ns=(stamp, stamp))
-        self.assertEqual(catalog.identity(path, True), (path.stat().st_size, 20240101000000, 123456))
 
 
 if __name__ == "__main__":

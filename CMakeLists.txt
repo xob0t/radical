@@ -925,6 +925,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
     add_test(NAME dump_cli COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/serialize/dump_cli_test.py
              $<TARGET_FILE:radical-dump>)
     add_executable(radical_shader_catalog_test tests/render/shader_catalog_test.cpp)
+    target_compile_options(radical_shader_catalog_test PRIVATE -Wall -Wextra)
     target_include_directories(radical_shader_catalog_test PRIVATE tests/common)
     target_link_libraries(radical_shader_catalog_test PRIVATE radical_runtime radical_det_math)
     if(WIN32)
