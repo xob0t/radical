@@ -33,6 +33,7 @@
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #ifdef RADICAL_READ_ORDER_TRACE
+#include "serialize/io.h"
 #include "serialize/pooled_fs.h"
 #include "serialize/serialized_file.h"
 #endif
@@ -47,7 +48,7 @@ thread_local std::FILE* read_order = nullptr;
 
 void record_range(const char* kind, const std::string& path, uint64_t offset, size_t len) {
     if (!read_order) return;  // worker thread
-    const auto name = path.substr(path.find_last_of("/\\") + 1);
+    const auto name = serialize::base_name(path);
     std::fprintf(read_order, "%s\t%d\t%s\t%llu\t%zu\n", kind, player::state.frame_count, name.c_str(),
                  static_cast<unsigned long long>(offset), len);
 }
@@ -748,10 +749,13 @@ int run(const std::vector<std::string>& args, const Platform& os) {
 
     profile::set_main_thread();
 #ifdef RADICAL_READ_ORDER_TRACE
-    if (const char* path = std::getenv("RADICAL_READ_ORDER_TRACE"); path && *path) {
-        read_order = std::fopen(path, "wb");
+    bool installed_io_observer = false;
+    if (std::string path; get_env_nonempty("RADICAL_READ_ORDER_TRACE", path)) {
+        read_order = os.fopen_wb(path);
         if (!read_order) {
-            RERROR("host", "cannot write RADICAL_READ_ORDER_TRACE=%s", path);
+            const int err = errno;
+            RERROR("host", "cannot write RADICAL_READ_ORDER_TRACE=%s: %s", path.c_str(), std::strerror(err));
+            std::fprintf(stderr, "cannot write RADICAL_READ_ORDER_TRACE=%s: %s\n", path.c_str(), std::strerror(err));
             log_close();
             return 2;
         }
@@ -760,11 +764,12 @@ int run(const std::vector<std::string>& args, const Platform& os) {
             record_range("range", name, offset, len);
         };
         // The first-use trace owns the single below-cache observer when enabled.
-        const char* first = std::getenv("RADICAL_FIRST_USE_TRACE");
-        if (!first || !*first)
+        if (std::string first; !get_env_nonempty("RADICAL_FIRST_USE_TRACE", first)) {
             serialize::set_read_observer([](const std::string& name, uint64_t offset, size_t len, uint64_t) {
                 record_range("io", name, offset, len);
             });
+            installed_io_observer = true;
+        }
     }
 #endif
     const std::string unity_data_dir = os.to_unity_path(data_dir);
@@ -878,7 +883,7 @@ int run(const std::vector<std::string>& args, const Platform& os) {
 #ifdef RADICAL_READ_ORDER_TRACE
     if (read_order) {
         serialize::read_order_observer = nullptr;
-        serialize::set_read_observer(nullptr);
+        if (installed_io_observer) serialize::set_read_observer(nullptr);
         const bool failed = std::ferror(read_order) != 0;
         if (std::fclose(read_order) != 0 || failed) {
             RERROR("host", "incomplete read-order trace");

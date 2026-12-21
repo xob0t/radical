@@ -162,11 +162,13 @@ void trace_ranges() {
     sf->read_range(offsets[1], buf, 4);
     sf->read_range(offsets[1], buf, 0);
     sf->read_range(bytes.size(), buf, 4);
+    expect(sf->prefetch_ranges({{offsets[0], 16}}, 0, 16) == 16, "prefetch trace fixture");
+    expect(sf->read_range(offsets[0] + 8, buf, 4) && sf->prefetch_served() == 4, "read from prefetch");
     std::thread([&] { sf->read_range(offsets[0], buf, 4); }).join();
     read_order_observer = nullptr;
     sf->read_range(offsets[0], buf, 4);
-    expect(reads == 1 && seen == std::vector<uint64_t>{offsets[1], offsets[0] + 1, offsets[1]},
-           "trace valid logical reads in order including cache hits on the recording thread only");
+    expect(reads == 2 && seen == std::vector<uint64_t>{offsets[1], offsets[0] + 1, offsets[1], offsets[0] + 8},
+           "trace valid reads in order including cache and prefetch hits on the recording thread only");
 }
 #endif
 

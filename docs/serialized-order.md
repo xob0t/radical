@@ -49,7 +49,8 @@ python -I tools/serialized_order.py pack "$staged/resources.assets" --order work
 * Run `pack` **after** [scene cuts](scene-cuts.md) and [inline texture stripping](texture-subst.md). A cut object
   is absent, a changed size fails a recorded size check, and a zero-byte object has nothing to promote. Remaining
   payloads follow in original physical order. External streams and the stream descriptors inside objects stay
-  untouched. The tool preserves the data offset and 8-byte alignment (16 if all original offsets have it).
+  untouched. The tool keeps the data offset and uses the largest power of two up to 16 bytes that divides
+  every nonempty object's relative offset.
   It updates the relative starts and header file length for the new padding, reopens the copy and verifies the
   metadata and every raw payload before replacing the output. Use a separate output directory, never the install.
 

@@ -67,11 +67,13 @@ class Layout:
             self.objects[pid] = Object(pid, start, n, typ, classes[typ], p)
             p += RECORD.size
         self.physical = sorted(self.objects.values(), key=lambda o: o.start)
-        # Match scene cuts and inline stripping on files with stronger alignment.
-        self.alignment = 16 if all((o.start - self.base) % 16 == 0 for o in self.physical) else 8
+        # Infer alignment as in scene cuts. Empty records have no payload to align.
+        self.alignment = 16
         end = self.base
         for o in self.physical:
             if o.size:
+                while (o.start - self.base) % self.alignment:
+                    self.alignment //= 2
                 if o.start < end:
                     raise ValueError(f"overlapping object {o.path_id}")
                 end = o.start + o.size
@@ -126,7 +128,7 @@ class Layout:
             if (old.path_id, old.type_index, old.size, old.record) != (
                     new.path_id, new.type_index, new.size, new.record):
                 raise ValueError(f"object table changed at {old.path_id}")
-            if ((new.start - self.base) % self.alignment or
+            if ((new.size and (new.start - self.base) % self.alignment) or
                     a[old.start:old.start + old.size] != b[new.start:new.start + new.size]):
                 raise ValueError(f"alignment or payload changed at {old.path_id}")
             struct.pack_into("<Q", header, old.record + 8, new.start - self.base)
@@ -166,7 +168,7 @@ def repack(name, data, order, max_size=MAX_SIZE):
 
 def lines(paths):
     for path in paths:
-        with path.open(encoding="utf-8") as f:
+        with path.open(encoding="utf-8", errors="replace") as f:
             yield from f
 
 

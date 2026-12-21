@@ -18,7 +18,7 @@ NAME = "sample.assets"
 BODIES = {71: b"first", 2: b"L" * 32769, -3: b"odd", 4: b"", 5: b"last!", 6: b"T" * 32768}
 
 
-def fixture(bodies=BODIES, trees=False):
+def fixture(bodies=BODIES, trees=False, alignment=8):
     meta = bytearray(b"6000.0.0f1\0" + struct.pack("<i?i", 19, trees, 2))
     for cls in (28, 114):
         meta += struct.pack("<iBh", cls, 0, -1) + bytes(32 if cls == 114 else 16)
@@ -28,7 +28,7 @@ def fixture(bodies=BODIES, trees=False):
     body = bytearray()
     starts = {}
     for pid, payload in bodies.items():
-        body += bytes(-len(body) % 8)
+        body += bytes(-len(body) % alignment)
         starts[pid] = len(body)
         body += payload
     for pid in sorted(bodies):
@@ -84,6 +84,31 @@ class SerializedOrder(unittest.TestCase):
         limited = so.repack(NAME, src, order, max_size=3)
         self.assertEqual([o.path_id for o in so.Layout(limited).physical if o.size], [-3, 71, 2, 5, 6])
         self.assertEqual(struct.unpack_from(">Q", limited, 24)[0], len(limited))
+
+    def test_staged_alignment_and_no_op(self):
+        for alignment in (1, 2, 4, 8, 16):
+            with self.subTest(alignment=alignment):
+                bodies = {1: b"a", 2: b"b", 3: b""}
+                data = fixture(bodies, alignment=alignment)
+                self.assertEqual(so.Layout(data).alignment, alignment)
+                self.assertEqual(so.repack(NAME, data, []), data)
+                packed = so.repack(NAME, data, [f"{NAME}\t2"])
+                self.assertEqual(so.Layout(packed).objects[1].start, 4096 + alignment)
+                self.assertEqual(payloads(packed), bodies)
+
+    def test_empty_record_does_not_constrain_alignment(self):
+        data = bytearray(fixture({1: b"a", 2: b"", 3: b"c"}, alignment=16))
+        empty = so.Layout(data).objects[2]
+        struct.pack_into("<Q", data, empty.record + 8, 1)
+        self.assertEqual(so.Layout(data).alignment, 16)
+        self.assertEqual(so.repack(NAME, data, []), data)
+
+    def test_first_use_non_utf8_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "first-use.txt"
+            path.write_bytes(f"menu\tobj\t{NAME}\t5\tS\t114\t5\t".encode() + b"name\xff\n")
+            order = list(so.make_order(so.Layout(fixture()), NAME, first=so.lines([path])))
+            self.assertEqual(order[1:], [f"{NAME}\t5\t114\t5\n"])
 
     def test_empty_stale_and_wrong_file(self):
         for src in (fixture(), fixture({}), fixture({9: b""})):
