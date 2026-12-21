@@ -9,9 +9,13 @@
 #include <unordered_map>
 #include <vector>
 
-#include "gfx/d3d11/hlsl.h"
 #include "gfx/d3d11/state_keys.h"
 #include "gfx/device.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <d3dcompiler.h>
+#endif
 
 using namespace radical;
 using namespace radical::gfx;
@@ -40,6 +44,7 @@ uint64_t legacy_lossy_raster_key(const PipelineState& st) {
            (uint64_t(st.scissor) << 4) | ((uint64_t(uint32_t(ofs_f)) * 31 + uint64_t(uint32_t(ofs_u))) << 5);
 }
 
+#ifdef _WIN32
 bool close_to(uint8_t a, int b) { return std::abs(int(a) - b) <= 1; }
 
 bool pixel_is(Device* dev, Texture* t, int x, int y, int r, int g, int b) {
@@ -47,6 +52,33 @@ bool pixel_is(Device* dev, Texture* t, int x, int y, int r, int g, int b) {
     if (!dev->read_pixels(t, x, y, 1, 1, px) || px.size() < 4) return false;
     return close_to(px[0], r) && close_to(px[1], g) && close_to(px[2], b);
 }
+
+std::unique_ptr<Program> compile_test_shader(Device* dev, pD3DCompile d3d_compile, Stage stage, const char* name,
+                                             const char* source) {
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    const char* profile = stage == Stage::Vertex ? "vs_4_0" : "ps_4_0";
+    const HRESULT hr =
+        d3d_compile(source, std::strlen(source), name, nullptr, nullptr, "main", profile, 0, 0, &code, &errors);
+    if (FAILED(hr) || !code) {
+        const char* msg = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "(no diagnostics)";
+        std::fprintf(stderr, "D3DCompile failed for %s (%s): hr=0x%08x: %s\n", name, profile,
+                     static_cast<unsigned>(hr), msg);
+        if (errors) errors->Release();
+        if (code) code->Release();
+        check(false, "D3DCompile succeeded for test shader");
+        return nullptr;
+    }
+    if (errors) errors->Release();
+    auto prog = dev->create_program(stage, code->GetBufferPointer(), code->GetBufferSize());
+    code->Release();
+    if (!prog) {
+        std::fprintf(stderr, "Device::create_program failed for %s (%s)\n", name, profile);
+        check(false, "Device::create_program succeeded for test shader");
+        return nullptr;
+    }
+    return prog;
+}
+#endif
 
 void test_raster_key_exactness() {
     // 1. Pair with colliding legacy lossy hash: 31 * 0x06640210 + 0x00000010 == 0xc61c4000 (-10000.0f).
@@ -224,9 +256,21 @@ void test_blend_and_depth_keys() {
 }
 
 void test_d3d11_gpu_behavior() {
+#ifndef _WIN32
+    std::printf("SKIP HLSL compiler unavailable on non-Windows host\n");
+    return;
+#else
     Device* dev = device();
     if (!dev) {
         std::printf("SKIP no device for D3D11 GPU tests\n");
+        return;
+    }
+
+    static HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    auto d3d_compile =
+        dc ? reinterpret_cast<pD3DCompile>(reinterpret_cast<void*>(GetProcAddress(dc, "D3DCompile"))) : nullptr;
+    if (!d3d_compile) {
+        std::printf("SKIP d3dcompiler_47.dll / D3DCompile unavailable\n");
         return;
     }
 
@@ -245,14 +289,11 @@ void test_d3d11_gpu_behavior() {
     const char* ps_green_src = "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
     const char* ps_blend_src = "float4 main() : SV_Target { return float4(0.5, 0.25, 1.0, 1.0); }";
 
-    auto vs_cw = compile_hlsl(dev, Stage::Vertex, vs_cw_src);
-    auto vs_ccw = compile_hlsl(dev, Stage::Vertex, vs_ccw_src);
-    auto ps_green = compile_hlsl(dev, Stage::Fragment, ps_green_src);
-    auto ps_blend = compile_hlsl(dev, Stage::Fragment, ps_blend_src);
-    if (!vs_cw || !vs_ccw || !ps_green || !ps_blend) {
-        std::printf("SKIP no HLSL compiler for D3D11 GPU tests\n");
-        return;
-    }
+    auto vs_cw = compile_test_shader(dev, d3d_compile, Stage::Vertex, "vs_cw", vs_cw_src);
+    auto vs_ccw = compile_test_shader(dev, d3d_compile, Stage::Vertex, "vs_ccw", vs_ccw_src);
+    auto ps_green = compile_test_shader(dev, d3d_compile, Stage::Fragment, "ps_green", ps_green_src);
+    auto ps_blend = compile_test_shader(dev, d3d_compile, Stage::Fragment, "ps_blend", ps_blend_src);
+    if (!vs_cw || !vs_ccw || !ps_green || !ps_blend) return;
 
     TextureDesc color_desc;
     color_desc.width = 64;
@@ -414,6 +455,7 @@ void test_d3d11_gpu_behavior() {
     }
 
     dev->set_render_target(nullptr, nullptr);
+#endif
 }
 
 }  // namespace
