@@ -225,6 +225,132 @@ int main() {
         calls.clear();
         expect(pl::call_dn2cpp_delegate_for_test(&c2, sizeof(FakeDelegate::header)) && calls == "a a c ",
                "dn2cpp multicast: every handler runs, oldest first");
+
+        // 4b. >16-entry vector fallback pins the head delegate with a GC handle across the entire dispatch
+        //     and releases it via RAII on both normal exit and exception.
+        {
+            struct PinTracker {
+                int new_calls = 0;
+                int free_calls = 0;
+                int active = 0;
+                Il2CppObject* pinned_obj = nullptr;
+                Il2CppGCHandle last_handle = nullptr;
+                bool all_saw_pin = true;
+                std::vector<size_t> order;
+            };
+            static PinTracker pt;
+            pt = {};
+
+            auto prev_new = il2cpp::il2cpp_gchandle_new;
+            auto prev_free = il2cpp::il2cpp_gchandle_free;
+            struct GcHookGuard {
+                decltype(il2cpp::il2cpp_gchandle_new) orig_new;
+                decltype(il2cpp::il2cpp_gchandle_free) orig_free;
+                ~GcHookGuard() {
+                    il2cpp::il2cpp_gchandle_new = orig_new;
+                    il2cpp::il2cpp_gchandle_free = orig_free;
+                }
+            } gc_guard{prev_new, prev_free};
+
+            il2cpp::il2cpp_gchandle_new = [](Il2CppObject* obj, bool /*pinned*/) -> Il2CppGCHandle {
+                pt.new_calls++;
+                pt.active++;
+                pt.pinned_obj = obj;
+                pt.last_handle = reinterpret_cast<Il2CppGCHandle>(uintptr_t(0x1000 + pt.new_calls));
+                return pt.last_handle;
+            };
+            il2cpp::il2cpp_gchandle_free = [](Il2CppGCHandle h) {
+                if (h == pt.last_handle) {
+                    pt.free_calls++;
+                    pt.active--;
+                }
+            };
+
+            constexpr size_t kChainLen = 20;
+            std::vector<FakeDelegate> chain(kChainLen);
+            void (*record_pinned)(void*) = [](void* target) {
+                if (pt.active != 1) pt.all_saw_pin = false;
+                pt.order.push_back(reinterpret_cast<uintptr_t>(target));
+            };
+            for (size_t i = 0; i < kChainLen; ++i) {
+                chain[i] = {{},
+                            reinterpret_cast<void*>(uintptr_t(i)),
+                            reinterpret_cast<void*>(record_pinned),
+                            i > 0 ? &chain[i - 1] : nullptr};
+            }
+            const bool ok_all = pl::call_dn2cpp_delegate_for_test(&chain.back(), sizeof(FakeDelegate::header));
+            bool order_ok = pt.order.size() == kChainLen;
+            for (size_t i = 0; order_ok && i < kChainLen; ++i) order_ok = (pt.order[i] == i);
+            expect(ok_all && order_ok && pt.all_saw_pin && pt.new_calls == 1 && pt.free_calls == 1 &&
+                       pt.active == 0 && pt.pinned_obj == reinterpret_cast<Il2CppObject*>(&chain.back()),
+                   "dn2cpp multicast >16 entries: GC handle pins head across full dispatch and frees on return");
+
+            // Exception mid-dispatch must still release the GC handle via RAII.
+            pt = {};
+            void (*throw_mid)(void*) = [](void* target) {
+                if (pt.active != 1) pt.all_saw_pin = false;
+                pt.order.push_back(reinterpret_cast<uintptr_t>(target));
+                throw 1;
+            };
+            chain[10].method = reinterpret_cast<void*>(throw_mid);
+            const bool ok_throw = pl::call_dn2cpp_delegate_for_test(&chain.back(), sizeof(FakeDelegate::header));
+            expect(!ok_throw && pt.order.size() == 11 && pt.all_saw_pin && pt.new_calls == 1 &&
+                       pt.free_calls == 1 && pt.active == 0,
+                   "dn2cpp multicast >16 entries: GC handle pin is released via RAII when a handler throws");
+        }
+
+        // 4c. Valid acyclic chain >1024 listeners (1100) runs all 1100 in oldest-first order without truncation.
+        {
+            static std::vector<size_t> long_order;
+            long_order.clear();
+            constexpr size_t kLongLen = 1100;
+            std::vector<FakeDelegate> chain(kLongLen);
+            void (*rec)(void*) = [](void* target) { long_order.push_back(reinterpret_cast<uintptr_t>(target)); };
+            for (size_t i = 0; i < kLongLen; ++i) {
+                chain[i] = {{},
+                            reinterpret_cast<void*>(uintptr_t(i)),
+                            reinterpret_cast<void*>(rec),
+                            i > 0 ? &chain[i - 1] : nullptr};
+            }
+            const bool ok_long = pl::call_dn2cpp_delegate_for_test(&chain.back(), sizeof(FakeDelegate::header));
+            bool seq_ok = long_order.size() == kLongLen;
+            for (size_t i = 0; seq_ok && i < kLongLen; ++i) seq_ok = (long_order[i] == i);
+            expect(ok_long && seq_ok, "dn2cpp multicast: >1024-node acyclic chain (1100) invokes all oldest-first");
+        }
+
+        // 4d. Corrupt cycles (self-cycle, 2-node cycle, lollipop cycle) terminate cleanly, visiting each node once.
+        {
+            static std::string cyc_calls;
+            void (*emit)(void*) = [](void* target) {
+                cyc_calls += static_cast<const char*>(target);
+                cyc_calls += ' ';
+            };
+
+            // Self-cycle: A -> A
+            FakeDelegate self_node{{}, const_cast<char*>("A"), reinterpret_cast<void*>(emit), nullptr};
+            self_node.prev = &self_node;
+            cyc_calls.clear();
+            expect(pl::call_dn2cpp_delegate_for_test(&self_node, sizeof(FakeDelegate::header)) && cyc_calls == "A ",
+                   "dn2cpp multicast: self-cycle terminates and invokes node once");
+
+            // 2-node cycle: B -> A -> B
+            FakeDelegate n_a{{}, const_cast<char*>("A"), reinterpret_cast<void*>(emit), nullptr};
+            FakeDelegate n_b{{}, const_cast<char*>("B"), reinterpret_cast<void*>(emit), &n_a};
+            n_a.prev = &n_b;
+            cyc_calls.clear();
+            expect(pl::call_dn2cpp_delegate_for_test(&n_b, sizeof(FakeDelegate::header)) && cyc_calls == "A B ",
+                   "dn2cpp multicast: 2-node cycle terminates and invokes each node once");
+
+            // Lollipop cycle: D -> C -> B -> A -> B
+            FakeDelegate l_a{{}, const_cast<char*>("A"), reinterpret_cast<void*>(emit), nullptr};
+            FakeDelegate l_b{{}, const_cast<char*>("B"), reinterpret_cast<void*>(emit), &l_a};
+            l_a.prev = &l_b;
+            FakeDelegate l_c{{}, const_cast<char*>("C"), reinterpret_cast<void*>(emit), &l_b};
+            FakeDelegate l_d{{}, const_cast<char*>("D"), reinterpret_cast<void*>(emit), &l_c};
+            cyc_calls.clear();
+            expect(pl::call_dn2cpp_delegate_for_test(&l_d, sizeof(FakeDelegate::header)) && cyc_calls == "A B C D ",
+                   "dn2cpp multicast: lollipop cycle terminates and invokes every unique node once");
+        }
     }
 
     // 5. RuntimeInitializeOnLoads.json order.

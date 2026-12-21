@@ -253,7 +253,10 @@ void record_delegate_exception(const char* what);
 
 // Walks a dn2cpp multicast delegate's `prev` chain oldest-first (matching .NET invocation order), calling
 // `visit(target, method)` for each node with a non-null method pointer. Uses a small stack buffer for typical
-// chains (zero heap allocation) and caps depth at 1024 to guard against corrupt cycles.
+// chains (zero heap allocation); when spilling to native heap memory (>16 entries), pins the head delegate with
+// a GC handle for the duration of dispatch so every pending `prev` node and `target` remains strongly reachable
+// even if an earlier listener unsubscribes later ones and triggers GC. Uses Floyd's cycle detection so arbitrary-
+// length acyclic chains run in full while corrupt cycles terminate cleanly, visiting each unique node once.
 // A dn2cpp delegate's layout is [header][void* target][void* method][Il2CppObject* prev], where `method` always
 // takes `target` as its first parameter (a static handler's generated dgadap_* adapter ignores a null target).
 template <class Visitor>
@@ -263,21 +266,36 @@ void for_each_dn2cpp_delegate_entry(Il2CppObject* del, size_t header_size, Visit
         void* target;
         void* method;
     };
-    constexpr int kMaxChain = 1024;
+    struct DelegatePin {
+        Il2CppGCHandle handle = nullptr;
+        explicit DelegatePin(Il2CppObject* obj) {
+            if (obj && il2cpp::il2cpp_gchandle_new && il2cpp::il2cpp_gchandle_free)
+                handle = il2cpp::il2cpp_gchandle_new(obj, false);
+        }
+        ~DelegatePin() {
+            if (handle) il2cpp::il2cpp_gchandle_free(handle);
+        }
+        DelegatePin(const DelegatePin&) = delete;
+        DelegatePin& operator=(const DelegatePin&) = delete;
+    };
+    auto read_node = [header_size](Il2CppObject* node, void*& target, void*& method, Il2CppObject*& prev) {
+        auto* base = reinterpret_cast<const uint8_t*>(node);
+        std::memcpy(&target, base + header_size, sizeof(void*));
+        std::memcpy(&method, base + header_size + sizeof(void*), sizeof(void*));
+        std::memcpy(&prev, base + header_size + 2 * sizeof(void*), sizeof(void*));
+    };
+    auto prev_of = [header_size](Il2CppObject* node) -> Il2CppObject* {
+        Il2CppObject* prev = nullptr;
+        std::memcpy(&prev, reinterpret_cast<const uint8_t*>(node) + header_size + 2 * sizeof(void*), sizeof(void*));
+        return prev;
+    };
+
     constexpr size_t kInlineCap = 16;
     Entry inline_buf[kInlineCap];
     size_t inline_count = 0;
     std::vector<Entry> heap;
-    for (int guard = 0; del && guard < kMaxChain; ++guard) {
-        auto* base = reinterpret_cast<const uint8_t*>(del);
-        void* target = nullptr;
-        void* method = nullptr;
-        Il2CppObject* prev = nullptr;
-        std::memcpy(&target, base + header_size, sizeof(void*));
-        std::memcpy(&method, base + header_size + sizeof(void*), sizeof(void*));
-        std::memcpy(&prev, base + header_size + 2 * sizeof(void*), sizeof(void*));
-        del = prev;
-        if (!method) continue;
+    auto push_entry = [&](void* target, void* method) {
+        if (!method) return;
         if (heap.empty() && inline_count < kInlineCap) {
             inline_buf[inline_count++] = {target, method};
         } else {
@@ -287,7 +305,64 @@ void for_each_dn2cpp_delegate_entry(Il2CppObject* del, size_t header_size, Visit
             }
             heap.push_back({target, method});
         }
+    };
+
+    Il2CppObject* const head = del;
+    Il2CppObject* cur = head;
+    Il2CppObject* slow = head;
+    bool advance_slow = false;
+    bool cycle = false;
+    while (cur) {
+        void* target = nullptr;
+        void* method = nullptr;
+        Il2CppObject* prev = nullptr;
+        read_node(cur, target, method, prev);
+        push_entry(target, method);
+        cur = prev;
+        if (!cur) break;
+        if (advance_slow) {
+            slow = prev_of(slow);
+            if (cur == slow) {
+                cycle = true;
+                break;
+            }
+        }
+        advance_slow = !advance_slow;
     }
+
+    if (cycle) {
+        // Floyd Phase 2: locate exact cycle entry, then collect each unique node (tail + cycle) once.
+        Il2CppObject* p1 = head;
+        Il2CppObject* p2 = slow;
+        while (p1 != p2) {
+            p1 = prev_of(p1);
+            p2 = prev_of(p2);
+        }
+        Il2CppObject* const entry = p1;
+        inline_count = 0;
+        heap.clear();
+        for (Il2CppObject* p = head; p && p != entry;) {
+            void* target = nullptr;
+            void* method = nullptr;
+            Il2CppObject* prev = nullptr;
+            read_node(p, target, method, prev);
+            push_entry(target, method);
+            p = prev;
+        }
+        if (entry) {
+            Il2CppObject* p = entry;
+            do {
+                void* target = nullptr;
+                void* method = nullptr;
+                Il2CppObject* prev = nullptr;
+                read_node(p, target, method, prev);
+                push_entry(target, method);
+                p = prev;
+            } while (p && p != entry);
+        }
+    }
+
+    DelegatePin pin(!heap.empty() ? head : nullptr);
     const Entry* entries = heap.empty() ? inline_buf : heap.data();
     const size_t count = heap.empty() ? inline_count : heap.size();
     for (size_t i = count; i-- > 0;) visit(entries[i].target, entries[i].method);
