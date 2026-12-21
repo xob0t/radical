@@ -1,0 +1,13 @@
+BEGIN physics2d-ignore-collision default
+collision_enter step=17 self=Box other=Floor
+resting sleeping=1 ignore=0 y=p:10149
+self_ignore sleeping=1 get_self=0
+noop_false sleeping=1 ignore=0
+ignore_true sleeping=0 ignore=1
+ov_before sleeping=1 ignore=1 y=p:5000
+ov_ignore_false sleeping=0 ignore=0
+collision_exit step=80 self=Box other=Floor
+collision_enter step=80 self=OvBox other=OvFloor
+after_fall sleeping=0 below_floor=0 y=p:-8451
+ov_resolved pushed_out=1 y=p:15147
+END
