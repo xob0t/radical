@@ -208,7 +208,10 @@ public:
     size_t fill(int64_t max_frames = -1);
     bool wants_fill() const;  // free space is a quarter of the ring or more (an opened stream)
     // Consumer.
-    size_t available() const { return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed); }
+    size_t available() const {
+        if (state_.load(std::memory_order_acquire) != kOpened) return 0;
+        return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed);
+    }
     size_t read(float* dst, size_t frames);
     size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
     // Mixer-thread seek for mixer-decodable in-memory streams resuming from O(1) virtual/silent skip.

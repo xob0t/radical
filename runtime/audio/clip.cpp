@@ -730,32 +730,168 @@ void ClipAudio::fail_allocations_for_tests(int n, int skip) {
 uint64_t ClipAudio::read_ahead_used() { return uint64_t(std::max<int64_t>(0, g_read_ahead_used.load())); }
 uint64_t ClipAudio::read_ahead_primed() { return uint64_t(std::max<int64_t>(0, g_prime_used.load())); }
 
+namespace {
+
+void set_oom_error(std::string* error, size_t prime_frames, bool* no_room) noexcept {
+    if (prime_frames > 0 && no_room) *no_room = true;
+    if (!error) return;
+    try {
+        *error = "out of memory";
+    } catch (...) {
+        error->clear();
+    }
+}
+
+// With `between_reads` a large read is made in pieces, and it is called between them.
+bool read_chunked(Bytes& src, uint64_t offset, void* dst, size_t len, double& file_seconds,
+                  const ClipAudio::Yield& between_reads) {
+    constexpr size_t kPiece = 256 * 1024;
+    for (size_t done = 0; done < len;) {
+        if (done > 0 && between_reads) between_reads();
+        const size_t n = between_reads ? std::min(kPiece, len - done) : len - done;
+        const double t0 = now_seconds();
+        const bool ok = src.read(offset + done, static_cast<uint8_t*>(dst) + done, n);
+        file_seconds += now_seconds() - t0;
+        if (!ok) return false;
+        done += n;
+    }
+    return true;
+}
+
+// Primes only keep the stream's prefill (~16 KiB for stereo PCM16), so avoid reading a large
+// played-clip read-ahead (e.g. 128 KiB) only to discard most of it during background priming.
+uint64_t desired_read_ahead(size_t prime_frames) {
+    const uint64_t read_ahead = g_read_ahead_bytes.load();
+    return prime_frames > 0 ? std::min<uint64_t>(read_ahead, 32 * 1024) : read_ahead;
+}
+
+struct ReadAheadBudgetGuard {
+    int64_t bytes = 0;
+    bool primed = false;
+    bool active = false;
+    ~ReadAheadBudgetGuard() {
+        if (!active) return;
+        g_read_ahead_used.fetch_sub(bytes);
+        if (primed) g_prime_used.fetch_sub(bytes);
+    }
+    void arm(uint64_t keep, bool is_primed) {
+        bytes = int64_t(keep);
+        primed = is_primed;
+        active = keep > 0;
+    }
+    void release() { active = false; }
+};
+
+// Computes how many streaming read-ahead bytes to keep (capped by `max_keep` and, for primes, the
+// first `prime_frames` estimate) and reserves them in g_read_ahead_used / g_prime_used via `guard`.
+// Returns false only when a prime did not fit (sets *no_room = true and records the prime miss).
+bool reserve_read_ahead(const Fsb5Sound& s, uint64_t max_keep, size_t prime_frames, ReadAheadBudgetGuard& guard,
+                        bool* no_room) {
+    uint64_t keep = max_keep;
+    if (prime_frames > 0 && s.samples > 0) {
+        // A prime keeps what a stream's first part needs: exact for fixed-width PCM (frames * bytes per frame,
+        // ignoring any trailing bank padding); for the other codecs, the sound's mean bytes a frame with a
+        // quarter more, and 4 KiB for the packets that straddle the end.
+        const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
+        const uint64_t frames = uint64_t(std::min<int64_t>(s.samples, int64_t(prime_frames)));
+        const uint64_t need =
+            bpf > 0 ? frames * uint64_t(bpf)
+                    : uint64_t(std::ceil(double(frames) * (double(s.data_size) / double(s.samples)) * 1.25) + 4096.0);
+        keep = std::min<uint64_t>(keep, need);
+    }
+    bool fits = keep > 0 && g_read_ahead_used.fetch_add(int64_t(keep)) + int64_t(keep) <= g_read_ahead_budget.load();
+    if (fits && prime_frames > 0 && g_prime_used.fetch_add(int64_t(keep)) + int64_t(keep) > g_prime_budget.load()) {
+        g_prime_used.fetch_sub(int64_t(keep));
+        fits = false;
+    }
+    if (!fits && keep > 0) g_read_ahead_used.fetch_sub(int64_t(keep));
+    if (!fits && prime_frames > 0) {
+        // A prime that can't keep the start: nothing of it stays, so its first play reads it as any other.
+        // Record any_miss (for room <= 0) and, for fixed-width PCM codecs, the smallest positive miss per
+        // bytes-per-frame so larger clips never skip smaller-width PCM or compressed clips that would fit.
+        if (keep > 0) {
+            const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
+            const int64_t missed_frames = s.samples > 0 ? std::min<int64_t>(s.samples, int64_t(prime_frames)) : 0;
+            PrimeMissTable& t = prime_miss_table();
+            std::lock_guard<platform::Mutex> lock(t.mutex);
+            t.any_miss = true;
+            if (bpf > 0 && missed_frames > 0) {
+                const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
+                PrimeMissEntry& e = t.by_bpf[bpf];
+                if (miss_keep < e.keep || (miss_keep == e.keep && missed_frames < e.frames)) {
+                    e.keep = miss_keep;
+                    e.frames = missed_frames;
+                }
+            }
+        }
+        if (no_room) *no_room = true;
+        return false;
+    }
+    if (fits) guard.arm(keep, prime_frames > 0);
+    return true;
+}
+
+// Decode now, keep PCM16 (as FMOD does for decompressed samples): straight into the buffer kept, and
+// the compressed bank is let go as soon as it is decoded. Enforces the 64 MiB cap without integer
+// overflow and guards non-finite float samples before quantization (matching ClipAudio::to_decoded_pcm).
+bool decompress_to_pcm16(Fsb5Sound& s, std::shared_ptr<Bytes>& data, std::string* error, size_t prime_frames,
+                         bool* no_room) {
+    std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
+    if (!dec) return false;
+    constexpr uint64_t kMaxDecompressedBytes = 64u * 1024u * 1024u;
+    constexpr uint64_t kMaxDecompressedSamples = kMaxDecompressedBytes / 2;
+    const int64_t len = dec->length();
+    if (s.channels < 1 || s.channels > kMaxChannels || len < 0 ||
+        uint64_t(len) > kMaxDecompressedSamples / uint64_t(s.channels)) {
+        if (error) *error = "decompressed audio clip exceeds memory limit";
+        return false;
+    }
+    const uint64_t total_samples = uint64_t(len) * uint64_t(s.channels);
+    std::vector<uint8_t> bytes;
+    std::vector<float> buf;
+    try {
+        bytes.resize(size_t(total_samples * 2));
+        buf.resize(4096 * size_t(s.channels));
+    } catch (const std::bad_alloc&) {
+        set_oom_error(error, prime_frames, no_room);
+        return false;
+    }
+    const size_t count = bytes.size() / 2;
+    size_t at = 0;
+    for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0;) {
+        for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < count; i++, at++) {
+            const float sample = buf[i];
+            int16_t v = 0;
+            if (!std::isfinite(sample)) {
+                v = std::isnan(sample) ? 0 : (sample > 0.0f ? int16_t(32767) : int16_t(-32768));
+            } else {
+                v = int16_t(std::lrint(std::clamp(sample, -1.0f, 1.0f) * 32767.0f));
+            }
+            std::memcpy(&bytes[2 * at], &v, 2);
+        }
+    }
+    dec.reset();  // the compressed bank's last reference
+    try {
+        data = std::make_shared<MemoryBytes>(std::move(bytes));
+    } catch (const std::bad_alloc&) {
+        set_oom_error(error, prime_frames, no_room);
+        return false;
+    }
+    s.codec = Codec::PCM16;
+    s.vorbis_seek.clear();
+    return true;
+}
+
+}  // namespace
+
 bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error, double& file_seconds,
                           const Yield& between_reads, size_t prime_frames, bool* no_room) const {
-    // With `between_reads` a large read is made in pieces, and it is called between them.
-    constexpr size_t kPiece = 256 * 1024;
-    auto read = [&](uint64_t offset, void* dst, size_t len) {
-        for (size_t done = 0; done < len;) {
-            if (done > 0 && between_reads) between_reads();
-            const size_t n = between_reads ? std::min(kPiece, len - done) : len - done;
-            const double t0 = now_seconds();
-            const bool ok = bank->read(offset + done, static_cast<uint8_t*>(dst) + done, n);
-            file_seconds += now_seconds() - t0;
-            if (!ok) return false;
-            done += n;
-        }
-        return true;
-    };
     // One read where it can be: a streaming clip's header with the start of its sound (the read-ahead), and the
     // whole bank of a clip kept in memory.
     const bool streaming = load_type_ == LoadType::Streaming;
-    const uint64_t read_ahead = g_read_ahead_bytes.load();
-    // Primes only keep the stream's prefill (~16 KiB for stereo PCM16), so avoid reading a large
-    // played-clip read-ahead (e.g. 128 KiB) only to discard most of it during background priming.
-    const uint64_t want_head = prime_frames > 0 ? std::min<uint64_t>(read_ahead, 32 * 1024) : read_ahead;
-    const uint64_t first = streaming ? std::max<uint64_t>(4096, want_head) : bank->size();
+    const uint64_t first = streaming ? std::max<uint64_t>(4096, desired_read_ahead(prime_frames)) : bank->size();
     std::vector<uint8_t> head(size_t(std::min<uint64_t>(bank->size(), first)));
-    if (!read(0, head.data(), head.size())) {
+    if (!read_chunked(*bank, 0, head.data(), head.size(), file_seconds, between_reads)) {
         if (error) *error = "cannot read the bank";
         return false;
     }
@@ -764,7 +900,8 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     if (!parse_fsb5(head.data(), head.size(), bank->size(), s, error, &need)) {
         if (need <= head.size() || need > bank->size()) return false;
         head.resize(need);
-        if (!read(0, head.data(), head.size()) || !parse_fsb5(head.data(), head.size(), bank->size(), s, error))
+        if (!read_chunked(*bank, 0, head.data(), head.size(), file_seconds, between_reads) ||
+            !parse_fsb5(head.data(), head.size(), bank->size(), s, error))
             return false;
     }
     if (!can_decode(s.codec)) {
@@ -782,58 +919,16 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
         data = raw_slice;
         // The sound's part of what was read stays, if the budget has room for it.
         const uint64_t from = std::min<uint64_t>(s.data_offset, head.size());
-        uint64_t keep = std::min<uint64_t>(head.size() - from, s.data_size);
-        if (prime_frames > 0 && s.samples > 0) {
-            // A prime keeps what a stream's first part needs: exact for fixed-width PCM (frames * bytes per frame,
-            // ignoring any trailing bank padding); for the other codecs, the sound's mean bytes a frame with a
-            // quarter more, and 4 KiB for the packets that straddle the end.
-            const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
-            const uint64_t frames = uint64_t(std::min<int64_t>(s.samples, int64_t(prime_frames)));
-            const uint64_t need =
-                bpf > 0 ? frames * uint64_t(bpf)
-                        : uint64_t(std::ceil(double(frames) * (double(s.data_size) / double(s.samples)) * 1.25) + 4096.0);
-            keep = std::min<uint64_t>(keep, need);
-        }
-        bool fits = keep > 0 && g_read_ahead_used.fetch_add(int64_t(keep)) + int64_t(keep) <= g_read_ahead_budget.load();
-        if (fits && prime_frames > 0 && g_prime_used.fetch_add(int64_t(keep)) + int64_t(keep) > g_prime_budget.load()) {
-            g_prime_used.fetch_sub(int64_t(keep));
-            fits = false;
-        }
-        if (!fits && keep > 0) g_read_ahead_used.fetch_sub(int64_t(keep));
-        if (!fits && prime_frames > 0) {
-            // A prime that can't keep the start: nothing of it stays, so its first play reads it as any other.
-            // Record any_miss (for room <= 0) and, for fixed-width PCM codecs, the smallest positive miss per
-            // bytes-per-frame so larger clips never skip smaller-width PCM or compressed clips that would fit.
-            if (keep > 0) {
-                const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
-                const int64_t missed_frames = s.samples > 0 ? std::min<int64_t>(s.samples, int64_t(prime_frames)) : 0;
-                PrimeMissTable& t = prime_miss_table();
-                std::lock_guard<platform::Mutex> lock(t.mutex);
-                t.any_miss = true;
-                if (bpf > 0 && missed_frames > 0) {
-                    const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
-                    PrimeMissEntry& e = t.by_bpf[bpf];
-                    if (miss_keep < e.keep || (miss_keep == e.keep && missed_frames < e.frames)) {
-                        e.keep = miss_keep;
-                        e.frames = missed_frames;
-                    }
-                }
-            }
-            if (no_room) *no_room = true;
-            return false;
-        }
-        if (fits) {
-            try {
-                if (prime_frames > 0) maybe_fail_allocation();
-                data = std::make_shared<HeadBytes>(raw_slice, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
-                                                                                   head.begin() + ptrdiff_t(from + keep)),
-                                                   prime_frames > 0);
-            } catch (const std::bad_alloc&) {
-                // No HeadBytes holds the bytes counted for it: give them back (read() handles the failure).
-                g_read_ahead_used.fetch_sub(int64_t(keep));
-                if (prime_frames > 0) g_prime_used.fetch_sub(int64_t(keep));
-                throw;
-            }
+        const uint64_t max_keep = std::min<uint64_t>(head.size() - from, s.data_size);
+        ReadAheadBudgetGuard budget_guard;
+        if (!reserve_read_ahead(s, max_keep, prime_frames, budget_guard, no_room)) return false;
+        if (budget_guard.active) {
+            const uint64_t keep = uint64_t(budget_guard.bytes);
+            if (prime_frames > 0) maybe_fail_allocation();
+            data = std::make_shared<HeadBytes>(raw_slice, std::vector<uint8_t>(head.begin() + ptrdiff_t(from),
+                                                                               head.begin() + ptrdiff_t(from + keep)),
+                                               prime_frames > 0);
+            budget_guard.release();
             kept = keep;
         }
     } else {
@@ -847,31 +942,14 @@ bool ClipAudio::load_from(const std::shared_ptr<Bytes>& bank, std::string* error
     }
 
     if (load_type_ == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
-        // Decode now, keep PCM16 (as FMOD does for decompressed samples): straight into the buffer kept, and the
-        // compressed bank is let go as soon as it is decoded.
-        std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
-        if (!dec) return false;
-        std::vector<uint8_t> bytes(size_t(dec->length()) * size_t(s.channels) * 2);
-        const size_t count = bytes.size() / 2;
-        std::vector<float> buf(4096 * size_t(s.channels));
-        size_t at = 0;
-        for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0;) {
-            for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < count; i++, at++) {
-                const int16_t v = int16_t(std::lrint(std::clamp(buf[i], -1.0f, 1.0f) * 32767.0f));
-                std::memcpy(&bytes[2 * at], &v, 2);
-            }
-        }
-        dec.reset();  // the compressed bank's last reference
-        data = std::make_shared<MemoryBytes>(std::move(bytes));
-        s.codec = Codec::PCM16;
-        s.vorbis_seek.clear();
+        if (!decompress_to_pcm16(s, data, error, prime_frames, no_room)) return false;
     } else if (s.codec == Codec::Vorbis && on_worker_thread()) {
         // Pre-warm the Vorbis setup header and shared codebook decode tables on the loader thread so the
         // first Play() never pays the 15-70 ms setup rebuild stall.
         (void)prewarm_vorbis_setup(s);
     }
     original_codec_ = original_codec;
-    sound_ = s;
+    sound_ = std::move(s);
     in_memory_ = data->in_memory();
     raw_slice_ = std::move(raw_slice);
     head_bytes_.store(kept, std::memory_order_relaxed);
@@ -891,40 +969,16 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
         if (error) *error = std::string("codec ") + codec_name(parsed.codec) + " is not decoded";
         return false;
     }
-    // Out of memory: an error, but a prime stays unread instead (no_room: its first play reads it).
-    auto set_oom = [error, no_room, prime_frames]() noexcept {
-        if (prime_frames > 0 && no_room) *no_room = true;
-        if (!error) return;
-        try {
-            *error = "out of memory";
-        } catch (...) {
-            error->clear();
-        }
-    };
     Fsb5Sound s;
     try {
         s = parsed;
     } catch (const std::bad_alloc&) {
-        set_oom();
+        set_oom_error(error, prime_frames, no_room);
         return false;
     }
     s.data_offset = 0;
     s.data_size = sound_data->size();
     const Codec original_codec = s.codec;
-
-    constexpr size_t kPiece = 256 * 1024;
-    auto read = [&](uint64_t offset, void* dst, size_t len) {
-        for (size_t done = 0; done < len;) {
-            if (done > 0 && between_reads) between_reads();
-            const size_t n = between_reads ? std::min(kPiece, len - done) : len - done;
-            const double t0 = now_seconds();
-            const bool ok = sound_data->read(offset + done, static_cast<uint8_t*>(dst) + done, n);
-            file_seconds += now_seconds() - t0;
-            if (!ok) return false;
-            done += n;
-        }
-        return true;
-    };
 
     const bool streaming = load_type_ == LoadType::Streaming;
     std::shared_ptr<Bytes> data;
@@ -933,64 +987,22 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
     if (streaming) {
         raw_slice = sound_data;
         data = raw_slice;
-        const uint64_t read_ahead = g_read_ahead_bytes.load();
-        const uint64_t want_head = prime_frames > 0 ? std::min<uint64_t>(read_ahead, 32 * 1024) : read_ahead;
-        uint64_t keep = std::min<uint64_t>(s.data_size, want_head);
-        if (prime_frames > 0 && s.samples > 0) {
-            const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
-            const uint64_t frames = uint64_t(std::min<int64_t>(s.samples, int64_t(prime_frames)));
-            const uint64_t need =
-                bpf > 0 ? frames * uint64_t(bpf)
-                        : uint64_t(std::ceil(double(frames) * (double(s.data_size) / double(s.samples)) * 1.25) + 4096.0);
-            keep = std::min<uint64_t>(keep, need);
-        }
-        bool fits = keep > 0 && g_read_ahead_used.fetch_add(int64_t(keep)) + int64_t(keep) <= g_read_ahead_budget.load();
-        if (fits && prime_frames > 0 && g_prime_used.fetch_add(int64_t(keep)) + int64_t(keep) > g_prime_budget.load()) {
-            g_prime_used.fetch_sub(int64_t(keep));
-            fits = false;
-        }
-        if (!fits && keep > 0) g_read_ahead_used.fetch_sub(int64_t(keep));
-        if (!fits && prime_frames > 0) {
-            if (keep > 0) {
-                const int bpf = pcm_bytes_per_frame(s.codec, s.channels);
-                const int64_t missed_frames = s.samples > 0 ? std::min<int64_t>(s.samples, int64_t(prime_frames)) : 0;
-                PrimeMissTable& t = prime_miss_table();
-                std::lock_guard<platform::Mutex> lock(t.mutex);
-                t.any_miss = true;
-                if (bpf > 0 && missed_frames > 0) {
-                    const int64_t miss_keep = std::min<int64_t>(int64_t(keep), missed_frames * int64_t(bpf));
-                    PrimeMissEntry& e = t.by_bpf[bpf];
-                    if (miss_keep < e.keep || (miss_keep == e.keep && missed_frames < e.frames)) {
-                        e.keep = miss_keep;
-                        e.frames = missed_frames;
-                    }
-                }
-            }
-            if (no_room) *no_room = true;
-            return false;
-        }
-        if (fits) {
-            struct BudgetGuard {
-                int64_t bytes = 0;
-                bool primed = false;
-                bool active = true;
-                ~BudgetGuard() {
-                    if (!active) return;
-                    g_read_ahead_used.fetch_sub(bytes);
-                    if (primed) g_prime_used.fetch_sub(bytes);
-                }
-            } budget_guard{int64_t(keep), prime_frames > 0, true};
+        const uint64_t max_keep = std::min<uint64_t>(s.data_size, desired_read_ahead(prime_frames));
+        ReadAheadBudgetGuard budget_guard;
+        if (!reserve_read_ahead(s, max_keep, prime_frames, budget_guard, no_room)) return false;
+        if (budget_guard.active) {
+            const uint64_t keep = uint64_t(budget_guard.bytes);
             try {
                 if (prime_frames > 0) maybe_fail_allocation();
                 std::vector<uint8_t> head(static_cast<size_t>(keep));
-                if (!read(0, head.data(), head.size())) {
+                if (!read_chunked(*sound_data, 0, head.data(), head.size(), file_seconds, between_reads)) {
                     if (error) *error = "cannot read the sound data";
                     return false;
                 }
                 data = std::make_shared<HeadBytes>(raw_slice, std::move(head), prime_frames > 0);
-                budget_guard.active = false;
+                budget_guard.release();
             } catch (const std::bad_alloc&) {
-                set_oom();
+                set_oom_error(error, prime_frames, no_room);
                 return false;
             }
             kept = keep;
@@ -1008,52 +1020,24 @@ bool ClipAudio::load_sound_from(const Fsb5Sound& parsed, const std::shared_ptr<B
             try {
                 bytes.resize(static_cast<size_t>(s.data_size));
             } catch (const std::bad_alloc&) {
-                set_oom();
+                set_oom_error(error, prime_frames, no_room);
                 return false;
             }
-            if (!bytes.empty() && !read(0, bytes.data(), bytes.size())) {
+            if (!bytes.empty() && !read_chunked(*sound_data, 0, bytes.data(), bytes.size(), file_seconds, between_reads)) {
                 if (error) *error = "cannot read the sound data";
                 return false;
             }
             try {
                 data = std::make_shared<MemoryBytes>(std::move(bytes));
             } catch (const std::bad_alloc&) {
-                set_oom();
+                set_oom_error(error, prime_frames, no_room);
                 return false;
             }
         }
     }
 
     if (load_type_ == LoadType::DecompressOnLoad && s.codec != Codec::PCM16) {
-        std::unique_ptr<Decoder> dec = make_decoder(s, std::move(data), error);
-        if (!dec) return false;
-        constexpr uint64_t kMaxDecompressedBytes = 64u * 1024u * 1024u;
-        const uint64_t total_samples = dec->length() > 0 ? uint64_t(dec->length()) * uint64_t(s.channels) : 0;
-        if (s.channels <= 0 || total_samples > kMaxDecompressedBytes / 2) {
-            if (error) *error = "decompressed audio clip exceeds memory limit";
-            return false;
-        }
-        std::vector<uint8_t> bytes;
-        std::vector<float> buf;
-        try {
-            bytes.resize(size_t(total_samples * 2));
-            buf.resize(4096 * size_t(s.channels));
-        } catch (const std::bad_alloc&) {
-            set_oom();
-            return false;
-        }
-        const size_t count = bytes.size() / 2;
-        size_t at = 0;
-        for (int64_t n; (n = dec->read(buf.data(), 4096)) > 0;) {
-            for (size_t i = 0; i < size_t(n) * size_t(s.channels) && at < count; i++, at++) {
-                const int16_t v = int16_t(std::lrint(std::clamp(buf[i], -1.0f, 1.0f) * 32767.0f));
-                std::memcpy(&bytes[2 * at], &v, 2);
-            }
-        }
-        dec.reset();
-        data = std::make_shared<MemoryBytes>(std::move(bytes));
-        s.codec = Codec::PCM16;
-        s.vorbis_seek.clear();
+        if (!decompress_to_pcm16(s, data, error, prime_frames, no_room)) return false;
     } else if (s.codec == Codec::Vorbis && on_worker_thread()) {
         // Pre-warm the Vorbis setup header and shared codebook decode tables on the loader thread so the
         // first Play() never pays the 15-70 ms setup rebuild stall.

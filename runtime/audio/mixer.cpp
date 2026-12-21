@@ -2254,8 +2254,9 @@ void Mixer::apply(Command& c) {
             if (c.bus_id > 0 && c.bus_id < kMaxBuses) {
                 Bus& b = buses_[c.bus_id];
                 if (!b.buf && c.bus_buf) b.buf = c.bus_buf.release();
+                int prev_count = 0;
                 if (c.clears) {
-                    const int prev_count = b.effect_count;
+                    prev_count = b.effect_count;
                     if (prev_count > 0) {
                         b.effect_count = 0;
                         bus_order_dirty_ = true;
@@ -2302,6 +2303,17 @@ void Mixer::apply(Command& c) {
                     }
                     st.configure(fx, config_.rate, config_.block, b.preserve_effect_state);
                     if (st.use_sidechain && st.sidechain_bus > 0) bus_order_dirty_ = true;
+                }
+                if (c.clears) {
+                    // Hand any retired slot reverbs back in the unused tail of c.reverbs[] (guaranteed null for
+                    // i >= b.effect_count == c.effect_count) so collect() frees them on the main thread.
+                    const int retire_from = c.reset_state ? b.effect_count : std::max(prev_count, b.effect_count);
+                    for (int i = retire_from; i < kMaxBusEffects; i++) {
+                        if (b.effects[i].reverb) {
+                            c.reverbs[i].reset(b.effects[i].reverb);
+                            b.effects[i].reverb = nullptr;
+                        }
+                    }
                 }
             }
             break;
@@ -3269,10 +3281,11 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         return;
     }
 
-    // Virtual (past real_voices) or silent voice that has already ramped silent: advance its
-    // cursor on the DSP clock without float resampling or running SVF filters on zeros.
-    // For worker-backed streams (!v.mixer_fills), consume the same frame count from the ring so
-    // decoder sync stays exact without paying per-sample interpolation or filter math.
+    // Virtual (past real_voices) or muted/zero-volume mixer-filled voice that has already ramped
+    // silent: advance its cursor on the DSP clock in O(1) without touching the stream ring or
+    // running SVF filters on zeros, and mark resync_stream so returning to real seeks the decoder.
+    // Real audible-slot muted/zero-volume worker-backed streams (!v.mixer_fills) consume the same
+    // frame count from the ring right below so decoder sync stays exact without interpolation math.
     // Frame-driven runs keep the exact sample-pull path for bit-identical deterministic output.
     const bool fast_silent = !config_.frame_driven && !ramp &&
                              (!audible || (v.mixer_fills && (v.mute || vol == 0.0f)));
@@ -3292,7 +3305,7 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         const uint64_t total_acc = uint64_t(v.frac) + step * uint64_t(e - s);
         v.frac = uint32_t(total_acc);
         v.cur_index += int64_t(total_acc >> 32);
-        if (v.mixer_fills) v.resync_stream = true;
+        v.resync_stream = true;
         if (v.length <= 0) {
             finish_voice(v);
         } else if (v.cur_index >= v.length) {
@@ -3301,6 +3314,67 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         }
         if (!v.done && ends_here) finish_voice(v);
         return;
+    }
+
+    if (v.resync_stream) {
+        v.resync_stream = false;
+        if (v.mixer_fills) {
+            if (!st.seek_mixer(v.cur_index)) {
+                finish_voice(v);
+                return;
+            }
+            v.chunk_pos = v.chunk_len = 0;
+            v.missing = 0;
+            v.held_valid = false;
+            v.next_wrapped = false;
+            st.fill();
+            if (!v.pull(v.cur) && st.drained()) {
+                finish_voice(v);
+                return;
+            }
+            if (!v.pull(v.next)) {
+                v.next[0] = v.next[1] = 0;
+            } else {
+                v.next_wrapped = (v.cur_index + 1 >= v.length) && loop;
+            }
+            v.primed = true;
+        } else {
+            if (v.length <= 0 || ends_here) {
+                finish_voice(v);
+                return;
+            }
+            int64_t target = v.cur_index;
+            if (target < 0) target = 0;
+            if (target >= v.length) {
+                if (!loop) {
+                    finish_voice(v);
+                    return;
+                }
+                target %= v.length;
+            }
+            // Worker-backed stream advanced virtually without reading its ring: request a lock-free
+            // re-seek on the owning worker and wait (unprimed) until it refills at `target`.
+            v.first_frame = target;
+            v.cur_index = target;
+            v.cur[0] = v.cur[1] = 0;
+            v.next[0] = v.next[1] = 0;
+            v.frac = 0;
+            v.catch_up_frac = 0.0;
+            v.chunk_pos = v.chunk_len = 0;
+            v.missing = 0;
+            v.held_valid = false;
+            v.next_wrapped = false;
+            v.primed = false;
+            v.gains = from;  // emitted silence this block; keep prior gain so resumption ramps smoothly
+            st.request_reseek(target, 0);
+            if (st.owner() == Stream::Owner::MemWorker) {
+                mem_wake_.notify();
+            } else {
+                open_pending_.store(true, std::memory_order_release);
+                streamer_wake_.notify();
+            }
+            return;
+        }
     }
 
     if (!config_.frame_driven && !ramp && !v.mixer_fills && (v.mute || vol == 0.0f)) {
@@ -3337,31 +3411,6 @@ void Mixer::mix_voice(Voice& v, float* dst, int64_t now, int n, bool audible, bo
         }
         if (!v.done && ends_here) finish_voice(v);
         return;
-    }
-
-    if (v.resync_stream) {
-        v.resync_stream = false;
-        if (v.mixer_fills) {
-            if (!st.seek_mixer(v.cur_index)) {
-                finish_voice(v);
-                return;
-            }
-            v.chunk_pos = v.chunk_len = 0;
-            v.missing = 0;
-            v.held_valid = false;
-            v.next_wrapped = false;
-            st.fill();
-            if (!v.pull(v.cur) && st.drained()) {
-                finish_voice(v);
-                return;
-            }
-            if (!v.pull(v.next)) {
-                v.next[0] = v.next[1] = 0;
-            } else {
-                v.next_wrapped = (v.cur_index + 1 >= v.length) && loop;
-            }
-            v.primed = true;
-        }
     }
 
     if (v.mixer_fills && v.buffered() < need) st.fill();
