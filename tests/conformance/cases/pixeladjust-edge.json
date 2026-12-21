@@ -1,0 +1,7 @@
+{
+  "probe": "pixeladjust",
+  "case": "edge",
+  "fps": 50,
+  "ulps": 32,
+  "graphics": true
+}

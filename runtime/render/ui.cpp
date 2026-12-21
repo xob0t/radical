@@ -110,19 +110,20 @@ struct DimensionTarget {
     DimensionMessage message;
 };
 
-inline bool wants_dimensions_change(MonoBehaviour* mb, DimensionMessage message) {
-    if (!mb->enabled) return false;
+inline bool wants_dimensions_change(MonoBehaviour* mb, DimensionMessage message, bool include_disabled = false) {
+    if (!include_disabled && !mb->enabled) return false;
     if (g_dimensions_observer) return true;
     Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
     return k && dimensions_change_entry(k, message).method != nullptr;
 }
 
-void collect_go_targets(GameObject* go, DimensionMessage message, std::vector<DimensionTarget>& out) {
+void collect_go_targets(GameObject* go, DimensionMessage message, std::vector<DimensionTarget>& out,
+                        bool include_disabled = false) {
     for (Component* c : go->components) {
         if (c && !c->is_destroyed() && c->class_id == ClassID::MonoBehaviour) {
             auto* mb = static_cast<MonoBehaviour*>(c);
             // Also before Awake, as Unity sends it.
-            if (wants_dimensions_change(mb, message)) out.push_back({mb->instance_id, message});
+            if (wants_dimensions_change(mb, message, include_disabled)) out.push_back({mb->instance_id, message});
         }
     }
 }
@@ -161,14 +162,16 @@ void collect_resized_mb_ids(RectTransform* rt, float dw, float dh, std::vector<D
         collect_go_targets(parent->game_object, DimensionMessage::Child, out);
 }
 
-void send_dimensions_change(const std::vector<DimensionTarget>& targets) {
+void send_dimensions_change(const std::vector<DimensionTarget>& targets, bool include_disabled = false) {
     if (targets.empty()) return;
     std::string prev_phase = icalls::current_phase();
     for (const DimensionTarget& t : targets) {
         Object* o = find_object(t.id);
         if (!o || o->is_destroyed() || o->class_id != ClassID::MonoBehaviour) continue;
         auto* mb = static_cast<MonoBehaviour*>(o);
-        if (!mb->enabled || !mb->game_object || !player::active_in_hierarchy(mb->game_object)) continue;
+        if ((!include_disabled && !mb->enabled) || !mb->game_object || mb->game_object->is_destroyed() ||
+            !player::active_in_hierarchy(mb->game_object))
+            continue;
         if (g_dimensions_observer) g_dimensions_observer(t.id, t.message);
         Il2CppClass* k = mb->managed_class.load(std::memory_order_acquire);
         if (!k) continue;
@@ -399,6 +402,10 @@ bool on_ui_transform_changed(Transform* t) {
         for (Component* c : go->components) {
             if (!c || c->is_destroyed() || c->class_id != ClassID::Canvas) continue;
             auto* cv = static_cast<Canvas*>(c);
+            if (cv->pp_watching) {
+                cv->pp_transform_gen++;
+                any_watching = true;
+            }
             if (canvas_cache_watches_transform(cv, t)) {
                 cv->transform_gen++;
                 if (cv->dirty_transform_count <= Canvas::kMaxDirtyTransforms) {
@@ -431,11 +438,96 @@ bool on_ui_transform_changed(Transform* t) {
     return true;
 }
 
-void on_canvas_activity_changed(GameObject* go) {
-    if (!go || !go->has_activity_observer(GameObject::kObserverCanvas)) return;
-    for (Component* c : go->components) {
-        if (c && c->class_id == ClassID::Canvas) sync_canvas_enable_order(static_cast<Canvas*>(c));
+uint64_t chain_max_transform_version(const Transform* t) {
+    uint64_t v = 0;
+    int depth = 0;
+    for (const Transform* cur = t; cur && !cur->is_destroyed() && ++depth <= 256; cur = cur->parent) {
+        if (cur->transform_version > v) v = cur->transform_version;
     }
+    return v;
+}
+
+void clear_pp_subtree_baselines(GameObject* go, bool is_entry) {
+    if (!go || go->is_destroyed()) return;
+    // Descendants that already carry kObserverUi and are still active_in_hierarchy will receive their own
+    // on_canvas_activity_changed callback from propagate_active_to_children immediately after this call.
+    if (!is_entry && go->active_in_hierarchy() && go->has_activity_observer(GameObject::kObserverUi)) return;
+    for (Component* c : go->components) {
+        if (c && !c->is_destroyed() && c->class_id == ClassID::CanvasRenderer) {
+            static_cast<CanvasRenderer*>(c)->pp_transform_ver = 0;
+        }
+    }
+    Transform* t = go->transform();
+    if (!t || t->is_destroyed()) return;
+    for (Transform* ch : t->children) {
+        if (ch && !ch->is_destroyed() && ch->game_object) clear_pp_subtree_baselines(ch->game_object, false);
+    }
+}
+
+void baseline_pp_subtree(GameObject* go, bool is_entry, uint64_t parent_max_tver) {
+    if (!go || go->is_destroyed()) return;
+    // Descendants that already carry kObserverUi and haven't flipped active yet will receive their own
+    // on_canvas_activity_changed callback from propagate_active_to_children immediately after this call.
+    if (!is_entry && go->active_self() && !go->active_in_hierarchy() &&
+        go->has_activity_observer(GameObject::kObserverUi)) {
+        return;
+    }
+    go->mark_ui_observed();
+    if (!go->active_self()) return;
+    CanvasRenderer* cr = nullptr;
+    for (Component* c : go->components) {
+        if (!c || c->is_destroyed()) continue;
+        if (c->class_id == ClassID::Canvas) return;
+        if (c->class_id == ClassID::CanvasRenderer) cr = static_cast<CanvasRenderer*>(c);
+    }
+    Transform* t = go->transform();
+    if (!t || t->is_destroyed()) return;
+    const uint64_t cur_max_tver = std::max(parent_max_tver, t->transform_version);
+    t->ui_transform_watched = true;
+    if (cr) cr->pp_transform_ver = cur_max_tver;
+    for (Transform* ch : t->children) {
+        if (ch && !ch->is_destroyed() && ch->game_object) {
+            baseline_pp_subtree(ch->game_object, false, cur_max_tver);
+        }
+    }
+}
+
+void on_canvas_activity_changed(GameObject* go) {
+    if (!go || go->is_destroyed()) return;
+    if (go->has_activity_observer(GameObject::kObserverCanvas)) {
+        for (Component* c : go->components) {
+            if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas)
+                sync_canvas_enable_order(static_cast<Canvas*>(c));
+        }
+    }
+    if (!go->has_activity_observer(GameObject::kObserverUi)) return;
+    if (!go->active_in_hierarchy()) {
+        clear_pp_subtree_baselines(go, true);
+        return;
+    }
+    // Activated under an already-watched pixel-perfect Canvas: establish the baseline immediately so a move
+    // later in the same frame triggers OnRectTransformDimensionsChange (matching Unity), while a move before
+    // activation does not.
+    Transform* t = go->transform();
+    if (!t || t->is_destroyed()) return;
+    Canvas* owner = nullptr;
+    int depth = 0;
+    for (Transform* cur = t; cur && !cur->is_destroyed() && ++depth <= 256; cur = cur->parent) {
+        GameObject* g = cur->game_object;
+        if (!g || g->is_destroyed()) break;
+        if (g->has_activity_observer(GameObject::kObserverCanvas)) {
+            for (Component* c : g->components) {
+                if (c && !c->is_destroyed() && c->class_id == ClassID::Canvas) {
+                    owner = static_cast<Canvas*>(c);
+                    break;
+                }
+            }
+            if (owner) break;
+        }
+    }
+    if (!owner || !owner->pp_watching || owner->game_object == go) return;
+    const uint64_t parent_max = t->parent ? chain_max_transform_version(t->parent) : 0;
+    baseline_pp_subtree(go, true, parent_max);
 }
 
 void on_canvas_attached_or_unlinked(Component* c) {
@@ -3680,6 +3772,8 @@ bool sync_canvas_enable_order(Canvas* c) {
         return true;
     }
     c->enable_order = 0;
+    c->pp_watching = false;
+    c->pp_last_sync_transform_gen = 0;
     if (c->draw_cache && c->draw_cache->valid) c->draw_cache->clear();
     return false;
 }
@@ -3688,6 +3782,8 @@ void Canvas::on_retire() {
     g_active_canvases.remove(this);
     clear_overlay_composite_caches_for_canvas(this);
     draw_cache.reset();
+    pp_watching = false;
+    pp_last_sync_transform_gen = 0;
     world_camera = nullptr;
     driven_rt = nullptr;
     driven_parent = nullptr;
@@ -4254,6 +4350,76 @@ std::shared_ptr<const std::vector<Canvas*>> cached_active_canvases() {
     return cached_snap;
 }
 
+// Pre-order walk of one active pixel-perfect screen-space Canvas's owned subtree (stopping at nested
+// Canvas components, which handle their own subtrees or suppress them when disabled). Marks every visited
+// GameObject (including inactive direct children) with kObserverUi independently of the draw cache so
+// activating an initially inactive subtree always invalidates the canvas baseline, marks every active
+// Transform with ui_transform_watched so subsequent moves bump canvas->pp_transform_gen, and collects
+// OnRectTransformDimensionsChange targets (including disabled MonoBehaviours on active GameObjects, matching
+// Unity) for every CanvasRenderer whose ancestor-chain transform_version changed since the previous canvas
+// update (conformance probe pixeladjust-move).
+void walk_pixel_perfect_canvas(GameObject* go, bool is_canvas_root, uint64_t parent_max_tver, bool baseline_only,
+                               std::vector<DimensionTarget>& targets) {
+    if (!go || go->is_destroyed()) return;
+    go->mark_ui_observed();
+    if (!go->active_self()) return;
+    CanvasRenderer* cr = nullptr;
+    for (Component* c : go->components) {
+        if (!c || c->is_destroyed()) continue;
+        if (!is_canvas_root && c->class_id == ClassID::Canvas) return;
+        if (c->class_id == ClassID::CanvasRenderer) cr = static_cast<CanvasRenderer*>(c);
+    }
+    Transform* t = go->transform();
+    if (!t || t->is_destroyed()) return;
+    const uint64_t cur_max_tver = std::max(parent_max_tver, t->transform_version);
+    t->ui_transform_watched = true;
+    if (cr) {
+        if (!baseline_only && cr->pp_transform_ver != 0 && cur_max_tver != cr->pp_transform_ver) {
+            collect_go_targets(go, DimensionMessage::Self, targets, /*include_disabled=*/true);
+        }
+        cr->pp_transform_ver = cur_max_tver;
+    }
+    for (Transform* ch : t->children) {
+        if (ch && !ch->is_destroyed() && ch->game_object) {
+            walk_pixel_perfect_canvas(ch->game_object, false, cur_max_tver, baseline_only, targets);
+        }
+    }
+}
+
+void notify_pixel_perfect_moved_renderers() {
+    const auto active = cached_active_canvases();
+    if (active->empty()) return;
+    const uint64_t ui_struct_gen = ui_structure_generation();
+    std::vector<DimensionTarget> targets;
+    for (Canvas* c : *active) {
+        if (!live_active_canvas(c)) continue;
+        if (c->effective_render_mode() == 2 || !c->effective_pixel_perfect()) {
+            c->pp_watching = false;
+            c->pp_last_sync_transform_gen = 0;
+            continue;
+        }
+        Transform* ct = c->game_object ? c->game_object->transform() : nullptr;
+        if (!ct || ct->is_destroyed()) continue;
+        const uint64_t root_tver = chain_max_transform_version(ct);
+        const bool baseline_only = (c->pp_last_sync_transform_gen == 0);
+        if (!baseline_only && c->pp_transform_gen == c->pp_last_sync_transform_gen &&
+            c->structure_gen == c->pp_last_sync_structure_gen &&
+            ui_struct_gen == c->pp_last_sync_ui_structure_gen &&
+            ct->subtree_structure_version == c->pp_last_sync_subtree_ver &&
+            root_tver == c->pp_last_sync_root_tver) {
+            continue;
+        }
+        c->pp_watching = true;
+        walk_pixel_perfect_canvas(c->game_object, true, root_tver, baseline_only, targets);
+        c->pp_last_sync_transform_gen = c->pp_transform_gen;
+        c->pp_last_sync_structure_gen = c->structure_gen;
+        c->pp_last_sync_ui_structure_gen = ui_struct_gen;
+        c->pp_last_sync_subtree_ver = ct->subtree_structure_version;
+        c->pp_last_sync_root_tver = root_tver;
+    }
+    send_dimensions_change(targets, /*include_disabled=*/true);
+}
+
 }  // namespace
 
 void prepare_canvases() {
@@ -4378,6 +4544,10 @@ void prepare_canvases() {
 
     // 5. Final refresh only if a callback changed camera/scaleFactor/canvas driving state.
     drive_root_canvases_if_dirty(false);
+
+    // 6. On pixel-perfect screen-space canvases, notify CanvasRenderers whose transform moved
+    //    (after willRenderCanvases, matching Unity: Graphics mark vertices dirty for the next frame).
+    notify_pixel_perfect_moved_renderers();
 }
 
 bool has_active_canvases() {

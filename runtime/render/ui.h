@@ -49,6 +49,16 @@ public:
     // allowing unchanged canvases to skip walking CanvasDrawCache::transforms when unrelated world
     // objects or other canvases move.
     uint64_t transform_gen = 1;
+    // Pixel-perfect CanvasRenderer move tracking (Unity sends OnRectTransformDimensionsChange after
+    // willRenderCanvases to every CanvasRenderer under an active pixel-perfect screen-space Canvas
+    // whose transform or ancestor transform changed).
+    uint64_t pp_transform_gen = 1;
+    uint64_t pp_last_sync_transform_gen = 0;
+    uint64_t pp_last_sync_structure_gen = 0;
+    uint64_t pp_last_sync_ui_structure_gen = 0;
+    uint64_t pp_last_sync_root_tver = 0;
+    uint32_t pp_last_sync_subtree_ver = 0;
+    bool pp_watching = false;
     // Small list of recently mutated watched Transforms for O(dirty) transform validation on larger
     // canvases (> WatchedTransformSet::kInlineMax nodes). Values > kMaxDirtyTransforms mean overflow.
     static constexpr uint8_t kMaxDirtyTransforms = 4;
@@ -109,6 +119,11 @@ public:
     // serialized values are ignored while it is nested), so a GraphicRaycaster on a nested canvas raycasts through
     // the root's camera.
     int32_t effective_render_mode() const { return root_canvas()->render_mode; }
+    bool effective_pixel_perfect() const {
+        if (override_pixel_perfect) return pixel_perfect;
+        Canvas* root = root_canvas();
+        return root ? root->pixel_perfect : pixel_perfect;
+    }
     Camera* effective_world_camera() const { return root_canvas()->live_world_camera(); }
     int32_t effective_sorting_layer_id() const;
     int32_t effective_sorting_order() const;
@@ -220,6 +235,7 @@ public:
     bool has_moved = false;
     bool mesh_all_alpha_zero = false;  // cached from mesh_data's 4-component COLOR channel; fits padding before data_
     bool mesh_all_collapsed = false;   // cached from mesh_data Float32 positions (zero-area); fits padding before data_
+    uint64_t pp_transform_ver = 0;     // last ancestor-chain transform_version observed by pixel-perfect Canvas pass
     std::unique_ptr<Data> data_;
 
     const Data* data() const { return data_.get(); }

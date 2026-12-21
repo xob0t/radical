@@ -1,0 +1,6 @@
+{
+  "probe": "pixeladjust",
+  "case": "move",
+  "fps": 50,
+  "graphics": true
+}

@@ -777,6 +777,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(frame_end SOURCES tests/render/frame_end_test.cpp RUNTIME BUILD_DIR GPU)
   # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
   radical_add_test(rect_dimensions SOURCES tests/render/rect_dimensions_test.cpp RUNTIME BUILD_DIR)
+  # RectTransformUtility.PixelAdjustRect/Point edge cases and pixel-perfect CanvasRenderer transform-change dims.
+  radical_add_test(pixel_adjust SOURCES tests/render/pixel_adjust_test.cpp RUNTIME BUILD_DIR)
   # Canvas.renderMode and worldCamera of a nested canvas are its root's.
   radical_add_test(canvas_nested SOURCES tests/render/canvas_nested_test.cpp RUNTIME BUILD_DIR)
   # Screen Space - Overlay canvas draw order: sortingOrder, then CanvasManager enable order.
