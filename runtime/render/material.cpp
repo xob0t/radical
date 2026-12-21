@@ -9,6 +9,7 @@
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
+#include "render/shader_catalog.h"
 #include "serialize/asset_db.h"
 
 namespace radical::render {
@@ -304,7 +305,7 @@ Shader* find_shader(const std::string& name) {
     auto index_file = [&](serialize::SerializedFile* f) {
         if (!f || is_level_file(f->name()) || !idx.indexed_files.insert(f).second) return;
         for (const serialize::ObjectInfo& info : f->objects()) {
-            if (f->object_class_id(info) != 48) continue;
+            if (f->object_class_id(info) != serialize::unity::Shader::kClassId) continue;
             serialize::ObjectHandle h{f, &info};
             serialize::unity::Shader s;
             if (db.load(h, s) && !s.name.empty()) idx.by_name.emplace(std::move(s.name), h);
@@ -317,7 +318,8 @@ Shader* find_shader(const std::string& name) {
         index_file(db.file(common));
     auto it = idx.by_name.find(name);
     if (it != idx.by_name.end()) return fast_object_cast<Shader>(assets::load(it->second));
-    // On miss, discover remaining sharedassets*.assets (never unloaded level* scene files, which do not ship shaders).
+    // A covered miss leaves discovery pending. A later hit still follows the original file order.
+    if (db.shared_discovered() || shader_catalog_excludes(db, name)) return nullptr;
     db.discover_shared();
     for (serialize::SerializedFile* f : db.files()) index_file(f);
     it = idx.by_name.find(name);

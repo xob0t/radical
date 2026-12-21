@@ -165,6 +165,8 @@ The compile gate's list: one `assembly <tab> method` line per method, by full ma
 
 Needed only for `--arch armv7`, the PS Vita ([vita-game.md](vita-game.md)). `dn2cpp` is the Vita's only AOT backend: `--arch armv7` builds with it by default and refuses `--backend il2cpp` (`vita_target` 9). The package stage writes these into the VPK's `radical-game.txt`, which the game host reads.
 
+The staged Unity data folder can also include an optional [Shader.Find catalog](shader-catalog.md) to avoid opening every shared asset file on a missing shader lookup. It needs no game pack key.
+
 | Key | Required | What it is |
 | --- | --- | --- |
 | `title_id` | yes | the VPK's title ID: four capital letters and five digits |

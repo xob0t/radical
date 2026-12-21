@@ -3,7 +3,7 @@
 //   radical-dump <data dir> [--file <name>] [--object <pathid>] [--resources]
 //                [--schemas <dir>] [--typed] [--program] [--max-items <n>]
 //                [--canon] [--canon-hash] [--typed-canon] [--bundle <path>]
-//                [--check-bindings <unity version>]
+//                [--check-bindings <unity version>] [--shader-names]
 //
 // With no --file it lists every file reachable from globalgamemanagers. --file lists one file's
 // header, types, externals and objects; --object decodes one object with the generic walker
@@ -13,6 +13,7 @@
 // members and prints --canon-hash lines for every object of each serialized member.
 // --check-bindings compiles every typed binding against another version's schema and reports
 // missing or mismatched fields (the data dir is not read).
+// --shader-names emits one file's externals and shader names for tools/shader_catalog.py.
 
 #include <cinttypes>
 #include <cstdio>
@@ -46,6 +47,7 @@ struct Options {
     bool canon = false;
     bool canon_hash = false;
     bool typed_canon = false;
+    bool shader_names = false;
     size_t max_items = 16;
 };
 
@@ -53,7 +55,7 @@ void usage() {
     std::fprintf(stderr,
                  "usage: radical-dump <data dir> [--file <name>] [--object <pathid>] [--resources]\n"
                  "                    [--schemas <dir>] [--typed] [--program] [--max-items <n>]\n"
-                 "                    [--canon] [--canon-hash] [--typed-canon]\n"
+                 "                    [--canon] [--canon-hash] [--typed-canon] [--shader-names]\n"
                  "       radical-dump --bundle <path> [--schemas <dir>]\n"
                  "       radical-dump --check-bindings <unity version> [--schemas <dir>]\n");
 }
@@ -611,6 +613,7 @@ int main(int argc, char** argv) {
         else if (a == "--canon") opt.canon = true;
         else if (a == "--canon-hash") opt.canon_hash = true;
         else if (a == "--typed-canon") opt.typed_canon = true;
+        else if (a == "--shader-names") opt.shader_names = true;
         else if (a == "--max-items") opt.max_items = static_cast<size_t>(std::strtoul(next(), nullptr, 10));
         else if (a == "-h" || a == "--help") {
             usage();
@@ -636,12 +639,32 @@ int main(int argc, char** argv) {
     if (!opt.check_version.empty()) return check_bindings(db, opt.check_version);
     if (!opt.bundle.empty()) return show_bundle(db, fs, opt.bundle);
     if (opt.resources) return show_resources(db);
-    if (opt.file.empty()) return list_files(db);
+    if (opt.file.empty()) return opt.shader_names ? 2 : list_files(db);
 
     SerializedFile* f = db.file(opt.file);
     if (!f) {
         std::fprintf(stderr, "cannot open %s in %s\n", opt.file.c_str(), opt.data_dir.c_str());
         return 1;
+    }
+    if (opt.shader_names) {
+        // tools/shader_catalog.py needs exactly the name Shader.Find indexes, including on stripped files.
+        auto emit = [](char kind, const std::string& s) {
+            std::printf("%c %s\n", kind, hex(reinterpret_cast<const uint8_t*>(s.data()), s.size()).c_str());
+        };
+        for (const External& e : f->externals()) emit('E', AssetDatabase::external_name(e.path));
+        size_t count = 0;
+        for (const ObjectInfo& o : f->objects()) {
+            if (f->object_class_id(o) != u::Shader::kClassId) continue;
+            u::Shader shader;
+            if (!f->layout(o).hash_ok || !db.load({f, &o}, shader) || shader.name.empty()) {
+                std::fprintf(stderr, "%s: unreadable shader %" PRId64 "\n", opt.file.c_str(), o.path_id);
+                return 1;
+            }
+            emit('S', shader.name);
+            ++count;
+        }
+        std::printf("end %zu %zu\n", f->externals().size(), count);
+        return 0;
     }
     if (opt.canon_hash) return canon_hashes(f);
     if (opt.typed_canon) return typed_canon(db, f);
