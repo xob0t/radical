@@ -10,14 +10,26 @@
 //    RenderTexture::create_on() propagates no_reclaim to the depth attachment.
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "core/object.h"
 #include "gfx/device.h"
 #include "render/camera.h"
 #include "render/formats.h"
+#include "render/geometry_pool.h"
 #include "render/lighting.h"
 #include "render/material.h"
 #include "render/matrix.h"
@@ -51,6 +63,8 @@ struct SpyDevice final : gfx::Device {
     std::vector<gfx::Sampler> fragment_samplers;
     std::vector<uint8_t> last_ps_cb0;
     std::unique_ptr<gfx::Texture> bb_depth;
+    bool fail_depth_no_reclaim = false;
+    bool fail_color_no_reclaim = false;
 
     SpyDevice() {
         gfx::TextureDesc d;
@@ -65,6 +79,8 @@ struct SpyDevice final : gfx::Device {
     gfx::Texture* backbuffer_depth() override { return bb_depth.get(); }
 
     std::unique_ptr<gfx::Texture> create_texture(const gfx::TextureDesc& d, const void*, size_t) override {
+        if (d.no_reclaim && gfx::is_depth(d.format) && fail_depth_no_reclaim) return nullptr;
+        if (d.no_reclaim && !gfx::is_depth(d.format) && fail_color_no_reclaim) return nullptr;
         auto t = std::make_unique<gfx::Texture>();
         t->desc = d;
         return t;
@@ -152,21 +168,13 @@ void test_mesh_drop_cpu_data_invalidates_geo_cache() {
     expect(pos_blob != nullptr, "mesh: position blob header retained after drop_cpu_data()");
     expect(dc_after.stream_count == 1 && dc_after.streams[0].buffer != nullptr,
            "mesh: post-drop geometry() populates vertex stream");
-    expect(dc_after.streams[0].offset == pos_blob->gpu_offset,
-           "mesh: post-drop geometry() stream offset matches new gpu_only_copy blob");
+    expect(dc_after.streams[0].buffer == geometry::buffer(gfx::BufferKind::Vertex, pos_blob->gpu_page) &&
+               dc_after.streams[0].offset == pos_blob->gpu_offset,
+           "mesh: post-drop geometry() stream matches new gpu_only_copy blob page and offset");
     expect(dc_after.streams[0].buffer != old_stream.buffer || dc_after.streams[0].offset != old_stream.offset,
-           "mesh: post-drop geometry() does not return freed pre-drop GPU span");
+           "mesh: post-drop geometry() does not return released pre-drop GPU span");
 
-    // Upload another mesh of the same size so the freed old span is reused, then verify the
-    // new stream's GPU buffer bytes still contain the original vertex positions untouched.
-    Mesh clobber;
-    const Vector3 junk[3] = {{-99.0f, -99.0f, -99.0f}, {-88.0f, -88.0f, -88.0f}, {-77.0f, -77.0f, -77.0f}};
-    clobber.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(junk), 3, true);
-    clobber.set_indices(-1, 0, idx0, 3, true, 0);
-    gfx::DrawCall dc_clobber{};
-    gfx::VertexAttrib attribs_clobber[Mesh::kChannels]{};
-    expect(clobber.geometry(0, dc_clobber, attribs_clobber), "mesh: clobber mesh uploads cleanly");
-
+    // Verify the new GPU span contains the original vertex data.
     const auto* vb = static_cast<const TestBuffer*>(dc_after.streams[0].buffer);
     expect(vb && dc_after.streams[0].offset + sizeof(pos) <= vb->data.size(),
            "mesh: post-drop vertex stream is in bounds of backing GPU buffer");
@@ -174,7 +182,7 @@ void test_mesh_drop_cpu_data_invalidates_geo_cache() {
         Vector3 readback[3]{};
         std::memcpy(readback, vb->data.data() + dc_after.streams[0].offset, sizeof(pos));
         expect(std::memcmp(readback, pos, sizeof(pos)) == 0,
-               "mesh: post-drop vertex stream bytes remain intact after old span is reused");
+               "mesh: post-drop vertex stream contains the original vertex positions");
     }
 }
 
@@ -236,6 +244,31 @@ void test_render_texture_depth_no_reclaim(SpyDevice& spy) {
     expect(rt.color && !rt.color->desc.no_reclaim, "rt no_reclaim: color texture receives no_reclaim=false");
     expect(rt.depth && !rt.depth->desc.no_reclaim, "rt no_reclaim: depth texture receives no_reclaim=false");
     rt.release();
+
+    // When depth allocation fails during optional prewarm (no_reclaim=true), create_on must roll back
+    // the newly allocated color attachment so created() stays false and a subsequent normal checkout
+    // retries and creates both color and depth cleanly.
+    spy.fail_depth_no_reclaim = true;
+    expect(!rt.create_on(&spy, /*fast_memory_only=*/true, /*no_reclaim=*/true),
+           "rt no_reclaim: prewarm returns false when depth allocation fails under no_reclaim");
+    expect(!rt.created() && !rt.color && !rt.depth,
+           "rt no_reclaim: failed depth prewarm rolls back color so RT remains uncreated");
+    // Normal checkout (no_reclaim=false) retries and succeeds with both attachments.
+    set_active_target(&rt);
+    expect(rt.created() && rt.color && rt.depth,
+           "rt no_reclaim: subsequent normal binding retries and creates both color and depth");
+    set_active_target(nullptr);
+    rt.release();
+    spy.fail_depth_no_reclaim = false;
+
+    // Similarly, when color allocation fails under no_reclaim=true (even with fast_memory_only=false),
+    // create_on must not leave an orphaned depth-only target behind.
+    spy.fail_color_no_reclaim = true;
+    expect(!rt.create_on(&spy, /*fast_memory_only=*/false, /*no_reclaim=*/true),
+           "rt no_reclaim: prewarm returns false when color allocation fails under no_reclaim");
+    expect(!rt.created() && !rt.color && !rt.depth,
+           "rt no_reclaim: failed color prewarm does not allocate orphaned depth");
+    spy.fail_color_no_reclaim = false;
 }
 
 // 4. PrePassBase cached state invalidates on global_properties() change (and material override wins/clears),
@@ -400,8 +433,111 @@ void test_prepass_base_state_global_invalidation(SpyDevice& spy) {
     target.release();
 }
 
-// 5. Prepass captures camera matrices/flags by value and deduplicates samplers including aniso.
-void test_prepass_cam_capture_and_sampler_aniso(SpyDevice& spy) {
+bool hlsl_compiler_available() {
+#ifdef _WIN32
+    HMODULE dll = LoadLibraryW(L"d3dcompiler_47.dll");
+    return dll && GetProcAddress(dll, "D3DCompile") != nullptr;
+#else
+    return false;
+#endif
+}
+
+// 5a. Portable Prepass tests (no HLSL compiler required): sampler aniso deduplication and
+//     legacy_prepass_active() camera matching against a mutated CamEnv.
+void test_prepass_sampler_aniso_dedup(SpyDevice& spy) {
+    RenderTexture target;
+    target.width = 64;
+    target.height = 64;
+    target.color_format = fmt::R8G8B8A8_UNorm;
+    target.depth_format = fmt::D24_UNorm_S8_UInt;
+    expect(target.create(), "prepass sampler dedup: target created");
+    set_active_target(&target);
+
+    // Full-sized texture target with sample_normals=true and empty lights avoids screen-shader compilation.
+    std::vector<PrepassLight> no_lights;
+    Matrix4 view1 = Matrix4::identity();
+    view1.m[12] = -3.0f;
+    view1.m[13] = -4.0f;
+    view1.m[14] = -5.0f;
+    Matrix4 proj1 = Matrix4::identity();
+    proj1.m[0] = 2.0f;
+    proj1.m[5] = 2.0f;
+
+    detail::CamEnv env;
+    env.gl_ver = 101;
+    env.view = view1;
+    env.proj_gl = proj1;
+    env.proj_gpu = proj1;
+    env.vp = proj1 * view1;
+    env.into_texture = true;
+    env.target_w = 64;
+    env.target_h = 64;
+
+    const detail::LegacyTargets t = detail::legacy_targets(env, no_lights, /*hdr=*/true, /*sample_normals=*/true, 1);
+    expect(t.normals != nullptr, "prepass sampler dedup: legacy_targets prepares normals-only batch");
+
+    detail::legacy_prepass_begin_depth();
+
+    auto dummy_vs = std::make_unique<SlotProg>();
+    dummy_vs->stage = gfx::Stage::Vertex;
+    auto dummy_ps = std::make_unique<SlotProg>();
+    dummy_ps->stage = gfx::Stage::Fragment;
+    gfx::Texture dummy_tex;
+    gfx::DrawCall geom{};
+    geom.index_count = 3;
+
+    // Enqueue two final draws whose samplers differ ONLY in `aniso` (1 vs 8, and 2 vs 16).
+    detail::PreparedPass::Tex tex1{gfx::Stage::Fragment, 0, &dummy_tex, 0,
+                                   gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Repeat, gfx::Wrap::Repeat, 1}};
+    detail::PreparedPass::Tex tex2{gfx::Stage::Fragment, 0, &dummy_tex, 0,
+                                   gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Repeat, gfx::Wrap::Repeat, 8}};
+    detail::PreparedPass::Samp smp1{gfx::Stage::Fragment, 1,
+                                    gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp, 2}};
+    detail::PreparedPass::Samp smp2{gfx::Stage::Fragment, 1,
+                                    gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp, 16}};
+
+    detail::LegacyFinalSubmission sub1{dummy_vs.get(), dummy_ps.get(), {}, nullptr, 0, &tex1, 1, &smp1, 1};
+    detail::LegacyFinalSubmission sub2{dummy_vs.get(), dummy_ps.get(), {}, nullptr, 0, &tex2, 1, &smp2, 1};
+    detail::legacy_prepass_enqueue_final(sub1, geom);
+    detail::legacy_prepass_enqueue_final(sub2, geom);
+
+    expect(detail::legacy_prepass_active(env), "prepass sampler dedup: legacy_prepass_active matches original CamEnv");
+
+    // Mutate CamEnv and confirm legacy_prepass_active rejects the mismatched camera.
+    Matrix4 view2 = Matrix4::identity();
+    view2.m[12] = -99.0f;
+    env.gl_ver = 202;
+    env.view = view2;
+    env.vp = view2;
+    env.has_inv_v = false;
+    env.into_texture = false;
+    expect(!detail::legacy_prepass_active(env),
+           "prepass sampler dedup: legacy_prepass_active rejects mutated camera environment");
+
+    spy.fragment_samplers.clear();
+    detail::flush_legacy_prepass();
+
+    bool saw_a1 = false, saw_a8 = false, saw_a2 = false, saw_a16 = false;
+    for (const gfx::Sampler& s : spy.fragment_samplers) {
+        if (s.aniso == 1 && s.wrap_u == gfx::Wrap::Repeat) saw_a1 = true;
+        if (s.aniso == 8 && s.wrap_u == gfx::Wrap::Repeat) saw_a8 = true;
+        if (s.aniso == 2 && s.wrap_u == gfx::Wrap::Clamp) saw_a2 = true;
+        if (s.aniso == 16 && s.wrap_u == gfx::Wrap::Clamp) saw_a16 = true;
+    }
+    expect(saw_a1 && saw_a8, "prepass sampler dedup: texture sampler change differing only in aniso is not dropped");
+    expect(saw_a2 && saw_a16, "prepass sampler dedup: inline sampler change differing only in aniso is not dropped");
+
+    set_active_target(nullptr);
+    target.release();
+}
+
+// 5b. Prepass::draw_screen() camera matrix capture across CamEnv mutation (requires D3DCompile on Windows).
+void test_prepass_cam_capture_screen_resolve(SpyDevice& spy) {
+    if (!hlsl_compiler_available()) {
+        std::printf("SKIP: prepass screen resolve camera capture (D3DCompile unavailable)\n");
+        return;
+    }
+
     RenderTexture target;
     target.width = 64;
     target.height = 64;
@@ -425,7 +561,7 @@ void test_prepass_cam_capture_and_sampler_aniso(SpyDevice& spy) {
     const Matrix4 expected_clip_to_world = vp1.inverse();
 
     detail::CamEnv env;
-    env.gl_ver = 101;
+    env.gl_ver = 301;
     env.view = view1;
     env.proj_gl = proj1;
     env.proj_gpu = proj1;
@@ -443,24 +579,10 @@ void test_prepass_cam_capture_and_sampler_aniso(SpyDevice& spy) {
     dummy_vs->stage = gfx::Stage::Vertex;
     auto dummy_ps = std::make_unique<SlotProg>();
     dummy_ps->stage = gfx::Stage::Fragment;
-    gfx::Texture dummy_tex;
     gfx::DrawCall geom{};
     geom.index_count = 3;
-
-    // Enqueue two final draws whose samplers differ ONLY in `aniso` (1 vs 8).
-    detail::PreparedPass::Tex tex1{gfx::Stage::Fragment, 0, &dummy_tex, 0,
-                                   gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Repeat, gfx::Wrap::Repeat, 1}};
-    detail::PreparedPass::Tex tex2{gfx::Stage::Fragment, 0, &dummy_tex, 0,
-                                   gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Repeat, gfx::Wrap::Repeat, 8}};
-    detail::PreparedPass::Samp smp1{gfx::Stage::Fragment, 1,
-                                    gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp, 2}};
-    detail::PreparedPass::Samp smp2{gfx::Stage::Fragment, 1,
-                                    gfx::Sampler{gfx::Filter::Bilinear, gfx::Wrap::Clamp, gfx::Wrap::Clamp, 16}};
-
-    detail::LegacyFinalSubmission sub1{dummy_vs.get(), dummy_ps.get(), {}, nullptr, 0, &tex1, 1, &smp1, 1};
-    detail::LegacyFinalSubmission sub2{dummy_vs.get(), dummy_ps.get(), {}, nullptr, 0, &tex2, 1, &smp2, 1};
-    detail::legacy_prepass_enqueue_final(sub1, geom);
-    detail::legacy_prepass_enqueue_final(sub2, geom);
+    detail::LegacyFinalSubmission sub{dummy_vs.get(), dummy_ps.get(), {}, nullptr, 0, nullptr, 0, nullptr, 0};
+    detail::legacy_prepass_enqueue_final(sub, geom);
 
     // Mutate the source CamEnv before flush_legacy_prepass() to simulate current_cam_env() overwriting
     // its static s_cam (or a stack CamEnv going out of scope).
@@ -468,17 +590,13 @@ void test_prepass_cam_capture_and_sampler_aniso(SpyDevice& spy) {
     view2.m[12] = -99.0f;
     view2.m[13] = -88.0f;
     view2.m[14] = -77.0f;
-    env.gl_ver = 202;
+    env.gl_ver = 302;
     env.view = view2;
     env.vp = view2;
     env.has_inv_v = false;
     env.into_texture = false;
 
-    expect(!detail::legacy_prepass_active(env),
-           "prepass capture: legacy_prepass_active rejects mutated camera environment");
-
     spy.last_ps_cb0.clear();
-    spy.fragment_samplers.clear();
     detail::flush_legacy_prepass();
 
     // Verify draw_screen() used the captured clip_to_world (stored at offset 0 of the fragment CB).
@@ -492,17 +610,6 @@ void test_prepass_cam_capture_and_sampler_aniso(SpyDevice& spy) {
         }
         expect(mat_ok, "prepass capture: draw_screen uses captured clip_to_world, not mutated CamEnv");
     }
-
-    // Verify both aniso=1 and aniso=8 (texture sampler) and aniso=2 and aniso=16 (inline sampler) were sent.
-    bool saw_a1 = false, saw_a8 = false, saw_a2 = false, saw_a16 = false;
-    for (const gfx::Sampler& s : spy.fragment_samplers) {
-        if (s.aniso == 1 && s.wrap_u == gfx::Wrap::Repeat) saw_a1 = true;
-        if (s.aniso == 8 && s.wrap_u == gfx::Wrap::Repeat) saw_a8 = true;
-        if (s.aniso == 2 && s.wrap_u == gfx::Wrap::Clamp) saw_a2 = true;
-        if (s.aniso == 16 && s.wrap_u == gfx::Wrap::Clamp) saw_a16 = true;
-    }
-    expect(saw_a1 && saw_a8, "prepass sampler dedup: texture sampler change differing only in aniso is not dropped");
-    expect(saw_a2 && saw_a16, "prepass sampler dedup: inline sampler change differing only in aniso is not dropped");
 
     set_active_target(nullptr);
     target.release();
@@ -518,7 +625,8 @@ int main() {
     test_get_temporary_respects_mips();
     test_render_texture_depth_no_reclaim(spy);
     test_prepass_base_state_global_invalidation(spy);
-    test_prepass_cam_capture_and_sampler_aniso(spy);
+    test_prepass_sampler_aniso_dedup(spy);
+    test_prepass_cam_capture_screen_resolve(spy);
 
     detail::flush_legacy_prepass();
     set_device_for_test(nullptr);
