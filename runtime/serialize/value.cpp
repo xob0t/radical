@@ -108,7 +108,7 @@ struct Walker {
             if (elem == kNoNode) return fail("vector without element node");
             int32_t count;
             ok = length(count, min_size(elem));
-            if (ok && is_byte_prim(t.nodes[elem].prim)) {
+            if (ok && is_byte_prim(t.nodes[elem].prim) && !t.nodes[elem].aligned()) {
                 v.kind = Value::Kind::Bytes;
                 v.s.assign(reinterpret_cast<const char*>(r.cursor()), static_cast<size_t>(count));
                 r.skip(static_cast<size_t>(count));
@@ -282,7 +282,7 @@ bool skip_node(const TypeTree& t, uint32_t node, ByteReader& r) {
         int32_t count = r.i32();
         if (count < 0 || !r.ok()) return false;
         const TypeNode& e = t.nodes[elem];
-        if (prim_is_scalar(e.prim)) {
+        if (prim_is_scalar(e.prim) && (!e.aligned() || prim_size(e.prim) % 4 == 0)) {
             uint64_t bytes = static_cast<uint64_t>(count) * static_cast<uint64_t>(prim_size(e.prim));
             if (bytes > r.remaining()) { r.fail(); return false; }
             r.skip(static_cast<size_t>(bytes));

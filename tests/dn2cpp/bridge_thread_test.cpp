@@ -307,6 +307,50 @@ int main() {
     expect(attach_detach_ok && g_invoke_registered_ok.load() == 2,
            "bridge-owned attach/detach/re-invoke lifecycle stays consistent");
 
+    // 4. il2cpp_array_class_get() when element_class->desc == nullptr must not double-append "[]".
+    {
+        auto check_type_name = [](Il2CppClass* arr, const char* want_name, const char* want_full) {
+            if (!arr) return false;
+            const char* n = il2cpp_class_get_name(arr);
+            char* tn = il2cpp_type_get_name(il2cpp_class_get_type(arr));
+            const bool ok = n && tn && std::strcmp(n, want_name) == 0 && std::strcmp(tn, want_full) == 0;
+            std::free(tn);
+            return ok;
+        };
+
+        // Synthesized class with desc == nullptr and dyn->full_name empty (only dyn->name = "Byte").
+        Il2CppClass* dyn_byte = alloc_dyn_class();
+        dyn_byte->dyn->name = "Byte";
+        dyn_byte->dyn->value_size = 1;
+        Il2CppClass* byte_arr = il2cpp_array_class_get(dyn_byte, 1);
+        expect(check_type_name(byte_arr, "Byte[]", "Byte[]"),
+               "il2cpp_array_class_get(desc==null, name='Byte', rank=1) produces 'Byte[]' (not 'Byte[][]')");
+
+        // Rank 2 on the same desc==nullptr class produces "Byte[,]" (not "Byte[,][,]").
+        Il2CppClass* byte_arr2d = il2cpp_array_class_get(dyn_byte, 2);
+        expect(check_type_name(byte_arr2d, "Byte[,]", "Byte[,]"),
+               "il2cpp_array_class_get(desc==null, name='Byte', rank=2) produces 'Byte[,]'");
+
+        // Jagged array over a dynamic array class appends one more "[]".
+        Il2CppClass* byte_jagged = il2cpp_array_class_get(byte_arr, 1);
+        expect(check_type_name(byte_jagged, "Byte[][]", "Byte[][]"),
+               "il2cpp_array_class_get(Byte[], rank=1) produces 'Byte[][]'");
+
+        // Synthesized class with desc == nullptr and dyn->full_name populated ("System.Byte").
+        Il2CppClass* dyn_sys_byte = alloc_dyn_class();
+        dyn_sys_byte->dyn->ns = "System";
+        dyn_sys_byte->dyn->name = "Byte";
+        dyn_sys_byte->dyn->full_name = "System.Byte";
+        Il2CppClass* sys_byte_arr = il2cpp_array_class_get(dyn_sys_byte, 1);
+        expect(check_type_name(sys_byte_arr, "Byte[]", "System.Byte[]"),
+               "il2cpp_array_class_get(desc==null, full_name='System.Byte', rank=1) produces 'System.Byte[]'");
+
+        // Null element class produces "Object[]" (not "Object[][]").
+        Il2CppClass* null_arr = il2cpp_array_class_get(nullptr, 1);
+        expect(check_type_name(null_arr, "Object[]", "Object[]"),
+               "il2cpp_array_class_get(nullptr, rank=1) produces 'Object[]' (not 'Object[][]')");
+    }
+
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

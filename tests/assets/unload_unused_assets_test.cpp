@@ -805,6 +805,7 @@ int main() {
                         {200, 49, make_text_payload("ReloadableTxt", text_body)},
                         {300, 1, {}},    // serialized prefab GameObject handle for Test 7
                         {301, 114, {}},  // serialized prefab MonoBehaviour handle for Test 7
+                        {302, 114, {}},  // serialized MonoBehaviour handle for kLoadingSentinel test
                     }));
 
         expect(assets::open(data_dir.string(), schema_dir.string()), "assets::open synthetic data succeeds");
@@ -896,6 +897,29 @@ int main() {
                "scene resolves all three baked texture PPtrs without compacting empty slots");
         player::unload_scene_runtime(scene);
         expect(render::lightmaps().empty(), "unload clears the scene lightmap array");
+
+        // Re-entrant assets::managed_class_of() while g_cache holds kLoadingSentinel() (0x1) must not dereference 0x1.
+        {
+            static bool factory_ran = false;
+            static Il2CppClass* reentrant_cls = reinterpret_cast<Il2CppClass*>(uintptr_t(0xDEAD));
+            factory_ran = false;
+            reentrant_cls = reinterpret_cast<Il2CppClass*>(uintptr_t(0xDEAD));
+            assets::register_factory(ClassID::MonoBehaviour, [](serialize::ObjectHandle h) -> Object* {
+                factory_ran = true;
+                // Called before adopt(), while g_cache[h] == kLoadingSentinel() (0x1).
+                reentrant_cls = assets::managed_class_of(h);
+                auto* mb = new MonoBehaviour();
+                return mb;
+            });
+            Object* loaded_mb = assets::load(assets::db().find(sf, 302));
+            expect(factory_ran && loaded_mb != nullptr && reentrant_cls == nullptr,
+                   "assets::managed_class_of() skips kLoadingSentinel() without crashing during re-entrant load");
+            if (loaded_mb) {
+                assets::forget_object(loaded_mb);
+                retire_object(loaded_mb);
+                flush_graveyard();
+            }
+        }
 
         // Clean up reloaded assets so subsequent tests start clean.
         player::unload_unused_assets("test-reload-cleanup");

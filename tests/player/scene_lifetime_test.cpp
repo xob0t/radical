@@ -28,10 +28,13 @@
 #include "player/director.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/lighting.h"
 #include "render/objects.h"
 #include "render/properties.h"
 #include "render/renderer.h"
+#include "scripting/icalls.h"
 #include "scripting/managed.h"
+#include "text/font.h"
 
 namespace {
 
@@ -437,6 +440,165 @@ int main() {
         });
         player::set_active_scene_changed_observer_for_test(nullptr);
         expect(render::shader_time() == 0.0f, "the next Single load resets the clock");
+    }
+
+    // 8. Reachability for Light.cookie, Font (material/texture), and RenderSettings (skybox/spot_cookie)
+    //    across still_referenced_scene_objects() (UnloadScene) and unload_unused_assets(), plus parity between
+    //    for_each_native_ref() and source_ref_mask().
+    {
+        auto* light_cookie = new render::Texture2D();
+        auto* font_mat = new render::Material();
+        auto* font_tex = new render::Texture2D();
+        auto* skybox_mat = new render::Material();
+        auto* spot_cookie = new render::Texture2D();
+        auto* unreferenced = new render::Texture2D();
+        std::vector<Object*> doomed = {light_cookie, font_mat, font_tex, skybox_mat, spot_cookie, unreferenced};
+
+        auto* light_go = new GameObject();
+        auto* light = new render::Light();
+        light->cookie_id = light_cookie->instance_id;
+        light_go->add_component(light);
+
+        auto* font = new text::Font();
+        font->set_material(font_mat);
+        font->set_texture_for_test(font_tex);
+
+        auto* rs = new render::RenderSettings();
+        rs->skybox_id = skybox_mat->instance_id;
+        rs->spot_cookie_id = spot_cookie->instance_id;
+
+        // Parity check: every ClassID handled by for_each_native_ref() has a non-empty source_ref_mask() even when
+        // component=false, and source_ref_mask(o) covers every emitted reference on concrete objects.
+        const std::vector<ClassID> ref_classes = player::native_ref_source_classes_for_test();
+        bool all_have_mask = !ref_classes.empty();
+        for (ClassID id : ref_classes) {
+            if (player::source_ref_mask_for_test(id, false) == 0) all_have_mask = false;
+        }
+        expect(all_have_mask, "every ClassID in for_each_native_ref() has a non-zero source_ref_mask()");
+        expect(player::verify_native_ref_mask_for_test(light) && player::verify_native_ref_mask_for_test(font) &&
+                   player::verify_native_ref_mask_for_test(rs) && player::verify_native_ref_mask_for_test(light_go),
+               "source_ref_mask() covers every target emitted by for_each_native_ref() for Light/Font/RenderSettings");
+
+        // UnloadScene reachability (still_referenced_scene_objects).
+        const std::unordered_set<Object*> kept = player::still_referenced_scene_objects(doomed);
+        expect(kept.count(light_cookie) == 1, "still_referenced_scene_objects keeps Light.cookie");
+        expect(kept.count(font_mat) == 1 && kept.count(font_tex) == 1,
+               "still_referenced_scene_objects keeps Font material and texture");
+        expect(kept.count(skybox_mat) == 1 && kept.count(spot_cookie) == 1,
+               "still_referenced_scene_objects keeps RenderSettings skybox and spot cookie");
+        expect(kept.count(unreferenced) == 0, "still_referenced_scene_objects does not keep unreferenced texture");
+
+        // UnloadUnusedAssets reachability: persistent assets held by live Light, Font, and RenderSettings survive.
+        for (Object* o : doomed) o->persistent_asset = true;
+        font->hide_flags |= 32u;  // root the Font itself; its material/texture are unloadable candidates
+        rs->hide_flags |= 32u;    // root RenderSettings; its skybox/spot_cookie are unloadable candidates
+        const int32_t light_cookie_id = light_cookie->instance_id;
+        const int32_t font_mat_id = font_mat->instance_id;
+        const int32_t font_tex_id = font_tex->instance_id;
+        const int32_t skybox_mat_id = skybox_mat->instance_id;
+        const int32_t spot_cookie_id = spot_cookie->instance_id;
+        const int32_t unreferenced_id = unreferenced->instance_id;
+
+        player::unload_unused_assets("test-light-font-rendersettings");
+        expect(find_object(light_cookie_id) == light_cookie, "UnloadUnusedAssets keeps Light.cookie");
+        expect(find_object(font_mat_id) == font_mat && find_object(font_tex_id) == font_tex,
+               "UnloadUnusedAssets keeps Font material and texture");
+        expect(find_object(skybox_mat_id) == skybox_mat && find_object(spot_cookie_id) == spot_cookie,
+               "UnloadUnusedAssets keeps RenderSettings skybox and spot cookie");
+        expect(find_object(unreferenced_id) == nullptr, "UnloadUnusedAssets frees unreferenced texture");
+
+        retire_object(light);
+        retire_object(light_go);
+        retire_object(font);
+        retire_object(rs);
+        retire_object(light_cookie);
+        retire_object(font_mat);
+        retire_object(font_tex);
+        retire_object(skybox_mat);
+        retire_object(spot_cookie);
+        flush_graveyard();
+    }
+
+    // 9. Unloading and sceneUnloaded-reported scenes must be rejected by set_active_scene, move_game_object_to_scene,
+    //    CanSetAsActiveScene_Injected, and queue_unload_scene_async.
+    {
+        using CanSetActiveFn = bool (*)(int32_t*);
+        auto* can_set_active = reinterpret_cast<CanSetActiveFn>(icalls::registered_for_test(
+            "UnityEngine.SceneManagement.SceneManager::CanSetAsActiveScene_Injected(UnityEngine.SceneManagement.Scene&)"));
+        expect(can_set_active != nullptr, "CanSetAsActiveScene_Injected icall is registered");
+
+        const int32_t keep_scene = player::add_empty_scene_for_test("KeepScene");
+        const int32_t dying_scene = player::add_empty_scene_for_test("DyingScene");
+        expect(player::set_active_scene(keep_scene), "KeepScene becomes active");
+
+        auto* survivor = new GameObject();
+        survivor->add_component(new Transform());
+        survivor->scene_handle = keep_scene;
+
+        struct UnloadProbeContext {
+            int32_t keep_scene = 0;
+            int32_t dying_scene = 0;
+            GameObject* survivor = nullptr;
+            CanSetActiveFn can_set_active = nullptr;
+            bool saw_unloading = false;
+            bool unloading_ok = false;
+            bool saw_scene_unloaded = false;
+            bool scene_unloaded_ok = false;
+        };
+        static UnloadProbeContext g_probe;
+        g_probe = UnloadProbeContext{keep_scene, dying_scene, survivor, can_set_active, false, false, false, false};
+
+        struct UnloadObserverComponent final : public Component {
+            UnloadObserverComponent() : Component(ClassID::Component) {}
+            void on_retire() override {
+                Component::on_retire();
+                g_probe.saw_unloading = true;
+                int32_t h = g_probe.dying_scene;
+                const bool found = player::find_scene(h) != nullptr;
+                const bool loaded = player::scene_is_loaded(h);
+                const bool can_set = g_probe.can_set_active ? g_probe.can_set_active(&h) : true;
+                const bool set_ok = player::set_active_scene(h);
+                const intptr_t async_op = player::queue_unload_scene_async(h);
+                player::move_game_object_to_scene(g_probe.survivor, h);
+                g_probe.unloading_ok = found && !loaded && !can_set && !set_ok && async_op == 0 &&
+                                       g_probe.survivor->scene_handle == g_probe.keep_scene;
+            }
+        };
+
+        auto* dying_go = new GameObject();
+        dying_go->add_component(new Transform());
+        dying_go->add_component(new UnloadObserverComponent());
+        dying_go->scene_handle = dying_scene;
+
+        player::set_scene_unloaded_observer_for_test([](int32_t h) {
+            if (h != g_probe.dying_scene) return;
+            g_probe.saw_scene_unloaded = true;
+            const player::SceneRecord* rec = player::find_scene(h);
+            const bool loaded = player::scene_is_loaded(h);
+            const bool can_set = g_probe.can_set_active ? g_probe.can_set_active(&h) : true;
+            const bool set_ok = player::set_active_scene(h);
+            const intptr_t async_op = player::queue_unload_scene_async(h);
+            player::move_game_object_to_scene(g_probe.survivor, h);
+            g_probe.scene_unloaded_ok = rec != nullptr && !rec->loaded && !loaded && !can_set && !set_ok &&
+                                        async_op == 0 && g_probe.survivor->scene_handle == g_probe.keep_scene;
+        });
+
+        expect(player::unload_scene_runtime(dying_scene), "unloading DyingScene succeeds");
+        player::set_scene_unloaded_observer_for_test(nullptr);
+        expect(g_probe.saw_unloading && g_probe.unloading_ok,
+               "while unloading: scene_is_loaded/CanSetAsActiveScene/set_active_scene/move/unload_async all reject DyingScene");
+        expect(g_probe.saw_scene_unloaded && g_probe.scene_unloaded_ok,
+               "inside sceneUnloaded: metadata is readable, but active/move/CanSetAsActiveScene/unload_async all reject DyingScene");
+
+        // Sanity: moving to DontDestroyOnLoad (-1) still works, and moving to invalid handle 0 is rejected.
+        player::move_game_object_to_scene(survivor, 0);
+        expect(survivor->scene_handle == keep_scene, "move_game_object_to_scene(0) leaves scene_handle unchanged");
+        player::move_game_object_to_scene(survivor, -1);
+        expect(survivor->scene_handle == -1, "move_game_object_to_scene(-1) moves root to DontDestroyOnLoad");
+
+        retire_object(survivor);
+        player::unload_scene_runtime(keep_scene);
+        flush_graveyard();
     }
 
     std::printf("%s (%d failures)\n", g_failures ? "FAILED" : "ok", g_failures);

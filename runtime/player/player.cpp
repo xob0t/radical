@@ -3755,6 +3755,9 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::Font:
             static_cast<text::Font*>(o)->for_each_ref(by_id);
             break;
+        case ClassID::Light:
+            by_id(static_cast<render::Light*>(o)->cookie_id);
+            break;
         case ClassID::SpriteRenderer: {
             auto* sr = static_cast<render::SpriteRenderer*>(o);
             renderer_refs(sr);
@@ -3907,9 +3910,13 @@ void for_each_native_ref(Object* o, F&& f) {
         case ClassID::AudioSource:
             f(static_cast<audio::AudioSourceComponent*>(o)->clip);
             break;
-        case ClassID::RenderSettings:
-            by_id(static_cast<render::RenderSettings*>(o)->skybox_id);
+        case ClassID::RenderSettings: {
+            auto* rs = static_cast<render::RenderSettings*>(o);
+            by_id(rs->skybox_id);
+            by_id(rs->spot_cookie_id);
+            by_id(rs->default_spot_cookie_id);
             break;
+        }
         case ClassID::Material: {
             auto* m = static_cast<render::Material*>(o);
             f(m->shader);
@@ -4387,7 +4394,8 @@ uint32_t object_ref_category(const Object* o) {
 
 // Conservative superset of target categories that for_each_native_ref() can emit for an object of class `id`
 // (`component`: whether it is a component, so it references its GameObject).
-uint32_t source_ref_mask(ClassID id, bool component) {
+// Every ClassID case in for_each_native_ref() MUST be listed here with a mask covering all emitted target categories.
+constexpr uint32_t source_ref_mask(ClassID id, bool component) {
     uint32_t mask = component ? kRefGameObject : kRefNone;
     switch (id) {
         case ClassID::GameObject:
@@ -4396,6 +4404,7 @@ uint32_t source_ref_mask(ClassID id, bool component) {
         case ClassID::RectTransform:
             return mask | kRefTransform;
         case ClassID::Camera:
+        case ClassID::Light:
             return mask | kRefTexture;
         case ClassID::Canvas:
             return mask | kRefCamera;
@@ -4403,6 +4412,8 @@ uint32_t source_ref_mask(ClassID id, bool component) {
             return mask | kRefMesh | kRefTexture | kRefMaterial;
         case ClassID::Sprite:
             return kRefTexture;
+        case ClassID::Font:
+            return kRefMaterial | kRefTexture | kRefOther;
         case ClassID::SpriteRenderer:
         case ClassID::SpriteMask:
         case ClassID::SpriteShapeRenderer:
@@ -4426,6 +4437,8 @@ uint32_t source_ref_mask(ClassID id, bool component) {
             return kRefAnim | kRefOther;  // StateMachineBehaviour templates
         case ClassID::AudioSource:
             return mask | kRefAudioClip;
+        case ClassID::RenderSettings:
+            return kRefMaterial | kRefTexture;
         case ClassID::Material:
             return kRefShader | kRefTexture;
         case ClassID::Rigidbody2D:
@@ -4457,6 +4470,66 @@ bool refs_only_serialized(ClassID id) {
     return id == ClassID::AnimationClip || id == ClassID::AnimatorController;
 }
 }  // namespace
+
+std::vector<ClassID> native_ref_source_classes_for_test() {
+    return {
+        ClassID::GameObject,
+        ClassID::Transform,
+        ClassID::RectTransform,
+        ClassID::Camera,
+        ClassID::Canvas,
+        ClassID::CanvasRenderer,
+        ClassID::Sprite,
+        ClassID::Font,
+        ClassID::Light,
+        ClassID::SpriteRenderer,
+        ClassID::SpriteMask,
+        ClassID::SpriteShapeRenderer,
+        ClassID::MeshRenderer,
+        ClassID::TilemapRenderer,
+        ClassID::LineRenderer,
+        ClassID::TrailRenderer,
+        ClassID::SkinnedMeshRenderer,
+        ClassID::ParticleSystemRenderer,
+#ifdef RADICAL_PHYSICS3D
+        ClassID::MeshCollider,
+#endif
+        ClassID::MeshFilter,
+        ClassID::Tilemap,
+        ClassID::ParticleSystem,
+        ClassID::Animation,
+        ClassID::Animator,
+        ClassID::AnimatorController,
+        ClassID::AnimatorOverrideController,
+        ClassID::AnimationClip,
+        ClassID::PlayableDirector,
+        ClassID::AudioSource,
+        ClassID::RenderSettings,
+        ClassID::Material,
+        ClassID::Rigidbody2D,
+        ClassID::CircleCollider2D,
+        ClassID::PolygonCollider2D,
+        ClassID::BoxCollider2D,
+        ClassID::CompositeCollider2D,
+        ClassID::EdgeCollider2D,
+        ClassID::CapsuleCollider2D,
+    };
+}
+
+uint32_t source_ref_mask_for_test(ClassID id, bool component) { return source_ref_mask(id, component); }
+
+bool verify_native_ref_mask_for_test(Object* o) {
+    if (!o) return true;
+    const uint32_t exact_mask = source_ref_mask(o);
+    const uint32_t class_mask = source_ref_mask(o->class_id, true);
+    bool ok = true;
+    for_each_native_ref(o, [&](Object* target) {
+        if (!target) return;
+        const uint32_t cat = object_ref_category(target);
+        if ((exact_mask & cat) == 0 || (class_mask & cat) == 0) ok = false;
+    });
+    return ok;
+}
 
 std::unordered_set<Object*> still_referenced_scene_objects(const std::vector<Object*>& doomed) {
     std::unordered_set<Object*> kept;
