@@ -160,6 +160,8 @@ STAGE_META_FILES = frozenset((
 STAGE_HASH_SMALL_BYTES = 4096        # always content-hash tiny staged files against .radical-stage.json
 CLEANUP_WAIT_SECONDS = 45.0          # wait for worker quit/run.txt cleanup + lock release before escalating to kill
 NON_READY_WAIT_SECONDS = 3.0         # grace period for a worker that may have just acquired its lock
+WORKER_READY_GRACE_SECONDS = 30.0    # wait for 2-hop lock.py -> _ab-worker startup to write ready.json
+WORKER_JOIN_WINDOW_SECONDS = 2.0     # after first acquire in a --wait wave, let other free consoles join
 LOCK_NOT_TAKEN = 75
 DEFAULT_SYSTEM_LANGUAGE = "English"
 SCREEN_OFF_ENV = "RADICAL_VITA_SCREEN=off"  # run.txt env line for --screen off (hosts/vita: the game shows black)
@@ -2095,7 +2097,8 @@ def _spawn_ab_worker(host, ctrl_dir, holder, wait_s):
     return subprocess.Popen(cmd, **popen_kw)
 
 
-def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None):
+def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None,
+                        ready_grace=WORKER_READY_GRACE_SECONDS):
     """Spawns lock-wrapped workers for `hosts`. First tries non-blocking acquisition so busy consoles are skipped
     when another console is free. If all requested consoles are busy and wait_s > 0, waits for the first free one."""
     candidates = []
@@ -2113,6 +2116,38 @@ def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None):
     if pool is None:
         pool = _WorkerPool()
 
+    def _log_skipped(acquired, busy, failed, timed_out, locked_at, ended_on_join_window):
+        kept = ", ".join(acquired)
+        for h in candidates:
+            if h in acquired:
+                continue
+            if h in busy:
+                print(f"{h} is busy (lock held); continuing with {kept}", flush=True)
+            elif h in failed:
+                print(f"{h} failed to start (exit {failed[h]}); continuing with {kept}", flush=True)
+            elif h in timed_out:
+                if h in locked_at:
+                    print(f"{h} timed out waiting for ready.json after acquiring lock; continuing with {kept}",
+                          flush=True)
+                elif ended_on_join_window:
+                    print(f"{h} is still busy (lock held); continuing with {kept}", flush=True)
+                else:
+                    print(f"{h} timed out waiting for worker startup; continuing with {kept}", flush=True)
+
+    def _format_failure(context, busy, failed, timed_out, locked_at):
+        parts = []
+        for h in candidates:
+            if h in failed:
+                parts.append(f"{h}: worker failed to start (exit {failed[h]})")
+            elif h in timed_out:
+                if h in locked_at:
+                    parts.append(f"{h}: timed out waiting for ready.json after acquiring lock")
+                else:
+                    parts.append(f"{h}: timed out waiting for worker startup")
+            elif h in busy:
+                parts.append(f"{h}: busy (lock held)")
+        return f"{context}: " + "; ".join(parts)
+
     def launch_wave(wave_hosts, wave_wait, probe_grace):
         procs = {}
         for h in wave_hosts:
@@ -2125,48 +2160,82 @@ def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None):
             procs[h] = (p, cdir)
         acquired = {}
         busy = {}
+        failed = {}
+        locked_at = {}
         deadline = time.monotonic() + probe_grace
         first_acq = None
-        while len(acquired) + len(busy) < len(procs):
+        ended_on_join_window = False
+        while len(acquired) + len(busy) + len(failed) < len(procs):
             now = time.monotonic()
             for h, (p, cdir) in procs.items():
-                if h in acquired or h in busy:
+                if h in acquired or h in busy or h in failed:
+                    continue
+                rc = p.poll()
+                if rc is not None:
+                    if rc == LOCK_NOT_TAKEN:
+                        busy[h] = rc
+                    else:
+                        failed[h] = rc
                     continue
                 ready_data = _read_json_or_none(cdir / "ready.json")
                 if ready_data is not None:
                     acquired[h] = (p, cdir, ready_data)
                     if first_acq is None:
                         first_acq = now
-                elif p.poll() is not None:
-                    busy[h] = p.returncode
-            if wave_wait > 0 and first_acq is not None and (now - first_acq) >= 2.0:
+                elif h not in locked_at and _worker_holds_lock(h, p):
+                    locked_at[h] = now
+
+            if len(acquired) + len(busy) + len(failed) >= len(procs):
                 break
-            if now >= deadline:
-                break
+
+            waiting_locked = any(
+                h not in acquired and h not in busy and h not in failed
+                and h in locked_at and now < locked_at[h] + ready_grace
+                for h in procs
+            )
+            if not waiting_locked:
+                if wave_wait > 0 and first_acq is not None and (now - first_acq) >= WORKER_JOIN_WINDOW_SECONDS:
+                    ended_on_join_window = True
+                    break
+                if now >= deadline:
+                    break
             time.sleep(0.1)
+
+        timed_out = [h for h in wave_hosts if h not in acquired and h not in busy and h not in failed]
 
         # Cleanly cancel any worker that did not acquire in time (promoting if ready.json lands during grace).
         non_acquired = [h for h in wave_hosts if h not in acquired]
         pool.shutdown(hosts=non_acquired)
-        return acquired, busy
+        return acquired, busy, failed, timed_out, locked_at, ended_on_join_window
 
     try:
-        acquired, busy = launch_wave(candidates, wave_wait=0, probe_grace=10.0)
+        acquired, busy, failed, timed_out, locked_at, ended_on_join = launch_wave(
+            candidates, wave_wait=0, probe_grace=ready_grace,
+        )
         if acquired:
-            for h, rc in busy.items():
-                why = "busy (lock held)" if rc == LOCK_NOT_TAKEN else f"exited {rc}"
-                print(f"{h} is {why}; continuing with {', '.join(acquired)}", flush=True)
+            _log_skipped(acquired, busy, failed, timed_out, locked_at, ended_on_join)
             return acquired
+
+        if failed or timed_out or len(busy) != len(candidates):
+            raise device.Failed(_format_failure("failed to start A/B worker(s)", busy, failed, timed_out, locked_at))
 
         if wait_s <= 0:
             raise device.Failed(f"all requested consoles are busy ({', '.join(candidates)}) and --wait is 0")
 
         print(f"all requested consoles are busy ({', '.join(candidates)}); waiting up to {wait_s:.0f} s for a free one",
               flush=True)
-        acquired, _ = launch_wave(candidates, wave_wait=wait_s, probe_grace=wait_s + 10.0)
-        if not acquired:
-            raise device.Failed(f"no console became free within {wait_s:.0f} s")
-        return acquired
+        acquired, busy, failed, timed_out, locked_at, ended_on_join = launch_wave(
+            candidates, wave_wait=wait_s, probe_grace=wait_s + ready_grace,
+        )
+        if acquired:
+            _log_skipped(acquired, busy, failed, timed_out, locked_at, ended_on_join)
+            return acquired
+
+        if failed or timed_out or len(busy) != len(candidates):
+            raise device.Failed(
+                _format_failure(f"failed to acquire console within {wait_s:.0f} s", busy, failed, timed_out, locked_at)
+            )
+        raise device.Failed(f"no console became free within {wait_s:.0f} s")
     except BaseException:
         if owned_pool:
             pool.shutdown()
