@@ -75,7 +75,10 @@ void Stream::request_reseek(int64_t target_frame, int64_t total_missed) {
 
 bool Stream::reseek_on_worker(size_t prefill) {
     if (state_.load(std::memory_order_acquire) != kReseeking) return false;
-    if (cancelled.load(std::memory_order_acquire) || released.load(std::memory_order_acquire)) {
+    auto abandoned = [&] {
+        return cancelled.load(std::memory_order_acquire) || released.load(std::memory_order_acquire);
+    };
+    if (abandoned()) {
         // Leave state_ unchanged (do not publish kFailed): Stop/Play/SetStream owns voice
         // retirement or replacement, so a concurrent mix_block() must not retire the voice
         // before SetStream arrives.
@@ -84,7 +87,7 @@ bool Stream::reseek_on_worker(size_t prefill) {
     const int64_t target = reseek_frame_.load(std::memory_order_acquire);
     const int64_t skipped = reseek_skipped_.load(std::memory_order_acquire);
     if (!decoder_ || target < 0 || !decoder_->seek(target)) {
-        fail();
+        if (!abandoned()) fail();
         return false;
     }
     // Clear finished_/error_ BEFORE resetting ring counters so a concurrent drained() check can never
@@ -98,9 +101,10 @@ bool Stream::reseek_on_worker(size_t prefill) {
     catch_up_skipped_.store(skipped, std::memory_order_release);
     fill(int64_t(std::min(capacity_, prefill)));
     if (error_.load(std::memory_order_acquire)) {
-        fail();
+        if (!abandoned()) fail();
         return false;
     }
+    if (abandoned()) return false;
     state_.store(kOpened, std::memory_order_release);
     return true;
 }
@@ -2533,13 +2537,9 @@ void Mixer::mix_block(float* out) {
                 if (can_skip) {
                     if (delta > 0) v->stream->skip(size_t(delta));
                     v->first_frame = v->cur_index;
-                } else if (delta > 0 && int64_t(avail) > delta) {
-                    // Retries exhausted with partial buffer remaining past delta: skip to exact cursor.
-                    v->stream->skip(size_t(delta));
-                    v->first_frame = v->cur_index;
                 } else {
-                    // Retries exhausted on persistently slow storage: play from the prefill already
-                    // decoded at actual_start rather than discarding it and stalling again.
+                    // Retries exhausted on persistently slow storage: play directly from the prefill
+                    // already decoded at actual_start rather than discarding it or risking an underrun.
                     v->first_frame = v->cur_index = actual_start;
                 }
                 v->catch_up_frac = double(v->frac) * (1.0 / 4294967296.0);

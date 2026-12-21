@@ -3025,6 +3025,57 @@ void test_unpublished_prefill_not_drained() {
     check(!reseek_cancelled && !st->opened() && st->needs_reseek() && !st->drained() && !st->producer_done(),
           "unpublished prefill: cancelled reseek leaves stream non-failed and non-drained");
 
+    // In-flight I/O read failure AFTER cancellation during reseek_on_worker() must ALSO not publish kFailed.
+    {
+        class CancelFailBytes : public Bytes {
+        public:
+            explicit CancelFailBytes(std::vector<uint8_t> b) : bytes_(std::move(b)) {}
+            uint64_t size() const override { return bytes_.size(); }
+            bool in_memory() const override { return false; }
+            bool read(uint64_t off, void* dst, size_t len) override {
+                if (off > bytes_.size() || len > bytes_.size() - off) return false;
+                while (hold.load(std::memory_order_acquire)) {
+                    waiting.store(true, std::memory_order_release);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (fail_reads.load(std::memory_order_acquire)) return false;
+                std::memcpy(dst, bytes_.data() + off, len);
+                return true;
+            }
+            std::atomic<bool> hold{false}, waiting{false}, fail_reads{false};
+
+        private:
+            std::vector<uint8_t> bytes_;
+        };
+        BankSpec big;
+        big.codec = Codec::PCM16;
+        big.channels = 2;
+        big.rate_index = 8;
+        big.samples = 32768;  // 128 KiB > 32 KiB read-ahead so frame 16384 reads through CancelFailBytes
+        auto cf_bytes = std::make_shared<CancelFailBytes>(make_bank(big));
+        std::string cf_err;
+        auto cf_clip = ClipAudio::load("cancel_fail_reseek", cf_bytes, LoadType::Streaming, &cf_err);
+        check(cf_clip && !cf_clip->fully_cached(), "unpublished prefill: loaded clip for cancel-fail reseek");
+        if (cf_clip && !cf_clip->fully_cached()) {
+            auto cf_st = std::make_shared<Stream>(cf_clip, 0, /*loop=*/false, Stream::Owner::Streamer);
+            check(cf_st->open(4096, 4096) == Stream::Opening::Opened, "unpublished prefill: opened cancel-fail stream");
+            cf_bytes->hold.store(true, std::memory_order_release);
+            cf_st->request_reseek(16384, 0);
+            bool worker_ok = true;
+            std::thread worker([&] { worker_ok = cf_st->reseek_on_worker(4096); });
+            check(wait_for([&] { return cf_bytes->waiting.load(std::memory_order_acquire); }),
+                  "unpublished prefill: worker blocked inside reseek_on_worker() I/O");
+            // Cancel stream while I/O is in flight, then fail the read.
+            cf_st->cancelled.store(true, std::memory_order_release);
+            cf_bytes->fail_reads.store(true, std::memory_order_release);
+            cf_bytes->hold.store(false, std::memory_order_release);
+            worker.join();
+            check(!worker_ok && !cf_st->opened() && cf_st->needs_reseek() && !cf_st->drained() &&
+                      !cf_st->producer_done(),
+                  "unpublished prefill: read failure after in-flight cancel does not publish kFailed or drained()");
+        }
+    }
+
     auto failed = std::make_shared<Stream>(clip, 0, /*loop=*/false, Stream::Owner::Streamer);
     failed->fail();
     check(!failed->opened() && failed->available() == 0 && failed->drained() && failed->producer_done(),
@@ -3647,8 +3698,12 @@ void test_virtual_worker_stream_resync() {
                 m.collect();
             }
             hold_bytes->hold.store(false);
-            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4096; }),
-                  "virtual resync (blocked long): stale reseek finished");
+            // Wait until the ring is completely full (wants_fill() == false) so no ordinary top-up read
+            // can race with rearming hold_bytes before block 37 triggers the fresh reseek.
+            check(wait_for([&] {
+                      return victim.stream->opened() && victim.stream->available() >= victim.stream->capacity();
+                  }),
+                  "virtual resync (blocked long): stale reseek finished and filled ring");
             check(victim.stream->first_frame() == 25 * kBlock,
                   "virtual resync (blocked long): stale reseek opened at 25*kBlock (%lld)",
                   (long long)victim.stream->first_frame());
@@ -3702,13 +3757,19 @@ void test_virtual_worker_stream_resync() {
                 m.collect();
             }
             hold_bytes->hold.store(false);
-            check(wait_for([&] { return victim.stream->opened() && victim.stream->available() >= 4096; }),
-                  "virtual resync (bounded retry): reseek #0 opened");
+            // Wait for full ring (wants_fill() == false) before rearming hold_bytes so no top-up read
+            // can be blocked ahead of fresh reseek #1.
+            check(wait_for([&] {
+                      return victim.stream->opened() && victim.stream->available() >= victim.stream->capacity();
+                  }),
+                  "virtual resync (bounded retry): reseek #0 opened and filled ring");
             // Block 56: exhausts kMaxResyncRetries (1) by issuing fresh reseek #1 to 57 * 1024.
             hold_bytes->waiting.store(false);
             hold_bytes->hold.store(true);
             m.render(out.data(), kBlock);
             m.collect();
+            check(!victim.stream->opened() && victim.stream->needs_reseek(),
+                  "virtual resync (bounded retry): block 56 triggered fresh reseek #1");
             check(wait_for([&] { return hold_bytes->waiting.load(); }),
                   "virtual resync (bounded retry): blocked on fresh reseek #1");
             for (int b = 0; b < 12; b++) {  // blocks 57..68 -> cursor at 69 * 1024 (delta = 12288 > capacity AGAIN)
