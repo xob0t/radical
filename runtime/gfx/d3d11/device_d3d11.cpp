@@ -43,6 +43,7 @@ inline void sleep_ms(unsigned ms) {
 #endif
 }
 }  // namespace
+#include "gfx/d3d11/state_keys.h"
 #include "gfx/device.h"
 #include "gfx/gpu_cost.h"
 
@@ -536,7 +537,7 @@ private:
     bool has_scissor_ = false;
 
     std::unordered_map<uint64_t, ID3D11BlendState*> blend_states_;
-    std::unordered_map<uint64_t, ID3D11RasterizerState*> raster_states_;
+    std::unordered_map<d3d11::RasterKey, ID3D11RasterizerState*, d3d11::RasterKeyHash> raster_states_;
     std::unordered_map<uint64_t, ID3D11DepthStencilState*> depth_states_;
     struct LayoutKey {
         uint64_t vs_id = 0;
@@ -936,11 +937,11 @@ D3D11Device::~D3D11Device() {
     }
     for (auto& f : fences_) f.second->Release();
     for (ID3D11Query* q : spare_queries_) q->Release();
-    for (auto& p : blend_states_) p.second->Release();
-    for (auto& p : raster_states_) p.second->Release();
-    for (auto& p : depth_states_) p.second->Release();
-    for (auto& p : layouts_) p.second->Release();
-    for (auto& p : samplers_) p.second->Release();
+    for (auto& p : blend_states_) release(p.second);
+    for (auto& p : raster_states_) release(p.second);
+    for (auto& p : depth_states_) release(p.second);
+    for (auto& p : layouts_) release(p.second);
+    for (auto& p : samplers_) release(p.second);
     for (auto& stage : constants_)
         for (CB& cb : stage) release(cb.buf);
     release(defaults_);
@@ -1536,8 +1537,7 @@ void D3D11Device::set_sampler(Stage stage, int slot, const Sampler& s) {
 }
 
 ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
-    uint64_t key = uint64_t(b.src) | uint64_t(b.dst) << 8 | uint64_t(b.src_alpha) << 16 | uint64_t(b.dst_alpha) << 24 |
-                   uint64_t(b.op) << 32 | uint64_t(b.op_alpha) << 40 | uint64_t(b.write_mask) << 48;
+    const uint64_t key = d3d11::blend_state_key(b);
     ID3D11BlendState*& s = blend_states_[key];
     if (!s) {
         D3D11_BLEND_DESC bd = {};
@@ -1562,35 +1562,24 @@ ID3D11BlendState* D3D11Device::blend_state(const BlendState& b) {
 }
 
 ID3D11RasterizerState* D3D11Device::raster_state(const PipelineState& st) {
-    int32_t ofs_f, ofs_u;
-    std::memcpy(&ofs_f, &st.offset_factor, 4);
-    std::memcpy(&ofs_u, &st.offset_units, 4);
-    uint64_t key = uint64_t(st.cull) | uint64_t(st.front_ccw) << 2 | uint64_t(st.depth_clip) << 3 | uint64_t(st.scissor) << 4 |
-                   (uint64_t(uint32_t(ofs_f)) * 31 + uint64_t(uint32_t(ofs_u))) << 5;
+    const d3d11::RasterKey key = d3d11::RasterKey::from(st);
     ID3D11RasterizerState*& s = raster_states_[key];
     if (!s) {
         D3D11_RASTERIZER_DESC rd = {};
         rd.FillMode = D3D11_FILL_SOLID;
-        rd.CullMode = st.cull == 0 ? D3D11_CULL_NONE : st.cull == 1 ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
-        rd.FrontCounterClockwise = st.front_ccw;
-        rd.DepthBias = INT(st.offset_units);
-        rd.SlopeScaledDepthBias = st.offset_factor;
-        rd.DepthClipEnable = st.depth_clip;
-        rd.ScissorEnable = st.scissor;
+        rd.CullMode = key.cull == 0 ? D3D11_CULL_NONE : key.cull == 1 ? D3D11_CULL_FRONT : D3D11_CULL_BACK;
+        rd.FrontCounterClockwise = key.front_ccw;
+        rd.DepthBias = key.depth_bias;
+        rd.SlopeScaledDepthBias = key.slope_bias();
+        rd.DepthClipEnable = key.depth_clip;
+        rd.ScissorEnable = key.scissor;
         dev_->CreateRasterizerState(&rd, &s);
     }
     return s;
 }
 
 ID3D11DepthStencilState* D3D11Device::depth_state(const PipelineState& st) {
-    uint64_t key = uint64_t(st.ztest) | (uint64_t(st.zwrite) << 8) | (uint64_t(st.stencil.enabled) << 9);
-    if (st.stencil.enabled) {
-        key |= (uint64_t(st.stencil.read_mask) << 10) | (uint64_t(st.stencil.write_mask) << 18);
-        key |= (uint64_t(st.stencil.front.comp & 15) << 26) | (uint64_t(st.stencil.front.pass & 7) << 30) |
-               (uint64_t(st.stencil.front.fail & 7) << 33) | (uint64_t(st.stencil.front.zfail & 7) << 36);
-        key |= (uint64_t(st.stencil.back.comp & 15) << 39) | (uint64_t(st.stencil.back.pass & 7) << 43) |
-               (uint64_t(st.stencil.back.fail & 7) << 46) | (uint64_t(st.stencil.back.zfail & 7) << 49);
-    }
+    const uint64_t key = d3d11::depth_state_key(st);
     ID3D11DepthStencilState*& s = depth_states_[key];
     if (!s) {
         D3D11_DEPTH_STENCIL_DESC dd = {};
@@ -1726,7 +1715,7 @@ void D3D11Device::draw(const DrawCall& c) {
         ps_bound_ = true;
         counters().state_changes++;
     }
-    ID3D11BlendState* bs = blend_state(c.state.blend);
+    ID3D11BlendState* bs = blend_state(draw_blend(ps, c.state.blend));
     if (cur_blend_ != bs) {
         const float factor[4] = {0, 0, 0, 0};
         ctx_->OMSetBlendState(bs, factor, 0xffffffffu);
@@ -1808,8 +1797,9 @@ void D3D11Device::cost_op(gpu_cost::OpKind kind, const DrawCall* c, uint64_t pix
     op.pixels = pixels;
     if (c) {
         op.program = gpu_cost::program_index(c->ps);
-        op.blend = c->state.blend.enabled();
-        op.color = c->state.blend.write_mask != 0 && (color_ || !depth_);
+        const BlendState blend = draw_blend(c->ps, c->state.blend);
+        op.blend = blend.enabled();
+        op.color = blend.write_mask != 0 && (color_ || !depth_);
         op.vertices = c->index_count;
     }
     cost_cur_.ops.push_back(op);

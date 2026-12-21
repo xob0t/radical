@@ -758,6 +758,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(variant_select SOURCES tests/render/variant_select_test.cpp RUNTIME)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).
   radical_add_test(grab SOURCES tests/render/grab_test.cpp RUNTIME BUILD_DIR GPU)
+  # D3D11 pipeline state keys (RasterKey, blend/depth keys) and draw_blend(ps, state.blend) parity.
+  radical_add_test(d3d11_state SOURCES tests/render/d3d11_state_test.cpp RUNTIME BUILD_DIR)
   # A long run's driver memory stays bounded: DXVK's descriptor sets are recycled each frame (hidden window).
   radical_add_test(frame_end SOURCES tests/render/frame_end_test.cpp RUNTIME BUILD_DIR GPU)
   # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
