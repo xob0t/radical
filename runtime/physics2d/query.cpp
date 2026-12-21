@@ -799,13 +799,22 @@ void collider_cast_impl(Collider2D* const* casters, size_t caster_count, Vector2
         if (!detail::in_world(c) || c->fixtures.empty()) continue;
         SmallBuf<const b2Shape*, 32> shapes;
         SmallBuf<b2Transform, 32> starts;
-        const bool is_capsule = c->class_id == ClassID::CapsuleCollider2D;
-        if (is_capsule) {
-            // Put the capsule's center box ahead of its end-cap circles (matching CapsuleCast in query_shapes) so
-            // overlapping casts resolve against the capsule body first.
+        b2PolygonShape capsule_box;
+        bool has_capsule_box = false;
+        if (c->class_id == ClassID::CapsuleCollider2D) {
+            // Put the capsule's center box ahead of its end-cap circles with m_radius = 0 (matching CapsuleCast in
+            // query_shapes) so AABB, b2TestOverlap, overlap_manifold, and b2ShapeCast all use the exact capsule width
+            // (2*r) consistently.
             for (b2Fixture* fx : c->fixtures) {
                 if (fx->GetShape()->GetType() == b2Shape::e_polygon) {
-                    shapes.push_back(fx->GetShape());
+                    if (!has_capsule_box) {
+                        capsule_box = *static_cast<const b2PolygonShape*>(fx->GetShape());
+                        capsule_box.m_radius = 0.0f;
+                        has_capsule_box = true;
+                        shapes.push_back(&capsule_box);
+                    } else {
+                        shapes.push_back(fx->GetShape());
+                    }
                     starts.push_back(c->host->GetTransform());
                 }
             }
@@ -821,9 +830,7 @@ void collider_cast_impl(Collider2D* const* casters, size_t caster_count, Vector2
                 starts.push_back(c->host->GetTransform());
             }
         }
-        // A CapsuleCollider2D's inner box already spans the capsule width (2*r), so its overlap manifold uses radius 0.
-        const float poly_radius_override = is_capsule ? 0.0f : -1.0f;
-        cast_shapes(shapes.data(), starts.data(), shapes.size(), d, dist, f, skip, poly_radius_override, out);
+        cast_shapes(shapes.data(), starts.data(), shapes.size(), d, dist, f, skip, -1.0f, out);
     }
     sort_hits(out);
     rescale_fractions(out, abs_distance);

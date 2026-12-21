@@ -3870,6 +3870,33 @@ int main() {
                        collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_out, true).empty(),
                    "CapsuleCollider2D.Cast matches CapsuleCast point/normal and useNormalAngle filtering");
 
+            // Near-miss gap (0.015 between IsoBox x=101 and vertical capsule left edge x=101.015 at center 101.265):
+            // must NOT false-overlap in b2TestOverlap, so zero-dir misses and moving left hits even with
+            // queriesStartInColliders = false for both CapsuleCast and CapsuleCollider2D.Cast.
+            GameObject* cap_gap_go = make_go("cap_gap", {101.265f, 0.0f, 0.0f}, 12);
+            add_body(cap_gap_go, 1);
+            auto* cap_gap_col = new Collider2D(ClassID::CapsuleCollider2D);
+            cap_gap_col->size = box_sz;
+            cap_gap_col->direction = 0;
+            cap_gap_go->add_component(cap_gap_col);
+            mark_dirty();
+            steps(1);
+
+            const Vector2 gap_pos{101.265f, 0.0f};
+            settings().queries_start_in_colliders = true;
+            expect(shape_cast(2, gap_pos, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                       collider_cast({cap_gap_col}, {0.0f, 0.0f}, 0.01f, f_iso, true).empty(),
+                   "0.015 near-miss gap: zero-dir CapsuleCast and CapsuleCollider2D.Cast do not false-overlap");
+            settings().queries_start_in_colliders = false;
+            auto sc_gap = shape_cast(2, gap_pos, box_sz, 0.0f, 0, {-1.0f, 0.0f}, 1.0f, f_iso);
+            auto cc_gap = collider_cast({cap_gap_col}, {-1.0f, 0.0f}, 1.0f, f_iso, true);
+            expect(sc_gap.size() == 1 && sc_gap[0].collider == iso_col && sc_gap[0].distance > 0.0f &&
+                       sc_gap[0].normal.x == 1.0f && cc_gap.size() == 1 && cc_gap[0].collider == iso_col &&
+                       cc_gap[0].distance > 0.0f && cc_gap[0].normal.x == 1.0f,
+                   "0.015 near-miss gap with queriesStartInColliders=false: moving left hits for both CapsuleCast and CapsuleCollider2D.Cast");
+            settings().queries_start_in_colliders = true;
+
+            destroy(cap_gap_go);
             destroy(cap_go);
         }
         (void)trig_col;

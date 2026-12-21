@@ -20,6 +20,7 @@ namespace RadicalConformance
         Collider2D m_casterChildOffset;
         Collider2D m_casterRotOffset;
         Collider2D m_casterCapsule;
+        Collider2D m_casterCapsuleGap;
         Rigidbody2D m_rbInside;
         Rigidbody2D m_rbEdge;
         Rigidbody2D m_rbFar;
@@ -145,6 +146,18 @@ namespace RadicalConformance
                 cap.size = new Vector2(0.5f, 0.9f);
                 cap.direction = CapsuleDirection2D.Vertical;
                 m_casterCapsule = cap;
+            }
+            {
+                var go = new GameObject("CasterCapsuleGap");
+                go.transform.SetParent(transform, false);
+                go.transform.position = new Vector3(101.265f, 0f, 0f);
+                go.layer = LayerCasterExtra;
+                var rb = go.AddComponent<Rigidbody2D>();
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                var cap = go.AddComponent<CapsuleCollider2D>();
+                cap.size = new Vector2(0.5f, 0.9f);
+                cap.direction = CapsuleDirection2D.Vertical;
+                m_casterCapsuleGap = cap;
             }
         }
 
@@ -438,6 +451,29 @@ namespace RadicalConformance
             n = m_casterCapsule.Cast(Vector2.zero, NormalFilter(maskIso, 0f, 10f, true), hits, 0.01f, true);
             Conf.Add("col_cap_na_out_0_10", HitsStr(hits, n));
             Conf.End();
+
+            // --- 7d. Near-miss gap (0.015 between IsoBox x=101 and vertical capsule left edge x=101.015) ---
+            {
+                Vector2 gapPos = new Vector2(101.265f, 0f);
+                bool prevSi = Physics2D.queriesStartInColliders;
+                Conf.Begin("capsule_near_gap");
+                Physics2D.queriesStartInColliders = true;
+                n = Physics2D.CapsuleCast(gapPos, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.zero, filterIso, hits, 0.01f);
+                Conf.Add("cap_z_si1", HitNames(hits, n));
+                n = m_casterCapsuleGap.Cast(Vector2.zero, filterIso, hits, 0.01f, true);
+                Conf.Add("col_z_si1", HitNames(hits, n));
+                n = Physics2D.CapsuleCast(gapPos, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.left, filterIso, hits, 1f);
+                Conf.Add("cap_l_si1", n > 0 ? hits[0].collider.name + ";d=" + (hits[0].distance > 0f ? "pos" : "zero") + ";n=" + Conf.V(hits[0].normal) : "0");
+                n = m_casterCapsuleGap.Cast(Vector2.left, filterIso, hits, 1f, true);
+                Conf.Add("col_l_si1", n > 0 ? hits[0].collider.name + ";d=" + (hits[0].distance > 0f ? "pos" : "zero") + ";n=" + Conf.V(hits[0].normal) : "0");
+                Physics2D.queriesStartInColliders = false;
+                n = Physics2D.CapsuleCast(gapPos, capSize, CapsuleDirection2D.Vertical, 0f, Vector2.left, filterIso, hits, 1f);
+                Conf.Add("cap_l_si0", n > 0 ? hits[0].collider.name + ";d=" + (hits[0].distance > 0f ? "pos" : "zero") + ";n=" + Conf.V(hits[0].normal) : "0");
+                n = m_casterCapsuleGap.Cast(Vector2.left, filterIso, hits, 1f, true);
+                Conf.Add("col_l_si0", n > 0 ? hits[0].collider.name + ";d=" + (hits[0].distance > 0f ? "pos" : "zero") + ";n=" + Conf.V(hits[0].normal) : "0");
+                Conf.End();
+                Physics2D.queriesStartInColliders = prevSi;
+            }
 
             // --- 8. queriesStartInColliders = false ---
             bool prevStartIn = Physics2D.queriesStartInColliders;
