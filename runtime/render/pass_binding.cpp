@@ -262,7 +262,7 @@ namespace detail {
 
 DrawEnv make_env(const Matrix4& world) {
     const CamEnv& cam = current_cam_env();
-    return {world, &cam, cam.into_texture};
+    return {world, &cam, cam.into_texture, matrix_det3(world) < 0.0f};
 }
 
 }  // namespace detail
@@ -409,11 +409,25 @@ struct DrawMatrixScratch {
     bool has_mvp = false;
     bool has_mv = false;
     bool has_inv = false;
+    bool has_neg_det = false;
+    bool neg_det = false;
 };
+
+inline bool world_has_neg_det(const Matrix4& world, bool world_is_identity, DrawMatrixScratch* scratch = nullptr) {
+    if (world_is_identity) return false;
+    if (scratch) {
+        if (!scratch->has_neg_det) {
+            scratch->neg_det = matrix_det3(world) < 0.0f;
+            scratch->has_neg_det = true;
+        }
+        return scratch->neg_det;
+    }
+    return matrix_det3(world) < 0.0f;
+}
 
 inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& world, const CamEnv& cam,
                                 uint8_t* buf, size_t size, bool world_is_identity = false,
-                                DrawMatrixScratch* scratch = nullptr) {
+                                DrawMatrixScratch* scratch = nullptr, const bool* precomputed_neg_det = nullptr) {
     if (kind == Builtins::None) return false;
     if (cp.offset < 0 || size_t(cp.offset) >= size) return true;
     switch (kind) {
@@ -477,7 +491,9 @@ inline bool write_builtin_param(uint8_t kind, const CBParam& cp, const Matrix4& 
         case Builtins::CameraProjection: write_fast_mat(cp, cam.proj_gl.m, buf, size); return true;
         case Builtins::CameraInvProjection: write_fast_mat(cp, cam.proj_gl_inverse().m, buf, size); return true;
         case Builtins::WorldTransformParams: {
-            const float v[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            const bool neg = world_is_identity ? false
+                             : (precomputed_neg_det ? *precomputed_neg_det : world_has_neg_det(world, false, scratch));
+            const float v[4] = {0.0f, 0.0f, 0.0f, neg ? -1.0f : 1.0f};
             write_fast_vec(cp, v, buf, size);
             return true;
         }
@@ -627,7 +643,7 @@ void write_param(const CBParam& cp, const DrawEnv& e, const Props& p, uint8_t* b
         return;
     }
     if (cp.builtin_kind != Builtins::None) {
-        write_builtin_param(cp.builtin_kind, cp, e.world, *e.cam, buf, size);
+        write_builtin_param(cp.builtin_kind, cp, e.world, *e.cam, buf, size, false, nullptr, &e.neg_det);
         return;
     }
     if (const PropValue* pv = lookup(cp.prop, p)) {
@@ -667,7 +683,7 @@ float state_float(const StateValue& sv, const Props& p) {
 const StencilOverride* g_stencil_override = nullptr;
 uint8_t g_reserved_stencil_bits = 0;
 
-gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_texture) {
+gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool front_ccw) {
     gfx::PipelineState st;
     auto u8 = [&](const StateValue& sv) -> uint8_t {
         const float f = state_float(sv, p);
@@ -694,7 +710,7 @@ gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_t
     st.depth_clip = u8(s.zclip) != 0;
     st.offset_factor = state_float(s.offset_factor, p);
     st.offset_units = state_float(s.offset_units, p);
-    st.front_ccw = into_texture;
+    st.front_ccw = front_ccw;
     if (s.has_stencil) {
         auto resolve_face = [&](const StencilOpState& face, const StencilOpState& base) -> gfx::StencilFace {
             gfx::StencilFace f;
@@ -873,7 +889,7 @@ bool prepare_pass(const ShaderData& sd, const ShaderPass& pass, const Props& pro
     out.ps = ps;
     prepare_stage(gfx::Stage::Vertex, *vs, env, props, out);
     prepare_stage(gfx::Stage::Fragment, *ps, env, props, out);
-    out.state = resolve_state(pass.state, props, env.into_texture);
+    out.state = resolve_state(pass.state, props, env.into_texture ^ env.neg_det);
     apply_engine_stencil(out.state, g_stencil_override, g_reserved_stencil_bits);
     return true;
 }
@@ -1019,7 +1035,7 @@ bool draw_pass_resolved(gfx::Device* dev, const ShaderPass& pass, const ProgramV
     bind_stage_direct(dev, gfx::Stage::Fragment, ps, programs.ps, env, props);
     geometry.vs = programs.vs;
     geometry.ps = programs.ps;
-    geometry.state = resolve_state(pass.state, props, env.into_texture);
+    geometry.state = resolve_state(pass.state, props, env.into_texture ^ env.neg_det);
     if (g_light_scissor_active) geometry.state.scissor = true;
     apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
     return dev->draw_checked(geometry);
@@ -2342,14 +2358,12 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
                 }
                 const uint8_t bk = cp.builtin_kind;
                 if (bk != Builtins::None) {
-                    if (bk == Builtins::WorldTransformParams) {
-                        const float one_w[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                        write_fast_vec(cp, one_w, dst, sz);
-                    } else if (bk == Builtins::ColorSpaceDouble) {
+                    if (bk == Builtins::ColorSpaceDouble) {
                         const float two[4] = {2.0f, 2.0f, 2.0f, 2.0f};
                         write_fast_vec(cp, two, dst, sz);
                     } else if (bk == Builtins::ObjectToWorld || bk == Builtins::WorldToObject ||
-                               bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV) {
+                               bk == Builtins::MatrixMVP || bk == Builtins::MatrixMV ||
+                               bk == Builtins::WorldTransformParams) {
                         lay.per_draw_env_patches.push_back({cb_idx, &cp});
                     } else if (bk == Builtins::Time || bk == Builtins::SinTime || bk == Builtins::CosTime ||
                                bk == Builtins::DeltaTime) {
@@ -2738,7 +2752,7 @@ inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size) {
 }
 
 bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const ShaderData& sd, const Material::PassCache& pc,
-                                Material::PassDrawPlan& plan, const CamEnv& cam, Texture* sprite_main_tex,
+                                Material::PassDrawPlan& plan, const CamEnv& cam, bool neg_det, Texture* sprite_main_tex,
                                 const gfx::DrawCall& call, const gfx::PipelineState* state = nullptr,
                                 gfx::Program* replay_ps = nullptr, gfx::Program* replay_vs = nullptr,
                                 const gfx::DrawIndexRange* ranges = nullptr, size_t range_count = 0) {
@@ -2831,7 +2845,7 @@ bool submit_pass_draw_plan_body(gfx::Device* dev, Material* material, const Shad
     geometry.vs = replay_vs ? replay_vs : pc.programs.vs;
     geometry.ps = replay_ps ? replay_ps : pc.programs.ps;
     geometry.state = state ? *state : plan.base_state;
-    geometry.state.front_ccw = cam.into_texture;
+    geometry.state.front_ccw = cam.into_texture ^ neg_det;
     if (g_light_scissor_active) geometry.state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
         apply_engine_stencil(geometry.state, g_stencil_override, g_reserved_stencil_bits);
@@ -2860,10 +2874,13 @@ bool execute_pass_draw_plan_runs(gfx::Device* dev, Material* material, const Sha
                                  DrawMatrixScratch* scratch = nullptr, const gfx::DrawIndexRange* ranges = nullptr,
                                  size_t range_count = 0) {
     const CamEnv* cam_ptr = nullptr;
+    DrawMatrixScratch local_scratch;
+    DrawMatrixScratch* use_scratch = scratch ? scratch : &local_scratch;
     Material::PassDrawPlan& plan =
-        ensure_and_update_pass_draw_plan(material, sd, pass, pc, kind, world, world_is_identity, cam_ptr, scratch);
-    return submit_pass_draw_plan_body(dev, material, sd, pc, plan, *cam_ptr, sprite_main_tex, call, nullptr, nullptr,
-                                      nullptr, ranges, range_count);
+        ensure_and_update_pass_draw_plan(material, sd, pass, pc, kind, world, world_is_identity, cam_ptr, use_scratch);
+    const bool neg_det = world_has_neg_det(world, world_is_identity, use_scratch);
+    return submit_pass_draw_plan_body(dev, material, sd, pc, plan, *cam_ptr, neg_det, sprite_main_tex, call, nullptr,
+                                      nullptr, nullptr, ranges, range_count);
 }
 
 bool execute_pass_draw_plan(gfx::Device* dev, Material* material, const ShaderData& sd, const ShaderPass& pass,
@@ -2900,9 +2917,11 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
                                                   size_t sec_count, const PropertySheet* mpb, const Matrix4& world,
                                                   const gfx::DrawCall& call, bool world_is_identity) {
     const CamEnv* cam_ptr = nullptr;
+    DrawMatrixScratch local_scratch;
     Material::PassDrawPlan& plan = ensure_and_update_pass_draw_plan(
-        material, sd, pass, pc, DrawPlanKind::PlainSprite, world, world_is_identity, cam_ptr);
+        material, sd, pass, pc, DrawPlanKind::PlainSprite, world, world_is_identity, cam_ptr, &local_scratch);
     const CamEnv& cam = *cam_ptr;
+    const bool neg_det = world_has_neg_det(world, world_is_identity, &local_scratch);
     const PlainSpriteIds& sids = plain_sprite_ids();
 
     struct ActiveOvr {
@@ -2972,7 +2991,7 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
     }
 
     if (ovr_count == 0) {
-        submit_pass_draw_plan_body(dev, material, sd, pc, plan, cam, main_tex, call);
+        submit_pass_draw_plan_body(dev, material, sd, pc, plan, cam, neg_det, main_tex, call);
         return;
     }
 
@@ -3167,10 +3186,10 @@ void execute_pass_draw_plan_with_sprite_overrides(gfx::Device* dev, Material* ma
         static PropertySheet state_ovr_sheet;
         build_sprite_override_sheet(state_ovr_sheet, main_tex, alpha_tex, sec_tex, sec_count, mpb);
         const Props state_props{&state_ovr_sheet, &material->props, &sd, nullptr};
-        geometry.state = resolve_state(pass.state, state_props, cam.into_texture);
+        geometry.state = resolve_state(pass.state, state_props, cam.into_texture ^ neg_det);
     } else {
         geometry.state = plan.base_state;
-        geometry.state.front_ccw = cam.into_texture;
+        geometry.state.front_ccw = cam.into_texture ^ neg_det;
     }
     if (g_light_scissor_active) geometry.state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
@@ -3410,8 +3429,10 @@ struct SpriteSpotDraw {
         if (sc.kind == LightScissorKind::Full) return false;
 
         const CamEnv* current;
+        DrawMatrixScratch local_scratch;
         auto& plan = ensure_and_update_pass_draw_plan(material, sd, pass, add, DrawPlanKind::PlainSprite, world,
-                                                     false, current);
+                                                     false, current, &local_scratch);
+        const bool neg_det = world_has_neg_det(world, false, &local_scratch);
         gfx::PipelineState state = plan.base_state;
         const gfx::BlendState blend = gfx::draw_blend(add.programs.ps, state.blend);
         const bool replay_alpha = (blend.write_mask & 1) != 0;
@@ -3430,13 +3451,14 @@ struct SpriteSpotDraw {
             state.blend.write_mask = 1;
             auto* alpha = dev->sprite_alpha_program(base.programs.vs, base.programs.ps, base.ps->layout, state.blend);
             if (sc.requires_alpha_program && !alpha) return false;
-            submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, main_tex, call, &state, alpha);
+            submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, neg_det, main_tex, call,
+                                       &state, alpha);
         }
         if (sc.kind == LightScissorKind::Clipped) {
             if (!opaque) state.blend.write_mask = blend.write_mask & 14;
             state.scissor = true;
             dev->set_scissor(sc.rect);
-            submit_pass_draw_plan_body(dev, material, sd, add, plan, cam, main_tex, call, &state);
+            submit_pass_draw_plan_body(dev, material, sd, add, plan, cam, neg_det, main_tex, call, &state);
             if (volume) dev->set_scissor(*volume);
         }
         return true;
@@ -4022,8 +4044,9 @@ bool draw_light_grid(SpriteSpotDraw& sprite, Material* material, const ShaderDat
     dev->set_constants(gfx::Stage::Fragment, 7, clip_st, 16);
     g_lit_block = ol.base;
     g_light_scissor_active = false;
-    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, sprite.main_tex, c, &draw_state, ps,
-                               grid_vs);
+    const bool neg_det = matrix_det3(sprite.world) < 0.0f;
+    submit_pass_draw_plan_body(dev, material, sd, base, *base.plan_sprite, cam, neg_det, sprite.main_tex, c,
+                               &draw_state, ps, grid_vs);
     dev->set_texture(gfx::Stage::Fragment, 15, nullptr);
     return true;
 }
@@ -4626,6 +4649,10 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
 
     const bool ready = prevalidated ? true : cached_draw_binding_ready(b, material, extra_keywords, camera_pass_only);
     if (ready) {
+        const bool world_changed_fast = !env_unchanged && !b.world.bit_equals(world);
+        if (world_changed_fast) {
+            b.state.front_ccw = b.into_texture ^ (matrix_det3(world) < 0.0f);
+        }
         if (!b.env_params.empty() && !(env_unchanged && !b.reads_camera_params)) {
             const bool target_changed = (b.target_w != g_target_w || b.target_h != g_target_h);
             const bool proj_changed = !b.proj.bit_equals(g_gl.proj);
@@ -4657,7 +4684,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                     bool param_dirty = false;
                     switch (ep.kind) {
                         case Builtins::ObjectToWorld:
-                        case Builtins::WorldToObject: param_dirty = world_changed; break;
+                        case Builtins::WorldToObject:
+                        case Builtins::WorldTransformParams: param_dirty = world_changed; break;
                         case Builtins::MatrixV:
                         case Builtins::MatrixInvV: param_dirty = view_changed; break;
                         case Builtins::MatrixVP: param_dirty = view_changed || proj_changed; break;
@@ -4679,7 +4707,8 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                     if (ep.kind == Builtins::MatrixMVP) {
                         write_fast_mat(cp, cur_mvp.m, cb.bytes.data(), cb.bytes.size());
                     } else {
-                        write_builtin_param(ep.kind, cp, world, *env.cam, cb.bytes.data(), cb.bytes.size());
+                        write_builtin_param(ep.kind, cp, world, *env.cam, cb.bytes.data(), cb.bytes.size(), false,
+                                            nullptr, &env.neg_det);
                     }
                     if (ep.cb_index < 64) dirty_cb_mask |= (uint64_t(1) << ep.cb_index);
                     else dirty_cb_overflow = true;
@@ -4706,6 +4735,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                 b.cam_ortho = cor;
             }
         }
+        if (world_changed_fast) b.world = world;
         if (!b.time_params.empty()) {
             const float st = shader_time();
             const float dt = player::state.delta_time;
@@ -4818,8 +4848,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             for (const CBParam& cp : cb.params) {
                 write_param(cp, env, props, out.bytes.data(), out.bytes.size());
                 const uint8_t kind = bi.kind_of(cp.prop);
-                if (kind != Builtins::None && kind != Builtins::WorldTransformParams &&
-                    kind != Builtins::ColorSpaceDouble) {
+                if (kind != Builtins::None && kind != Builtins::ColorSpaceDouble) {
                     if (kind == Builtins::Time || kind == Builtins::SinTime || kind == Builtins::CosTime ||
                         kind == Builtins::DeltaTime) {
                         b.time_params.push_back({cb_idx, &cp, kind});
@@ -4833,6 +4862,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
                         } else if (kind == Builtins::MatrixMVP) {
                             b.reads_mvp = true;
                         } else if (kind == Builtins::ObjectToWorld || kind == Builtins::WorldToObject ||
+                                   kind == Builtins::WorldTransformParams ||
                                    kind == Builtins::MatrixVP || kind == Builtins::MatrixV ||
                                    kind == Builtins::MatrixInvV || kind == Builtins::MatrixMV) {
                             b.reads_world_or_view = true;
@@ -4887,7 +4917,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     record_pass_state_global_deps(b, pass.state, props);
     b.vs = pc->programs.vs;
     b.ps = pc->programs.ps;
-    b.state = resolve_state(pass.state, props, env.into_texture);
+    b.state = resolve_state(pass.state, props, env.into_texture ^ env.neg_det);
     apply_engine_stencil(b.state, g_stencil_override, g_reserved_stencil_bits);
 
     b.dev = dev;
@@ -5376,7 +5406,8 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     g_lit_block = nullptr;
     if (plan_reads_override(final_plan)) return LegacyCachedResult::FallbackSlow;
     const CamEnv& cam = cam_ptr ? *cam_ptr : *final_cam_ptr;
-    base_state.front_ccw = cam.into_texture;
+    const bool neg_det = world_has_neg_det(world, world_is_identity, &mat_scratch);
+    base_state.front_ccw = cam.into_texture ^ neg_det;
 
     const auto cur_final_snap = Material::LegacyPrepassCache::PassStateSnap::of(final->state);
     const auto& final_lay = *final_plan.layout;
@@ -5533,7 +5564,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     }
 
     gfx::PipelineState final_state = final_plan.base_state;
-    final_state.front_ccw = cam.into_texture;
+    final_state.front_ccw = cam.into_texture ^ neg_det;
     if (g_light_scissor_active) final_state.scissor = true;
     if (g_stencil_override || g_reserved_stencil_bits) {
         apply_engine_stencil(final_state, g_stencil_override, g_reserved_stencil_bits);
@@ -5643,8 +5674,8 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         if (normals_gpu && separate) flush_legacy_prepass_fast();
         if (!normals_gpu) base_state.blend.write_mask = 0;
         legacy_prepass_begin_depth();
-        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, nullptr, geometry, &base_state,
-                                   nullptr, nullptr, ranges, range_count);
+        submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, neg_det, nullptr, geometry,
+                                   &base_state, nullptr, nullptr, ranges, range_count);
 
         constexpr size_t kStackCB = 16, kStackTex = 32, kStackSmp = 32;
         LegacyFinalCB stack_cbs[kStackCB];
@@ -5698,8 +5729,8 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         } else {
             if (!ensure_base_plan()) return LegacyCachedResult::FallbackSlow;
             base_state.blend.write_mask = 0;
-            submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, nullptr, geometry,
-                                       &base_state, nullptr, nullptr, ranges, range_count);
+            submit_pass_draw_plan_body(dev, material, sd, cache.base_pc, *base_plan_ptr, cam, neg_det, nullptr,
+                                       geometry, &base_state, nullptr, nullptr, ranges, range_count);
         }
         // Bind final pass resources directly without building temporary descriptor arrays.
         for (size_t i = 0; i < n_cb; ++i) {
@@ -6091,7 +6122,7 @@ bool detail::submit_skybox_draw(Material* mat, const CamEnv& sky, const gfx::Dra
         mat, sd, sub->passes.front(), *pc, DrawPlanKind::Direct, Matrix4::identity(), true, cam_ptr, nullptr, &sky);
     gfx::PipelineState st = plan.base_state;
     st.zwrite = false;
-    submit_pass_draw_plan_body(dev, mat, sd, *pc, plan, sky, nullptr, call, &st);
+    submit_pass_draw_plan_body(dev, mat, sd, *pc, plan, sky, false, nullptr, call, &st);
     return true;
 }
 

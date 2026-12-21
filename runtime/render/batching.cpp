@@ -111,7 +111,8 @@ uint8_t programs_cpu_transform_flags(const ProgramVariant* vs, const ProgramVari
 
     if (has_o2w_canon) {
         bool ok = read_count(vs, b.object_to_world) == 1 && !reads(ps, b.object_to_world);
-        for (int32_t id : {b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mvp, b.glstate_mv})
+        for (int32_t id : {b.world_to_object, b.world_transform_params, b.matrix_mvp, b.matrix_mv, b.glstate_mvp,
+                           b.glstate_mv})
             ok = ok && !reads(vs, id) && !reads(ps, id);
         if (ok) {
             if (vs->canonical_object_transform) return 3u;
@@ -124,7 +125,8 @@ uint8_t programs_cpu_transform_flags(const ProgramVariant* vs, const ProgramVari
         static const bool allow_mvp_snap = env_switch("RADICAL_SPRITE_BATCH_MVP_SNAP", false);
         bool ok = read_count(vs, b.glstate_mvp) == 1 && !reads(ps, b.glstate_mvp);
         if (!allow_mvp_snap && reads(vs, b.screen_params)) ok = false;
-        for (int32_t id : {b.object_to_world, b.world_to_object, b.matrix_mvp, b.matrix_mv, b.glstate_mv})
+        for (int32_t id : {b.object_to_world, b.world_to_object, b.world_transform_params, b.matrix_mvp, b.matrix_mv,
+                           b.glstate_mv})
             ok = ok && !reads(vs, id) && !reads(ps, id);
         if (ok) return 2u;
     }
@@ -727,6 +729,9 @@ void draw_items(Camera* cam, std::vector<Item>& items) {
             draw_item(it);
             release_item(it);
             continue;
+        }
+        if (cand.state.cull != 0 || cand.state.stencil.enabled) {
+            cand.state.front_ccw = identity_env.into_texture ^ (matrix_det3(q.matrix) < 0.0f);
         }
         bool exact = cpu_exact_matrix(q.matrix) && cpu_exact_positions(it.mesh->channel(0));
         if (!batch.items.empty()) {

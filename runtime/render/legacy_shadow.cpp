@@ -190,11 +190,7 @@ struct Caster {
 // Fast exact upper 3x3 inverse for affine world matrices (bottom row 0,0,0,1),
 // plus det3 for winding sign. Falls back to full Matrix4::inverse() if projective.
 // Shadow caster shaders only read the upper 3x3 of worldToObject for normal transformation.
-inline float compute_det3(const Matrix4& w) {
-    return w.m[0] * (w.m[5] * w.m[10] - w.m[9] * w.m[6]) -
-           w.m[4] * (w.m[1] * w.m[10] - w.m[9] * w.m[2]) +
-           w.m[8] * (w.m[1] * w.m[6] - w.m[5] * w.m[2]);
-}
+inline float compute_det3(const Matrix4& w) { return matrix_det3(w); }
 
 inline Matrix4 affine_normal_inverse(const Matrix4& w, float det3) {
     if (w.m[3] != 0.0f || w.m[7] != 0.0f || w.m[11] != 0.0f || w.m[15] != 1.0f) return w.inverse();

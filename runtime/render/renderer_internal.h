@@ -254,6 +254,7 @@ struct DrawEnv {
     Matrix4 world = Matrix4::identity();
     const CamEnv* cam = &kDefaultCamEnv;
     bool into_texture = false;
+    bool neg_det = false;
 };
 
 DrawEnv make_env(const Matrix4& world);

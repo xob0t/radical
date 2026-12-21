@@ -269,6 +269,14 @@ struct Matrix4 {
 };
 static_assert(sizeof(Matrix4) == 64, "UnityEngine.Matrix4x4 is 64 bytes");
 
+// Upper-left 3x3 determinant of a column-major 4x4 matrix (negative for odd-negative scale /
+// mirrored transforms that flip triangle winding and unity_WorldTransformParams.w).
+inline float matrix_det3(const Matrix4& w) {
+    return w.m[0] * (w.m[5] * w.m[10] - w.m[9] * w.m[6]) -
+           w.m[4] * (w.m[1] * w.m[10] - w.m[9] * w.m[2]) +
+           w.m[8] * (w.m[1] * w.m[6] - w.m[5] * w.m[2]);
+}
+
 // GL.GetGPUProjectionMatrix for D3D11: z from [-1, 1] to reversed [1, 0], and y flipped when
 // rendering into a texture (so v = 0 stays the bottom row of the image).
 inline Matrix4 gpu_projection(const Matrix4& p, bool into_texture) {

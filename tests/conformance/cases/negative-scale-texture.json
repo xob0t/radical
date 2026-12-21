@@ -1,0 +1,6 @@
+{
+  "probe": "negative-scale",
+  "case": "texture",
+  "fps": 50,
+  "graphics": true
+}

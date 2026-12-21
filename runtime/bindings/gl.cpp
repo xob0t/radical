@@ -38,3 +38,9 @@ RADICAL_ICALL("UnityEngine.GL::ImmediateColor(System.Single,System.Single,System
               gl_immediate_color_icall, (float r, float g, float b, float a)) {
     gl_color({r, g, b, a});
 }
+
+RADICAL_ICALL("UnityEngine.GL::GetGPUProjectionMatrix_Injected(UnityEngine.Matrix4x4&,System.Boolean,UnityEngine.Matrix4x4&)",
+              void, gl_get_gpu_projection_matrix_icall,
+              (const Matrix4* proj, bool render_into_texture, Matrix4* ret)) {
+    if (proj && ret) *ret = gpu_projection(*proj, render_into_texture);
+}

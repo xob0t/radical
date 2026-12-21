@@ -1,0 +1,5 @@
+{
+  "probe": "gpu-projection",
+  "fps": 50,
+  "graphics": true
+}
