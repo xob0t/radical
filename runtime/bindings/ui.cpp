@@ -10,6 +10,7 @@
 #include "core/object.h"
 #include "player/player.h"
 #include "render/camera.h"
+#include "render/renderer.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/managed.h"
@@ -118,10 +119,7 @@ RADICAL_ICALL("UnityEngine.Canvas::set_vertexColorAlwaysGammaSpace_Injected(Syst
 RADICAL_ICALL("UnityEngine.Canvas::get_pixelPerfect_Injected(System.IntPtr)", bool, canvas_get_pixel_perfect,
               (intptr_t self)) {
     auto* c = object_cast<Canvas>(self);
-    if (!c) return false;
-    if (c->override_pixel_perfect) return c->pixel_perfect;
-    Canvas* root = c->root_canvas();
-    return root ? root->pixel_perfect : c->pixel_perfect;
+    return c ? c->effective_pixel_perfect() : false;
 }
 
 RADICAL_ICALL("UnityEngine.Canvas::set_pixelPerfect_Injected(System.IntPtr,System.Boolean)", void,
@@ -730,34 +728,152 @@ RADICAL_DIRECT_VOID0("UnityEngine.CanvasRenderer::Clear()", cr_clear_direct, cr_
 
 namespace {
 
-// A point of an element (in its local space) moved onto the screen's pixel grid, on a screen-space canvas. The point
-// goes to the root canvas's pixels (its local space times the scale factor, from the screen position of its pivot), is
-// rounded there (halves up, as Unity does: conformance probe pixeladjust), and comes back. False (the point as it is) on a world-space canvas or one with no
-// scale.
-bool pixel_adjust(Vector2 point, Transform* elem, Canvas* canvas, Vector2& out) {
-    out = point;
-    if (!elem || !canvas) return false;
+// Strict 4x4 matrix inversion matching Unity's Matrix4x4::Invert_Full: double-precision cofactors avoid
+// premature float32 determinant underflow on tiny uniform scales (e.g. 1e-20), while singular matrices
+// (any zero-scale axis, including Z) fail and return false rather than identity.
+bool invert_4x4_strict(const Matrix4& m, Matrix4& out) {
+    double a[16];
+    for (int i = 0; i < 16; ++i) a[i] = double(m.m[i]);
+    double inv[16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] +
+             a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] -
+             a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] +
+             a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] -
+              a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] -
+             a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] +
+             a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] -
+             a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] +
+              a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] +
+             a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] -
+             a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] +
+              a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] -
+              a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] -
+             a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] +
+             a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] -
+              a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] +
+              a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+    const double det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if (det == 0.0 || !std::isfinite(det)) {
+        out = Matrix4{};
+        return false;
+    }
+    const double idet = 1.0 / det;
+    for (int i = 0; i < 16; ++i) out.m[i] = float(inv[i] * idet);
+    return true;
+}
+
+// Element-local to root-canvas-local transform matrix, and its strict 4x4 inverse.
+// Returns true if the transform is invertible; false if singular (e.g. any zero-scale axis on elem or an ancestor).
+bool elem_to_root_matrices(const Transform* elem, const Transform* root_t, Matrix4& elem_to_root,
+                           Matrix4& root_to_elem) {
+    if (elem == root_t) {
+        elem_to_root = Matrix4::identity();
+        root_to_elem = Matrix4::identity();
+        return true;
+    }
+    // Fast path when elem is a descendant of root_t: compose local TRS chain directly without round-tripping
+    // through root_t's world transform.
+    constexpr int kStackMax = 64;
+    const Transform* stack_buf[kStackMax];
+    std::vector<const Transform*> heap_buf;
+    int count = 0;
+    bool under_root = false;
+    for (const Transform* cur = elem; cur && !cur->is_destroyed(); cur = cur->parent) {
+        if (cur == root_t) {
+            under_root = true;
+            break;
+        }
+        if (count < kStackMax) {
+            stack_buf[count++] = cur;
+        } else {
+            if (heap_buf.empty()) heap_buf.assign(stack_buf, stack_buf + kStackMax);
+            heap_buf.push_back(cur);
+            count++;
+        }
+        if (count > 4096) break;
+    }
+    if (under_root) {
+        elem_to_root = Matrix4::identity();
+        for (int i = count - 1; i >= 0; --i) {
+            const Transform* node = heap_buf.empty() ? stack_buf[i] : heap_buf[size_t(i)];
+            elem_to_root = compose_transform_local(elem_to_root, node);
+        }
+        return invert_4x4_strict(elem_to_root, root_to_elem);
+    }
+    Matrix4 world_to_root;
+    if (!invert_4x4_strict(transform_local_to_world(root_t), world_to_root)) {
+        elem_to_root = Matrix4{};
+        root_to_elem = Matrix4{};
+        return false;
+    }
+    elem_to_root = world_to_root * transform_local_to_world(elem);
+    return invert_4x4_strict(elem_to_root, root_to_elem);
+}
+
+struct PixelAdjustContext {
+    Matrix4 elem_to_root;
+    Matrix4 root_to_elem;
+    float ox = 0.0f;
+    float oy = 0.0f;
+    float k = 1.0f;
+    bool singular = false;
+
+    Vector3 snap_to_root(Vector2 pt) const {
+        const Vector3 local = elem_to_root.point(Vector3{pt.x, pt.y, 0.0f});
+        const float sx = std::floor(ox + local.x * k + 0.5f);
+        const float sy = std::floor(oy + local.y * k + 0.5f);
+        return Vector3{(sx - ox) / k, (sy - oy) / k, local.z};
+    }
+};
+
+// Prepares pixel adjustment for `elem` on `canvas`. Returns false when adjustment does not apply (null
+// arguments, non-pixel-perfect canvas, world-space canvas, or non-positive scaleFactor), in which case callers
+// return the unadjusted point/rect. When adjustment applies but the element's transform is singular (any zero
+// scale axis on `elem` or an ancestor), returns true with `ctx.singular = true`, matching Unity's zero result.
+bool prepare_pixel_adjust(Transform* elem, Canvas* canvas, PixelAdjustContext& ctx) {
+    if (!elem || !canvas || !canvas->effective_pixel_perfect()) return false;
     Canvas* root = canvas->root_canvas();
-    if (!root || root->effective_render_mode() == 2 || root->scale_factor <= 0 || !root->game_object) return false;
-    Transform* rt = root->game_object->transform();
-    if (!rt) return false;
+    if (!root || root->effective_render_mode() == 2 || root->scale_factor <= 0.0f || !root->game_object) return false;
+    Transform* root_t = root->game_object->transform();
+    if (!root_t) return false;
+    if (!elem_to_root_matrices(elem, root_t, ctx.elem_to_root, ctx.root_to_elem)) {
+        ctx.singular = true;
+        return true;
+    }
     Vector2 pivot{0.5f, 0.5f};
-    if (rt->class_id == ClassID::RectTransform) pivot = static_cast<RectTransform*>(rt)->pivot;
+    if (root_t->class_id == ClassID::RectTransform) pivot = static_cast<RectTransform*>(root_t)->pivot;
     const Rect screen = root->pixel_rect();
-    const float ox = screen.x + screen.width * pivot.x, oy = screen.y + screen.height * pivot.y;
-    const float k = root->scale_factor;
-    const Vector3 local = rt->inverse_transform_point(elem->transform_point(Vector3{point.x, point.y, 0}));
-    const float sx = std::floor(ox + local.x * k + 0.5f), sy = std::floor(oy + local.y * k + 0.5f);
-    const Vector3 snapped = elem->inverse_transform_point(rt->transform_point(Vector3{(sx - ox) / k, (sy - oy) / k, local.z}));
-    out = Vector2{snapped.x, snapped.y};
+    ctx.ox = screen.x + screen.width * pivot.x;
+    ctx.oy = screen.y + screen.height * pivot.y;
+    ctx.k = root->scale_factor;
+    ctx.singular = false;
     return true;
 }
 
 }  // namespace
 
-// RectTransformUtility.PixelAdjustRect: the element's rect with its corners moved onto the screen's pixel grid
-// (Graphic.GetPixelAdjustedRect asks only on pixel-perfect screen-space canvases; Image, RawImage and the rest draw
-// that rect). Both corners snap as PixelAdjustPoint snaps a point, so an edge never sits half way across a pixel.
+// RectTransformUtility.PixelAdjustRect: moves the four edges of the element's rect onto the screen's pixel
+// grid on a pixel-perfect screen-space canvas (conformance probes pixeladjust and pixeladjust-edge).
+// Non-pixel-perfect, world-space, or null canvases return the unadjusted rect; singular transforms (any zero
+// scale axis on the element or an ancestor) return Rect(0,0,0,0), matching Unity's 4x4 matrix inversion.
+// Unity snaps the four edge midpoints — (x, cy), (x+w, cy), (cx, y), (cx, y+h) — and when both sides of a
+// non-zero dimension collapse to the same screen pixel, expands that axis by 1 canvas unit before transforming
+// back to local space.
 RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System.IntPtr,System.IntPtr,UnityEngine.Rect&)",
               void, rtu_pixel_adjust_rect, (intptr_t rt_ptr, intptr_t canvas_ptr, Rect* ret)) {
     if (!ret) return;
@@ -768,17 +884,29 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustRect_Injected(System
     }
     const Rect r = rt->rect();
     *ret = r;
-    Vector2 a, b;
-    auto* canvas = object_cast<Canvas>(canvas_ptr);
-    if (!pixel_adjust(Vector2{r.x, r.y}, rt, canvas, a) || !pixel_adjust(Vector2{r.x + r.width, r.y + r.height}, rt, canvas, b))
+    PixelAdjustContext ctx;
+    if (!prepare_pixel_adjust(rt, object_cast<Canvas>(canvas_ptr), ctx)) return;
+    if (ctx.singular) {
+        *ret = Rect{0, 0, 0, 0};
         return;
-    const float x0 = std::min(a.x, b.x), y0 = std::min(a.y, b.y);
-    *ret = Rect{x0, y0, std::max(a.x, b.x) - x0, std::max(a.y, b.y) - y0};
+    }
+    const float cx = r.x + r.width * 0.5f;
+    const float cy = r.y + r.height * 0.5f;
+    Vector3 left_root = ctx.snap_to_root(Vector2{r.x, cy});
+    Vector3 right_root = ctx.snap_to_root(Vector2{r.x + r.width, cy});
+    Vector3 bot_root = ctx.snap_to_root(Vector2{cx, r.y});
+    Vector3 top_root = ctx.snap_to_root(Vector2{cx, r.y + r.height});
+    if (r.width != 0.0f && left_root.x == right_root.x && left_root.y == right_root.y) right_root.x = left_root.x + 1.0f;
+    if (r.height != 0.0f && bot_root.x == top_root.x && bot_root.y == top_root.y) top_root.y = bot_root.y + 1.0f;
+    const Vector3 left = ctx.root_to_elem.point(left_root);
+    const Vector3 right = ctx.root_to_elem.point(right_root);
+    const Vector3 bot = ctx.root_to_elem.point(bot_root);
+    const Vector3 top = ctx.root_to_elem.point(top_root);
+    *ret = Rect{left.x, bot.y, right.x - left.x, top.y - bot.y};
 }
 
-// RectTransformUtility.PixelAdjustPoint: a point of an element moved onto the screen's pixel grid, on a screen-space
-// canvas (Graphic.PixelAdjustPoint asks only on pixel-perfect ones; UI.Text moves its whole mesh by what its first
-// vertex moves).
+// RectTransformUtility.PixelAdjustPoint: a point of an element moved onto the screen's pixel grid, on a
+// pixel-perfect screen-space canvas (UI.Text moves its whole mesh by what its first vertex moves).
 RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(UnityEngine.Vector2&,System.IntPtr,System.IntPtr,UnityEngine.Vector2&)",
               void, rtu_pixel_adjust_point, (const Vector2* point, intptr_t elem_ptr, intptr_t canvas_ptr, Vector2* ret)) {
     if (!ret) return;
@@ -786,7 +914,15 @@ RADICAL_ICALL("UnityEngine.RectTransformUtility::PixelAdjustPoint_Injected(Unity
         *ret = Vector2{0, 0};
         return;
     }
-    pixel_adjust(*point, object_cast<Transform>(elem_ptr), object_cast<Canvas>(canvas_ptr), *ret);
+    *ret = *point;
+    PixelAdjustContext ctx;
+    if (!prepare_pixel_adjust(object_cast<Transform>(elem_ptr), object_cast<Canvas>(canvas_ptr), ctx)) return;
+    if (ctx.singular) {
+        *ret = Vector2{0, 0};
+        return;
+    }
+    const Vector3 snapped = ctx.root_to_elem.point(ctx.snap_to_root(*point));
+    *ret = Vector2{snapped.x, snapped.y};
 }
 
 // RectTransformUtility.RectangleContainsScreenPoint (GraphicRaycaster's hit test). `offset` is

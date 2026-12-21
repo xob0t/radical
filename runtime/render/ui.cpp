@@ -399,6 +399,10 @@ bool on_ui_transform_changed(Transform* t) {
         for (Component* c : go->components) {
             if (!c || c->is_destroyed() || c->class_id != ClassID::Canvas) continue;
             auto* cv = static_cast<Canvas*>(c);
+            if (cv->pp_watching) {
+                cv->pp_transform_gen++;
+                any_watching = true;
+            }
             if (canvas_cache_watches_transform(cv, t)) {
                 cv->transform_gen++;
                 if (cv->dirty_transform_count <= Canvas::kMaxDirtyTransforms) {
@@ -3680,6 +3684,8 @@ bool sync_canvas_enable_order(Canvas* c) {
         return true;
     }
     c->enable_order = 0;
+    c->pp_watching = false;
+    c->pp_last_sync_transform_gen = 0;
     if (c->draw_cache && c->draw_cache->valid) c->draw_cache->clear();
     return false;
 }
@@ -3688,6 +3694,8 @@ void Canvas::on_retire() {
     g_active_canvases.remove(this);
     clear_overlay_composite_caches_for_canvas(this);
     draw_cache.reset();
+    pp_watching = false;
+    pp_last_sync_transform_gen = 0;
     world_camera = nullptr;
     driven_rt = nullptr;
     driven_parent = nullptr;
@@ -4254,6 +4262,81 @@ std::shared_ptr<const std::vector<Canvas*>> cached_active_canvases() {
     return cached_snap;
 }
 
+uint64_t chain_max_transform_version(const Transform* t) {
+    uint64_t v = 0;
+    int depth = 0;
+    for (const Transform* cur = t; cur && !cur->is_destroyed() && ++depth <= 256; cur = cur->parent) {
+        if (cur->transform_version > v) v = cur->transform_version;
+    }
+    return v;
+}
+
+// Pre-order walk of one active pixel-perfect screen-space Canvas's owned subtree (stopping at nested
+// Canvas components, which handle their own subtrees or suppress them when disabled). Marks every active
+// Transform in the subtree with ui_transform_watched so subsequent moves bump canvas->pp_transform_gen,
+// and collects OnRectTransformDimensionsChange targets for every CanvasRenderer whose ancestor-chain
+// transform_version changed since the previous canvas update (matching Unity's native pixelPerfect pass:
+// conformance probe pixeladjust-move).
+void walk_pixel_perfect_canvas(GameObject* go, bool is_canvas_root, uint64_t parent_max_tver, bool baseline_only,
+                               std::vector<DimensionTarget>& targets) {
+    if (!go || go->is_destroyed() || !go->active_self()) return;
+    CanvasRenderer* cr = nullptr;
+    for (Component* c : go->components) {
+        if (!c || c->is_destroyed()) continue;
+        if (!is_canvas_root && c->class_id == ClassID::Canvas) return;
+        if (c->class_id == ClassID::CanvasRenderer) cr = static_cast<CanvasRenderer*>(c);
+    }
+    Transform* t = go->transform();
+    if (!t || t->is_destroyed()) return;
+    const uint64_t cur_max_tver = std::max(parent_max_tver, t->transform_version);
+    t->ui_transform_watched = true;
+    if (cr) {
+        if (!baseline_only && cr->pp_transform_ver != 0 && cur_max_tver != cr->pp_transform_ver) {
+            collect_go_targets(go, DimensionMessage::Self, targets);
+        }
+        cr->pp_transform_ver = cur_max_tver;
+    }
+    for (Transform* ch : t->children) {
+        if (ch && !ch->is_destroyed() && ch->game_object) {
+            walk_pixel_perfect_canvas(ch->game_object, false, cur_max_tver, baseline_only, targets);
+        }
+    }
+}
+
+void notify_pixel_perfect_moved_renderers() {
+    const auto active = cached_active_canvases();
+    if (active->empty()) return;
+    const uint64_t ui_struct_gen = ui_structure_generation();
+    std::vector<DimensionTarget> targets;
+    for (Canvas* c : *active) {
+        if (!live_active_canvas(c)) continue;
+        if (c->effective_render_mode() == 2 || !c->effective_pixel_perfect()) {
+            c->pp_watching = false;
+            c->pp_last_sync_transform_gen = 0;
+            continue;
+        }
+        Transform* ct = c->game_object ? c->game_object->transform() : nullptr;
+        if (!ct || ct->is_destroyed()) continue;
+        const uint64_t root_tver = chain_max_transform_version(ct);
+        const bool baseline_only = (c->pp_last_sync_transform_gen == 0);
+        if (!baseline_only && c->pp_transform_gen == c->pp_last_sync_transform_gen &&
+            c->structure_gen == c->pp_last_sync_structure_gen &&
+            ui_struct_gen == c->pp_last_sync_ui_structure_gen &&
+            ct->subtree_structure_version == c->pp_last_sync_subtree_ver &&
+            root_tver == c->pp_last_sync_root_tver) {
+            continue;
+        }
+        c->pp_watching = true;
+        walk_pixel_perfect_canvas(c->game_object, true, root_tver, baseline_only, targets);
+        c->pp_last_sync_transform_gen = c->pp_transform_gen;
+        c->pp_last_sync_structure_gen = c->structure_gen;
+        c->pp_last_sync_ui_structure_gen = ui_struct_gen;
+        c->pp_last_sync_subtree_ver = ct->subtree_structure_version;
+        c->pp_last_sync_root_tver = root_tver;
+    }
+    send_dimensions_change(targets);
+}
+
 }  // namespace
 
 void prepare_canvases() {
@@ -4378,6 +4461,10 @@ void prepare_canvases() {
 
     // 5. Final refresh only if a callback changed camera/scaleFactor/canvas driving state.
     drive_root_canvases_if_dirty(false);
+
+    // 6. On pixel-perfect screen-space canvases, notify CanvasRenderers whose transform moved
+    //    (after willRenderCanvases, matching Unity: Graphics mark vertices dirty for the next frame).
+    notify_pixel_perfect_moved_renderers();
 }
 
 bool has_active_canvases() {
