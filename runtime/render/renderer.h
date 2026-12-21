@@ -180,8 +180,16 @@ void forget_textures_in_renderer(const std::vector<const Texture*>& sorted);
 // Whether `t` is referenced by a pending PreparedPass or unsubmitted draw batch (so memory
 // reclaim must not destroy it before submission).
 bool texture_pending_draw(const gfx::Texture* t);
+// Marks that at least one RenderTexture has a deferred Release() pending for the next present_frame().
+void mark_render_texture_released();
 // Drops queued draws that name a destroyed camera, mesh or material (run before every graveyard flush).
 void drop_destroyed_references();
+struct FrameSweepStats {
+    uint64_t rt_release_sweeps = 0;
+    uint64_t canvas_camera_sweeps = 0;
+};
+FrameSweepStats frame_sweep_stats_for_test();
+void reset_frame_sweep_stats_for_test();
 // Visits every native Object* referenced by queued draws, staged quads, or active pass overrides (for UnloadUnusedAssets).
 void for_each_queued_draw_object(void (*fn)(Object*, void*), void* ctx);
 

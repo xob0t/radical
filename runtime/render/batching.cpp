@@ -362,20 +362,27 @@ bool draw_batch(Batch& b) {
         uint32_t vc = uint32_t(m->vertex_count());
         for (int s = 0; s < n; s++) {
             const MeshBlob* blob = m->channel(streams[s].ch);
-            size_t es = blob->element_bytes();
-            uint8_t* dst = &g_batch_vertices[streams[s].offset + size_t(base) * streams[s].stride];
-            for (uint32_t v = 0; v < vc; v++) std::memcpy(dst + v * streams[s].stride, blob->data() + v * es, es);
+            const size_t es = blob->element_bytes();
+            const size_t stride = streams[s].stride;
+            const uint8_t* src = blob->data();
+            uint8_t* dst = &g_batch_vertices[streams[s].offset + size_t(base) * stride];
             if (streams[s].ch == 0 && !b.same_matrix) {
                 const Matrix4& w = q->matrix;
+                const float w00 = w.at(0, 0), w11 = w.at(1, 1), w22 = w.at(2, 2);
+                const float w03 = w.at(0, 3), w13 = w.at(1, 3), w23 = w.at(2, 3);
                 for (uint32_t v = 0; v < vc; v++) {
-                    float* p = reinterpret_cast<float*>(dst + v * streams[s].stride);
+                    float sp[3];
+                    std::memcpy(sp, src + size_t(v) * es, sizeof(sp));
                     // As the vertex program does: the product rounded, then the add (this file is
                     // built with -ffp-contract=off, so the compiler doesn't fuse them).
-                    float x = p[0] * w.at(0, 0), y = p[1] * w.at(1, 1), z = p[2] * w.at(2, 2);
-                    p[0] = x + w.at(0, 3);
-                    p[1] = y + w.at(1, 3);
-                    p[2] = z + w.at(2, 3);
+                    const float x = sp[0] * w00, y = sp[1] * w11, z = sp[2] * w22;
+                    const float dp[3] = {x + w03, y + w13, z + w23};
+                    std::memcpy(dst + size_t(v) * stride, dp, sizeof(dp));
                 }
+            } else if (stride == es) {
+                std::memcpy(dst, src, size_t(vc) * es);
+            } else {
+                for (uint32_t v = 0; v < vc; v++) std::memcpy(dst + size_t(v) * stride, src + size_t(v) * es, es);
             }
         }
         const MeshBlob* ib = m->indices(q->submesh);

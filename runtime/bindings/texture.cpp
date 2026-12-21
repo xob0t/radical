@@ -728,7 +728,10 @@ RADICAL_ICALL("UnityEngine.RenderTexture::Release_Injected(System.IntPtr)", void
               (intptr_t self)) {
     if (auto* rt = object_cast<RenderTexture>(self)) {
         rt->buffer_token = 0;
-        if (rt->created()) rt->released = true;
+        if (rt->created()) {
+            rt->released = true;
+            mark_render_texture_released();
+        }
     }
 }
 

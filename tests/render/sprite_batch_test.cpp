@@ -3202,6 +3202,7 @@ int main() {
                 desc.height = 16;
                 rt->apply_descriptor(desc);
                 rt->released = true;
+                mark_render_texture_released();
                 rt->create();
                 expect(!cached_draw_binding_ready(rt_binding, mat_static, nullptr, false),
                        "13d: resizing RT via apply_descriptor invalidates CachedDrawBinding");
@@ -3215,6 +3216,7 @@ int main() {
                 desc.height = 64;
                 rt->apply_descriptor(desc);
                 rt->released = true;
+                mark_render_texture_released();
                 rt->create();
                 expect(!cached_draw_binding_ready(rt_binding, mat_static, nullptr, false),
                        "13d: height-only RT descriptor resize invalidates CachedDrawBinding");
