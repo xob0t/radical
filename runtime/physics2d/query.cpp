@@ -52,8 +52,19 @@ void keep_nearest(OutVec& out, uint32_t mark, const Hit& h) {
     }
 }
 
+inline bool float_before(float a, float b) {
+    const bool an = std::isnan(a), bn = std::isnan(b);
+    if (an != bn) return !an;  // non-NaN values before NaN
+    return a < b;
+}
+
 bool hit_before(const Hit& a, const Hit& b) {
-    if (a.fraction != b.fraction) return a.fraction < b.fraction;
+    if (float_before(a.fraction, b.fraction)) return true;
+    if (float_before(b.fraction, a.fraction)) return false;
+    const float za = detail::depth_of(a.collider);
+    const float zb = detail::depth_of(b.collider);
+    if (float_before(za, zb)) return true;
+    if (float_before(zb, za)) return false;
     return a.collider->instance_id < b.collider->instance_id;
 }
 
@@ -101,21 +112,21 @@ void query_shapes(int kind, Vector2 size, int capsule_direction, QueryShapes& ou
         const float r = (vertical ? w : h) * 0.5f;
         const float half = std::max(0.0f, (vertical ? h : w) * 0.5f - r);
         const b2Vec2 axis = vertical ? b2Vec2(0, 1) : b2Vec2(1, 0);
-        auto circle = [&](b2Vec2 c) {
-            b2CircleShape& s = out.circles[out.count];
+        auto circle = [&](int idx, b2Vec2 c) {
+            b2CircleShape& s = out.circles[idx];
             s.m_p = c;
             s.m_radius = r;
             out.list[out.count++] = &s;
         };
         if (half <= b2_linearSlop) {
-            circle({0, 0});
+            circle(0, {0, 0});
             return;
         }
-        circle(half * axis);
-        circle(-half * axis);
         out.box.SetAsBox(vertical ? r : half, vertical ? half : r);
         out.box.m_radius = 0;
         out.list[out.count++] = &out.box;
+        circle(0, half * axis);
+        circle(1, -half * axis);
     }
 }
 
@@ -211,7 +222,8 @@ struct DepthCollider {
 };
 
 inline bool depth_before(const DepthCollider& a, const DepthCollider& b) {
-    if (a.z != b.z) return a.z < b.z;
+    if (float_before(a.z, b.z)) return true;
+    if (float_before(b.z, a.z)) return false;
     return a.collider->instance_id < b.collider->instance_id;
 }
 
@@ -246,67 +258,175 @@ void add_once(OutVec& out, uint32_t mark, Collider2D* c) {
     out.push_back(c);
 }
 
+// Box2D contact manifold for two overlapping shapes: point (mean of world contact points) and normal (from target A
+// to caster B), matching Unity's overlapping shape-cast results. Returns false if Box2D produces no manifold points.
+bool overlap_manifold(const b2Shape* target, int32 ct, const b2Transform& xt, const b2Shape* caster, int32 cs,
+                      const b2Transform& xs, float caster_radius_override, Vector2& out_point, Vector2& out_normal) {
+    b2EdgeShape target_edge, caster_edge;
+    const b2Shape* sa = target;
+    const b2Shape* sb = caster;
+    if (sa->GetType() == b2Shape::e_chain) {
+        static_cast<const b2ChainShape*>(sa)->GetChildEdge(&target_edge, ct);
+        sa = &target_edge;
+    }
+    if (sb->GetType() == b2Shape::e_chain) {
+        static_cast<const b2ChainShape*>(sb)->GetChildEdge(&caster_edge, cs);
+        sb = &caster_edge;
+    }
+
+    const b2Shape::Type ta = sa->GetType();
+    const b2Shape::Type tb = sb->GetType();
+    b2Manifold m{};
+    bool flipped = false;
+    if (ta == b2Shape::e_circle && tb == b2Shape::e_circle) {
+        b2CollideCircles(&m, static_cast<const b2CircleShape*>(sa), xt, static_cast<const b2CircleShape*>(sb), xs);
+    } else if (ta == b2Shape::e_polygon && tb == b2Shape::e_circle) {
+        b2CollidePolygonAndCircle(&m, static_cast<const b2PolygonShape*>(sa), xt, static_cast<const b2CircleShape*>(sb),
+                                  xs);
+    } else if (ta == b2Shape::e_circle && tb == b2Shape::e_polygon) {
+        b2CollidePolygonAndCircle(&m, static_cast<const b2PolygonShape*>(sb), xs, static_cast<const b2CircleShape*>(sa),
+                                  xt);
+        flipped = true;
+    } else if (ta == b2Shape::e_polygon && tb == b2Shape::e_polygon) {
+        b2CollidePolygons(&m, static_cast<const b2PolygonShape*>(sa), xt, static_cast<const b2PolygonShape*>(sb), xs);
+    } else if (ta == b2Shape::e_edge && tb == b2Shape::e_circle) {
+        b2CollideEdgeAndCircle(&m, static_cast<const b2EdgeShape*>(sa), xt, static_cast<const b2CircleShape*>(sb), xs);
+    } else if (ta == b2Shape::e_circle && tb == b2Shape::e_edge) {
+        b2CollideEdgeAndCircle(&m, static_cast<const b2EdgeShape*>(sb), xs, static_cast<const b2CircleShape*>(sa), xt);
+        flipped = true;
+    } else if (ta == b2Shape::e_edge && tb == b2Shape::e_polygon) {
+        b2CollideEdgeAndPolygon(&m, static_cast<const b2EdgeShape*>(sa), xt, static_cast<const b2PolygonShape*>(sb),
+                                xs);
+    } else if (ta == b2Shape::e_polygon && tb == b2Shape::e_edge) {
+        b2CollideEdgeAndPolygon(&m, static_cast<const b2EdgeShape*>(sb), xs, static_cast<const b2PolygonShape*>(sa),
+                                xt);
+        flipped = true;
+    } else {
+        return false;
+    }
+    if (m.pointCount <= 0) return false;
+
+    const float ra = sa->m_radius;
+    const float rb = (tb == b2Shape::e_polygon && caster_radius_override >= 0.0f) ? caster_radius_override : sb->m_radius;
+    b2WorldManifold wm{};
+    if (!flipped) {
+        wm.Initialize(&m, xt, ra, xs, rb);
+        out_normal = from_b2(wm.normal);
+    } else {
+        wm.Initialize(&m, xs, rb, xt, ra);
+        out_normal = {-wm.normal.x, -wm.normal.y};
+    }
+    if (m.pointCount == 1) {
+        out_point = from_b2(wm.points[0]);
+    } else {
+        out_point = from_b2(0.5f * (wm.points[0] + wm.points[1]));
+    }
+    return true;
+}
+
 // Casts `shapes` (at `starts`) along `dir` for `dist`, keeping each collider's nearest hit; colliders marked with
-// `skip_mark` are left out.
+// `skip_mark` are left out. When displacement is zero (zero direction or zero distance), still tests overlapping
+// colliders when `queriesStartInColliders` is enabled. All constituent sub-shapes of the caster are resolved per target
+// fixture child before applying `filter_normal`, so a multi-shape primitive (such as a capsule) cannot leak a secondary
+// sub-shape's normal when its primary hit is rejected by `ContactFilter2D.useNormalAngle`.
 template <class OutVec>
 void cast_shapes(const b2Shape* const* shapes, const b2Transform* starts, size_t count, b2Vec2 dir, float dist,
-                 const ContactFilter& f, uint32_t skip_mark, OutVec& out) {
+                 const ContactFilter& f, uint32_t skip_mark, float poly_radius_override, OutVec& out) {
+    if (count == 0) return;
     const uint32_t mark = next_mark();
     const b2Vec2 translation = dist * dir;
+    const bool has_sweep = translation.LengthSquared() > 0.0f;
     const bool start_in = settings().queries_start_in_colliders;
+    if (!has_sweep && !start_in) return;
+
+    b2AABB swept{};
+    bool has_box = false;
     for (size_t i = 0; i < count; i++) {
         const b2Shape* s = shapes[i];
         const b2Transform& xs = starts[i];
         for (int32 cs = 0; cs < s->GetChildCount(); cs++) {
-            b2AABB a0, a1;
+            b2AABB a0;
             s->ComputeAABB(&a0, xs, cs);
-            a1 = a0;
-            a1.lowerBound += translation;
-            a1.upperBound += translation;
-            b2AABB swept;
-            swept.Combine(a0, a1);
-            query_aabb(swept, layers_of(f), [&](b2Fixture* fx) {
-                if (!fixture_may_pass(fx, f)) return;
-                Collider2D* c = collider_of(fx);
-                if (!c || (skip_mark && c->skip_mark == skip_mark) || !filter_collider(c, f)) return;
-                for (int32 ct = 0; ct < fx->GetShape()->GetChildCount(); ct++) {
-                    const b2Transform& xt = fx->GetBody()->GetTransform();
-                    if (b2TestOverlap(s, cs, fx->GetShape(), ct, xs, xt)) {
-                        if (!start_in) return;  // a collider the cast starts in is ignored
-                        Hit h;
-                        h.collider = c;
-                        h.centroid = from_b2(xs.p);
-                        h.point = from_b2(xs.p);
-                        h.normal = {-dir.x, -dir.y};
-                        h.distance = 0;
-                        h.fraction = 0;
-                        if (filter_normal(h.normal, f)) keep_nearest(out, mark, h);
-                        return;
+            b2AABB box = a0;
+            if (has_sweep) {
+                b2AABB a1 = a0;
+                a1.lowerBound += translation;
+                a1.upperBound += translation;
+                box.Combine(a0, a1);
+            }
+            if (!has_box) {
+                swept = box;
+                has_box = true;
+            } else {
+                swept.Combine(box);
+            }
+        }
+    }
+    if (!has_box) return;
+
+    query_aabb(swept, layers_of(f), [&](b2Fixture* fx) {
+        if (!fixture_may_pass(fx, f)) return;
+        Collider2D* c = collider_of(fx);
+        if (!c || (skip_mark && c->skip_mark == skip_mark) || !filter_collider(c, f)) return;
+        const b2Transform& xt = fx->GetBody()->GetTransform();
+        const b2Shape* target = fx->GetShape();
+        for (int32 ct = 0; ct < target->GetChildCount(); ct++) {
+            bool overlapped = false;
+            Hit overlap_hit{};
+            bool swept_any = false;
+            Hit best_sweep{};
+            for (size_t i = 0; i < count && !overlapped; i++) {
+                const b2Shape* s = shapes[i];
+                const b2Transform& xs = starts[i];
+                for (int32 cs = 0; cs < s->GetChildCount(); cs++) {
+                    if (b2TestOverlap(s, cs, target, ct, xs, xt)) {
+                        overlapped = true;
+                        if (start_in) {
+                            overlap_hit.collider = c;
+                            overlap_hit.centroid = from_b2(xs.p);
+                            if (!overlap_manifold(target, ct, xt, s, cs, xs, poly_radius_override, overlap_hit.point,
+                                                  overlap_hit.normal)) {
+                                overlap_hit.point = from_b2(xs.p);
+                                overlap_hit.normal = has_sweep ? Vector2{-dir.x, -dir.y} : Vector2{0.0f, 0.0f};
+                            }
+                            overlap_hit.distance = 0;
+                            overlap_hit.fraction = 0;
+                        }
+                        break;
                     }
+                    if (!has_sweep) continue;
                     b2ShapeCastInput in;
-                    in.proxyA.Set(fx->GetShape(), ct);
+                    in.proxyA.Set(target, ct);
                     in.proxyB.Set(s, cs);
                     in.transformA = xt;
                     in.transformB = xs;
                     in.translationB = translation;
                     b2ShapeCastOutput o;
                     if (!b2ShapeCast(&o, &in)) continue;
-                    Hit h;
-                    h.collider = c;
-                    h.fraction = o.lambda;
-                    h.distance = o.lambda * dist;
-                    h.point = from_b2(o.point);
-                    // Box2D's normal points from the target into the cast shape's path; Unity's is the target's
-                    // surface normal, facing the caster.
-                    b2Vec2 n = o.normal;
-                    if (b2Dot(n, dir) > 0) n = -n;
-                    h.normal = from_b2(n);
-                    h.centroid = from_b2(xs.p + h.distance * dir);
-                    if (filter_normal(h.normal, f)) keep_nearest(out, mark, h);
+                    if (!swept_any || o.lambda < best_sweep.fraction) {
+                        swept_any = true;
+                        best_sweep.collider = c;
+                        best_sweep.fraction = o.lambda;
+                        best_sweep.distance = o.lambda * dist;
+                        best_sweep.point = from_b2(o.point);
+                        // Box2D's normal points from the target into the cast shape's path; Unity's is the target's
+                        // surface normal, facing the caster.
+                        b2Vec2 n = o.normal;
+                        if (b2Dot(n, dir) > 0) n = -n;
+                        if (n.x == 0.0f) n.x = 0.0f;
+                        if (n.y == 0.0f) n.y = 0.0f;
+                        best_sweep.normal = from_b2(n);
+                        best_sweep.centroid = from_b2(xs.p + best_sweep.distance * dir);
+                    }
                 }
-            });
+            }
+            if (overlapped) {
+                if (start_in && filter_normal(overlap_hit.normal, f)) keep_nearest(out, mark, overlap_hit);
+                continue;
+            }
+            if (swept_any && filter_normal(best_sweep.normal, f)) keep_nearest(out, mark, best_sweep);
         }
-    }
+    });
 }
 
 // The skip marks of collider_cast (its casters and their siblings), apart from the query marks.
@@ -367,12 +487,14 @@ template <class OutVec>
 void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, OutVec& out) {
     const uint32_t mark = next_mark();
     const b2Vec2 p1 = to_b2(origin);
-    const Vector2 start_in_normal{-d.x, -d.y};
-    const bool start_in_ok = settings().queries_start_in_colliders && filter_normal(start_in_normal, f);
-    const QueryLayers layers = layers_of(f);
     const b2Vec2 p2 = p1 + dist * d;
+    const bool zero_seg = dist <= 0.0f || (p2 - p1).LengthSquared() <= 0.0f;
+    const Vector2 start_in_normal =
+        zero_seg ? Vector2{0.0f, 0.0f} : Vector2{d.x == 0.0f ? 0.0f : -d.x, d.y == 0.0f ? 0.0f : -d.y};
+    const bool start_in_ok = settings().queries_start_in_colliders;
+    const QueryLayers layers = layers_of(f);
 
-    if (dist <= 0 || (p2 - p1).LengthSquared() <= 0.0f) {
+    if (zero_seg) {
         if (start_in_ok) {
             query_aabb(point_box(p1), layers, [&](b2Fixture* fx) {
                 if (!fixture_may_pass(fx, f)) return;
@@ -451,14 +573,16 @@ void raycast_hits(Vector2 origin, b2Vec2 d, float dist, const ContactFilter& f, 
 // clips maxFraction with a small tie-preserving margin so identical-fraction ties still resolve by instance_id.
 bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance, const ContactFilter& f, Hit& hit) {
     const b2Vec2 p1 = to_b2(origin);
-    const Vector2 start_in_normal{-d.x, -d.y};
-    const bool start_in_ok = settings().queries_start_in_colliders && filter_normal(start_in_normal, f);
-    const QueryLayers layers = layers_of(f);
     const b2Vec2 p2 = p1 + dist * d;
+    const bool zero_seg = dist <= 0.0f || (p2 - p1).LengthSquared() <= 0.0f;
+    const Vector2 start_in_normal =
+        zero_seg ? Vector2{0.0f, 0.0f} : Vector2{d.x == 0.0f ? 0.0f : -d.x, d.y == 0.0f ? 0.0f : -d.y};
+    const bool start_in_ok = settings().queries_start_in_colliders;
+    const QueryLayers layers = layers_of(f);
     bool found = false;
     Hit best{};
 
-    if (dist <= 0 || (p2 - p1).LengthSquared() <= 0.0f) {
+    if (zero_seg) {
         if (start_in_ok) {
             query_aabb(point_box(p1), layers, [&](b2Fixture* fx) {
                 if (!fixture_may_pass(fx, f)) return;
@@ -554,10 +678,64 @@ bool raycast_first_dir(Vector2 origin, b2Vec2 d, float dist, float orig_distance
     return true;
 }
 
-bool ray_args(Vector2 origin, Vector2 dir, b2Vec2& d) {
+// Validates direction and distance for shape and collider casts (Unity semantics):
+// - Non-finite direction, NaN distance, and -Infinity distance produce no hits.
+// - Zero or tiny direction (< b2_epsilon) yields a zero-displacement cast (still hitting overlapping colliders when
+//   queriesStartInColliders is true).
+// - Finite negative distance flips direction and uses |distance|.
+bool prepare_cast_motion(Vector2 dir, float distance, b2Vec2& out_d, float& out_dist, float& out_abs_distance) {
+    if (!std::isfinite(dir.x) || !std::isfinite(dir.y)) return false;
+    if (std::isnan(distance) || (std::isinf(distance) && distance < 0.0f)) return false;
     const float len = detmath::hypot(dir.x, dir.y);
-    if (!(len > 0) || !std::isfinite(origin.x) || !std::isfinite(origin.y)) return false;
-    d = {dir.x / len, dir.y / len};
+    if (len < b2_epsilon) {
+        out_d = {0.0f, 0.0f};
+        out_dist = 0.0f;
+        out_abs_distance = 0.0f;
+        return true;
+    }
+    b2Vec2 d{dir.x / len, dir.y / len};
+    float abs_d = distance;
+    if (distance < 0.0f) {
+        d = -d;
+        abs_d = -distance;
+    }
+    out_d = d;
+    out_abs_distance = abs_d;
+    out_dist = std::isfinite(abs_d) ? std::min(abs_d, kFar) : kFar;
+    return true;
+}
+
+// Validates origin and prepares direction and distance for Raycast:
+// - Non-finite origin is rejected (prevents NaN point-test UB).
+// - Zero, tiny, or non-finite direction, or zero/NaN/-Inf distance, degenerates to a zero-length ray at `origin`
+//   (matching Unity's NormalizeSafe + start-in-collider check).
+// - Finite negative distance casts in the opposite direction with positive distance/fraction.
+bool prepare_ray_motion(Vector2 origin, Vector2 dir, float distance, b2Vec2& out_d, float& out_dist,
+                        float& out_abs_distance) {
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y)) return false;
+    if (!std::isfinite(dir.x) || !std::isfinite(dir.y) || std::isnan(distance) ||
+        (std::isinf(distance) && distance < 0.0f) || distance == 0.0f) {
+        out_d = {0.0f, 0.0f};
+        out_dist = 0.0f;
+        out_abs_distance = 0.0f;
+        return true;
+    }
+    const float len = detmath::hypot(dir.x, dir.y);
+    if (len < b2_epsilon) {
+        out_d = {0.0f, 0.0f};
+        out_dist = 0.0f;
+        out_abs_distance = 0.0f;
+        return true;
+    }
+    b2Vec2 d{dir.x / len, dir.y / len};
+    float abs_d = distance;
+    if (distance < 0.0f) {
+        d = -d;
+        abs_d = -distance;
+    }
+    out_d = d;
+    out_abs_distance = abs_d;
+    out_dist = std::isfinite(abs_d) ? std::min(abs_d, kFar) : kFar;
     return true;
 }
 
@@ -566,10 +744,11 @@ void raycast_impl(Vector2 origin, Vector2 dir, float distance, const ContactFilt
     out.clear();
     prepare_query();
     b2Vec2 d;
-    if (!detail::world() || !ray_args(origin, dir, d)) return;
-    raycast_hits(origin, d, query_distance(distance), f, out);
+    float dist = 0.0f, abs_distance = 0.0f;
+    if (!detail::world() || !prepare_ray_motion(origin, dir, distance, d, dist, abs_distance)) return;
+    raycast_hits(origin, d, dist, f, out);
     sort_hits(out);
-    rescale_fractions(out, distance);
+    rescale_fractions(out, abs_distance);
 }
 
 template <class OutVec>
@@ -578,18 +757,23 @@ void shape_cast_impl(int kind, Vector2 origin, Vector2 size, float angle, int ca
     out.clear();
     prepare_query();
     if (!detail::world()) return;
-    const float len = detmath::hypot(dir.x, dir.y);
-    if (!(len > 0)) return;
-    const b2Vec2 d{dir.x / len, dir.y / len};
-    const float dist = query_distance(distance);
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(size.x) || !std::isfinite(size.y) ||
+        !std::isfinite(angle))
+        return;
+    b2Vec2 d;
+    float dist = 0.0f, abs_distance = 0.0f;
+    if (!prepare_cast_motion(dir, distance, d, dist, abs_distance)) return;
     QueryShapes shapes;
     query_shapes(kind, size, capsule_direction, shapes);
     const b2Transform xf = make_xf(origin, angle * kDeg);
     const b2Transform starts[3] = {xf, xf, xf};
-    cast_shapes(shapes.list, starts, size_t(shapes.count), d, dist, f, 0, out);
+    // BoxCast's query polygon carries m_radius=0 for sweep/overlap parity, while Unity's overlap manifold uses the
+    // standard polygon radius (matching BoxCollider2D).
+    const float radius_override = kind == 1 ? b2_polygonRadius : -1.0f;
+    cast_shapes(shapes.list, starts, size_t(shapes.count), d, dist, f, 0, radius_override, out);
     sort_hits(out);
     for (Hit& h : out) h.centroid = {origin.x + d.x * h.distance, origin.y + d.y * h.distance};
-    rescale_fractions(out, distance);
+    rescale_fractions(out, abs_distance);
 }
 
 template <class OutVec>
@@ -598,28 +782,58 @@ void collider_cast_impl(Collider2D* const* casters, size_t caster_count, Vector2
     out.clear();
     prepare_query();
     if (!detail::world() || !casters || caster_count == 0) return;
-    const float len = detmath::hypot(dir.x, dir.y);
-    if (!(len > 0)) return;
-    const b2Vec2 d{dir.x / len, dir.y / len};
-    const float dist = query_distance(distance);
+    b2Vec2 d;
+    float dist = 0.0f, abs_distance = 0.0f;
+    if (!prepare_cast_motion(dir, distance, d, dist, abs_distance)) return;
     const uint32_t skip = next_skip_mark();
-    SmallBuf<const b2Shape*, 32> shapes;
-    SmallBuf<b2Transform, 32> starts;
     for (size_t i = 0; i < caster_count; i++) {
         Collider2D* c = casters[i];
         if (!detail::in_world(c)) continue;
         c->skip_mark = skip;
-        for (b2Fixture* fx : c->fixtures) {
-            shapes.push_back(fx->GetShape());
-            starts.push_back(c->host->GetTransform());
-        }
         if (ignore_siblings && !c->own_body)
             for (Collider2D* o : detail::colliders())
                 if (o->host == c->host) o->skip_mark = skip;
     }
-    cast_shapes(shapes.data(), starts.data(), shapes.size(), d, dist, f, skip, out);
+    for (size_t i = 0; i < caster_count; i++) {
+        Collider2D* c = casters[i];
+        if (!detail::in_world(c) || c->fixtures.empty()) continue;
+        SmallBuf<const b2Shape*, 32> shapes;
+        SmallBuf<b2Transform, 32> starts;
+        b2PolygonShape capsule_box;
+        bool has_capsule_box = false;
+        if (c->class_id == ClassID::CapsuleCollider2D) {
+            // Put the capsule's center box ahead of its end-cap circles with m_radius = 0 (matching CapsuleCast in
+            // query_shapes) so AABB, b2TestOverlap, overlap_manifold, and b2ShapeCast all use the exact capsule width
+            // (2*r) consistently.
+            for (b2Fixture* fx : c->fixtures) {
+                if (fx->GetShape()->GetType() == b2Shape::e_polygon) {
+                    if (!has_capsule_box) {
+                        capsule_box = *static_cast<const b2PolygonShape*>(fx->GetShape());
+                        capsule_box.m_radius = 0.0f;
+                        has_capsule_box = true;
+                        shapes.push_back(&capsule_box);
+                    } else {
+                        shapes.push_back(fx->GetShape());
+                    }
+                    starts.push_back(c->host->GetTransform());
+                }
+            }
+            for (b2Fixture* fx : c->fixtures) {
+                if (fx->GetShape()->GetType() != b2Shape::e_polygon) {
+                    shapes.push_back(fx->GetShape());
+                    starts.push_back(c->host->GetTransform());
+                }
+            }
+        } else {
+            for (b2Fixture* fx : c->fixtures) {
+                shapes.push_back(fx->GetShape());
+                starts.push_back(c->host->GetTransform());
+            }
+        }
+        cast_shapes(shapes.data(), starts.data(), shapes.size(), d, dist, f, skip, -1.0f, out);
+    }
     sort_hits(out);
-    rescale_fractions(out, distance);
+    rescale_fractions(out, abs_distance);
 }
 
 template <class OutVec>
@@ -627,8 +841,12 @@ void ray_intersection_impl(Vector3 origin, Vector3 dir, float distance, int32_t 
     out.clear();
     prepare_query();
     if (!detail::world()) return;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+        !std::isfinite(dir.x) || !std::isfinite(dir.y) || !std::isfinite(dir.z))
+        return;
+    if (!(distance > 0.0f)) return;
     const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-    if (!(len > 0)) return;
+    if (!(len >= b2_epsilon)) return;
     const Vector3 d{dir.x / len, dir.y / len, dir.z / len};
     const float dist = query_distance(distance);
     const Vector3 end{origin.x + d.x * dist, origin.y + d.y * dist, origin.z + d.z * dist};
@@ -760,8 +978,9 @@ std::vector<Hit> raycast(Vector2 origin, Vector2 dir, float distance, const Cont
 bool raycast_first(Vector2 origin, Vector2 dir, float distance, const ContactFilter& f, Hit& hit) {
     prepare_query();
     b2Vec2 d;
-    if (!detail::world() || !ray_args(origin, dir, d)) return false;
-    return raycast_first_dir(origin, d, query_distance(distance), distance, f, hit);
+    float dist = 0.0f, abs_distance = 0.0f;
+    if (!detail::world() || !prepare_ray_motion(origin, dir, distance, d, dist, abs_distance)) return false;
+    return raycast_first_dir(origin, d, dist, abs_distance, f, hit);
 }
 
 void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& out) {
@@ -770,7 +989,11 @@ void linecast(Vector2 a, Vector2 b, const ContactFilter& f, SmallBuf<Hit, 32>& o
     if (!detail::world() || !std::isfinite(a.x) || !std::isfinite(a.y)) return;
     const Vector2 delta{b.x - a.x, b.y - a.y};
     const float len = detmath::hypot(delta.x, delta.y);
-    if (!(len > 0)) return;
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || len < b2_epsilon) {
+        raycast_hits(a, {0.0f, 0.0f}, 0.0f, f, out);
+        sort_hits(out);
+        return;
+    }
     const b2Vec2 d{delta.x / len, delta.y / len};
     raycast_hits(a, d, query_distance(len), f, out);
     sort_hits(out);
@@ -782,7 +1005,9 @@ bool linecast_first(Vector2 a, Vector2 b, const ContactFilter& f, Hit& hit) {
     if (!detail::world() || !std::isfinite(a.x) || !std::isfinite(a.y)) return false;
     const Vector2 delta{b.x - a.x, b.y - a.y};
     const float len = detmath::hypot(delta.x, delta.y);
-    if (!(len > 0)) return false;
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || len < b2_epsilon) {
+        return raycast_first_dir(a, {0.0f, 0.0f}, 0.0f, 0.0f, f, hit);
+    }
     const b2Vec2 d{delta.x / len, delta.y / len};
     return raycast_first_dir(a, d, query_distance(len), len, f, hit);
 }

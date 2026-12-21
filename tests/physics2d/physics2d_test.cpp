@@ -3511,6 +3511,409 @@ int main() {
         }
     }
 
+    // 11. Zero-direction, zero/negative/infinite-distance, and degenerate Physics2D casts & raycasts (Unity parity).
+    {
+        begin();
+        settings().gravity = {0, 0};
+        settings().queries_start_in_colliders = true;
+        settings().queries_hit_triggers = true;
+
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+
+        // Isolated solid box at (100, 0, 0), size (2, 2) -> X in [99, 101], Y in [-1, 1], layer 8.
+        GameObject* iso_go = make_go("iso_box", {100.0f, 0.0f, 0.0f}, 8);
+        Collider2D* iso_col = add_box(iso_go, {2.0f, 2.0f}, false);
+
+        // Isolated trigger box at (200, 0, 0), size (2, 2), layer 9.
+        GameObject* trig_go = make_go("iso_trig", {200.0f, 0.0f, 0.0f}, 9);
+        Collider2D* trig_col = add_box(trig_go, {2.0f, 2.0f}, true);
+
+        // Circle target at (120, 0, 0), radius 1.0, layer 8; Edge target at (140, 0, 0), layer 8.
+        GameObject* cir_target_go = make_go("cir_target", {120.0f, 0.0f, 0.0f}, 8);
+        Collider2D* cir_target = add_circle(cir_target_go, 1.0f);
+        GameObject* edge_target_go = make_go("edge_target", {140.0f, 0.0f, 0.0f}, 8);
+        auto* edge_target = new Collider2D(ClassID::EdgeCollider2D);
+        edge_target->points = {{0.0f, -2.0f}, {0.0f, 2.0f}};
+        edge_target_go->add_component(edge_target);
+        mark_dirty();
+
+        // Multi-hit cluster at (300, 0) with distinct Z depths and layers/triggers.
+        GameObject* cl_a_go = make_go("cl_a", {300.0f, 0.0f, 0.5f}, 10);
+        Collider2D* cl_a = add_box(cl_a_go, {2.0f, 2.0f}, false);
+        GameObject* cl_b_go = make_go("cl_b", {300.2f, 0.0f, -0.5f}, 10);
+        Collider2D* cl_b = add_box(cl_b_go, {2.0f, 2.0f}, false);
+        GameObject* cl_c_go = make_go("cl_c", {299.8f, 0.0f, 0.0f}, 11);
+        Collider2D* cl_c = add_box(cl_c_go, {2.0f, 2.0f}, true);
+
+        // Kinematic caster with sibling collider overlapping iso_box at (100.3, 0.2).
+        GameObject* caster_go = make_go("caster", {100.3f, 0.2f, 0.0f}, 12);
+        add_body(caster_go, 1);
+        Collider2D* caster_col = add_box(caster_go, {0.5f, 0.9f}, false);
+        GameObject* sib_go = make_go("caster_sib", {0.0f, 0.0f, -0.1f}, 12);
+        sib_go->transform()->set_parent(caster_go->transform(), false);
+        Collider2D* sib_col = add_box(sib_go, {0.5f, 0.9f}, false);
+
+        GameObject* far_caster_go = make_go("far_caster", {105.0f, 0.0f, 0.0f}, 12);
+        add_body(far_caster_go, 1);
+        Collider2D* far_caster_col = add_box(far_caster_go, {0.5f, 0.9f}, false);
+
+        steps(1);
+
+        ContactFilter f_iso;
+        f_iso.use_layer_mask = true;
+        f_iso.layer_mask = 1 << 8;
+        f_iso.use_triggers = true;
+
+        const Vector2 iso_in{100.3f, 0.2f};
+        const Vector2 iso_edge{98.9f, 0.2f};
+        const Vector2 iso_far{105.0f, 0.0f};
+        const Vector2 box_sz{0.5f, 0.9f};
+
+        // 11a. BoxCast / CircleCast / CapsuleCast with dir=(0,0) across dist = 0.01, 0, +Inf, -1.
+        for (float dist : {0.01f, 0.0f, kInf, -1.0f}) {
+            auto bh = shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, dist, f_iso);
+            expect(bh.size() == 1 && bh[0].collider == iso_col && bh[0].distance == 0.0f && bh[0].fraction == 0.0f &&
+                       std::fabs(bh[0].centroid.x - 100.3f) < 1e-5f && std::fabs(bh[0].centroid.y - 0.2f) < 1e-5f &&
+                       std::fabs(bh[0].point.x - 100.525f) < 1e-4f && std::fabs(bh[0].point.y - 0.2f) < 1e-4f &&
+                       bh[0].normal.x == 1.0f && bh[0].normal.y == 0.0f,
+                   "zero-dir BoxCast hits overlapping target with Unity manifold point/normal");
+
+            auto ch = shape_cast(0, iso_in, {0.25f, 0.25f}, 0.0f, 0, {0.0f, 0.0f}, dist, f_iso);
+            expect(ch.size() == 1 && ch[0].collider == iso_col && ch[0].distance == 0.0f && ch[0].fraction == 0.0f &&
+                       std::fabs(ch[0].point.x - 100.53f) < 1e-4f && ch[0].normal.x == 1.0f && ch[0].normal.y == 0.0f,
+                   "zero-dir CircleCast hits overlapping target with Unity manifold point/normal");
+
+            auto caph = shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, dist, f_iso);
+            expect(caph.size() == 1 && caph[0].collider == iso_col && caph[0].distance == 0.0f &&
+                       caph[0].fraction == 0.0f && std::fabs(caph[0].point.x - 100.53f) < 1e-4f &&
+                       caph[0].normal.x == 1.0f && caph[0].normal.y == 0.0f,
+                   "zero-dir CapsuleCast hits overlapping target with Unity manifold point/normal");
+        }
+
+        // Edge overlap (origin outside target, shape overlaps edge) and non-overlapping miss.
+        auto box_edge = shape_cast(1, iso_edge, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso);
+        expect(box_edge.size() == 1 && box_edge[0].collider == iso_col &&
+                   std::fabs(box_edge[0].point.x - 99.075f) < 1e-4f && box_edge[0].normal.x == -1.0f,
+               "zero-dir BoxCast overlapping left edge gives outward normal (-1, 0)");
+        expect(shape_cast(1, iso_far, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty(),
+               "zero-dir BoxCast non-overlapping returns 0 hits");
+        expect(shape_cast(0, iso_far, {0.25f, 0.25f}, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty(),
+               "zero-dir CircleCast non-overlapping returns 0 hits");
+        expect(shape_cast(2, iso_far, box_sz, 0.0f, 1, {0.0f, 0.0f}, 0.01f, f_iso).empty(),
+               "zero-dir horizontal CapsuleCast non-overlapping returns 0 hits");
+
+        // Overlap manifolds against circle and edge targets (all b2Collide* dispatch pairs).
+        auto box_vs_cir = shape_cast(1, {120.4f, 0.0f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso);
+        expect(box_vs_cir.size() == 1 && box_vs_cir[0].collider == cir_target && box_vs_cir[0].normal.x > 0.99f,
+               "zero-dir BoxCast overlapping CircleCollider2D produces outward normal");
+        auto cir_vs_cir = shape_cast(0, {120.4f, 0.0f}, {0.3f, 0.3f}, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso);
+        expect(cir_vs_cir.size() == 1 && cir_vs_cir[0].collider == cir_target && cir_vs_cir[0].normal.x > 0.99f,
+               "zero-dir CircleCast overlapping CircleCollider2D produces outward normal");
+        auto box_vs_edge = shape_cast(1, {140.1f, 0.0f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso);
+        expect(box_vs_edge.size() == 1 && box_vs_edge[0].collider == edge_target &&
+                   std::fabs(box_vs_edge[0].normal.x) > 0.99f,
+               "zero-dir BoxCast overlapping EdgeCollider2D produces edge normal");
+        auto cir_vs_edge = shape_cast(0, {140.1f, 0.0f}, {0.3f, 0.3f}, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso);
+        expect(cir_vs_edge.size() == 1 && cir_vs_edge[0].collider == edge_target && cir_vs_edge[0].normal.x > 0.99f,
+               "zero-dir CircleCast overlapping EdgeCollider2D produces edge normal");
+
+        // Negative finite distance casts backwards for both BoxCast and Raycast.
+        auto box_back = shape_cast(1, iso_far, box_sz, 0.0f, 0, {1.0f, 0.0f}, -10.0f, f_iso);
+        expect(box_back.size() == 1 && box_back[0].collider == iso_col && box_back[0].distance > 3.5f &&
+                   box_back[0].fraction > 0.35f && box_back[0].normal.x == 1.0f && box_back[0].normal.y == 0.0f,
+               "BoxCast with negative distance casts in reversed direction with positive distance/fraction");
+        auto ray_back = raycast(iso_far, {1.0f, 0.0f}, -10.0f, f_iso);
+        expect(ray_back.size() == 1 && ray_back[0].collider == iso_col &&
+                   std::fabs(ray_back[0].distance - 4.0f) < 1e-4f && std::fabs(ray_back[0].fraction - 0.4f) < 1e-4f &&
+                   ray_back[0].normal.x == 1.0f,
+               "Raycast with negative distance casts in reversed direction");
+        expect(raycast(iso_far, {-1.0f, 0.0f}, -10.0f, f_iso).empty(),
+               "Raycast with negative distance pointing away misses");
+
+        // 11b. Collider2D.Cast and Rigidbody2D.Cast with zero direction.
+        auto col_hits = collider_cast({caster_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+        expect(col_hits.size() == 1 && col_hits[0].collider == iso_col && col_hits[0].distance == 0.0f &&
+                   std::fabs(col_hits[0].point.x - 100.525f) < 1e-4f && col_hits[0].normal.x == 1.0f,
+               "zero-dir Collider2D.Cast hits overlapping target");
+        ContactFilter f_iso_and_caster = f_iso;
+        f_iso_and_caster.layer_mask = (1 << 8) | (1 << 12);
+        auto col_sib_ignore = collider_cast({caster_col}, {0.0f, 0.0f}, 0.01f, f_iso_and_caster, true);
+        auto col_sib_keep = collider_cast({caster_col}, {0.0f, 0.0f}, 0.01f, f_iso_and_caster, false);
+        expect(col_sib_ignore.size() == 1 && col_sib_ignore[0].collider == iso_col && col_sib_keep.size() == 2 &&
+                   col_sib_keep[0].collider == sib_col && col_sib_keep[1].collider == iso_col,
+               "zero-dir Collider2D.Cast honors ignore_siblings and Z-order tie break");
+        auto rb_hits = collider_cast({caster_col, sib_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+        expect(rb_hits.size() == 2 && rb_hits[0].collider == iso_col && rb_hits[1].collider == iso_col,
+               "zero-dir Rigidbody2D.Cast reports one hit per overlapping attached collider");
+        expect(collider_cast({far_caster_col}, {0.0f, 0.0f}, 0.01f, f_iso, true).empty(),
+               "zero-dir Collider2D.Cast non-overlapping returns 0 hits");
+
+        // 11c. Raycast, Linecast, and GetRayIntersection with zero direction / zero distance.
+        for (float dist : {0.01f, 0.0f, kInf, -1.0f}) {
+            auto rh = raycast(iso_in, {0.0f, 0.0f}, dist, f_iso);
+            Hit rf{};
+            expect(rh.size() == 1 && rh[0].collider == iso_col && rh[0].distance == 0.0f && rh[0].fraction == 0.0f &&
+                       rh[0].normal.x == 0.0f && rh[0].normal.y == 0.0f && raycast_first(iso_in, {0.0f, 0.0f}, dist, f_iso, rf) &&
+                       rf.collider == iso_col && rf.normal.x == 0.0f && rf.normal.y == 0.0f,
+                   "zero-dir Raycast and raycast_first hit containing collider with normal (0,0)");
+        }
+        auto ray_r_0 = raycast(iso_in, {1.0f, 0.0f}, 0.0f, f_iso);
+        expect(ray_r_0.size() == 1 && ray_r_0[0].normal.x == 0.0f && ray_r_0[0].normal.y == 0.0f,
+               "zero-distance Raycast with non-zero dir reports normal (0,0)");
+        auto ray_r_neg = raycast(iso_in, {1.0f, 0.0f}, -1.0f, f_iso);
+        expect(ray_r_neg.size() == 1 && ray_r_neg[0].normal.x == 1.0f && ray_r_neg[0].normal.y == 0.0f,
+               "negative-distance start-in Raycast flips normal to (+1,0)");
+        SmallBuf<Hit, 32> lh;
+        linecast(iso_in, iso_in, f_iso, lh);
+        Hit lf{};
+        expect(lh.size() == 1 && lh[0].collider == iso_col && lh[0].normal.x == 0.0f && lh[0].normal.y == 0.0f &&
+                   linecast_first(iso_in, iso_in, f_iso, lf) && lf.collider == iso_col,
+               "zero-length Linecast(p, p) hits containing collider with normal (0,0)");
+        expect(!linecast_first(iso_far, iso_far, f_iso, lf), "zero-length Linecast outside misses");
+        expect(ray_intersection({iso_in.x, iso_in.y, 0.0f}, {0.0f, 0.0f, 0.0f}, 10.0f, 1 << 8).empty() &&
+                   ray_intersection({iso_in.x, iso_in.y, 0.0f}, {0.0f, 0.0f, 1.0f}, 0.0f, 1 << 8).empty() &&
+                   ray_intersection({iso_in.x, iso_in.y, 0.0f}, {0.0f, 0.0f, 1.0f}, -1.0f, 1 << 8).empty(),
+               "GetRayIntersection returns 0 hits for zero direction or non-positive distance");
+
+        // 11d. queriesStartInColliders = false blocks all zero-dir / zero-dist hits.
+        settings().queries_start_in_colliders = false;
+        expect(shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(1, iso_edge, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(0, iso_in, {0.25f, 0.25f}, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   collider_cast({caster_col}, {0.0f, 0.0f}, 0.01f, f_iso, true).empty() &&
+                   raycast(iso_in, {0.0f, 0.0f}, 0.01f, f_iso).empty() && !linecast_first(iso_in, iso_in, f_iso, lf),
+               "queriesStartInColliders=false returns 0 hits for all zero-dir casts, raycasts, and linecasts");
+        settings().queries_start_in_colliders = true;
+
+        // 11e. ContactFilter: triggers, layerMask, and useNormalAngle.
+        ContactFilter f_trig_on;
+        f_trig_on.use_layer_mask = true;
+        f_trig_on.layer_mask = 1 << 9;
+        f_trig_on.use_triggers = true;
+        ContactFilter f_trig_off = f_trig_on;
+        f_trig_off.use_triggers = false;
+        expect(shape_cast(1, {200.3f, 0.2f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_trig_on).size() == 1 &&
+                   shape_cast(1, {200.3f, 0.2f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_trig_off).empty() &&
+                   shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_trig_on).empty(),
+               "zero-dir BoxCast honors trigger and layerMask filters");
+
+        ContactFilter f_na_pass = f_iso;
+        f_na_pass.use_normal_angle = true;
+        f_na_pass.min_normal_angle = 0.0f;
+        f_na_pass.max_normal_angle = 10.0f;
+        ContactFilter f_na_fail = f_na_pass;
+        f_na_fail.min_normal_angle = 80.0f;
+        f_na_fail.max_normal_angle = 100.0f;
+        expect(shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_pass).size() == 1 &&
+                   shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_fail).empty(),
+               "zero-dir BoxCast filters by ContactFilter2D.useNormalAngle on manifold normal");
+        expect(raycast(iso_in, {0.0f, 0.0f}, 0.01f, f_na_fail).size() == 1 &&
+                   raycast(iso_in, {1.0f, 0.0f}, 1.0f, f_na_fail).size() == 1,
+               "start-in Raycast ignores ContactFilter2D.useNormalAngle (matches Unity)");
+
+        // 11f. Multi-hit Z-depth ordering on distance-0 ties.
+        ContactFilter f_cluster;
+        f_cluster.use_layer_mask = true;
+        f_cluster.layer_mask = (1 << 10) | (1 << 11);
+        f_cluster.use_triggers = true;
+        auto cl_box = shape_cast(1, {300.0f, 0.0f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_cluster);
+        auto cl_ray = raycast({300.0f, 0.0f}, {0.0f, 0.0f}, 0.01f, f_cluster);
+        expect(cl_box.size() == 3 && cl_box[0].collider == cl_b && cl_box[1].collider == cl_c &&
+                   cl_box[2].collider == cl_a && cl_ray.size() == 3 && cl_ray[0].collider == cl_b &&
+                   cl_ray[1].collider == cl_c && cl_ray[2].collider == cl_a,
+               "zero-dir multi-hit orders ties by ascending Transform.z");
+
+        // 11g. NaN / Inf / tiny direction edge values.
+        expect(shape_cast(1, iso_in, box_sz, 0.0f, 0, {kNan, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(1, iso_in, box_sz, 0.0f, 0, {kInf, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(1, {kNan, 0.0f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(1, {kInf, 0.0f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, kNan, f_iso).empty() &&
+                   shape_cast(1, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, -kInf, f_iso).empty() &&
+                   collider_cast({caster_col}, {kNan, 0.0f}, 0.01f, f_iso, true).empty() &&
+                   collider_cast({caster_col}, {kInf, 0.0f}, 0.01f, f_iso, true).empty() &&
+                   collider_cast({caster_col}, {0.0f, 0.0f}, kNan, f_iso, true).empty(),
+               "shape/collider casts reject NaN/Inf direction, origin, NaN distance, and -Infinity distance");
+        expect(raycast({kNan, 0.0f}, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   raycast({kInf, 0.0f}, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                   !linecast_first({kNan, 0.0f}, {kNan, 0.0f}, f_iso, lf),
+               "Raycast and Linecast reject non-finite origin");
+        auto ray_tiny_hi = raycast(iso_in, {1e-6f, 0.0f}, 0.01f, f_iso);
+        auto ray_tiny_lo = raycast(iso_in, {1e-25f, 0.0f}, 0.01f, f_iso);
+        auto ray_dir_nan = raycast(iso_in, {kNan, 0.0f}, 0.01f, f_iso);
+        expect(ray_tiny_hi.size() == 1 && ray_tiny_hi[0].normal.x == -1.0f && ray_tiny_lo.size() == 1 &&
+                   ray_tiny_lo[0].normal.x == 0.0f && ray_dir_nan.size() == 1 && ray_dir_nan[0].normal.x == 0.0f,
+               "Raycast tiny/NaN direction matches Unity NormalizeSafe threshold");
+
+        // 11h. Strict weak ordering with NaN Transform.z ([1, NaN, -1]) across multi-hit and *_first queries.
+        {
+            GameObject* nz_pos = make_go("nz_pos", {350.0f, 0.0f, 1.0f}, 13);
+            Collider2D* nz_pos_c = add_box(nz_pos, {2.0f, 2.0f}, false);
+            GameObject* nz_nan = make_go("nz_nan", {350.0f, 0.0f, kNan}, 13);
+            Collider2D* nz_nan_c = add_box(nz_nan, {2.0f, 2.0f}, false);
+            GameObject* nz_neg = make_go("nz_neg", {350.0f, 0.0f, -1.0f}, 13);
+            Collider2D* nz_neg_c = add_box(nz_neg, {2.0f, 2.0f}, false);
+            steps(1);
+
+            ContactFilter f_nz;
+            f_nz.use_layer_mask = true;
+            f_nz.layer_mask = 1 << 13;
+            f_nz.use_triggers = true;
+
+            auto r_nz = raycast({350.0f, 0.0f}, {0.0f, 0.0f}, 0.01f, f_nz);
+            Hit rf_nz{};
+            const bool rf_ok = raycast_first({350.0f, 0.0f}, {0.0f, 0.0f}, 0.01f, f_nz, rf_nz);
+            expect(r_nz.size() == 3 && r_nz[0].collider == nz_neg_c && r_nz[1].collider == nz_pos_c &&
+                       r_nz[2].collider == nz_nan_c && rf_ok && rf_nz.collider == r_nz[0].collider,
+                   "NaN Transform.z [1, NaN, -1]: zero-dir raycast and raycast_first agree (finite sorted, NaN last)");
+
+            SmallBuf<Hit, 32> l_nz;
+            linecast({350.0f, 0.0f}, {350.0f, 0.0f}, f_nz, l_nz);
+            Hit lf_nz{};
+            const bool lf_ok = linecast_first({350.0f, 0.0f}, {350.0f, 0.0f}, f_nz, lf_nz);
+            expect(l_nz.size() == 3 && l_nz[0].collider == nz_neg_c && l_nz[2].collider == nz_nan_c && lf_ok &&
+                       lf_nz.collider == l_nz[0].collider,
+                   "NaN Transform.z [1, NaN, -1]: zero-length linecast and linecast_first agree");
+
+            auto ov_nz = overlap_point({350.0f, 0.0f}, f_nz);
+            Collider2D* ovf_nz = overlap_point_first({350.0f, 0.0f}, f_nz);
+            expect(ov_nz.size() == 3 && ov_nz[0] == nz_neg_c && ov_nz[1] == nz_pos_c && ov_nz[2] == nz_nan_c &&
+                       ovf_nz == ov_nz[0],
+                   "NaN Transform.z [1, NaN, -1]: overlap_point and overlap_point_first agree");
+
+            destroy(nz_neg);
+            destroy(nz_nan);
+            destroy(nz_pos);
+        }
+
+        // 11i. Offset & child collider centroids in Collider2D.Cast / Rigidbody2D.Cast (Unity uses body origin).
+        {
+            GameObject* off_go = make_go("off_caster", {100.3f, 0.2f, 0.0f}, 12);
+            add_body(off_go, 1);
+            Collider2D* off_col = add_box(off_go, {0.5f, 0.9f}, false);
+            off_col->offset = {0.4f, -0.1f};
+            collider_changed(off_col);
+
+            GameObject* off_move_go = make_go("off_move_caster", {105.0f, 0.0f, 0.0f}, 12);
+            add_body(off_move_go, 1);
+            Collider2D* off_move_col = add_box(off_move_go, {0.5f, 0.9f}, false);
+            off_move_col->offset = {0.4f, 0.1f};
+            collider_changed(off_move_col);
+
+            GameObject* ch_parent = make_go("ch_parent", {99.8f, -0.2f, 0.0f}, 12);
+            add_body(ch_parent, 1);
+            GameObject* ch_go = make_go("ch_child", {0.5f, 0.4f, 0.0f}, 12);
+            ch_go->transform()->set_parent(ch_parent->transform(), false);
+            Collider2D* ch_col = add_box(ch_go, {0.5f, 0.9f}, false);
+            ch_col->offset = {0.2f, -0.1f};
+            collider_changed(ch_col);
+
+            steps(1);
+
+            auto oh = collider_cast({off_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+            expect(oh.size() == 1 && oh[0].collider == iso_col && std::fabs(oh[0].point.x - 100.725f) < 1e-4f &&
+                       std::fabs(oh[0].point.y - 0.1f) < 1e-4f && std::fabs(oh[0].centroid.x - 100.3f) < 1e-5f &&
+                       std::fabs(oh[0].centroid.y - 0.2f) < 1e-5f,
+                   "offset Collider2D.Cast reports body origin as centroid and offset box manifold point (matches Unity)");
+
+            auto omh = collider_cast({off_move_col}, {-1.0f, 0.0f}, 10.0f, f_iso, true);
+            expect(omh.size() == 1 && omh[0].collider == iso_col &&
+                       std::fabs((omh[0].centroid.x + omh[0].distance) - 105.0f) < 1e-4f &&
+                       std::fabs(omh[0].centroid.y) < 1e-5f,
+                   "moving offset Collider2D.Cast tracks centroid from body origin (matches Unity)");
+
+            auto chh = collider_cast({ch_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+            expect(chh.size() == 1 && chh[0].collider == iso_col && std::fabs(chh[0].point.x - 100.625f) < 1e-4f &&
+                       std::fabs(chh[0].point.y - 0.1f) < 1e-4f && std::fabs(chh[0].centroid.x - 99.8f) < 1e-5f &&
+                       std::fabs(chh[0].centroid.y - (-0.2f)) < 1e-5f,
+                   "child+offset Collider2D.Cast reports attached Rigidbody2D origin as centroid (matches Unity)");
+
+            destroy(ch_go);
+            destroy(ch_parent);
+            destroy(off_move_go);
+            destroy(off_go);
+        }
+
+        // 11j. CapsuleCast & CapsuleCollider2D.Cast normal-angle filtering must not leak end-cap normals.
+        {
+            ContactFilter f_na_out = f_na_pass;
+            f_na_out.use_outside_normal_angle = true;
+
+            expect(shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_pass).size() == 1 &&
+                       shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_fail).empty() &&
+                       shape_cast(2, iso_in, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_out).empty(),
+                   "CapsuleCast useNormalAngle 80-100 deg rejects +X overlap without leaking +Y end-cap hit");
+
+            // End-cap-only overlap (capsule center at y=1.3 above IsoBox top y=1.0, bottom cap at y=1.1 with r=0.25)
+            // still resolves against the end cap with +Y normal (90 deg).
+            auto cap_tip = shape_cast(2, {100.3f, 1.3f}, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_na_fail);
+            expect(cap_tip.size() == 1 && cap_tip[0].collider == iso_col && cap_tip[0].normal.y > 0.99f,
+                   "CapsuleCast with end-cap-only overlap reports +Y normal and passes 80-100 deg filter");
+
+            GameObject* cap_go = make_go("cap_caster", {100.3f, 0.2f, 0.0f}, 12);
+            add_body(cap_go, 1);
+            auto* cap_col = new Collider2D(ClassID::CapsuleCollider2D);
+            cap_col->size = box_sz;
+            cap_col->direction = 0;
+            cap_go->add_component(cap_col);
+            mark_dirty();
+            steps(1);
+
+            auto ccap_all = collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_iso, true);
+            expect(ccap_all.size() == 1 && ccap_all[0].collider == iso_col &&
+                       std::fabs(ccap_all[0].point.x - 100.53f) < 1e-4f &&
+                       std::fabs(ccap_all[0].point.y - 0.2f) < 1e-4f && ccap_all[0].normal.x == 1.0f &&
+                       collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_pass, true).size() == 1 &&
+                       collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_fail, true).empty() &&
+                       collider_cast({cap_col}, {0.0f, 0.0f}, 0.01f, f_na_out, true).empty(),
+                   "CapsuleCollider2D.Cast matches CapsuleCast point/normal and useNormalAngle filtering");
+
+            // Near-miss gap (0.015 between IsoBox x=101 and vertical capsule left edge x=101.015 at center 101.265):
+            // must NOT false-overlap in b2TestOverlap, so zero-dir misses and moving left hits even with
+            // queriesStartInColliders = false for both CapsuleCast and CapsuleCollider2D.Cast.
+            GameObject* cap_gap_go = make_go("cap_gap", {101.265f, 0.0f, 0.0f}, 12);
+            add_body(cap_gap_go, 1);
+            auto* cap_gap_col = new Collider2D(ClassID::CapsuleCollider2D);
+            cap_gap_col->size = box_sz;
+            cap_gap_col->direction = 0;
+            cap_gap_go->add_component(cap_gap_col);
+            mark_dirty();
+            steps(1);
+
+            const Vector2 gap_pos{101.265f, 0.0f};
+            settings().queries_start_in_colliders = true;
+            expect(shape_cast(2, gap_pos, box_sz, 0.0f, 0, {0.0f, 0.0f}, 0.01f, f_iso).empty() &&
+                       collider_cast({cap_gap_col}, {0.0f, 0.0f}, 0.01f, f_iso, true).empty(),
+                   "0.015 near-miss gap: zero-dir CapsuleCast and CapsuleCollider2D.Cast do not false-overlap");
+            settings().queries_start_in_colliders = false;
+            auto sc_gap = shape_cast(2, gap_pos, box_sz, 0.0f, 0, {-1.0f, 0.0f}, 1.0f, f_iso);
+            auto cc_gap = collider_cast({cap_gap_col}, {-1.0f, 0.0f}, 1.0f, f_iso, true);
+            expect(sc_gap.size() == 1 && sc_gap[0].collider == iso_col && sc_gap[0].distance > 0.0f &&
+                       sc_gap[0].normal.x == 1.0f && cc_gap.size() == 1 && cc_gap[0].collider == iso_col &&
+                       cc_gap[0].distance > 0.0f && cc_gap[0].normal.x == 1.0f,
+                   "0.015 near-miss gap with queriesStartInColliders=false: moving left hits for both CapsuleCast and CapsuleCollider2D.Cast");
+            settings().queries_start_in_colliders = true;
+
+            destroy(cap_gap_go);
+            destroy(cap_go);
+        }
+        (void)trig_col;
+
+        destroy(far_caster_go);
+        destroy(sib_go);
+        destroy(caster_go);
+        destroy(cl_c_go);
+        destroy(cl_b_go);
+        destroy(cl_a_go);
+        destroy(edge_target_go);
+        destroy(cir_target_go);
+        destroy(trig_go);
+        destroy(iso_go);
+        flush_graveyard();
+    }
+
     if (g_failures) {
         std::printf("%d failure(s)\n", g_failures);
         return 1;
