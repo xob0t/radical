@@ -2828,8 +2828,9 @@ class AbRunner(Quick):
         self.assertLess(f_mono2(), 100.0)
 
         # 3. 3-host --wait wave: HOST becomes ready at 1.0s (join window closes at 3.0s); FALLBACK already holds
-        #    its lock at 2.5s and finishes at 8.0s; THIRD is still unlocked at 3.0s (would acquire at 6.5s if left
-        #    running). THIRD must be stopped at 3.0s and MUST NOT join, while HOST and FALLBACK are acquired.
+        #    its lock at 2.5s and finishes at 6.0s; THIRD is still unlocked at 3.0s and attempts to acquire at 3.5s
+        #    / write ready.json at 4.0s while FALLBACK is still starting. THIRD must be retired at 3.0s and MUST NOT
+        #    join, while HOST and FALLBACK are acquired.
         third = "192.0.2.12"
         cfg3, ctrl_root3, spawned3, f_spawn3, f_holds3, f_mono3, f_sleep3 = self._make_fake_acquire_harness(
             "acq-3host-join-window",
@@ -2841,8 +2842,8 @@ class AbRunner(Quick):
                 },
                 {
                     HOST: {"lock_at": 0.8, "ready_at": 1.0},
-                    FALLBACK: {"lock_at": 2.5, "ready_at": 8.0},
-                    third: {"lock_at": 6.5, "ready_at": 7.0},
+                    FALLBACK: {"lock_at": 2.5, "ready_at": 6.0},
+                    third: {"lock_at": 3.5, "ready_at": 4.0},
                 },
             ],
             hosts=(HOST, FALLBACK, third),
@@ -2855,15 +2856,75 @@ class AbRunner(Quick):
                 mock.patch.object(run.time, "sleep", side_effect=f_sleep3), \
                 contextlib.redirect_stdout(out3):
             acquired3 = run._acquire_ab_workers([HOST, FALLBACK, third], ctrl_root3, "test: 3host-join",
-                                                wait_s=30, ready_grace=10.0)
+                                                wait_s=30, ready_grace=5.0)
         self.assertEqual(set(acquired3.keys()), {HOST, FALLBACK})
         self.assertNotIn(third, acquired3)
         wave2_third = spawned3[5]
         self.assertTrue(wave2_third.terminated)
-        self.assertLess(wave2_third.terminated_at, 6.5)
         self.assertTrue((wave2_third.cdir / "abort.json").is_file())
-        self.assertFalse((wave2_third.cdir / "ready.json").exists())
         self.assertIn(f"{third} is still busy", out3.getvalue())
+
+        # 4a. Overlapping per-host readiness deadlines: HOST acquires lock at 1.0s and hangs (expires at 6.0s);
+        #     FALLBACK acquires lock at 2.0s and writes ready.json LATE at 9.0s (past its 7.0s deadline). Because
+        #     retiring HOST at 6.0s is non-blocking, polling continues and FALLBACK still times out at 7.0s rather
+        #     than slipping past its deadline during a 45s shutdown block.
+        cfg4, ctrl_root4, spawned4, f_spawn4, f_holds4, f_mono4, f_sleep4 = self._make_fake_acquire_harness(
+            "acq-overlap-ready-deadline",
+            [{
+                HOST: {"lock_at": 1.0},
+                FALLBACK: {"lock_at": 2.0, "ready_at": 9.0},
+                third: {"lock_at": 0.5, "ready_at": 0.8},
+            }],
+            hosts=(HOST, FALLBACK, third),
+        )
+        out4 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg4)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn4), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds4), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono4), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep4), \
+                contextlib.redirect_stdout(out4):
+            acquired4 = run._acquire_ab_workers([HOST, FALLBACK, third], ctrl_root4, "test: overlap-deadlines",
+                                                wait_s=0, ready_grace=5.0)
+        self.assertEqual(list(acquired4.keys()), [third])
+        self.assertTrue(spawned4[0].terminated)
+        self.assertTrue(spawned4[1].terminated)
+        self.assertIn(f"{HOST} timed out waiting for ready.json", out4.getvalue())
+        self.assertIn(f"{FALLBACK} timed out waiting for ready.json", out4.getvalue())
+
+        # 4b. Retiring an unlocked 3rd candidate at the 2s join window does not block polling for a locked 2nd
+        #     candidate: HOST ready at 1.0s (join window closes at 3.0s); THIRD retired at 3.0s (grabs lock at 3.5s);
+        #     FALLBACK locked at 2.5s and writes ready.json LATE at 10.0s (past its 7.5s deadline). Only HOST wins.
+        cfg5, ctrl_root5, spawned5, f_spawn5, f_holds5, f_mono5, f_sleep5 = self._make_fake_acquire_harness(
+            "acq-join-retire-nonblocking",
+            [
+                {
+                    HOST: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    FALLBACK: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                    third: {"exit_at": 0.2, "exit_code": run.LOCK_NOT_TAKEN},
+                },
+                {
+                    HOST: {"lock_at": 0.8, "ready_at": 1.0},
+                    FALLBACK: {"lock_at": 2.5, "ready_at": 10.0},
+                    third: {"lock_at": 3.5, "ready_at": 4.0},
+                },
+            ],
+            hosts=(HOST, FALLBACK, third),
+        )
+        out5 = io.StringIO()
+        with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg5)}), \
+                mock.patch.object(run, "_spawn_ab_worker", side_effect=f_spawn5), \
+                mock.patch.object(run, "_worker_holds_lock", side_effect=f_holds5), \
+                mock.patch.object(run.time, "monotonic", side_effect=f_mono5), \
+                mock.patch.object(run.time, "sleep", side_effect=f_sleep5), \
+                contextlib.redirect_stdout(out5):
+            acquired5 = run._acquire_ab_workers([HOST, FALLBACK, third], ctrl_root5, "test: join-nonblocking",
+                                                wait_s=30, ready_grace=5.0)
+        self.assertEqual(list(acquired5.keys()), [HOST])
+        self.assertTrue(spawned5[4].terminated)
+        self.assertTrue(spawned5[5].terminated)
+        self.assertIn(f"{FALLBACK} timed out waiting for ready.json", out5.getvalue())
+        self.assertIn(f"{third} is still busy", out5.getvalue())
 
     def test_acquire_rechecks_acquired_worker_for_mid_wave_crash(self):
         """An already-acquired worker that crashes before the wave finishes is reclassified as failed rather than

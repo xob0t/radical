@@ -2165,13 +2165,48 @@ def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None,
         timed_out = set()
         still_busy = set()
         locked_at = {}
+        retiring = {}
+        retiring_locked = set()
         deadline = time.monotonic() + probe_grace
 
         def _is_pending(h):
             return (h not in acquired and h not in busy and h not in failed
                     and h not in timed_out and h not in still_busy)
 
-        def _recheck_acquired():
+        def _retire_nonblocking(hosts_to_retire, now):
+            for h in hosts_to_retire:
+                if h in retiring:
+                    continue
+                p, cdir = procs[h]
+                if p.poll() is not None:
+                    continue
+                try:
+                    _write_json_atomic(cdir / "abort.json", {"abort": True})
+                except OSError:
+                    pass
+                retiring[h] = now
+                if h in locked_at or (cdir / "ready.json").is_file() or _worker_holds_lock(h, p):
+                    retiring_locked.add(h)
+
+        def _tick_retiring(now):
+            for h in list(retiring):
+                p, cdir = procs[h]
+                if p.poll() is not None:
+                    del retiring[h]
+                    retiring_locked.discard(h)
+                    continue
+                if h not in retiring_locked and ((cdir / "ready.json").is_file() or _worker_holds_lock(h, p)):
+                    retiring_locked.add(h)
+                limit = CLEANUP_WAIT_SECONDS if h in retiring_locked else NON_READY_WAIT_SECONDS
+                if now - retiring[h] >= limit:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+                    del retiring[h]
+                    retiring_locked.discard(h)
+
+        def _recheck_acquired(cleanup_pool=False):
             crashed = []
             for h in list(acquired):
                 p, _, _ = acquired[h]
@@ -2181,11 +2216,14 @@ def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None,
                     acquired_at.pop(h, None)
                     failed[h] = rc
                     crashed.append(h)
-            if crashed:
+            if cleanup_pool and crashed:
                 pool.shutdown(hosts=crashed)
 
         while True:
             now = time.monotonic()
+
+            # Advance non-blocking retirements without stalling acquisition polling for other hosts.
+            _tick_retiring(now)
 
             # Recheck already-acquired workers so a mid-wave crash is reclassified as failed.
             _recheck_acquired()
@@ -2214,34 +2252,34 @@ def _acquire_ab_workers(hosts, ctrl_root, holder, wait_s, pool=None,
             ]
             if expired_locked:
                 timed_out.update(expired_locked)
-                pool.shutdown(hosts=expired_locked)
+                _retire_nonblocking(expired_locked, now)
 
             # Once the join window closes after the first acquire in a --wait wave, stop unlocked candidates
-            # immediately and keep waiting only for workers that already hold their console lock.
+            # immediately (non-blockingly) and keep waiting only for workers that already hold their lock.
             first_acq = min(acquired_at.values()) if acquired_at else None
             if wave_wait > 0 and first_acq is not None and (now - first_acq) >= WORKER_JOIN_WINDOW_SECONDS:
                 unlocked_pending = [h for h in procs if _is_pending(h) and h not in locked_at]
                 if unlocked_pending:
                     still_busy.update(unlocked_pending)
-                    pool.shutdown(hosts=unlocked_pending)
+                    _retire_nonblocking(unlocked_pending, now)
 
             # Enforce the outer wave deadline for any still-unlocked pending workers.
             if now >= deadline:
                 unlocked_expired = [h for h in procs if _is_pending(h) and h not in locked_at]
                 if unlocked_expired:
                     timed_out.update(unlocked_expired)
-                    pool.shutdown(hosts=unlocked_expired)
+                    _retire_nonblocking(unlocked_expired, now)
 
             if not any(_is_pending(h) for h in procs):
                 break
             time.sleep(0.1)
 
-        # Clean up any non-acquired workers still in pool (e.g. already-exited busy/failed entries).
+        # Cleanly finish shutting down and reaping every non-acquired worker in parallel.
         non_acquired = [h for h in wave_hosts if h not in acquired]
         pool.shutdown(hosts=non_acquired)
 
         # Final liveness check right before returning in case an acquired worker crashed during cleanup.
-        _recheck_acquired()
+        _recheck_acquired(cleanup_pool=True)
 
         return acquired, busy, failed, timed_out, still_busy, locked_at
 
