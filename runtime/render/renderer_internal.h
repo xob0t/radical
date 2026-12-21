@@ -5,11 +5,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "gfx/device.h"
+#ifdef __vita__
+#include "core/log.h"
+#include "gfx/gxm/gxm.h"
+#endif
 #include "render/material.h"
 #include "render/objects.h"
 #include "render/renderer.h"
@@ -27,6 +32,51 @@ struct ManifestPass;
 }  // namespace texture_pack
 
 namespace detail {
+
+// --- bit-exact comparisons & common sprite property ids ---------------------------------------
+
+inline bool float_bits_equal(float a, float b) {
+    uint32_t ua, ub;
+    std::memcpy(&ua, &a, sizeof(ua));
+    std::memcpy(&ub, &b, sizeof(ub));
+    return ua == ub;
+}
+
+inline bool color_bits_equal(const Color& a, const Color& b) {
+    return std::memcmp(&a, &b, sizeof(Color)) == 0;
+}
+
+inline bool color_bits_equal(const Color& c, const uint32_t cached[4]) {
+    uint32_t cur[4];
+    std::memcpy(cur, &c, 16);
+    return ((cur[0] ^ cached[0]) | (cur[1] ^ cached[1]) | (cur[2] ^ cached[2]) | (cur[3] ^ cached[3])) == 0;
+}
+
+inline int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
+inline int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
+inline int32_t prop_enable_ext_alpha() { static int32_t id = property_id("_EnableExternalAlpha"); return id; }
+inline int32_t prop_renderer_color() { static int32_t id = property_id("_RendererColor"); return id; }
+inline int32_t prop_flip() { static int32_t id = property_id("_Flip"); return id; }
+
+#ifdef __vita__
+inline std::unique_ptr<gfx::Program> compile_gxm_program(gfx::Device* dev, gfx::Stage stage, const char* label,
+                                                         const char* source, const gfx::ProgramLayout* layout) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        gfx::gxm::CompileResult r;
+        if (!gfx::gxm::compile(stage, source, {}, r, attempt > 0)) {
+            RERROR("render", "%s: Cg to GXP failed: %s", label, r.log.c_str());
+            return nullptr;
+        }
+        if (auto p = dev->create_program(stage, r.gxp.data(), r.gxp.size(), layout)) {
+            p->debug_name = label;
+            return p;
+        }
+        if (!r.from_cache) return nullptr;
+        RWARN("render", "%s: cached GXP rejected by device; compiling again", label);
+    }
+    return nullptr;
+}
+#endif
 
 // --- the renderer's state (renderer.cpp) -----------------------------------------------------
 

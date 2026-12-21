@@ -2063,9 +2063,67 @@ void init_stage_lazy(const StageLazyRaw& prog, const SubProgBinaryLayout& lay, b
     out.lazy = std::move(tbl);
 }
 
-std::shared_ptr<ShaderData> build_shader_from_raw_lazy(const BlobRangeSource& src, ser::SerializedFile* file,
-                                                       bool big_endian, const SubProgBinaryLayout& vs_lay,
-                                                       const SubProgBinaryLayout& ps_lay, ShaderLazyRaw& raw) {
+bool state_value_active(const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; }
+
+bool stencil_op_active(const StencilOpState& so) {
+    return state_value_active(so.comp) || state_value_active(so.pass) || state_value_active(so.fail) ||
+           state_value_active(so.zfail);
+}
+
+bool pass_has_stencil(const PassState& st) {
+    return stencil_op_active(st.stencil_op) || stencil_op_active(st.stencil_op_front) ||
+           stencil_op_active(st.stencil_op_back) || state_value_active(st.stencil_ref);
+}
+
+void fill_pass_state_raw(PassStateRaw& src, ShaderPass& pass) {
+    pass.name = std::move(src.name);
+    pass.tags = tags_from_raw(src.tags);
+    pass.state.src = state_value_raw(src.src);
+    pass.state.dst = state_value_raw(src.dst);
+    pass.state.src_alpha = state_value_raw(src.src_alpha);
+    pass.state.dst_alpha = state_value_raw(src.dst_alpha);
+    pass.state.op = state_value_raw(src.op);
+    pass.state.op_alpha = state_value_raw(src.op_alpha);
+    pass.state.col_mask = state_value_raw(src.col_mask);
+    pass.state.ztest = state_value_raw(src.ztest);
+    pass.state.zwrite = state_value_raw(src.zwrite);
+    pass.state.cull = state_value_raw(src.cull);
+    pass.state.zclip = state_value_raw(src.zclip);
+    pass.state.offset_factor = state_value_raw(src.offset_factor);
+    pass.state.offset_units = state_value_raw(src.offset_units);
+    pass.state.stencil_op = stencil_op_raw(src.stencil_op);
+    pass.state.stencil_op_front = stencil_op_raw(src.stencil_op_front);
+    pass.state.stencil_op_back = stencil_op_raw(src.stencil_op_back);
+    pass.state.stencil_ref = state_value_raw(src.stencil_ref);
+    pass.state.stencil_read_mask = state_value_raw(src.stencil_read_mask);
+    pass.state.stencil_write_mask = state_value_raw(src.stencil_write_mask);
+    pass.state.has_stencil = pass_has_stencil(pass.state);
+}
+
+void finalize_shader_queue(ShaderData& data) {
+    if (const SubShader* a = data.active()) {
+        const std::string* q = find_tag(a->tags, "Queue");
+        if (!q && !a->passes.empty()) q = find_tag(a->passes[0].tags, "Queue");
+        if (q) data.render_queue = parse_queue(*q);
+        data.ok = true;
+    }
+}
+
+void log_loaded_shader_variants(const ShaderData& data) {
+    size_t variants = 0, passes = 0;
+    for (const SubShader& s : data.subshaders)
+        for (const ShaderPass& p : s.passes) {
+            passes++;
+            variants += p.vs.variants.size() + p.ps.variants.size();
+        }
+    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s) (lazy), queue %d%s",
+         data.name.c_str(), data.subshaders.size(), passes, variants, data.render_queue,
+         data.ok ? "" : " (nothing drawable)");
+}
+
+template <class RawT, class InitBlobFn, class InitStagesFn>
+std::shared_ptr<ShaderData> build_shader_from_raw_impl(RawT& raw, const char* blob_err, InitBlobFn&& init_blob,
+                                                       InitStagesFn&& init_stages) {
     auto data = std::make_shared<ShaderData>();
     data->name = std::move(raw.name);
     data->fallback = std::move(raw.fallback);
@@ -2097,74 +2155,57 @@ std::shared_ptr<ShaderData> build_shader_from_raw_lazy(const BlobRangeSource& sr
     } else if (size_t(platform_index) >= raw.offsets.size() ||
                size_t(platform_index) >= raw.compressed_lengths.size() ||
                size_t(platform_index) >= raw.decompressed_lengths.size() ||
-               !init_blob_lazy(src, file, raw.compressed_blob, raw.offsets[size_t(platform_index)],
-                               raw.compressed_lengths[size_t(platform_index)],
-                               raw.decompressed_lengths[size_t(platform_index)], *blob)) {
-        RWARN("shader", "%s: D3D11 blob metadata invalid", data->name.c_str());
+               !init_blob(size_t(platform_index), *blob)) {
+        RWARN("shader", "%s: %s", data->name.c_str(), blob_err);
         platform_index = -1;
     }
 
-    auto sv_active = [](const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; };
-    auto so_active = [&](const StencilOpState& so) {
-        return sv_active(so.comp) || sv_active(so.pass) || sv_active(so.fail) || sv_active(so.zfail);
-    };
-
     data->subshaders.reserve(raw.subshaders.size());
-    for (SubShaderLazyRaw& ss : raw.subshaders) {
+    for (auto& ss : raw.subshaders) {
         SubShader sub;
         sub.tags = tags_from_raw(ss.tags);
         sub.lod = ss.lod;
         sub.passes.reserve(ss.passes.size());
         for (size_t pi = 0; pi < ss.passes.size(); pi++) {
-            PassLazyRaw& p = ss.passes[pi];
+            auto& p = ss.passes[pi];
             ShaderPass pass;
             pass.type = p.type;
             pass.use_name = std::move(p.use_name);
             if (pass.type == 2) pass.grab_name = std::move(p.texture_name);
-            pass.name = std::move(p.state.name);
-            pass.tags = tags_from_raw(p.state.tags);
-            pass.state.src = state_value_raw(p.state.src);
-            pass.state.dst = state_value_raw(p.state.dst);
-            pass.state.src_alpha = state_value_raw(p.state.src_alpha);
-            pass.state.dst_alpha = state_value_raw(p.state.dst_alpha);
-            pass.state.op = state_value_raw(p.state.op);
-            pass.state.op_alpha = state_value_raw(p.state.op_alpha);
-            pass.state.col_mask = state_value_raw(p.state.col_mask);
-            pass.state.ztest = state_value_raw(p.state.ztest);
-            pass.state.zwrite = state_value_raw(p.state.zwrite);
-            pass.state.cull = state_value_raw(p.state.cull);
-            pass.state.zclip = state_value_raw(p.state.zclip);
-            pass.state.offset_factor = state_value_raw(p.state.offset_factor);
-            pass.state.offset_units = state_value_raw(p.state.offset_units);
-            pass.state.stencil_op = stencil_op_raw(p.state.stencil_op);
-            pass.state.stencil_op_front = stencil_op_raw(p.state.stencil_op_front);
-            pass.state.stencil_op_back = stencil_op_raw(p.state.stencil_op_back);
-            pass.state.stencil_ref = state_value_raw(p.state.stencil_ref);
-            pass.state.stencil_read_mask = state_value_raw(p.state.stencil_read_mask);
-            pass.state.stencil_write_mask = state_value_raw(p.state.stencil_write_mask);
-            pass.state.has_stencil = so_active(pass.state.stencil_op) || so_active(pass.state.stencil_op_front) ||
-                                     so_active(pass.state.stencil_op_back) || sv_active(pass.state.stencil_ref);
+            fill_pass_state_raw(p.state, pass);
             if (platform_index >= 0 && pass.type == 0) {
                 std::unordered_map<int32_t, std::string> names;
                 names.reserve(p.name_indices.size());
                 for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
                 const bool straight = pass_uses_straight_alpha(pass.state);
                 const bool prepass_final = pass_is_prepass_final(pass.tags);
-                init_stage_lazy(p.prog_vertex, vs_lay, big_endian, gfx::Stage::Vertex, src, blob, names, data->name,
-                                int(pi), straight, prepass_final, pass.vs);
-                init_stage_lazy(p.prog_fragment, ps_lay, big_endian, gfx::Stage::Fragment, src, blob, names, data->name,
-                                int(pi), straight, prepass_final, pass.ps);
+                init_stages(*data, p, int(pi), blob, names, straight, prepass_final, pass);
             }
             sub.passes.push_back(std::move(pass));
         }
         data->subshaders.push_back(std::move(sub));
     }
-    if (const SubShader* a = data->active()) {
-        const std::string* q = find_tag(a->tags, "Queue");
-        if (!q && !a->passes.empty()) q = find_tag(a->passes[0].tags, "Queue");
-        if (q) data->render_queue = parse_queue(*q);
-        data->ok = true;
-    }
+    finalize_shader_queue(*data);
+    return data;
+}
+
+std::shared_ptr<ShaderData> build_shader_from_raw_lazy(const BlobRangeSource& src, ser::SerializedFile* file,
+                                                       bool big_endian, const SubProgBinaryLayout& vs_lay,
+                                                       const SubProgBinaryLayout& ps_lay, ShaderLazyRaw& raw) {
+    auto data = build_shader_from_raw_impl(
+        raw, "D3D11 blob metadata invalid",
+        [&](size_t plat, ShaderBlob& blob) {
+            return init_blob_lazy(src, file, raw.compressed_blob, raw.offsets[plat], raw.compressed_lengths[plat],
+                                  raw.decompressed_lengths[plat], blob);
+        },
+        [&](const ShaderData& d, const PassLazyRaw& p, int pi, const std::shared_ptr<const ShaderBlob>& blob,
+            const std::unordered_map<int32_t, std::string>& names, bool straight, bool prepass_final,
+            ShaderPass& pass) {
+            init_stage_lazy(p.prog_vertex, vs_lay, big_endian, gfx::Stage::Vertex, src, blob, names, d.name, pi,
+                            straight, prepass_final, pass.vs);
+            init_stage_lazy(p.prog_fragment, ps_lay, big_endian, gfx::Stage::Fragment, src, blob, names, d.name, pi,
+                            straight, prepass_final, pass.ps);
+        });
     size_t passes = 0, raw_bytes = 0;
     for (const SubShader& s : data->subshaders)
         for (const ShaderPass& p : s.passes) {
@@ -2282,117 +2323,45 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
 }
 
 std::shared_ptr<ShaderData> build_shader_from_raw(const BlobRangeSource& blob_src, ShaderRaw& raw) {
-    auto data = std::make_shared<ShaderData>();
-    data->name = std::move(raw.name);
-    data->fallback = std::move(raw.fallback);
-    data->properties.reserve(raw.props.size());
-    for (PropRaw& p : raw.props) {
-        ShaderProperty sp;
-        sp.name = std::move(p.name);
-        sp.prop = property_id(sp.name);
-        sp.type = p.type;
-        sp.flags = p.flags;
-        sp.def[0] = p.def0;
-        sp.def[1] = p.def1;
-        sp.def[2] = p.def2;
-        sp.def[3] = p.def3;
-        sp.default_texture = std::move(p.def_tex_name);
-        sp.tex_dim = p.def_tex_dim;
-        data->properties.push_back(std::move(sp));
-    }
-    data->build_property_index();
-    data->keyword_names = std::move(raw.keyword_names);
-    data->keyword_flags = std::move(raw.keyword_flags);
-
-    int platform_index = -1;
-    for (size_t i = 0; i < raw.platforms.size(); i++)
-        if (raw.platforms[i] == 4) platform_index = int(i);  // ShaderCompilerPlatform D3D11
-    auto blob = std::make_shared<ShaderBlob>();
-    if (platform_index < 0) {
-        RWARN("shader", "%s: no D3D11 programs", data->name.c_str());
-    } else if (size_t(platform_index) >= raw.offsets.size() ||
-               size_t(platform_index) >= raw.compressed_lengths.size() ||
-               size_t(platform_index) >= raw.decompressed_lengths.size() ||
-               !read_blob_segments(blob_src, raw.compressed_blob,
-                                   raw.offsets[size_t(platform_index)],
-                                   raw.compressed_lengths[size_t(platform_index)],
-                                   raw.decompressed_lengths[size_t(platform_index)], *blob)) {
-        RWARN("shader", "%s: D3D11 blob does not decompress", data->name.c_str());
-        platform_index = -1;
-    }
-
-    auto sv_active = [](const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; };
-    auto so_active = [&](const StencilOpState& so) {
-        return sv_active(so.comp) || sv_active(so.pass) || sv_active(so.fail) || sv_active(so.zfail);
-    };
-
-    data->subshaders.reserve(raw.subshaders.size());
-    for (SubShaderRaw& ss : raw.subshaders) {
-        SubShader sub;
-        sub.tags = tags_from_raw(ss.tags);
-        sub.lod = ss.lod;
-        sub.passes.reserve(ss.passes.size());
-        for (size_t pi = 0; pi < ss.passes.size(); pi++) {
-            PassRaw& p = ss.passes[pi];
-            ShaderPass pass;
-            pass.type = p.type;
-            pass.use_name = std::move(p.use_name);
-            if (pass.type == 2) pass.grab_name = std::move(p.texture_name);
-            pass.name = std::move(p.state.name);
-            pass.tags = tags_from_raw(p.state.tags);
-            pass.state.src = state_value_raw(p.state.src);
-            pass.state.dst = state_value_raw(p.state.dst);
-            pass.state.src_alpha = state_value_raw(p.state.src_alpha);
-            pass.state.dst_alpha = state_value_raw(p.state.dst_alpha);
-            pass.state.op = state_value_raw(p.state.op);
-            pass.state.op_alpha = state_value_raw(p.state.op_alpha);
-            pass.state.col_mask = state_value_raw(p.state.col_mask);
-            pass.state.ztest = state_value_raw(p.state.ztest);
-            pass.state.zwrite = state_value_raw(p.state.zwrite);
-            pass.state.cull = state_value_raw(p.state.cull);
-            pass.state.zclip = state_value_raw(p.state.zclip);
-            pass.state.offset_factor = state_value_raw(p.state.offset_factor);
-            pass.state.offset_units = state_value_raw(p.state.offset_units);
-            pass.state.stencil_op = stencil_op_raw(p.state.stencil_op);
-            pass.state.stencil_op_front = stencil_op_raw(p.state.stencil_op_front);
-            pass.state.stencil_op_back = stencil_op_raw(p.state.stencil_op_back);
-            pass.state.stencil_ref = state_value_raw(p.state.stencil_ref);
-            pass.state.stencil_read_mask = state_value_raw(p.state.stencil_read_mask);
-            pass.state.stencil_write_mask = state_value_raw(p.state.stencil_write_mask);
-            pass.state.has_stencil = so_active(pass.state.stencil_op) || so_active(pass.state.stencil_op_front) ||
-                                     so_active(pass.state.stencil_op_back) || sv_active(pass.state.stencil_ref);
-            if (platform_index >= 0 && pass.type == 0) {
-                std::unordered_map<int32_t, std::string> names;
-                names.reserve(p.name_indices.size());
-                for (NameIdxRaw& ni : p.name_indices) names[ni.second] = std::move(ni.first);
-                std::string what = data->name + " pass " + std::to_string(pi);
-                const bool straight = pass_uses_straight_alpha(pass.state);
-                const bool prepass_final = pass_is_prepass_final(pass.tags);
-                read_stage_raw(p.prog_vertex, gfx::Stage::Vertex, blob, names, data->name, int(pi), what.c_str(),
-                               data->keyword_names, straight, prepass_final, pass.vs);
-                read_stage_raw(p.prog_fragment, gfx::Stage::Fragment, blob, names, data->name, int(pi), what.c_str(),
-                               data->keyword_names, straight, prepass_final, pass.ps);
-            }
-            sub.passes.push_back(std::move(pass));
-        }
-        data->subshaders.push_back(std::move(sub));
-    }
-    if (const SubShader* a = data->active()) {
-        const std::string* q = find_tag(a->tags, "Queue");
-        if (!q && !a->passes.empty()) q = find_tag(a->passes[0].tags, "Queue");
-        if (q) data->render_queue = parse_queue(*q);
-        data->ok = true;
-    }
-    size_t variants = 0, passes = 0;
-    for (const SubShader& s : data->subshaders)
-        for (const ShaderPass& p : s.passes) {
-            passes++;
-            variants += p.vs.variants.size() + p.ps.variants.size();
-        }
-    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s) (lazy), queue %d%s",
-         data->name.c_str(), data->subshaders.size(), passes, variants, data->render_queue,
-         data->ok ? "" : " (nothing drawable)");
+    auto data = build_shader_from_raw_impl(
+        raw, "D3D11 blob does not decompress",
+        [&](size_t plat, ShaderBlob& blob) {
+            return read_blob_segments(blob_src, raw.compressed_blob, raw.offsets[plat], raw.compressed_lengths[plat],
+                                      raw.decompressed_lengths[plat], blob);
+        },
+        [&](const ShaderData& d, const PassRaw& p, int pi, const std::shared_ptr<const ShaderBlob>& blob,
+            const std::unordered_map<int32_t, std::string>& names, bool straight, bool prepass_final,
+            ShaderPass& pass) {
+            std::string what = d.name + " pass " + std::to_string(pi);
+            read_stage_raw(p.prog_vertex, gfx::Stage::Vertex, blob, names, d.name, pi, what.c_str(), d.keyword_names,
+                           straight, prepass_final, pass.vs);
+            read_stage_raw(p.prog_fragment, gfx::Stage::Fragment, blob, names, d.name, pi, what.c_str(),
+                           d.keyword_names, straight, prepass_final, pass.ps);
+        });
+    log_loaded_shader_variants(*data);
     return data;
+}
+
+struct MemBlobCtx {
+    const uint8_t* data;
+    size_t size;
+};
+
+BlobRangeSource mem_blob_source(MemBlobCtx& ctx) {
+    return {[](void* p, uint64_t off, void* dst, size_t len) {
+                auto* c = static_cast<MemBlobCtx*>(p);
+                if (off > c->size || len > c->size - off) return false;
+                if (len) std::memcpy(dst, c->data + off, len);
+                return true;
+            },
+            &ctx};
+}
+
+BlobRangeSource file_blob_source(ser::SerializedFile* file) {
+    return {[](void* p, uint64_t off, void* dst, size_t len) {
+                return static_cast<const serialize::SerializedFile*>(p)->read_range(off, dst, len);
+            },
+            file};
 }
 
 }  // namespace
@@ -2413,19 +2382,8 @@ std::shared_ptr<ShaderData> load_shader_bytes_lazy(const serialize::TypeTree& tr
             ser::ByteReader r(data, size, big_endian);
             ShaderLazyRaw raw;
             if (prog->run(r, &raw, 0)) {
-                struct MemCtx {
-                    const uint8_t* data;
-                    size_t size;
-                } ctx{data, size};
-                BlobRangeSource src{
-                    [](void* p, uint64_t off, void* dst, size_t len) {
-                        auto* c = static_cast<MemCtx*>(p);
-                        if (off > c->size || len > c->size - off) return false;
-                        if (len) std::memcpy(dst, c->data + off, len);
-                        return true;
-                    },
-                    &ctx};
-                return build_shader_from_raw_lazy(src, nullptr, big_endian, vs_lay, ps_lay, raw);
+                MemBlobCtx ctx{data, size};
+                return build_shader_from_raw_lazy(mem_blob_source(ctx), nullptr, big_endian, vs_lay, ps_lay, raw);
             }
         }
     }
@@ -2440,19 +2398,8 @@ std::shared_ptr<ShaderData> load_shader_bytes(const serialize::TypeTree& tree, c
             ser::ByteReader r(data, size, big_endian);
             ShaderRaw raw;
             if (prog->run(r, &raw, 0)) {
-                struct MemCtx {
-                    const uint8_t* data;
-                    size_t size;
-                } ctx{data, size};
-                BlobRangeSource src{
-                    [](void* p, uint64_t off, void* dst, size_t len) {
-                        auto* c = static_cast<MemCtx*>(p);
-                        if (off > c->size || len > c->size - off) return false;
-                        if (len) std::memcpy(dst, c->data + off, len);
-                        return true;
-                    },
-                    &ctx};
-                return build_shader_from_raw(src, raw);
+                MemBlobCtx ctx{data, size};
+                return build_shader_from_raw(mem_blob_source(ctx), raw);
             }
         }
     }
@@ -2490,12 +2437,8 @@ std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, seria
         if (detect_shader_lazy_layouts(*tree, vs_lay, ps_lay)) {
             ShaderLazyRaw raw;
             if (db.load_into(h, kShaderLazyTable, &raw)) {
-                BlobRangeSource src{
-                    [](void* p, uint64_t off, void* dst, size_t len) {
-                        return static_cast<const serialize::SerializedFile*>(p)->read_range(off, dst, len);
-                    },
-                    h.file};
-                return build_shader_from_raw_lazy(src, h.file, h.file->big_endian(), vs_lay, ps_lay, raw);
+                return build_shader_from_raw_lazy(file_blob_source(h.file), h.file, h.file->big_endian(), vs_lay,
+                                                  ps_lay, raw);
             }
             RWARN("shader", "%s path id %lld: lazy FieldTable load failed; falling back to standard loader",
                   h.file->name().c_str(), (long long)h.info->path_id);
@@ -2505,12 +2448,7 @@ std::shared_ptr<ShaderData> load_shader_impl(serialize::AssetDatabase& db, seria
     if (tree && can_use_shader_field_table(*tree)) {
         ShaderRaw raw;
         if (db.load_into(h, kShaderTable, &raw)) {
-            BlobRangeSource src{
-                [](void* p, uint64_t off, void* dst, size_t len) {
-                    return static_cast<const serialize::SerializedFile*>(p)->read_range(off, dst, len);
-                },
-                h.file};
-            return build_shader_from_raw(src, raw);
+            return build_shader_from_raw(file_blob_source(h.file), raw);
         }
         RWARN("shader", "%s path id %lld: FieldTable load failed; falling back to Value walker",
               h.file->name().c_str(), (long long)h.info->path_id);
@@ -2614,12 +2552,7 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
             if (st["stencilRef"]) pass.state.stencil_ref = state_value(st["stencilRef"]);
             if (st["stencilReadMask"]) pass.state.stencil_read_mask = state_value(st["stencilReadMask"]);
             if (st["stencilWriteMask"]) pass.state.stencil_write_mask = state_value(st["stencilWriteMask"]);
-            auto sv_active = [](const StateValue& sv) { return sv.prop >= 0 || sv.value != 0.0f; };
-            auto so_active = [&](const StencilOpState& so) {
-                return sv_active(so.comp) || sv_active(so.pass) || sv_active(so.fail) || sv_active(so.zfail);
-            };
-            pass.state.has_stencil = so_active(pass.state.stencil_op) || so_active(pass.state.stencil_op_front) ||
-                                     so_active(pass.state.stencil_op_back) || sv_active(pass.state.stencil_ref);
+            pass.state.has_stencil = pass_has_stencil(pass.state);
             std::map<int, std::string> names;
             V ni = p["m_NameIndices"];
             for (size_t k = 0; k < ni.size(); k++) names[int(ni.at(k)["second"].i())] = ni.at(k)["first"].s();
@@ -2636,21 +2569,8 @@ std::shared_ptr<ShaderData> load_shader_value(const serialize::TypeTree& tree, c
         }
         data->subshaders.push_back(std::move(sub));
     }
-    if (const SubShader* a = data->active()) {
-        const std::string* q = find_tag(a->tags, "Queue");
-        if (!q && !a->passes.empty()) q = find_tag(a->passes[0].tags, "Queue");
-        if (q) data->render_queue = parse_queue(*q);
-        data->ok = true;
-    }
-    size_t variants = 0, passes = 0;
-    for (const SubShader& s : data->subshaders)
-        for (const ShaderPass& p : s.passes) {
-            passes++;
-            variants += p.vs.variants.size() + p.ps.variants.size();
-        }
-    RLOG("shader", "loaded %s: %zu subshader(s), %zu pass(es), %zu D3D11 program(s) (lazy), queue %d%s",
-         data->name.c_str(), data->subshaders.size(), passes, variants, data->render_queue,
-         data->ok ? "" : " (nothing drawable)");
+    finalize_shader_queue(*data);
+    log_loaded_shader_variants(*data);
     return data;
 }
 
