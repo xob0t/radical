@@ -17,7 +17,7 @@ A game pack supports two scripting modes via `game.scripting`:
 - **`"mono"` (direct-Mono path):** For games that ship managed assemblies directly under `<Game>_Data/Managed/`. `recover` skips Rewind completely and copies only the SHA-256-pinned `Managed/*.dll` files from the verified install into `<work>/recovered/rewind/assemblies/`, re-verifying every copied DLL before recording provenance. `repair` still runs port passes, forbidden-assembly checks, and port replacement/compat assemblies (`replacement`, including `new_assembly: true` for port-added compat shims), and downstream stages transpile directly with `--backend dn2cpp` without needing Unity's editor extraction (`toolchain.unity` is optional).
 
 Tested Unity versions:
-- **Unity 2020.3** (`2020.3.*`, e.g. `2020.3.49f1`) — direct-Mono and recovered-IL paths (`dn2cpp` x64 on PC and ARMv7 on PS Vita, including 3D physics, Detour NavMesh, legacy deferred lighting, and Unity 2020 bindings).
+- **Unity 2020.3** (`2020.3.*`, e.g. `2020.3.49f1`) — direct-Mono path (`dn2cpp` x64 on PC and ARMv7 on PS Vita, including 3D physics, Detour NavMesh, legacy deferred lighting, and Unity 2020 bindings).
 - **Unity 6000.0** (`6000.0.60f1`, plus `6000.0.51f1` built-in resources) — IL2CPP recovered-IL path (`dn2cpp` on PC and PS Vita; Unity's `il2cpp` on PC).
 - **Unity 6000.3** (`6000.3.*`) — direct-Mono path (`dn2cpp` x64 on PC and ARMv7 on PS Vita, including `app.info` fallback for `PlayerSettings`, `TagManager` sorting layers, and multi-assembly rooting).
 

@@ -113,7 +113,7 @@ These Vita-specific environment variables can be set in `vita.env` (`game-pack.j
 | Variable | Default / Range | Meaning | Where |
 |---|---|---|---|
 | `RADICAL_VITA_SHADOW_MAX_SIZE` | `1024` (`128..4096`) | Overrides the default Vita shadow atlas side cap up to the GXM device limit (per-light `shadowCustomResolution` also bypasses the default cap) | `runtime/render/legacy_shadow.cpp` |
-| `RADICAL_VITA_CUBEMAP_MAX_SIZE` | `256` uncompressed / `512` block-compressed (`32..4096`) | Overrides the Vita cubemap face side cap used to keep cubemaps inside CDRAM | `runtime/gfx/gxm/device_gxm.cpp` |
+| `RADICAL_VITA_CUBEMAP_MAX_SIZE` | `256` uncompressed / `512` block-compressed (`32..4096`) | Preferred maximum cubemap face side used when selecting a starting mip from supplied mips to keep cubemaps inside CDRAM; a cubemap without sufficiently small supplied mips can still exceed it (up to the device texture limit) | `runtime/gfx/gxm/device_gxm.cpp`, `runtime/render/texture.cpp` |
 | `RADICAL_VITA_GXM_PREWARM_CDRAM_MIB` | `48` (`0..96`; `0` disables) | Target MiB of shared 16 MiB GXM CDRAM blocks prewarmed at startup, leaving at least 32 MiB of kernel CDRAM free | `hosts/vita/game_main.cpp` |
 | `RADICAL_VITA_GXM_PREWARM_LPDDR_MIB` | `0` (`0..64`; opt-in) | Target MiB of shared 4 MiB GXM LPDDR blocks prewarmed at startup, leaving at least 64 MiB of kernel user RAM free (opt-in because GXM LPDDR shares the user partition with Boehm GC) | `hosts/vita/game_main.cpp` |
 

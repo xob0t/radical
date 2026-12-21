@@ -102,9 +102,10 @@ particle renderer resolves separately before the transient geometry can be reuse
 draws keep their compact vertex layouts and batching.
 
 The brightest eligible directional light, the brightest eligible spotlight, and up to eight eligible point
-lights set to Hard or Soft use reversed-Z depth maps (on PS Vita, default shadow atlas dimensions cap at
-1024 and can be overridden via `RADICAL_VITA_SHADOW_MAX_SIZE` or per-light `shadowCustomResolution`).
-The 2048-square spot map uses perspective projection from the light, with
+lights set to Hard or Soft use reversed-Z depth maps sized from each light's `shadowCustomResolution` or
+`shadowResolution`, active `QualitySettings` shadow resolution, and platform limits (on PS Vita, default
+shadow atlas dimensions cap at 1024 and can be overridden via `RADICAL_VITA_SHADOW_MAX_SIZE` or per-light
+`shadowCustomResolution`). The spot map uses perspective projection from the light, with
 the authored cone angle, shadow near plane and range. Additional spotlights contribute unshadowed light.
 Hard compares one depth sample. Soft bilinearly filters four comparisons (2×2 PCF).
 Casters use the scene mesh geometry, including static batch ranges. For a `TransparentCutout` render type or
@@ -124,18 +125,20 @@ New render textures clamp at the edges. Assets can override the sampling setting
 anisotropy level zero, even when the pool returns the same object.
 
 `QualitySettings.shadowDistance` starts at the active profile's serialized value (150 if missing). Each profile
-retains script changes across switches. Zero disables both maps. The single directional map fits receivers
-within the camera's shadow range into a 2048-square target. Off-camera casters can shadow visible receivers.
-Single-map shadows fade over the last 10% of the radial distance, capped by the camera far plane.
+retains script changes across switches. Zero disables all three shadow types (directional, spot, and point).
+The single directional map fits receivers within the camera's shadow range into a square target sized by
+light/quality resolution and platform limits (2048 by default when `FromQualitySettings`, within the cap).
+Off-camera casters can shadow visible receivers. Single-map shadows fade over the last 10% of the radial
+distance, capped by the camera far plane.
 
 With two or four directional cascades, the active profile's split ratios divide the range from the near plane.
 CloseFit uses view depth and fits each slice to the receivers. StableFit uses overlapping bounding spheres
-with texel-snapped projections. The camera's longer dimension and shadow resolution determine the width
-of the atlas, up to 4096 pixels. Two tiles share one row and four use two rows. The shader selects the
-nearest containing tile before applying normal bias and filters within that tile. Cascaded shadows fade
-over the final 20% of the distance along the view axis or from the StableFit centre. The projection fit, fade
-and soft filter approximate Unity's built-in shadows. Quality-level shadow mode, per-light resolution
-overrides and custom shadow caster programs remain unsupported.
+with texel-snapped projections. Per-light `shadowCustomResolution`, or the camera's longer dimension and
+effective shadow resolution, determine the width of the atlas, up to 4096 pixels (or the platform cap). Two
+tiles share one row and four use two rows. The shader selects the nearest containing tile before applying
+normal bias and filters within that tile. Cascaded shadows fade over the final 20% of the distance along the
+view axis or from the StableFit centre. The projection fit, fade and soft filter approximate Unity's built-in
+shadows. Quality-level shadow mode and custom shadow caster programs remain unsupported.
 
 Without matching lights, camera depth, lighting scratch textures or the required internal shaders (HLSL on PC or precompiled Cg on Vita), the pair still
 draws with zero direct light. An incomplete pair falls back to forward passes. Spotlights with custom cookies
