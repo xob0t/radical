@@ -142,11 +142,18 @@ private:
             query_layer_mask = m;
         }
     };
+    struct PoseTarget {
+        unsigned depth;
+        Transform* t;
+        Entry* entry;
+        Pose pose;
+    };
     bool has_history_ = false;
     bool presenting_ = false;
     uint64_t active_class_gen_ = ~uint64_t(0);
     uint64_t active_epoch_ = ~uint64_t(0);
     std::vector<Rigidbody*> active_cache_;
+    std::vector<PoseTarget> pose_targets_;
     const std::vector<Rigidbody*>& active_bodies();
     void apply_poses(bool restore, float fraction);
     Entry* find_entry(const Rigidbody& rb);

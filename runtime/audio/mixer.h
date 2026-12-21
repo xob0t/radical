@@ -199,8 +199,12 @@ public:
     void mark_catch_up_paused() { catch_up_ever_paused_.store(true, std::memory_order_release); }
     int64_t catch_up_skipped() const { return catch_up_skipped_.load(std::memory_order_acquire); }
     // Mixer thread: request the owning worker to re-seek the decoder back to `target_frame` (lock-free,
-    // zero allocations) if a concurrent pitch drop or pause caused the initial worker seek to overshoot.
+    // zero allocations) if a concurrent pitch drop or pause caused the initial worker seek to overshoot
+    // or a virtualized worker-backed voice is promoted back to real.
     void request_reseek(int64_t target_frame, int64_t total_missed);
+    // Mixer thread: advance the pending reseek target while `state_ == kReseeking` so a worker that
+    // has not started reseek_on_worker() yet seeks directly to the latest DSP position.
+    void update_reseek_target(int64_t target_frame) { reseek_frame_.store(target_frame, std::memory_order_release); }
     bool needs_reseek() const { return state_.load(std::memory_order_acquire) == kReseeking; }
     bool reseek_on_worker(size_t prefill);
     // Producer: decodes into the free space (up to max_frames when >= 0), wrapping to the start
@@ -208,7 +212,10 @@ public:
     size_t fill(int64_t max_frames = -1);
     bool wants_fill() const;  // free space is a quarter of the ring or more (an opened stream)
     // Consumer.
-    size_t available() const { return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed); }
+    size_t available() const {
+        if (state_.load(std::memory_order_acquire) != kOpened) return 0;
+        return write_.load(std::memory_order_acquire) - read_.load(std::memory_order_relaxed);
+    }
     size_t read(float* dst, size_t frames);
     size_t skip(size_t frames);  // drops up to `frames` frames; returns how many
     // Mixer-thread seek for mixer-decodable in-memory streams resuming from O(1) virtual/silent skip.
@@ -219,7 +226,7 @@ public:
     bool producer_done() const {
         const int st = state_.load(std::memory_order_acquire);
         if (st == kFailed) return true;
-        if (st == kReseeking) return false;
+        if (st != kOpened) return false;
         return finished_.load(std::memory_order_acquire) || error_.load(std::memory_order_acquire);
     }
 
@@ -769,6 +776,9 @@ private:
     std::atomic<bool> streams_low_{false};  // a stream that plays is below half its ring (the streamer's last pass)
     std::atomic<bool> cached_pending_{false};  // a Play made a stream whose first part is in memory (streamer_main)
     std::atomic<bool> open_pending_{false};    // a Play made a live Streamer stream waiting to open (streamer_main)
+    // Lock-free wake requests set by the mixer thread on worker reseek and drained on the main thread in collect().
+    std::atomic<bool> reseek_wake_mem_{false};
+    std::atomic<bool> reseek_wake_streamer_{false};
     std::atomic<uint64_t> streamer_idle_timeouts_{0};
     std::atomic<int64_t> worker_ns_{0};
     std::atomic<int> waiting_{0};

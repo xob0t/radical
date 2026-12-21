@@ -18,6 +18,7 @@
 #include "core/env_switch.h"
 #include "core/log.h"
 #include "core/profile.h"
+#include "core/unity_math.h"
 #include "particles/particles.h"
 #include "player/active.h"
 #include "player/player.h"
@@ -42,31 +43,6 @@ using namespace detail;
 
 namespace {
 
-int32_t prop_main_tex() { static int32_t id = property_id("_MainTex"); return id; }
-int32_t prop_alpha_tex() { static int32_t id = property_id("_AlphaTex"); return id; }
-int32_t prop_enable_ext_alpha() { static int32_t id = property_id("_EnableExternalAlpha"); return id; }
-int32_t prop_renderer_color() { static int32_t id = property_id("_RendererColor"); return id; }
-int32_t prop_flip() { static int32_t id = property_id("_Flip"); return id; }
-
-float half_to_float(uint16_t h) {
-    uint32_t sign = uint32_t(h >> 15) << 31, exp = (h >> 10) & 31, man = h & 1023, bits;
-    if (exp == 0) {
-        if (!man) bits = sign;
-        else {
-            exp = 113;
-            while (!(man & 1024)) { man <<= 1; exp--; }
-            bits = sign | (exp << 23) | ((man & 1023) << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7f800000u | (man << 13);
-    } else {
-        bits = sign | ((exp + 112) << 23) | (man << 13);
-    }
-    float f;
-    std::memcpy(&f, &bits, 4);
-    return f;
-}
-
 size_t vertex_format_bytes(uint8_t fmt) {
     switch (fmt) {
         case 0: return 4;  // Float32
@@ -81,7 +57,7 @@ size_t vertex_format_bytes(uint8_t fmt) {
 float read_vcomp(uint8_t fmt, const uint8_t* p) {
     switch (fmt) {
         case 0: { float v; std::memcpy(&v, p, 4); return v; }
-        case 1: { uint16_t v; std::memcpy(&v, p, 2); return half_to_float(v); }
+        case 1: { uint16_t v; std::memcpy(&v, p, 2); return unity_math::half_to_float(v); }
         case 2: return float(p[0]) / 255.0f;
         case 3: return std::max(float(int8_t(p[0])) / 127.0f, -1.0f);
         case 4: { uint16_t v; std::memcpy(&v, p, 2); return float(v) / 65535.0f; }
@@ -2501,16 +2477,8 @@ bool append_sprite_to_batch(const SpriteRenderer* sr, const Matrix4& world, std:
 
 namespace {
 
-inline bool color_bits_equal(const Color& a, const Color& b) {
-    return std::memcmp(&a, &b, sizeof(Color)) == 0;
-}
-
 inline bool is_white_color(const Color& c) {
     return c.r == 1.0f && c.g == 1.0f && c.b == 1.0f && c.a == 1.0f;
-}
-
-inline bool float_bits_equal(float a, float b) {
-    return std::memcmp(&a, &b, sizeof(float)) == 0;
 }
 
 enum class SpriteBatchVertexLayout : uint8_t { WhitePosUv, UniformColorPosUv, PerVertColor };
@@ -4631,12 +4599,6 @@ bool mesh_static_coalesce_enabled() {
     return on;
 }
 
-inline bool is_identity_matrix4(const Matrix4& m) {
-    return m.m[12] == 0.0f && m.m[13] == 0.0f && m.m[14] == 0.0f && m.m[0] == 1.0f && m.m[5] == 1.0f &&
-           m.m[10] == 1.0f && m.m[15] == 1.0f && m.m[1] == 0.0f && m.m[2] == 0.0f && m.m[3] == 0.0f &&
-           m.m[4] == 0.0f && m.m[6] == 0.0f && m.m[7] == 0.0f && m.m[8] == 0.0f && m.m[9] == 0.0f && m.m[11] == 0.0f;
-}
-
 struct StaticMeshBatchKey {
     Mesh* mesh = nullptr;
     Material* mat = nullptr;
@@ -4851,7 +4813,7 @@ void group_opaque_static_meshes(std::vector<Drawable>& list, size_t lo, size_t h
         if (!mesh || mesh->is_destroyed() || rigid->first_submesh + rigid->batch_count > mesh->submesh_count())
             continue;
         const uint32_t world_key = (d.world_idx == TransformWorldCache::kInvalid ||
-                                    is_identity_matrix4(tcache.mesh_world_at(d.world_idx)))
+                                    tcache.mesh_world_at(d.world_idx).is_identity())
                                        ? TransformWorldCache::kInvalid
                                        : d.world_idx;
         const int raw_lm = rigid->lightmap().index;

@@ -109,18 +109,20 @@ struct Mapped {
     SceUID uid = -1;
     uint8_t* p = nullptr;
     size_t size = 0;
+    bool mapped = false;
     bool make(size_t n) {
         size = (n + 0xfffff) & ~size_t(0xfffff);
         uid = sceKernelAllocMemBlock("submit-bench", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, size, nullptr);
         if (uid < 0) return false;
         void* base = nullptr;
-        sceKernelGetMemBlockBase(uid, &base);
+        if (sceKernelGetMemBlockBase(uid, &base) < 0 || !base) return false;
+        if (sceGxmMapMemory(base, size, SCE_GXM_MEMORY_ATTRIB_READ) < 0) return false;
         p = static_cast<uint8_t*>(base);
-        if (sceGxmMapMemory(p, size, SCE_GXM_MEMORY_ATTRIB_READ) < 0) return false;
+        mapped = true;
         return true;
     }
     ~Mapped() {
-        if (p) sceGxmUnmapMemory(p);
+        if (mapped && p) sceGxmUnmapMemory(p);
         if (uid >= 0) sceKernelFreeMemBlock(uid);
     }
 };

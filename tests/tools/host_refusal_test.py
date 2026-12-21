@@ -25,12 +25,14 @@ class HostRefusal(unittest.TestCase):
             (plugins / "Other.dll").write_bytes(b"MZ")
         return root
 
-    def run_host(self, root, *extra):
+    def run_host_raw(self, *argv):
         env = {k: v for k, v in os.environ.items() if not k.startswith("RADICAL_")}
         env.update(RADICAL_WINDOW="hidden", RADICAL_AUDIO="null")
-        r = subprocess.run([str(EXE), "--game", str(root / "game"), "--frames", "1", "--work", str(root / "w"), *extra],
-                           capture_output=True, text=True, env=env, timeout=120)
+        r = subprocess.run([str(EXE), *argv], capture_output=True, text=True, env=env, timeout=120)
         return r.returncode, r.stdout + r.stderr
+
+    def run_host(self, root, *extra):
+        return self.run_host_raw("--game", str(root / "game"), "--frames", "1", "--work", str(root / "w"), *extra)
 
     def test_no_steam_api_does_not_refuse(self):
         # A game folder with no Plugins/ and no steam_api64.dll is not refused for Steam; it proceeds to load
@@ -102,6 +104,55 @@ class HostRefusal(unittest.TestCase):
         rc, out = self.run_host(root, "--plugins", str(root / "plugins"))
         self.assertEqual(rc, 2, out)
         self.assertIn("lacks the game's plugins", out)
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("lacks the game's plugins", log)
+
+    def test_frames_option(self):
+        for valid in ("1", "60", "2147483647"):
+            with self.subTest(valid=valid):
+                root = self.game(f"host-frames-ok-{valid}", with_plugins=False)
+                rc, out = self.run_host_raw("--game", str(root / "game"), "--frames", valid, "--work", str(root / "w"))
+                self.assertEqual(rc, 1, out)  # past CLI validation, stopped at LoadLibrary
+                log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+                self.assertIn("LoadLibrary", log)
+        for bad in ("", "0", "0000", "-1", "+10", "abc", "10x", "2147483648", "999999999999999999999"):
+            with self.subTest(bad=bad):
+                root = self.game("host-frames-bad", with_plugins=False)
+                rc, out = self.run_host_raw("--game", str(root / "game"), "--frames", bad, "--work", str(root / "w"))
+                self.assertEqual(rc, 2, out)
+                self.assertIn("--frames", out)
+        root = self.game("host-frames-missing", with_plugins=False)
+        rc, out = self.run_host_raw("--game", str(root / "game"), "--work", str(root / "w"), "--frames")
+        self.assertEqual(rc, 2, out)
+
+    def test_find_data_dir_ignores_file_and_bare_suffix(self):
+        # A regular file named *_Data and a directory literally named _Data must both be skipped.
+        tmp = tempfile.TemporaryDirectory(prefix="host-datadir-skip-", dir=WORK)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        game = root / "game"
+        game.mkdir()
+        (game / "AAA_Data").write_bytes(b"not a directory")
+        (game / "_Data").mkdir()
+        (game / "RealGame_Data").mkdir()
+        rc, out = self.run_host(root)
+        self.assertEqual(rc, 1, out)
+        log = (root / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("RealGame_Data", log)
+        self.assertIn("LoadLibrary", log)
+
+        # When only a file *_Data and bare _Data exist, fail cleanly and flush radical.log.
+        tmp2 = tempfile.TemporaryDirectory(prefix="host-datadir-none-", dir=WORK)
+        self.addCleanup(tmp2.cleanup)
+        root2 = Path(tmp2.name)
+        game2 = root2 / "game"
+        game2.mkdir()
+        (game2 / "OnlyFile_Data").write_bytes(b"not a directory")
+        (game2 / "_Data").mkdir()
+        rc2, out2 = self.run_host(root2)
+        self.assertEqual(rc2, 1, out2)
+        log2 = (root2 / "w" / "run" / "radical.log").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("no *_Data folder", log2)
 
     def test_game_assembly_without_manifest(self):
         root = self.game("host-manifest")

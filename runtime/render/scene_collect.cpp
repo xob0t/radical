@@ -195,9 +195,10 @@ inline bool sort_key_less(const SortKey& a, const SortKey& b) {
     return a.idx < b.idx;
 }
 
-// Produces the sorted permutation `perm` of `keys` (0..n-1) without copying `keys` on steady-order frames.
-void sort_keys_incremental(std::vector<SortKey>& keys, std::vector<uint32_t>& perm) {
-    const size_t n = keys.size();
+// Produces the sorted permutation `perm` of `items` (0..n-1) without copying `items` on steady-order frames.
+template <class ItemT, class Cmp>
+void sort_incremental(std::vector<ItemT>& items, std::vector<uint32_t>& perm, Cmp&& cmp) {
+    const size_t n = items.size();
     if (n <= 1) {
         perm.resize(n);
         if (n == 1) perm[0] = 0;
@@ -213,7 +214,7 @@ void sort_keys_incremental(std::vector<SortKey>& keys, std::vector<uint32_t>& pe
                 valid_perm = false;
                 break;
             }
-            if (k > 0 && sort_key_less(keys[src], keys[prev_src])) {
+            if (k > 0 && cmp(items[src], items[prev_src])) {
                 if (++inversions > 8) {
                     valid_perm = false;
                     break;
@@ -226,10 +227,10 @@ void sort_keys_incremental(std::vector<SortKey>& keys, std::vector<uint32_t>& pe
             // Nearly sorted (<= 8 inversions): O(N) insertion sort on 4-byte indices preserves unique total order.
             for (size_t k = 1; k < n; k++) {
                 const uint32_t cur = perm[k];
-                const SortKey& cur_k = keys[cur];
-                if (sort_key_less(cur_k, keys[perm[k - 1]])) {
+                const ItemT& cur_v = items[cur];
+                if (cmp(cur_v, items[perm[k - 1]])) {
                     size_t j = k;
-                    while (j > 0 && sort_key_less(cur_k, keys[perm[j - 1]])) {
+                    while (j > 0 && cmp(cur_v, items[perm[j - 1]])) {
                         perm[j] = perm[j - 1];
                         j--;
                     }
@@ -239,61 +240,11 @@ void sort_keys_incremental(std::vector<SortKey>& keys, std::vector<uint32_t>& pe
             return;
         }
     }
-    if (!std::is_sorted(keys.begin(), keys.end(), sort_key_less)) {
-        std::sort(keys.begin(), keys.end(), sort_key_less);
+    if (!std::is_sorted(items.begin(), items.end(), cmp)) {
+        std::sort(items.begin(), items.end(), cmp);
     }
     perm.resize(n);
-    for (size_t k = 0; k < n; k++) perm[k] = keys[k].idx;
-}
-
-template <class FullT, class Cmp>
-void sort_full_incremental(std::vector<FullT>& full, std::vector<uint32_t>& perm, Cmp&& cmp) {
-    const size_t n = full.size();
-    if (n <= 1) {
-        perm.resize(n);
-        if (n == 1) perm[0] = 0;
-        return;
-    }
-    if (perm.size() == n) {
-        size_t inversions = 0;
-        bool valid_perm = true;
-        uint32_t prev_src = 0;
-        for (size_t k = 0; k < n; k++) {
-            const uint32_t src = perm[k];
-            if (src >= n) {
-                valid_perm = false;
-                break;
-            }
-            if (k > 0 && cmp(full[src], full[prev_src])) {
-                if (++inversions > 8) {
-                    valid_perm = false;
-                    break;
-                }
-            }
-            prev_src = src;
-        }
-        if (valid_perm) {
-            if (inversions == 0) return;
-            for (size_t k = 1; k < n; k++) {
-                const uint32_t cur = perm[k];
-                const FullT& cur_v = full[cur];
-                if (cmp(cur_v, full[perm[k - 1]])) {
-                    size_t j = k;
-                    while (j > 0 && cmp(cur_v, full[perm[j - 1]])) {
-                        perm[j] = perm[j - 1];
-                        j--;
-                    }
-                    perm[j] = cur;
-                }
-            }
-            return;
-        }
-    }
-    if (!std::is_sorted(full.begin(), full.end(), cmp)) {
-        std::sort(full.begin(), full.end(), cmp);
-    }
-    perm.resize(n);
-    for (size_t k = 0; k < n; k++) perm[k] = full[k].idx;
+    for (size_t k = 0; k < n; k++) perm[k] = items[k].idx;
 }
 
 struct FullSortItem {
@@ -1024,9 +975,9 @@ void SceneCull::sort_into(std::vector<uint32_t>& perm_out, std::vector<Drawable>
     const size_t n = raw_items.size();
     std::vector<uint32_t>* perm_ptr = &perm_out;
     if (use_fast && all_keys_packed) {
-        sort_keys_incremental(sort_keys, *perm_ptr);
+        sort_incremental(sort_keys, *perm_ptr, sort_key_less);
     } else if (use_fast) {
-        sort_full_incremental(full_sort, *perm_ptr, cmp_full);
+        sort_incremental(full_sort, *perm_ptr, cmp_full);
     } else {
         std::sort(full_sort.begin(), full_sort.end(), cmp_full);
         perm_ptr->resize(n);

@@ -21,6 +21,9 @@ public:
     }
 
     const uint32_t* frame(unsigned done, unsigned total, double seconds) {
+        total = std::max(total, 1u);
+        done = std::min(done, total);
+        seconds = std::max(0.0, seconds);
         // A single Signal highlight crosses the fixed wordmark, resting on the yellow R between passes.
         // The cuts are in unsheared coordinates. Each row leans one pixel per four, as in the SVG.
         constexpr int cuts[] = {0, 104, 193, 282, 314, 394, 482, 564};
@@ -39,9 +42,10 @@ public:
         for (int y = 285; y < 320; ++y) std::fill_n(pixels_.data() + y * width + right - 64, 64, ink);
         for (int y = 360; y < 388; ++y) std::fill_n(pixels_.data() + y * width + left, mask_width - 78, ink);
         char value[32];
-        std::snprintf(value, sizeof value, "%u%%", 100 * done / total);
+        const unsigned pct = unsigned((uint64_t(done) * 100) / total);
+        std::snprintf(value, sizeof value, "%u%%", pct);
         number(value, right, 285, true);
-        const int filled = int((mask_width - 3) * done / total);
+        const int filled = int((uint64_t(mask_width - 3) * done) / total);
         for (int y = 0; y < 14; ++y) {
             auto* row = pixels_.data() + (333 + y) * width + left + 3 - y / 4;
             std::fill_n(row, filled, signal);

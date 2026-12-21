@@ -251,10 +251,4 @@ void CharacterJoints::sync(Scene& scene, const Rigidbodies& bodies, RemovalBatch
     removals.collect(entries_);
 }
 
-uint64_t joint_transform_version(const Transform* t) {
-    uint64_t version = 0;
-    for (auto* p = t; p; p = p->parent) version = std::max(version, p->transform_version);
-    return version;
-}
-
 }  // namespace radical::physics3d

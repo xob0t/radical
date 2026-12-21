@@ -106,6 +106,17 @@ The Vita counterpart of `hosts/common/host_common.cpp` and `hosts/pc/main.cpp`:
 
 10. **Mutexes and kernel objects:** vitasdk's `std::mutex` makes a kernel semaphore at its first lock and never frees it (libstdc++ gives it no destructor there), and pthread-embedded doesn't check that the semaphore was made, so a mutex made after the kernel refuses one throws `std::system_error` (EINVAL) once two threads meet in it. The engine locks `platform::Mutex` / `platform::RecursiveMutex` (`runtime/core/mutex.h`: one word, waiters parked on the per-thread semaphore `platform::CondVar` uses, no kernel object of its own); ctest `vita_sync_primitives` fails on a `std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::promise`/`std::future` or raw pthread object in Vita code. The `std::mutex` of code built without that header (the dn2cpp runtime, the generated code, libstdc++) still makes its semaphore: about 20 in Rubinite. `runtime/core/kernel_objects_vita.cpp` counts the kernel semaphores, mutexes and event flags the process holds and pthread-embedded's objects; radical.log has the counts at start, at each scene load (`I mem scene '<name>' loaded: kernel objects: ...`) and on each periodic memory line, and the first refused create with the code addresses on the stack (`E kernel`). Test switches, read once at start: `RADICAL_VITA_SEMA_LIMIT=<n>` refuses a semaphore past n live ones, as the kernel would at its limit (Vita3K has none); `RADICAL_VITA_MUTEX_BENCH=1` logs lock costs, `platform::Mutex` against `std::mutex`.
 
+### Vita tuning overrides
+
+These Vita-specific environment variables can be set in `vita.env` (`game-pack.json`) or `run.txt`. Cross-platform overrides (`RADICAL_VSYNC`, `RADICAL_RENDER_SCALE`, `RADICAL_SKIN_POSE_EPS`, `RADICAL_AUDIO_RATE`, `RADICAL_AUDIO_REAL_VOICES`) also work on Vita and are documented in [run-harness.md](run-harness.md).
+
+| Variable | Default / Range | Meaning | Where |
+|---|---|---|---|
+| `RADICAL_VITA_SHADOW_MAX_SIZE` | `1024` (`128..4096`) | Overrides the default Vita shadow atlas side cap up to the GXM device limit (per-light `shadowCustomResolution` also bypasses the default cap) | `runtime/render/legacy_shadow.cpp` |
+| `RADICAL_VITA_CUBEMAP_MAX_SIZE` | `256` uncompressed / `512` block-compressed (`32..4096`) | Preferred maximum cubemap face side used when selecting a starting mip from supplied mips to keep cubemaps inside CDRAM; a cubemap without sufficiently small supplied mips can still exceed it (up to the device texture limit) | `runtime/gfx/gxm/device_gxm.cpp`, `runtime/render/texture.cpp` |
+| `RADICAL_VITA_GXM_PREWARM_CDRAM_MIB` | `48` (`0..96`; `0` disables) | Target MiB of shared 16 MiB GXM CDRAM blocks prewarmed at startup, leaving at least 32 MiB of kernel CDRAM free | `hosts/vita/game_main.cpp` |
+| `RADICAL_VITA_GXM_PREWARM_LPDDR_MIB` | `0` (`0..64`; opt-in) | Target MiB of shared 4 MiB GXM LPDDR blocks prewarmed at startup, leaving at least 64 MiB of kernel user RAM free (opt-in because GXM LPDDR shares the user partition with Boehm GC) | `hosts/vita/game_main.cpp` |
+
 ### Boot-time staged data check
 
 At boot, `hosts/vita/game_main.cpp` verifies the staged data folder and texture packs (`runtime/core/data_pack_check.{h,cpp}`):
@@ -185,6 +196,7 @@ Real PS Vita storage (`ux0:`) has multi-millisecond read latency, and `sceKernel
 `runtime/core/trophy_vita.cpp` registers `sce_sys/trophy/<comm id>/TROPHY.TRP` (built by `tools/web-builder/trp.py`) via `SceNpTrophy`'s setup dialog. A real console requires the `NoTrpDrm` taiHEN plugin under `*main`; Vita3K needs nothing.
 - `TROPCONF.SFM`, `TROP.SFM`, and `TROP_XX.SFM` must begin with `<!--Sce-Np-Trophy-Signature: ...-->` followed by `<trophyconf version="1.1" platform="psp2" ...>` (starting with `<?xml ...?>` triggers `NP-8435-0` on real hardware).
 - Do not call `sceNpInit`: `SceNpTrophy` does not require it, and initializing the NP manager stalls a core on real hardware.
+- `RADICAL_TROPHIES=0` disables native `SceNpTrophy` initialization at startup (`runtime/core/trophy_vita.cpp`).
 - `RADICAL_TROPHY_SETUP_TIMEOUT` (default 15 s; `0` waits indefinitely) aborts a stuck setup dialog and continues without trophies.
 
 ## Browser VPK builder base (`tools/web-builder`, API `web_builder: 6`)

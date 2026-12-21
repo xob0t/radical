@@ -1409,6 +1409,98 @@ void test_bus_reverb_and_sends() {
         check(lo_drop > 8.0 && lo_drop < 16.0 && hi_drop > 3.0 * lo_drop,
               "HF decay ratio 25%%: 5-7 kHz falls %.1f dB in 0.4 s, 200-400 Hz %.1f dB", hi_drop, lo_drop);
     }
+
+    // 6. Clearing or shrinking bus reverb effects retires Reverb* back to collect() (zero leaks, zero mixer frees).
+    {
+        const size_t base_bytes = Reverb::live_bytes();
+        Rig rig(kRate);
+        rig.mixer.set_bus(7, 0, 1.0f, 1.0f);
+        Mixer::BusEffect rev;
+        rev.kind = Mixer::BusEffect::Kind::Reverb;
+        rev.reverb.decay_ms = 2000.0f;
+        rev.reverb.wet_db = 0.0f;
+        rev.reverb.dry_db = -80.0f;
+
+        // Add two reverbs to bus 7.
+        rig.mixer.add_bus_effect(7, rev);
+        rig.mixer.add_bus_effect(7, rev);
+        rig.run(1024);
+        const size_t two_bytes = Reverb::live_bytes() - base_bytes;
+        const size_t one_bytes = two_bytes / 2;
+        check(two_bytes > 0 && two_bytes == one_bytes * 2,
+              "bus reverb lifetime: two reverbs allocate %llu bytes", (unsigned long long)two_bytes);
+
+        // Full reset clear with 0 effects: mixer thread must not delete; collect() drops live_bytes back to base.
+        rig.mixer.clear_bus_effects(7, true);
+        rig.mixer.flush_staged();
+        std::vector<float> tmp(1024 * 2);
+        uint64_t mixer_frees = 0;
+        {
+            TrackHeap th;
+            rig.mixer.render(tmp.data(), 1024);
+            mixer_frees = th.frees();
+        }
+        rig.mixer.collect();
+        check(mixer_frees == 0 && Reverb::live_bytes() == base_bytes,
+              "bus reverb lifetime: clear_bus_effects(reset=true) releases all reverbs on collect() (mixer_frees=%llu live=%llu)",
+              (unsigned long long)mixer_frees, (unsigned long long)(Reverb::live_bytes() - base_bytes));
+
+        // Re-add two reverbs, then shrink to one with reset_state=true: only one reverb stays live.
+        rig.mixer.add_bus_effect(7, rev);
+        rig.mixer.add_bus_effect(7, rev);
+        rig.run(1024);
+        rig.mixer.clear_bus_effects(7, true);
+        rig.mixer.add_bus_effect(7, rev);
+        rig.mixer.flush_staged();
+        {
+            TrackHeap th;
+            rig.mixer.render(tmp.data(), 1024);
+            mixer_frees = th.frees();
+        }
+        rig.mixer.collect();
+        check(mixer_frees == 0 && Reverb::live_bytes() - base_bytes == one_bytes,
+              "bus reverb lifetime: shrink with reset=true keeps exactly one reverb (mixer_frees=%llu live=%llu want=%llu)",
+              (unsigned long long)mixer_frees, (unsigned long long)(Reverb::live_bytes() - base_bytes),
+              (unsigned long long)one_bytes);
+
+        // Re-add second reverb, then shrink with reset_state=false: a subsequent preserve-clear retires the dropped slot.
+        rig.mixer.add_bus_effect(7, rev);
+        rig.run(1024);
+        check(Reverb::live_bytes() - base_bytes == two_bytes,
+              "bus reverb lifetime: re-growing to two reverbs allocates second reverb");
+        rig.mixer.clear_bus_effects(7, false);
+        rig.mixer.add_bus_effect(7, rev);
+        rig.run(1024);
+        rig.mixer.clear_bus_effects(7, false);
+        rig.mixer.add_bus_effect(7, rev);
+        rig.mixer.flush_staged();
+        {
+            TrackHeap th;
+            rig.mixer.render(tmp.data(), 1024);
+            mixer_frees = th.frees();
+        }
+        rig.mixer.collect();
+        check(mixer_frees == 0 && Reverb::live_bytes() - base_bytes == one_bytes,
+              "bus reverb lifetime: preserve-clear after shrink retires unpreserved slot (mixer_frees=%llu live=%llu want=%llu)",
+              (unsigned long long)mixer_frees, (unsigned long long)(Reverb::live_bytes() - base_bytes),
+              (unsigned long long)one_bytes);
+
+        // Split clear(false) -> set_bus -> add_bus_effect still preserves slot 0 without nulling or leaking it.
+        rig.mixer.clear_bus_effects(7, false);
+        rig.mixer.set_bus(7, 0, 1.0f, 1.0f);
+        rig.mixer.add_bus_effect(7, rev);
+        rig.run(1024);
+        check(Reverb::live_bytes() - base_bytes == one_bytes,
+              "bus reverb lifetime: split preserve-clear and add keeps active reverb alive (%llu)",
+              (unsigned long long)(Reverb::live_bytes() - base_bytes));
+
+        // Final reset clear drops back to base_bytes.
+        rig.mixer.clear_bus_effects(7, true);
+        rig.run(1024);
+        check(Reverb::live_bytes() == base_bytes,
+              "bus reverb lifetime: final clear returns live_bytes to baseline (%llu)",
+              (unsigned long long)(Reverb::live_bytes() - base_bytes));
+    }
 }
 
 void test_silent_stream_fast_path() {

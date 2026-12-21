@@ -2013,6 +2013,134 @@ void test_decode_once_admission_and_eviction_policy() {
     }
 }
 
+void test_clip_decompress_safety() {
+    // 1. Non-finite PCMFloat samples (NaN, -NaN, +Inf, -Inf) quantize safely to PCM16 in both
+    //    ClipAudio::load and ClipAudio::from_sound under LoadType::DecompressOnLoad.
+    {
+        const float nan_v = std::numeric_limits<float>::quiet_NaN();
+        const float inf_v = std::numeric_limits<float>::infinity();
+        const float floats[] = {nan_v, -nan_v, inf_v, -inf_v, 1.0f, -1.0f, 0.5f, -0.5f, 2.0f, -2.0f};
+        const int16_t want[] = {0, 0, 32767, -32768, 32767, -32767, 16384, -16384, 32767, -32767};
+        const size_t n_floats = sizeof(floats) / sizeof(floats[0]);
+        std::vector<uint8_t> payload(n_floats * sizeof(float));
+        std::memcpy(payload.data(), floats, payload.size());
+
+        SoundSpec sp;
+        sp.rate_index = 9;  // 48000 Hz
+        sp.ch_index = 1;    // stereo
+        sp.samples = n_floats / 2;
+        sp.payload = payload;
+        const std::vector<uint8_t> bank = build_fsb5(Codec::PCMFloat, {sp});
+
+        std::string err_load;
+        auto clip_load = ClipAudio::load("pcmfloat_nan_load", std::make_shared<MemoryBytes>(bank),
+                                         LoadType::DecompressOnLoad, &err_load);
+        check(clip_load && clip_load->memory_data() && clip_load->memory_bytes() == n_floats * sizeof(int16_t),
+              "decompress safety (load): PCMFloat bank with NaN/Inf decompresses to PCM16");
+        if (clip_load && clip_load->memory_data() && clip_load->memory_bytes() == n_floats * sizeof(int16_t)) {
+            int16_t got[sizeof(want) / sizeof(want[0])] = {};
+            std::memcpy(got, clip_load->memory_data(), sizeof(got));
+            bool match = true;
+            for (size_t i = 0; i < n_floats; i++) match &= (got[i] == want[i]);
+            check(match, "decompress safety (load): NaN->0, +Inf->32767, -Inf->-32768, finite clamped");
+        }
+
+        Fsb5Sound parsed;
+        std::string parse_err;
+        check(parse_fsb5(bank.data(), bank.size(), bank.size(), parsed, &parse_err),
+              "decompress safety (from_sound): parsed PCMFloat bank");
+        std::string err_sound;
+        auto clip_sound = ClipAudio::from_sound("pcmfloat_nan_sound", parsed, std::make_shared<MemoryBytes>(payload),
+                                                LoadType::DecompressOnLoad, &err_sound);
+        check(clip_sound && clip_sound->memory_data() && clip_sound->memory_bytes() == n_floats * sizeof(int16_t),
+              "decompress safety (from_sound): PCMFloat payload with NaN/Inf decompresses to PCM16");
+        if (clip_sound && clip_sound->memory_data() && clip_sound->memory_bytes() == n_floats * sizeof(int16_t)) {
+            int16_t got[sizeof(want) / sizeof(want[0])] = {};
+            std::memcpy(got, clip_sound->memory_data(), sizeof(got));
+            bool match = true;
+            for (size_t i = 0; i < n_floats; i++) match &= (got[i] == want[i]);
+            check(match, "decompress safety (from_sound): NaN->0, +Inf->32767, -Inf->-32768, finite clamped");
+        }
+        // Malformed pre-parsed zero-channel PCMFloat sound must be rejected before PcmDecoder divides by zero.
+        Fsb5Sound zero_ch = parsed;
+        zero_ch.channels = 0;
+        std::string zero_err;
+        auto zero_clip = ClipAudio::from_sound("pcmfloat_zero_ch", zero_ch, std::make_shared<MemoryBytes>(payload),
+                                               LoadType::DecompressOnLoad, &zero_err);
+        check(!zero_clip && zero_err.find("channel") != std::string::npos,
+              "decompress safety (from_sound): rejects zero-channel PCMFloat before make_decoder()");
+        std::string zero_cim_err;
+        auto zero_cim = ClipAudio::from_sound("pcmfloat_zero_ch_cim", zero_ch, std::make_shared<MemoryBytes>(payload),
+                                              LoadType::CompressedInMemory, &zero_cim_err);
+        check(!zero_cim || !zero_cim->open(0),
+              "decompress safety (from_sound): zero-channel PCMFloat CompressedInMemory never divides by zero on open()");
+    }
+
+    // 2. Decompressed size cap (64 MiB), negative length, and genuine uint64_t overflow rejection in both
+    //    ClipAudio::load and ClipAudio::from_sound.
+    {
+        std::vector<uint8_t> vdata;
+        uint32_t crc = 0;
+        check(encode_fsb5_vorbis(2, 48000, 1024, 0.5f, vdata, crc),
+              "decompress safety (cap): encoded tiny Vorbis payload");
+        std::vector<uint8_t> vchunk;
+        put32(vchunk, crc);
+        put32(vchunk, 0);
+
+        // 17M stereo frames -> 68 MiB PCM16 (> 64 MiB cap).
+        SoundSpec sp;
+        sp.rate_index = 9;
+        sp.ch_index = 1;  // stereo
+        sp.samples = 17u * 1024u * 1024u;
+        sp.chunks = {{11u, vchunk}};
+        sp.payload = vdata;
+        const std::vector<uint8_t> over_bank = build_fsb5(Codec::Vorbis, {sp});
+
+        std::string err;
+        auto over_load = ClipAudio::load("over_cap_load", std::make_shared<MemoryBytes>(over_bank),
+                                         LoadType::DecompressOnLoad, &err);
+        check(!over_load && err.find("memory limit") != std::string::npos,
+              "decompress safety (load): rejects clip exceeding 64 MiB decompressed cap");
+
+        Fsb5Sound parsed;
+        std::string parse_err;
+        check(parse_fsb5(over_bank.data(), over_bank.size(), over_bank.size(), parsed, &parse_err),
+              "decompress safety (cap): parsed Vorbis bank header");
+
+        err.clear();
+        auto over_sound = ClipAudio::from_sound("over_cap_sound", parsed, std::make_shared<MemoryBytes>(vdata),
+                                                LoadType::DecompressOnLoad, &err);
+        check(!over_sound && err.find("memory limit") != std::string::npos,
+              "decompress safety (from_sound): rejects clip exceeding 64 MiB decompressed cap");
+
+        Fsb5Sound neg = parsed;
+        neg.samples = -1;
+        err.clear();
+        auto neg_sound = ClipAudio::from_sound("neg_len_sound", neg, std::make_shared<MemoryBytes>(vdata),
+                                               LoadType::DecompressOnLoad, &err);
+        check(!neg_sound && err.find("memory limit") != std::string::npos,
+              "decompress safety (from_sound): rejects negative sample count");
+
+        // Genuine uint64_t multiplication overflow: 4-channel Vorbis with samples = 2^62 ->
+        // uint64_t(samples) * uint64_t(4) wraps around 2^64 to 0 if multiplied before bounds-checking.
+        std::vector<uint8_t> vdata4;
+        uint32_t crc4 = 0;
+        check(encode_fsb5_vorbis(4, 48000, 1024, 0.5f, vdata4, crc4),
+              "decompress safety (overflow): encoded 4-channel Vorbis payload");
+        Fsb5Sound ovf;
+        ovf.codec = Codec::Vorbis;
+        ovf.channels = 4;
+        ovf.rate = 48000;
+        ovf.vorbis_crc = crc4;
+        ovf.samples = int64_t(1ull << 62);
+        err.clear();
+        auto ovf_sound = ClipAudio::from_sound("ovf_len_sound", ovf, std::make_shared<MemoryBytes>(vdata4),
+                                               LoadType::DecompressOnLoad, &err);
+        check(!ovf_sound && err.find("memory limit") != std::string::npos,
+              "decompress safety (from_sound): rejects 4-ch 2^62 sample count that wraps uint64_t to 0");
+    }
+}
+
 int main() {
     test_fsb5_multi_subsound();
     test_ima_adpcm();
@@ -2025,6 +2153,7 @@ int main() {
     test_decode_once();
     test_decode_once_edge_cases_and_oom();
     test_decode_once_admission_and_eviction_policy();
+    test_clip_decompress_safety();
     if (g_failures) {
         std::printf("fsb5_audio_test: %d failure(s)\n", g_failures);
         return 1;

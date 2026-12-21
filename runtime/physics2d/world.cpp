@@ -536,6 +536,16 @@ namespace {
 void destroy_body(Rigidbody2D* rb);
 void destroy_fixtures(Collider2D* c);
 void destroy_joint(Joint2D* j);
+void erase_ignored(Collider2D* c) {
+    if (!c->has_ignored) return;
+    c->has_ignored = false;
+    if (g_ignored.empty()) return;
+    const uint32_t id = uint32_t(c->instance_id);
+    for (auto it = g_ignored.begin(); it != g_ignored.end();) {
+        if (uint32_t(*it >> 32) == id || uint32_t(*it) == id) it = g_ignored.erase(it);
+        else ++it;
+    }
+}
 }  // namespace
 
 Rigidbody2D::Rigidbody2D() : Component(ClassID::Rigidbody2D, DeferRegister{}) {
@@ -565,12 +575,14 @@ Collider2D::~Collider2D() {
     begin_destroy();
     g_collider_retire_gen++;
     destroy_fixtures(this);
+    erase_ignored(this);
     registry_remove(g_colliders, this);
     g_pending.erase(this);
 }
 void Collider2D::on_retire() {
     g_collider_retire_gen++;
     destroy_fixtures(this);
+    erase_ignored(this);
     step_idx = -1;
     epoch++;
     trigger_cache.valid = false;
@@ -4176,14 +4188,20 @@ void layer_matrix_changed() {
 }
 
 void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
-    if (!a || !b) return;
+    if (!a || !b || a == b) return;
     const uint64_t k = pair_key(a->instance_id, b->instance_id);
     const bool changed = ignore ? g_ignored.insert(k).second : (g_ignored.erase(k) != 0);
-    if (changed) {
-        a->trigger_cache.valid = false;
-        b->trigger_cache.valid = false;
+    if (!changed) return;
+    if (ignore) {
+        a->has_ignored = true;
+        b->has_ignored = true;
     }
+    a->trigger_cache.valid = false;
+    b->trigger_cache.valid = false;
     for (b2Fixture* f : a->fixtures) f->Refilter();
+    for (b2Fixture* f : b->fixtures) f->Refilter();
+    if (a->host && a->host->GetType() != b2_staticBody) a->host->SetAwake(true);
+    if (b->host && b->host != a->host && b->host->GetType() != b2_staticBody) b->host->SetAwake(true);
 }
 
 bool ignore_collision(const Collider2D* a, const Collider2D* b) {
@@ -4376,6 +4394,8 @@ uint64_t pose_sync_dirty_visits_for_test() { return g_pose_sync_dirty_visits_for
 
 uint64_t joint_sync_calls_for_test() { return g_joint_sync_calls_for_test; }
 
+size_t ignored_pair_count_for_test() { return g_ignored.size(); }
+
 void reset_for_test() {
     g_pose_sync_walks_for_test = 0;
     g_pose_sync_full_walks_for_test = 0;
@@ -4439,6 +4459,7 @@ void reset_for_test() {
         c->all_polygons = false;
         c->host = nullptr;
         c->own_body = false;
+        c->has_ignored = false;
         c->step_idx = -1;
         c->synced_transform_version = 0;
         c->synced_host_pose_seq = 0;

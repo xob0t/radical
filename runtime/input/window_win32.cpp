@@ -105,7 +105,7 @@ int keycode_from_vk(WPARAM vk, LPARAM lp) {
 }
 
 bool g_clipped = false;
-bool g_capture = false;
+uint8_t g_captured_buttons = 0;
 bool g_locked = false;
 
 bool interactive(HWND hwnd) {
@@ -165,8 +165,9 @@ void update_cursor(HWND hwnd) {
 
 void lose_focus(HWND hwnd) {
     release_cursor(hwnd);
-    if (g_capture && GetCapture() == hwnd) ReleaseCapture();
-    g_capture = false;
+    const bool had_capture = g_captured_buttons != 0;
+    g_captured_buttons = 0;
+    if (had_capture && GetCapture() == hwnd) ReleaseCapture();
     release_all();
 }
 
@@ -185,12 +186,15 @@ void mouse_at(HWND hwnd, LPARAM lp) {
 
 void mouse_button(HWND hwnd, int button, bool down) {
     key_event(key::Mouse0 + button, down);
-    if (down && !g_capture) {
-        SetCapture(hwnd);
-        g_capture = true;
-    } else if (!down && g_capture) {
-        ReleaseCapture();
-        g_capture = false;
+    if (button < 0 || button >= 8) return;
+    const uint8_t bit = uint8_t(1u << button);
+    const uint8_t prev = g_captured_buttons;
+    if (down) {
+        g_captured_buttons |= bit;
+        if (!prev) SetCapture(hwnd);
+    } else {
+        g_captured_buttons &= uint8_t(~bit);
+        if (prev && !g_captured_buttons && GetCapture() == hwnd) ReleaseCapture();
     }
 }
 
@@ -225,6 +229,7 @@ bool hook(void* window, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resul
                 text_input(0x10000 + ((char32_t(high) - 0xD800) << 10) + (c - 0xDC00));
                 high = 0;
             } else {
+                high = 0;
                 text_input(c);
             }
             return true;
@@ -276,7 +281,12 @@ bool hook(void* window, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resul
             lose_focus(hwnd);
             return false;
         case WM_CAPTURECHANGED:
-            g_capture = false;
+            if (reinterpret_cast<HWND>(lp) != hwnd) {
+                const uint8_t held = g_captured_buttons;
+                g_captured_buttons = 0;
+                for (int b = 0; b < 8; ++b)
+                    if (held & (1u << b)) key_event(key::Mouse0 + b, false);
+            }
             return false;
         case WM_CLOSE:
         case WM_DESTROY:

@@ -758,6 +758,8 @@ if(WIN32 OR RADICAL_LINUX_X64)
   radical_add_test(variant_select SOURCES tests/render/variant_select_test.cpp RUNTIME)
   # GrabPass's device side: the back buffer and a render target copied mid-frame (hidden window).
   radical_add_test(grab SOURCES tests/render/grab_test.cpp RUNTIME BUILD_DIR GPU)
+  # D3D11 pipeline state keys (RasterKey, blend/depth keys) and draw_blend(ps, state.blend) parity.
+  radical_add_test(d3d11_state SOURCES tests/render/d3d11_state_test.cpp RUNTIME BUILD_DIR)
   # A long run's driver memory stays bounded: DXVK's descriptor sets are recycled each frame (hidden window).
   radical_add_test(frame_end SOURCES tests/render/frame_end_test.cpp RUNTIME BUILD_DIR GPU)
   # OnRectTransformDimensionsChange: who gets it on a resize, an animated size, a reparent and a canvas scale change.
@@ -830,6 +832,7 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   radical_add_test(sprite_tiled SOURCES tests/render/sprite_tiled_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(sprite_equiv_mvp_batch SOURCES tests/render/sprite_equiv_mvp_batch_test.cpp RUNTIME BUILD_DIR)
   radical_add_test(mesh_coalesce_opt SOURCES tests/render/mesh_coalesce_opt_test.cpp RUNTIME BUILD_DIR)
+  radical_add_test(render_cache_state SOURCES tests/render/render_cache_state_test.cpp RUNTIME BUILD_DIR)
   # Texture substitution against the engine: binding to the data, own-texel checks, names, readable assets.
   radical_add_test(texture_subst SOURCES tests/render/texture_subst_test.cpp RUNTIME BUILD_DIR)
   # Lazy Texture2D pixel load from a scene file after load_scene() releases its object table (#289).
@@ -900,6 +903,10 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
                $<TARGET_FILE:radical>)
       set_tests_properties(host_refusal PROPERTIES LABELS contract)
     endif()
+    add_test(NAME audio_cli COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/audio/audio_cli_test.py
+             $<TARGET_FILE:radical-audio>)
+    add_test(NAME dump_cli COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/serialize/dump_cli_test.py
+             $<TARGET_FILE:radical-dump>)
     add_test(NAME scene_cuts_tool COMMAND ${RADICAL_TEST_PYTHON} -I -B ${CMAKE_SOURCE_DIR}/tools/scene-cuts/tests/test_scene_cuts.py)
     add_test(NAME native_invokers COMMAND ${RADICAL_TEST_PYTHON} -I ${CMAKE_SOURCE_DIR}/tests/dn2cpp/native_invokers_test.py
              --work ${CMAKE_BINARY_DIR}/native-invokers)

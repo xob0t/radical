@@ -1151,6 +1151,7 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
     int levels = use_mipmap ? std::max(1, mip_count < 1 ? mip_levels(width, height) : mip_count) : 1;
     bool want_color = color_format != fmt::None;
     bool want_depth = depth_format != fmt::None;
+    const bool optional_prewarm = fast_memory_only || no_reclaim;
     gfx::Format cf = fmt::to_device(color_format), df = fmt::to_device(depth_format);
     if (want_color && is_hdr_target_format(cf)) {
         if (!dev->hdr_targets()) {
@@ -1191,7 +1192,10 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         created_color_format = color ? cf : gfx::Format::Unknown;
         created_mips = color ? levels : 0;
         if (color) log_if_spilled(temporary ? "RenderTexture(temp)" : "RenderTexture", name, dev, color.get(), false, false);
-        if (!color && fast_memory_only) return false;
+        if (!color && optional_prewarm) {
+            depth.reset();
+            return false;
+        }
     }
     if (!want_color) {
         buffer_token = 0;
@@ -1205,8 +1209,15 @@ bool RenderTexture::create_on(gfx::Device* dev, bool fast_memory_only, bool no_r
         d.height = height;
         d.format = df;
         d.render_target = true;
+        d.no_reclaim = no_reclaim;
         buffer_token = 0;
         depth = dev->create_texture(d, nullptr);
+        if (!depth && optional_prewarm) {
+            color.reset();
+            created_color_format = gfx::Format::Unknown;
+            created_mips = 0;
+            return false;
+        }
     }
     if (!want_depth && depth) {
         buffer_token = 0;

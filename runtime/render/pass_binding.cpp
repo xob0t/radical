@@ -559,79 +559,6 @@ void write_light_param(uint8_t kind, const CBParam& cp, const LightBlock& b, uin
     }
 }
 
-bool builtin_value(int32_t id, const DrawEnv& e, float out[16]) {
-    const Builtins& b = builtins();
-    const uint8_t kind = b.kind_of(id);
-    if (kind == Builtins::None) return false;
-    const CamEnv& cam = *e.cam;
-    auto mat = [&](const Matrix4& m) {
-        std::memcpy(out, m.m, 64);
-        return true;
-    };
-    auto vec = [&](float x, float y, float z, float w) {
-        out[0] = x;
-        out[1] = y;
-        out[2] = z;
-        out[3] = w;
-        return true;
-    };
-    switch (kind) {
-        case Builtins::ObjectToWorld: return mat(e.world);
-        case Builtins::WorldToObject: return mat(e.world.inverse_affine());
-        case Builtins::MatrixVP: return mat(cam.vp);
-        case Builtins::MatrixV: return mat(cam.view);
-        case Builtins::MatrixInvV: return mat(cam.view_inverse());
-        case Builtins::MatrixP: return mat(cam.proj_gpu);
-        case Builtins::MatrixMVP: return mat(cam.vp.mul_affine(e.world));
-        case Builtins::MatrixMV: return mat(cam.view.mul_affine(e.world));
-        case Builtins::CameraProjection: return mat(cam.proj_gl);
-        case Builtins::CameraInvProjection: return mat(cam.proj_gl_inverse());
-        case Builtins::WorldTransformParams: return vec(0, 0, 0, 1);
-        case Builtins::Time: {
-            const float t = shader_time();
-            return vec(t / 20, t, t * 2, t * 3);
-        }
-        case Builtins::SinTime: {
-            const float t = shader_time();
-            return vec(std::sin(t / 8), std::sin(t / 4), std::sin(t / 2), std::sin(t));
-        }
-        case Builtins::CosTime: {
-            const float t = shader_time();
-            return vec(std::cos(t / 8), std::cos(t / 4), std::cos(t / 2), std::cos(t));
-        }
-        case Builtins::DeltaTime: {
-            const float dt = player::state.delta_time;
-            return vec(dt, dt > 0 ? 1 / dt : 0, dt, dt > 0 ? 1 / dt : 0);
-        }
-        case Builtins::ProjectionParams: {
-            const float n = cam.camera ? cam.camera->near_clip : 0.3f, f = cam.camera ? cam.camera->far_clip : 1000.0f;
-            return vec(cam.into_texture ? -1.0f : 1.0f, n, f, 1 / f);
-        }
-        case Builtins::ScreenParams: {
-            const float w = float(cam.target_w), h = float(cam.target_h);
-            return vec(w, h, 1 + 1 / w, 1 + 1 / h);
-        }
-        case Builtins::ZBufferParams: {
-            const float n = cam.camera ? cam.camera->near_clip : 0.3f, f = cam.camera ? cam.camera->far_clip : 1000.0f;
-            const float x = -1 + f / n;  // reversed Z
-            return vec(x, 1, x / f, 1 / f);
-        }
-        case Builtins::OrthoParams: {
-            const float size = cam.camera ? cam.camera->orthographic_size : 1;
-            const float aspect = cam.target_h ? float(cam.target_w) / float(cam.target_h) : 1;
-            return vec(size * aspect, size, 0, cam.camera && cam.camera->orthographic ? 1.0f : 0.0f);
-        }
-        case Builtins::CameraPos: {
-            Vector3 p{0, 0, 0};
-            if (cam.camera && cam.camera->game_object && cam.camera->game_object->transform())
-                p = cam.camera->game_object->transform()->position();
-            return vec(p.x, p.y, p.z, 1);
-        }
-        case Builtins::ColorSpaceDouble: return vec(2, 2, 2, 2);  // gamma colour space
-        default: return false;
-    }
-}
-
 inline void write_prop_value_fast(const CBParam& cp, const PropValue& pv, uint8_t* buf, size_t size) {
     if (cp.offset < 0 || size_t(cp.offset) >= size) return;
     if (pv.type() == PropValue::Type::Texture) return;
@@ -773,6 +700,42 @@ gfx::PipelineState resolve_state(const PassState& s, const Props& p, bool into_t
     return st;
 }
 
+inline gfx::Sampler decode_inline_sampler(uint32_t flags) {
+    gfx::Sampler s;
+    const uint32_t filt = flags & 3;
+    s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
+    s.wrap_u = gfx::Wrap((flags >> 2) & 3);
+    s.wrap_v = gfx::Wrap((flags >> 4) & 3);
+    return s;
+}
+
+template <class Pred>
+bool pass_state_any_value(const PassState& s, Pred&& pred) {
+    if (pred(s.src) || pred(s.dst) || pred(s.src_alpha) || pred(s.dst_alpha) || pred(s.op) || pred(s.op_alpha) ||
+        pred(s.col_mask) || pred(s.ztest) || pred(s.zwrite) || pred(s.cull) || pred(s.zclip) ||
+        pred(s.offset_factor) || pred(s.offset_units))
+        return true;
+    if (s.has_stencil) {
+        if (pred(s.stencil_ref) || pred(s.stencil_read_mask) || pred(s.stencil_write_mask)) return true;
+        auto chk_face = [&](const StencilOpState& face, const StencilOpState& base) {
+            return pred(stencil_face_value(face.comp, base.comp, 8.0f)) ||
+                   pred(stencil_face_value(face.pass, base.pass, 0.0f)) ||
+                   pred(stencil_face_value(face.fail, base.fail, 0.0f)) ||
+                   pred(stencil_face_value(face.zfail, base.zfail, 0.0f));
+        };
+        if (chk_face(s.stencil_op_front, s.stencil_op) || chk_face(s.stencil_op_back, s.stencil_op)) return true;
+    }
+    return false;
+}
+
+template <class F>
+void for_each_pass_state_value(const PassState& s, F&& fn) {
+    pass_state_any_value(s, [&](const StateValue& sv) {
+        fn(sv);
+        return false;
+    });
+}
+
 gfx::Texture* default_for(const ShaderData* sd, int32_t prop) {
     if (sd)
         if (const ShaderProperty* p = sd->property(prop)) return default_texture(p->default_texture);
@@ -869,12 +832,7 @@ void prepare_stage(gfx::Stage stage, const ProgramVariant& v, const DrawEnv& e, 
         out.textures.push_back({stage, tb.slot, g, tb.sampler_slot, t ? t->sampler() : gfx::Sampler()});
     }
     for (const InlineSampler& is : v.samplers) {
-        gfx::Sampler s;
-        uint32_t filt = is.flags & 3;
-        s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
-        s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
-        s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
-        out.samplers.push_back({stage, is.slot, s});
+        out.samplers.push_back({stage, is.slot, decode_inline_sampler(is.flags)});
     }
 }
 
@@ -1033,12 +991,7 @@ void bind_stage_direct(gfx::Device* dev, gfx::Stage stage, const ProgramVariant&
         if (tb.sampler_slot >= 0) dev->set_sampler(stage, tb.sampler_slot, t ? t->sampler() : gfx::Sampler());
     }
     for (const InlineSampler& is : v.samplers) {
-        gfx::Sampler s;
-        uint32_t filt = is.flags & 3;
-        s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
-        s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
-        s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
-        dev->set_sampler(stage, is.slot, s);
+        dev->set_sampler(stage, is.slot, decode_inline_sampler(is.flags));
     }
 }
 
@@ -1384,9 +1337,8 @@ bool zero_holds(const texture_pack::ManifestPass& decl, const ProgramVariant* vs
         id = property_id(decl.zero_property);
         prop_cache.emplace(decl.zero_property, id);
     }
-    float scratch[16] = {};
     if (!reads_param(vs, id) && !reads_param(ps, id)) return false;
-    if (builtin_value(id, DrawEnv(), scratch) || derived(id).kind != Derived::None) return false;
+    if (builtins().kind_of(id) != Builtins::None || derived(id).kind != Derived::None) return false;
     auto zero = [&](const CBParam& cp, const uint8_t* b, size_t room) {
         if (cp.matrix || cp.array_size > 0) return false;
         const int rows = std::clamp(cp.rows, 1, 4);
@@ -2005,6 +1957,7 @@ struct Material::PassDrawPlan {
     };
     struct GlobalStateDep {
         uint16_t dep_idx = 0;
+        bool present = false;
         float value = 0.0f;
     };
     struct ParamEntry {
@@ -2103,7 +2056,6 @@ const PlainSpriteIds& plain_sprite_ids() {
     return ids;
 }
 
-bool prop_value_equal(const PropValue& a, const PropValue& b);
 inline void zero_param_registers(const CBParam& cp, uint8_t* buf, size_t size);
 
 uint64_t g_pass_draw_plan_builds = 0;
@@ -2195,7 +2147,7 @@ bool update_plan_globals(Material::PassDrawPlan& plan, const Material* material,
                         changed = true;
                     }
                 }
-            } else if (!prop_value_equal(*gv, dep.value)) {
+            } else if (!gv->bit_equals(dep.value)) {
                 dep.value = *gv;
                 changed = true;
             }
@@ -2284,7 +2236,8 @@ bool update_plan_globals(Material::PassDrawPlan& plan, const Material* material,
                 if (!is_dirty(gsd.dep_idx)) continue;
                 const auto& dep = plan.global_deps[gsd.dep_idx];
                 const float cur = dep.present ? gall[size_t(dep.gidx)].second.as_float() : 0.0f;
-                if (std::memcmp(&cur, &gsd.value, sizeof(float)) != 0) {
+                if (dep.present != gsd.present || std::memcmp(&cur, &gsd.value, sizeof(float)) != 0) {
+                    gsd.present = dep.present;
                     gsd.value = cur;
                     state_changed = true;
                 }
@@ -2502,12 +2455,7 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
         }
 
         for (const InlineSampler& is : v.samplers) {
-            gfx::Sampler s;
-            const uint32_t filt = is.flags & 3;
-            s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
-            s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
-            s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
-            plan.inline_samplers.push_back({stage, is.slot, s});
+            plan.inline_samplers.push_back({stage, is.slot, decode_inline_sampler(is.flags)});
         }
     };
 
@@ -2537,35 +2485,9 @@ void build_pass_draw_plan(Material::PassDrawPlan& plan, const Material* material
         }
         const auto& dep = plan.global_deps[gd];
         const float cur = dep.present ? gprops.all()[size_t(dep.gidx)].second.as_float() : 0.0f;
-        plan.global_state_deps.push_back({gd, cur});
+        plan.global_state_deps.push_back({gd, dep.present, cur});
     };
-    const PassState& s = pass.state;
-    rec_state_prop(s.src);
-    rec_state_prop(s.dst);
-    rec_state_prop(s.src_alpha);
-    rec_state_prop(s.dst_alpha);
-    rec_state_prop(s.op);
-    rec_state_prop(s.op_alpha);
-    rec_state_prop(s.col_mask);
-    rec_state_prop(s.ztest);
-    rec_state_prop(s.zwrite);
-    rec_state_prop(s.cull);
-    rec_state_prop(s.zclip);
-    rec_state_prop(s.offset_factor);
-    rec_state_prop(s.offset_units);
-    if (s.has_stencil) {
-        rec_state_prop(s.stencil_ref);
-        rec_state_prop(s.stencil_read_mask);
-        rec_state_prop(s.stencil_write_mask);
-        auto rec_face = [&](const StencilOpState& face, const StencilOpState& base) {
-            rec_state_prop(stencil_face_value(face.comp, base.comp, 8.0f));
-            rec_state_prop(stencil_face_value(face.pass, base.pass, 0.0f));
-            rec_state_prop(stencil_face_value(face.fail, base.fail, 0.0f));
-            rec_state_prop(stencil_face_value(face.zfail, base.zfail, 0.0f));
-        };
-        rec_face(s.stencil_op_front, s.stencil_op);
-        rec_face(s.stencil_op_back, s.stencil_op);
-    }
+    for_each_pass_state_value(pass.state, rec_state_prop);
 
     std::sort(plan.read_props.begin(), plan.read_props.end());
     plan.read_props.erase(std::unique(plan.read_props.begin(), plan.read_props.end()), plan.read_props.end());
@@ -4473,40 +4395,6 @@ bool material_has_drawable_pass(Material* material, bool camera_pass_only) {
 }
 namespace {
 
-bool prop_value_equal(const PropValue& a, const PropValue& b) {
-    if (a.type() != b.type()) return false;
-    switch (a.type()) {
-        case PropValue::Type::Float:
-        case PropValue::Type::Int:
-        case PropValue::Type::Vector: {
-            float va[4], vb[4];
-            a.copy_vec4(va);
-            b.copy_vec4(vb);
-            return std::memcmp(va, vb, sizeof(va)) == 0;
-        }
-        case PropValue::Type::Texture: {
-            if (a.texture() != b.texture()) return false;
-            float sa[4], sb[4];
-            a.copy_st(sa);
-            b.copy_st(sb);
-            return std::memcmp(sa, sb, sizeof(sa)) == 0;
-        }
-        case PropValue::Type::Matrix: {
-            float ma[16], mb[16];
-            a.copy_matrix(ma);
-            b.copy_matrix(mb);
-            return std::memcmp(ma, mb, sizeof(ma)) == 0;
-        }
-        case PropValue::Type::Array: {
-            const size_t n = a.array_size();
-            if (n != b.array_size()) return false;
-            if (n == 0) return true;
-            return std::memcmp(a.array_data(), b.array_data(), n * sizeof(float)) == 0;
-        }
-    }
-    return false;
-}
-
 void record_global_dep(CachedDrawBinding& b, int32_t prop_id, const Props& props) {
     if (prop_id < 0) return;
     // If override_props or material->props supplies this property, global_properties() is shadowed.
@@ -4524,15 +4412,6 @@ void record_global_dep(CachedDrawBinding& b, int32_t prop_id, const Props& props
         dep.present = false;
     }
     b.global_deps.push_back(std::move(dep));
-}
-
-inline bool mat4_bits_equal(const Matrix4& a, const Matrix4& b) {
-    uint32_t ua[16], ub[16];
-    std::memcpy(ua, a.m, sizeof(ua));
-    std::memcpy(ub, b.m, sizeof(ub));
-    uint32_t diff = 0;
-    for (int i = 0; i < 16; ++i) diff |= (ua[i] ^ ub[i]);
-    return diff == 0;
 }
 
 bool global_dep_matches(const CachedDrawBinding::GlobalDep& dep) {
@@ -4555,45 +4434,15 @@ bool global_dep_matches(const CachedDrawBinding::GlobalDep& dep) {
     if (!dep.present) return gv == nullptr;
     if (!gv) return false;
     if (dep.value.type() == PropValue::Type::Float && gv->type() == PropValue::Type::Float) {
-        uint32_t a, b;
-        const float fa = gv->as_float(), fb = dep.value.as_float();
-        std::memcpy(&a, &fa, 4);
-        std::memcpy(&b, &fb, 4);
-        return a == b;
+        return float_bits_equal(gv->as_float(), dep.value.as_float());
     }
-    return prop_value_equal(*gv, dep.value);
+    return gv->bit_equals(dep.value);
 }
 
 void record_pass_state_global_deps(CachedDrawBinding& b, const PassState& s, const Props& props) {
-    auto rec = [&](const StateValue& sv) {
+    for_each_pass_state_value(s, [&](const StateValue& sv) {
         if (sv.prop >= 0) record_global_dep(b, sv.prop, props);
-    };
-    rec(s.src);
-    rec(s.dst);
-    rec(s.src_alpha);
-    rec(s.dst_alpha);
-    rec(s.op);
-    rec(s.op_alpha);
-    rec(s.col_mask);
-    rec(s.ztest);
-    rec(s.zwrite);
-    rec(s.cull);
-    rec(s.zclip);
-    rec(s.offset_factor);
-    rec(s.offset_units);
-    if (s.has_stencil) {
-        rec(s.stencil_ref);
-        rec(s.stencil_read_mask);
-        rec(s.stencil_write_mask);
-        auto rec_face = [&](const StencilOpState& face, const StencilOpState& base) {
-            rec(stencil_face_value(face.comp, base.comp, 8.0f));
-            rec(stencil_face_value(face.pass, base.pass, 0.0f));
-            rec(stencil_face_value(face.fail, base.fail, 0.0f));
-            rec(stencil_face_value(face.zfail, base.zfail, 0.0f));
-        };
-        rec_face(s.stencil_op_front, s.stencil_op);
-        rec_face(s.stencil_op_back, s.stencil_op);
-    }
+    });
 }
 
 inline bool stencil_face_equal(const gfx::StencilFace& a, const gfx::StencilFace& b) {
@@ -4659,8 +4508,8 @@ bool cached_draw_binding_ready(const CachedDrawBinding& b, const Material* mater
 
 bool check_and_update_render_env_key(RenderEnvKey& key) {
     if (key.valid && key.target_w == g_target_w && key.target_h == g_target_h &&
-        key.into_texture == g_target_is_texture && mat4_bits_equal(key.view, g_gl.view) &&
-        mat4_bits_equal(key.proj, g_gl.proj)) {
+        key.into_texture == g_target_is_texture && key.view.bit_equals(g_gl.view) &&
+        key.proj.bit_equals(g_gl.proj)) {
         return true;
     }
     key.view = g_gl.view;
@@ -4677,15 +4526,15 @@ RenderEnvDelta check_and_update_render_env_key(RenderEnvKey& key, Matrix4& last_
                                                const Matrix4& world) {
     RenderEnvDelta out{};
     const bool proj_target_same = key.valid && key.target_w == g_target_w && key.target_h == g_target_h &&
-                                  key.into_texture == g_target_is_texture && mat4_bits_equal(key.proj, g_gl.proj);
-    if (proj_target_same && mat4_bits_equal(key.view, g_gl.view) && last_world_valid &&
-        mat4_bits_equal(last_world, world)) {
+                                  key.into_texture == g_target_is_texture && key.proj.bit_equals(g_gl.proj);
+    if (proj_target_same && key.view.bit_equals(g_gl.view) && last_world_valid &&
+        last_world.bit_equals(world)) {
         out.full_same = true;
         out.mvp_proj_same = true;
         return out;
     }
     const Matrix4 cur_mvp = current_cam_env().vp * world;
-    if (proj_target_same && key.mvp_valid && mat4_bits_equal(key.mvp, cur_mvp)) {
+    if (proj_target_same && key.mvp_valid && key.mvp.bit_equals(cur_mvp)) {
         out.mvp_proj_same = true;
     }
     key.view = g_gl.view;
@@ -4715,9 +4564,9 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
     if (ready) {
         if (!b.env_params.empty() && !(env_unchanged && !b.reads_camera_params)) {
             const bool target_changed = (b.target_w != g_target_w || b.target_h != g_target_h);
-            const bool proj_changed = !mat4_bits_equal(b.proj, g_gl.proj);
-            const bool world_changed = !mat4_bits_equal(b.world, world);
-            const bool view_changed = !mat4_bits_equal(b.view, g_gl.view);
+            const bool proj_changed = !b.proj.bit_equals(g_gl.proj);
+            const bool world_changed = !b.world.bit_equals(world);
+            const bool view_changed = !b.view.bit_equals(g_gl.view);
             const Camera* cam = g_current;
             const float cn = cam ? cam->near_clip : 0.3f;
             const float cf = cam ? cam->far_clip : 1000.0f;
@@ -4732,7 +4581,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             Matrix4 cur_mvp;
             if (b.reads_mvp && (world_changed || view_changed || proj_changed)) {
                 cur_mvp = current_cam_env().vp * world;
-                mvp_changed = !mat4_bits_equal(b.mvp, cur_mvp);
+                mvp_changed = !b.mvp.bit_equals(cur_mvp);
             }
             const bool need_env_update = target_changed || proj_changed || cam_params_changed || mvp_changed ||
                                          (b.reads_world_or_view && (world_changed || view_changed));
@@ -4961,11 +4810,7 @@ bool submit_draw_call_cached(CachedDrawBinding& b, Material* material, const Pro
             b.textures.push_back({stage, tb.slot, tb.sampler_slot, tb.prop, t, def_gpu});
         }
         for (const InlineSampler& is : v.samplers) {
-            gfx::Sampler s;
-            uint32_t filt = is.flags & 3;
-            s.filter = filt == 0 ? gfx::Filter::Point : filt == 1 ? gfx::Filter::Bilinear : gfx::Filter::Trilinear;
-            s.wrap_u = gfx::Wrap((is.flags >> 2) & 3);
-            s.wrap_v = gfx::Wrap((is.flags >> 4) & 3);
+            const gfx::Sampler s = decode_inline_sampler(is.flags);
             dev->set_sampler(stage, is.slot, s);
             b.inline_samplers.push_back({stage, is.slot, s});
         }
@@ -5163,8 +5008,10 @@ struct Material::LegacyPrepassCache {
     bool base_valid = false;
     bool base_reads_lightmap = false;
     bool base_state_valid = false;
+    bool base_state_reads_global = false;
     uint64_t base_indexed_gen = 0;
     uint64_t base_state_mat_ver = 0;
+    uint64_t base_state_global_ver = 0;
     PassStateSnap base_state_snap{};
     PassStateSnap base_resolved_snap{};
     gfx::PipelineState base_resolved_state{};
@@ -5206,12 +5053,6 @@ struct LegacyPrepassIds {
 const LegacyPrepassIds& legacy_prepass_ids() {
     static const LegacyPrepassIds ids;
     return ids;
-}
-
-inline bool is_identity_matrix(const Matrix4& m) {
-    return m.m[12] == 0.0f && m.m[13] == 0.0f && m.m[14] == 0.0f && m.m[0] == 1.0f && m.m[5] == 1.0f &&
-           m.m[10] == 1.0f && m.m[15] == 1.0f && m.m[1] == 0.0f && m.m[2] == 0.0f && m.m[3] == 0.0f &&
-           m.m[4] == 0.0f && m.m[6] == 0.0f && m.m[7] == 0.0f && m.m[8] == 0.0f && m.m[9] == 0.0f && m.m[11] == 0.0f;
 }
 
 enum class LegacyCachedResult : uint8_t { Handled, NotLegacy, FallbackSlow };
@@ -5292,22 +5133,12 @@ Material::LegacyPrepassCache::FinalSlot& resolve_legacy_final_slot(Material::Leg
 }
 
 bool pass_state_reads_any_prop(const PassState& s, const PropertySheet& ovr) {
-    auto chk = [&](const StateValue& sv) { return sv.prop >= 0 && ovr.find(sv.prop) != nullptr; };
-    if (chk(s.src) || chk(s.dst) || chk(s.src_alpha) || chk(s.dst_alpha) || chk(s.op) || chk(s.op_alpha) ||
-        chk(s.col_mask) || chk(s.ztest) || chk(s.zwrite) || chk(s.cull) || chk(s.zclip) || chk(s.offset_factor) ||
-        chk(s.offset_units))
-        return true;
-    if (s.has_stencil) {
-        if (chk(s.stencil_ref) || chk(s.stencil_read_mask) || chk(s.stencil_write_mask)) return true;
-        auto chk_face = [&](const StencilOpState& face, const StencilOpState& base) {
-            return chk(stencil_face_value(face.comp, base.comp, 8.0f)) ||
-                   chk(stencil_face_value(face.pass, base.pass, 0.0f)) ||
-                   chk(stencil_face_value(face.fail, base.fail, 0.0f)) ||
-                   chk(stencil_face_value(face.zfail, base.zfail, 0.0f));
-        };
-        if (chk_face(s.stencil_op_front, s.stencil_op) || chk_face(s.stencil_op_back, s.stencil_op)) return true;
-    }
-    return false;
+    return pass_state_any_value(s, [&](const StateValue& sv) { return sv.prop >= 0 && ovr.find(sv.prop) != nullptr; });
+}
+
+bool pass_state_reads_global_prop(const PassState& s, const PropertySheet& mat_props) {
+    return pass_state_any_value(
+        s, [&](const StateValue& sv) { return sv.prop >= 0 && mat_props.find(sv.prop) == nullptr; });
 }
 
 LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderData& sd, const SubShader& sub,
@@ -5354,7 +5185,7 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
     Material::LegacyPrepassCache::FinalSlot& fe = resolve_legacy_final_slot(cache, material, sd, *final, mask);
     if (!fe.valid) return LegacyCachedResult::NotLegacy;
 
-    const bool world_is_identity = is_identity_matrix(world);
+    const bool world_is_identity = world.is_identity();
     DrawMatrixScratch mat_scratch;
     const CamEnv* cam_ptr = nullptr;
     Material::PassDrawPlan* base_plan_ptr = nullptr;
@@ -5393,10 +5224,15 @@ LegacyCachedResult draw_legacy_prepass_cached(Material* material, const ShaderDa
         base_state = base_plan_ptr->base_state;
     } else {
         const uint64_t mat_pver = material->props.version();
-        if (!cache.base_state_valid || cache.base_state_mat_ver != mat_pver || cache.base_resolved_snap != cur_base_snap) {
+        const uint64_t global_pver = global_properties().version();
+        if (!cache.base_state_valid || cache.base_state_mat_ver != mat_pver ||
+            (cache.base_state_reads_global && cache.base_state_global_ver != global_pver) ||
+            cache.base_resolved_snap != cur_base_snap) {
             const Props state_props{nullptr, &material->props, &sd, nullptr};
             cache.base_resolved_state = resolve_state(base->state, state_props, false);
             cache.base_state_mat_ver = mat_pver;
+            cache.base_state_reads_global = pass_state_reads_global_prop(base->state, material->props);
+            cache.base_state_global_ver = global_pver;
             cache.base_resolved_snap = cur_base_snap;
             cache.base_state_valid = true;
         }
@@ -6009,7 +5845,7 @@ bool try_submit_mesh_pass_plan(Material* material, const ShaderData& sd, const S
     if (!pc || !pc->valid_single_pass) return false;
     flush_legacy_prepass();
     if (pc->grab_pass_index >= 0) grab(sub.passes[size_t(pc->grab_pass_index)]);
-    const bool world_is_identity = is_identity_matrix(world);
+    const bool world_is_identity = world.is_identity();
     DrawMatrixScratch scratch;
     if (pc->lit_base) {
         draw_lit(material, sd, &sub, *pc, call,
@@ -6344,8 +6180,15 @@ void clone_material_pass_caches(const Material& src, Material& dst) {
         dlp->base_valid = slp.base_valid;
         dlp->base_reads_lightmap = slp.base_reads_lightmap;
         dlp->base_state_valid = slp.base_state_valid;
+        dlp->base_state_reads_global = slp.base_state_reads_global;
         dlp->base_indexed_gen = slp.base_indexed_gen;
-        dlp->base_state_mat_ver = (slp.base_state_mat_ver == src.props.version()) ? dst.props.version() : 0;
+        if (slp.base_state_mat_ver == src.props.version()) {
+            dlp->base_state_mat_ver = dst.props.version();
+        } else {
+            dlp->base_state_valid = false;
+            dlp->base_state_mat_ver = 0;
+        }
+        dlp->base_state_global_ver = slp.base_state_global_ver;
         dlp->base_state_snap = slp.base_state_snap;
         dlp->base_resolved_snap = slp.base_resolved_snap;
         dlp->base_resolved_state = slp.base_resolved_state;

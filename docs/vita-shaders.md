@@ -174,7 +174,8 @@ The constant names were checked against Rubinite's (Unity 6000.3) reflection dat
 |---|---|
 | `Sprites/Default` | Vertex colour times `_Color` and `_RendererColor`, position flipped by `_Flip`, `PIXELSNAP_ON`, `ETC1_EXTERNAL_ALPHA` (`_AlphaTex`, `_EnableExternalAlpha`); output premultiplied |
 | `Sprites/Diffuse` | Lit sprite: ForwardBase (pass 0: main directional light, gamma-space spherical harmonics `unity_SH*`, optional `VERTEXLIGHT_ON` 4-point vertex lights) and ForwardAdd (pass 1: `POINT`, `SPOT`, `POINT_COOKIE`, `DIRECTIONAL_COOKIE`, `DIRECTIONAL`), with `_Flip`, `PIXELSNAP_ON`, `ETC1_EXTERNAL_ALPHA` and premultiplied albedo |
-| `Legacy Shaders/Diffuse` | Lit diffuse mesh: ForwardBase (pass 0) and ForwardAdd (pass 1) using mesh normals, `_MainTex_ST`, `_Color` and the same Unity forward lighting uniforms |
+| `Legacy Shaders/Diffuse` | Lit diffuse mesh: ForwardBase (pass 0) and ForwardAdd (pass 1) using mesh normals, `_MainTex_ST`, `_Color` and the same Unity forward lighting uniforms; legacy deferred PrePassBase (pass 2, world normals and shininess) and PrePassFinal (pass 3, `_LightBuffer` HDR/LDR decode, `LIGHTMAP_ON` / `DIRLIGHTMAP_COMBINED` or SH/ambient indirect light, modulated by albedo) |
+| `Legacy Shaders/Transparent/Cutout/Diffuse` | Alpha-tested lit diffuse mesh: passes 0–3 (ForwardBase, ForwardAdd, PrePassBase, PrePassFinal) matching `Legacy Shaders/Diffuse` with alpha discarded below `_Cutoff` |
 | `Sprites/Mask` | The sprite's texture alpha discarded below `_Cutoff`, then `_Color` |
 | `UI/Default`, `UI/DefaultETC1` | Vertex colour times `_Color`, alpha rounded to 1/255 steps, texture plus `_TextureSampleAdd`, `_MainTex_ST`, `UNITY_UI_CLIP_RECT` (`_ClipRect` with `_UIMaskSoftnessX/Y`), `UNITY_UI_ALPHACLIP`; output premultiplied (the pass blends `One OneMinusSrcAlpha`). ETC1: alpha from `_AlphaTex` |
 | `TextMeshPro/Sprite` | As `UI/Default`, with straight alpha: its pass blends `SrcAlpha OneMinusSrcAlpha` |
@@ -184,7 +185,7 @@ The constant names were checked against Rubinite's (Unity 6000.3) reflection dat
 | `Legacy Shaders/Particles/Alpha Blended`, `Additive`, `Additive (Soft)`, `Alpha Blended Premultiply` (and their `Particles/` names) | `2 * colour * _TintColor * texture`, alpha clamped (Alpha Blended, Additive); `colour * texture` premultiplied by its alpha (Additive Soft); `colour * texture * colour.a` (Premultiply) |
 | `Mobile/Particles/Additive`, `Alpha Blended` | Texture times vertex colour |
 | `GUI/Text Shader` | Vertex colour times `_Color`, alpha times the font texture's |
-| `Unlit/Texture`, `Unlit/Transparent`, `Unlit/Transparent Cutout`, `Unlit/Color` | The texture through `_MainTex_ST`; cutout below `_Cutoff`; `_Color` |
+| `Unlit/Texture`, `Unlit/Transparent`, `Unlit/Transparent ZWrite`, `Unlit/Transparent Cutout`, `Unlit/Color` | The texture through `_MainTex_ST`; cutout below `_Cutoff`; `_Color` |
 | `Hidden/BlitCopy` | Texture times `_Color` when the program has it. Its source is pinned: T2D's texture pack declares its digest |
 | `Hidden/Internal-Colored` | Vertex colour times `_Color` |
 | `Hidden/PostProcessing/Uber` | Lightweight PPv2 subset restricted via `allowed_keywords` to `VIGNETTE` (classic and masked, Gamma-space `m^(1/2.2)` approximation) and `FINALPASS` (dithering skipped) plus passthrough; excludes expensive variants (`BLOOM`, `COLOR_GRADING_*`, `GRAIN`, `DISTORT`, `CHROMATIC_ABERRATION*`). Any variant mixing `VIGNETTE` with an excluded keyword (such as `BLOOM` or `COLOR_GRADING_*`) has no Cg program, so its draw is dropped and the target shows black (`BlitFullscreenTriangle` already cleared it) |

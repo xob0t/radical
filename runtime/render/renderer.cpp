@@ -2392,8 +2392,8 @@ RenderTexture* get_temporary(int w, int h, int32_t color_format, int32_t depth_f
     ensure_temp_rt_reclaim_installed();
     for (RenderTexture* rt : g_temporaries) {
         if (rt->temporary_in_use || rt->width != w || rt->height != h || rt->color_format != color_format ||
-            rt->depth_format != depth_format || rt->msaa != msaa || rt->dimension != dimension ||
-            rt->volume_depth != volume_depth || rt->creation_flags != flags)
+            rt->depth_format != depth_format || rt->msaa != msaa || rt->mip_count != mips ||
+            rt->dimension != dimension || rt->volume_depth != volume_depth || rt->creation_flags != flags)
             continue;
         // GetTemporary resets sampling on every checkout, even when it returns the
         // same object. A previous blit may have changed any of these settings.
