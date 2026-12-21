@@ -128,6 +128,37 @@ void test_mesh(Obj self, Mesh& mesh) {
     clear(self, false);
     expect(!has(self, 0), "Clear(false) drops the layout");
 }
+
+void test_float16_channel_conversion() {
+    // Halfway ties: normal (+/- (1 + 2^-11)) and subnormal (+/- 2^-25) must round away from zero.
+    const float pos[3] = {0.0f, 0.0f, 0.0f};
+    const float src[4] = {1.00048828125f, -1.00048828125f, 1.0f / 33554432.0f, -1.0f / 33554432.0f};
+    Mesh mesh;
+    mesh.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 1);
+    mesh.set_channel(4, gfx::AttribFormat::Float32, 4, reinterpret_cast<const uint8_t*>(src), 1);
+    std::vector<uint8_t> half_bytes;
+    expect(mesh.read_channel(4, gfx::AttribFormat::Float16, 4, half_bytes) && half_bytes.size() == 8,
+           "Float32 -> Float16 read_channel produces 4 halfs");
+    if (half_bytes.size() != 8) return;
+    uint16_t h[4]{};
+    std::memcpy(h, half_bytes.data(), sizeof(h));
+    expect(h[0] == 0x3C01u && h[1] == 0xBC01u, "normal halfway ties round away from zero");
+    expect(h[2] == 0x0001u && h[3] == 0x8001u, "subnormal halfway ties round away from zero");
+
+    // Decode path (unity_math::half_to_float): verify Float16 -> Float32 round-trip for normals & subnormals.
+    Mesh decoded;
+    decoded.set_channel(0, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(pos), 1);
+    decoded.set_channel(4, gfx::AttribFormat::Float16, 4, half_bytes.data(), 1);
+    std::vector<uint8_t> float_bytes;
+    expect(decoded.read_channel(4, gfx::AttribFormat::Float32, 4, float_bytes) && float_bytes.size() == 16,
+           "Float16 -> Float32 read_channel produces 4 floats");
+    if (float_bytes.size() != 16) return;
+    float dst[4]{};
+    std::memcpy(dst, float_bytes.data(), sizeof(dst));
+    expect(dst[0] == 1.0009765625f && dst[1] == -1.0009765625f && dst[2] == 1.0f / 16777216.0f &&
+               dst[3] == -1.0f / 16777216.0f,
+           "Float16 -> Float32 decodes normal and subnormal values accurately");
+}
 }  // namespace
 
 int main() {
@@ -139,5 +170,6 @@ int main() {
     test_world_bounds();
     test_filter(self);
     test_mesh(self, mesh);
+    test_float16_channel_conversion();
     return summary("mesh_bindings");
 }
