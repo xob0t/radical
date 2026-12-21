@@ -206,6 +206,7 @@ struct SceneRecord {
 void dont_destroy_on_load(Object* obj);
 int32_t scene_count();
 int32_t active_scene_handle();
+bool scene_is_loaded(int32_t handle);
 bool set_active_scene(int32_t handle);
 const SceneRecord* find_scene(int32_t handle);
 int32_t scene_at(int32_t index);
@@ -261,6 +262,12 @@ using ActiveSceneChangedObserver = void (*)(int32_t prev_handle, int32_t next_ha
 void set_active_scene_changed_observer_for_test(ActiveSceneChangedObserver observer);
 using SceneLoadedObserver = void (*)(int32_t handle);
 void set_scene_loaded_observer_for_test(SceneLoadedObserver observer);
+using SceneUnloadedObserver = void (*)(int32_t handle);
+void set_scene_unloaded_observer_for_test(SceneUnloadedObserver observer);
+// TEST-ONLY: parity verification between for_each_native_ref() and source_ref_mask().
+std::vector<ClassID> native_ref_source_classes_for_test();
+uint32_t source_ref_mask_for_test(ClassID id, bool component);
+bool verify_native_ref_mask_for_test(Object* o);
 void move_game_object_to_scene(GameObject* go, int32_t handle);
 // SceneManager.MergeScenes: the source scene's root GameObjects move to the destination, the source is unloaded
 // (sceneUnloaded), and when it was the active scene the destination becomes active. Merging a scene into itself

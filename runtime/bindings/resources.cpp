@@ -858,7 +858,7 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::SetActiveScene_Injected
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::CanSetAsActiveScene_Injected(UnityEngine.SceneManagement.Scene&)",
               bool, scene_manager_can_set_active, (int32_t* scene)) {
-    return scene && *scene > 0 && player::find_scene(*scene) != nullptr;
+    return scene && player::scene_is_loaded(*scene);
 }
 
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManager::GetSceneByPath_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,UnityEngine.SceneManagement.Scene&)",

@@ -935,11 +935,92 @@ void test_malformed_bounds() {
     }
 }
 
+void test_skip_node_aligned_scalar_vectors() {
+    // Regression test: skip_node() and walk() on vectors whose sub-4-byte scalar elements carry kAlignFlag
+    // (each element occupies 4 bytes on disk). Skipping or walking must preserve alignment for subsequent fields.
+    TypeTree t;
+    t.class_id = 1002;
+    t.add_node(0, "AlignedVecTest", "Base", -1, 0, 1, 0);
+    // Vector of aligned bool elements (1 byte + 3 pad per element).
+    t.add_node(1, "vector", "m_AlignedBools", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "bool", "data", 1, kAlignFlag, 1, 0);
+    // Vector of aligned UInt8 elements (1 byte + 3 pad per element).
+    t.add_node(1, "vector", "m_AlignedBytes", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "UInt8", "data", 1, kAlignFlag, 1, 0);
+    // Vector of aligned SInt16 elements (2 bytes + 2 pad per element).
+    t.add_node(1, "vector", "m_AlignedShorts", -1, 0, 1, 0);
+    t.add_node(2, "Array", "Array", -1, 0, 1, 0);
+    t.add_node(3, "int", "size", 4, 0, 1, 0);
+    t.add_node(3, "SInt16", "data", 2, kAlignFlag, 1, 0);
+    // Bound sentinel field after all three aligned vectors.
+    t.add_node(1, "int", "m_Sentinel", 4, 0, 1, 0);
+    expect(t.finish(), "aligned scalar vector tree finishes");
+
+    ByteWriter w(false);
+    // 3 aligned bools: 4 + 3*4 = 16 bytes
+    w.i32(3);
+    w.boolean(true);  w.align(4);
+    w.boolean(false); w.align(4);
+    w.boolean(true);  w.align(4);
+    // 3 aligned UInt8s: 4 + 3*4 = 16 bytes
+    w.i32(3);
+    w.u8(0x11); w.align(4);
+    w.u8(0x22); w.align(4);
+    w.u8(0x33); w.align(4);
+    // 3 aligned SInt16s: 4 + 3*4 = 16 bytes
+    w.i32(3);
+    w.i16(100);  w.align(4);
+    w.i16(-200); w.align(4);
+    w.i16(300);  w.align(4);
+    // Trailing sentinel
+    w.i32(0x13572468);
+
+    // 1. Direct skip_node() across root consumes exact buffer size.
+    {
+        ByteReader r(w.buf.data(), w.buf.size(), false);
+        expect(skip_node(t, 0, r) && r.pos() == w.buf.size(),
+               "skip_node() on aligned bool/UInt8/SInt16 vectors preserves stream alignment");
+    }
+
+    // 2. Program::run() skipping all three unknown aligned scalar vectors reads m_Sentinel accurately.
+    {
+        struct Out { int32_t sentinel = 0; };
+        static const Field kFields[] = {
+            {"m_Sentinel", FieldKind::I32, offsetof(Out, sentinel), nullptr, nullptr, false},
+        };
+        static const FieldTable kTable{"AlignedVecTest", kFields, 1};
+        auto prog = Program::compile(t, kTable, nullptr);
+        expect(prog != nullptr, "Program::compile succeeds with unknown aligned scalar vectors");
+        Out out;
+        ByteReader r(w.buf.data(), w.buf.size(), false);
+        expect(prog->run(r, &out, 0) && out.sentinel == 0x13572468 && r.pos() == w.buf.size(),
+               "Program::run() skipping aligned bool/UInt8/SInt16 vectors reads trailing m_Sentinel");
+    }
+
+    // 3. walk() also respects element-level alignment on UInt8 vectors and reads m_Sentinel accurately.
+    {
+        Value v;
+        ByteReader r(w.buf.data(), w.buf.size(), false);
+        WalkResult wr = walk(t, r, v);
+        const Value* sentinel = v.field(t, "m_Sentinel");
+        const Value* bytes_vec = v.field(t, "m_AlignedBytes");
+        expect(wr.ok && wr.consumed == w.buf.size() && sentinel && sentinel->i == 0x13572468 &&
+                   bytes_vec && bytes_vec->kind == Value::Kind::Array && bytes_vec->items.size() == 3 &&
+                   bytes_vec->items[0].u == 0x11 && bytes_vec->items[1].u == 0x22 && bytes_vec->items[2].u == 0x33,
+               "walk() on aligned UInt8 vector preserves per-element alignment and reads m_Sentinel");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_v22_serialized_file_and_program();
     test_lz4_unityfs_bundle();
     test_malformed_bounds();
+    test_skip_node_aligned_scalar_vectors();
     return summary("bundle_and_typetree");
 }

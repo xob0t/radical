@@ -392,7 +392,10 @@ void fire_scene_loaded_event(int32_t scene_handle, int32_t load_mode) {
 
 namespace {
 
+SceneUnloadedObserver g_scene_unloaded_observer = nullptr;
+
 void fire_scene_unloaded_event(int32_t scene_handle) {
+    if (g_scene_unloaded_observer) g_scene_unloaded_observer(scene_handle);
     Il2CppClass* sm = managed::find_class("UnityEngine.SceneManagement", "SceneManager");
     if (!sm) return;
     if (il2cpp::il2cpp_array_data_ptr != nullptr) {
@@ -483,7 +486,7 @@ const SceneRecord* find_scene(int32_t handle) {
 }
 
 bool set_active_scene(int32_t handle) {
-    if (handle <= 0 || !find_scene(handle) || g_unloading_scenes.count(handle)) return false;
+    if (!scene_is_loaded(handle)) return false;
     g_active_scene_handle = handle;
     notify_active_scene_changed();
     return true;
@@ -527,7 +530,7 @@ std::vector<GameObject*> scene_root_game_objects(int32_t handle) {
 }
 
 void move_game_object_to_scene(GameObject* go, int32_t handle) {
-    if (!go || !find_scene(handle)) return;
+    if (!go || (handle != -1 && !scene_is_loaded(handle))) return;
     if (Transform* t = go->transform(); t && t->parent) return;  // Unity only moves root GameObjects
     std::vector<GameObject*> tree;
     collect_hierarchy(go, tree);
@@ -818,6 +821,7 @@ int32_t load_scene_for_test(const std::string& name, int32_t load_mode,
 }
 
 void set_scene_loaded_observer_for_test(SceneLoadedObserver observer) { g_scene_loaded_observer = observer; }
+void set_scene_unloaded_observer_for_test(SceneUnloadedObserver observer) { g_scene_unloaded_observer = observer; }
 
 intptr_t create_completed_async_op() {
     return register_async_op(std::make_shared<AsyncOpState>());
@@ -851,7 +855,7 @@ intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_i
 }
 
 intptr_t queue_unload_scene_async(int32_t handle) {
-    if (handle <= 0 || !find_scene(handle)) return 0;
+    if (!scene_is_loaded(handle)) return 0;
     for (const std::shared_ptr<AsyncOpState>& op : g_pending_scene_ops)
         if (op->kind == SceneOpKind::Unload && op->scene_handle == handle) return 0;  // already queued
     auto op = std::make_shared<AsyncOpState>();

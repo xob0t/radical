@@ -963,6 +963,7 @@ void call_log_callback(const std::string& condition, const std::string& stack_tr
                        bool on_main_thread) {
     const MethodInfo* method = call_log_callback_method();
     if (!method) return;
+    DispatchScope dispatch;
     t_in_log_callback = true;
     Il2CppString* text = il2cpp::il2cpp_string_new(condition.c_str());
     Il2CppString* stack = il2cpp::il2cpp_string_new(stack_trace.c_str());

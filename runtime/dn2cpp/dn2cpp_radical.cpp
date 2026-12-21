@@ -2252,8 +2252,13 @@ RADICAL_DN2CPP_EXPORT Il2CppClass* il2cpp_array_class_get(Il2CppClass* element_c
     for (uint32_t i = 1; i < rank; ++i) suffix.push_back(',');
     suffix.push_back(']');
     d->name = (element_class ? std::string(il2cpp_class_get_name(element_class)) : std::string("Object")) + suffix;
-    d->full_name =
-        (element_class && element_class->desc ? std::string(element_class->desc->full_name) : d->name) + suffix;
+    if (element_class && element_class->desc && element_class->desc->full_name) {
+        d->full_name = std::string(element_class->desc->full_name) + suffix;
+    } else if (element_class && element_class->dyn && !element_class->dyn->full_name.empty()) {
+        d->full_name = element_class->dyn->full_name + suffix;
+    } else {
+        d->full_name = d->name;
+    }
     d->type_desc.ti = nullptr;
     d->type_desc.type_enum = (rank == 1) ? 0x1d : 0x14;
     d->type_desc.byref = false;

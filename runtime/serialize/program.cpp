@@ -88,7 +88,6 @@ struct Compiler {
             if (n != kNoNode && compatible(n, f)) return n;
             if (n != kNoNode && first == kNoNode) first = n;
             if (!bar) return f.optional ? kNoNode : first;
-            if (!bar) return kNoNode;
             p0 = bar + 1;
         }
     }
