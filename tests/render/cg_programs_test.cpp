@@ -419,23 +419,27 @@ int main() {
         // file on reload (verifying new contents and digest are picked up).
         {
             auto write_text = [](const std::string& path, const std::string& bytes) {
-                if (std::FILE* fp = std::fopen(path.c_str(), "wb")) {
-                    std::fwrite(bytes.data(), 1, bytes.size(), fp);
-                    std::fclose(fp);
-                }
+                std::FILE* fp = std::fopen(path.c_str(), "wb");
+                if (!fp) return false;
+                const bool wrote = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
+                const bool closed = std::fclose(fp) == 0;
+                return wrote && closed;
             };
             const std::string dir_a = dir + "/manifest_a";
             const std::string dir_b = dir + "/manifest_b";
-            std::filesystem::create_directories(dir_a, ec);
-            std::filesystem::create_directories(dir_b, ec);
+            std::error_code ec_a, ec_b;
+            std::filesystem::create_directories(dir_a, ec_a);
+            std::filesystem::create_directories(dir_b, ec_b);
+            expect(!ec_a && !ec_b, "create manifest_a and manifest_b fixture directories");
             const std::string mtext = kHeader + "program\tGame/Reload\t0\t-\tcommon.vert.cg\tcommon.frag.cg\n"
                                                 "program\tGame/Reload\t0\tALT\tcommon.vert.cg\tcommon.frag.cg\n";
-            write_text(dir_a + "/cg-programs.txt", mtext);
-            write_text(dir_a + "/common.vert.cg", "void main() { /* A-v1 */ }\r\n");
-            write_text(dir_a + "/common.frag.cg", "float4 main() : COLOR { return 0.1; }\r\n");
-            write_text(dir_b + "/cg-programs.txt", mtext);
-            write_text(dir_b + "/common.vert.cg", "void main() { /* B */ }\n");
-            write_text(dir_b + "/common.frag.cg", "float4 main() : COLOR { return 0.9; }\n");
+            expect(write_text(dir_a + "/cg-programs.txt", mtext) &&
+                       write_text(dir_a + "/common.vert.cg", "void main() { /* A-v1 */ }\r\n") &&
+                       write_text(dir_a + "/common.frag.cg", "float4 main() : COLOR { return 0.1; }\r\n") &&
+                       write_text(dir_b + "/cg-programs.txt", mtext) &&
+                       write_text(dir_b + "/common.vert.cg", "void main() { /* B */ }\n") &&
+                       write_text(dir_b + "/common.frag.cg", "float4 main() : COLOR { return 0.9; }\n"),
+                   "write manifest_a and manifest_b fixture files");
 
             why.clear();
             expect(load_cg_programs(dir_a + "/cg-programs.txt", why) && game_cg_programs().size() == 2,
@@ -447,8 +451,9 @@ int main() {
                    "manifest A shares normalized sources across variants");
             gfx::ProgramLayout none;
             ProgramKey rkey{"Game/Reload", 0, gfx::Stage::Vertex, {"ALT"}};
-            uint8_t dig_a1[32], dig_b[32], dig_a2[32];
-            expect(cg_program_digest(rkey, none, dig_a1), "digest for manifest A v1");
+            uint8_t dig_a1[32] = {}, dig_b[32] = {}, dig_a2[32] = {};
+            const bool have_dig_a1 = cg_program_digest(rkey, none, dig_a1);
+            expect(have_dig_a1, "digest for manifest A v1");
 
             // Load manifest B with the same relative filenames but different contents.
             why.clear();
@@ -457,16 +462,19 @@ int main() {
             expect(pb && pb->vertex == "void main() { /* B */ }\n" &&
                        pb->fragment == "float4 main() : COLOR { return 0.9; }\n",
                    "manifest B gets its own contents despite identical filenames");
-            expect(cg_program_digest(rkey, none, dig_b) && std::memcmp(dig_a1, dig_b, 32) != 0,
+            const bool have_dig_b = cg_program_digest(rkey, none, dig_b);
+            expect(have_dig_a1 && have_dig_b && std::memcmp(dig_a1, dig_b, 32) != 0,
                    "manifest B produces a distinct digest");
 
             // Modify manifest A's vertex file on disk and reload manifest A.
-            write_text(dir_a + "/common.vert.cg", "void main() { /* A-v2 */ }\n");
+            expect(write_text(dir_a + "/common.vert.cg", "void main() { /* A-v2 */ }\n"),
+                   "update manifest A vertex fixture for reload");
             why.clear();
             expect(load_cg_programs(dir_a + "/cg-programs.txt", why), "reload manifest A after edit: " + why);
             const CgProgram* pa2 = find_cg_program("Game/Reload", 0, {"ALT"});
             expect(pa2 && pa2->vertex == "void main() { /* A-v2 */ }\n", "reload picks up changed file contents");
-            expect(cg_program_digest(rkey, none, dig_a2) && std::memcmp(dig_a1, dig_a2, 32) != 0,
+            const bool have_dig_a2 = cg_program_digest(rkey, none, dig_a2);
+            expect(have_dig_a1 && have_dig_a2 && std::memcmp(dig_a1, dig_a2, 32) != 0,
                    "reload updates program digest after file edit");
 
             clear_game_cg_programs();
