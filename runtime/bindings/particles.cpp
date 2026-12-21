@@ -4,9 +4,10 @@
 // Marshalling, as Unity 6's bindings do it:
 // - the ParticleSystem comes in as IntPtr (m_CachedPtr); module structs (MainModule, EmissionModule, ...) come in by
 //   reference, and their only field is the managed ParticleSystem;
-// - MinMaxCurve and MinMaxGradient cross as their Blittable forms: curves as native AnimationCurve pointers (read
-//   on set; a getter returns the mode and constants, and curves only for curve modes, as new native curves the
-//   managed AnimationCurve does not own), gradients as native Gradient pointers (not modelled: colours only);
+// - MinMaxCurve and MinMaxGradient cross as their Blittable forms: curves as native AnimationCurve handles (read
+//   on set; a getter returns the mode and constants, and curves only for curve modes, as per-ParticleSystem cached
+//   native handles refreshed from Curve::keys since the managed AnimationCurve does not own them), gradients as native
+//   Gradient pointers (not modelled: colours only);
 // - Particle[] arrays arrive as a BlittableArrayWrapper over the array, written and read in place.
 #include <algorithm>
 #include <cstring>
@@ -83,54 +84,83 @@ struct ManagedBurst {
     float inv_probability;
 };
 
-intptr_t make_native_curve(const Curve& c) {
-    if (c.keys.empty()) return 0;
-    return reinterpret_cast<intptr_t>(create_animation_curve(c.keys.data(), c.keys.size()));
-}
+// Per-ParticleSystem curve handle cache slots (max at base, min at base + 1).
+enum CurveSlotBase : uint32_t {
+    kSlotStartDelay = 0,
+    kSlotStartLifetime = 2,
+    kSlotStartSpeed = 4,
+    kSlotStartSize = 6,
+    kSlotStartRotation = 8,
+    kSlotGravityModifier = 10,
+    kSlotRateOverTime = 12,
+    kSlotRateOverDistance = 14,
+    kSlotBurstBase = 16,
+};
 
-void to_blittable(const MinMaxCurve& c, MinMaxCurveBlittable* out) {
+void to_blittable(const ParticleSystem& ps, uint32_t slot_base, const MinMaxCurve& c, MinMaxCurveBlittable* out) {
     if (!out) return;
     out->mode = c.mode;
     out->curve_multiplier = c.scalar;
     out->constant_min = c.min_scalar;
     out->constant_max = c.scalar;
-    out->curve_min = c.mode == kTwoCurves ? make_native_curve(c.min_curve()) : 0;
-    out->curve_max = c.mode == kCurve || c.mode == kTwoCurves ? make_native_curve(c.max_curve()) : 0;
+    out->curve_min = c.mode == kTwoCurves ? ps.cached_curve_handle(slot_base + 1, c.min_curve()) : 0;
+    out->curve_max =
+        (c.mode == kCurve || c.mode == kTwoCurves) ? ps.cached_curve_handle(slot_base, c.max_curve()) : 0;
 }
 
-void read_native_curve(intptr_t ptr, Curve& out) {
-    std::shared_ptr<NativeAnimationCurve> nc = acquire_animation_curve(ptr);
-    if (!nc) {
-        out.set_keys({});
-        return;
-    }
-    std::vector<NativeKeyframe> keys;
-    {
-        std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
-        keys = nc->keys;
-    }
-    out.set_keys(std::move(keys));
+std::vector<NativeKeyframe> read_native_curve_keys(intptr_t handle) {
+    std::shared_ptr<NativeAnimationCurve> nc = acquire_animation_curve(handle);
+    if (!nc) return {};
+    std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
+    return nc->keys;
 }
 
-void from_blittable(const MinMaxCurveBlittable* in, MinMaxCurve& c) {
+void from_blittable(ParticleSystem* ps, uint32_t slot_base, const MinMaxCurveBlittable* in, MinMaxCurve& c) {
     if (!in) return;
-    c.mode = uint8_t(in->mode);
-    switch (c.mode) {
+    const uint8_t mode = uint8_t(in->mode);
+    switch (mode) {
         case kConstant:
+            c.mode = mode;
             c.scalar = in->constant_max;
             c.curves.reset();
+            if (ps) {
+                ps->release_cached_curve_handle(slot_base);
+                ps->release_cached_curve_handle(slot_base + 1);
+            }
             break;
         case kTwoConstants:
+            c.mode = mode;
             c.scalar = in->constant_max;
             c.min_scalar = in->constant_min;
             c.curves.reset();
+            if (ps) {
+                ps->release_cached_curve_handle(slot_base);
+                ps->release_cached_curve_handle(slot_base + 1);
+            }
             break;
-        default:
+        default: {
+            // Snapshot both input curves before mutating either destination so aliased/swapped handles stay intact.
+            std::vector<NativeKeyframe> max_keys = read_native_curve_keys(in->curve_max);
+            std::vector<NativeKeyframe> min_keys;
+            if (mode == kTwoCurves) min_keys = read_native_curve_keys(in->curve_min);
+            c.mode = mode;
             c.scalar = in->curve_multiplier;
-            read_native_curve(in->curve_max, c.edit_max_curve());
-            if (c.mode == kTwoCurves) read_native_curve(in->curve_min, c.edit_min_curve());
-            else if (c.curves) c.curves.ensure().min_curve.reset();
+            c.edit_max_curve().set_keys(std::move(max_keys));
+            if (mode == kTwoCurves) {
+                c.edit_min_curve().set_keys(std::move(min_keys));
+                if (ps) {
+                    ps->sync_cached_curve_handle(slot_base, c.max_curve());
+                    ps->sync_cached_curve_handle(slot_base + 1, c.min_curve());
+                }
+            } else {
+                if (c.curves) c.curves.ensure().min_curve.reset();
+                if (ps) {
+                    ps->sync_cached_curve_handle(slot_base, c.max_curve());
+                    ps->release_cached_curve_handle(slot_base + 1);
+                }
+            }
             break;
+        }
     }
 }
 
@@ -525,28 +555,28 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_maxParticles_Injected(
     main_set_maxParticles(m, value);
 }
 
-#define PS_MAIN_CURVE(prop, field)                                                                                  \
+#define PS_MAIN_CURVE(prop, field, slot_base)                                                                       \
     RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::get_" #prop                                              \
                   "Blittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/"         \
                   "MinMaxCurveBlittable&)",                                                                         \
                   void, main_get_##prop, (ModuleRef * m, MinMaxCurveBlittable * out)) {                            \
         if (!out) return;                                                                                           \
         std::memset(out, 0, sizeof *out);                                                                           \
-        if (ParticleSystem* ps = sys(m)) to_blittable(ps->cfg().main.field, out);                                   \
+        if (ParticleSystem* ps = sys(m)) to_blittable(*ps, slot_base, ps->cfg().main.field, out);                   \
     }                                                                                                               \
     RADICAL_ICALL("UnityEngine.ParticleSystem/MainModule::set_" #prop                                              \
                   "Blittable_Injected(UnityEngine.ParticleSystem/MainModule&,UnityEngine.ParticleSystem/"         \
                   "MinMaxCurveBlittable&)",                                                                         \
                   void, main_set_##prop, (ModuleRef * m, MinMaxCurveBlittable * in)) {                             \
-        if (ParticleSystem* ps = for_write(m)) from_blittable(in, ps->edit().main.field);                           \
+        if (ParticleSystem* ps = for_write(m)) from_blittable(ps, slot_base, in, ps->edit().main.field);            \
     }
 
-PS_MAIN_CURVE(startDelay, start_delay)
-PS_MAIN_CURVE(startLifetime, start_lifetime)
-PS_MAIN_CURVE(startSpeed, start_speed)
-PS_MAIN_CURVE(startSize, start_size)
-PS_MAIN_CURVE(startRotation, start_rotation)
-PS_MAIN_CURVE(gravityModifier, gravity_modifier)
+PS_MAIN_CURVE(startDelay, start_delay, kSlotStartDelay)
+PS_MAIN_CURVE(startLifetime, start_lifetime, kSlotStartLifetime)
+PS_MAIN_CURVE(startSpeed, start_speed, kSlotStartSpeed)
+PS_MAIN_CURVE(startSize, start_size, kSlotStartSize)
+PS_MAIN_CURVE(startRotation, start_rotation, kSlotStartRotation)
+PS_MAIN_CURVE(gravityModifier, gravity_modifier, kSlotGravityModifier)
 
 #undef PS_MAIN_CURVE
 
@@ -612,21 +642,24 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverTimeBlitta
               void, emission_get_rate, (ModuleRef * m, MinMaxCurveBlittable* out)) {
     if (!out) return;
     std::memset(out, 0, sizeof *out);
-    if (ParticleSystem* ps = sys(m)) to_blittable(ps->cfg().emission.rate_over_time, out);
+    if (ParticleSystem* ps = sys(m)) to_blittable(*ps, kSlotRateOverTime, ps->cfg().emission.rate_over_time, out);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverTimeBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_set_rate, (ModuleRef * m, MinMaxCurveBlittable* in)) {
-    if (ParticleSystem* ps = for_write(m)) from_blittable(in, ps->edit().emission.rate_over_time);
+    if (ParticleSystem* ps = for_write(m))
+        from_blittable(ps, kSlotRateOverTime, in, ps->edit().emission.rate_over_time);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_rateOverDistanceBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_get_dist, (ModuleRef * m, MinMaxCurveBlittable* out)) {
     if (!out) return;
     std::memset(out, 0, sizeof *out);
-    if (ParticleSystem* ps = sys(m)) to_blittable(ps->cfg().emission.rate_over_distance, out);
+    if (ParticleSystem* ps = sys(m))
+        to_blittable(*ps, kSlotRateOverDistance, ps->cfg().emission.rate_over_distance, out);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_rateOverDistanceBlittable_Injected(UnityEngine.ParticleSystem/EmissionModule&,UnityEngine.ParticleSystem/MinMaxCurveBlittable&)",
               void, emission_set_dist, (ModuleRef * m, MinMaxCurveBlittable* in)) {
-    if (ParticleSystem* ps = for_write(m)) from_blittable(in, ps->edit().emission.rate_over_distance);
+    if (ParticleSystem* ps = for_write(m))
+        from_blittable(ps, kSlotRateOverDistance, in, ps->edit().emission.rate_over_distance);
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_burstCount()", int32_t, emission_get_burst_count,
               (ModuleRef * m)) {
@@ -635,7 +668,11 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::get_burstCount()", int
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::set_burstCount(System.Int32)", void, emission_set_burst_count,
               (ModuleRef * m, int32_t n)) {
-    if (ParticleSystem* ps = for_write(m)) ps->edit().emission.bursts.resize(size_t(std::clamp(n, 0, 64)));
+    if (ParticleSystem* ps = for_write(m)) {
+        const size_t clamped = size_t(std::clamp(n, 0, 64));
+        ps->edit().emission.bursts.resize(clamped);
+        ps->release_cached_curve_handles_from(kSlotBurstBase + uint32_t(clamped) * 2u);
+    }
 }
 RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected(UnityEngine.ParticleSystem/EmissionModule&,System.Int32,UnityEngine.ParticleSystem/Burst&)",
               void, emission_get_burst, (ModuleRef * m, int32_t i, ManagedBurst* out)) {
@@ -645,7 +682,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::GetBurst_Injected(Unit
     if (!ps || i < 0 || size_t(i) >= ps->cfg().emission.bursts.size()) return;
     const Burst& b = ps->cfg().emission.bursts[size_t(i)];
     out->time = b.time;
-    to_blittable(b.count, &out->count);
+    to_blittable(*ps, kSlotBurstBase + uint32_t(i) * 2u, b.count, &out->count);
     out->repeat_count = b.cycles;
     out->repeat_interval = b.interval;
     out->inv_probability = 1 - b.probability;
@@ -656,7 +693,7 @@ RADICAL_ICALL("UnityEngine.ParticleSystem/EmissionModule::SetBurst_Injected(Unit
     if (!ps || !in || i < 0 || size_t(i) >= ps->cfg().emission.bursts.size()) return;
     Burst& b = ps->edit().emission.bursts[size_t(i)];
     b.time = in->time;
-    from_blittable(&in->count, b.count);
+    from_blittable(ps, kSlotBurstBase + uint32_t(i) * 2u, &in->count, b.count);
     b.cycles = in->repeat_count;
     b.interval = in->repeat_interval;
     b.probability = 1 - in->inv_probability;

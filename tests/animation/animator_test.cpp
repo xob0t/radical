@@ -1352,12 +1352,12 @@ int main() {
         keys[1].time = 1;
         keys[1].value = 1;
         keys[1].in_tangent = 1;
-        NativeAnimationCurve* raw = create_animation_curve(keys, 2);
-        c.mix_in_curve = acquire_animation_curve(reinterpret_cast<intptr_t>(raw));
+        intptr_t raw = create_animation_curve(keys, 2);
+        c.mix_in_curve = acquire_animation_curve(raw);
         expect(c.mix_in_curve && anim::timeline_clip_at(c, 1.125, false, local, w) && near(w, 0.25f, 1e-2f),
                "clip timing: an authored mix-in curve is used (linear: 0.25 a quarter in)");
         c.mix_in_curve.reset();
-        destroy_animation_curve(reinterpret_cast<intptr_t>(raw));
+        destroy_animation_curve(raw);
 
         PlayableDirector::AnimationClipState inf;
         inf.infinite = true;

@@ -504,6 +504,20 @@ public:
     mutable ParticleSystemRenderer* cached_renderer = nullptr;
     void unlink_cached_renderer();
 
+    // Per-system cache of native AnimationCurve handles returned by MinMaxCurveBlittable getters
+    // (ownMemory = false). Kept on ParticleSystem rather than shared SystemConfig so COW clones never
+    // alias mutable handles, and refreshed from Curve::keys on every getter call.
+    struct CurveHandleEntry {
+        uint32_t slot = 0;
+        intptr_t handle = 0;
+    };
+    mutable std::unique_ptr<std::vector<CurveHandleEntry>> curve_handles;
+    intptr_t cached_curve_handle(uint32_t slot, const Curve& curve) const;
+    void sync_cached_curve_handle(uint32_t slot, const Curve& curve) const;
+    void release_cached_curve_handle(uint32_t slot) const;
+    void release_cached_curve_handles_from(uint32_t min_slot) const;
+    void release_all_cached_curve_handles() const;
+
     int32_t particle_count() const { return int32_t(particles.size()); }
 };
 

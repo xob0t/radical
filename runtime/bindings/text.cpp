@@ -10,6 +10,7 @@
 #include "bindings/managed_list.h"
 #include "bindings/marshal.h"
 #include "core/log.h"
+#include "core/native_handle_table.h"
 #include "core/object.h"
 #include "render/objects.h"
 #include "scripting/icalls.h"
@@ -234,7 +235,11 @@ struct TextGeneratorHandle {
     text::TextLayout layout;
 };
 
-TextGeneratorHandle* handle(intptr_t p) { return reinterpret_cast<TextGeneratorHandle*>(p); }
+NativeHandleTable<TextGeneratorHandle>& text_generators() {
+    return NativeHandleTable<TextGeneratorHandle>::global();
+}
+
+TextGeneratorHandle* handle(intptr_t p) { return text_generators().lookup(p); }
 
 // Fills a managed List<T> of a blittable struct in place.
 template <class T>
@@ -244,12 +249,17 @@ void fill_list(Il2CppObject* list, const std::vector<T>& v) {
 
 }  // namespace
 
+namespace radical::text {
+size_t text_generator_live_count_for_test() { return text_generators().live_count(); }
+size_t text_generator_graveyard_size_for_test() { return text_generators().graveyard_size(); }
+}  // namespace radical::text
+
 RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Create()", intptr_t, text_generator_create, ()) {
-    return reinterpret_cast<intptr_t>(new TextGeneratorHandle());
+    return text_generators().create();
 }
 
 RADICAL_ICALL("UnityEngine.TextGenerator::Internal_Destroy(System.IntPtr)", void, text_generator_destroy, (intptr_t ptr)) {
-    delete handle(ptr);
+    text_generators().destroy(ptr);
 }
 
 RADICAL_ICALL("UnityEngine.TextGenerator::Populate_Internal_Injected(System.IntPtr,UnityEngine.Bindings.ManagedSpanWrapper&,System.IntPtr,UnityEngine.Color&,System.Int32,System.Single,System.Single,UnityEngine.FontStyle,System.Boolean,System.Boolean,System.Int32,System.Int32,System.Int32,System.Int32,System.Boolean,UnityEngine.TextAnchor,System.Single,System.Single,System.Single,System.Single,System.Boolean,System.Boolean,System.UInt32&)",

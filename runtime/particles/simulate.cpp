@@ -1837,11 +1837,13 @@ ParticleSystem::ParticleSystem() : Component(ClassID::ParticleSystem, DeferRegis
 
 ParticleSystem::~ParticleSystem() {
     begin_destroy();
+    release_all_cached_curve_handles();
     unlink_cached_renderer();
     forget(this);
 }
 
 void ParticleSystem::on_retire() {
+    release_all_cached_curve_handles();
     unlink_cached_renderer();
     forget(this);
     particles.clear();
@@ -1849,6 +1851,85 @@ void ParticleSystem::on_retire() {
     sub_instances.clear();
     ++geometry_version;
     Component::on_retire();
+}
+
+intptr_t ParticleSystem::cached_curve_handle(uint32_t slot, const Curve& curve) const {
+    if (curve.keys.empty()) {
+        release_cached_curve_handle(slot);
+        return 0;
+    }
+    if (curve_handles) {
+        for (CurveHandleEntry& e : *curve_handles) {
+            if (e.slot != slot) continue;
+            if (std::shared_ptr<NativeAnimationCurve> nc = acquire_animation_curve(e.handle)) {
+                std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
+                nc->keys = curve.keys;
+                nc->pre_wrap_mode = 8;
+                nc->post_wrap_mode = 8;
+                nc->rotation_order = 4;
+                return e.handle;
+            }
+            e.handle = create_animation_curve(curve.keys.data(), curve.keys.size());
+            return e.handle;
+        }
+    } else {
+        curve_handles = std::make_unique<std::vector<CurveHandleEntry>>();
+    }
+    const intptr_t h = create_animation_curve(curve.keys.data(), curve.keys.size());
+    if (h) curve_handles->push_back(CurveHandleEntry{slot, h});
+    return h;
+}
+
+void ParticleSystem::sync_cached_curve_handle(uint32_t slot, const Curve& curve) const {
+    if (!curve_handles) return;
+    if (curve.keys.empty()) {
+        release_cached_curve_handle(slot);
+        return;
+    }
+    for (auto it = curve_handles->begin(); it != curve_handles->end(); ++it) {
+        if (it->slot != slot) continue;
+        if (std::shared_ptr<NativeAnimationCurve> nc = acquire_animation_curve(it->handle)) {
+            std::lock_guard<NativeAnimationCurve::Mutex> lock(nc->mutex);
+            nc->keys = curve.keys;
+            nc->pre_wrap_mode = 8;
+            nc->post_wrap_mode = 8;
+            nc->rotation_order = 4;
+        } else {
+            curve_handles->erase(it);
+        }
+        return;
+    }
+}
+
+void ParticleSystem::release_cached_curve_handle(uint32_t slot) const {
+    if (!curve_handles) return;
+    for (auto it = curve_handles->begin(); it != curve_handles->end(); ++it) {
+        if (it->slot == slot) {
+            destroy_animation_curve(it->handle);
+            curve_handles->erase(it);
+            return;
+        }
+    }
+}
+
+void ParticleSystem::release_cached_curve_handles_from(uint32_t min_slot) const {
+    if (!curve_handles) return;
+    auto& v = *curve_handles;
+    size_t keep = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].slot >= min_slot) {
+            destroy_animation_curve(v[i].handle);
+        } else {
+            v[keep++] = v[i];
+        }
+    }
+    v.resize(keep);
+}
+
+void ParticleSystem::release_all_cached_curve_handles() const {
+    if (!curve_handles) return;
+    for (const CurveHandleEntry& e : *curve_handles) destroy_animation_curve(e.handle);
+    curve_handles.reset();
 }
 
 SystemConfig& ParticleSystem::edit() {

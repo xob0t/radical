@@ -81,8 +81,8 @@ void set_color_end(LineParameters* r, bool end, const Color& c) {
 }
 
 intptr_t width_curve_copy(const LineParameters* r) {
-    if (!r) return reinterpret_cast<intptr_t>(create_animation_curve());
-    return reinterpret_cast<intptr_t>(create_animation_curve(r->width_curve.keys.data(), r->width_curve.keys.size()));
+    if (!r) return create_animation_curve();
+    return create_animation_curve(r->width_curve.keys.data(), r->width_curve.keys.size());
 }
 
 void set_width_curve(LineParameters* r, intptr_t curve) {

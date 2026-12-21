@@ -605,9 +605,14 @@ void for_each_property_block_texture(void (*f)(Texture*, void*), void* ctx);
 // Clears a texture being destroyed from every live MaterialPropertyBlock.
 void forget_texture_in_property_blocks(const Texture* t);
 void forget_textures_in_property_blocks(const std::vector<const Texture*>& sorted);
-// TEST-ONLY (tests/player/scene_lifetime_test.cpp): MaterialPropertyBlock.CreateImpl / DestroyImpl.
+// Resolves a managed MaterialPropertyBlock IntPtr handle on the main thread, or null.
+MaterialPropertyBlock* property_block(intptr_t p);
+// TEST-ONLY (tests/player/scene_lifetime_test.cpp, tests/core/prefs_and_curve_test.cpp):
+// MaterialPropertyBlock.CreateImpl / DestroyImpl and registry counts.
 MaterialPropertyBlock* create_property_block_for_test();
 void destroy_property_block_for_test(MaterialPropertyBlock* b);
+size_t property_block_live_count_for_test();
+size_t property_block_graveyard_size_for_test();
 
 // Live native textures and materials, to clear references when one goes away.
 void forget_texture(Texture* t);
