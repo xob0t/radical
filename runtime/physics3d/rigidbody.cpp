@@ -847,18 +847,14 @@ void Rigidbodies::reset_interpolation() {
 void Rigidbodies::apply_poses(bool restore, float fraction) {
     // Collect world targets before changing any Transform. A child with interpolation
     // disabled must also stay at its own world pose while the parent is displayed.
-    struct Target {
-        unsigned depth;
-        Transform* t;
-        Entry* entry;
-        Pose pose;
-    };
-    std::vector<Target> targets;
-    targets.reserve(actors_.size());
+    pose_targets_.clear();
+    pose_targets_.reserve(actors_.size());
+    bool any_nested = false;
     for (auto* rb : bodies.view()) {
-        auto it = actors_.find(rb->creation);
-        if (it == actors_.end() || rb->destroying || !rb->transform()) continue;
-        auto& e = it->second;
+        if (rb->destroying || !rb->transform()) continue;
+        auto* ep = find_entry(*rb);
+        if (!ep) continue;
+        auto& e = *ep;
         if (!e.id || (restore && !e.displayed) || e.pose_dirty) continue;
         auto* t = rb->transform();
         Pose current{t->position(), t->rotation()};
@@ -886,16 +882,22 @@ void Rigidbodies::apply_poses(bool restore, float fraction) {
                 }
             } else if (!t->parent) continue;
         }
-        targets.push_back({hierarchy_depth(t), t, &e, target});
+        const unsigned depth = hierarchy_depth(t);
+        any_nested |= (depth > 0);
+        pose_targets_.push_back({depth, t, &e, target});
     }
-    std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
-    for (auto& [depth, t, entry, target] : targets) {
+    if (any_nested && pose_targets_.size() > 1) {
+        std::sort(pose_targets_.begin(), pose_targets_.end(),
+                  [](const PoseTarget& a, const PoseTarget& b) { return a.depth < b.depth; });
+    }
+    for (auto& [depth, t, entry, target] : pose_targets_) {
         if (!same(t->position(), target.position)) t->set_position(target.position);
         if (!same(t->rotation(), target.rotation)) t->set_rotation(target.rotation);
         entry->transform = {t->position(), t->rotation()};
         entry->transform_ver = ~uint64_t(0);
         entry->displayed = !restore;
     }
+    pose_targets_.clear();
 }
 
 }  // namespace radical::physics3d

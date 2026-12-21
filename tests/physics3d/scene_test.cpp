@@ -813,6 +813,44 @@ void controller_climbing() {
     blocked = climb_ramp(20);
     CHECK(climbed.x > 1 && climbed.y > 1.6f);
     CHECK(blocked.x < 0.2f && blocked.y < 1.3f);
+
+    // Tight boundary around the 30-degree ramp verifies detmath::cos(slope_limit_degrees * pi / 180).
+    auto just_above = climb_ramp(31);
+    auto just_below = climb_ramp(29);
+    CHECK(just_above.x > 1 && just_above.y > 1.6f);
+    CHECK(just_below.x < 0.2f && just_below.y < 1.3f);
+
+    // 0 degrees blocks the 30-degree ramp (cos(0) == 1) while still walking across a flat floor.
+    auto zero_ramp = climb_ramp(0);
+    CHECK(zero_ramp.x < 0.2f && zero_ramp.y < 1.3f);
+    {
+        auto s = Scene::create();
+        CHECK(s && s->add({Box{{10, 0.5f, 10}}, {{0, -0.5f, 0}}}));
+        CapsuleController c{{0, 2, 0}};
+        c.slope_limit_degrees = 0;
+        const auto id = s->add_controller(c);
+        CHECK(id != no_controller && s->move_controller(id, down, dt)->grounded());
+        for (int i = 0; i < 10; ++i) CHECK(s->move_controller(id, {0.1f, -0.05f, 0}, dt));
+        CHECK(near(s->controller_position(id)->x, 1.0f, 0.02f));
+    }
+
+    // 90 degrees sets PhysX slopeLimit = 0 (slope checks disabled), climbing a 60-degree ramp
+    // that blocks a 45-degree slope limit.
+    auto climb_steep = [](float limit) {
+        auto s = Scene::create();
+        // A 60-degree incline (half-angle 30 deg: sin=0.5, cos=0.8660254) whose top face passes through origin.
+        CHECK(s && s->add({Box{{5, 0.5f, 2}}, {{0.4330127f, -0.25f, 0}, {0, 0, 0.5f, 0.8660254f}}}));
+        CapsuleController c{{0, 2, 0}};
+        c.slope_limit_degrees = limit;
+        const auto id = s->add_controller(c);
+        CHECK(id != no_controller && s->move_controller(id, down, dt));
+        for (int i = 0; i < 15; ++i) CHECK(s->move_controller(id, {0.1f, -0.05f, 0}, dt));
+        return *s->controller_position(id);
+    };
+    auto steep_blocked = climb_steep(45);
+    auto steep_90 = climb_steep(90);
+    CHECK(steep_blocked.x < 0.2f);
+    CHECK(steep_90.x > 0.8f && steep_90.y > 2.0f);
 }
 
 void controller_lifetime() {
