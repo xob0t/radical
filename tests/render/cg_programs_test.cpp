@@ -248,6 +248,229 @@ int main() {
         expect(!find_cg_program("Game/S", 0, {}) && find_cg_program("Hidden/BlitCopy", 0, {}) &&
                    !find_cg_program("Hidden/BlitCopy", 0, {})->game,
                "cleared: the built-ins again");
+
+        // --- per-load source read cache ---
+        struct CountingReader {
+            std::map<std::string, std::string> files;
+            std::map<std::string, int> reads;
+            int total_reads = 0;
+            static bool read(void* ctx, const std::string& name, std::string& out) {
+                auto* self = static_cast<CountingReader*>(ctx);
+                self->total_reads++;
+                self->reads[name]++;
+                auto it = self->files.find(name);
+                if (it == self->files.end()) return false;
+                out = it->second;
+                return true;
+            }
+        };
+
+        // Shared filenames across multiple programs, different keywords, cross-stage (VS->FS and FS->VS),
+        // and same-row VS+FS reuse: each distinct filename is read once per manifest load.
+        {
+            CountingReader reader;
+            reader.files = {
+                {"shared.vert.cg", "void main() { /* v */\r\n}\r\n"},
+                {"shared.frag.cg", "float4 main() : COLOR { return 1; }\r\n"},
+                {"dual.cg", "float4 main() : COLOR { return 0.25; }\r\n"},
+                {"flip.cg", "void main() { /* flip */\r\n}\r\n"},
+            };
+            const std::string manifest =
+                kHeader +
+                "program\tGame/M\t0\t-\tshared.vert.cg\tshared.frag.cg\n"
+                "program\tGame/M\t0\tKW_A\tshared.vert.cg\tshared.frag.cg\n"
+                "program\tGame/M\t0\tKW_A KW_B\tshared.vert.cg\tflip.cg\n"
+                // Cross-stage: flip.cg first read as fragment above, now reused as vertex;
+                // shared.vert.cg first read as vertex above, now reused as fragment.
+                "program\tGame/Cross\t0\t-\tflip.cg\tshared.vert.cg\n"
+                // Same-row VS and FS using the exact same filename (not yet pushed to `out`).
+                "program\tGame/SameRow\t0\t-\tdual.cg\tdual.cg\n"
+                // Reuse of same-row entry on a subsequent row.
+                "program\tGame/SameRow\t1\tKW_C\tdual.cg\tshared.frag.cg\n";
+            std::vector<CgProgram> parsed;
+            why.clear();
+            expect(parse_cg_programs(manifest, CountingReader::read, &reader, parsed, why) && parsed.size() == 6,
+                   "shared/cross-stage/same-row manifest parses: " + why);
+            expect(reader.total_reads == 4 && reader.reads["shared.vert.cg"] == 1 &&
+                       reader.reads["shared.frag.cg"] == 1 && reader.reads["dual.cg"] == 1 &&
+                       reader.reads["flip.cg"] == 1,
+                   "each distinct source filename is read exactly once per manifest load");
+            if (parsed.size() == 6) {
+                const std::string want_vert = "void main() { /* v */\n}\n";
+                const std::string want_frag = "float4 main() : COLOR { return 1; }\n";
+                const std::string want_dual = "float4 main() : COLOR { return 0.25; }\n";
+                const std::string want_flip = "void main() { /* flip */\n}\n";
+                expect(parsed[0].vertex == want_vert && parsed[0].fragment == want_frag, "row 0 normalized");
+                expect(parsed[1].vertex == want_vert && parsed[1].fragment == want_frag, "row 1 reused normalized");
+                expect(parsed[2].vertex == want_vert && parsed[2].fragment == want_flip, "row 2 reused vert + new frag");
+                expect(parsed[3].vertex == want_flip && parsed[3].fragment == want_vert,
+                       "row 3 cross-stage reuse (FS->VS and VS->FS)");
+                expect(parsed[4].vertex == want_dual && parsed[4].fragment == want_dual,
+                       "row 4 same-row VS+FS reuse");
+                expect(parsed[5].vertex == want_dual && parsed[5].fragment == want_frag,
+                       "row 5 reuses same-row entry after push");
+            }
+        }
+
+        // Large synthetic manifest (366 programs sharing 10 files) exercises vector reallocation and verifies
+        // normalized sources, program order, and digests match independent single-program parses.
+        {
+            CountingReader reader;
+            for (int i = 0; i < 10; i++) {
+                reader.files["s" + std::to_string(i) + ".cg"] =
+                    "// shader " + std::to_string(i) + "\r\nvoid main() {}\r\n";
+            }
+            std::string manifest = kHeader;
+            for (int i = 0; i < 366; i++) {
+                const std::string vs = "s" + std::to_string(i % 5) + ".cg";
+                const std::string fs = "s" + std::to_string(5 + (i % 5)) + ".cg";
+                manifest += "program\tGame/Big" + std::to_string(i / 6) + "\t" + std::to_string(i % 3) + "\tKW_" +
+                            std::to_string(i) + "\t" + vs + "\t" + fs + "\n";
+            }
+            std::vector<CgProgram> parsed;
+            why.clear();
+            expect(parse_cg_programs(manifest, CountingReader::read, &reader, parsed, why) && parsed.size() == 366,
+                   "366-program manifest parses: " + why);
+            expect(reader.total_reads == 10, "366-program manifest reads 10 unique source files once each");
+            bool all_match = parsed.size() == 366;
+            gfx::ProgramLayout layout;
+            layout.constants.push_back({"_Color", 0, 0, 16});
+            for (int i = 0; i < 366 && all_match; i++) {
+                const std::string want_vs = "// shader " + std::to_string(i % 5) + "\nvoid main() {}\n";
+                const std::string want_fs = "// shader " + std::to_string(5 + (i % 5)) + "\nvoid main() {}\n";
+                if (parsed[size_t(i)].vertex != want_vs || parsed[size_t(i)].fragment != want_fs ||
+                    parsed[size_t(i)].shader != "Game/Big" + std::to_string(i / 6) ||
+                    parsed[size_t(i)].pass != (i % 3)) {
+                    all_match = false;
+                    break;
+                }
+                if (i == 0 || i == 180 || i == 365) {
+                    // Compare digest against a fresh single-row parse.
+                    CountingReader single;
+                    single.files = reader.files;
+                    std::vector<CgProgram> one;
+                    const std::string one_manifest =
+                        kHeader + "program\t" + parsed[size_t(i)].shader + "\t" + std::to_string(i % 3) + "\tKW_" +
+                        std::to_string(i) + "\ts" + std::to_string(i % 5) + ".cg\ts" +
+                        std::to_string(5 + (i % 5)) + ".cg\n";
+                    if (!parse_cg_programs(one_manifest, CountingReader::read, &single, one, why) || one.size() != 1) {
+                        all_match = false;
+                        break;
+                    }
+                    ProgramKey vk{parsed[size_t(i)].shader, i % 3, gfx::Stage::Vertex, {"KW_" + std::to_string(i)}};
+                    ProgramKey fk{parsed[size_t(i)].shader, i % 3, gfx::Stage::Fragment, {"KW_" + std::to_string(i)}};
+                    uint8_t d0[32], d1[32];
+                    cg_program_digest(parsed[size_t(i)], vk, layout, d0);
+                    cg_program_digest(one[0], vk, layout, d1);
+                    if (std::memcmp(d0, d1, 32) != 0) all_match = false;
+                    cg_program_digest(parsed[size_t(i)], fk, layout, d0);
+                    cg_program_digest(one[0], fk, layout, d1);
+                    if (std::memcmp(d0, d1, 32) != 0) all_match = false;
+                }
+            }
+            expect(all_match, "366-program manifest preserves sources, order, and digests across reallocations");
+        }
+
+        // Two manifests with the same filenames but different contents do not share cache across calls.
+        {
+            CountingReader r1, r2;
+            r1.files = {{"same.vert.cg", "void main() { /* v1 */ }\n"},
+                        {"same.frag.cg", "float4 main() : COLOR { return 1; }\n"}};
+            r2.files = {{"same.vert.cg", "void main() { /* v2 */ }\n"},
+                        {"same.frag.cg", "float4 main() : COLOR { return 2; }\n"}};
+            const std::string manifest = kHeader + "program\tGame/Two\t0\t-\tsame.vert.cg\tsame.frag.cg\n"
+                                                   "program\tGame/Two\t1\t-\tsame.vert.cg\tsame.frag.cg\n";
+            std::vector<CgProgram> p1, p2;
+            expect(parse_cg_programs(manifest, CountingReader::read, &r1, p1, why) &&
+                       parse_cg_programs(manifest, CountingReader::read, &r2, p2, why),
+                   "two manifests with identical filenames both parse");
+            expect(r1.total_reads == 2 && r2.total_reads == 2, "each manifest reads its own files once");
+            expect(p1.size() == 2 && p2.size() == 2 && p1[0].vertex != p2[0].vertex &&
+                       p1[1].fragment != p2[1].fragment && p2[1].vertex == r2.files["same.vert.cg"],
+                   "second manifest sees its own contents, not cached from the first");
+        }
+
+        // Failed reads are not cached, preserve exact line/filename error context, and a later load retries.
+        {
+            CountingReader reader;
+            reader.files = {{"ok.vert.cg", "void main() {}\n"}};
+            const std::string manifest = kHeader +
+                                         "program\tGame/F\t0\t-\tok.vert.cg\tok.vert.cg\n"
+                                         "program\tGame/F\t1\t-\tok.vert.cg\tflaky.frag.cg\n";
+            std::vector<CgProgram> parsed;
+            why.clear();
+            expect(!parse_cg_programs(manifest, CountingReader::read, &reader, parsed, why) && parsed.empty(),
+                   "manifest fails when later source cannot be read");
+            expect(why.find("line 3:") != std::string::npos && why.find("flaky.frag.cg") != std::string::npos,
+                   "failed read preserves exact line number and filename: " + why);
+            expect(reader.reads["ok.vert.cg"] == 1 && reader.reads["flaky.frag.cg"] == 1,
+                   "cached file read once before failure, missing file attempted once");
+
+            // Make the missing file available and parse again: failed read was not cached, both files read fresh.
+            reader.files["flaky.frag.cg"] = "float4 main() : COLOR { return 1; }\n";
+            why.clear();
+            expect(parse_cg_programs(manifest, CountingReader::read, &reader, parsed, why) && parsed.size() == 2,
+                   "retry succeeds once failed file becomes readable: " + why);
+            expect(reader.reads["ok.vert.cg"] == 2 && reader.reads["flaky.frag.cg"] == 2,
+                   "second parse reads each file fresh (no cross-call cache of successes or failures)");
+        }
+
+        // Disk-backed load_cg_programs: two different manifest folders with the same filenames, plus a changed
+        // file on reload (verifying new contents and digest are picked up).
+        {
+            auto write_text = [](const std::string& path, const std::string& bytes) {
+                if (std::FILE* fp = std::fopen(path.c_str(), "wb")) {
+                    std::fwrite(bytes.data(), 1, bytes.size(), fp);
+                    std::fclose(fp);
+                }
+            };
+            const std::string dir_a = dir + "/manifest_a";
+            const std::string dir_b = dir + "/manifest_b";
+            std::filesystem::create_directories(dir_a, ec);
+            std::filesystem::create_directories(dir_b, ec);
+            const std::string mtext = kHeader + "program\tGame/Reload\t0\t-\tcommon.vert.cg\tcommon.frag.cg\n"
+                                                "program\tGame/Reload\t0\tALT\tcommon.vert.cg\tcommon.frag.cg\n";
+            write_text(dir_a + "/cg-programs.txt", mtext);
+            write_text(dir_a + "/common.vert.cg", "void main() { /* A-v1 */ }\r\n");
+            write_text(dir_a + "/common.frag.cg", "float4 main() : COLOR { return 0.1; }\r\n");
+            write_text(dir_b + "/cg-programs.txt", mtext);
+            write_text(dir_b + "/common.vert.cg", "void main() { /* B */ }\n");
+            write_text(dir_b + "/common.frag.cg", "float4 main() : COLOR { return 0.9; }\n");
+
+            why.clear();
+            expect(load_cg_programs(dir_a + "/cg-programs.txt", why) && game_cg_programs().size() == 2,
+                   "load_cg_programs loads manifest A: " + why);
+            const CgProgram* pa0 = find_cg_program("Game/Reload", 0, {});
+            const CgProgram* pa1 = find_cg_program("Game/Reload", 0, {"ALT"});
+            expect(pa0 && pa1 && pa0->vertex == "void main() { /* A-v1 */ }\n" && pa1->vertex == pa0->vertex &&
+                       pa0->fragment == "float4 main() : COLOR { return 0.1; }\n" && pa1->fragment == pa0->fragment,
+                   "manifest A shares normalized sources across variants");
+            gfx::ProgramLayout none;
+            ProgramKey rkey{"Game/Reload", 0, gfx::Stage::Vertex, {"ALT"}};
+            uint8_t dig_a1[32], dig_b[32], dig_a2[32];
+            expect(cg_program_digest(rkey, none, dig_a1), "digest for manifest A v1");
+
+            // Load manifest B with the same relative filenames but different contents.
+            why.clear();
+            expect(load_cg_programs(dir_b + "/cg-programs.txt", why), "load_cg_programs loads manifest B: " + why);
+            const CgProgram* pb = find_cg_program("Game/Reload", 0, {"ALT"});
+            expect(pb && pb->vertex == "void main() { /* B */ }\n" &&
+                       pb->fragment == "float4 main() : COLOR { return 0.9; }\n",
+                   "manifest B gets its own contents despite identical filenames");
+            expect(cg_program_digest(rkey, none, dig_b) && std::memcmp(dig_a1, dig_b, 32) != 0,
+                   "manifest B produces a distinct digest");
+
+            // Modify manifest A's vertex file on disk and reload manifest A.
+            write_text(dir_a + "/common.vert.cg", "void main() { /* A-v2 */ }\n");
+            why.clear();
+            expect(load_cg_programs(dir_a + "/cg-programs.txt", why), "reload manifest A after edit: " + why);
+            const CgProgram* pa2 = find_cg_program("Game/Reload", 0, {"ALT"});
+            expect(pa2 && pa2->vertex == "void main() { /* A-v2 */ }\n", "reload picks up changed file contents");
+            expect(cg_program_digest(rkey, none, dig_a2) && std::memcmp(dig_a1, dig_a2, 32) != 0,
+                   "reload updates program digest after file edit");
+
+            clear_game_cg_programs();
+        }
     }
 
     // --- the built-ins ---
