@@ -233,6 +233,12 @@ radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
 radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
   "\tm_filter = filter;\n\n\tRefilter();\n}"
   "\tm_filter = filter;\n\n\tRefilter();\n\tRefreshQueryLayers();\n}\n\nvoid b2Fixture::RefreshQueryLayers()\n{\n\tif (m_body == nullptr)\n\t{\n\t\treturn;\n\t}\n\n\tb2BroadPhase* broadPhase = &m_body->GetWorld()->m_contactManager.m_broadPhase;\n\tconst uint32 layerBit = 1u << (uint32(m_filter.groupIndex) & 31u);\n\tfor (int32 i = 0; i < m_proxyCount; ++i)\n\t{\n\t\tbroadPhase->SetProxyQueryLayers(m_proxies[i].proxyId, m_isSensor ? 0u : layerBit, m_isSensor ? layerBit : 0u);\n\t}\n}")
+# Refilter() touches proxies so new pairs can be created, so mark m_newContacts so the next b2World::Step() runs
+# FindNewContacts() before Collide() (matches Unity: Physics2D.IgnoreCollision(..., false) fires CollisionEnter on
+# the same step, not one step late; conformance probe physics2d-ignore-collision).
+radical_box2d_replace(RADICAL_B2_B2_FIXTURE_CPP src/dynamics/b2_fixture.cpp
+  "\tfor (int32 i = 0; i < m_proxyCount; ++i)\n\t{\n\t\tbroadPhase->TouchProxy(m_proxies[i].proxyId);\n\t}"
+  "\tfor (int32 i = 0; i < m_proxyCount; ++i)\n\t{\n\t\tbroadPhase->TouchProxy(m_proxies[i].proxyId);\n\t}\n\tif (m_proxyCount > 0)\n\t{\n\t\tworld->m_newContacts = true;\n\t}")
 radical_box2d_read(RADICAL_B2_B2_FIXTURE_H include/box2d/b2_fixture.h)
 radical_box2d_replace(RADICAL_B2_B2_FIXTURE_H include/box2d/b2_fixture.h
   "\tvoid Refilter();"

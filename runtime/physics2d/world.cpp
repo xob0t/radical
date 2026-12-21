@@ -4188,7 +4188,7 @@ void layer_matrix_changed() {
 }
 
 void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
-    if (!a || !b) return;
+    if (!a || !b || a == b) return;
     const uint64_t k = pair_key(a->instance_id, b->instance_id);
     const bool changed = ignore ? g_ignored.insert(k).second : (g_ignored.erase(k) != 0);
     if (!changed) return;
@@ -4199,8 +4199,7 @@ void set_ignore_collision(Collider2D* a, Collider2D* b, bool ignore) {
     a->trigger_cache.valid = false;
     b->trigger_cache.valid = false;
     for (b2Fixture* f : a->fixtures) f->Refilter();
-    if (b != a)
-        for (b2Fixture* f : b->fixtures) f->Refilter();
+    for (b2Fixture* f : b->fixtures) f->Refilter();
     if (a->host && a->host->GetType() != b2_staticBody) a->host->SetAwake(true);
     if (b->host && b->host != a->host && b->host->GetType() != b2_staticBody) b->host->SetAwake(true);
 }

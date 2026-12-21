@@ -3963,16 +3963,21 @@ int main() {
         set_ignore_collision(floor_col, box_col, false);
         expect(rb->body->IsAwake(),
                "IgnoreCollision(static, sleeping_dynamic, false) wakes the sleeping dynamic body");
-        steps(30);
-        expect(count(EventKind::CollisionEnter, floor_col->instance_id, box_col->instance_id) >= 1,
-               "IgnoreCollision(false): fires CollisionEnter after un-ignoring sleeping overlap");
+        steps(1);
+        expect(count(EventKind::CollisionEnter, floor_col->instance_id, box_col->instance_id) == 1,
+               "IgnoreCollision(false): fires CollisionEnter on the very first step after un-ignoring sleeping overlap");
+        steps(29);
         expect(box_go->transform()->position().y > 1.2f,
                "IgnoreCollision(false): resolves overlap and pushes dynamic box out of static collider");
-        // Wait for sleep again, then verify a redundant no-op IgnoreCollision(false) does not wake the body.
+        // Wait for sleep again, then verify a redundant no-op IgnoreCollision(false) and self-ignore do not wake it.
         steps(120);
         expect(!rb->body->IsAwake(), "IgnoreCollision no-op: box falls back asleep");
         set_ignore_collision(floor_col, box_col, false);
         expect(!rb->body->IsAwake(), "IgnoreCollision no-op: unchanged ignore state does not wake sleeping body");
+        const size_t before_self = ignored_pair_count_for_test();
+        set_ignore_collision(box_col, box_col, true);
+        expect(!rb->body->IsAwake() && ignored_pair_count_for_test() == before_self && !ignore_collision(box_col, box_col),
+               "IgnoreCollision(c, c, true): self-pair is ignored, does not insert into g_ignored or wake sleeping body");
         destroy(box_go);
         destroy(floor_go);
         flush_graveyard();
@@ -3996,8 +4001,9 @@ int main() {
         set_ignore_collision(c1, c2, true);
         set_ignore_collision(c1, c3, true);
         set_ignore_collision(c3, c4, true);
+        set_ignore_collision(c_plain, c_plain, true);
         expect(c1->has_ignored && c2->has_ignored && c3->has_ignored && c4->has_ignored && !c_plain->has_ignored,
-               "has_ignored tracks only colliders that entered g_ignored");
+               "has_ignored tracks only colliders that entered g_ignored (excluding self-pair)");
         expect(ignored_pair_count_for_test() == 3, "g_ignored holds 3 pairs before retire");
 
         // Retiring an unignored collider leaves g_ignored untouched.
@@ -4005,17 +4011,19 @@ int main() {
         expect(ignored_pair_count_for_test() == 3, "retiring collider without ignored pairs keeps g_ignored intact");
 
         // Retiring c1 (even before flush_graveyard) purges (c1, c2) and (c1, c3), keeping (c3, c4).
+        const int32_t retired_c1_id = c1->instance_id;
         retire_object(c1);
-        retire_object(go1);
         expect(ignored_pair_count_for_test() == 1 && ignore_collision(c3, c4),
                "Collider2D::on_retire purges all pairs referencing retired collider and keeps unrelated pairs");
-        flush_graveyard();
+        destroy(go1);
 
-        // A freshly created collider reusing c1's freed slot must not inherit stale ignore pairs.
+        // A freshly created collider explicitly assigned c1's retired instance_id must not inherit stale ignore pairs.
         GameObject* go1_new = make_go("ig_c1_new", {0, 0, 0});
         Collider2D* c1_new = add_box(go1_new, {1, 1});
+        expect(set_instance_id(c1_new, retired_c1_id),
+               "explicitly assign retired instance_id to newly created collider");
         expect(!ignore_collision(c1_new, c2) && !ignore_collision(c1_new, c3) && ignored_pair_count_for_test() == 1,
-               "newly created collider after retirement does not inherit stale g_ignored entries");
+               "newly created collider reusing retired instance_id does not inherit stale g_ignored entries");
 
         // Retiring c4 clears the last remaining pair (c3, c4).
         destroy(go4);
